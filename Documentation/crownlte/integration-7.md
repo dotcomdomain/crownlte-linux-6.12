@@ -193,7 +193,8 @@ interrupt only, **no** `samsung,mct-local-timers`). The cpuidle node has **no**
 - `display-handover samsung,display-selftest` (node disabled, as in int6);
 - every TEE stage (node disabled);
 - every C2 drill, LITTLE C2 and the MCT local timers (section 4).
-- **Suspend S0: `system-suspend@14070000` stays `status = "disabled"`** (exynos9810.dtsi).
+- **Suspend S0: `system-suspend@14070000` is `status = "disabled"` in exynos9810.dtsi, so dtc
+  leaves it out of the flat int7 DTB entirely (it is absent, not present-and-disabled).
   Without an available node, `e9810_pm_init()` queues no report work and the driver never
   probes. Nothing in S0 runs: no watchdog deadline, no PMU snapshot, no hotplug/STARTING
   hooks, no syscore or `suspend_set_ops`, no S0 thread. The S0 stages would not suit a daily
@@ -317,8 +318,10 @@ exynos9810-cpuidle: C2 session drained (restart): every CPU acknowledged leaving
 exynos9810-cpuidle: C2 session: final restart point: closing the record (SHUTDOWN -> IDLE)
 ```
 
-Must be **absent**: any `local timer` / `MCT local timer takeover` / `C2 local-timer session
-persisted` / `LT_ARMED` line, `C2 armed for` with any of cpu1-3, `C2 quarantined`.
+Must be **absent**: `local timers prepared`, `local timers: takeover`, `MCT local timer takeover`,
+any active local timer, `C2 local-timer session persisted` / `LT_ARMED`. (Allowed: the
+`samsung,mct-bc-report` line `report: local timers off (not requested ...)`, which is the healthy
+state.) Also absent: `C2 armed for` with any of cpu1-3, `C2 quarantined`.
 
 adb, screen off for 2 min or more, two snapshots 60 s apart (c2-runtime.md section 4): cpu4-7
 state1 residency ≥ 83 % (int6-c2-r2: 83.5-85.0 %; 4.9: 90-92 %), 20-50 entries/s per big
