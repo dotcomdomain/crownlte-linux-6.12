@@ -6,6 +6,11 @@ Sol R1 (CHANGES) fixed in fix round 1, Sol R2 (CHANGES) fixed in fix
 round 2, Sol R3 (CHANGES) fixed in fix round 3, Sol R4 (CHANGES) fixed in
 fix round 4 (section 13); fix round 4 not re-reviewed yet.
 
+**Hardware 2026-11-13 (pack c61cc4d0): FAIL, safe** (SysMMU write fault
+train at 0xa0670000 = VSS, stop path hung, watchdog reset). Follow-up:
+`audio-a2b.md` (branch `crownlte-audio-a2b`): VSS windows backed by private
+RAM, SysMMU fault sink/hold, stop path logged step by step.
+
 A2 boots the ABOX ("Calliope") audio DSP firmware in the DSP's own SRAM and
 in kernel DRAM buffers, waits for the firmware's "ready to sing" message,
 suspends it and powers the DSP CPU off again. It does this twice, then
