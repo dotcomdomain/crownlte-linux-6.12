@@ -27,7 +27,10 @@
  *  "samsung,exynos9810-abox-boot" (the ABOX): at probe it only maps its
  *  windows, allocates the firmware DRAM/IVA buffers and builds its own
  *  IOMMU domain with the fixed firmware IOVAs (no register access: the
- *  SysMMU is runtime-suspended until the self-test). The self-test runs
+ *  SysMMU is runtime-suspended until the self-test). A2b adds the 4.9 VSS
+ *  firmware/parameter windows, backed by private zeroed RAM, and a private
+ *  1 MiB sink behind any IOVA that faults, so a stray DSP access completes
+ *  instead of stalling (Documentation/crownlte/audio-a2b.md). The self-test runs
  *  once per boot at samsung,abox-a2-selftest-ms on a CPU other than CPU0:
  *  firmware from /vendor/firmware (user-helper fallback, ueventd), SysMMU
  *  on, then per boot: ABOX GIC init, SYSREG MISC_CON, firmware copy,
@@ -73,6 +76,7 @@
 #include <soc/samsung/crownlte-wdt.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
 #include <soc/samsung/exynos9810-diagnostic-restart.h>
+#include <soc/samsung/exynos9810-sysmmu-sink.h>
 
 #define A2 "audio selftest A2: "
 
@@ -108,6 +112,29 @@
 #define IOVA_IVA_FIRMWARE		0x90000000UL
 #define IOVA_CHIPID			0x10000000UL	/* 4.9: identity */
 #define AUDIF_RATE_HZ			24576000
+
+/*
+ * VSS windows (A2b, Documentation/crownlte/audio-a2b.md). 4.9 samsung_abox_probe()
+ * maps the modem shared memory there: IOVA_VSS_FIRMWARE = shm_get_vss_base(),
+ * shm_get_vss_size() (DT shmem,vss_size = 0x700000 when the CP memory map
+ * table is not used) and IOVA_VSS_PARAMETER = shm_get_vparam_base(),
+ * shm_get_vparam_size() (CP memory map "VPA" entry). The firmware's own MMU
+ * table (calliope_sram.bin 0x1af0..0x1b0e) maps 0xA0000000 6 MiB, 0xA0600000
+ * 1 MiB and 0xA1000000 2 MiB, and the DRAM firmware clears the word at
+ * 0xA0670000 at boot (calliope_dram.bin 0x80002d58, called from SRAM
+ * 0x108a). A2b backs both windows with private zeroed RAM of those sizes,
+ * never with modem memory: zero is the "VSS not started" state 4.9 also
+ * gives the firmware (abox_vss probe writes 0 at VSS + magic_offset
+ * 0x600000; ABOX_START_VSS is only sent once the modem is online).
+ */
+#define IOVA_VSS_FIRMWARE		0xA0000000UL
+#define VSS_FIRMWARE_SIZE		(SZ_4M + SZ_2M + SZ_1M)
+#define IOVA_VSS_PARAMETER		0xA1000000UL
+#define VSS_PARAMETER_SIZE		SZ_2M
+/* one private 1 MiB buffer behind every IOVA that faults (A2b) */
+#define A2_SINK_SIZE			SZ_1M
+#define A2_SINK_LOG			8
+#define A2_SINK_BUSY_MAX		1000
 
 /*
  * Chip-ID registers copied into the snapshot page at IOVA_CHIPID: the ones
@@ -409,6 +436,15 @@ struct a2_chunk {
 	unsigned int order;
 };
 
+/* a fixed IOVA window backed by private zeroed chunks (no kernel view) */
+struct a2_region {
+	const char *name;
+	unsigned long iova;
+	size_t size;
+	struct a2_chunk *chunks;
+	unsigned int n;
+};
+
 struct abox_a2 {
 	struct device *dev;
 	void __iomem *sfr, *sysreg, *sram, *gicd, *gicc;
@@ -424,6 +460,8 @@ struct abox_a2 {
 	struct a2_chunk iva_chunk;
 	void *iva;
 	struct page *chipid_page;	/* RAM snapshot mapped at IOVA_CHIPID */
+	struct a2_region vss, vparam;	/* private zeroed VSS windows (A2b) */
+	struct page *sink;		/* 1 MiB, behind every faulting IOVA (A2b) */
 	struct iommu_domain *domain;
 	bool attached;
 
@@ -442,12 +480,19 @@ struct abox_a2 {
 	bool incompatible;
 	u32 log_addr;
 	atomic_t ipc_rx, faults_fw, faults_mmu, spi_irqs;
+	/* SysMMU fault handling (A2b), written by a2_iommu_fault() */
+	atomic_t sinks;			/* IOVAs backed by the sink */
+	atomic_t sink_busy;		/* consecutive faults not resolved yet */
+	u32 sink_iova[A2_SINK_LOG];
+	bool mmu_hold;			/* SysMMU left blocked: DSP access stalled */
+	u32 hold_iova;
+	int hold_err;
 
 	bool dsp_running;	/* ABOX CPU may run (enabled and not seen off) */
 	bool rpm_held;		/* SysMMU translating with our domain: kept until reset */
 	bool aborting;
 	u32 pmu_cfg0, pmu_opt0;	/* PMU state as found */
-	char result[160];
+	char result[192];
 };
 
 static void a2_dump_gpr(struct abox_a2 *a, const char *why)
@@ -464,19 +509,78 @@ static void a2_dump_gpr(struct abox_a2 *a, const char *why)
 		 readl(a->sfr + ABOX_CPU_PC), readl(a->sfr + ABOX_CPU_L2C_STATUS));
 }
 
+/*
+ * SysMMU fault (A2b). Called from the ABOX SysMMU IRQ with the SysMMU
+ * blocked and the faulting DSP access stalled. On this SoC an unblock walks
+ * the same access again, so returning "handled" without a mapping only
+ * restarts it into the next fault (fix4: an endless fault train at
+ * 0xa0670000, and the console stalled on the per-fault reports). Instead:
+ *  - the IOVA is backed by A2's private 1 MiB sink and the access completes
+ *    there (EXYNOS_SYSMMU_FAULT_SINK); each 1 MiB section (or 4 KiB page in
+ *    an existing lv2 table) faults at most once;
+ *  - if the page table is being changed, the access is walked again and the
+ *    next fault retries, up to A2_SINK_BUSY_MAX times;
+ *  - otherwise (entry not empty, retries used up) the SysMMU is left blocked
+ *    with its IRQ masked (EXYNOS_SYSMMU_FAULT_HOLD): nothing of the ABOX
+ *    reaches memory any more, and A2 does not touch the ABOX again in this
+ *    boot (a2_bus_suspect()); the boot then ends via the watchdog.
+ * Containment is unchanged: the DSP only ever reaches A2's own pages.
+ * Messages: the first 2 faults (the first with the DSP registers), then one
+ * line per sink for the first A2_SINK_LOG sinks; the totals are in the
+ * result line.
+ */
 static int a2_iommu_fault(struct iommu_domain *domain, struct device *dev,
 			  unsigned long iova, int flags, void *token)
 {
 	struct abox_a2 *a = token;
 	int n = atomic_inc_return(&a->faults_mmu);
+	int ret, s;
 
-	if (n <= 4) {
+	if (n <= 2) {
 		dev_err(dev, "abox_iommu_fault_handler: IOVA %#lx %s (fault #%d)\n", iova,
 			flags & IOMMU_FAULT_WRITE ? "write" : "read", n);
-		if (READ_ONCE(a->dsp_running))
+		if (n == 1 && READ_ONCE(a->dsp_running))
 			a2_dump_gpr(a, "SysMMU fault");
 	}
-	return 0;
+	if (READ_ONCE(a->mmu_hold))
+		return EXYNOS_SYSMMU_FAULT_HOLD;
+
+	ret = exynos_iommu_map_fault_sink(domain, iova, page_to_phys(a->sink));
+	if (!ret) {
+		atomic_set(&a->sink_busy, 0);
+		s = atomic_inc_return(&a->sinks);
+		if (s <= A2_SINK_LOG) {
+			a->sink_iova[s - 1] = iova;
+			dev_err(dev, "audio A2: IOVA %#lx (fault #%d, %s) is not an A2 window: backed by the private 1 MiB sink (sink #%d), the stalled access completes there\n",
+				iova, n, flags & IOMMU_FAULT_WRITE ? "write" : "read", s);
+		}
+		return EXYNOS_SYSMMU_FAULT_SINK;
+	}
+	if (ret == -EBUSY && atomic_inc_return(&a->sink_busy) < A2_SINK_BUSY_MAX)
+		return 0;	/* walked again; the next fault retries */
+
+	a->hold_iova = iova;
+	a->hold_err = ret;
+	WRITE_ONCE(a->mmu_hold, true);
+	dev_emerg(dev, "audio A2: fault #%d at IOVA %#lx cannot be backed by the sink (%d): SysMMU held blocked, no further ABOX access in this boot\n",
+		  n, iova, ret);
+	return EXYNOS_SYSMMU_FAULT_HOLD;
+}
+
+/*
+ * Non-NULL if a DSP access may be stalled in the SysMMU right now. Then the
+ * CPU does not touch the ABOX (SRAM, GIC, SFR) or the ABOX CPU power: fix4
+ * logged nothing more after the first ABOX SRAM write of the stop path
+ * (ABOX_SUSPEND) while the fault train ran, and the boot ended in a
+ * watchdog reset.
+ */
+static const char *a2_bus_suspect(struct abox_a2 *a)
+{
+	if (READ_ONCE(a->mmu_hold))
+		return "the SysMMU holds a stalled DSP access";
+	if (atomic_read(&a->sink_busy))
+		return "a SysMMU fault is still unresolved";
+	return NULL;
 }
 
 static void a2_system_msg(struct abox_a2 *a, const struct abox_a2_msg *m)
@@ -736,16 +840,20 @@ enum a2_stop_result {
  * keeps translating with A2's domain and the buffers stay until the next
  * reset in every case (a2_work_fn()).
  */
-static int a2_cpu_off(struct abox_a2 *a, u32 *st)
+static int a2_cpu_off(struct abox_a2 *a, const char *who, u32 *st)
 {
 	int ret;
 
+	pr_info(A2 "%s: PMU ABOX_CPU_OPTION ENABLE_CPU=0, ABOX_CPU_CONFIGURATION LOCAL_PWR_CFG=0, then poll ABOX_CPU_STATUS off (up to %u ms)\n",
+		who, A2_CPU_OFF_TIMEOUT_US / 1000);
 	regmap_update_bits(gate.pmu, PMU_ABOX_CPU_OPTION, ABOX_CPU_OPTION_ENABLE_CPU, 0);
 	regmap_update_bits(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, ABOX_CPU_LOCAL_PWR_CFG, 0);
 	ret = regmap_read_poll_timeout(gate.pmu, PMU_ABOX_CPU_STATUS, *st,
 				       !(*st & ABOX_CPU_STATUS_ON), 100, A2_CPU_OFF_TIMEOUT_US);
 	if (ret)
 		return ret;
+	pr_info(A2 "%s: ABOX CPU reads off (STATUS=%#x): SYSPOWER_CTRL=0 (DRAM request off)\n",
+		who, *st);
 	writel(0, a->sfr + ABOX_SYSPOWER_CTRL);	/* 4.9 abox_request_dram_on(false) */
 	WRITE_ONCE(a->dsp_running, false);
 	return 0;
@@ -756,22 +864,52 @@ static int a2_cpu_off(struct abox_a2 *a, u32 *st)
  * a2_cpu_off(). The SUSPEND ack, the WFI poll and the CPU-off poll are
  * three separate results; only all three together are a clean stop. If
  * the CPU does not read off, the DRAM request is kept too and the caller
- * ends the boot via a2_end_left_running().
+ * ends the boot via a2_end_left_running(). Every step is logged before it
+ * runs, so the last line in pstore names the step a hang happened in.
+ * If a DSP access may be stalled in the SysMMU (a2_bus_suspect()), nothing
+ * is touched: no ABOX SRAM/GIC write, no ABOX CPU power-off while a
+ * transaction is outstanding. The DSP then counts as left running, and the
+ * boot ends in the reset fallback with the containment kept.
  */
 static enum a2_stop_result a2_stop(struct abox_a2 *a, int n)
 {
+	char who[16];
+	const char *why;
 	u32 sb = 0, st = 0;
 	int ipc, wfi, off;
 
+	snprintf(who, sizeof(who), "boot %d: stop", n);
+	why = a2_bus_suspect(a);
+	if (why) {
+		pr_emerg(A2 "%s: %s: ABOX and ABOX CPU power not touched, the DSP counts as left running\n",
+			 who, why);
+		return A2_STOP_UNCONFIRMED;
+	}
+	pr_info(A2 "%s: step 1: ABOX_SUSPEND ipc (SRAM mailbox, ABOX GIC SGI, ack poll up to %u ms)\n",
+		who, A2_IPC_TIMEOUT_US / 1000);
 	ipc = a2_ipc_send(a, ABOX_SUSPEND);
+	pr_info(A2 "%s: step 2: ABOX_SUSPEND ipc %s; poll PMU ABOX_CPU_STANDBY WFI (up to %u ms)\n",
+		who, ipc ? "NOT acked" : "acked", A2_WFI_TIMEOUT_US / 1000);
 	wfi = regmap_read_poll_timeout(gate.pmu, PMU_ABOX_CPU_STANDBY, sb,
 				       sb & ABOX_CPU_STANDBY_WFI, 100, A2_WFI_TIMEOUT_US);
 	pr_info(A2 "boot %d: ABOX_SUSPEND ipc %s, WFI %s (STANDBY=%#x)\n", n,
 		ipc ? "NOT acked" : "acked", wfi ? "NOT seen" : "seen", sb);
-	if (wfi)
-		a2_dump_gpr(a, "no WFI after ABOX_SUSPEND");
+	if (wfi) {
+		why = a2_bus_suspect(a);
+		if (why)
+			pr_err(A2 "%s: register dump skipped: %s\n", who, why);
+		else
+			a2_dump_gpr(a, "no WFI after ABOX_SUSPEND");
+	}
 
-	off = a2_cpu_off(a, &st);
+	why = a2_bus_suspect(a);
+	if (why) {
+		pr_emerg(A2 "%s: step 3 skipped: %s: ABOX CPU power not touched, the DSP counts as left running\n",
+			 who, why);
+		return A2_STOP_UNCONFIRMED;
+	}
+	pr_info(A2 "%s: step 3: ABOX CPU off\n", who);
+	off = a2_cpu_off(a, who, &st);
 	if (off) {
 		pr_err(A2 "boot %d: ABOX CPU still on after enable/power off (STATUS=%#x): DRAM request (SYSPOWER_CTRL) kept\n",
 		       n, st);
@@ -809,6 +947,9 @@ static void a2_end_left_running(struct abox_a2 *a)
 {
 	int ret;
 
+	if (READ_ONCE(a->mmu_hold))
+		pr_emerg(A2 "SysMMU held blocked since the fault at IOVA %#x (%d): ABOX not touched since then\n",
+			 a->hold_iova, a->hold_err);
 	pr_emerg(A2 "ABOX CPU could not be stopped: DRAM request, AUD clocks, buffers and SysMMU translation kept, system suspend refused; ending this boot via the watchdog\n");
 	ret = s3c2410wdt_crownlte_stop_petting("audio A2: ABOX CPU not stopped");
 	if (ret >= 0)
@@ -864,19 +1005,35 @@ static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
 	left = wait_for_completion_timeout(&a->boot_done, msecs_to_jiffies(A2_BOOT_TIMEOUT_MS));
 	*boot_ms = ktime_ms_delta(ktime_get(), t0);
 	if (!left) {
-		pr_err(A2 "boot %d: no \"ready to sing\" within %u ms (ipc rx %d, gic spi %d)\n",
-		       n, A2_BOOT_TIMEOUT_MS, atomic_read(&a->ipc_rx), atomic_read(&a->spi_irqs));
-		a2_dump_gpr(a, "no boot done");
+		const char *why = a2_bus_suspect(a);
+
+		pr_err(A2 "boot %d: no \"ready to sing\" within %u ms (ipc rx %d, gic spi %d, sysmmu faults %d, sinks %d)\n",
+		       n, A2_BOOT_TIMEOUT_MS, atomic_read(&a->ipc_rx), atomic_read(&a->spi_irqs),
+		       atomic_read(&a->faults_mmu), atomic_read(&a->sinks));
+		if (why) {
+			pr_err(A2 "boot %d: register dump skipped: %s\n", n, why);
+		} else {
+			pr_info(A2 "boot %d: reading the ABOX CPU registers (SFR)\n", n);
+			a2_dump_gpr(a, "no boot done");
+		}
+		pr_info(A2 "boot %d: firmware log tail (A2 DRAM buffer, no ABOX access)\n", n);
 		a2_log_tail(a);
 		a2_stop(a, n);
 		return -ETIMEDOUT;
 	}
-	pr_info(A2 "boot %d: ready to sing after %u ms, SFR VERSION=%#x\n", n, *boot_ms,
+	pr_info(A2 "boot %d: ready to sing after %u ms (sysmmu faults %d, sinks %d)\n", n,
+		*boot_ms, atomic_read(&a->faults_mmu), atomic_read(&a->sinks));
+	if (a2_bus_suspect(a)) {
+		a2_stop(a, n);	/* logs why and touches nothing */
+		return -EIO;
+	}
+	pr_info(A2 "boot %d: SFR VERSION=%#x; sending ABOX_RESUME\n", n,
 		readl(a->sfr + ABOX_VERSION));
 
 	/* 4.9 abox_boot_done_work_func(): ABOX_RESUME (no restore of mixer data) */
 	ret = a2_ipc_send(a, ABOX_RESUME);
-	pr_info(A2 "boot %d: ABOX_RESUME ipc %s\n", n, ret ? "NOT acked" : "acked");
+	pr_info(A2 "boot %d: ABOX_RESUME ipc %s; DSP runs %u ms\n", n,
+		ret ? "NOT acked" : "acked", a->run_ms);
 	msleep(a->run_ms);
 	a2_log_tail(a);
 
@@ -893,10 +1050,11 @@ static void a2_finish(struct abox_a2 *a, bool pass, const char *fails, int boots
 
 	memcpy(v, &ver, sizeof(v));
 	snprintf(a->result, sizeof(a->result),
-		 "%s boots=%d version=%c%c%c%c boot_ms_max=%u faults=%d fw_faults=%d ipc_rx=%d dsp=%s%s%s",
+		 "%s boots=%d version=%c%c%c%c boot_ms_max=%u faults=%d sinks=%d fw_faults=%d ipc_rx=%d dsp=%s%s%s",
 		 pass ? "PASS" : "FAIL", boots,
 		 ver ? v[3] : '-', ver ? v[2] : '-', ver ? v[1] : '-', ver ? v[0] : '-',
-		 boot_ms_max, atomic_read(&a->faults_mmu), atomic_read(&a->faults_fw),
+		 boot_ms_max, atomic_read(&a->faults_mmu), atomic_read(&a->sinks),
+		 atomic_read(&a->faults_fw),
 		 atomic_read(&a->ipc_rx), READ_ONCE(a->dsp_running) ? "LEFT-RUNNING" : "off",
 		 fails ? " fails: " : "", fails ? fails : "");
 	if (pass)
@@ -1015,6 +1173,12 @@ static void a2_work_fn(struct work_struct *w)
 			fails = "restart";
 			break;
 		}
+		why = a2_bus_suspect(a);
+		if (why) {
+			pr_err(A2 "boot %d not started: %s\n", i, why);
+			fails = "sysmmu-hold";
+			break;
+		}
 		ret = a2_boot_once(a, i, &boot_ms);
 		boot_ms_max = max(boot_ms_max, boot_ms);
 		if (ret) {
@@ -1029,28 +1193,42 @@ static void a2_work_fn(struct work_struct *w)
 	}
 
 	if (a->irq_enabled) {
+		pr_info(A2 "end: ABOX GIC interrupt off (Linux side)\n");
 		disable_irq(a->irq);
 		a->irq_enabled = false;
 	}
 	left_running = READ_ONCE(a->dsp_running);
 	if (!left_running) {
 		/* leave the PMU as found (the boot state is CPU off) */
+		pr_info(A2 "end: PMU ABOX_CPU_CONFIGURATION LOCAL_PWR_CFG back to %u\n",
+			(unsigned int)(a->pmu_cfg0 & ABOX_CPU_LOCAL_PWR_CFG));
 		regmap_update_bits(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, ABOX_CPU_LOCAL_PWR_CFG,
 				   a->pmu_cfg0 & ABOX_CPU_LOCAL_PWR_CFG);
 	} else if (!fails) {
 		fails = "stop-unconfirmed";	/* cannot happen: every unconfirmed stop fails */
 	}
+	if (atomic_read(&a->sinks)) {
+		int s = atomic_read(&a->sinks);
+
+		pr_err(A2 "SysMMU: %d faults, %d IOVA(s) backed by the sink; first: %#x %#x %#x %#x %#x %#x %#x %#x\n",
+		       atomic_read(&a->faults_mmu), s, a->sink_iova[0], a->sink_iova[1],
+		       a->sink_iova[2], a->sink_iova[3], a->sink_iova[4], a->sink_iova[5],
+		       a->sink_iova[6], a->sink_iova[7]);
+	}
+	if (READ_ONCE(a->mmu_hold))
+		fails = "sysmmu-hold";	/* the reason the stop was not attempted */
 	/*
 	 * The runtime-PM reference is never dropped in this boot. Dropping it
 	 * would let the SysMMU runtime-suspend and write CTRL_DISABLE, which
 	 * is bypass, and CPU off (PMU STATUS) does not prove that no ABOX DMA
 	 * engine is still active. So the SysMMU keeps translating with A2's
-	 * domain (DRAM/IVA buffers, chip-ID page; any other IOVA faults), the
-	 * domain stays attached and the buffers allocated until the next
-	 * reset, and a2_abox_suspend() refuses system suspend for the rest of
-	 * the boot.
+	 * domain (DRAM/IVA/VSS buffers, chip-ID page, the sink; any other IOVA
+	 * faults once and is then backed by the sink), the domain stays
+	 * attached and the buffers allocated until the next reset, and
+	 * a2_abox_suspend() refuses system suspend for the rest of the boot.
 	 */
-	dev_info(a->dev, "audio A2: SysMMU kept translating with the A2 domain until the next reset (runtime PM held, buffers kept, system suspend refused)\n");
+	dev_info(a->dev, "audio A2: SysMMU kept %s with the A2 domain until the next reset (runtime PM held, buffers kept, system suspend refused)\n",
+		 READ_ONCE(a->mmu_hold) ? "blocked" : "translating");
 	a2_pmu_snapshot(a, "after");
 
 	if (!fails && atomic_read(&a->faults_mmu))
@@ -1098,6 +1276,70 @@ static void a2_free_buffers(void *data)
 		__free_pages(a->iva_chunk.page, a->iva_chunk.order);
 	if (a->chipid_page)
 		__free_page(a->chipid_page);
+	for (i = 0; a->vss.chunks && i < a->vss.n; i++)
+		__free_pages(a->vss.chunks[i].page, a->vss.chunks[i].order);
+	kfree(a->vss.chunks);
+	for (i = 0; a->vparam.chunks && i < a->vparam.n; i++)
+		__free_pages(a->vparam.chunks[i].page, a->vparam.chunks[i].order);
+	kfree(a->vparam.chunks);
+	if (a->sink)
+		__free_pages(a->sink, get_order(A2_SINK_SIZE));
+}
+
+/*
+ * Private zeroed chunks for a fixed IOVA window: 1 MiB (SysMMU sections),
+ * falling back to 64 KiB. No kernel view; the cacheable linear alias is
+ * cleaned so that the zeros are in memory before the DSP (not coherent)
+ * reads them.
+ */
+static int a2_alloc_region(struct abox_a2 *a, struct a2_region *r, const char *name,
+			   unsigned long iova, size_t size)
+{
+	unsigned int order = get_order(SZ_1M);
+	size_t done = 0;
+
+	r->name = name;
+	r->iova = iova;
+	r->size = size;
+	/* not devm: a2_free_buffers() (registered earlier) runs after it */
+	r->chunks = kcalloc(size / SZ_64K, sizeof(*r->chunks), GFP_KERNEL);
+	if (!r->chunks)
+		return -ENOMEM;
+	while (done < size) {
+		struct page *p = NULL;
+
+		if (size - done >= SZ_1M || order != get_order(SZ_1M))
+			p = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN, order);
+		if (!p) {
+			if (order == get_order(SZ_64K))
+				return -ENOMEM;
+			order = get_order(SZ_64K);
+			continue;
+		}
+		arch_dma_prep_coherent(p, PAGE_SIZE << order);
+		r->chunks[r->n].page = p;
+		r->chunks[r->n++].order = order;
+		done += PAGE_SIZE << order;
+	}
+	return 0;
+}
+
+static int a2_map_region(struct abox_a2 *a, struct a2_region *r)
+{
+	unsigned long iova = r->iova;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < r->n; i++) {
+		size_t sz = PAGE_SIZE << r->chunks[i].order;
+
+		ret = iommu_map(a->domain, iova, page_to_phys(r->chunks[i].page), sz,
+				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		if (ret)
+			return ret;
+		iova += sz;
+	}
+	return 0;
 }
 
 /*
@@ -1205,8 +1447,21 @@ static int a2_alloc_buffers(struct abox_a2 *a)
 	ret = a2_chipid_snapshot(a);
 	if (ret)
 		return dev_err_probe(a->dev, ret, "chip-id snapshot\n");
-	dev_info(a->dev, "dram firmware (%#x) alloc: %u chunks, iva firmware (%#x) alloc\n",
-		 DRAM_FIRMWARE_SIZE, a->dram_nchunks, IVA_FIRMWARE_SIZE);
+	ret = a2_alloc_region(a, &a->vss, "vss firmware", IOVA_VSS_FIRMWARE, VSS_FIRMWARE_SIZE);
+	if (ret)
+		return ret;
+	ret = a2_alloc_region(a, &a->vparam, "vss parameter", IOVA_VSS_PARAMETER,
+			      VSS_PARAMETER_SIZE);
+	if (ret)
+		return ret;
+	/* buddy blocks are aligned to their size: a 1 MiB block is a section */
+	a->sink = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(A2_SINK_SIZE));
+	if (!a->sink)
+		return -ENOMEM;
+	arch_dma_prep_coherent(a->sink, A2_SINK_SIZE);
+	dev_info(a->dev, "dram firmware (%#x) alloc: %u chunks, iva firmware (%#x) alloc, vss firmware (%#x) %u chunks, vss parameter (%#x) %u chunks, fault sink (%#x) alloc: all private, zeroed\n",
+		 DRAM_FIRMWARE_SIZE, a->dram_nchunks, IVA_FIRMWARE_SIZE, VSS_FIRMWARE_SIZE,
+		 a->vss.n, VSS_PARAMETER_SIZE, a->vparam.n, A2_SINK_SIZE);
 	return 0;
 }
 
@@ -1254,13 +1509,28 @@ static int a2_iommu_setup(struct abox_a2 *a)
 			IOMMU_READ, GFP_KERNEL);
 	if (ret)
 		return ret;
+	/* 4.9 VSS firmware / parameter windows: private zeroed RAM (A2b) */
+	ret = a2_map_region(a, &a->vss);
+	if (ret)
+		return ret;
+	ret = a2_map_region(a, &a->vparam);
+	if (ret)
+		return ret;
 
 	ret = iommu_attach_device(a->domain, a->dev);
 	if (ret)
 		return ret;
 	a->attached = true;
-	dev_info(a->dev, "own IOMMU domain: DRAM firmware at %#lx (%u chunks), IVA at %#lx, chip-id snapshot (RAM) at %#lx; VSS/dump not mapped\n",
-		 IOVA_DRAM_FIRMWARE, a->dram_nchunks, IOVA_IVA_FIRMWARE, IOVA_CHIPID);
+	/*
+	 * Not mapped: the 4.9 dump window (0xD0000000, abox_debug reserved
+	 * memory) has no entry in the firmware's own MMU table, and the PCM
+	 * buffer windows (0x91000000..0x94ffffff) are mapped by 4.9 only
+	 * when a stream opens. A DSP access there faults once and is then
+	 * backed by the sink (a2_iommu_fault()).
+	 */
+	dev_info(a->dev, "own IOMMU domain: DRAM firmware at %#lx (%u chunks), IVA at %#lx, chip-id snapshot (RAM) at %#lx, VSS firmware (RAM) at %#lx, VSS parameter (RAM) at %#lx; dump/PCM windows not mapped; faulting IOVAs go to a private 1 MiB sink\n",
+		 IOVA_DRAM_FIRMWARE, a->dram_nchunks, IOVA_IVA_FIRMWARE, IOVA_CHIPID,
+		 IOVA_VSS_FIRMWARE, IOVA_VSS_PARAMETER);
 	return 0;
 }
 
@@ -1424,7 +1694,12 @@ static void a2_abox_shutdown(struct platform_device *pdev)
 	cancel_delayed_work_sync(&a->work);
 	if (!READ_ONCE(a->dsp_running))
 		return;
-	if (a2_cpu_off(a, &st))
+	if (a2_bus_suspect(a)) {
+		dev_emerg(&pdev->dev, "audio A2: %s at shutdown: ABOX CPU power not touched, containment kept until the reset\n",
+			  a2_bus_suspect(a));
+		return;
+	}
+	if (a2_cpu_off(a, "shutdown", &st))
 		dev_emerg(&pdev->dev, "audio A2: ABOX CPU still on at shutdown (STATUS=%#x): DRAM request and SysMMU translation kept until the reset\n",
 			  st);
 	else
