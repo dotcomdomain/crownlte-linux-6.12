@@ -15,6 +15,7 @@
 #include <linux/iommu.h>
 #include <linux/interrupt.h>
 #include <linux/kmemleak.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
@@ -26,6 +27,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
+#include <soc/samsung/exynos9810-sysmmu-sink.h>
 
 #include "dma-iommu.h"
 #include "iommu-pages.h"
@@ -350,6 +352,17 @@ struct sysmmu_drvdata {
 	int qos;			/* CFG QoS override, -1 = none */
 	unsigned int nr_enables;
 	atomic_t nr_faults;
+
+	/*
+	 * crownlte audio A2 SysMMU (samsung,abox-a2-guard): its own fault
+	 * report policy (full report for the first 2 faults, then at most one
+	 * summary line per 100 ms) and the sink/hold fault handler results of
+	 * <soc/samsung/exynos9810-sysmmu-sink.h>. Written under @lock.
+	 */
+	bool a2;
+	bool held;			/* blocked and IRQ masked until reset */
+	unsigned int report_n;		/* fault number of the last report */
+	u64 report_ns;			/* time of the last report */
 };
 
 #define SYSMMU_REG(data, reg) ((data)->sfrbase + (data)->variant->reg)
@@ -699,9 +712,35 @@ static irqreturn_t exynos_sysmmu_irq(int irq, void *dev_id)
 	}
 	itype = __ffs(status);
 	n = atomic_inc_return(&data->nr_faults);
-	verbose = n <= 8 || __ratelimit(&sysmmu_fault_rs);
 
 	ret = data->variant->get_fault_info(data, itype, &fault);
+	if (data->a2) {
+		/*
+		 * crownlte audio A2: a stalled DSP access is walked again
+		 * after every unblock, so without a sink one bad access is an
+		 * endless fault train (fix4: a full report per fault stalled
+		 * the console). Full report for the first 2 faults, then at
+		 * most one summary line per 100 ms with the count since the
+		 * last line.
+		 */
+		u64 now = ktime_get_mono_fast_ns();
+
+		verbose = n <= 2;
+		if (verbose) {
+			data->report_n = n;
+			data->report_ns = now;
+		} else if (now - data->report_ns >= 100 * NSEC_PER_MSEC) {
+			dev_err(data->sysmmu, "faults #%u..#%u: %u in the last %llu ms, last %s %s at %#x (INT_STATUS %#x)\n",
+				data->report_n + 1, n, n - data->report_n,
+				div_u64(now - data->report_ns, NSEC_PER_MSEC),
+				ret ? "?" : fault.type == IOMMU_FAULT_READ ? "READ" : "WRITE",
+				ret ? "?" : fault.name, ret ? 0 : fault.addr, status);
+			data->report_n = n;
+			data->report_ns = now;
+		}
+	} else {
+		verbose = n <= 8 || __ratelimit(&sysmmu_fault_rs);
+	}
 	if (ret) {
 		if (verbose)
 			dev_err(data->sysmmu, "Unhandled interrupt bit %u (INT_STATUS %#x), fault #%u\n",
@@ -709,7 +748,10 @@ static irqreturn_t exynos_sysmmu_irq(int irq, void *dev_id)
 		goto out;
 	}
 	if (verbose) {
-		if (data->legacy_v7)
+		if (data->a2)
+			dev_err(data->sysmmu, "fault #%u, INT_STATUS %#x, STATUS %#x\n", n, status,
+				readl(data->sfrbase + REG_MMU_STATUS));
+		else if (data->legacy_v7)
 			dev_err(data->sysmmu, "fault #%u, INT_STATUS %#x\n", n, status);
 		show_fault_information(data, &fault);
 	}
@@ -717,6 +759,33 @@ static irqreturn_t exynos_sysmmu_irq(int irq, void *dev_id)
 	if (data->domain) {
 		ret = report_iommu_fault(&data->domain->domain, data->master,
 					 fault.addr, fault.type);
+	}
+	if (data->a2 && ret == EXYNOS_SYSMMU_FAULT_SINK) {
+		/*
+		 * The master's handler backed the IOVA with its sink
+		 * (exynos_iommu_map_fault_sink()). Drop whatever the TLB holds
+		 * for that section, then clear and unblock below: the stalled
+		 * access is walked again and completes into the sink.
+		 */
+		__sysmmu_tlb_invalidate_range_legacy(data, fault.addr & SECT_MASK, SECT_SIZE);
+		ret = 0;
+	} else if (data->a2 && ret == EXYNOS_SYSMMU_FAULT_HOLD) {
+		/*
+		 * The master's handler cannot resolve the fault: leave the
+		 * SysMMU blocked with the access stalled (nothing of this
+		 * master reaches memory any more) and mask the IRQ, so that
+		 * the access is not walked again in an endless fault train.
+		 * No unblock path runs any more: the A2 domain stays attached
+		 * and the SysMMU runtime-active until the reset.
+		 */
+		data->held = true;
+		disable_irq_nosync(irq);
+		dev_err(data->sysmmu, "fault #%u at %#x: %s asked to hold: SysMMU left blocked (INT_STATUS %#x pending), IRQ %d masked until the reset\n",
+			n, fault.addr, data->master ? dev_name(data->master) : "no master",
+			status, irq);
+		clk_disable(data->clk_master);
+		spin_unlock(&data->lock);
+		return IRQ_HANDLED;
 	}
 	if (ret && verbose)
 		dev_err(data->sysmmu, "fault #%u not handled by %s (%d): ignored, no panic\n",
@@ -990,6 +1059,9 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
 	data->legacy_v7 = soc && soc->legacy_v7;
 	data->qos = -1;
 	atomic_set(&data->nr_faults, 0);
+	/* the A2 fault policy and sink/hold results need the 9810 model */
+	data->a2 = data->legacy_v7 &&
+		   of_property_present(dev->of_node, "samsung,abox-a2-guard");
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	data->sfrbase = devm_ioremap_resource(dev, res);
@@ -1778,6 +1850,54 @@ static const struct iommu_ops exynos_iommu_ops = {
 		.free		= exynos_iommu_domain_free,
 	}
 };
+
+/*
+ * crownlte audio A2b: back a faulting IOVA with the caller's 1 MiB sink
+ * (<soc/samsung/exynos9810-sysmmu-sink.h>). Runs in the SysMMU IRQ with
+ * that instance's lock held and the SysMMU blocked. The map path takes
+ * pgtablelock -> domain->lock -> instance lock, so the page-table lock is
+ * only tried here (-EBUSY: the access is walked again, faults again, and
+ * the next IRQ retries). No allocation: an empty lv1 entry becomes a
+ * section, and an lv2 entry is only written in an existing lv2 table. The
+ * IRQ handler invalidates the TLB for the section before it unblocks.
+ */
+int exynos_iommu_map_fault_sink(struct iommu_domain *dom, unsigned long l_iova,
+				phys_addr_t sink)
+{
+	struct exynos_iommu_domain *domain;
+	sysmmu_iova_t iova = (sysmmu_iova_t)l_iova;
+	sysmmu_pte_t *sent, *pent;
+	int ret = 0;
+
+	if (!dom || dom->ops != exynos_iommu_ops.default_domain_ops ||
+	    (sink & (SECT_SIZE - 1)) || l_iova > U32_MAX)
+		return -EINVAL;
+	domain = to_exynos_domain(dom);
+	if (!spin_trylock(&domain->pgtablelock))
+		return -EBUSY;
+
+	sent = section_entry(domain->pgtable, iova);
+	if (lv1ent_fault(sent)) {
+		/* empty 1 MiB entry (zero lv2 link or invalid): one section */
+		exynos_iommu_set_pte(sent, mk_lv1ent_sect(sink, IOMMU_READ | IOMMU_WRITE));
+	} else if (lv1ent_page(sent)) {
+		pent = page_entry(sent, iova);
+		if (lv2ent_fault(pent)) {
+			/* mk_lv2ent_spage() does not parenthesise its pa */
+			phys_addr_t pa = sink + (section_offs(iova) & SPAGE_MASK);
+
+			exynos_iommu_set_pte(pent, mk_lv2ent_spage(pa, IOMMU_READ | IOMMU_WRITE));
+			domain->lv2entcnt[lv1ent_offset(iova)] -= 1;
+		} else {
+			ret = -EEXIST;
+		}
+	} else {
+		ret = -EEXIST;	/* a section is mapped: not a missing entry */
+	}
+	spin_unlock(&domain->pgtablelock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos_iommu_map_fault_sink);
 
 static int __init exynos_iommu_init(void)
 {
