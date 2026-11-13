@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 7 (branch crownlte-integration-7).
+ *
+ * Integration 6 (DPU SysMMU + perf + Wi-Fi, TEE node off) with:
+ *  - the Wi-Fi 150 s self-test no longer armed (exynos9810-crownlte-romram-wifi.dtsi,
+ *    since crownlte-c2-runtime);
+ *  - the Bluetooth B1 nodes of the BT HAL trials (exynos9810-crownlte-romram-bt.dtsi,
+ *    no-power read-only BT self-test at 40 s);
+ *  - runtime C2 on the big cluster only (cpu4-7) from 45 s boot time, as
+ *    the hardware-proven int6-c2-r2 DTB. LITTLE stays WFI: no
+ *    samsung,c2-little-enable, and no samsung,mct-local-timers, so no MCT
+ *    local timer takeover happens (LITTLE C2 lost cores on hardware in
+ *    the C2 S2 r1 trial, Documentation/crownlte/c2-s2.md);
+ *  - trial token 0xc2c20005 to clear, once, the record the C2 S2 r1 trial
+ *    left (trusted v4, session LT_ARMED left open, LITTLE losses; trial
+ *    floor 0xc2c20004).
+ * The system suspend node stays disabled (S0 driver built in, inert).
+ * See Documentation/crownlte/integration-7.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory); kbuild does not build the flattened ROM-in-RAM DTBs.
+ */
+#include "exynos9810-crownlte-romram-v23a-int6.dts"
+#include "exynos9810-crownlte-c2.dtsi"
+#include "exynos9810-crownlte-romram-bt.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 7 (int6 + BT + big C2)";
+};
+
+&{/soc@0/cpuidle@14070000} {
+	/* big cpu4-7 only; CPU0 and LITTLE 1-3 stay WFI */
+	samsung,c2-boot-cpus = <0xf0>;
+	/* After the 40 s boot QoS release. */
+	samsung,c2-arm-delay-ms = <45000>;
+	/*
+	 * One increasing token sequence over all trial DTBs
+	 * (c2-runtime.md section 6): 0xc2c20001 S1a, 0xc2c20002 drill (b),
+	 * 0xc2c20003 S2 round 0 (retired), 0xc2c20004 S2 r1. Clears a TRUSTED
+	 * record once if above its trial floor (0xc2c20004 on the phone after
+	 * the S2 r1 run), then becomes the floor: from the second boot of this
+	 * DTB on, it clears nothing.
+	 */
+	samsung,c2-quarantine-trial-token = <0xc2c20005>;
+};
