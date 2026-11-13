@@ -33,6 +33,8 @@
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 
+#include <soc/samsung/crownlte-wdt.h>
+
 #define S3C2410_WTCON		0x00
 #define S3C2410_WTDAT		0x04
 #define S3C2410_WTCNT		0x08
@@ -247,11 +249,53 @@ struct s3c2410_wdt {
 	struct regmap *pmureg;
 	/* Opt-in expiry selftest (QUIRK_SBOOT_RESET_GUARD variants only) */
 	struct delayed_work	selftest_work;
-	bool			selftest_stopped;
-	/* Restart in progress: armed with a short timeout, no longer petted */
+	bool			selftest_fired;	/* the work already ran once */
+	/* Restart: short timeout, last reload, then the final stop */
 	struct notifier_block	reboot_nb;
-	bool			reboot_pending;
+	/*
+	 * DT samsung,keep-armed-in-suspend (guarded variants only): system
+	 * suspend leaves the watchdog running with a longer timeout instead
+	 * of stopping it, so the noirq/syscore/firmware part of a suspend that
+	 * hangs still ends in a reset. resume_timeout is the run-time timeout
+	 * restored on resume.
+	 */
+	bool			keep_armed_suspend;
+	bool			suspended_armed;
+	unsigned int		resume_timeout;
+	/*
+	 * Counter switched off by a plain (not kept-armed) system suspend,
+	 * under wdt->lock; cleared by resume under the same lock.
+	 */
+	bool			pm_stopped;
+	/*
+	 * THE final-stop state, the only one: set under wdt->lock by
+	 * __s3c2410wdt_final_stop() (s3c2410wdt_crownlte_stop_petting(), the
+	 * restart notifier, the expiry selftest) or by s3c2410wdt_may_pet()
+	 * once the deadline below has passed. Never cleared. Every path that
+	 * writes WTCNT, slows the prescaler, stops the counter or masks the
+	 * reset checks it under wdt->lock. stop_why: the first reason.
+	 */
+	bool			pet_stopped;
+	const char		*stop_why;
+	/*
+	 * s3c2410wdt_crownlte_set_deadline(): CLOCK_BOOTTIME ns after which
+	 * no path reloads the counter any more, whatever CPU asks (0: none).
+	 * deadline_hit/deadline_logged: the ping path found it passed.
+	 */
+	u64			pet_deadline_ns;
+	bool			deadline_hit;
+	bool			deadline_logged;
 };
+
+/* Suspend-time timeout with samsung,keep-armed-in-suspend (capped at max) */
+#define S3C2410_WDT_SUSPEND_TIMEOUT	60
+
+/*
+ * The one guarded (SBOOT reset guard) instance, for crownlte-wdt.h.
+ * Published with smp_store_release() once probe has set it up; the
+ * hooks read it with smp_load_acquire() and see a complete instance.
+ */
+static struct s3c2410_wdt *s3c2410wdt_crownlte;
 
 static const struct s3c2410_wdt_variant drv_data_s3c2410 = {
 	.quirks = 0
@@ -516,17 +560,92 @@ static void s3c2410wdt_mask_dbgack(struct s3c2410_wdt *wdt)
 	writel(wtcon, wdt->reg_base + S3C2410_WTCON);
 }
 
-static int s3c2410wdt_keepalive(struct watchdog_device *wdd)
+/*
+ * May the counter be reloaded now? Called with wdt->lock held, from every
+ * path that would reload it. False once a restart, the expiry selftest or
+ * s3c2410wdt_crownlte_stop_petting() stopped petting, and once the
+ * crownlte deadline has passed: that check runs here, in the ping path, so
+ * it holds whichever CPU pets and whether or not a deadline timer fires.
+ * ktime_get_boot_fast_ns() is usable in any context; while timekeeping is
+ * suspended it stands still, which can only delay the stop, never move it
+ * earlier.
+ */
+static bool s3c2410wdt_may_pet(struct s3c2410_wdt *wdt)
 {
-	struct s3c2410_wdt *wdt = watchdog_get_drvdata(wdd);
+	lockdep_assert_held(&wdt->lock);
+	if (wdt->pet_stopped)
+		return false;
+	if (wdt->pet_deadline_ns &&
+	    ktime_get_boot_fast_ns() >= wdt->pet_deadline_ns) {
+		wdt->pet_stopped = true;
+		wdt->stop_why = "deadline";
+		wdt->deadline_hit = true;
+		return false;
+	}
+	return true;
+}
+
+/*
+ * The final stop, with wdt->lock held: one last reload of the running
+ * counter, but only while s3c2410wdt_may_pet() still allows one (never
+ * after the deadline passed or after an earlier final stop), then the
+ * shared stopped state is latched for good. Idempotent. True if this call
+ * made the last reload.
+ */
+static bool __s3c2410wdt_final_stop(struct s3c2410_wdt *wdt, const char *why)
+{
+	bool reload;
+
+	lockdep_assert_held(&wdt->lock);
+	reload = s3c2410wdt_may_pet(wdt) &&
+		 (readl(wdt->reg_base + S3C2410_WTCON) & S3C2410_WTCON_ENABLE);
+	if (reload)
+		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
+	if (!wdt->pet_stopped) {
+		wdt->pet_stopped = true;
+		wdt->stop_why = why;
+	}
+	return reload;
+}
+
+/* Logs the deadline stop once, outside wdt->lock. */
+static void s3c2410wdt_deadline_report(struct s3c2410_wdt *wdt)
+{
 	unsigned long flags;
+	bool report;
+
+	spin_lock_irqsave(&wdt->lock, flags);
+	report = wdt->deadline_hit && !wdt->deadline_logged;
+	if (report)
+		wdt->deadline_logged = true;
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (report)
+		pr_emerg("s3c2410-wdt: deadline %llu ms passed: counter no longer reloaded, SoC reset in at most %u s (WTCNT %#x)\n",
+			 div_u64(wdt->pet_deadline_ns, NSEC_PER_MSEC),
+			 wdt->wdt_device.timeout,
+			 readl(wdt->reg_base + S3C2410_WTCNT));
+}
+
+/* Reload the counter if allowed; true if it was reloaded. */
+static bool __s3c2410wdt_keepalive(struct s3c2410_wdt *wdt)
+{
+	unsigned long flags;
+	bool pet;
 
 	spin_lock_irqsave(&wdt->lock, flags);
 	/* The opt-in selftest deliberately stops petting to prove expiry. */
-	if (!wdt->reboot_pending && !wdt->selftest_stopped)
+	pet = s3c2410wdt_may_pet(wdt);
+	if (pet)
 		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
 	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (!pet)
+		s3c2410wdt_deadline_report(wdt);
+	return pet;
+}
 
+static int s3c2410wdt_keepalive(struct watchdog_device *wdd)
+{
+	__s3c2410wdt_keepalive(watchdog_get_drvdata(wdd));
 	return 0;
 }
 
@@ -551,46 +670,35 @@ static int s3c2410wdt_stop(struct watchdog_device *wdd)
 	return 0;
 }
 
-static int s3c2410wdt_start(struct watchdog_device *wdd)
+/* Petting stopped for good (or the deadline passed): true. */
+static bool s3c2410wdt_pet_refused(struct s3c2410_wdt *wdt)
 {
-	unsigned long wtcon;
-	struct s3c2410_wdt *wdt = watchdog_get_drvdata(wdd);
 	unsigned long flags;
+	bool refused;
 
 	spin_lock_irqsave(&wdt->lock, flags);
-
-	__s3c2410wdt_stop(wdt);
-
-	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
-	wtcon |= S3C2410_WTCON_ENABLE | S3C2410_WTCON_DIV128;
-
-	if (soft_noboot) {
-		wtcon |= S3C2410_WTCON_INTEN;
-		wtcon &= ~S3C2410_WTCON_RSTEN;
-	} else {
-		wtcon &= ~S3C2410_WTCON_INTEN;
-		wtcon |= S3C2410_WTCON_RSTEN;
-	}
-
-	dev_dbg(wdt->dev, "Starting watchdog: count=0x%08x, wtcon=%08lx\n",
-		wdt->count, wtcon);
-
-	writel(wdt->count, wdt->reg_base + S3C2410_WTDAT);
-	writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
-	writel(wtcon, wdt->reg_base + S3C2410_WTCON);
+	refused = !s3c2410wdt_may_pet(wdt);
 	spin_unlock_irqrestore(&wdt->lock, flags);
-
-	return 0;
+	if (refused)
+		s3c2410wdt_deadline_report(wdt);
+	return refused;
 }
 
-static int s3c2410wdt_set_heartbeat(struct watchdog_device *wdd,
-				    unsigned int timeout)
+/* A timeout turned into hardware values; computed without wdt->lock. */
+struct s3c2410wdt_hb {
+	unsigned int count;
+	unsigned int divisor;
+	unsigned int timeout;
+};
+
+/* clk_get_rate() may sleep: never called with wdt->lock held. */
+static int s3c2410wdt_calc_heartbeat(struct s3c2410_wdt *wdt,
+				     unsigned int timeout,
+				     struct s3c2410wdt_hb *hb)
 {
-	struct s3c2410_wdt *wdt = watchdog_get_drvdata(wdd);
 	unsigned long freq = s3c2410wdt_get_freq(wdt);
 	unsigned int count;
 	unsigned int divisor = 1;
-	unsigned long wtcon;
 
 	if (timeout < 1)
 		return -EINVAL;
@@ -618,20 +726,226 @@ static int s3c2410wdt_set_heartbeat(struct watchdog_device *wdd,
 	dev_dbg(wdt->dev, "Heartbeat: timeout=%d, divisor=%d, count=%d (%08x)\n",
 		timeout, divisor, count, DIV_ROUND_UP(count, divisor));
 
-	count = DIV_ROUND_UP(count, divisor);
-	wdt->count = count;
+	hb->count = DIV_ROUND_UP(count, divisor);
+	hb->divisor = divisor;
+	hb->timeout = (hb->count * divisor) / freq;
+	return 0;
+}
 
-	/* update the pre-scaler */
+/*
+ * Program WTDAT and the prescaler, with wdt->lock held, so a prescaler
+ * change never interleaves with a reload, a deadline installation or a
+ * deadline check. The count already running keeps its value, so a larger
+ * prescaler stretches the time left until the reset. Once the counter may
+ * no longer be reloaded (deadline passed, petting stopped for good,
+ * restart, selftest), only a change that does not slow it down is made:
+ * -ETIME otherwise, nothing written. @pet: reload the counter with the new
+ * count in the same critical section; refused (-ETIME, nothing written)
+ * unless reloading is still allowed.
+ */
+static int __s3c2410wdt_apply_heartbeat(struct s3c2410_wdt *wdt,
+					const struct s3c2410wdt_hb *hb,
+					bool pet)
+{
+	unsigned long wtcon;
+	unsigned int cur_div;
+
+	lockdep_assert_held(&wdt->lock);
 	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	cur_div = ((wtcon & S3C2410_WTCON_PRESCALE_MASK) >> 8) + 1;
+	if (!s3c2410wdt_may_pet(wdt) && (pet || hb->divisor > cur_div))
+		return -ETIME;
+
+	wdt->count = hb->count;
+	/* update the pre-scaler */
 	wtcon &= ~S3C2410_WTCON_PRESCALE_MASK;
-	wtcon |= S3C2410_WTCON_PRESCALE(divisor-1);
+	wtcon |= S3C2410_WTCON_PRESCALE(hb->divisor - 1);
 
-	writel(count, wdt->reg_base + S3C2410_WTDAT);
+	writel(hb->count, wdt->reg_base + S3C2410_WTDAT);
 	writel(wtcon, wdt->reg_base + S3C2410_WTCON);
+	if (pet)
+		writel(hb->count, wdt->reg_base + S3C2410_WTCNT);
 
-	wdd->timeout = (count * divisor) / freq;
+	wdt->wdt_device.timeout = hb->timeout;
+	return 0;
+}
+
+static int __s3c2410wdt_set_heartbeat(struct s3c2410_wdt *wdt,
+				      unsigned int timeout, bool pet)
+{
+	struct s3c2410wdt_hb hb;
+	unsigned long flags;
+	int ret;
+
+	ret = s3c2410wdt_calc_heartbeat(wdt, timeout, &hb);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&wdt->lock, flags);
+	ret = __s3c2410wdt_apply_heartbeat(wdt, &hb, pet);
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (ret == -ETIME)
+		s3c2410wdt_deadline_report(wdt);
+	return ret;
+}
+
+/* New timeout, no reload; never slows down a counter that is no longer petted. */
+static int s3c2410wdt_set_heartbeat(struct watchdog_device *wdd,
+				    unsigned int timeout)
+{
+	return __s3c2410wdt_set_heartbeat(watchdog_get_drvdata(wdd), timeout,
+					  false);
+}
+
+/* New timeout and a reload, atomically; -ETIME if reloading is refused. */
+static int s3c2410wdt_set_heartbeat_pet(struct s3c2410_wdt *wdt,
+					unsigned int timeout)
+{
+	return __s3c2410wdt_set_heartbeat(wdt, timeout, true);
+}
+
+/*
+ * watchdog core .stop / .set_timeout: once a crownlte deadline is installed
+ * or petting stopped for good, the guarded watchdog can be neither stopped
+ * nor given another timeout by user space. Both decide under wdt->lock,
+ * the lock s3c2410wdt_crownlte_set_deadline() installs the deadline under,
+ * so neither can slip in after a deadline was installed. Internal callers
+ * use s3c2410wdt_stop() / s3c2410wdt_set_heartbeat() directly.
+ */
+static int s3c2410wdt_ops_stop(struct watchdog_device *wdd)
+{
+	struct s3c2410_wdt *wdt = watchdog_get_drvdata(wdd);
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&wdt->lock, flags);
+	if (wdt->pet_deadline_ns || !s3c2410wdt_may_pet(wdt))
+		ret = -EBUSY;
+	else
+		__s3c2410wdt_stop(wdt);
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (ret)
+		s3c2410wdt_deadline_report(wdt);
+	return ret;
+}
+
+static int s3c2410wdt_ops_set_timeout(struct watchdog_device *wdd,
+				      unsigned int timeout)
+{
+	struct s3c2410_wdt *wdt = watchdog_get_drvdata(wdd);
+	struct s3c2410wdt_hb hb;
+	unsigned long flags;
+	int ret;
+
+	ret = s3c2410wdt_calc_heartbeat(wdt, timeout, &hb);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&wdt->lock, flags);
+	if (wdt->pet_deadline_ns || !s3c2410wdt_may_pet(wdt))
+		ret = -EBUSY;
+	else
+		ret = __s3c2410wdt_apply_heartbeat(wdt, &hb, false);
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (ret)
+		s3c2410wdt_deadline_report(wdt);
+	return ret;
+}
+
+static int s3c2410wdt_start(struct watchdog_device *wdd)
+{
+	unsigned long wtcon;
+	struct s3c2410_wdt *wdt = watchdog_get_drvdata(wdd);
+	unsigned long flags;
+
+	spin_lock_irqsave(&wdt->lock, flags);
+
+	/*
+	 * After the final stop the counter is never reloaded: one running
+	 * with the reset enabled is left alone; otherwise (block reset in
+	 * sleep) counter and reset are switched on from whatever WTCNT holds,
+	 * so the reset the final stop asked for still comes, within at most
+	 * the full count.
+	 */
+	if (!s3c2410wdt_may_pet(wdt)) {
+		wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+		if ((wtcon & (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) !=
+		    (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) {
+			wtcon &= ~S3C2410_WTCON_INTEN;
+			wtcon |= S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN;
+			writel(wtcon, wdt->reg_base + S3C2410_WTCON);
+		}
+		spin_unlock_irqrestore(&wdt->lock, flags);
+		s3c2410wdt_deadline_report(wdt);
+		return 0;
+	}
+
+	__s3c2410wdt_stop(wdt);
+
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	wtcon |= S3C2410_WTCON_ENABLE | S3C2410_WTCON_DIV128;
+
+	if (soft_noboot) {
+		wtcon |= S3C2410_WTCON_INTEN;
+		wtcon &= ~S3C2410_WTCON_RSTEN;
+	} else {
+		wtcon &= ~S3C2410_WTCON_INTEN;
+		wtcon |= S3C2410_WTCON_RSTEN;
+	}
+
+	dev_dbg(wdt->dev, "Starting watchdog: count=0x%08x, wtcon=%08lx\n",
+		wdt->count, wtcon);
+
+	writel(wdt->count, wdt->reg_base + S3C2410_WTDAT);
+	writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
+	writel(wtcon, wdt->reg_base + S3C2410_WTCON);
+	spin_unlock_irqrestore(&wdt->lock, flags);
 
 	return 0;
+}
+
+/* Restart handler on a guarded instance: WTCNT is lowered to at most this. */
+#define S3C2410_WDT_RESTART_TICKS	0x80
+/* Bound for wdt->lock in the restart handler (IRQs off, CPUs stopped). */
+#define S3C2410_WDT_RESTART_LOCK_US	100000
+
+/*
+ * .restart on a guarded (SBOOT reset guard) instance. Unlike the generic
+ * sequence below it never switches the counter off, never loads a longer
+ * count and never changes the prescaler, so a final countdown that is
+ * already running (restart notifier, C2-LOST, suspend deadline) can only get
+ * shorter. Under wdt->lock, taken with a bounded trylock (the restart
+ * handlers run with IRQs off after smp_send_stop(), and a stopped CPU may
+ * hold it; without the lock the same writes are made): the final stop is
+ * latched without a reload, WTCNT is lowered to S3C2410_WDT_RESTART_TICKS
+ * if it holds more (or loaded with it if the counter is off), and counter
+ * and reset are switched on if they are not, as .start does after the latch.
+ */
+static void s3c2410wdt_restart_guarded(struct s3c2410_wdt *wdt)
+{
+	void __iomem *base = wdt->reg_base;
+	unsigned int us;
+	bool locked;
+	u32 wtcon, cnt;
+
+	for (us = 0; !(locked = spin_trylock(&wdt->lock)) &&
+		     us < S3C2410_WDT_RESTART_LOCK_US; us += 10)
+		udelay(10);
+	if (!wdt->pet_stopped) {
+		WRITE_ONCE(wdt->pet_stopped, true);
+		wdt->stop_why = "restart handler";
+	}
+	wtcon = readl(base + S3C2410_WTCON);
+	cnt = readl(base + S3C2410_WTCNT);
+	if (!(wtcon & S3C2410_WTCON_ENABLE) || cnt > S3C2410_WDT_RESTART_TICKS)
+		writel(min_t(u32, cnt, S3C2410_WDT_RESTART_TICKS) ? :
+		       S3C2410_WDT_RESTART_TICKS, base + S3C2410_WTCNT);
+	if ((wtcon & (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) !=
+	    (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) {
+		wtcon &= ~S3C2410_WTCON_INTEN;
+		wtcon |= S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN;
+		writel(wtcon, base + S3C2410_WTCON);
+	}
+	if (locked)
+		spin_unlock(&wdt->lock);
 }
 
 static int s3c2410wdt_restart(struct watchdog_device *wdd, unsigned long action,
@@ -639,6 +953,13 @@ static int s3c2410wdt_restart(struct watchdog_device *wdd, unsigned long action,
 {
 	struct s3c2410_wdt *wdt = watchdog_get_drvdata(wdd);
 	void __iomem *wdt_base = wdt->reg_base;
+
+	if (wdt->drv_data->quirks & QUIRK_SBOOT_RESET_GUARD) {
+		s3c2410wdt_restart_guarded(wdt);
+		/* wait for reset to assert... */
+		mdelay(500);
+		return 0;
+	}
 
 	/* disable watchdog, to be safe  */
 	writel(0, wdt_base + S3C2410_WTCON);
@@ -669,9 +990,9 @@ static const struct watchdog_info s3c2410_wdt_ident = {
 static const struct watchdog_ops s3c2410wdt_ops = {
 	.owner = THIS_MODULE,
 	.start = s3c2410wdt_start,
-	.stop = s3c2410wdt_stop,
+	.stop = s3c2410wdt_ops_stop,
 	.ping = s3c2410wdt_keepalive,
-	.set_timeout = s3c2410wdt_set_heartbeat,
+	.set_timeout = s3c2410wdt_ops_set_timeout,
 	.restart = s3c2410wdt_restart,
 };
 
@@ -761,14 +1082,17 @@ s3c2410_get_wdt_drv_data(struct platform_device *pdev, struct s3c2410_wdt *wdt)
 	return 0;
 }
 
+/* Unbind: after the final stop the reset is neither masked nor stopped. */
 static void s3c2410wdt_wdt_disable_action(void *data)
 {
-	s3c2410wdt_enable(data, false);
+	if (!s3c2410wdt_pet_refused(data))
+		s3c2410wdt_enable(data, false);
 }
 
 static void s3c2410wdt_hw_stop_action(void *data)
 {
-	s3c2410wdt_stop(&((struct s3c2410_wdt *)data)->wdt_device);
+	if (!s3c2410wdt_pet_refused(data))
+		s3c2410wdt_stop(&((struct s3c2410_wdt *)data)->wdt_device);
 }
 
 static int s3c2410wdt_pmu_read(struct s3c2410_wdt *wdt, unsigned int reg,
@@ -959,10 +1283,11 @@ static void s3c2410wdt_selftest_work(struct work_struct *work)
 {
 	struct s3c2410_wdt *wdt = container_of(to_delayed_work(work),
 					       struct s3c2410_wdt, selftest_work);
+	struct s3c2410wdt_hb hb;
 	unsigned long flags;
 	int ret;
 
-	if (wdt->selftest_stopped) {
+	if (wdt->selftest_fired) {
 		dev_emerg(wdt->dev,
 			  "watchdog selftest: FAIL, still running %d s after petting stopped (WTCON=%#x WTCNT=%#x)\n",
 			  S3C2410_SELFTEST_EXPIRE_S + 5,
@@ -971,15 +1296,18 @@ static void s3c2410wdt_selftest_work(struct work_struct *work)
 		return;
 	}
 
-	spin_lock_irqsave(&wdt->lock, flags);
-	wdt->selftest_stopped = true;
-	spin_unlock_irqrestore(&wdt->lock, flags);
-
-	ret = s3c2410wdt_set_heartbeat(&wdt->wdt_device,
-				       S3C2410_SELFTEST_EXPIRE_S);
+	/*
+	 * One wdt->lock section, like the restart notifier: the short timeout
+	 * without a reload, then the shared final stop, whose one last reload
+	 * (with the new count) happens only while reloading is still allowed.
+	 * Exactly one reload, none if petting already stopped for good.
+	 */
+	ret = s3c2410wdt_calc_heartbeat(wdt, S3C2410_SELFTEST_EXPIRE_S, &hb);
 	spin_lock_irqsave(&wdt->lock, flags);
 	if (!ret)
-		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
+		ret = __s3c2410wdt_apply_heartbeat(wdt, &hb, false);
+	__s3c2410wdt_final_stop(wdt, "watchdog selftest");
+	wdt->selftest_fired = true;
 	spin_unlock_irqrestore(&wdt->lock, flags);
 
 	dev_emerg(wdt->dev,
@@ -1027,6 +1355,146 @@ static int s3c2410wdt_selftest_setup(struct s3c2410_wdt *wdt)
 
 static int s3c2410wdt_reboot_notify(struct notifier_block *nb,
 				    unsigned long action, void *data);
+
+static void s3c2410wdt_crownlte_clear(void *data)
+{
+	if (READ_ONCE(s3c2410wdt_crownlte) == data)
+		WRITE_ONCE(s3c2410wdt_crownlte, NULL);
+}
+
+/*
+ * crownlte-wdt.h: hooks for the crownlte suspend driver
+ * (drivers/soc/samsung/exynos9810-pm.c). Only the guarded instance is
+ * served; every call is safe from any context, including hardirq and
+ * syscore with interrupts off.
+ */
+
+/*
+ * Reload the counter now (e.g. right before the firmware sleep call).
+ * -ETIME: not reloaded, petting has stopped for good (or the deadline
+ * passed).
+ */
+int s3c2410wdt_crownlte_ping(void)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+
+	if (!wdt)
+		return -ENODEV;
+	if (!(readl(wdt->reg_base + S3C2410_WTCON) & S3C2410_WTCON_ENABLE))
+		return -EIO;
+	return __s3c2410wdt_keepalive(wdt) ? 0 : -ETIME;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_ping);
+
+/*
+ * Absolute deadline (CLOCK_BOOTTIME ns) after which the counter is never
+ * reloaded again, by any path on any CPU (s3c2410wdt_may_pet()). Only
+ * accepted while the watchdog runs with the reset enabled and is still
+ * petted; a later call may only move it earlier. Once set, user space can
+ * no longer stop the watchdog.
+ */
+int s3c2410wdt_crownlte_set_deadline(u64 boot_ns)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+	unsigned long flags;
+	u32 wtcon;
+	int ret = 0;
+
+	if (!wdt)
+		return -ENODEV;
+	if (!boot_ns)
+		return -EINVAL;
+	spin_lock_irqsave(&wdt->lock, flags);
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	if (!(wtcon & S3C2410_WTCON_ENABLE) || !(wtcon & S3C2410_WTCON_RSTEN))
+		ret = -EIO;
+	else if (!s3c2410wdt_may_pet(wdt))
+		ret = -ETIME;
+	else if (!wdt->pet_deadline_ns || boot_ns < wdt->pet_deadline_ns)
+		wdt->pet_deadline_ns = boot_ns;
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (!ret)
+		dev_info(wdt->dev, "crownlte deadline: no reload after %llu ms boot time (WTCON %#x)\n",
+			 div_u64(wdt->pet_deadline_ns, NSEC_PER_MSEC), wtcon);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_set_deadline);
+
+/*
+ * The one public final stop, shared by every crownlte user (suspend
+ * deadline, C2 lost-core chain): stop petting for good, so the running
+ * watchdog resets the SoC within its current timeout. For a hang the kernel
+ * can see but not undo (a CPU lost while online): other CPUs would
+ * otherwise keep petting forever.
+ *
+ * Irreversible and idempotent, decided entirely under wdt->lock by
+ * __s3c2410wdt_final_stop(): one last reload of a running counter, only
+ * while s3c2410wdt_may_pet() still allows it (so the logs get a full
+ * timeout to reach pstore), never after the deadline passed or after an
+ * earlier final stop (restart notifier, selftest, an earlier call); then
+ * the shared stopped state is latched. From then on no path reloads the
+ * counter, slows its prescaler, stops it, masks its reset or lets a resume
+ * reload it.
+ *
+ * Returns the timeout in seconds if the counter runs with the reset
+ * enabled, -ENODEV without a guarded instance, -EIO if the counter is not
+ * running with the reset enabled right now (e.g. switched off by a system
+ * suspend that completed first). With -EIO the state is still latched: the
+ * resume switches the counter back on without a reload.
+ */
+int s3c2410wdt_crownlte_stop_petting(const char *why)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+	unsigned long flags;
+	bool reload, armed;
+	u32 wtcon;
+
+	if (!wdt)
+		return -ENODEV;
+	spin_lock_irqsave(&wdt->lock, flags);
+	reload = __s3c2410wdt_final_stop(wdt, why);
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	armed = (wtcon & (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) ==
+		(S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN);
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (reload)
+		pr_emerg("s3c2410-wdt: petting stopped for good (%s): SoC reset in about %u s\n",
+			 why, wdt->wdt_device.timeout);
+	else
+		pr_emerg("s3c2410-wdt: petting already stopped (%s, first: %s): no reload, reset due within %u s (WTCON %#x WTCNT %#x)\n",
+			 why, wdt->stop_why, wdt->wdt_device.timeout, wtcon,
+			 readl(wdt->reg_base + S3C2410_WTCNT));
+	s3c2410wdt_deadline_report(wdt);
+	if (!armed) {
+		pr_emerg("s3c2410-wdt: final stop (%s) latched, but the counter is not running with the reset enabled now (WTCON %#x%s)\n",
+			 why, wtcon,
+			 READ_ONCE(wdt->pm_stopped) ? ", stopped for system suspend: resume re-arms it without a reload" : "");
+		return -EIO;
+	}
+	return wdt->wdt_device.timeout;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_stop_petting);
+
+/* WTCON/WTDAT/WTCNT snapshot for logs; false if no guarded instance. */
+bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+
+	if (!wdt)
+		return false;
+	st->wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	st->wtdat = readl(wdt->reg_base + S3C2410_WTDAT);
+	st->wtcnt = readl(wdt->reg_base + S3C2410_WTCNT);
+	st->timeout = wdt->wdt_device.timeout;
+	st->enabled = !!(st->wtcon & S3C2410_WTCON_ENABLE);
+	st->reset = !!(st->wtcon & S3C2410_WTCON_RSTEN);
+	st->keep_armed_suspend = wdt->keep_armed_suspend;
+	/* Evaluates the deadline too, as the ping path does. */
+	st->pet_stopped = s3c2410wdt_pet_refused(wdt);
+	st->deadline_ns = READ_ONCE(wdt->pet_deadline_ns);
+	return true;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_state);
 
 static int s3c2410wdt_probe(struct platform_device *pdev)
 {
@@ -1190,6 +1658,17 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 		ret = s3c2410wdt_selftest_setup(wdt);
 		if (ret)
 			return ret;
+		wdt->keep_armed_suspend = of_property_read_bool(dev->of_node,
+						"samsung,keep-armed-in-suspend");
+		if (wdt->keep_armed_suspend)
+			dev_info(dev, "system suspend keeps it armed (timeout %u s while suspended)\n",
+				 min_t(unsigned int, S3C2410_WDT_SUSPEND_TIMEOUT,
+				       wdt->wdt_device.max_timeout));
+		ret = devm_add_action_or_reset(dev, s3c2410wdt_crownlte_clear,
+					       wdt);
+		if (ret)
+			return ret;
+		smp_store_release(&s3c2410wdt_crownlte, wdt);
 	}
 
 	return 0;
@@ -1208,20 +1687,35 @@ static int s3c2410wdt_reboot_notify(struct notifier_block *nb,
 				    unsigned long action, void *data)
 {
 	struct s3c2410_wdt *wdt = container_of(nb, struct s3c2410_wdt, reboot_nb);
+	struct s3c2410wdt_hb hb;
 	unsigned long flags;
+	bool hb_ok, reloaded;
 
 	if (action != SYS_RESTART)
 		return NOTIFY_DONE;
 	if (!(readl(wdt->reg_base + S3C2410_WTCON) & S3C2410_WTCON_ENABLE))
 		return NOTIFY_DONE;
+	hb_ok = !s3c2410wdt_calc_heartbeat(wdt, S3C2410_WDT_RESTART_TIMEOUT, &hb);
 
-	s3c2410wdt_set_heartbeat(&wdt->wdt_device, S3C2410_WDT_RESTART_TIMEOUT);
+	/*
+	 * One wdt->lock section: the short timeout without a reload (after
+	 * the final stop only a change that does not slow the counter down is
+	 * made), then the shared final stop, whose one last reload (with the
+	 * new count) only happens while reloading is still allowed.
+	 */
 	spin_lock_irqsave(&wdt->lock, flags);
-	writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
-	wdt->reboot_pending = true;
+	if (hb_ok)
+		__s3c2410wdt_apply_heartbeat(wdt, &hb, false);
+	reloaded = __s3c2410wdt_final_stop(wdt, "restart");
 	spin_unlock_irqrestore(&wdt->lock, flags);
-	dev_info(wdt->dev, "restart: armed for %u s and no longer petted\n",
-		 wdt->wdt_device.timeout);
+	if (!reloaded) {
+		s3c2410wdt_deadline_report(wdt);
+		dev_info(wdt->dev, "restart: petting already stopped, reset due within %u s\n",
+			 wdt->wdt_device.timeout);
+	} else {
+		dev_info(wdt->dev, "restart: armed for %u s and no longer petted\n",
+			 wdt->wdt_device.timeout);
+	}
 	return NOTIFY_DONE;
 }
 
@@ -1236,27 +1730,112 @@ static void s3c2410wdt_shutdown(struct platform_device *dev)
 			 wdt->wdt_device.timeout);
 		return;
 	}
+	/* After the final stop the reset is never masked or stopped. */
+	if (s3c2410wdt_pet_refused(wdt))
+		return;
 
 	s3c2410wdt_enable(wdt, false);
 	s3c2410wdt_stop(&wdt->wdt_device);
 }
 
+/*
+ * samsung,keep-armed-in-suspend: stay armed with the reset enabled and a
+ * longer timeout. The PMU reset mask is left as it is. If the firmware
+ * really stops the counter clock in system sleep, a resume re-initializes
+ * it (see resume). Every failure keeps the watchdog running as it was and
+ * fails the suspend; this path never stops it.
+ */
+static int s3c2410wdt_suspend_keep_armed(struct s3c2410_wdt *wdt, u32 wtcon)
+{
+	unsigned int t = min_t(unsigned int, S3C2410_WDT_SUSPEND_TIMEOUT,
+			       wdt->wdt_device.max_timeout);
+	struct device *dev = wdt->dev;
+	int ret;
+
+	if (!(wtcon & S3C2410_WTCON_RSTEN)) {
+		dev_err(dev, "suspend refused: kept-armed watchdog runs with the reset disabled (WTCON %#x)\n",
+			wtcon);
+		return -EIO;
+	}
+	wdt->resume_timeout = wdt->wdt_device.timeout;
+	/*
+	 * Slower prescaler and reload in one wdt->lock section: refused, with
+	 * nothing written, once petting has stopped for good or the deadline
+	 * has passed, so the suspend count can never stretch a due reset.
+	 */
+	ret = s3c2410wdt_set_heartbeat_pet(wdt, t);
+	if (ret == -ETIME) {
+		dev_err(dev, "suspend refused: petting stopped for good, the reset stays due (WTCON %#x WTCNT %#x)\n",
+			wtcon, readl(wdt->reg_base + S3C2410_WTCNT));
+		return -EBUSY;
+	}
+	if (ret) {
+		/* Bad timeout: nothing was written. */
+		s3c2410wdt_keepalive(&wdt->wdt_device);
+		dev_err(dev, "suspend refused: keep-armed timeout %u s failed (%d), left running at %u s\n",
+			t, ret, wdt->wdt_device.timeout);
+		return ret;
+	}
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	if ((wtcon & (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) !=
+	    (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) {
+		/* Back to the run-time count; without a reload if refused. */
+		if (s3c2410wdt_set_heartbeat_pet(wdt, wdt->resume_timeout))
+			s3c2410wdt_set_heartbeat(&wdt->wdt_device,
+						 wdt->resume_timeout);
+		dev_err(dev, "suspend refused: WTCON %#x after setting the suspend timeout\n",
+			wtcon);
+		return -EIO;
+	}
+	wdt->suspended_armed = true;
+	dev_info(dev, "suspend: kept armed, timeout %u s, WTCON %#x\n",
+		 wdt->wdt_device.timeout, wtcon);
+	return 0;
+}
+
+static int s3c2410wdt_resume(struct device *dev);
+
 static int s3c2410wdt_suspend(struct device *dev)
 {
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
+	u32 wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	unsigned long flags;
 
-	/* Save watchdog state, and turn it off. */
-	wdt->wtcon_save = readl(wdt->reg_base + S3C2410_WTCON);
+	wdt->suspended_armed = false;
+	if (wdt->keep_armed_suspend && (wtcon & S3C2410_WTCON_ENABLE))
+		return s3c2410wdt_suspend_keep_armed(wdt, wtcon);
+	/*
+	 * A crownlte deadline or the final stop: never stop it either. The
+	 * check, the save and switching the counter off are one wdt->lock
+	 * section, so a final stop is either seen here (suspend refused) or
+	 * comes after the counter is off (pm_stopped: the stop latches, and
+	 * resume re-arms without a reload). The PMU reset mask below is only
+	 * set while the counter is off.
+	 */
+	spin_lock_irqsave(&wdt->lock, flags);
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	if ((wtcon & S3C2410_WTCON_ENABLE) &&
+	    (wdt->pet_deadline_ns || !s3c2410wdt_may_pet(wdt))) {
+		spin_unlock_irqrestore(&wdt->lock, flags);
+		s3c2410wdt_deadline_report(wdt);
+		dev_err(dev, "suspend refused: watchdog under a deadline or no longer petted (WTCON %#x)\n",
+			wtcon);
+		return -EBUSY;
+	}
+	/* Save watchdog state, and turn it off. WTCNT is not saved. */
+	wdt->wtcon_save = wtcon;
 	wdt->wtdat_save = readl(wdt->reg_base + S3C2410_WTDAT);
+	__s3c2410wdt_stop(wdt);
+	wdt->pm_stopped = true;
+	spin_unlock_irqrestore(&wdt->lock, flags);
 
 	ret = s3c2410wdt_enable(wdt, false);
-	if (ret < 0)
+	if (ret < 0) {
+		/* The PM core will not call resume for this device. */
+		s3c2410wdt_resume(dev);
 		return ret;
-
-	/* Note that WTCNT doesn't need to be saved. */
-	s3c2410wdt_stop(&wdt->wdt_device);
-
+	}
 	return 0;
 }
 
@@ -1264,13 +1843,76 @@ static int s3c2410wdt_resume(struct device *dev)
 {
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
+	unsigned long flags;
+	bool final = false;
+	u32 wtcon;
 
-	/* Restore watchdog state. */
-	writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTDAT);
-	writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTCNT);/* Reset count */
-	writel(wdt->wtcon_save, wdt->reg_base + S3C2410_WTCON);
+	if (wdt->suspended_armed) {
+		u32 wtcon = readl(wdt->reg_base + S3C2410_WTCON);
 
+		wdt->suspended_armed = false;
+		/*
+		 * Still running: back to the run-time timeout. Lost (the block
+		 * was reset): start it again, as the boot-time start did.
+		 */
+		if (!(wtcon & S3C2410_WTCON_ENABLE) ||
+		    !(wtcon & S3C2410_WTCON_RSTEN)) {
+			dev_warn(dev, "resume: found WTCON %#x after a kept-armed suspend; restarting\n",
+				 wtcon);
+			s3c2410wdt_set_heartbeat(&wdt->wdt_device,
+						 wdt->resume_timeout);
+			s3c2410wdt_start(&wdt->wdt_device);
+		} else if (s3c2410wdt_set_heartbeat_pet(wdt,
+						       wdt->resume_timeout)) {
+			/*
+			 * No reload allowed any more: still go back to the
+			 * faster run-time prescaler, which only shortens the
+			 * time left.
+			 */
+			s3c2410wdt_set_heartbeat(&wdt->wdt_device,
+						 wdt->resume_timeout);
+		}
+		dev_info(dev, "resume: armed, timeout %u s, WTCON %#x\n",
+			 wdt->wdt_device.timeout,
+			 readl(wdt->reg_base + S3C2410_WTCON));
+		return 0;
+	}
+
+	/*
+	 * PMU reset unmask first, then the counter: a counter that is due
+	 * never expires while its reset is still masked.
+	 */
 	ret = s3c2410wdt_enable(wdt, true);
+
+	/*
+	 * Restore watchdog state, in one wdt->lock section with the final
+	 * stop check. After a final stop (latched while the counter was off
+	 * for suspend) WTCNT is not reloaded: the counter goes on from the
+	 * value it stopped at, with the reset enabled.
+	 */
+	spin_lock_irqsave(&wdt->lock, flags);
+	wdt->pm_stopped = false;
+	if (!s3c2410wdt_may_pet(wdt)) {
+		final = true;
+		wtcon = wdt->wtcon_save;
+		if (wtcon & S3C2410_WTCON_ENABLE) {
+			wtcon &= ~S3C2410_WTCON_INTEN;
+			wtcon |= S3C2410_WTCON_RSTEN;
+		}
+		writel(wtcon, wdt->reg_base + S3C2410_WTCON);
+	} else {
+		writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTDAT);
+		writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTCNT);/* Reset count */
+		writel(wdt->wtcon_save, wdt->reg_base + S3C2410_WTCON);
+	}
+	spin_unlock_irqrestore(&wdt->lock, flags);
+
+	if (final) {
+		s3c2410wdt_deadline_report(wdt);
+		dev_emerg(dev, "resume after the final stop (%s): re-armed without a reload (WTCON %#x WTCNT %#x)\n",
+			  wdt->stop_why, readl(wdt->reg_base + S3C2410_WTCON),
+			  readl(wdt->reg_base + S3C2410_WTCNT));
+	}
 	if (ret < 0)
 		return ret;
 
