@@ -43,6 +43,8 @@ dtb-$(CONFIG_ARCH_EXYNOS) += exynos9810-crownlte-delayed-ufs-c2-drill-loss-diag.
 # System suspend stage S0 (no firmware sleep): a+b only, and a..d
 dtb-$(CONFIG_ARCH_EXYNOS) += exynos9810-crownlte-delayed-ufs-suspend-s0ab-diag.dtb
 dtb-$(CONFIG_ARCH_EXYNOS) += exynos9810-crownlte-delayed-ufs-suspend-s0-diag.dtb
+dtb-$(CONFIG_ARCH_EXYNOS) += exynos9810-crownlte-delayed-ufs-bt-diag.dtb
+dtb-$(CONFIG_ARCH_EXYNOS) += exynos9810-crownlte-delayed-ufs-bt-hci-diag.dtb
 # integration-2 combined diagnostic (q45): all verified features at once
 DTC_FLAGS_exynos9810-crownlte-delayed-ufs-combined-diag := -Wno-unit_address_format
 dtb-$(CONFIG_ARCH_EXYNOS) += exynos9810-crownlte-delayed-ufs-combined-diag.dtb
