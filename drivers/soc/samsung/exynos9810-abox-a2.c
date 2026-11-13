@@ -485,6 +485,7 @@ struct abox_a2 {
 	atomic_t sink_busy;		/* consecutive faults not resolved yet */
 	u32 sink_iova[A2_SINK_LOG];
 	bool mmu_hold;			/* SysMMU left blocked: DSP access stalled */
+	atomic_t irq_mask;		/* ABOX IRQ masked by the fault logic: A2_IRQ_* */
 	u32 hold_iova;
 	int hold_err;
 
@@ -510,6 +511,38 @@ static void a2_dump_gpr(struct abox_a2 *a, const char *why)
 }
 
 /*
+ * ABOX GIC interrupt masking by the SysMMU fault logic (Sol R1 A2b H1).
+ * While a DSP access may be stalled in the SysMMU, the CPU must not touch
+ * the ABOX GIC or SRAM, so a2_irq() must not run its MMIO. The IRQ is
+ * masked with disable_irq_nosync() (never waits for a handler that may be
+ * stuck): A2_IRQ_RESOLVE until the pending fault is backed by the sink
+ * (then unmasked again), A2_IRQ_HOLD for the rest of the boot. Only the
+ * 0 -> masked transition disables and only RESOLVE -> 0 enables, so the
+ * disable depth stays balanced; HOLD is never left.
+ */
+#define A2_IRQ_OPEN	0
+#define A2_IRQ_RESOLVE	1
+#define A2_IRQ_HOLD	2
+
+static void a2_irq_mask(struct abox_a2 *a, int level)
+{
+	int old = atomic_read(&a->irq_mask);
+
+	do {
+		if (old >= level)
+			return;
+	} while (!atomic_try_cmpxchg(&a->irq_mask, &old, level));
+	if (old == A2_IRQ_OPEN)
+		disable_irq_nosync(a->irq);
+}
+
+static void a2_irq_unmask_resolved(struct abox_a2 *a)
+{
+	if (atomic_cmpxchg(&a->irq_mask, A2_IRQ_RESOLVE, A2_IRQ_OPEN) == A2_IRQ_RESOLVE)
+		enable_irq(a->irq);
+}
+
+/*
  * SysMMU fault (A2b). Called from the ABOX SysMMU IRQ with the SysMMU
  * blocked and the faulting DSP access stalled. On this SoC an unblock walks
  * the same access again, so returning "handled" without a mapping only
@@ -525,9 +558,13 @@ static void a2_dump_gpr(struct abox_a2 *a, const char *why)
  *    reaches memory any more, and A2 does not touch the ABOX again in this
  *    boot (a2_bus_suspect()); the boot then ends via the watchdog.
  * Containment is unchanged: the DSP only ever reaches A2's own pages.
- * Messages: the first 2 faults (the first with the DSP registers), then one
- * line per sink for the first A2_SINK_LOG sinks; the totals are in the
- * result line.
+ * Messages: the first 2 faults, then one line per sink for the first
+ * A2_SINK_LOG sinks; the totals are in the result line. No ABOX register is
+ * read here (Sol R1 A2b H2): this runs with the SysMMU blocked, and an ABOX
+ * SFR read that stalls behind the faulting access would never return, so
+ * the sink, the unblock and the hold would never happen.
+ * On a hold the ABOX GIC IRQ is masked for good and the watchdog final stop
+ * is done right here, so the reset does not depend on the A2 worker.
  */
 static int a2_iommu_fault(struct iommu_domain *domain, struct device *dev,
 			  unsigned long iova, int flags, void *token)
@@ -539,8 +576,6 @@ static int a2_iommu_fault(struct iommu_domain *domain, struct device *dev,
 	if (n <= 2) {
 		dev_err(dev, "abox_iommu_fault_handler: IOVA %#lx %s (fault #%d)\n", iova,
 			flags & IOMMU_FAULT_WRITE ? "write" : "read", n);
-		if (n == 1 && READ_ONCE(a->dsp_running))
-			a2_dump_gpr(a, "SysMMU fault");
 	}
 	if (READ_ONCE(a->mmu_hold))
 		return EXYNOS_SYSMMU_FAULT_HOLD;
@@ -548,6 +583,7 @@ static int a2_iommu_fault(struct iommu_domain *domain, struct device *dev,
 	ret = exynos_iommu_map_fault_sink(domain, iova, page_to_phys(a->sink));
 	if (!ret) {
 		atomic_set(&a->sink_busy, 0);
+		a2_irq_unmask_resolved(a);
 		s = atomic_inc_return(&a->sinks);
 		if (s <= A2_SINK_LOG) {
 			a->sink_iova[s - 1] = iova;
@@ -562,8 +598,12 @@ static int a2_iommu_fault(struct iommu_domain *domain, struct device *dev,
 	a->hold_iova = iova;
 	a->hold_err = ret;
 	WRITE_ONCE(a->mmu_hold, true);
-	dev_emerg(dev, "audio A2: fault #%d at IOVA %#lx cannot be backed by the sink (%d): SysMMU held blocked, no further ABOX access in this boot\n",
+	a2_irq_mask(a, A2_IRQ_HOLD);
+	dev_emerg(dev, "audio A2: fault #%d at IOVA %#lx cannot be backed by the sink (%d): SysMMU held blocked, ABOX GIC IRQ masked, no further ABOX access in this boot\n",
 		  n, iova, ret);
+	s = s3c2410wdt_crownlte_stop_petting("audio A2: SysMMU hold");
+	dev_emerg(dev, "audio A2: watchdog final stop on hold: %s (%d)\n",
+		  s >= 0 ? "done, reset follows" : "NOT possible, the A2 worker ends the boot", s);
 	return EXYNOS_SYSMMU_FAULT_HOLD;
 }
 
@@ -627,6 +667,11 @@ static irqreturn_t a2_irq(int irq, void *data)
 	u32 iar, nr;
 
 	for (loops = 0; loops < 64; loops++) {
+		/* no ABOX MMIO while a DSP access may be stalled (Sol R1 A2b H1) */
+		if (a2_bus_suspect(a)) {
+			a2_irq_mask(a, READ_ONCE(a->mmu_hold) ? A2_IRQ_HOLD : A2_IRQ_RESOLVE);
+			return IRQ_HANDLED;
+		}
 		iar = readl(a->gicc + GIC_CPU_INTACK);
 		nr = iar & GICC_IAR_INT_ID_MASK;
 		if (nr < 16) {
@@ -973,6 +1018,10 @@ static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
 	reinit_completion(&a->boot_done);
 	WRITE_ONCE(a->version, 0);
 
+	if (a2_bus_suspect(a) || atomic_read(&a->irq_mask) == A2_IRQ_HOLD) {
+		pr_err(A2 "boot %d: not started: SysMMU fault state\n", n);
+		return -EIO;
+	}
 	if (!a->irq_enabled) {
 		enable_irq(a->irq);
 		a->irq_enabled = true;
@@ -1193,8 +1242,17 @@ static void a2_work_fn(struct work_struct *w)
 	}
 
 	if (a->irq_enabled) {
-		pr_info(A2 "end: ABOX GIC interrupt off (Linux side)\n");
-		disable_irq(a->irq);
+		if (a2_bus_suspect(a) || atomic_read(&a->irq_mask) != A2_IRQ_OPEN) {
+			/*
+			 * A handler may be stuck behind a stalled access: no
+			 * synchronize (disable_irq() would wait for it forever).
+			 */
+			pr_info(A2 "end: ABOX GIC interrupt off (Linux side, no wait: SysMMU fault state)\n");
+			a2_irq_mask(a, A2_IRQ_HOLD);
+		} else {
+			pr_info(A2 "end: ABOX GIC interrupt off (Linux side)\n");
+			disable_irq(a->irq);
+		}
 		a->irq_enabled = false;
 	}
 	left_running = READ_ONCE(a->dsp_running);
