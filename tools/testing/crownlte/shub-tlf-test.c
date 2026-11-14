@@ -288,6 +288,49 @@ int main(void)
 		       bad ? "FAIL" : "PASS", cases, bad);
 		fails += bad != 0;
 	}
+	{
+		/*
+		 * Sol R3 #3: patch-content compare (bbd_blob_follow()). A 136-byte
+		 * "blob", packets with a 16-byte header: discovery needs >= 16 data
+		 * bytes, then any positive tail inside the blob must match. Before R3
+		 * the 24-byte tail packet (16 header + 8 data) could not match.
+		 */
+		unsigned char blob[136], pkt[128];
+		size_t cur = 0;
+		int hdr = -1, k, i;
+
+		for (i = 0; i < (int)sizeof(blob); i++)
+			blob[i] = (unsigned char)(i * 37 + 11);
+#define PKT(h, off, len) (memset(pkt, 0xEE, (h)), memcpy(pkt + (h), blob + (off), (len)), (size_t)((h) + (len)))
+		k = bbd_blob_follow(NULL, 0, &cur, &hdr, pkt, 40);
+		check("R3#3 no blob: no match", k, cur, -1, 0);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(16, 0, 12));
+		check("R3#3 discovery refuses 12 data bytes (< 16 sample)", k, cur, -1, 0);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(16, 0, 64));
+		check("R3#3 discovery learns header 16 (64 data bytes)", k, cur, 16, 64);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(8, 64, 64));
+		check("R3#3 a different header length after learning is refused", k, cur, -1, 64);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(16, 64, 64));
+		check("R3#3 next packet continues at 64", k, cur, 16, 128);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(16, 0, 8));
+		check("R3#3 out-of-order data refused", k, cur, -1, 128);
+		pkt[16 + 3] ^= 0xFF;
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, 24);
+		check("R3#3 one wrong byte refused", k, cur, -1, 128);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, 16);
+		check("R3#3 header only (no data) refused", k, cur, -1, 128);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(16, 128, 8));
+		check("R3#3 24-byte tail (16 + 8) at the blob end matches", k, cur, 16, 136);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(16, 128, 8));
+		check("R3#3 nothing past the blob end", k, cur, -1, 136);
+		cur = 0;
+		hdr = -1;
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(0, 0, 100));
+		check("R3#3 header 0 discovered", k, cur, 0, 100);
+		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(0, 100, 36));
+		check("R3#3 header 0 tail to the end", k, cur, 0, 136);
+#undef PKT
+	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
 }
