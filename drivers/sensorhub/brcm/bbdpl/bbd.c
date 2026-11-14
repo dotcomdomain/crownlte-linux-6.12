@@ -475,6 +475,7 @@ void bbd_session_retired(void)
 	if (bbd.ssp_priv)
 		ssp_bbd_session_retired(bbd.ssp_priv);
 
+	/* sensor, control and patch (Sol R6 #2) pollers see the change */
 	for (minor = BBD_MINOR_SENSOR; minor < BBD_DEVICE_INDEX; minor++) {
 		mutex_lock(&bbd.priv[minor].lock);
 		bbd.priv[minor].busy = false;
@@ -1137,9 +1138,15 @@ static ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, 
 	return rd_size;
 }
 
-/* Sol R5 #5: always readable for its session; POLLERR for a stale descriptor */
+/*
+ * Sol R5 #5: always readable for its session; POLLERR for a stale descriptor.
+ * Sol R6 #2: registers on the patch node's queue first, so a waiter
+ * (EPOLLET too) is woken by bbd_session_retired(), which wakes every node's
+ * queue after the session was marked retired or ended.
+ */
 static unsigned int bbd_patch_poll(struct file *filp, poll_table *wait)
 {
+	poll_wait(filp, &bbd.priv[BBD_MINOR_PATCH].poll_wait, wait);
 	if (!crownlte_shub_s2_session_current(filp->private_data))
 		return POLLERR;
 	return POLLIN | POLLRDNORM;

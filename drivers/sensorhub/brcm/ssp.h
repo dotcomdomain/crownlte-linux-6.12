@@ -1111,6 +1111,7 @@ void report_wakeup_motion_data(struct ssp_data *data,struct sensor_value *wakeup
 
 unsigned int get_module_rev(struct ssp_data *data);
 void reset_mcu(struct ssp_data *data);
+bool reset_mcu_gen(struct ssp_data *data, unsigned int gen);
 int sensors_register(struct device *dev, void *drvdata,
 	struct device_attribute *attributes[], char *name);
 void sensors_unregister(struct device *dev,

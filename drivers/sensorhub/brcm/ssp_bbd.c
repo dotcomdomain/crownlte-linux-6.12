@@ -192,6 +192,15 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 	if (timeout)
 		wake_unlock(&data->ssp_comm_wake_lock);
 
+	/*
+	 * crownlte S2 (Sol R6 #1): queue the reset with its generation before
+	 * comm_mutex is released, so a later generation bump is ordered after
+	 * it and the work's checks see that bump
+	 */
+	if (status == -2) {
+		WRITE_ONCE(data->reset_gen, gen);
+		schedule_delayed_work(&data->work_ssp_reset, msecs_to_jiffies(100));
+	}
 	mutex_unlock(&data->comm_mutex);
 
 	if (status == -2) {
@@ -199,8 +208,6 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 
 		pr_err("[SSPBBD] %s(): queue work to sensorhub reset(%lld, %lld)\n",
 				__func__, data->resumeTimestamp, current_timestamp);
-		WRITE_ONCE(data->reset_gen, gen);
-		schedule_delayed_work(&data->work_ssp_reset, msecs_to_jiffies(100));
 	}
 
 	return status;
@@ -476,7 +483,9 @@ retries:
  * lhd): bump the generation and disable SSP, so no transfer queues anything
  * after this and queued MCU-ready work of the old session cannot enable it
  * again. A pending MCU-ready work item is cancelled; a running one stops at
- * its next generation check.
+ * its next generation check. Hub resets (reset work, debug work) check the
+ * generation under comm_mutex together with their side effects
+ * (reset_mcu_gen(), Sol R6 #1), so a running one cannot outlive this.
  */
 void ssp_bbd_session_retired(void *ssp_data)
 {
@@ -487,6 +496,16 @@ void ssp_bbd_session_retired(void *ssp_data)
 	mutex_lock(&data->comm_mutex);
 	data->shub_gen++;
 	ssp_enable(data, false);
+	/*
+	 * Sol R6 #1: the old session's reset triggers end here. The hub counts
+	 * as resetting until the next session's MCU-ready work has initialised
+	 * it (that work clears the flag), so the debug and reset works do not
+	 * act on the new lhd for counters or timeouts of the old one.
+	 */
+	data->resetting = true;
+	data->uTimeOutCnt = 0;
+	data->uComFailCnt = 0;
+	data->mcuAbnormal = false;
 	mutex_unlock(&data->comm_mutex);
 	cancel_work(&data->work_bbd_mcu_ready);
 	cancel_delayed_work(&data->work_ssp_reset);

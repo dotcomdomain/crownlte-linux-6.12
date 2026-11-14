@@ -136,10 +136,28 @@ int print_mcu_debug(char *pchRcvDataFrame, int *pDataIdx,
 	return 0;
 }
 
-void reset_mcu(struct ssp_data *data)
+/*
+ * crownlte S2 (Sol R6 #1): a hub reset belongs to the hub session generation
+ * gen it was decided in. The generation check and every side effect (SSP
+ * off, pending list, bbd_mcu_reset(): LHD kill or RESET_REQ) run under
+ * comm_mutex, the lock ssp_bbd_session_retired() takes to bump the
+ * generation. So a reset either completes before a retirement or end
+ * starts its cleanup (it hits the old lhd), or it sees the new generation
+ * and does nothing; it can never reach the replacement lhd. Lock order:
+ * ssp_enable_mutex -> comm_mutex -> pending_mutex / bbd node lock /
+ * bbd.lk.lock; nothing here takes the hub session mutex.
+ */
+bool reset_mcu_gen(struct ssp_data *data, unsigned int gen)
 {
 	func_dbg();
 
+	mutex_lock(&data->comm_mutex);
+	if (gen != data->shub_gen) {
+		mutex_unlock(&data->comm_mutex);
+		pr_info("[SSP]: reset request of an ended hub session dropped (generation %u, now %u)\n",
+			gen, data->shub_gen);
+		return false;
+	}
 	ssp_enable(data, false);
 	clean_pending_list(data);
 	bbd_mcu_reset(false);
@@ -147,6 +165,14 @@ void reset_mcu(struct ssp_data *data)
 	data->uTimeOutCnt = 0;
 	data->uComFailCnt = 0;
 	data->mcuAbnormal = false;
+	mutex_unlock(&data->comm_mutex);
+	return true;
+}
+
+/* a reset decided now, for the current hub session */
+void reset_mcu(struct ssp_data *data)
+{
+	reset_mcu_gen(data, READ_ONCE(data->shub_gen));
 }
 
 void sync_sensor_state(struct ssp_data *data)
@@ -411,6 +437,8 @@ static void debug_work_func(struct work_struct *work)
 {
 	unsigned int uSensorCnt;
 	struct ssp_data *data = container_of(work, struct ssp_data, work_debug);
+	/* crownlte S2 (Sol R6 #1): the reset below is decided for this generation */
+	unsigned int gen = READ_ONCE(data->shub_gen);
 
 	ssp_dbg("[SSP]: %s(%u) - Sensor state: 0x%llx, RC: %u(%u, %u, %u), CC: %u, TC: %u NSC: %u EC: %u GPS: %s\n",
 		__func__, data->uIrqCnt, data->uSensorState, data->uResetCnt, data->mcuCrashedCnt, data->IsNoRespCnt,
@@ -453,7 +481,7 @@ static void debug_work_func(struct work_struct *work)
 			pr_info("[SSP] : %s - uTimeOutCnt(%u), pending(%u)\n",
 				__func__, data->uTimeOutCnt,
 				!list_empty(&data->pending_list));
-			reset_mcu(data);
+			reset_mcu_gen(data, gen);
 		mutex_unlock(&data->ssp_enable_mutex);
 	}
 
