@@ -33,7 +33,10 @@
 #include <linux/string.h>
 #include <linux/ktime.h>
 #include <crypto/sha2.h>
+#include <linux/hex.h>
+#include <linux/mm.h>
 #include "bbd.h"
+#include "../crownlte_shub_s2.h"
 
 #ifdef CONFIG_SENSORS_SSP
 #include <linux/spi/spi.h>	//Needs because SSP is tightly coupled with SPI
@@ -295,6 +298,225 @@ static void bbd_init_lk(void)
 #endif
 //--------------------------------------------------------------
 //
+//	crownlte S2 (Sol R1 #3b): state for the ttyBCM TX policy
+//
+//--------------------------------------------------------------
+
+/*
+ * SSP packets the kernel queued on /dev/bbd_sensor for lhd to relay as
+ * IRpcSensorRequest. A request on ttyBCM must equal one of them (with or
+ * without the 2-byte size prefix), or be a run of them each with its size
+ * prefix (lhd may batch what it read); each entry is used once.
+ */
+#define BBD_RELAY_SLOTS	64
+#define BBD_RELAY_MAX	1024
+static struct {
+	unsigned short len;	/* 0: free */
+	unsigned char buf[BBD_RELAY_MAX];
+} bbd_relay[BBD_RELAY_SLOTS];
+static unsigned int bbd_relay_next;
+static DEFINE_SPINLOCK(bbd_relay_lock);
+
+static void bbd_relay_note(const unsigned char *pkt, size_t len)
+{
+	unsigned long flags;
+
+	if (len > BBD_RELAY_MAX)
+		return;
+	spin_lock_irqsave(&bbd_relay_lock, flags);
+	memcpy(bbd_relay[bbd_relay_next].buf, pkt, len);
+	bbd_relay[bbd_relay_next].len = len;
+	bbd_relay_next = (bbd_relay_next + 1) % BBD_RELAY_SLOTS;
+	spin_unlock_irqrestore(&bbd_relay_lock, flags);
+}
+
+/* caller holds bbd_relay_lock; index of an unused entry equal to p, or -1 */
+static int bbd_relay_find(const unsigned char *p, size_t n, bool with_size,
+			  const bool *taken)
+{
+	int i;
+
+	for (i = 0; i < BBD_RELAY_SLOTS; i++) {
+		unsigned int len = bbd_relay[i].len;
+
+		if (!len || taken[i])
+			continue;
+		if (with_size ? (n == len && !memcmp(p, bbd_relay[i].buf, n)) :
+				(len > 2 && n == len - 2 && !memcmp(p, bbd_relay[i].buf + 2, n)))
+			return i;
+	}
+	return -1;
+}
+
+bool bbd_sensor_req_match(const unsigned char *payload, size_t n)
+{
+	bool taken[BBD_RELAY_SLOTS] = { false };
+	unsigned long flags;
+	bool ok = true;
+	size_t off = 0;
+	int i;
+
+	spin_lock_irqsave(&bbd_relay_lock, flags);
+	/* one queued packet, with or without its size prefix */
+	i = bbd_relay_find(payload, n, true, taken);
+	if (i < 0)
+		i = bbd_relay_find(payload, n, false, taken);
+	if (i >= 0) {
+		bbd_relay[i].len = 0;
+		spin_unlock_irqrestore(&bbd_relay_lock, flags);
+		return true;
+	}
+	/* or a run of queued packets, each with its size prefix: all or nothing */
+	while (ok && off < n) {
+		size_t len;
+
+		if (n - off < 2) {
+			ok = false;
+			break;
+		}
+		len = 2 + (payload[off] | (payload[off + 1] << 8));
+		if (len > n - off) {
+			ok = false;
+			break;
+		}
+		i = bbd_relay_find(payload + off, len, true, taken);
+		if (i < 0)
+			ok = false;
+		else
+			taken[i] = true;
+		off += len;
+	}
+	if (ok && n)
+		for (i = 0; i < BBD_RELAY_SLOTS; i++)
+			if (taken[i])
+				bbd_relay[i].len = 0;
+	spin_unlock_irqrestore(&bbd_relay_lock, flags);
+	return ok && n;
+}
+
+/*
+ * Patch download window: opened by lhd's "BBD:PassThru=1", closed by
+ * "BBD:PassThru=0" or when ttyBCM closes. Large internal transport packets
+ * (the ROM firmware downloader's data) are only accepted inside it, after
+ * lhd opened /dev/bbd_patch in it, and up to BBD_PATCH_SIZE bytes in all.
+ * As a measurement only (the downloader's packet format is not documented),
+ * each data packet is also compared with the decoded pinned blob at the
+ * next sequential offset.
+ */
+static struct {
+	bool open, patch_seen;
+	size_t bytes, cursor;
+	unsigned int packets, matched;
+} bbd_dlw;
+static DEFINE_SPINLOCK(bbd_dlw_lock);
+static unsigned char *bbd_blob;		/* decoded <Blob=...> of bbd_patch[] */
+static size_t bbd_blob_len;
+
+static void bbd_dlw_open(void)
+{
+	spin_lock(&bbd_dlw_lock);
+	memset(&bbd_dlw, 0, sizeof(bbd_dlw));
+	bbd_dlw.open = true;
+	spin_unlock(&bbd_dlw_lock);
+	pr_info("[SSPBBD] bbd: patch download window open\n");
+}
+
+void bbd_dlw_close(const char *why)
+{
+	bool was;
+	size_t bytes;
+	unsigned int packets, matched;
+
+	spin_lock(&bbd_dlw_lock);
+	was = bbd_dlw.open;
+	bytes = bbd_dlw.bytes;
+	packets = bbd_dlw.packets;
+	matched = bbd_dlw.matched;
+	bbd_dlw.open = false;
+	bbd_dlw.patch_seen = false;
+	spin_unlock(&bbd_dlw_lock);
+	if (was)
+		pr_info("[SSPBBD] bbd: patch download window closed (%s): %u internal data packets, %zu bytes; %u matched the pinned blob at sequential offsets (measurement only)\n",
+			why, packets, bytes, matched);
+}
+
+static void bbd_dlw_patch_opened(void)
+{
+	spin_lock(&bbd_dlw_lock);
+	if (bbd_dlw.open)
+		bbd_dlw.patch_seen = true;
+	spin_unlock(&bbd_dlw_lock);
+}
+
+int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
+{
+	int ret = 0;
+	size_t k;
+
+	spin_lock(&bbd_dlw_lock);
+	if (!bbd_dlw.open) {
+		*why = "internal data packet outside the patch download window, len";
+		ret = -EPERM;
+	} else if (!bbd_dlw.patch_seen) {
+		*why = "internal data packet before lhd opened /dev/bbd_patch, len";
+		ret = -EPERM;
+	} else if (bbd_dlw.bytes + n > BBD_PATCH_SIZE) {
+		*why = "patch download window byte budget exceeded, len";
+		ret = -EPERM;
+	} else {
+		bbd_dlw.bytes += n;
+		bbd_dlw.packets++;
+		for (k = 0; bbd_blob && k < 32 && k + 16 < n; k++) {
+			size_t m = n - k;
+
+			if (bbd_dlw.cursor + m <= bbd_blob_len &&
+			    !memcmp(p + k, bbd_blob + bbd_dlw.cursor, m)) {
+				bbd_dlw.cursor += m;
+				bbd_dlw.matched++;
+				break;
+			}
+		}
+	}
+	spin_unlock(&bbd_dlw_lock);
+	return ret;
+}
+
+/* decode "<Blob=" hex up to '>' (newlines skipped); measurement only */
+static void bbd_blob_decode(void)
+{
+	const char *s = strnstr((const char *)bbd_patch, "<Blob=", 4096);
+	size_t i, o = 0, max = sizeof(bbd_patch) / 2;
+	unsigned char *b;
+
+	if (!s)
+		return;
+	b = kvmalloc(max, GFP_KERNEL);
+	if (!b)
+		return;
+	s += 6;
+	for (i = 0; s + i < (const char *)bbd_patch + sizeof(bbd_patch) && s[i] != '>'; ) {
+		int hi, lo;
+
+		if (s[i] == '\n') {
+			i++;
+			continue;
+		}
+		hi = hex_to_bin(s[i]);
+		lo = hex_to_bin(s[i + 1]);
+		if (hi < 0 || lo < 0 || o >= max) {
+			kvfree(b);
+			return;
+		}
+		b[o++] = (hi << 4) | lo;
+		i += 2;
+	}
+	bbd_blob = b;
+	bbd_blob_len = o;
+	pr_info("[SSPBBD] bbd: decoded patch blob %zu bytes (download measurement)\n", o);
+}
+
+//--------------------------------------------------------------
+//
 //			   SHMD Interface Functions
 //
 //--------------------------------------------------------------
@@ -329,8 +551,12 @@ ssize_t bbd_send_packet(unsigned char *buf, size_t size)
 		unsigned char buf[1022];	/*We assume max SSP packet less than 1KB */
 	} __attribute__((__packed__)) pkt;
 
+	if (size > sizeof(pkt.buf))
+		return -EINVAL;
 	pkt.size = (unsigned short)size;
 	memcpy(pkt.buf, buf, size);
+	/* crownlte S2: lhd may relay exactly this as an IRpcSensorRequest */
+	bbd_relay_note((unsigned char *)&pkt, size + 2);
 
 #ifdef DEBUG_1HZ_STAT
 	bbd_update_stat(STAT_TX_SSP, size);
@@ -525,9 +751,11 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 	} else if (strstr(buf, BBD_CTRL_PASSTHRU_ON)) {
 		pr_info("[SSPBBD] PatchTimer Start\n");
 		bbd_enable_lk();
+		bbd_dlw_open();
 	} else if (strstr(buf, BBD_CTRL_PASSTHRU_OFF)) {
 		pr_info("[SSPBBD] Patch Done Timer Off\n");
 		bbd_disable_lk();
+		bbd_dlw_close("BBD:PassThru=0");
 #endif /* CONFIG_LHD_KILLER */
 	} else if (bbd.ssp_cb && bbd.ssp_cb->on_control) {
 		/* Tell SHMD about the unknown control string */
@@ -553,6 +781,7 @@ static int bbd_common_open(struct inode *inode, struct file *filp)
 {
 	unsigned int minor = iminor(inode);
 	struct circ_buf *circ = &bbd.priv[minor].read_buf;
+	int ret;
 
 	pr_info("%s++\n", __func__);
 
@@ -561,18 +790,30 @@ static int bbd_common_open(struct inode *inode, struct file *filp)
 
 	pr_info("%s", bbd.priv[minor].name);
 
+	/* crownlte S2 (Sol R1 #3a): only the pinned vendor lhd */
+	ret = crownlte_shub_s2_trusted_open(bbd.priv[minor].name);
+	if (ret)
+		return ret;
+
 	/* G3: /dev/bbd_patch and /dev/bbd_sensor are read-only */
 	if ((minor == BBD_MINOR_PATCH || minor == BBD_MINOR_SENSOR) &&
 	    (filp->f_mode & FMODE_WRITE)) {
 		pr_err("[SSPBBD] bbd: %s opened for write: refused\n",
 		       bbd.priv[minor].name);
+		crownlte_shub_s2_trusted_close();
 		return -EPERM;
 	}
 
-	if (bbd.priv[minor].busy && minor != BBD_MINOR_CONTROL)
+	mutex_lock(&bbd.priv[minor].lock);
+	if (bbd.priv[minor].busy && minor != BBD_MINOR_CONTROL) {
+		mutex_unlock(&bbd.priv[minor].lock);
+		crownlte_shub_s2_trusted_close();
 		return -EBUSY;
-
+	}
 	bbd.priv[minor].busy = true;
+	mutex_unlock(&bbd.priv[minor].lock);
+	if (minor == BBD_MINOR_PATCH)
+		bbd_dlw_patch_opened();
 
 	/* Reset circ buffer */
 	circ->head = circ->tail = 0;
@@ -613,6 +854,7 @@ static int bbd_common_release(struct inode *inode, struct file *filp)
 		spin_unlock(&bbd.lk.lock);
 		put_pid(old);
 	}
+	crownlte_shub_s2_trusted_close();
 	pr_info("%s[%s]--\n", __func__, bbd.priv[minor].name);
 	return 0;
 }
@@ -1156,6 +1398,8 @@ int bbd_init(struct device *dev)
 	bbd_init_lk();
 #endif
 	bbd.patch_ok = bbd_patch_check();
+	if (bbd.patch_ok)
+		bbd_blob_decode();
 
 	/* Create class which is required for device_create() */
 	bbd.class = class_create("bbd");

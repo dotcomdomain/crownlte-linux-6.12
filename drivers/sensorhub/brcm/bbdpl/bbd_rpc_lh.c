@@ -673,6 +673,282 @@ void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
 EXPORT_SYMBOL(bbd_parse_asic_data);
 #endif
 
+#ifdef __KERNEL__
+/*
+ * crownlte S2 (Sol R1 #3b): TX policy for /dev/ttyBCM.
+ *
+ * lhd writes the host side of the same transport layer this file parses
+ * for the chip side: ESC(0xB0) SOP(0x00) <seq> <size> <flags> [flag
+ * details] <payload> <crc> ESC EOP(0x01), with 0xB0/0x11/0x13 escaped as
+ * ESC 0x03/0x04/0x05. A normal payload is a list of RPCs {id (1-2 bytes),
+ * len (1-2 bytes), data}; a FLAG_INTERNAL_PACKET payload is a transport /
+ * ROM firmware-downloader command. bbd_tl_filter_tx() reassembles lhd's
+ * byte stream into frames and forwards a frame only if:
+ *  - it is well formed: escapes, size, CRC, only the 10 known flag bits;
+ *  - every RPC id is in the 4.9 codec enumeration that a host may send
+ *    (0..31 = IRpcA..IRpcL, 32 = IRpcSensorRequest); IRpcSensorResponse
+ *    (chip -> host) and any id >= 34 are refused;
+ *  - every IRpcSensorRequest carries an SSP packet that the kernel SSP
+ *    driver itself queued on /dev/bbd_sensor (lhd only relays it), so the
+ *    factory/self-test/register-write/injection exclusions of the SSP side
+ *    hold on this path too;
+ *  - an internal packet is at most TLF_INTERNAL_SMALL bytes, or is inside
+ *    the patch download window (bbd.c: BBD:PassThru=1 .. =0, /dev/bbd_patch
+ *    opened by lhd in that window), within a byte budget of the pinned patch
+ *    size.
+ * Outside frames only autobaud bytes (0x80) pass. Everything else is
+ * dropped and logged; the write() then fails with -EPERM.
+ * What this cannot classify (no protocol description exists): the meaning
+ * of IRpcA..IRpcL (GNSS/LHE engine RPCs) and of the internal-packet command
+ * set, so a persistent-state operation inside those cannot be recognised;
+ * see Documentation/crownlte/sensors-s2.md.
+ */
+#define TLF_RAW_MAX		((MAX_OUTGOING_PACKET_SIZE + MAX_HEADER_SIZE + 2) * 2 + 4)
+#define TLF_MSG_MAX		(MAX_OUTGOING_PACKET_SIZE + MAX_HEADER_SIZE)
+#define TLF_INTERNAL_SMALL	16
+#define TLF_RPC_SENSOR_REQ	RPC_DEFINITION(IRpcSensorRequest, Data)
+#define TLF_AUTOBAUD		0x80
+#define TLF_KNOWN_FLAGS		0x03ff
+
+enum { TLF_OUT, TLF_OUT_ESC, TLF_IN, TLF_IN_ESC };
+
+struct bbd_tl_filter {
+	int state;
+	bool overflow;
+	unsigned int rawlen, msglen;
+	unsigned char raw[TLF_RAW_MAX];
+	unsigned char msg[TLF_MSG_MAX];
+	unsigned long frames_ok, refused, autobaud;
+};
+
+struct bbd_tl_filter *bbd_tl_filter_alloc(void)
+{
+	return kzalloc(sizeof(struct bbd_tl_filter), GFP_KERNEL);
+}
+
+void bbd_tl_filter_free(struct bbd_tl_filter *f)
+{
+	kfree(f);
+}
+
+void bbd_tl_filter_reset(struct bbd_tl_filter *f)
+{
+	if (f->frames_ok || f->refused || f->autobaud)
+		pr_info("[SSPBBD] ttyBCM TX policy: %lu frames forwarded, %lu items refused, %lu autobaud bytes\n",
+			f->frames_ok, f->refused, f->autobaud);
+	f->state = TLF_OUT;
+	f->overflow = false;
+	f->rawlen = f->msglen = 0;
+	f->frames_ok = f->refused = f->autobaud = 0;
+}
+
+size_t bbd_tl_filter_pending(struct bbd_tl_filter *f)
+{
+	return f->rawlen;
+}
+
+size_t bbd_tl_filter_max_pending(void)
+{
+	return TLF_RAW_MAX;
+}
+
+static int tlf_refuse(struct bbd_tl_filter *f, const char *why, unsigned int a)
+{
+	f->refused++;
+	pr_err_ratelimited("[SSPBBD] ttyBCM TX refused: %s (%u)\n", why, a);
+	return 1;
+}
+
+/* RPC list of a normal packet; 0 = forward */
+static int tlf_check_rpcs(struct bbd_tl_filter *f, const unsigned char *p, unsigned int n)
+{
+	while (n) {
+		unsigned int id, len;
+
+		id = *p++; n--;
+		if (id & 0x80) {
+			if (!n)
+				return tlf_refuse(f, "truncated rpc id", 0);
+			id = ((id & 0x7f) << 8) | *p++; n--;
+		}
+		if (!n)
+			return tlf_refuse(f, "truncated rpc length", id);
+		len = *p++; n--;
+		if (len & 0x80) {
+			if (!n)
+				return tlf_refuse(f, "truncated rpc length", id);
+			len = ((len & 0x7f) << 8) | *p++; n--;
+		}
+		if (len > n)
+			return tlf_refuse(f, "rpc longer than the packet", id);
+		if (id > TLF_RPC_SENSOR_REQ)
+			return tlf_refuse(f, "rpc id outside the host->chip codec set 0..32", id);
+		if (id == TLF_RPC_SENSOR_REQ && !bbd_sensor_req_match(p, len))
+			return tlf_refuse(f, "sensor request not queued by the kernel SSP driver, len", len);
+		p += len;
+		n -= len;
+	}
+	return 0;
+}
+
+/* one complete unescaped frame; 0 = forward */
+static int tlf_check_frame(struct bbd_tl_filter *f)
+{
+	const unsigned char *m = f->msg;
+	unsigned int n = f->msglen, size, flags, i, p;
+	unsigned char crc = 0;
+	bool internal = false;
+
+	if (f->overflow)
+		return tlf_refuse(f, "frame too long", n);
+	if (n < 4)
+		return tlf_refuse(f, "frame too short", n);
+	crc = crc_calc_many(&crc, (unsigned char *)&m[1], n - 2);
+	crc = ((crc & 0x0F) << 4) | ((crc & 0xF0) >> 4);
+	if (crc != m[n - 1])
+		return tlf_refuse(f, "bad frame crc", n);
+	size = m[1];
+	flags = m[2];
+	p = 3;
+	n -= 4;		/* seq, size, flags, crc */
+	for (i = 0; i < 16 && flags; i++) {
+		unsigned int bit = 1u << i, d;
+
+		if (!(flags & bit))
+			continue;
+		flags &= ~bit;
+		if (!(TLF_KNOWN_FLAGS & bit))
+			return tlf_refuse(f, "unknown transport flag", bit);
+		if (!n)
+			return tlf_refuse(f, "truncated flag details", bit);
+		d = m[p++];
+		n--;
+		if (bit == FLAG_SIZE_EXTENDED)
+			size |= d << 8;
+		else if (bit == FLAG_EXTENDED)
+			flags |= d << 8;
+		else if (bit == FLAG_INTERNAL_PACKET)
+			internal = true;
+	}
+	if (size != n)
+		return tlf_refuse(f, "payload size mismatch", size);
+	if (internal) {
+		const char *why = NULL;
+
+		if (n <= TLF_INTERNAL_SMALL)
+			return 0;
+		if (bbd_dlw_account(&m[p], n, &why))
+			return tlf_refuse(f, why, n);
+		return 0;
+	}
+	return tlf_check_rpcs(f, &m[p], n);
+}
+
+static void tlf_raw(struct bbd_tl_filter *f, unsigned char b)
+{
+	if (f->rawlen < TLF_RAW_MAX)
+		f->raw[f->rawlen++] = b;
+	else
+		f->overflow = true;
+}
+
+static void tlf_msg(struct bbd_tl_filter *f, unsigned char b)
+{
+	if (f->msglen < TLF_MSG_MAX)
+		f->msg[f->msglen++] = b;
+	else
+		f->overflow = true;
+}
+
+static void tlf_start(struct bbd_tl_filter *f)
+{
+	f->rawlen = f->msglen = 0;
+	f->overflow = false;
+	tlf_raw(f, ESCAPE_CHARACTER);
+	tlf_raw(f, SOP_CHARACTER);
+	f->state = TLF_IN;
+}
+
+/*
+ * Feed n user bytes; complete accepted frames and autobaud bytes are
+ * appended to out (*outlen bytes, at most n + bbd_tl_filter_pending()
+ * before the call). Returns the number of refused items.
+ */
+int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
+		     unsigned char *out, size_t *outlen)
+{
+	int refused = 0;
+	size_t i, o = 0;
+
+	for (i = 0; i < n; i++) {
+		unsigned char b = in[i];
+
+		switch (f->state) {
+		case TLF_OUT:
+			if (b == ESCAPE_CHARACTER) {
+				f->state = TLF_OUT_ESC;
+			} else if (b == TLF_AUTOBAUD) {
+				out[o++] = b;
+				f->autobaud++;
+			} else {
+				refused += tlf_refuse(f, "byte outside a frame", b);
+			}
+			break;
+		case TLF_OUT_ESC:
+			if (b == SOP_CHARACTER) {
+				tlf_start(f);
+			} else if (b != ESCAPE_CHARACTER) {
+				refused += tlf_refuse(f, "bad frame start", b);
+				f->state = TLF_OUT;
+			}
+			break;
+		case TLF_IN:
+			tlf_raw(f, b);
+			if (b == ESCAPE_CHARACTER) {
+				f->state = TLF_IN_ESC;
+			} else if (b == XON_CHARACTER || b == XOFF_CHARACTER) {
+				refused += tlf_refuse(f, "unescaped flow-control byte in a frame", b);
+				f->rawlen = f->msglen = 0;
+				f->state = TLF_OUT;
+			} else {
+				tlf_msg(f, b);
+			}
+			break;
+		case TLF_IN_ESC:
+			tlf_raw(f, b);
+			f->state = TLF_IN;
+			if (b == EOP_CHARACTER) {
+				if (tlf_check_frame(f)) {
+					refused++;
+				} else {
+					memcpy(out + o, f->raw, f->rawlen);
+					o += f->rawlen;
+					f->frames_ok++;
+				}
+				f->rawlen = f->msglen = 0;
+				f->state = TLF_OUT;
+			} else if (b == ESCAPED_ESCAPE_CHARACTER) {
+				tlf_msg(f, ESCAPE_CHARACTER);
+			} else if (b == ESCAPED_XON_CHARACTER) {
+				tlf_msg(f, XON_CHARACTER);
+			} else if (b == ESCAPED_XOFF_CHARACTER) {
+				tlf_msg(f, XOFF_CHARACTER);
+			} else if (b == SOP_CHARACTER) {
+				refused += tlf_refuse(f, "frame restarted before its end", f->msglen);
+				tlf_start(f);
+			} else {
+				refused += tlf_refuse(f, "bad escape in a frame", b);
+				f->rawlen = f->msglen = 0;
+				f->state = TLF_OUT;
+			}
+			break;
+		}
+	}
+	*outlen = o;
+	return refused;
+}
+#endif /* __KERNEL__ */
+
 #ifndef __KERNEL__
 //sample packet 1~4 are from FW4773-368 which has sensor packet
 unsigned char sample1[] = { 0x00, 0x2E, 0xB0, 0x00, 0x85, 0x26, 0x00, 0x21, 0x24, 0x22, 0x00, 0x02, 0x00, 0x1E, 0x00,

@@ -20,6 +20,10 @@
  *    in the kernel opens a file. Contents are never logged (sizes only).
  * 4. Passive report: IIO record sizes against the 4.9 table, the patch pin
  *    and the reset/timeout counters, once, ~150 s after boot.
+ * 5. Trusted lhd (Sol R1 #3a): the hub nodes open only for the pinned vendor
+ *    lhd; PID1 hands over its identity once through <spi20.0>/trusted_lhd.
+ *    The calibration import and that handover accept writes from global
+ *    pid 1 only.
  */
 
 #include <linux/delay.h>
@@ -38,6 +42,12 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
+#include <linux/cred.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/crownlte_gps.h>
 #include <linux/crownlte_sec_class.h>
 #include <soc/samsung/acpm_mfd.h>
@@ -244,6 +254,110 @@ int crownlte_shub_s2_power_init(struct device *dev)
 	return 0;
 }
 
+/* ----------------------------------------------------- trusted lhd */
+
+#define S2_AID_GPS	1021	/* android_filesystem_config.h AID_GPS; lhd runs as gps */
+
+static DEFINE_MUTEX(s2_trust_lock);
+static bool s2_trust_set;
+static dev_t s2_trust_dev;
+static unsigned long s2_trust_ino;
+static struct pid *s2_owner;		/* tgid of the lhd holding hub nodes */
+static unsigned int s2_owner_refs;
+
+/* writes from anything but the ROM-RAM PID1 (global pid 1) are refused */
+static bool s2_writer_is_pid1(const char *what)
+{
+	if (task_pid_nr(current) == 1)
+		return true;
+	pr_err("[SSP] " S2_TAG "%s: write by pid %d (%s) refused: only PID1 may write it\n",
+	       what, task_pid_nr(current), current->comm);
+	return false;
+}
+
+int crownlte_shub_s2_trusted_open(const char *node)
+{
+	struct file *exe = get_task_exe_file(current);
+	uid_t uid = from_kuid(&init_user_ns, current_euid());
+	struct pid *tgid = task_tgid(current);
+	const char *why = NULL;
+	struct inode *inode;
+
+	mutex_lock(&s2_trust_lock);
+	inode = exe ? file_inode(exe) : NULL;
+	if (!s2_trust_set)
+		why = "no trusted lhd identity from PID1";
+	else if (uid != S2_AID_GPS)
+		why = "euid is not gps";
+	else if (!inode)
+		why = "no executable";
+	else if (inode->i_sb->s_dev != s2_trust_dev || inode->i_ino != s2_trust_ino)
+		why = "executable is not the pinned lhd";
+	else if (!sb_rdonly(inode->i_sb))
+		why = "executable is not on a read-only mount";
+	else if (s2_owner && s2_owner != tgid)
+		why = "another process holds the hub nodes";
+	if (!why) {
+		if (!s2_owner)
+			s2_owner = get_pid(tgid);
+		s2_owner_refs++;
+	}
+	mutex_unlock(&s2_trust_lock);
+
+	if (why)
+		pr_err_ratelimited("[SSP] " S2_TAG "%s open by pid %d (%s, euid %u%s%pD4) refused: %s\n",
+				   node, task_tgid_nr(current), current->comm, uid,
+				   exe ? ", " : "", exe, why);
+	else
+		pr_info("[SSP] " S2_TAG "%s open by pinned lhd pid %d (%pD4): ok\n",
+			node, task_tgid_nr(current), exe);
+	if (exe)
+		fput(exe);
+	return why ? -EPERM : 0;
+}
+
+void crownlte_shub_s2_trusted_close(void)
+{
+	struct pid *old = NULL;
+
+	mutex_lock(&s2_trust_lock);
+	if (s2_owner_refs && !--s2_owner_refs) {
+		old = s2_owner;
+		s2_owner = NULL;
+	}
+	mutex_unlock(&s2_trust_lock);
+	put_pid(old);
+}
+
+/* "<major>:<minor> <inode>" of /vendor/bin/hw/lhd, after PID1 hashed it */
+static ssize_t trusted_lhd_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	unsigned int maj, min;
+	unsigned long ino;
+	int ret = -EPERM;
+
+	if (!s2_writer_is_pid1("trusted_lhd"))
+		return -EPERM;
+	if (sscanf(buf, "%u:%u %lu", &maj, &min, &ino) != 3 || !ino)
+		return -EINVAL;
+	mutex_lock(&s2_trust_lock);
+	if (!s2_trust_set) {
+		s2_trust_dev = MKDEV(maj, min);
+		s2_trust_ino = ino;
+		s2_trust_set = true;
+		ret = 0;
+	}
+	mutex_unlock(&s2_trust_lock);
+	if (ret)
+		pr_err("[SSP] " S2_TAG "trusted_lhd already set (write-once): refused\n");
+	else
+		pr_info("[SSP] " S2_TAG "trusted lhd identity set by PID1: dev %u:%u inode %lu\n",
+			maj, min, ino);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(trusted_lhd);
+
 /* ---------------------------------------------------------- calibration */
 
 struct s2_cal_slot {
@@ -332,6 +446,9 @@ static ssize_t s2_cal_store(enum shub_cal_slot slot, const char *buf,
 	const char *why = NULL;
 	u8 *copy;
 
+	/* Sol R1: only the ROM-RAM PID1 imports calibration */
+	if (!s2_writer_is_pid1(c->name))
+		return -EPERM;
 	if (count > c->max) {
 		pr_err("[SSP] " S2_TAG "efs_cal/%s import refused: size out of range (%zu bytes)\n",
 		       c->name, count);
@@ -384,6 +501,8 @@ S2_CAL_ATTR(SHUB_CAL_MAG_HWOFFSET, hw_offset);
 static ssize_t seal_store(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
+	if (!s2_writer_is_pid1("efs_cal/seal"))
+		return -EPERM;
 	crownlte_shub_s2_cal_seal("writer");
 	return count;
 }
@@ -424,6 +543,9 @@ static const struct attribute_group s2_cal_group = {
 int crownlte_shub_s2_cal_init(struct device *dev)
 {
 	int ret = devm_device_add_group(dev, &s2_cal_group);
+
+	if (!ret)
+		ret = device_create_file(dev, &dev_attr_trusted_lhd);
 
 	if (ret)
 		dev_err(dev, S2_TAG "efs_cal sysfs failed %d: uncalibrated\n", ret);

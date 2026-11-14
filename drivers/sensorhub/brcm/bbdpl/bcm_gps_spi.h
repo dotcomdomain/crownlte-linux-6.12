@@ -113,6 +113,7 @@ struct bcm_failsafe_data_recordlist {
 //--------------------------------------------------------------
 
 #define BCM_SPI_READ_BUF_SIZE	(8*PAGE_SIZE)
+#define BCM_TX_CHUNK		4096	/* user bytes filtered per step */
 #define BCM_SPI_WRITE_BUF_SIZE	(8*PAGE_SIZE)
 
 // TODO: limit max payload to 254 because of exynos3 bug
@@ -195,6 +196,22 @@ struct bcm_spi_priv {
 	/* crownlte S2: SSI frames refused by the G4/G5 allowlist */
 	unsigned int frames_refused;
 	bool irq_wake;	/* enable_irq_wake() succeeded at open */
+
+	/*
+	 * crownlte S2 (Sol R1 #2): one lock for every SSI transaction. The
+	 * shared tx_buf/rx_buf, frame construction, the allowlist check in
+	 * bcm_spi_sync(), the transfer and the use of the response (both
+	 * halves of an indirect read included) happen with it held: in
+	 * bcm_spi_open() (register dump) and in bcm_rxtx_work_func().
+	 * Lock order: xfer_lock -> wlock -> rlock.
+	 */
+	struct mutex xfer_lock;
+	unsigned long open_bit;		/* bit 0: /dev/ttyBCM is open (one opener) */
+
+	/* crownlte S2 (Sol R1 #3b): lhd TX policy, see bbd_rpc_lh.c */
+	struct bbd_tl_filter *txf;
+	u8 *wbounce;			/* BCM_TX_CHUNK bytes from userspace */
+	u8 *wout;			/* accepted bytes for the TX ring */
 };
 
 /*

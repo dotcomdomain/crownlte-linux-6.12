@@ -50,6 +50,24 @@ int crownlte_shub_s2_cal_update(enum shub_cal_slot slot, unsigned int off,
 /* closes the import (first hub init, or PID1 writes "seal") */
 void crownlte_shub_s2_cal_seal(const char *why);
 
+/*
+ * Sol R1 #3a: /dev/ttyBCM and /dev/bbd_* open only for the pinned vendor
+ * lhd: euid gps, its executable the exact inode PID1 hashed (handed over
+ * once through <spi20.0>/trusted_lhd, by global pid 1 only) on a read-only
+ * mount, and one lhd process at a time. 0 or -EPERM (logged).
+ */
+int crownlte_shub_s2_trusted_open(const char *node);
+void crownlte_shub_s2_trusted_close(void);
+
+/*
+ * Sol R1 #3a: /dev/ttyBCM and /dev/bbd_* open only for the pinned vendor
+ * lhd: euid gps, its executable the exact inode PID1 hashed (handed over
+ * once through <spi20.0>/trusted_lhd, by global pid 1 only) on a read-only
+ * mount, and one lhd process at a time. 0 or -EPERM (logged).
+ */
+int crownlte_shub_s2_trusted_open(const char *node);
+void crownlte_shub_s2_trusted_close(void);
+
 /* passive S2 report (IIO record sizes, patch pin, counters), once */
 void crownlte_shub_s2_report_iio(struct iio_dev *indio_dev,
 				 unsigned int report_data_len);

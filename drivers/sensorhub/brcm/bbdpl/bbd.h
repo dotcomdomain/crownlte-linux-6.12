@@ -164,6 +164,23 @@ void bcm_on_packet_received(void *_priv, unsigned char *data, unsigned int size)
 void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
 		void (*to_gpsd)(unsigned char *packet, unsigned short len, void *priv), void *priv);
 
+/*
+ * crownlte S2 (Sol R1 #3b): TX policy for /dev/ttyBCM (bbd_rpc_lh.c) and
+ * the state it consults (bbd.c): the patch download window and the SSP
+ * packets the kernel itself queued for lhd to relay.
+ */
+struct bbd_tl_filter;
+struct bbd_tl_filter *bbd_tl_filter_alloc(void);
+void bbd_tl_filter_free(struct bbd_tl_filter *f);
+void bbd_tl_filter_reset(struct bbd_tl_filter *f);
+size_t bbd_tl_filter_pending(struct bbd_tl_filter *f);
+size_t bbd_tl_filter_max_pending(void);
+int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
+		     unsigned char *out, size_t *outlen);
+int bbd_dlw_account(const unsigned char *payload, size_t n, const char **why);
+void bbd_dlw_close(const char *why);
+bool bbd_sensor_req_match(const unsigned char *payload, size_t n);
+
 /* crownlte S2 hard guard G2: the only RAM patch 6.12 serves */
 #define BBD_PATCH_SHA256	"5568dff066916b1092f4e5971bf400731eea0800abc08177d15410a808020537"
 #define BBD_PATCH_SIZE		851283

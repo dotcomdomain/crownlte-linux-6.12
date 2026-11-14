@@ -45,8 +45,7 @@ extern void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
 #endif
 
 void bcm4773_debug_info(void);
-int crownlte_shub_s2_bus_check(struct device *dev);
-int crownlte_shub_s2_deps_ready(struct device *dev);
+#include "../crownlte_shub_s2.h"
 bool ssi_dbg = false;
 bool ssi_dbg_pzc = false;
 bool ssi_dbg_rng = false;
@@ -213,31 +212,47 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	struct bcm_spi_strm_protocol *strm;
 	unsigned long int flags;
 	unsigned char fc_mask, len_mask, duplex_mask;
-	char buf[512];
-	char *p = buf;
+	int ret;
 
 	pr_info("%s++\n", __func__);
 
-	if (priv->busy)
+	/*
+	 * crownlte S2 (Sol R1 #3a): only the pinned vendor lhd (identity handed
+	 * over by PID1), and only one opener at a time.
+	 */
+	ret = crownlte_shub_s2_trusted_open("ttyBCM");
+	if (ret)
+		return ret;
+	if (test_and_set_bit(0, &priv->open_bit)) {
+		crownlte_shub_s2_trusted_close();
+		pr_err("[SSPBBD]: ttyBCM already open: refused\n");
 		return -EBUSY;
+	}
 
-	priv->busy = true;
+	/*
+	 * crownlte S2 (Sol R1 #2): quiesce. HOST_REQ stays disabled and no
+	 * rx/tx work runs until the protocol state, the ring buffers, the TX
+	 * policy and the register dump are complete; the IRQ is enabled last.
+	 */
+	spin_lock_irqsave(&priv->irq_lock, flags);
+	priv->busy = false;
+	if (atomic_xchg(&priv->irq_enabled, 0))
+		disable_irq_nosync(priv->spi->irq);
+	spin_unlock_irqrestore(&priv->irq_lock, flags);
+	synchronize_irq(priv->spi->irq);
+	cancel_work_sync((struct work_struct *)&priv->rx_work);
+	cancel_work_sync((struct work_struct *)&priv->tx_work);
+
+	mutex_lock(&priv->xfer_lock);
+	mutex_lock(&priv->wlock);
+	mutex_lock(&priv->rlock);
 
 	/* Reset circ buffer */
 	priv->read_buf.head = priv->read_buf.tail = 0;
 	priv->write_buf.head = priv->write_buf.tail = 0;
+	bbd_tl_filter_reset(priv->txf);
 
 	priv->packet_received = 0;
-
-	/* Enable irq */
-	spin_lock_irqsave(&priv->irq_lock, flags);
-	if (!atomic_xchg(&priv->irq_enabled, 1))
-		enable_irq(priv->spi->irq);
-
-	spin_unlock_irqrestore(&priv->irq_lock, flags);
-
-	/* crownlte: undo only a wake enable that succeeded (no unbalanced WARN) */
-	priv->irq_wake = !enable_irq_wake(priv->spi->irq);
 
 	filp->private_data = priv;
 #ifdef DEBUG_1HZ_STAT
@@ -265,10 +280,8 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	strm->ctrl_byte = duplex_mask | SSI_MODE_STREAM | len_mask | SSI_WRITE_TRANS | fc_mask;
 
 	// TX SPI Streaming Protocol in details
-	p = buf;
-	sprintf(p,"[SSPBBD]: tx ctrl %02X: total %d = len %d + fc %d + cmd 1",
+	pr_info("[SSPBBD]: tx ctrl %02X: total %d = len %d + fc %d + cmd 1\n",
 			strm->ctrl_byte, strm->ctrl_len, strm->pckt_len, strm->fc_len);
-	pr_info("%s\n",buf);
 
 	strm = &priv->rx_strm;
 	strm->pckt_len = ssi_len == 2 ? 2:1;
@@ -278,37 +291,30 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	strm->ctrl_byte = duplex_mask | SSI_MODE_STREAM | len_mask | (ssi_mode == SSI_MODE_FULL_DUPLEX ? SSI_WRITE_TRANS : SSI_READ_TRANS);
 
 	// RX SPI Streaming Protocol in details
-	p = buf;
-	sprintf(p,"[SSPBBD]: rx ctrl %02X: total %d = len %d + fc %d + stat 1",
+	pr_info("[SSPBBD]: rx ctrl %02X: total %d = len %d + fc %d + stat 1\n",
 			strm->ctrl_byte, strm->ctrl_len, strm->pckt_len, strm->fc_len);
-	pr_info("%s\n",buf);
 
-	{
-		p = buf;
-		sprintf(p,"[SSPBBD]: SPI @ %d: %s Duplex Strm mode, %dB Len, %s FC, Frame Len %u : tx ctrl %02X, rx ctrl %02X",
-				g_bcm_bitrate,
-				ssi_mode  != 0 ? "Full": "Half",
-				ssi_len       == 2 ? 2:1,
-				ssi_fc  != 0 ? "with" : "w/o",
-				strm->frame_len,
-				priv->tx_strm.ctrl_byte, priv->rx_strm.ctrl_byte);
-		pr_info("%s\n",buf);
+	pr_info("[SSPBBD]: SPI @ %d: %s Duplex Strm mode, %dB Len, %s FC, Frame Len %u : tx ctrl %02X, rx ctrl %02X\n",
+			g_bcm_bitrate,
+			ssi_mode  != 0 ? "Full": "Half",
+			ssi_len       == 2 ? 2:1,
+			ssi_fc  != 0 ? "with" : "w/o",
+			strm->frame_len,
+			priv->tx_strm.ctrl_byte, priv->rx_strm.ctrl_byte);
 
 #ifdef CONFIG_REG_IO
-		// bcm477x_data_dump(priv);
-		{
-			unsigned regval[8];
-			bcm_reg32Iread( priv,"HSI_CTRL " ,HSI_CTRL, regval,4 );
-			bcm_reg32Iread( priv,"RNGDMA_RX" ,HSI_RNGDMA_RX_BASE_ADDR, regval,4 );
-			bcm_reg32Iread( priv,"RNGDMA_TX" ,HSI_RNGDMA_TX_BASE_ADDR, regval,4 );
-			bcm_reg32Iread( priv,"ADL_ABR  " ,HSI_ADL_ABR_CONTROL    , regval,4 );
-		}
-#endif
+	{
+		unsigned regval[8];
+		bcm_reg32Iread( priv,"HSI_CTRL " ,HSI_CTRL, regval,4 );
+		bcm_reg32Iread( priv,"RNGDMA_RX" ,HSI_RNGDMA_RX_BASE_ADDR, regval,4 );
+		bcm_reg32Iread( priv,"RNGDMA_TX" ,HSI_RNGDMA_TX_BASE_ADDR, regval,4 );
+		bcm_reg32Iread( priv,"ADL_ABR  " ,HSI_ADL_ABR_CONTROL    , regval,4 );
 	}
-    
-#if CONFIG_MEM_CORRUPT_CHECK    
-    bcm_ssi_clear_mem_corruption(priv);
-#endif    
+#endif
+
+#if CONFIG_MEM_CORRUPT_CHECK
+	bcm_ssi_clear_mem_corruption(priv);
+#endif
 
 #ifdef CONFIG_TRANSFER_STAT
 	bcm_ssi_clear_trans_stat(priv);
@@ -320,6 +326,18 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	ssi_pm_semaphore = 0;
 	g_rx_buffer_avail_bytes = HSI_PZC_MAX_RX_BUFFER;
 
+	mutex_unlock(&priv->rlock);
+	mutex_unlock(&priv->wlock);
+	mutex_unlock(&priv->xfer_lock);
+
+	/* init complete: now HOST_REQ may start rx work */
+	priv->irq_wake = !enable_irq_wake(priv->spi->irq);
+	spin_lock_irqsave(&priv->irq_lock, flags);
+	priv->busy = true;
+	if (!atomic_read(&priv->suspending) && !atomic_xchg(&priv->irq_enabled, 1))
+		enable_irq(priv->spi->irq);
+	spin_unlock_irqrestore(&priv->irq_lock, flags);
+
 	pr_info("%s--\n", __func__);
 	return 0;
 }
@@ -330,30 +348,39 @@ static int bcm_spi_release(struct inode *inode, struct file *filp)
 	unsigned long int flags;
 
 	pr_info("%s++\n", __func__);
-	priv->busy = false;
-    
-#if CONFIG_MEM_CORRUPT_CHECK
-    bcm_ssi_check_mem_corruption(priv);
-#endif    
 
-#ifdef CONFIG_TRANSFER_STAT
-	bcm_ssi_print_trans_stat(priv);
-#endif
-
-
-#ifdef DEBUG_1HZ_STAT
-	bbd_disable_stat();
-#endif
-	/* Disable irq */
+	/* crownlte S2 (Sol R1 #2): stop HOST_REQ and drain the worker first */
 	spin_lock_irqsave(&priv->irq_lock, flags);
+	priv->busy = false;
 	if (atomic_xchg(&priv->irq_enabled, 0))
 		disable_irq_nosync(priv->spi->irq);
-
 	spin_unlock_irqrestore(&priv->irq_lock, flags);
+	synchronize_irq(priv->spi->irq);
+	cancel_work_sync((struct work_struct *)&priv->rx_work);
+	cancel_work_sync((struct work_struct *)&priv->tx_work);
 
 	if (priv->irq_wake)
 		disable_irq_wake(priv->spi->irq);
 	priv->irq_wake = false;
+
+	mutex_lock(&priv->xfer_lock);
+#if CONFIG_MEM_CORRUPT_CHECK
+	bcm_ssi_check_mem_corruption(priv);
+#endif
+
+#ifdef CONFIG_TRANSFER_STAT
+	bcm_ssi_print_trans_stat(priv);
+#endif
+	mutex_unlock(&priv->xfer_lock);
+
+#ifdef DEBUG_1HZ_STAT
+	bbd_disable_stat();
+#endif
+	bbd_tl_filter_reset(priv->txf);
+	bbd_dlw_close("ttyBCM closed");
+
+	clear_bit(0, &priv->open_bit);
+	crownlte_shub_s2_trusted_close();
 
 	pr_info("%s--\n", __func__);
 	return 0;
@@ -395,38 +422,56 @@ static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t s
 {
 	struct bcm_spi_priv *priv = filp->private_data;
 	struct circ_buf *circ = &priv->write_buf;
-	size_t wr_size = 0;
+	size_t done = 0, queued = 0;
+	int refused = 0;
 
-	//pr_info("[SSPBBD] %s++(%zd bytes)\n", __func__, size);
-
-	mutex_lock(&priv->wlock);
-	/* Copy from user into circ buffer
-	 * We may require 2 copies from [tail..end] and [end..head]
+	/*
+	 * crownlte S2 (Sol R1 #3b): every byte lhd writes passes the TX policy
+	 * (bbd_tl_filter_tx(), bbd_rpc_lh.c). Only complete, valid transport
+	 * frames that the policy accepts (and autobaud bytes) reach the TX
+	 * ring; the rest is dropped with a log line and the write fails.
 	 */
-	do {
-		size_t space_to_end = CIRC_SPACE_TO_END(circ->head, circ->tail, BCM_SPI_WRITE_BUF_SIZE);
-		size_t copied = min(space_to_end, size);
+	mutex_lock(&priv->wlock);
+	while (done < size) {
+		size_t space = CIRC_SPACE(circ->head, circ->tail, BCM_SPI_WRITE_BUF_SIZE);
+		size_t pend = bbd_tl_filter_pending(priv->txf);
+		size_t chunk, out = 0, i = 0;
 
+		if (space <= pend)
+			break;
+		chunk = min3(size - done, space - pend, (size_t)BCM_TX_CHUNK);
+		if (copy_from_user(priv->wbounce, buf + done, chunk)) {
+			if (!done) {
+				mutex_unlock(&priv->wlock);
+				return -EFAULT;
+			}
+			break;
+		}
+		refused += bbd_tl_filter_tx(priv->txf, priv->wbounce, chunk, priv->wout, &out);
 
-		WARN_ON(copy_from_user((void *) circ->buf + circ->head, buf + wr_size, copied));
-		size -= copied;
-		wr_size += copied;
-		circ->head = (circ->head + copied) & (BCM_SPI_WRITE_BUF_SIZE - 1);
-	} while (size > 0 && CIRC_SPACE(circ->head, circ->tail, BCM_SPI_WRITE_BUF_SIZE));
+		/* Copy into circ buffer; we may require 2 copies */
+		while (i < out) {
+			size_t space_to_end = CIRC_SPACE_TO_END(circ->head, circ->tail, BCM_SPI_WRITE_BUF_SIZE);
+			size_t copied = min(space_to_end, out - i);
 
+			memcpy(circ->buf + circ->head, priv->wout + i, copied);
+			i += copied;
+			circ->head = (circ->head + copied) & (BCM_SPI_WRITE_BUF_SIZE - 1);
+		}
+		queued += out;
+		done += chunk;
+	}
 	mutex_unlock(&priv->wlock);
-
-	//pr_info("[SSPBBD] %s--(%zd bytes)\n", __func__, wr_size);
 
 	/* kick start rxtx thread */
 	/* we don't want to queue work in suspending and shutdown */
-	if (!atomic_read(&priv->suspending))
+	if (queued && !atomic_read(&priv->suspending))
 		queue_work(priv->serial_wq, (struct work_struct *)&priv->tx_work);
 
 #ifdef DEBUG_1HZ_STAT
-	bbd_update_stat(STAT_TX_LHD, wr_size);
+	bbd_update_stat(STAT_TX_LHD, done);
 #endif
-	return wr_size;
+	return refused ? -EPERM : done;
 }
 
 static unsigned int bcm_spi_poll(struct file *filp, poll_table *wait)
@@ -676,6 +721,7 @@ int bcm_spi_sync(struct bcm_spi_priv *priv, void *tx_buf, void *rx_buf, int len,
 	struct spi_transfer xfer;
 	int ret;
 
+	lockdep_assert_held(&priv->xfer_lock);
 	if (WARN_ON_ONCE(!bcm_ssi_frame_ok(tx_buf, len))) {
 		priv->frames_refused++;
 		pr_err("[SSPBBD]: SSI frame refused by the S2 allowlist (len %d, %*ph)\n",
@@ -940,7 +986,14 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 	struct bcm_spi_strm_protocol *strm = &priv->tx_strm;
 	unsigned short rx_pckt_len = priv->rx_strm.pckt_len;
 
+	/* crownlte S2 (Sol R1 #2): all SSI transactions of this pass under xfer_lock */
+	mutex_lock(&priv->xfer_lock);
+	if (!priv->busy) {	/* closed meanwhile: nothing to do */
+		mutex_unlock(&priv->xfer_lock);
+		return;
+	}
 	if (!bcm477x_hello(priv)) {
+		mutex_unlock(&priv->xfer_lock);
 		pr_err("[SSPBBD]: %s[%s] timeout!!\n", __func__,
 				bcm_work->type == WORK_TYPE_RX ? "RX WORK" : "TX WORK");
 		bcm4773_debug_info();
@@ -1038,6 +1091,7 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 	} while (gpiod_get_value(priv->host_req) || CIRC_CNT(wr_circ->head, wr_circ->tail, BCM_SPI_WRITE_BUF_SIZE));
 
 	bcm477x_bye(priv);
+	mutex_unlock(&priv->xfer_lock);
 
 	/* Enable irq */
 	{
@@ -1045,8 +1099,8 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 
 		spin_lock_irqsave(&priv->irq_lock, flags);
 
-		/* we dont' want to enable irq when going to suspending */
-		if (!atomic_read(&priv->suspending))
+		/* we dont' want to enable irq when going to suspending, or closed */
+		if (!atomic_read(&priv->suspending) && priv->busy)
 			if (!atomic_xchg(&priv->irq_enabled, 1))
 				enable_irq(priv->spi->irq);
 
@@ -1147,9 +1201,9 @@ static int bcm_spi_resume(struct device *dev)
 	pr_info("[SSPBBD]: %s ++ \n", __func__);
 	atomic_set(&priv->suspending, 0);
 
-	/* Enable irq */
+	/* Enable irq (crownlte: only while /dev/ttyBCM is open) */
 	spin_lock_irqsave(&priv->irq_lock, flags);
-	if (!atomic_xchg(&priv->irq_enabled, 1))
+	if (priv->busy && !atomic_xchg(&priv->irq_enabled, 1))
 		enable_irq(spi->irq);
 
 	spin_unlock_irqrestore(&priv->irq_lock, flags);
@@ -1266,36 +1320,29 @@ static int bcm_spi_probe(struct spi_device *spi)
 	bcm_ssi_clear_mem_corruption(priv);
 #endif    
 
+	priv->txf = bbd_tl_filter_alloc();
+	priv->wbounce = kmalloc(BCM_TX_CHUNK, GFP_KERNEL);
+	priv->wout = kmalloc(BCM_TX_CHUNK + bbd_tl_filter_max_pending(), GFP_KERNEL);
+	if (!priv->txf || !priv->wbounce || !priv->wout) {
+		pr_err("[SSPBBD]: Failed to allocate the TX policy buffers\n");
+		goto free_mem;
+	}
+
 	priv->serial_wq = alloc_workqueue("bcm477x_wq", WQ_HIGHPRI|WQ_UNBOUND|WQ_MEM_RECLAIM, 1);
 	if (!priv->serial_wq) {
 		pr_err("[SSPBBD]: Failed to allocate workqueue\n");
 		goto free_mem;
 	}
 
-	/* Request IRQ */
-	ret = request_irq(spi->irq, bcm_irq_handler, IRQF_TRIGGER_HIGH, "ttyBCM", priv);
-	if (ret) {
-		pr_err("[SSPBBD]: Failed to register BCM477x SPI TTY IRQ %d.\n", spi->irq);
-		goto free_wq;
-	}
-
-	disable_irq(spi->irq);
-
-	pr_notice("[SSPBBD]: Probe OK. irq=%d, priv=0x%pK\n", spi->irq, priv);
-
-	/* Register misc device */
-	priv->misc.minor = MISC_DYNAMIC_MINOR;
-	priv->misc.name = "ttyBCM";
-	priv->misc.fops = &bcm_spi_fops;
-
-	ret = misc_register(&priv->misc);
-	if (ret) {
-		pr_err("[SSPBBD]: Failed to register bcm_gps_spi's misc dev. err=%d\n", ret);
-		goto free_irq;
-	}
-
-	/* Set driver data */
-	spi_set_drvdata(spi, priv);
+	/*
+	 * crownlte S2 (Sol R1 #4): every field the IRQ handler, the worker and
+	 * the file operations use is initialised before the IRQ is requested
+	 * and before /dev/ttyBCM exists.
+	 */
+	/* Init - gpios */
+	priv->host_req = host_req;
+	priv->mcu_req  = mcu_req;
+	priv->mcu_resp = mcu_resp;
 
 	/* Init - miscdev stuff */
 	init_waitqueue_head(&priv->poll_wait);
@@ -1303,7 +1350,9 @@ static int bcm_spi_probe(struct spi_device *spi)
 	priv->write_buf.buf = priv->_write_buf;
 	mutex_init(&priv->rlock);
 	mutex_init(&priv->wlock);
+	mutex_init(&priv->xfer_lock);
 	priv->busy = false;
+	priv->open_bit = 0;
 
 	/* Init - work */
 	INIT_WORK((struct work_struct *)&priv->rx_work, bcm_rxtx_work_func);
@@ -1317,15 +1366,34 @@ static int bcm_spi_probe(struct spi_device *spi)
 	atomic_set(&priv->irq_enabled, 0);
 	atomic_set(&priv->suspending, 0);
 
-	/* Init - gpios */
-	priv->host_req = host_req;
-	priv->mcu_req  = mcu_req;
-	priv->mcu_resp = mcu_resp;
-
 	/* Init - etc */
 	wake_lock_init(&priv->bcm_wake_lock, WAKE_LOCK_SUSPEND, "bcm_spi_wake_lock");
 
+	/* Set driver data */
+	spi_set_drvdata(spi, priv);
 	g_bcm_gps = priv;
+
+	/* Request IRQ: not enabled until a trusted open completed its init */
+	ret = request_irq(spi->irq, bcm_irq_handler, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN,
+			  "ttyBCM", priv);
+	if (ret) {
+		pr_err("[SSPBBD]: Failed to register BCM477x SPI TTY IRQ %d.\n", spi->irq);
+		goto free_wq;
+	}
+
+	/* Register misc device, last: an open now sees complete state */
+	priv->misc.minor = MISC_DYNAMIC_MINOR;
+	priv->misc.name = "ttyBCM";
+	priv->misc.fops = &bcm_spi_fops;
+
+	ret = misc_register(&priv->misc);
+	if (ret) {
+		pr_err("[SSPBBD]: Failed to register bcm_gps_spi's misc dev. err=%d\n", ret);
+		goto free_irq;
+	}
+
+	pr_notice("[SSPBBD]: Probe OK. irq=%d, priv=0x%pK\n", spi->irq, priv);
+
 	/* Init BBD & SSP */
 	ret = bbd_init(&spi->dev);
 	if (ret)
@@ -1335,15 +1403,17 @@ static int bcm_spi_probe(struct spi_device *spi)
 	return 0;
 
 free_irq:
-	if (spi->irq)
-		free_irq(spi->irq, priv);
+	free_irq(spi->irq, priv);
 free_wq:
-	if (priv->serial_wq) {
-		// SWGNSSAND-1735 : flush_workqueue(priv->serial_wq);
-		cancel_work_sync((struct work_struct *)&priv->tx_work);
+	g_bcm_gps = NULL;
+	spi_set_drvdata(spi, NULL);
+	wake_lock_destroy(&priv->bcm_wake_lock);
+	if (priv->serial_wq)
 		destroy_workqueue(priv->serial_wq);
-	}
 free_mem:
+	bbd_tl_filter_free(priv->txf);
+	kfree(priv->wbounce);
+	kfree(priv->wout);
 	kfree(priv->tx_buf);
 	kfree(priv->rx_buf);
 	kfree(priv);
@@ -1376,6 +1446,9 @@ static void bcm_spi_remove(struct spi_device *spi)
 	free_irq(spi->irq, priv);
 	kfree(priv->tx_buf);
 	kfree(priv->rx_buf);
+	bbd_tl_filter_free(priv->txf);
+	kfree(priv->wbounce);
+	kfree(priv->wout);
 	kfree(priv);
 
 	g_bcm_gps = NULL;
