@@ -85,50 +85,52 @@ void xg_power_suspend(struct kbase_device *kbdev)
 			g->nr_sys_suspend, pd);
 }
 
-/* PMU domain on and the CMU_G3D user mux on the G3D clock */
-static bool xg_pm_domain_usable(struct exynos9810_gpu *g, u32 *cfg, u32 *st,
-				u32 *mux)
-{
-	bool on = xg_pd_is_on(g, cfg, st);
-
-	*mux = xg_cmu_mux(g);
-	return on && (*mux & XG_CMU_G3D_MUX_USER_SEL);
-}
-
 /*
  * From xg_power_on() (kbase pm.lock held, process context), after the domain
- * was switched on. Returns 1 if kbase must reset the GPU.
+ * power-on with its result @pd_ret (< 0: failed). Returns 1 if kbase must
+ * reset the GPU.
+ *
+ * R1-S1: register access is allowed only if the power-on did not fail AND
+ * xg_pd_usable() (domain, rail status, mux, no incomplete transition).
+ * R1-S3: the reset owed after a system suspend is consumed only by a usable
+ * power-on that can return it, whether or not this power-on is the resume
+ * one (a fallback in xg_pm_notify() may have cleared sys_suspended first).
  */
-int xg_pm_power_on_done(struct exynos9810_gpu *g)
+int xg_pm_power_on_done(struct exynos9810_gpu *g, int pd_ret)
 {
 	struct kbase_device *kbdev = g->kbdev;
+	u32 cfg = 0, st = 0, pwr = 0, mux = 0;
 	unsigned long flags;
 	bool resumed, reset;
-	u32 cfg, st, mux;
 	int lost = 0;
 
 	spin_lock_irqsave(&g->lock, flags);
 	resumed = g->sys_suspended;
-	reset = g->sys_resume_reset;
 	g->sys_suspended = false;
-	g->sys_resume_reset = false;
 	spin_unlock_irqrestore(&g->lock, flags);
 	if (resumed) {
 		g->nr_sys_resume++;
 		xg_dvfs_resume(g);
-		lost |= reset;
 	}
 
-	if (!xg_pm_domain_usable(g, &cfg, &st, &mux)) {
+	if (pd_ret < 0 || !xg_pd_usable(g, &cfg, &st, &pwr, &mux)) {
 		if (!g->fenced) {
 			g->fenced = true;
 			g->nr_fence++;
 			WRITE_ONCE(kbdev->reg_fenced, true);
-			dev_crit(g->dev, XG_PFX "G3D domain not usable at GPU power-on (PMU cfg %#x status %#x, CMU mux %#x): GPU register access fenced, kbase sees the GPU removed\n",
-				 cfg, st, mux);
+			dev_crit(g->dev, XG_PFX "G3D domain not usable at GPU power-on (power-on %d, incomplete %d, PMU cfg %#x status %#x, PWR status %#x, CMU mux %#x): GPU register access fenced, kbase sees the GPU removed\n",
+				 pd_ret, READ_ONCE(g->pd_incomplete), cfg, st,
+				 pwr, mux);
 		}
-		return 0;	/* no reset attempt against a fenced GPU */
+		return 0;	/* no reset against a fenced GPU; any owed reset stays */
 	}
+
+	spin_lock_irqsave(&g->lock, flags);
+	reset = g->sys_resume_reset;
+	g->sys_resume_reset = false;
+	spin_unlock_irqrestore(&g->lock, flags);
+	if (reset)
+		lost = 1;
 	if (g->fenced) {
 		WRITE_ONCE(kbdev->reg_fenced, false);
 		g->fenced = false;
@@ -192,7 +194,7 @@ static void xg_pmt_work(struct work_struct *w)
 	bool parked, susp_flag, dom_on, powered = false;
 	const char *why = NULL, *pd = "?";
 	ktime_t t0, t1, t2;
-	u32 cfg, st, mux, id = 0;
+	u32 cfg, st, pwr, mux, id = 0;
 	int ret, i;
 
 	/*
@@ -247,7 +249,7 @@ static void xg_pmt_work(struct work_struct *w)
 		why = "GPU not powered after context_active";
 	else if (!why && id != g->gpu_id)
 		why = "GPU_ID differs after resume";
-	else if (!why && !xg_pm_domain_usable(g, &cfg, &st, &mux))
+	else if (!why && !xg_pd_usable(g, &cfg, &st, &pwr, &mux))
 		why = "G3D domain not usable after resume";
 out:
 	snprintf(g->pm_test_result, sizeof(g->pm_test_result),

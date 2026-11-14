@@ -109,8 +109,34 @@ static void xg_pd_log(struct exynos9810_gpu *g, bool err, const char *what,
 }
 
 /*
+ * gpu-pm-1 R1-S1: may kbase touch GPU registers? Only after a complete,
+ * verified power-on: PMU domain on, G3D rail status on (the APM
+ * PWR_EMBEDDED_G3D bit the transition verifier also checks), the CMU_G3D
+ * user mux on the G3D clock, and no incomplete transition (a failed DTZPC
+ * or PMUCAL restore). Reads only; pd_incomplete is written under pd_lock by
+ * the power callbacks, which are serialised with the caller.
+ */
+bool xg_pd_usable(struct exynos9810_gpu *g, u32 *cfg, u32 *st, u32 *pwr,
+		  u32 *mux)
+{
+	unsigned int v = 0;
+	bool on = xg_pd_is_on(g, cfg, st);
+
+	if (regmap_read(g->pmu, XG_PMU_G3D_PWR_STATUS, &v))
+		v = 0;
+	*pwr = v;
+	*mux = xg_cmu_mux(g);
+	return on && (v & XG_PMU_G3D_PWR_STATUS_ON) &&
+	       (*mux & XG_CMU_G3D_MUX_USER_SEL) && !READ_ONCE(g->pd_incomplete);
+}
+
+/*
  * pd_lock held. Returns 1 if the domain was switched on (GPU state lost),
- * 0 if it was already on, negative on failure.
+ * 0 if it was already on after a complete transition, negative on failure.
+ * R1-S1/S2: after an incomplete transition the domain may read "on"; the
+ * whole approved on-sequence (cal_pd_control: ACPM G3D rail update, PMUCAL
+ * embedded_g3d_on, DTZPC restore) is then run again instead of the
+ * shortcut, under the same gates (and the caller's 5 s retry limit).
  */
 int xg_pd_on_locked(struct exynos9810_gpu *g, const char *why)
 {
@@ -119,7 +145,7 @@ int xg_pd_on_locked(struct exynos9810_gpu *g, const char *why)
 	int ret;
 
 	lockdep_assert_held(&g->pd_lock);
-	if (xg_pd_is_on(g, NULL, NULL))
+	if (!g->pd_incomplete && xg_pd_is_on(g, NULL, NULL))
 		return 0;
 	if (g->pd_mode == XG_PD_OFF)
 		return -EPERM;
@@ -149,9 +175,12 @@ int xg_pd_on_locked(struct exynos9810_gpu *g, const char *why)
 	    !(s.mux & XG_CMU_G3D_MUX_USER_SEL)) {
 		g->nr_pd_errors++;
 		g->pd_failed = true;
+		/* R1-S1: kept until a complete transition, whatever "on" reads */
+		WRITE_ONCE(g->pd_incomplete, true);
 		xg_pd_log(g, true, "on", why, ret, ktime_us_delta(ktime_get(), t), &s);
 		return ret ? ret : -EIO;
 	}
+	WRITE_ONCE(g->pd_incomplete, false);
 	g->pd_state_lost = true;
 	xg_pd_log(g, false, "on", why, 0, ktime_us_delta(ktime_get(), t), &s);
 	return 1;
@@ -242,7 +271,8 @@ int xg_pd_power_on(struct exynos9810_gpu *g)
 	mutex_lock(&g->pd_lock);
 	xg_dvfs_power_on(g);	/* gpu_on = true: the off work backs off */
 	if (g->pd_dead && time_before(jiffies, g->pd_retry_at)) {
-		ret = xg_pd_is_on(g, NULL, NULL) ? 0 : -EIO;
+		/* R1-S1: still failed until a new attempt; "on" proves nothing */
+		ret = -EIO;
 	} else {
 		ret = xg_pd_on_locked(g, "kbase power on");
 		if (ret < 0)	/* one retry */

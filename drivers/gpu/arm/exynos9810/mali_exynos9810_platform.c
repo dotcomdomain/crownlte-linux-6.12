@@ -231,17 +231,22 @@ struct kbase_platform_funcs_conf exynos9810_gpu_platform_funcs = {
 static int xg_power_on(struct kbase_device *kbdev)
 {
 	struct exynos9810_gpu *g = kbdev->platform_context;
-	int lost = 0;
+	int lost = 0, pd = 0;
 
 	if (!g)
 		return 0;
 	g->nr_power_on++;
-	if (g->pd_mode != XG_PD_OFF)
-		lost = xg_pd_power_on(g) > 0;	/* < 0: fenced below */
-	else
+	if (g->pd_mode != XG_PD_OFF) {
+		pd = xg_pd_power_on(g);
+		lost = pd > 0;
+	} else {
 		xg_dvfs_power_on(g);
-	/* gpu-pm-1: resume bookkeeping and the register fence */
-	if (xg_pm_power_on_done(g))
+	}
+	/*
+	 * gpu-pm-1: resume bookkeeping and the register fence; a failed
+	 * power-on (pd < 0) is fenced even if the domain reads on (R1-S1).
+	 */
+	if (xg_pm_power_on_done(g, pd))
 		lost = 1;
 	/* no reset attempt against a fenced GPU (it would only time out) */
 	return g->fenced ? 0 : lost;

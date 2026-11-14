@@ -126,8 +126,15 @@ struct exynos9810_gpu {
 	unsigned long nr_pd_on;
 	unsigned long nr_pd_off;
 	unsigned long nr_pd_errors;
-	/* gpu-pm-1: power-on failures (pd_lock) */
-	bool pd_dead;			/* the last power-on left the domain off */
+	/* gpu-pm-1: power-on failures (written under pd_lock) */
+	bool pd_dead;			/* the last power-on attempt failed */
+	/*
+	 * R1-S1/S2: a power-on transition failed part-way (e.g. the DTZPC
+	 * restore after the domain and its clock were already on). "Domain
+	 * on" is then not "usable": no register access, and the next attempt
+	 * reruns the whole approved on-sequence instead of short-cutting.
+	 */
+	bool pd_incomplete;
 	unsigned long pd_retry_at;	/* jiffies: no new attempt before */
 
 	/*
@@ -177,6 +184,8 @@ int xg_pd_on_locked(struct exynos9810_gpu *g, const char *why);
 int xg_pd_off_locked(struct exynos9810_gpu *g, const char *why);
 bool xg_pd_may_power_off(struct exynos9810_gpu *g);
 int xg_pd_power_on(struct exynos9810_gpu *g);
+bool xg_pd_usable(struct exynos9810_gpu *g, u32 *cfg, u32 *st, u32 *pwr,
+		  u32 *mux);
 void xg_pd_power_off(struct exynos9810_gpu *g);
 const char *xg_pd_suspend(struct exynos9810_gpu *g);
 
@@ -185,7 +194,7 @@ void xg_dvfs_resume(struct exynos9810_gpu *g);
 bool xg_dvfs_metrics_parked(struct exynos9810_gpu *g);
 
 void xg_power_suspend(struct kbase_device *kbdev);
-int xg_pm_power_on_done(struct exynos9810_gpu *g);
+int xg_pm_power_on_done(struct exynos9810_gpu *g, int pd_ret);
 int xg_pm_init(struct exynos9810_gpu *g);
 void xg_pm_term(struct exynos9810_gpu *g);
 extern struct kobj_attribute xg_attr_gpu_pm;
