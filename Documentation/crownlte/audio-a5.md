@@ -6,8 +6,9 @@ Design: gekko `roadmap/audio-design.md` sections 1.5, 3.2, 3.3 (R5, R6),
 headset). **Build only; not run on the phone.** Sol R1 on 6fbd208ca:
 CHANGES (8 items), fixed in fix round 1; Sol R2 on 7a055f737: 6 resolved,
 4 left, fixed in fix round 2; Sol R3 on e2c890074: 4 resolved, 3 left,
-fixed in fix round 3 (section 15), not re-reviewed yet.
-**Current pack: `rom-ram/pack-romram-audio-a5-r3`** (section 12).
+fixed in fix round 3; Sol R4 on a8762f33c: 4 resolved, 1 nit left, fixed in
+fix round 4 (section 15), not re-reviewed yet.
+**Current pack: `rom-ram/pack-romram-audio-a5-r4`** (section 12).
 
 Owner decisions kept (G1-G5 "Yes to all", 2026-11-14, with the design's
 rule): the MAX98512 amps stay **unbound and untouched** until A6 (G3/G4
@@ -497,3 +498,9 @@ speaker calibration); do not publish.
 | R3-S1 only the 16-bit regmap was quarantined | `star-a5.c` `a5_quarantine_codec()`, called by `a5_fail_closed()` before the A3 power cut: madera host IRQ off (nosync), 16-bit and 32-bit regmaps cache-only, wm_adsp boot work cancelled; async-path audit in section 6 |
 | R3-S2 compressed opens not guarded | `star-a5.c` `a5_link_compr_ops` (startup, set_params -> `a5_blocked()`) on every link (RDMA5 compress FE and the trace link included) |
 | R3-S3 registration state survived component removal | `abox-a5.c` `a5_cmpnt_remove()`: after clearing cmpnt and draining the work, every `.added`, every `.complete` and `nctl_registered` reset (names kept) |
+
+### Fix round 4 (Sol R4 on a8762f33c: R2-S1, R2-S4, R3-S1, R3-S3 resolved; 1 nit left)
+
+| Item | Change |
+|---|---|
+| R4-S1 RDMA5 compressed opens bypassed the block accounting (the component .open runs before the link compr_ops) | `abox-a5.c` `a5_compr_open()` calls the new `crownlte_a5_card_blocked()` (`star-a5.c`, exported, = `a5_blocked()` for the Star-Madera card) first, then refuses the unported offload |
