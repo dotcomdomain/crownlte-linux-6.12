@@ -485,7 +485,8 @@ struct abox_a2 {
 	atomic_t sink_busy;		/* consecutive faults not resolved yet */
 	u32 sink_iova[A2_SINK_LOG];
 	bool mmu_hold;			/* SysMMU left blocked: DSP access stalled */
-	atomic_t irq_mask;		/* ABOX IRQ masked by the fault logic: A2_IRQ_* */
+	int irq_mask;			/* ABOX IRQ masked by the fault logic: A2_IRQ_*, under irq_lock */
+	spinlock_t irq_lock;		/* irq_mask + its disable/enable + sink_busy clear */
 	u32 hold_iova;
 	int hold_err;
 
@@ -511,35 +512,68 @@ static void a2_dump_gpr(struct abox_a2 *a, const char *why)
 }
 
 /*
- * ABOX GIC interrupt masking by the SysMMU fault logic (Sol R1 A2b H1).
+ * ABOX GIC interrupt masking by the SysMMU fault logic (Sol R1 A2b H1, R2).
  * While a DSP access may be stalled in the SysMMU, the CPU must not touch
  * the ABOX GIC or SRAM, so a2_irq() must not run its MMIO. The IRQ is
  * masked with disable_irq_nosync() (never waits for a handler that may be
  * stuck): A2_IRQ_RESOLVE until the pending fault is backed by the sink
- * (then unmasked again), A2_IRQ_HOLD for the rest of the boot. Only the
- * 0 -> masked transition disables and only RESOLVE -> 0 enables, so the
- * disable depth stays balanced; HOLD is never left.
+ * (then unmasked again), A2_IRQ_HOLD for the rest of the boot.
+ * irq_lock serializes every state change with its disable/enable call and
+ * with the clear of sink_busy (R2 M1: no unbalanced enable, no lost
+ * disable), and RESOLVE is only entered after re-checking under that lock
+ * that a fault is still unresolved (R2 M2: a fault resolved just before
+ * cannot leave the IRQ masked forever). HOLD is never left.
  */
 #define A2_IRQ_OPEN	0
 #define A2_IRQ_RESOLVE	1
 #define A2_IRQ_HOLD	2
 
-static void a2_irq_mask(struct abox_a2 *a, int level)
+/* true if the IRQ is masked at @level or higher on return */
+static bool a2_irq_mask(struct abox_a2 *a, int level)
 {
-	int old = atomic_read(&a->irq_mask);
+	unsigned long flags;
+	bool masked = true;
 
-	do {
-		if (old >= level)
-			return;
-	} while (!atomic_try_cmpxchg(&a->irq_mask, &old, level));
-	if (old == A2_IRQ_OPEN)
+	spin_lock_irqsave(&a->irq_lock, flags);
+	if (a->irq_mask >= level)
+		goto out;
+	if (level == A2_IRQ_RESOLVE && !READ_ONCE(a->mmu_hold) &&
+	    !atomic_read(&a->sink_busy)) {
+		masked = false;		/* resolved meanwhile: nothing to mask */
+		goto out;
+	}
+	if (a->irq_mask == A2_IRQ_OPEN && a->irq > 0)	/* not yet requested at probe */
 		disable_irq_nosync(a->irq);
+	a->irq_mask = level;
+out:
+	spin_unlock_irqrestore(&a->irq_lock, flags);
+	return masked;
 }
 
-static void a2_irq_unmask_resolved(struct abox_a2 *a)
+/* the pending fault is backed by the sink: clear it and unmask a RESOLVE */
+static void a2_fault_resolved(struct abox_a2 *a)
 {
-	if (atomic_cmpxchg(&a->irq_mask, A2_IRQ_RESOLVE, A2_IRQ_OPEN) == A2_IRQ_RESOLVE)
-		enable_irq(a->irq);
+	unsigned long flags;
+
+	spin_lock_irqsave(&a->irq_lock, flags);
+	atomic_set(&a->sink_busy, 0);
+	if (a->irq_mask == A2_IRQ_RESOLVE) {
+		a->irq_mask = A2_IRQ_OPEN;
+		if (a->irq > 0)
+			enable_irq(a->irq);
+	}
+	spin_unlock_irqrestore(&a->irq_lock, flags);
+}
+
+static int a2_irq_mask_level(struct abox_a2 *a)
+{
+	unsigned long flags;
+	int level;
+
+	spin_lock_irqsave(&a->irq_lock, flags);
+	level = a->irq_mask;
+	spin_unlock_irqrestore(&a->irq_lock, flags);
+	return level;
 }
 
 /*
@@ -582,8 +616,7 @@ static int a2_iommu_fault(struct iommu_domain *domain, struct device *dev,
 
 	ret = exynos_iommu_map_fault_sink(domain, iova, page_to_phys(a->sink));
 	if (!ret) {
-		atomic_set(&a->sink_busy, 0);
-		a2_irq_unmask_resolved(a);
+		a2_fault_resolved(a);
 		s = atomic_inc_return(&a->sinks);
 		if (s <= A2_SINK_LOG) {
 			a->sink_iova[s - 1] = iova;
@@ -669,8 +702,9 @@ static irqreturn_t a2_irq(int irq, void *data)
 	for (loops = 0; loops < 64; loops++) {
 		/* no ABOX MMIO while a DSP access may be stalled (Sol R1 A2b H1) */
 		if (a2_bus_suspect(a)) {
-			a2_irq_mask(a, READ_ONCE(a->mmu_hold) ? A2_IRQ_HOLD : A2_IRQ_RESOLVE);
-			return IRQ_HANDLED;
+			if (a2_irq_mask(a, READ_ONCE(a->mmu_hold) ? A2_IRQ_HOLD : A2_IRQ_RESOLVE))
+				return IRQ_HANDLED;
+			continue;	/* resolved meanwhile: check again */
 		}
 		iar = readl(a->gicc + GIC_CPU_INTACK);
 		nr = iar & GICC_IAR_INT_ID_MASK;
@@ -1018,7 +1052,7 @@ static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
 	reinit_completion(&a->boot_done);
 	WRITE_ONCE(a->version, 0);
 
-	if (a2_bus_suspect(a) || atomic_read(&a->irq_mask) == A2_IRQ_HOLD) {
+	if (a2_bus_suspect(a) || a2_irq_mask_level(a) == A2_IRQ_HOLD) {
 		pr_err(A2 "boot %d: not started: SysMMU fault state\n", n);
 		return -EIO;
 	}
@@ -1242,7 +1276,7 @@ static void a2_work_fn(struct work_struct *w)
 	}
 
 	if (a->irq_enabled) {
-		if (a2_bus_suspect(a) || atomic_read(&a->irq_mask) != A2_IRQ_OPEN) {
+		if (a2_bus_suspect(a) || a2_irq_mask_level(a) != A2_IRQ_OPEN) {
 			/*
 			 * A handler may be stuck behind a stalled access: no
 			 * synchronize (disable_irq() would wait for it forever).
@@ -1635,6 +1669,7 @@ static int a2_abox_probe(struct platform_device *pdev)
 	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
 	if (!a)
 		return -ENOMEM;
+	spin_lock_init(&a->irq_lock);
 	a->dev = dev;
 	platform_set_drvdata(pdev, a);
 	init_completion(&a->boot_done);
