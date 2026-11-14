@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM audio stage A3 (codec probe, owner gate G1), as path overlays
+ * on the flat v23a DTS. Needs exynos9810-crownlte-romram-audio-a2.dtsi
+ * (the A2 gate: watchdog deadline, label abox_a2).
+ *
+ * Values from the 4.9 crownlte DT (exynos9810-crownlte_eur_open_26.dts):
+ * spi@10470000 + cs47l93@0 (lines 7475-7640), usi@1041100c (5400),
+ * spi2-bus / spi2-cs (1979-1995), codec-reset (2319), LDO33/LDO34
+ * (9096-9115), aliases spi2 (4578).
+ *
+ *  - S2MPS18: samsung,codec-rail-update seals the LDO34 exact-rail entry
+ *    into the ACPM write policy (acpm_mfd.h: update(0x6b, 0xc0/0x00, mask
+ *    0xc0), vsel 0x28 and LDO33 0xec checked, read back, <= 2 on per boot).
+ *  - /codec-avdd-1p8: LDO33 "vdd_pmic_codec_1p8" as a fixed, always-on
+ *    stand-in (SBoot leaves it on: A1 read 0xec). No GPIO, no write.
+ *  - /codec-dcvdd: LDO34 "vdd_codec_1p2", the only regulator here that
+ *    switches (exynos9810-audio-a3.c). Enable ramp 5 ms as 4.9.
+ *  - USI01 (SW_CONF 0x1041100c) in SPI mode, spi@10470000 with the 4.9
+ *    pins: SCK/MOSI/MISO gpp0-6/5/4 func 2; the chip select gpp0-7 as a
+ *    GPIO (4.9 spi2-cs group, func 1, pull-up), held for the whole message
+ *    (4.9 used the hardware nSS in manual mode; mainline spi-s3c64xx has
+ *    only auto nSS for this port type). Feedback delay 1, 25 MHz, mode 0,
+ *    PIO (no dmas), as 4.9.
+ *  - codec@0 "cirrus,cs47l93" for the mainline madera MFD core: supplies,
+ *    reset gpg1-0 (4.9 flags 0: line low = reset), nothing else. No
+ *    interrupts (no madera IRQ chip and no host IRQ in A3; the madera-irq
+ *    child fails with "Invalid IRQ: 0"), no pinctrl and no cirrus,* pdata
+ *    (both only used by the codec/pinctrl children, not built or with no
+ *    mappings), no amp, no ASoC card.
+ *  - /audio-a3: the one-shot self-test at 115 s (after A2 at 60-95 s and
+ *    the int7 self-tests at 104-109 s).
+ *
+ * Writes at boot: SW_CONF = SPI and USI_CON reset cleared (exynos-usi),
+ * SPI controller init (spi-s3c64xx), the pin groups below, CS driven
+ * inactive (high), reset gpg1-0 driven low (already low: A1), then the
+ * madera probe (LDO34 on, reset high, BOOT_DONE ack, CS47L92/93 patch,
+ * CLOCK_32K_1) and its runtime suspend 100 ms later (LDO34 off).
+ * See Documentation/crownlte/audio-a3.md.
+ *
+ * Numeric clock ids are those of the in-tree DTB (legacy CMU, = 4.9):
+ * GATE_USI01 203 (0xcb), USI01 222 (0xde), 4.9 clocks = <26 203 26 222>.
+ */
+
+&{/aliases} {
+	spi2 = "/soc@0/usi@104700c0/spi@10470000";
+};
+
+&{/s2mps18-pmic} {
+	samsung,codec-rail-update;
+};
+
+&{/soc@0/pinctrl@10430000} {
+	codec_spi_bus: spi2-bus-pins {
+		samsung,pins = "gpp0-6", "gpp0-5", "gpp0-4";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+
+	codec_spi_cs: spi2-cs-pins {
+		samsung,pins = "gpp0-7";
+		samsung,pin-function = <1>;
+		samsung,pin-pud = <3>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+/ {
+	codec_avdd: codec-avdd-1p8 {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd_pmic_codec_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	codec_dcvdd: codec-dcvdd {
+		compatible = "samsung,exynos9810-codec-dcvdd";
+		regulator-name = "vdd_codec_1p2";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-enable-ramp-delay = <5000>;
+		samsung,abox-a2-guard = <&abox_a2>;
+		status = "okay";
+	};
+
+	audio-a3 {
+		compatible = "samsung,exynos9810-audio-a3";
+		samsung,codec = <&codec>;
+		samsung,abox-a2-guard = <&abox_a2>;
+		samsung,audio-a3-selftest-ms = <115000>;
+		status = "okay";
+	};
+};
+
+&{/soc@0} {
+	/* PERIC0 sysreg USI01 SW_CONF (4.9 usi@1041100c, reg <0 0x1041100c 4>) */
+	sysreg_usi01: syscon@1041100c {
+		compatible = "samsung,exynos9810-peric0-usi-sysreg", "syscon";
+		reg = <0x1041100c 0x04>;
+	};
+
+	usi@104700c0 {
+		compatible = "samsung,exynos9810-usi";
+		reg = <0x104700c0 0x20>;
+		clocks = <&{/clock-controller@15a80000} 0xcb &{/clock-controller@15a80000} 0xde>;
+		clock-names = "pclk", "ipclk";
+		samsung,sysreg = <&sysreg_usi01 0x0>;
+		samsung,mode = <2>;	/* USI_V2_SPI */
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		status = "okay";
+
+		spi@10470000 {
+			compatible = "samsung,exynos9810-spi", "samsung,exynos850-spi";
+			reg = <0x10470000 0xc0>;
+			interrupts = <0 400 4>;
+			clocks = <&{/clock-controller@15a80000} 0xcb &{/clock-controller@15a80000} 0xde>;
+			clock-names = "spi", "spi_busclk0";
+			pinctrl-names = "default";
+			pinctrl-0 = <&codec_spi_bus &codec_spi_cs>;
+			cs-gpios = <&{/soc@0/pinctrl@10430000/gpp0-gpio-bank} 7 1>;
+			num-cs = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			codec: codec@0 {
+				compatible = "cirrus,cs47l93";
+				reg = <0>;
+				spi-max-frequency = <25000000>;
+				AVDD-supply = <&codec_avdd>;
+				DBVDD1-supply = <&codec_avdd>;
+				CPVDD1-supply = <&codec_avdd>;
+				CPVDD2-supply = <&codec_dcvdd>;
+				DCVDD-supply = <&codec_dcvdd>;
+				reset-gpios = <&{/soc@0/pinctrl@10430000/gpg1-gpio-bank} 0 0>;
+
+				controller-data {
+					samsung,spi-feedback-delay = <1>;
+				};
+			};
+		};
+	};
+};

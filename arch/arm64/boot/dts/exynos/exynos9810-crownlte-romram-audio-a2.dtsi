@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM audio stage A2 (ABOX firmware boot test), as path overlays on
+ * the flat v23a DTS. Text-identical to the block that
+ * panel-bright-work/dtb/romram-audio-a2-gen.py appended to the BT-B1 DTS
+ * for the hardware-passed A2 DTB 18fb1b41 (A2c r2, pack eb17a003,
+ * 2026-11-14), except for this comment:
+ *
+ *   /abox-a2                  gate: CL0 watchdog deadline 700 s (the
+ *                             build-32 ramdisk reboots at 600 s), self-test
+ *                             at 60 s (Lineage up, ueventd serves
+ *                             /vendor/firmware), AUD clocks
+ *   /soc@0/sysmmu@17e00000    ABOX SysMMU, guarded by the gate
+ *   /soc@0/abox@17c50000      ABOX boot test, guarded, iommus = SysMMU
+ *
+ * Numeric clock ids are the in-tree dt-bindings (= 4.9): PLL_OUT_AUD 669
+ * (0x29d), GATE_ABOX_DUMMY 656 (0x290), DOUT_CLK_ABOX_AUDIF 662 (0x296),
+ * DOUT_CLK_ABOX_DMIC 664 (0x298), DOUT_CLK_ABOX_ACLK 661 (0x295).
+ * Interrupt type: 1 = edge rising (ABOX GIC), 4 = level high (SysMMU).
+ * See Documentation/crownlte/audio-a2.md, audio-a2b.md, audio-a2c.md.
+ */
+
+/ {
+	abox_a2: abox-a2 {
+		compatible = "samsung,exynos9810-abox-a2";
+		samsung,pmu-syscon = <&{/soc@0/system-controller@14060000}>;
+		clocks = <&{/clock-controller@15a80000} 0x29d &{/clock-controller@15a80000} 0x290 &{/clock-controller@15a80000} 0x296 &{/clock-controller@15a80000} 0x298 &{/clock-controller@15a80000} 0x295>;
+		clock-names = "pll", "cpu", "audif", "dmic", "bus";
+		samsung,abox-a2-deadline-ms = <700000>;
+		samsung,abox-a2-selftest-ms = <60000>;
+		status = "okay";
+	};
+};
+
+&{/soc@0} {
+	sysmmu_abox: sysmmu@17e00000 {
+		compatible = "samsung,exynos9810-sysmmu", "samsung,exynos-sysmmu";
+		reg = <0x17e00000 0x9000>;
+		interrupts = <0 79 4>;
+		samsung,qos = <15>;
+		samsung,pmu-syscon = <&{/soc@0/system-controller@14060000}>;
+		samsung,pd-status = <0x4004 0xf 0xf>;
+		samsung,abox-a2-guard = <&abox_a2>;
+		#iommu-cells = <0>;
+		status = "okay";
+	};
+
+	abox@17c50000 {
+		compatible = "samsung,exynos9810-abox-boot";
+		reg = <0x17c50000 0x10000>, <0x17c10000 0x10000>,
+		      <0x17d00000 0x31000>, <0x17cf1000 0x1000>,
+		      <0x17cf2000 0x1004>;
+		reg-names = "sfr", "sysreg", "sram", "gicd", "gicc";
+		interrupts = <0 76 1>;
+		iommus = <&sysmmu_abox>;
+		samsung,abox-a2-guard = <&abox_a2>;
+		samsung,ipc-tx-offset = <0x30000>;
+		samsung,ipc-rx-offset = <0x30300>;
+		samsung,ipc-tx-ack-offset = <0x302fc>;
+		samsung,ipc-rx-ack-offset = <0x305fc>;
+		samsung,ext-firmware-names = "dsm.bin", "AP_AUDIO_SLSI.bin",
+			"APBargeIn_AUDIO_SLSI.bin", "SoundBoosterParam.bin",
+			"APDV_AUDIO_SLSI.bin", "APBiBF_AUDIO_SLSI.bin", "dsm_tune.bin";
+		samsung,ext-firmware-offsets = <0x502000 0x7e0000 0x7dc000 0x4fc000
+						0x4d0000 0x7df000 0x601000>;
+		samsung,abox-a2-boots = <2>;
+		samsung,abox-a2-run-ms = <1000>;
+		status = "okay";
+	};
+};
