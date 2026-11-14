@@ -3,7 +3,8 @@
 Design: gekko `roadmap/audio-design.md` section 5 "A4" (A4a), 1.2, 4.1
 "Codec", 4.3, 4.4 G2. Branch `crownlte-audio-a4` from `crownlte-audio-a3`
 b8baaf18d (A3 PASS on hardware 2026-11-14, pack 271a2edb; A2 PASS in the
-same boot). Build only; not run on the phone; not reviewed yet.
+same boot). Build only; not run on the phone; not reviewed yet (Sol
+review pending). The hardware run needs the owner (headset).
 
 Owner decision 2026-11-14 ("Yes to all"): **G2 approved**: the first
 audible output is a codec tone into a **headset held away from the ears**,
@@ -23,12 +24,12 @@ the same boot.
 
 | Commit | Content |
 |---|---|
-| COMMIT_A3X | `exynos9810-audio-a3.c` + new `include/soc/samsung/exynos9810-audio-a3.h`: A3 exports its enable-register table, `exynos9810_audio_a3_passed()`, `exynos9810_audio_a3_codec_force_off()`, `exynos9810_audio_a3_end_trial()` (A3 behaviour unchanged) |
-| COMMIT_BUDGET | `acpm_mfd.h`: LDO34 "on" limit 4 -> 7 (section 4) |
-| COMMIT_DRV | `drivers/soc/samsung/exynos9810-audio-a4a.c`, Kconfig `EXYNOS9810_AUDIO_A4A`, Makefile |
-| COMMIT_DT | `exynos9810-crownlte-romram-audio-a4.dtsi`, `exynos9810-crownlte-romram-v23a-int7-audio-a4.dts` |
-| COMMIT_CFG | `arch/arm64/configs/crownlte-audio-a4.config` (= A3 config + `CONFIG_EXYNOS9810_AUDIO_A4A=y`) |
-| COMMIT_DOC | this file |
+| 5794aaec4 | `exynos9810-audio-a3.c` + new `include/soc/samsung/exynos9810-audio-a3.h`: A3 exports its enable-register table, `exynos9810_audio_a3_passed()`, `exynos9810_audio_a3_codec_force_off()`, `exynos9810_audio_a3_end_trial()` (A3 behaviour unchanged) |
+| 4fcfe802d | `acpm_mfd.h`: LDO34 "on" limit 4 -> 7 (section 4) |
+| ca144e2ee | `drivers/soc/samsung/exynos9810-audio-a4a.c`, Kconfig `EXYNOS9810_AUDIO_A4A`, Makefile |
+| f12acd7a8 | `exynos9810-crownlte-romram-audio-a4.dtsi`, `exynos9810-crownlte-romram-v23a-int7-audio-a4.dts` |
+| 33fdb9df0 | `arch/arm64/configs/crownlte-audio-a4.config` (= A3 config + `CONFIG_EXYNOS9810_AUDIO_A4A=y`) |
+| e1e3fc0d3 + the fill-in commit after it | this file |
 
 No mainline code changes (madera core, regulator, SPI, ASoC untouched).
 
@@ -387,7 +388,35 @@ DONE/reboot at 600 s; then the pmsg tail, restore RECOVERY `8763860c`.
 
 ## 12. Build and artifacts
 
-BUILD_SECTION
+Build: `make O=/mnt/ssd/a4/out ARCH=arm64 LLVM=-18 -j3 Image` with
+`crownlte-audio-a4.config` (worktree `/mnt/ssd/a4/src`). Full build: 73
+warnings, all in `bcmdhd_101_16` (the int7/A3 set); the A4a delta added 0.
+W=1 clean (0 warnings) for every new or changed C file:
+`exynos9810-audio-a4a.c`, `exynos9810-audio-a3.c`, `acpm/acpm_mfd.c`. A
+second `make Image` on the committed tree rebuilt nothing. DTB:
+`KSRC=/mnt/ssd/a4/src KO=/mnt/ssd/a4/out rom-ram/src/build-dtb.sh <dts>
+<dtb>`; the same command rebuilds the A3 DTB 2cde5160 byte for byte; the
+semantic diff A3 -> A4 is only the model string and `/audio-a4a`
+(`/mnt/ssd/a4/dtb/a3-to-a4.semantic.diff`). C2 properties absent,
+`c2-quarantine@ff607000` reserved no-map, memory-region kept.
+
+| Item | sha256 |
+|---|---|
+| `/mnt/ssd/a4/ko-audio-a4/arch/arm64/boot/Image` (33fdb9df0) | ce60d467b44c4a94c4f66c37b384acaafee58d684695062c0cdf923beaec8e91 |
+| `exynos9810-crownlte-romram-v23a-int7-audio-a4.dtb` | ad7c347bb08a8d250f77b507c52cddad745f673484935610a49e31b2df93b475 |
+| `arch/arm64/configs/crownlte-audio-a4.config` (= `.config`) | f3bc700eb9fb6f593208fd3418211d747b4377ee04f7684535f369a6262176eb |
+| `rom-ram/pack-romram-audio-a4/recovery.img` (68149248 bytes) | d2b121386b210aaa042b0a42e9e1ab3a42851fe36132e4730def2172d245d9c1 |
+
+Pack: `rom-ram/src/pack-rom-ram.py rom-ram/pack-romram-audio-a4 ad7c347b...`
+with `KO=/mnt/ssd/a4/ko-audio-a4`,
+`DTB_NAME=exynos9810-crownlte-romram-v23a-int7-audio-a4.dtb`,
+`SHIM=bbea9590b`, `RAMDISK=rom-ram/build-32/diagnostic-initramfs.cpio.gz`
+(82771399), loader 1538d55c, parent RECOVERY a8198be0, restore RECOVERY
+8763860c (script `/mnt/ssd/a4/scripts/pack-a4.sh`, the env of
+`pack-romram-audio-a3-r4`). The image holds the device MAC addresses
+(ramdisk EFS_RO_DIR): mode 0600, never publish. No ABOX firmware inside.
+PC copy: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a4\`
+(recovery.img, manifest.json, PROVENANCE.txt; sha256 verified).
 
 ## 13. Risks
 
