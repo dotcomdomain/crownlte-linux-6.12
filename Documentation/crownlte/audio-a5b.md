@@ -312,4 +312,27 @@ review; left as the next step.
 
 ## 11. Build and artifacts
 
-(see the artifacts commit)
+Commits on f4de96c89: a9b5d682f (extcon-madera port, madera core fields,
+madera_in_ev), 7911ba138 (ASoC A5b: A2 `started`, ABOX cache/replay,
+card), 1a6f56a72 (DTB + config), a6e76827f (this document), then this
+artifacts update (documentation only).
+
+Build: `make O=/mnt/ssd/a5b/out ARCH=arm64 LLVM=-18 -j3 Image dtbs`: OK,
+no warning outside the vendor bcmdhd driver (as A5); W=1 on every changed
+file (`drivers/extcon/extcon-madera.o`, `sound/soc/samsung/crownlte/`,
+`sound/soc/codecs/madera.o`, `drivers/soc/samsung/exynos9810-abox-a2.o`):
+0 warnings. A second `make Image` rebuilds nothing.
+
+| Artifact | sha256 |
+|---|---|
+| Image | 96180c07de6238867777ba58f4dc9ac6fb6ae5e77b2ab4265484830a816fa9a4 |
+| exynos9810-crownlte-romram-v23a-int7-audio-a5b.dtb | f8d01a18ebc19b7e269af58a1f797d775c8e4977c76121621527d144cc785357 |
+| crownlte-audio-a5b.config | 1b66039824e74cf19048e5535bce03d5596be4fcb3431e5c28ab673153e8778f |
+| ramdisk build-37 (unchanged) | 8c6bdaee810fbecc7455479e31ec96f6fba98970e4b1e9c9fc87f094f80b09a3 |
+| `rom-ram/pack-romram-audio-a5b/recovery.img` (68149248 bytes, 0600) | b389f187278be2acca091d4d351e8208e958a7edc8ee9f6b9fd7b7bd809ed348 |
+
+DTB semantic diff against A5: `/mnt/ssd/a5b/dtb/a5-to-a5b.semantic.diff`
+(model string, the three self-test times, gpsw, accdet, micvdd; nothing
+else). Copied with PROVENANCE.txt and manifest.json to the PC trial folder
+`audio-a5b`, sha256 verified there. The recovery.img holds device data:
+never publish.
