@@ -31,7 +31,7 @@ struct crownlte_loglimit {
 	const char *name;
 	unsigned int first;
 	atomic_t events;
-	atomic64_t next_summary_ns;	/* boottime; 0: the next quiet event prints */
+	atomic64_t next_summary_ns;	/* monotonic, excludes suspended time; 0: the next quiet event prints */
 };
 
 #define CROWNLTE_LOGLIMIT_INIT(_name, _first)				\
