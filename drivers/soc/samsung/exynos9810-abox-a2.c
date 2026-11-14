@@ -862,7 +862,7 @@ struct abox_a2 {
 	unsigned int pm_test_fails0, pm_test_dirty0, pm_test_sys0;
 	int pm_test_ipcf0, pm_test_client;
 	bool pm_test_off;
-	unsigned int pm_sys_suspends;	/* .suspend calls by the PM core (real system suspends) */
+	unsigned int pm_sys_suspends;	/* real system suspends past the commit point (r4) */
 	ktime_t pm_t0;		/* start of the current cycle */
 	spinlock_t pm_lock;	/* the counters below, read by sysfs */
 	struct {
@@ -3096,7 +3096,8 @@ static void a2_irq_off(struct abox_a2 *a)
 	a->irq_enabled = false;
 }
 
-static int a2_pm_suspend(struct device *dev)
+/* @sys: called by the PM core (a real system suspend), not by the PM trial */
+static int a2_pm_suspend(struct device *dev, bool sys)
 {
 	struct abox_a2 *a = dev_get_drvdata(dev);
 	struct abox_svc_client *c;
@@ -3124,6 +3125,13 @@ static int a2_pm_suspend(struct device *dev)
 		}
 	}
 	a2_pm_count(a, &a->pm.suspends, NULL);
+	/*
+	 * int10 r4 (Sol R4-S1): the commit point. A real suspend is counted
+	 * for the PM trial only here, after every refusal above, so a refused
+	 * one never invalidates the trial; one that fails later still counts.
+	 */
+	if (sys)
+		WRITE_ONCE(a->pm_sys_suspends, a->pm_sys_suspends + 1);
 
 	/* no svc call in flight from here on, every later one refused */
 	mutex_lock(&a->svc_mutex);
@@ -3315,7 +3323,7 @@ static void a2_resume_work_fn(struct work_struct *w)
  * system suspend, normally well under a second), WAIT_BOOT (the resume
  * boot, A2_PM_TEST_BOOT_MS), WAIT_READY (the client, A2_PM_TEST_READY_MS).
  * Between two invocations the item is only a timer, which does not hold
- * the freezer. A real system suspend in between (pm_sys_suspends moved:
+ * the freezer. A real system suspend in between (pm_sys_suspends moved, r4: at its commit point:
  * the PM core ran the ABOX .suspend) changes the state the trial measures:
  * the trial ends as "INVALID ... real suspend intervened", neither PASS
  * nor FAIL. A real suspend that the ABOX refused or never reached changes
@@ -3379,7 +3387,7 @@ static int a2_pm_test_cycle(struct abox_a2 *a)
 		pr_warn("audio selftest PM: %s\n", a->pm_test_result);
 		return ret;
 	}
-	ret = a2_pm_suspend(a->dev);
+	ret = a2_pm_suspend(a->dev, false);
 	if (ret) {
 		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
 			 "FAIL suspend (%d): %s", ret, a->pm_last);
@@ -3585,13 +3593,10 @@ static void a2_abox_shutdown(struct platform_device *pdev)
 			 st);
 }
 
-/* int10 r3: the PM core's .suspend (a real system suspend), counted for the trial */
+/* int10 r3/r4: the PM core's .suspend (a real system suspend), counted at its commit */
 static int a2_pm_sys_suspend(struct device *dev)
 {
-	struct abox_a2 *a = dev_get_drvdata(dev);
-
-	WRITE_ONCE(a->pm_sys_suspends, a->pm_sys_suspends + 1);
-	return a2_pm_suspend(dev);
+	return a2_pm_suspend(dev, true);
 }
 
 static const struct dev_pm_ops a2_abox_pm = {

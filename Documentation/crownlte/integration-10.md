@@ -668,7 +668,10 @@ state in `struct abox_a2`, `:860`) whose invocations are all short and re-armed
 Between invocations the item is a timer only; a timer that expires while the workqueue is frozen
 queues the item as inactive, which the freezer does not wait for. A real system suspend in
 between is seen by a counter that only the PM core's `.suspend` entry bumps
-(`a2_pm_sys_suspend()`, `:3589`; the trial calls the inner functions): the next invocation ends
+(`a2_pm_sys_suspend()`, `:3589`; the trial calls the inner functions; r4, Sol R4-S1: bumped at
+the commit point of `a2_pm_suspend()`, after every refusal check, so a suspend refused at
+`.suspend` (e.g. a SysMMU fault after `.prepare`) does not invalidate the trial, and one that
+commits and fails later still does): the next invocation ends
 the trial with `INVALID trial invalidated: real suspend intervened (...)` and no verdict
 (`a2_pm_test_invalidated()`, `:3343`). A suspend that the ABOX refused at `.prepare` (e.g. the
 resume boot still busy) or never reached changes nothing and does not invalidate it. Reports:
