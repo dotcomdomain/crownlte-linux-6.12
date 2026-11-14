@@ -86,6 +86,8 @@ static_assert(A5_MIX_VOL_CAP <= 0x40, "HPOUT2 mixer input cap above 0 dB");
 #define A5_MCLK1_RATE		26000000
 
 #define A5_NUM_LINKS		25
+
+static struct platform_driver star_a5_driver;
 #define A5_POLL_MS		500
 #define A5_GIVE_UP_MS		600000
 
@@ -784,6 +786,19 @@ static const struct snd_soc_compr_ops a5_link_compr_ops = {
 	.startup = a5_compr_startup,
 	.set_params = a5_compr_set_params,
 };
+
+/*
+ * For abox-a5.c: soc_compr_open_fe() calls the component .open before the
+ * link compr_ops, so the RDMA5 offload open checks the block here (Sol R4
+ * A5 S1). Same accounting as every other refused open.
+ */
+int crownlte_a5_card_blocked(struct snd_soc_pcm_runtime *rtd, const char *op)
+{
+	if (!rtd || !rtd->card || rtd->card->dev->driver != &star_a5_driver.driver)
+		return 0;
+	return a5_blocked(snd_soc_card_get_drvdata(rtd->card), rtd, op);
+}
+EXPORT_SYMBOL_GPL(crownlte_a5_card_blocked);
 
 /*
  * Before every UAIF0 stream (prepare) and before each HPOUT2 output powers

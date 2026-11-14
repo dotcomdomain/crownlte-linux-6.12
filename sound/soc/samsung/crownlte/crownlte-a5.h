@@ -51,4 +51,10 @@ int crownlte_abox_a5_uaif_tristate(struct snd_soc_pcm_runtime *rtd, int tristate
 /* for the A5 self-test: firmware components and controls registered so far */
 unsigned int crownlte_abox_a5_fw_components(unsigned int *controls);
 
+/*
+ * star-a5.c: -EIO (logged once, counted in blocked_refusals) if the
+ * Star-Madera card of @rtd blocked audio for this boot, else 0.
+ */
+int crownlte_a5_card_blocked(struct snd_soc_pcm_runtime *rtd, const char *op);
+
 #endif /* __SND_SOC_CROWNLTE_A5_H */

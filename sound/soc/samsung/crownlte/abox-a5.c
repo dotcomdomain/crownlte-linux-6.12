@@ -1870,6 +1870,11 @@ static int a5_pcm_ack(struct snd_soc_component *c, struct snd_pcm_substream *ss)
 /* RDMA5: the 4.9 offload device exists (numbering), offload is not ported */
 static int a5_compr_open(struct snd_soc_component *c, struct snd_compr_stream *cs)
 {
+	/* the card's audio block first, so it is logged and counted (Sol R4 A5 S1) */
+	int ret = crownlte_a5_card_blocked(cs->private_data, "compressed open");
+
+	if (ret)
+		return ret;
 	dev_info_ratelimited(c->dev, A5 "compressed offload (RDMA5) not ported, refused\n");
 	return -ENODEV;
 }
