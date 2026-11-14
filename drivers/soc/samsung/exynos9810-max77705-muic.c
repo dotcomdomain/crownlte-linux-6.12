@@ -225,11 +225,19 @@ static void muic_poll(struct work_struct *work)
  *    device in dwc3 itself); host is given up after 3 unconfirmed attempts,
  *    device is re-requested until it is confirmed.
  *  - VBUS only as source, without a hold and without a protection latch.
- *  - Protection latches (overcurrent, lost boost, fault) are cleared only by
- *    a successfully read CCStat "no connection": not by a PR_Swap, not by a
- *    detach/re-attach seen through the latch, not by a communication loss.
+ *  - Protection latches (overcurrent, lost boost, fault), PD holds and a
+ *    given-up host are cleared only by a successfully read CCStat 0 "no
+ *    connection" (tc_disconnect()): not by the other non-USB CC states
+ *    (accessory, error, disabled, RFU: device mode and VBUS off, state kept),
+ *    not by a PR_Swap, not by a change-and-back seen through CCStatI, not by
+ *    a communication loss or its recovery.
+ *  - PD holds end only at that disconnect, at their deadline (timed: in any
+ *    state, also unreadable or unattached) or at a source edge (edge hold: CC
+ *    SINK -> SOURCE, or PR_Swap to source).
  *  - Three unreadable polls in a row: communication fallback = device mode
- *    and VBUS off, retried every poll; latches and the port state kept.
+ *    and VBUS off, retried every poll; latches, holds and the last CC state
+ *    kept, and the recovery compares against that state (no edge if
+ *    unchanged).
  *  - Every poll reconciles what is still pending: the role request, a
  *    failed boost off, the charger field restore.
  */
@@ -747,16 +755,32 @@ static void tc_safe_state(struct s9p_typec *t, const char *why)
 		tc_otg_off(t, why);
 }
 
-/* forget the connection; the protection latches are NOT touched here */
+/*
+ * Not attached (for the role and VBUS) without an observed disconnect: the
+ * last USB CC state (t->cc, t->pr_src), the PD holds, a given-up host and the
+ * protection latches are kept, so a return to SOURCE is not a source edge.
+ */
 static void tc_port_forget(struct s9p_typec *t)
 {
 	t->attached = false;
+	t->dfp = false;
+	t->refused_logged = false;
+}
+
+/* CCStat 0 "no connection", read successfully: the only full reset */
+static void tc_disconnect(struct s9p_typec *t)
+{
+	if (t->ovc || t->lost || t->fault)
+		dev_info(t->dev, "protection latches cleared by the disconnect\n");
+	if (t->hold != TC_HOLD_NONE)
+		dev_info(t->dev, "PD hold cancelled by the disconnect\n");
+	tc_port_forget(t);
 	t->cc = CCSTAT_NONE;
 	t->pr_src = false;
-	t->dfp = false;
-	t->host_failed = false;
 	t->hold = TC_HOLD_NONE;
-	t->refused_logged = false;
+	t->host_failed = false;
+	t->ovc = t->lost = t->fault = false;
+	t->mon_fails = 0;
 }
 
 static void tc_pd_message(struct s9p_typec *t)
@@ -768,11 +792,11 @@ static void tc_pd_message(struct s9p_typec *t)
 	case PDMSG_SWAPTOSNK:
 		dev_info(t->dev, "PR_Swap %02x: now sink\n", msg);
 		t->pr_src = false;
-		t->hold = TC_HOLD_NONE;
+		/* holds kept: a swap to sink is not a source edge */
 		break;
 	case PDMSG_SWAPTOSRC:
 		dev_info(t->dev, "PR_Swap %02x: now source\n", msg);
-		t->pr_src = true;		/* a source edge; latches kept */
+		t->pr_src = true;		/* a source edge: holds end, latches kept */
 		t->hold = TC_HOLD_NONE;
 		break;
 	case PDMSG_HARDRESET_RX:
@@ -800,7 +824,13 @@ static void tc_pd_message(struct s9p_typec *t)
 static unsigned int tc_poll_locked(struct s9p_typec *t)
 {
 	int cc0, pd1, ccint, pdint, cc;
-	bool now, want_vbus, role_ok;
+	bool now, want_vbus, role_ok, was_sink;
+
+	/* a timed hold ends at its deadline in every state */
+	if (t->hold == TC_HOLD_TIMED && time_after_eq(jiffies, t->hold_until)) {
+		t->hold = TC_HOLD_NONE;
+		dev_info(t->dev, "VBUS hold over\n");
+	}
 
 	/* status first, then the latches: see the header */
 	cc0 = muic_read(t->m, REG_CC_STATUS0);
@@ -824,23 +854,30 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 	}
 	t->fails = 0;
 	if (t->comm_lost) {
+		/*
+		 * Compared with the state before the loss: an unchanged CC
+		 * state is no edge; latches and holds kept.
+		 */
 		t->comm_lost = false;
-		/* the connection is re-learned from the status; latches kept */
-		tc_port_forget(t);
 		dev_info(t->dev, "MCU status readable again\n");
 	}
 
 	cc = cc0 & CCSTAT_MASK;
 	now = cc == CCSTAT_SINK || cc == CCSTAT_SOURCE;
 	if (!now) {
-		if (t->attached)
-			dev_info(t->dev, "detach (CC_STATUS0 %02x)\n", cc0);
-		if (t->ovc || t->lost || t->fault)
-			dev_info(t->dev, "protection latches cleared by the disconnect\n");
-		tc_port_forget(t);
-		t->ovc = t->lost = t->fault = false;
-		t->mon_fails = 0;
-		tc_safe_state(t, "detach");
+		if (cc == CCSTAT_NONE) {
+			if (t->attached)
+				dev_info(t->dev, "detach (CC_STATUS0 %02x)\n", cc0);
+			tc_disconnect(t);
+			tc_safe_state(t, "detach");
+		} else {
+			/* accessory, error, disabled, RFU: no USB, no reset */
+			if (t->attached)
+				dev_info(t->dev, "CC_STATUS0 %02x is not a USB attach: device mode, VBUS off; latches and holds kept\n",
+					 cc0);
+			tc_port_forget(t);
+			tc_safe_state(t, "not a USB attach");
+		}
 		goto next;
 	}
 	if (t->attached && (ccint & CCINT_CCSTATI) && cc == t->cc) {
@@ -850,9 +887,12 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 		tc_safe_state(t, "re-attach");
 	}
 	if (!t->attached || cc != t->cc) {
+		was_sink = t->cc == CCSTAT_SINK;	/* last USB state */
 		t->pr_src = cc == CCSTAT_SOURCE;
-		if (t->pr_src && t->hold == TC_HOLD_EDGE)
+		if (t->pr_src && was_sink && t->hold == TC_HOLD_EDGE) {
 			t->hold = TC_HOLD_NONE;		/* a source edge */
+			dev_info(t->dev, "source edge: Get_Vbus_turn_off hold over\n");
+		}
 		dev_info(t->dev, "%s: we are %s (CC_STATUS0 %02x), data role %s\n",
 			 t->attached ? "power role change" : "attach",
 			 t->pr_src ? "source" : "sink", cc0,
@@ -862,10 +902,6 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 	}
 	if (pdint & PDINT_PDMSGI)
 		tc_pd_message(t);
-	if (t->hold == TC_HOLD_TIMED && time_after_eq(jiffies, t->hold_until)) {
-		t->hold = TC_HOLD_NONE;
-		dev_info(t->dev, "VBUS hold over\n");
-	}
 
 	/* VBUS first (4.9: the cc interrupt before the data-role one) */
 	want_vbus = t->pr_src && t->hold == TC_HOLD_NONE &&
@@ -885,13 +921,14 @@ next:
 	tc_ws_update(t);	/* also after a detach or a fallback that ended a hold */
 	role_ok = tc_role_reconcile(t, !t->comm_lost && t->attached && t->dfp &&
 				    !t->host_failed ? USB_ROLE_HOST : USB_ROLE_DEVICE);
-	if (t->vbus_on || (t->attached && t->pr_src && !t->comm_lost)) {
-		if (t->hold == TC_HOLD_TIMED && time_before(jiffies, t->hold_until))
-			return clamp_t(unsigned int,
-				       jiffies_to_msecs(t->hold_until - jiffies),
-				       10, TC_POLL_SRC_MS);
+	/* a timed hold is ended on time in every state (wakeup source held) */
+	if (t->hold == TC_HOLD_TIMED)
+		return time_before(jiffies, t->hold_until) ?
+		       clamp_t(unsigned int,
+			       jiffies_to_msecs(t->hold_until - jiffies),
+			       10, TC_POLL_SRC_MS) : 10;
+	if (t->vbus_on || (t->attached && t->pr_src && !t->comm_lost))
 		return TC_POLL_SRC_MS;
-	}
 	if (t->fails || t->comm_lost || !role_ok || tc_otg_fields_pending(t))
 		return TC_POLL_RETRY_MS;
 	return 0;	/* idle: deferrable */
