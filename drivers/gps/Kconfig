@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0
+config CROWNLTE_GPS_BCM47531
+	bool "crownlte BCM47752 GPS_PWR_EN (nSTANDBY) control"
+	depends on OF && GPIOLIB && CROWNLTE_SEC_CLASS
+	help
+	  Galaxy Note9 (crownlte): drives the BCM47752 GNSS/sensor hub
+	  nSTANDBY pin (gpg0-2) to 0 at boot, as the 4.9 kernel, and offers
+	  /sys/class/sec/gps/GPS_PWR_EN/value for the vendor lhd (read-only
+	  unless the DT sets samsung,gps-pwr-en-user-write).
