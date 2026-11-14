@@ -20,12 +20,13 @@ static inline long long atomic64_cmpxchg(atomic64_t *v, long long o, long long n
 EOF
 cat > "$t/linux/ktime.h" <<'EOF'
 typedef long long s64;
-static inline long long ktime_get_boottime_ns(void) { return fake_now_ns; }
+static inline long long ktime_get_mono_fast_ns(void) { return fake_now_ns; }
 EOF
 cat > "$t/linux/printk.h" <<'EOF'
 #include <stdbool.h>
 #define pr_info(...) do { summaries++; snprintf(last_summary, sizeof(last_summary), __VA_ARGS__); } while (0)
 EOF
+: > "$t/linux/timekeeping.h"
 cat > "$t/linux/time64.h" <<'EOF'
 #define NSEC_PER_SEC 1000000000LL
 EOF

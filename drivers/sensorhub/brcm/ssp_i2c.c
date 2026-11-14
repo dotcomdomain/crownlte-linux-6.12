@@ -13,6 +13,7 @@
  *
  */
 #include "ssp.h"
+#include <soc/samsung/crownlte_loglimit.h>
 
 #define LIMIT_DELAY_CNT		200
 #define RECEIVEBUFFERSIZE	12
@@ -1080,6 +1081,9 @@ void set_gyro_cal_lib_enable(struct ssp_data *data, bool bEnable)
 }
 
 #if defined(CONFIG_SSP_MOTOR_CALLBACK)
+static struct crownlte_loglimit ssp_motor_send_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP motor state sends", 32);
+
 int send_motor_state(struct ssp_data *data)
 {
 	int iRet = 0;
@@ -1109,7 +1113,11 @@ int send_motor_state(struct ssp_data *data)
 				__func__, iRet);
 		return iRet;
 	}
-	pr_info("[SSP] %s - En : %u\n", __func__, state);
+	/* integration-9: one per vibration (the failure above always prints) */
+	if (crownlte_loglimit(&ssp_motor_send_ll))
+		pr_info("[SSP] %s - En : %u\n", __func__, state);
+	else
+		pr_debug("[SSP] %s - En : %u\n", __func__, state);
 	return state;
 }
 #endif

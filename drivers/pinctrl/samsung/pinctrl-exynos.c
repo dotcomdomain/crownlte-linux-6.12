@@ -30,6 +30,8 @@
 #include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/soc/samsung/exynos-regs-pmu.h>
 
+#include <soc/samsung/crownlte_loglimit.h>
+
 #include "pinctrl-samsung.h"
 #include "pinctrl-exynos.h"
 
@@ -745,6 +747,17 @@ static bool exynos9810_wake_owns(struct samsung_pinctrl_drv_data *d)
 	return w && w->d == d;
 }
 
+/*
+ * integration-9 (int8 loglimit rule): wake enables/disables come with every
+ * sleep (drivers' suspend/resume) and the PMU/filter lines once per sleep:
+ * the first 32 of each kind at info, then debug with an hourly count.
+ * Refusals and failed restores always print.
+ */
+static struct crownlte_loglimit e9810_wake_ll =
+	CROWNLTE_LOGLIMIT_INIT("exynos9810 EINT wake enable/disable", 32);
+static struct crownlte_loglimit e9810_sleep_ll =
+	CROWNLTE_LOGLIMIT_INIT("exynos9810 EINT wake/filter sleep lines", 32);
+
 static int exynos9810_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
 {
 	struct samsung_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
@@ -754,9 +767,14 @@ static int exynos9810_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
 	unsigned long flags;
 
 	if (!w || w->d != bank->drvdata) {
-		pr_info("wake %s for irq %u (%s-%lu): software only (no PMU EINT wake mask armed for this controller)\n",
-			on ? "enabled" : "disabled", irqd->irq, bank->name,
-			irqd->hwirq);
+		if (crownlte_loglimit(&e9810_wake_ll))
+			pr_info("wake %s for irq %u (%s-%lu): software only (no PMU EINT wake mask armed for this controller)\n",
+				on ? "enabled" : "disabled", irqd->irq, bank->name,
+				irqd->hwirq);
+		else
+			pr_debug("wake %s for irq %u (%s-%lu): software only\n",
+				 on ? "enabled" : "disabled", irqd->irq, bank->name,
+				 irqd->hwirq);
 		if (has_bit && !w)
 			exynos9810_soft_wake_mask =
 				e9810_wake_mask_set(exynos9810_soft_wake_mask,
@@ -778,9 +796,14 @@ static int exynos9810_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
 	w->mask = e9810_wake_mask_set(w->mask, shift, on);
 	raw_spin_unlock_irqrestore(&w->lock, flags);
 
-	pr_info("wake %s for irq %u (%s-%lu): PMU EINT wake mask bit %u\n",
-		on ? "enabled" : "disabled", irqd->irq, bank->name,
-		irqd->hwirq, shift);
+	if (crownlte_loglimit(&e9810_wake_ll))
+		pr_info("wake %s for irq %u (%s-%lu): PMU EINT wake mask bit %u\n",
+			on ? "enabled" : "disabled", irqd->irq, bank->name,
+			irqd->hwirq, shift);
+	else
+		pr_debug("wake %s for irq %u (%s-%lu): PMU EINT wake mask bit %u\n",
+			 on ? "enabled" : "disabled", irqd->irq, bank->name,
+			 irqd->hwirq, shift);
 	return 0;
 }
 
@@ -840,11 +863,15 @@ static bool exynos9810_flt_bank(struct samsung_pin_bank *bank)
 }
 
 /* one log line: FLTCON0/1 of every wakeup bank of @d */
+/* routine: a per-sleep call (in sleep / after resume), bounded as above */
 static void exynos9810_flt_log(struct samsung_pinctrl_drv_data *d,
-			       const char *when)
+			       const char *when, bool routine)
 {
 	char buf[160];
 	int i, n = 0;
+
+	if (routine && !crownlte_loglimit(&e9810_sleep_ll))
+		return;		/* nothing formatted (register reads skipped) */
 
 	for (i = 0; i < d->nr_banks && n < sizeof(buf); i++) {
 		struct samsung_pin_bank *bank = &d->pin_banks[i];
@@ -891,9 +918,10 @@ static void exynos9810_eint_wake_restore_owed(struct exynos9810_eint_wake *w,
 	if (!w->st.owned)
 		return;
 	ok = e9810_wake_restore(&w->io, &w->st);
-	pr_info("exynos9810 EINT wake: PMU %#x back to %#x %s%s\n",
-		E9810_EINT_WAKEUP_MASK, w->st.saved, when,
-		ok ? "" : ": did NOT read back, still owed (retried at the next resume)");
+	if (!ok || crownlte_loglimit(&e9810_sleep_ll))	/* a failure always */
+		pr_info("exynos9810 EINT wake: PMU %#x back to %#x %s%s\n",
+			E9810_EINT_WAKEUP_MASK, w->st.saved, when,
+			ok ? "" : ": did NOT read back, still owed (retried at the next resume)");
 }
 
 static int exynos9810_eint_wake_syscore_suspend(void)
@@ -919,9 +947,10 @@ static int exynos9810_eint_wake_syscore_suspend(void)
 				     "original value in place");
 		return ret;
 	}
-	pr_info("exynos9810 EINT wake: PMU %#x %#x -> %#x for the sleep (clear bits = wake-enabled EINTs)\n",
-		E9810_EINT_WAKEUP_MASK, w->st.saved, mask);
-	exynos9810_flt_log(w->d, "in sleep (0x80 = analog)");
+	if (crownlte_loglimit(&e9810_sleep_ll))
+		pr_info("exynos9810 EINT wake: PMU %#x %#x -> %#x for the sleep (clear bits = wake-enabled EINTs)\n",
+			E9810_EINT_WAKEUP_MASK, w->st.saved, mask);
+	exynos9810_flt_log(w->d, "in sleep (0x80 = analog)", true);
 	return 0;
 }
 
@@ -1048,12 +1077,12 @@ static __init void exynos9810_eint_wake_arm(struct exynos9810_eint_wake *w)
 		dev_err(d->dev, "exynos9810 EINT wake: pclk: not armed\n");
 		return;
 	}
-	exynos9810_flt_log(d, "at boot");
+	exynos9810_flt_log(d, "at boot", false);
 	for (i = 0; i < d->nr_banks; i++)
 		if (exynos9810_flt_bank(&d->pin_banks[i]))
 			exynos9810_eint_flt_set(&d->pin_banks[i],
 						E9810_FLTCON_DIGITAL);
-	exynos9810_flt_log(d, "now (0xc0 = digital, as 4.9)");
+	exynos9810_flt_log(d, "now (0xc0 = digital, as 4.9)", false);
 	clk_disable(d->pclk);
 
 	WRITE_ONCE(exynos9810_wake, w);
@@ -1086,7 +1115,7 @@ void exynos9810_pinctrl_resume(struct samsung_pin_bank *bank)
 	if (exynos9810_flt_bank(bank))
 		exynos9810_eint_flt_set(bank, E9810_FLTCON_DIGITAL);
 	if (bank == &d->pin_banks[d->nr_banks - 1]) {
-		exynos9810_flt_log(d, "after resume");
+		exynos9810_flt_log(d, "after resume", true);
 		/*
 		 * R1-S2: an aborted sleep whose restore failed gets no syscore
 		 * resume; retry what is still owed here

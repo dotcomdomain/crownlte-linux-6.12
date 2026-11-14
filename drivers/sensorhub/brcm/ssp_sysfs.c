@@ -23,6 +23,9 @@
 /* integration-8 r1: every HAL enable/batch call logs a 4.9 line; the first 64 at info */
 static struct crownlte_loglimit ssp_enable_ll =
 	CROWNLTE_LOGLIMIT_INIT("SSP sensor enable/batch calls", 64);
+/* integration-9: the S3 thermistor sysfs read; the first 32 at info */
+static struct crownlte_loglimit ssp_thermi_read_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP thermistor sysfs reads", 32);
 #define BATCH_IOCTL_MAGIC		0xFC
 
 struct batch_config {
@@ -615,7 +618,11 @@ static ssize_t show_thermistor_channel(struct ssp_data *data, int ch,
 		return -EIO;
 	}
 	buffer = thermistor_rawToTemperature(data, ch, buffer);
-	pr_info("[SSP]: %s %d -- %d\n", __func__, ch, (int)buffer / 10);
+	/* integration-9: one per sysfs read (the failure above always prints) */
+	if (crownlte_loglimit(&ssp_thermi_read_ll))
+		pr_info("[SSP]: %s %d -- %d\n", __func__, ch, (int)buffer / 10);
+	else
+		pr_debug("[SSP]: %s %d -- %d\n", __func__, ch, (int)buffer / 10);
 	return sprintf(buf, "%d\n", (int)buffer / 10);
 }
 

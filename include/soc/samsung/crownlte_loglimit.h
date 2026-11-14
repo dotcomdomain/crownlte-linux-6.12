@@ -10,13 +10,18 @@
  * one-line summary with the event count is printed at info, at most once
  * per hour and only while events keep coming. Failures, refusals, backoffs
  * and faults must not go through this helper: callers always log those.
- * Lock-free (atomics), callable from any context that may printk.
+ * Lock-free (atomics), callable from any context that may printk, including
+ * syscore suspend/resume with interrupts off (integration-9: the S3 EINT
+ * wake lines): the summary clock is ktime_get_mono_fast_ns(), which never
+ * warns while timekeeping is suspended. "Hourly" is then an hour of time
+ * awake (CLOCK_MONOTONIC), which is what a log flood needs.
  */
 #ifndef __CROWNLTE_LOGLIMIT_H
 #define __CROWNLTE_LOGLIMIT_H
 
 #include <linux/atomic.h>
 #include <linux/ktime.h>
+#include <linux/timekeeping.h>
 #include <linux/printk.h>
 #include <linux/time64.h>
 
@@ -44,7 +49,7 @@ static inline bool crownlte_loglimit(struct crownlte_loglimit *l)
 
 	if (n <= l->first)
 		return true;
-	now = ktime_get_boottime_ns();
+	now = ktime_get_mono_fast_ns();
 	next = atomic64_read(&l->next_summary_ns);
 	if (now >= next &&
 	    atomic64_cmpxchg(&l->next_summary_ns, next,

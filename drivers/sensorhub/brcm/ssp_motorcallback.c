@@ -22,6 +22,7 @@
 #include <linux/workqueue.h>
 #include <linux/ssp_motorcallback.h>
 #include "ssp.h"
+#include <soc/samsung/crownlte_loglimit.h>
 
 static DEFINE_SPINLOCK(ssp_motor_lock);
 static struct ssp_data *ssp_motor_data;	/* NULL: no hub to tell */
@@ -41,14 +42,22 @@ void setSensorCallback(bool flag, int duration)
 }
 EXPORT_SYMBOL_GPL(setSensorCallback);
 
+/* integration-9 (int8 loglimit rule): one per vibration; the first 32 at info */
+static struct crownlte_loglimit ssp_motor_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP motor state updates", 32);
+
 void ssp_motor_work_func(struct work_struct *work)
 {
 	struct ssp_data *data = container_of(work, struct ssp_data,
 					     work_ssp_motor);
 	int ret = send_motor_state(data);
 
-	pr_info("[SSP] %s : Motor state %d, ret %d\n", __func__,
-		READ_ONCE(data->motor_state), ret);
+	if (ret < 0 || crownlte_loglimit(&ssp_motor_ll))	/* failures always */
+		pr_info("[SSP] %s : Motor state %d, ret %d\n", __func__,
+			READ_ONCE(data->motor_state), ret);
+	else
+		pr_debug("[SSP] %s : Motor state %d, ret %d\n", __func__,
+			 READ_ONCE(data->motor_state), ret);
 }
 
 void ssp_motor_register(struct ssp_data *data)
