@@ -78,6 +78,9 @@
 #define W9018_FULLSCAN_MS		2000	/* 4.9 fullscan_work delay */
 #define W9018_PDCT_FIRST_MS		5000	/* 4.9 init_pen_insert(): HZ * 5 */
 #define W9018_WAKE_EVENT_MS		3000	/* 4.9 wake_lock_timeout(3 s) */
+/* .suspend: bound for the survey-entry packets to drain before wake accounting */
+#define W9018_SURVEY_DRAIN_MS		100
+#define W9018_SURVEY_DRAIN_POLL_US	5000
 
 /* storm guards (not in 4.9): IRQ thread runs per second before parking */
 #define W9018_IRQ_STORM_PER_S		1000	/* pen reports at 133 Hz */
@@ -852,6 +855,13 @@ static irqreturn_t w9018_irq_thread(int irq, void *data)
 {
 	struct w9018 *w = data;
 	u8 d[W9018_COORD_LEN];
+	/*
+	 * Wake accounting is decided before the packet is read (acquire,
+	 * pairs with the release in w9018_suspend()): a packet this thread
+	 * started on before .suspend published wake_live (a survey-entry
+	 * packet) never counts, even if wake_live flips while it runs.
+	 */
+	bool live = smp_load_acquire(&w->wake_live);
 	int ret;
 
 	if (!READ_ONCE(w->powered)) {
@@ -882,7 +892,7 @@ static irqreturn_t w9018_irq_thread(int irq, void *data)
 		 * 4.9 entered survey long before suspend; here .suspend enters
 		 * it, so packets of that transition must not abort the suspend.
 		 */
-		if (READ_ONCE(w->wake_live))
+		if (live)
 			pm_wakeup_event(w->dev, W9018_WAKE_EVENT_MS);
 		W9018_LL(&w9018_stat_ll, w->dev, "survey packet %*ph\n",
 			 W9018_COORD_LEN, d);
@@ -1460,6 +1470,32 @@ static void w9018_shutdown(struct i2c_client *client)
  * pm_suspended). IRQ threads keep running until the noirq phase; they read
  * screen_on/survey_mode/pm_suspended locklessly and never take @lock.
  */
+/*
+ * @lock held (the IRQ threads never take it), in .suspend after the survey
+ * entry: let the pen IRQ thread consume the survey-entry packets (bounded
+ * by W9018_SURVEY_DRAIN_MS while the line stays asserted), then wait for a
+ * thread still running. Skipped wait when the IC is off or the IRQ parked
+ * (the line means nothing then); synchronize_irq() always runs.
+ */
+static void w9018_survey_settle(struct w9018 *w)
+{
+	unsigned int waited_us = 0;
+
+	if (READ_ONCE(w->powered) && !READ_ONCE(w->irq_off)) {
+		while (gpiod_get_value_cansleep(w->irq_gpio) > 0 &&
+		       waited_us < W9018_SURVEY_DRAIN_MS * USEC_PER_MSEC) {
+			usleep_range(W9018_SURVEY_DRAIN_POLL_US,
+				     W9018_SURVEY_DRAIN_POLL_US + 1000);
+			waited_us += W9018_SURVEY_DRAIN_POLL_US;
+		}
+		if (waited_us >= W9018_SURVEY_DRAIN_MS * USEC_PER_MSEC)
+			W9018_LL(&w9018_state_ll, w->dev,
+				 "suspend: pen IRQ still asserted after %u ms (pen present)\n",
+				 W9018_SURVEY_DRAIN_MS);
+	}
+	synchronize_irq(w->irq);
+}
+
 static int w9018_suspend(struct device *dev)
 {
 	struct w9018 *w = dev_get_drvdata(dev);
@@ -1483,7 +1519,16 @@ static int w9018_suspend(struct device *dev)
 			/* closed earlier, but the 0x3B (or a reset) failed */
 			w9018_garage(w);
 		w9018_wake_arm(w, true);
-		WRITE_ONCE(w->wake_live, true);
+		/*
+		 * Sol R2-S1: drain the survey-entry packets, then wait for a
+		 * pen IRQ thread still running, and only then publish
+		 * wake_live (release; each thread samples it with acquire
+		 * before its read). A pen that keeps the line asserted past
+		 * the bound is a real event: its next packet counts. Pen-detect
+		 * wake events are not affected (their thread always counts).
+		 */
+		w9018_survey_settle(w);
+		smp_store_release(&w->wake_live, true);
 		W9018_LL(&w9018_state_ll, w->dev, "suspend: survey %d wake pen %d pdct %d reset %d\n",
 			 w->survey_mode, w->wake_irq, w->wake_pdct,
 			 READ_ONCE(w->reset_flag));
