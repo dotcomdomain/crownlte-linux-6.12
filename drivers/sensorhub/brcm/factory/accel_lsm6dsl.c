@@ -109,7 +109,9 @@ int set_accel_cal(struct ssp_data *data)
 		iRet = ERROR;
 	}
 
-	pr_info("[SSP] Set accel cal data %d, %d, %d\n", accel_cal[0], accel_cal[1], accel_cal[2]);
+	/* crownlte S2: device calibration values are not logged */
+	pr_info("[SSP] Set accel cal data (%s)\n",
+		accel_cal[0] || accel_cal[1] || accel_cal[2] ? "imported" : "zero");
 	return iRet;
 }
 
