@@ -21,8 +21,18 @@
 #define S2MPS18_TOP_INTSRC		0x01
 #define S2MPS18_TOP_INTSRC_MASK		0x02
 
-/* PMIC block (type 1). INT1..INT7 (0x00..0x06) are clear-on-read: never read. */
+/*
+ * PMIC block (type 1). INT1..INT7 (0x00..0x06) are clear-on-read: only the
+ * PMIC interrupt handler reads them, and only with samsung,rtc-wake-alarm
+ * (sleep-1 OWNER GATE S-RTC), as the 4.9 s2mps18_irq_thread() did.
+ */
+#define S2MPS18_PMIC_INT1		0x00
+#define S2MPS18_PMIC_NR_INT		7
 #define S2MPS18_PMIC_INT1M		0x07
+#define S2MPS18_PMIC_INT2M		0x08
+#define S2MPS18_PMIC_INT7M		0x0d
+#define S2MPS18_TOP_INTSRC_PMIC		BIT(0)
+#define S2MPS18_INT2_RTCA0		BIT(2)
 #define S2MPS18_PMIC_STATUS1		0x0e
 #define S2MPS18_PMIC_STATUS2		0x0f
 #define S2MPS18_PMIC_PWRONSRC		0x10
@@ -70,6 +80,18 @@ struct s2mps18_acpm {
 	u8 rtc_update_base;		/* UPDATE & ~(RUDR|WUDR|FREEZE|AUDR) at probe */
 	atomic_t writes;		/* successful write IPCs issued by us */
 	struct rtc_device *rtc;		/* set by the RTC cell once registered */
+
+	/* sleep-1 OWNER GATE S-RTC: DT samsung,rtc-wake-alarm */
+	bool rtc_wake;			/* alarm 0 + IRQ masks allowed (sealed) */
+	bool irq_ok;			/* PMIC IRQ armed: masks installed, handler on */
+	int irq;			/* gpa0-1 EINT, level low */
+	bool irq_wake_on;		/* enable_irq_wake() done for this suspend */
+	unsigned int irq_fail_streak;	/* handler threads in a row with a failed read */
+	atomic_t irq_events, irq_alarms;
+	u8 boot_masks[8];		/* INTSRC_MASK, INT1M..INT7M as found at probe */
+	spinlock_t cb_lock;
+	void (*alarm_cb)(void *data);	/* the RTC cell's alarm 0 handler */
+	void *alarm_data;
 };
 
 int s2mps18_acpm_read(struct s2mps18_acpm *pmic, u8 type, u8 reg, u8 *val);
@@ -84,5 +106,10 @@ int s2mps18_acpm_rtc_read_time_regs(struct s2mps18_acpm *pmic,
 void s2mps18_acpm_rtc_decode(const u8 data[S2MPS18_RTC_NR_TIME],
 			     struct rtc_time *tm);
 bool s2mps18_acpm_rtc_mode_ok(struct s2mps18_acpm *pmic);
+/* sleep-1: alarm 0 interrupts for the RTC cell (NULL @cb: none) */
+void s2mps18_acpm_set_alarm_handler(struct s2mps18_acpm *pmic,
+				    void (*cb)(void *data), void *data);
+/* true while alarm 0 can be delivered (wake alarm opted in, IRQ armed) */
+bool s2mps18_acpm_rtc_alarm_ok(struct s2mps18_acpm *pmic);
 
 #endif /* __LINUX_MFD_S2MPS18_ACPM_H */

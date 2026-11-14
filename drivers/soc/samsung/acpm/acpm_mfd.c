@@ -75,11 +75,13 @@ int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy
 	if (ret)
 		pr_err(ACPM_MFD_PREFIX "write policy already sealed\n");
 	else
-		pr_info(ACPM_MFD_PREFIX "write policy sealed: rtc_reg_mask=%#010x update_reg=%#04x forbidden=%#04x g3d_rail=%d touch_rails=%d codec_rail=%d shub_rail=%d (TOP/PMIC/other writes always refused)\n",
+		pr_info(ACPM_MFD_PREFIX "write policy sealed: rtc_reg_mask=%#010x update_reg=%#04x forbidden=%#04x exact=%d base=%#04x strobes=%#04x g3d_rail=%d touch_rails=%d codec_rail=%d shub_rail=%d irq_masks=%d (other TOP/PMIC writes always refused)\n",
 			policy->rtc_reg_mask, policy->update_reg,
-			policy->update_forbidden, policy->g3d_rail,
-			policy->touch_rails, policy->codec_rail,
-			policy->shub_rail);
+			policy->update_forbidden, policy->update_exact,
+			policy->update_base, policy->update_strobes,
+			policy->g3d_rail, policy->touch_rails,
+			policy->codec_rail, policy->shub_rail,
+			policy->irq_masks);
 	return ret;
 }
 
@@ -131,13 +133,23 @@ static bool acpm_mfd_write_allowed(const char *op, u16 type, u8 reg, int count,
 	p = acpm_mfd_policy;
 	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
 
-	if (type != ACPM_MFD_TYPE_RTC || count < 1 || count > 8 || !vals)
+	if (count < 1 || count > 8 || !vals)
 		goto deny;
+	/* sleep-1 OWNER GATE S-RTC: exact IRQ-mask register/value pairs */
+	if (type != ACPM_MFD_TYPE_RTC) {
+		if (p.irq_masks && count == 1 &&
+		    acpm_mfd_irq_mask_write_ok(type, reg, vals[0]))
+			return true;
+		goto deny;
+	}
 	for (i = 0; i < count; i++) {
 		r = reg + i;
 		if (r >= 32 || !(p.rtc_reg_mask & BIT(r)))
 			goto deny;
 		if (r == p.update_reg && (vals[i] & p.update_forbidden))
+			goto deny;
+		if (r == p.update_reg && p.update_exact &&
+		    (vals[i] & ~p.update_strobes) != p.update_base)
 			goto deny;
 	}
 	return true;

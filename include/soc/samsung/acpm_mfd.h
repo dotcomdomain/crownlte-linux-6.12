@@ -240,7 +240,47 @@ struct acpm_mfd_write_policy {
 	bool touch_rails;
 	bool codec_rail;
 	bool shub_rail;
+	/*
+	 * crownlte sleep-1, OWNER GATE S-RTC (Documentation/crownlte/
+	 * sleep-1.md section 7). update_exact: every write of update_reg must
+	 * be exactly update_base plus strobes from update_strobes (the WAKE
+	 * bit and every other static bit stay as read at probe). irq_masks:
+	 * the S2MPS18 interrupt-mask writes of acpm_mfd_irq_mask_write_ok()
+	 * (exact register/value pairs, single-register writes only).
+	 */
+	bool update_exact;
+	u8 update_base;
+	u8 update_strobes;
+	bool irq_masks;
 };
+
+/*
+ * S2MPS18 interrupt masks (4.9 s2mps18_irq.c), 1 = masked:
+ *   TOP  0x02 INTSRC_MASK  0xff all sources masked, 0xfe PMIC source
+ *                          unmasked (the 4.9 value after s2mps18_irq_init)
+ *   PMIC 0x08 INT2M        0xff all masked, 0xfb only RTCA0 (alarm 0)
+ *   PMIC 0x07, 0x09..0x0d  INT1M, INT3M..INT7M: 0xff only
+ * No other TOP or PMIC register is ever allowed by this list.
+ */
+#define ACPM_MFD_S2MPS18_INTSRC_MASK	0x02
+#define ACPM_MFD_S2MPS18_INTSRC_PMIC	0x01
+#define ACPM_MFD_S2MPS18_INT1M		0x07
+#define ACPM_MFD_S2MPS18_INT2M		0x08
+#define ACPM_MFD_S2MPS18_INT7M		0x0d
+#define ACPM_MFD_S2MPS18_INT2_RTCA0	0x04
+
+static inline bool acpm_mfd_irq_mask_write_ok(u16 type, u8 reg, u8 val)
+{
+	if (type == ACPM_MFD_TYPE_TOP && reg == ACPM_MFD_S2MPS18_INTSRC_MASK)
+		return val == 0xff ||
+		       val == (u8)~ACPM_MFD_S2MPS18_INTSRC_PMIC;
+	if (type != ACPM_MFD_TYPE_PMIC || reg < ACPM_MFD_S2MPS18_INT1M ||
+	    reg > ACPM_MFD_S2MPS18_INT7M)
+		return false;
+	if (reg == ACPM_MFD_S2MPS18_INT2M)
+		return val == 0xff || val == (u8)~ACPM_MFD_S2MPS18_INT2_RTCA0;
+	return val == 0xff;
+}
 
 #include <soc/samsung/acpm_mfd_rail.h>
 
