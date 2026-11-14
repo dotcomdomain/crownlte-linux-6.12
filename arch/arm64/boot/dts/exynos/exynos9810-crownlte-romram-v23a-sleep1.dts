@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM sleep-1 trial DTB (branch crownlte-sleep-1).
+ *
+ * The integration-10 trial DTB (exynos9810-crownlte-romram-v23a-int10.dts)
+ * plus the sleep-1 opt-ins (exynos9810-crownlte-sleep1.dtsi): power, volume
+ * and Bixby keys (power/Bixby wake), the deep (SYS_SLEEP) path with
+ * mem_sleep default s2idle, DECON-F stop/restart, TMU AP_SUSPEND, UFS
+ * link-off + system-PM SSU, watchdog kept armed through deep sleep, and
+ * no_console_suspend so that the DRAM console ring (pstore) has every line
+ * up to the firmware call. The PMIC RTC wake alarm is OFF (OWNER GATE
+ * S-RTC): exynos9810-crownlte-romram-v23a-sleep1-rtc.dts turns it on.
+ * See Documentation/crownlte/sleep-1.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int10.dts"
+#include "exynos9810-crownlte-sleep1.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a sleep-1 (int10 + deep sleep opt-ins, PMIC RTC off)";
+};
+
+&{/chosen} {
+	bootargs = "panic=30 ro sched_verbose no_console_suspend";
+};
