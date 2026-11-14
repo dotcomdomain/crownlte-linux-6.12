@@ -317,6 +317,18 @@ struct dpu_dev {
 	struct delayed_work pb_alpm_work;
 	u32 pb_alpm_at_ms;			/* 0 = off */
 	bool pb_alpm_active;			/* alpm packet shapes allowed */
+	/*
+	 * crownlte sleep-2 brightness control (DT samsung,brightness-control
+	 * on the panel node): backlight requests -> pb_set_work -> the 4.9
+	 * table-mode sequence for max(request, floor); pb_target is then the
+	 * level the screen on and the recovery restore.
+	 */
+	bool pb_ctl, pb_has_mtp, pb_req_set;
+	u32 pb_floor, pb_req;
+	u8 pb_mtp[34];				/* DT samsung,mtp-expect */
+	struct delayed_work pb_set_work;
+	unsigned long pb_set_last;		/* jiffies of the last send */
+	u32 pb_nset, pb_nset_fail, pb_nset_deferred, pb_nset_same;
 	/* one 4.9 screen off / on panel cycle (panel_recovery.c), opt-in via DT */
 	struct delayed_work pr_work;
 	u32 pr_level, pr_at_ms;			/* level 0 = off */
@@ -410,6 +422,10 @@ void dpu_panel_status_work(struct work_struct *work);
 void dpu_panel_status_schedule(struct dpu_dev *d);
 void dpu_panel_alpm_work(struct work_struct *work);
 u32 dpu9810_panel_brightness(void);	/* also used by panel_ro.c */
+int dpu9810_panel_set_brightness(u32 req);	/* panel_ro.c, sleep-2 */
+void dpu_panel_set_work(struct work_struct *work);
+void dpu_panel_ctl_start(struct dpu_dev *d);
+void dpu_panel_ctl_stop(struct dpu_dev *d);
 
 /* panel_recovery.c: one 4.9 screen off / on cycle (levels 1 and 2) */
 int dpu_panel_recovery_init(struct dpu_dev *d);

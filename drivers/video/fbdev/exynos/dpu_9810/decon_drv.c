@@ -4167,6 +4167,7 @@ static int dpu_probe(struct platform_device *pdev)
 	init_waitqueue_head(&d->vsync_wait);
 	INIT_DELAYED_WORK(&d->st_work, dpu_st_work);
 	INIT_DELAYED_WORK(&d->pb_work, dpu_panel_bright_work);
+	INIT_DELAYED_WORK(&d->pb_set_work, dpu_panel_set_work);
 	INIT_DELAYED_WORK(&d->pb_status_work, dpu_panel_status_work);
 	INIT_DELAYED_WORK(&d->pb_alpm_work, dpu_panel_alpm_work);
 	INIT_DELAYED_WORK(&d->pr_work, dpu_panel_recovery_work);
@@ -4329,6 +4330,7 @@ static int dpu_probe(struct platform_device *pdev)
 		u64 now = ktime_to_ms(ktime_get_boottime());
 
 		d->pb_enabled = true;
+		dpu_panel_ctl_start(d);		/* sleep-2, DT opt-in */
 		pr_info(DPU_PB_PFX "scheduled at %u ms uptime: brightness %u (4.9 PANEL_FAULT_DISPLAY_BRIGHTNESS), id check %s, gamma check %s\n",
 			d->pb_at_ms, d->pb_target, d->pb_has_id ? "on" : "off",
 			d->pb_has_gamma ? "on" : "off");
@@ -4397,6 +4399,7 @@ err_mem:
 static void dpu_stop(struct dpu_dev *d)
 {
 	WRITE_ONCE(d->stopping, true);
+	dpu_panel_ctl_stop(d);
 	dpu_power_stop(d);
 	cancel_delayed_work_sync(&d->pb_work);
 	cancel_delayed_work_sync(&d->pb_status_work);	/* re-queues itself; cancel waits */

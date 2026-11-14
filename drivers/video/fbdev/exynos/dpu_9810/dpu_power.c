@@ -656,6 +656,11 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 		pb_status_init(&sb);
 		if (!pb_prepare(d, &sb, &p->calib))
 			p->calib_ok = true;
+		/* brightness 0 through the 4.9 tables first, as Android's screen off */
+		r = pb_send_off_level(d);
+		if (r)
+			dev_warn(d->dev, DP_PFX "brightness 0 before the screen off: %d (the screen off goes on)\n",
+				 r);
 		if (p->domain && !p->golden)
 			dp_record_golden(p);
 		if (p->domain)
@@ -997,13 +1002,15 @@ ssize_t dpu_power_show(struct dpu_dev *d, char *buf)
 
 	if (!p)
 		return sysfs_emit(buf, "off (no samsung,display-power-control)\n");
-	return sysfs_emit(buf, "state %s want_on %d level %s domain %s off %u on %u failed %u retries %u domain_off %u domain_on %u last_off_us %u last_on_us %u last_error %s trial_pass %u trial_fail %u\n",
+	return sysfs_emit(buf, "state %s want_on %d level %s domain %s off %u on %u failed %u retries %u domain_off %u domain_on %u last_off_us %u last_on_us %u last_error %s trial_pass %u trial_fail %u brightness %u request %u floor %u sent %u failed %u deferred %u same %u\n",
 			  dp_state_name[READ_ONCE(p->state)], p->want_on,
 			  p->domain ? "domain" : "panel",
 			  dpu_hw_powered(d) ? "on" : "off", p->nr_off, p->nr_on,
 			  p->nr_fail, p->nr_retry, p->nr_domain_off, p->nr_domain_on,
 			  p->last_off_us, p->last_on_us,
-			  p->last_err ? p->last_err : "-", p->trial_pass, p->trial_fail);
+			  p->last_err ? p->last_err : "-", p->trial_pass, p->trial_fail,
+			  d->pb_target, READ_ONCE(d->pb_req), d->pb_floor, d->pb_nset,
+			  d->pb_nset_fail, d->pb_nset_deferred, d->pb_nset_same);
 }
 
 int dpu_power_init(struct dpu_dev *d)

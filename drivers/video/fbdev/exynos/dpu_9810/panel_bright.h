@@ -21,6 +21,8 @@ struct pb_state {
 struct pb_calib {
 	u8 gamma[PB_HBM_GAMMA_LEN];	/* CA payload from the HBM gamma B3 */
 	u8 et1;				/* ELVSS temp 1, B5[23] */
+	u8 et0;				/* ELVSS temp 0, B5[22] (sleep-2) */
+	u8 mtp[34];			/* MTP, C8 (sleep-2: 4.9 READ_MTP) */
 	struct pb_state before;
 };
 
@@ -45,6 +47,10 @@ int pb_status_read_keyed(struct dpu_dev *d, struct pb_status *s);
 void pb_status_log(const char *when, const struct pb_status *s);
 int pb_prepare(struct dpu_dev *d, struct pb_status *sb, struct pb_calib *c);
 int pb_send_bl(struct dpu_dev *d, const struct pb_calib *c, bool all);
+/* crownlte sleep-2 brightness control (sleep-2.md section 5) */
+int pb_send_level(struct dpu_dev *d, u32 level, bool all);
+int pb_send_off_level(struct dpu_dev *d);
+u32 pb_effective(struct dpu_dev *d, u32 req);
 void pb_readback(struct dpu_dev *d, struct pb_status *sa, const struct pb_calib *c);
 void pb_publish(u32 v);
 
