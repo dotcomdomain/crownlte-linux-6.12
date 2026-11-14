@@ -194,6 +194,7 @@ struct bcm_spi_priv {
 
 	/* crownlte S2: SSI frames refused by the G4/G5 allowlist */
 	unsigned int frames_refused;
+	bool irq_wake;	/* enable_irq_wake() succeeded at open */
 };
 
 /*

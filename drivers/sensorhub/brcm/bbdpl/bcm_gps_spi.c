@@ -236,7 +236,8 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 
 	spin_unlock_irqrestore(&priv->irq_lock, flags);
 
-	enable_irq_wake(priv->spi->irq);
+	/* crownlte: undo only a wake enable that succeeded (no unbalanced WARN) */
+	priv->irq_wake = !enable_irq_wake(priv->spi->irq);
 
 	filp->private_data = priv;
 #ifdef DEBUG_1HZ_STAT
@@ -350,7 +351,9 @@ static int bcm_spi_release(struct inode *inode, struct file *filp)
 
 	spin_unlock_irqrestore(&priv->irq_lock, flags);
 
-	disable_irq_wake(priv->spi->irq);
+	if (priv->irq_wake)
+		disable_irq_wake(priv->spi->irq);
+	priv->irq_wake = false;
 
 	pr_info("%s--\n", __func__);
 	return 0;
