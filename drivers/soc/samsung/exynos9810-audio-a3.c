@@ -347,7 +347,7 @@ static struct device *a3_find_codec(struct device_node *np)
 static void a3_work_fn(struct work_struct *w)
 {
 	struct a3 *a = container_of(to_delayed_work(w), struct a3, work);
-	unsigned int id = 0, rev = 0, raw1 = 0, val, bad = 0, on_count, i;
+	unsigned int id = 0, rev = 0, raw1 = 0, val, bad = 0, on_count, on_before = 0, i;
 	u8 l33 = 0, l34_pre = 0, l34_on = 0, l34_post = 0;
 	char offs[160] = "", res[320];
 	const char *fail = NULL;
@@ -385,9 +385,10 @@ static void a3_work_fn(struct work_struct *w)
 		fail = "pmic-read";
 		goto unlock;
 	}
+	on_before = exynos_acpm_mfd_codec_rail_on_count();
 	pr_info(A3 "before: L33 0x6a=%#04x L34 0x6b=%#04x runtime %s, LDO34 on requests so far %u\n",
 		l33, l34_pre, pm_runtime_suspended(cdev) ? "suspended" : "ACTIVE",
-		exynos_acpm_mfd_codec_rail_on_count());
+		on_before);
 	if (!pm_runtime_suspended(cdev) || l34_pre != ACPM_MFD_CODEC_L34_VSEL) {
 		fail = "codec-not-off-before";
 		goto unlock;
@@ -471,7 +472,8 @@ out:
 	unsafe = exynos_acpm_mfd_codec_rail_unsafe();
 	if (!fail && unsafe)
 		fail = "rail-unconfirmed";
-	if (!fail && on_count != ACPM_MFD_CODEC_MAX_ON)
+	/* the self-test resumes the codec exactly once: one more on than before it */
+	if (!fail && on_count != on_before + 1)
 		fail = "ldo34-on-count";
 	snprintf(res, sizeof(res),
 		 "%s dcvdd=%s l33=%#04x l34=%#04x/%#04x/%#04x id=%#06x rev=%u outputs=%s ldo34_on=%u rail_unconfirmed=%d resumed=%d suspended_after=%d%s%s%s",

@@ -163,7 +163,13 @@ enum mfd_func {
 #define ACPM_MFD_CODEC_L34_VSEL		0x28
 #define ACPM_MFD_CODEC_L34_ON		0xc0
 #define ACPM_MFD_CODEC_RAIL_OFF		0x00
-#define ACPM_MFD_CODEC_MAX_ON		2
+/*
+ * 4 = madera probe (2: power-on reset + ID, then a runtime resume while it
+ * registers its children; seen on hardware 2026-11-14) + the A3 self-test
+ * resume (1) + one spare. Each on keeps the precheck, read-back and the
+ * verified off; offs never count.
+ */
+#define ACPM_MFD_CODEC_MAX_ON		4
 #define ACPM_MFD_CODEC_OFF_TRIES	3
 #define ACPM_MFD_CODEC_OFF_ON_US	20000
 

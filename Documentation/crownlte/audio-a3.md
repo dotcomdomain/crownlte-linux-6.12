@@ -130,7 +130,7 @@ each: read 0x6a/0x6b with the vsel/mode check; done if 0x6b already reads
 0x28; else update(0x6b, 0x00, 0xc0) and read back 0x28. It runs for every
 off request, and also after an "on" whose request was sent (so the
 firmware may have applied it) but whose reply or read-back failed; that
-"on" still returns its error. Off rounds never count against the 2-on
+"on" still returns its error. Off rounds never count against the 4-on
 limit and only ever send value 0x00, so recovery is neither blocked by
 the limit nor a way around it. If no round confirms 0x28 (or the
 vsel/mode check fails, in which case nothing is sent), the transport logs
@@ -154,9 +154,11 @@ change bits 5:0 (APM 0x5064, `g3d-power-domain.md`), and the vsel field is
 never sent. Each request logs
 `ACPM-MFD: codec rail update reg=0x6b val=0x.. mask=0xc0 0x6a=0x.. 0x6b 0x.. -> 0x.. from <caller>: <ret>`.
 
-The 2-on limit fits A3 exactly: the madera probe (on #1) and the
-self-test's runtime resume (on #2). A third "on" (any other runtime
-resume of the codec) is refused: the codec then stays suspended with
+The limit is 4 "on" per boot (r4; it was 2 until the r3 hardware run,
+2026-11-14, which showed that the madera probe itself takes two: the
+power-on reset + ID read, then a runtime resume while it registers its
+children). The self-test's resume is the third, and one is spare. A
+fifth "on" (any other runtime resume of the codec) is refused: the codec then stays suspended with
 DCVDD off, which is safe. A4 will need a larger limit (every playback
 resumes the codec) and its own review.
 
@@ -402,7 +404,7 @@ audio selftest A3: R0x0020 TONE_GEN_1    = 0x.... (enable bits 0x0003: clear)
 ... (16 registers, all "clear")
 audio selftest A3: R0x0100 CLOCK_32K_1   = 0x0041 (probe write: CLK_32K_ENA | MCLK2)
 ACPM-MFD: codec rail update reg=0x6b val=0x00 ... 0x6b 0xe8 -> 0x28 ...: 0
-audio selftest A3: PASS dcvdd=on->off l33=0xec l34=0x28/0xe8/0x28 id=0x6371 rev=<n> outputs=off ldo34_on=2 rail_unconfirmed=0 resumed=1 suspended_after=1
+audio selftest A3: PASS dcvdd=on->off l33=0xec l34=0x28/0xe8/0x28 id=0x6371 rev=<n> outputs=off ldo34_on=3 rail_unconfirmed=0 resumed=1 suspended_after=1
 ```
 
 Also absent: any `ACPM-MFD: refused ...`, `codec rail ... refused`,
@@ -435,7 +437,7 @@ IDLE; `C2 quarantine marker ... clear` from the probe-time read is fine).
 | `fails: id` / `rev-changed` / `boot-done` | SPI reads wrong after the resume | |
 | `fails: enable-bits-set <names>` | a codec enable bit reads set: something enabled a path | report; the codec suspends (DCVDD off) right after |
 | `fails: dcvdd-not-off-after` | the codec did not suspend within 2 s or LDO34 stayed on | shutdown turns LDO34 off |
-| `fails: ldo34-on-count` | not exactly 2 "on" requests (an extra resume or a missing one) | |
+| `fails: ldo34-on-count` | the self-test did not add exactly one "on" request to the count it logged before it (an extra resume or a missing one) | |
 | madera IRQ storm | impossible in A3: no host IRQ requested | |
 
 ## 10. Recovery
@@ -514,7 +516,7 @@ new warnings; W=1 clean for `acpm_mfd.c`, `madera-core.c`,
   (same open point as sensors S1 R2).
 - R2: first PMIC regulator write for the codec. Bounded by the policy:
   bits 7:6 of 0x6b only, vsel 0x28 checked before, value read back after,
-  LDO33 on required, 2 "on" per boot. The 4.9 value 0xc0 (mode 11) is
+  LDO33 on required, 4 "on" per boot (r4). The 4.9 value 0xc0 (mode 11) is
   derived from the 4.9 driver (opmode default = enable mask, no initial
   mode in the DT), not read from a running 4.9 (on 4.9 the rail is off
   most of the time, runtime-suspended madera).
@@ -532,7 +534,7 @@ new warnings; W=1 clean for `acpm_mfd.c`, `madera-core.c`,
 - R6: madera-irq fails to bind (no IRQ in DT) and pinctrl-madera binds
   with no mappings: expected, logged once. A later stage that adds the
   codec IRQ must decide the trigger (4.9 cell 0 vs madera level-low).
-- R7: the 2-on limit makes any extra codec runtime resume (e.g. root
+- R7: the 4-on limit makes any extra codec runtime resume (e.g. root
   writing `power/control` of spi2.0) fail; that is the intended fail-safe
   for A3, and the A3 self-test then reports `ldo34-on-count` or `resume`.
 - R8: everything in `audio-a2.md`/`-a2b.md`/`-a2c.md` risks applies to the
@@ -575,3 +577,14 @@ ee6d194c, DTB 2cde5160 and config 7a22a60c unchanged).
 | # | Finding | Fix | Commit |
 |---|---|---|---|
 | 1 | MEDIUM `exynos9810-audio-a3.c`:255: the shutdown off was serialized but not terminal: the A3 self-test work (no shutdown cancellation) could resume the codec after "off confirmed" during a reboot near 115 s, and with the unsafe latch clear "on" #2 was still allowed | `exynos_acpm_mfd_codec_rail_close()` (new, `acpm_mfd.c`) sets `acpm_mfd_codec_closed` under the codec-rail mutex; every later "on" is refused (`-ESHUTDOWN`, "closed for shutdown"), an "on" in progress finishes first, offs stay allowed. `a3_dcvdd_shutdown()` closes the rail before its final verified off; the A3 driver gained a `.shutdown` that drains its self-test work (`cancel_delayed_work_sync`), so the order in which the two devices shut down does not matter. A refused "on" takes the existing failed-enable path, finds the rail confirmed off and only fails | (this commit) |
+
+### Fix round 4 (hardware run of r3, 2026-11-14: A2 PASS; A3 FAIL fails: resume)
+
+The r3 run proved the codec probe on hardware (LDO34 0x28 -> 0xe8, CS47L93 silicon
+revision 1, verified off) but the madera probe used both allowed "on" requests
+(0.717 s and 0.748 s), so the self-test resume was refused by the limit
+(`on-request limit reached`, rail confirmed off) and A3 reported `fails: resume`.
+Change: `ACPM_MFD_CODEC_MAX_ON` 2 -> 4 (`acpm_mfd.h`), and the self-test checks
+that it added exactly one "on" (`on_count == on_before + 1`, `exynos9810-audio-a3.c`)
+instead of comparing with the limit. Every "on" keeps its precheck, read-back,
+20 ms off-to-on gap and verified off; offs never count.
