@@ -503,3 +503,30 @@ suspends. `e9810-sleep-test.sh`: 125/0. `panel-brt-test.sh`: 198/0.
 
 Copy with `SHA256SUMS` and `PROVENANCE.txt`: `C:\Users\Patrick\tools\trial-romram-20261104\sleep2-r2\`.
 The r1 `recovery.img` was deleted after r2 verified.
+
+## 14. Sol R3 (APPROVED at `d22c984de`) and r3
+
+Sol R3 approved sleep-2 and confirmed R1-S10 resolved; the IDMA reset write matches 4.9 and is
+skipped while DECON runs. Two rare-path nits were fixed on top of `d22c984de`, as the owner rule
+requires. Line numbers are at `7ee03fa00`.
+
+| # | Fix (file:line) |
+|---|---|
+| R3-S1 | The DMA verdict of the teardown is kept (`dp_set_dma_busy()`, `dpu_power.c:671`, set from the idle check `:689`, cleared whenever the domain is seen off `:781`) and passed to the SysMMU driver (`exynos_iommu_master_dma_busy()`, `exynos-iommu.c:2255`). While it is set, the SysMMU runtime suspend refuses with -EBUSY instead of the bypass write (`:1288`). Its system suspend goes through `pm_runtime_force_suspend()`, so it refuses too, and the system suspend aborts even if it gets that far. `mpd_off` (registers gone) still takes precedence. `dp_suspend()` (`dpu_power.c:1228`) aborts the system suspend on DMA busy with the domain powered, as on a refused off (`e9810_dp_suspend_abort()`, `:1238`; log `:1266`), keeps translation, and schedules the recovery retry. |
+| R3-S5 | `calib_pending` is set on a refused first off (`:809`) independently of `want_on`. With the screen wanted on, the retry recovers the calibration alone (`dp_calibrate()`, `:1092`; retry branch `:1178`). `dp_schedule_retry()` (`:1132`, `e9810_dp_retry_needed()`) keeps one deadline per backoff step (`retry_at`), which survives the cancellation by a suspend attempt. While a recovery that blocks sleep is pending (calibration or DMA busy), the `dpu-display-recovery` wakeup source (`:1412`) is held until 200 ms after that retry (`:1150`). Autosleep, or Android's suspend service waiting on `wakeup_count`, then waits instead of retrying the suspend every 0.5 s against the refusal. The source is relaxed when nothing is pending. |
+
+**Model** (`display-model-test.sh`): it now runs time-stamped events, with the retry work firing at
+its deadline. Suspend attempts arrive from two event kinds and are held off while the wakeup source
+is armed. The SysMMU (supplier) system suspend follows the DECON-F one: it skips with `mpd_off`,
+refuses on the DMA verdict, and otherwise bypasses. New invariants:
+- no SysMMU suspend bypass with DMA outstanding;
+- a suspend attempt never moves the retry deadline;
+- at most one suspend abort per pending recovery;
+- every abort leaves the wakeup source armed;
+- a pending calibration always has a retry, and it is recovered once failures stop.
+
+The model found a stale DMA verdict surviving a domain off. With it, every suspend attempt would
+have aborted with no retry and no wakeup source; it is fixed by clearing the verdict when the domain
+is seen off and aborting only while powered. Result: 3,078,589 checks, 0 failures; 40 runs per level
+with 903 suspend aborts, 840 suspend attempts held off and 32 calibration retries.
+`e9810-sleep-test.sh`: 125/0. `panel-brt-test.sh`: 198/0.
