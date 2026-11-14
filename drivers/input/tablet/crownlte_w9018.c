@@ -52,6 +52,7 @@
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
 #include <linux/crownlte_sec_class.h>
+#include <linux/crownlte_touch_pen.h>
 #include <soc/samsung/crownlte_loglimit.h>
 
 /* The only commands this driver may send (see w9018_cmd()) */
@@ -175,6 +176,7 @@ struct w9018 {
 	int tool;
 	u32 mcount;
 	bool fullscan_mode, localscan_mode;
+	bool tsp_noise_high;		/* 4.9 wacom_noise_state == WACOM_NOISE_HIGH */
 	bool suspending;
 	int sw_reported;		/* -1: never reported */
 	bool pen_out;
@@ -471,11 +473,16 @@ static void w9018_coord(struct w9018 *w, const u8 *d)
 	}
 
 	if (d[0] == W9018_QUERY_HEADER) {
-		if (d[10] == W9018_NOISE_HIGH && d[11] == W9018_NOISE_HIGH)
+		if (d[10] == W9018_NOISE_HIGH && d[11] == W9018_NOISE_HIGH) {
 			W9018_LL(&w9018_stat_ll, w->dev, "high-noise mode (11 11)\n");
-		else if (d[10] == W9018_NOISE_LOW && d[11] == W9018_NOISE_LOW)
+			/* hw2: 4.9 set_spen_mode(EPEN_HIGH_NOISE_MODE) */
+			w->tsp_noise_high = true;
+			crownlte_touch_spen_mode(CROWNLTE_SPEN_HIGH_NOISE);
+		} else if (d[10] == W9018_NOISE_LOW && d[11] == W9018_NOISE_LOW) {
 			W9018_LL(&w9018_stat_ll, w->dev, "low-noise mode (22 22)\n");
-		else
+			w->tsp_noise_high = false;
+			crownlte_touch_spen_mode(CROWNLTE_SPEN_GLOBAL_SCAN);
+		} else
 			W9018_LL(&w9018_stat_ll, w->dev, "status %*ph\n",
 				 W9018_COORD_LEN, d);
 		return;
@@ -483,6 +490,9 @@ static void w9018_coord(struct w9018 *w, const u8 *d)
 
 	if (tsp && !w->fullscan_mode) {
 		w->fullscan_mode = true;
+		/* hw2: 4.9 set_spen_mode(EPEN_LOCAL_SCAN_MODE) unless high noise */
+		if (!w->tsp_noise_high)
+			crownlte_touch_spen_mode(CROWNLTE_SPEN_LOCAL_SCAN);
 		if (d[10] == W9018_HSYNC_UMAGIC && d[11] == W9018_HSYNC_LMAGIC) {
 			W9018_LL(&w9018_stat_ll, w->dev, "x scan in\n");
 		} else if (d[10] == W9018_FULLSCAN_UMAGIC &&
@@ -521,6 +531,9 @@ static void w9018_coord(struct w9018 *w, const u8 *d)
 		if (!tsp) {
 			w->fullscan_mode = false;
 			cancel_delayed_work(&w->fullscan_work);
+			/* hw2: 4.9 "full scan out" -> EPEN_GLOBAL_SCAN_MODE */
+			if (!w->tsp_noise_high)
+				crownlte_touch_spen_mode(CROWNLTE_SPEN_GLOBAL_SCAN);
 		}
 		w->pen_prox = false;
 		w->pen_pressed = false;
@@ -685,6 +698,8 @@ static int w9018_reset_restore(struct w9018 *w, const char *why)
 	w->fullscan_mode = false;
 	w->localscan_mode = false;
 	mutex_unlock(&w->report_lock);
+	/* hw2: 4.9 reset -> set_spen_mode(EPEN_GLOBAL_SCAN_MODE) */
+	crownlte_touch_spen_mode(CROWNLTE_SPEN_GLOBAL_SCAN);
 
 	ret = w9018_power(w, false);
 	if (ret) {
@@ -805,6 +820,9 @@ static void w9018_fullscan_work(struct work_struct *work)
 	stuck = w->fullscan_mode;
 	w->fullscan_mode = false;
 	mutex_unlock(&w->report_lock);
+	/* hw2: 4.9 wacom_fullscan_work -> EPEN_GLOBAL_SCAN_MODE */
+	if (stuck)
+		crownlte_touch_spen_mode(CROWNLTE_SPEN_GLOBAL_SCAN);
 	if (stuck && w->powered && w->screen_on) {
 		W9018_LL(&w9018_stat_ll, w->dev, "full scan stuck 2 s: DSP reset (0x%02x)\n",
 			 W9018_CMD_RESET_DSP);
@@ -991,6 +1009,8 @@ static void w9018_sleep_seq(struct w9018 *w)
 	w9018_release(w);
 	w->fullscan_mode = false;
 	mutex_unlock(&w->report_lock);
+	/* hw2: 4.9 forced_release_fullscan() -> EPEN_GLOBAL_SCAN_MODE */
+	crownlte_touch_spen_mode(CROWNLTE_SPEN_GLOBAL_SCAN);
 }
 
 /*
