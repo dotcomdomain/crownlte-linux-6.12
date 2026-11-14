@@ -65,6 +65,12 @@ unsigned long g_rx_buffer_avail_bytes = HSI_PZC_MAX_RX_BUFFER; // Should be more
 
 static struct bcm_spi_priv *g_bcm_gps;
 
+/* Sol R4: per open file of /dev/ttyBCM: the device and the file's session */
+struct bcm_spi_file {
+	struct bcm_spi_priv *priv;
+	struct s2_session *sess;
+};
+
 struct bcm_spi_priv *bcm_get_bcm_gps(void)
 {
 	return g_bcm_gps;
@@ -212,19 +218,30 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	struct bcm_spi_strm_protocol *strm;
 	unsigned long int flags;
 	unsigned char fc_mask, len_mask, duplex_mask;
-	int ret;
+	struct s2_session *sess;
+	struct bcm_spi_file *bf;
 
 	pr_info("%s++\n", __func__);
 
 	/*
 	 * crownlte S2 (Sol R1 #3a): only the pinned vendor lhd (identity handed
-	 * over by PID1), and only one opener at a time.
+	 * over by the setup task), and only one opener at a time. Sol R4: if the
+	 * previous lhd execution died while its ttyBCM file survives elsewhere,
+	 * the open has already retired that session and quiesced the transport.
 	 */
-	ret = crownlte_shub_s2_trusted_open("ttyBCM");
-	if (ret)
-		return ret;
+	sess = crownlte_shub_s2_trusted_open("ttyBCM");
+	if (IS_ERR(sess))
+		return PTR_ERR(sess);
+	bf = kzalloc(sizeof(*bf), GFP_KERNEL);
+	if (!bf) {
+		crownlte_shub_s2_trusted_close(sess);
+		return -ENOMEM;
+	}
+	bf->priv = priv;
+	bf->sess = sess;
 	if (test_and_set_bit(0, &priv->open_bit)) {
-		crownlte_shub_s2_trusted_close();
+		crownlte_shub_s2_trusted_close(sess);
+		kfree(bf);
 		pr_err("[SSPBBD]: ttyBCM already open: refused\n");
 		return -EBUSY;
 	}
@@ -254,7 +271,7 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 
 	priv->packet_received = 0;
 
-	filp->private_data = priv;
+	filp->private_data = bf;
 #ifdef DEBUG_1HZ_STAT
 	bbd_enable_stat();
 #endif
@@ -342,14 +359,21 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static int bcm_spi_release(struct inode *inode, struct file *filp)
+/*
+ * Sol R4: the session that had /dev/ttyBCM open was retired while that file
+ * survives elsewhere. Quiesce exactly as bcm_spi_release() would (HOST_REQ
+ * off, IRQ synced, rx/tx work drained), empty both rings and the TX policy
+ * under the transaction lock, and free the single-opener slot, so the next
+ * session's open re-initialises a clean transport. The stale file's own
+ * release then touches nothing.
+ */
+void bcm_spi_session_retired(void)
 {
-	struct bcm_spi_priv *priv = filp->private_data;
+	struct bcm_spi_priv *priv = g_bcm_gps;
 	unsigned long int flags;
 
-	pr_info("%s++\n", __func__);
-
-	/* crownlte S2 (Sol R1 #2): stop HOST_REQ and drain the worker first */
+	if (!priv || !test_bit(0, &priv->open_bit))
+		return;
 	spin_lock_irqsave(&priv->irq_lock, flags);
 	priv->busy = false;
 	if (atomic_xchg(&priv->irq_enabled, 0))
@@ -358,29 +382,70 @@ static int bcm_spi_release(struct inode *inode, struct file *filp)
 	synchronize_irq(priv->spi->irq);
 	cancel_work_sync((struct work_struct *)&priv->rx_work);
 	cancel_work_sync((struct work_struct *)&priv->tx_work);
-
 	if (priv->irq_wake)
 		disable_irq_wake(priv->spi->irq);
 	priv->irq_wake = false;
 
 	mutex_lock(&priv->xfer_lock);
+	mutex_lock(&priv->wlock);
+	mutex_lock(&priv->rlock);
+	priv->read_buf.head = priv->read_buf.tail = 0;
+	priv->write_buf.head = priv->write_buf.tail = 0;
+	bbd_tl_filter_reset(priv->txf);
+	gpiod_set_value(priv->mcu_req, 0);	/* bcm477x_bye() */
+	mutex_unlock(&priv->rlock);
+	mutex_unlock(&priv->wlock);
+	mutex_unlock(&priv->xfer_lock);
+
+	wake_up(&priv->poll_wait);
+	clear_bit(0, &priv->open_bit);
+	pr_info("[SSPBBD]: ttyBCM quiesced for the next session (HOST_REQ off, work drained, rings empty)\n");
+}
+
+static int bcm_spi_release(struct inode *inode, struct file *filp)
+{
+	struct bcm_spi_file *bf = filp->private_data;
+	struct bcm_spi_priv *priv = bf->priv;
+	unsigned long int flags;
+
+	pr_info("%s++\n", __func__);
+
+	/* Sol R4: a stale file (retired session) touches nothing of the current one */
+	if (crownlte_shub_s2_close_begin(bf->sess)) {
+		/* crownlte S2 (Sol R1 #2): stop HOST_REQ and drain the worker first */
+		spin_lock_irqsave(&priv->irq_lock, flags);
+		priv->busy = false;
+		if (atomic_xchg(&priv->irq_enabled, 0))
+			disable_irq_nosync(priv->spi->irq);
+		spin_unlock_irqrestore(&priv->irq_lock, flags);
+		synchronize_irq(priv->spi->irq);
+		cancel_work_sync((struct work_struct *)&priv->rx_work);
+		cancel_work_sync((struct work_struct *)&priv->tx_work);
+
+		if (priv->irq_wake)
+			disable_irq_wake(priv->spi->irq);
+		priv->irq_wake = false;
+
+		mutex_lock(&priv->xfer_lock);
 #if CONFIG_MEM_CORRUPT_CHECK
-	bcm_ssi_check_mem_corruption(priv);
+		bcm_ssi_check_mem_corruption(priv);
 #endif
 
 #ifdef CONFIG_TRANSFER_STAT
-	bcm_ssi_print_trans_stat(priv);
+		bcm_ssi_print_trans_stat(priv);
 #endif
-	mutex_unlock(&priv->xfer_lock);
+		mutex_unlock(&priv->xfer_lock);
 
 #ifdef DEBUG_1HZ_STAT
-	bbd_disable_stat();
+		bbd_disable_stat();
 #endif
-	bbd_tl_filter_reset(priv->txf);
-	bbd_dlw_close("ttyBCM closed");
+		bbd_tl_filter_reset(priv->txf);
+		bbd_dlw_close("ttyBCM closed");
 
-	clear_bit(0, &priv->open_bit);
-	crownlte_shub_s2_trusted_close();
+		clear_bit(0, &priv->open_bit);
+	}
+	crownlte_shub_s2_close_end(bf->sess);
+	kfree(bf);
 
 	pr_info("%s--\n", __func__);
 	return 0;
@@ -388,12 +453,13 @@ static int bcm_spi_release(struct inode *inode, struct file *filp)
 
 static ssize_t bcm_spi_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
 {
-	struct bcm_spi_priv *priv = filp->private_data;
+	struct bcm_spi_file *bf = filp->private_data;
+	struct bcm_spi_priv *priv = bf->priv;
 	struct circ_buf *circ = &priv->read_buf;
 	size_t rd_size = 0;
 
-	/* Sol R2 #4: only the lhd that opened the hub nodes, untraced */
-	if (crownlte_shub_s2_trusted_io("ttyBCM"))
+	/* Sol R2 #4 / R4: only the current session's lhd execution, untraced */
+	if (crownlte_shub_s2_trusted_io(bf->sess, "ttyBCM"))
 		return -EPERM;
 
 	//pr_info("[SSPBBD] %s++\n", __func__);
@@ -424,7 +490,8 @@ static ssize_t bcm_spi_read(struct file *filp, char __user *buf, size_t size, lo
 
 static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
 {
-	struct bcm_spi_priv *priv = filp->private_data;
+	struct bcm_spi_file *bf = filp->private_data;
+	struct bcm_spi_priv *priv = bf->priv;
 	struct circ_buf *circ = &priv->write_buf;
 	size_t done = 0, queued = 0;
 	int refused = 0;
@@ -435,8 +502,8 @@ static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t s
 	 * frames that the policy accepts (and autobaud bytes) reach the TX
 	 * ring; the rest is dropped with a log line and the write fails.
 	 */
-	/* Sol R2 #4: only the lhd that opened the hub nodes, untraced */
-	if (crownlte_shub_s2_trusted_io("ttyBCM"))
+	/* Sol R2 #4 / R4: only the current session's lhd execution, untraced */
+	if (crownlte_shub_s2_trusted_io(bf->sess, "ttyBCM"))
 		return -EPERM;
 
 	mutex_lock(&priv->wlock);
@@ -484,10 +551,15 @@ static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t s
 
 static unsigned int bcm_spi_poll(struct file *filp, poll_table *wait)
 {
-	struct bcm_spi_priv *priv = filp->private_data;
+	struct bcm_spi_file *bf = filp->private_data;
+	struct bcm_spi_priv *priv = bf->priv;
 	struct circ_buf *rd_circ = &priv->read_buf;
 	struct circ_buf *wr_circ = &priv->write_buf;
 	unsigned int mask = 0;
+
+	/* Sol R4: a stale file of a retired session only reports an error */
+	if (!crownlte_shub_s2_session_current(bf->sess))
+		return POLLERR;
 
 	poll_wait(filp, &priv->poll_wait, wait);
 

@@ -188,6 +188,15 @@ int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
 void bbd_dlw_close(const char *why);
 bool bbd_sensor_req_match(const unsigned char *payload, size_t n);
 
+/*
+ * Sol R4: a hub session was retired (its lhd execution ended while one of
+ * its descriptors lives on elsewhere). Quiesce and reset the transport and
+ * the BBD state so the next session starts clean. Called with the session
+ * mutex held, never from the transport's own paths.
+ */
+void bcm_spi_session_retired(void);
+void bbd_session_retired(void);
+
 /* crownlte S2 hard guard G2: the only RAM patch 6.12 serves */
 #define BBD_PATCH_SHA256	"5568dff066916b1092f4e5971bf400731eea0800abc08177d15410a808020537"
 #define BBD_PATCH_SIZE		851283

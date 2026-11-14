@@ -289,6 +289,9 @@ static void bbd_disable_lk(void)
 static void bbd_init_lk(void)
 {
 	memset(&bbd.lk, 0, sizeof(bbd.lk));
+	/* Sol R4: valid from boot, so a session retirement can always cancel them */
+	INIT_WORK(&bbd.lk.work, bbd_lk_work);
+	timer_setup(&bbd.lk.timer, bbd_lk_timer_func, 0);
 	bbd.lk.enabled = true;
 	bbd.lk.timeout_sec = 10;
 	bbd.lk.workq = create_singlethread_workqueue("BBD_LHD_KILLER");
@@ -457,6 +460,43 @@ void bbd_dlw_close(const char *why)
 		packets && matched == packets && cursor == bbd_blob_len ?
 		"ordered slice of the pinned blob (enforce mode can be enabled)" :
 		"not shown to be an ordered slice of the pinned blob");
+}
+
+/* Sol R4: see bbd.h */
+void bbd_session_retired(void)
+{
+	unsigned long flags;
+	struct pid *old;
+	int minor, i;
+
+	for (minor = BBD_MINOR_SENSOR; minor < BBD_DEVICE_INDEX; minor++) {
+		mutex_lock(&bbd.priv[minor].lock);
+		bbd.priv[minor].busy = false;
+		bbd.priv[minor].read_buf.head = bbd.priv[minor].read_buf.tail = 0;
+		mutex_unlock(&bbd.priv[minor].lock);
+		wake_up(&bbd.priv[minor].poll_wait);
+	}
+#ifdef CONFIG_LHD_KILLER
+	bbd_disable_lk();
+	cancel_work_sync(&bbd.lk.work);	/* initialised in bbd_init_lk() */
+#endif
+	spin_lock(&bbd.lk.lock);
+	old = bbd.lk.lhd;
+	bbd.lk.lhd = NULL;
+	bbd.lk.resetting = false;
+	spin_unlock(&bbd.lk.lock);
+	put_pid(old);
+
+	spin_lock_irqsave(&bbd_relay_lock, flags);
+	for (i = 0; i < BBD_RELAY_SLOTS; i++)
+		bbd_relay[i].len = 0;
+	spin_unlock_irqrestore(&bbd_relay_lock, flags);
+
+	bbd_dlw_close("session retired");
+	/* the hub is down until the next lhd reports ESW:READY */
+	if (bbd.ssp_cb && bbd.ssp_cb->on_mcu_ready)
+		bbd.ssp_cb->on_mcu_ready(bbd.ssp_priv, false);
+	pr_info("[SSPBBD] bbd: state reset for the next session (nodes free, rings empty, LHD killer idle)\n");
 }
 
 static void bbd_dlw_patch_opened(void)
@@ -805,7 +845,7 @@ static int bbd_common_open(struct inode *inode, struct file *filp)
 {
 	unsigned int minor = iminor(inode);
 	struct circ_buf *circ = &bbd.priv[minor].read_buf;
-	int ret;
+	struct s2_session *sess;
 
 	pr_info("%s++\n", __func__);
 
@@ -814,24 +854,24 @@ static int bbd_common_open(struct inode *inode, struct file *filp)
 
 	pr_info("%s", bbd.priv[minor].name);
 
-	/* crownlte S2 (Sol R1 #3a): only the pinned vendor lhd */
-	ret = crownlte_shub_s2_trusted_open(bbd.priv[minor].name);
-	if (ret)
-		return ret;
+	/* crownlte S2 (Sol R1 #3a): only the pinned vendor lhd; R4: per-file session */
+	sess = crownlte_shub_s2_trusted_open(bbd.priv[minor].name);
+	if (IS_ERR(sess))
+		return PTR_ERR(sess);
 
 	/* G3: /dev/bbd_patch and /dev/bbd_sensor are read-only */
 	if ((minor == BBD_MINOR_PATCH || minor == BBD_MINOR_SENSOR) &&
 	    (filp->f_mode & FMODE_WRITE)) {
 		pr_err("[SSPBBD] bbd: %s opened for write: refused\n",
 		       bbd.priv[minor].name);
-		crownlte_shub_s2_trusted_close();
+		crownlte_shub_s2_trusted_close(sess);
 		return -EPERM;
 	}
 
 	mutex_lock(&bbd.priv[minor].lock);
 	if (bbd.priv[minor].busy && minor != BBD_MINOR_CONTROL) {
 		mutex_unlock(&bbd.priv[minor].lock);
-		crownlte_shub_s2_trusted_close();
+		crownlte_shub_s2_trusted_close(sess);
 		return -EBUSY;
 	}
 	bbd.priv[minor].busy = true;
@@ -842,7 +882,7 @@ static int bbd_common_open(struct inode *inode, struct file *filp)
 	/* Reset circ buffer */
 	circ->head = circ->tail = 0;
 
-	filp->private_data = &bbd;
+	filp->private_data = sess;	/* Sol R4: the file's session */
 
 	pr_info("%s--\n", __func__);
 	if (minor == BBD_MINOR_SENSOR) {
@@ -868,17 +908,20 @@ static int bbd_common_release(struct inode *inode, struct file *filp)
 	BUG_ON(minor >= BBD_DEVICE_INDEX);
 
 	pr_info("%s[%s]++\n", __func__, bbd.priv[minor].name);
-	bbd.priv[minor].busy = false;
-	if (minor == BBD_MINOR_SENSOR) {
-		struct pid *old;
+	/* Sol R4: a stale file (retired session) touches nothing of the current one */
+	if (crownlte_shub_s2_close_begin(filp->private_data)) {
+		bbd.priv[minor].busy = false;
+		if (minor == BBD_MINOR_SENSOR) {
+			struct pid *old;
 
-		spin_lock(&bbd.lk.lock);
-		old = bbd.lk.lhd;
-		bbd.lk.lhd = NULL;
-		spin_unlock(&bbd.lk.lock);
-		put_pid(old);
+			spin_lock(&bbd.lk.lock);
+			old = bbd.lk.lhd;
+			bbd.lk.lhd = NULL;
+			spin_unlock(&bbd.lk.lock);
+			put_pid(old);
+		}
 	}
-	crownlte_shub_s2_trusted_close();
+	crownlte_shub_s2_close_end(filp->private_data);
 	pr_info("%s[%s]--\n", __func__, bbd.priv[minor].name);
 	return 0;
 }
@@ -898,7 +941,7 @@ static ssize_t bbd_common_read(struct file *filp, char __user *buf, size_t size,
 
 	BUG_ON(minor >= BBD_DEVICE_INDEX);
 	/* Sol R2 #4: only the lhd that opened the hub nodes, untraced */
-	if (crownlte_shub_s2_trusted_io(bbd.priv[minor].name))
+	if (crownlte_shub_s2_trusted_io(filp->private_data, bbd.priv[minor].name))
 		return -EPERM;
 	//pr_info("%s[%s]++\n", __func__, bbd.priv[minor].name);
 
@@ -965,6 +1008,10 @@ static unsigned int bbd_common_poll(struct file *filp, poll_table *wait)
 	unsigned int mask = 0;
 
 	BUG_ON(minor >= BBD_DEVICE_INDEX);
+
+	/* Sol R4: a stale file of a retired session only reports an error */
+	if (!crownlte_shub_s2_session_current(filp->private_data))
+		return POLLERR;
 
 	poll_wait(filp, &bbd.priv[minor].poll_wait, wait);
 
@@ -1048,7 +1095,7 @@ static ssize_t bbd_control_write(struct file *filp, const char __user *buf, size
 	unsigned int minor = iminor(file_inode(filp));
 	//struct bbd_device *bbd = filp->private_data;
 
-	if (crownlte_shub_s2_trusted_io("bbd_control"))
+	if (crownlte_shub_s2_trusted_io(filp->private_data, "bbd_control"))
 		return -EPERM;
 
 	/* get command string first */
@@ -1068,7 +1115,7 @@ static ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, 
 
 	if (!bbd.patch_ok)	/* G2: never reached, the node is not created */
 		return -EPERM;
-	if (crownlte_shub_s2_trusted_io("bbd_patch"))
+	if (crownlte_shub_s2_trusted_io(filp->private_data, "bbd_patch"))
 		return -EPERM;
 
 	if (offset >= sizeof(bbd_patch)) {	   /* signal EOF */
@@ -1094,7 +1141,7 @@ static ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, 
 static ssize_t store_sysfs_bbd_control(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
 	/* Sol R2 #4: control strings only from the authorised lhd */
-	if (crownlte_shub_s2_trusted_io("/sys/bbd/bbd"))
+	if (crownlte_shub_s2_trusted_io(NULL, "/sys/bbd/bbd"))
 		return -EPERM;
 	bbd_control(buf, strnlen(buf, len) + 1);
 	return len;
@@ -1140,7 +1187,7 @@ static ssize_t store_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribut
 {
 	int status;
 
-	if (crownlte_shub_s2_trusted_io("/sys/bbd/lk_timeout"))
+	if (crownlte_shub_s2_trusted_io(NULL, "/sys/bbd/lk_timeout"))
 		return -EPERM;
 	status = kstrtol(buf, 0, &bbd.lk.timeout_sec);
 
@@ -1154,7 +1201,7 @@ static ssize_t show_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute
 }
 static ssize_t store_sysfs_lk_enable(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
-	if (crownlte_shub_s2_trusted_io("/sys/bbd/lk_enable"))
+	if (crownlte_shub_s2_trusted_io(NULL, "/sys/bbd/lk_enable"))
 		return -EPERM;
 	if (len)
 		bbd.lk.enabled = buf[0] == '0' ? false : true;

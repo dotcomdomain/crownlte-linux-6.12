@@ -58,13 +58,23 @@ void crownlte_shub_s2_cal_seal(const char *why);
  * read-only mount, a direct child of that task (Android init), not traced
  * (then made non-dumpable), one lhd process at a time. 0 or -EPERM (logged).
  */
-int crownlte_shub_s2_trusted_open(const char *node);
-void crownlte_shub_s2_trusted_close(void);
+struct s2_session;
+/* ERR_PTR(-EPERM), or the session the new file belongs to (one reference) */
+struct s2_session *crownlte_shub_s2_trusted_open(const char *node);
+/* release: live = close_begin(s); if (live) tear down; close_end(s) (Sol R4) */
+bool crownlte_shub_s2_close_begin(struct s2_session *s);
+void crownlte_shub_s2_close_end(struct s2_session *s);
+/* drop a file reference without tear-down (failed open paths) */
+void crownlte_shub_s2_trusted_close(struct s2_session *s);
+/* false for a stale file (its session was retired or ended) */
+bool crownlte_shub_s2_session_current(struct s2_session *s);
 /*
- * Sol R2 #4: every read/write on a hub node re-checks that the caller is the
- * authorised lhd (same thread group as at open) and not traced; 0 or -EPERM.
+ * Sol R2 #4 / R4: every read/write on a hub file re-checks that the file's
+ * session is the current one and the caller is its execution (thread group
+ * and mm), the executable is pinned, the ptrace scope is >= 2 and nothing is
+ * traced; s NULL (sysfs stores) means the current session. 0 or -EPERM.
  */
-int crownlte_shub_s2_trusted_io(const char *node);
+int crownlte_shub_s2_trusted_io(struct s2_session *s, const char *node);
 
 /* passive S2 report (IIO record sizes, patch pin, counters), once */
 void crownlte_shub_s2_report_iio(struct iio_dev *indio_dev,

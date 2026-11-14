@@ -59,8 +59,10 @@
 #include <linux/crownlte_sec_class.h>
 #include <soc/samsung/acpm_mfd.h>
 
+#include <linux/kref.h>
 #include "ssp.h"
 #include "crownlte_shub_s2.h"
+#include "crownlte_shub_session.h"
 
 #define S2_TAG		"shub s2: "
 #define S2_OWNER	"shub-s2"
@@ -269,9 +271,6 @@ static DEFINE_MUTEX(s2_trust_lock);
 static bool s2_trust_set;
 static dev_t s2_trust_dev;
 static unsigned long s2_trust_ino;
-static struct pid *s2_owner;		/* tgid of the lhd holding hub nodes */
-static struct mm_struct *s2_owner_mm;	/* its execution instance (mmgrab'd) */
-static unsigned int s2_owner_refs;
 
 /*
  * Sol R3 #1: on ROM-RAM (SELinux permissive) only Yama stops a same-uid
@@ -415,14 +414,127 @@ static bool s2_parent_is_setup(void)
 	return ok;
 }
 
-int crownlte_shub_s2_trusted_open(const char *node)
+/* -------------------------------------------------------- sessions */
+/*
+ * Sol R4: one session per execution of the pinned lhd (crownlte_shub_session.h).
+ * Every open hub file holds its session (kref); one session is current.
+ * A dead execution (its mm has no users: exited or exec'd) is retired when
+ * the next legitimate lhd opens a hub node, or by the 1 s watchdog, whichever
+ * comes first. Retirement quiesces and resets the transport (HOST_REQ, worker,
+ * TX/RX rings, TX policy, BBD nodes, LHD killer, download window, SSP state)
+ * before a new session can start; stale files stay refused for I/O, and
+ * their release touches nothing of the current session.
+ * Lock order: s2_session_mutex -> s2_trust_lock -> transport locks.
+ */
+struct s2_session {
+	struct shub_sess core;	/* owner = pid, mm = mm (tokens) */
+	struct kref ref;	/* one per open file, plus one while current */
+	struct pid *pid;	/* the execution's thread group */
+	struct mm_struct *mm;	/* its address space (mmgrab'd) */
+};
+
+static DEFINE_MUTEX(s2_session_mutex);
+static struct s2_session *s2_cur;
+static unsigned long long s2_session_seq;
+static void s2_watch_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(s2_watch, s2_watch_fn);
+
+static void s2_session_free(struct kref *ref)
+{
+	struct s2_session *s = container_of(ref, struct s2_session, ref);
+
+	put_pid(s->pid);
+	mmdrop(s->mm);
+	kfree(s);
+}
+
+/*
+ * The execution behind s is gone: its thread group has no task left (a
+ * CLONE_VM or not-yet-exec'd vfork child may still hold the mm), or no task
+ * uses its address space any more (it exec'd, or everything exited).
+ */
+static bool s2_session_dead(struct s2_session *s)
+{
+	return !pid_has_task(s->pid, PIDTYPE_TGID) || !atomic_read(&s->mm->mm_users);
+}
+
+static struct shub_sess *s2_cur_core(void)
+{
+	return s2_cur ? &s2_cur->core : NULL;
+}
+
+/* s2_session_mutex held */
+static void s2_retire_locked(const char *why)
+{
+	struct shub_sess *core = s2_cur_core();
+	struct s2_session *s = s2_cur;
+
+	if (!s)
+		return;
+	shub_sess_retire(&core);
+	s2_cur = NULL;
+	cancel_delayed_work(&s2_watch);
+	pr_info("[SSP] " S2_TAG "session %llu (lhd pid %d) retired: %s; its %u open descriptor(s) stay refused\n",
+		s->core.id, pid_nr(s->pid), why, s->core.files);
+	/* quiesce and reset the transport before any new session can open it */
+	bcm_spi_session_retired();
+	bbd_session_retired();
+	kref_put(&s->ref, s2_session_free);	/* the "current" reference */
+}
+
+static void s2_watch_fn(struct work_struct *work)
+{
+	mutex_lock(&s2_session_mutex);
+	if (s2_cur) {
+		if (s2_session_dead(s2_cur))
+			s2_retire_locked("execution ended (watchdog)");
+		else
+			schedule_delayed_work(&s2_watch, HZ);
+	}
+	mutex_unlock(&s2_session_mutex);
+}
+
+/* s2_session_mutex held; NULL on allocation failure */
+static struct s2_session *s2_session_start(struct pid *tgid)
+{
+	struct s2_session *s = kzalloc(sizeof(*s), GFP_KERNEL);
+
+	if (!s)
+		return NULL;
+	kref_init(&s->ref);			/* the "current" reference */
+	s->pid = get_pid(tgid);
+	s->mm = current->mm;
+	mmgrab(s->mm);
+	s->core.id = ++s2_session_seq;
+	s->core.owner = s->pid;
+	s->core.mm = s->mm;
+	s2_cur = s;
+	schedule_delayed_work(&s2_watch, HZ);
+	pr_info("[SSP] " S2_TAG "session %llu started for lhd pid %d\n",
+		s->core.id, pid_nr(s->pid));
+	return s;
+}
+
+bool crownlte_shub_s2_session_current(struct s2_session *s)
+{
+	bool live;
+
+	mutex_lock(&s2_session_mutex);
+	live = shub_sess_live(s2_cur_core(), s ? &s->core : NULL);
+	mutex_unlock(&s2_session_mutex);
+	return live;
+}
+
+struct s2_session *crownlte_shub_s2_trusted_open(const char *node)
 {
 	struct file *exe = get_task_exe_file(current);
 	uid_t uid = from_kuid(&init_user_ns, current_euid());
 	struct pid *tgid = task_tgid(current);
+	struct s2_session *s = NULL;
 	const char *why = NULL;
 	struct inode *inode;
 
+	mutex_lock(&s2_session_mutex);
 	mutex_lock(&s2_trust_lock);
 	inode = exe ? file_inode(exe) : NULL;
 	if (!s2_ptrace_locked())
@@ -439,10 +551,7 @@ int crownlte_shub_s2_trusted_open(const char *node)
 		why = "executable is not on a read-only mount";
 	else if (!s2_parent_is_setup())
 		why = "not started by the trusted setup task (Android init)";
-	else if (s2_owner && s2_owner != tgid)
-		why = "another process holds the hub nodes";
-	else if (s2_owner && s2_owner_mm != current->mm)
-		why = "an earlier execution of this process holds the hub nodes (exec since)";
+	mutex_unlock(&s2_trust_lock);
 	if (!why) {
 		/*
 		 * Sol R2 #4: no same-uid ptrace attach from now on (a non-dumpable
@@ -454,41 +563,59 @@ int crownlte_shub_s2_trusted_open(const char *node)
 			why = "traced";
 	}
 	if (!why) {
-		if (!s2_owner) {
-			/* Sol R3 #2: bound to this execution (exec replaces the mm) */
-			s2_owner = get_pid(tgid);
-			s2_owner_mm = current->mm;
-			mmgrab(s2_owner_mm);
+		switch (shub_sess_decide(s2_cur_core(), tgid, current->mm,
+					 s2_cur && s2_session_dead(s2_cur))) {
+		case SHUB_SESS_BUSY_OTHER:
+			why = "another live process holds the hub nodes";
+			break;
+		case SHUB_SESS_BUSY_EARLIER:
+			why = "an earlier, still running execution of this process holds the hub nodes";
+			break;
+		case SHUB_SESS_RETIRE_NEW:
+			/* Sol R4: the old execution is gone; its descriptors survive elsewhere */
+			s2_retire_locked("execution ended; replaced by a new lhd");
+			fallthrough;
+		case SHUB_SESS_NEW:
+			if (!s2_session_start(tgid))
+				why = "no memory for a session";
+			break;
+		case SHUB_SESS_JOIN:
+			break;
 		}
-		s2_owner_refs++;
 	}
-	mutex_unlock(&s2_trust_lock);
+	if (!why) {
+		s = s2_cur;
+		s->core.files++;
+		kref_get(&s->ref);
+	}
+	mutex_unlock(&s2_session_mutex);
 
 	if (why)
 		pr_err_ratelimited("[SSP] " S2_TAG "%s open by pid %d (%s, euid %u%s%pD4) refused: %s\n",
 				   node, task_tgid_nr(current), current->comm, uid,
 				   exe ? ", " : "", exe, why);
 	else
-		pr_info("[SSP] " S2_TAG "%s open by pinned lhd pid %d (%pD4; child of the setup task, untraced, now non-dumpable): ok\n",
-			node, task_tgid_nr(current), exe);
+		pr_info("[SSP] " S2_TAG "%s open by pinned lhd pid %d (%pD4; child of the setup task, untraced, now non-dumpable): ok, session %llu\n",
+			node, task_tgid_nr(current), exe, s->core.id);
 	if (exe)
 		fput(exe);
-	return why ? -EPERM : 0;
+	return why ? ERR_PTR(-EPERM) : s;
 }
 
-int crownlte_shub_s2_trusted_io(const char *node)
+int crownlte_shub_s2_trusted_io(struct s2_session *s, const char *node)
 {
 	struct file *exe = NULL;
 	const char *why = NULL;
 
-	mutex_lock(&s2_trust_lock);
-	if (!s2_owner || task_tgid(current) != s2_owner)
-		why = "caller is not the lhd that opened the hub nodes";
-	else if (current->mm != s2_owner_mm)
-		why = "caller exec'd since the hub nodes were opened";
-	else if (!s2_ptrace_locked())
+	mutex_lock(&s2_session_mutex);
+	if (s && s->core.retired)
+		why = "stale descriptor of a retired session";
+	else if (!shub_sess_io_ok(s2_cur_core(), s ? &s->core : NULL,
+				  task_tgid(current), current->mm))
+		why = "caller is not the lhd execution that opened the hub nodes";
+	mutex_unlock(&s2_session_mutex);
+	if (!why && !s2_ptrace_locked())
 		why = "kernel.yama.ptrace_scope < 2";
-	mutex_unlock(&s2_trust_lock);
 	if (!why) {
 		/* Sol R3 #2: the pinned executable, on every operation */
 		struct inode *inode;
@@ -512,22 +639,43 @@ int crownlte_shub_s2_trusted_io(const char *node)
 }
 
 
-void crownlte_shub_s2_trusted_close(void)
+/*
+ * Release of a hub file, in two steps so the transport tears down only a
+ * live session's state, serialised against retirement and new opens:
+ *   live = close_begin(s); if (live) <tear down>; close_end(s);
+ */
+bool crownlte_shub_s2_close_begin(struct s2_session *s)
 {
-	struct mm_struct *old_mm = NULL;
-	struct pid *old = NULL;
+	mutex_lock(&s2_session_mutex);
+	return shub_sess_live(s2_cur_core(), s ? &s->core : NULL);
+}
 
-	mutex_lock(&s2_trust_lock);
-	if (s2_owner_refs && !--s2_owner_refs) {
-		old = s2_owner;
-		old_mm = s2_owner_mm;
-		s2_owner = NULL;
-		s2_owner_mm = NULL;
+void crownlte_shub_s2_close_end(struct s2_session *s)
+{
+	struct shub_sess *core = s2_cur_core();
+	struct s2_session *ended_s = s2_cur;
+	bool ended = false;
+
+	if (s)
+		shub_sess_close(&core, &s->core, &ended);
+	if (ended) {
+		s2_cur = NULL;
+		cancel_delayed_work(&s2_watch);
 	}
-	mutex_unlock(&s2_trust_lock);
-	put_pid(old);
-	if (old_mm)
-		mmdrop(old_mm);
+	mutex_unlock(&s2_session_mutex);
+	if (ended) {
+		pr_info("[SSP] " S2_TAG "session %llu ended: all hub nodes closed\n",
+			ended_s->core.id);
+		kref_put(&ended_s->ref, s2_session_free);	/* "current" */
+	}
+	if (s)
+		kref_put(&s->ref, s2_session_free);		/* the file's */
+}
+
+void crownlte_shub_s2_trusted_close(struct s2_session *s)
+{
+	crownlte_shub_s2_close_begin(s);
+	crownlte_shub_s2_close_end(s);
 }
 
 /* "<major>:<minor> <inode>" of /vendor/bin/hw/lhd, after PID1 hashed it */
