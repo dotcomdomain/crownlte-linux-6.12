@@ -164,6 +164,26 @@ static int muic_set_path(struct s9p_muic *m, u8 val)
 	return 0;
 }
 
+/*
+ * eff-1: whole-second polls (round_jiffies_relative()) share their wakeup
+ * with the other 1 s/2 s pollers queued from the same CPU. The poll stays a
+ * normal timer: re-applying the USB switch after VBUS returns must not wait
+ * for unrelated CPU activity.
+ */
+static void muic_poll_arm(struct s9p_muic *m)
+{
+	/* poll_ms is writable at runtime: one read decides */
+	int ms = READ_ONCE(s9p_muic_poll_ms);
+	unsigned long delay;
+
+	if (ms <= 0)
+		return;
+	delay = msecs_to_jiffies(ms);
+	if (ms >= MSEC_PER_SEC)
+		delay = round_jiffies_relative(delay);
+	schedule_delayed_work(&m->work, delay);
+}
+
 static void muic_poll(struct work_struct *work)
 {
 	struct s9p_muic *m = container_of(work, struct s9p_muic, work.work);
@@ -178,8 +198,7 @@ static void muic_poll(struct work_struct *work)
 			muic_set_path(m, s9p_muic_path);
 		m->last_bc = bc;
 	}
-	if (s9p_muic_poll_ms > 0)
-		schedule_delayed_work(&m->work, msecs_to_jiffies(s9p_muic_poll_ms));
+	muic_poll_arm(m);
 }
 
 static int s9p_muic_probe(struct i2c_client *client)
@@ -213,8 +232,7 @@ static int s9p_muic_probe(struct i2c_client *client)
 	}
 
 	INIT_DELAYED_WORK(&m->work, muic_poll);
-	if (s9p_muic_poll_ms > 0)
-		schedule_delayed_work(&m->work, msecs_to_jiffies(s9p_muic_poll_ms));
+	muic_poll_arm(m);
 	return 0;
 }
 
