@@ -47,6 +47,7 @@
 #include <linux/types.h>
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
+#include <soc/samsung/crownlte-suspend.h>
 #include <soc/samsung/ect_parser.h>
 
 #include "../thermal_core.h"
@@ -60,6 +61,8 @@
 /* 4.9 exynos_acpm_tmu.h */
 #define TMU_IPC_INIT		0x01
 #define TMU_IPC_READ_TEMP	0x02
+#define TMU_IPC_AP_SUSPEND	0x04
+#define TMU_IPC_AP_RESUME	0x10
 #define CAP_APM_IRQ		0x1
 #define CAP_APM_DIVIDER		0x2
 
@@ -151,6 +154,11 @@ static struct acpm_tmu_core {
 	struct acpm_tmu_sensor *sensors[ACPM_TMU_MAX_SENSORS];
 	unsigned int num_sensors;
 	struct delayed_work selftest;
+	/* DT samsung,suspend-ipc: 4.9 AP_SUSPEND/AP_RESUME at system PM */
+	bool suspend_ipc;
+	bool suspend_acked;		/* AP_SUSPEND acknowledged, no resume yet */
+	u32 suspend_reply[4];
+	unsigned int suspends, resumes;
 } acpm_tmu;
 
 /* acpm_tmu.dev/ready/sensors[]; IPC is serialized separately. */
@@ -713,6 +721,12 @@ static int acpm_tmu_core_probe(struct platform_device *pdev)
 	WRITE_ONCE(acpm_tmu.ready, acpm_tmu.init_sent && !acpm_tmu.init_ret);
 	mutex_unlock(&acpm_tmu_state_lock);
 
+	acpm_tmu.suspend_ipc = of_property_read_bool(np, "samsung,suspend-ipc");
+	if (acpm_tmu.suspend_ipc)
+		dev_info(dev, "system PM: AP_SUSPEND/AP_RESUME IPC on channel %u (%s)\n",
+			 acpm_tmu.channel, acpm_tmu.ready ? "ready" :
+			 "NOT ready: suspend will report no ack");
+
 	if (of_property_read_bool(np, "samsung,tmu-selftest")) {
 		unsigned long now = jiffies - INITIAL_JIFFIES;
 		unsigned long at = msecs_to_jiffies(ACPM_TMU_SELFTEST_MS);
@@ -895,6 +909,91 @@ static int acpm_tmu_sensor_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * 4.9 exynos_tmu_suspend()/exynos_tmu_resume() (exynos_tmu.c:1670-1720)
+ * send TMU_IPC_AP_SUSPEND (rsvd = CP network state; no modem here, so 0)
+ * once every zone is suspended, and TMU_IPC_AP_RESUME on the first resume
+ * (exynos_acpm_tmu.c:156-260), with a response. The APM TMU plugin then
+ * stops or hands over its TMU polling while the AP sleeps. Only with DT
+ * samsung,suspend-ipc. 4.9 also turned the TMU cores off by register
+ * writes; this driver writes no TMU register, here or anywhere.
+ *
+ * The thermal core stops zone polling at PM_SUSPEND_PREPARE, and this is
+ * the only device whose IPC goes to the plugin, so after AP_SUSPEND no
+ * READ_TEMP follows until AP_RESUME. Never fails the suspend: the reply is
+ * recorded, and the suspend driver refuses its real-sleep stage unless the
+ * plugin acknowledged (exynos9810_acpm_tmu_suspend_acked()).
+ */
+static int acpm_tmu_pm_xfer(u32 type, u32 msg[4])
+{
+	int ret;
+
+	msg[0] = 0;
+	msg[1] = TMU_W1_REQ(type, 0);
+	msg[2] = 0;
+	msg[3] = 0;
+	ret = acpm_tmu_xfer(msg);
+	/* Accept only a reply that echoes the request type (see acpm_tmu_read). */
+	if (!ret && TMU_W1_TYPE(msg[1]) != type)
+		ret = -EPROTO;
+	if (!ret && TMU_W1_RET(msg[1]) < 0)
+		ret = -EIO;
+	return ret;
+}
+
+static int acpm_tmu_pm_suspend(struct device *dev)
+{
+	u32 msg[4] = { };
+	int ret;
+
+	if (!acpm_tmu.suspend_ipc)
+		return 0;
+	acpm_tmu.suspends++;
+	WRITE_ONCE(acpm_tmu.suspend_acked, false);
+	if (!READ_ONCE(acpm_tmu.ready)) {
+		dev_err(dev, "AP_SUSPEND not sent: plugin/channel not ready\n");
+		return 0;
+	}
+	ret = acpm_tmu_pm_xfer(TMU_IPC_AP_SUSPEND, msg);
+	memcpy(acpm_tmu.suspend_reply, msg, sizeof(msg));
+	WRITE_ONCE(acpm_tmu.suspend_acked, !ret);
+	dev_info(dev, "AP_SUSPEND #%u (cp_state 0) ret=%d reply=%08x %08x %08x %08x -> %s\n",
+		 acpm_tmu.suspends, ret, msg[0], msg[1], msg[2], msg[3],
+		 ret ? "NO ACK" : "ack");
+	return 0;
+}
+
+static int acpm_tmu_pm_resume(struct device *dev)
+{
+	u32 msg[4] = { };
+	int ret;
+
+	if (!acpm_tmu.suspend_ipc)
+		return 0;
+	acpm_tmu.resumes++;
+	WRITE_ONCE(acpm_tmu.suspend_acked, false);
+	if (!READ_ONCE(acpm_tmu.ready))
+		return 0;
+	ret = acpm_tmu_pm_xfer(TMU_IPC_AP_RESUME, msg);
+	dev_info(dev, "AP_RESUME #%u ret=%d reply=%08x %08x %08x %08x -> %s\n",
+		 acpm_tmu.resumes, ret, msg[0], msg[1], msg[2], msg[3],
+		 ret ? "NO ACK" : "ack");
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(acpm_tmu_pm_ops, acpm_tmu_pm_suspend,
+				acpm_tmu_pm_resume);
+
+/* For the suspend driver's syscore gate (crownlte-suspend.h). */
+bool exynos9810_acpm_tmu_suspend_acked(u32 reply[4])
+{
+	bool acked = READ_ONCE(acpm_tmu.suspend_acked);
+
+	if (reply)
+		memcpy(reply, acpm_tmu.suspend_reply, sizeof(acpm_tmu.suspend_reply));
+	return acpm_tmu.suspend_ipc && acked;
+}
+
 static const struct of_device_id acpm_tmu_core_match[] = {
 	{ .compatible = "samsung,exynos9810-acpm-tmu" },
 	{ }
@@ -910,6 +1009,7 @@ static struct platform_driver acpm_tmu_core_driver = {
 	.driver = {
 		.name = "exynos9810-acpm-tmu",
 		.of_match_table = acpm_tmu_core_match,
+		.pm = pm_sleep_ptr(&acpm_tmu_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };
