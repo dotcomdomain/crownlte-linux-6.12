@@ -1205,10 +1205,16 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 	m->kick_why = why;
 }
 
+/*
+ * @kick: the regular monitor (charger watchdog kick supervised).
+ * !@kick: the sensor hub's overheat refresh (R1-S1): "battery" always gets a
+ * uevent after a good sample (the temperatures are not in @changed), "ac"
+ * when its temperature (the charger NTC) changed.
+ */
 static void mx_update(struct mx_ro *m, bool kick)
 {
 	struct mx_snap s = {};
-	bool changed;
+	bool changed, ac_temp;
 	int ret;
 
 	mutex_lock(&m->lock);
@@ -1223,6 +1229,9 @@ static void mx_update(struct mx_ro *m, bool kick)
 	changed = !m->snap.valid || s.status != m->snap.status ||
 		  s.cable != m->snap.cable || s.capacity != m->snap.capacity ||
 		  s.health != m->snap.health || s.present != m->snap.present;
+	ac_temp = s.therm_ok[THERM_CHG] != m->snap.therm_ok[THERM_CHG] ||
+		  (s.therm_ok[THERM_CHG] &&
+		   s.therm_dc[THERM_CHG] != m->snap.therm_dc[THERM_CHG]);
 	m->snap = s;
 	mutex_unlock(&m->lock);
 
@@ -1231,6 +1240,10 @@ static void mx_update(struct mx_ro *m, bool kick)
 		power_supply_changed(m->psy_ac);
 		power_supply_changed(m->psy_usb);
 		power_supply_changed(m->psy_wl);
+	} else if (!kick) {
+		power_supply_changed(m->psy_bat);
+		if (ac_temp)
+			power_supply_changed(m->psy_ac);
 	}
 }
 
@@ -1248,26 +1261,46 @@ static void mx_update(struct mx_ro *m, bool kick)
 static DEFINE_SPINLOCK(mx_notify_lock);
 static struct mx_ro *mx_notify_target;	/* NULL: not probed or stopping */
 
+/*
+ * R1-S7: the 1 s spacing is measured between actual refreshes. The worker
+ * claims its slot under mx_notify_lock when it really runs (notify_next =
+ * now + 1 s); a worker that runs early (an event queued it while the last
+ * refresh was < 1 s ago, e.g. the previous worker ran late) requeues itself
+ * for the remaining time instead of refreshing.
+ */
 static void mx_notify_work(struct work_struct *work)
 {
 	struct mx_ro *m = container_of(to_delayed_work(work), struct mx_ro,
 				       notify);
+	unsigned long flags, now = jiffies;
+	bool run = false;
 
-	mx_update(m, false);
+	spin_lock_irqsave(&mx_notify_lock, flags);
+	if (time_before(now, m->notify_next)) {
+		if (mx_notify_target == m)
+			queue_delayed_work(system_power_efficient_wq, &m->notify,
+					   m->notify_next - now);
+	} else {
+		m->notify_next = now + HZ;
+		run = true;
+	}
+	spin_unlock_irqrestore(&mx_notify_lock, flags);
+	if (run)
+		mx_update(m, false);
 }
 
 void max77705_ro_battery_overheat_notify(void)
 {
 	struct mx_ro *m;
-	unsigned long flags, delay = 0;
+	unsigned long flags, now, delay = 0;
 	bool first = false;
 
 	spin_lock_irqsave(&mx_notify_lock, flags);
 	m = mx_notify_target;
 	if (m && !delayed_work_pending(&m->notify)) {
-		if (time_before(jiffies, m->notify_next))
-			delay = m->notify_next - jiffies;
-		m->notify_next = jiffies + delay + HZ;
+		now = jiffies;
+		if (time_before(now, m->notify_next))
+			delay = m->notify_next - now;
 		first = !m->notifies++;
 		queue_delayed_work(system_power_efficient_wq, &m->notify, delay);
 	}
