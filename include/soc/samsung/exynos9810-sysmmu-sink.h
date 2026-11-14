@@ -29,6 +29,7 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 
+struct device;
 struct iommu_domain;
 
 #define EXYNOS_SYSMMU_FAULT_SINK	1
@@ -48,9 +49,31 @@ struct iommu_domain;
  */
 int exynos_iommu_map_fault_sink(struct iommu_domain *dom, unsigned long iova,
 				phys_addr_t sink);
+
+/*
+ * A2c (Documentation/crownlte/audio-a2c.md): the master of the A2 SysMMU
+ * power-cycles pd-aud between two DSP boots. Before the power-off:
+ * exynos_iommu_a2_pd_off_prepare() masks the SysMMU IRQ and stops all
+ * register access (-EBUSY if the SysMMU is held, not translating or has a
+ * fault pending; nothing changed then). After the power-on:
+ * exynos_iommu_a2_pd_on_restore() programs the reset SysMMU again with the
+ * attached domain (the 4.9 enable writes, no bypass write in between) and
+ * unmasks the IRQ; -EIO if the readback does not show it translating with
+ * that page table (the master must then not start).
+ */
+int exynos_iommu_a2_pd_off_prepare(struct device *master);
+int exynos_iommu_a2_pd_on_restore(struct device *master);
 #else
 static inline int exynos_iommu_map_fault_sink(struct iommu_domain *dom, unsigned long iova,
 					      phys_addr_t sink)
+{
+	return -ENODEV;
+}
+static inline int exynos_iommu_a2_pd_off_prepare(struct device *master)
+{
+	return -ENODEV;
+}
+static inline int exynos_iommu_a2_pd_on_restore(struct device *master)
 {
 	return -ENODEV;
 }
