@@ -381,11 +381,37 @@ const struct exynos9810_audio_a3_reg exynos9810_audio_a3_off_regs[] = {
 const unsigned int exynos9810_audio_a3_nr_off_regs = ARRAY_SIZE(exynos9810_audio_a3_off_regs);
 
 static bool a3_pass;	/* set once by a PASS, never cleared */
+static int a3_perm;	/* int10 r1: a permanent failure (-errno), never cleared */
 
 bool exynos9810_audio_a3_passed(void)
 {
 	return smp_load_acquire(&a3_pass);
 }
+
+int exynos9810_audio_a3_status(void)
+{
+	int perm = READ_ONCE(a3_perm);
+
+	if (smp_load_acquire(&a3_pass))
+		return 1;
+	return perm ? perm : 0;
+}
+
+/*
+ * int10 r1 (Sol R1-S2): a recoverable failure (nothing about the codec or
+ * the rail is wrong, it just did not work this time: codec not probed yet,
+ * an ACPM/SPI read, the resume, BOOT_DONE, the codec still on before or
+ * after) is retried with a backoff of 5 s doubling to 5 min, never given
+ * up (owner rule), and only once the codec is confirmed back off (runtime
+ * suspended, LDO34 reading off, no unsafe latch); otherwise the next
+ * attempt itself refuses at "codec-not-off-before" and backs off again.
+ * Permanent: the A2 guard refusal, a policy refusal of the rail (-EPERM,
+ * -ESHUTDOWN), a different codec (id, rev-changed), an output enabled
+ * (enable-bits-set), an unconfirmed rail (its own final stop).
+ */
+#define A3_RETRY_MS		5000
+#define A3_RETRY_MAX_MS		300000
+#define A3_LOUD_TRIES		3	/* the register dump of later attempts at debug level */
 
 struct a3 {
 	struct device *dev;
@@ -394,7 +420,35 @@ struct a3 {
 	struct delayed_work work;
 	struct mutex lock;		/* result */
 	char result[320];
+	unsigned int tries;		/* attempts so far (the work only) */
 };
+
+static unsigned long a3_backoff_ms(unsigned int tries)
+{
+	unsigned long ms = A3_RETRY_MS;
+
+	while (--tries && ms < A3_RETRY_MAX_MS)
+		ms <<= 1;
+	return min_t(unsigned long, ms, A3_RETRY_MAX_MS);
+}
+
+/* permanent (refusal, wrong codec, output on, rail unconfirmed) or worth a retry */
+static bool a3_fail_permanent(const char *fail, int guard_ret, int resume_ret)
+{
+	static const char * const perm[] = {
+		"id", "rev-changed", "enable-bits-set", "rail-unconfirmed",
+	};
+	unsigned int i;
+
+	if (!strcmp(fail, "guard"))
+		return guard_ret != -EPROBE_DEFER;
+	if (!strcmp(fail, "resume"))
+		return resume_ret == -EPERM || resume_ret == -ESHUTDOWN || resume_ret == -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(perm); i++)
+		if (!strcmp(fail, perm[i]))
+			return true;
+	return false;
+}
 
 static int a3_read_hw(struct madera *m, unsigned int reg, unsigned int *val)
 {
@@ -434,13 +488,20 @@ static void a3_work_fn(struct work_struct *w)
 	struct device *cdev;
 	struct madera *m = NULL;
 	unsigned long end;
-	bool resumed = false, suspended = false, checked = false, unsafe;
-	int ret, n = 0;
+	bool resumed = false, suspended = false, checked = false, unsafe, loud;
+	int ret, n = 0, guard_ret = 0, resume_ret = 0;
+	unsigned int try = ++a->tries;
 
-	pr_info(A3 "start at %llu ms boot time\n", a3_boot_ms());
+	/* int10 r1: the first attempts in full, later ones (retries) at debug level */
+	loud = try <= A3_LOUD_TRIES;
+	if (loud)
+		pr_info(A3 "start at %llu ms boot time (attempt %u)\n", a3_boot_ms(), try);
+	else
+		pr_debug(A3 "start at %llu ms boot time (attempt %u)\n", a3_boot_ms(), try);
 
 	ret = exynos9810_abox_a2_guard(a->dev);
 	if (ret) {
+		guard_ret = ret;
 		fail = "guard";
 		goto out;
 	}
@@ -457,8 +518,9 @@ static void a3_work_fn(struct work_struct *w)
 		fail = "codec-not-bound";
 		goto unlock;
 	}
-	pr_info(A3 "codec %s: %s silicon revision %u (madera probe at boot)\n",
-		dev_name(cdev), m->type_name, m->rev);
+	if (loud)
+		pr_info(A3 "codec %s: %s silicon revision %u (madera probe at boot)\n",
+			dev_name(cdev), m->type_name, m->rev);
 
 	if (a3_pmic_read(ACPM_MFD_CODEC_L33_REG, &l33) ||
 	    a3_pmic_read(ACPM_MFD_CODEC_L34_REG, &l34_pre)) {
@@ -466,9 +528,10 @@ static void a3_work_fn(struct work_struct *w)
 		goto unlock;
 	}
 	on_before = exynos_acpm_mfd_codec_rail_on_count();
-	pr_info(A3 "before: L33 0x6a=%#04x L34 0x6b=%#04x runtime %s, LDO34 on requests so far %u\n",
-		l33, l34_pre, pm_runtime_suspended(cdev) ? "suspended" : "ACTIVE",
-		on_before);
+	if (loud)
+		pr_info(A3 "before: L33 0x6a=%#04x L34 0x6b=%#04x runtime %s, LDO34 on requests so far %u\n",
+			l33, l34_pre, pm_runtime_suspended(cdev) ? "suspended" : "ACTIVE",
+			on_before);
 	if (!pm_runtime_suspended(cdev) || l34_pre != ACPM_MFD_CODEC_L34_VSEL) {
 		fail = "codec-not-off-before";
 		goto unlock;
@@ -478,6 +541,7 @@ static void a3_work_fn(struct work_struct *w)
 	ret = pm_runtime_resume_and_get(cdev);
 	if (ret) {
 		pr_err(A3 "runtime resume of the codec failed: %d\n", ret);
+		resume_ret = ret;
 		fail = "resume";
 		goto unlock;
 	}
@@ -495,8 +559,9 @@ static void a3_work_fn(struct work_struct *w)
 		goto put;
 	}
 	rev &= MADERA_HW_REVISION_MASK;
-	pr_info(A3 "id %#06x rev %u IRQ1_RAW_STATUS_1 %#06x (BOOT_DONE %s)\n", id, rev, raw1,
-		raw1 & MADERA_BOOT_DONE_STS1 ? "set" : "NOT set");
+	if (loud)
+		pr_info(A3 "id %#06x rev %u IRQ1_RAW_STATUS_1 %#06x (BOOT_DONE %s)\n", id, rev, raw1,
+			raw1 & MADERA_BOOT_DONE_STS1 ? "set" : "NOT set");
 	if (id != CS47L92_SILICON_ID) {
 		fail = "id";
 		goto put;
@@ -517,8 +582,9 @@ static void a3_work_fn(struct work_struct *w)
 			fail = "spi-read";
 			goto put;
 		}
-		pr_info(A3 "R%#06x %-13s = %#06x (enable bits %#06x: %s)\n", r->reg, r->name,
-			val, r->must_be_zero, val & r->must_be_zero ? "SET" : "clear");
+		if (loud || (val & r->must_be_zero))
+			pr_info(A3 "R%#06x %-13s = %#06x (enable bits %#06x: %s)\n", r->reg, r->name,
+				val, r->must_be_zero, val & r->must_be_zero ? "SET" : "clear");
 		if (val & r->must_be_zero) {
 			bad++;
 			n += scnprintf(offs + n, sizeof(offs) - n, "%s%s=%#x",
@@ -526,7 +592,7 @@ static void a3_work_fn(struct work_struct *w)
 		}
 	}
 	/* probe writes, read back (4.9 values): 32 kHz clock from MCLK2, patch tail */
-	if (!a3_read_hw(m, MADERA_CLOCK_32K_1, &val))
+	if (loud && !a3_read_hw(m, MADERA_CLOCK_32K_1, &val))
 		pr_info(A3 "R%#06x CLOCK_32K_1   = %#06x (probe write: CLK_32K_ENA | MCLK2)\n",
 			MADERA_CLOCK_32K_1, val);
 	checked = true;
@@ -556,21 +622,39 @@ out:
 	if (!fail && on_count != on_before + 1)
 		fail = "ldo34-on-count";
 	snprintf(res, sizeof(res),
-		 "%s dcvdd=%s l33=%#04x l34=%#04x/%#04x/%#04x id=%#06x rev=%u outputs=%s ldo34_on=%u rail_unconfirmed=%d resumed=%d suspended_after=%d%s%s%s",
+		 "%s dcvdd=%s l33=%#04x l34=%#04x/%#04x/%#04x id=%#06x rev=%u outputs=%s ldo34_on=%u rail_unconfirmed=%d resumed=%d suspended_after=%d attempt=%u%s%s%s",
 		 fail ? "FAIL" : "PASS", l34_on & ACPM_MFD_CODEC_L34_ON ? "on->off" : "never-on",
 		 l33, l34_pre, l34_on, l34_post, id, rev,
 		 bad ? "ON" : (checked ? "off" : "unread"),
-		 on_count, unsafe, resumed, suspended,
+		 on_count, unsafe, resumed, suspended, try,
 		 fail ? " fails: " : "", fail ? fail : "", bad ? " " : "");
 	if (bad)
 		strlcat(res, offs, sizeof(res));
-	a3_set_result(a, res);
-	if (!fail)
+	if (!fail) {
+		a3_set_result(a, res);
 		smp_store_release(&a3_pass, true);	/* audio A4a may start */
-	if (fail)
-		pr_err(A3 "%s\n", res);
-	else
 		pr_info(A3 "%s\n", res);
+		return;
+	}
+	/* a failure is never log-limited */
+	if (a3_fail_permanent(fail, guard_ret, resume_ret)) {
+		WRITE_ONCE(a3_perm, guard_ret && guard_ret != -EPROBE_DEFER ? guard_ret :
+			   resume_ret ? resume_ret : -EPERM);
+		strlcat(res, " (permanent: no retry)", sizeof(res));
+		a3_set_result(a, res);
+		pr_err(A3 "%s\n", res);
+		return;
+	}
+	/*
+	 * Recoverable: retried. The codec was let go above (put, suspend
+	 * wait, LDO34 read back); the next attempt starts only from a
+	 * confirmed off ("codec-not-off-before" otherwise, backed off again).
+	 */
+	snprintf(res + strlen(res), sizeof(res) - strlen(res), " (retry in %lu ms)",
+		 a3_backoff_ms(try));
+	a3_set_result(a, res);
+	pr_err(A3 "%s\n", res);
+	queue_delayed_work(system_freezable_wq, &a->work, msecs_to_jiffies(a3_backoff_ms(try)));
 }
 
 static ssize_t a3_result_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -643,7 +727,8 @@ static int a3_probe(struct platform_device *pdev)
 
 	now_ms = a3_boot_ms();
 	delay = a->start_ms > now_ms ? msecs_to_jiffies(a->start_ms - (u32)now_ms) : 0;
-	schedule_delayed_work(&a->work, delay);
+	/* int10 r1: freezable, so a retry never runs while devices are suspended */
+	queue_delayed_work(system_freezable_wq, &a->work, delay);
 	dev_info(dev, "audio A3 self-test armed for ~%u ms (codec %pOF); reads only, LDO34 through the ACPM policy\n",
 		 a->start_ms, a->codec_np);
 	return 0;

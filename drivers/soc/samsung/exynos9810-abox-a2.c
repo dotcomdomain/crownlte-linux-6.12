@@ -44,9 +44,12 @@
  *  powered down (LOCAL_PWR_CFG 0, ENABLE_CPU 0), checked by a final PMU
  *  read. Once turned on, the ABOX SysMMU keeps translating with A2's domain
  *  until the next reset (never bypass; across the pd-aud cycle it is
- *  programmed again before the DSP starts), and system suspend is
- *  refused. A DSP that cannot be stopped ends the boot in a full-SoC
- *  reset: CL0 watchdog, else the diagnostic restart.
+ *  programmed again before the DSP starts). Without the A5 service system
+ *  suspend is then refused; with it (int10 r1) a system suspend stops the
+ *  service DSP, powers pd-aud off in the noirq phase and boots the
+ *  service again after the resume (a2_pm_*()). A DSP that cannot be
+ *  stopped ends the boot in a full-SoC reset: CL0 watchdog, else the
+ *  diagnostic restart.
  *
  * Not touched: codec, amps, PMIC, /efs, UAIF/DSIF pins and pad retention,
  * AUD DVFS. pd-aud power only in the A2c cycle between boots (CAL
@@ -93,11 +96,40 @@
 #include <linux/workqueue.h>
 #include <soc/samsung/cal-if.h>
 #include <soc/samsung/crownlte-wdt.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
 #include <soc/samsung/exynos9810-diagnostic-restart.h>
 #include <soc/samsung/exynos9810-sysmmu-sink.h>
 
 #define A2 "audio selftest A2: "
+
+/*
+ * int10 r1 (int8 loglimit rule): the routine lines of the A2 boot path
+ * (stop, boot, pd-aud steps, GIC/PMU/clock state) are logged in full for
+ * the bring-up and the first A2_PM_LOUD suspend/resume cycles, then at
+ * debug level. Failures never go through this.
+ */
+#define A2_PM_LOUD		8
+static bool a2_quiet;
+static struct crownlte_loglimit a2_pm_ll =
+	CROWNLTE_LOGLIMIT_INIT("audio A5 suspend/resume cycles (ABOX stop, pd-aud off/on, service boot)",
+			       A2_PM_LOUD);
+
+#define a2_info(fmt, ...)						\
+do {									\
+	if (READ_ONCE(a2_quiet))					\
+		pr_debug(fmt, ##__VA_ARGS__);				\
+	else								\
+		pr_info(fmt, ##__VA_ARGS__);				\
+} while (0)
+
+#define a2_dev_info(dev, fmt, ...)					\
+do {									\
+	if (READ_ONCE(a2_quiet))					\
+		dev_dbg(dev, fmt, ##__VA_ARGS__);			\
+	else								\
+		dev_info(dev, fmt, ##__VA_ARGS__);			\
+} while (0)
 
 /*
  * PMU (0x14060000, always on): 4.9 abox.c CONFIG_SOC_EXYNOS9810 block.
@@ -314,10 +346,10 @@ static const char *a2_wdt_verify(const char *when)
 			return "CL0 watchdog stopped while being checked";
 		if (b.wtcnt != a.wtcnt) {
 			if (gate.no_deadline)
-				pr_info(A2 "wdt (%s): no deadline (no-deadline gate), running with reset (WTCON=%#x timeout %u s, counter moving)\n",
+				a2_info(A2 "wdt (%s): no deadline (no-deadline gate), running with reset (WTCON=%#x timeout %u s, counter moving)\n",
 					when, b.wtcon, b.timeout);
 			else
-				pr_info(A2 "wdt (%s): deadline %llu ms armed (WTCON=%#x timeout %u s, counter moving)\n",
+				a2_info(A2 "wdt (%s): deadline %llu ms armed (WTCON=%#x timeout %u s, counter moving)\n",
 					when, div_u64(b.deadline_ns, NSEC_PER_MSEC),
 					b.wtcon, b.timeout);
 			return NULL;
@@ -353,6 +385,20 @@ static const char *a2_wdt_live(u32 margin_ms)
 #define A2_BOUND_BRINGUP_MS	90000
 #define A2_BOUND_SVC_MS		1000
 #define A2_BOUND_STOP_MS	5000
+/*
+ * int10 r1: the first reads inside pd-aud (Sol R1-S3), each pd-aud step of
+ * system suspend/resume, and the service boot after a resume (<= 5 s boot
+ * wait + the pd-aud cycle + the bounded polls).
+ */
+#define A2_BOUND_READ_MS	1000
+#define A2_BOUND_PM_MS		5000
+#define A2_BOUND_RESUME_MS	30000
+/* int10 r1: the opt-in suspend/resume trial (samsung,abox-a2-pm-test-ms) */
+#define A2_PM_TEST_MIN_MS	60000
+#define A2_PM_TEST_MAX_MS	900000
+#define A2_PM_TEST_POLL_MS	1000
+#define A2_PM_TEST_WAIT_MS	120000	/* for the service to run before the cycle */
+
 
 static const char a2_bound_why[] = "audio A2: bounded pd-aud access timed out";
 
@@ -397,6 +443,15 @@ static void a2_bound_fn(struct work_struct *w)
 	queue_work(system_unbound_wq, &a2_bound_restart_work);
 }
 
+/* IPI handler (int10 r1): the timeout goes on this CPU's own timer base */
+static void a2_bound_arm(void *info)
+{
+	struct exynos9810_a2_bound *b = info;
+
+	queue_delayed_work_on(smp_processor_id(), system_highpri_wq, &b->work,
+			      msecs_to_jiffies(b->ms));
+}
+
 void exynos9810_abox_a2_bound_begin(struct exynos9810_a2_bound *b, const char *what,
 				    unsigned int ms)
 {
@@ -421,33 +476,33 @@ void exynos9810_abox_a2_bound_begin(struct exynos9810_a2_bound *b, const char *w
 	atomic_set(&b->state, EXYNOS9810_A2_BOUND_ARMED);
 	/*
 	 * The timeout runs on another online CPU: a CPU stalled in a bus
-	 * access takes no interrupt. The hotplug read lock (taken before the
-	 * migration pin, never while pinned) keeps that CPU online until its
-	 * timer is queued; afterwards an offline migrates the timer to a live
-	 * CPU. The caller stays on its CPU until end().
+	 * access takes no interrupt. The caller stays on its CPU until end().
 	 *
-	 * integration-10: a caller that is already migration-disabled (the A2
-	 * worker pins itself for the whole bring-up, and the SysMMU runtime
-	 * resume it triggers lands here too) must not take the hotplug read
-	 * lock: an offline of its own CPU holds the write lock and waits in
-	 * sched_cpu_wait_empty() for the pinned task (the A2 fix round 4
-	 * audit). It keeps its pin; the target CPU is chosen without the lock.
-	 * If that CPU goes offline in the same instant, its timer may not be
-	 * migrated and the bound fails open (no false stop); the hard-lockup
-	 * detector stays as the second layer.
+	 * int10 r1 (Sol R1-S4): no caller takes the CPU hotplug lock (a
+	 * pinned one must not: an offline of its own CPU holds the write lock
+	 * and waits in sched_cpu_wait_empty() for it, the A2 fix round 4
+	 * audit), and the timeout is never queued from here onto a CPU that
+	 * may be going offline. Instead an IPI to the target CPU queues it
+	 * there (a2_bound_arm()): while the IPI runs that CPU is online (an
+	 * offline flushes the pending IPIs before the CPU leaves,
+	 * smpcfd_dying_cpu()), so the timer is on a live timer base and a
+	 * later offline migrates it (timers_dead_cpu()); the work then runs
+	 * from the disassociated pool. smp_call_function_single() refuses an
+	 * offline CPU (-ENXIO): the next one is tried. The IPI waits for the
+	 * handler, so the timeout is armed before the guarded section starts.
+	 * Only with one CPU online is it queued locally (best effort).
 	 */
 	b->pinned = current->migration_disabled;
-	if (!b->pinned) {
-		cpus_read_lock();
-		migrate_disable();
-	}
-	b->cpu = smp_processor_id();
-	cpu = cpumask_any_but(cpu_online_mask, b->cpu);
-	if (cpu >= nr_cpu_ids)
-		cpu = WORK_CPU_UNBOUND;	/* one CPU online: best effort */
-	queue_delayed_work_on(cpu, system_highpri_wq, &b->work, msecs_to_jiffies(ms));
 	if (!b->pinned)
-		cpus_read_unlock();
+		migrate_disable();
+	b->cpu = smp_processor_id();
+	for_each_online_cpu(cpu) {
+		if (cpu == b->cpu)
+			continue;
+		if (!smp_call_function_single(cpu, a2_bound_arm, b, 1))
+			return;
+	}
+	queue_delayed_work(system_highpri_wq, &b->work, msecs_to_jiffies(ms));
 }
 EXPORT_SYMBOL_GPL(exynos9810_abox_a2_bound_begin);
 
@@ -531,7 +586,7 @@ static int a2_gate_refuse(struct device *dev, const char *why)
 
 static void a2_log_rates(struct device *dev, const char *when)
 {
-	dev_info(dev, "AUD clocks (%s): pll %lu cpu %lu audif %lu dmic %lu bus %lu Hz\n", when,
+	a2_dev_info(dev, "AUD clocks (%s): pll %lu cpu %lu audif %lu dmic %lu bus %lu Hz\n", when,
 		 clk_get_rate(gate.clk[CLK_PLL]), clk_get_rate(gate.clk[CLK_CPU]),
 		 clk_get_rate(gate.clk[CLK_AUDIF]), clk_get_rate(gate.clk[CLK_DMIC]),
 		 clk_get_rate(gate.clk[CLK_BUS]));
@@ -774,6 +829,35 @@ struct abox_a2 {
 	struct exynos9810_a2_bound bringup_bound;	/* the A2 worker only */
 	struct exynos9810_a2_bound svc_bound;		/* under svc_mutex */
 	struct exynos9810_a2_bound stop_bound;		/* shutdown */
+
+	/*
+	 * int10 r1 (Sol R1-S1): system suspend with the service. The PM
+	 * callbacks run one at a time (PM core), the resume boot and the PM
+	 * trial run from works the callbacks refuse to overlap.
+	 */
+	bool ending;		/* a2_end_left_running() ran: the boot is ending */
+	bool mmu_lost;		/* SysMMU not confirmed translating after a pd-aud step: no DSP start */
+	bool pm_stopped;	/* .suspend left the DSP off: pd-aud may go off in noirq */
+	bool pd_down;		/* pd-aud off (confirmed) by suspend_noirq, on again in resume_noirq */
+	bool pd_fresh;		/* pd-aud power-cycled (confirmed) since the last DSP start */
+	int last_boot;		/* number of the last service boot (logs) */
+	struct work_struct resume_work;
+	struct exynos9810_a2_bound pm_bound;		/* PM callbacks, resume work */
+	u32 pm_test_ms;		/* samsung,abox-a2-pm-test-ms (trial DTB), 0 = none */
+	struct delayed_work pm_test_work;
+	char pm_test_result[192];
+	ktime_t pm_t0;		/* start of the current cycle */
+	spinlock_t pm_lock;	/* the counters below, read by sysfs */
+	struct {
+		unsigned int suspends;		/* .suspend reached with the service wanted */
+		unsigned int resumed;		/* service RUNNING again after a resume boot */
+		unsigned int refused_busy;	/* a stream open, bring-up or resume boot busy */
+		unsigned int refused_state;	/* SysMMU fault state or pd-aud lost (boot ending) */
+		unsigned int stop_dirty;	/* DSP off, but no SUSPEND ack or no WFI */
+		unsigned int pd_kept_on;	/* pd-aud stayed on over a suspend (off refused or not confirmed) */
+		unsigned int resume_failed;	/* resume boot failed: audio quarantined */
+	} pm;
+	const char *pm_last;	/* static string */
 };
 
 static void a2_dump_gpr(struct abox_a2 *a, const char *why)
@@ -791,8 +875,8 @@ static void a2_dump_gpr(struct abox_a2 *a, const char *why)
 }
 
 /*
- * A5 service: from now on every svc call refuses (any context). PENDING or
- * RUNNING -> FAILED; OFF stays OFF. @why: static string.
+ * A5 service: from now on every svc call refuses (any context). PENDING,
+ * RUNNING or SUSPENDED -> FAILED; OFF stays OFF. @why: static string.
  */
 static void a2_svc_fail(struct abox_a2 *a, const char *why)
 {
@@ -800,7 +884,8 @@ static void a2_svc_fail(struct abox_a2 *a, const char *why)
 	bool was;
 
 	spin_lock_irqsave(&a->svc_lock, flags);
-	was = a->svc_state == ABOX_SVC_PENDING || a->svc_state == ABOX_SVC_RUNNING;
+	was = a->svc_state == ABOX_SVC_PENDING || a->svc_state == ABOX_SVC_RUNNING ||
+	      a->svc_state == ABOX_SVC_SUSPENDED;
 	if (was) {
 		WRITE_ONCE(a->svc_state, ABOX_SVC_FAILED);
 		a->svc_why = why;
@@ -973,13 +1058,13 @@ static void a2_system_msg(struct abox_a2 *a, const struct abox_a2_msg *m)
 		}
 		WRITE_ONCE(a->version, (u32)m->param3);
 		memcpy(v, &m->param3, sizeof(v));
-		dev_info(a->dev, "Calliope is ready to sing (version:%c%c%c%c)\n",
+		a2_dev_info(a->dev, "Calliope is ready to sing (version:%c%c%c%c)\n",
 			 v[3], v[2], v[1], v[0]);
 		complete(&a->boot_done);
 		break;
 	case ABOX_REPORT_LOG:
 		WRITE_ONCE(a->log_addr, (u32)m->param2);
-		dev_info(a->dev, "firmware log buffer %d at %#x\n", m->param1, (u32)m->param2);
+		a2_dev_info(a->dev, "firmware log buffer %d at %#x\n", m->param1, (u32)m->param2);
 		break;
 	case ABOX_REPORT_FAULT:
 		atomic_inc(&a->faults_fw);
@@ -1085,7 +1170,7 @@ static void a2_gic_state(struct abox_a2 *a, const char *when)
 		pend[i] = readl(a->gicd + GIC_DIST_PENDING_SET + i * 4);
 		en[i] = readl(a->gicd + GIC_DIST_ENABLE_SET + i * 4);
 	}
-	pr_info(A2 "gic (%s): CTLR=%#x active %08x %08x %08x %08x %08x pending %08x %08x %08x %08x %08x enabled %08x %08x %08x %08x %08x\n",
+	a2_info(A2 "gic (%s): CTLR=%#x active %08x %08x %08x %08x %08x pending %08x %08x %08x %08x %08x enabled %08x %08x %08x %08x %08x\n",
 		when, readl(a->gicd + GIC_DIST_CTRL), act[0], act[1], act[2], act[3], act[4],
 		pend[0], pend[1], pend[2], pend[3], pend[4], en[0], en[1], en[2], en[3], en[4]);
 }
@@ -1132,7 +1217,7 @@ static void a2_pmu_snapshot(struct abox_a2 *a, const char *when)
 	regmap_read(gate.pmu, PMU_ABOX_CPU_STANDBY, &sb);
 	regmap_read(gate.pmu, PMU_PAD_RETENTION_ABOX_OPTION, &pr);
 	regmap_read(gate.pmu, PMU_GPIO_MODE_ABOX_SYS_PWR, &gm);
-	pr_info(A2 "pmu (%s): AUD_STATUS=%#x ABOX_CPU_CONFIGURATION=%#x ABOX_CPU_STATUS=%#x ABOX_CPU_OPTION=%#x ABOX_CPU_STANDBY=%#x PAD_RETENTION_ABOX_OPTION=%#x GPIO_MODE_ABOX_SYS_PWR=%#x\n",
+	a2_info(A2 "pmu (%s): AUD_STATUS=%#x ABOX_CPU_CONFIGURATION=%#x ABOX_CPU_STATUS=%#x ABOX_CPU_OPTION=%#x ABOX_CPU_STANDBY=%#x PAD_RETENTION_ABOX_OPTION=%#x GPIO_MODE_ABOX_SYS_PWR=%#x\n",
 		when, st, cfg, cst, opt, sb, pr, gm);
 }
 
@@ -1250,14 +1335,14 @@ static void a2_log_tail(struct abox_a2 *a)
 	for (i = 0; i < len; i++)
 		if (buf[i] != '\n' && (buf[i] < 0x20 || buf[i] > 0x7e))
 			buf[i] = '.';
-	dev_info(a->dev, "firmware log tail (writer %u of %u):\n", wr, size);
+	a2_dev_info(a->dev, "firmware log tail (writer %u of %u):\n", wr, size);
 	for (p = buf, j = 0; p && *p && j < 24; j++) {
 		char *nl = strchr(p, '\n');
 
 		if (nl)
 			*nl = 0;
 		if (*p)
-			dev_info(a->dev, "  calliope: %s\n", p);
+			a2_dev_info(a->dev, "  calliope: %s\n", p);
 		p = nl ? nl + 1 : NULL;
 	}
 	kfree(buf);
@@ -1280,7 +1365,7 @@ static int a2_cpu_off(struct abox_a2 *a, const char *who, u32 *st)
 {
 	int ret;
 
-	pr_info(A2 "%s: PMU ABOX_CPU_OPTION ENABLE_CPU=0, ABOX_CPU_CONFIGURATION LOCAL_PWR_CFG=0, then poll ABOX_CPU_STATUS off (up to %u ms)\n",
+	a2_info(A2 "%s: PMU ABOX_CPU_OPTION ENABLE_CPU=0, ABOX_CPU_CONFIGURATION LOCAL_PWR_CFG=0, then poll ABOX_CPU_STATUS off (up to %u ms)\n",
 		who, A2_CPU_OFF_TIMEOUT_US / 1000);
 	regmap_update_bits(gate.pmu, PMU_ABOX_CPU_OPTION, ABOX_CPU_OPTION_ENABLE_CPU, 0);
 	regmap_update_bits(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, ABOX_CPU_LOCAL_PWR_CFG, 0);
@@ -1288,7 +1373,7 @@ static int a2_cpu_off(struct abox_a2 *a, const char *who, u32 *st)
 				       !(*st & ABOX_CPU_STATUS_ON), 100, A2_CPU_OFF_TIMEOUT_US);
 	if (ret)
 		return ret;
-	pr_info(A2 "%s: ABOX CPU reads off (STATUS=%#x): SYSPOWER_CTRL=0 (DRAM request off)\n",
+	a2_info(A2 "%s: ABOX CPU reads off (STATUS=%#x): SYSPOWER_CTRL=0 (DRAM request off)\n",
 		who, *st);
 	writel(0, a->sfr + ABOX_SYSPOWER_CTRL);	/* 4.9 abox_request_dram_on(false) */
 	WRITE_ONCE(a->dsp_running, false);
@@ -1321,14 +1406,14 @@ static enum a2_stop_result a2_stop(struct abox_a2 *a, int n)
 			 who, why);
 		return A2_STOP_UNCONFIRMED;
 	}
-	pr_info(A2 "%s: step 1: ABOX_SUSPEND ipc (SRAM mailbox, ABOX GIC SGI, ack poll up to %u ms)\n",
+	a2_info(A2 "%s: step 1: ABOX_SUSPEND ipc (SRAM mailbox, ABOX GIC SGI, ack poll up to %u ms)\n",
 		who, A2_IPC_TIMEOUT_US / 1000);
 	ipc = a2_ipc_send(a, ABOX_SUSPEND);
-	pr_info(A2 "%s: step 2: ABOX_SUSPEND ipc %s; poll PMU ABOX_CPU_STANDBY WFI (up to %u ms)\n",
+	a2_info(A2 "%s: step 2: ABOX_SUSPEND ipc %s; poll PMU ABOX_CPU_STANDBY WFI (up to %u ms)\n",
 		who, ipc ? "NOT acked" : "acked", A2_WFI_TIMEOUT_US / 1000);
 	wfi = regmap_read_poll_timeout(gate.pmu, PMU_ABOX_CPU_STANDBY, sb,
 				       sb & ABOX_CPU_STANDBY_WFI, 100, A2_WFI_TIMEOUT_US);
-	pr_info(A2 "boot %d: ABOX_SUSPEND ipc %s, WFI %s (STANDBY=%#x)\n", n,
+	a2_info(A2 "boot %d: ABOX_SUSPEND ipc %s, WFI %s (STANDBY=%#x)\n", n,
 		ipc ? "NOT acked" : "acked", wfi ? "NOT seen" : "seen", sb);
 	if (wfi) {
 		why = a2_bus_suspect(a);
@@ -1344,14 +1429,14 @@ static enum a2_stop_result a2_stop(struct abox_a2 *a, int n)
 			 who, why);
 		return A2_STOP_UNCONFIRMED;
 	}
-	pr_info(A2 "%s: step 3: ABOX CPU off\n", who);
+	a2_info(A2 "%s: step 3: ABOX CPU off\n", who);
 	off = a2_cpu_off(a, who, &st);
 	if (off) {
 		pr_err(A2 "boot %d: ABOX CPU still on after enable/power off (STATUS=%#x): DRAM request (SYSPOWER_CTRL) kept\n",
 		       n, st);
 		return A2_STOP_UNCONFIRMED;
 	}
-	pr_info(A2 "boot %d: ABOX CPU off (STATUS=%#x)%s\n", n, st,
+	a2_info(A2 "boot %d: ABOX CPU off (STATUS=%#x)%s\n", n, st,
 		ipc || wfi ? ", stop not clean (no SUSPEND ack or no WFI)" : "");
 	return ipc || wfi ? A2_STOP_OFF_DIRTY : A2_STOP_CLEAN;
 }
@@ -1362,7 +1447,7 @@ static enum a2_stop_result a2_stop(struct abox_a2 *a, int n)
  * (SYSPOWER_CTRL = 1), the AUD clocks (held by the gate), and, as after
  * every test that turned the SysMMU on, the firmware buffers, the chip-ID
  * snapshot and the runtime-PM reference that keeps the SysMMU translating
- * with A2's domain; a2_abox_suspend() refuses system suspend. The boot
+ * with A2's domain; system suspend is refused (a2_pm_check()). The boot
  * then ends in a full-SoC reset, with the containment kept until it:
  *  1. the CL0 watchdog: petting stops for good, so the SoC resets within
  *     the watchdog timeout (the counter is reloaded once, so the logs reach
@@ -1386,6 +1471,7 @@ static void a2_end_left_running(struct abox_a2 *a)
 				 "audio A2: ABOX CPU not stopped";
 	int ret;
 
+	WRITE_ONCE(a->ending, true);	/* int10 r1: no system suspend from here on */
 	if (READ_ONCE(a->mmu_hold))
 		pr_emerg(A2 "SysMMU held blocked since the fault at IOVA %#x (%d): ABOX not touched since then\n",
 			 a->hold_iova, a->hold_err);
@@ -1431,13 +1517,14 @@ static int a2_boot_start(struct abox_a2 *a, int n, unsigned int *boot_ms)
 	a2_gic_init(a);
 	writel(0x1, a->sysreg + ABOX_SYSREG_MISC_CON);
 	ext = a2_download(a);
-	pr_info(A2 "boot %d: SRAM %zu + DRAM %zu + IVA %zu bytes copied, ext firmware %d/%d\n",
+	a2_info(A2 "boot %d: SRAM %zu + DRAM %zu + IVA %zu bytes copied, ext firmware %d/%d\n",
 		n, a->fw_sram->size, a->fw_dram->size, a->fw_iva->size, ext, a->ext_num);
 	if (READ_ONCE(a->aborting))
 		return -EINTR;
 
 	writel(1, a->sfr + ABOX_SYSPOWER_CTRL);	/* 4.9 abox_request_dram_on(true) */
 	t0 = ktime_get();
+	a->pd_fresh = false;	/* int10 r1: this start needs a fresh pd-aud before the next */
 	WRITE_ONCE(a->dsp_running, true);
 	a->cpu_touched = true;
 	regmap_update_bits(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, ABOX_CPU_LOCAL_PWR_CFG,
@@ -1451,7 +1538,7 @@ static int a2_boot_start(struct abox_a2 *a, int n, unsigned int *boot_ms)
 		a2_stop(a, n);
 		return -ETIME;
 	}
-	pr_info(A2 "boot %d: abox_cpu_enable(1): STATUS=%#x after %lld us\n", n, v,
+	a2_info(A2 "boot %d: abox_cpu_enable(1): STATUS=%#x after %lld us\n", n, v,
 		ktime_us_delta(ktime_get(), t0));
 
 	left = wait_for_completion_timeout(&a->boot_done, msecs_to_jiffies(A2_BOOT_TIMEOUT_MS));
@@ -1465,26 +1552,26 @@ static int a2_boot_start(struct abox_a2 *a, int n, unsigned int *boot_ms)
 		if (why) {
 			pr_err(A2 "boot %d: register dump skipped: %s\n", n, why);
 		} else {
-			pr_info(A2 "boot %d: reading the ABOX CPU registers (SFR)\n", n);
+			a2_info(A2 "boot %d: reading the ABOX CPU registers (SFR)\n", n);
 			a2_dump_gpr(a, "no boot done");
 		}
-		pr_info(A2 "boot %d: firmware log tail (A2 DRAM buffer, no ABOX access)\n", n);
+		a2_info(A2 "boot %d: firmware log tail (A2 DRAM buffer, no ABOX access)\n", n);
 		a2_log_tail(a);
 		a2_stop(a, n);
 		return -ETIMEDOUT;
 	}
-	pr_info(A2 "boot %d: ready to sing after %u ms (sysmmu faults %d, sinks %d)\n", n,
+	a2_info(A2 "boot %d: ready to sing after %u ms (sysmmu faults %d, sinks %d)\n", n,
 		*boot_ms, atomic_read(&a->faults_mmu), atomic_read(&a->sinks));
 	if (a2_bus_suspect(a)) {
 		a2_stop(a, n);	/* logs why and touches nothing */
 		return -EIO;
 	}
-	pr_info(A2 "boot %d: SFR VERSION=%#x; sending ABOX_RESUME\n", n,
+	a2_info(A2 "boot %d: SFR VERSION=%#x; sending ABOX_RESUME\n", n,
 		readl(a->sfr + ABOX_VERSION));
 
 	/* 4.9 abox_boot_done_work_func(): ABOX_RESUME (no restore of mixer data) */
 	ret = a2_ipc_send(a, ABOX_RESUME);
-	pr_info(A2 "boot %d: ABOX_RESUME ipc %s\n", n, ret ? "NOT acked" : "acked");
+	a2_info(A2 "boot %d: ABOX_RESUME ipc %s\n", n, ret ? "NOT acked" : "acked");
 	return ret ? -EPROTO : 0;
 }
 
@@ -1495,7 +1582,7 @@ static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
 
 	if (ret && ret != -EPROTO)
 		return ret;	/* a2_boot_start() already stopped the DSP */
-	pr_info(A2 "boot %d: DSP runs %u ms\n", n, a->run_ms);
+	a2_info(A2 "boot %d: DSP runs %u ms\n", n, a->run_ms);
 	msleep(a->run_ms);
 	a2_log_tail(a);
 
@@ -1514,6 +1601,12 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why);
  * the watchdog deadline ends the boot. Runs in the A2 worker, still pinned
  * (same lock audit as the boots). Returns true if the DSP may still run
  * after a failure (the caller ends the boot via a2_end_left_running()).
+ *
+ * int10 r1: also the service boot after a system resume (a2_resume_work_fn(),
+ * pinned and bounded the same way). If pd-aud was power-cycled since the
+ * last DSP start (resume_noirq brought it back after a confirmed off), the
+ * ABOX is already fresh and no extra cycle is run; otherwise (pd-aud stayed
+ * on over the suspend) the full A2c cycle runs first, as at the bring-up.
  */
 static bool a2_service_start(struct abox_a2 *a, int n)
 {
@@ -1524,18 +1617,24 @@ static bool a2_service_start(struct abox_a2 *a, int n)
 	u32 ver;
 	int ret;
 
-	pr_info(A2 "A5 service: boot %d (kept running for the ABOX ASoC driver)\n", n);
+	a->last_boot = n;
+	a2_info(A2 "A5 service: boot %d (kept running for the ABOX ASoC driver)\n", n);
 	why = a2_wdt_live(A2_GUARD_MARGIN_MS);
 	if (!why)
 		why = exynos9810_diagnostic_restart_check();
 	if (!why)
 		why = a2_bus_suspect(a);
+	if (!why && a->mmu_lost)
+		why = "SysMMU not confirmed translating since a pd-aud step";
 	if (why) {
 		pr_err(A2 "A5 service: boot %d not started: %s\n", n, why);
 		a2_svc_fail(a, "service boot not started (wdt, restart or SysMMU state)");
 		return false;
 	}
-	if (a2_pd_aud_cycle(a, n - 1, &why)) {
+	if (a->pd_fresh) {
+		a2_info(A2 "A5 service: boot %d: pd-aud power-cycled since the last DSP start: no extra cycle\n",
+			n);
+	} else if (a2_pd_aud_cycle(a, n - 1, &why)) {
 		pr_err(A2 "A5 service: pd-aud cycle failed: %s\n", why);
 		a2_svc_fail(a, "service pd-aud cycle failed");
 		return READ_ONCE(a->pd_lost);
@@ -1573,7 +1672,7 @@ static bool a2_service_start(struct abox_a2 *a, int n)
 	spin_unlock_irqrestore(&a->svc_lock, flags);
 	ver = READ_ONCE(a->version);
 	memcpy(v, &ver, sizeof(v));
-	pr_info(A2 "A5 service: ABOX firmware %c%c%c%c running after %u ms (state %d); DSP kept running until shutdown or the watchdog deadline\n",
+	a2_info(A2 "A5 service: ABOX firmware %c%c%c%c running after %u ms (state %d); DSP kept running until shutdown or the watchdog deadline\n",
 		v[3], v[2], v[1], v[0], boot_ms, READ_ONCE(a->svc_state));
 	return false;
 }
@@ -1613,17 +1712,26 @@ static bool a2_pd_aud_off(u32 *st)
  * DRAM request withdrawn) with no SysMMU fault state. The SysMMU is not
  * released: its IRQ is masked and its registers are written again after
  * the power-on (exynos_iommu_a2_pd_on_restore()), no bypass write in
- * between; while pd-aud is off no ABOX master has power. 0 = pd-aud on
- * again and the SysMMU translating; otherwise *why says what failed, and
- * a->pd_lost if pd-aud is not confirmed on (then nothing inside pd-aud is
- * touched again in this boot).
+ * between; while pd-aud is off no ABOX master has power.
+ *
+ * int10 r1 (Sol R1-S1): split in two halves, so that system suspend can
+ * power pd-aud off in its noirq phase and on again in resume_noirq (the
+ * AUD pinctrl, inside pd-aud, saves and restores its registers in the
+ * late/early phases around them). a2_pd_aud_cycle() is the two halves
+ * with the A2c off time between, exactly the A2c sequence as before.
+ *
+ * a2_pd_aud_down(), steps 1-2. 0: pd-aud off confirmed (a->pd_down set);
+ * 1: the off was requested from CAL but not confirmed: the caller must
+ * run a2_pd_aud_up(off_failed = true) at once, before anything else
+ * touches pd-aud (Sol R1 A2c H1); <0: refused, pd-aud not touched (the
+ * ABOX IRQ may be off; the SysMMU translates as before, unless *why is
+ * "sysmmu-restore").
  */
-static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
+static int a2_pd_aud_down(struct abox_a2 *a, int n, const char **why)
 {
 	u32 st, cst = 0, opt = 0, cfg = 0;
 	ktime_t t;
 	int ret, ret2;
-	bool on;
 
 	if (a2_bus_suspect(a) || a2_irq_mask_level(a) != A2_IRQ_OPEN) {
 		*why = "pd-aud-cycle (sysmmu fault state)";
@@ -1648,7 +1756,7 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 	}
 	a2_gic_state(a, "before the pd-aud cycle");
 
-	pr_info(A2 "boot %d: pd-aud cycle step 1: ABOX GIC interrupt off (Linux side), SysMMU IRQ masked\n",
+	a2_info(A2 "boot %d: pd-aud cycle step 1: ABOX GIC interrupt off (Linux side), SysMMU IRQ masked\n",
 		n);
 	if (a->irq_enabled) {
 		disable_irq(a->irq);
@@ -1659,7 +1767,7 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 		pr_err(A2 "boot %d: SysMMU not ready for the pd-aud cycle (%d): pd-aud not touched\n",
 		       n, ret);
 		*why = "pd-aud-cycle (sysmmu)";
-		return ret;
+		return ret < 0 ? ret : -EIO;
 	}
 	ret = cal_pd_set_smc_id(A2_PD_AUD_CAL_ID, A2_PD_AUD_NEED_SMC);
 	if (ret) {
@@ -1667,10 +1775,12 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 		       n, A2_PD_AUD_CAL_ID, A2_PD_AUD_NEED_SMC, ret);
 		ret2 = exynos_iommu_a2_pd_on_restore(a->dev);	/* never lost */
 		*why = ret2 ? "sysmmu-restore" : "pd-aud-cycle (cal smc id)";
+		if (ret2)
+			a->mmu_lost = true;
 		return -EIO;
 	}
 
-	pr_info(A2 "boot %d: pd-aud cycle step 2: cal_pd_control(%#x, 0) (CMU_AUD save, DTZPC save SMC %#x, AUD_CONFIGURATION 0)\n",
+	a2_info(A2 "boot %d: pd-aud cycle step 2: cal_pd_control(%#x, 0) (CMU_AUD save, DTZPC save SMC %#x, AUD_CONFIGURATION 0)\n",
 		n, A2_PD_AUD_CAL_ID, A2_PD_AUD_NEED_SMC);
 	t = ktime_get();
 	ret = cal_pd_control(A2_PD_AUD_CAL_ID, 0);
@@ -1682,22 +1792,39 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 		 * CAL writes AUD_CONFIGURATION 0 before its STATUS wait, so
 		 * the power-off may still complete even if STATUS reads on
 		 * now. Nothing inside pd-aud is accessed until the full 4.9
-		 * power-on below (which cancels the request and restores DTZPC
-		 * and CMU_AUD) has completed (Sol R1 A2c H1).
+		 * power-on (a2_pd_aud_up(), which cancels the request and
+		 * restores DTZPC and CMU_AUD) has completed (Sol R1 A2c H1).
 		 */
-	} else {
-		pr_info(A2 "boot %d: pd-aud off (AUD_STATUS=%#x after %lld us); ABOX, its GIC and SysMMU unpowered\n",
-			n, st, ktime_us_delta(ktime_get(), t));
-		a->pd_cycles++;
-		msleep(A2_PD_AUD_OFF_MS);
+		return 1;
 	}
+	a2_info(A2 "boot %d: pd-aud off (AUD_STATUS=%#x after %lld us); ABOX, its GIC and SysMMU unpowered\n",
+		n, st, ktime_us_delta(ktime_get(), t));
+	a->pd_cycles++;
+	a->pd_down = true;
+	return 0;
+}
 
-	pr_info(A2 "boot %d: pd-aud cycle step 3: cal_pd_control(%#x, 1) (AUD_CONFIGURATION 0xf, DTZPC restore SMC, CMU_AUD restore)\n",
+/*
+ * a2_pd_aud_up(), steps 3-4: the full 4.9 power-on, then the SysMMU
+ * programmed again. @off_failed: a2_pd_aud_down() returned 1 (the power-on
+ * still runs; the result is then -EIO even if everything came back). 0 =
+ * pd-aud on, the SysMMU translating, the ABOX fresh (a->pd_fresh);
+ * otherwise *why says what failed, and a->pd_lost if pd-aud is not
+ * confirmed on (then nothing inside pd-aud is touched again in this boot).
+ */
+static int a2_pd_aud_up(struct abox_a2 *a, int n, bool off_failed, const char **why)
+{
+	u32 st, cst = 0;
+	ktime_t t;
+	int ret;
+	bool on;
+
+	a2_info(A2 "boot %d: pd-aud cycle step 3: cal_pd_control(%#x, 1) (AUD_CONFIGURATION 0xf, DTZPC restore SMC, CMU_AUD restore)\n",
 		n, A2_PD_AUD_CAL_ID);
 	t = ktime_get();
-	ret2 = cal_pd_control(A2_PD_AUD_CAL_ID, 1);
+	ret = cal_pd_control(A2_PD_AUD_CAL_ID, 1);
 	on = a2_pd_aud_on(&st);	/* always read: the log shows the real AUD_STATUS */
-	if (ret2 || !on) {
+	if (ret || !on) {
 		/*
 		 * Power, DTZPC restore and CMU_AUD restore are only proven by
 		 * a power-on that completed without error. Otherwise the domain
@@ -1706,40 +1833,59 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 		 * the reset fallback (Sol R1 A2c H2).
 		 */
 		pr_emerg(A2 "boot %d: pd-aud power-on not completed (%d, AUD_STATUS=%#x, CAL %d): DTZPC/CMU_AUD restore not proven, nothing inside pd-aud is touched again; the boot ends via the reset fallback\n",
-			 n, ret2, st, cal_pd_status(A2_PD_AUD_CAL_ID));
+			 n, ret, st, cal_pd_status(A2_PD_AUD_CAL_ID));
 		WRITE_ONCE(a->pd_lost, true);
 		*why = "pd-aud-lost";
 		return -EIO;
 	}
-	pr_info(A2 "boot %d: pd-aud on (AUD_STATUS=%#x after %lld us)\n", n, st,
+	a->pd_down = false;
+	a2_info(A2 "boot %d: pd-aud on (AUD_STATUS=%#x after %lld us)\n", n, st,
 		ktime_us_delta(ktime_get(), t));
-	if (ret) {
+	if (off_failed) {
 		/* the power-off failed, but the full power-on completed: translate again */
-		if (exynos_iommu_a2_pd_on_restore(a->dev))
+		if (exynos_iommu_a2_pd_on_restore(a->dev)) {
 			*why = "sysmmu-restore";
+			a->mmu_lost = true;
+		}
 		return -EIO;
 	}
 	a2_pmu_snapshot(a, "after the pd-aud cycle");
 	if (regmap_read(gate.pmu, PMU_ABOX_CPU_STATUS, &cst) || (cst & ABOX_CPU_STATUS_ON)) {
 		pr_err(A2 "boot %d: ABOX CPU reads on after the pd-aud cycle (STATUS=%#x)\n", n, cst);
-		if (exynos_iommu_a2_pd_on_restore(a->dev))
+		if (exynos_iommu_a2_pd_on_restore(a->dev)) {
 			*why = "sysmmu-restore";
-		else
+			a->mmu_lost = true;
+		} else {
 			*why = "pd-aud-cycle (abox cpu on)";
+		}
 		return -EIO;
 	}
 
-	pr_info(A2 "boot %d: pd-aud cycle step 4: ABOX SysMMU programmed again with the A2 domain\n", n);
+	a2_info(A2 "boot %d: pd-aud cycle step 4: ABOX SysMMU programmed again with the A2 domain\n", n);
 	ret = exynos_iommu_a2_pd_on_restore(a->dev);
 	if (ret) {
 		pr_err(A2 "boot %d: SysMMU not translating after the pd-aud cycle (%d): no further boot\n",
 		       n, ret);
 		*why = "sysmmu-restore";
+		a->mmu_lost = true;
 		return ret;
 	}
+	a->pd_fresh = true;
 	a2_log_rates(a->dev, "after the pd-aud cycle");
 	a2_gic_state(a, "after the pd-aud cycle");
 	return 0;
+}
+
+/* the A2c cycle: 0 = pd-aud on again and the SysMMU translating */
+static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
+{
+	int ret = a2_pd_aud_down(a, n, why);
+
+	if (ret < 0)
+		return ret;
+	if (!ret)
+		msleep(A2_PD_AUD_OFF_MS);
+	return a2_pd_aud_up(a, n, ret == 1, why);
 }
 
 static void a2_finish(struct abox_a2 *a, bool pass, const char *fails, int boots,
@@ -1777,7 +1923,7 @@ static void a2_finish(struct abox_a2 *a, bool pass, const char *fails, int boots
 		 atomic_read(&a->faults_fw), atomic_read(&a->ipc_rx), a->pd_cycles,
 		 dsp, st, opt, fails ? " fails: " : "", fails ? fails : "");
 	if (pass)
-		pr_info(A2 "%s\n", a->result);
+		a2_info(A2 "%s\n", a->result);
 	else
 		pr_err(A2 "%s\n", a->result);
 }
@@ -1787,7 +1933,7 @@ static void a2_work_fn(struct work_struct *w)
 	struct abox_a2 *a = container_of(to_delayed_work(w), struct abox_a2, work);
 	unsigned int boot_ms = 0, boot_ms_max = 0;
 	const char *why, *fails = NULL;
-	u32 st, cst, opt, cfg, sbsp;
+	u32 st, cst, opt, cfg, sbsp, sfr_ver, sfr_pwr, misc, pc;
 	bool left_running = false, pass;
 	int i, ret, boots = 0;
 
@@ -1815,7 +1961,7 @@ static void a2_work_fn(struct work_struct *w)
 	 * test, never blocked by it.
 	 */
 	migrate_disable();
-	pr_info(A2 "start uptime=%llu ms on CPU%d (pinned), boots wanted %u, run %u ms each\n",
+	a2_info(A2 "start uptime=%llu ms on CPU%d (pinned), boots wanted %u, run %u ms each\n",
 		div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC), smp_processor_id(),
 		a->boots_wanted, a->run_ms);
 	if (smp_processor_id() == 0) {
@@ -1838,7 +1984,7 @@ static void a2_work_fn(struct work_struct *w)
 		a2_finish(a, false, "restart (nothing touched)", 0, 0);
 		goto out;
 	}
-	pr_info(A2 "reset fallback: diagnostic restart ready (PMU SWRESET)\n");
+	a2_info(A2 "reset fallback: diagnostic restart ready (PMU SWRESET)\n");
 
 	/* PMU first (always on), then the first reads inside pd-aud */
 	a2_pmu_snapshot(a, "before");
@@ -1859,10 +2005,22 @@ static void a2_work_fn(struct work_struct *w)
 	}
 	a->pmu_cfg0 = cfg;
 	a->pmu_opt0 = opt;
+	/*
+	 * int10 r1 (Sol R1-S3): the first reads inside pd-aud (ABOX SFR,
+	 * SYSREG_AUD) get their own bound; the firmware load below
+	 * (ueventd) stays outside every bound. The values are read into
+	 * locals inside the bound and logged after it.
+	 */
+	exynos9810_abox_a2_bound_begin(&a->bringup_bound, "A2 first reads inside pd-aud (ABOX SFR, SYSREG_AUD)",
+				       A2_BOUND_READ_MS);
 	sbsp = readl(a->sfr + ABOX_SYSPOWER_STATUS);
-	pr_info(A2 "abox: SFR VERSION=%#x SYSPOWER_CTRL=%#x SYSPOWER_STATUS=%#x SYSREG MISC_CON=%#x CPU PC=%#x\n",
-		readl(a->sfr + ABOX_VERSION), readl(a->sfr + ABOX_SYSPOWER_CTRL), sbsp,
-		readl(a->sysreg + ABOX_SYSREG_MISC_CON), readl(a->sfr + ABOX_CPU_PC));
+	sfr_ver = readl(a->sfr + ABOX_VERSION);
+	sfr_pwr = readl(a->sfr + ABOX_SYSPOWER_CTRL);
+	misc = readl(a->sysreg + ABOX_SYSREG_MISC_CON);
+	pc = readl(a->sfr + ABOX_CPU_PC);
+	exynos9810_abox_a2_bound_end(&a->bringup_bound);
+	a2_info(A2 "abox: SFR VERSION=%#x SYSPOWER_CTRL=%#x SYSPOWER_STATUS=%#x SYSREG MISC_CON=%#x CPU PC=%#x\n",
+		sfr_ver, sfr_pwr, sbsp, misc, pc);
 
 	/* firmware before the first write (user-helper fallback: ueventd) */
 	ret = a2_request_firmware(a);
@@ -1933,17 +2091,17 @@ static void a2_work_fn(struct work_struct *w)
 			 * A handler may be stuck behind a stalled access: no
 			 * synchronize (disable_irq() would wait for it forever).
 			 */
-			pr_info(A2 "end: ABOX GIC interrupt off (Linux side, no wait: SysMMU fault state)\n");
+			a2_info(A2 "end: ABOX GIC interrupt off (Linux side, no wait: SysMMU fault state)\n");
 			a2_irq_mask(a, A2_IRQ_HOLD);
 		} else {
-			pr_info(A2 "end: ABOX GIC interrupt off (Linux side)\n");
+			a2_info(A2 "end: ABOX GIC interrupt off (Linux side)\n");
 			disable_irq(a->irq);
 		}
 		a->irq_enabled = false;
 	}
 	left_running = READ_ONCE(a->dsp_running);
 	if (!left_running && !a->cpu_touched) {
-		pr_info(A2 "end: ABOX CPU never powered by A2: PMU not written\n");
+		a2_info(A2 "end: ABOX CPU never powered by A2: PMU not written\n");
 	} else if (!left_running) {
 		/*
 		 * A2c: the ABOX CPU stays powered down. The "as found" value
@@ -1953,7 +2111,7 @@ static void a2_work_fn(struct work_struct *w)
 		 * Every stopped boot already left 0/0; this only makes sure,
 		 * and a2_finish() reads the result back.
 		 */
-		pr_info(A2 "end: ABOX CPU left powered down (as found: CONFIGURATION=%#x OPTION=%#x, not written back): ENABLE_CPU=0, LOCAL_PWR_CFG=0\n",
+		a2_info(A2 "end: ABOX CPU left powered down (as found: CONFIGURATION=%#x OPTION=%#x, not written back): ENABLE_CPU=0, LOCAL_PWR_CFG=0\n",
 			a->pmu_cfg0, a->pmu_opt0);
 		regmap_update_bits(gate.pmu, PMU_ABOX_CPU_OPTION, ABOX_CPU_OPTION_ENABLE_CPU, 0);
 		regmap_update_bits(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, ABOX_CPU_LOCAL_PWR_CFG, 0);
@@ -1981,10 +2139,13 @@ static void a2_work_fn(struct work_struct *w)
 	 * engine is still active. So the SysMMU keeps translating with A2's
 	 * domain (DRAM/IVA/VSS buffers, chip-ID page, the sink; any other IOVA
 	 * faults once and is then backed by the sink), the domain stays
-	 * attached and the buffers allocated until the next reset, and
-	 * a2_abox_suspend() refuses system suspend for the rest of the boot.
+	 * attached and the buffers allocated until the next reset. int10 r1:
+	 * system suspend keeps all of that (the SysMMU is never system-
+	 * suspended, its registers are programmed again after pd-aud comes
+	 * back, as across the A2c cycle); without the service, a2_pm_suspend()
+	 * still refuses it for the rest of the boot.
 	 */
-	dev_info(a->dev, "audio A2: SysMMU kept %s with the A2 domain until the next reset (runtime PM held, buffers kept, system suspend refused)\n",
+	dev_info(a->dev, "audio A2: SysMMU kept %s with the A2 domain until the next reset (runtime PM held, buffers kept)\n",
 		 READ_ONCE(a->mmu_hold) ? "blocked" :
 		 READ_ONCE(a->pd_lost) ? "attached but unpowered (pd-aud not on, IRQ masked)" :
 		 fails && !strcmp(fails, "sysmmu-restore") ?
@@ -2018,8 +2179,16 @@ out:
 	/* A5: no service unless the PASS above started it */
 	if (READ_ONCE(a->svc_state) == ABOX_SVC_PENDING)
 		a2_svc_fail(a, "A2 self-test did not pass");
-	/* CPU-side copies, the DSP never sees them; NULL (never requested) is a no-op */
-	a2_release_firmware(a);
+	/*
+	 * CPU-side copies, the DSP never sees them; NULL (never requested) is
+	 * a no-op. int10 r1: a running service keeps them, the service boots
+	 * again from them after every system resume (4.9 abox_enable()
+	 * downloads the cached images again).
+	 */
+	if (READ_ONCE(a->svc_state) == ABOX_SVC_RUNNING)
+		a2_info(A2 "firmware images kept in memory for the service boot after a system resume\n");
+	else
+		a2_release_firmware(a);
 	if (left_running || READ_ONCE(a->pd_lost))
 		a2_end_left_running(a);
 }
@@ -2323,6 +2492,7 @@ static DEVICE_ATTR_RO(a2_result);
 static const char * const a2_svc_names[] = {
 	[ABOX_SVC_OFF] = "off", [ABOX_SVC_PENDING] = "pending",
 	[ABOX_SVC_RUNNING] = "running", [ABOX_SVC_FAILED] = "failed",
+	[ABOX_SVC_SUSPENDED] = "suspended",
 };
 
 static ssize_t a5_service_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -2341,14 +2511,6 @@ static ssize_t a5_service_show(struct device *dev, struct device_attribute *attr
 			  atomic_read(&a->svc_ipc_fail), atomic_read(&a->svc_rx));
 }
 static DEVICE_ATTR_RO(a5_service);
-
-static struct attribute *a2_attrs[] = {
-	&dev_attr_calliope_version.attr,
-	&dev_attr_a2_result.attr,
-	&dev_attr_a5_service.attr,
-	NULL
-};
-ATTRIBUTE_GROUPS(a2);
 
 /* ---- A5 service API (include/soc/samsung/exynos9810-abox-a2.h) ---------- */
 
@@ -2640,6 +2802,9 @@ int exynos9810_abox_svc_fw_read(struct device *abox, u32 addr, void *dst, size_t
 }
 EXPORT_SYMBOL_GPL(exynos9810_abox_svc_fw_read);
 
+static void a2_resume_work_fn(struct work_struct *w);
+static void a2_pm_test_fn(struct work_struct *w);
+
 static int a2_abox_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2670,7 +2835,18 @@ static int a2_abox_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&a->work, a2_work_fn);
 	spin_lock_init(&a->svc_lock);
 	mutex_init(&a->svc_mutex);
+	spin_lock_init(&a->pm_lock);
+	INIT_WORK(&a->resume_work, a2_resume_work_fn);
+	INIT_DELAYED_WORK(&a->pm_test_work, a2_pm_test_fn);
 	a->svc_wanted = of_property_read_bool(np, "samsung,abox-a2-service");
+	/* int10 r1: the suspend/resume trial (trial DTB only); out of range = refused */
+	if (of_property_present(np, "samsung,abox-a2-pm-test-ms") &&
+	    (!a->svc_wanted ||
+	     of_property_read_u32(np, "samsung,abox-a2-pm-test-ms", &a->pm_test_ms) ||
+	     a->pm_test_ms < A2_PM_TEST_MIN_MS || a->pm_test_ms > A2_PM_TEST_MAX_MS))
+		return dev_err_probe(dev, -EINVAL,
+				     "samsung,abox-a2-pm-test-ms needs samsung,abox-a2-service and %u..%u ms\n",
+				     A2_PM_TEST_MIN_MS, A2_PM_TEST_MAX_MS);
 	a->svc_state = a->svc_wanted ? ABOX_SVC_PENDING : ABOX_SVC_OFF;
 	a->svc_why = a->svc_wanted ? "A2 self-test pending" : "not requested";
 
@@ -2743,27 +2919,468 @@ static int a2_abox_probe(struct platform_device *pdev)
 	dev_info(dev, "audio A2 ABOX boot test scheduled at ~%u ms on CPU%u (%u boots, %d ext firmware files%s); nothing inside pd-aud touched yet\n",
 		 gate.start_ms, gate.cpu, a->boots_wanted, a->ext_num,
 		 a->svc_wanted ? ", then the A5 service boot" : "");
+	if (a->pm_test_ms) {
+		delay = a->pm_test_ms > now ? a->pm_test_ms - now : 0;
+		queue_delayed_work(system_freezable_wq, &a->pm_test_work, msecs_to_jiffies(delay));
+		dev_info(dev, "audio selftest PM: one audio suspend/resume cycle armed at ~%u ms (once the service runs)\n",
+			 a->pm_test_ms);
+	}
 	return 0;
 }
 
-static int a2_abox_suspend(struct device *dev)
+/*
+ * ---- system suspend with the A5 service (int10 r1, Sol R1-S1) ----------
+ *
+ * 4.9 (sound/soc/samsung/abox/abox.c): abox_pm_notifier() at
+ * PM_SUSPEND_PREPARE runtime-suspends the ABOX (abox_disable(): component
+ * values cached, ABOX_SUSPEND, WFI poll, register cache saved, GIC IRQ
+ * off) and aborts the suspend if that is refused, which it is while any
+ * PCM is open (rdma/wdma hold the ABOX runtime PM); runtime PM then powers
+ * pd-aud off (CAL + DTZPC SMC). The next use boots the firmware again
+ * (abox_enable(): register cache sync, GIC init, firmware download, CPU
+ * on; abox_restore_data() after BOOT_DONE). The ABOX SysMMU is
+ * "sysmmu,no-suspend" (never system-suspended).
+ *
+ * Here, with the service running:
+ *  .prepare        refuses while a stream/UAIF is open (the client's check),
+ *                  or while the A2 bring-up or a resume boot is pending or
+ *                  running, or in a SysMMU fault state / with pd-aud lost
+ *                  (the boot is ending then). Nothing changes.
+ *  .suspend        the client commits (opens refused, registers cached,
+ *                  firmware values kept), the service goes SUSPENDED under
+ *                  svc_mutex (no svc call in flight, every later one
+ *                  refused), the DSP is stopped the A2 way (ABOX_SUSPEND,
+ *                  WFI, CPU off confirmed; bounded) and the ABOX IRQ goes
+ *                  off. A stop that cannot be confirmed keeps the A2 rule:
+ *                  the boot ends via the reset fallback.
+ *  .suspend_noirq  pd-aud off (a2_pd_aud_down(), bounded): the SysMMU IRQ
+ *                  masked, no bypass write, CAL off with the DTZPC SMC. Not
+ *                  confirmed: on again at once (pd-aud stays on over the
+ *                  sleep, the resume boot runs the full A2c cycle). Not
+ *                  in .suspend: the AUD pinctrl (inside pd-aud) saves its
+ *                  registers in suspend_late.
+ *  .resume_noirq   pd-aud on (a2_pd_aud_up(), bounded): CAL on, DTZPC and
+ *                  CMU_AUD restored, the SysMMU programmed again with A2's
+ *                  domain, before the AUD pinctrl restores its registers in
+ *                  resume_early. A power-on that cannot be confirmed ends
+ *                  the boot (pd_lost, the A2c rule): the pinctrl restore
+ *                  would otherwise touch an unpowered domain.
+ *  .resume         SUSPENDED -> PENDING; the resume boot is queued on the
+ *                  freezable workqueue, so it runs after every device has
+ *                  resumed (CL0 watchdog included): a2_service_start()
+ *                  (wdt/restart checks, the A2c cycle only if pd-aud stayed
+ *                  on, firmware download from the kept images, CPU on,
+ *                  "ready to sing", ABOX_RESUME), then started(): the
+ *                  client syncs its register cache and replays its config
+ *                  and firmware values; PCM opens are refused until then.
+ *                  A failed resume boot is the A5 service failure (FAILED:
+ *                  streams disconnected, opens refused; the card cuts the
+ *                  codec, audio-only quarantine), never a hang; a DSP that
+ *                  may still run or pd-aud lost ends the boot (A2 rule).
+ * The same callbacks run for s2idle and deep sleep. Without the service
+ * (A2-only trial DTBs) the old rule stays: suspend refused once the SysMMU
+ * was turned on.
+ */
+static void a2_pm_count(struct abox_a2 *a, unsigned int *ctr, const char *last)
 {
-	struct abox_a2 *a = dev_get_drvdata(dev);
+	unsigned long flags;
 
-	/*
-	 * System suspend would force the SysMMU into bypass
-	 * (pm_runtime_force_suspend()), and an ABOX DMA engine behind a SysMMU
-	 * in bypass would reach physical memory. Once the test has turned the
-	 * SysMMU on (rpm_held, never cleared), suspend is refused for the rest
-	 * of the boot.
-	 */
+	spin_lock_irqsave(&a->pm_lock, flags);
+	if (ctr)
+		(*ctr)++;
+	if (last)
+		a->pm_last = last;
+	spin_unlock_irqrestore(&a->pm_lock, flags);
+}
+
+/* A2-only (no service): the SysMMU containment cannot follow a system suspend */
+static int a2_pm_suspend_legacy(struct abox_a2 *a)
+{
 	if (READ_ONCE(a->dsp_running) || a->rpm_held || delayed_work_pending(&a->work) ||
 	    work_busy(&a->work.work)) {
-		dev_warn(dev, "audio A2: ABOX test pending or running, or SysMMU containment held: system suspend refused\n");
+		dev_warn(a->dev, "audio A2: ABOX test pending or running, or SysMMU containment held: system suspend refused\n");
 		return -EBUSY;
 	}
 	return 0;
 }
+
+/* the service client, if it has a suspend callback (attached for the call) */
+static struct abox_svc_client *a2_pm_client(struct abox_a2 *a)
+{
+	struct abox_svc_client *c;
+	unsigned long flags;
+
+	spin_lock_irqsave(&a->svc_lock, flags);
+	c = a->svc_client && a->svc_client->suspend ? a->svc_client : NULL;
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	return c;
+}
+
+/* 0, or why a system suspend must wait (-EBUSY); counted and logged */
+static int a2_pm_check(struct abox_a2 *a, bool client)
+{
+	struct abox_svc_client *c;
+	const char *why = NULL;
+	unsigned int *ctr = &a->pm.refused_busy;
+
+	if (delayed_work_pending(&a->work) || work_busy(&a->work.work))
+		why = "A2 bring-up (boots + service boot) pending or running";
+	else if (work_pending(&a->resume_work) || work_busy(&a->resume_work))
+		why = "service boot after the last resume not finished";
+	/* the PM trial runs on the freezable workqueue: never during a system suspend */
+	if (!why && (READ_ONCE(a->mmu_hold) || READ_ONCE(a->pd_lost) ||
+		     READ_ONCE(a->ending) || atomic_read(&a->sink_busy))) {
+		why = "SysMMU fault state or pd-aud lost (the boot is ending)";
+		ctr = &a->pm.refused_state;
+	}
+	if (!why && client && READ_ONCE(a->svc_state) == ABOX_SVC_RUNNING) {
+		c = a2_pm_client(a);
+		if (c && c->suspend(c, true))
+			why = "a PCM stream or UAIF is open (4.9: abox_pm_notifier refuses too)";
+	}
+	if (!why)
+		return 0;
+	a2_pm_count(a, ctr, why);
+	/* a refusal is not routine: never limited (the PM core retries) */
+	dev_warn(a->dev, "audio A5: system suspend refused: %s\n", why);
+	return -EBUSY;
+}
+
+static int a2_pm_prepare(struct device *dev)
+{
+	struct abox_a2 *a = dev_get_drvdata(dev);
+
+	if (!a->svc_wanted)
+		return a2_pm_suspend_legacy(a);
+	return a2_pm_check(a, true);
+}
+
+/* the ABOX IRQ off, as at the end of a failed service boot */
+static void a2_irq_off(struct abox_a2 *a)
+{
+	if (!a->irq_enabled)
+		return;
+	if (a2_bus_suspect(a) || a2_irq_mask_level(a) != A2_IRQ_OPEN)
+		a2_irq_mask(a, A2_IRQ_HOLD);	/* no synchronize: a handler may be stuck */
+	else
+		disable_irq(a->irq);
+	a->irq_enabled = false;
+}
+
+static int a2_pm_suspend(struct device *dev)
+{
+	struct abox_a2 *a = dev_get_drvdata(dev);
+	struct abox_svc_client *c;
+	enum a2_stop_result r = A2_STOP_CLEAN;
+	unsigned long flags;
+	bool running = false;
+	int ret;
+
+	if (!a->svc_wanted)
+		return a2_pm_suspend_legacy(a);
+	a->pm_stopped = false;
+	a->pd_down = false;
+	ret = a2_pm_check(a, false);	/* the client commits (and re-checks) below */
+	if (ret)
+		return ret;
+	WRITE_ONCE(a2_quiet, !crownlte_loglimit(&a2_pm_ll));
+	a->pm_t0 = ktime_get();
+	if (READ_ONCE(a->svc_state) == ABOX_SVC_RUNNING) {
+		c = a2_pm_client(a);
+		if (c && c->suspend(c, false)) {
+			a2_pm_count(a, &a->pm.refused_busy, "a PCM stream or UAIF is open");
+			dev_warn(dev, "audio A5: system suspend refused: a PCM stream or UAIF is open\n");
+			WRITE_ONCE(a2_quiet, false);
+			return -EBUSY;
+		}
+	}
+	a2_pm_count(a, &a->pm.suspends, NULL);
+
+	/* no svc call in flight from here on, every later one refused */
+	mutex_lock(&a->svc_mutex);
+	spin_lock_irqsave(&a->svc_lock, flags);
+	if (a->svc_state == ABOX_SVC_RUNNING) {
+		WRITE_ONCE(a->svc_state, ABOX_SVC_SUSPENDED);
+		a->svc_why = "system suspend: DSP stopped, boots again at resume";
+		running = true;
+	}
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	if (!a->rpm_held) {
+		/* the A2 bring-up never turned the SysMMU on: nothing inside pd-aud to stop */
+		mutex_unlock(&a->svc_mutex);
+		a2_pm_count(a, NULL, "suspended (ABOX never started in this boot)");
+		return 0;
+	}
+	if (READ_ONCE(a->dsp_running)) {
+		exynos9810_abox_a2_bound_begin(&a->pm_bound, "A5 service stop at system suspend",
+					       A2_BOUND_STOP_MS);
+		r = a2_stop(a, a->last_boot);
+		exynos9810_abox_a2_bound_end(&a->pm_bound);
+	}
+	a2_irq_off(a);
+	if (r == A2_STOP_UNCONFIRMED) {
+		a2_svc_fail(a, "DSP stop at system suspend not confirmed");
+		mutex_unlock(&a->svc_mutex);
+		a2_pm_count(a, &a->pm.resume_failed, "DSP stop at suspend not confirmed: the boot ends");
+		WRITE_ONCE(a2_quiet, false);
+		/* the A2 rule: a DSP that may still run ends the boot (reset fallback) */
+		a2_end_left_running(a);
+		return -EIO;
+	}
+	mutex_unlock(&a->svc_mutex);
+	a->pm_stopped = true;
+	if (r == A2_STOP_OFF_DIRTY) {
+		/* CPU off confirmed, the stop was not clean: not routine, never limited */
+		a2_pm_count(a, &a->pm.stop_dirty, NULL);
+		dev_warn(dev, "audio A5: system suspend: %s, DSP off confirmed but no SUSPEND ack or no WFI, ABOX IRQ off\n",
+			 running ? "service suspended" : "service not running");
+		return 0;
+	}
+	a2_dev_info(dev, "audio A5: system suspend: %s, DSP stopped (clean), ABOX IRQ off\n",
+		    running ? "service suspended" : "service not running");
+	return 0;
+}
+
+static int a2_pm_suspend_noirq(struct device *dev)
+{
+	struct abox_a2 *a = dev_get_drvdata(dev);
+	const char *why = NULL;
+	int ret;
+
+	if (!a->svc_wanted || !a->pm_stopped || READ_ONCE(a->pd_lost) ||
+	    READ_ONCE(a->mmu_hold))
+		return 0;
+	if (a->mmu_lost) {
+		/* reported when it happened; nothing to gain from a power-off now */
+		dev_dbg(dev, "audio A5: pd-aud stays on over this suspend (SysMMU not confirmed translating since an earlier pd-aud step)\n");
+		a2_pm_count(a, &a->pm.pd_kept_on, NULL);
+		return 0;
+	}
+	exynos9810_abox_a2_bound_begin(&a->pm_bound, "pd-aud off at suspend_noirq", A2_BOUND_PM_MS);
+	ret = a2_pd_aud_down(a, a->last_boot, &why);
+	if (ret == 1)
+		a2_pd_aud_up(a, a->last_boot, true, &why);	/* at once (Sol R1 A2c H1) */
+	exynos9810_abox_a2_bound_end(&a->pm_bound);
+	if (READ_ONCE(a->pd_lost)) {
+		a2_svc_fail(a, "pd-aud lost at system suspend");
+		a2_pm_count(a, &a->pm.resume_failed, "pd-aud lost at suspend: the boot ends");
+		WRITE_ONCE(a2_quiet, false);
+		a2_end_left_running(a);
+		return -EIO;
+	}
+	if (ret) {
+		/* pd-aud on (or never off): the sleep goes on, the resume boot cycles it */
+		a2_pm_count(a, &a->pm.pd_kept_on, NULL);
+		dev_err(dev, "audio A5: pd-aud stays on over this suspend (%s, %d)\n",
+			why ? why : "?", ret);
+	}
+	return 0;
+}
+
+static int a2_pm_resume_noirq(struct device *dev)
+{
+	struct abox_a2 *a = dev_get_drvdata(dev);
+	const char *why = NULL;
+	int ret;
+
+	if (!a->svc_wanted || !a->pd_down)
+		return 0;
+	exynos9810_abox_a2_bound_begin(&a->pm_bound, "pd-aud on at resume_noirq", A2_BOUND_PM_MS);
+	ret = a2_pd_aud_up(a, a->last_boot, false, &why);
+	exynos9810_abox_a2_bound_end(&a->pm_bound);
+	if (READ_ONCE(a->pd_lost)) {
+		a2_svc_fail(a, "pd-aud lost at system resume");
+		a2_pm_count(a, &a->pm.resume_failed, "pd-aud lost at resume: the boot ends");
+		WRITE_ONCE(a2_quiet, false);
+		/* now, before the AUD pinctrl restore touches the unpowered domain */
+		a2_end_left_running(a);
+	} else if (ret) {
+		/* SysMMU not confirmed translating: no DSP start, the resume boot refuses */
+		dev_err(dev, "audio A5: pd-aud on at resume, but %s (%d)\n", why ? why : "?", ret);
+	}
+	return 0;
+}
+
+/* the resume boot's CPU: the gate CPU (the ABOX IRQ affinity) if online */
+static int a2_pm_cpu(void)
+{
+	unsigned int cpu = gate.cpu;
+
+	if (!cpu_online(cpu))
+		cpu = cpumask_any_but(cpu_online_mask, 0);
+	return cpu < nr_cpu_ids ? cpu : WORK_CPU_UNBOUND;
+}
+
+static int a2_pm_resume(struct device *dev)
+{
+	struct abox_a2 *a = dev_get_drvdata(dev);
+	unsigned long flags;
+	bool boot = false;
+
+	if (!a->svc_wanted)
+		return 0;
+	a->pm_stopped = false;
+	spin_lock_irqsave(&a->svc_lock, flags);
+	if (a->svc_state == ABOX_SVC_SUSPENDED) {
+		WRITE_ONCE(a->svc_state, ABOX_SVC_PENDING);
+		a->svc_why = "system resume: service boot pending";
+		boot = true;
+	}
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	/* freezable: runs once every device has resumed and the freezer thawed */
+	if (boot)
+		queue_work_on(a2_pm_cpu(), system_freezable_wq, &a->resume_work);
+	else
+		WRITE_ONCE(a2_quiet, false);
+	return 0;
+}
+
+static void a2_resume_work_fn(struct work_struct *w)
+{
+	struct abox_a2 *a = container_of(w, struct abox_a2, resume_work);
+	const char *why = NULL;
+	bool left, fresh = a->pd_fresh;
+	s64 ms;
+
+	if (cpu_online(gate.cpu) && irq_set_affinity(a->irq, cpumask_of(gate.cpu)))
+		dev_warn(a->dev, "ABOX GIC irq not moved back to CPU%u\n", gate.cpu);
+	/* pinned and bounded as the bring-up (same lock audit, a2_work_fn()) */
+	migrate_disable();
+	exynos9810_abox_a2_bound_begin(&a->pm_bound, "A5 service boot after system resume",
+				       A2_BOUND_RESUME_MS);
+	left = a2_service_start(a, a->last_boot + 1);
+	exynos9810_abox_a2_bound_end(&a->pm_bound);
+	migrate_enable();
+	ms = ktime_ms_delta(ktime_get(), a->pm_t0);
+	if (exynos9810_abox_svc_state(a->dev, &why) == ABOX_SVC_RUNNING) {
+		a2_pm_count(a, &a->pm.resumed, "resumed: service running");
+		a2_dev_info(a->dev, "audio A5: ABOX service running again after system resume (boot %d, %lld ms since the suspend began, pd-aud %s)\n",
+			    a->last_boot, ms, fresh ? "off over the sleep" :
+			    "kept on over the sleep, A2c cycle before the boot");
+	} else {
+		a2_pm_count(a, &a->pm.resume_failed, "resume boot failed: audio quarantined");
+		dev_err(a->dev, "audio A5: ABOX service not back after system resume (%s): audio-only quarantine (streams refused, the card cuts the codec), system suspend still allowed\n",
+			why);
+	}
+	WRITE_ONCE(a2_quiet, false);
+	if (left || READ_ONCE(a->pd_lost))
+		a2_end_left_running(a);
+}
+
+/*
+ * Opt-in trial (samsung,abox-a2-pm-test-ms in the ABOX node, trial DTB only):
+ * one suspend/resume cycle of the audio stack through the same callbacks,
+ * outside a system suspend, once the service runs: prepare, suspend,
+ * suspend_noirq (pd-aud off), the A2c off time, resume_noirq (pd-aud on),
+ * resume, then the resume boot is waited for. On the freezable workqueue, so
+ * it never overlaps a real system suspend. Result: "audio selftest PM:" and
+ * the audio_pm attribute.
+ */
+static void a2_pm_test_fn(struct work_struct *w)
+{
+	struct abox_a2 *a = container_of(to_delayed_work(w), struct abox_a2, pm_test_work);
+	const char *why = NULL, *fail = NULL;
+	unsigned int fails0 = a->pm.resume_failed, dirty0 = a->pm.stop_dirty, ipcf0;
+	enum abox_svc_state st;
+	bool off;
+	ktime_t t0;
+	int ret;
+
+	st = exynos9810_abox_svc_state(a->dev, &why);
+	if (st == ABOX_SVC_PENDING &&
+	    ktime_to_ms(ktime_get_boottime()) < (s64)a->pm_test_ms + A2_PM_TEST_WAIT_MS) {
+		queue_delayed_work(system_freezable_wq, &a->pm_test_work,
+				   msecs_to_jiffies(A2_PM_TEST_POLL_MS));
+		return;
+	}
+	if (st != ABOX_SVC_RUNNING) {
+		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
+			 "FAIL service not running before the cycle (state %d: %s)", st, why);
+		pr_err("audio selftest PM: %s\n", a->pm_test_result);
+		return;
+	}
+	ipcf0 = atomic_read(&a->svc_ipc_fail);
+	t0 = ktime_get();
+	pr_info("audio selftest PM: one audio suspend/resume cycle (service running, %u cycles so far)\n",
+		a->pm.suspends);
+	ret = a2_pm_prepare(a->dev);
+	if (ret) {
+		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
+			 "SKIP suspend refused at prepare (%d): %s", ret, a->pm_last);
+		pr_warn("audio selftest PM: %s\n", a->pm_test_result);
+		return;
+	}
+	ret = a2_pm_suspend(a->dev);
+	if (ret) {
+		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
+			 "FAIL suspend (%d): %s", ret, a->pm_last);
+		pr_err("audio selftest PM: %s\n", a->pm_test_result);
+		return;
+	}
+	a2_pm_suspend_noirq(a->dev);
+	off = a->pd_down;
+	pr_info("audio selftest PM: suspended: DSP %s, pd-aud %s, pd-aud power %s\n",
+		READ_ONCE(a->dsp_running) ? "RUNNING" : "off",
+		off ? "off (confirmed)" : "on", READ_ONCE(a->pd_lost) ? "LOST" : "proven");
+	if (off)
+		msleep(A2_PD_AUD_OFF_MS);
+	a2_pm_resume_noirq(a->dev);
+	a2_pm_resume(a->dev);
+	flush_work(&a->resume_work);
+	st = exynos9810_abox_svc_state(a->dev, &why);
+	if (st != ABOX_SVC_RUNNING)
+		fail = "service not running after the resume boot";
+	else if (a->pm.resume_failed != fails0)
+		fail = "resume failure counted";
+	else if (READ_ONCE(a->pd_lost) || READ_ONCE(a->mmu_hold))
+		fail = "pd-aud lost or SysMMU hold";
+	else if (!off)
+		fail = "pd-aud off not confirmed";
+	snprintf(a->pm_test_result, sizeof(a->pm_test_result),
+		 "%s cycle_ms=%lld state=%s pd_off=%s stop=%s ipc_fail_delta=%d suspends=%u resumed=%u%s%s",
+		 fail ? "FAIL" : "PASS", ktime_ms_delta(ktime_get(), t0), why,
+		 off ? "confirmed" : "NOT-confirmed",
+		 a->pm.stop_dirty != dirty0 ? "dirty" : "clean",
+		 atomic_read(&a->svc_ipc_fail) - (int)ipcf0, a->pm.suspends, a->pm.resumed,
+		 fail ? " fails: " : "", fail ? fail : "");
+	if (fail)
+		pr_err("audio selftest PM: %s\n", a->pm_test_result);
+	else
+		pr_info("audio selftest PM: %s\n", a->pm_test_result);
+}
+
+static ssize_t audio_pm_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct abox_a2 *a = dev_get_drvdata(dev);
+	unsigned long flags;
+	unsigned int s, r, rb, rs, sd, pk, rf;
+	const char *last;
+
+	spin_lock_irqsave(&a->pm_lock, flags);
+	s = a->pm.suspends;
+	r = a->pm.resumed;
+	rb = a->pm.refused_busy;
+	rs = a->pm.refused_state;
+	sd = a->pm.stop_dirty;
+	pk = a->pm.pd_kept_on;
+	rf = a->pm.resume_failed;
+	last = a->pm_last;
+	spin_unlock_irqrestore(&a->pm_lock, flags);
+	return sysfs_emit(buf, "suspends=%u resumed=%u refused_busy=%u refused_state=%u stop_dirty=%u pd_kept_on=%u failed=%u pd_cycles=%u last=%s trial=%s\n",
+			  s, r, rb, rs, sd, pk, rf, a->pd_cycles, last ? last : "-",
+			  a->pm_test_result[0] ? a->pm_test_result :
+			  (a->pm_test_ms ? "pending" : "off"));
+}
+static DEVICE_ATTR_RO(audio_pm);
+
+static struct attribute *a2_attrs[] = {
+	&dev_attr_calliope_version.attr,
+	&dev_attr_a2_result.attr,
+	&dev_attr_a5_service.attr,
+	&dev_attr_audio_pm.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(a2);
 
 /*
  * Device shutdown (restart(2) or power off). The DSP can only still run if
@@ -2786,6 +3403,9 @@ static void a2_abox_shutdown(struct platform_device *pdev)
 		return;
 	WRITE_ONCE(a->aborting, true);
 	cancel_delayed_work_sync(&a->work);
+	/* int10 r1: the PM trial and a resume boot finish first (both bounded) */
+	cancel_delayed_work_sync(&a->pm_test_work);
+	cancel_work_sync(&a->resume_work);
 	/* A5: no client access from here on (waits for an IPC in flight) */
 	mutex_lock(&a->svc_mutex);
 	svc = READ_ONCE(a->svc_state) == ABOX_SVC_RUNNING;
@@ -2820,7 +3440,11 @@ static void a2_abox_shutdown(struct platform_device *pdev)
 			 st);
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(a2_abox_pm, a2_abox_suspend, NULL);
+static const struct dev_pm_ops a2_abox_pm = {
+	.prepare = a2_pm_prepare,
+	SYSTEM_SLEEP_PM_OPS(a2_pm_suspend, a2_pm_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(a2_pm_suspend_noirq, a2_pm_resume_noirq)
+};
 
 static const struct of_device_id a2_gate_match[] = {
 	{ .compatible = "samsung,exynos9810-abox-a2" },

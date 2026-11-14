@@ -26,6 +26,7 @@
 #include <linux/ratelimit.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
 #include <soc/samsung/exynos9810-sysmmu-sink.h>
 
@@ -914,7 +915,17 @@ static void __sysmmu_program(struct sysmmu_drvdata *data)
  * Legacy v7: log the programming with its readback. True if the SysMMU
  * reads back enabled, not blocked, with our page table.
  */
-static bool __sysmmu_log_program(struct sysmmu_drvdata *data, const char *what, u32 ctrl0)
+/*
+ * int10 r1 (int8 loglimit rule): the A2c lines (pd-aud off/on around the A2
+ * boots, the service boot and now every system suspend) are routine; the
+ * first ones at info, later ones at debug. A failed re-enable is always
+ * logged by the caller.
+ */
+static struct crownlte_loglimit sysmmu_a2c_ll =
+	CROWNLTE_LOGLIMIT_INIT("ABOX SysMMU A2c power-cycle lines", 16);
+
+static bool __sysmmu_log_program_lvl(struct sysmmu_drvdata *data, const char *what, u32 ctrl0,
+				     bool loud)
 {
 	u32 ctrl, cfg, ptb, st, want;
 
@@ -923,11 +934,22 @@ static bool __sysmmu_log_program(struct sysmmu_drvdata *data, const char *what, 
 	ptb = readl(SYSMMU_REG(data, pt_base));
 	st = readl(data->sfrbase + REG_MMU_STATUS);
 	want = MMU_MAJ_VER(data->version) < 5 ? data->pgtable : data->pgtable >> SPAGE_ORDER;
-	dev_info(data->sysmmu, "%s #%u for %s: CTRL %#x -> WRITE CTRL 0x7, CFG %#x, PT_BASE %#llx, FLUSH 0x1, CTRL 0x5; readback CTRL=%#x CFG=%#x PT_BASE=%#x STATUS=%#x\n",
-		 what, data->nr_enables,
-		 data->master ? dev_name(data->master) : "?", ctrl0, sysmmu_legacy_cfg(data),
-		 (u64)(data->pgtable >> SPAGE_ORDER), ctrl, cfg, ptb, st);
+	if (loud)
+		dev_info(data->sysmmu, "%s #%u for %s: CTRL %#x -> WRITE CTRL 0x7, CFG %#x, PT_BASE %#llx, FLUSH 0x1, CTRL 0x5; readback CTRL=%#x CFG=%#x PT_BASE=%#x STATUS=%#x\n",
+			 what, data->nr_enables,
+			 data->master ? dev_name(data->master) : "?", ctrl0, sysmmu_legacy_cfg(data),
+			 (u64)(data->pgtable >> SPAGE_ORDER), ctrl, cfg, ptb, st);
+	else
+		dev_dbg(data->sysmmu, "%s #%u for %s: CTRL %#x -> WRITE CTRL 0x7, CFG %#x, PT_BASE %#llx, FLUSH 0x1, CTRL 0x5; readback CTRL=%#x CFG=%#x PT_BASE=%#x STATUS=%#x\n",
+			what, data->nr_enables,
+			data->master ? dev_name(data->master) : "?", ctrl0, sysmmu_legacy_cfg(data),
+			(u64)(data->pgtable >> SPAGE_ORDER), ctrl, cfg, ptb, st);
 	return (ctrl & (CTRL_ENABLE | CTRL_BLOCK)) == CTRL_ENABLE && ptb == want;
+}
+
+static bool __sysmmu_log_program(struct sysmmu_drvdata *data, const char *what, u32 ctrl0)
+{
+	return __sysmmu_log_program_lvl(data, what, ctrl0, true);
 }
 
 static void __sysmmu_enable(struct sysmmu_drvdata *data)
@@ -1276,10 +1298,38 @@ static int __maybe_unused exynos_sysmmu_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * int10 r1 (Sol R1-S1): system sleep. Every SysMMU but the crownlte ABOX
+ * one as before (pm_runtime_force_suspend/resume). The ABOX SysMMU of A2 is
+ * never system-suspended, as 4.9's "sysmmu,no-suspend" (4.9 exynos-iommu.c:
+ * dev_pm_syscore_device()): pm_runtime_force_suspend() would run
+ * exynos_sysmmu_suspend(), whose disable is bypass, while the ABOX master
+ * keeps it runtime-active. The master's own PM callbacks take it through
+ * pd-aud off and on instead (exynos_iommu_a2_pd_off_prepare() /
+ * _on_restore(): IRQ masked, registers lost with the domain and written
+ * again, translation with the A2 domain only, no bypass write).
+ */
+static int __maybe_unused exynos_sysmmu_sys_suspend(struct device *dev)
+{
+	struct sysmmu_drvdata *data = dev_get_drvdata(dev);
+
+	if (data->a2)
+		return 0;
+	return pm_runtime_force_suspend(dev);
+}
+
+static int __maybe_unused exynos_sysmmu_sys_resume(struct device *dev)
+{
+	struct sysmmu_drvdata *data = dev_get_drvdata(dev);
+
+	if (data->a2)
+		return 0;
+	return pm_runtime_force_resume(dev);
+}
+
 static const struct dev_pm_ops sysmmu_pm_ops = {
 	SET_RUNTIME_PM_OPS(exynos_sysmmu_suspend, exynos_sysmmu_resume, NULL)
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
-				pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(exynos_sysmmu_sys_suspend, exynos_sysmmu_sys_resume)
 };
 
 static const struct of_device_id sysmmu_of_match[] = {
@@ -2014,9 +2064,12 @@ int exynos_iommu_a2_pd_off_prepare(struct device *master)
 		enable_irq(data->irq);	/* a hold keeps its own disable */
 		dev_err(data->sysmmu, "A2c: not ready for a power cycle (held %d, INT_STATUS %#x)\n",
 			data->held, ints);
-	} else {
+	} else if (crownlte_loglimit(&sysmmu_a2c_ll)) {
 		dev_info(data->sysmmu, "A2c: IRQ %d masked, registers about to be lost with the power domain (translation stays attached, no bypass write)\n",
 			 data->irq);
+	} else {
+		dev_dbg(data->sysmmu, "A2c: IRQ %d masked, registers about to be lost with the power domain (translation stays attached, no bypass write)\n",
+			data->irq);
 	}
 out:
 	mutex_unlock(&owner->rpm_lock);
@@ -2044,7 +2097,8 @@ int exynos_iommu_a2_pd_on_restore(struct device *master)
 	ctrl0 = readl(data->sfrbase + REG_MMU_CTRL);
 	__sysmmu_program(data);
 	spin_unlock_irqrestore(&data->lock, flags);
-	if (__sysmmu_log_program(data, "A2c re-enable after the power cycle", ctrl0)) {
+	if (__sysmmu_log_program_lvl(data, "A2c re-enable after the power cycle", ctrl0,
+				     crownlte_loglimit(&sysmmu_a2c_ll))) {
 		spin_lock_irqsave(&data->lock, flags);
 		data->active = true;
 		data->pd_off = false;

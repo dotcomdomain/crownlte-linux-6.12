@@ -106,8 +106,12 @@ static_assert(A5_MIX_VOL_CAP <= 0x40, "HPOUT2 mixer input cap above 0 dB");
 
 static struct platform_driver star_a5_driver;
 #define A5_POLL_MS		500
-#define A5_GIVE_UP_MS		600000
+#define A5_GIVE_UP_MS		600000	/* int10 r1: after this, polled every A5_SLOW_POLL_MS */
+#define A5_SLOW_POLL_MS		10000
 #define A5_RESUME_RETRY_MS	10000	/* int10: the LDO34 base backoff */
+/* int10 r1: after a system resume, how long the card waits for the ABOX service */
+#define A5_PM_CHECK_POLL_MS	500
+#define A5_PM_CHECK_MAX_MS	60000
 
 struct star_a5 {
 	struct device *dev;
@@ -124,6 +128,9 @@ struct star_a5 {
 	bool clkout_on;
 	unsigned int fll2_ref, asyncclk;
 	struct delayed_work reg_work, test_work;
+	struct delayed_work pm_work;	/* int10 r1: the service check after a resume */
+	ktime_t pm_t0;
+	bool waits_logged;		/* int10 r1: the slow poll was announced */
 	ktime_t t0;
 	u32 selftest_ms;		/* 0: no self-test (int10) */
 	int resume_err;			/* int10: the late_probe codec resume */
@@ -788,7 +795,8 @@ static void a5_quarantine_codec(struct star_a5 *s)
 }
 
 /*
- * The cap or the output gate cannot be verified: fail closed, without
+ * The cap or the output gate cannot be verified (int10 r1: or the ABOX
+ * service did not come back after a system resume): fail closed, without
  * ending the boot for a recoverable audio failure (Sol R2 A5 S1). Best
  * effort first (HPOUT2 muted, every codec output enable off), then the
  * codec quarantine (no SPI to the codec any more, Sol R3 A5 S1), then the
@@ -806,7 +814,7 @@ static void a5_fail_closed(struct star_a5 *s, const char *why)
 
 	if (xchg(&s->blocked, true))
 		return;
-	dev_emerg(s->dev, A5 "%s: HPOUT2 cap / output gate not verified: muting, codec power cut, audio blocked for this boot\n",
+	dev_emerg(s->dev, A5 "%s: fail closed: muting, codec power cut, audio blocked for this boot\n",
 		  why);
 	if (rm) {
 		regmap_update_bits(rm, MADERA_DAC_DIGITAL_VOLUME_2L, MADERA_OUT2L_MUTE,
@@ -1575,9 +1583,19 @@ mismatch:
 		pr_err(A5T "%s\n", s->result);
 }
 
+/*
+ * int10 r1: the platform device's drvdata is the card (set at probe, and
+ * snd_soc_register_card() sets it to the card again, soc-core.c), which
+ * snd_soc_suspend()/resume() need; the driver state is around it.
+ */
+static struct star_a5 *a5_of_dev(struct device *dev)
+{
+	return container_of(dev_get_drvdata(dev), struct star_a5, card);
+}
+
 static ssize_t a5_result_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct star_a5 *s = dev_get_drvdata(dev);
+	struct star_a5 *s = a5_of_dev(dev);
 
 	return sysfs_emit(buf, "%s\n", s->result[0] ? s->result : "pending");
 }
@@ -1593,7 +1611,7 @@ static DEVICE_ATTR_RO(speaker_routes_dropped);
 static ssize_t audio_blocked_show(struct device *dev, struct device_attribute *attr,
 				  char *buf)
 {
-	struct star_a5 *s = dev_get_drvdata(dev);
+	struct star_a5 *s = a5_of_dev(dev);
 
 	return sysfs_emit(buf, "%d refusals=%d\n", READ_ONCE(s->blocked),
 			  atomic_read(&s->blocked_refusals));
@@ -1712,12 +1730,30 @@ static void a5_accdet_start(struct star_a5 *s)
 
 /* ---- registration: after A3 passed (A5b: service pending or running) ---- */
 
+/* int10 r1: poll again, slower after A5_GIVE_UP_MS (announced once) */
+static void a5_register_wait(struct star_a5 *s, s64 waited, const char *what)
+{
+	unsigned int ms = A5_POLL_MS;
+
+	if (waited > A5_GIVE_UP_MS) {
+		ms = A5_SLOW_POLL_MS;
+		if (!s->waits_logged) {
+			s->waits_logged = true;
+			snprintf(s->result, sizeof(s->result),
+				 "pending: card waits for %s (%lld ms so far, polled every %u ms)",
+				 what, waited, ms);
+			pr_warn(A5T "%s\n", s->result);
+		}
+	}
+	queue_delayed_work(system_freezable_wq, &s->reg_work, msecs_to_jiffies(ms));
+}
+
 static void a5_register(struct work_struct *w)
 {
 	struct star_a5 *s = container_of(to_delayed_work(w), struct star_a5, reg_work);
 	s64 waited = ktime_ms_delta(ktime_get(), s->t0), now, at;
 	const char *why = NULL;
-	int st, ret;
+	int st, ret, a3;
 
 	st = exynos9810_abox_svc_state(s->abox_svc, &why);
 	if (st == ABOX_SVC_FAILED || st == ABOX_SVC_OFF) {
@@ -1726,21 +1762,27 @@ static void a5_register(struct work_struct *w)
 		pr_err(A5T "%s\n", s->result);
 		return;
 	}
-	if (!exynos9810_audio_a3_passed()) {
-		if (waited > A5_GIVE_UP_MS) {
-			snprintf(s->result, sizeof(s->result),
-				 "FAIL card=not-registered (after %lld ms: abox service %s, A3 not passed)",
-				 waited, st == ABOX_SVC_RUNNING ? "running" : "pending");
-			pr_err(A5T "%s\n", s->result);
-			return;
-		}
-		queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
+	/*
+	 * int10 r1 (Sol R1-S2, owner rule): the card waits for the A3 PASS
+	 * and for its components as long as they can still come (A3 retries
+	 * recoverable failures with a backoff); after A5_GIVE_UP_MS it polls
+	 * slower. Only a permanent A3 failure ends the wait.
+	 */
+	a3 = exynos9810_audio_a3_status();
+	if (a3 < 0) {
+		snprintf(s->result, sizeof(s->result),
+			 "FAIL card=not-registered (A3 failed permanently: %d)", a3);
+		pr_err(A5T "%s\n", s->result);
+		return;
+	}
+	if (a3 == 0) {
+		a5_register_wait(s, waited, "the A3 PASS");
 		return;
 	}
 	s->resume_err = 0;
 	ret = devm_snd_soc_register_card(s->dev, &s->card);
-	if (ret == -EPROBE_DEFER && waited <= A5_GIVE_UP_MS) {
-		queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
+	if (ret == -EPROBE_DEFER) {
+		a5_register_wait(s, waited, "a card component (probe deferred)");
 		return;
 	}
 	/*
@@ -1752,7 +1794,7 @@ static void a5_register(struct work_struct *w)
 	if (ret && (s->resume_err == -EBUSY || s->resume_err == -EAGAIN)) {
 		dev_warn_ratelimited(s->dev, A5 "card registration: codec power-up refused transiently (%d): retry in %u ms\n",
 				     s->resume_err, A5_RESUME_RETRY_MS);
-		queue_delayed_work(system_long_wq, &s->reg_work,
+		queue_delayed_work(system_freezable_wq, &s->reg_work,
 				   msecs_to_jiffies(A5_RESUME_RETRY_MS));
 		return;
 	}
@@ -1774,7 +1816,7 @@ static void a5_register(struct work_struct *w)
 	/* self-test at samsung,audio-a5-selftest-ms, at least 20 s after the card */
 	now = ktime_to_ms(ktime_get_boottime());
 	at = max_t(s64, s->selftest_ms, now + 20000);
-	queue_delayed_work(system_long_wq, &s->test_work, msecs_to_jiffies(at - now));
+	queue_delayed_work(system_freezable_wq, &s->test_work, msecs_to_jiffies(at - now));
 	pr_info(A5T "scheduled at ~%lld ms\n", at);
 }
 
@@ -1787,6 +1829,8 @@ static void a5_put_dev(void *dev)
 {
 	put_device(dev);
 }
+
+static void a5_pm_check(struct work_struct *w);
 
 static int star_a5_probe(struct platform_device *pdev)
 {
@@ -1802,7 +1846,7 @@ static int star_a5_probe(struct platform_device *pdev)
 	s->dev = dev;
 	s->t0 = ktime_get();
 	s->hp_imp_ohms = -1;
-	platform_set_drvdata(pdev, s);
+	platform_set_drvdata(pdev, &s->card);	/* int10 r1: what snd_soc_register_card() sets */
 	/* integration-10: the self-test (a read-only report) is a DT opt-in; 0 = off */
 	if (of_property_present(dev->of_node, "samsung,audio-a5-selftest-ms") &&
 	    (of_property_read_u32(dev->of_node, "samsung,audio-a5-selftest-ms", &s->selftest_ms) ||
@@ -1853,7 +1897,9 @@ static int star_a5_probe(struct platform_device *pdev)
 	snd_soc_card_set_drvdata(&s->card, s);
 	INIT_DELAYED_WORK(&s->reg_work, a5_register);
 	INIT_DELAYED_WORK(&s->test_work, a5_selftest);
-	queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
+	INIT_DELAYED_WORK(&s->pm_work, a5_pm_check);
+	/* int10 r1: freezable, so nothing registers or tests while devices are suspended */
+	queue_delayed_work(system_freezable_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
 	dev_info(dev, A5 "Star-Madera card waits for the A3 PASS; self-test at >= %u ms\n",
 		 s->selftest_ms);
 	return 0;
@@ -1861,10 +1907,11 @@ static int star_a5_probe(struct platform_device *pdev)
 
 static void star_a5_shutdown(struct platform_device *pdev)
 {
-	struct star_a5 *s = platform_get_drvdata(pdev);
+	struct star_a5 *s = a5_of_dev(&pdev->dev);
 
 	cancel_delayed_work_sync(&s->reg_work);
 	cancel_delayed_work_sync(&s->test_work);
+	cancel_delayed_work_sync(&s->pm_work);
 	/*
 	 * A5b (Sol R1 A5b S4): no output restore from now on, detection
 	 * stopped, then drained synchronously (IRQ thread, both works, manual
@@ -1882,6 +1929,87 @@ static void star_a5_shutdown(struct platform_device *pdev)
 					      A5_HP_ENA | A5_OTHER_OUT_ENA, 0);
 }
 
+/*
+ * ---- system suspend (int10 r1, Sol R1-S1) --------------------------------
+ * The card: snd_soc_suspend()/resume() as before (4.9 star_madera uses
+ * snd_soc_pm_ops). The ABOX side (opens refused, DSP stopped, pd-aud off,
+ * the service booted again at resume) is the A2 ABOX's PM; a stream that
+ * is open makes it refuse the suspend in .prepare, before anything is
+ * suspended (4.9 abox_pm_notifier()).
+ *
+ * The codec keeps its DCVDD (LDO34) over the sleep: 4.9 has no system-
+ * sleep hook for madera either (madera-core.c: runtime PM ops only; DCVDD
+ * follows runtime PM), and this card holds the codec's runtime PM for the
+ * boot (one verified LDO34 on, A5). Releasing it per suspend would add two
+ * verified rail operations to every suspend cycle against the LDO34 rate
+ * limit (60 per 60 s, then a backoff up to 5 min: a burst of short
+ * suspends could leave the codec unpowered after a resume), and the PM
+ * core's prepare-time runtime-PM reference on the codec makes a release
+ * during the suspend depend on the device order. The codec is idle over
+ * the sleep (no stream: every output off, SYSCLK off, idle_bias_off), its
+ * registers and the HPOUT2 cap stay as verified, and jack detection keeps
+ * working as during run time.
+ *
+ * After the resume: the card checks that the ABOX service comes back
+ * (A5_PM_CHECK_MAX_MS, polled on the freezable workqueue, i.e. after every
+ * device resumed); FAILED is the audio-only quarantine (a5_fail_closed():
+ * codec power cut, every open refused; the boot ends only if the LDO34 off
+ * cannot be confirmed). Never a hang: the A2 resume boot is bounded.
+ */
+static void a5_pm_check(struct work_struct *w)
+{
+	struct star_a5 *s = container_of(to_delayed_work(w), struct star_a5, pm_work);
+	const char *why = NULL;
+	enum abox_svc_state st = exynos9810_abox_svc_state(s->abox_svc, &why);
+	s64 waited = ktime_ms_delta(ktime_get(), s->pm_t0);
+
+	if (READ_ONCE(s->blocked) || st == ABOX_SVC_RUNNING)
+		return;
+	if (st == ABOX_SVC_FAILED || st == ABOX_SVC_OFF) {
+		dev_err(s->dev, A5 "ABOX service not back after a system resume (%s)\n", why);
+		a5_fail_closed(s, "ABOX service failed at a system resume");
+		return;
+	}
+	if (waited < A5_PM_CHECK_MAX_MS) {
+		queue_delayed_work(system_freezable_wq, &s->pm_work,
+				   msecs_to_jiffies(A5_PM_CHECK_POLL_MS));
+		return;
+	}
+	/* the A2 resume boot is bounded (30 s): still pending means it never started */
+	dev_err(s->dev, A5 "ABOX service still %s %lld ms after a system resume (%s): checked again at the next resume\n",
+		st == ABOX_SVC_PENDING ? "pending" : "suspended", waited, why);
+}
+
+static int a5_pm_suspend(struct device *dev)
+{
+	struct star_a5 *s = a5_of_dev(dev);
+
+	cancel_delayed_work_sync(&s->pm_work);
+	return snd_soc_suspend(dev);
+}
+
+static int a5_pm_resume(struct device *dev)
+{
+	struct star_a5 *s = a5_of_dev(dev);
+	int ret = snd_soc_resume(dev);
+
+	if (s->registered && !READ_ONCE(s->blocked)) {
+		s->pm_t0 = ktime_get();
+		queue_delayed_work(system_freezable_wq, &s->pm_work,
+				   msecs_to_jiffies(A5_PM_CHECK_POLL_MS));
+	}
+	return ret;
+}
+
+static const struct dev_pm_ops star_a5_pm = {
+	.suspend = a5_pm_suspend,
+	.resume = a5_pm_resume,
+	.freeze = snd_soc_suspend,
+	.thaw = snd_soc_resume,
+	.poweroff = snd_soc_poweroff,
+	.restore = snd_soc_resume,
+};
+
 static const struct of_device_id star_a5_match[] = {
 	{ .compatible = "samsung,exynos9810-star-madera-a5" },
 	{ }
@@ -1894,7 +2022,7 @@ static struct platform_driver star_a5_driver = {
 		.of_match_table = star_a5_match,
 		.suppress_bind_attrs = true,
 		.dev_groups = a5_groups,
-		.pm = &snd_soc_pm_ops,
+		.pm = &star_a5_pm,
 	},
 	.probe = star_a5_probe,
 	.shutdown = star_a5_shutdown,

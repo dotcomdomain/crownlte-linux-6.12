@@ -25,6 +25,13 @@ extern const unsigned int exynos9810_audio_a3_nr_off_regs;
 /* true once the A3 self-test reported PASS in this boot (never reset) */
 bool exynos9810_audio_a3_passed(void);
 /*
+ * int10 r1 (Sol R1-S2): 1 = passed; 0 = pending (not run yet, or a
+ * recoverable failure being retried with a backoff); <0 = a permanent
+ * failure (policy refusal, wrong codec, an output enabled, an unconfirmed
+ * rail): the card gives up then.
+ */
+int exynos9810_audio_a3_status(void);
+/*
  * Emergency codec power cut: close the codec rail for this boot (every
  * later LDO34 "on" refused) and run the transport's bounded, verified
  * LDO34 off directly. 0 = off confirmed. For a caller that cannot confirm
@@ -41,6 +48,11 @@ void exynos9810_audio_a3_end_trial(const char *why);
 static inline bool exynos9810_audio_a3_passed(void)
 {
 	return false;
+}
+
+static inline int exynos9810_audio_a3_status(void)
+{
+	return -ENODEV;
 }
 
 static inline int exynos9810_audio_a3_codec_force_off(void)

@@ -292,6 +292,14 @@ struct a5_fw_ctl {
 	 * "live" and works as a reported control. Under ctl_mutex.
 	 */
 	bool pre, live, dirty;
+	/*
+	 * int10 r1: a value was written since boot (put). At a system suspend
+	 * every written control is marked dirty: the firmware boots again at
+	 * resume with its defaults, and start_work replays them (4.9
+	 * abox_cache_components() / abox_restore_components(); 4.9 replays
+	 * every control, also never-written ones as 0, this only the written).
+	 */
+	bool written;
 };
 
 struct a5_fw_comp {
@@ -1398,10 +1406,17 @@ static const struct {
 	{ 0x7, "PCM ext", a5_pre_pcmext, ARRAY_SIZE(a5_pre_pcmext) },
 };
 
-/* the placeholder serves from its cache (ctl_mutex held) */
+/*
+ * The control serves from its cache (ctl_mutex held): a placeholder until
+ * the firmware has its value; int10 r1: a reported control too while its
+ * written value waits for the replay (dirty) or the service is down (a
+ * never-written reported control has no cached value: it asks the firmware).
+ */
 static bool a5_fw_ctl_cached(struct a5 *a, struct a5_fw_ctl *c)
 {
-	return c->pre && (!c->live || !READ_ONCE(a->svc_up) || c->dirty);
+	if (c->pre)
+		return !c->live || !READ_ONCE(a->svc_up) || c->dirty;
+	return c->dirty || (c->written && !READ_ONCE(a->svc_up));
 }
 
 static int a5_fw_ctl_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *uinfo)
@@ -1479,29 +1494,56 @@ static int a5_fw_ctl_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 	m.p[0] = c->desc_id;
 	m.p[1] = c->ctl_id;
 	mutex_lock(&a->ctl_mutex);
+	if (!c->pre && !READ_ONCE(a->svc_up) && READ_ONCE(a->dead)) {
+		mutex_unlock(&a->ctl_mutex);
+		return -ENODEV;	/* the service is gone for the boot: nothing to replay to */
+	}
 	for (i = 0; i < c->count; i++)
 		m.p[3 + i] = c->cache[i] = u->value.integer.value[i];
-	if (c->pre && (!c->live || !READ_ONCE(a->svc_up))) {
-		c->dirty = true;	/* A5b R1: sent when it goes live */
+	c->written = true;
+	if ((c->pre && !c->live) || !READ_ONCE(a->svc_up)) {
+		/* A5b R1 / int10 r1: sent when it goes live or the service is up again */
+		c->dirty = true;
 		ret = 0;
 	} else {
 		ret = a5_ipc(a, &m);
-		if (c->pre)
-			c->dirty = !!ret;
+		c->dirty = !!ret;	/* kept for the next replay or write */
 	}
 	mutex_unlock(&a->ctl_mutex);
 	return ret;
 }
 
+/* one dirty control to the firmware (ctl_mutex held); counted on failure */
+static int a5_fw_ctl_replay(struct a5 *a, struct a5_fw_ctl *c)
+{
+	struct a5_msg m = { .ipcid = IPC_SYSTEM, .msgtype = ABOX_UPDATE_COMPONENT_CONTROL };
+	unsigned int k;
+	int ret;
+
+	m.p[0] = c->desc_id;
+	m.p[1] = c->ctl_id;
+	for (k = 0; k < c->count; k++)
+		m.p[3 + k] = c->cache[k];
+	ret = a5_ipc(a, &m);
+	if (ret) {
+		a->fw_replay_err++;
+		return ret;
+	}
+	c->dirty = false;
+	return 0;
+}
+
 /*
  * A5b R1: send every written placeholder value the firmware has not got
- * yet (live ones only). ctl_mutex held; the service is running. Returns
- * the first error; failed ones stay dirty (sent again at the next replay
- * or write) and are counted.
+ * yet (live ones only). int10 r1: also the reported controls with a value
+ * waiting (dirty: written while the service was down, or marked at a system
+ * suspend). ctl_mutex held (then comp_mutex: lock order a->lock, ctl_mutex,
+ * comp_mutex); the service is running. Returns the first error; failed ones
+ * stay dirty (sent again at the next replay or write) and are counted.
  */
 static int a5_fw_pre_replay(struct a5 *a)
 {
-	unsigned int i, j, k;
+	unsigned int i, j;
 	int ret, err = 0;
 
 	lockdep_assert_held(&a->ctl_mutex);
@@ -1510,26 +1552,64 @@ static int a5_fw_pre_replay(struct a5 *a)
 
 		for (j = 0; j < fc->nctl; j++) {
 			struct a5_fw_ctl *c = &fc->ctl[j];
-			struct a5_msg m = { .ipcid = IPC_SYSTEM,
-					    .msgtype = ABOX_UPDATE_COMPONENT_CONTROL };
 
 			if (!c->live || !c->dirty)
 				continue;
-			m.p[0] = c->desc_id;
-			m.p[1] = c->ctl_id;
-			for (k = 0; k < c->count; k++)
-				m.p[3 + k] = c->cache[k];
-			ret = a5_ipc(a, &m);
-			if (ret) {
-				a->fw_replay_err++;
-				if (!err)
-					err = ret;
-				continue;
-			}
-			c->dirty = false;
+			ret = a5_fw_ctl_replay(a, c);
+			if (ret && !err)
+				err = ret;
 		}
 	}
+	mutex_lock(&a->comp_mutex);
+	for (i = 0; i < ARRAY_SIZE(a->comp); i++) {
+		struct a5_fw_comp *fc = &a->comp[i];
+
+		if (!fc->read || fc->dup || fc->pre_bound)
+			continue;
+		for (j = 0; j < fc->nctl; j++) {
+			struct a5_fw_ctl *c = &fc->ctl[j];
+
+			if (!c->dirty)
+				continue;
+			ret = a5_fw_ctl_replay(a, c);
+			if (ret && !err)
+				err = ret;
+		}
+	}
+	mutex_unlock(&a->comp_mutex);
 	return err;
+}
+
+/*
+ * int10 r1: at a system suspend every written control (placeholders that
+ * are live, reported controls) waits for the replay at the next start
+ * (ctl_mutex held). Returns how many were marked.
+ */
+static unsigned int a5_fw_mark_written(struct a5 *a)
+{
+	unsigned int i, j, n = 0;
+
+	lockdep_assert_held(&a->ctl_mutex);
+	for (i = 0; i < ARRAY_SIZE(a->pre); i++)
+		for (j = 0; j < a->pre[i].nctl; j++)
+			if (a->pre[i].ctl[j].written) {
+				a->pre[i].ctl[j].dirty = true;
+				n++;
+			}
+	mutex_lock(&a->comp_mutex);
+	for (i = 0; i < ARRAY_SIZE(a->comp); i++) {
+		struct a5_fw_comp *fc = &a->comp[i];
+
+		if (!fc->read || fc->dup || fc->pre_bound)
+			continue;
+		for (j = 0; j < fc->nctl; j++)
+			if (fc->ctl[j].written) {
+				fc->ctl[j].dirty = true;
+				n++;
+			}
+	}
+	mutex_unlock(&a->comp_mutex);
+	return n;
 }
 
 /* A5b R1: the placeholders, built once at probe (devm) */
@@ -1983,17 +2063,123 @@ static void a5_svc_started(struct abox_svc_client *client)
 	mod_delayed_work(system_wq, &a->start_work, 0);
 }
 
+/* int10 r1: an open PCM substream (sub_mutex per DMA, no other lock held) */
+static bool a5_dma_busy(struct a5 *a)
+{
+	bool busy = false;
+	int i;
+
+	for (i = 0; i < A5_NUM_RDMA + A5_NUM_WDMA; i++) {
+		struct a5_dma *d = i < A5_NUM_RDMA ? &a->rdma[i] : &a->wdma[i - A5_NUM_RDMA];
+
+		mutex_lock(&d->sub_mutex);
+		busy |= d->substream != NULL;
+		mutex_unlock(&d->sub_mutex);
+	}
+	return busy;
+}
+
+/* int10 r1: a UAIF with users (a->lock held) */
+static bool a5_uaif_busy(struct a5 *a)
+{
+	int i;
+
+	lockdep_assert_held(&a->lock);
+	for (i = 0; i < A5_NUM_UAIF; i++)
+		if (a->uaif[i].users)
+			return true;
+	return false;
+}
+
 /*
- * A5b, once per boot when the service runs: the cached registers that
- * differ from the 4.9 defaults are written (the service boot started
- * from a pd-aud cycle: reset values), then the config IPCs are replayed
- * (4.9 abox_restore_data(): SIF rates and formats, ERAP echo cancel and
- * VI sense (gated: 0), audio mode, sound type) and VOL_FACTOR3 if it was
- * set. PCM and UAIF opens are refused until this succeeded; a failed
- * sync keeps them refused for the boot (cache-only again).
+ * int10 r1 (Sol R1-S1): system suspend of the A2 service (abox_svc_client
+ * .suspend; process context, no A2 lock held). 4.9: an open PCM holds the
+ * ABOX runtime PM, so abox_pm_notifier() aborts the suspend; abox_disable()
+ * caches the component values (abox_cache_components()) and the register
+ * cache (abox_save_register()). Here: -EBUSY while a PCM substream or a
+ * UAIF is open. Commit (!@check): svc_up cleared first (opens refused:
+ * a5_pcm_open() re-checks under sub_mutex, a5_uaif_startup() under
+ * a->lock), then the users are counted; if none, the regmap goes
+ * cache-only (DAPM writes kept for the sync), the start attempts start
+ * over and every written firmware control waits for the replay. start_work
+ * runs again when the service is RUNNING after the resume (started()).
  */
-#define A5_START_TRIES		3
+static int a5_svc_suspend(struct abox_svc_client *client, bool check)
+{
+	struct a5 *a = container_of(client, struct a5, client);
+	unsigned int n;
+	bool was_up, busy;
+
+	if (check) {
+		mutex_lock(&a->lock);
+		busy = a5_uaif_busy(a);
+		mutex_unlock(&a->lock);
+		return busy || a5_dma_busy(a) ? -EBUSY : 0;
+	}
+	/* no sync/replay running or pending (only started() queues it again) */
+	cancel_delayed_work_sync(&a->start_work);
+	mutex_lock(&a->lock);
+	was_up = a->svc_up;
+	WRITE_ONCE(a->svc_up, false);
+	busy = a5_uaif_busy(a);
+	mutex_unlock(&a->lock);
+	if (!busy)
+		busy = a5_dma_busy(a);
+	if (busy) {
+		/* nothing changed: back as it was (values written meanwhile go out now) */
+		mutex_lock(&a->lock);
+		WRITE_ONCE(a->svc_up, was_up);
+		if (was_up) {
+			mutex_lock(&a->ctl_mutex);
+			if (a5_fw_pre_replay(a))
+				dev_err(a->dev, A5 "firmware control replay failed: values kept, sent again at the next write\n");
+			mutex_unlock(&a->ctl_mutex);
+		}
+		mutex_unlock(&a->lock);
+		if (!was_up)
+			mod_delayed_work(system_wq, &a->start_work, 0);
+		return -EBUSY;
+	}
+	mutex_lock(&a->lock);
+	regcache_cache_only(a->regmap, true);
+	a->start_tries = 0;
+	WRITE_ONCE(a->sync_err, 0);
+	mutex_lock(&a->ctl_mutex);
+	n = a5_fw_mark_written(a);
+	mutex_unlock(&a->ctl_mutex);
+	mutex_unlock(&a->lock);
+	dev_dbg(a->dev, A5 "system suspend: opens refused, registers cached, %u firmware control value(s) kept for the replay\n",
+		n);
+	return 0;
+}
+
+/*
+ * A5b, every time the service goes running (the bring-up, and int10 r1:
+ * after every system resume): the cached registers that differ from the
+ * 4.9 defaults are written (the service boot started from a pd-aud cycle:
+ * reset values), then the config IPCs are replayed (4.9
+ * abox_restore_data(): SIF rates and formats, ERAP echo cancel and VI
+ * sense (gated: 0), audio mode, sound type), VOL_FACTOR3 if it was set,
+ * and the waiting firmware control values. PCM and UAIF opens are refused
+ * until this succeeded. int10 r1 (owner rule: no limit ends a function
+ * for the boot): a failed attempt is retried with a backoff (1 s doubling
+ * to 5 min), never given up while the service runs.
+ */
 #define A5_START_RETRY_MS	1000
+#define A5_START_RETRY_MAX_MS	300000
+
+static unsigned long a5_start_backoff_ms(unsigned int try)
+{
+	unsigned long ms = A5_START_RETRY_MS;
+
+	while (--try && ms < A5_START_RETRY_MAX_MS)
+		ms <<= 1;
+	return min_t(unsigned long, ms, A5_START_RETRY_MAX_MS);
+}
+
+/* int10 r1 (int8 loglimit rule): one line per start, i.e. per system resume */
+static struct crownlte_loglimit a5_start_ll =
+	CROWNLTE_LOGLIMIT_INIT("ABOX A5 service starts (cache sync + replay)", 8);
 
 static void a5_start_work(struct work_struct *w)
 {
@@ -2006,7 +2192,7 @@ static void a5_start_work(struct work_struct *w)
 	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
 		return;
 	mutex_lock(&a->lock);
-	if (a->svc_up || a->start_tries >= A5_START_TRIES) {
+	if (a->svc_up) {
 		mutex_unlock(&a->lock);
 		return;
 	}
@@ -2064,8 +2250,12 @@ static void a5_start_work(struct work_struct *w)
 	if (err)
 		goto fail;
 	mutex_unlock(&a->lock);
-	dev_info(a->dev, A5 "ABOX service running: register cache synced, config replayed (attempt %u), PCM opens allowed\n",
-		 try);
+	if (crownlte_loglimit(&a5_start_ll))
+		dev_info(a->dev, A5 "ABOX service running: register cache synced, config replayed (attempt %u), PCM opens allowed\n",
+			 try);
+	else
+		dev_dbg(a->dev, A5 "ABOX service running: register cache synced, config replayed (attempt %u), PCM opens allowed\n",
+			try);
 	return;
 
 fail:
@@ -2073,14 +2263,15 @@ fail:
 	a->replaying = false;
 	regcache_cache_only(a->regmap, true);
 	WRITE_ONCE(a->sync_err, err);
-	retry = try < A5_START_TRIES && !READ_ONCE(a->dead);
+	retry = !READ_ONCE(a->dead);
 	mutex_unlock(&a->lock);
 	if (retry) {
-		dev_err(a->dev, A5 "ABOX register sync / config replay failed (%d), attempt %u of %u: retried in %u ms\n",
-			err, try, A5_START_TRIES, A5_START_RETRY_MS);
-		schedule_delayed_work(&a->start_work, msecs_to_jiffies(A5_START_RETRY_MS));
+		/* a failure: never limited; the backoff paces it (at most 12 an hour) */
+		dev_err(a->dev, A5 "ABOX register sync / config replay failed (%d), attempt %u: retried in %lu ms, PCM opens refused until then\n",
+			err, try, a5_start_backoff_ms(try));
+		schedule_delayed_work(&a->start_work, msecs_to_jiffies(a5_start_backoff_ms(try)));
 	} else {
-		dev_err(a->dev, A5 "ABOX register sync / config replay failed (%d) after %u attempts: PCM opens stay refused for this boot\n",
+		dev_err(a->dev, A5 "ABOX register sync / config replay failed (%d), attempt %u: the ABOX service failed, PCM opens refused\n",
 			err, try);
 	}
 }
@@ -2218,6 +2409,16 @@ static int a5_pcm_open(struct snd_soc_component *c, struct snd_pcm_substream *ss
 	if (ret)
 		return ret;
 	mutex_lock(&d->sub_mutex);
+	/*
+	 * int10 r1: re-checked with the substream set, under sub_mutex: a
+	 * system suspend clears svc_up first and then looks at the substream
+	 * under the same mutex (a5_svc_suspend()), so either it sees this
+	 * open (and refuses the suspend) or this open sees svc_up cleared.
+	 */
+	if (!READ_ONCE(a->svc_up)) {
+		mutex_unlock(&d->sub_mutex);
+		return -ENODEV;
+	}
 	d->substream = ss;
 	d->running = false;
 	d->ack_enabled = false;
@@ -2587,6 +2788,11 @@ static int a5_uaif_startup(struct snd_pcm_substream *ss, struct snd_soc_dai *dai
 	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
 		return -ENODEV;
 	mutex_lock(&a->lock);
+	/* int10 r1: a system suspend clears svc_up and counts the users under a->lock */
+	if (!a->svc_up) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (!f->users) {
 		if (!f->pins) {
 			ret = -ENODEV;
@@ -3230,6 +3436,7 @@ static int a5_probe(struct platform_device *pdev)
 	a->client.rx = a5_rx;
 	a->client.failed = a5_svc_failed;
 	a->client.started = a5_svc_started;
+	a->client.suspend = a5_svc_suspend;
 	ret = exynos9810_abox_svc_attach(a->abox, &a->client);
 	if (ret)
 		return dev_err_probe(dev, ret, "ABOX service attach\n");

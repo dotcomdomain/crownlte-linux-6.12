@@ -45,8 +45,11 @@ struct device;
  * section; end() also cancels the timeout synchronously. Process context
  * only; the caller serialises the use of one slot. A caller that is
  * already migration-disabled (the pinned A2 worker, and what it calls)
- * is accepted as is: no hotplug lock is taken then (integration-10). With the trial gate
- * (its deadline bounds everything) both are no-ops.
+ * keeps its own pin (integration-10). No caller takes the CPU hotplug
+ * lock: the timeout is armed by an IPI on the target CPU itself, which is
+ * online while the IPI runs, so a later offline migrates the timer
+ * (int10 r1, Sol R1-S4). With the trial gate (its deadline bounds
+ * everything) both are no-ops.
  */
 enum {
 	EXYNOS9810_A2_BOUND_IDLE,
@@ -74,6 +77,12 @@ enum abox_svc_state {
 	ABOX_SVC_PENDING,	/* A2 self-test or the service boot not done yet */
 	ABOX_SVC_RUNNING,	/* firmware booted, resumed and kept running */
 	ABOX_SVC_FAILED,	/* refused, failed, SysMMU fault state, or shut down */
+	/*
+	 * int10 r1 (Sol R1-S1): system suspend stopped the DSP (no stream was
+	 * open). At resume the state goes PENDING and the service boots again
+	 * (the same boot path); RUNNING fires started() again.
+	 */
+	ABOX_SVC_SUSPENDED,
 };
 
 struct abox_svc_client {
@@ -86,21 +95,34 @@ struct abox_svc_client {
 	 */
 	void (*rx)(struct abox_svc_client *c, const void *msg);
 	/*
-	 * Optional. Called once when the service leaves PENDING/RUNNING for
-	 * good (firmware fault, SysMMU hold, failed boot, shutdown), from any
+	 * Optional. Called once when the service leaves PENDING/RUNNING/
+	 * SUSPENDED for good (firmware fault, SysMMU hold, failed boot or
+	 * resume boot, shutdown), from any
 	 * context (also the ABOX or SysMMU IRQ), under the A2 service lock:
 	 * must not sleep and must not call back into the svc API. Every svc
 	 * call refuses from then on; the client stops its streams.
 	 */
 	void (*failed)(struct abox_svc_client *c);
 	/*
-	 * Optional (A5b). Called once when the service goes PENDING ->
-	 * RUNNING while the client is attached, under the A2 service lock
-	 * from the A2 worker: must not sleep and must not call back into the
-	 * svc API (queue a work). A client attached later sees RUNNING in
-	 * exynos9810_abox_svc_state().
+	 * Optional (A5b). Called when the service goes PENDING -> RUNNING
+	 * while the client is attached (at the bring-up, and again after every
+	 * system resume), under the A2 service lock from the A2 worker: must
+	 * not sleep and must not call back into the svc API (queue a work). A
+	 * client attached later sees RUNNING in exynos9810_abox_svc_state().
 	 */
 	void (*started)(struct abox_svc_client *c);
+	/*
+	 * Optional (int10 r1, system suspend). Called by the ABOX's PM
+	 * callbacks while the service runs, in process context with no A2
+	 * lock held (it may sleep; it must not call the svc API). @check:
+	 * only report. Returns -EBUSY while a PCM stream or a UAIF is open
+	 * (4.9: an open PCM holds the ABOX runtime PM and abox_pm_notifier()
+	 * aborts the suspend); nothing changes then. With !@check and 0 the
+	 * client has committed: opens refused, register writes cached, the
+	 * values the firmware loses kept for the replay at the next started().
+	 * Without this callback the service is suspended unconditionally.
+	 */
+	int (*suspend)(struct abox_svc_client *c, bool check);
 };
 
 #ifdef CONFIG_EXYNOS9810_ABOX_A2
