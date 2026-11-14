@@ -1262,31 +1262,36 @@ static DEFINE_SPINLOCK(mx_notify_lock);
 static struct mx_ro *mx_notify_target;	/* NULL: not probed or stopping */
 
 /*
- * R1-S7: the 1 s spacing is measured between actual refreshes. The worker
- * claims its slot under mx_notify_lock when it really runs (notify_next =
- * now + 1 s); a worker that runs early (an event queued it while the last
- * refresh was < 1 s ago, e.g. the previous worker ran late) requeues itself
- * for the remaining time instead of refreshing.
+ * R1-S7/R2-S2: the 1 s spacing runs from the END of the previous refresh.
+ * mx_update() may wait for m->lock (a slow regular sample), so the next
+ * permitted time is set under mx_notify_lock only after it completes. Any
+ * queued run rechecks it first and requeues itself for the rest. The work
+ * item never runs concurrently with itself (workqueue non-reentrancy), so a
+ * run queued during a refresh sees the deadline that refresh set.
  */
 static void mx_notify_work(struct work_struct *work)
 {
 	struct mx_ro *m = container_of(to_delayed_work(work), struct mx_ro,
 				       notify);
 	unsigned long flags, now = jiffies;
-	bool run = false;
+	bool run = true;
 
 	spin_lock_irqsave(&mx_notify_lock, flags);
 	if (time_before(now, m->notify_next)) {
+		run = false;
 		if (mx_notify_target == m)
 			queue_delayed_work(system_power_efficient_wq, &m->notify,
 					   m->notify_next - now);
-	} else {
-		m->notify_next = now + HZ;
-		run = true;
 	}
 	spin_unlock_irqrestore(&mx_notify_lock, flags);
-	if (run)
-		mx_update(m, false);
+	if (!run)
+		return;
+
+	mx_update(m, false);
+
+	spin_lock_irqsave(&mx_notify_lock, flags);
+	m->notify_next = jiffies + HZ;
+	spin_unlock_irqrestore(&mx_notify_lock, flags);
 }
 
 void max77705_ro_battery_overheat_notify(void)
