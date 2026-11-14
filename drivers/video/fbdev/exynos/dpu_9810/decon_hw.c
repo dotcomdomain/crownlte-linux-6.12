@@ -50,7 +50,8 @@ static void dpp_wr_mask(struct dpu_dev *d, int id, u32 off, u32 val, u32 mask)
 
 u32 dpu_hw_dma_rd(struct dpu_dev *d, int dpp, u32 off)
 {
-	return dma_rd(d, dpp, off);
+	/* sleep-2: the domain may be off with the screen; 0 then, no bus error */
+	return dpu_hw_powered(d) ? dma_rd(d, dpp, off) : 0;
 }
 
 bool dpu_hw_powered(struct dpu_dev *d)
@@ -64,7 +65,7 @@ bool dpu_hw_powered(struct dpu_dev *d)
 
 u32 dpu_hw_frame_count(struct dpu_dev *d)
 {
-	return decon_rd(d, FRAME_COUNT);
+	return dpu_hw_powered(d) ? decon_rd(d, FRAME_COUNT) : 0;
 }
 
 /* 4.9 helper.c dpu_dma_type_to_channel() and its inverse */
@@ -230,6 +231,8 @@ void dpu_hw_update_req(struct dpu_dev *d)
 
 u32 dpu_hw_dma_active_rd(struct dpu_dev *d, int dpp, u32 off)
 {
+	if (!dpu_hw_powered(d))
+		return 0;
 	return dma_rd(d, dpp, IDMA_ACTIVE_OFS + off);
 }
 

@@ -274,6 +274,7 @@ struct dpu_dev {
 	/* DSIM0 command path (dsim_cmd.c), only inside a command window */
 	void __iomem *dsim;
 	bool cmd_window;			/* hw_lock held, trigger masked, no frame */
+	struct dpu_pwr *pwr;			/* sleep-2 display power (dpu_power.c) */
 	/* crownlte sleep-1 (decon_drv.c dpu_pm_suspend/resume) */
 	bool deep_optin;			/* DT samsung,stop-on-deep-suspend */
 	bool deep_locked;			/* hw_lock held from suspend to resume */
@@ -365,6 +366,16 @@ bool dpu_fmt_is_yuv(u32 dpp_fmt);
 
 /* decon_drv.c: DECON-side guard around panel commands */
 int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig);
+
+/* crownlte sleep-2 display power (dpu_power.c), DT samsung,display-power-control */
+int dpu_power_init(struct dpu_dev *d);
+void dpu_power_stop(struct dpu_dev *d);
+int dpu_power_set(struct dpu_dev *d, bool on, const char *who);
+int dpu_power_suspend(struct dpu_dev *d);
+int dpu_power_resume(struct dpu_dev *d);
+int dpu_power_deep_capable(struct dpu_dev *d);
+bool dpu_power_off_now(struct dpu_dev *d);
+ssize_t dpu_power_show(struct dpu_dev *d, char *buf);
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig);
 void dpu_cmd_window_pause(struct dpu_dev *d, u32 trig);	/* frames run, hw_lock kept */
 int dpu_cmd_window_resume(struct dpu_dev *d);

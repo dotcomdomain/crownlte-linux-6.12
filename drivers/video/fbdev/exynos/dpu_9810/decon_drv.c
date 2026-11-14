@@ -859,7 +859,8 @@ static int dpu_apply(struct dpu_dev *d, struct dpu_commit *c)
 	int i, ret;
 
 	mutex_lock(&d->hw_lock);
-	if (!dpu_hw_powered(d)) {
+	/* sleep-2: nothing is programmed while the screen is off */
+	if (!dpu_hw_powered(d) || dpu_power_off_now(d)) {
 		ret = -EIO;
 		goto out;
 	}
@@ -1950,9 +1951,18 @@ static ssize_t psr_info_show(struct device *dev, struct device_attribute *attr, 
 }
 static DEVICE_ATTR_RO(psr_info);
 
+/* sleep-2 display power state and counters (dpu_power.c) */
+static ssize_t display_power_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	return dpu_power_show(dev_get_drvdata(dev), buf);
+}
+static DEVICE_ATTR_RO(display_power);
+
 static struct attribute *dpu_attrs[] = {
 	&dev_attr_vsync.attr,
 	&dev_attr_psr_info.attr,
+	&dev_attr_display_power.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(dpu);
@@ -2241,6 +2251,18 @@ static int dpu_fb_blank(int mode, struct fb_info *info)
 {
 	struct dpu_dev *d = info->par;
 
+	/*
+	 * crownlte sleep-2: 4.9 decon_blank(): FB_BLANK_POWERDOWN/NORMAL turn
+	 * the screen off, FB_BLANK_UNBLANK on (dpu_power.c). A display-only
+	 * failure is logged and retried there; the blank itself succeeds.
+	 */
+	if (d->pwr) {
+		if (mode == FB_BLANK_UNBLANK)
+			dpu_power_set(d, true, "unblank");
+		else if (mode == FB_BLANK_POWERDOWN || mode == FB_BLANK_NORMAL)
+			dpu_power_set(d, false, "blank");
+		return 0;
+	}
 	/* panel power is not ours yet: blanking is accepted and ignored */
 	dev_info(d->dev, "blank %d ignored (adopt mode, no panel driver)\n", mode);
 	return 0;
@@ -3571,6 +3593,11 @@ int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
 		ret = -ENODEV;			/* not adopted */
 		goto err;
 	}
+	/* sleep-2: no panel command window while the screen is off */
+	if (dpu_power_off_now(d)) {
+		ret = -EAGAIN;
+		goto err;
+	}
 	if (!dpu_hw_powered(d)) {
 		ret = -EIO;
 		goto err;
@@ -3806,6 +3833,9 @@ static int dpu_pm_suspend(struct device *dev)
 	bool off, inst = false;
 	unsigned int tries;
 
+	/* sleep-2: the 4.9 screen off replaces the retention trial's stop */
+	if (d && d->pwr)
+		return dpu_power_suspend(d);
 	if (!d || !d->deep_optin || pm_suspend_target_state != PM_SUSPEND_MEM)
 		return 0;
 	mutex_lock(&d->hw_lock);
@@ -3871,6 +3901,8 @@ static int dpu_pm_resume(struct device *dev)
 	unsigned int bad;
 	unsigned long t;
 
+	if (d && d->pwr)
+		return dpu_power_resume(d);
 	if (!d || !d->deep_locked)
 		return 0;
 	d->deep_locked = false;
@@ -3925,6 +3957,8 @@ int exynos9810_dpu_deep_capable(void)
 {
 	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
 
+	if (d && d->pwr)
+		return dpu_power_deep_capable(d);	/* 2: powers its domain off */
 	return d ? d->deep_optin && !READ_ONCE(d->deep_fault) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(exynos9810_dpu_deep_capable);
@@ -3934,9 +3968,11 @@ int exynos9810_dpu_deep_state(bool *fault)
 	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
 
 	if (fault)
-		*fault = d && READ_ONCE(d->deep_fault);
+		*fault = d && !d->pwr && READ_ONCE(d->deep_fault);
 	if (!d)
 		return -ENODEV;
+	if (d->pwr)
+		return dpu_power_off_now(d) && !dpu_hw_powered(d);
 	if (!d->deep_optin)
 		return 0;
 	return d->deep_locked && d->deep_stopped;
@@ -4274,6 +4310,10 @@ static int dpu_probe(struct platform_device *pdev)
 	} else if (ret != -ENODEV) {
 		dev_warn(dev, "panel-bright disabled: %d\n", ret);
 	}
+	/* sleep-2: screen off/on for blank and system suspend (opt-in) */
+	ret = dpu_power_init(d);
+	if (ret)
+		dev_warn(dev, "display power control disabled: %d\n", ret);
 	/* fb0: reservation, picture and counters at adopt, again at 5 s */
 	dpu_check_fb_reservation(d);
 	{
@@ -4307,6 +4347,7 @@ err_mem:
 static void dpu_stop(struct dpu_dev *d)
 {
 	WRITE_ONCE(d->stopping, true);
+	dpu_power_stop(d);
 	cancel_delayed_work_sync(&d->pb_work);
 	cancel_delayed_work_sync(&d->pb_status_work);	/* re-queues itself; cancel waits */
 	cancel_delayed_work_sync(&d->pb_alpm_work);	/* exit + brightness even when stopping */

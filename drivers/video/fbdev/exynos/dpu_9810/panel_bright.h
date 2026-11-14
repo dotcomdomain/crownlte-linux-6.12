@@ -48,4 +48,10 @@ int pb_send_bl(struct dpu_dev *d, const struct pb_calib *c, bool all);
 void pb_readback(struct dpu_dev *d, struct pb_status *sa, const struct pb_calib *c);
 void pb_publish(u32 v);
 
+/* crownlte sleep-2 screen off/on (panel_recovery.c, called by dpu_power.c) */
+int dpu_panel_screen_off(struct dpu_dev *d);
+int dpu_panel_screen_reset(struct dpu_dev *d);
+int dpu_panel_screen_on_init(struct dpu_dev *d, const struct pb_calib *c);
+int dpu_panel_screen_on_display(struct dpu_dev *d);
+
 #endif /* __DPU9810_PANEL_BRIGHT_H__ */
