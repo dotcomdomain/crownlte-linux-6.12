@@ -329,7 +329,21 @@ Read only: MAX77705 BC_STATUS (I2C), PMU 0x038/0x600/0x640/0x60c/0x704/0x724/0x7
 GPIO_ALIVE EINT_PEND, DECON/DSIM registers.
 
 ## 10. Build results, artifacts, hashes
-(filled in at the end of this document's commit series; see section 13)
+- `make O=/mnt/ssd/sleep/out ARCH=arm64 LLVM=-18 Image` with `crownlte-sleep1.config`
+  (= `crownlte-int10.config` + `CONFIG_EXYNOS9810_SLEEP=y`): 0 warnings outside the pre-existing
+  bcmdhd ones; a re-make at the doc commit compiles nothing.
+- W=1 (forced) on every changed object: 0 warnings (kernel/power/suspend.o, exynos9810-sleep.o,
+  exynos9810-max77705-muic.o, pinctrl-exynos.o, exynos9810_acpm_tmu.o, s3c2410_wdt.o, ufshcd.o,
+  ufs-exynos9810.o, decon_drv.o, s2mps18-acpm.o, rtc-s2mps18-acpm.o, acpm_mfd.o).
+- Host test `tools/testing/crownlte/e9810-sleep-test.sh`: 55 checks, 0 failures.
+- Image `59dd909e862245393f07fb3a63fe5ffe5ca4c06b216dbcebcda34800e7aa2630`, config
+  `dcceff371fcbcab94c478f1427a654a1e662c92d5c13541235bde0b13cf2c708` (KO `/mnt/ssd/sleep/ko`).
+- DTB `exynos9810-crownlte-romram-v23a-sleep1` `c72da460071e8b66b1b48f1691e05ced78c36aa0d01d5c2ecd5342641594b4f0`;
+  decompiled delta vs int10 r4 (89981283): model, bootargs + `no_console_suspend`, the sleep node,
+  gpio-keys + 3 pin groups, decon_f/acpm-tmu/ufs/watchdog/timer properties; nothing else.
+- DTB `...-sleep1-rtc` `1940e79e92ac33679f7ec2dd6fa4d17e8a9f4117fd9f3df2cfa2ae721687c449`; delta vs
+  sleep1: model, PMIC `samsung,rtc-wake-alarm` + interrupt + pinctrl, one pin group, required wake
+  bits 0x100002 (plus consistent auto-phandle renumbering).
 
 ## 11. Test plan (when tests resume)
 
@@ -416,7 +430,22 @@ wakelock is held.
    battery/charger IRQ wake (MAX77705), Wi-Fi/BT host-wake through the S3 mask.
 
 ## 13. Commits, artifacts, packs
-(see the end of this file)
+Branch `crownlte-sleep-1` on int10 r4 4bce5d125:
+930fe65af, 6688f141c (cherry-picks of S1 c7d686f3b, ee342ee79: TMU AP_SUSPEND/AP_RESUME IPC),
+4ce8227ad (PM core hook), 080bbd807 (TMU deep only), 6d30d4bb7 (model header + host test),
+8c663aebe (pinctrl exports), ee4d4a468 (MUIC BC status), 52336f441 (watchdog deep only),
+69de494bd (UFS), 751325ea6 (DPU), 7cde4b8ed (sleep driver), 5af9a8222 (PMIC IRQ + RTC wake
+alarm, S-RTC), 5dc0abfa4 (DTBs + config), 292fb75e6 (this document), then this artifacts update.
+
+Packs (`/mnt/ssd/sleep/pack-sleep1.sh`, pattern of int10-r4; shim bbea959, ramdisk build-37
+8c6bdaee, parent a8198be0, restore RECOVERY 8763860c), built at 292fb75e6:
+
+| Pack | recovery.img | manifest.json | loader | PC copy |
+|---|---|---|---|---|
+| gekko `rom-ram/pack-romram-sleep1` | `503aa51268fe637f98240fa9db9abf7909c8dd24e6550fc45cbaca9d84724913` | `e0b09898...` | 3d2c8d78 | `C:\Users\Patrick\tools\trial-romram-20261104\sleep1\` |
+| gekko `rom-ram/pack-romram-sleep1-rtc` (**S-RTC**) | `071d419cad8b23275838a147f1cc9bf2233859f06a18ebc5122ed961dd6c2a86` | `3618fc21...` | 6c9eb3ae | `...\sleep1-rtc\` |
+
+Each PC folder has recovery.img, manifest.json, SHA256SUMS and PROVENANCE.txt.
 
 ## 14. Risks
 - R1 (high, T2): BLK_DPU state through SYS_SLEEP unknown (F6). Contained: checked, fault latched,
