@@ -1468,9 +1468,12 @@ static ssize_t cmd_store(struct device *dev, struct device_attribute *attr,
 		return -ENODEV;
 	}
 	if (ts->q_len >= SEC_TS_CMD_MAX_QUEUE) {
-		/* 4.9: queue full -> reset the queue, not running, -ENOSPC */
+		/*
+		 * 4.9: queue full -> drop the queued commands, -ENOSPC. The
+		 * active command keeps its ownership until its own completion
+		 * or result read releases it (Sol R3-S2).
+		 */
 		ts->q_len = 0;
-		ts->cmd_running = false;
 		mutex_unlock(&ts->cmd_lock);
 		return -ENOSPC;
 	}
