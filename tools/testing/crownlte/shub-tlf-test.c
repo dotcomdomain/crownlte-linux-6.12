@@ -29,8 +29,9 @@ struct circ_buf { char *buf; int head; int tail; };
 	  int n = (end + (tail)) & ((size) - 1); \
 	  n <= end ? n : end + 1; })
 
-ssize_t bbd_sensor_write(const char *buf, size_t size) { return size; }
-void bcm_on_packet_received(void *p, unsigned char *d, unsigned int s) { }
+static int n_ssp, n_lhd;	/* Sol R8 S3: where the RX decoder routes packets */
+ssize_t bbd_sensor_write(const char *buf, size_t size) { n_ssp++; return size; }
+void bcm_on_packet_received(void *p, unsigned char *d, unsigned int s) { n_lhd++; }
 static bool match_ret;
 bool bbd_sensor_req_match(const unsigned char *p, size_t n) { return match_ret; }
 static int dlw_ret;
@@ -41,6 +42,129 @@ int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 }
 struct bbd_tl_filter;
 #include "crownlte_shub_session.h"
+
+/*
+ * Sol R8 S1: model of one SSP request's ownership, all interleavings. Every
+ * step is one pending_mutex section (or the caller's return):
+ *   W  the waiter (bbd_do_transfer): its wait ends (answered -> success, or
+ *      timeout), then its tail section, then the caller returns and frees
+ *      the buffer it passed
+ *   A  the packet assembler: never answers, or takes the request off the
+ *      list (bbd_find_ssp_msg) and later completes it (copies the answer
+ *      into msg->buffer, wakes, frees)
+ *   X  a drop, optional: retirement / MCU ready / malformed answer
+ *      (clean_pending_list for a queued request, ssp_pkt_drop_locked for a
+ *      detached one)
+ * Checked at the end: freed exactly once; no answer written into the
+ * caller's buffer after the caller returned; success only if the answer
+ * reached the caller's buffer. r8 = the R8 rules, else the R7 code.
+ */
+struct om {
+	signed char w, a, x;
+	signed char ms;		/* 0 queued, 1 held by the assembler, 2 freed, 3 orphaned */
+	signed char frees, buf;	/* buf: 0 the caller's, 1 none (discard), 2 the assembler's own */
+	signed char cvalid, sig, done_set, mdead, abrt, dead, wst, delivered, uaf;
+};
+struct om_cfg { int r8; long paths, leak, dfree, uaf, fsucc; };
+
+static void om_dfs(struct om_cfg *c, struct om s)
+{
+	struct om n;
+	int moved = 0;
+
+	/* W */
+	if (s.w == 0) {
+		n = s; n.wst = s.sig ? 1 : -2; n.w = 1; om_dfs(c, n); moved = 1;
+	}
+	if (s.w == 1) {
+		n = s;
+		if (!n.mdead) {
+			int own = c->r8 && n.wst == -2 && n.ms == 0;
+
+			if (!c->r8 && n.wst == -2 && n.ms == 0)
+				n.ms = 3;		/* R7: list_del, never freed */
+			if (own) {
+				n.ms = 2; n.frees++;
+			}
+			n.done_set = 0;
+			if (n.wst != 1)
+				n.dead = 1;
+			if (c->r8 && n.wst != 1 && !own && n.buf == 0)
+				n.buf = 1;
+		}
+		if (c->r8 && n.abrt && n.wst == 1)
+			n.wst = -1;
+		n.w = 2; om_dfs(c, n); moved = 1;
+	}
+	if (s.w == 2) {
+		n = s; n.cvalid = 0; n.w = 3; om_dfs(c, n); moved = 1;
+	}
+	/* A */
+	if (s.a == 0) {
+		n = s; n.a = 9; om_dfs(c, n);		/* never answers */
+		n = s;
+		if (n.ms == 0) {
+			n.ms = 1;
+			if (n.dead && n.buf == 0)
+				n.buf = 2;
+			n.a = 1;
+		} else {
+			n.a = 9;
+		}
+		om_dfs(c, n); moved = 1;
+	}
+	if (s.a == 1) {
+		n = s;
+		if (n.ms == 1) {
+			if (n.buf == 0) {
+				if (!n.cvalid)
+					n.uaf = 1;
+				else
+					n.delivered = 1;
+			}
+			if (n.done_set)
+				n.sig = 1;
+			n.mdead = 1; n.frees++; n.ms = 2;
+		}
+		n.a = 9; om_dfs(c, n); moved = 1;
+	}
+	/* X */
+	if (s.x == 0) {
+		n = s; n.x = 9; om_dfs(c, n);		/* no drop */
+		n = s;
+		if (n.ms == 0 || (n.ms == 1 && c->r8)) {
+			if (c->r8)
+				n.abrt = 1;
+			if (n.done_set)
+				n.sig = 1;
+			n.mdead = 1; n.frees++; n.ms = 2;
+		} else if (n.ms == 1) {
+			n.ms = 3;			/* R7: ssp_pkt.msg = NULL */
+		}
+		n.x = 9; om_dfs(c, n); moved = 1;
+	}
+	if (!moved) {
+		c->paths++;
+		if (s.frees == 0)
+			c->leak++;
+		if (s.frees > 1)
+			c->dfree++;
+		if (s.uaf)
+			c->uaf++;
+		if (s.wst == 1 && !s.delivered)
+			c->fsucc++;
+	}
+}
+
+static void om_run(struct om_cfg *c)
+{
+	struct om s;
+
+	memset(&s, 0, sizeof(s));
+	s.cvalid = 1;
+	s.done_set = 1;
+	om_dfs(c, s);
+}
 
 /*
  * Sol R7 #1: model of the MCU-ready completion vs a session change, all
@@ -256,6 +380,37 @@ static long rm_run(int gate, int inlock, int clear, long *paths, long *dead)
 }
 
 #include "bbd_rpc_lh_test.c"
+
+#include "ssp_big_desc.h"
+
+/*
+ * Sol R8 S4: a dataframe walk as parse_dataframe() does it, reduced to two
+ * instructions: 0x07 = big-data descriptor, 0x2a = an event. alloc_fail
+ * simulates the allocation failure after the descriptor; old_order = the R7
+ * order (allocate first, return before consuming the descriptor).
+ * Returns the number of events seen, -1 truncated frame, -2 garbage parsed.
+ */
+static int s4_walk(const char *f, int len, int alloc_fail, int old_order)
+{
+	struct ssp_big_desc d;
+	int idx = 0, events = 0;
+
+	while (idx < len) {
+		char inst = f[idx++];
+
+		if (inst == 0x07) {
+			if (old_order && alloc_fail)
+				continue;
+			if (ssp_big_desc_take(f, len, &idx, &d))
+				return -1;
+		} else if (inst == 0x2a) {
+			events++;
+		} else {
+			return -2;
+		}
+	}
+	return events;
+}
 
 static int fails;
 
@@ -746,6 +901,96 @@ int main(void)
 			bad += !ok;
 		}
 		fails += bad != 0;
+	}
+	{
+		/*
+		 * Sol R8 S3: reliable IRpcSensorResponse packets (RPC id 33) through
+		 * the RX decoder: to SSP (bbd_sensor_write) or to lhd
+		 * (bcm_on_packet_received), across a ttyBCM reopen (framing reset)
+		 * and a hub restart (link reset).
+		 */
+		unsigned char fr[512];
+		unsigned char tl = 0;
+		size_t fn;
+		int s0 = 0, l0 = 0, bad = 0, step = 0;
+
+#define REL(rs, half) do { \
+		unsigned char pl[6] = { 33, 4, 2, 0, 0x5a, (unsigned char)(rs) }; \
+		unsigned char det = (unsigned char)(rs); \
+		fn = frame(fr, tl++, 2 /* FLAG_RELIABLE_PACKET */, &det, 1, pl, 6, 0); \
+		bbd_parse_asic_data(fr, (half) ? fn / 2 : fn, NULL, NULL); \
+	} while (0)
+#define MARK() (s0 = n_ssp, l0 = n_lhd)
+#define GOT(ds, dl) (n_ssp - s0 == (ds) && n_lhd - l0 == (dl))
+#define T(cond) do { step++; if (!(cond)) { printf("FAIL R8 S3 step %d: %s\n", step, #cond); bad++; } } while (0)
+		bbd_parse_asic_reset_framing();
+		bbd_parse_asic_reset_link();
+		MARK(); REL(1, 0); T(GOT(1, 0));		/* first after boot */
+		MARK(); REL(2, 0); T(GOT(1, 0));
+		MARK(); REL(2, 0); T(GOT(0, 1));		/* retransmission: not processed twice */
+		bbd_parse_asic_reset_framing();			/* ttyBCM reopen, hub keeps running */
+		MARK(); REL(2, 0); T(GOT(0, 1));		/* still a retransmission after the reopen */
+		MARK(); REL(3, 0); T(GOT(1, 0));		/* Sol's case: the next one reaches SSP */
+		MARK(); REL(4, 1); bbd_parse_asic_reset_framing(); REL(4, 0);
+		T(GOT(1, 0));					/* half frame dropped by a reopen */
+		MARK(); REL(9, 0); T(GOT(0, 1));		/* gap: wrong reliable seq, to lhd */
+		bbd_parse_asic_reset_framing();
+		bbd_parse_asic_reset_link();			/* hub restarted (power on / new patch) */
+		MARK(); REL(200, 0); T(GOT(1, 0));		/* the first one sets the base */
+		MARK(); REL(201, 0); T(GOT(1, 0));
+		MARK(); REL(201, 0); T(GOT(0, 1));
+		MARK(); REL(203, 0); T(GOT(0, 1));
+		bbd_parse_asic_reset_framing();
+		bbd_parse_asic_reset_link();
+		MARK(); REL(1, 0); T(GOT(1, 0));		/* boot-like start */
+#undef T
+#undef GOT
+#undef MARK
+#undef REL
+		printf("%s R8 S3 reliable sequence across reopen and hub restart: %d steps, %d failed\n",
+		       bad ? "FAIL" : "PASS", step, bad);
+		fails += bad != 0;
+	}
+	{
+		/* Sol R8 S4: big-data descriptor consumed whole or not at all */
+		char f[16] = { 0x07, 0x01, 0x10, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 0x2a, 0x2a };
+		struct ssp_big_desc d;
+		int idx, bad = 0, step = 0;
+
+#define T(cond) do { step++; if (!(cond)) { printf("FAIL R8 S4 step %d: %s\n", step, #cond); bad++; } } while (0)
+		idx = 1;
+		T(!ssp_big_desc_take(f, 12, &idx, &d) && idx == 10 && d.type == 1 &&
+		  d.length == 16 && d.addr == 0x12345678 && f[idx] == 0x2a);
+		idx = 1;
+		T(ssp_big_desc_take(f, 9, &idx, &d) == -1 && idx == 1);	/* truncated: cursor kept */
+		idx = 1;
+		T(!ssp_big_desc_take(f, 10, &idx, &d) && idx == 10);		/* exactly at the end */
+		idx = 11;
+		T(ssp_big_desc_take(f, 10, &idx, &d) == -1 && idx == 11);	/* cursor past the end */
+		T(s4_walk(f, 12, 0, 0) == 2);					/* both events after it */
+		T(s4_walk(f, 12, 1, 0) == 2);					/* allocation failure: same */
+		T(s4_walk(f, 12, 1, 1) != 2);					/* the R7 order misparses */
+		T(s4_walk(f, 9, 0, 0) == -1);					/* truncated frame ends */
+#undef T
+		printf("%s R8 S4 big-data descriptor cursor: %d steps, %d failed\n",
+		       bad ? "FAIL" : "PASS", step, bad);
+		fails += bad != 0;
+	}
+	{
+		/* Sol R8 S1: request ownership, every interleaving */
+		struct om_cfg r8 = { 1 }, r7 = { 0 };
+		int ok;
+
+		om_run(&r8);
+		om_run(&r7);
+		ok = !r8.leak && !r8.dfree && !r8.uaf && !r8.fsucc;
+		printf("%s R8 S1 request ownership R8: %ld interleavings, %ld leaks, %ld double frees, %ld writes after return, %ld false successes\n",
+		       ok ? "PASS" : "FAIL", r8.paths, r8.leak, r8.dfree, r8.uaf, r8.fsucc);
+		fails += !ok;
+		ok = r7.leak && r7.uaf && r7.fsucc;
+		printf("%s R8 S1 request ownership R7 (must fail): %ld interleavings, %ld leaks, %ld double frees, %ld writes after return, %ld false successes\n",
+		       ok ? "PASS" : "FAIL", r7.paths, r7.leak, r7.dfree, r7.uaf, r7.fsucc);
+		fails += !ok;
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
