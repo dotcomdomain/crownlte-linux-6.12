@@ -63,6 +63,7 @@
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 #include <sound/tlv.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
 #include <soc/samsung/exynos9810-audio-a3.h>
 
@@ -70,6 +71,12 @@
 #include "crownlte-a5.h"
 
 #define A5T "audio selftest A5: "
+
+/* integration-10 (int8 loglimit rule): per stream / per plug, the first N at info */
+static struct crownlte_loglimit star_a5_stream_ll =
+	CROWNLTE_LOGLIMIT_INIT("Star-Madera A5 UAIF0 stream setup", 64);
+static struct crownlte_loglimit star_a5_jack_ll =
+	CROWNLTE_LOGLIMIT_INIT("Star-Madera A5 jack HPDET/MICDET", 32);
 #define A5 "audio A5: "
 
 /* the A4a level, compile time: lifting it needs a rebuild (later stage) */
@@ -100,6 +107,7 @@ static_assert(A5_MIX_VOL_CAP <= 0x40, "HPOUT2 mixer input cap above 0 dB");
 static struct platform_driver star_a5_driver;
 #define A5_POLL_MS		500
 #define A5_GIVE_UP_MS		600000
+#define A5_RESUME_RETRY_MS	10000	/* int10: the LDO34 base backoff */
 
 struct star_a5 {
 	struct device *dev;
@@ -117,7 +125,8 @@ struct star_a5 {
 	unsigned int fll2_ref, asyncclk;
 	struct delayed_work reg_work, test_work;
 	ktime_t t0;
-	u32 selftest_ms;
+	u32 selftest_ms;		/* 0: no self-test (int10) */
+	int resume_err;			/* int10: the late_probe codec resume */
 	bool registered;
 	atomic_t cap_clamped, out_cleared;
 	bool blocked;			/* cap not verified: codec cut, audio off for the boot */
@@ -275,9 +284,10 @@ static int a5_uaif0_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_pa
 	/* = the UAIF0 bit clock abox-a5.c programs: rate x channels x width */
 	s->fll2_ref = rate * params_channels(params) * params_width(params);
 	s->asyncclk = rate % 8000 ? A5_SYSCLK_RATE_44K : A5_SYSCLK_RATE;
-	dev_info(s->dev, A5 "UAIF0 %c: %u Hz %d bit %u ch, FLL2 ref (AIF1 BCLK) %u Hz\n",
-		 ss->stream ? 'C' : 'P', rate, params_width(params), params_channels(params),
-		 s->fll2_ref);
+	if (crownlte_loglimit(&star_a5_stream_ll))
+		dev_info(s->dev, A5 "UAIF0 %c: %u Hz %d bit %u ch, FLL2 ref (AIF1 BCLK) %u Hz\n",
+			 ss->stream ? 'C' : 'P', rate, params_width(params), params_channels(params),
+			 s->fll2_ref);
 	return 0;
 }
 
@@ -558,7 +568,8 @@ static int a5_madera_notify(struct notifier_block *nb, unsigned long event, void
 		WRITE_ONCE(s->jack_det, meas != INT_MAX / 100);
 		WRITE_ONCE(s->hp_imp_ohms, meas);
 		WRITE_ONCE(s->imp_step, step);
-		dev_info(s->dev, A5 "HPDET %d.%02u ohms: jack %s, impedance step %u (applied at the next Impedance Volume write, capped at %#x)\n",
+		if (crownlte_loglimit(&star_a5_jack_ll))
+			dev_info(s->dev, A5 "HPDET %d.%02u ohms: jack %s, impedance step %u (applied at the next Impedance Volume write, capped at %#x)\n",
 			 meas, d->impedance_x100 % 100, meas != INT_MAX / 100 ? "in" : "out",
 			 step, A5_HPOUT2_VOL_CAP);
 		break;
@@ -568,7 +579,8 @@ static int a5_madera_notify(struct notifier_block *nb, unsigned long event, void
 
 		WRITE_ONCE(s->ear_mic, d->present);
 		WRITE_ONCE(s->mic_imp_ohms, d->impedance_x100 / 100);
-		dev_info(s->dev, A5 "MICDET: headset mic %s (%u ohms)\n",
+		if (crownlte_loglimit(&star_a5_jack_ll))
+			dev_info(s->dev, A5 "MICDET: headset mic %s (%u ohms)\n",
 			 d->present ? "present" : "absent", d->impedance_x100 / 100);
 		break;
 	}
@@ -1103,6 +1115,12 @@ static int a5_late_probe(struct snd_soc_card *card)
 	s->madera = s->codec->dev->parent;
 	ret = pm_runtime_resume_and_get(s->madera);
 	if (ret) {
+		/*
+		 * integration-10: -EBUSY (LDO34 on-request backoff, nothing sent)
+		 * and -EAGAIN (a transient ACPM failure, rail confirmed off) are
+		 * retried by a5_register(); every other error keeps failing.
+		 */
+		s->resume_err = ret;
 		dev_err(s->dev, A5 "codec runtime resume failed: %d\n", ret);
 		return ret;
 	}
@@ -1719,9 +1737,23 @@ static void a5_register(struct work_struct *w)
 		queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
 		return;
 	}
+	s->resume_err = 0;
 	ret = devm_snd_soc_register_card(s->dev, &s->card);
 	if (ret == -EPROBE_DEFER && waited <= A5_GIVE_UP_MS) {
 		queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
+		return;
+	}
+	/*
+	 * integration-10 (owner rule: no limit ends a function for the boot):
+	 * the codec's one "on" was refused by the LDO34 backoff or failed
+	 * transiently. Nothing of the card stayed registered; retry, paced
+	 * (the backoff itself bounds the LDO34 rate), with no give-up.
+	 */
+	if (ret && (s->resume_err == -EBUSY || s->resume_err == -EAGAIN)) {
+		dev_warn_ratelimited(s->dev, A5 "card registration: codec power-up refused transiently (%d): retry in %u ms\n",
+				     s->resume_err, A5_RESUME_RETRY_MS);
+		queue_delayed_work(system_long_wq, &s->reg_work,
+				   msecs_to_jiffies(A5_RESUME_RETRY_MS));
 		return;
 	}
 	if (ret) {
@@ -1735,6 +1767,10 @@ static void a5_register(struct work_struct *w)
 		 exynos9810_abox_svc_state(s->abox_svc, NULL) == ABOX_SVC_RUNNING ? "running" :
 		 "pending: PCM opens refused until it runs");
 	a5_accdet_start(s);
+	if (!s->selftest_ms) {
+		dev_info(s->dev, A5 "A5 self-test not armed (no samsung,audio-a5-selftest-ms)\n");
+		return;
+	}
 	/* self-test at samsung,audio-a5-selftest-ms, at least 20 s after the card */
 	now = ktime_to_ms(ktime_get_boottime());
 	at = max_t(s64, s->selftest_ms, now + 20000);
@@ -1767,8 +1803,10 @@ static int star_a5_probe(struct platform_device *pdev)
 	s->t0 = ktime_get();
 	s->hp_imp_ohms = -1;
 	platform_set_drvdata(pdev, s);
-	if (of_property_read_u32(dev->of_node, "samsung,audio-a5-selftest-ms", &s->selftest_ms) ||
-	    s->selftest_ms < 60000 || s->selftest_ms > 600000)
+	/* integration-10: the self-test (a read-only report) is a DT opt-in; 0 = off */
+	if (of_property_present(dev->of_node, "samsung,audio-a5-selftest-ms") &&
+	    (of_property_read_u32(dev->of_node, "samsung,audio-a5-selftest-ms", &s->selftest_ms) ||
+	     s->selftest_ms < 60000 || s->selftest_ms > 600000))
 		return dev_err_probe(dev, -EINVAL, "samsung,audio-a5-selftest-ms\n");
 	s->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,pmu-syscon");
 	if (IS_ERR(s->pmu))

@@ -53,6 +53,7 @@
 #include <sound/soc.h>
 #include <sound/tlv.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
+#include <soc/samsung/crownlte_loglimit.h>
 
 #include "crownlte-a5.h"
 
@@ -331,6 +332,9 @@ struct a5 {
 	struct clk *clk_audif, *clk_bus, *clk_pll;
 	struct pinctrl *pinctrl;
 	struct mutex lock;		/* sif state, uaif state, audif */
+	/* integration-10: CMU_AUD / AUD pinctrl sections bounded (no-deadline A2 gate) */
+	struct mutex bound_mutex;
+	struct exynos9810_a2_bound bound;
 
 	struct a5_dma rdma[A5_NUM_RDMA], wdma[A5_NUM_WDMA];
 	struct a5_uaif uaif[A5_NUM_UAIF];
@@ -2244,6 +2248,10 @@ static int a5_pcm_close(struct snd_soc_component *c, struct snd_pcm_substream *s
 	return ret;
 }
 
+/* integration-10 (int8 loglimit rule): per-stream setup lines, the first 64 at info */
+static struct crownlte_loglimit a5_stream_ll =
+	CROWNLTE_LOGLIMIT_INIT("ABOX A5 stream setup lines", 64);
+
 static int a5_pcm_hw_params(struct snd_soc_component *c, struct snd_pcm_substream *ss,
 			    struct snd_pcm_hw_params *params)
 {
@@ -2262,7 +2270,8 @@ static int a5_pcm_hw_params(struct snd_soc_component *c, struct snd_pcm_substrea
 	if (!ret)
 		ret = a5_pcm_msg(d, PCM_PLTDAI_HW_PARAMS, params_rate(params),
 				 params_width(params), params_channels(params));
-	dev_info(a->dev, A5 "%cDMA%d: total %zu period %u (%u B) x %u, %u Hz, %d bit, %u ch: %d\n",
+	if (crownlte_loglimit(&a5_stream_ll) || ret)
+		dev_info(a->dev, A5 "%cDMA%d: total %zu period %u (%u B) x %u, %u Hz, %d bit, %u ch: %d\n",
 		 d->capture ? 'W' : 'R', d->id, ss->runtime->dma_bytes,
 		 params_period_size(params), params_period_bytes(params), params_periods(params),
 		 params_rate(params), params_width(params), params_channels(params), ret);
@@ -2414,6 +2423,27 @@ static unsigned int a5_sifs_cnt_val(unsigned long aclk, unsigned int rate,
 	return ((aclk * n) / d / rate) - 5 - 2;
 }
 
+/*
+ * integration-10: the clock (CMU_AUD) and AUD pinctrl accesses below are
+ * inside pd-aud and touched directly, not through the A2 service calls
+ * (those are bounded in A2). Under the no-deadline A2 gate each section is
+ * bounded (exynos9810-abox-a2.h; a no-op with the trial deadline). The
+ * bound mutex is always taken innermost.
+ */
+#define A5_BOUND_MS	2000
+
+static void a5_pd_begin(struct a5 *a, const char *what)
+{
+	mutex_lock(&a->bound_mutex);
+	exynos9810_abox_a2_bound_begin(&a->bound, what, A5_BOUND_MS);
+}
+
+static void a5_pd_end(struct a5 *a)
+{
+	exynos9810_abox_a2_bound_end(&a->bound);
+	mutex_unlock(&a->bound_mutex);
+}
+
 static int a5_sifs_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_params *params,
 			     struct snd_soc_dai *dai)
 {
@@ -2433,11 +2463,16 @@ static int a5_sifs_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_par
 			skip = false;
 	if (skip)
 		return 0;
+	a5_pd_begin(a, "A5 SIFS: bus clock rate");
 	aclk = clk_get_rate(a->clk_bus);
+	a5_pd_end(a);
 	cnt = a5_sifs_cnt_val(aclk, params_rate(params), params_physical_width(params),
 			      params_channels(params));
-	dev_info(a->dev, A5 "SIFS%d capture count %u (%u bit, %u ch, %u Hz at %lu Hz)\n", n,
-		 cnt, params_width(params), params_channels(params), params_rate(params), aclk);
+	if (crownlte_loglimit(&a5_stream_ll))
+		dev_info(a->dev, A5 "SIFS%d capture count %u (%u bit, %u ch, %u Hz at %lu Hz)\n", n,
+			 cnt, params_width(params), params_channels(params), params_rate(params), aclk);
+	else
+		dev_dbg(a->dev, A5 "SIFS%d capture count %u\n", n, cnt);
 	switch (n) {
 	case 0:
 		return regmap_update_bits(a->regmap, ABOX_SPUS_CTRL_SIFS_CNT0, SIFS0_CNT_VAL,
@@ -2528,8 +2563,9 @@ static int a5_bclk_usage(struct a5 *a, int n, unsigned int rate, unsigned int ch
 		want = max(want, a->uaif[i].audif_rate);
 	if (clk_get_rate(a->clk_audif) != want) {
 		ret = clk_set_rate(a->clk_audif, want);
-		dev_info(a->dev, A5 "AUDIF %lu -> %lu Hz (want %lu): %d\n", clk_get_rate(a->clk_audif),
-			 clk_get_rate(a->clk_audif), want, ret);
+		if (ret || crownlte_loglimit(&a5_stream_ll))
+			dev_info(a->dev, A5 "AUDIF %lu -> %lu Hz (want %lu): %d\n", clk_get_rate(a->clk_audif),
+				 clk_get_rate(a->clk_audif), want, ret);
 		if (ret)
 			return ret;
 	}
@@ -2556,12 +2592,16 @@ static int a5_uaif_startup(struct snd_pcm_substream *ss, struct snd_soc_dai *dai
 			ret = -ENODEV;
 			goto out;
 		}
+		a5_pd_begin(a, "A5 UAIF startup: bclk on, pins muxed");
 		ret = clk_prepare_enable(f->bclk);
-		if (ret)
+		if (ret) {
+			a5_pd_end(a);
 			goto out;
+		}
 		ret = clk_prepare_enable(f->bclk_gate);
 		if (ret) {
 			clk_disable_unprepare(f->bclk);
+			a5_pd_end(a);
 			goto out;
 		}
 		f->clk_on = true;
@@ -2570,9 +2610,14 @@ static int a5_uaif_startup(struct snd_pcm_substream *ss, struct snd_soc_dai *dai
 			clk_disable_unprepare(f->bclk_gate);
 			clk_disable_unprepare(f->bclk);
 			f->clk_on = false;
+			a5_pd_end(a);
 			goto out;
 		}
-		dev_info(a->dev, A5 "UAIF%d pins muxed (I2S), bclk on\n", n);
+		a5_pd_end(a);
+		if (crownlte_loglimit(&a5_stream_ll))
+			dev_info(a->dev, A5 "UAIF%d pins muxed (I2S), bclk on\n", n);
+		else
+			dev_dbg(a->dev, A5 "UAIF%d pins muxed (I2S), bclk on\n", n);
 	}
 	f->users++;
 out:
@@ -2596,12 +2641,17 @@ static void a5_uaif_shutdown(struct snd_pcm_substream *ss, struct snd_soc_dai *d
 		regmap_update_bits(a->regmap, ABOX_UAIF_CTRL0(n), UAIF_SPK_ENABLE, 0);
 	mutex_lock(&a->lock);
 	if (f->users && !--f->users && f->clk_on) {
+		a5_pd_begin(a, "A5 UAIF shutdown: pins idle, bclk off");
 		if (f->idle)
 			pinctrl_select_state(a->pinctrl, f->idle);
 		clk_disable_unprepare(f->bclk_gate);
 		clk_disable_unprepare(f->bclk);
+		a5_pd_end(a);
 		f->clk_on = false;
-		dev_info(a->dev, A5 "UAIF%d pins idle, bclk off\n", n);
+		if (crownlte_loglimit(&a5_stream_ll))
+			dev_info(a->dev, A5 "UAIF%d pins idle, bclk off\n", n);
+		else
+			dev_dbg(a->dev, A5 "UAIF%d pins idle, bclk off\n", n);
 	}
 	mutex_unlock(&a->lock);
 }
@@ -2679,12 +2729,20 @@ static int a5_uaif_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_par
 	if (ch != 1 && ch != 2 && ch != 4 && ch != 6 && ch != 8)
 		return -EINVAL;
 	mutex_lock(&a->lock);
+	a5_pd_begin(a, "A5 UAIF hw_params: AUDIF/bclk rates");
 	ret = a5_bclk_usage(a, n, rate, ch, width);
 	if (!ret) {
+		unsigned long bclk;
+
 		ret = clk_set_rate(f->bclk, rate * ch * width);
-		dev_info(a->dev, A5 "UAIF%d %c: %u Hz %u bit %u ch, bclk %lu Hz: %d\n", n,
-			 ss->stream == SNDRV_PCM_STREAM_CAPTURE ? 'C' : 'P', rate, width, ch,
-			 clk_get_rate(f->bclk), ret);
+		bclk = clk_get_rate(f->bclk);
+		a5_pd_end(a);
+		if (ret || crownlte_loglimit(&a5_stream_ll))
+			dev_info(a->dev, A5 "UAIF%d %c: %u Hz %u bit %u ch, bclk %lu Hz: %d\n", n,
+				 ss->stream == SNDRV_PCM_STREAM_CAPTURE ? 'C' : 'P', rate, width, ch,
+				 bclk, ret);
+	} else {
+		a5_pd_end(a);
 	}
 	/* 4.9 abox_hw_params_fixup_helper(): the SIF follows the UAIF ("auto config") */
 	if (!ret && !a5_uaif_sif(a, n, ss->stream, &rate_msg, &fmt_msg)) {
@@ -3118,6 +3176,7 @@ static int a5_probe(struct platform_device *pdev)
 	a->dev = dev;
 	a->abox = &abox_pdev->dev;
 	mutex_init(&a->lock);
+	mutex_init(&a->bound_mutex);
 	mutex_init(&a->ctl_mutex);
 	mutex_init(&a->comp_mutex);
 	spin_lock_init(&a->comp_lock);

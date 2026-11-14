@@ -58,6 +58,23 @@ static inline int madera_call_notifiers(struct madera *madera, unsigned long eve
 #include <linux/extcon/extcon-madera.h>
 #include <linux/extcon/extcon-madera-pdata.h>
 #include <dt-bindings/extcon/extcon-madera.h>
+#include <soc/samsung/crownlte_loglimit.h>
+
+/*
+ * integration-10 (int8 loglimit rule): the routine detection lines (jack,
+ * HPDET/MICDET reads, clamps, button presses and releases, IRQ entries)
+ * fire per plug or per button press: the first 64 at info, then debug with
+ * an hourly count. Failures keep their own dev_err/dev_warn lines.
+ */
+static struct crownlte_loglimit madera_extcon_ll =
+	CROWNLTE_LOGLIMIT_INIT("extcon-madera detection lines", 64);
+#define MX_INFO(info, fmt, ...)						\
+	do {								\
+		if (crownlte_loglimit(&madera_extcon_ll))		\
+			dev_info((info)->dev, fmt, ##__VA_ARGS__);	\
+		else							\
+			dev_dbg((info)->dev, fmt, ##__VA_ARGS__);	\
+	} while (0)
 
 #include <linux/mfd/madera/core.h>
 #include <linux/mfd/madera/pdata.h>
@@ -673,7 +690,7 @@ inline void madera_extcon_report(struct madera_extcon *info,
 {
 	int ret;
 
-	dev_info(info->dev, "Extcon report: %d is %s\n",
+	MX_INFO(info, "Extcon report: %d is %s\n",
 		 which, attached ? "attached" : "removed");
 
 	ret = extcon_set_state_sync(info->edev, which, attached);
@@ -883,7 +900,7 @@ static void madera_extcon_hp_clamp(struct madera_extcon *info, bool clamp)
 				 "Failed to set EDRE Manual: %d\n", ret);
 	}
 
-	dev_info(info->dev, "%s clamp mask=0x%x val=0x%x\n",
+	MX_INFO(info, "%s clamp mask=0x%x val=0x%x\n",
 		 clamp ? "Setting" : "Clearing", mask, val);
 
 	switch (madera->type) {
@@ -1169,7 +1186,7 @@ static void madera_extcon_set_mode(struct madera_extcon *info, int mode)
 {
 	struct madera *madera = info->madera;
 
-	dev_info(info->dev,
+	MX_INFO(info,
 		 "set mic_mode[%d] src=0x%x gnd=0x%x bias=0x%x gpio=%d hp_gnd=%d\n",
 		 mode, info->micd_modes[mode].src, info->micd_modes[mode].gnd,
 		 info->micd_modes[mode].bias, info->micd_modes[mode].gpio,
@@ -1273,7 +1290,7 @@ static int madera_micd_adc_read(struct madera_extcon *info)
 		return ret;
 	}
 
-	dev_info(info->dev, "MICDET_ADCVAL: 0x%x\n", val);
+	MX_INFO(info, "MICDET_ADCVAL: 0x%x\n", val);
 
 	val &= MADERA_MICDET_ADCVAL_MASK;
 	if (val < ARRAY_SIZE(madera_micd_levels))
@@ -1299,7 +1316,7 @@ static int madera_micd_read(struct madera_extcon *info)
 			return ret;
 		}
 
-		dev_info(info->dev, "MICDET: 0x%x\n", val);
+		MX_INFO(info, "MICDET: 0x%x\n", val);
 
 		if (!(val & MADERA_MICD_VALID)) {
 			dev_warn(info->dev,
@@ -1443,7 +1460,7 @@ static int madera_hpdet_read(struct madera_extcon *info)
 		return ret;
 	}
 
-	dev_info(info->dev, "HPDET read: 0x%x\n", val);
+	MX_INFO(info, "HPDET read: 0x%x\n", val);
 
 	if (!(val & MADERA_HP_DONE_MASK)) {
 		dev_warn(info->dev, "HPDET did not complete: %x\n", val);
@@ -1961,7 +1978,7 @@ static int madera_hpdet_moisture_start(struct madera_extcon *info)
 	unsigned int hpd_sense, hpd_gnd, val;
 	int ret;
 
-	dev_info(info->dev, "Start moisture det\n");
+	MX_INFO(info, "Start moisture det\n");
 
 	/* Make sure we keep the device enabled during the measurement */
 	pm_runtime_get_sync(info->dev);
@@ -2104,7 +2121,7 @@ int madera_micd_start(struct madera_extcon *info)
 	/* Microphone detection can't use idle mode */
 	pm_runtime_get_sync(info->dev);
 
-	dev_info(info->dev, "Disabling MICD_OVD\n");
+	MX_INFO(info, "Disabling MICD_OVD\n");
 	regmap_update_bits(madera->regmap,
 			   MADERA_MICD_CLAMP_CONTROL,
 			   MADERA_MICD_CLAMP_OVD_MASK, 0);
@@ -2172,7 +2189,7 @@ void madera_micd_stop(struct madera_extcon *info)
 
 	regulator_disable(info->micvdd);
 
-	dev_info(info->dev, "Enabling MICD_OVD\n");
+	MX_INFO(info, "Enabling MICD_OVD\n");
 	regmap_update_bits(madera->regmap, MADERA_MICD_CLAMP_CONTROL,
 			   MADERA_MICD_CLAMP_OVD_MASK, MADERA_MICD_CLAMP_OVD);
 
@@ -2239,7 +2256,7 @@ static int madera_micd_button_process(struct madera_extcon *info, int val)
 	int i, key;
 
 	if (val < MADERA_MICROPHONE_MIN_OHM) {
-		dev_info(info->dev, "Mic button detected\n");
+		MX_INFO(info, "Mic button detected\n");
 
 		madera_hs_mic_control(info, MADERA_MIC_MUTE);
 
@@ -2261,7 +2278,7 @@ static int madera_micd_button_process(struct madera_extcon *info, int val)
 			dev_warn(info->dev,
 				 "Button level %u out of range\n", val);
 	} else {
-		dev_info(info->dev, "Mic button released\n");
+		MX_INFO(info, "Mic button released\n");
 
 		madera_hs_mic_control(info, MADERA_MIC_UNMUTE);
 
@@ -2453,7 +2470,7 @@ static irqreturn_t madera_hpdet_handler(int irq, void *data)
 
 	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return IRQ_HANDLED;
-	dev_info(info->dev, "HPDET handler\n");
+	MX_INFO(info, "HPDET handler\n");
 
 	madera_jds_cancel_timeout(info);
 
@@ -2468,7 +2485,7 @@ static irqreturn_t madera_hpdet_handler(int irq, void *data)
 			break;
 		fallthrough;
 	default:
-		dev_info(info->dev, "HPDET Status: %u\n",
+		MX_INFO(info, "HPDET Status: %u\n",
 			 madera_jds_get_mode(info));
 		madera_jds_start_timeout(info);
 		mutex_unlock(&info->lock);
@@ -2477,7 +2494,7 @@ static irqreturn_t madera_hpdet_handler(int irq, void *data)
 
 	ret = madera_hpdet_read(info);
 	if (ret == -EAGAIN) {
-		dev_info(info->dev, "Repeat HPDET\n");
+		MX_INFO(info, "Repeat HPDET\n");
 		goto out;
 	}
 
@@ -2503,7 +2520,7 @@ static void madera_micd_handler(struct work_struct *work)
 
 	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return;
-	dev_info(info->dev, "MICDET IRQ\n");
+	MX_INFO(info, "MICDET IRQ\n");
 
 	madera_jds_cancel_timeout(info);
 
@@ -2538,7 +2555,7 @@ static void madera_micd_handler(struct work_struct *work)
 	}
 
 	if (ret == -EAGAIN) {
-		dev_info(info->dev, "Repeat MICDET\n");
+		MX_INFO(info, "Repeat MICDET\n");
 		goto out;
 	}
 
@@ -2659,7 +2676,7 @@ static irqreturn_t madera_jackdet(int irq, void *data)
 
 	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return IRQ_HANDLED;
-	dev_info(info->dev, "jackdet IRQ");
+	MX_INFO(info, "jackdet IRQ");
 
 	cancelled_state = madera_jds_cancel_timeout(info);
 

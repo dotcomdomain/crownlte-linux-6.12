@@ -344,6 +344,15 @@ static const char *a2_wdt_live(u32 margin_ms)
 /* ---- bounded pd-aud sections (r2, Sol R1-S2; see exynos9810-abox-a2.h) -- */
 
 #define A2_BOUND_CLK_MS		5000	/* gate AUD clock setup: may sleep on clock locks */
+/*
+ * integration-10, no-deadline gate with the A5 service: the A2 bring-up
+ * (SysMMU on, the A2 boots with their pd-aud cycles, the service boot)
+ * after the firmware load; each boot is <= 5 s boot wait + 1 s run + the
+ * bounded stop. Every A5 service call; the service stop at shutdown.
+ */
+#define A2_BOUND_BRINGUP_MS	90000
+#define A2_BOUND_SVC_MS		1000
+#define A2_BOUND_STOP_MS	5000
 
 static const char a2_bound_why[] = "audio A2: bounded pd-aud access timed out";
 
@@ -416,15 +425,29 @@ void exynos9810_abox_a2_bound_begin(struct exynos9810_a2_bound *b, const char *w
 	 * migration pin, never while pinned) keeps that CPU online until its
 	 * timer is queued; afterwards an offline migrates the timer to a live
 	 * CPU. The caller stays on its CPU until end().
+	 *
+	 * integration-10: a caller that is already migration-disabled (the A2
+	 * worker pins itself for the whole bring-up, and the SysMMU runtime
+	 * resume it triggers lands here too) must not take the hotplug read
+	 * lock: an offline of its own CPU holds the write lock and waits in
+	 * sched_cpu_wait_empty() for the pinned task (the A2 fix round 4
+	 * audit). It keeps its pin; the target CPU is chosen without the lock.
+	 * If that CPU goes offline in the same instant, its timer may not be
+	 * migrated and the bound fails open (no false stop); the hard-lockup
+	 * detector stays as the second layer.
 	 */
-	cpus_read_lock();
-	migrate_disable();
+	b->pinned = current->migration_disabled;
+	if (!b->pinned) {
+		cpus_read_lock();
+		migrate_disable();
+	}
 	b->cpu = smp_processor_id();
 	cpu = cpumask_any_but(cpu_online_mask, b->cpu);
 	if (cpu >= nr_cpu_ids)
 		cpu = WORK_CPU_UNBOUND;	/* one CPU online: best effort */
 	queue_delayed_work_on(cpu, system_highpri_wq, &b->work, msecs_to_jiffies(ms));
-	cpus_read_unlock();
+	if (!b->pinned)
+		cpus_read_unlock();
 }
 EXPORT_SYMBOL_GPL(exynos9810_abox_a2_bound_begin);
 
@@ -433,7 +456,8 @@ void exynos9810_abox_a2_bound_end(struct exynos9810_a2_bound *b)
 	if (!b || !b->active)
 		return;
 	b->active = false;
-	migrate_enable();
+	if (!b->pinned)		/* a pinned caller keeps its own pin */
+		migrate_enable();
 	if (atomic_cmpxchg(&b->state, EXYNOS9810_A2_BOUND_ARMED,
 			   EXYNOS9810_A2_BOUND_DONE) != EXYNOS9810_A2_BOUND_ARMED) {
 		/*
@@ -560,8 +584,18 @@ static int a2_gate_probe(struct platform_device *pdev)
 	 * reset. Every other check below is the same. One of the two
 	 * properties without the other is refused, as before.
 	 */
-	gate.no_deadline = !of_property_present(np, "samsung,abox-a2-deadline-ms") &&
-			   !of_property_present(np, "samsung,abox-a2-selftest-ms");
+	/*
+	 * integration-10: no samsung,abox-a2-deadline-ms is the no-deadline
+	 * gate. With samsung,abox-a2-selftest-ms it also times the A2 boots
+	 * that the A5 service requires (daily DTB: the service needs a passing
+	 * A2 verification, audio-a5.md); without it nothing boots the ABOX.
+	 */
+	gate.no_deadline = !of_property_present(np, "samsung,abox-a2-deadline-ms");
+	if (gate.no_deadline && of_property_present(np, "samsung,abox-a2-selftest-ms")) {
+		if (of_property_read_u32(np, "samsung,abox-a2-selftest-ms", &gate.start_ms) ||
+		    gate.start_ms < A2_START_MIN_MS || gate.start_ms > A2_START_MAX_MS)
+			return a2_gate_refuse(dev, "samsung,abox-a2-selftest-ms out of range");
+	}
 	if (!gate.no_deadline) {
 		if (of_property_read_u32(np, "samsung,abox-a2-deadline-ms", &gate.deadline_ms) ||
 		    gate.deadline_ms < A2_DEADLINE_MIN_MS || gate.deadline_ms > A2_DEADLINE_MAX_MS)
@@ -642,7 +676,9 @@ static int a2_gate_probe(struct platform_device *pdev)
 
 	smp_store_release(&gate.state, A2_ARMED);
 	if (gate.no_deadline)
-		dev_info(dev, "audio A2 gate open (no-deadline gate): no watchdog deadline, no ABOX boot test; CL0 watchdog running with reset\n");
+		dev_info(dev, "audio A2 gate open (no-deadline gate): no watchdog deadline; CL0 watchdog running with reset; %s\n",
+			 gate.start_ms ? "A2 boots for the A5 service at the bring-up time, bounded" :
+					 "no ABOX boot");
 	else
 		dev_info(dev, "audio A2 gate open: watchdog deadline %u ms, self-test at ~%u ms on CPU%u\n",
 			 gate.deadline_ms, gate.start_ms, gate.cpu);
@@ -733,6 +769,11 @@ struct abox_a2 {
 	struct abox_svc_client *svc_client;
 	struct mutex svc_mutex;
 	atomic_t svc_ipc_tx, svc_ipc_fail, svc_rx;
+
+	/* integration-10: bounded sections under the no-deadline gate */
+	struct exynos9810_a2_bound bringup_bound;	/* the A2 worker only */
+	struct exynos9810_a2_bound svc_bound;		/* under svc_mutex */
+	struct exynos9810_a2_bound stop_bound;		/* shutdown */
 };
 
 static void a2_dump_gpr(struct abox_a2 *a, const char *why)
@@ -1830,6 +1871,14 @@ static void a2_work_fn(struct work_struct *w)
 		goto out;
 	}
 
+	/*
+	 * integration-10: from here to the exit everything touches pd-aud
+	 * (SysMMU, GIC, SRAM, the pd-aud cycles, the service boot): one bound
+	 * under the no-deadline gate (a no-op with the trial deadline). The
+	 * firmware load above (ueventd) is not inside it.
+	 */
+	exynos9810_abox_a2_bound_begin(&a->bringup_bound, "A2 bring-up (boots + A5 service boot)",
+				       A2_BOUND_BRINGUP_MS);
 	/* SysMMU on (supplier of this device, enabled with our domain) */
 	ret = pm_runtime_resume_and_get(a->dev);
 	if (ret) {
@@ -1964,6 +2013,7 @@ out:
 	 * hotplug read lock (fix round 4). left_running is false on every
 	 * early exit.
 	 */
+	exynos9810_abox_a2_bound_end(&a->bringup_bound);	/* no-op if not begun */
 	migrate_enable();
 	/* A5: no service unless the PASS above started it */
 	if (READ_ONCE(a->svc_state) == ABOX_SVC_PENDING)
@@ -2418,7 +2468,9 @@ int exynos9810_abox_svc_ipc(struct device *abox, const void *msg, size_t len)
 	ret = a2_svc_usable(a);
 	if (!ret) {
 		atomic_inc(&a->svc_ipc_tx);
+		exynos9810_abox_a2_bound_begin(&a->svc_bound, "A5 service IPC", A2_BOUND_SVC_MS);
 		ret = a2_ipc_send_msg(a, &m);
+		exynos9810_abox_a2_bound_end(&a->svc_bound);
 		if (ret) {
 			atomic_inc(&a->svc_ipc_fail);
 			dev_warn_ratelimited(a->dev, "audio A5: IPC %u msgtype %#x not acked within %u us\n",
@@ -2463,8 +2515,11 @@ int exynos9810_abox_svc_sfr_read(struct device *abox, u32 off, u32 *val)
 		return -EINVAL;
 	mutex_lock(&a->svc_mutex);
 	ret = a2_svc_usable(a);
-	if (!ret)
+	if (!ret) {
+		exynos9810_abox_a2_bound_begin(&a->svc_bound, "A5 service SFR read", A2_BOUND_SVC_MS);
 		*val = readl(a->sfr + off);
+		exynos9810_abox_a2_bound_end(&a->svc_bound);
+	}
 	mutex_unlock(&a->svc_mutex);
 	return ret;
 }
@@ -2486,10 +2541,12 @@ int exynos9810_abox_svc_sfr_update(struct device *abox, u32 off, u32 mask, u32 v
 	mutex_lock(&a->svc_mutex);
 	ret = a2_svc_usable(a);
 	if (!ret) {
+		exynos9810_abox_a2_bound_begin(&a->svc_bound, "A5 service SFR update", A2_BOUND_SVC_MS);
 		old = readl(a->sfr + off);
 		new = (old & ~mask) | (val & mask);
 		if (new != old)
 			writel(new, a->sfr + off);
+		exynos9810_abox_a2_bound_end(&a->svc_bound);
 	}
 	mutex_unlock(&a->svc_mutex);
 	return ret;
@@ -2518,10 +2575,14 @@ int exynos9810_abox_svc_map(struct device *abox, unsigned long iova, phys_addr_t
 	if (!a2_svc_pcm_window(iova, size) || !PAGE_ALIGNED(pa))
 		return -EINVAL;
 	mutex_lock(&a->svc_mutex);
-	if (READ_ONCE(a->mmu_hold) || READ_ONCE(a->pd_lost))
+	if (READ_ONCE(a->mmu_hold) || READ_ONCE(a->pd_lost)) {
 		ret = -EIO;
-	else
+	} else {
+		/* the SysMMU TLB maintenance is inside pd-aud */
+		exynos9810_abox_a2_bound_begin(&a->svc_bound, "A5 service PCM map", A2_BOUND_SVC_MS);
 		ret = iommu_map(a->domain, iova, pa, size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		exynos9810_abox_a2_bound_end(&a->svc_bound);
+	}
 	mutex_unlock(&a->svc_mutex);
 	if (ret)
 		dev_err(a->dev, "audio A5: PCM window %#lx (+%#zx) not mapped: %d%s\n", iova, size,
@@ -2537,10 +2598,16 @@ void exynos9810_abox_svc_unmap(struct device *abox, unsigned long iova, size_t s
 	if (!a || !a2_svc_pcm_window(iova, size))
 		return;
 	mutex_lock(&a->svc_mutex);
-	if (!READ_ONCE(a->mmu_hold) && !READ_ONCE(a->pd_lost) &&
-	    iommu_unmap(a->domain, iova, size) != size)
-		dev_err(a->dev, "audio A5: PCM window %#lx (+%#zx) not fully unmapped\n", iova,
-			size);
+	if (!READ_ONCE(a->mmu_hold) && !READ_ONCE(a->pd_lost)) {
+		size_t done;
+
+		exynos9810_abox_a2_bound_begin(&a->svc_bound, "A5 service PCM unmap", A2_BOUND_SVC_MS);
+		done = iommu_unmap(a->domain, iova, size);
+		exynos9810_abox_a2_bound_end(&a->svc_bound);
+		if (done != size)
+			dev_err(a->dev, "audio A5: PCM window %#lx (+%#zx) not fully unmapped\n",
+				iova, size);
+	}
 	mutex_unlock(&a->svc_mutex);
 }
 EXPORT_SYMBOL_GPL(exynos9810_abox_svc_unmap);
@@ -2563,8 +2630,11 @@ int exynos9810_abox_svc_fw_read(struct device *abox, u32 addr, void *dst, size_t
 		return -EINVAL;
 	mutex_lock(&a->svc_mutex);
 	ret = a2_svc_usable(a);
-	if (!ret)
+	if (!ret) {
+		exynos9810_abox_a2_bound_begin(&a->svc_bound, "A5 service SRAM read", A2_BOUND_SVC_MS);
 		memcpy_fromio(dst, a->sram + addr, len);
+		exynos9810_abox_a2_bound_end(&a->svc_bound);
+	}
 	mutex_unlock(&a->svc_mutex);
 	return ret;
 }
@@ -2583,8 +2653,9 @@ static int a2_abox_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	/* the guard passed, so the gate state (and no_deadline) is final */
-	if (gate.no_deadline) {
-		dev_info(dev, "audio A2: no-deadline gate (no samsung,abox-a2-selftest-ms): no ABOX boot test, ABOX stays off\n");
+	if (gate.no_deadline &&
+	    (!gate.start_ms || !of_property_read_bool(np, "samsung,abox-a2-service"))) {
+		dev_info(dev, "audio A2: no-deadline gate without the A5 service bring-up (samsung,abox-a2-selftest-ms on the gate, samsung,abox-a2-service here): ABOX stays off\n");
 		return -ENODEV;
 	}
 
@@ -2728,8 +2799,14 @@ static void a2_abox_shutdown(struct platform_device *pdev)
 		return;
 	}
 	if (svc) {
+		enum a2_stop_result r;
+
 		/* the A5 service DSP: the full A2 stop (SUSPEND, WFI, CPU off) */
-		if (a2_stop(a, 0) == A2_STOP_UNCONFIRMED)
+		exynos9810_abox_a2_bound_begin(&a->stop_bound, "A5 service stop at shutdown",
+					       A2_BOUND_STOP_MS);
+		r = a2_stop(a, 0);
+		exynos9810_abox_a2_bound_end(&a->stop_bound);
+		if (r == A2_STOP_UNCONFIRMED)
 			dev_emerg(&pdev->dev, "audio A5: ABOX CPU not confirmed off at shutdown: DRAM request and SysMMU translation kept until the reset\n");
 		else
 			dev_info(&pdev->dev, "audio A5: ABOX service DSP stopped at shutdown; SysMMU translation kept until the reset\n");

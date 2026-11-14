@@ -43,7 +43,9 @@ struct device;
  * orderly reboot). One atomic state decides between end() and the timeout
  * (ARMED -> DONE or ARMED -> FIRED), so it never fires after a completed
  * section; end() also cancels the timeout synchronously. Process context
- * only; the caller serialises the use of one slot. With the trial gate
+ * only; the caller serialises the use of one slot. A caller that is
+ * already migration-disabled (the pinned A2 worker, and what it calls)
+ * is accepted as is: no hotplug lock is taken then (integration-10). With the trial gate
  * (its deadline bounds everything) both are no-ops.
  */
 enum {
@@ -60,6 +62,7 @@ struct exynos9810_a2_bound {
 	unsigned int ms;
 	int cpu;		/* the guarded section's CPU */
 	bool init, active;
+	bool pinned;		/* int10: caller already migration-disabled */
 };
 
 
