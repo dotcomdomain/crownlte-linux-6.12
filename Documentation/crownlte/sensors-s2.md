@@ -55,7 +55,9 @@ Kernel (`crownlte-sensors-s2`):
 | 37f334c84 `tools/testing: crownlte request ownership, RX reliable sequence, big-data cursor (Sol R8)` | S1 ownership model, S3 decoder test, S4 cursor test |
 | 7f0991015 | `Documentation: crownlte sensor hub S2 after Sol R8` |
 | 3a23d7e68 `sensorhub: S2: full-enqueue writes, unmatched-answer resync, real power-on, atomic RX reset (Sol R9)` | Sol R9 S1-S4 |
-| (this file, R9) | `Documentation: crownlte sensor hub S2 after Sol R9` |
+| f379193ec | `Documentation: crownlte sensor hub S2 after Sol R9` |
+| b1d1ae577 `sensorhub: S2: validate READ answer length; serialise the ESW:READY reset with RX (X1, X2)` | the two rare paths left open after R9 |
+| (this file, X1/X2) | `Documentation: crownlte sensor hub S2: X1, X2` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -177,6 +179,19 @@ driven by an old stamp.
 
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
+
+### X1, X2 (after Sol R9, before R10)
+
+I left two rare paths open after R9; both are fixed in b1d1ae577 under the daily-driver rule:
+
+| # | Problem | Fix |
+|---|---|---|
+| X1 | A matched AP2HUB_READ answer was assembled with the request's length, not the length in its own header. An answer of a different length desynchronised the stream | `ssp_bbd.c` compares the header length with the request. The header length is the payload length; 4.9's own `bbd_on_packet_work_func()` reads it that way (`p += chLength`). On any mismatch, shorter or longer, the request fails: it is aborted and its waiter gets an error, with no partial data. Exactly the header-declared payload is skipped, using the R9-S2 discard mode, and parsing continues with the next header. Logs are rate-limited, with a counter |
+| X2 | The ESW:READY assembler reset ran outside `xfer_lock`, so it could cut an RX pass in the middle of a packet | `callback_bbd_on_mcu_ready()` now runs it through `bcm_spi_rx_serialized()` (`bcm_gps_spi.c`), in the order `xfer_lock` -> `ssp_pkt_lock` -> `pending_mutex`. It runs only in lhd's control write: `on_mcu_ready(true)` is called only by `bbd_control()` on ESW:READY, whose callers are `bbd_control_write()` and the `/sys/bbd/bbd` store. The RX worker never calls it, so `xfer_lock` is never already held there |
+
+Only the phone can confirm X1's premise: that this firmware fills the header length of READ
+answers. If it did not, every hub read would fail with a `hub answer length` line right after
+ESW:READY.
 
 ### Sol R9
 
@@ -550,14 +565,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (R9: 3a23d7e68, `/mnt/ssd/shub/out`) | d543be72552eee1ef3d832a1a68a7a22a421f51742d8a33144f231f0ca3e9d2b |
+| Image (r10: b1d1ae577, `/mnt/ssd/shub/out`) | e7a43a23e902fbd800709f5f93d6a9e3c4bb1b845f7243eaa6111e61f0eb45a1 |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959, rebuilt per pack) | 120f56e42d561fd59df8b27cf8b417f95ca31f8a9e2f49a28f97be8c6c05b288 |
-| `rom-ram/pack-romram-shub-s2-r9/recovery.img` | ae3884924c7d9664f034a33c5c2bc44b523f15d0b025c9874f14c3b6061a5848 |
-| `pack-romram-shub-s2-r9/manifest.json` | 9c22a1780a5bbfbb0c184237d781127aac483c419f1402c4a2e33eb5866b62a0 |
+| loader (shim bbea959, rebuilt per pack) | f10b7b5e675dd2980e701559b0fdbe6abf98e9f877482d92aa522de609221a9f |
+| `rom-ram/pack-romram-shub-s2-r10/recovery.img` | cca8a3b17c4a93ac4ae74c627efd245689dc9da011ecbc0c4d034897da2a6fe1 |
+| `pack-romram-shub-s2-r10/manifest.json` | 323a2a0ef5ed55348e9df008119497644c78c536861851781f1c4fd07ac8e5ba |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -571,10 +586,11 @@ work and LHD killer could outlive a session, Sol R5), `pack-romram-shub-s2-r5` (
 replacement's guard, Sol R7), `pack-romram-shub-s2-r7` (recovery e38dcc85...; request
 leaks, published partial big data, reliable state reset at reopen, descriptor cursor, Sol R8)
 and `pack-romram-shub-s2-r8` (recovery f0305d6d...; dropped write payload reported as success,
-unmatched answers misparsed, link reset on idempotent power writes, non-atomic RX reset, Sol R9).
-r9 uses the same ramdisk as r3-r8 (build-36).
+unmatched answers misparsed, link reset on idempotent power writes, non-atomic RX reset, Sol R9)
+and `pack-romram-shub-s2-r9` (recovery ae388492...; READ answer length not checked, ESW:READY
+reset outside `xfer_lock`, X1/X2). r10 uses the same ramdisk as r3-r9 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r9.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r10.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -732,6 +748,7 @@ are not enforced (ROM-RAM is permissive).
 | `big library data (N bytes) discarded: <why>` / `big library data of an ended hub session discarded` | a big-library read failed or belongs to an ended session | not published; the HAL sees no data |
 | `hub restart (<why>): RX link state reset, the next reliable packet sets the base` | LDO37 off -> on, or a patch download starts (R9: not on an idempotent `mcu_power=1`) | expected once per hub start |
 | `unmatched hub answer skipped (opts O, N bytes; K so far)` / `unmatched hub write request skipped` | a hub answer arrived after its request timed out (R9 S2) | skipped; parsing continues; a growing K means the hub answers too late |
+| `hub answer length N, request M (opts O): request failed, answer skipped (K so far)` | an answer's header length differs from its request (X1) | that request fails, the stream stays in sync; many of these right after ESW:READY would mean this firmware does not fill the header length (then X1 needs revisiting) |
 | `bbd_send_packet failed(AP2HUB_WRITE)` | the sensor ring to lhd was full or the request's waiter left (R9 S1) | that write request fails at once |
 | `big data descriptor truncated` / `big data type N not handled` | a malformed or unsupported big-data request from the hub | frame ends (truncated, counted as a packet error) / descriptor skipped |
 | `request of an ended hub session dropped (generation G, now H)` | a big-data task or the timestamp sync queued by the old hub ran in a later session (R7 audit) | refused; expected only around an lhd restart |
