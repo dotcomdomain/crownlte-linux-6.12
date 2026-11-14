@@ -967,7 +967,12 @@ static long ssp_batch_ioctl(struct file *file, unsigned int cmd,
 		}
 	}
 
-	if (ret < 0 || crownlte_loglimit(&ssp_enable_ll))
+	/*
+	 * r2 (Sol R1-S3): failure exactly as this function reports it below:
+	 * with a batch timeout, ret <= 0 (send_instruction() FAIL is 0) is
+	 * -EINVAL; without one it always returns 0 (ret stays 0, success).
+	 */
+	if ((batch.timeout && ret <= 0) || crownlte_loglimit(&ssp_enable_ll))
 		pr_info("[SSP] batch %d: delay %lld, timeout %lld, flag %d, ret %d\n",
 			sensor_type, dNewDelay, batch.timeout, batch.flag, ret);
 	else
