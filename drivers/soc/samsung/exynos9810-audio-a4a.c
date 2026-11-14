@@ -24,15 +24,17 @@
  *     cycle can only restore them), each read back: SAMPLE_RATE_1 48 kHz,
  *     FLL1 from MCLK1 26 MHz exactly as mainline/4.9 madera_fllhj_enable()
  *     computes it, lock wait, SYSCLK = FLL1 98.304 MHz on, Tone Generator 1
- *     on, HPOUT2L/R digital volume = the compile-time cap (muted), OUT2L/R
+ *     on, HPOUT2 DRE and EDRE off (only the OUT2 bits of 0x440/0x448, so
+ *     the analogue gain is fixed), HPOUT2L/R digital volume = the
+ *     compile-time cap (muted), OUT2L/R
  *     mixer input 1 = Tone Generator 1, OUT2L/R enable, unmute;
  *  5. 3 s tone, polling every 100 ms: HPOUT2 short-circuit flags, FLL1
  *     lock, SYSCLK_FAIL, output enables, volume registers; any fault ends
  *     the tone at once;
  *  6. teardown in the reverse order (mute, outputs off, mixer none, tone
  *     off, SYSCLK off, FLL1 off as madera_fllhj_disable()), then every
- *     saved register restored and read back, the A3 enable registers read
- *     clear again, CLKOUT0 restored;
+ *     saved register (DRE/EDRE included) restored and read back, the A3
+ *     enable registers read clear again, CLKOUT0 restored;
  *  7. runtime put: the codec suspends, LDO34 off verified (transport), the
  *     LDO34 "on" count must have grown by exactly one.
  *
@@ -192,36 +194,67 @@ static_assert((A4A_MCLK1_HZ >> A4A_FLL_REFDIV) <= 13000000);
 #define A4A_CLKOUT0_DISABLE	BIT(0)
 #define A4A_CLKOUT0_MASK	(A4A_CLKOUT0_SEL_MASK | A4A_CLKOUT0_DISABLE)
 
+/* ---- HPOUT2 DRE / EDRE ---------------------------------------------------- */
+
+/*
+ * Dynamic range enhancement moves gain between the digital and analogue
+ * stages of an output depending on the signal level. Bit maps from the
+ * 4.9 Cirrus tree (include/linux/mfd/madera/registers.h, cs47l92.c
+ * "HPOUT2 DRE Switch" / "HPOUT2 EDRE Switch"): DRE_ENABLE 0x440 DRE2L_ENA
+ * bit 2, DRE2R_ENA bit 3; EDRE_ENABLE 0x448 EDRE_OUT2R_THR1_ENA bit 2,
+ * EDRE_OUT2L_THR1_ENA bit 3. 4.9 cs47l92-tables.c lists both registers
+ * with default 0x003f (DRE/EDRE on for OUT1-3) and Lineage sets both
+ * HPOUT2 switches to 1. Mainline cs47l92 has no DRE controls. For the
+ * tone A4a clears exactly the two OUT2 bits in each register before the
+ * outputs are enabled (fixed analogue gain, so the -40 dB digital cap is
+ * the whole gain story) and restores them after the outputs are off.
+ */
+#define A4A_DRE_OUT2		(MADERA_DRE2L_ENA | MADERA_DRE2R_ENA)	/* 0x000c */
+#define A4A_EDRE_OUT2		(MADERA_EDRE_OUT2L_THR1_ENA | MADERA_EDRE_OUT2R_THR1_ENA)	/* 0x000c */
+
 /* ---- registers this test writes (saved, restored, verified) ------------- */
 
 enum {
 	S_SR1, S_FLL1, S_FLL2, S_FLL3, S_FLL4, S_FLL5, S_FLL6, S_FLLG, S_FLL10,
-	S_FLL11, S_FLLT1, S_SYSCLK, S_TONE, S_VOL2L, S_VOL2R, S_MIX2L, S_MIX2R,
-	S_OUTEN, S_NR
+	S_FLL11, S_FLLT1, S_SYSCLK, S_TONE, S_DRE, S_EDRE, S_VOL2L, S_VOL2R,
+	S_MIX2L, S_MIX2R, S_OUTEN, S_NR
 };
 
+/*
+ * The only codec registers a4a_update() writes, and in each the only bits
+ * a write may change (old ^ new); anything else is refused.
+ */
 static const struct {
 	unsigned int reg;
+	unsigned int bits;
 	const char *name;
 } a4a_saved_regs[S_NR] = {
-	[S_SR1]		= { MADERA_SAMPLE_RATE_1, "SAMPLE_RATE_1" },
-	[S_FLL1]	= { A4A_FLL_CTRL1, "FLL1_CTRL_1" },
-	[S_FLL2]	= { A4A_FLL_CTRL2, "FLL1_CTRL_2" },
-	[S_FLL3]	= { A4A_FLL_CTRL3, "FLL1_CTRL_3" },
-	[S_FLL4]	= { A4A_FLL_CTRL4, "FLL1_CTRL_4" },
-	[S_FLL5]	= { A4A_FLL_CTRL5, "FLL1_CTRL_5" },
-	[S_FLL6]	= { A4A_FLL_CTRL6, "FLL1_CTRL_6" },
-	[S_FLLG]	= { A4A_FLL_GAIN, "FLL1_GAIN" },
-	[S_FLL10]	= { A4A_FLL_CTRL10, "FLL1_CTRL_10" },
-	[S_FLL11]	= { A4A_FLL_CTRL11, "FLL1_CTRL_11" },
-	[S_FLLT1]	= { A4A_FLL_DTEST1, "FLL1_DTEST_1" },
-	[S_SYSCLK]	= { MADERA_SYSTEM_CLOCK_1, "SYSCLK_1" },
-	[S_TONE]	= { MADERA_TONE_GENERATOR_1, "TONE_GEN_1" },
-	[S_VOL2L]	= { MADERA_DAC_DIGITAL_VOLUME_2L, "DAC_VOL_2L" },
-	[S_VOL2R]	= { MADERA_DAC_DIGITAL_VOLUME_2R, "DAC_VOL_2R" },
-	[S_MIX2L]	= { MADERA_OUT2LMIX_INPUT_1_SOURCE, "OUT2LMIX_SRC1" },
-	[S_MIX2R]	= { MADERA_OUT2RMIX_INPUT_1_SOURCE, "OUT2RMIX_SRC1" },
-	[S_OUTEN]	= { MADERA_OUTPUT_ENABLES_1, "OUTPUT_EN_1" },
+	[S_SR1]		= { MADERA_SAMPLE_RATE_1, MADERA_SAMPLE_RATE_1_MASK, "SAMPLE_RATE_1" },
+	[S_FLL1]	= { A4A_FLL_CTRL1, CS47L92_FLL1_REFCLK_SRC_MASK | MADERA_FLL1_HOLD_MASK |
+			    MADERA_FLL1_ENA_MASK, "FLL1_CTRL_1" },
+	[S_FLL2]	= { A4A_FLL_CTRL2, MADERA_FLL1_CTRL_UPD_MASK | MADERA_FLL1_N_MASK,
+			    "FLL1_CTRL_2" },
+	[S_FLL3]	= { A4A_FLL_CTRL3, MADERA_FLL1_THETA_MASK, "FLL1_CTRL_3" },
+	[S_FLL4]	= { A4A_FLL_CTRL4, MADERA_FLL1_LAMBDA_MASK, "FLL1_CTRL_4" },
+	[S_FLL5]	= { A4A_FLL_CTRL5, MADERA_FLL1_FB_DIV_MASK, "FLL1_CTRL_5" },
+	[S_FLL6]	= { A4A_FLL_CTRL6, MADERA_FLL1_REFCLK_DIV_MASK, "FLL1_CTRL_6" },
+	[S_FLLG]	= { A4A_FLL_GAIN, 0xffff, "FLL1_GAIN" },
+	[S_FLL10]	= { A4A_FLL_CTRL10, MADERA_FLL1_HP_MASK | MADERA_FLL1_PHASEDET_ENA_MASK,
+			    "FLL1_CTRL_10" },
+	[S_FLL11]	= { A4A_FLL_CTRL11, MADERA_FLL1_LOCKDET_THR_MASK | MADERA_FLL1_LOCKDET_MASK,
+			    "FLL1_CTRL_11" },
+	[S_FLLT1]	= { A4A_FLL_DTEST1, A4A_FLL_DTEST1_MASK, "FLL1_DTEST_1" },
+	[S_SYSCLK]	= { MADERA_SYSTEM_CLOCK_1, A4A_SYSCLK_FIELDS | MADERA_SYSCLK_ENA, "SYSCLK_1" },
+	[S_TONE]	= { MADERA_TONE_GENERATOR_1, MADERA_TONE1_ENA, "TONE_GEN_1" },
+	[S_DRE]		= { MADERA_DRE_ENABLE, A4A_DRE_OUT2, "DRE_ENABLE" },
+	[S_EDRE]	= { MADERA_EDRE_ENABLE, A4A_EDRE_OUT2, "EDRE_ENABLE" },
+	[S_VOL2L]	= { MADERA_DAC_DIGITAL_VOLUME_2L, A4A_OUT2_MUTE | A4A_OUT2_VOL_MASK,
+			    "DAC_VOL_2L" },
+	[S_VOL2R]	= { MADERA_DAC_DIGITAL_VOLUME_2R, A4A_OUT_VU | A4A_OUT2_MUTE |
+			    A4A_OUT2_VOL_MASK, "DAC_VOL_2R" },
+	[S_MIX2L]	= { MADERA_OUT2LMIX_INPUT_1_SOURCE, A4A_MIX_SRC_MASK, "OUT2LMIX_SRC1" },
+	[S_MIX2R]	= { MADERA_OUT2RMIX_INPUT_1_SOURCE, A4A_MIX_SRC_MASK, "OUT2RMIX_SRC1" },
+	[S_OUTEN]	= { MADERA_OUTPUT_ENABLES_1, A4A_OUT2_ENA, "OUTPUT_EN_1" },
 };
 
 /* read-only preconditions besides the saved registers */
@@ -314,20 +347,43 @@ static bool a4a_vol_ok(unsigned int reg, unsigned int v)
 	return (v & A4A_OUT2_MUTE) || (v & A4A_OUT2_VOL_MASK) <= A4A_HP2_VOL_CAP;
 }
 
+/* bits a write to @reg may change, 0 = not an A4a register */
+static unsigned int a4a_allowed_bits(unsigned int reg)
+{
+	unsigned int i;
+
+	for (i = 0; i < S_NR; i++)
+		if (a4a_saved_regs[i].reg == reg)
+			return a4a_saved_regs[i].bits;
+	return 0;
+}
+
 /*
  * Read-modify-write of one codec register, read back under @check.
  * The only codec write path of this driver (the restore uses it too).
+ * Refuses a register outside a4a_saved_regs[], a change of any bit outside
+ * that register's allowed bits, and an unmuted HPOUT2 volume above the cap.
  */
 static int a4a_update(struct a4a_tone *t, unsigned int reg, unsigned int mask,
 		      unsigned int val, unsigned int check)
 {
-	unsigned int old, new, rb;
+	unsigned int old, new, rb, allowed = a4a_allowed_bits(reg);
 	int ret;
 
+	if (!allowed) {
+		pr_emerg(A4 "tone %d: REFUSED write to R%#06x: not an A4a register\n",
+			 t->idx + 1, reg);
+		return -EPERM;
+	}
 	ret = a4a_rd(t, reg, &old);
 	if (ret)
 		return ret;
 	new = (old & ~mask) | (val & mask);
+	if ((old ^ new) & ~allowed) {
+		pr_emerg(A4 "tone %d: REFUSED R%#06x %#06x -> %#06x: changes bits %#06x outside %#06x\n",
+			 t->idx + 1, reg, old, new, (old ^ new) & ~allowed, allowed);
+		return -EPERM;
+	}
 	if (!a4a_vol_ok(reg, new)) {
 		pr_emerg(A4 "tone %d: REFUSED R%#06x = %#06x: HPOUT2 above the -40 dB cap\n",
 			 t->idx + 1, reg, new);
@@ -465,6 +521,13 @@ static int a4a_pre(struct a4a_tone *t)
 	for (i = 0; i < S_NR; i++)
 		pr_info(A4 "tone %d before: R%#06x %-13s = %#06x\n", t->idx + 1,
 			a4a_saved_regs[i].reg, a4a_saved_regs[i].name, t->saved[i]);
+	pr_info(A4 "tone %d before: DRE_ENABLE 0x440 = %#06x (HPOUT2 DRE %s), EDRE_ENABLE 0x448 = %#06x (HPOUT2 EDRE %s); 4.9 default 0x003f\n",
+		t->idx + 1, t->saved[S_DRE],
+		!(t->saved[S_DRE] & A4A_DRE_OUT2) ? "off" :
+		(t->saved[S_DRE] & A4A_DRE_OUT2) == A4A_DRE_OUT2 ? "on" : "partly on",
+		t->saved[S_EDRE],
+		!(t->saved[S_EDRE] & A4A_EDRE_OUT2) ? "off" :
+		(t->saved[S_EDRE] & A4A_EDRE_OUT2) == A4A_EDRE_OUT2 ? "on" : "partly on");
 
 	if (t->saved[S_TONE] & (MADERA_TONE1_ENA | MADERA_TONE2_ENA) ||
 	    t->saved[S_SYSCLK] & MADERA_SYSCLK_ENA ||
@@ -498,7 +561,8 @@ static int a4a_wait_lock(struct a4a_tone *t, bool locked)
 		if (a4a_rd(t, MADERA_IRQ1_RAW_STATUS_2, &v))
 			return -EIO;
 		if (!!(v & MADERA_FLL1_LOCK_STS1) == locked) {
-			t->lock_us = ktime_us_delta(ktime_get(), start);
+			if (locked)	/* lock time only; the unlock wait is not reported */
+				t->lock_us = ktime_us_delta(ktime_get(), start);
 			return 0;
 		}
 		if (ktime_after(ktime_get(), end))
@@ -606,6 +670,13 @@ static int a4a_start(struct a4a_tone *t)
 
 	/* Tone Generator 1 (1 kHz) */
 	UPD(MADERA_TONE_GENERATOR_1, MADERA_TONE1_ENA, MADERA_TONE1_ENA, MADERA_TONE1_ENA);
+
+	/*
+	 * HPOUT2 DRE and EDRE off (only the OUT2 bits), outputs still off:
+	 * fixed analogue gain for the tone
+	 */
+	UPD(MADERA_DRE_ENABLE, A4A_DRE_OUT2, 0, A4A_DRE_OUT2);
+	UPD(MADERA_EDRE_ENABLE, A4A_EDRE_OUT2, 0, A4A_EDRE_OUT2);
 
 	/* HPOUT2 volume = cap, muted (left first, VU on the right latches both) */
 	UPD(MADERA_DAC_DIGITAL_VOLUME_2L, A4A_OUT2_MUTE | A4A_OUT2_VOL_MASK,
