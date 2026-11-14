@@ -14,6 +14,8 @@
  *    firmware-chosen voltage), see mali_exynos9810_dvfs.c.
  *  - the kbase core hooks of mali_exynos_kbase_entrypoint.h and the Samsung
  *    private ioctls (mali_exynos9810_entrypoint.c).
+ *  - system suspend/resume (gpu-pm-1): kbase's own .suspend/.resume plus the
+ *    power_suspend callback, see mali_exynos9810_pm.c.
  *
  * Fail-safe: probe stops before /dev/mali0 is registered (and before kbase
  * touches a GPU register) unless the PMU reports the domain on, the CMU_G3D
@@ -58,24 +60,6 @@ u32 xg_cmu_mux(struct exynos9810_gpu *g)
 {
 	return readl_relaxed(g->cmu + XG_CMU_G3D_MUX_USER);
 }
-
-/*
- * System suspend is vetoed while the GPU is bound: the 4.9 sleep path
- * powered the domain off and on through cal_pd_control (PMIC + DTZPC SMC),
- * which stage 1 does not do, and kbase would touch GPU registers on resume.
- */
-static int xg_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
-{
-	if (action == PM_SUSPEND_PREPARE || action == PM_HIBERNATION_PREPARE) {
-		pr_warn_ratelimited(XG_PFX "system suspend refused: G3D domain sleep handling not ported (stage 1)\n");
-		return NOTIFY_BAD;
-	}
-	return NOTIFY_DONE;
-}
-
-static struct notifier_block xg_pm_nb = {
-	.notifier_call = xg_pm_notify,
-};
 
 static int xg_check_gpu_id(struct exynos9810_gpu *g)
 {
@@ -207,7 +191,8 @@ static int xg_platform_late_init(struct kbase_device *kbdev)
 		return ret;
 	if (xg_sysfs_init(g))
 		dev_warn(g->dev, XG_PFX "/sys/kernel/gpu not created\n");
-	ret = register_pm_notifier(&xg_pm_nb);
+	/* gpu-pm-1: replaces the stage-1 suspend veto (NOTIFY_BAD) */
+	ret = xg_pm_init(g);
 	if (ret) {
 		xg_sysfs_term(g);
 		xg_dvfs_term(g);
@@ -224,7 +209,7 @@ static void xg_platform_late_term(struct kbase_device *kbdev)
 	if (!g)
 		return;
 	xg_selftest_cancel(g);
-	unregister_pm_notifier(&xg_pm_nb);
+	xg_pm_term(g);
 	xg_sysfs_term(g);
 	xg_dvfs_term(g);
 }
@@ -246,20 +231,20 @@ struct kbase_platform_funcs_conf exynos9810_gpu_platform_funcs = {
 static int xg_power_on(struct kbase_device *kbdev)
 {
 	struct exynos9810_gpu *g = kbdev->platform_context;
-	bool lost = false;
-	u32 cfg, st;
+	int lost = 0;
 
 	if (!g)
 		return 0;
 	g->nr_power_on++;
 	if (g->pd_mode != XG_PD_OFF)
-		lost = xg_pd_power_on(g);
+		lost = xg_pd_power_on(g) > 0;	/* < 0: fenced below */
 	else
 		xg_dvfs_power_on(g);
-	if (!xg_pd_is_on(g, &cfg, &st))
-		dev_err_ratelimited(g->dev, XG_PFX "G3D power domain off at GPU power-on (PMU cfg %#x status %#x)\n",
-				    cfg, st);
-	return lost ? 1 : 0;
+	/* gpu-pm-1: resume bookkeeping and the register fence */
+	if (xg_pm_power_on_done(g))
+		lost = 1;
+	/* no reset attempt against a fenced GPU (it would only time out) */
+	return g->fenced ? 0 : lost;
 }
 
 static void xg_power_off(struct kbase_device *kbdev)
@@ -273,7 +258,12 @@ static void xg_power_off(struct kbase_device *kbdev)
 	xg_pd_power_off(g);
 }
 
+/*
+ * 4.9 had power_suspend_callback (gpu_power_suspend) and no
+ * power_resume_callback: resume powers on through power_on_callback.
+ */
 struct kbase_pm_callback_conf exynos9810_gpu_pm_callbacks = {
 	.power_on_callback = xg_power_on,
 	.power_off_callback = xg_power_off,
+	.power_suspend_callback = xg_power_suspend,
 };

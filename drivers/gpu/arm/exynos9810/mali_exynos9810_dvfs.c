@@ -210,7 +210,8 @@ static void xg_governor(struct exynos9810_gpu *g, unsigned int util)
 
 static void xg_kick(struct exynos9810_gpu *g)
 {
-	if (g->wq)
+	/* gpu-pm-1: no DVFS work between system suspend and the next power-on */
+	if (g->wq && !READ_ONCE(g->sys_suspended))
 		queue_work(g->wq, &g->set_work);
 }
 
@@ -421,7 +422,8 @@ static void xg_set_work_fn(struct work_struct *work)
 	spin_lock_irqsave(&g->lock, flags);
 	target = xg_clamp_step(g, g->step);
 	g->step = target;
-	hold = g->hold;
+	/* gpu-pm-1: a kick that raced the suspend does nothing */
+	hold = g->hold || g->sys_suspended;
 	spin_unlock_irqrestore(&g->lock, flags);
 	if (!hold && target != g->cur_step)
 		xg_apply_locked(g, target, NULL);
@@ -475,6 +477,71 @@ void xg_dvfs_power_off(struct exynos9810_gpu *g)
 	spin_unlock_irqrestore(&g->lock, flags);
 	if (g->wq && g->dvfs_enabled)
 		mod_delayed_work(g->wq, &g->idle_work, msecs_to_jiffies(XG_IDLE_DROP_MS));
+}
+
+/*
+ * gpu-pm-1: system suspend, from the kbase power_suspend callback (kbase
+ * suspended, GPU powered off, process context), before the G3D domain is
+ * switched off. 4.9 gpex_pm_suspend() + gpex_pm_runtime_off_prepare():
+ * DVFS timer stopped (gpex_dvfs_stop()), the GPU's MIF QoS dropped to 0
+ * (gpex_qos_set_from_clock(0)). Here likewise: the metrics timer parked
+ * (kbase_device_suspend() stops it as well; parking makes the next power-on
+ * restart it for a full period, eff-1 R2), no DVFS work until the next
+ * power-on (xg_kick()/xg_set_work_fn() check sys_suspended), the runtime
+ * idle drop to the lowest allowed level done now while the domain is on,
+ * and the MIF floor request 0.
+ */
+void xg_dvfs_suspend(struct exynos9810_gpu *g)
+{
+	unsigned int lo, hi, target = UINT_MAX;
+	unsigned long flags;
+
+	spin_lock_irqsave(&g->lock, flags);
+	g->sys_suspended = true;
+	if (!g->metrics_parked && xg_metrics_managed(g->kbdev)) {
+		g->metrics_parked = true;
+		kbase_pm_metrics_stop(g->kbdev);
+	}
+	g->last_util = 0;
+	if (g->dvfs_enabled && !g->hold) {
+		xg_window(g, &lo, &hi);
+		g->step = hi;
+		g->down_req = g->levels[hi].staycount;
+		g->delay_count = 0;
+		target = hi;
+	}
+	spin_unlock_irqrestore(&g->lock, flags);
+	if (g->wq) {
+		cancel_delayed_work_sync(&g->idle_work);
+		cancel_work_sync(&g->set_work);
+	}
+	mutex_lock(&g->set_lock);
+	if (target < g->nr_levels && target != g->cur_step &&
+	    xg_pd_is_on(g, NULL, NULL))
+		xg_apply_locked(g, target, NULL);
+	xg_mif_set(g, 0);
+	mutex_unlock(&g->set_lock);
+}
+
+/* gpu-pm-1: first power-on after a system suspend (caller cleared the flag) */
+void xg_dvfs_resume(struct exynos9810_gpu *g)
+{
+	mutex_lock(&g->set_lock);
+	xg_mif_set(g, g->cur_step < g->nr_levels ?
+		   g->levels[g->cur_step].mif_khz : 0);
+	mutex_unlock(&g->set_lock);
+	xg_kick(g);
+}
+
+bool xg_dvfs_metrics_parked(struct exynos9810_gpu *g)
+{
+	unsigned long flags;
+	bool parked;
+
+	spin_lock_irqsave(&g->lock, flags);
+	parked = g->metrics_parked;
+	spin_unlock_irqrestore(&g->lock, flags);
+	return parked;
 }
 
 void xg_dvfs_hold(struct exynos9810_gpu *g, bool hold)
@@ -762,6 +829,7 @@ static struct attribute *xg_attrs[] = {
 	&xg_attr_gpu_busy.attr,
 	&xg_attr_gpu_model.attr,
 	&xg_attr_gpu_dvfs_debug.attr,
+	&xg_attr_gpu_pm.attr,		/* gpu-pm-1, mali_exynos9810_pm.c */
 	NULL,
 };
 
