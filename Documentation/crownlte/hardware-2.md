@@ -26,10 +26,21 @@ factory tests). Consumers on Lineage: `vendor.lineage.touch-service.samsung` (wr
 `prox_power_off` do not exist in the 4.9 y771 driver either: the HALs get "not supported" on
 both kernels.
 
+**Opt-in (r1):** everything in this section exists only with `samsung,hw2-touch-cmd` on the
+touchscreen node (`exynos9810-crownlte-hw2-touch.dtsi`, in the hw2 trial and daily DTBs).
+Without it the driver is exactly hw1: no `tsp` device, the new opcodes are refused by the write
+allow-list, the S Pen hook is a no-op, and an IC reset re-sends SENSE_ON + touch functions only.
+
 Ported (device `/sys/devices/virtual/sec/tsp`, as the vendor genfs labels):
 - `cmd` (write `name,p1,p2,...`, decimal params, up to 8), `cmd_status`
-  (WAITING/RUNNING/OK/FAIL/NOT_APPLICABLE), `cmd_result` (`<command as written>:<result>`;
-  reading it returns the state to WAITING, as 4.9), `cmd_list` (one name per line).
+  (WAITING/RUNNING/OK/FAIL/NOT_APPLICABLE), `cmd_result` (`<command as written>:<result>`),
+  `cmd_list` (one name per line). r1: the 4.9 `USE_SEC_CMD_QUEUE` engine, separate from the
+  hardware mode lock: one command runs at a time; a command written meanwhile is queued (up
+  to 10, `-EBUSY` returned as 4.9; a full queue is reset with `-ENOSPC`); the mode commands
+  and `not_support_cmd` release at once (4.9 `sec_cmd_set_cmd_exit()`), the info commands,
+  `fw_update` and `run_force_calibration` stay running until `cmd_result` is read; reading
+  `cmd_result` sets WAITING and starts the next queued command. A malformed parameter fails
+  the command (`NG`) before anything is dispatched (4.9 returns before the dispatch).
 - Listed commands: `get_chip_vendor` (SEC), `get_chip_name`, `get_fw_ver_ic` (`SE00xxyy`; 4.9
   put the panel revision in the first byte, not known here), `get_x_num`, `get_y_num`,
   `glove_mode`, `clear_cover_mode`, `dead_zone_enable`, `set_wirelesscharger_mode`,
@@ -53,7 +64,7 @@ by exactly these):
 | 0x30 SET_TOUCHFUNCTION (2 bytes) | glove_mode, clear_cover_mode, IC reset | default bits + glove bit 3 + cover bit 2 |
 | 0x38 SET_COVERTYPE | clear_cover_mode 2/3, IC reset with a cover set | cover type (4.9 list; charger/nothing/unknown -> 0) |
 | 0x32 SET_CHARGER_MODE | set_wirelesscharger_mode, IC reset when not "no charger" | bit0 no charger, bit2 wireless, bit3 battery pack |
-| 0xE5 EDGE_DEADZONE | dead_zone_enable | 0/1 |
+| 0xE5 EDGE_DEADZONE | dead_zone_enable, IC reset once it was requested (also 0; r1, not in 4.9 reinit) | 0/1 |
 | 0xEF SET_BRUSH_MODE | brush_enable, IC reset when on | 0/1 |
 | 0xED SET_TOUCHABLE_AREA | set_touchable_area, IC reset when on | 0/1 |
 | 0xF3 SET_SPENMODE | S Pen hook, IC reset when not global | 0/1/2 |
@@ -132,6 +143,24 @@ the same FIFO). No MTP/OTP/flash/gamma/power write (**G-PANEL-NVM** refused, not
 
 DT opt-in `samsung,mdnie-at-ms = <10000>` on `panel_drv@001` (`hw2-display.dtsi`). Self-test:
 `hw2 selftest: display PASS mdnie applied (...)` after the first apply.
+
+## 3b. r1 (Sol R1 on c3c1ac5b6)
+
+| Item | Fix | Where |
+|---|---|---|
+| R1-S1 blocker | Touch hw2 behind `samsung,hw2-touch-cmd`: sysfs, hook publication, expanded reset restore and the new opcodes only with it; hw1 DTBs unchanged (byte-identical) and their behaviour is the hw1 one | `sec_ts_y771.c`: allow-list :267, reset :479, opt-in :1613; `exynos9810-crownlte-hw2-touch.dtsi` |
+| R1-S2 should | dead-zone requested -> restored after an IC reset, also 0 | `sec_ts_y771.c` :1067 |
+| R1-S3 should | 4.9 sec_cmd queue/busy/exit semantics on `cmd_lock`, separate from `mode_lock` | `sec_ts_y771.c` `sec_ts_cmd_exit()` :1341, `sec_ts_cmd_run_next()` :1358, `cmd_store()` :1425 |
+| R1-S4 nit | malformed parameter -> FAIL/`NG` before dispatch, no state change or write | `sec_ts_y771.c` :1388 |
+| R1-S5 nit | managed cleanup (registered after the IRQ): remove `tsp` (kernfs drains callbacks), unpublish the hook, stop mode writes, drain both works, before the IRQ and the state are freed; also from `.shutdown` | `sec_ts_y771.c` `sec_ts_hw2_stop()` :1522, :1564 |
+| R1-S6 nit | `IS_REACHABLE` in the hook header; W9018 `depends on TOUCHSCREEN_SEC_TS_Y771 \|\| !TOUCHSCREEN_SEC_TS_Y771` (never built in with a modular touch driver) | `include/linux/crownlte_touch_pen.h`, `drivers/input/tablet/Kconfig` |
+| R1-S7 nit | every attempted level key counts as possibly on; key-off is retried (3x) inside the same window; a key left on blocks every mDNIe write (only key-off is sent at the next window, after the RDDPM check); after 5 windows mDNIe stops (`failed`, `pr_crit`) until the next panel reset/sleep cycle (`DPU_MDNIE_EV_PANEL_RESET`) | `panel_mdnie.c` `md_keys_off()` :588, `md_read_info()` :614, `md_send()` :643, work :767, :841, event :924 |
+| R1-S8 nit | RDDPM (normal display) checked before any keyed sequence, global-parameter write or info read | `panel_mdnie.c` :756 |
+
+r1 build: config unchanged; W=1 0/0 on `sec_ts_y771.c`, `crownlte_w9018.c`, `panel_mdnie.c`;
+Image 0 warnings, 7d06de67; guard pass; DTBs trial hw2 5e5cd3f4, daily hw2 ac7ef6c2 (both with
+the touch opt-in); hw1 trial/daily byte-identical (93157c30 / c68265a1, no opt-in). Pack
+`rom-ram/pack-romram-hw2-r1`, PC `trial-romram-20261104\hw2-r1\`.
 
 ## 4. Build
 
