@@ -15,5 +15,6 @@ b = s.index("#endif\n", s.index("#else", a)) + len("#endif\n")
 open(sys.argv[2], "w").write(s[:a] + s[b:])
 PY
 cp tools/testing/crownlte/shub-tlf-test.c "$t/"
-gcc -D__KERNEL__ -w -fsanitize=address,undefined -g -I"$t" -o "$t/t" "$t/shub-tlf-test.c"
+gcc -D__KERNEL__ -w -fsanitize=address,undefined -g -I"$t" -Idrivers/sensorhub/brcm \
+	-o "$t/t" "$t/shub-tlf-test.c"
 ASAN_OPTIONS=detect_leaks=0 "$t/t"

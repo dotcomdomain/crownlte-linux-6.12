@@ -40,6 +40,7 @@ int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 	return dlw_ret;
 }
 struct bbd_tl_filter;
+#include "crownlte_shub_session.h"
 
 #include "bbd_rpc_lh_test.c"
 
@@ -330,6 +331,70 @@ int main(void)
 		k = bbd_blob_follow(blob, sizeof(blob), &cur, &hdr, pkt, PKT(0, 100, 36));
 		check("R3#3 header 0 tail to the end", k, cur, 0, 136);
 #undef PKT
+	}
+	{
+		/*
+		 * Sol R4: hub sessions (crownlte_shub_session.h). lhd A opens three
+		 * hub files; its vfork/exec child C inherits them; A dies; init's
+		 * replacement lhd B must get a fresh session, the stale files must
+		 * stay refused and their release must not touch B's session.
+		 */
+		static char a, ma, c, mc, b, mb;	/* thread groups and mms */
+		struct shub_sess sa = { .id = 1, .owner = &a, .mm = &ma };
+		struct shub_sess sb = { .id = 2, .owner = &b, .mm = &mb };
+		struct shub_sess *cur = NULL, *old;
+		bool ended = false, live;
+		int bad = 0, step = 0;
+
+#define T(cond) do { step++; if (!(cond)) { printf("FAIL R4 session step %d: %s\n", step, #cond); bad++; } } while (0)
+		T(shub_sess_decide(cur, &a, &ma, false) == SHUB_SESS_NEW);
+		cur = &sa;
+		sa.files = 1;
+		T(shub_sess_decide(cur, &a, &ma, false) == SHUB_SESS_JOIN);
+		sa.files++;
+		T(shub_sess_decide(cur, &a, &ma, false) == SHUB_SESS_JOIN);
+		sa.files++;					/* bbd_control, ttyBCM, bbd_sensor */
+		T(shub_sess_io_ok(cur, &sa, &a, &ma));		/* A's own I/O */
+		T(!shub_sess_io_ok(cur, &sa, &c, &mc));		/* child C with A's fd */
+		T(!shub_sess_io_ok(cur, &sa, &a, &mc));		/* A after exec */
+		/* B while A lives: refused, nothing changes */
+		T(shub_sess_decide(cur, &b, &mb, false) == SHUB_SESS_BUSY_OTHER);
+		T(shub_sess_decide(cur, &a, &mb, false) == SHUB_SESS_BUSY_EARLIER);
+		T(cur == &sa && sa.files == 3 && !sa.retired);
+		/* A dies (C still holds the three files): B retires A's session */
+		T(shub_sess_decide(cur, &b, &mb, true) == SHUB_SESS_RETIRE_NEW);
+		old = shub_sess_retire(&cur);
+		T(old == &sa && sa.retired && !cur);
+		cur = &sb;
+		sb.files = 1;
+		T(shub_sess_decide(cur, &b, &mb, false) == SHUB_SESS_JOIN);
+		sb.files++;
+		/* stale files: refused for anyone, also B */
+		T(!shub_sess_io_ok(cur, &sa, &c, &mc));
+		T(!shub_sess_io_ok(cur, &sa, &b, &mb));
+		T(!shub_sess_live(cur, &sa));
+		T(shub_sess_io_ok(cur, &sb, &b, &mb));
+		T(shub_sess_io_ok(cur, NULL, &b, &mb));		/* /sys/bbd store by B */
+		T(!shub_sess_io_ok(cur, NULL, &c, &mc));	/* ... by C */
+		/* C closes the stale files: no tear-down, B untouched */
+		live = shub_sess_close(&cur, &sa, &ended);
+		T(!live && !ended && cur == &sb && sb.files == 2);
+		live = shub_sess_close(&cur, &sa, &ended);
+		live |= shub_sess_close(&cur, &sa, &ended);
+		T(!live && !ended && cur == &sb && sb.files == 2 && sa.files == 0);
+		/* B closes its files: tear-down each time, session ends on the last */
+		live = shub_sess_close(&cur, &sb, &ended);
+		T(live && !ended && cur == &sb);
+		live = shub_sess_close(&cur, &sb, &ended);
+		T(live && ended && !cur);
+		/* a late release of an ended session's file is stale */
+		sb.files = 1;
+		live = shub_sess_close(&cur, &sb, &ended);
+		T(!live && !ended && !cur);
+		T(shub_sess_decide(cur, &b, &mb, false) == SHUB_SESS_NEW);
+#undef T
+		printf("%s R4 session lifecycle: %d steps, %d failed\n", bad ? "FAIL" : "PASS", step, bad);
+		fails += bad != 0;
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
