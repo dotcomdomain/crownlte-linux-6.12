@@ -184,8 +184,8 @@ daily ac7ef6c2; hw1 93157c30 / c68265a1 byte-identical). Pack `rom-ram/pack-romr
 | R3-S2 nit | queue overflow drops the queued entries only; the active command keeps its ownership until its own completion or result read releases it | `sec_ts_y771.c` :1473 |
 
 **Corrected in r4:** brightness control and panel power-off on screen off are **not** in this
-tree. The backlight device is read-only (`panel_ro.c`: every `update_status`, including 0,
-returns -EPERM; int6+ design), the only brightness ever sent is the one-shot boot sequence
+tree. The backlight device is read-only (`panel_ro.c`: every brightness change, including
+setting 0, returns -EPERM; writing the current value returns 0; int6+ design), the only brightness ever sent is the one-shot boot sequence
 (`pb_target`, the 4.9 44700 row), and `FB_BLANK` is accepted and ignored (the panel is not
 powered off). Both are being added by the display track (`crownlte-sleep-2`). Degraded mode
 therefore keeps the existing command paths running but does not make screen-off work; its log
