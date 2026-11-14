@@ -437,3 +437,20 @@ Eleven items, all fixed on top of `9c087e990`. Line numbers are at `aec16c54b`.
   Liveness is checked once failures stop. Result: 2090539 checks, 0 failures; 40 runs per level
   with about 63000 screen on/off, 11856 unwinds and 108 refused first offs.
 - `e9810-sleep-test.sh`: 125/0. `panel-brt-test.sh`: 198/0.
+
+**r1 build and artifacts (packed at `32ca92ec5`):**
+- Full Image builds with 0 warnings outside vendor `bcmdhd_101_16`.
+- W=1 is clean on `dpu_9810/`, `sec_ts_y771.o`, `exynos9810-sleep.o`, `exynos-iommu.o` and the two
+  touched clock files.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep2/ko-r1`) | `5b579114f7c2284728d01da3b6d487f97ad8afe079bd7e4e4d2749c716527947` |
+| config | `dcceff37...` (unchanged) |
+| DTBs | unchanged: trial `c51b0466...`, daily `e37225cb...` |
+| gekko `rom-ram/pack-romram-sleep2-r1/recovery.img` | `1841faac746403315049b74f372bae32887eaaa4bfa9afd32b5618a82158f95f` |
+| `manifest.json` | `83332c43b1b0e5e7598cfb34e916b7ef757fe64a98b00eda0c2c8e04cc3c0da5` |
+
+Packer: `/mnt/ssd/sleep2/pack-sleep2-r1.sh`. Copy with `SHA256SUMS` and `PROVENANCE.txt`:
+`C:\Users\Patrick\tools\trial-romram-20261104\sleep2-r1\`. The sleep2 (r0) `recovery.img`
+was deleted after r1 verified.
