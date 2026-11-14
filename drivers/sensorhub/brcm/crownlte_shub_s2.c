@@ -141,6 +141,8 @@ static DEFINE_MUTEX(s2_power_lock);
 static bool s2_power_dt;	/* DT samsung,acpm-shub-power */
 static bool s2_power_claimed;	/* GPS_PWR_EN claimant held */
 static int s2_power_state;	/* last successful mcu_power value */
+/* Sol R10-S2: an RX link reset is owed (shub_power_link_step()); s2_power_lock */
+static bool s2_link_reset_owed = true;
 static struct device *s2_sec_dev;
 
 static int s2_l37_read(u8 *v)
@@ -159,8 +161,8 @@ static int s2_l37_set(bool on)
 int crownlte_shub_s2_mcu_power_set(bool on)
 {
 	u8 l37 = 0, l37_before = 0;
-	int ret, pwr;
-	bool was_on, restarted;
+	int ret, pwr, pre_rd, post_rd;
+	bool restarted;
 
 	mutex_lock(&s2_power_lock);
 	if (!s2_power_dt || exynos_acpm_mfd_shub_rail_policy() != 1 ||
@@ -171,11 +173,10 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 		return -EPERM;
 	}
 	/*
-	 * Sol R9-S3: was the hub powered before this write? Read back from the
-	 * PMIC; the last successful value if the read fails.
+	 * Sol R9-S3 / R10-S2: was the hub verifiably powered before this
+	 * write? A failed read means unknown (never the cached state).
 	 */
-	was_on = s2_l37_read(&l37_before) ? s2_power_state == 1 :
-		 (l37_before & ACPM_MFD_SHUB_RAIL_MASK) == ACPM_MFD_SHUB_L37_ON;
+	pre_rd = s2_l37_read(&l37_before);
 	if (!on) {
 		/* nSTANDBY low before the rail goes (no back-powering) */
 		crownlte_gps_pwr_en_user_gate(S2_OWNER, false);
@@ -186,9 +187,12 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 		crownlte_gps_pwr_en_user_gate(S2_OWNER, true);
 	if (!ret)
 		s2_power_state = on;
-	s2_l37_read(&l37);
+	post_rd = s2_l37_read(&l37);
 	pwr = crownlte_gps_pwr_en_get();
-	restarted = !ret && on && !was_on;
+	/* Sol R10-S2: reset only after an on that reads back on, if owed */
+	restarted = shub_power_link_step(&s2_link_reset_owed, on, !pre_rd,
+		(l37_before & ACPM_MFD_SHUB_RAIL_MASK) == ACPM_MFD_SHUB_L37_ON,
+		!post_rd, (l37 & ACPM_MFD_SHUB_RAIL_MASK) == ACPM_MFD_SHUB_L37_ON);
 	mutex_unlock(&s2_power_lock);
 
 	/* 4.9 set_mcu_power: msleep(20) after every switch */
@@ -197,11 +201,12 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 		on, s2_power_state, l37, pwr, ret);
 	/*
 	 * Sol R8 S3: a powered-on hub starts its transport from scratch. Sol
-	 * R9-S3: only on a real off -> on transition; an idempotent "1" while
-	 * the hub runs keeps its reliable history.
+	 * R9-S3/R10-S2: only when owed (an off attempt, an on from a state not
+	 * verified on, an unknown state) and the rail reads back on; an
+	 * idempotent "1" while the hub verifiably runs keeps its history.
 	 */
 	if (restarted)
-		bbd_hub_restarted("LDO37 off -> on");
+		bbd_hub_restarted("LDO37 on after off/unknown");
 	return ret;
 }
 

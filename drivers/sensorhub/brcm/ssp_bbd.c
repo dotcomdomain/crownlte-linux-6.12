@@ -987,6 +987,13 @@ static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size
 							   ssp_pkt.opts, len, ssp_pkt_unmatched);
 				}
 				if (!msg) {
+					/*
+					 * Sol R10-S1: always back to "4 fresh header bytes"
+					 * first (the mismatch path still had required == 0
+					 * and would reprocess this header); a payload, if
+					 * any, is then skipped in discard mode
+					 */
+					reset_ssp_pkt();
 					if (len) {
 						ssp_pkt.state = WAITFOR_PKT_COMPLETE;
 						ssp_pkt.type = AP2HUB_READ;

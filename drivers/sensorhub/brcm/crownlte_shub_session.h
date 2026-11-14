@@ -124,4 +124,35 @@ static inline struct shub_sess *shub_sess_retire(struct shub_sess **cur)
 	return s;
 }
 
+/*
+ * Sol R10-S2: "RX link reset owed" across mcu_power writes. A missed link
+ * reset after a real chip restart breaks the sensors (the new reliable
+ * sequence is rejected); a spurious one at worst admits one duplicate
+ * retransmission, so an unknown state errs toward resetting.
+ *   owed: sticky, under s2_power_lock (true at boot)
+ *   on: the requested state; pre_ok/pre_on: LDO37 read before the write
+ *   (pre_on valid only if pre_ok); post_ok/post_on: read after the write.
+ * The flag is set by every off attempt (any outcome), by an on attempt that
+ * does not start from a verified on, and by a failed preliminary read; it
+ * is cleared only by the link reset this returns true for, which happens
+ * only after an on that reads back on.
+ */
+static inline bool shub_power_link_step(bool *owed, bool on, bool pre_ok,
+					bool pre_on, bool post_ok, bool post_on)
+{
+	if (!pre_ok)
+		*owed = true;
+	if (!on) {
+		*owed = true;
+		return false;
+	}
+	if (!(pre_ok && pre_on))
+		*owed = true;
+	if (post_ok && post_on && *owed) {
+		*owed = false;
+		return true;
+	}
+	return false;
+}
+
 #endif /* __CROWNLTE_SHUB_SESSION_H */

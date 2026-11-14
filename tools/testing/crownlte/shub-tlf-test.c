@@ -992,6 +992,69 @@ int main(void)
 		       ok ? "PASS" : "FAIL", r7.paths, r7.leak, r7.dfree, r7.uaf, r7.fsucc);
 		fails += !ok;
 	}
+	{
+		/*
+		 * Sol R10-S2: shub_power_link_step() over every sequence of up to 3
+		 * mcu_power writes (on/off x pre-read ok/fails x pre on/off x
+		 * post-read ok/fails x post on/off). "need": a chip restart may have
+		 * happened since the last link reset (an off attempt, or an on not
+		 * starting from a verified on, or an unknown state). Checked: a
+		 * reset only after a read-back on; never missed when needed and
+		 * the rail reads back on; never on an idempotent verified on when
+		 * nothing is needed. The R9 rule (cached state when the read
+		 * fails, reset only if the write succeeded) must miss some.
+		 */
+		long seqs = 0, bad = 0, r9_miss = 0;
+		int n, k, code[3];
+
+		for (n = 1; n <= 3; n++) {
+			int total = 1;
+
+			for (k = 0; k < n; k++)
+				total *= 32;
+			for (k = 0; k < total; k++) {
+				bool owed = true, need = true, cached_on = false, r9_owe = true;
+				int i, c = k;
+
+				for (i = 0; i < n; i++) {
+					code[i] = c % 32;
+					c /= 32;
+				}
+				seqs++;
+				for (i = 0; i < n; i++) {
+					bool on = code[i] & 1, pre_ok = code[i] & 2, pre_on = code[i] & 4;
+					bool post_ok = code[i] & 8, post_on = code[i] & 16;
+					bool was_on9, rs, rs9;
+
+					if (!pre_ok || !on || !pre_on)
+						need = true;		/* restart possible */
+					rs = shub_power_link_step(&owed, on, pre_ok, pre_on, post_ok, post_on);
+					if (rs && !(on && post_ok && post_on))
+						bad++;			/* reset without a read-back on */
+					if (need && on && post_ok && post_on && !rs)
+						bad++;			/* missed */
+					if (!need && on && pre_ok && pre_on && rs)
+						bad++;			/* spurious on idempotent on */
+					if (rs)
+						need = false;
+					/* R9: write "succeeded" = post read ok and matches */
+					was_on9 = pre_ok ? pre_on : cached_on;
+					rs9 = on && post_ok && post_on && !was_on9;
+					if (post_ok)
+						cached_on = post_on;
+					if (!on || !pre_ok || !pre_on)
+						r9_owe = true;
+					if (r9_owe && on && post_ok && post_on && !rs9)
+						r9_miss++;
+					if (rs9 || (on && post_ok && post_on))
+						r9_owe = false;
+				}
+			}
+		}
+		printf("%s R10 S2 link-reset-owed: %ld power-write sequences, %ld failed; R9 rule misses %ld (must be > 0)\n",
+		       !bad && r9_miss ? "PASS" : "FAIL", seqs, bad, r9_miss);
+		fails += bad || !r9_miss;
+	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
 }
