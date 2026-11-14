@@ -349,6 +349,17 @@ static void a2_bound_fn(struct work_struct *w)
 {
 	struct exynos9810_a2_bound *b =
 		container_of(to_delayed_work(w), struct exynos9810_a2_bound, work);
+	/*
+	 * r3 (Sol R2-S1): copy the slot before the cmpxchg and never touch it
+	 * after: end() waits for this work (cancel_delayed_work_sync()) on both
+	 * outcomes, so the slot (devm memory of a failing SysMMU probe) outlives
+	 * every access here. Nothing below blocks: the watchdog stop takes a
+	 * spinlock, the restart runs from its own static unbound work, which
+	 * end() does not wait for.
+	 */
+	const char *what = b->what;
+	unsigned int ms = b->ms;
+	int cpu = b->cpu;
 	int ret;
 
 	/* completed meanwhile: end() owns the slot, nothing to do */
@@ -356,7 +367,7 @@ static void a2_bound_fn(struct work_struct *w)
 			   EXYNOS9810_A2_BOUND_FIRED) != EXYNOS9810_A2_BOUND_ARMED)
 		return;
 	pr_emerg(A2 "bounded pd-aud access \"%s\" on CPU%d not finished after %u ms: ending this boot via the watchdog\n",
-		 b->what, b->cpu, b->ms);
+		 what, cpu, ms);
 	ret = s3c2410wdt_crownlte_stop_petting(a2_bound_why);
 	if (ret >= 0)
 		return;
@@ -381,6 +392,9 @@ void exynos9810_abox_a2_bound_begin(struct exynos9810_a2_bound *b, const char *w
 		INIT_DELAYED_WORK(&b->work, a2_bound_fn);
 		b->init = true;
 	}
+	/* r3: a slot whose timeout fired is never re-armed (the boot is ending) */
+	if (atomic_read(&b->state) == EXYNOS9810_A2_BOUND_FIRED)
+		return;
 	b->what = what;
 	b->ms = ms;
 	b->active = true;
@@ -411,9 +425,16 @@ void exynos9810_abox_a2_bound_end(struct exynos9810_a2_bound *b)
 	migrate_enable();
 	if (atomic_cmpxchg(&b->state, EXYNOS9810_A2_BOUND_ARMED,
 			   EXYNOS9810_A2_BOUND_DONE) != EXYNOS9810_A2_BOUND_ARMED) {
+		/*
+		 * r3 (Sol R2-S1): the timeout won. Wait for its worker before
+		 * the caller may free or reuse the slot; it runs the watchdog
+		 * stop to completion (a spinlock section) and only queues the
+		 * restart elsewhere, so this cannot deadlock with the final stop.
+		 */
+		cancel_delayed_work_sync(&b->work);
 		pr_emerg(A2 "bounded pd-aud access \"%s\" finished after its timeout fired: the boot is ending anyway\n",
 			 b->what);
-		return;
+		return;		/* stays FIRED: no new section on this slot */
 	}
 	cancel_delayed_work_sync(&b->work);
 	atomic_set(&b->state, EXYNOS9810_A2_BOUND_IDLE);
