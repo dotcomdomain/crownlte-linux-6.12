@@ -256,7 +256,8 @@ Removal (`bcm_spi_remove()`), in this order:
 6. `free_irq()`, then `crownlte_shub_gate_close_done()`.
 
 The shutdown (`bcm_spi_shutdown()`) also destroys `serial_wq` while lhd may still run, so it does
-the same: gate close, `dead` under `irq_lock`, IRQ synced, then the workqueue.
+the same: gate close, `dead` under `irq_lock`, IRQ synced, then the workqueue. This runs at
+every trial's final restart, so lhd may log `-ENODEV` for its last hub I/O there (harmless).
 `enable_debug_timer()` and `debug_timer_func()` return once `torn_down` is set, and
 `reset_mcu_gen()` refuses after teardown.
 
