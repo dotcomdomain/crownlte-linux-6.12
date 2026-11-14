@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/delay.h>
 #include <soc/samsung/cal-if.h>
+#include <soc/samsung/exynos9810-clk-pd.h>
 
 #include "clk-exynos9810-composite.h"
 
@@ -1362,17 +1363,116 @@ void __init exynos9810_legacy_register_usermux(struct exynos9810_legacy_clk_prov
 	}
 }
 
-/**
+/*
+ * crownlte sleep-2 (Sol R1-S10): power-domain fence of the CAL clocks of a
+ * block (exynos9810-clk-pd.h). vclk_pd_lock covers the fence state and,
+ * for the clocks of a fenced-capable block, every CMU access, so none can
+ * run while the domain goes off.
+ */
+#define VCLK_PD_MAX	16
+static struct exynos9810_legacy_vclk *vclk_pd_list[VCLK_PD_MAX];
+static unsigned int vclk_pd_n;
+static unsigned long vclk_pd_fenced;	/* bit per pd */
+static DEFINE_SPINLOCK(vclk_pd_lock);
+
+static bool vclk_fenced(struct exynos9810_legacy_vclk *vclk)
+{
+	return vclk->pd && test_bit(vclk->pd, &vclk_pd_fenced);
+}
+
+void __init exynos9810_legacy_vclk_set_pd(struct exynos9810_legacy_clk_provider *ctx,
+		struct init_vclk *list, unsigned int nr_vclk, unsigned int pd)
+{
+	unsigned int i;
+
+	for (i = 0; i < nr_vclk; i++) {
+		struct clk *clk = ctx->clk_data.clks ? ctx->clk_data.clks[list[i].id] : NULL;
+
+		if (IS_ERR_OR_NULL(clk) || vclk_pd_n >= VCLK_PD_MAX) {
+			pr_err("%s: %s not fenceable\n", __func__, list[i].name);
+			continue;
+		}
+		to_vclk(__clk_get_hw(clk))->pd = pd;
+		vclk_pd_list[vclk_pd_n++] = to_vclk(__clk_get_hw(clk));
+	}
+}
+
+int exynos9810_clk_pd_fence(unsigned int pd, bool off)
+{
+	unsigned long flags;
+	unsigned int i;
+	int n = 0;
+
+	if (!pd || pd >= BITS_PER_LONG)
+		return -EINVAL;
+	spin_lock_irqsave(&vclk_pd_lock, flags);
+	if (off == test_bit(pd, &vclk_pd_fenced))
+		goto out;
+	for (i = 0; i < vclk_pd_n; i++) {
+		struct exynos9810_legacy_vclk *v = vclk_pd_list[i];
+
+		if (v->pd != pd)
+			continue;
+		n++;
+		if (off) {
+			/* domain still on: record what readers will get */
+			v->pd_en = cal_clk_is_enabled(v->id) > 0;
+			v->pd_rate = (v->flags & VCLK_GATE) ? 0 : cal_clk_getrate(v->id);
+			v->pd_dirty = false;
+			continue;
+		}
+		/* domain back (CAL restored CMU_DPU): requests made meanwhile */
+		if (v->pd_dirty && !(v->flags & VCLK_GATE)) {
+			if (v->pd_en)
+				cal_clk_enable(v->id);
+			else
+				cal_clk_disable(v->id);
+		}
+		v->pd_dirty = false;
+	}
+	if (off)
+		set_bit(pd, &vclk_pd_fenced);
+	else
+		clear_bit(pd, &vclk_pd_fenced);
+out:
+	spin_unlock_irqrestore(&vclk_pd_lock, flags);
+	return n;
+}
+EXPORT_SYMBOL_GPL(exynos9810_clk_pd_fence);
+
+/* while fenced: record an enable/disable for the release, no CMU access */
+static bool vclk_pd_defer(struct exynos9810_legacy_vclk *vclk, bool en, unsigned long *flags)
+{
+	if (!vclk->pd)
+		return false;
+	spin_lock_irqsave(&vclk_pd_lock, *flags);
+	if (!vclk_fenced(vclk))
+		return false;		/* lock stays held over the CMU access */
+	vclk->pd_en = en;
+	vclk->pd_dirty = true;
+	spin_unlock_irqrestore(&vclk_pd_lock, *flags);
+	return true;
+}
+
+static void vclk_pd_done(struct exynos9810_legacy_vclk *vclk, unsigned long flags)
+{
+	if (vclk->pd)
+		spin_unlock_irqrestore(&vclk_pd_lock, flags);
+}
+
+/*
  * Operations for virtual clock used in cal
  * When cal is used to set clocks, following operations will be executed.
  */
 int cal_vclk_enable(struct clk_hw *hw)
 {
 	struct exynos9810_legacy_vclk *vclk = to_vclk(hw);
-	unsigned long flags = 0;
+	unsigned long flags = 0, pflags = 0;
 	int ret = 0;
 
 	if ((vclk->flags & VCLK_GATE) && !(vclk->flags & VCLK_QCH_DIS))
+		return 0;
+	if (vclk_pd_defer(vclk, true, &pflags))
 		return 0;
 
 	if (vclk->lock)
@@ -1386,12 +1486,14 @@ int cal_vclk_enable(struct clk_hw *hw)
 		exynos_ss_clk(hw, __func__, 1, ESS_FLAG_ON);
 		if (vclk->lock)
 			spin_unlock_irqrestore(vclk->lock, flags);
+		vclk_pd_done(vclk, pflags);
 		return -EAGAIN;
 	}
 	exynos_ss_clk(hw, __func__, 1, ESS_FLAG_OUT);
 
 	if (vclk->lock)
 		spin_unlock_irqrestore(vclk->lock, flags);
+	vclk_pd_done(vclk, pflags);
 
 	return 0;
 }
@@ -1399,11 +1501,13 @@ int cal_vclk_enable(struct clk_hw *hw)
 void cal_vclk_disable(struct clk_hw *hw)
 {
 	struct exynos9810_legacy_vclk *vclk = to_vclk(hw);
-	unsigned long flags = 0;
+	unsigned long flags = 0, pflags = 0;
 	int ret = 0;
 
 	if ((vclk->flags & VCLK_GATE) && !(vclk->flags & VCLK_QCH_DIS))
 		return ;
+	if (vclk_pd_defer(vclk, false, &pflags))
+		return;
 
 	if (vclk->lock)
 		spin_lock_irqsave(vclk->lock, flags);
@@ -1416,12 +1520,14 @@ void cal_vclk_disable(struct clk_hw *hw)
 		exynos_ss_clk(hw, __func__, 0, ESS_FLAG_ON);
 		if (vclk->lock)
 			spin_unlock_irqrestore(vclk->lock, flags);
+		vclk_pd_done(vclk, pflags);
 		return;
 	}
 	exynos_ss_clk(hw, __func__, 0, ESS_FLAG_OUT);
 
 	if (vclk->lock)
 		spin_unlock_irqrestore(vclk->lock, flags);
+	vclk_pd_done(vclk, pflags);
 }
 
 int cal_vclk_is_enabled(struct clk_hw *hw)
@@ -1429,6 +1535,15 @@ int cal_vclk_is_enabled(struct clk_hw *hw)
 	struct exynos9810_legacy_vclk *vclk = to_vclk(hw);
 	int ret = 0;
 
+	unsigned long pflags;
+
+	/* sleep-2: the recorded state while the block's domain is fenced */
+	if (vclk->pd) {
+		spin_lock_irqsave(&vclk_pd_lock, pflags);
+		ret = vclk_fenced(vclk) ? vclk->pd_en : cal_clk_is_enabled(vclk->id);
+		spin_unlock_irqrestore(&vclk_pd_lock, pflags);
+		return ret;
+	}
 	/*
 	 * Call cal api to check whether clock is enabled or not
 	 * Spinlock is not needed because only read operation will
@@ -1444,6 +1559,15 @@ unsigned long cal_vclk_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
 	struct exynos9810_legacy_vclk *vclk = to_vclk(hw);
 	unsigned long ret = 0;
 
+	unsigned long pflags;
+
+	/* sleep-2: the recorded rate while the block's domain is fenced */
+	if (vclk->pd) {
+		spin_lock_irqsave(&vclk_pd_lock, pflags);
+		ret = vclk_fenced(vclk) ? vclk->pd_rate : cal_clk_getrate(vclk->id);
+		spin_unlock_irqrestore(&vclk_pd_lock, pflags);
+		return ret;
+	}
 	exynos_ss_clk(hw, __func__, 0, ESS_FLAG_IN);
 	/* Call cal api to recalculate rate */
 	ret = cal_clk_getrate(vclk->id);
@@ -1482,6 +1606,10 @@ int cal_vclk_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long prate
 	struct exynos9810_legacy_vclk *vclk = to_vclk(hw);
 	unsigned long flags = 0;
 	int ret = 0;
+
+	/* sleep-2: no rate change of a block whose domain is off (racy hint only) */
+	if (vclk->pd && vclk_fenced(vclk))
+		return -EBUSY;
 
 	if (vclk->lock)
 		spin_lock_irqsave(vclk->lock, flags);

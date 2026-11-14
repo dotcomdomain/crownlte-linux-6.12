@@ -8,6 +8,7 @@
  * Common Clock Framework support for Exynos9810 SoC.
  */
 
+#include <soc/samsung/exynos9810-clk-pd.h>
 #include <linux/clk.h>
 #include <linux/clkdev.h>
 #include <linux/clk-provider.h>
@@ -480,13 +481,13 @@ static __initdata struct of_device_id ext_clk_match[] = {
 	{},
 };
 
-void exynos9810_vclk_init(void)
+static void __maybe_unused exynos9810_vclk_init(void)
 {
 	/* Common clock init */
 }
 
 /* register exynos9810 clocks */
-void __init exynos9810_clk_init(struct device_node *np)
+static void __init exynos9810_clk_init(struct device_node *np)
 {
 	void __iomem *reg_base;
 	int ret;
@@ -520,6 +521,9 @@ void __init exynos9810_clk_init(struct device_node *np)
 	exynos9810_legacy_register_vclk(exynos9810_clk_provider, exynos9810_cmu_hwacg_vclks, ARRAY_SIZE(exynos9810_cmu_hwacg_vclks));
 	exynos9810_legacy_register_vclk(exynos9810_clk_provider, exynos9810_core_hwacg_vclks, ARRAY_SIZE(exynos9810_core_hwacg_vclks));
 	exynos9810_legacy_register_vclk(exynos9810_clk_provider, exynos9810_dpu_hwacg_vclks, ARRAY_SIZE(exynos9810_dpu_hwacg_vclks));
+	/* sleep-2 (Sol R1-S10): CMU_DPU goes off with the screen (pd-dpu) */
+	exynos9810_legacy_vclk_set_pd(exynos9810_clk_provider, exynos9810_dpu_hwacg_vclks,
+				      ARRAY_SIZE(exynos9810_dpu_hwacg_vclks), EXYNOS9810_CLK_PD_DPU);
 	exynos9810_legacy_register_vclk(exynos9810_clk_provider, exynos9810_dspm_hwacg_vclks, ARRAY_SIZE(exynos9810_dspm_hwacg_vclks));
 	exynos9810_legacy_register_vclk(exynos9810_clk_provider, exynos9810_dsps_hwacg_vclks, ARRAY_SIZE(exynos9810_dsps_hwacg_vclks));
 	exynos9810_legacy_register_vclk(exynos9810_clk_provider, exynos9810_fsys0_hwacg_vclks, ARRAY_SIZE(exynos9810_fsys0_hwacg_vclks));
