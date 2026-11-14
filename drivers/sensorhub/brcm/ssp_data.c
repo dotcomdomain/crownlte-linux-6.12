@@ -102,19 +102,24 @@ static void get_timestamp(struct ssp_data *data, char *pchRcvDataFrame,
 		/*
 		 * S3: the index comes from the hub; 4.9 used it unchecked (an
 		 * out-of-range one read past ts_index_buffer and never ended
-		 * the fill loop below). R1-S3: such a sample carries no time
-		 * (its 8 bytes are the index and the VDIS marker, not a
-		 * timestamp), so it gets the AP time now: valid, monotonic, and
-		 * the sample still reaches the HAL in order.
+		 * the fill loop below). Such a sample carries no usable time
+		 * (its 8 bytes are the index and the VDIS marker). R2-S1: it is
+		 * consumed and dropped (skipEventReport, the bypass path's own
+		 * skip; VDIS is gyro only, never batched), lastTimestamp is not
+		 * touched, so the next valid sample keeps the stream monotonic.
+		 * Giving it the AP time (R1) could put it after the ring time of
+		 * the next valid sample. A dropped sample is an ordinary gap.
 		 */
 		if (ts_flag == VDIS_TIMESTAMP_FORMAT &&
 		    ts_index >= SIZE_TIMESTAMP_BUFFER) {
 			data->ts_bad_index++;
-			pr_err_ratelimited("[SSP_TIME] VDIS ts_index %u out of range (%lu so far): AP time used\n",
+			pr_err_ratelimited("[SSP_TIME] VDIS ts_index %u out of range (%lu so far): sample dropped\n",
 					   ts_index, data->ts_bad_index);
-			time_delta_ns = current_timestamp;
-			ts_flag = 0;	/* the debug print below must not index */
-		} else if (ts_flag == VDIS_TIMESTAMP_FORMAT) {
+			data->skipEventReport = true;
+			*iDataIdx += 8;
+			return;
+		}
+		if (ts_flag == VDIS_TIMESTAMP_FORMAT) {
 			u64 prev_index = get_prev_index(ts_index);
 			unsigned long flags;
 
