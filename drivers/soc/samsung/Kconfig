@@ -241,6 +241,21 @@ config EXYNOS9810_ABOX_A2
 	  the guard then requires the CL0 watchdog running with the reset
 	  enabled. See Documentation/crownlte/audio-a2.md.
 
+config EXYNOS9810_SLEEP
+	bool "crownlte daily system sleep (deep = SoC SYS_SLEEP, else s2idle)"
+	depends on EXYNOS9810_LEGACY_CAL && OF && ARM64
+	depends on SUSPEND && HOTPLUG_CPU && ARM_PSCI_FW
+	help
+	  Exynos 9810 (crownlte) suspend-to-RAM ("deep") platform driver,
+	  stage sleep-1: the 4.9 SYS_SLEEP entry (wakeup masks, armed
+	  cal_pm_enter(8), PSCI CPU_SUSPEND 0x03000000) with the CPU hotplug
+	  power hooks, wakeup-reason reporting and an arbiter that runs every
+	  deep request as s2idle while a USB host is attached or UFS, the DPU,
+	  the TMU plugin or the EINT wake mask are not ready. DT-gated: only
+	  a DTB with an available samsung,exynos9810-sleep node uses it, and
+	  it refuses to arm next to the exynos9810-pm suspend diagnostics.
+	  See Documentation/crownlte/sleep-1.md.
+
 config EXYNOS9810_PM
 	bool "crownlte system suspend, stage S0 (no firmware sleep)"
 	depends on EXYNOS9810_LEGACY_CAL && OF && ARM64
