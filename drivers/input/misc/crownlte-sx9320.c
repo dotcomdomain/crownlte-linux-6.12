@@ -426,16 +426,29 @@ static void sx9320_initialize_variable(struct sx9320 *d)
 	sx9320_get_again(d);
 }
 
+/* the value the chip must hold for table entry @i once init has finished */
+static u8 sx9320_final_val(struct sx9320 *d, int i)
+{
+	if (d->regs[i].reg == SX9320_GNRLCTRL1_REG)
+		return d->regs[i].val | BIT(d->phen);
+	if (d->regs[i].reg == sx9320_thresh_reg(d))
+		return d->normal_th;
+	return d->regs[i].val;
+}
+
 /*
  * 4.9 probe soft reset + init_work (300 ms later): drain nIRQ, write the
  * table (reading each register back), threshold, PHEN | (1 << phen),
- * 20 ms, compensation, 400 ms, clear IRQSTAT. Returns the readback
- * mismatch count in *mismatch.
+ * 20 ms, compensation, 400 ms, clear IRQSTAT. Not 4.9: a readback
+ * mismatch fails the attempt (-EIO; *mismatch is the count, set only for
+ * that failure, 0 for an I2C error), and the whole table is read back
+ * again after the threshold and PHEN writes, so the configuration
+ * exposed is the one verified.
  */
 static int sx9320_init_chip(struct sx9320 *d, int *mismatch)
 {
-	int i, cnt = 0, ret;
-	u8 val;
+	int i, cnt = 0, bad = 0, ret;
+	u8 val, want;
 
 	*mismatch = 0;
 	ret = sx9320_write(d, SX9320_SOFTRESET_REG, SX9320_SOFTRESET);
@@ -458,10 +471,14 @@ static int sx9320_init_chip(struct sx9320 *d, int *mismatch)
 		if (ret)
 			return ret;
 		if (val != d->regs[i].val) {
-			(*mismatch)++;
+			bad++;
 			dev_warn(d->dev, "reg 0x%02x wrote 0x%02x read 0x%02x\n",
 				 d->regs[i].reg, d->regs[i].val, val);
 		}
+	}
+	if (bad) {
+		*mismatch = bad;
+		return -EIO;
 	}
 
 	ret = sx9320_write(d, sx9320_thresh_reg(d), d->normal_th);
@@ -473,6 +490,24 @@ static int sx9320_init_chip(struct sx9320 *d, int *mismatch)
 	if (ret)
 		return ret;
 	msleep(20);
+
+	/* final configuration (incl. threshold and PHEN) before compensating */
+	for (i = 0; i < SX9320_NREGS; i++) {
+		ret = sx9320_read(d, d->regs[i].reg, &val);
+		if (ret)
+			return ret;
+		want = sx9320_final_val(d, i);
+		if (val != want) {
+			bad++;
+			dev_warn(d->dev, "final reg 0x%02x expected 0x%02x read 0x%02x\n",
+				 d->regs[i].reg, want, val);
+		}
+	}
+	if (bad) {
+		*mismatch = bad;
+		return -EIO;
+	}
+
 	ret = sx9320_compensate(d);
 	if (ret)
 		return ret;
@@ -481,25 +516,37 @@ static int sx9320_init_chip(struct sx9320 *d, int *mismatch)
 	return 0;
 }
 
-/* caller holds d->lock */
-static void sx9320_get_data(struct sx9320 *d)
+/*
+ * caller holds d->lock. Returns 0 or the I2C error; the measurement
+ * (useful/offset/capmain/avg/diff) is committed only when the sensor
+ * select and all six reads succeeded, so a failed read never yields
+ * fabricated or mixed values.
+ */
+static int sx9320_get_data(struct sx9320 *d)
 {
-	u8 ms = 0, ls = 0;
+	static const u8 mreg[6] = {
+		SX9320_REGUSEMSB, SX9320_REGUSELSB,
+		SX9320_REGOFFSETMSB, SX9320_REGOFFSETLSB,
+		SX9320_REGAVGMSB, SX9320_REGAVGLSB,
+	};
+	u8 v[6], ms, ls;
 	s32 useful, range;
 	s64 capmain, div;
 	u16 offset;
 	s16 avg;
+	int i, ret;
 
-	sx9320_write(d, SX9320_REGSENSORSELECT, d->phen);
+	ret = sx9320_write(d, SX9320_REGSENSORSELECT, d->phen);
+	for (i = 0; !ret && i < ARRAY_SIZE(mreg); i++)
+		ret = sx9320_read(d, mreg[i], &v[i]);
+	if (ret) {
+		dev_dbg(d->dev, "measurement read failed: %d\n", ret);
+		return ret;
+	}
 
-	sx9320_read(d, SX9320_REGUSEMSB, &ms);
-	sx9320_read(d, SX9320_REGUSELSB, &ls);
-	useful = (s32)(s16)((ms << 8) | ls);
-
-	ms = ls = 0;
-	sx9320_read(d, SX9320_REGOFFSETMSB, &ms);
-	sx9320_read(d, SX9320_REGOFFSETLSB, &ls);
-	offset = ((u16)ms << 8) | ls;
+	useful = (s32)(s16)(((u16)v[0] << 8) | v[1]);
+	offset = ((u16)v[2] << 8) | v[3];
+	avg = (s16)(((u16)v[4] << 8) | v[5]);
 
 	ms = (offset >> 7) & 0x7f;
 	ls = offset & 0x7f;
@@ -507,11 +554,6 @@ static void sx9320_get_data(struct sx9320 *d)
 	/* gain is 1..4 (DT check), again_ch 552..1247: no overflow, div > 0 */
 	div = div_s64((s64)(1 << (d->gain - 1)) * d->again_ch * 65536, 1000);
 	capmain = (s64)ms * 21234 + (s64)ls * 496 + div64_s64((s64)useful * range, div);
-
-	ms = ls = 0;
-	sx9320_read(d, SX9320_REGAVGMSB, &ms);
-	sx9320_read(d, SX9320_REGAVGLSB, &ls);
-	avg = (s16)(((u16)ms << 8) | ls);
 
 	d->useful = useful;
 	d->offset = offset;
@@ -522,6 +564,7 @@ static void sx9320_get_data(struct sx9320 *d)
 	sx_routine(&sx9320_ll_data, d->dev,
 		   "Capmain: %d, Useful: %d, avg: %d, diff: %d, Offset: %u\n",
 		   d->capmain, d->useful, d->avg, d->diff, d->offset);
+	return 0;
 }
 
 /* ---- events (caller holds d->lock) ---- */
@@ -543,27 +586,41 @@ static bool sx9320_prox(struct sx9320 *d, u8 status)
 	return status & (PHX_STATUS_REG << d->phen);
 }
 
-static void sx9320_check_status(struct sx9320 *d)
+/*
+ * Unconditional report of the chip's current state from a fresh STAT0
+ * read (enable, onoff re-enabled); @fallback is reported when STAT0 is
+ * unreadable. While delivery is off (onoff 0) the state is tracked and a
+ * release is reported, as 4.9.
+ */
+static void sx9320_check_status(struct sx9320 *d, int fallback, const char *why)
 {
-	u8 status = 0;
+	int state = fallback;
+	u8 status;
 
-	if (sx9320_read(d, SX9320_STAT0_REG, &status))
-		dev_err(d->dev, "enable: STAT0 unreadable, reporting release\n");
+	if (sx9320_read(d, SX9320_STAT0_REG, &status)) {
+		dev_err(d->dev, "%s: STAT0 unreadable, reporting %s\n", why,
+			fallback == ACTIVE ? "grip" : "release");
+	} else {
+		state = sx9320_prox(d, status) ? ACTIVE : IDLE;
+		d->ch1_state = state == ACTIVE ? TOUCH_STATE : IDLE_STATE;
+	}
 
 	if (d->skip_data) {
+		d->state = state;
 		input_report_rel(d->input, REL_MISC, 2);
 		input_sync(d->input);
 	} else {
-		sx9320_send_event(d, sx9320_prox(d, status) ? ACTIVE : IDLE);
+		sx9320_send_event(d, state);
 	}
 }
 
 static void sx9320_touch_process(struct sx9320 *d, u8 status)
 {
-	sx9320_get_data(d);
+	/* the event comes from STAT0; only the measurement sample is skipped */
+	bool data_ok = !sx9320_get_data(d);
 
 	if (d->abnormal_mode && status) {
-		if (d->max_diff < d->diff)
+		if (data_ok && d->max_diff < d->diff)
 			d->max_diff = d->diff;
 		d->irq_count++;
 	}
@@ -584,7 +641,8 @@ static void sx9320_touch_process(struct sx9320 *d, u8 status)
 static void sx9320_irq_work_func(struct work_struct *work)
 {
 	struct sx9320 *d = container_of(to_delayed_work(work), struct sx9320, irq_work);
-	bool fail = false, again = false;
+	bool fail = false, again = false, mute = false, enabled;
+	unsigned int retry_ms = 0;
 	u8 flag = 0, status = 0;
 
 	mutex_lock(&d->lock);
@@ -592,6 +650,7 @@ static void sx9320_irq_work_func(struct work_struct *work)
 		mutex_unlock(&d->lock);
 		return;
 	}
+	enabled = d->enabled;
 	if (sx9320_read(d, SX9320_IRQSTAT_REG, &flag) ||
 	    sx9320_read(d, SX9320_STAT0_REG, &status)) {
 		fail = true;
@@ -610,11 +669,23 @@ static void sx9320_irq_work_func(struct work_struct *work)
 	mutex_unlock(&d->lock);
 
 	mutex_lock(&d->irq_lock);
-	if (fail) {
+	if (fail && !enabled) {
+		/* disabled: no report to keep in sync, nothing to retry */
 		d->requeue = 0;
-		fail = ++d->i2c_fail >= SX9320_I2C_FAIL_MUTE;
-		if (fail)
+		d->i2c_fail = 0;
+	} else if (fail) {
+		/*
+		 * IRQSTAT may already be cleared (STAT0 failed after it): no new
+		 * edge comes. Retry at 100/200/400/800 ms, then the back-off
+		 * (whose unmute re-runs this work with a fresh count).
+		 */
+		d->requeue = 0;
+		if (++d->i2c_fail >= SX9320_I2C_FAIL_MUTE) {
 			d->i2c_fail = 0;
+			mute = true;
+		} else {
+			retry_ms = 100U << (d->i2c_fail - 1);
+		}
 	} else {
 		d->i2c_fail = 0;
 		if (again && d->requeue < SX9320_IRQ_REQUEUE_MAX)
@@ -626,8 +697,10 @@ static void sx9320_irq_work_func(struct work_struct *work)
 	}
 	mutex_unlock(&d->irq_lock);
 
-	if (fail)
+	if (mute)
 		sx9320_irq_backoff(d, "IRQSTAT/STAT0 reads failing");
+	else if (retry_ms)
+		queue_delayed_work(system_freezable_wq, &d->irq_work, msecs_to_jiffies(retry_ms));
 	else if (again)	/* line re-asserted while we read: no new edge will come */
 		queue_delayed_work(system_freezable_wq, &d->irq_work, msecs_to_jiffies(20));
 }
@@ -666,11 +739,11 @@ static void sx9320_debug_work_func(struct work_struct *work)
 		if (sx9320_nirq(d) == 0)
 			resync = true;
 		if (d->abnormal_mode) {
-			sx9320_get_data(d);
-			if (d->max_normal_diff < d->diff)
+			/* a failed read skips the sample (d->diff is the old one) */
+			if (!sx9320_get_data(d) && d->max_normal_diff < d->diff)
 				d->max_normal_diff = d->diff;
 		} else if (d->debug_count >= GRIP_LOG_TIME) {
-			sx9320_get_data(d);
+			sx9320_get_data(d);	/* log only; a failure skips it */
 			d->debug_count = 0;
 			if (!sx9320_read(d, SX9320_STAT0_REG, &status) &&
 			    sx9320_prox(d, status) != (d->state == ACTIVE))
@@ -829,9 +902,9 @@ static void sx9320_set_enable(struct sx9320 *d, bool on)
 		d->diff_avg = 0;
 		d->diff_cnt = 0;
 		d->useful_avg = 0;
-		sx9320_get_data(d);
+		sx9320_get_data(d);	/* log only (4.9); a failure skips it */
 		d->enabled = true;
-		sx9320_check_status(d);
+		sx9320_check_status(d, IDLE, "enable");
 		mutex_unlock(&d->lock);
 
 		msleep(20);
@@ -935,12 +1008,16 @@ static ssize_t menual_calibrate_show(struct device *dev, struct device_attribute
 {
 	struct sx9320 *d = dev_get_drvdata(dev);
 	u8 val = 0;
+	int ret;
 
 	mutex_lock(&d->lock);
-	sx9320_read(d, SX9320_IRQSTAT_REG, &val);	/* read-to-clear, as 4.9 */
+	ret = sx9320_read(d, SX9320_IRQSTAT_REG, &val);	/* read-to-clear, as 4.9 */
 	mutex_unlock(&d->lock);
-	if (READ_ONCE(d->enabled))	/* a cleared touch/release flag: resync */
+	/* a cleared touch/release flag (possibly also on a failed transfer): resync */
+	if (READ_ONCE(d->enabled))
 		queue_delayed_work(system_freezable_wq, &d->irq_work, 0);
+	if (ret)
+		return ret;
 	return sysfs_emit(buf, "%d\n", val);
 }
 
@@ -964,14 +1041,19 @@ static ssize_t menual_calibrate_store(struct device *dev, struct device_attribut
 static ssize_t reset_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct sx9320 *d = dev_get_drvdata(dev);
+	int ret;
 
 	mutex_lock(&d->lock);
-	sx9320_compensate(d);
+	ret = sx9320_compensate(d);
 	mutex_unlock(&d->lock);
+	if (ret)
+		return ret;
 	msleep(400);
 	mutex_lock(&d->lock);
-	sx9320_get_data(d);
+	ret = sx9320_get_data(d);
 	mutex_unlock(&d->lock);
+	if (ret)
+		return ret;
 	return sysfs_emit(buf, "%d\n", 0);
 }
 
@@ -994,9 +1076,14 @@ static ssize_t raw_data_show(struct device *dev, struct device_attribute *attr, 
 {
 	struct sx9320 *d = dev_get_drvdata(dev);
 	ssize_t n;
+	int ret;
 
 	mutex_lock(&d->lock);
-	sx9320_get_data(d);
+	ret = sx9320_get_data(d);
+	if (ret) {	/* no fabricated sample, running average untouched */
+		mutex_unlock(&d->lock);
+		return ret;
+	}
 	if (d->diff_cnt == 0)
 		d->sum_diff = d->diff;
 	else
@@ -1102,8 +1189,16 @@ static ssize_t onoff_store(struct device *dev, struct device_attribute *attr,
 			input_report_rel(d->input, REL_MISC, 2);
 			input_sync(d->input);
 		}
-	} else {
+	} else if (d->skip_data) {
 		d->skip_data = false;
+		/*
+		 * events were suppressed (d->state kept tracking the chip
+		 * silently): report the current state now, or a grip that
+		 * started while off would never be reported (the resyncs see
+		 * matching states). Fresh STAT0; unreadable -> d->state.
+		 */
+		if (d->enabled)
+			sx9320_check_status(d, d->state, "onoff");
 	}
 	mutex_unlock(&d->lock);
 	sx_routine(&sx9320_ll_ctrl, d->dev, "onoff %u\n", val);
@@ -1531,10 +1626,12 @@ static int sx9320_probe(struct i2c_client *client)
 		ret = sx9320_init_chip(d, &mismatch);
 		if (!ret)
 			break;
-		dev_err(dev, "chip init attempt %d failed: %d\n", i + 1, ret);
+		dev_err(dev, "chip init attempt %d failed: %d (%d readback mismatches)\n",
+			i + 1, ret, mismatch);
 	}
 	if (ret) {
-		stage = "init";
+		/* last attempt failed on a config readback mismatch, or on I2C */
+		stage = mismatch ? "verify" : "init";
 		goto fail_sleep;
 	}
 	d->init_done = true;
