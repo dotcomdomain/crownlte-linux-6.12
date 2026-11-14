@@ -215,6 +215,81 @@ static void xg_kick(struct exynos9810_gpu *g)
 }
 
 /*
+ * eff-1 (Sol R1-S1): the kbase utilisation hrtimer (pm.dvfs_period, 30 ms)
+ * is parked while the GPU stays powered off, as on 4.9, and keeps sampling
+ * across bursts. kbase starts the timer at init and only the GPU2017-1336
+ * clock slow-down workaround ever stops it, so before eff-1 an idle GPU woke
+ * a CPU every 30 ms for the whole boot.
+ *
+ * 4.9: kbase's power_off callback only did pm_runtime_put_autosuspend()
+ * (gpex_pm_power_autosuspend(), DT gpu_runtime_pm_delay_time = 50 ms); the
+ * 30 ms DVFS work was cancelled by gpex_dvfs_stop() in the runtime-PM off
+ * callback, i.e. once the GPU had been idle for 50 ms, and restarted by
+ * gpex_dvfs_start() at the next power-on. Bursts closer than 50 ms kept it
+ * sampling, the gaps counting as idle; the partial window at the stop was
+ * dropped.
+ *
+ * Here: the power callbacks never stop the timer. A sample taken after the
+ * GPU has been off for XG_METRICS_PARK_MS (4.9's 50 ms) parks it with
+ * kbase_pm_metrics_stop() (kbase's atomic-safe state machine: the next
+ * expiry ends the timer, a start before then keeps it running). That sample
+ * has already delivered everything up to its expiry, including the last
+ * burst, so no powered activity goes unsampled (4.9 dropped the partial
+ * window). The next power-on restarts it and drops only the time since the
+ * parking sample, during which the GPU was off throughout (no busy time).
+ * While the workaround is active it owns start/stop, and nothing changes.
+ *
+ * Lock order: g->lock -> metrics.lock (kbase_pm_get_dvfs_metrics() below);
+ * the timer callback drops metrics.lock before calling the event, so it
+ * never holds both.
+ */
+#define XG_METRICS_PARK_MS	50	/* 4.9 gpu_runtime_pm_delay_time */
+
+static bool xg_metrics_managed(struct kbase_device *kbdev)
+{
+	/*
+	 * Not before kbasep_pm_metrics_init() (metrics.lock) or after
+	 * kbasep_pm_metrics_term(), which bracket the power callbacks.
+	 */
+	return kbdev && READ_ONCE(kbdev->pm.backend.metrics.initialized) &&
+	       !kbdev->pm.backend.gpu_clock_slow_down_wa;
+}
+
+/* g->lock held, from a timer sample */
+static void xg_metrics_park_locked(struct exynos9810_gpu *g)
+{
+	if (g->gpu_on || g->metrics_parked || !xg_metrics_managed(g->kbdev) ||
+	    time_before(jiffies, g->off_jiffies +
+				 msecs_to_jiffies(XG_METRICS_PARK_MS)))
+		return;
+	g->metrics_parked = true;
+	g->last_util = 0;	/* gpu_busy: no samples while parked */
+	kbase_pm_metrics_stop(g->kbdev);
+}
+
+/* g->lock held, at power-on */
+static void xg_metrics_unpark_locked(struct exynos9810_gpu *g)
+{
+	struct kbase_device *kbdev = g->kbdev;
+	struct kbasep_pm_metrics gap;
+
+	if (!g->metrics_parked)
+		return;
+	g->metrics_parked = false;
+	if (!xg_metrics_managed(kbdev))
+		return;
+	/*
+	 * Since the parking sample the GPU was off throughout: move dvfs_last
+	 * up to now (under metrics.lock, as the timer does), so the first
+	 * sample covers powered time only. The diff goes to a local, so
+	 * dvfs_diff stays the timer callback's own.
+	 */
+	kbase_pm_get_dvfs_metrics(kbdev, &kbdev->pm.backend.metrics.dvfs_last,
+				  &gap);
+	kbase_pm_metrics_start(kbdev);
+}
+
+/*
  * Called by kbase_pm_get_dvfs_action() from the metrics hrtimer (atomic):
  * only bookkeeping here, the CAL request runs on the workqueue.
  */
@@ -223,15 +298,19 @@ int kbase_platform_dvfs_event(struct kbase_device *kbdev, u32 utilisation,
 {
 	struct exynos9810_gpu *g = kbdev->platform_context;
 	unsigned long flags;
-	bool kick;
+	bool kick = false;
 
-	if (!g || !g->dvfs_enabled)
+	if (!g)
 		return 1;
 	spin_lock_irqsave(&g->lock, flags);
-	g->last_util = utilisation;
-	if (!g->hold)
-		xg_governor(g, utilisation);
-	kick = !g->hold && g->step != READ_ONCE(g->cur_step);
+	if (g->dvfs_enabled) {
+		g->last_util = utilisation;
+		if (!g->hold)
+			xg_governor(g, utilisation);
+		kick = !g->hold && g->step != READ_ONCE(g->cur_step);
+	}
+	/* after the governor has seen this sample */
+	xg_metrics_park_locked(g);
 	spin_unlock_irqrestore(&g->lock, flags);
 	if (kick)
 		xg_kick(g);
@@ -365,66 +444,25 @@ static void xg_idle_work_fn(struct work_struct *work)
 	xg_set_work_fn(&g->set_work);
 }
 
-/*
- * eff-1: the kbase utilisation hrtimer (pm.dvfs_period, 30 ms) runs only while
- * the GPU is powered, as on 4.9, where gpex_pm_runtime_on()/_off_prepare()
- * called gpex_dvfs_start()/gpex_dvfs_stop(). kbase starts the timer at init
- * and only the GPU2017-1336 clock slow-down workaround ever stops it, so an
- * idle, powered-off GPU woke a CPU every 30 ms. kbase_pm_metrics_start() and
- * kbase_pm_metrics_stop() are kbase's own atomic-safe state machine: a stop
- * lets the next expiry end the timer, a start before that expiry keeps it
- * running. While that workaround is active it owns start/stop, so nothing
- * changes then.
- */
-static void xg_metrics_power(struct exynos9810_gpu *g, bool on)
-{
-	struct kbase_device *kbdev = g->kbdev;
-	struct kbasep_pm_metrics gap;
-
-	/*
-	 * Not before kbasep_pm_metrics_init() (metrics.lock) or after
-	 * kbasep_pm_metrics_term(): both run under the same kbase PM setup and
-	 * teardown that brackets the power callbacks.
-	 */
-	if (!kbdev || !READ_ONCE(kbdev->pm.backend.metrics.initialized) ||
-	    kbdev->pm.backend.gpu_clock_slow_down_wa)
-		return;
-	if (!on) {
-		kbase_pm_metrics_stop(kbdev);
-		return;
-	}
-	/*
-	 * The powered-off gap is not a sample: move dvfs_last up to now (under
-	 * metrics.lock, as the timer callback does), so the first sample after
-	 * power-on covers powered time only. The diff goes to a local, so
-	 * dvfs_diff stays the timer callback's own.
-	 */
-	kbase_pm_get_dvfs_metrics(kbdev, &kbdev->pm.backend.metrics.dvfs_last,
-				  &gap);
-	kbase_pm_metrics_start(kbdev);
-}
-
 void xg_dvfs_power_on(struct exynos9810_gpu *g)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&g->lock, flags);
 	g->gpu_on = true;
+	xg_metrics_unpark_locked(g);
 	spin_unlock_irqrestore(&g->lock, flags);
 	if (g->wq)
 		cancel_delayed_work(&g->idle_work);
-	xg_metrics_power(g, true);
 }
 
 void xg_dvfs_power_off(struct exynos9810_gpu *g)
 {
 	unsigned long flags;
 
-	xg_metrics_power(g, false);
 	spin_lock_irqsave(&g->lock, flags);
 	g->gpu_on = false;
-	/* gpu_busy: no samples while off (the old 30 ms samples read 0 here) */
-	WRITE_ONCE(g->last_util, 0);
+	g->off_jiffies = jiffies;	/* the timer parks XG_METRICS_PARK_MS later */
 	spin_unlock_irqrestore(&g->lock, flags);
 	if (g->wq && g->dvfs_enabled)
 		mod_delayed_work(g->wq, &g->idle_work, msecs_to_jiffies(XG_IDLE_DROP_MS));

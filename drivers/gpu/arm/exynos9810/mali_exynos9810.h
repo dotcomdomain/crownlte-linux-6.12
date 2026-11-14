@@ -91,6 +91,9 @@ struct exynos9810_gpu {
 	unsigned int last_util;
 	bool hold;			/* self-test owns the clock */
 	bool gpu_on;			/* between power_on and power_off callbacks */
+	/* eff-1 (lock): kbase metrics timer parked while the GPU stays off */
+	bool metrics_parked;
+	unsigned long off_jiffies;	/* last power_off callback */
 
 	struct mutex set_lock;		/* serializes CAL rate changes */
 	unsigned int cur_step;		/* applied level (set_lock) */
