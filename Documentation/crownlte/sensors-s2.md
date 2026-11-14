@@ -2,8 +2,14 @@
 
 Branch `crownlte-sensors-s2`, from `crownlte-sensors-s1` cf33b94bc (S1 passed on hardware on
 2026-11-14, pack ec6f099a). Ramdisk branch `romram-adb-shub` in `rom-ram/src`. Hardware
-status: r12 ran on 2026-11-14 and failed (the vendor lhd crash-looped on S2 restrictions; see
-"r12 hardware trial and R13"); r13 is build-only. Design: `roadmap/sensors-design.md`, sections 2, 3, 5 (S2)
+status (2026-11-14):
+- **r12 failed:** the vendor lhd crash-looped on S2 restrictions (see "r12 hardware trial and
+  R13").
+- **r13 passed** (see "r13 hardware result and R14"). lhd ran once with no restarts; ESW:READY;
+  MCU ID 85, firmware 19121600; all 25 hub sensors listed with live data.
+- **r14 is build-only.**
+
+Design: `roadmap/sensors-design.md`, sections 2, 3, 5 (S2)
 and 6.
 
 S2 runs the 4.9 sensor stack unchanged above the kernel. The vendor `lhd` powers the BCM47752
@@ -64,7 +70,9 @@ Kernel (`crownlte-sensors-s2`):
 | c22818523 `sensorhub: S2: one power-op section for rail, settle and link reset (Sol R11)` | Sol R11 S1 + race model |
 | d2eaf0ace | `Documentation: crownlte sensor hub S2 after Sol R11` (Sol R12: APPROVED) |
 | 66d260245 `sensorhub: S2: vendor lhd compatibility after the r12 hardware trial (R13)` | F1-F5 below |
-| (this file, R13) | `Documentation: crownlte sensor hub S2 after the r12 hardware trial` |
+| 251d98389 | `Documentation: crownlte sensor hub S2 after the r12 hardware trial` |
+| 76360674d `sensorhub: S2: deferred reset retry, persistent sysfs session, window snapshot, rpc-5 patch measure (Sol R13, r13 log)` | Sol R13 S1-S3 + the r13 log observations |
+| (this file, R14) | `Documentation: crownlte sensor hub S2 after Sol R13 and the r13 hardware run` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -186,6 +194,43 @@ driven by an old stamp.
 
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
+
+### r13 hardware result and R14
+
+The owner ran r13 (66d260245) on hardware on 2026-11-14 as a diagnostic, and it **passed**:
+- **lhd:** ran once with no restarts; ESW:READY.
+- **Hub identity:** MCU ID 85, firmware revision 19121600; `mcu_rev` BR0119121600 (twice).
+- **Power:** `mcu_power` 1, GPS_PWR_EN 1.
+- **IIO:** all 26 devices ok.
+- **150 s report:** resets 0, timeouts 0, comm fail 0.
+- **`dumpsys sensorservice`:** all 25 hub sensors listed, with live accel (~9.76 m/s^2) and lux
+  events.
+- **Kernel:** no WARN, BUG or lockdep splat.
+
+R14 (76360674d) fixes Sol R13 and two observations from that log:
+
+| # | Problem | Fix |
+|---|---|---|
+| Sol R13-S1 | A reset refused by the rate limit was never retried. After 3 patch-timeout resets in 5 min, the 4th LHD-killer reset was refused and the hub stayed stuck: SSP stays "resetting" during the download, so its debug worker cannot recover it | `bbd.c`: a refused reset stays pending and is coalesced, and a delayed work retries it when the backoff ends. The pending reset carries a reset epoch; the epoch changes when the hub restarts (LDO37 on, patch download start), recovers (BBD:PassThru=0, ESW:READY) or the session changes. A stale pending reset is then dropped, and the epoch is checked again at the kill. Session cleanup cancels the retry synchronously |
+| Sol R13-S2 | A session started by a `/sys/bbd` store was ended by the store's own release. Hardware showed this: `lk_enable` started session 1 and ended it at once, and session 2 started at the `bbd_control` open | `crownlte_shub_s2.c`: such a session holds one extra file count (`sysfs_pin`) until the same execution opens its first hub node. So a normal lhd start has exactly one session. The 1 s watchdog, armed at session start, still retires it if lhd dies or execs first |
+| Sol R13-S3 | The window close read its two sets of counters in two lock holds | One snapshot in one hold, printed outside it |
+| r13 log (b) | The patch goes as rpc id 5 (455 frames, 416013 data bytes), but the log said "0 followed the pinned blob" | The pinned blob is exactly 455 records of `[0xF1][len16 LE][data]` (453 x 916, 139 and 16 data bytes). Each rpc-5 frame is one record without its 0xF1 byte: 416468 - 455 = 416013. `bbd_blob_follow_rec()` (`bbd_rpc_lh.c`) also learns a blob-side skip per frame (here header 0, skip 1), and the per-id window measure uses it. Measure only: the 4.9-format compare and the enforce option are unchanged |
+| r13 log (a) | `set_light_coef - MSG2SSP_AP_SET_LIGHT_COEF CMD fail -1` before ESW:READY | Identical on 4.9: the HAL's `hh_check_coef` write comes before the hub is up (LOG49:583-592), and MCU init sets the coefficients after ready with the same values (LOG49:1602, r13). Nothing is lost; unchanged |
+
+Reset limiter callers audited for "refused once, never retried". All of them now get the deferred
+retry:
+- the LHD-killer patch timeout (`bbd_lk_work`);
+- the ttyBCM worker's no-response reset (`bcm_rxtx_work_func`);
+- the SSP transfer-timeout reset work and the debug work, both through `reset_mcu_gen()`.
+
+ESW:CRASHED only sets flags, since lhd restarts the hub itself. The `reset_mcu()` callers in
+sysfs (`enable_irq`) and the factory code (`mcu_reset`) are not created in S2.
+
+Host tests:
+- **Deferred reset:** reset requests every 10 s for 1 h, then silence. Every refused reset is
+  executed within the backoff (longest wait 300 s), and nothing is left pending.
+- **Patch measure:** the real record format is followed to the blob end (header 0, skip 1), while
+  the old compare matches 0 of 3.
 
 ### r12 hardware trial and R13 (vendor lhd compatibility)
 
@@ -458,7 +503,7 @@ and no hub flash is ever written. The BCM47752 has no flash: ROM + RAM patch (de
 | G7 | No kernel file I/O. Calibration loaders read the write-once RAM import. Calibration the hub sends back (gyro, mag) stays in RAM. Light coefficients come from the in-kernel table (identical to what 4.9 wrote to `predefine*`). MCU, register and PCM dumps are not stored. Calibration values are not logged | factory/*, ssp_* | `efs_cal/... imported`, `... kept in RAM only (/efs is not written)` |
 | G8 | PMIC: the S1 exact-rail policy, unchanged; `mcu_power` is its only S2 user | `acpm_mfd.c` | `ACPM-MFD: shub rail update reg=0x6e ...` |
 | M1 | Factory/self-test/register-write/injection off. `sensors_register()` creates only `name`, `vendor`; on `ssp_sensor`: `enable ssp_flush ssp_control mcu_rev mcu_name sensor_state reset_info bcm_minidump`; on `hidden_hole`: `hh_check_coef` (the HAL writes it to resend the light coefficients) and read-only `hh_ext_prox_th`. So `mcu_reset` (a read resets the hub), `mcu_test`, `mcu_sleep_test`, `enable_irq`, `sensor_dump`, `thermistor_channel_*`, every selftest/calibration/raw/register attribute and the barcode emulator do not exist. No `/dev/ssp_data_injection`. `/dev/ssp_sensorhub` forwards only context-library instructions (0xB1, 0xB2, 0xC1, 4, 5) and the 4.9 range-checked status notices; 4.9 forwarded any other first byte to the hub as a raw command | `sensors_core.c`, `ssp_sysfs.c`, `ssp_sensorhub.c` | `[SENSOR CORE] <dev>: N attributes, M factory/test attributes not created (S2 policy)`; `instruction 0x.. refused (S2 allowlist)` |
-| M2 | Rate-limited resets (R13 F4: never a per-boot end). Kernel hub resets (LHD kill or RESET_REQ, from the debug timer, transfer timeouts or the 10 s patch timer): 3 per 5 min, then a backoff of 1 min doubling to 5 min. LDO37 "on": 4 per 60 s, then 30 s doubling to 5 min. A quiet window lowers the backoff. The LHD killer holds a pid reference (no use-after-free). lhd's own limit is 3 (pinned conf) | `bbd.c`, `acpm_mfd.c`, `crownlte_backoff.h` | `bbd: reset request from sensor hub (#n this boot, ...)`; `more than 3 hub resets in 300 s: backing off for N s`; `hub reset request refused: backoff, N s left` |
+| M2 | Rate-limited resets (R13 F4: never a per-boot end). Kernel hub resets (LHD kill or RESET_REQ, from the debug timer, transfer timeouts or the 10 s patch timer): 3 per 5 min, then a backoff of 1 min doubling to 5 min. LDO37 "on": 4 per 60 s, then 30 s doubling to 5 min. A quiet window lowers the backoff. The LHD killer holds a pid reference (no use-after-free). lhd's own limit is 3 (pinned conf) | `bbd.c`, `acpm_mfd.c`, `crownlte_backoff.h` | `bbd: reset request from sensor hub (#n this boot, ...)`; `more than 3 hub resets in 300 s: backing off for N s`; `hub reset request deferred: backoff, retried in N s` (R14: a refused reset is retried when the backoff ends, unless superseded) |
 | M3 | Calibrated from a read-only RAM copy of /efs. The HAL reads `/efs/FactoryApp/{version,predefine*}` from the read-only tmpfs. The kernel gets `gyro_cal_data` (25 B) and `baro_delta` (1 B) through `efs_cal/`: each slot accepts one write of the right size, nothing after `seal` or after the first hub init, and only root (0200) can write. `calibration_data` and `hw_offset` are absent on this phone (4.9 ran accel cal 0,0,0 too) | `crownlte_shub_s2.c`, rom-ram | `efs-ro: kernel cal gyro_cal_data: 25 bytes ok`; `efs_cal sealed (writer): 2 of 4` |
 
 | G9 | Trusted lhd only (Sol R1 #3a, R2 #2/#4). Setup: only global pid 1 may name the setup task (`setup_task`, write-once), and only that task may hand over the lhd identity (`trusted_lhd`) and the calibration (`efs_cal`). `/dev/ttyBCM`, `/dev/bbd_sensor`, `/dev/bbd_control` and `/dev/bbd_patch` open only if: the identity was handed over; the caller's euid is gps (1021, the vendor `init.gps.rc` user of lhd); `get_task_exe_file()` is exactly that inode (`s_dev` + `i_ino`) on a read-only superblock; the caller is a direct child of the setup task (Android init); `kernel.yama.ptrace_scope` >= 2; no thread of it is traced; and no other process or earlier execution holds a hub node. On success the open is bound to this execution (its `mm`, held with `mmgrab`), and the process is made non-dumpable. ttyBCM has one opener. Every read/write on those nodes, and every store to `/sys/bbd/*`, re-checks: the caller is that thread group; it has the same `mm` (no exec since); its executable is still the pinned inode on a read-only mount; the scope is >= 2; and it is untraced. **What it guarantees:** no other executable, uid, parent, process or later execution can open or use the hub nodes, including through inherited, passed or exec-surviving FDs; the executable is the file whose sha256 the setup task checked (b31c1080...), and it cannot have changed since because its ext4 mount is read-only; no process without CAP_SYS_PTRACE can attach to lhd or read/write its memory at any point of its life (ptrace model below). **What it does not:** see "What remains" below | `crownlte_shub_s2.c` `setup_task_store()`, `s2_writer_is_setup()`, `crownlte_shub_s2_trusted_open()`, `crownlte_shub_s2_trusted_io()`; `bbd.c` open/read/write/sysfs; `bcm_gps_spi.c` read/write; rom-ram `shub_authorize()` (init.c), `rr_shub_setup_ok()`, `rr_shub_trust()` | `setup task authorised by global pid 1: global pid N`; `shub setup task authorised by global pid 1: outer_pid=N errno=0` (init.c); `shub setup: this task is authorised`; `trusted lhd identity set by PID1`; `<node> open by pinned lhd pid P (...; child of the setup task, untraced, now non-dumpable): ok`; `... refused: <reason>`; `<node> I/O by pid P (...) refused: <reason>` |
@@ -665,14 +710,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (r13: 66d260245, `/mnt/ssd/shub/out`) | 583d99981f231e18dec9b7b180d8b3e02b57419d409fe1395816b3513bb6a086 |
+| Image (r14: 76360674d, `/mnt/ssd/shub/out`) | 998982a916f0e6dd10f646a91e1b6650565b4c2021100bb56c1595c859d86eaf |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
 | loader (shim bbea959, rebuilt per pack) | d53e8e8d16f0e682b1e62ac7a40332087db8eea05550eebf782e6bae0b7e910d |
-| `rom-ram/pack-romram-shub-s2-r13/recovery.img` | 338e63a9a3607a270c3e70f5af04cb7f01a3b7802c0fcf958580a5fbbaf3564e |
-| `pack-romram-shub-s2-r13/manifest.json` | bc42bd0da8f4d8c7ba893a3352a6d6ac9b8d261a06091c4a29dc4836f751d179 |
+| `rom-ram/pack-romram-shub-s2-r14/recovery.img` | d3f5ac9701e710fafbfc92efffaf36e306d52fda950d5aaf6a7ba2361e78081e |
+| `pack-romram-shub-s2-r14/manifest.json` | c99f1adad8fb98d5ced44fa600330f1da0a8bf61fcca4f233af529a134804950 |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -693,9 +738,11 @@ without an assembler reset, link reset missed on PMIC errors, Sol R10),
 `pack-romram-shub-s2-r11` (recovery f12b0b81...; deferred link reset could overtake a power op or
 a session change, Sol R11) and `pack-romram-shub-s2-r12` (recovery 9e4a0b60...; Sol R12 APPROVED
 but FAILED on hardware: the vendor lhd crash-looped on the S2 restrictions, see "r12 hardware
-trial"). r13 uses the same ramdisk as r3-r12 (build-36).
+trial") and `pack-romram-shub-s2-r13` (recovery 338e63a9...; PASSED on hardware, superseded only
+by the Sol R13 fixes: refused resets never retried, sysfs session ended at once, window snapshot,
+patch measure). r14 uses the same ramdisk as r3-r13 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r13.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r14.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -771,7 +818,7 @@ bbd_control : BBD:PassThru=1 / [SSPBBD] PatchTimer Start / [SSPBBD] bbd: patch d
 [SSP] shub s2: bbd_sensor open by pinned lhd pid <P> (...): ok        (O_RDWR, as on 4.9)
 bbd_control : BBD:PassThru=0 / [SSPBBD] Patch Done Timer Off
 [SSPBBD] bbd: patch download window closed (BBD:PassThru=0): <N> internal data packets, <B> bytes; ...; mode measure-only
-[SSPBBD] bbd: patch window rpc id <I>: <F> frames, <D> data bytes; <M> followed the pinned blob (header <K>), blob offset <O> of 416468[: the whole patch, in order]   (R13: one line per RPC id lhd used; record it)
+[SSPBBD] bbd: patch window rpc id 5: 455 frames, 416013 data bytes; 455 followed the pinned blob (header 0, blob skip 1 per frame), blob offset 416468 of 416468: the whole patch, in order   (R14 expectation; r13 had "0 followed")
 bbd_control : ESW:READY
 [SSPBBD] Sensors of MCU are ready!
 [SSP] MCU device ID = 85, reading ID = 85
@@ -841,7 +888,8 @@ are not enforced (ROM-RAM is permissive).
 | `SSI frame refused by the S2 allowlist` + WARN | a code path built a non-allowlisted frame (bug) | frame not sent |
 | `bcm_ssi_tx @ FC Bwritten ... Fail` | flow-control retries (also seen on 4.9, LOG49 1334) | harmless unless persistent |
 | `MCU_REQ_RESP timeout` / `completion is timeout` | hub not answering | debug timer resets the hub (rate-limited) |
-| `more than 3 hub resets in 300 s: backing off for N s` / `hub reset request refused: backoff, N s left` | M2 (R13 F4) | no reset during the backoff (1 min doubling to 5 min); never permanent |
+| `more than 3 hub resets in 300 s: backing off for N s` / `hub reset request deferred: backoff, retried in N s` | M2 (R13 F4, R14) | no reset during the backoff (1 min doubling to 5 min); the refused reset runs when it ends (`reset request from sensor hub (#n this boot, ..., deferred)`); never permanent |
+| `deferred hub reset dropped (<why>)` | the hub restarted or recovered, or the session changed, before the backoff ended (R14) | expected; nothing to do |
 | `iio ... MISMATCH` or `bytes_per_datum ... !=` | IIO layout differs from 4.9 | HAL reads garbage or nothing |
 | `instruction 0x.. refused (S2 allowlist)` | the HAL sent a non-library command to `/dev/ssp_sensorhub` | that context feature is off; note the value for review |
 | `efs-ro: kernel cal: ... missing` / `REFUSED` | hub driver absent or the slot was rejected | uncalibrated (gyro/mag/baro offsets 0) |
@@ -854,7 +902,7 @@ are not enforced (ROM-RAM is permissive).
 | `<node> I/O by pid P (...) refused: stale descriptor of a retired session` | a surviving descriptor of a retired session was used | refused (POLLERR on poll) |
 | `session N ended: all hub nodes closed`, then `SSP stopped for the hub session change (generation G)` and `bbd: state reset for the next session` | lhd closed its last hub node (normally: lhd exited) | expected once per lhd exit (Sol R5 #4); during a normal run it means lhd closed every node, and the hub restarts with the next open |
 | `MCU-ready work of an ended hub session dropped` / `hub session ended during MCU init: stopped` | the session ended while its `ESW:READY` init was queued or running | expected only around an lhd exit or restart; SSP stays off until the new session's `ESW:READY` |
-| `/sys/bbd/<attr> open by pinned lhd pid P (...): ok, session N` | lhd wrote a `/sys/bbd` attribute before opening a hub node (R13 F1, as on 4.9) | expected once per lhd start; if no node is open afterwards, `session N ended` follows |
+| `/sys/bbd/<attr> open by pinned lhd pid P (...): ok, session N` | lhd wrote a `/sys/bbd` attribute before opening a hub node (R13 F1, as on 4.9) | expected once per lhd start (R14: this starts the lhd's one session, which its node opens then join; no `session N ended` before the nodes) |
 | `/sys/bbd/<attr> open ... refused: <why>` | a `/sys/bbd` writer failed the first-open checks | refused (expected only for intruders) |
 | `/sys/bbd/<attr> I/O by pid P (...) refused: the hub session ended` | lhd wrote a `/sys/bbd` attribute while its last hub node closed | refused; nothing acts after the cleanup |
 | `MCU init completion of an ended hub session: no state change` / `MCU init give-up of an ended hub session: no state change` | an MCU-ready work outlived its session (Sol R7 #1) | expected only around an lhd restart; the new session's guard and SSP state are untouched |
