@@ -16,8 +16,16 @@ Commits:
 7f58f8fe5 Merge crownlte-audio-a5b (c50e764d6) into crownlte-integration-10
 6b1012e28 crownlte audio: A5 service under the no-deadline A2 gate, bounded; card retry; loglimit
 4fc4ec902 arm64: dts/configs: crownlte integration-10 trial and daily DTBs, int10 config
-(this doc)
+029bf4e63 Documentation: crownlte integration-10
+6b51c18cd crownlte audio: int10 r1: system suspend with the A5 service; A3 retry; bounds   (Sol R1, section 12)
+477f3a0df arm64: dts: crownlte integration-10 trial: one audio suspend/resume cycle at 130 s
+(this doc update)
 ```
+
+**int10 r1** (Sol R1 on 029bf4e63: CHANGES, 1 blocker, 1 should, 2 nits) is section 12: system
+suspend with the A5 service running (R1-S1), A3 retry with a backoff and a card that waits
+(R1-S2), a bound for the A2 worker's first reads (R1-S3), bounds armed by an IPI on the target
+CPU (R1-S4). Build only, no phone.
 
 ## 1. Conflicts and resolutions (7f58f8fe5)
 
@@ -86,7 +94,7 @@ both bring-up checks. Changes in `exynos9810-abox-a2.c`:
 
   The firmware load (ueventd, up to the 60 s user-helper timeout) is outside the bring-up
   bound, so a slow `/vendor` cannot trip it.
-- **Pinned callers** (`:439`). The A2 worker pins itself (`migrate_disable()`) for the whole
+- **Pinned callers** (`:439`; superseded in r1 by the IPI arming, section 12.6). The A2 worker pins itself (`migrate_disable()`) for the whole
   bring-up, and the SysMMU runtime resume it triggers reaches int8's SysMMU bound. int8's
   `bound_begin()` took the CPU-hotplug read lock, which a pinned task must never take: an
   offline of its own CPU holds the write lock and waits for the pinned task, which is the A2 fix
@@ -136,6 +144,10 @@ Checked: int10 daily - int9 daily = the A5b delta + `abox@17c50000 status okay` 
 self-test property; nothing else.
 
 Both DTBs: 36 dtc warnings, the same set as int7 to int9.
+
+**r1:** the trial DTB adds exactly one property, `samsung,abox-a2-pm-test-ms = <130000>` on
+`/soc@0/abox@17c50000` (phandle-aware delta against the int10 trial DTB: 1 property, nothing
+else). The daily DTB is byte-identical to int10's (134f46d4): no trial there. 36 warnings each.
 
 ## 5. Config: `arch/arm64/configs/crownlte-int10.config`
 
@@ -200,6 +212,22 @@ line changes to `crownlte-romram: efs-ro: 24 files, sha ok`.
   The two A5b models do not read the tree. They still apply, because int10's extcon-madera
   changes are logging only.
 
+**r1** (tree 477f3a0df):
+- Incremental `make Image` after the r1 changes: 0 warnings; after the commit, a further
+  `make Image` compiles nothing. Config unchanged (c81676b4).
+- W=1, forced recompile, on every changed C file and every includer of the changed headers
+  (`exynos-iommu.c`, `exynos9810-abox-a2.c`, `exynos9810-audio-a3.c`, `exynos9810-audio-a4a.c`,
+  `abox-a5.c`, `star-a5.c`): 0 warnings, 0 errors.
+- `crownlte-shub-guard.sh s2`: rc 0. Every host test above: same results (shub-tlf 84 PASS,
+  e9810-eint 102/0, shub-s3-model PASS, loglimit PASS, rail-outcome 864/0, A5b r2 15497/0,
+  r3 34267/0).
+- **New:** `tools/testing/crownlte/audio-pm-model.py` (section 12.7): PASS, 3530 states, 18 final
+  states, every interleaving of two suspend/resume cycles with a PCM open, a UAIF startup, the
+  resume boot (success and failure), start_work and a firmware fault. Its four mutations are
+  each caught: `no-open-recheck` and `no-uaif-recheck` (I1: DSP stopped with an open
+  stream/UAIF), `commit-after-suspended` (I2: svc_up while SUSPENDED), `busy-no-restore` (I4:
+  the client never comes back up).
+
 ## 8. Artifacts
 
 | File | sha256 |
@@ -210,6 +238,22 @@ line changes to `crownlte-romram: efs-ro: 24 files, sha ok`.
 | `arch/arm64/configs/crownlte-int10.config` | c81676b4ee6a04332797279e707fdf6137f71d467b38e8d9a6843c455856f908 |
 | `rom-ram/pack-romram-int10/recovery.img` (68149248 bytes, 0600; loader 73e88a74) | b527c30f27324ff6d2c1b75909adfc68b58bfe75b3f66ddc16054a8d64762a66 |
 | `rom-ram/pack-romram-int10/manifest.json` (0600) | 960c56d2adf69736e0bf64fda9334177cbac15ed0487ca85f55238c7620820c5 |
+
+**r1** (`/mnt/ssd/int10/ko-r1`, tree 477f3a0df):
+
+| File | sha256 |
+|---|---|
+| `Image` | 731faf0d0c2131000ea613e79e40d24e85177b2828efd4d18dcd78b58d064a45 |
+| `exynos9810-crownlte-romram-v23a-int10.dtb` (trial, packed) | 89981283003ed316ea9da63803a7fc23a1c20c6a8e2bb0ccf061e73789210db9 |
+| `exynos9810-crownlte-int10.dtb` (daily, not packed; = int10) | 134f46d488bc4e867b4df5dfdf8a81d2c9d9d39e6ee8303bd437cd59e7fd2d05 |
+| `config` (= int10) | c81676b4ee6a04332797279e707fdf6137f71d467b38e8d9a6843c455856f908 |
+| `rom-ram/pack-romram-int10-r1/recovery.img` (0600) | d14809ccdc43877a026f649679af566c38ef85b4fb8e9b326e4718619963fdec (68149248 bytes; loader 53d42c5b) |
+| `rom-ram/pack-romram-int10-r1/manifest.json` (0600) | a341089536e8bbd647c5483c7d7ae780e299ac6a224946df41611ad621004e4f |
+
+`/mnt/ssd/int10/pack-int10-r1.sh` (= the int10 script with `KO=ko-r1`, the r1 DTB and
+`pack-romram-int10-r1`; same shim, ramdisk build-37, parent and restore). Copied to
+`C:\Users\Patrick\tools\trial-romram-20261104\int10-r1\` with PROVENANCE.txt (sha256
+verified); `...\int10\recovery.img` deleted after that.
 
 Pack: `/mnt/ssd/int10/pack-int10.sh` runs `rom-ram/src/pack-rom-ram.py
 rom-ram/pack-romram-int10 0bbee264...` with `KO=/mnt/ssd/int10/ko`, shim bbea9590b,
@@ -233,6 +277,7 @@ Timeline:
 | 86 s | MCT report |
 | 90 s | A5 self-test |
 | 95-109 s | int7 self-tests |
+| 130 s | r1: one audio suspend/resume cycle (A2 PM trial) |
 | 150 s | shub report |
 | 600 s | PID1 restart (build-37); finish the checks by ~570 s |
 | 700 s | A2 deadline |
@@ -272,6 +317,28 @@ adb:
   module.
 - `tinymix "HPOUT2 Digital Volume"` <= 48; `speaker_routes_dropped` counted, no sound.
 
+**r1, the audio suspend/resume cycle at 130 s** (section 12.5):
+
+```
+audio selftest PM: one audio suspend/resume cycle armed at ~130000 ms (once the service runs)     (probe)
+audio selftest PM: one audio suspend/resume cycle (service running, 0 cycles so far)
+abox: audio A5: system suspend: service suspended, DSP stopped (clean), ABOX IRQ off
+audio selftest A2: boot 3: pd-aud cycle step 1 / step 2 ... pd-aud off (AUD_STATUS=0x0 ...)
+audio selftest PM: suspended: DSP off, pd-aud off (confirmed), pd-aud power proven
+audio selftest A2: boot 3: pd-aud cycle step 3 ... pd-aud on ... step 4: ABOX SysMMU programmed again
+audio selftest A2: A5 service: boot 4: pd-aud power-cycled since the last DSP start: no extra cycle
+Calliope is ready to sing (version:CRL0) ... ABOX_RESUME ipc acked
+audio A5: ABOX service running again after system resume (boot 4, <n> ms since the suspend began, pd-aud off over the sleep)
+audio A5: ABOX service running: register cache synced, config replayed (attempt 1), PCM opens allowed   (second time)
+audio selftest PM: PASS cycle_ms=<n> state=running pd_off=confirmed stop=clean ipc_fail_delta=0 suspends=1 resumed=1
+```
+
+adb: `cat /sys/devices/platform/17c50000.abox/audio_pm` = `suspends=1 resumed=1 refused_busy=0
+refused_state=0 stop_dirty=0 pd_kept_on=0 failed=0 pd_cycles=3 last=resumed: service running
+trial=PASS ...`; `a5_service` `running`; `/proc/asound/cards` unchanged; `tinymix` reads of
+the firmware controls still work after the cycle. If `audio selftest PM:
+SKIP` appears, a stream was open at 130 s (rerun without audio activity).
+
 **Absent:** `HPOUT2 cap / output gate not verified`, `codec power cut`, `audio blocked`,
 `abox-service` failure, `IPC ... not acked` (beyond the transient attempt that start_work
 retries), `pcm NN MISMATCH`, any `bounded pd-aud access` line (trial gate), `off NOT
@@ -310,6 +377,15 @@ audio-a5.md 9 and audio-a5b.md, int9's and int8's tables apply. New:
 | `... "A5 UAIF startup|shutdown|hw_params" / "A5 SIFS" ... after 2000 ms` | daily: a CMU_AUD / AUD pinctrl access stalled |
 | `audio A5: card registration: codec power-up refused transiently (-16/-11): retry in 10000 ms` | the card's codec "on" was refused by the LDO34 backoff or failed transiently; retried |
 | `audio A2: no-deadline gate without the A5 service bring-up ...: ABOX stays off` | a daily DTB without the A2 time or without `samsung,abox-a2-service`: no card |
+| `audio A5: system suspend refused: a PCM stream or UAIF is open ...` | r1: 4.9 behaviour; the PM core retries (counted `refused_busy`) |
+| `audio A5: system suspend refused: A2 bring-up ... pending or running` / `service boot after the last resume not finished` | r1: early boot or a resume boot in flight; transient |
+| `audio A5: system suspend refused: SysMMU fault state or pd-aud lost (the boot is ending)` | r1: the A2 final stop is already under way |
+| `audio A5: system suspend: ..., DSP off confirmed but no SUSPEND ack or no WFI` | r1: stop not clean (`stop_dirty`); the resume boot starts from a fresh pd-aud anyway |
+| `audio A5: pd-aud stays on over this suspend (<why>, <n>)` | r1: the noirq off was refused or not confirmed (powered on again at once); the resume boot runs the A2c cycle first |
+| `audio A5: ABOX service not back after system resume (<why>): audio-only quarantine ...` + star-a5 `ABOX service failed at a system resume: fail closed: muting, codec power cut, audio blocked for this boot` | r1: resume boot failed; the phone keeps running and suspending, audio is off for the boot |
+| `audio selftest A2: bounded pd-aud access "A5 service stop at system suspend|pd-aud off at suspend_noirq|pd-aud on at resume_noirq|A5 service boot after system resume|A2 first reads inside pd-aud ..."` | r1: the new bounds (5 s / 5 s / 5 s / 30 s / 1 s) |
+| `audio selftest A3: FAIL ... attempt=<n> fails: <x> (retry in <ms> ms)` / `(permanent: no retry)` | r1 S2: a recoverable A3 failure retried with a backoff / a permanent one |
+| `audio A5: card waits for the A3 PASS (<n> ms so far, polled every 10000 ms)` | r1 S2: A3 still retrying after 600 s; the card keeps waiting |
 
 ## 11. Risks
 
@@ -320,13 +396,15 @@ audio-a5.md 9 and audio-a5b.md, int9's and int8's tables apply. New:
   the boot only through the bounds (90 s bring-up, 1-5 s per section), not through a deadline.
   The bounds' false-trip margin: the bring-up excludes the firmware load, and each section
   bound covers only register/clock work.
-- R3: a pinned bound (the A2 worker) chooses its timeout CPU without the hotplug lock. A
-  concurrent offline of exactly that CPU leaves that one bound unarmed (fails open), and the
-  hard-lockup detector remains as the second layer.
+- R3 (r1: resolved, Sol R1-S4): bounds are armed by an IPI on the target CPU (section 12.6), so
+  an offline of that CPU migrates the timer; no caller takes the hotplug lock.
 - R4: the ABOX GIC hard-IRQ path is bounded only by the hard-lockup detector.
-- R5: with the service running, A2 refuses system suspend for the whole boot (A5-1). Every
-  Android autosuspend attempt fails with a warn line, at most every backoff interval of
-  Android's suspend service. 6.12 has no working deep sleep yet anyway (suspend track).
+- R5 (r1: resolved, Sol R1-S1): system suspend works with the service (section 12). Open
+  risks of the new path: it never ran on hardware; the pd-aud off now also happens in the noirq
+  phase of every suspend (the A2c sequence, proven only between A2 boots); deep sleep itself is
+  not working on 6.12 yet (suspend track), so on the phone it is s2idle first. The trial DTB
+  runs one cycle through the same callbacks (section 12.5); a real `echo mem > /sys/power/state`
+  is a separate, owner-run step.
 - R6: the card holds the codec on for the boot (one LDO34 on): power cost only (A5-4); int8's
   backoff replaces A5's budget of 7.
 - R7: A5b moved A3 to 20 s and A2 to 25 s. A2's firmware request waits for ueventd (60 s
@@ -337,3 +415,153 @@ audio-a5.md 9 and audio-a5b.md, int9's and int8's tables apply. New:
   suspend.
 - R10: the ramdisk (build-37) contains device data (calibration, MACs, the maxim speaker
   calibration): the pack is 0600 on gekko and must never be published.
+- R11 (r1): the codec keeps DCVDD over a suspend (section 12.3): power cost only, as during
+  run time. If the owner wants LDO34 off in sleep, that is a follow-up that must first move the
+  card's codec hold to per-stream (A5 design change).
+- R12 (r1): the service boot after every resume takes ~1-6 s; until `start_work` synced, PCM
+  opens are refused with `-ENODEV` (Android retries the output). 4.9 booted lazily at the first
+  use instead (section 12.4).
+
+## 12. int10 r1: system suspend with the A5 service (Sol R1)
+
+### 12.1 What 4.9 does (references: `/root/crownlte-hid-kernel`)
+
+| 4.9 | file:line |
+|---|---|
+| ABOX system sleep ops are no-ops (`abox_suspend`/`abox_resume`: "nothing to do") | `sound/soc/samsung/abox/abox.c:5660-5672` |
+| `abox_pm_notifier()` at `PM_SUSPEND_PREPARE`: only if `abox_is_clearable()` (gear idle, not in call); `CALLIOPE_ENABLING` -> `NOTIFY_BAD`; clears CPU gear requests, flushes the IPC queue, then `pm_runtime_suspend()`; a refusal returns `NOTIFY_BAD` (suspend aborted) | `abox.c:5778-5803`, `:3253-3256` |
+| an open PCM holds the ABOX runtime PM (soc-pcm runtime get of the platform components; the compress RDMA its own) | `sound/soc/soc-pcm.c:465-468`, `abox_rdma.c:584` |
+| `abox_disable()`: `abox_cache_components()`, `abox_cpu_pm_ipc(false)` (ABOX_SUSPEND + PMU STANDBY WFI poll), `abox_request_dram_on(false)`, `abox_save_register()`, GPIO "idle", pad retention on, `clk_disable(cpu)`, ABOX GIC IRQ off; then runtime PM powers pd-aud off | `abox.c:5617-5644`, `:4837-4863`, `:4391`, `:4941` |
+| pd-aud: genpd `samsung,exynos-pd` with `need_smc`: CAL power off/on + DTZPC save/restore SMC | `drivers/soc/samsung/cal-if/pmucal_local.c:42-44`, `:93-95` |
+| `abox_enable()`: regcache sync, `abox_gic_init_gic()`, firmware download from the cached images, CPU power/enable, 10 s wakeup event; after BOOT_DONE: ABOX_RESUME and `abox_restore_data()` (rates, formats, ERAP, mode, sound type, `abox_restore_components()`) | `abox.c:5532-5615`, `:4419-4454`, `:4373`, `:4945` |
+| re-boot is lazy: on the next runtime resume (first use), not at system resume | (runtime PM) |
+| ABOX SysMMU: `sysmmu,no-suspend` -> `dev_pm_syscore_device()`: never system-suspended; translation only follows the master's runtime PM | `drivers/iommu/exynos-iommu.c:473-474` |
+| madera: runtime PM ops only, no system sleep ops; DCVDD follows runtime PM; cs47l92 `idle_bias_off` | `drivers/mfd/madera-core.c:315-319`, `sound/soc/codecs/cs47l92.c:2038` |
+| extcon-madera holds the codec's runtime PM while a mic headset is present; JD IRQs are wake sources | `drivers/extcon/extcon-madera.c:1971`, `:2045` |
+| card: `snd_soc_pm_ops` | `sound/soc/samsung/star_madera.c:2006` |
+
+### 12.2 int10 r1, phase by phase (`exynos9810-abox-a2.c`)
+
+| Phase | What | Where |
+|---|---|---|
+| `.prepare` | `a2_pm_check(client = true)`: refused (`-EBUSY`, counted, warn line never limited) while the A2 bring-up work is pending/running, while the last resume boot is pending/running, in a SysMMU fault state / with pd-aud lost / the boot ending (`refused_state`), or while the client reports an open PCM substream or UAIF (`refused_busy`, 4.9 parity). Nothing changes. All before any device suspends. | `:3020`, `:3049` |
+| `.suspend` | the same checks; the client commits (`abox-a5.c:2107`); `svc_mutex` taken (no svc call in flight), RUNNING -> SUSPENDED; if the DSP runs: `a2_stop()` bounded 5 s (`pm_bound`); ABOX IRQ off (`a2_irq_off()`, `:3059`); UNCONFIRMED -> service FAILED and the A2 rule (`a2_end_left_running()`, boot ends); OFF_DIRTY counted (`stop_dirty`, warn). Without the A2 SysMMU ever on: nothing to stop. | `:3070` |
+| `.suspend_noirq` | `a2_pd_aud_down()` bounded 5 s (`:1730`): steps 1-2 of A2c; not confirmed (1) -> `a2_pd_aud_up(off_failed)` at once; refused/not confirmed: pd-aud stays on (`pd_kept_on`, error line); pd lost -> boot ends. Here and not in `.suspend` because the AUD pinctrl (`pinctrl@17c60000`, inside pd-aud) saves its registers in `suspend_late` (`pinctrl-samsung.c:1506`, `SET_LATE_SYSTEM_SLEEP_PM_OPS`). | `:3144` |
+| `.resume_noirq` | `a2_pd_aud_up()` bounded 5 s (`:1815`): steps 3-4 of A2c, sets `pd_fresh`; before the AUD pinctrl restore in `resume_early`. Not confirmed on -> `pd_lost`, `a2_end_left_running()` at once (the wdt is still suspended there: `stop_petting` returns `-EIO`, so the diagnostic emergency restart runs synchronously, before the pinctrl touches the domain). | `:3180` |
+| `.resume` | SUSPENDED -> PENDING (opens/svc calls still refused); the resume work queued on `system_freezable_wq` (gate CPU if online): it runs after the freezer thaws, i.e. after every device resumed (CL0 watchdog included). | `:3214` |
+| resume work | pinned, bounded 30 s: `a2_service_start(last_boot + 1)` (`:1611`): wdt/restart/SysMMU checks (and `mmu_lost`), no extra cycle if `pd_fresh` (`:1634`), else the full A2c cycle; `a2_boot_start()`: GIC init, firmware download from the kept images (`:2189`: a running service keeps them), CPU on, "ready to sing", ABOX_RESUME; PENDING -> RUNNING, `started()`. Failure: service FAILED (`resume_failed`), the A2 rule only if the DSP may still run or pd-aud is lost. | `:3238` |
+| client `started()` | `a5_start_work`: regcache sync (SFR writes that differ from the 4.9 defaults, svc allow-list), config IPCs (SIF rates/formats, ERAP, mode, sound type), VOL_FACTOR3, every waiting firmware control value (`a5_fw_pre_replay()`, `abox-a5.c:1544`), then `svc_up`: PCM/UAIF opens allowed again. A failed attempt: backoff 1 s doubling to 5 min, no give-up (`:2171`, `:2266`). | |
+| card | `.suspend`/`.resume` = `snd_soc_suspend()`/`snd_soc_resume()` (as 4.9); `.resume` starts `a5_pm_check` (freezable, 500 ms poll, up to 60 s): service FAILED -> `a5_fail_closed()` (codec power cut, audio blocked; the boot ends only if the LDO34 off is not confirmed). | `star-a5.c:1833`, `:1983`, `:2004` |
+| ABOX SysMMU | system sleep ops skip the A2 instance (`exynos_sysmmu_sys_suspend/resume`): never system-suspended (4.9 `sysmmu,no-suspend`); `pm_runtime_force_suspend()` would write the bypass disable. Every other SysMMU as before. | `exynos-iommu.c:1312`, `:1321` |
+
+The same callbacks serve s2idle and deep sleep (`mem_sleep` either way; CPUs are online in both
+noirq phases, so the bounds' IPIs and the restart work run). Without the service (A2-only
+trial DTBs) the old rule stays: suspend refused once the SysMMU was turned on
+(`a2_pm_suspend_legacy()`, `:2997`).
+
+### 12.3 Every write
+
+| Step | Writes (target) | Bounded by |
+|---|---|---|
+| client commit | none to hardware: `svc_up = false` (under `a->lock`), the abox-a5 regmap cache-only, `start_tries`/`sync_err` reset, `dirty` on every written firmware control (memory) | (no MMIO) |
+| SUSPENDED | A2 memory only (`svc_state`, `svc_why`) | |
+| `a2_stop()` | ABOX SRAM mailbox (ABOX_SUSPEND message at `tx`, `tx_ack = 1`; `tx_ack = 0` if not acked), ABOX GICD `SOFTINT` (SGI 1 to the DSP); PMU (always on) `ABOX_CPU_OPTION.ENABLE_CPU = 0`, `ABOX_CPU_CONFIGURATION.LOCAL_PWR_CFG = 0`; after STATUS reads off: ABOX SFR `SYSPOWER_CTRL = 0` | 5 s (`pm_bound`) |
+| ABOX IRQ off | main GIC (irqchip) | |
+| pd-aud off | SysMMU: none (IRQ masked via the main GIC, master clock enable/disable, INT_STATUS read); CAL: CMU_AUD save (reads), DTZPC save SMC (0x82000410 for SYSREG_AUD 0x17c10204), PMU `AUD_CONFIGURATION = 0` + STATUS wait | 5 s |
+| pd-aud on | CAL: PMU `AUD_CONFIGURATION = 0xf` + wait, DTZPC restore SMC, CMU_AUD restore (writes); SysMMU: `CTRL 0x7`, `CFG`, `PT_BASE` (A2's page table), `FLUSH 0x1`, `CTRL 0x5`, readback; SysMMU IRQ unmasked | 5 s |
+| resume boot | main GIC affinity of the ABOX IRQ; (if pd-aud stayed on: the pd-aud off/on above); ABOX IRQ unmasked; ABOX GIC: `GICC PRIMASK 0xff`, `GICD CTLR 0x3`, `GICD IPRIORITYR[0..39] 0x10101010`, `GICC CTLR 0x3`; SYSREG_AUD `MISC_CON = 0x1`; ABOX SRAM (firmware image, rest zeroed); A2's DRAM/IVA buffers (memory); SFR `SYSPOWER_CTRL = 1`; PMU `LOCAL_PWR_CFG = 1`, `ENABLE_CPU = 1`; IRQ handler: `GICC EOI/DEACTIVATE`, SRAM `rx_ack = 0`; ABOX_RESUME through the mailbox and `SOFTINT` | 30 s |
+| client start | ABOX SFR registers of the A5 allow-list that differ from the 4.9 defaults (svc SFR update, 1 s each), config and firmware control IPCs (mailbox, 1 s each) | per call |
+| card | `snd_soc_suspend/resume`: DAPM (no stream: nothing powers up), codec regcache marked dirty (no write); `a5_fail_closed()` only on a failed resume: codec mute + output enables off, codec quarantine, LDO34 off (ACPM, verified) | ACPM transport |
+
+Nothing else: no pad retention (A2c never touches it; 4.9 `abox_pad_retention(true)`), no AUD
+DVFS, no codec write on a successful cycle, no PMIC write.
+
+### 12.4 Deviations from 4.9
+
+- **Eager re-boot** at resume (4.9: lazily at the first use). The service is the A5 design (one
+  long-running boot); the first PCM open after a resume would otherwise wait for a full boot. The
+  boot runs after the thaw on the freezable workqueue, bounded.
+- **pd-aud off in noirq** (4.9: by runtime PM before the system suspend starts). Same CAL
+  sequence; the noirq phase is forced by the AUD pinctrl's late save/restore in 6.12.
+- **No pad retention** (as A2c): the UAIF/DSIF pads float while pd-aud is off; the codec side is
+  idle (no stream). The AUD pinctrl restores its registers in `resume_early`.
+- **In-call / gear states** (4.9 `abox_is_clearable()` skips the runtime suspend in a call): no
+  call path exists in this port (VSS/CALL DMAs refuse to open), so there is no such state.
+- **Codec**: DCVDD stays on over the sleep (4.9: off only if nothing held the codec's runtime PM;
+  here the card holds it for the boot, A5). A release per suspend would add two verified LDO34
+  operations per cycle against the rate limit (60/60 s, then up to 5 min backoff: a burst of
+  short suspends could leave the codec unpowered at resume), and the PM core's prepare-time
+  runtime-PM reference makes a release inside the suspend depend on the dpm order. The codec is
+  idle (no stream, `idle_bias_off`), registers and the HPOUT2 cap stay verified, jack detection
+  works as at run time. (R11)
+- **Failure policy**: a failed resume boot = the A5 service failure, plus star-a5's fail-closed
+  (codec power cut, audio blocked for the boot; ends the boot only if the LDO34 off is not
+  confirmed). The A2 rule stays for the two hardware states where the domain or the DSP is not
+  under control: a DSP stop that cannot be confirmed, and a pd-aud power-on that cannot be
+  confirmed (`pd_lost`; at `resume_noirq` the pinctrl restore would touch the unpowered domain).
+
+### 12.5 Counters and the trial
+
+`/sys/devices/platform/17c50000.abox/audio_pm` (`:3352`): `suspends resumed refused_busy
+refused_state stop_dirty pd_kept_on failed pd_cycles last trial`. `a5_service` shows
+`suspended`/`pending` during a cycle. Logging: the routine lines of a cycle (stop, pd-aud steps,
+GIC/PMU/clock state, boot, `system suspend:`/`running again` lines; the ABOX SysMMU A2c lines;
+the abox-a5 start line) are at info for the bring-up and the first 8 cycles, then at debug with
+the hourly loglimit summary (`a2_info()`, `:118`; `sysmmu_a2c_ll`, `exynos-iommu.c:924`;
+`a5_start_ll`). Failures, refusals and dirty stops are never limited.
+
+Trial: `samsung,abox-a2-pm-test-ms` (ABOX node, 60000..900000, needs `samsung,abox-a2-service`,
+`:2845`): `a2_pm_test_fn()` (`:3279`) on the freezable workqueue (never overlaps a real system
+suspend) waits for RUNNING (up to 120 s past the time), then calls the same `prepare`,
+`suspend`, `suspend_noirq`, the A2c off time, `resume_noirq`, `resume`, flushes the resume boot
+and reports `audio selftest PM: PASS|FAIL|SKIP ...`. Trial DTB: 130 s. Daily: absent.
+
+### 12.6 R1-S3 and R1-S4: bounds
+
+- S3: the A2 worker's first reads inside pd-aud (ABOX SFR VERSION/SYSPOWER_CTRL/STATUS/CPU PC,
+  SYSREG_AUD MISC_CON) have their own 1 s bound before the firmware load (`:2014`); the firmware
+  load stays outside every bound; the bring-up bound (90 s) starts after it as before.
+- S4: `exynos9810_abox_a2_bound_begin()` (`:455`) no longer takes the hotplug lock for anyone.
+  The caller pins itself (or keeps its pin), then arms the timeout by
+  `smp_call_function_single(cpu, a2_bound_arm, b, 1)` (`:447`, `:502`) on another online CPU:
+  the handler queues the delayed work on its own CPU, which is online while the IPI runs (an
+  offline flushes pending IPIs before the CPU leaves); a later offline migrates the timer to a
+  live CPU and the work runs from the disassociated pool. `-ENXIO` (CPU went offline) tries
+  the next one; only with one CPU online is it queued locally. The IPI waits for the handler,
+  so the timeout is armed before the guarded section starts.
+
+### 12.7 Host model
+
+`tools/testing/crownlte/audio-pm-model.py` (`python3 -I`): threads OPEN (lockless pre-check,
+`sub_mutex` re-check, the open IPC needs RUNNING), UAIF (re-check under `a->lock`), PM (two
+cycles: prepare, client commit with the synchronous `start_work` cancel, svc_up cleared under
+`a->lock`, the users counted under `a->lock` and `sub_mutex`, restore on busy, SUSPENDED under
+`svc_mutex`, resume), RBOOT (success or failure), START (cache sync needs RUNNING, backoff
+retry), FAULT (optional). Invariants: I1 no DSP stop with an open stream/UAIF, I2 `svc_up` only
+while RUNNING (or dead), I3 no deadlock, I4 a service that came back RUNNING ends with the
+client up, nothing left SUSPENDED/PENDING, and a failed resume does not veto later suspends.
+
+### 12.8 R1-S2: A3 retry, the card waits
+
+- `exynos9810-audio-a3.c`: `a3_fail_permanent()` (`:436`): permanent = the A2 guard refusal
+  (not `-EPROBE_DEFER`), a resume refused by the policy (`-EPERM`, `-ESHUTDOWN`, `-EINVAL`),
+  `id`, `rev-changed`, `enable-bits-set`, `rail-unconfirmed`. Everything else is retried with
+  5 s doubling to 5 min, no give-up (`:426`, `:657`); the codec was let go first (put, suspend
+  wait, LDO34 read back), and the next attempt itself refuses at `codec-not-off-before` unless
+  the codec is confirmed off. The attempt number is in the result; the per-register lines of
+  attempts after the third are at debug, the result line never. The work is on the freezable
+  workqueue (no codec access while devices are suspended).
+- `exynos9810_audio_a3_status()` (`:391`): 1 passed, 0 pending/retrying, <0 permanent.
+- `star-a5.c` `a5_register()` (`:1771`): gives up only on a permanent A3 failure (or a FAILED
+  service as before); otherwise it waits for A3 and for deferred components, every 500 ms and
+  after 600 s every 10 s, announced once (`a5_register_wait()`, `:1734`). Registration and the
+  A5 self-test run on the freezable workqueue.
+
+### 12.9 Also fixed (found while adding the card's PM)
+
+`snd_soc_register_card()` sets the platform device's drvdata to the card (`soc-core.c:2531`).
+star-a5 had set it to its own state and read it back as `struct star_a5` in `.shutdown`,
+`a5_result` and `audio_blocked`, so after the card registered those read the card as the state
+(the shutdown would cancel works at the wrong offsets), and `snd_soc_suspend()` read the state as
+a card before registration. Latent since A5 (never run). Now drvdata is the card from probe on and
+`a5_of_dev()` (`:1591`) finds the state around it.
