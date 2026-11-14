@@ -65,6 +65,8 @@
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <soc/samsung/cal-if.h>
+#include <soc/samsung/crownlte-trial.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-clk-pd.h>
 #include <soc/samsung/exynos9810-display-model.h>
 #include <soc/samsung/exynos9810-sleep.h>
@@ -74,6 +76,11 @@
 #include "panel_bright.h"
 
 #define DP_PFX			"display power: "
+#define DP_TRIAL_WAIT_MS	5000	/* int12: token retry */
+
+/* integration-12: routine screen off/on lines (failures are never limited) */
+static struct crownlte_loglimit dp_ll = CROWNLTE_LOGLIMIT_INIT("display power screen off/on", 32);
+static const char dp_trial_who[] = "display power";
 
 /* 4.9 regs-dsim.h (DSIM link, 0x16080000) */
 #define DS_SWRST		0x04
@@ -232,6 +239,7 @@ struct dpu_pwr {
 	u32 trial_ms;
 	struct delayed_work trial_work;
 	u32 trial_pass, trial_fail;
+	u32 trial_waits;		/* int12: token held by another trial */
 };
 
 static BLOCKING_NOTIFIER_HEAD(dp_notifier);
@@ -793,6 +801,12 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 		struct pb_calib c;
 
 		/*
+		 * int12 (hw-2 key gate): level keys left on by an earlier
+		 * sequence go off first; the screen off never waits for them.
+		 */
+		dpu_panel_keys_gate(d, true, "screen off");
+
+		/*
 		 * Brightness calibration while the panel is still awake, into a
 		 * scratch copy: a failed read keeps the known-good one. Without
 		 * any (Sol R1-S5) the screen stays on: every later screen on
@@ -870,7 +884,7 @@ done:
 		p->last_err = why;
 		dev_err(d->dev, DP_PFX "screen off (%s) FAILED at %s: %d (%u us, domain %s)\n",
 			who, why, ret, p->last_off_us, dpu_hw_powered(d) ? "on" : "off");
-	} else {
+	} else if (crownlte_loglimit(&dp_ll)) {
 		dev_info(d->dev, DP_PFX "screen off (%s): %s level, %u us, domain %s\n",
 			 who, p->domain ? "domain" : "panel", p->last_off_us,
 			 dpu_hw_powered(d) ? "on" : "off");
@@ -965,6 +979,7 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	const char *why = NULL;
 	struct pb_status sa;
 	unsigned int done = 0;
+	bool keyrec;
 	u32 fc;
 	ktime_t t0 = ktime_get();
 	int ret, i;
@@ -1004,6 +1019,8 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 			why = "panel reset pulse";
 			goto fail;
 		}
+		/* int12: the pulse cleared the level keys; a pending key recovery ends */
+		dpu_panel_keys_after_reset(d);
 		ret = dp_dsim_start(p, &why);
 		if (ret)
 			goto fail;
@@ -1016,6 +1033,8 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	dpu_hw_trigger(d, false);
 	done |= E9810_DP_PANEL;
 	d->cmd_window = true;
+	/* int12 (hw-2 key gate): panel level (no reset pulse) keys off first */
+	dpu_panel_keys_gate(d, true, "screen on");
 	ret = dpu_panel_screen_on_init(d, &p->calib);
 	d->cmd_window = false;
 	if (ret) {
@@ -1057,6 +1076,8 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	}
 	dpu_hw_trigger_restore(d, p->off_trig);
 	mutex_unlock(&d->hw_lock);
+	/* int12: a key recovery deferred while the screen was off runs now (panel level) */
+	keyrec = d->pr_cause_keys;
 	mutex_unlock(&d->panel_lock);
 	mutex_unlock(&d->commit_lock);
 	pb_publish(d->pb_level);
@@ -1064,8 +1085,18 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	p->retries = 0;
 	p->nr_on++;
 	p->last_on_us = ktime_us_delta(ktime_get(), t0);
-	dev_info(d->dev, DP_PFX "screen on (%s): %s level, %u us, RDDPM %#04x\n",
-		 who, p->domain ? "domain" : "panel", p->last_on_us, sa.pm[0]);
+	if (crownlte_loglimit(&dp_ll))
+		dev_info(d->dev, DP_PFX "screen on (%s): %s level, %u us, RDDPM %#04x\n",
+			 who, p->domain ? "domain" : "panel", p->last_on_us, sa.pm[0]);
+	if (keyrec)
+		mod_delayed_work(system_long_wq, &d->pr_work, 0);
+	/*
+	 * int12 (hw-2): 4.9 mdnie_enable() -> mdnie_update() after the display
+	 * on: the panel went through sleep in/out (and a reset at the domain
+	 * level), its mDNIe registers are at their defaults: resend (queued,
+	 * runs after the locks; it waited quietly while the screen was off).
+	 */
+	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_PANEL_RESET);
 	dp_notify(EXYNOS9810_DISPLAY_ON);
 	return 0;
 
@@ -1330,6 +1361,18 @@ static void dp_trial_work(struct work_struct *work)
 	bool off_ok;
 	int r1, r2;
 
+	/*
+	 * integration-12: one timed trial at a time (crownlte-trial.h): not
+	 * during another trial's window (idle-stats, audio/GPU PM, hw2
+	 * thermal); tried again every DP_TRIAL_WAIT_MS.
+	 */
+	if (!crownlte_trial_claim(dp_trial_who)) {
+		if (!p->trial_waits++)
+			dev_info(d->dev, DP_PFX "trial waits for the %s trial to end\n",
+				 crownlte_trial_holder() ?: "other");
+		schedule_delayed_work(&p->trial_work, msecs_to_jiffies(DP_TRIAL_WAIT_MS));
+		return;
+	}
 	dev_info(d->dev, DP_PFX "trial start: the screen goes dark for 5 s, comes back, then dark again for ~10 s\n");
 	r1 = dpu_power_set(d, false, "trial");
 	off_ok = !r1 && (!p->domain || !dpu_hw_powered(d));
@@ -1348,6 +1391,7 @@ static void dp_trial_work(struct work_struct *work)
 	dp_trial_line(p, "2 suspend/resume with the screen off", off_ok && !r2 &&
 		      p->state == DP_ON, r1 ? r1 : r2);
 	dev_info(d->dev, DP_PFX "trial done: %u PASS %u FAIL\n", p->trial_pass, p->trial_fail);
+	crownlte_trial_release(dp_trial_who);
 }
 
 ssize_t dpu_power_show(struct dpu_dev *d, char *buf)

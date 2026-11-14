@@ -557,6 +557,17 @@ static int pr_reset_pulse(struct dpu_dev *d, struct pr_gpio *g)
 	ret2 = pr_gpio_verify(g, 1, "high");
 	usleep_range(PR_RESET_HIGH_US, PR_RESET_HIGH_US + 10);
 	prc_dbg("reset pulse: low %d, high %d\n", ret, ret2);
+	/*
+	 * A hardware reset pulse returns every level key to off (hw-2).
+	 * integration-12: cleared here, at the pulse, for the recovery and
+	 * the sleep-2 screen on alike, so a key off that fails after the
+	 * pulse (the init tables) stays accounted.
+	 */
+	if (!ret && !ret2 && d->panel_keys_left) {
+		pr_info(DPU_PR_PFX "reset pulse: outstanding level keys %#x cleared\n",
+			d->panel_keys_left);
+		d->panel_keys_left = 0;
+	}
 	return ret ? ret : ret2;
 }
 
@@ -725,7 +736,7 @@ void dpu_panel_recovery_work(struct work_struct *work)
 	ktime_t t0;
 	int ret;
 
-	bool keys_run;
+	bool keys_run, deferred = false;
 
 	if (READ_ONCE(d->stopping))
 		return;
@@ -752,6 +763,19 @@ void dpu_panel_recovery_work(struct work_struct *work)
 
 	/* the recovery is the way out of a level key left on (Sol hw2 R2-S4) */
 	ret = dpu_cmd_window_begin_keys(d, &trig, true);
+	if (ret == -EAGAIN && keys_run) {
+		/*
+		 * integration-12: the screen is off (sleep-2). The key recovery
+		 * stays pending: the screen on pulses the panel reset at the
+		 * domain level (dpu_panel_keys_after_reset() ends it) or queues
+		 * this work again (panel level). Not a failure: no degraded
+		 * mode, no replay into a dark panel.
+		 */
+		deferred = true;
+		pr_info(DPU_PR_PFX "key recovery deferred: screen off (level key(s) %#x); the screen on handles them\n",
+			d->panel_keys_left);
+		goto out;
+	}
 	if (ret) {
 		pr_err(DPU_PR_PFX "RESULT REFUSED: no command window (%d), nothing sent\n", ret);
 		goto out;
@@ -826,18 +850,15 @@ void dpu_panel_recovery_work(struct work_struct *work)
 	 * went through sleep in/out (level 2: reset), so its mDNIe registers
 	 * are at their defaults. Queued: runs after panel_lock is released.
 	 */
-	/* a hardware reset pulse returns every level key to off */
-	if (!r.reset_skip && r.reset == 0 && d->panel_keys_left) {
-		pr_info(DPU_PR_PFX "reset pulse: outstanding level keys %#x cleared\n",
-			d->panel_keys_left);
-		d->panel_keys_left = 0;
-	}
+	/* the reset pulse cleared the level keys (pr_reset_pulse(), int12) */
 	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_PANEL_RESET);
 out:
 	pr_gpio_put(&g);
 	d->pr_boot_finished = true;
 	d->pr_keys_run = false;
-	if (keys_run) {
+	if (keys_run && deferred) {
+		/* pr_cause_keys stays set until the screen on (int12) */
+	} else if (keys_run) {
 		d->pr_cause_keys = false;
 		if (!d->panel_keys_left) {
 			d->panel_keys_degraded = false;
@@ -853,7 +874,7 @@ out:
 	 * Sol hw2 R4 R3-S1: after a key recovery the panel state is replayed
 	 * under the same panel_lock (a real re-send, no once-only gate).
 	 */
-	if (keys_run && !READ_ONCE(d->stopping))
+	if (keys_run && !deferred && !READ_ONCE(d->stopping))
 		dpu_panel_reapply_state(d);
 	mutex_unlock(&d->panel_lock);
 }

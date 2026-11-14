@@ -904,19 +904,28 @@ static void pb_bright_once(struct dpu_dev *d)
 
 /*
  * panel_lock held. THE hook that replays the panel state after a panel
- * reset (today: the key recovery, panel_recovery.c). This tree has no
- * brightness control (backlight read-only, panel_ro.c) and no panel
- * power-off on screen off: the state replayed is the boot brightness
- * sequence (pb_target), re-sent for real once the boot run has happened
- * (whatever its outcome; before it, the boot run itself still comes).
- * The display track (crownlte-sleep-2) extends this function with the
- * user brightness and the panel power state.
+ * reset (the key recovery, panel_recovery.c), re-sent for real once the
+ * boot run has happened (whatever its outcome; before it, the boot run
+ * itself still comes). integration-12 extends it with sleep-2's state, as
+ * hw-2 intended:
+ *  - the panel power state: with the screen off (or not on: FAILED, being
+ *    retried) nothing is sent and nothing is lit; the sleep-2 screen on
+ *    sends the 4.9 init table with the set-bl sequence itself;
+ *  - the user brightness: pb_sequence() -> pb_send_bl() sends
+ *    pb_hw_level(), the user request (d->pb_req) with the owner's 4.9
+ *    floor through the 4.9 table-mode sequence, or the fixed 44700 while
+ *    the tables are refused (MTP mismatch) or before any request.
  */
 int dpu_panel_reapply_state(struct dpu_dev *d)
 {
 	lockdep_assert_held(&d->panel_lock);
 	if (!d->pb_enabled || !d->pb_done || READ_ONCE(d->stopping))
 		return 0;
+	if (dpu_power_off_now(d)) {
+		pr_info(DPU_PB_PFX "reapply: screen not on, nothing sent (the screen on sends brightness %u)\n",
+			pb_hw_level(d));
+		return 0;
+	}
 	return pb_bright_send(d, "reapply");
 }
 

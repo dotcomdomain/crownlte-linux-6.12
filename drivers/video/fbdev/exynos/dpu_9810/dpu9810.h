@@ -464,6 +464,9 @@ static_assert(DPU_KEY3_ON_VAL == 0x5A && DPU_KEY3_OFF_VAL == 0xA5,
 static_assert(DPU_KEY1_ON_VAL != DPU_KEY1_OFF_VAL && DPU_KEY2_ON_VAL != DPU_KEY2_OFF_VAL &&
 	      DPU_KEY3_ON_VAL != DPU_KEY3_OFF_VAL, "a level key on/off pair is not distinct");
 int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on);
+/* integration-12: the gate alone (sleep-2 screen off/on windows), after a reset pulse */
+int dpu_panel_keys_gate(struct dpu_dev *d, bool allow_keys_on, const char *who);
+void dpu_panel_keys_after_reset(struct dpu_dev *d);
 int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask);
 bool dpu_panel_keys_recover(struct dpu_dev *d);
 int dpu_panel_reapply_state(struct dpu_dev *d);

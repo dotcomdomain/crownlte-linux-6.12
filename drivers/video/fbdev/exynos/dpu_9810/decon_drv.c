@@ -2302,10 +2302,17 @@ static int dpu_fb_blank(int mode, struct fb_info *info)
 	 * failure is logged and retried there; the blank itself succeeds.
 	 */
 	if (d->pwr) {
-		if (mode == FB_BLANK_UNBLANK)
+		if (mode == FB_BLANK_UNBLANK) {
 			dpu_power_set(d, true, "unblank");
-		else if (mode == FB_BLANK_POWERDOWN || mode == FB_BLANK_NORMAL)
+			/*
+			 * int12 (hw-2): the mDNIe part of 4.9's unblank (light
+			 * notification off); the screen on itself already
+			 * queued the full resend (DPU_MDNIE_EV_PANEL_RESET).
+			 */
+			dpu_panel_mdnie_event(d, DPU_MDNIE_EV_UNBLANK);
+		} else if (mode == FB_BLANK_POWERDOWN || mode == FB_BLANK_NORMAL) {
 			dpu_power_set(d, false, "blank");
+		}
 		return 0;
 	}
 	/* panel power is not ours yet: blanking is accepted and ignored */
@@ -3760,47 +3767,49 @@ bool dpu_panel_keys_recover(struct dpu_dev *d)
 }
 
 /*
- * Every panel command path (brightness, status, ALPM, recovery, mDNIe)
- * enters here with panel_lock held. Level keys an earlier sequence could not
- * confirm off are turned off first; if one stays possibly on, the window is
- * refused (-EIO) except for the panel recovery (@allow_keys_on), whose reset
- * pulse is the way out (Sol hw2 R2-S4).
+ * The shared level-key gate, inside an open command window (hw_lock held,
+ * d->cmd_window set) with panel_lock held. Level keys an earlier sequence
+ * could not confirm off are turned off first; if one stays possibly on,
+ * -EIO (the caller closes its window) except with @allow_keys_on: the
+ * panel recovery, whose reset pulse is the way out (Sol hw2 R2-S4), and
+ * (integration-12) the sleep-2 screen off and screen on (dpu_power.c),
+ * which open their windows under hw_lock themselves and must never wait
+ * for a key: the screen on at the domain level pulses the panel reset
+ * anyway (pr_reset_pulse() clears the keys, dpu_panel_keys_after_reset()).
+ * @who names the path for the log.
  */
-int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on)
+int dpu_panel_keys_gate(struct dpu_dev *d, bool allow_keys_on, const char *who)
 {
-	int ret;
-
 	lockdep_assert_held(&d->panel_lock);
-	ret = __dpu_cmd_window_begin(d, trig);
-	if (ret || !d->panel_keys_left)
-		return ret;
+	if (!d->panel_keys_left)
+		return 0;
 	if (!dpu_panel_keys_off(d, &d->panel_keys_left)) {
-		pr_info(DPU_PB_PFX "outstanding level keys turned off\n");
+		pr_info(DPU_PB_PFX "%s: outstanding level keys turned off\n", who);
 		return 0;
 	}
 	if (allow_keys_on) {
-		pr_err(DPU_PB_PFX "level key(s) %#x possibly still on: recovery proceeds\n",
-		       d->panel_keys_left);
+		pr_err(DPU_PB_PFX "level key(s) %#x possibly still on: %s proceeds\n",
+		       d->panel_keys_left, who);
 		return 0;
 	}
 	if (d->panel_keys_degraded) {
 		/* degraded: commands proceed; recoveries keep being tried (rate-limited) */
 		dpu_panel_keys_recover(d);
 		/*
-		 * This tree has no brightness control (the backlight device is
-		 * read-only, panel_ro.c) and no panel power-off on screen off
-		 * (FB_BLANK is accepted and ignored): degraded mode does not
-		 * make either work, it only keeps the existing paths running.
+		 * integration-12: brightness control (sleep-2), the screen
+		 * off/on (sleep-2) and mDNIe (hw-2) all keep working in
+		 * degraded mode, with the keys possibly on. The screen on at
+		 * the domain level pulses the panel reset, which clears the
+		 * keys and ends degraded mode (dpu_panel_keys_after_reset()).
 		 */
-		pr_warn_ratelimited(DPU_PB_PFX "display degraded: level key(s) %#x possibly on, command proceeds (no brightness control / screen-off power-off in this tree)\n",
-				    d->panel_keys_left);
+		pr_warn_ratelimited(DPU_PB_PFX "display degraded: level key(s) %#x possibly on, %s proceeds (brightness, screen off/on and mDNIe keep working; key recoveries continue rate-limited, a screen off/on clears the keys)\n",
+				    d->panel_keys_left, who);
 		return 0;
 	}
 	if (dpu_panel_keys_recover(d)) {
 		/* refused only while a key recovery is queued or running */
-		pr_err_ratelimited(DPU_PB_PFX "level key(s) %#x possibly still on: command refused until the key recovery ran\n",
-				   d->panel_keys_left);
-		dpu_cmd_window_end(d, *trig);
+		pr_err_ratelimited(DPU_PB_PFX "level key(s) %#x possibly still on: %s refused until the key recovery ran\n",
+				   d->panel_keys_left, who);
 		return -EIO;
 	}
 	/* no recovery possible now (not configured / rate limit): never block */
@@ -3808,6 +3817,48 @@ int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on)
 	pr_crit(DPU_PB_PFX "level key(s) %#x possibly on and no key recovery possible now: display degraded, commands proceed\n",
 		d->panel_keys_left);
 	return 0;
+}
+
+/*
+ * panel_lock held. integration-12: after a panel reset pulse outside a key
+ * recovery run (the sleep-2 screen on at the domain level; pr_reset_pulse()
+ * has already cleared the key bits): a key recovery still pending (deferred
+ * while the screen was off) is not needed any more, and degraded mode ends,
+ * as at the end of a key recovery that cleared every key.
+ */
+void dpu_panel_keys_after_reset(struct dpu_dev *d)
+{
+	lockdep_assert_held(&d->panel_lock);
+	if (d->panel_keys_left || d->pr_keys_run)
+		return;
+	if (d->pr_cause_keys) {
+		d->pr_cause_keys = false;
+		pr_info(DPU_PB_PFX "panel reset pulse: no level key outstanding, the pending key recovery is not needed\n");
+	}
+	if (d->panel_keys_degraded) {
+		d->panel_keys_degraded = false;
+		d->keyrec_backoff_ms = 0;
+		pr_info(DPU_PB_PFX "panel reset pulse: no level key outstanding, display no longer degraded\n");
+	}
+}
+
+/*
+ * Every panel command path (brightness, status, ALPM, recovery, mDNIe)
+ * enters here with panel_lock held: the command window, then the shared
+ * level-key gate (dpu_panel_keys_gate()); on -EIO the window is closed.
+ */
+int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on)
+{
+	int ret;
+
+	lockdep_assert_held(&d->panel_lock);
+	ret = __dpu_cmd_window_begin(d, trig);
+	if (ret)
+		return ret;
+	ret = dpu_panel_keys_gate(d, allow_keys_on, allow_keys_on ? "recovery" : "command");
+	if (ret)
+		dpu_cmd_window_end(d, *trig);
+	return ret;
 }
 
 int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)

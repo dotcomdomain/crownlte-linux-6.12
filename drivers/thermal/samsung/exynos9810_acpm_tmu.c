@@ -83,6 +83,7 @@
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
 #include <soc/samsung/crownlte-suspend.h>
+#include <soc/samsung/crownlte-trial.h>
 #include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/ect_parser.h>
 
@@ -843,7 +844,7 @@ static void acpm_tmu_hw2_fail(int *err, char *stage, size_t size, int ret,
 }
 
 /* "hw2 selftest: thermal": the names the vendor thermal HAL links at boot */
-static void acpm_tmu_hw2_selftest(struct work_struct *work)
+static void acpm_tmu_hw2_selftest_run(void)
 {
 	struct device_node *np = NULL;
 	unsigned int tmu = 0, tmu_reg = 0, zones = 0, cdevs = 0, i;
@@ -928,6 +929,27 @@ static void acpm_tmu_hw2_selftest(struct work_struct *work)
 		pr_info("hw2 selftest: thermal PASS tmu=%u/%u zones=%u/%d cdevs=%u/%d suspend-ipc=%u:%s\n",
 			tmu_reg, tmu, zones, max(nz, 0), cdevs, max(nc, 0),
 			acpm_tmu.suspend_ipc, buf);
+}
+
+/*
+ * integration-12: the trial DTB's timed self-tests run one at a time
+ * (crownlte-trial.h token); the report waits while another trial holds it
+ * and is tried again every 5 s.
+ */
+static const char acpm_tmu_hw2_who[] = "hw2 thermal self-test";
+static unsigned int acpm_tmu_hw2_waits;
+
+static void acpm_tmu_hw2_selftest(struct work_struct *work)
+{
+	if (!crownlte_trial_claim(acpm_tmu_hw2_who)) {
+		if (!acpm_tmu_hw2_waits++)
+			pr_info("hw2 selftest: thermal waits for the %s trial to end\n",
+				crownlte_trial_holder() ?: "other");
+		queue_delayed_work(system_long_wq, &acpm_tmu.hw2_selftest, msecs_to_jiffies(5000));
+		return;
+	}
+	acpm_tmu_hw2_selftest_run();
+	crownlte_trial_release(acpm_tmu_hw2_who);
 }
 
 /*

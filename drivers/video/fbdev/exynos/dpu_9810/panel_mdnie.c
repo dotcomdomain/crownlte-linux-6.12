@@ -740,6 +740,15 @@ static void md_work(struct work_struct *work)
 		mutex_unlock(&m->lock);
 		return;
 	}
+	/*
+	 * integration-12 (sleep-2): nothing while the screen is off, not a
+	 * failure (no retry used, no FAIL line): the request stays pending and
+	 * the screen on's DPU_MDNIE_EV_PANEL_RESET sends it.
+	 */
+	if (dpu_power_off_now(d)) {
+		mutex_unlock(&m->lock);
+		return;
+	}
 	keys = 0;
 	read_info = m->info.ret && m->info_tries < MD_INFO_TRIES;
 	read_id = m->info.ret_id != 0;		/* until it was read once */
@@ -747,6 +756,11 @@ static void md_work(struct work_struct *work)
 
 	mutex_lock(&d->panel_lock);	/* not inside the recovery / ALPM cycle */
 	ret = dpu_cmd_window_begin(d, &trig);	/* turns outstanding keys off first */
+	if (ret == -EAGAIN) {
+		/* int12: the screen went off meanwhile (sleep-2): pending, as above */
+		mutex_unlock(&d->panel_lock);
+		return;
+	}
 	if (ret) {
 		keys = d->panel_keys_left;
 		mutex_unlock(&d->panel_lock);
