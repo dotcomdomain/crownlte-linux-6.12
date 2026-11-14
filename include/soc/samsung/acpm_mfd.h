@@ -129,7 +129,7 @@ enum mfd_func {
  * its mode is 0b00 or 0b11; an "on" also needs 0x6a to read exactly 0xec
  * (codec I/O rail up first, as 4.9 madera enables AVDD/DBVDD1 before
  * DCVDD) and fewer than ACPM_MFD_CODEC_MAX_ON earlier "on" requests in
- * this boot (A3: the madera probe and one self-test runtime resume).
+ * this boot (the madera probe, the A3 self-test resume, the 3 A4a tones).
  * After sending, it reads 0x6b back and returns -EIO unless the register
  * is exactly vsel | requested mode.
  *
@@ -164,12 +164,14 @@ enum mfd_func {
 #define ACPM_MFD_CODEC_L34_ON		0xc0
 #define ACPM_MFD_CODEC_RAIL_OFF		0x00
 /*
- * 4 = madera probe (2: power-on reset + ID, then a runtime resume while it
+ * 7 = madera probe (2: power-on reset + ID, then a runtime resume while it
  * registers its children; seen on hardware 2026-11-14) + the A3 self-test
- * resume (1) + one spare. Each on keeps the precheck, read-back and the
- * verified off; offs never count.
+ * resume (1) + the audio A4a headset tones (3: one codec runtime resume per
+ * tone, each ending with the verified off) + one spare. Each on keeps the
+ * precheck, read-back, the 20 ms off-to-on gap and the verified off; offs
+ * never count; the unsafe latch and the shutdown close are unchanged.
  */
-#define ACPM_MFD_CODEC_MAX_ON		4
+#define ACPM_MFD_CODEC_MAX_ON		7
 #define ACPM_MFD_CODEC_OFF_TRIES	3
 #define ACPM_MFD_CODEC_OFF_ON_US	20000
 
