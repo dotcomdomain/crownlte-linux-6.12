@@ -3,7 +3,7 @@
 Branch `crownlte-hw-4` from 623d1b257 (hw3 r1, Sol-approved). Build only; nothing here has run on
 the phone. Delivered: R2-S1 (section 1) and USB OTG (section 2) complete. NFC (item 3) is not in
 hw4 (section 4). r1 = Sol R1 fixes (section 6) and a host model of the USB-C state machine
-(section 2.5).
+(section 2.5); r2 = Sol R2 fixes (section 7).
 
 | # | Item | Result | Hardware writes | Gate |
 |---|---|---|---|---|
@@ -74,14 +74,25 @@ seen as a state change, never as a false re-attach).
 - **Power role -> VBUS only:** edge-triggered from CCStat (4.9 cc_SINK -> SNK + off, cc_SOURCE ->
   SRC + on) plus the PR_Swap messages and the source power transitions (holds) above. A powered
   dock that makes us DFP while we sink gets host mode without VBUS.
+- **Disconnect (r2, S3):** only a successfully read CCStat **0** "no connection" is a disconnect
+  (`tc_disconnect()`): it alone clears the protection latches, the PD holds, a given-up host and
+  the last USB CC state. The other non-USB states (3 audio accessory, 4 debug accessory, 5 error,
+  6 disabled, 7 RFU) get the safe state (device mode, VBUS off, retried every poll) but keep all
+  of it (`tc_port_forget()`), so source -> error -> source does not re-enable a latched boost and
+  is not a source edge.
 - **Protection latches (r1, S3):** overcurrent, lost boost and fault (refused or failed "on",
-  unreadable charger) are cleared **only** by a successfully read CCStat "no connection". A
-  PR_Swap to source, a change-and-back seen through CCStatI, and a communication loss keep them;
-  so a faulted accessory stays without VBUS until it is unplugged for at least one poll.
-- **Communication fallback (r1, S3/S1):** three unreadable MCU polls in a row -> device mode and
-  VBUS off, retried on every poll, latches and the connection kept; the charger watch keeps
-  running while VBUS is on (it does not wait for the MCU). When the MCU reads again the connection
-  is re-learned from its status.
+  unreadable charger) are cleared only by that disconnect. A PR_Swap to source, a change-and-back
+  seen through CCStatI, a non-USB CC state and a communication loss keep them; so a faulted
+  accessory stays without VBUS until it is unplugged for at least one poll.
+- **PD holds (r2, S6):** a timed hold (hard reset, response timeout) ends at its deadline, checked
+  at the start of every poll in every state (also unreadable or not attached; the wakeup source
+  is held until then); an edge hold (Get_Vbus_turn_off) ends at a source edge, i.e. CCStat SINK ->
+  SOURCE against the last USB state, or a PR_Swap to source; both end at the disconnect. A
+  PR_Swap to sink, a non-USB state and a communication loss or recovery keep them.
+- **Communication fallback (r1, S3/S1; r2, S6):** three unreadable MCU polls in a row -> device
+  mode and VBUS off, retried on every poll; latches, holds and the last CC state kept; the charger
+  watch keeps running while VBUS is on (it does not wait for the MCU). On recovery the status is
+  compared with the state before the loss: an unchanged SOURCE is not an edge.
 - **Every disconnected poll reconciles (r1, S1):** device role (until confirmed), a failed boost
   off, a pending field restore; the wakeup source and CPU cap follow.
 - **Polling** (G-USBC-IRQ closed): 500 ms on a deferrable timer while unattached or sink and
@@ -203,19 +214,24 @@ and write failures. Built with ASan/UBSan. Invariants checked after every poll: 
 with a gate closed; the driver's VBUS state equals the charger's (unless write failures are
 injected); VBUS on => wakeup source held and CPU cap installed, attached as source, no hold, no
 latch, no communication fallback; no wakeup source without VBUS or a timed hold; a latch is
-cleared only after an observed "no connection"; the poll is always scheduled. Ten directed
-scenarios (gate closed host, session, S3 latches across swap/re-attach/comm loss, S6 holds incl.
-a detach during a hold, S1 failing boost off, S2 pending restore across a new session, S4 dwc3
-host failure + device failure, S7 dead charger, S9 no CPU policy, S8 teardown healthy and with a
-dead charger) and 20000 random storms (attach/detach/swap/PD messages/overcurrent/charger
-reset/read and write failure bursts/dwc3 failures/QoS loss, random timing, gates random), each
-followed by a heal + disconnect that must settle to: boost off, the three fields equal to their
-boot values, dwc3 device, no wakeup source, no cap. Result: all PASS; every state is reached
-(polls with VBUS on 1.1 M, overcurrent latched 1.8 M, lost 0.37 M, fault 4.9 M, comm fallback
-13 k, host given up 0.47 M, timed hold 0.28 M, edge hold 0.49 M, fields pending 1.1 M, dwc3 no
-role 12). It found two real bugs before r1 was committed: a detach during a PD hold left the
-wakeup source held (now reconciled at the end of every poll), and the charger watch paused while
-the MCU was unreadable (now runs).
+cleared only after an observed CCStat **0** (r2: the r1 model also counted states 3..7 as a
+disconnect, which hid R2-S3); a PD hold ends only after an observed CCStat 0 or PR_Swap to source,
+an edge hold also after a SINK observed while it existed or right before it, a timed hold also at
+its deadline (r2); the poll is always scheduled. Twelve directed scenarios (`MODEL_SCEN=<name>`:
+gate_closed, basic, latches, pd, retry_off, snapshot, dwc3, monitor, qos, teardown, and r2
+`nonusb` = latched overcurrent through each of CC states 3..7 and back to SOURCE, `comm_hold` =
+edge hold across a comm loss with an unchanged SOURCE and across error -> SOURCE, sink -> source
+edge, timed hold across a comm loss not ended early, timed holds ending in a non-USB state and
+with the MCU unreadable throughout, swap to sink keeping a hold) and 20000 random storms
+(attach/detach/non-USB CC states/swap/PD messages/overcurrent/charger reset/read and write
+failure bursts/dwc3 failures/QoS loss, random timing, gates random), each followed by a heal +
+disconnect that must settle to: boost off, the three fields equal to their boot values, dwc3
+device, no wakeup source, no cap. Result (r2): all PASS; every state is reached (polls with VBUS
+on 0.97 M, overcurrent latched 1.5 M, lost 0.29 M, fault 4.2 M, comm fallback 14 k, host given up
+0.25 M, timed hold 0.24 M, edge hold 0.38 M, fields pending 0.97 M, dwc3 no role 12). Built
+against the 4c5f786eb driver, `nonusb` and `comm_hold` (and the storms) FAIL. The model found
+two real bugs before r1 was committed: a detach during a PD hold left the wakeup source held, and
+the charger watch paused while the MCU was unreadable.
 
 ## 3. Build
 
@@ -233,9 +249,10 @@ the MCU was unreadable (now runs).
   trial/daily have the root `usb@10c00000` / `dwc3@10c00000` (otg, role switch, default
   peripheral) and muic@25 with `samsung,typec-roles` and no gate property or interrupt;
   gates-open adds both gates, the gpa1-6 interrupt and its pinctrl.
-- Host model: 10 scenarios + 20000 storms PASS (ASan/UBSan).
-- Pack `rom-ram/pack-romram-hw4-r1` (ramdisk build-37 unchanged), PC
-  `trial-romram-20261104\hw4-r1\`.
+- Host model: 12 scenarios + 20000 storms PASS (ASan/UBSan); r2 scenarios FAIL on 4c5f786eb.
+- r2: Image 20e1d0d5 (r1: 9b2f6861); W=1, guard and DTBs as below.
+- Pack `rom-ram/pack-romram-hw4-r2` (ramdisk build-37 unchanged), PC
+  `trial-romram-20261104\hw4-r2\`.
 
 ## 4. NFC (not in hw4)
 
@@ -280,3 +297,10 @@ the next stage.
 | S8 | teardown hid restore failures | off/restore/mask restore return errors, per-field and per-mask pending, bounded teardown retries then "ownership given up" (`tc_otg_off()`, `tc_irq_restore_masks()`, `tc_stop()`) |
 | S9 | CPU cap failure only warned | the cap is installed before the boost; the boost waits for it (`tc_otg_qos()` returns its result) |
 | S10 | dw_mmc inferred the refusal from a second read | provider returns -ECANCELED for every pre-consumption failure; dw_mmc keeps ownership exactly for it (section 1) |
+
+## 7. r2 (Sol R2 on 4c5f786eb)
+
+| # | Finding | Change |
+|---|---|---|
+| S3 | latches cleared by every non-SINK/SOURCE CC state (error, disabled, ...), and the model's disconnect rule hid it | only CCStat 0 is a disconnect (`tc_disconnect()`); states 3..7 get the safe state and keep latches, holds, the last CC state and a given-up host (`tc_port_forget()`); model rule fixed, scenario `nonusb` |
+| S6 | communication recovery forgot the port and so cleared PD holds | recovery keeps the state and compares; holds end only at the disconnect, a source edge (SINK -> SOURCE against the last USB state, or PR_Swap to source; a swap to sink keeps them) or the deadline, which is now checked in every state; scenario `comm_hold` |
