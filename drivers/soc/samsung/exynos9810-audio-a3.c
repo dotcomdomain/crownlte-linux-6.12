@@ -243,18 +243,20 @@ static int a3_dcvdd_probe(struct platform_device *pdev)
 
 static void a3_dcvdd_shutdown(struct platform_device *pdev)
 {
-	u8 l34 = 0;
 	int ret;
 
 	if (!platform_get_drvdata(pdev))
-		return;
-	ret = a3_pmic_read(ACPM_MFD_CODEC_L34_REG, &l34);
-	if (ret || !(l34 & ACPM_MFD_CODEC_RAIL_MASK))
-		return;
-	/* bounded, verified off in the transport; the reboot is already under way */
+		return;	/* never registered: LDO34 never switched */
+	/*
+	 * Always the transport's bounded, verified off: it reads first (no
+	 * write if 0x6b already reads 0x28), retries read failures and logs
+	 * an unconfirmed off. The reboot is already under way.
+	 */
 	ret = a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF);
-	dev_info(&pdev->dev, "shutdown: codec DCVDD (LDO34 0x6b=%#04x) off: %d%s\n", l34, ret,
-		 ret ? " (NOT confirmed)" : "");
+	if (ret)
+		dev_emerg(&pdev->dev, "shutdown: codec DCVDD (LDO34) off NOT confirmed (%d)\n", ret);
+	else
+		dev_info(&pdev->dev, "shutdown: codec DCVDD (LDO34) off confirmed\n");
 }
 
 static const struct of_device_id a3_dcvdd_match[] = {
