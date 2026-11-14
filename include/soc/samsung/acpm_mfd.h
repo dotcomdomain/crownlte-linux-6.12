@@ -147,6 +147,13 @@ enum mfd_func {
  * state is latched "unconfirmed" for the boot: every later "on" is refused,
  * off requests keep trying, and exynos_acpm_mfd_codec_rail_unsafe()
  * returns true so the caller can end the trial (A3: watchdog final stop).
+ *
+ * Off-to-on interval (audio A3 fix round 2): the transport records the
+ * time of every confirmed off (including the recovery off after a failed
+ * "on", which the regulator core never sees) and makes the next "on"
+ * wait, under the same mutex, until ACPM_MFD_CODEC_OFF_ON_US have passed
+ * (4.9 madera_dcvdd_notify(): 20 ms after DCVDD off). The regulator
+ * core's off_on_delay stays as a second, independent guard.
  */
 #define ACPM_MFD_CODEC_RAIL_MASK	0xc0
 #define ACPM_MFD_CODEC_VSEL_MASK	0x3f
@@ -158,6 +165,7 @@ enum mfd_func {
 #define ACPM_MFD_CODEC_RAIL_OFF		0x00
 #define ACPM_MFD_CODEC_MAX_ON		2
 #define ACPM_MFD_CODEC_OFF_TRIES	3
+#define ACPM_MFD_CODEC_OFF_ON_US	20000
 
 /*
  * Write policy of the ACPM PMIC transport. Until a policy is sealed every

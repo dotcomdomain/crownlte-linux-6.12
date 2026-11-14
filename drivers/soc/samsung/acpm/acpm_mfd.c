@@ -9,6 +9,7 @@
 
 #include <linux/bits.h>
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/kernel.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
@@ -454,6 +455,23 @@ static bool acpm_mfd_codec_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 static DEFINE_MUTEX(acpm_mfd_codec_lock);	/* read-check-update-verify, on count */
 static unsigned int acpm_mfd_codec_on;
 static bool acpm_mfd_codec_unsafe;	/* off not confirmed once: latched for the boot */
+static ktime_t acpm_mfd_codec_last_off;	/* last confirmed off; 0 = none in this boot */
+
+/* Caller holds acpm_mfd_codec_lock. Keep the off-to-on interval of 4.9. */
+static void acpm_mfd_codec_off_on_wait(void)
+{
+	s64 left;
+
+	if (!acpm_mfd_codec_last_off)
+		return;
+	left = ACPM_MFD_CODEC_OFF_ON_US -
+	       ktime_us_delta(ktime_get(), acpm_mfd_codec_last_off);
+	if (left <= 0)
+		return;
+	pr_info(ACPM_MFD_PREFIX "codec rail: LDO34 on waits %lld us (off-to-on %u us)\n",
+		left, ACPM_MFD_CODEC_OFF_ON_US);
+	fsleep((unsigned long)left);
+}
 
 /* true once an LDO34 off could not be confirmed (see acpm_mfd.h) */
 bool exynos_acpm_mfd_codec_rail_unsafe(void)
@@ -570,6 +588,8 @@ static int acpm_mfd_codec_rail_off(const char *why, u8 *l33, u8 *before, u8 *aft
 		if (!ret)
 			break;
 	}
+	if (!ret)
+		acpm_mfd_codec_last_off = ktime_get();	/* also "already off" */
 	if (ret) {
 		acpm_mfd_codec_unsafe = true;
 		pr_emerg(ACPM_MFD_PREFIX "codec rail: LDO34 off NOT confirmed (%s) after %d round(s): %d, 0x6b=%#04x; rail latched unconfirmed, further LDO34 on refused\n",
@@ -647,6 +667,7 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 			pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: an earlier LDO34 off was not confirmed\n",
 			       value);
 		} else {
+			acpm_mfd_codec_off_on_wait();
 			ret = acpm_mfd_codec_rail_check(value, &l33, &before);
 			if (!ret) {
 				/* sent: from here on the firmware may have switched it on */
