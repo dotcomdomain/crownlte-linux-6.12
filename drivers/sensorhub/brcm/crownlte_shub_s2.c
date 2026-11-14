@@ -1210,9 +1210,15 @@ static void s2_report_fn(struct work_struct *work)
 		crownlte_shub_s2_mcu_power_get(), crownlte_gps_pwr_en_get());
 }
 
-void crownlte_shub_s2_schedule_report(void *ssp_data)
+void crownlte_shub_s2_schedule_report(struct device *dev, void *ssp_data)
 {
 	unsigned long at = msecs_to_jiffies(150000), up = jiffies - INITIAL_JIFFIES;
+
+	/* integration-8: a trial diagnostic, DT opt-in on the hub node */
+	if (!of_property_read_bool(dev->of_node, "samsung,shub-s2-report")) {
+		pr_info("[SSP] " S2_TAG "report: not armed (no samsung,shub-s2-report)\n");
+		return;
+	}
 
 	s2_report_data = ssp_data;
 	INIT_DELAYED_WORK(&s2_report_work, s2_report_fn);

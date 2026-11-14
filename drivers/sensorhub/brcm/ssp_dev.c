@@ -834,7 +834,7 @@ void *ssp_bbd_probe(struct spi_device *spi)
 		pr_err("[SSP] %s: probe failed %d\n", __func__, ret);
 		return NULL;
 	}
-	crownlte_shub_s2_schedule_report(data);
+	crownlte_shub_s2_schedule_report(&spi->dev, data);
 	return data;
 }
 

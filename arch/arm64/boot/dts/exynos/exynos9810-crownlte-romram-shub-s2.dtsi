@@ -16,6 +16,8 @@
  *  - LDO37 (vdd_mcu_1p8): unchanged gate, samsung,acpm-shub-power on the
  *    hub node + samsung,shub-rail-update on the S2MPS18 node; lhd drives it
  *    through /sys/class/sec/sensorhub/mcu_power.
+ *  - samsung,shub-s2-report: the passive report at 150 s (a DT opt-in
+ *    since integration-8; the daily-driver DTB deletes it).
  * See Documentation/crownlte/sensors-s2.md.
  */
 
@@ -144,6 +146,9 @@
 
 			/* mcu_power (lhd) may switch LDO37 through the ACPM exact-rail policy */
 			samsung,acpm-shub-power;
+
+			/* trial diagnostic: the passive report at 150 s (integration-8 opt-in) */
+			samsung,shub-s2-report;
 
 			/* 4.9 values (DTS49 8002-8011) */
 			ssp-acc-position = <6>;

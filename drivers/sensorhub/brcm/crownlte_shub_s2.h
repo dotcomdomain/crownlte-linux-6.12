@@ -100,9 +100,12 @@ int crownlte_shub_s2_trusted_io(struct s2_session *s, const char *node);
  */
 struct s2_session *crownlte_shub_s2_io_hold(const char *node);
 
-/* passive S2 report (IIO record sizes, patch pin, counters), once */
+/*
+ * passive S2 report (IIO record sizes, patch pin, counters), once at 150 s,
+ * only with DT samsung,shub-s2-report on the hub node (integration-8)
+ */
 void crownlte_shub_s2_report_iio(struct iio_dev *indio_dev,
 				 unsigned int report_data_len);
-void crownlte_shub_s2_schedule_report(void *ssp_data);
+void crownlte_shub_s2_schedule_report(struct device *dev, void *ssp_data);
 
 #endif /* __CROWNLTE_SHUB_S2_H */

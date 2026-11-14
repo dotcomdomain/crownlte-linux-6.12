@@ -195,8 +195,10 @@ config EXYNOS9810_AUDIO_A3
 	  probes the CS47L93 on SPI USI01. A one-shot self-test (DT
 	  samsung,audio-a3-selftest-ms) resumes the codec once, reads its ID,
 	  revision and the enable bits of every output, input, clock and mic
-	  bias, lets it suspend and reports "audio selftest A3:". Needs the
-	  audio A2 gate (watchdog deadline). Codec outputs stay off; no amp,
+	  bias, lets it suspend and reports "audio selftest A3:"; without that
+	  property the self-test driver stays idle. Needs the audio A2 gate
+	  (watchdog deadline, or its no-deadline mode). Codec outputs stay
+	  off; no amp,
 	  no ASoC. See Documentation/crownlte/audio-a3.md.
 
 config EXYNOS9810_ABOX_A2
@@ -218,7 +220,11 @@ config EXYNOS9810_ABOX_A2
 	  stopped ends the boot via the watchdog, else the diagnostic
 	  restart (PMU SWRESET). No codec, amp, PMIC, /efs, pad retention
 	  or pd-aud power control. Idle unless
-	  the DT enables the gate. See Documentation/crownlte/audio-a2.md.
+	  the DT enables the gate. A gate node with neither
+	  samsung,abox-a2-deadline-ms nor samsung,abox-a2-selftest-ms is the
+	  no-deadline gate (daily-driver DTB): no deadline and no boot test,
+	  the guard then requires the CL0 watchdog running with the reset
+	  enabled. See Documentation/crownlte/audio-a2.md.
 
 config EXYNOS9810_PM
 	bool "crownlte system suspend, stage S0 (no firmware sleep)"

@@ -25,7 +25,8 @@
  *  Shutdown turns the rail off if it reads on.
  *
  *  "samsung,exynos9810-audio-a3": a one-shot self-test at
- *  samsung,audio-a3-selftest-ms. The madera core probe at boot already
+ *  samsung,audio-a3-selftest-ms (a DT opt-in: without the property the
+ *  driver stays idle, integration-8). The madera core probe at boot already
  *  powered the codec (LDO34 on #1), released reset, read the ID, applied
  *  the CS47L92/93 register patch and the 32 kHz clock setup, then runtime
  *  suspended it (DCVDD off, LDO34 off). The self-test checks the A2 guard,
@@ -548,6 +549,12 @@ static int a3_probe(struct platform_device *pdev)
 	unsigned long delay;
 	u64 now_ms;
 	int ret;
+
+	/* integration-8: the self-test is a DT opt-in; without it, stay idle */
+	if (!of_property_present(dev->of_node, "samsung,audio-a3-selftest-ms")) {
+		dev_info(dev, "audio A3 self-test not armed (no samsung,audio-a3-selftest-ms): idle\n");
+		return -ENODEV;
+	}
 
 	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
 	if (!a)

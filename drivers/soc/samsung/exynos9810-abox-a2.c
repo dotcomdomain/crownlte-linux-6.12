@@ -18,7 +18,8 @@
  * Two platform drivers:
  *
  *  "samsung,exynos9810-abox-a2" (the gate, no registers of its own): at
- *  probe it installs and verifies the CL0 watchdog deadline, reads the
+ *  probe it installs and verifies the CL0 watchdog deadline (no-deadline
+ *  mode: see a2_gate_probe()), reads the
  *  pd-aud power status in the always-on PMU, then takes the five AUD
  *  clocks through the clock framework (first pd-aud access: CMU_AUD rate
  *  reads, the 4.9 AUDIF rate). Only then does it open the guard
@@ -252,6 +253,7 @@ static struct {
 	struct device_node *np;
 	struct regmap *pmu;
 	u32 deadline_ms, start_ms;
+	bool no_deadline;		/* integration-8: no deadline, no self-test */
 	unsigned int cpu;		/* nonzero CPU for the self-test */
 	struct hrtimer deadline;
 	bool hrtimer_on;
@@ -272,7 +274,11 @@ static enum hrtimer_restart a2_deadline_fn(struct hrtimer *t)
 
 static bool a2_wdt_state_ok(const struct crownlte_wdt_state *s)
 {
-	return s->enabled && s->reset && !s->pet_stopped && s->deadline_ns &&
+	if (!s->enabled || !s->reset || s->pet_stopped)
+		return false;
+	if (gate.no_deadline)	/* integration-8: running, petted, resetting */
+		return true;
+	return s->deadline_ns &&
 	       s->deadline_ns <= (u64)gate.deadline_ms * NSEC_PER_MSEC;
 }
 
@@ -295,9 +301,13 @@ static const char *a2_wdt_verify(const char *when)
 		if (!s3c2410wdt_crownlte_state(&b) || !a2_wdt_state_ok(&b))
 			return "CL0 watchdog stopped while being checked";
 		if (b.wtcnt != a.wtcnt) {
-			pr_info(A2 "wdt (%s): deadline %llu ms armed (WTCON=%#x timeout %u s, counter moving)\n",
-				when, div_u64(b.deadline_ns, NSEC_PER_MSEC),
-				b.wtcon, b.timeout);
+			if (gate.no_deadline)
+				pr_info(A2 "wdt (%s): no deadline (no-deadline gate), running with reset (WTCON=%#x timeout %u s, counter moving)\n",
+					when, b.wtcon, b.timeout);
+			else
+				pr_info(A2 "wdt (%s): deadline %llu ms armed (WTCON=%#x timeout %u s, counter moving)\n",
+					when, div_u64(b.deadline_ns, NSEC_PER_MSEC),
+					b.wtcon, b.timeout);
 			return NULL;
 		}
 	}
@@ -310,7 +320,10 @@ static const char *a2_wdt_live(u32 margin_ms)
 	struct crownlte_wdt_state st;
 
 	if (!s3c2410wdt_crownlte_state(&st) || !a2_wdt_state_ok(&st))
-		return "CL0 watchdog deadline no longer armed";
+		return gate.no_deadline ? "CL0 watchdog no longer running with the reset enabled" :
+					  "CL0 watchdog deadline no longer armed";
+	if (gate.no_deadline)
+		return NULL;
 	if (ktime_get_boottime_ns() + (u64)margin_ms * NSEC_PER_MSEC >= st.deadline_ns)
 		return "too close to the watchdog deadline";
 	return NULL;
@@ -351,8 +364,12 @@ int exynos9810_abox_a2_guard(struct device *consumer)
 		dev_err(consumer, "audio A2 guard: %s: refused\n", why);
 		return -EPERM;
 	}
-	dev_info(consumer, "audio A2 guard: watchdog deadline %u ms armed, pd-aud on, AUD clocks held: allowed at %llu ms\n",
-		 gate.deadline_ms, div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC));
+	if (gate.no_deadline)
+		dev_info(consumer, "audio A2 guard: no-deadline gate, CL0 watchdog running with reset, pd-aud on, AUD clocks held: allowed at %llu ms\n",
+			 div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC));
+	else
+		dev_info(consumer, "audio A2 guard: watchdog deadline %u ms armed, pd-aud on, AUD clocks held: allowed at %llu ms\n",
+			 gate.deadline_ms, div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC));
 	return 0;
 }
 EXPORT_SYMBOL_GPL(exynos9810_abox_a2_guard);
@@ -385,14 +402,28 @@ static int a2_gate_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EBUSY, "only one A2 gate is supported\n");
 	gate.np = np;
 
-	if (of_property_read_u32(np, "samsung,abox-a2-deadline-ms", &gate.deadline_ms) ||
-	    gate.deadline_ms < A2_DEADLINE_MIN_MS || gate.deadline_ms > A2_DEADLINE_MAX_MS)
-		return a2_gate_refuse(dev, "samsung,abox-a2-deadline-ms missing or out of range");
-	if (of_property_read_u32(np, "samsung,abox-a2-selftest-ms", &gate.start_ms) ||
-	    gate.start_ms < A2_START_MIN_MS || gate.start_ms > A2_START_MAX_MS)
-		return a2_gate_refuse(dev, "samsung,abox-a2-selftest-ms missing or out of range");
-	if (gate.start_ms + A2_TEST_MARGIN_MS > gate.deadline_ms)
-		return a2_gate_refuse(dev, "self-test too close to the watchdog deadline");
+	/*
+	 * integration-8 no-deadline gate (daily-driver DTB): neither
+	 * samsung,abox-a2-deadline-ms nor samsung,abox-a2-selftest-ms. Then no
+	 * deadline is installed and no ABOX boot test runs; the guard instead
+	 * requires the CL0 watchdog running, petted and with the reset enabled
+	 * (counter moving), so the final stops of A2/A3 (stuck DSP, unproven
+	 * pd-aud, unconfirmed LDO34 off) still end the boot in a full-SoC
+	 * reset. Every other check below is the same. One of the two
+	 * properties without the other is refused, as before.
+	 */
+	gate.no_deadline = !of_property_present(np, "samsung,abox-a2-deadline-ms") &&
+			   !of_property_present(np, "samsung,abox-a2-selftest-ms");
+	if (!gate.no_deadline) {
+		if (of_property_read_u32(np, "samsung,abox-a2-deadline-ms", &gate.deadline_ms) ||
+		    gate.deadline_ms < A2_DEADLINE_MIN_MS || gate.deadline_ms > A2_DEADLINE_MAX_MS)
+			return a2_gate_refuse(dev, "samsung,abox-a2-deadline-ms missing or out of range");
+		if (of_property_read_u32(np, "samsung,abox-a2-selftest-ms", &gate.start_ms) ||
+		    gate.start_ms < A2_START_MIN_MS || gate.start_ms > A2_START_MAX_MS)
+			return a2_gate_refuse(dev, "samsung,abox-a2-selftest-ms missing or out of range");
+		if (gate.start_ms + A2_TEST_MARGIN_MS > gate.deadline_ms)
+			return a2_gate_refuse(dev, "self-test too close to the watchdog deadline");
+	}
 
 	gate.cpu = cpumask_next(0, cpu_online_mask);
 	if (gate.cpu >= nr_cpu_ids)
@@ -413,13 +444,22 @@ static int a2_gate_probe(struct platform_device *pdev)
 	}
 
 	/* 1. the deadline goes in before the first pd-aud access */
-	ret = s3c2410wdt_crownlte_set_deadline((u64)gate.deadline_ms * NSEC_PER_MSEC);
-	if (ret == -ENODEV)
-		return dev_err_probe(dev, -EPROBE_DEFER,
-				     "waiting for the guarded CL0 watchdog (ABOX held back)\n");
-	if (ret)
-		return a2_gate_refuse(dev, "watchdog refused the deadline");
-	if (!gate.hrtimer_on) {
+	if (gate.no_deadline) {
+		struct crownlte_wdt_state st;
+
+		/* no deadline: only wait for the guarded watchdog, verified below */
+		if (!s3c2410wdt_crownlte_state(&st))
+			return dev_err_probe(dev, -EPROBE_DEFER,
+					     "waiting for the guarded CL0 watchdog (ABOX held back)\n");
+	} else {
+		ret = s3c2410wdt_crownlte_set_deadline((u64)gate.deadline_ms * NSEC_PER_MSEC);
+		if (ret == -ENODEV)
+			return dev_err_probe(dev, -EPROBE_DEFER,
+					     "waiting for the guarded CL0 watchdog (ABOX held back)\n");
+		if (ret)
+			return a2_gate_refuse(dev, "watchdog refused the deadline");
+	}
+	if (!gate.no_deadline && !gate.hrtimer_on) {
 		hrtimer_init(&gate.deadline, CLOCK_BOOTTIME, HRTIMER_MODE_ABS);
 		gate.deadline.function = a2_deadline_fn;
 		hrtimer_start(&gate.deadline, ms_to_ktime(gate.deadline_ms), HRTIMER_MODE_ABS);
@@ -462,8 +502,11 @@ static int a2_gate_probe(struct platform_device *pdev)
 	a2_log_rates(dev, "after");
 
 	smp_store_release(&gate.state, A2_ARMED);
-	dev_info(dev, "audio A2 gate open: watchdog deadline %u ms, self-test at ~%u ms on CPU%u\n",
-		 gate.deadline_ms, gate.start_ms, gate.cpu);
+	if (gate.no_deadline)
+		dev_info(dev, "audio A2 gate open (no-deadline gate): no watchdog deadline, no ABOX boot test; CL0 watchdog running with reset\n");
+	else
+		dev_info(dev, "audio A2 gate open: watchdog deadline %u ms, self-test at ~%u ms on CPU%u\n",
+			 gate.deadline_ms, gate.start_ms, gate.cpu);
 	return 0;
 }
 
@@ -1941,6 +1984,11 @@ static int a2_abox_probe(struct platform_device *pdev)
 	ret = exynos9810_abox_a2_guard(dev);
 	if (ret)
 		return ret;
+	/* the guard passed, so the gate state (and no_deadline) is final */
+	if (gate.no_deadline) {
+		dev_info(dev, "audio A2: no-deadline gate (no samsung,abox-a2-selftest-ms): no ABOX boot test, ABOX stays off\n");
+		return -ENODEV;
+	}
 
 	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
 	if (!a)
