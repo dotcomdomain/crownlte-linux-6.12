@@ -47,7 +47,10 @@ Kernel (`crownlte-sensors-s2`):
 | f81364ac3 | `Documentation: crownlte sensor hub S2 after Sol R5` |
 | b9b4c7a85 `sensorhub: S2: hub resets bound to the session generation; patch poll waits (Sol R6)` | Sol R6 #1, #2 |
 | 39cbcb2aa `tools/testing: crownlte hub reset vs session change model (Sol R6 #1)` | exhaustive interleaving model of the reset protocol |
-| (this file, R6) | `Documentation: crownlte sensor hub S2 after Sol R6` |
+| 1a2a62589 | `Documentation: crownlte sensor hub S2 after Sol R6` |
+| b80f55fcd `sensorhub: S2: gated MCU-ready completion, poll order, no old-session leftovers (Sol R7)` | Sol R7 #1, #2 and the audit fixes |
+| 278f31e90 `tools/testing: crownlte MCU-ready completion vs session change model (Sol R7 #1)` | interleaving model incl. the 4-failure give-up |
+| (this file, R7) | `Documentation: crownlte sensor hub S2 after Sol R7` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -106,6 +109,67 @@ stuck. The R5 protocol (285 violations), R6 without the locked gate (267) and R6
 the counters (106) fail. Queueing the work after the unlock alone would still be safe (0); it is
 done inside the lock to keep the generation stored with the work consistent. The model checks the
 protocol; the kernel code implementing it is reviewed, not executed.
+
+### Sol R7
+
+Sol R7 on 1a2a62589 accepted the R6 reset gate and the patch poll (RESET_REQ only queues
+control-ring bytes, signal delivery does not wait for lhd's cleanup, no lock cycle, the other
+`reset_mcu()` entry points are excluded by the attribute allowlist) and returned:
+
+| # | Finding | Fix (b80f55fcd) |
+|---|---|---|
+| 1 MEDIUM | The MCU-ready work cleared `resetting` (and, giving up, disabled SSP) without a generation check. An old work paused after its fourth init failure could survive retirement and clear the replacement's guard. The new generation's debug work could then reset or kill the replacement, because `check_wait_event()` still saw an old enabled sensor's stale timestamp | `ssp_bbd.c` `bbd_mcu_ready_work_func()`: both completions (success, and the give-up after 4 failures) change SSP and reset state only under `comm_mutex`, and only for their own generation. A stale work returns without changing anything. The success completion and the generation bump both refresh the per-sensor stamps `check_wait_event()` uses (`ssp_bbd_fresh_wait_stamps()`) |
+| 2 LOW | `bbd_common_poll()` checked the session before registering its waiter, so a retirement between the two (wake included) was missed | `poll_wait()` first, then the session check (`bbd.c`). The ttyBCM poll (`bcm_gps_spi.c`) had the same order and is fixed too |
+
+Audit of every work, timer and thread in the S2 driver set for "a stale completion changes
+new-session state". Fixed in b80f55fcd:
+- Works the old hub's messages queued:
+  - big-data library read/send tasks (`ssp_sensorhub.c`);
+  - the timestamp-sync work (`ssp_dev.c`).
+
+  Their requests carry the generation that asked (`ssp_msg.gen_tagged`/`gen`, `ssp_big.gen`,
+  `ts_sync_gen`), and `bbd_do_transfer()` refuses a tagged request of an ended session under
+  `comm_mutex`. The timestamp-sync work is also cancelled at the bump.
+- Leftovers of the old hub's receive path, reset at the bump:
+  - the SSP packet assembler `ssp_pkt`, including its `msg` pointer, which could dangle;
+  - `pktErrCnt`;
+  - an unconsumed MCU `INIT_DONE` completion (the new MCU-ready work would otherwise not wait
+    for its own hub).
+- The RPC/TL decoder in `bbd_rpc_lh.c` (framing, escape buffer, sequence/ack state) goes back to
+  its boot state at every ttyBCM open and retirement (`bbd_parse_asic_reset()`).
+
+Checked, no change needed:
+
+| Work, timer or thread | Why it cannot carry stale state into the next session |
+|---|---|
+| ttyBCM rx/tx worker, which also runs the hub packet parser (`bbd_parse_asic_data` -> `callback_bbd_on_packet` -> `parse_dataframe`) | drained (`cancel_work_sync`) by retirement and by the ttyBCM release before the bump, so parse effects cannot straddle a session change |
+| LHD-killer timer and work | always stopped synchronously (R5 #4) |
+| reset work and debug timer/work | generation gate (R6 #1) |
+| MCU-ready work | R7 #1 |
+| sensorhub library thread | delivers already-received library events to userspace only; no hub traffic, no SSP/reset state |
+| session watchdog `s2_watch` | part of the session core |
+| 150 s report work | read-only |
+| HOST_REQ IRQ handler | queues the worker only while the session's transport is busy |
+| unreachable or not built: `bbd_on_packet_work` (the `on_packet` callback takes precedence), `bbd_send_packet_work` (`SSP_BBD_USE_SEND_WORK` unset), motor work (`CONFIG_SSP_MOTOR_CALLBACK` unset), HIFI batch work/IRQ, 1 Hz stat timer, S1 selftest (not linked) | — |
+
+Host model (278f31e90) covers all interleavings of these processes:
+- the old MCU-ready work: enable gate, init success or 4-failure give-up, completion;
+- a retirement followed by the replacement's authorisation;
+- the new MCU-ready work (same work item, so it runs only after the old one returned);
+- two debug-work runs with the R6 gate.
+
+A violation is an old completion changing state after the bump, or a reset of the replacement
+driven by an old stamp.
+
+| Variant | Interleavings | Violations |
+|---|---|---|
+| R7 | 8424 | 0 (none stuck) |
+| R6 behaviour | 8424 | 4592 |
+| R7 without the completion gate | 8424 | 1036 |
+| R7 without fresh stamps at the bump | 8424 | 451 |
+
+The model has no time, so it does not need the refresh on success; the code keeps it, because
+stamps also age during a long download.
 
 ### Sol R2 (review of 7bda7115e/1eedd0a62 + ramdisk 4d006cc) and how each finding is fixed
 
@@ -284,11 +348,16 @@ space (`mm`), both held. The core logic is in `crownlte_shub_session.h` (pure fu
     stopped and its pid dropped, the relay ring cleared, the download window closed. SSP stays off
     until the next `ESW:READY` of the new session. The generation bump also marks the hub
     resetting and clears the timeout counters; hub resets check the generation under
-    `comm_mutex` together with their side effects (Sol R6 #1), so none reaches the new lhd.
+    `comm_mutex` together with their side effects (Sol R6 #1), so none reaches the new lhd. The
+    MCU-ready completion is gated the same way (Sol R7 #1). The bump also refreshes the
+    `check_wait_event()` stamps and resets the old hub's receive leftovers: packet assembler,
+    `pktErrCnt`, an unconsumed `INIT_DONE`. Requests from works the old hub's messages queued
+    carry its generation and are refused afterwards (R7 audit).
 - Stale files (of a retired or ended session):
   - I/O refused (`stale descriptor of a retired session`), poll returns POLLERR (all four node
     types; `/dev/bbd_patch` got a poll in R5 and its wait queue in R6, so pollers, EPOLLET
-    included, are woken by the retirement);
+    included, are woken by the retirement; since R7 every poll registers its waiter before the
+    session check, so a retirement between the two is not missed);
   - release goes through `close_begin()`/`close_end()`, serialised with retirement, tears
     nothing down, and only drops its own reference.
 - The session ends normally when its last file closes. Since R5 (#4) that runs the same full
@@ -321,7 +390,10 @@ What only the kernel on hardware can show (not host-testable; the code is review
   expected verdicts (the expected log lines are in section 7);
 - the SSP generation stop against a real MCU-ready work in flight (the 2 s `mcu_init_done` wait
   and the init retries), and a real transfer timeout's reset work or debug-timer reset racing a
-  session change (the protocol itself is model-checked, see Sol R6);
+  session change (the protocol itself is model-checked, see Sol R6 and R7), and an MCU-ready
+  work paused in its init retries across a session change;
+- the RPC/TL decoder reset at ttyBCM open: the next session's first frames decode as after boot
+  (the first session after boot is the tested case);
 - lockdep on the R6 reset path (`comm_mutex` now held across `bbd_mcu_reset()`): no splat expected
   (the order matches `bbd_do_transfer()`), but only a run with lockdep proves it;
 - the final-close cleanup with the vendor lhd: lhd closes all nodes only when it exits, so each
@@ -408,14 +480,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (R6: 39cbcb2aa = code b9b4c7a85, `/mnt/ssd/shub/out`) | 4974c6d11d2eef46867032b1292e34c8f006237d440b22ee26bc5f90f8518ad4 |
+| Image (R7: 278f31e90 = code b80f55fcd, `/mnt/ssd/shub/out`) | 1826d6d9f8db4e9a8d33a142d512192cdbce4cb2456a26fd1dddcd0e058f4de9 |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959, rebuilt per pack) | 4569243a2133669a58e4593d24b05aa11d5ea2cc6677a095d5d86f5899e10fa7 |
-| `rom-ram/pack-romram-shub-s2-r6/recovery.img` | fe7f0af2d5421ed64e9d3859ffde0f7641ddeb09a487243d0cebbf2683bdc4e5 |
-| `pack-romram-shub-s2-r6/manifest.json` | 80424ba8d490aae1d0eee050039c773da1ea305c9b327a80ab81561f1284a426 |
+| loader (shim bbea959, rebuilt per pack) | 4c5544cd655aa23e3d9b50cc09dd00e7512303206c6697b081a22cb4c8e2d77c |
+| `rom-ram/pack-romram-shub-s2-r7/recovery.img` | e38dcc85108f30beb7d219a66e8636f600eabe519bccce1ff06d9eb0135d6d1e |
+| `pack-romram-shub-s2-r7/manifest.json` | 2117b15fe5572cfc7b05b824ade326d42f48bde29ed0e25412470df1986dbcb7 |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -423,11 +495,12 @@ its setup writes always failed, Sol R2 #2), `pack-romram-shub-s2-r2` (recovery 7
 ramdisk build-35 210c3273...; no ptrace lock, Sol R3), `pack-romram-shub-s2-r3` (recovery
 0d726884...; restart could stay blocked, Sol R4), `pack-romram-shub-s2-r4` (recovery
 23305e3e...; retirement could hang on a full read ring, exec + CLONE_VM missed, old MCU-ready
-work and LHD killer could outlive a session, Sol R5) and `pack-romram-shub-s2-r5` (recovery
-8fff6ffa...; a running reset work could outlive a session change, Sol R6). r6 uses the same
-ramdisk as r3-r5 (build-36).
+work and LHD killer could outlive a session, Sol R5), `pack-romram-shub-s2-r5` (recovery
+8fff6ffa...; a running reset work could outlive a session change, Sol R6) and
+`pack-romram-shub-s2-r6` (recovery fe7f0af2...; a stale MCU-ready completion could clear the
+replacement's guard, Sol R7). r7 uses the same ramdisk as r3-r6 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r6.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r7.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -443,7 +516,8 @@ the DTS commit. The ramdisk host test passes (manifest positive/negative, efs-ro
 positive, wrong-sha negative). `tools/testing/crownlte/shub-tlf-test.sh` (TX policy): all PASS
 (17 frame cases, 9 R2 #3 ring checks, 30,752 exhaustive split/ring cases, 12 patch-content
 compare cases, a 24-step hub session lifecycle, a 15-step session liveness test, a 5-step store
-hold test, and the R6 reset protocol model with 4 mutations).
+hold test, the R6 reset protocol model with 4 mutations, and the R7 MCU-ready completion model
+with 4 mutations).
 
 ## 6. Expected PASS
 
@@ -578,6 +652,8 @@ are not enforced (ROM-RAM is permissive).
 | `session N ended: all hub nodes closed`, then `SSP stopped for the hub session change (generation G)` and `bbd: state reset for the next session` | lhd closed its last hub node (normally: lhd exited) | expected once per lhd exit (Sol R5 #4); during a normal run it means lhd closed every node, and the hub restarts with the next open |
 | `MCU-ready work of an ended hub session dropped` / `hub session ended during MCU init: stopped` | the session ended while its `ESW:READY` init was queued or running | expected only around an lhd exit or restart; SSP stays off until the new session's `ESW:READY` |
 | `/sys/bbd/<attr> I/O by pid P (...) refused: the hub session ended` | lhd wrote a `/sys/bbd` attribute while (or after) its last hub node closed | refused; nothing acts after the cleanup |
+| `MCU init completion of an ended hub session: no state change` / `MCU init give-up of an ended hub session: no state change` | an MCU-ready work outlived its session (Sol R7 #1) | expected only around an lhd restart; the new session's guard and SSP state are untouched |
+| `request of an ended hub session dropped (generation G, now H)` | a big-data task or the timestamp sync queued by the old hub ran in a later session (R7 audit) | refused; expected only around an lhd restart |
 | `reset request of an ended hub session dropped` (reset work, early check) or `... dropped (generation G, now H)` (the gate under `comm_mutex`) | a reset decided in the old session (transfer timeout or debug timer) ran after the session changed | expected only around an lhd restart; the new lhd is not touched |
 | `bcm_ssi_rx @ not enough rx ring buffer(0, N)` (repeating only while lhd does not read) | lhd's ttyBCM read ring is full | RX paused (Sol R5 #1), TX continues, a read by lhd resumes it; persistent: lhd stuck, the LHD killer or the next session handles it |
 | `setup_task: write by pid N (...) refused: only global pid 1` / `<file>: write by pid N refused: not the setup task authorised by global pid 1` | a process other than the real init / the setup task tried | refused (expected only for intruders) |
@@ -651,8 +727,9 @@ sensors.
   Intended.
 - R13: Sol R5 accepted the R4 session design (per-file references, serialised stale release) and
   raised 5 findings, fixed in 21072b325 and 430b72cdc. Sol R6 accepted those and raised 2, fixed in
-  b9b4c7a85. The R6 fixes are not re-reviewed, and nothing has run on hardware (see "What only
-  the kernel on hardware can show" in section 4).
+  b9b4c7a85. Sol R7 accepted those and raised 2, fixed with the audit findings in b80f55fcd. The
+  R7 fixes are not re-reviewed, and nothing has run on hardware (see "What only the kernel on
+  hardware can show" in section 4).
 - R14: until a dead session is retired (at most ~1 s via the watchdog, or at once when the new lhd
   opens), the transport of the dead execution may still run: an rx worker can fill the read ring
   that nobody reads, then pauses RX (R5 #1). Retirement stops it.
@@ -665,9 +742,12 @@ sensors.
   short; at worst it is the transfer timeout (bounded, seconds), with the session mutex held.
   Since R6 a hub reset also holds `comm_mutex` for its side effects; that is short (no waits).
 - R18: between a session change and the new session's first completed hub init, the hub counts
-  as resetting (R6 #1), so the debug timer does not reset it. A hub that never initialises in
-  the new session is handled by the LHD killer (download) and lhd's own limits, not by the debug
-  timer.
+  as resetting (R6 #1), so the debug timer does not reset it. If the new session's init gives up
+  after 4 failures, the flag is cleared as on 4.9. The debug timer may then retry with a reset,
+  once its own stamps (fresh at the bump) are 7 s old, within the kernel's 3-reset limit.
+- R19: the RPC/TL decoder reset (R7 audit) sets the decoder's sequence/ack state back to its
+  boot values at each ttyBCM open. 4.9 carried it over across lhd restarts. The boot state is
+  what the first session after every boot uses, but the restart case is not tested on 6.12.
 - R17: the R5 ordering argument for retirement: a session is retired only when no thread of
   lhd's group still runs on the recorded `mm`, so no hub I/O of that execution can be in flight
   (exec waits for the other threads to exit first; a thread inside a syscall is not exiting).
