@@ -48,8 +48,10 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/atomic.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
@@ -57,7 +59,9 @@
 #include <linux/workqueue.h>
 
 #include <soc/samsung/acpm_mfd.h>
+#include <soc/samsung/crownlte-wdt.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
+#include <soc/samsung/exynos9810-diagnostic-restart.h>
 
 #define A3 "audio selftest A3: "
 
@@ -81,14 +85,69 @@ static int a3_dcvdd_update(u8 value)
 				      value, ACPM_MFD_CODEC_RAIL_MASK);
 }
 
+/*
+ * The guarded end of the trial when LDO34 off is not confirmed: the CL0
+ * watchdog final stop (the SoC resets within the watchdog timeout), else
+ * the diagnostic emergency restart from a work item (no locks of the
+ * regulator/madera caller held there, no device shutdown), else an orderly
+ * reboot. As a2_end_left_running(). Once per boot.
+ */
+static const char a3_fail_why[] = "audio A3: codec DCVDD (LDO34) off not confirmed";
+static atomic_t a3_failing = ATOMIC_INIT(0);
+
+static void a3_fail_work_fn(struct work_struct *w)
+{
+	int ret = exynos9810_diagnostic_emergency_restart(a3_fail_why);
+
+	pr_emerg(A3 "diagnostic emergency restart refused (%d): orderly reboot\n", ret);
+	orderly_reboot();
+}
+static DECLARE_WORK(a3_fail_work, a3_fail_work_fn);
+
+static void a3_fail_trial(void)
+{
+	int ret;
+
+	if (atomic_xchg(&a3_failing, 1))
+		return;
+	pr_emerg(A3 "%s: further LDO34 on refused by the transport; ending this boot via the watchdog\n",
+		 a3_fail_why);
+	ret = s3c2410wdt_crownlte_stop_petting(a3_fail_why);
+	if (ret >= 0)
+		return;
+	pr_emerg(A3 "CL0 watchdog final stop not possible (%d): diagnostic emergency restart\n",
+		 ret);
+	queue_work(system_unbound_wq, &a3_fail_work);
+}
+
+/* After a failed request: the transport has tried to establish off. */
+static void a3_dcvdd_failed(struct regulator_dev *rdev, const char *op, int ret)
+{
+	if (!exynos_acpm_mfd_codec_rail_unsafe()) {
+		dev_err(rdev_get_dev(rdev), "LDO34 %s failed (%d); rail confirmed off by the transport\n",
+			op, ret);
+		return;
+	}
+	dev_emerg(rdev_get_dev(rdev), "LDO34 %s failed (%d) and off is not confirmed\n", op, ret);
+	a3_fail_trial();
+}
+
 static int a3_dcvdd_enable(struct regulator_dev *rdev)
 {
-	return a3_dcvdd_update(ACPM_MFD_CODEC_L34_ON);
+	int ret = a3_dcvdd_update(ACPM_MFD_CODEC_L34_ON);
+
+	if (ret)
+		a3_dcvdd_failed(rdev, "on", ret);
+	return ret;
 }
 
 static int a3_dcvdd_disable(struct regulator_dev *rdev)
 {
-	return a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF);
+	int ret = a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF);
+
+	if (ret)
+		a3_dcvdd_failed(rdev, "off", ret);
+	return ret;
 }
 
 static int a3_dcvdd_is_enabled(struct regulator_dev *rdev)
@@ -192,8 +251,10 @@ static void a3_dcvdd_shutdown(struct platform_device *pdev)
 	ret = a3_pmic_read(ACPM_MFD_CODEC_L34_REG, &l34);
 	if (ret || !(l34 & ACPM_MFD_CODEC_RAIL_MASK))
 		return;
+	/* bounded, verified off in the transport; the reboot is already under way */
 	ret = a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF);
-	dev_info(&pdev->dev, "shutdown: codec DCVDD (LDO34 0x6b=%#04x) off: %d\n", l34, ret);
+	dev_info(&pdev->dev, "shutdown: codec DCVDD (LDO34 0x6b=%#04x) off: %d%s\n", l34, ret,
+		 ret ? " (NOT confirmed)" : "");
 }
 
 static const struct of_device_id a3_dcvdd_match[] = {
@@ -286,7 +347,7 @@ static void a3_work_fn(struct work_struct *w)
 	struct device *cdev;
 	struct madera *m = NULL;
 	unsigned long end;
-	bool resumed = false, suspended = false, checked = false;
+	bool resumed = false, suspended = false, checked = false, unsafe;
 	int ret, n = 0;
 
 	pr_info(A3 "start at %llu ms boot time\n", a3_boot_ms());
@@ -400,14 +461,17 @@ unlock:
 	put_device(cdev);
 out:
 	on_count = exynos_acpm_mfd_codec_rail_on_count();
+	unsafe = exynos_acpm_mfd_codec_rail_unsafe();
+	if (!fail && unsafe)
+		fail = "rail-unconfirmed";
 	if (!fail && on_count != ACPM_MFD_CODEC_MAX_ON)
 		fail = "ldo34-on-count";
 	snprintf(res, sizeof(res),
-		 "%s dcvdd=%s l33=%#04x l34=%#04x/%#04x/%#04x id=%#06x rev=%u outputs=%s ldo34_on=%u resumed=%d suspended_after=%d%s%s%s",
+		 "%s dcvdd=%s l33=%#04x l34=%#04x/%#04x/%#04x id=%#06x rev=%u outputs=%s ldo34_on=%u rail_unconfirmed=%d resumed=%d suspended_after=%d%s%s%s",
 		 fail ? "FAIL" : "PASS", l34_on & ACPM_MFD_CODEC_L34_ON ? "on->off" : "never-on",
 		 l33, l34_pre, l34_on, l34_post, id, rev,
 		 bad ? "ON" : (checked ? "off" : "unread"),
-		 on_count, resumed, suspended,
+		 on_count, unsafe, resumed, suspended,
 		 fail ? " fails: " : "", fail ? fail : "", bad ? " " : "");
 	if (bad)
 		strlcat(res, offs, sizeof(res));
