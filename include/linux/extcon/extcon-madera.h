@@ -69,6 +69,7 @@ struct madera_extcon {
 	struct mutex lock;
 	bool quarantined;	/* crownlte A5: codec cut, no access */
 	bool stopping;		/* crownlte A5b R1: remove / probe unwind */
+	unsigned long timeout_deadline;	/* A5b R3: jiffies of the current state timeout, under lock */
 	struct mutex manual_lock;	/* one manual mic measurement at a time */
 	struct regulator *micvdd;
 	struct input_dev *input;

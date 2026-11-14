@@ -593,7 +593,8 @@ static const struct madera_jd_state madera_micd_manual = {
  *
  * Sol R2 A5b S1: the timeout work is one timer shared by every state. The
  * manual state gets a fresh deadline (any earlier one is cancelled first
- * and mod_delayed_work() replaces a deadline armed in between). An expired
+ * and madera_jds_start_timeout() replaces a deadline armed in between; a
+ * run already dequeued for it re-checks the recorded deadline, Sol R3). An expired
  * reader cancels the timer synchronously (outside info->lock: the timeout
  * work takes it), then, under info->lock, restores the old state only if
  * the measurement is still current and re-arms the timeout of whatever
@@ -626,8 +627,7 @@ int madera_extcon_manual_mic_reading(struct madera_extcon *info)
 		madera_jds_start_timeout(info);	/* the deadline cancelled above */
 		goto out_unlock;
 	}
-	mod_delayed_work(system_wq, &info->state_timeout_work,
-			 msecs_to_jiffies(madera_micd_mic_timeout_ms(info)));
+	madera_jds_start_timeout(info);	/* fresh deadline, recorded (Sol R3) */
 	mutex_unlock(&info->lock);
 
 	left = wait_for_completion_timeout(&info->manual_mic_completion,
@@ -758,10 +758,16 @@ static void madera_jds_start_timeout(struct madera_extcon *info)
 		return;
 
 	if (state->timeout_ms && state->timeout) {
-		int ms = state->timeout_ms(info);
+		unsigned long delay = msecs_to_jiffies(state->timeout_ms(info));
 
-		schedule_delayed_work(&info->state_timeout_work,
-				      msecs_to_jiffies(ms));
+		/*
+		 * Sol R3 A5b S1 (info->lock held at every call): the deadline of
+		 * the current state is recorded, and the timer follows it. A
+		 * callback already dequeued for an earlier deadline checks this
+		 * one once it holds the lock.
+		 */
+		info->timeout_deadline = jiffies + delay;
+		mod_delayed_work(system_wq, &info->state_timeout_work, delay);
 	}
 }
 
@@ -770,6 +776,7 @@ static void madera_jds_timeout_work(struct work_struct *work)
 	struct madera_extcon *info =
 		container_of(work, struct madera_extcon,
 			     state_timeout_work.work);
+	unsigned long now;	/* one jiffies sample: no wrap of the remainder */
 
 	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return;
@@ -780,6 +787,14 @@ static void madera_jds_timeout_work(struct work_struct *work)
 	} else if (!info->state->timeout) {
 		dev_warn(info->dev, "Spurious timeout state.mode=%d\n",
 			 info->state->mode);
+	} else if (time_before(now = jiffies, info->timeout_deadline)) {
+		/*
+		 * Sol R3 A5b S1: this run was dequeued for an earlier deadline
+		 * and waited for the lock while a new one was set: not due yet,
+		 * wait for the remainder.
+		 */
+		mod_delayed_work(system_wq, &info->state_timeout_work,
+				 info->timeout_deadline - now);
 	} else {
 		info->state->timeout(info);
 		madera_jds_start_timeout(info);

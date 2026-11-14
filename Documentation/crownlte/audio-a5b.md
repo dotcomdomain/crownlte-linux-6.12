@@ -4,7 +4,8 @@ Branch `crownlte-audio-a5b` from `crownlte-audio-a5` f4de96c89 (A4b/A5 r4,
 Sol R5 APPROVED). **Build only; not run on the phone.** Sol R1 on
 5c738aafd: CHANGES (2 should, 2 nits) + the owner's firmware-control item,
 fixed in fix round 1 (section 12); Sol R2 on 3d0158e0b: 1 item left,
-fixed in fix round 2. **Current pack: `rom-ram/pack-romram-audio-a5b-r2`.** Same owner rules as
+fixed in fix round 2; Sol R3 on cae95cac1: APPROVED with one nit, fixed in
+fix round 3. **Current pack: `rom-ram/pack-romram-audio-a5b-r3`.** Same owner rules as
 A5 (`audio-a5.md`): the MAX98512 amps stay unbound and untouched until A6;
 no speaker or earpiece path; nothing audible except the headset at the
 A4a level (HPOUT2 cap -40 dB); `/efs` never written; no PMIC write except
@@ -402,3 +403,18 @@ detection events. R1 algorithm: 382 of 7300 end with a timeout state and
 no timer (e.g. insert while an expired reader runs: MIC left without its
 deadline). R2 algorithm: 0 of 15497. The model treats each step as atomic
 and does not cover the codec side; it checks only the timer ownership.
+
+### Fix round 3 (Sol R3 on cae95cac1: APPROVED; R3-S1 nit)
+
+| Item | Change |
+|---|---|
+| R3-S1 a dequeued timeout callback times out a newer deadline | `extcon-madera.c`: `madera_jds_start_timeout()` (always called with info->lock held) records the current state's deadline in `info->timeout_deadline` (jiffies) and moves the timer to it (`mod_delayed_work()`); `madera_jds_timeout_work()`, once it holds info->lock, runs the state timeout only if that deadline has passed (`time_before()` on one jiffies sample), else re-arms for the remainder and returns. The manual read arms through `madera_jds_start_timeout()` as well |
+
+Host-side check, extended (`/mnt/ssd/a5b/r3_model.py`): the callback is
+two steps, "runs and blocks on info->lock" and its locked body, and a
+synchronous cancel waits for a running callback. R2 code: 0 stalls, but
+1148 of 31031 end states time the manual measurement out from an older
+deadline (insert arms the timer, its callback is dequeued and blocked
+while the manual read starts, then fires into it: the R3 case). R3 code:
+0 stalls, 0 orphaned manual states, 0 early timeouts in 34267 end states.
+Same limits as before (atomic locked steps, timer ownership only).
