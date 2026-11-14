@@ -12,7 +12,9 @@ status (2026-11-14):
   resets 0, timeouts 0; live accel; no WARN, BUG or lockdep splat.
 - **r15 passed** (~07:38): one session, the whole patch in order, ESW:READY, fw 19121600;
   0 resets and 0 timeouts; live accel; no WARN, BUG or lockdep splat.
-- **r16 is build-only.**
+- **r16 passed** (~07:51): the normal path is identical to r15. The teardown code only runs on
+  driver removal, so the trial did not exercise it.
+- **r17 is build-only.**
 
 Design: `roadmap/sensors-design.md`, sections 2, 3, 5 (S2)
 and 6.
@@ -81,7 +83,9 @@ Kernel (`crownlte-sensors-s2`):
 | 1996bf942 `sensorhub: S2: one reset mutex for deferred resets; pin hand-over after a successful open (Sol R14)` | Sol R14 S1-S4 + model |
 | d931eae6a | `Documentation: crownlte sensor hub S2 after Sol R14 and the r14 hardware run` |
 | 404b59450 `sensorhub: S2: terminal hub-stack teardown on removal; no re-probe over live state (Sol R15)` | Sol R15-S1 + teardown order model |
-| (this file, R16) | `Documentation: crownlte sensor hub S2 after Sol R15` |
+| 9869289c8 | `Documentation: crownlte sensor hub S2 after Sol R15` |
+| 312a88a43 `sensorhub: S2: hub-stack teardown gate; retryable failed probe (Sol R16)` | Sol R16 S1-S4 + teardown-gate model |
+| (this file, R17) | `Documentation: crownlte sensor hub S2 after Sol R16 and the r16 hardware run` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -204,6 +208,105 @@ driven by an old stamp.
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
 
+### Sol R16 (r16 passed on hardware) and R17: the teardown gate
+
+Sol R16 on 9869289c8 left R15-S1 open, because the removal set flags but did not drain the
+syscalls already past them:
+- S1: a ttyBCM write could pass its `suspending` check, then call `queue_work()` after the
+  removal had destroyed `serial_wq`. The read-side RX restart has the same race.
+- S2: the retained SSP `enable_irq` store could call `enable_debug_timer()` after teardown, and
+  neither it nor the timer callback checked `torn_down`, so timer and work re-armed forever.
+- S3: `bbd_probed` stayed set after a failed first `bbd_init()`, so every later probe got
+  `-EBUSY`.
+- S4: a `BBD:SSI_PATCH_BEGIN` past the unlocked `dead` check could take `patch_wake_lock` after
+  teardown; later commands are refused, so the wakelock blocked suspend for good.
+
+Fix (312a88a43): one mechanism for S1, S2 and S4. `s2_gate` (`crownlte_shub_s2.c`) is an
+`rw_semaphore`, taken shared at the outermost level of every externally entered producer:
+
+| Entry point | File | Gate use |
+|---|---|---|
+| `/dev/ttyBCM` open, read, write, poll | `bcm_gps_spi.c` (`bcm_spi_open()` and so on, wrapping `bcm_spi_do_*()`) | enter: refused once dead (`-ENODEV`, poll `POLLERR`); open also needs `priv->ready` |
+| `/dev/ttyBCM` release | same | hold: always admitted (a retired session's release touches nothing), still drained |
+| `/dev/bbd_sensor`, `bbd_control`, `bbd_patch` open, read, poll, control write | `bbd.c` (`bbd_gated_*()`) | enter + `bbd_ready` |
+| the same nodes' release | same | hold |
+| `/sys/bbd/bbd`, `lk_timeout`, `lk_enable` stores | `bbd.c` | enter + `bbd_ready` |
+| SSP `enable_irq` store (hub reset + debug timer) | `ssp_sysfs.c` | enter |
+| `mcu_power` store (hub power) | `crownlte_shub_s2.c` | enter |
+| HOST_REQ IRQ hand-off to `serial_wq` | `bcm_irq_handler()` | no gate: `queue_work()` under `irq_lock` only if `!priv->dead`; the teardown sets `dead` under `irq_lock`, then syncs the IRQ |
+
+Every other SSP store only reaches `ssp_send_command()`, which is refused once SSP is torn down
+and arms nothing. The re-arming paths (debug timer, LHD-killer timer, the ttyBCM worker's
+self-requeue, the session watchdog) check `torn_down` / `dead` / `busy` / `s2_cur` themselves.
+
+Removal (`bcm_spi_remove()`), in this order:
+1. `misc_deregister()`. `misc_open()` calls the ttyBCM open under `misc_mtx`, and that open takes
+   the gate, so `misc_mtx` comes first and is never taken under the gate.
+2. `crownlte_shub_gate_close()`: `down_write`, then `dead`. This waits for every admitted
+   producer to return; every later entry is refused. The gate stays held to the end.
+3. `crownlte_shub_s2_teardown()` (session retired; watchdog and report work cancelled).
+4. `priv->dead` and `busy = false` under `irq_lock`, IRQ off, `synchronize_irq()`, `serial_wq`
+   flushed and destroyed.
+5. `bbd_teardown()`:
+   - LHD-killer timer `timer_shutdown_sync()` (a later `mod_timer()` is a no-op);
+   - works cancelled, workqueue destroyed;
+   - `ssp_bbd_teardown()`: debug timer `timer_shutdown_sync()` via `shutdown_debug_timer()`;
+     `torn_down` written with `WRITE_ONCE()`;
+   - then `patch_wake_lock` and `bbd_wake_lock` released.
+6. `free_irq()`, then `crownlte_shub_gate_close_done()`.
+
+The shutdown (`bcm_spi_shutdown()`) also destroys `serial_wq` while lhd may still run, so it does
+the same: gate close, `dead` under `irq_lock`, IRQ synced, then the workqueue.
+`enable_debug_timer()` and `debug_timer_func()` return once `torn_down` is set, and
+`reset_mcu_gen()` refuses after teardown.
+
+Wakelocks: `patch_wake_lock` (and `bbd_wake_lock`) are released by the teardown. `bcm_wake_lock`
+is never taken. The SSP wakelocks are taken and released in the same function or work
+(`ssp_comm_wake_lock` around a transfer, `ssp_batch_wake_lock` in the batch work, which is
+flushed) or have timeouts (`ssp_wake_lock`, the sensorhub one). Also new: a session that ends
+during a patch download releases `patch_wake_lock`, because its ESW:READY never comes
+(`bbd_session_retired()`).
+
+Lock placement: `misc_mtx` (ttyBCM open) / a sysfs active reference -> **`s2_gate`** ->
+`s2_session_mutex`, `s2_power_lock`, `ssp_enable_mutex`, `comm_mutex`, `reset_mutex`,
+`xfer_lock` and every other hub lock.
+- The gate is taken only at the outermost level of a syscall or store, never nested, and never
+  while any hub lock is held.
+- The teardown takes it holding nothing of ours (`misc_mtx` already released). It removes no
+  sysfs node, so it never drains a store that waits for the gate.
+- Nothing it waits for under the gate takes the gate: works, timers, the PM notifier chain.
+- No gated path blocks on another gated path or on userspace. The longest wait is an SSP
+  transfer timeout or a session cleanup (bounded).
+- Normal operation adds one uncontended `down_read` per syscall, with no sleep in the IRQ path.
+
+S3: every `bbd_init()` failure happens before the PM notifier and SSP exist, and the LHD killer
+cannot be armed then (control is refused until `bbd_ready`).
+- BBD entry points are refused until `bbd_init()` completed (`bbd_ready`, set last with release
+  semantics). ttyBCM opens are refused until the whole probe completed (`priv->ready`).
+- The char devices are now `cdev_alloc()`ed, not embedded in `bbd`. A `chrdev_open()` still in
+  flight after a failure therefore holds its own cdev, never memory a retry memsets; the file
+  operations find their state by minor.
+- A failure unwinds everything (`bbd_init_unwind()`): the LHD-killer workqueue, both wakeup
+  sources, the decoded blob, and `bbd_probed` cleared. `bcm_spi_probe()` deregisters ttyBCM
+  (waiting for an open in progress, which was refused) and returns the error, so a later probe
+  can succeed.
+- A success or a removal stays terminal (`second probe refused`).
+- A failed `create_singlethread_workqueue()` for the LHD killer is now an init failure, not a
+  NULL queue.
+
+Host model (`shub-tlf-test.sh`, every interleaving of atomic steps; R17 vs 9869289c8):
+
+| Scenario | R17 | 9869289c8 |
+|---|---|---|
+| ttyBCM write + read restart vs remove: `queue_work()` on a destroyed `serial_wq` | 0 of 24 | 1260 of 4200 |
+| 2x `SSI_PATCH_BEGIN` vs remove: `patch_wake_lock` held at the end | 0 of 24 | 2260 of 4200 |
+| `enable_irq` store + debug timer vs remove: timer armed or work queued at the end | 0 of 93 | 1313 of 2153 |
+| failed first `bbd_init()` then retry, opener racing: `-EBUSY`, memset under an open file, wakeup-source leak or no hub | 0 of 115 | 37 of 37 |
+
+Any terminal state with the removal unfinished counts as a deadlock; there are none. Both parts
+are needed for the wakelock: without the gate, a command past the check takes it after the
+release; without the release, a command admitted before the close leaves it held.
+
 ### Sol R15 (r15 passed on hardware) and R16: terminal teardown
 
 Sol R15 on d931eae6a resolved R14-S1 to S4, R13-S1 and R13-S2, and found no reverse lock edge.
@@ -226,9 +329,9 @@ Fix (404b59450): removal is terminal, and drains everything in three steps.
      outside `reset_mutex`), and the BBD workqueue is destroyed;
    - `ssp_bbd_teardown()` then stops SSP (see the table).
 
-A failed `bbd_init()` runs the same `bbd_teardown()`. `bbd_init()` refuses a second probe
-(`bbd_probed`), so it never memsets state whose works may be live; the hub stays down until
-reboot. `priv` is kept, not freed, because a stale ttyBCM file may still poll its wait queue: a
+A failed `bbd_init()` runs the same `bbd_teardown()` (R17: no longer; it now unwinds and stays
+retryable, see above). `bbd_init()` refuses a second probe (`bbd_probed`), so it never memsets
+state whose works may be live; the hub stays down until reboot. `priv` is kept, not freed, because a stale ttyBCM file may still poll its wait queue: a
 one-time leak on a terminal removal. Normal epoch drops stay cancellation-free.
 
 Works and timers handled on removal:
@@ -797,14 +900,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (r16: 404b59450, `/mnt/ssd/shub/out`) | 700d2bba6298a251fd1b3cd635f5b64288398fbfb0e1e8d34973878f87c9a250 |
+| Image (r17: 312a88a43, `/mnt/ssd/shub/out`) | 571498ce5d008475a870793e3438c90302185c2901001fd7879831a6759ae249 |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959, rebuilt per pack) | d53e8e8d16f0e682b1e62ac7a40332087db8eea05550eebf782e6bae0b7e910d |
-| `rom-ram/pack-romram-shub-s2-r16/recovery.img` | 516059606851cae5af4a4786c7cb5255c17f61ef7bedfad7ba9e6a413c44992e |
-| `pack-romram-shub-s2-r16/manifest.json` | 99d41933aafb78942255011274ced7d6d1c974819f7179c18157572757c3299c |
+| loader (shim bbea959, rebuilt per pack; r17) | ad8e3c8718e27bbd156905af123800d8b5d75366ea930be3c0c221e6297a522d |
+| `rom-ram/pack-romram-shub-s2-r17/recovery.img` | f4e750b0190b2170b38e43d4950323ffa783ea6813e908c07e4e345e58510787 |
+| `pack-romram-shub-s2-r17/manifest.json` | 48e3c28d083fe76f24e57160c5e903bd772104e40a332800db42827dcca87f82 |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -828,11 +931,12 @@ but FAILED on hardware: the vendor lhd crash-looped on the S2 restrictions, see 
 trial") and `pack-romram-shub-s2-r13` (recovery 338e63a9...; PASSED on hardware, superseded only
 by the Sol R13 fixes: refused resets never retried, sysfs session ended at once, window snapshot,
 patch measure), `pack-romram-shub-s2-r14` (recovery d3f5ac97...; PASSED on hardware,
-superseded only by the Sol R14 fixes) and `pack-romram-shub-s2-r15` (recovery 19b654dd...; PASSED
-on hardware, superseded only by the Sol R15 teardown fix). r16 uses the same ramdisk as r3-r15
-(build-36).
+superseded only by the Sol R14 fixes), `pack-romram-shub-s2-r15` (recovery 19b654dd...; PASSED
+on hardware, superseded only by the Sol R15 teardown fix) and `pack-romram-shub-s2-r16` (recovery
+51605960...; PASSED on hardware, superseded only by the Sol R16 teardown-gate fix). r17 uses the
+same ramdisk as r3-r16 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r16.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r17.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -851,7 +955,9 @@ compare cases, a 24-step hub session lifecycle, a 15-step session liveness test,
 hold test, the R6 reset protocol model with 4 mutations, the R7 MCU-ready completion model
 with 4 mutations, the R8 request ownership model (R8 vs R7), a 12-step RX decoder reliable-sequence
 test, an 8-step big-data descriptor test, the R10 link-reset-owed test over 33,824 power-write
-sequences, and the R11 power-op race model).
+sequences, the R11 power-op race model, the R14 deferred-reset and patch-measure tests, the R15
+reset-retry model, the R16 teardown-order model and the R17 teardown-gate model with four
+scenarios). The guard `scripts/crownlte-shub-guard.sh s2 drivers/sensorhub` passes.
 
 ## 6. Expected PASS
 
@@ -1035,9 +1141,12 @@ effects are RAM, GPIO levels, the LDO37 enable bit and the volatile patch in chi
   between attempts), lhd's own limit is 3; nothing ends the hub for the rest of the boot (R13 F4).
 - Kernel hang: CL0 watchdog (30 s) or `panic=30`. Stuck with no reset: hold Power + Volume Down
   for ~10 s; if the phone loops into RECOVERY, use Odin with bright-recovery.tar (RUN-SHEET).
-- Driver unbound (e.g. the parent SPI controller): the hub stack tears itself down (R16) and logs
-  `bbd: torn down (ttyBCM removed) ...`. A rebind logs `bbd: second probe refused`; the sensors
-  stay off until reboot.
+- Driver unbound (e.g. the parent SPI controller): the hub stack tears itself down (R16). Since
+  R17 it first waits for every hub syscall or store in progress and refuses every later one
+  (`-ENODEV`). It logs `bbd: torn down (ttyBCM removed) ... wakelocks released ...`. A rebind
+  logs `bbd: second probe refused`; the sensors stay off until reboot.
+- `bbd_init failed N: probe failed and unwound (retryable)`: the probe failed before anything
+  ran; a later probe (rebind, deferred probe) may succeed (R17).
 - C2 is not armed (as S1): a failed trial cannot leave the quarantine record UNCLEAN and spends no
   trial token.
 - After return: save the serial log, read `/sys/fs/pstore/pmsg-ramoops-0`, restore bright RECOVERY
@@ -1122,6 +1231,13 @@ sensors.
   (exec waits for the other threads to exit first; a thread inside a syscall is not exiting).
   The final close is covered by the file counts (and, for `/sys/bbd`, the store hold). The
   ordering is reasoned from kernel semantics, not observed.
+- R21: the teardown gate (R17). Removal and shutdown wait for every hub syscall or store in
+  progress. None blocks on userspace; the longest is an SSP transfer timeout or a session cleanup
+  (bounded, seconds). A deadlock would need a gated path that waits for something the teardown
+  holds. The teardown holds only the gate (write) and the device lock, takes `misc_mtx` before
+  the gate, removes no sysfs node, and waits only on works, timers and the PM notifier chain,
+  none of which take the gate. This is reasoned and modelled, not observed: the trial never
+  unbinds the driver. Lockdep would report any nesting of the gate.
 - R12: if Android init restarts lhd while the old process still holds a hub node, the new one is
   refused until the old one has exited (`another process holds the hub nodes`). Bounded by lhd's
   restarts.
