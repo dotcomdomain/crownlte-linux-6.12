@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM hardware stage hw3 (branch crownlte-hw-3). Trial DTB.
+ * = the hw2 trial DTB (exynos9810-crownlte-romram-v23a-hw2.dts, Sol-approved)
+ * + hw3-sd: the microSD slot (dwmmc2 at the root, as vold expects) with the
+ * card rails read-only (gate G-SD closed). Documentation/crownlte/hardware-3.md.
+ */
+#include "exynos9810-crownlte-romram-v23a-hw2.dts"
+#include "exynos9810-crownlte-hw3-sd.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw3 (hw2 + microSD, G-SD closed)";
+};

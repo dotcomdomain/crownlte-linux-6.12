@@ -821,6 +821,8 @@ static int s2mps18_acpm_probe(struct platform_device *pdev)
 	policy.touch_rails = of_property_read_bool(np, "samsung,touch-rail-update");
 	policy.codec_rail = of_property_read_bool(np, "samsung,codec-rail-update");
 	policy.shub_rail = of_property_read_bool(np, "samsung,shub-rail-update");
+	/* owner gate G-SD (microSD card rails LDO31/LDO2), absent in hw3 */
+	policy.sd_rails = of_property_read_bool(np, "samsung,sd-rail-update");
 	ret = exynos_acpm_mfd_seal_write_policy(&policy);
 	if (ret)
 		return dev_err_probe(dev, st_fail("write policy seal", ret),

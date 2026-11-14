@@ -1497,8 +1497,10 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		mci_writel(slot->host, PWREN, regs);
 		break;
 	case MMC_POWER_ON:
-		if (!slot->host->vqmmc_enabled) {
-			if (!IS_ERR(mmc->supply.vqmmc)) {
+		if (!slot->host->vqmmc_enabled || slot->host->vqmmc_off_failed) {
+			if (slot->host->vqmmc_enabled) {
+				/* still enabled since the failed power off */
+			} else if (!IS_ERR(mmc->supply.vqmmc)) {
 				ret = regulator_enable(mmc->supply.vqmmc);
 				if (ret < 0)
 					dev_err(slot->host->dev,
@@ -1510,6 +1512,8 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 				/* Keep track so we don't reset again */
 				slot->host->vqmmc_enabled = true;
 			}
+
+			slot->host->vqmmc_off_failed = false;
 
 			/* Reset our state machine after powering on */
 			dw_mci_ctrl_reset(slot->host,
@@ -1527,9 +1531,24 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		if (!IS_ERR(mmc->supply.vmmc))
 			mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
 
-		if (!IS_ERR(mmc->supply.vqmmc) && slot->host->vqmmc_enabled)
-			regulator_disable(mmc->supply.vqmmc);
-		slot->host->vqmmc_enabled = false;
+		if (!IS_ERR(mmc->supply.vqmmc) && slot->host->vqmmc_enabled) {
+			ret = regulator_disable(mmc->supply.vqmmc);
+			if (ret) {
+				/*
+				 * Still enabled and still holding our reference:
+				 * keep vqmmc_enabled so the next power on does not
+				 * take a second one and the next power off retries;
+				 * the next power on still resets the controller.
+				 */
+				dev_warn(slot->host->dev,
+					 "failed to disable vqmmc: %d\n", ret);
+				slot->host->vqmmc_off_failed = true;
+			} else {
+				slot->host->vqmmc_enabled = false;
+			}
+		} else {
+			slot->host->vqmmc_enabled = false;
+		}
 
 		regs = mci_readl(slot->host, PWREN);
 		regs &= ~(1 << slot->id);
