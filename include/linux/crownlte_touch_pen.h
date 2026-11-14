@@ -18,7 +18,7 @@
 #define CROWNLTE_SPEN_LOCAL_SCAN	0x01	/* 4.9 EPEN_LOCAL_SCAN_MODE */
 #define CROWNLTE_SPEN_HIGH_NOISE	0x02	/* 4.9 EPEN_HIGH_NOISE_MODE */
 
-#if IS_ENABLED(CONFIG_TOUCHSCREEN_SEC_TS_Y771)
+#if IS_REACHABLE(CONFIG_TOUCHSCREEN_SEC_TS_Y771)
 void crownlte_touch_spen_mode(u8 mode);
 #else
 static inline void crownlte_touch_spen_mode(u8 mode) { }

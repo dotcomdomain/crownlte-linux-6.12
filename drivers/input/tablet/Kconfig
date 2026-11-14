@@ -91,6 +91,9 @@ config TABLET_CROWNLTE_W9018
 	tristate "Galaxy Note9 (crownlte) S Pen digitizer, Wacom W9018 (input only)"
 	depends on I2C && OF && INPUT
 	depends on GPIOLIB && REGULATOR
+	# the S Pen scan-mode hook calls into sec_ts Y771: never built in
+	# while the touch driver is a module (crownlte_touch_pen.h)
+	depends on TOUCHSCREEN_SEC_TS_Y771 || !TOUCHSCREEN_SEC_TS_Y771
 	default n
 	help
 	  Input-only driver for the Wacom W9018 S Pen digitizer of the

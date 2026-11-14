@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw2: touch opt-in (Sol R1-S1). With samsung,hw2-touch-cmd the
+ * sec_ts Y771 driver registers the 4.9 /sys/class/sec/tsp commands, accepts
+ * the S Pen scan-mode hook (SET_SPENMODE 0xF3) and re-sends the runtime
+ * modes after an IC reset. Without it the driver is exactly hw1: only
+ * SENSE_ON + touch functions, no sysfs, the pen hook is a no-op.
+ * See Documentation/crownlte/hardware-2.md.
+ */
+
+&{/soc@0/usi@104b00c0/i2c@104b0000/touchscreen@48} {
+	samsung,hw2-touch-cmd;
+};

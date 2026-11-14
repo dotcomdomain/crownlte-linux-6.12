@@ -6,6 +6,7 @@
  * are one-time reports). Not hardware-tested.
  */
 #include "exynos9810-crownlte-hw1.dts"
+#include "exynos9810-crownlte-hw2-touch.dtsi"
 #include "exynos9810-crownlte-hw2-thermal.dtsi"
 #include "exynos9810-crownlte-hw2-display.dtsi"
 
