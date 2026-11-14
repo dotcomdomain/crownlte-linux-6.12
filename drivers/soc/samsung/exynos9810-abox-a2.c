@@ -97,6 +97,7 @@
 #include <soc/samsung/cal-if.h>
 #include <soc/samsung/crownlte-wdt.h>
 #include <soc/samsung/crownlte_loglimit.h>
+#include <soc/samsung/crownlte-trial.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
 #include <soc/samsung/exynos9810-diagnostic-restart.h>
 #include <soc/samsung/exynos9810-sysmmu-sink.h>
@@ -863,6 +864,7 @@ struct abox_a2 {
 	int pm_test_ipcf0, pm_test_client;
 	bool pm_test_off;
 	unsigned int pm_sys_suspends;	/* real system suspends past the commit point (r4) */
+	unsigned int pm_test_waits;	/* int11: times the trial waited for another trial */
 	ktime_t pm_t0;		/* start of the current cycle */
 	spinlock_t pm_lock;	/* the counters below, read by sysfs */
 	struct {
@@ -3329,6 +3331,16 @@ static void a2_resume_work_fn(struct work_struct *w)
  * nor FAIL. A real suspend that the ABOX refused or never reached changes
  * nothing and does not invalidate it.
  */
+/* integration-11: one timed trial at a time (crownlte-trial.h) */
+static const char a2_pm_trial_who[] = "audio PM";
+
+/* the trial is over: give the token back (no-op if it never had it) */
+static void a2_pm_test_end(struct abox_a2 *a)
+{
+	a->pm_test_phase = A2_PMT_DONE;
+	crownlte_trial_release(a2_pm_trial_who);
+}
+
 static void a2_pm_test_report(struct abox_a2 *a, const char *fail, const char *why)
 {
 	snprintf(a->pm_test_result, sizeof(a->pm_test_result),
@@ -3340,7 +3352,7 @@ static void a2_pm_test_report(struct abox_a2 *a, const char *fail, const char *w
 		 a->pm.stop_dirty != a->pm_test_dirty0 ? "dirty" : "clean",
 		 atomic_read(&a->svc_ipc_fail) - a->pm_test_ipcf0, a->pm.suspends, a->pm.resumed,
 		 fail ? " fails: " : "", fail ? fail : "");
-	a->pm_test_phase = A2_PMT_DONE;
+	a2_pm_test_end(a);
 	if (fail)
 		pr_err("audio selftest PM: %s\n", a->pm_test_result);
 	else
@@ -3356,7 +3368,7 @@ static bool a2_pm_test_invalidated(struct abox_a2 *a)
 		 "INVALID trial invalidated: real suspend intervened (%u system suspend(s) during the cycle, phase %d after %lld ms): no verdict",
 		 READ_ONCE(a->pm_sys_suspends) - a->pm_test_sys0, a->pm_test_phase,
 		 ktime_ms_delta(ktime_get(), a->pm_test_t0));
-	a->pm_test_phase = A2_PMT_DONE;
+	a2_pm_test_end(a);
 	pr_warn("audio selftest PM: %s\n", a->pm_test_result);
 	return true;
 }
@@ -3383,7 +3395,7 @@ static int a2_pm_test_cycle(struct abox_a2 *a)
 	if (ret) {
 		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
 			 "SKIP suspend refused at prepare (%d): %s", ret, a->pm_last);
-		a->pm_test_phase = A2_PMT_DONE;
+		a2_pm_test_end(a);
 		pr_warn("audio selftest PM: %s\n", a->pm_test_result);
 		return ret;
 	}
@@ -3391,7 +3403,7 @@ static int a2_pm_test_cycle(struct abox_a2 *a)
 	if (ret) {
 		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
 			 "FAIL suspend (%d): %s", ret, a->pm_last);
-		a->pm_test_phase = A2_PMT_DONE;
+		a2_pm_test_end(a);
 		pr_err("audio selftest PM: %s\n", a->pm_test_result);
 		return ret;
 	}
@@ -3426,8 +3438,16 @@ static void a2_pm_test_fn(struct work_struct *w)
 		if (st != ABOX_SVC_RUNNING) {
 			snprintf(a->pm_test_result, sizeof(a->pm_test_result),
 				 "FAIL service not running before the cycle (state %d: %s)", st, why);
-			a->pm_test_phase = A2_PMT_DONE;
+			a2_pm_test_end(a);
 			pr_err("audio selftest PM: %s\n", a->pm_test_result);
+			return;
+		}
+		/* integration-11: not while another timed trial runs; tried again */
+		if (!crownlte_trial_claim(a2_pm_trial_who)) {
+			if (!a->pm_test_waits++)
+				pr_info("audio selftest PM: waits for the %s trial to end\n",
+					crownlte_trial_holder() ?: "other");
+			a2_pm_test_rearm(a, A2_PM_TEST_POLL_MS);
 			return;
 		}
 		if (a2_pm_test_cycle(a))

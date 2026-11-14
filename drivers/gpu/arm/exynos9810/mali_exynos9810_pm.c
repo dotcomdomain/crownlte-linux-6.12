@@ -46,6 +46,7 @@
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
+#include <soc/samsung/crownlte-trial.h>
 
 #include <mali_kbase.h>
 #include <mali_kbase_pm.h>
@@ -59,6 +60,10 @@
 #define XG_PMT_POWERED_MS	200	/* wait for kbase power-on */
 #define XG_PMT_MIN_MS		20000
 #define XG_PMT_MAX_MS		600000
+/* integration-11: one timed trial at a time (crownlte-trial.h) */
+#define XG_PMT_WAIT_MS		2000
+static const char xg_pmt_who[] = "GPU PM";
+static unsigned int xg_pmt_waits;
 
 /* kbase power_suspend_callback: see the header. Process context. */
 void xg_power_suspend(struct kbase_device *kbdev)
@@ -199,6 +204,16 @@ static void xg_pmt_work(struct work_struct *w)
 	u32 cfg, st, pwr, mux, id = 0;
 	int ret, i;
 
+	/* integration-11: not while another timed trial runs; tried again */
+	if (!crownlte_trial_claim(xg_pmt_who)) {
+		if (!xg_pmt_waits++)
+			dev_info(g->dev, XG_PMT_PFX "waits for the %s trial to end\n",
+				 crownlte_trial_holder() ?: "other");
+		queue_delayed_work(system_freezable_wq, &g->pm_test_work,
+				   msecs_to_jiffies(XG_PMT_WAIT_MS));
+		return;
+	}
+
 	/*
 	 * kbase_device_suspend()/kbase_device_resume() without the device PM
 	 * core: kbase_pm_suspend() waits for running atoms (job scheduling is
@@ -263,6 +278,7 @@ out:
 		dev_err(g->dev, XG_PMT_PFX "%s\n", g->pm_test_result);
 	else
 		dev_info(g->dev, XG_PMT_PFX "%s\n", g->pm_test_result);
+	crownlte_trial_release(xg_pmt_who);
 }
 
 /* ---- sysfs /sys/kernel/gpu/gpu_pm ---- */

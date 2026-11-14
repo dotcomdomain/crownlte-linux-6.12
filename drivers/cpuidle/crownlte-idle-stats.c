@@ -62,6 +62,7 @@
 #include <trace/events/power.h>
 #include <trace/events/timer.h>
 #include <trace/events/workqueue.h>
+#include <soc/samsung/crownlte-trial.h>
 
 #include "cpuidle.h"
 
@@ -70,6 +71,10 @@
 #define IS_WIN_MAX_MS		600000
 #define IS_START_DEFAULT_MS	180000
 #define IS_WIN_DEFAULT_MS	60000
+/* integration-11: one timed trial at a time (crownlte-trial.h) */
+#define IS_TRIAL_WAIT_MS	2000
+static const char is_who[] = "idle-stats window";
+static unsigned int is_trial_waits;
 #define IS_GAP_DEFAULT_MS	60000
 #define IS_FN_BITS		7
 #define IS_FN_SLOTS		(1 << IS_FN_BITS)
@@ -821,9 +826,14 @@ static int is_window_begin(unsigned int ms, const char *gov, bool manual)
 
 	if (READ_ONCE(is_active))
 		return -EBUSY;
+	/* integration-11: a window never overlaps another timed trial */
+	if (!crownlte_trial_claim(is_who))
+		return -EAGAIN;
 	ret = is_alloc();
-	if (ret)
+	if (ret) {
+		crownlte_trial_release(is_who);
 		return ret;
+	}
 	if (gov)
 		is_switch_governor(gov);
 	is_read_usage(is_u0);
@@ -833,6 +843,7 @@ static int is_window_begin(unsigned int ms, const char *gov, bool manual)
 	if (ret) {
 		WRITE_ONCE(is_active, false);
 		is_free();
+		crownlte_trial_release(is_who);
 		pr_err("tracepoints not registered (%d): no window\n", ret);
 		return ret;
 	}
@@ -875,6 +886,7 @@ static void is_end_fn(struct work_struct *w)
 	if (!is_win_manual && is_gov_orig[0])
 		is_switch_governor(is_gov_orig);
 	is_free();
+	crownlte_trial_release(is_who);
 	if (!is_win_manual)
 		is_schedule_next();
 out:
@@ -914,6 +926,16 @@ static void is_start_fn(struct work_struct *w)
 	}
 	i = is_win_next++;
 	ret = is_window_begin(is_win_ms, is_gov[i], false);
+	if (ret == -EAGAIN) {
+		/* integration-11: another timed trial runs: this window waits */
+		is_win_next--;
+		if (!is_trial_waits++)
+			pr_info("window %u waits for the %s trial to end\n", i + 1,
+				crownlte_trial_holder() ?: "other");
+		mod_delayed_work(system_long_wq, &is_start_work,
+				 msecs_to_jiffies(IS_TRIAL_WAIT_MS));
+		goto out;
+	}
 	if (ret) {
 		if (is_gov_orig[0])
 			is_switch_governor(is_gov_orig);
