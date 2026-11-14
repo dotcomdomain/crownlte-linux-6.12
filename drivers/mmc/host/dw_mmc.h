@@ -122,8 +122,8 @@ struct dw_mci_dma_slave {
  * @pull_data: Pointer to FIFO pull function.
  * @quirks: Set of quirks that apply to specific versions of the IP.
  * @vqmmc_enabled: Status of vqmmc, should be true or false.
- * @vqmmc_off_failed: The last vqmmc disable was refused (-EPERM, still
- *	enabled, reference kept).
+ * @vqmmc_off_failed: The last vqmmc disable was refused before the
+ *	reference was consumed (-ECANCELED): reference kept.
  * @irq_flags: The flags to be passed to request_irq.
  * @irq: The irq value to be passed to request_irq.
  * @sdio_id0: Number of slot0 in the SDIO interrupt registers.
