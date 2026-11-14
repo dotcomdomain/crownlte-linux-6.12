@@ -233,6 +233,7 @@ struct sx9320 {
 	bool stopping;			/* remove / shutdown: no more chip access */
 	bool suspended;
 	bool skip_data;
+	bool rsvd_logged;		/* reserved-bit differences logged once */
 	bool irq_en_ok;
 	bool enabled;
 
@@ -426,6 +427,46 @@ static void sx9320_initialize_variable(struct sx9320 *d)
 	sx9320_get_again(d);
 }
 
+/*
+ * Sol R2-S4: bits the verification compares, from the Semtech SX9320
+ * datasheet register table (reserved bits excluded); 0xff elsewhere.
+ */
+static u8 sx9320_reg_mask(u8 reg)
+{
+	switch (reg) {
+	case 0x05: case 0x06: case 0x2b: case 0x34: case 0x35: case 0x4d:
+		return 0x7f;
+	case 0x20:
+		return 0xf0;
+	case 0x23: case 0x26:
+		return 0x01;
+	case 0x28: case 0x29: case 0x2a: case 0x30: case 0x31: case 0x46:
+	case 0x50:
+		return 0x3f;
+	case 0x2d: case 0x45:
+		return 0x0f;
+	case 0x42:
+		return 0x1f;
+	default:
+		return 0xff;
+	}
+}
+
+/*
+ * true when @val differs from @want in a defined bit; differences only in
+ * reserved bits are logged once per device at debug level.
+ */
+static bool sx9320_verify_bad(struct sx9320 *d, const char *pass, u8 reg,
+			      u8 want, u8 val)
+{
+	u8 mask = sx9320_reg_mask(reg);
+
+	if (((val ^ want) & ~mask & 0xff) && !d->rsvd_logged)
+		dev_dbg(d->dev, "%s reg 0x%02x reserved bits differ: expected 0x%02x read 0x%02x (mask 0x%02x)\n",
+			pass, reg, want, val, mask);
+	return (val ^ want) & mask;
+}
+
 /* the value the chip must hold for table entry @i once init has finished */
 static u8 sx9320_final_val(struct sx9320 *d, int i)
 {
@@ -470,7 +511,8 @@ static int sx9320_init_chip(struct sx9320 *d, int *mismatch)
 		ret = sx9320_read(d, d->regs[i].reg, &val);
 		if (ret)
 			return ret;
-		if (val != d->regs[i].val) {
+		if (sx9320_verify_bad(d, "table", d->regs[i].reg,
+				      d->regs[i].val, val)) {
 			bad++;
 			dev_warn(d->dev, "reg 0x%02x wrote 0x%02x read 0x%02x\n",
 				 d->regs[i].reg, d->regs[i].val, val);
@@ -497,7 +539,7 @@ static int sx9320_init_chip(struct sx9320 *d, int *mismatch)
 		if (ret)
 			return ret;
 		want = sx9320_final_val(d, i);
-		if (val != want) {
+		if (sx9320_verify_bad(d, "final", d->regs[i].reg, want, val)) {
 			bad++;
 			dev_warn(d->dev, "final reg 0x%02x expected 0x%02x read 0x%02x\n",
 				 d->regs[i].reg, want, val);
@@ -507,6 +549,7 @@ static int sx9320_init_chip(struct sx9320 *d, int *mismatch)
 		*mismatch = bad;
 		return -EIO;
 	}
+	d->rsvd_logged = true;	/* both passes logged their reserved-bit differences */
 
 	ret = sx9320_compensate(d);
 	if (ret)
