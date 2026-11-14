@@ -320,7 +320,8 @@ void ssp_reset_batching_resources(struct ssp_data *data)
 	pr_err("[SSP_RST] reset triggered %lld\n", ts);
 	spin_lock_irqsave(&data->ts_lock, flags);	/* S3: vs SHUB_INT */
 	data->ts_stacked_cnt = 0;
-	memset(data->ts_index_buffer, 0, sizeof(u64)*SENSOR_MAX);
+	/* R1-S4: the whole ring (4.9 cleared only SENSOR_MAX entries) */
+	memset(data->ts_index_buffer, 0, sizeof(data->ts_index_buffer));
 	spin_unlock_irqrestore(&data->ts_lock, flags);
 	data->ts_stacked_offset = 0;
 	data->ts_irq_last = 0ULL;
