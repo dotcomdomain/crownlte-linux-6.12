@@ -201,6 +201,15 @@ int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
 		    int *hdr, const unsigned char *p, size_t n);
 void bbd_dlw_close(const char *why);
 bool bbd_sensor_req_match(const unsigned char *payload, size_t n);
+/*
+ * R13 F2: lhd->chip content rules (rpc ids, relay match, internal-packet
+ * window/budget): false (default) = audit (forward, count, log new ids
+ * once), true = enforce (DT samsung,shub-tx-enforce). Framing integrity and
+ * buffer/ring bounds are always enforced.
+ */
+extern bool bbd_tl_filter_enforce;
+/* every RPC lhd sends (R13 F2): per-id patch-window measure */
+void bbd_dlw_note_rpc(unsigned int id, const unsigned char *p, size_t n);
 
 /*
  * Sol R4/R5: a hub session was retired (its lhd execution ended while one of
@@ -217,6 +226,12 @@ void ssp_bbd_session_retired(void *ssp_data);
 /* crownlte S2 hard guard G2: the only RAM patch 6.12 serves */
 #define BBD_PATCH_SHA256	"5568dff066916b1092f4e5971bf400731eea0800abc08177d15410a808020537"
 #define BBD_PATCH_SIZE		851283
-/* kernel-initiated hub resets (LHD killer or RESET_REQ) per boot */
-#define BBD_MAX_KERNEL_RESETS	3
+/*
+ * kernel-initiated hub resets (LHD killer or RESET_REQ), R13 F4: at most 3
+ * per 5 min, then a backoff of 1 min doubling up to 5 min; never per boot
+ */
+#define BBD_RESET_BURST		3
+#define BBD_RESET_WINDOW_MS	300000
+#define BBD_RESET_BACKOFF_MS	60000
+#define BBD_RESET_BACKOFF_MAX_MS	300000
 #endif /* __BBD_H__ */

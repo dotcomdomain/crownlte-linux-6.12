@@ -123,8 +123,9 @@ enum mfd_func {
  * wifi-adb2 run). Same FUNC_UPDATE type 1, mask 0xc0 firmware RMW as the
  * touch rails, so only bits 7:6 can change. Before sending, the transport
  * reads 0x6e and refuses unless the vsel field is 0x2c and the mode is 0b00
- * or 0b11; it also refuses the fifth and later "on" request per boot
- * (one for the S1 self-test; S2 adds the lhd start plus its three resets).
+ * or 0b11. "On" requests are rate-limited (R13 F4): at most
+ * ACPM_MFD_SHUB_ON_BURST per ACPM_MFD_SHUB_ON_WINDOW_MS, then a backoff of
+ * 30 s doubling up to 5 min (crownlte_backoff.h); never a per-boot limit.
  * After sending, it reads 0x6e back and returns -EIO unless the register
  * is exactly vsel | requested mode.
  */
@@ -134,7 +135,10 @@ enum mfd_func {
 #define ACPM_MFD_SHUB_L37_VSEL		0x2c
 #define ACPM_MFD_SHUB_L37_ON		0xc0
 #define ACPM_MFD_SHUB_RAIL_OFF		0x00
-#define ACPM_MFD_SHUB_MAX_ON		4
+#define ACPM_MFD_SHUB_ON_BURST		4
+#define ACPM_MFD_SHUB_ON_WINDOW_MS	60000
+#define ACPM_MFD_SHUB_ON_BACKOFF_MS	30000
+#define ACPM_MFD_SHUB_ON_BACKOFF_MAX_MS	300000
 
 /*
  * Write policy of the ACPM PMIC transport. Until a policy is sealed every

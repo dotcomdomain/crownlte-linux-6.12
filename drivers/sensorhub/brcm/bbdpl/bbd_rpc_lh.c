@@ -746,7 +746,13 @@ EXPORT_SYMBOL(bbd_parse_asic_data);
  *    the patch download window (bbd.c: BBD:PassThru=1 .. =0, /dev/bbd_patch
  *    opened by lhd in that window), within a byte budget of the pinned patch
  *    size.
- * Outside frames only autobaud bytes (0x80) pass. Everything else is
+ * Outside frames only autobaud bytes (0x80) pass.
+ * R13 F2: the vendor lhd is the boundary ("same as 4.9"): only framing
+ * integrity (escapes, size, CRC, flag bits, bytes outside frames) and the
+ * buffer/ring bounds are always enforced. The content rules above (rpc id
+ * set, relay match, rpc list structure, internal-packet window and budget)
+ * run in audit mode unless DT samsung,shub-tx-enforce is set: the frame is
+ * forwarded, counted, and each new rpc id is logged once. Refused items are
  * dropped and logged; the write() then fails with -EPERM.
  * What this cannot classify (no protocol description exists): the meaning
  * of IRpcA..IRpcL (GNSS/LHE engine RPCs) and of the internal-packet command
@@ -760,6 +766,10 @@ EXPORT_SYMBOL(bbd_parse_asic_data);
 #define TLF_AUTOBAUD		0x80
 #define TLF_KNOWN_FLAGS		0x03ff
 
+/* R13 F2: content rules enforced (DT) or audited (default) */
+bool bbd_tl_filter_enforce;
+static unsigned char tlf_seen_id[0x8000 / 8];	/* rpc ids already logged */
+
 enum { TLF_OUT, TLF_OUT_ESC, TLF_IN, TLF_IN_ESC };
 
 struct bbd_tl_filter {
@@ -768,7 +778,7 @@ struct bbd_tl_filter {
 	unsigned int rawlen, msglen;
 	unsigned char raw[TLF_RAW_MAX];
 	unsigned char msg[TLF_MSG_MAX];
-	unsigned long frames_ok, refused, autobaud;
+	unsigned long frames_ok, refused, autobaud, audited;
 };
 
 struct bbd_tl_filter *bbd_tl_filter_alloc(void)
@@ -784,12 +794,12 @@ void bbd_tl_filter_free(struct bbd_tl_filter *f)
 void bbd_tl_filter_reset(struct bbd_tl_filter *f)
 {
 	if (f->frames_ok || f->refused || f->autobaud)
-		pr_info("[SSPBBD] ttyBCM TX policy: %lu frames forwarded, %lu items refused, %lu autobaud bytes\n",
-			f->frames_ok, f->refused, f->autobaud);
+		pr_info("[SSPBBD] ttyBCM TX policy: %lu frames forwarded (%lu with audited content), %lu items refused, %lu autobaud bytes\n",
+			f->frames_ok, f->audited, f->refused, f->autobaud);
 	f->state = TLF_OUT;
 	f->overflow = false;
 	f->rawlen = f->msglen = 0;
-	f->frames_ok = f->refused = f->autobaud = 0;
+	f->frames_ok = f->refused = f->autobaud = f->audited = 0;
 }
 
 /*
@@ -822,6 +832,31 @@ static int tlf_refuse(struct bbd_tl_filter *f, const char *why, unsigned int a)
 	return 1;
 }
 
+/*
+ * R13 F2: a content rule (not framing). Enforce mode: refused as before.
+ * Audit mode (default): forwarded and counted; key != 0 (rpc id + 1) is
+ * logged the first time only, anything else rate-limited. 0 = forward.
+ */
+static int tlf_policy(struct bbd_tl_filter *f, const char *why, unsigned int a,
+		      unsigned int key)
+{
+	if (bbd_tl_filter_enforce)
+		return tlf_refuse(f, why, a);
+	f->audited++;
+	if (key) {
+		unsigned int k = (key - 1) & 0x7fff;
+
+		if (tlf_seen_id[k / 8] & (1u << (k % 8)))
+			return 0;
+		tlf_seen_id[k / 8] |= 1u << (k % 8);
+		pr_info("[SSPBBD] ttyBCM TX audit: %s (%u): forwarded (logged once)\n",
+			why, a);
+		return 0;
+	}
+	pr_info_ratelimited("[SSPBBD] ttyBCM TX audit: %s (%u): forwarded\n", why, a);
+	return 0;
+}
+
 /* RPC list of a normal packet; 0 = forward */
 static int tlf_check_rpcs(struct bbd_tl_filter *f, const unsigned char *p, unsigned int n)
 {
@@ -831,23 +866,26 @@ static int tlf_check_rpcs(struct bbd_tl_filter *f, const unsigned char *p, unsig
 		id = *p++; n--;
 		if (id & 0x80) {
 			if (!n)
-				return tlf_refuse(f, "truncated rpc id", 0);
+				return tlf_policy(f, "truncated rpc id", 0, 0);
 			id = ((id & 0x7f) << 8) | *p++; n--;
 		}
 		if (!n)
-			return tlf_refuse(f, "truncated rpc length", id);
+			return tlf_policy(f, "truncated rpc length", id, 0);
 		len = *p++; n--;
 		if (len & 0x80) {
 			if (!n)
-				return tlf_refuse(f, "truncated rpc length", id);
+				return tlf_policy(f, "truncated rpc length", id, 0);
 			len = ((len & 0x7f) << 8) | *p++; n--;
 		}
 		if (len > n)
-			return tlf_refuse(f, "rpc longer than the packet", id);
-		if (id > TLF_RPC_SENSOR_REQ)
-			return tlf_refuse(f, "rpc id outside the host->chip codec set 0..32", id);
-		if (id == TLF_RPC_SENSOR_REQ && !bbd_sensor_req_match(p, len))
-			return tlf_refuse(f, "sensor request not queued by the kernel SSP driver, len", len);
+			return tlf_policy(f, "rpc longer than the packet", id, 0);
+		bbd_dlw_note_rpc(id, p, len);
+		if (id > TLF_RPC_SENSOR_REQ &&
+		    tlf_policy(f, "rpc id outside the 4.9 host->chip codec set 0..32", id, id + 1))
+			return 1;
+		if (id == TLF_RPC_SENSOR_REQ && !bbd_sensor_req_match(p, len) &&
+		    tlf_policy(f, "sensor request not queued by the kernel SSP driver, len", len, 0))
+			return 1;
 		p += len;
 		n -= len;
 	}
@@ -897,11 +935,15 @@ static int tlf_check_frame(struct bbd_tl_filter *f)
 		return tlf_refuse(f, "payload size mismatch", size);
 	if (internal) {
 		const char *why = NULL;
+		int ret;
 
 		if (n <= TLF_INTERNAL_SMALL)
 			return 0;
-		if (bbd_dlw_account(&m[p], n, &why))
+		ret = bbd_dlw_account(&m[p], n, &why);
+		if (ret == -EPERM)	/* opt-in patch content enforcement (DT) */
 			return tlf_refuse(f, why, n);
+		if (ret)		/* window / budget: a content rule */
+			return tlf_policy(f, why, n, 0);
 		return 0;
 	}
 	return tlf_check_rpcs(f, &m[p], n);

@@ -18,6 +18,8 @@
 #define kfree free
 #define GFP_KERNEL 0
 #define EPERM 1
+#define EACCES 13
+#define pr_info_ratelimited(...) do { } while (0)
 #define ENOSPC 28
 #define min(a, b) ((a) < (b) ? (a) : (b))
 /* include/linux/circ_buf.h */
@@ -35,6 +37,7 @@ void bcm_on_packet_received(void *p, unsigned char *d, unsigned int s) { n_lhd++
 static bool match_ret;
 bool bbd_sensor_req_match(const unsigned char *p, size_t n) { return match_ret; }
 static int dlw_ret;
+void bbd_dlw_note_rpc(unsigned int id, const unsigned char *p, size_t n) { }
 int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 {
 	*why = "dlw stub refuses, len";
@@ -42,6 +45,7 @@ int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 }
 struct bbd_tl_filter;
 #include "crownlte_shub_session.h"
+#include "crownlte_backoff.h"
 
 /*
  * Sol R11: model of power operations racing each other, a session change
@@ -535,6 +539,8 @@ int main(void)
 	struct bbd_tl_filter *f = bbd_tl_filter_alloc();
 	unsigned char out[16384], in[8192];
 	size_t n, o;
+
+	bbd_tl_filter_enforce = true;	/* the content-rule cases below: enforce mode */
 	int r;
 	/* 4.9 bcm477x_rpc_get_version(): ROM GetVersion, stream payload after the SSI control byte */
 	static const unsigned char getver[] = { 0xB0, 0x00, 0x00, 0x02, 0x80, 0x03, 0x00, 0x00, 0x00, 0x01, 0xB1, 0xB0, 0x01 };
@@ -596,7 +602,7 @@ int main(void)
 		unsigned char pl[20], det[] = { 0x01, 0x00 };	/* FLAG_EXTENDED -> INTERNAL */
 		memset(pl, 0x7e, sizeof(pl));
 		n = frame(in, 5, 0x80, det, 2, pl, sizeof(pl), 0);
-		dlw_ret = -EPERM;
+		dlw_ret = -EACCES;
 		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("20-byte internal packet outside the window refused", r, o, 1, 0);
 		dlw_ret = 0;
@@ -1143,6 +1149,101 @@ int main(void)
 		printf("%s R11 power-op serialisation: R11 %ld interleavings, %ld stale resets; 641dcbaba %ld interleavings, %ld stale resets (must be > 0)\n",
 		       !r11.viol && old.viol ? "PASS" : "FAIL", r11.paths, r11.viol, old.paths, old.viol);
 		fails += r11.viol || !old.viol;
+	}
+	{
+		/*
+		 * R13 F2: audit mode (default). Content rules forward and count;
+		 * framing integrity and bounds stay enforced.
+		 */
+		unsigned char pl33[] = { 0x21, 0x01, 0x00 };			/* id 33 */
+		unsigned char pl46[] = { 0x2e, 0x02, 0x01, 0x02 };		/* id 46 (r12 trial) */
+		unsigned char pl64[] = { 0x80, 0x40, 0x01, 0x00 };		/* id 64 */
+		unsigned char pl32[] = { 0x20, 0x03, 0x01, 0x00, 0x42 };	/* id 32, not queued */
+		unsigned char trunc[] = { 0x05, 0x09, 0x01 };			/* rpc longer than packet */
+		unsigned char pl20[20], det[] = { 0x01, 0x00 }, udet[] = { 0x04, 0x00 }, upl[] = { 0x01, 0x00 };
+
+		bbd_tl_filter_enforce = false;
+		bbd_tl_filter_reset(f);
+		n = frame(in, 20, 0, NULL, 0, pl33, sizeof(pl33), 0);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: rpc id 33 forwarded", r, o, 0, n);
+		n = frame(in, 21, 0, NULL, 0, pl46, sizeof(pl46), 0);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: rpc id 46 forwarded", r, o, 0, n);
+		n = frame(in, 22, 0, NULL, 0, pl64, sizeof(pl64), 0);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: rpc id 64 forwarded", r, o, 0, n);
+		match_ret = false;
+		n = frame(in, 23, 0, NULL, 0, pl32, sizeof(pl32), 0);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: unmatched sensor request forwarded", r, o, 0, n);
+		match_ret = true;
+		n = frame(in, 24, 0, NULL, 0, trunc, sizeof(trunc), 0);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: malformed rpc list forwarded", r, o, 0, n);
+		memset(pl20, 0x7e, sizeof(pl20));
+		n = frame(in, 25, 0x80, det, 2, pl20, sizeof(pl20), 0);
+		dlw_ret = -EACCES;
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: internal packet outside the window forwarded", r, o, 0, n);
+		dlw_ret = -EPERM;	/* opt-in patch content enforcement stays */
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: patch-content enforce (DT) still refuses", r, o, 1, 0);
+		dlw_ret = 0;
+		n = frame(in, 26, 0, NULL, 0, pl46, sizeof(pl46), 1);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: bad crc still refused", r, o, 1, 0);
+		n = frame(in, 27, 0x80, udet, 2, upl, sizeof(upl), 0);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
+		check("R13 audit: unknown transport flag still refused", r, o, 1, 0);
+		in[0] = 0x55;
+		r = bbd_tl_filter_tx(f, in, 1, out, sizeof(out), &o);
+		check("R13 audit: byte outside a frame still refused", r, o, 1, 0);
+		bbd_tl_filter_enforce = true;
+	}
+	{
+		/* R13 F4: crownlte_backoff with the LDO37 parameters */
+		struct crownlte_backoff b0 = CROWNLTE_BACKOFF_INIT(4, 60000, 30000, 300000), b;
+		unsigned long long t, w, last = 0, gap = 0, maxw = 0;
+		long allowed = 0, refused = 0;
+		int bad = 0, step = 0;
+		bool eng;
+
+#define T(cond) do { step++; if (!(cond)) { printf("FAIL R13 backoff step %d: %s\n", step, #cond); bad++; } } while (0)
+		b = b0;		/* normal use: lhd starts every 10 min for a day */
+		for (t = 9000; t < 86400000ULL; t += 600000)
+			if (crownlte_backoff_take(&b, t, &eng))
+				refused++;
+		T(refused == 0);
+		b = b0;		/* lhd crash loop every 5 s for 2 hours */
+		refused = 0;
+		last = 9000;
+		for (t = 9000; t < 9000 + 7200000ULL; t += 5000) {
+			w = crownlte_backoff_take(&b, t, &eng);
+			if (!w) {
+				if (t - last > gap)
+					gap = t - last;
+				last = t;
+				allowed++;
+			} else {
+				refused++;
+				if (w > maxw)
+					maxw = w;
+			}
+		}
+		T(refused > 0);			/* it does back off */
+		T(maxw <= 300000);		/* never longer than 5 min */
+		T(gap <= 300000 + 5000);	/* an "on" gets through at least every 5 min */
+		T(allowed >= 7200000 / 305000);
+		t += 1800000;			/* 30 min quiet: back to the base backoff */
+		for (w = 0; w < 4; w++)
+			T(!crownlte_backoff_take(&b, t + w * 1000, &eng));
+		w = crownlte_backoff_take(&b, t + 4000, &eng);
+		T(eng && w == 30000);
+#undef T
+		printf("%s R13 backoff: %d steps, %d failed (crash loop: %ld allowed, %ld refused, longest wait %llu ms)\n",
+		       bad ? "FAIL" : "PASS", step, bad, allowed, refused, maxw);
+		fails += bad != 0;
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;

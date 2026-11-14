@@ -615,7 +615,14 @@ static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t s
 #ifdef DEBUG_1HZ_STAT
 	bbd_update_stat(STAT_TX_LHD, done);
 #endif
-	return refused ? -EPERM : done;
+	/*
+	 * R13 F5: as on 4.9, the write reports the bytes it consumed. A refused
+	 * item (malformed framing; content only in enforce mode) is dropped and
+	 * logged, and lhd's transport retransmits what the chip did not ack;
+	 * failing the whole write would make lhd resend frames already queued.
+	 * Enforce mode keeps the explicit error.
+	 */
+	return refused && bbd_tl_filter_enforce ? -EPERM : done;
 }
 
 static unsigned int bcm_spi_poll(struct file *filp, poll_table *wait)

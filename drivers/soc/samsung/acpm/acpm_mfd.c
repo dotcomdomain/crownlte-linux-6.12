@@ -15,6 +15,8 @@
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 #include <soc/samsung/acpm_mfd.h>
+#include <soc/samsung/crownlte_backoff.h>
+#include <linux/ktime.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
 
 static struct device_node *acpm_mfd_node;
@@ -450,8 +452,11 @@ static bool acpm_mfd_shub_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 	       (value == ACPM_MFD_SHUB_L37_ON || value == ACPM_MFD_SHUB_RAIL_OFF);
 }
 
-static DEFINE_MUTEX(acpm_mfd_shub_lock);	/* read-check-update-verify, on count */
-static unsigned int acpm_mfd_shub_on;
+static DEFINE_MUTEX(acpm_mfd_shub_lock);	/* read-check-update-verify, on rate */
+/* R13 F4: "on" requests rate-limited with backoff, never a per-boot end */
+static struct crownlte_backoff acpm_mfd_shub_on_rl =
+	CROWNLTE_BACKOFF_INIT(ACPM_MFD_SHUB_ON_BURST, ACPM_MFD_SHUB_ON_WINDOW_MS,
+			      ACPM_MFD_SHUB_ON_BACKOFF_MS, ACPM_MFD_SHUB_ON_BACKOFF_MAX_MS);
 
 /* Caller holds acpm_mfd_shub_lock. Reads 0x6e before every update. */
 static int acpm_mfd_shub_rail_check(u8 value, u8 *l37)
@@ -475,10 +480,21 @@ static int acpm_mfd_shub_rail_check(u8 value, u8 *l37)
 	if (mode != ACPM_MFD_SHUB_RAIL_OFF && mode != ACPM_MFD_SHUB_L37_ON)
 		goto deny;
 	if (value == ACPM_MFD_SHUB_L37_ON) {
-		why = "LDO37 on-request limit reached";
-		if (acpm_mfd_shub_on >= ACPM_MFD_SHUB_MAX_ON)
-			goto deny;
-		acpm_mfd_shub_on++;
+		unsigned long long left;
+		bool engaged;
+
+		left = crownlte_backoff_take(&acpm_mfd_shub_on_rl,
+					     ktime_get_boottime_ns() / NSEC_PER_MSEC,
+					     &engaged);
+		if (engaged)
+			pr_warn(ACPM_MFD_PREFIX "shub rail: more than %d LDO37 on-requests in %d s: backing off for %llu s\n",
+				ACPM_MFD_SHUB_ON_BURST, ACPM_MFD_SHUB_ON_WINDOW_MS / 1000,
+				left / 1000);
+		if (left) {
+			pr_err_ratelimited(ACPM_MFD_PREFIX "shub rail val %#04x refused: LDO37 on-request backoff, %llu s left (0x6e=%#04x)\n",
+					   value, (left + 999) / 1000, *l37);
+			return -EBUSY;
+		}
 	}
 	return 0;
 

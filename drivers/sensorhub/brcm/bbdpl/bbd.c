@@ -32,6 +32,7 @@
 #include <linux/sched/signal.h>
 #include <linux/string.h>
 #include <linux/ktime.h>
+#include <soc/samsung/crownlte_backoff.h>
 #include <crypto/sha2.h>
 #include <linux/hex.h>
 #include <linux/mm.h>
@@ -75,7 +76,7 @@ struct lhd_killer {
 
 	struct pid *lhd;		/* tgid of the lhd that opened bbd_sensor */
 	bool resetting;
-	unsigned int kernel_resets;	/* bounded by BBD_MAX_KERNEL_RESETS */
+	unsigned int kernel_resets;	/* allowed so far (log only; R13 F4 rate limit) */
 
 	bool timer_enabled;
 	struct timer_list timer;
@@ -418,21 +419,40 @@ static struct {
 } bbd_dlw;
 static bool bbd_patch_enforce;
 static DEFINE_SPINLOCK(bbd_dlw_lock);
+/*
+ * R13 F2: the vendor lhd sends the patch as ordinary RPC frames, not as
+ * large internal packets, so the window also measures every RPC id it sees
+ * (frames, bytes, and how far the id's data follows the pinned blob).
+ */
+#define BBD_DLW_RPC_IDS	64
+static struct {
+	unsigned int frames, matched;
+	size_t bytes, cursor;
+	int hdr;
+} bbd_dlw_rpc[BBD_DLW_RPC_IDS];
+static unsigned int bbd_dlw_rpc_other;
 static unsigned char *bbd_blob;		/* decoded <Blob=...> of bbd_patch[] */
 static size_t bbd_blob_len;
 
 static void bbd_dlw_open(void)
 {
+	int i;
+
 	spin_lock(&bbd_dlw_lock);
 	memset(&bbd_dlw, 0, sizeof(bbd_dlw));
 	bbd_dlw.hdr = -1;
 	bbd_dlw.open = true;
+	memset(bbd_dlw_rpc, 0, sizeof(bbd_dlw_rpc));
+	for (i = 0; i < BBD_DLW_RPC_IDS; i++)
+		bbd_dlw_rpc[i].hdr = -1;
+	bbd_dlw_rpc_other = 0;
 	spin_unlock(&bbd_dlw_lock);
 	pr_info("[SSPBBD] bbd: patch download window open\n");
 }
 
 void bbd_dlw_close(const char *why)
 {
+	int i;
 	bool was;
 	size_t bytes, cursor, miss_len;
 	unsigned int packets, matched, missed;
@@ -459,6 +479,39 @@ void bbd_dlw_close(const char *why)
 		packets && matched == packets && cursor == bbd_blob_len ?
 		"ordered slice of the pinned blob (enforce mode can be enabled)" :
 		"not shown to be an ordered slice of the pinned blob");
+	/* R13 F2: what lhd actually sent in the window, per RPC id */
+	spin_lock(&bbd_dlw_lock);
+	for (i = 0; i < BBD_DLW_RPC_IDS; i++)
+		if (bbd_dlw_rpc[i].frames)
+			pr_info("[SSPBBD] bbd: patch window rpc id %d: %u frames, %zu data bytes; %u followed the pinned blob (header %d), blob offset %zu of %zu%s\n",
+				i, bbd_dlw_rpc[i].frames, bbd_dlw_rpc[i].bytes,
+				bbd_dlw_rpc[i].matched, bbd_dlw_rpc[i].hdr,
+				bbd_dlw_rpc[i].cursor, bbd_blob_len,
+				bbd_dlw_rpc[i].cursor == bbd_blob_len &&
+				bbd_dlw_rpc[i].matched == bbd_dlw_rpc[i].frames ?
+				": the whole patch, in order" : "");
+	if (bbd_dlw_rpc_other)
+		pr_info("[SSPBBD] bbd: patch window: %u rpcs with ids >= %d\n",
+			bbd_dlw_rpc_other, BBD_DLW_RPC_IDS);
+	spin_unlock(&bbd_dlw_lock);
+}
+
+void bbd_dlw_note_rpc(unsigned int id, const unsigned char *p, size_t n)
+{
+	spin_lock(&bbd_dlw_lock);
+	if (bbd_dlw.open && bbd_dlw.patch_seen) {
+		if (id < BBD_DLW_RPC_IDS) {
+			bbd_dlw_rpc[id].frames++;
+			bbd_dlw_rpc[id].bytes += n;
+			if (n && bbd_blob_follow(bbd_blob, bbd_blob_len,
+						 &bbd_dlw_rpc[id].cursor,
+						 &bbd_dlw_rpc[id].hdr, p, n) >= 0)
+				bbd_dlw_rpc[id].matched++;
+		} else {
+			bbd_dlw_rpc_other++;
+		}
+	}
+	spin_unlock(&bbd_dlw_lock);
 }
 
 /* Sol R4: see bbd.h */
@@ -532,13 +585,13 @@ int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 	spin_lock(&bbd_dlw_lock);
 	if (!bbd_dlw.open) {
 		*why = "internal data packet outside the patch download window, len";
-		ret = -EPERM;
+		ret = -EACCES;	/* R13 F2: a TX content rule (audit by default) */
 	} else if (!bbd_dlw.patch_seen) {
 		*why = "internal data packet before lhd opened /dev/bbd_patch, len";
-		ret = -EPERM;
+		ret = -EACCES;
 	} else if (bbd_dlw.bytes + n > BBD_PATCH_SIZE) {
 		*why = "patch download window byte budget exceeded, len";
-		ret = -EPERM;
+		ret = -EACCES;
 	} else {
 		/* Sol R3 #3: bbd_rpc_lh.c, host-tested incl. short tails */
 		hit = bbd_blob_follow(bbd_blob, bbd_blob_len, &bbd_dlw.cursor,
@@ -705,29 +758,39 @@ EXPORT_SYMBOL(bbd_pull_packet);
  *
  * @return: 0 = success, -1 = failure
  */
+static struct crownlte_backoff bbd_reset_rl =
+	CROWNLTE_BACKOFF_INIT(BBD_RESET_BURST, BBD_RESET_WINDOW_MS,
+			      BBD_RESET_BACKOFF_MS, BBD_RESET_BACKOFF_MAX_MS);
+
 int bbd_mcu_reset(bool IsNoResp)
 {
-	unsigned int n;
+	unsigned long long left;
+	unsigned int n = 0;
+	bool engaged;
 
 	/*
-	 * crownlte S2: the kernel never loops hub resets. At most
-	 * BBD_MAX_KERNEL_RESETS kernel-initiated resets (LHD kill or RESET_REQ)
-	 * per boot; after that the hub stays down until reboot. lhd has its
-	 * own limit (lhd.conf LheMaxMcuResetTries=3) and the ACPM LDO37 policy
-	 * refuses a fifth "on" per boot.
+	 * crownlte S2: the kernel never loops hub resets fast. R13 F4: at most
+	 * BBD_RESET_BURST kernel-initiated resets (LHD kill or RESET_REQ) per
+	 * 5 min, then a backoff (1 min doubling up to 5 min), never a per-boot
+	 * end. lhd has its own limit (lhd.conf LheMaxMcuResetTries) and the
+	 * ACPM LDO37 policy rate-limits "on" requests the same way.
 	 */
 	spin_lock(&bbd.lk.lock);
-	n = bbd.lk.kernel_resets;
-	if (n < BBD_MAX_KERNEL_RESETS)
-		bbd.lk.kernel_resets++;
+	left = crownlte_backoff_take(&bbd_reset_rl,
+				     ktime_get_boottime_ns() / NSEC_PER_MSEC, &engaged);
+	if (!left)
+		n = ++bbd.lk.kernel_resets;
 	spin_unlock(&bbd.lk.lock);
-	if (n >= BBD_MAX_KERNEL_RESETS) {
-		pr_err("[SSPBBD] bbd: hub reset request refused: limit %d reached, hub stays down until reboot\n",
-		       BBD_MAX_KERNEL_RESETS);
+	if (engaged)
+		pr_warn("[SSPBBD] bbd: more than %d hub resets in %d s: backing off for %llu s\n",
+			BBD_RESET_BURST, BBD_RESET_WINDOW_MS / 1000, left / 1000);
+	if (left) {
+		pr_err_ratelimited("[SSPBBD] bbd: hub reset request refused: backoff, %llu s left\n",
+				   (left + 999) / 1000);
 		return -EBUSY;
 	}
-	pr_info("[SSPBBD] bbd: reset request from sensor hub (%u of %d, %s)\n",
-		n + 1, BBD_MAX_KERNEL_RESETS, IsNoResp ? "no response" : "lhd timer");
+	pr_info("[SSPBBD] bbd: reset request from sensor hub (#%u this boot, %s)\n",
+		n, IsNoResp ? "no response" : "lhd timer");
 
 	if (bbd.ssp_cb && bbd.ssp_cb->on_mcu_reset)
 		bbd.ssp_cb->on_mcu_reset(bbd.ssp_priv, IsNoResp);
@@ -879,14 +942,12 @@ static int bbd_common_open(struct inode *inode, struct file *filp)
 	if (IS_ERR(sess))
 		return PTR_ERR(sess);
 
-	/* G3: /dev/bbd_patch and /dev/bbd_sensor are read-only */
-	if ((minor == BBD_MINOR_PATCH || minor == BBD_MINOR_SENSOR) &&
-	    (filp->f_mode & FMODE_WRITE)) {
-		pr_err("[SSPBBD] bbd: %s opened for write: refused\n",
-		       bbd.priv[minor].name);
-		crownlte_shub_s2_trusted_close(sess);
-		return -EPERM;
-	}
+	/*
+	 * G3 / R13 F3: /dev/bbd_patch and /dev/bbd_sensor have no write
+	 * operation (as on 4.9, a write fails with -EINVAL). lhd opens
+	 * /dev/bbd_sensor O_RDWR, which 4.9 accepted, so the open mode is not
+	 * checked; nothing can be written through either node all the same.
+	 */
 
 	mutex_lock(&bbd.priv[minor].lock);
 	if (bbd.priv[minor].busy && minor != BBD_MINOR_CONTROL) {
@@ -1539,6 +1600,10 @@ int bbd_init(struct device *dev)
 	if (bbd.patch_ok)
 		bbd_blob_decode();
 	bbd_patch_enforce = of_property_read_bool(dev->of_node, "samsung,shub-patch-enforce");
+	bbd_tl_filter_enforce = of_property_read_bool(dev->of_node, "samsung,shub-tx-enforce");
+	pr_info("[SSPBBD] bbd: ttyBCM TX content rules: %s\n",
+		bbd_tl_filter_enforce ? "enforce (DT samsung,shub-tx-enforce)" :
+		"audit: forward, count, log each new rpc id once (framing and bounds always enforced)");
 	pr_info("[SSPBBD] bbd: patch download content check: %s\n",
 		bbd_patch_enforce ? "enforce (data must continue the pinned blob)" :
 				    "measure-only (DT samsung,shub-patch-enforce absent)");

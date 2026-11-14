@@ -7,8 +7,8 @@
  *    SW_CONF reads SPI and USI_CHUB00 is out of reset (as the S1 test).
  * 2. Power (owner decisions 2026-11-14): /sys/class/sec/sensorhub/mcu_power
  *    switches S2MPS18 LDO37 only through the ACPM exact-rail policy
- *    (L37CTRL 0x6e bits 7:6, vsel must read 0x2c, at most 4 "on" per boot,
- *    read back). GPS_PWR_EN (nSTANDBY) is owned by this driver through the
+ *    (L37CTRL 0x6e bits 7:6, vsel must read 0x2c, "on" requests
+ *    rate-limited with backoff (R13 F4), read back). GPS_PWR_EN (nSTANDBY) is owned by this driver through the
  *    crownlte_gps in-kernel claimant; lhd's writes to
  *    /sys/class/sec/gps/GPS_PWR_EN/value pass through the claimant, and a
  *    1 is refused while LDO37 is off. Power-off drops GPS_PWR_EN first.
@@ -729,6 +729,24 @@ int crownlte_shub_s2_trusted_io(struct s2_session *s, const char *node)
 struct s2_session *crownlte_shub_s2_io_hold(const char *node)
 {
 	struct s2_session *s = NULL;
+	bool member;
+
+	/*
+	 * R13 F1: lhd writes /sys/bbd attributes before it opens any hub node
+	 * (as on 4.9). A caller that is not the current session's execution
+	 * goes through the same checks as a first open (pinned executable on a
+	 * read-only mount, euid gps, child of the setup task, untraced,
+	 * ptrace_scope >= 2); that starts or joins its session, or retires a
+	 * dead one. A different live execution, an earlier one, or a stale
+	 * writer stays refused (crownlte_shub_s2_trusted_open()).
+	 */
+	mutex_lock(&s2_session_mutex);
+	member = shub_sess_io_ok(s2_cur_core(), NULL, task_tgid(current), current->mm);
+	mutex_unlock(&s2_session_mutex);
+	if (!member) {
+		s = crownlte_shub_s2_trusted_open(node);
+		return IS_ERR(s) ? NULL : s;
+	}
 
 	if (crownlte_shub_s2_trusted_io(NULL, node))
 		return NULL;
