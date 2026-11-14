@@ -2,7 +2,7 @@
 
 Branch `crownlte-hw-3` from 54a8021ff (hw2, Sol-approved). Build only; nothing here has run on the
 phone. Delivered: item 1 (microSD) complete. Items 2 (USB OTG) and 3 (NFC): design + review in
-sections 2 and 3; no code merged (see "Why not merged").
+sections 2 and 3; no code merged (see "Why not merged"). r1 = Sol R1 fixes (section 6).
 
 | # | Item | Result | Hardware writes | Gate |
 |---|---|---|---|---|
@@ -29,15 +29,33 @@ in the DT: the 4.9 regulator core falls back to the regulator *name* (`regulator
   `MPSEND0 = 0xffffffff`, `MPSLUN0 = 0xff`, `MPSCTRL0 = SECURE_READ | SECURE_WRITE |
   NON_SECURE_READ | NON_SECURE_WRITE | VALID` (4.9 `DWMCI_MPSCTRL_BYPASS`). New register define
   `SDMMC_MPSLUN0` (EMMCP base + 0x208).
+- Same file, 9810 variant only (r1): the 4.9 per-mode UHS timings
+  (`samsung,dw-mshc-sdr50-timing` / `-sdr104-timing`, `<sample drive>`; absent -> the SDR timing,
+  as 4.9) used for SDR50/SDR104 with the tuned sample substituted once tuning found one for the
+  card (`uhs_tuned`, forgotten on any non-UHS timing, i.e. every card init / power cycle); the
+  CLKSEL update also clears the fine drive (bits 23:22, 0 in every 4.9 crownlte timing) and the
+  ultra-low-power bits 30/19 (4.9 clears them outside HS400).
+- `drivers/mmc/host/dw_mmc.c` (r1): a failed vqmmc `regulator_disable()` keeps `vqmmc_enabled`
+  (the reference is still held; the regulator core keeps its counts on failure), so the next
+  power on takes no second reference and the next power off retries; `vqmmc_off_failed` still
+  makes the next power on reset the controller.
 - `exynos9810-crownlte-hw3-sd.dtsi`: the node **at the root** (the platform device and sysfs path
   `/devices/platform/11500000.dwmmc2`, which vold matches; under `soc@0` it would not), mainline
-  timing cells `<sample drive>` = SDR `<0 2>`, DDR `<1 2>`, ciu-div 3, `cd-gpios` gpa1-5
-  active low, `card-detect-delay` 200, the 4.9 pins, `vmmc-supply`/`vqmmc-supply`.
+  timing cells `<sample drive>` = SDR `<0 2>`, DDR `<1 2>`, SDR50 `<2 4>`, SDR104 `<0 3>`
+  (4.9 `<3 0 4 2>` / `<3 0 3 0>`), ciu-div 3, `cd-gpios` gpa1-5 active low,
+  `card-detect-delay` 200, the 4.9 pins, `vmmc-supply`/`vqmmc-supply`, and **`no-1-8-v` with no
+  UHS caps** (r1): 1.8 V signalling needs the vqmmc change, a PMIC write. The armed dtsi deletes
+  `no-1-8-v` and adds `sd-uhs-sdr50`/`sd-uhs-sdr104` (the 4.9 caps).
 - `drivers/regulator/crownlte-acpm-sd.c` (`CONFIG_REGULATOR_CROWNLTE_ACPM_SD`): the two rails as
-  regulators over ACPM. State is always read from the PMIC. A request for the state the rail is
-  already in succeeds without a write; any change goes through the ACPM transport and is refused
-  (-EPERM, logged once per kind) while G-SD is closed. Self-test line:
-  `hw3 selftest: sd-rails PASS L31CTRL(0x68)=.. L2CTRL1(0x4a)=.., gate G-SD closed (read only)`.
+  regulators over ACPM. State is always read from the PMIC and decoded explicitly (r1,
+  `sd_decode()`): on = mode 0b11, off = 0b00, both only at the expected vsel (LDO31 0x28; LDO2
+  0x3c/0x00); anything else is -EIO for every operation, rejected before either "already as
+  wanted" success. A request for the state the rail is already in succeeds without a write; any
+  change goes through the ACPM transport and is refused (-EPERM, logged once per kind) while G-SD
+  is closed. Self-test line (r1): `hw3 selftest: sd-rails PASS L31CTRL(0x68)=.. (vmmc on|off)
+  L2CTRL1(0x4a)=.. (vqmmc on|off 3.3 V|1.8 V), gate G-SD closed (read only)` only when both
+  reads succeeded and both decode; otherwise `sd-rails FAIL unavailable: ... read <err>` or
+  `sd-rails FAIL unknown state ...`.
 - `CONFIG_MMC`, `MMC_BLOCK`, `MMC_DW`, `MMC_DW_PLTFM`, `MMC_DW_EXYNOS` enabled
   (`crownlte-hw3.config`; MMC was off in int10/hw1/hw2).
 
@@ -60,7 +78,11 @@ the opposite request. LDO2 CTRL2 (0x4B) is never written (4.9 did not either).
 
 **Behaviour with G-SD closed:** a card works only if the boot firmware left both rails on at the
 needed voltages (2.8 V / 3.3 V); otherwise the host logs the refused enable and no card appears.
-UHS (1.8 V signalling) also needs G-SD (vqmmc voltage change).
+No UHS negotiation (`no-1-8-v`, no UHS caps): the host never asks a card for 1.8 V (S18R), so a
+UHS card stays at 3.3 V in high speed (50 MHz) instead of being switched by CMD11 to a 1.8 V
+signalling the refused vqmmc change could not follow. A card removal powers the slot off: the
+refused rail disables are logged (`failed to disable vqmmc: -1`, `could not set regulator OCR`),
+the references stay balanced and the rails stay on.
 
 **Risks:** the ciu clock is the legacy VCLK `MMC_CARD`; if its rate cannot be set/read through
 the legacy CAL clock, the host computes a wrong bus clock (the log shows the actual rate). The
@@ -74,10 +96,24 @@ FSYS1 domain is on (UFS). Not hardware-tested.
 `drivers/battery_v2/max77705_charger.c` (`CONFIG_CHARGER_MAX77705_OTG_LIMIT`).
 
 **Design (to implement in the next stage):**
-- Role detection read-only: CC status from the MCU's status registers (int10 `muic@25` already
-  reads one); a sink attach with Rd on our CC = we are DFP -> host.
-- dwc3: usb_role_switch from that state; device mode stays the default; any error -> device mode
-  (adb must never regress). PHY host-mode setup as 4.9 (`phy-exynos9810-usbdrd.c`).
+- Role detection read-only (r1, corrected): two separate states, as 4.9.
+  - **Data role -> dwc3.** 4.9 `max77705_datarole_irq_handler()` (`max77705_pd.c:712-786`) reads
+    `REG_PD_STATUS1` (0x0D) bit 7 `BIT_PD_DataRole` (`include/linux/ccic/max77705.h:80,177`,
+    0 = UFP, 1 = DFP) on the data-role interrupt and at init detect, and dispatches through
+    `max77705_notify_dr_status()` (`max77705_cc.c:187`): UFP -> device (client on, host off),
+    DFP -> host (client off, host on). Qualified by attachment: the event is ignored while no CC
+    attach is known (4.9 `current_pr == 0xFF` -> "INVALID IRQ"; at init only with a sink CC
+    state), and a CC detach forces device mode (4.9 `notify_dr_status(..., 0)` and `current_pr =
+    0xFF`, `max77705_cc.c:573-575`). A PD DR_Swap changes the data role without a power-role
+    change, so the role switch follows this bit, not the CC orientation/Rp-Rd state.
+  - **Power role -> VBUS only.** `REG_CC_STATUS0` (0x0A) `BIT_CCStat` bits 2:0 (4.9
+    `max77705_cc.c` cc_No_Connection / cc_SINK / cc_SOURCE, lines ~588-680): cc_SOURCE (partner
+    presents Rd, we source) -> `current_pr = SRC` -> VBUS boost on (G-OTG); cc_SINK and
+    No_Connection -> boost off. A powered dock or PD hub can make us DFP (host) while we sink
+    power, so VBUS is never derived from the data role.
+- dwc3: usb_role_switch from the data role above; device mode stays the default; any error,
+  unknown read or detach -> device mode (adb must never regress). PHY host-mode setup as 4.9
+  (`phy-exynos9810-usbdrd.c`).
 - G-OTG (closed): charger 0x69 CNFG_00 0xB7 `MODE_OTG 0x02 | MODE_BOOST 0x08` (verified against
   4.9 `max77705_charger.h:134-136`), CNFG_02 0xB9 OTG_ILIM bits 7:6 = 01 (900 mA, 4.9
   `MAX77705_OTG_ILIM_900`, verified). Still to verify before code: the 4.9 `max77705_set_otg_limit()`
@@ -105,10 +141,24 @@ clocks USI08/GATE_USI08), VEN = PCAL6524 P1_3, FIRM = P1_1 (the BT expander, BT_
 IRQ gpa1-2, CLK_REQ gpa2-6, OSC_NFC clock out, `VDD_NFC_1P8` with `ldo_control`. Consumer:
 `android.hardware.nfc-service.sec`.
 
+**FIRM is also the wake line (r1, corrected).** 4.9 `sec_nfc_parse_dt()` sets
+`pdata->wake = pdata->firm` (`sec_nfc.c:711-712`). Normal operation uses it:
+`SEC_NFC_WAKEUP` drives it high (`SEC_NFC_WAKE_UP` = 1) and takes the wakelock, `SEC_NFC_SLEEP`
+drives it low and drops the wakelock, both only outside bootloader mode (`sec_nfc.c:576-591`).
+Boot-mode sampling: `sec_nfc_set_mode()` (`sec_nfc.c:502-543`) always drives VEN low and FIRM low
+first, raises FIRM only for `SEC_NFC_MODE_BOOTLOADER`, then VEN high after
+`SEC_NFC_VEN_WAIT_TIME`: FIRM is the boot-mode strap at the VEN rise.
+
 **Design:** one expander gpiochip owner (BT becomes a consumer; its I2C error latch and backoff
-kept), the USI08 bus as the touch bus (SW_CONF to I2C), the misc device with the 4.9 ioctl ABI,
-FIRM held low; the firmware-mode ioctl refused unless `samsung,g-nfc-fw-armed` (**G-NFC-FW**,
-absent: the chip keeps the firmware 4.9 left; the HAL cannot update it); `VDD_NFC_1P8` through a
+kept), the USI08 bus as the touch bus (SW_CONF to I2C), the misc device with the 4.9 ioctl ABI.
+FIRM: the normal sleep/wake signalling is kept exactly as 4.9 (WAKEUP high, SLEEP low, outside
+bootloader mode; the HAL relies on it); every VEN rise for normal mode (`SET_MODE` FIRMWARE, i.e.
+mode 1) is preceded by VEN low + FIRM low as 4.9, so the chip samples FIRM low = normal boot
+whatever the last WAKEUP left. Only the bootloader-entry sequence is gated: `SET_MODE`
+BOOTLOADER (FIRM high before the VEN rise) is refused unless `samsung,g-nfc-fw-armed`
+(**G-NFC-FW**, absent: the chip keeps the firmware 4.9 left; the HAL cannot update it); the
+factory `SET_NPT_MODE` ON (raises FIRM 20 ms after VEN, not verified to be after the strap
+sample) is refused the same way, NPT OFF is allowed. `VDD_NFC_1P8` through a
 regulator consumer whose supply is absent unless **G-NFC-PWR** (exact LDO to be read from the 4.9
 DT/regulator map first; the HRM also uses this rail as its I2C pull-up).
 
@@ -116,20 +166,42 @@ DT/regulator map first; the HRM also uses this rail as its I2C pull-up).
 
 - Config `crownlte-hw3.config` = `crownlte-hw2.config` + MMC, MMC_BLOCK, MMC_DW, MMC_DW_PLTFM,
   MMC_DW_EXYNOS, REGULATOR_CROWNLTE_ACPM_SD (+ PWRSEQ_EMMC/PWRSEQ_SIMPLE defaults).
-- W=1 0/0: `dw_mmc-exynos.c`, `crownlte-acpm-sd.c`, `acpm_mfd.c`, `s2mps18-acpm.c`.
-- Image 0 warnings, 73099436; S2 guard pass.
-- DTBs (36 dtc warnings each, as int10): trial `exynos9810-crownlte-romram-v23a-hw3` f30e08b1,
-  daily `exynos9810-crownlte-hw3` c5d0f951, gates-open check 75bb4d32 (not packed); hw2 trial/daily
-  (5e5cd3f4 / ac7ef6c2) and hw1 trial/daily (93157c30 / c68265a1) rebuild byte-identical.
-- Pack `rom-ram/pack-romram-hw3` (ramdisk build-37 unchanged: vold already has the fstab entry),
-  PC `trial-romram-20261104\hw3\`.
+- W=1 0/0: `dw_mmc.c` (r1), `dw_mmc-exynos.c`, `crownlte-acpm-sd.c`, `acpm_mfd.c`,
+  `s2mps18-acpm.c`.
+- r1: Image 0 warnings, 45e312f7; S2 guard pass. (hw3: 73099436.)
+- r1 DTBs (36 dtc warnings each, as int10): trial `exynos9810-crownlte-romram-v23a-hw3` 0f7d6c30,
+  daily `exynos9810-crownlte-hw3` bce6f8b4, gates-open check 22a760d3 (not packed); decompiled:
+  trial/daily `no-1-8-v` and no UHS caps, gates-open `sd-uhs-sdr50`/`sd-uhs-sdr104` without
+  `no-1-8-v` and `samsung,sd-rail-update`; all three carry sdr50 `<2 4>` / sdr104 `<0 3>`. hw2
+  trial/daily (5e5cd3f4 / ac7ef6c2) and hw1 trial/daily (93157c30 / c68265a1) rebuild
+  byte-identical. (hw3: f30e08b1 / c5d0f951 / 75bb4d32.)
+- Pack `rom-ram/pack-romram-hw3-r1` (ramdisk build-37 unchanged: vold already has the fstab
+  entry), PC `trial-romram-20261104\hw3-r1\` (the hw3 image is withdrawn).
 
 ## 5. Owner test plan
 
-1. `dmesg | grep -iE "hw3 selftest|dwmmc|mmc0|sd rail"`: `sd-rails PASS ... gate G-SD closed`,
-   the dw_mmc probe (ciu rate), and either a card (rails already on) or one
+1. `dmesg | grep -iE "hw3 selftest|dwmmc|mmc0|sd rail|vqmmc"`: `sd-rails PASS ... (vmmc on|off)
+   ... gate G-SD closed` (a FAIL line names the failed read or the undecodable register), the
+   dw_mmc probe (ciu rate), and either a card (rails already on; `mmc0: new high speed SDHC/SDXC
+   card`, never "ultra high speed" while G-SD is closed) or one
    "vmmc: enable needs a PMIC write: gate G-SD closed, refused".
 2. With a card inserted at boot and the rails on: `ls /sys/devices/platform/11500000.dwmmc2/mmc_host/`,
    `cat /proc/partitions` (mmcblk0), Settings -> Storage shows the SD card (vold), read a file.
 3. Remove/insert the card: card-detect events (gpa1-5) in dmesg; vold unmounts/mounts.
 4. Opening G-SD is a later owner step: PMIC dump of 0x68/0x4A before and after insert/remove.
+
+## 6. r1 (Sol R1 on d41662f16)
+
+| # | Finding | Change |
+|---|---|---|
+| S1 | closed DT advertised UHS: a UHS card would be switched to 1.8 V that G-SD refuses | `exynos9810-crownlte-hw3-sd.dtsi`: `no-1-8-v`, no `sd-uhs-*`; `-armed.dtsi`: deletes `no-1-8-v`, adds SDR50/SDR104 |
+| S2 | SDR50/SDR104 used the mainline SDR-timing-with-ciu-div drive | `dw_mmc-exynos.c`: 9810 per-mode timings from DT (4.9 `<3 0 4 2>` / `<3 0 3 0>`), tuned sample kept once tuned |
+| S3 | vqmmc reference dropped on a failed disable | `dw_mmc.c`: `vqmmc_enabled` kept on failure, `vqmmc_off_failed` keeps the controller reset on the next power on |
+| S4 | NFC design held FIRM low, but FIRM is the 4.9 wake line | section 3: normal SLEEP/WAKEUP kept, FIRM low at every normal VEN rise, only bootloader entry (and NPT ON) gated |
+| S5 | OTG role from CC orientation | section 2: dwc3 from `PD_STATUS1.DataRole` qualified by attach; VBUS from the CC power role only |
+| S6 | rail on/off was "== on" else off | `crownlte-acpm-sd.c`: `sd_decode()` on/off/-EIO incl. vsel; -EIO before both no-op paths |
+| S7 | fine drive bits 23:22 not cleared | `dw_mmc-exynos.c`: 9810 CLKSEL update clears 23:22 (and ULP 30/19 as 4.9) |
+| S8 | self-test printed PASS unconditionally | `crownlte-acpm-sd.c`: PASS only with both reads ok and decoded; else FAIL unavailable / FAIL unknown state |
+
+Item 2 (OTG code) and item 3 (NFC code) are not in r1: left for the next round, now on the
+corrected designs above.
