@@ -19,6 +19,8 @@ Commits:
 029bf4e63 Documentation: crownlte integration-10
 6b51c18cd crownlte audio: int10 r1: system suspend with the A5 service; A3 retry; bounds   (Sol R1, section 12)
 477f3a0df arm64: dts: crownlte integration-10 trial: one audio suspend/resume cycle at 130 s
+30ffe9023 Documentation: crownlte integration-10 r1 (Sol R1: system suspend with the A5 service)
+fd866d049 crownlte audio: int10 r2: opens wait for the ABOX; the PM trial waits for the client   (Sol R2, section 12.10)
 (this doc update)
 ```
 
@@ -26,6 +28,11 @@ Commits:
 suspend with the A5 service running (R1-S1), A3 retry with a backoff and a card that waits
 (R1-S2), a bound for the A2 worker's first reads (R1-S3), bounds armed by an IPI on the target
 CPU (R1-S4). Build only, no phone.
+
+**int10 r2** (Sol R2 on 30ffe9023: R1-S2/S3/S4 resolved, R1-S1 open via two items) is section
+12.10: PCM opens and UAIF startups wait (bounded, interruptible) for the ABOX to be usable
+instead of failing during a resume or before the first service start (R2-S1), and the PM
+trial passes only once the client synced and replayed (R2-S2).
 
 ## 1. Conflicts and resolutions (7f58f8fe5)
 
@@ -228,6 +235,8 @@ line changes to `crownlte-romram: efs-ro: 24 files, sha ok`.
   stream/UAIF), `commit-after-suspended` (I2: svc_up while SUSPENDED), `busy-no-restore` (I4:
   the client never comes back up).
 
+**r2** (tree fd866d049): incremental Image 0 warnings, a further `make Image` compiles nothing; W=1 (forced) 0/0 on the same six files; guard rc 0; every host test as in r1; `audio-pm-model.py` PASS (23178 states, 222 final states) with all six mutations caught; A5b r2/r3 models PASS.
+
 ## 8. Artifacts
 
 | File | sha256 |
@@ -249,6 +258,8 @@ line changes to `crownlte-romram: efs-ro: 24 files, sha ok`.
 | `config` (= int10) | c81676b4ee6a04332797279e707fdf6137f71d467b38e8d9a6843c455856f908 |
 | `rom-ram/pack-romram-int10-r1/recovery.img` (0600) | d14809ccdc43877a026f649679af566c38ef85b4fb8e9b326e4718619963fdec (68149248 bytes; loader 53d42c5b) |
 | `rom-ram/pack-romram-int10-r1/manifest.json` (0600) | a341089536e8bbd647c5483c7d7ae780e299ac6a224946df41611ad621004e4f |
+
+**r2** (`/mnt/ssd/int10/ko-r2`, tree fd866d049): Image 8feb637124e74031c4310e65d72bde907283fce35fb2054bb12e1da16054e79a; trial DTB 89981283, daily DTB 134f46d4 and config c81676b4 unchanged (rebuilt, identical); `rom-ram/pack-romram-int10-r2/recovery.img` (68149248 bytes, 0600; loader 895854f4) bb4d7ce50163b0d0fc0bf75eef63b9f39e71baff15b5626f7f86e4a3d00e2f4f, `manifest.json` (0600) 7566ebc1ff6b9c681141f5a68e6a6b6ea6f3b4b3c9c75d7845559d088e5df7a8. `/mnt/ssd/int10/pack-int10-r2.sh` (the r1 script with `ko-r2`, `pack-romram-int10-r2`); copied to `C:\Users\Patrick\tools\trial-romram-20261104\int10-r2\` with PROVENANCE.txt (sha256 verified); `...\int10-r1\recovery.img` deleted after that.
 
 `/mnt/ssd/int10/pack-int10-r1.sh` (= the int10 script with `KO=ko-r1`, the r1 DTB and
 `pack-romram-int10-r1`; same shim, ramdisk build-37, parent and restore). Copied to
@@ -330,7 +341,7 @@ audio selftest A2: A5 service: boot 4: pd-aud power-cycled since the last DSP st
 Calliope is ready to sing (version:CRL0) ... ABOX_RESUME ipc acked
 audio A5: ABOX service running again after system resume (boot 4, <n> ms since the suspend began, pd-aud off over the sleep)
 audio A5: ABOX service running: register cache synced, config replayed (attempt 1), PCM opens allowed   (second time)
-audio selftest PM: PASS cycle_ms=<n> state=running pd_off=confirmed stop=clean ipc_fail_delta=0 suspends=1 resumed=1
+audio selftest PM: PASS cycle_ms=<n> state=running client_ready_ms=<n> client=1 pd_off=confirmed stop=clean ipc_fail_delta=0 suspends=1 resumed=1
 ```
 
 adb: `cat /sys/devices/platform/17c50000.abox/audio_pm` = `suspends=1 resumed=1 refused_busy=0
@@ -385,6 +396,8 @@ audio-a5.md 9 and audio-a5b.md, int9's and int8's tables apply. New:
 | `audio A5: ABOX service not back after system resume (<why>): audio-only quarantine ...` + star-a5 `ABOX service failed at a system resume: fail closed: muting, codec power cut, audio blocked for this boot` | r1: resume boot failed; the phone keeps running and suspending, audio is off for the boot |
 | `audio selftest A2: bounded pd-aud access "A5 service stop at system suspend|pd-aud off at suspend_noirq|pd-aud on at resume_noirq|A5 service boot after system resume|A2 first reads inside pd-aud ..."` | r1: the new bounds (5 s / 5 s / 5 s / 30 s / 1 s) |
 | `audio selftest A3: FAIL ... attempt=<n> fails: <x> (retry in <ms> ms)` / `(permanent: no retry)` | r1 S2: a recoverable A3 failure retried with a backoff / a permanent one |
+| `audio A5: open: ABOX not usable within 40000 ms (service running|not running, start <err>): -ETIMEDOUT` | r2: an open waited its full bound (resume boot or the sync/replay did not finish) |
+| `audio selftest PM: FAIL ... fails: client not usable: register sync / replay failing|still pending` / `client failed or audio quarantined after the resume` | r2: the trial's client readiness check |
 | `audio A5: card waits for the A3 PASS (<n> ms so far, polled every 10000 ms)` | r1 S2: A3 still retrying after 600 s; the card keeps waiting |
 
 ## 11. Risks
@@ -418,9 +431,9 @@ audio-a5.md 9 and audio-a5b.md, int9's and int8's tables apply. New:
 - R11 (r1): the codec keeps DCVDD over a suspend (section 12.3): power cost only, as during
   run time. If the owner wants LDO34 off in sleep, that is a follow-up that must first move the
   card's codec hold to per-stream (A5 design change).
-- R12 (r1): the service boot after every resume takes ~1-6 s; until `start_work` synced, PCM
-  opens are refused with `-ENODEV` (Android retries the output). 4.9 booted lazily at the first
-  use instead (section 12.4).
+- R12 (r1, r2): the service boot after every resume takes ~1-6 s; an open in that time waits
+  (r2, section 12.10; before r2 it failed with `-ENODEV`). 4.9 booted lazily at the first use,
+  so its first open waited for the boot too (section 12.4).
 
 ## 12. int10 r1: system suspend with the A5 service (Sol R1)
 
@@ -514,7 +527,8 @@ Trial: `samsung,abox-a2-pm-test-ms` (ABOX node, 60000..900000, needs `samsung,ab
 `:2845`): `a2_pm_test_fn()` (`:3279`) on the freezable workqueue (never overlaps a real system
 suspend) waits for RUNNING (up to 120 s past the time), then calls the same `prepare`,
 `suspend`, `suspend_noirq`, the A2c off time, `resume_noirq`, `resume`, flushes the resume boot
-and reports `audio selftest PM: PASS|FAIL|SKIP ...`. Trial DTB: 130 s. Daily: absent.
+and reports `audio selftest PM: PASS|FAIL|SKIP ...`. Trial DTB: 130 s. Daily: absent. r2: PASS
+also needs the client ready (section 12.10).
 
 ### 12.6 R1-S3 and R1-S4: bounds
 
@@ -565,3 +579,62 @@ star-a5 had set it to its own state and read it back as `struct star_a5` in `.sh
 (the shutdown would cancel works at the wrong offsets), and `snd_soc_suspend()` read the state as
 a card before registration. Latent since A5 (never run). Now drvdata is the card from probe on and
 `a5_of_dev()` (`:1591`) finds the state around it.
+
+### 12.10 int10 r2 (Sol R2): opens wait for the ABOX; the trial waits for the client
+
+Line numbers at fd866d049.
+
+**R2-S1 [should]: resume exposed PCM before the ABOX was usable.** `snd_soc_resume()` brings the
+card back to D0 from its own work, independent of the freezable resume boot and of
+`start_work`; an open in between reached `a5_pcm_open()` with `svc_up` false and got `-ENODEV`,
+which ALSA's open loop does not retry. Now (`abox-a5.c`):
+
+- One readiness waitqueue `ready_wq` (`:381`). Ready = `svc_up` with the service RUNNING (the
+  DSP booted **and** the cache synced, config and firmware values replayed: `svc_up` is set
+  only at the end of a successful `start_work`). Woken by `start_work` on success (`:2265`), by
+  the service failure (`a5_svc_failed()`, `:2065`), by the card quarantine
+  (`crownlte_abox_a5_quarantine()`, `:2395`, called first thing in star-a5's
+  `a5_fail_closed()`, `star-a5.c:818`), and when a refused suspend puts `svc_up` back.
+- `a5_wait_ready()` (`:2345`): usable -> go on; the service OFF/FAILED, dead or quarantined ->
+  `-ENODEV` at once (also when woken); otherwise `wait_event_interruptible_timeout()` up to
+  `A5_READY_WAIT_MS` = 40 s (`:2330`: the 30 s bound of the resume boot plus the sync and
+  replay, which are 1 s-bounded IPCs/SFR writes); a signal or the freezer -> `-ERESTARTSYS`
+  (the open restarts after the thaw); the bound -> `-ETIMEDOUT` and an error line (never
+  limited). Never `-EAGAIN` for a blocking open: ALSA's open loop would then sleep on the PCM's
+  `open_wait` with no bound.
+- `O_NONBLOCK`: no wait, `-EAGAIN`; ALSA's open loop reports it as `-EBUSY` for a
+  non-blocking open (its "would block"). The flag is the FE substream's `f_flags`
+  (`snd_pcm_attach_substream()` sets it before the open ops); a BE (UAIF) startup, which DPCM
+  runs before the FE's own open, looks at its FE clients (`a5_nonblock()`, `:2378`).
+- `a5_pcm_open()` (`:2513`) and `a5_uaif_startup()` (`:2907`) wait there (`:2536`, `:2921`)
+  instead of the old `-ENODEV`; the r1 re-checks under `sub_mutex` / `a->lock` stay, and a
+  failed re-check (a suspend got in between, only possible with the trial) waits again with the
+  same deadline (`:2551`, `:2928`).
+- The waiter holds the card's PCM open/DPCM locks while it sleeps (as any blocking open op);
+  nothing the readiness depends on takes them: the A2 resume boot, `start_work` (a5 locks, the
+  svc API), the service failure and `a5_fail_closed()`. Other opens/route updates of the card
+  wait at most the same bound.
+- **Before the first service start** the same rule: the card registers at ~21 s, the service
+  runs at ~40 s, and audioserver opens the primary output in between. Waiting turns that into a
+  delay instead of a failed first open (a dropped boot or notification sound, an output marked
+  broken until the next use); the 40 s bound keeps audioserver's start from hanging when the A2
+  bring-up is slow (firmware load up to 60 s) or fails (then `-ENODEV` at once).
+
+**R2-S2 [nit]: the trial could pass with PCM unusable.** The client reports readiness through a
+new optional callback `abox_svc_client.ready()` (`exynos9810-abox-a2.h:133`; abox-a5
+`a5_svc_ready()`, `:2407`: 1 usable, 0 pending, `-ESHUTDOWN` never in this boot, other
+`-errno` = the last start attempt failed and is retried). After the resume boot, the trial
+(`exynos9810-abox-a2.c:3359`) polls it every 100 ms up to `A2_PM_TEST_READY_MS` = 40 s
+(`:402`): PASS only with 1; `-ESHUTDOWN` -> FAIL "client failed or audio quarantined after the
+resume"; the bound -> FAIL "client not usable: register sync / replay failing|still pending";
+no client -> FAIL. The result line has `client_ready_ms` and `client` (`:3389`).
+
+**Model** (`audio-pm-model.py`, extended): OPEN and UAIF now wait like the code (woken when
+ready or dead, the bound may expire at any step, a failed re-check waits again) and may start at
+any point, so opens during the resume boot and during the replay are explored; one `start_work`
+attempt may fail while RUNNING ("replay failing") and is retried; after each resume the trial
+waits for the client (or its bound). New invariants: I6 an open/startup is never refused while
+the ABOX is coming back (only dead or its bound), and an open past the wait never fails its open
+IPC unless dead; I7 the trial passes only with the client ready. Result: PASS, 23178 states,
+222 final states; mutations `no-wait` (I6) and `trial-no-ready` (I7) are caught, as are the
+four r1 mutations.
