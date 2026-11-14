@@ -570,7 +570,14 @@ static struct s2_session *s2_cur;
 static bool s2_dead;		/* R16: hub stack removed; no new session (session mutex) */
 static unsigned long long s2_session_seq;
 static void s2_watch_fn(struct work_struct *work);
-static DECLARE_DELAYED_WORK(s2_watch, s2_watch_fn);
+/*
+ * eff-1: deferrable. The watch only retires a session whose lhd execution
+ * has ended while its descriptors live on elsewhere; every open re-checks
+ * s2_session_dead() itself (shub_sess_decide()), so a later retirement on an
+ * idle phone delays nothing a caller waits for. A deferrable timer runs at
+ * the next tick of a busy CPU instead of waking an idle one every second.
+ */
+static DECLARE_DEFERRABLE_WORK(s2_watch, s2_watch_fn);
 
 static void s2_session_free(struct kref *ref)
 {
