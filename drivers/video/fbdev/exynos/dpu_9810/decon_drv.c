@@ -1126,9 +1126,16 @@ static void dpu_diag_regs(struct dpu_dev *d, struct dpu_commit *c, int win, cons
 {
 	const struct decon_win_config *w = &c->cfg[win];
 	int dpp = w->idma_type < DPU_NR_DPP ? w->idma_type : 0;
-	u32 in = dpu_hw_dma_rd(d, dpp, IDMA_IN_CON);
-	u32 ain = dpu_hw_dma_active_rd(d, dpp, IDMA_IN_CON);
+	unsigned long flags;
+	u32 in, ain;
 
+	/* sleep-2: not while the screen off has the DPU domain off */
+	if (!dpu_regs_begin(d, &flags)) {
+		dev_info(d->dev, "diag %s win%d: registers n/a (DPU domain off)\n", tag, win);
+		return;
+	}
+	in = readl(d->dma_regs + dpp * 0x1000 + IDMA_IN_CON);
+	ain = readl(d->dma_regs + dpp * 0x1000 + IDMA_ACTIVE_OFS + IDMA_IN_CON);
 	dev_info(d->dev, "diag %s win%d: state %u pa %d blend %u comp %u fmt %u->dpp %u | DECON SFR/active: DP0 %#x/%#x DP1 %#x/%#x WIN_CTL0 %#x/%#x WIN_CTL1 %#x/%#x START %#x/%#x END %#x/%#x CMAP %#x,%#x/%#x,%#x BG_SIZE %#x/%#x BG_COL %#x,%#x/%#x,%#x\n",
 		 tag, win, w->state, w->plane_alpha, w->blending, w->compression, w->format,
 		 c->dpp_fmt[win],
@@ -1144,8 +1151,10 @@ static void dpu_diag_regs(struct dpu_dev *d, struct dpu_commit *c, int win, cons
 		 decon_rd(d, BLENDER_BG_IMAGE_COLOR_0), decon_rd(d, BLENDER_BG_IMAGE_COLOR_1),
 		 decon_rd_shd(d, BLENDER_BG_IMAGE_COLOR_0),
 		 decon_rd_shd(d, BLENDER_BG_IMAGE_COLOR_1));
+	dpu_regs_end(d, flags);
 	if (w->state != DECON_WIN_STATE_BUFFER)
 		return;
+	/* the dpu_hw_dma*_rd() helpers below gate themselves */
 	dev_info(d->dev, "diag %s win%d: IDMA%d SFR/active IN_CON %#x/%#x (afbc %d/%d, fmt %u/%u) BASE %#x/%#x (want %pad) SRC %#x/%#x OFFSET %#x/%#x IMG %#x/%#x RECOVERY %#x IRQ %#x | DPP IN_CON %#x IMG %#x\n",
 		 tag, win, dpp, in, ain, !!(in & IDMA_AFBC_EN), !!(ain & IDMA_AFBC_EN),
 		 (in >> 11) & 0x1f, (ain >> 11) & 0x1f,
@@ -1156,8 +1165,7 @@ static void dpu_diag_regs(struct dpu_dev *d, struct dpu_commit *c, int win, cons
 		 dpu_hw_dma_active_rd(d, dpp, IDMA_SRC_OFFSET),
 		 dpu_hw_dma_rd(d, dpp, IDMA_IMG_SIZE), dpu_hw_dma_active_rd(d, dpp, IDMA_IMG_SIZE),
 		 dpu_hw_dma_rd(d, dpp, IDMA_RECOVERY_CTRL), dpu_hw_dma_rd(d, dpp, IDMA_IRQ),
-		 readl(d->dpp_regs + dpp * 0x1000 + DPP_IN_CON),
-		 readl(d->dpp_regs + dpp * 0x1000 + DPP_IMG_SIZE));
+		 dpu_hw_dpp_rd(d, dpp, DPP_IN_CON), dpu_hw_dpp_rd(d, dpp, DPP_IMG_SIZE));
 }
 
 /*
@@ -1168,11 +1176,19 @@ static void dpu_diag_regs(struct dpu_dev *d, struct dpu_commit *c, int win, cons
  */
 static void dpu_diag_hdr(struct dpu_dev *d, const char *tag)
 {
+	unsigned long flags;
+
+	if (!dpu_regs_begin(d, &flags)) {
+		dev_info(d->dev, "diag %s: registers n/a (DPU domain off) | commits %u\n",
+			 tag, d->nr_commits);
+		return;
+	}
 	dev_info(d->dev, "diag %s: FRAME_COUNT %u TE %d TRIG %#x GLOBAL_CONTROL %#x INT_PEND %#x EXTRA_INT_PEND %#x | commits %u latch timeouts %u rejects %u bounces %u\n",
-		 tag, dpu_hw_frame_count(d), atomic_read(&d->te_count),
+		 tag, decon_rd(d, FRAME_COUNT), atomic_read(&d->te_count),
 		 decon_rd(d, HW_SW_TRIG_CONTROL), decon_rd(d, GLOBAL_CONTROL),
 		 decon_rd(d, INTERRUPT_PENDING), decon_rd(d, EXTRA_INTERRUPT_PENDING),
 		 d->nr_commits, d->nr_latch_timeouts, d->nr_rejects, d->nr_bounces);
+	dpu_regs_end(d, flags);
 }
 
 #define DPU_TH_COLS	8
@@ -2096,10 +2112,16 @@ static int dpu_fb_ioctl_cmd(struct fb_info *info, unsigned int cmd, unsigned lon
 		return -ENODEV;		/* no DisplayPort on decon_f */
 
 	case EXYNOS_DPU_DUMP:
+		/* sleep-2: no register read while the screen off has the domain off */
+		if (dpu_power_off_now(d) || !dpu_hw_powered(d)) {
+			dev_info(d->dev, "dump: screen off / DPU domain off, commits=%u\n",
+				 d->nr_commits);
+			return 0;
+		}
 		dev_info(d->dev, "dump: FRAME_COUNT=%u TRIG=%#x DP0=%#x DP1=%#x commits=%u timeouts=%u rejects=%u dpp_drops=%u te=%d base_mismatch=%u afbc=%u scaled=%u yuv=%u rot=%u hdr=%u block=%u bounces=%u (max %u us)\n",
-			 dpu_hw_frame_count(d), decon_rd(d, HW_SW_TRIG_CONTROL),
-			 decon_rd(d, DATA_PATH_CONTROL_0), decon_rd(d, DATA_PATH_CONTROL_1),
-			 d->nr_commits, d->nr_latch_timeouts, d->nr_rejects, d->nr_dpp_drops,
+			 dpu_hw_frame_count(d), dpu_hw_decon_rd(d, HW_SW_TRIG_CONTROL),
+			 dpu_hw_decon_rd(d, DATA_PATH_CONTROL_0),
+			 dpu_hw_decon_rd(d, DATA_PATH_CONTROL_1), d->nr_commits, d->nr_latch_timeouts, d->nr_rejects, d->nr_dpp_drops,
 			 atomic_read(&d->te_count), d->nr_base_mismatch, d->nr_afbc,
 			 d->nr_scaled, d->nr_yuv, d->nr_rot, d->nr_hdr, d->nr_block,
 			 d->nr_bounces, d->bounce_max_us);
@@ -2886,11 +2908,12 @@ static bool dpu_stc_step(struct dpu_dev *d, struct decon_win_config_data *wd,
 		bool base_ok, ratio_ok;
 
 		if (sw->fmt < 0) {
+			u32 dp0 = dpu_hw_decon_rd(d, SHADOW_OFFSET + DATA_PATH_CONTROL_0);
+
 			pr_info(DPU_ST_PFX "  win%d colour %#x: DP0 active %#x (window %s, map colour %s)\n",
-				sw->win, sw->color, decon_rd_shd(d, DATA_PATH_CONTROL_0),
-				decon_rd_shd(d, DATA_PATH_CONTROL_0) & WIN_EN_F(sw->win) ? "on" : "OFF",
-				decon_rd_shd(d, DATA_PATH_CONTROL_0) & WIN_MAPCOLOR_EN_F(sw->win) ?
-				"on" : "OFF");
+				sw->win, sw->color, dp0,
+				dp0 & WIN_EN_F(sw->win) ? "on" : "OFF",
+				dp0 & WIN_MAPCOLOR_EN_F(sw->win) ? "on" : "OFF");
 			continue;
 		}
 		want = dpu_kbuf_dma(bufs[sw->buf]);
@@ -2997,17 +3020,18 @@ static void dpu_mx_log(struct dpu_dev *d, const char *what, int win, int dpp, in
 		what, ms / 1000, ms % 1000, tm.tm_hour, tm.tm_min, tm.tm_sec,
 		ts.tv_nsec / NSEC_PER_MSEC, ret, us, dpu_hw_frame_count(d));
 	pr_info(DPU_MX_PFX "  active: DP0 %#x DP1 %#x win%d CTL0 %#x START %#x END %#x | IDMA%d IN_CON %#x (afbc %d fmt %u) BASE %#x (want %pad) SRC %#x IMG %#x | DPP%d IN_CON %#x IMG %#x\n",
-		decon_rd_shd(d, DATA_PATH_CONTROL_0), decon_rd_shd(d, DATA_PATH_CONTROL_1),
-		win, decon_rd_shd(d, WIN_CONTROL_0(win)), decon_rd_shd(d, WIN_START_POSITION(win)),
-		decon_rd_shd(d, WIN_END_POSITION(win)), dpp,
+		dpu_hw_decon_rd(d, SHADOW_OFFSET + DATA_PATH_CONTROL_0),
+		dpu_hw_decon_rd(d, SHADOW_OFFSET + DATA_PATH_CONTROL_1),
+		win, dpu_hw_decon_rd(d, SHADOW_OFFSET + WIN_CONTROL_0(win)),
+		dpu_hw_decon_rd(d, SHADOW_OFFSET + WIN_START_POSITION(win)),
+		dpu_hw_decon_rd(d, SHADOW_OFFSET + WIN_END_POSITION(win)), dpp,
 		dpu_hw_dma_active_rd(d, dpp, IDMA_IN_CON),
 		!!(dpu_hw_dma_active_rd(d, dpp, IDMA_IN_CON) & IDMA_AFBC_EN),
 		(dpu_hw_dma_active_rd(d, dpp, IDMA_IN_CON) >> 11) & 0x1f,
 		dpu_hw_dma_active_rd(d, dpp, IDMA_IN_BASE_ADDR_Y), &want,
 		dpu_hw_dma_active_rd(d, dpp, IDMA_SRC_SIZE),
 		dpu_hw_dma_active_rd(d, dpp, IDMA_IMG_SIZE), dpp,
-		readl(d->dpp_regs + dpp * 0x1000 + DPP_IN_CON),
-		readl(d->dpp_regs + dpp * 0x1000 + DPP_IMG_SIZE));
+		dpu_hw_dpp_rd(d, dpp, DPP_IN_CON), dpu_hw_dpp_rd(d, dpp, DPP_IMG_SIZE));
 }
 
 static bool dpu_mx_stop(struct dpu_dev *d)
@@ -3354,7 +3378,8 @@ static void dpu_iommu_release(struct dpu_dev *d)
 		pm_runtime_disable(d->dev);
 		d->rpm_held = false;
 	}
-	if (dpu_hw_powered(d)) {
+	/* sleep-2: not with the screen off (domain off; dpu_power_stop() ran) */
+	if (dpu_hw_powered(d) && !READ_ONCE(d->regs_off)) {
 		dpu_hw_trigger_reset_fault(d, d->trig_boot);
 		dev_info(d->dev, DPU_IOMMU_PFX "probe failed: fault handler removed, TE trigger back to %#x (now %#x)\n",
 			 d->trig_boot, decon_rd(d, HW_SW_TRIG_CONTROL));
@@ -3963,6 +3988,30 @@ int exynos9810_dpu_deep_capable(void)
 }
 EXPORT_SYMBOL_GPL(exynos9810_dpu_deep_capable);
 
+/*
+ * sleep-2: DECON-F GLOBAL_CONTROL for the sleep driver, read under the
+ * register gate so a concurrent screen off cannot power the domain off
+ * between its DPU_STATUS check and this read. 1 read, 0 domain off or
+ * being powered off (DECON already stopped), -ENODEV no bound DPU with the
+ * display power control (the caller reads the hardware itself: nothing
+ * powers the domain off then). Any context.
+ */
+int exynos9810_dpu_decon_gc(u32 *gc)
+{
+	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
+	unsigned long flags;
+
+	*gc = 0;
+	if (!d || !d->pwr)
+		return -ENODEV;
+	if (!dpu_regs_begin(d, &flags))
+		return 0;
+	*gc = decon_rd(d, GLOBAL_CONTROL);
+	dpu_regs_end(d, flags);
+	return 1;
+}
+EXPORT_SYMBOL_GPL(exynos9810_dpu_decon_gc);
+
 int exynos9810_dpu_deep_state(bool *fault)
 {
 	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
@@ -4100,6 +4149,7 @@ static int dpu_probe(struct platform_device *pdev)
 	d->te_irq = -1;
 	mutex_init(&d->lock);
 	mutex_init(&d->hw_lock);
+	spin_lock_init(&d->regs_lock);
 	mutex_init(&d->panel_lock);
 	spin_lock_init(&d->queue_lock);
 	spin_lock_init(&d->fence_lock);

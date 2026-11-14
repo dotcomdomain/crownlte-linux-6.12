@@ -48,10 +48,61 @@ static void dpp_wr_mask(struct dpu_dev *d, int id, u32 off, u32 val, u32 mask)
 	dpp_wr(d, id, off, (val & mask) | (old & ~mask));
 }
 
+/*
+ * sleep-2: a register read outside hw_lock. True with regs_lock held when
+ * the DPU domain is up and not being powered off by the screen off
+ * (dpu_power.c); the caller reads and calls dpu_regs_end(). False: no read
+ * (no bus error on a powered-off domain), lock not held. Any context.
+ */
+bool dpu_regs_begin(struct dpu_dev *d, unsigned long *flags)
+{
+	spin_lock_irqsave(&d->regs_lock, *flags);
+	if (!d->regs_off && dpu_hw_powered(d))
+		return true;
+	spin_unlock_irqrestore(&d->regs_lock, *flags);
+	return false;
+}
+
+void dpu_regs_end(struct dpu_dev *d, unsigned long flags)
+{
+	spin_unlock_irqrestore(&d->regs_lock, flags);
+}
+
+void dpu_regs_gate(struct dpu_dev *d, bool off)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->regs_lock, flags);
+	d->regs_off = off;
+	spin_unlock_irqrestore(&d->regs_lock, flags);
+}
+
+static u32 dpu_hw_rd_gated(struct dpu_dev *d, void __iomem *addr)
+{
+	unsigned long flags;
+	u32 v = 0;
+
+	if (dpu_regs_begin(d, &flags)) {
+		v = readl(addr);
+		dpu_regs_end(d, flags);
+	}
+	return v;
+}
+
+u32 dpu_hw_decon_rd(struct dpu_dev *d, u32 off)
+{
+	return dpu_hw_rd_gated(d, d->regs + off);
+}
+
+u32 dpu_hw_dpp_rd(struct dpu_dev *d, int dpp, u32 off)
+{
+	return dpu_hw_rd_gated(d, d->dpp_regs + dpp * DPP_STRIDE + off);
+}
+
 u32 dpu_hw_dma_rd(struct dpu_dev *d, int dpp, u32 off)
 {
 	/* sleep-2: the domain may be off with the screen; 0 then, no bus error */
-	return dpu_hw_powered(d) ? dma_rd(d, dpp, off) : 0;
+	return dpu_hw_rd_gated(d, d->dma_regs + dpp * DPP_STRIDE + off);
 }
 
 bool dpu_hw_powered(struct dpu_dev *d)
@@ -65,7 +116,7 @@ bool dpu_hw_powered(struct dpu_dev *d)
 
 u32 dpu_hw_frame_count(struct dpu_dev *d)
 {
-	return dpu_hw_powered(d) ? decon_rd(d, FRAME_COUNT) : 0;
+	return dpu_hw_rd_gated(d, d->regs + FRAME_COUNT);
 }
 
 /* 4.9 helper.c dpu_dma_type_to_channel() and its inverse */
@@ -227,13 +278,10 @@ void dpu_hw_update_req(struct dpu_dev *d)
  * The IDMA SFRs in use: 4.9 dpp_drv.c dma_dump_regs() prints them as the
  * "SHADOW SFR DUMP" at dma_regs + 0x800 (same layout as the SFRs at +0).
  */
-#define IDMA_ACTIVE_OFS	0x800
 
 u32 dpu_hw_dma_active_rd(struct dpu_dev *d, int dpp, u32 off)
 {
-	if (!dpu_hw_powered(d))
-		return 0;
-	return dma_rd(d, dpp, IDMA_ACTIVE_OFS + off);
+	return dpu_hw_dma_rd(d, dpp, IDMA_ACTIVE_OFS + off);
 }
 
 /* ---- DPP ------------------------------------------------------------- */

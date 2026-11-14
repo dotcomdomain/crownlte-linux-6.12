@@ -212,6 +212,13 @@ struct dpu_dev {
 	/* commit pipeline */
 	struct mutex lock;			/* ioctl serialisation */
 	struct mutex hw_lock;			/* register programming */
+	/*
+	 * sleep-2: lockless register readers (diagnostics, workers, the sleep
+	 * driver) vs. the screen off powering pd-dpu off: regs_off is set under
+	 * regs_lock before the domain goes off and cleared after it is back.
+	 */
+	spinlock_t regs_lock;
+	bool regs_off;
 	spinlock_t queue_lock;
 	struct list_head queue;
 	struct kthread_worker *worker;
@@ -365,6 +372,13 @@ int dpu_fmt_planes(u32 dpp_fmt, u32 f_w, u32 f_h, u64 need[2]);
 bool dpu_fmt_is_yuv(u32 dpp_fmt);
 
 /* decon_drv.c: DECON-side guard around panel commands */
+/* IDMA active (shadow) copy of the SFRs */
+#define IDMA_ACTIVE_OFS	0x800
+bool dpu_regs_begin(struct dpu_dev *d, unsigned long *flags);
+u32 dpu_hw_decon_rd(struct dpu_dev *d, u32 off);
+u32 dpu_hw_dpp_rd(struct dpu_dev *d, int dpp, u32 off);
+void dpu_regs_end(struct dpu_dev *d, unsigned long flags);
+void dpu_regs_gate(struct dpu_dev *d, bool off);
 int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig);
 
 /* crownlte sleep-2 display power (dpu_power.c), DT samsung,display-power-control */

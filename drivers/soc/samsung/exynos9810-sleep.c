@@ -493,12 +493,20 @@ static const char *e9s_setup_hooks(void)
 static void e9s_display_hw(int *domain_on, int *scanning, u32 *gc_out)
 {
 	u32 st = pmu_rd(e9s.dpu_status_off) & 0xf, gc = 0;
+	int r;
 
 	*domain_on = st != 0;
 	*scanning = st != 0;
 	if (st == 0xf) {
-		gc = readl(e9s.decon);
-		*scanning = e9810_decon_scanning(gc);
+		/*
+		 * sleep-2: through the DPU driver's register gate when it can
+		 * power the domain off (a screen off between the status read
+		 * and this read); 0 = being powered off, DECON already stopped.
+		 */
+		r = exynos9810_dpu_decon_gc(&gc);
+		if (r == -ENODEV)
+			gc = readl(e9s.decon);
+		*scanning = r == 0 ? 0 : e9810_decon_scanning(gc);
 	}
 	if (gc_out)
 		*gc_out = gc;

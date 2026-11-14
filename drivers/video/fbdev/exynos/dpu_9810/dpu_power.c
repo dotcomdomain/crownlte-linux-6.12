@@ -185,6 +185,8 @@ struct dpu_pwr {
 	bool want_on;			/* what userspace/PM asked for */
 	bool domain;			/* samsung,display-power-off-domain */
 	bool suspended_on;		/* system PM turned an "on" display off */
+	bool stopped;			/* driver stopping: no more transitions */
+	bool rpm_dropped;		/* our pm_runtime ref (SysMMUs) given back */
 	unsigned int retries;
 	struct delayed_work retry_work;
 
@@ -569,25 +571,39 @@ static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 	struct dpu_dev *d = p->d;
 	int ret;
 
-	if (!on && d->rpm_held)
-		pm_runtime_put_sync(d->dev);	/* SysMMUs save and stop */
+	if (!on) {
+		if (d->rpm_held && !p->rpm_dropped) {
+			pm_runtime_put_sync(d->dev);	/* SysMMUs save and stop */
+			p->rpm_dropped = true;
+		}
+		/* lockless readers (diagnostics, sleep driver) stop first */
+		dpu_regs_gate(d, true);
+	}
 	ret = cal_pd_control(p->cal_id, on);
 	if (!ret && dpu_hw_powered(d) != on)
 		ret = -EIO;
 	if (ret) {
 		*why = on ? "DPU domain on (cal_pd_control)" : "DPU domain off (cal_pd_control)";
-		if (!on && d->rpm_held)
-			pm_runtime_get_sync(d->dev);	/* still powered: back to translating */
+		if (!on && dpu_hw_powered(d)) {
+			dpu_regs_gate(d, false);
+			/* still powered: back to translating */
+			if (p->rpm_dropped && !pm_runtime_resume_and_get(d->dev))
+				p->rpm_dropped = false;
+		}
 		return ret;
 	}
-	if (on && d->rpm_held) {
+	if (on && p->rpm_dropped) {
 		ret = pm_runtime_resume_and_get(d->dev);	/* SysMMUs restore */
 		if (ret) {
+			/* no scanout without translation: domain off again, retried */
 			*why = "SysMMU resume";
-			d->rpm_held = false;
+			cal_pd_control(p->cal_id, false);
 			return ret;
 		}
+		p->rpm_dropped = false;
 	}
+	if (on)
+		dpu_regs_gate(d, false);
 	if (on)
 		p->nr_domain_on++;
 	else
@@ -834,7 +850,7 @@ static void dp_retry_work(struct work_struct *work)
 					 retry_work);
 
 	mutex_lock(&p->lock);
-	if (p->state == DP_FAILED && p->want_on && !p->suspended_on) {
+	if (p->state == DP_FAILED && p->want_on && !p->suspended_on && !p->stopped) {
 		p->retries++;
 		p->nr_retry++;
 		dev_warn(p->d->dev, DP_PFX "retry %u of the screen on\n", p->retries);
@@ -856,6 +872,10 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 		return -ENODEV;
 	cancel_delayed_work_sync(&p->retry_work);
 	mutex_lock(&p->lock);
+	if (p->stopped) {
+		mutex_unlock(&p->lock);
+		return -ENODEV;
+	}
 	p->want_on = on;
 	ret = on ? dp_on(p, who) : dp_off(p, who);
 	if (on && ret)
@@ -865,20 +885,31 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 	return ret;
 }
 
-/* system suspend: the screen is always off before a system sleep (4.9) */
+/* the system PM screen off; the trial work is not cancelled (it calls this) */
+static void dp_suspend(struct dpu_pwr *p)
+{
+	cancel_delayed_work_sync(&p->retry_work);
+	mutex_lock(&p->lock);
+	if (!p->stopped) {
+		p->suspended_on = p->want_on;
+		if (p->state != DP_OFF)
+			dp_off(p, "system suspend");
+	}
+	mutex_unlock(&p->lock);
+}
+
+/*
+ * system suspend: the screen is always off before a system sleep (4.9). A
+ * running trial is waited for (it ends with the screen on) and not re-run.
+ */
 int dpu_power_suspend(struct dpu_dev *d)
 {
 	struct dpu_pwr *p = d->pwr;
 
 	if (!p)
 		return 0;
-	cancel_delayed_work_sync(&p->retry_work);
 	cancel_delayed_work_sync(&p->trial_work);
-	mutex_lock(&p->lock);
-	p->suspended_on = p->want_on;
-	if (p->state != DP_OFF)
-		dp_off(p, "system suspend");
-	mutex_unlock(&p->lock);
+	dp_suspend(p);
 	return 0;
 }
 
@@ -889,7 +920,7 @@ int dpu_power_resume(struct dpu_dev *d)
 	if (!p)
 		return 0;
 	mutex_lock(&p->lock);
-	if (p->suspended_on) {
+	if (p->suspended_on && !p->stopped) {
 		p->suspended_on = false;
 		if (dp_on(p, "system resume"))
 			dp_schedule_retry(p);
@@ -949,7 +980,7 @@ static void dp_trial_work(struct work_struct *work)
 
 	msleep(5000);
 	r1 = dpu_power_set(d, false, "trial");
-	dpu_power_suspend(d);
+	dp_suspend(p);		/* dpu_power_suspend() without cancelling this work */
 	off_ok = !r1 && p->state == DP_OFF && (!p->domain || !dpu_hw_powered(d));
 	msleep(5000);
 	dpu_power_resume(d);
@@ -1037,5 +1068,19 @@ void dpu_power_stop(struct dpu_dev *d)
 	if (!p)
 		return;
 	cancel_delayed_work_sync(&p->trial_work);
+	mutex_lock(&p->lock);
+	p->stopped = true;
+	/*
+	 * Screen off at unbind/shutdown: it stays off (SBoot initialises the
+	 * display at the next boot). Our pm_runtime reference is already
+	 * given back, so dpu_iommu_release() must not put it again.
+	 */
+	if (p->rpm_dropped && d->rpm_held) {
+		pm_runtime_disable(d->dev);
+		d->rpm_held = false;
+		p->rpm_dropped = false;
+	}
+	mutex_unlock(&p->lock);
 	cancel_delayed_work_sync(&p->retry_work);
+	WRITE_ONCE(dp_global, NULL);
 }

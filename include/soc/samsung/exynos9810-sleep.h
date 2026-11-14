@@ -348,6 +348,8 @@ int exynos9810_display_is_on(void);
  */
 int exynos9810_dpu_deep_capable(void);
 int exynos9810_dpu_deep_state(bool *fault);
+/* sleep-2: DECON-F GLOBAL_CONTROL under the DPU register gate (decon_drv.c) */
+int exynos9810_dpu_decon_gc(u32 *gc);
 #else
 struct notifier_block;
 static inline int exynos9810_display_register_notifier(struct notifier_block *nb)
@@ -374,6 +376,12 @@ static inline int exynos9810_dpu_deep_state(bool *fault)
 {
 	if (fault)
 		*fault = false;
+	return -ENODEV;
+}
+
+static inline int exynos9810_dpu_decon_gc(u32 *gc)
+{
+	*gc = 0;
 	return -ENODEV;
 }
 #endif
