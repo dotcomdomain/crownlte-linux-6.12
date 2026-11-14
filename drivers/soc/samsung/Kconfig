@@ -178,6 +178,25 @@ config EXYNOS9810_AUDIO_A1
 	  and exynos5-hsi2c drivers suppress their sysfs bind/unbind files.
 	  See Documentation/crownlte/audio-a1.md.
 
+config EXYNOS9810_AUDIO_A3
+	bool "crownlte audio stage A3: CS47L93 codec DCVDD rail and probe self-test"
+	depends on ARM64 && OF && EXYNOS_ACPM && REGULATOR && SPI_MASTER
+	depends on EXYNOS9810_ABOX_A2
+	depends on MFD_MADERA=y && MFD_MADERA_SPI=y && MFD_CS47L92
+	help
+	  Exynos 9810 (crownlte) audio stage A3 (owner gate G1). Registers
+	  the codec DCVDD regulator "vdd_codec_1p2" = S2MPS18 LDO34, whose
+	  only writes are the two exact ACPM rail requests update(0x6b,
+	  0xc0/0x00, mask 0xc0) that the sealed ACPM write policy passes with
+	  samsung,codec-rail-update (vsel 0x28 = 1.2 V and LDO33 on checked,
+	  read back, at most two "on" per boot). The mainline madera core then
+	  probes the CS47L93 on SPI USI01. A one-shot self-test (DT
+	  samsung,audio-a3-selftest-ms) resumes the codec once, reads its ID,
+	  revision and the enable bits of every output, input, clock and mic
+	  bias, lets it suspend and reports "audio selftest A3:". Needs the
+	  audio A2 gate (watchdog deadline). Codec outputs stay off; no amp,
+	  no ASoC. See Documentation/crownlte/audio-a3.md.
+
 config EXYNOS9810_ABOX_A2
 	bool "crownlte audio stage A2: ABOX DSP firmware boot test"
 	depends on ARM64 && OF && MFD_SYSCON && FW_LOADER
