@@ -174,6 +174,37 @@ enum mfd_func {
 #define ACPM_MFD_CODEC_OFF_ON_US	20000
 
 /*
+ * BCM47752 sensor hub I/O rail "vdd_mcu_1p8" (4.9 ssp_dev.c, switched by
+ * lhd through /sys/class/sec/sensorhub/mcu_power, ssp_sysfs.c): S2MPS18
+ * LDO37, L37CTRL 0x6e, vsel 0x2c (1.8 V, 4.9 DT min = max = 1800000 uV).
+ * 4.9 DT regulator-initial-mode = <3> is SEC_OPMODE_ON in the s2mps18.h
+ * enum (OFF 0, SUSPEND 1, LOWPOWER 2, ON 3) that s2mps18.c uses;
+ * s2mps18_of_map_mode(3) = 0x3, s2m_set_mode() stores 0x3 << 6, and
+ * s2m_enable() writes it with mask 0xc0. The same mapping gives the
+ * hardware-proven touch LDO43 value 0xc0 (initial-mode 3) above.
+ *   LDO37 L37CTRL 0x6e: on 0xc0 (mode 0b11) -> 0xec, off 0x00 -> 0x2c
+ * 0x2c is the state the boot firmware leaves under 6.12 (PMIC dump of the
+ * wifi-adb2 run). Same FUNC_UPDATE type 1, mask 0xc0 firmware RMW as the
+ * touch rails, so only bits 7:6 can change. Before sending, the transport
+ * reads 0x6e and refuses unless the vsel field is 0x2c and the mode is 0b00
+ * or 0b11. "On" requests are rate-limited (R13 F4): at most
+ * ACPM_MFD_SHUB_ON_BURST per ACPM_MFD_SHUB_ON_WINDOW_MS, then a backoff of
+ * 30 s doubling up to 5 min (crownlte_backoff.h); never a per-boot limit.
+ * After sending, it reads 0x6e back and returns -EIO unless the register
+ * is exactly vsel | requested mode.
+ */
+#define ACPM_MFD_SHUB_RAIL_MASK		0xc0
+#define ACPM_MFD_SHUB_VSEL_MASK		0x3f
+#define ACPM_MFD_SHUB_L37_REG		0x6e
+#define ACPM_MFD_SHUB_L37_VSEL		0x2c
+#define ACPM_MFD_SHUB_L37_ON		0xc0
+#define ACPM_MFD_SHUB_RAIL_OFF		0x00
+#define ACPM_MFD_SHUB_ON_BURST		4
+#define ACPM_MFD_SHUB_ON_WINDOW_MS	60000
+#define ACPM_MFD_SHUB_ON_BACKOFF_MS	30000
+#define ACPM_MFD_SHUB_ON_BACKOFF_MAX_MS	300000
+
+/*
  * Write policy of the ACPM PMIC transport. Until a policy is sealed every
  * write/bulk-write/update request is refused with -EPERM. A sealed policy
  * can only open registers 0..31 of the RTC slave (type 2); writes to TOP,
@@ -182,9 +213,11 @@ enum mfd_func {
  * FUNC_UPDATE is refused, except, if @g3d_rail is set, the two exact G3D
  * rail requests above (type 3, reg 0x2a, mask 0xc0, value 0xc0 or 0x00),
  * if @touch_rails is set, the four exact touch rail requests above
- * with their read-back preconditions, and, if @codec_rail is set, the two
+ * with their read-back preconditions, if @codec_rail is set, the two
  * exact LDO34 requests above (reg 0x6b, mask 0xc0, value 0xc0 or 0x00)
- * with their read-back pre- and postconditions. FUNC_WRITE/FUNC_BULK_WRITE
+ * with their read-back pre- and postconditions, and, if @shub_rail is
+ * set, the two exact LDO37 requests above (reg 0x6e, mask 0xc0, value
+ * 0xc0 or 0x00) with their read-back pre- and postconditions. FUNC_WRITE/FUNC_BULK_WRITE
  * to the PMIC stay refused in every case. The policy can be sealed once
  * per boot.
  */
@@ -195,6 +228,7 @@ struct acpm_mfd_write_policy {
 	bool g3d_rail;
 	bool touch_rails;
 	bool codec_rail;
+	bool shub_rail;
 };
 
 #ifdef CONFIG_EXYNOS_ACPM
@@ -205,6 +239,7 @@ int exynos_acpm_mfd_codec_rail_policy(void);
 unsigned int exynos_acpm_mfd_codec_rail_on_count(void);
 bool exynos_acpm_mfd_codec_rail_unsafe(void);
 void exynos_acpm_mfd_codec_rail_close(void);
+int exynos_acpm_mfd_shub_rail_policy(void);
 extern int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest);
 extern int exynos_acpm_bulk_read(u16 type, u8 reg, int count, u8 *buf);
 extern int exynos_acpm_write_reg(u16 type, u8 reg, u8 value);
@@ -235,6 +270,10 @@ static inline bool exynos_acpm_mfd_codec_rail_unsafe(void)
 }
 static inline void exynos_acpm_mfd_codec_rail_close(void)
 {
+}
+static inline int exynos_acpm_mfd_shub_rail_policy(void)
+{
+	return -ENODEV;
 }
 static inline int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest)
 {

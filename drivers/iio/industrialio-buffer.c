@@ -790,6 +790,15 @@ static int iio_compute_scan_bytes(struct iio_dev *indio_dev,
 		largest = max(largest, length);
 	}
 
+#ifdef CONFIG_IIO_SSP_LEGACY_LAYOUT
+	/*
+	 * 4.9 layout: no final padding. ALIGN() assumes a power-of-two
+	 * alignment, so it would grow a 14-byte Samsung SSP record to 18 and
+	 * make iio_push_to_buffers() read past the record.
+	 */
+	if (to_iio_dev_opaque(indio_dev)->ssp_legacy_layout)
+		return bytes;
+#endif
 	bytes = ALIGN(bytes, largest);
 	return bytes;
 }
@@ -877,6 +886,47 @@ static void iio_free_scan_mask(struct iio_dev *indio_dev,
 		bitmap_free(mask);
 }
 
+#ifdef CONFIG_IIO_SSP_LEGACY_LAYOUT
+/**
+ * iio_device_set_ssp_legacy_layout() - use the 4.9 Samsung SSP record layout
+ * @indio_dev: IIO device, before iio_device_register()
+ *
+ * The Samsung SSP sensor hub HAL (crownlte, drivers/sensorhub/brcm) reads
+ * fixed-size records from devices that have one IIO_TIMESTAMP channel whose
+ * storage is the whole record (data + 8-byte timestamp, sizes such as 14,
+ * 20 or 27 bytes) and enables the buffer with an empty scan mask and
+ * scan_timestamp set. The 4.9 IIO core accepted that and did not pad the
+ * record. For a flagged device only: an empty scan mask is accepted when
+ * the inserted buffer has scan_timestamp set, and the record size has no
+ * final ALIGN(). Every other device keeps the current behaviour.
+ *
+ * Return: 0, or -EBUSY if the device is already registered.
+ */
+int iio_device_set_ssp_legacy_layout(struct iio_dev *indio_dev)
+{
+	struct iio_dev_opaque *iio_dev_opaque = to_iio_dev_opaque(indio_dev);
+
+	if (device_is_registered(&indio_dev->dev))
+		return -EBUSY;
+	iio_dev_opaque->ssp_legacy_layout = true;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(iio_device_set_ssp_legacy_layout);
+
+static bool iio_ssp_legacy_ts_only(struct iio_dev *indio_dev,
+				   struct iio_buffer *buffer)
+{
+	return to_iio_dev_opaque(indio_dev)->ssp_legacy_layout &&
+	       buffer->scan_timestamp;
+}
+#else
+static bool iio_ssp_legacy_ts_only(struct iio_dev *indio_dev,
+				   struct iio_buffer *buffer)
+{
+	return false;
+}
+#endif
+
 struct iio_device_config {
 	unsigned int mode;
 	unsigned int watermark;
@@ -900,7 +950,8 @@ static int iio_verify_update(struct iio_dev *indio_dev,
 	unsigned int modes;
 
 	if (insert_buffer &&
-	    bitmap_empty(insert_buffer->scan_mask, masklength)) {
+	    bitmap_empty(insert_buffer->scan_mask, masklength) &&
+	    !iio_ssp_legacy_ts_only(indio_dev, insert_buffer)) {
 		dev_dbg(&indio_dev->dev,
 			"At least one scan element must be enabled first\n");
 		return -EINVAL;

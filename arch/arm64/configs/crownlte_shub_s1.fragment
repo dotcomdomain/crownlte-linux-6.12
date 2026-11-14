@@ -1,0 +1,16 @@
+# crownlte BCM47752 sensor hub stage S1 (Documentation/crownlte/sensors-s1.md).
+# Apply on top of crownlte-int7.config, then olddefconfig.
+
+# spi20 on USI_CHUB00 (CPU/PIO mode, no DMA); the USIv2 wrapper driver
+# (CONFIG_EXYNOS_USI) is already in int7
+CONFIG_SPI=y
+CONFIG_SPI_MASTER=y
+CONFIG_SPI_S3C64XX=y
+# CONFIG_SPI_SPIDEV is not set
+
+# /sys/class/sec and GPS_PWR_EN (gpg0-2, read-only to userspace in S1)
+CONFIG_CROWNLTE_SEC_CLASS=y
+CONFIG_CROWNLTE_GPS_BCM47531=y
+
+# the one-shot kernel self-test; no ttyBCM, no bbd, no patch, no IIO
+CONFIG_SENSORS_SSP_BBD_S1=y

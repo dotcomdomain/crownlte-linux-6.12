@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM BCM47752 sensor hub, stage S1 (kernel only), as path overlays
+ * on the flat v23a DTS. Values from the 4.9 crownlte DT
+ * (exynos9810-crownlte_eur_open_26.dts): spi@13AC0000 + BCM4773@0
+ * (lines 7969-8016), usi@13A13000 (5701), gps (13910), pin groups
+ * (423-449, 801-840, 2644-2652).
+ *
+ * Placement: spi@13ac0000 and its USI wrapper are root-level siblings, so
+ * the controller is /sys/devices/platform/13ac0000.spi/spi_master/spi20,
+ * the path the vendor ueventd.rc and SELinux file contexts name for the
+ * hub IIO devices (S2). The USI wrapper (0x13ac00c0) is not the SPI parent
+ * for the same reason; exynos-usi (drivers/soc) probes before the SPI
+ * driver (drivers/spi) and the S1 self-test refuses to start unless
+ * SW_CONF reads SPI and USI_CON is out of reset.
+ *
+ * USI: no samsung,clkreq-on. The 4.9 SPI driver cleared USI_CON only and
+ * never wrote USI_OPTION; exynos-usi writes SW_CONF = SPI (as the 4.9 USI
+ * driver, usi_v2_mode = "spi") and clears USI_CON reset.
+ *
+ * Writes at boot, all as 4.9 at boot: SW_CONF = SPI and USI_CON reset
+ * cleared (exynos-usi), SPI controller init (spi-s3c64xx), the pin groups
+ * below, CS gph0-3 driven inactive (high), MCU_REQ gph0-5 driven 0,
+ * GPS_PWR_EN gpg0-2 driven 0. The hub stays unpowered (LDO37 off) until
+ * the one-shot self-test at samsung,shub-selftest-ms.
+ * See Documentation/crownlte/sensors-s1.md.
+ *
+ * Numeric clock ids are those of the in-tree DTB (legacy CMU):
+ * GATE_USI_CHUB00 86, CHUB_USI00 89, as the 4.9 DT clocks = <26 86 26 89>.
+ * Node paths, not labels: the flat ROM-in-RAM DTS has no labels.
+ */
+
+&{/aliases} {
+	spi20 = "/spi@13ac0000";
+};
+
+/* S1 W1 gate: the transport passes the two exact LDO37 requests (acpm_mfd.h). */
+&{/s2mps18-pmic} {
+	samsung,shub-rail-update;
+};
+
+&{/soc@0/pinctrl@13a80000} {
+	/* MOSI, SCK; the CS gph0-3 is a GPIO (cs-gpios), not in this group */
+	shub_spi_bus: shub-spi-bus-pins {
+		samsung,pins = "gph0-0", "gph0-1";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+	};
+
+	shub_spi_miso: shub-spi-miso-pins {
+		samsung,pins = "gph0-2";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <3>;
+	};
+
+	ssp_mcu_resp: ssp-mcu-resp-pins {
+		samsung,pins = "gph0-4";
+		samsung,pin-function = <0>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+		samsung,pin-con-pdn = <0>;
+		samsung,pin-pud-pdn = <0>;
+	};
+
+	ssp_mcu_req: ssp-mcu-req-pins {
+		samsung,pins = "gph0-5";
+		samsung,pin-function = <1>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+		samsung,pin-con-pdn = <1>;
+		samsung,pin-pud-pdn = <0>;
+	};
+};
+
+&{/soc@0/pinctrl@14050000} {
+	/* EINT function as 4.9; S1 reads the level only and requests no IRQ */
+	ssp_host_req: ssp-host-req-pins {
+		samsung,pins = "gpa1-7";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <3>;
+	};
+};
+
+&{/soc@0/pinctrl@10430000} {
+	ssp_gps_pwr_en: ssp-gps-pwr-en-pins {
+		samsung,pins = "gpg0-2";
+		samsung,pin-function = <1>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <3>;
+		samsung,pin-con-pdn = <3>;
+		samsung,pin-pud-pdn = <0>;
+	};
+};
+
+&{/soc@0} {
+	/* CHUB sysreg USI_CHUB00 SW_CONF (4.9 usi@13A13000, reg <0 0x13A13000 4>) */
+	sysreg_chub_usi00: syscon@13a13000 {
+		compatible = "samsung,exynos9810-chub-usi-sysreg", "syscon";
+		reg = <0x13a13000 0x04>;
+	};
+};
+
+/ {
+	usi_chub00: usi@13ac00c0 {
+		compatible = "samsung,exynos9810-usi";
+		reg = <0x0 0x13ac00c0 0x20>;
+		clocks = <&{/clock-controller@15a80000} 86 &{/clock-controller@15a80000} 89>;
+		clock-names = "pclk", "ipclk";
+		samsung,sysreg = <&sysreg_chub_usi00 0x0>;
+		samsung,mode = <2>;	/* USI_V2_SPI */
+		status = "okay";
+	};
+
+	spi@13ac0000 {
+		compatible = "samsung,exynos9810-spi", "samsung,exynos850-spi";
+		reg = <0x0 0x13ac0000 0xc0>;
+		interrupts = <0 104 4>;
+		clocks = <&{/clock-controller@15a80000} 86 &{/clock-controller@15a80000} 89>;
+		clock-names = "spi", "spi_busclk0";
+		pinctrl-names = "default";
+		pinctrl-0 = <&shub_spi_bus &shub_spi_miso>;
+		/* 4.9 controller-data cs-gpio = <&gph0 3 0>, driven low = select */
+		cs-gpios = <&{/soc@0/pinctrl@13a80000/gph0-gpio-bank} 3 1>;
+		num-cs = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		sensorhub@0 {
+			compatible = "ssp,BCM4773";
+			reg = <0>;
+			spi-max-frequency = <25000000>;
+			spi-cpol;
+			spi-cpha;
+			pinctrl-names = "default";
+			pinctrl-0 = <&ssp_host_req &ssp_mcu_req &ssp_mcu_resp>;
+			ssp-host-req-gpios = <&{/soc@0/pinctrl@14050000/gpa1-gpio-bank} 7 0>;
+			ssp-mcu-req-gpios = <&{/soc@0/pinctrl@13a80000/gph0-gpio-bank} 5 0>;
+			ssp-mcu-resp-gpios = <&{/soc@0/pinctrl@13a80000/gph0-gpio-bank} 4 0>;
+			samsung,shub-usi = <&usi_chub00>;
+
+			/* S1 only: no ttyBCM, no bbd, no lhd path in this build */
+			samsung,shub-selftest-only;
+			/* after the int7 self-tests (104-109 s) */
+			samsung,shub-selftest-ms = <112000>;
+			/* allow W1 (LDO37 on/off) through the ACPM exact-rail policy */
+			samsung,acpm-shub-power;
+
+			/* 4.9 values (DTS49 8002-8011), unused in S1, kept for S2 */
+			ssp-acc-position = <6>;
+			ssp-mag-position = <6>;
+			ssp-sns-combination = <0>;
+			ssp-ap-rev = <1>;
+			ssp-glass-type = <0>;
+			ssp-mag-type = <1>;
+			ssp-mag-array = [1f 55 55 37 49 ae 00 b0 d7 37 e3 43 05 3f 01 8a f4 1a 14 61 bb ff 75 ff 0c 31 86];
+			status = "okay";
+		};
+	};
+
+	gps {
+		compatible = "samsung,exynos54xx-bcm4753";
+		pinctrl-names = "default";
+		pinctrl-0 = <&ssp_gps_pwr_en>;
+		gpios = <&{/soc@0/pinctrl@10430000/gpg0-gpio-bank} 2 0>;
+		/* no samsung,gps-pwr-en-user-write: lhd cannot drive it in S1 */
+		status = "okay";
+	};
+};

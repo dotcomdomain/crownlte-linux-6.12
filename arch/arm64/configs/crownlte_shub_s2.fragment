@@ -1,0 +1,13 @@
+# crownlte BCM47752 sensor hub stage S2 (Documentation/crownlte/sensors-s2.md).
+# Apply on top of crownlte-shub-s1.config, then olddefconfig.
+
+# no S1 self-test: the S2 driver owns the hub node
+# CONFIG_SENSORS_SSP_BBD_S1 is not set
+# 4.9 SSP/BBD for the vendor lhd and sensors HAL (selects IIO_BUFFER,
+# IIO_KFIFO_BUF, IIO_SSP_LEGACY_LAYOUT, CRYPTO_LIB_SHA256)
+CONFIG_SENSORS_SSP_BBD=y
+
+# Sol R3 #1: Yama (already in CONFIG_LSM). PID1 raises kernel.yama.ptrace_scope
+# to 2 (CAP_SYS_PTRACE-only attach) before Android starts; the hub driver
+# refuses authorisation, opens and I/O while it is lower.
+CONFIG_SECURITY_YAMA=y

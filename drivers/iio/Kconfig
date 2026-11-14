@@ -21,6 +21,14 @@ config IIO_BUFFER
 
 if IIO_BUFFER
 	source "drivers/iio/buffer/Kconfig"
+
+config IIO_SSP_LEGACY_LAYOUT
+	bool
+	help
+	  Selected by the crownlte Samsung SSP sensor hub driver. Lets a
+	  device that opts in with iio_device_set_ssp_legacy_layout() use
+	  the 4.9 record layout (timestamp-only scan, no record padding).
+	  No effect on other devices.
 endif # IIO_BUFFER
 
 config IIO_CONFIGFS

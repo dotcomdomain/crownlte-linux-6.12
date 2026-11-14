@@ -17,6 +17,7 @@
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 #include <soc/samsung/acpm_mfd.h>
+#include <soc/samsung/crownlte_backoff.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
 
 static struct device_node *acpm_mfd_node;
@@ -72,10 +73,11 @@ int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy
 	if (ret)
 		pr_err(ACPM_MFD_PREFIX "write policy already sealed\n");
 	else
-		pr_info(ACPM_MFD_PREFIX "write policy sealed: rtc_reg_mask=%#010x update_reg=%#04x forbidden=%#04x g3d_rail=%d touch_rails=%d codec_rail=%d (TOP/PMIC/other writes always refused)\n",
+		pr_info(ACPM_MFD_PREFIX "write policy sealed: rtc_reg_mask=%#010x update_reg=%#04x forbidden=%#04x g3d_rail=%d touch_rails=%d codec_rail=%d shub_rail=%d (TOP/PMIC/other writes always refused)\n",
 			policy->rtc_reg_mask, policy->update_reg,
 			policy->update_forbidden, policy->g3d_rail,
-			policy->touch_rails, policy->codec_rail);
+			policy->touch_rails, policy->codec_rail,
+			policy->shub_rail);
 	return ret;
 }
 
@@ -99,6 +101,18 @@ int exynos_acpm_mfd_codec_rail_policy(void)
 
 	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
 	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.codec_rail;
+	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
+	return ret;
+}
+
+/* -EAGAIN until a policy is sealed, then 1 if LDO37 (sensor hub) updates are allowed. */
+int exynos_acpm_mfd_shub_rail_policy(void)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
+	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.shub_rail;
 	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
 	return ret;
 }
@@ -617,6 +631,85 @@ static int acpm_mfd_codec_rail_off(const char *why, u8 *l33, u8 *before, u8 *aft
 	return ret;
 }
 
+/* The two LDO37 requests, see acpm_mfd.h. Exact match on type, reg, value, mask. */
+static bool acpm_mfd_shub_rail_request(u16 type, u8 reg, u8 value, u8 mask)
+{
+	return type == ACPM_MFD_TYPE_PMIC && reg == ACPM_MFD_SHUB_L37_REG &&
+	       mask == ACPM_MFD_SHUB_RAIL_MASK &&
+	       (value == ACPM_MFD_SHUB_L37_ON || value == ACPM_MFD_SHUB_RAIL_OFF);
+}
+
+static DEFINE_MUTEX(acpm_mfd_shub_lock);	/* read-check-update-verify, on rate */
+/* R13 F4: "on" requests rate-limited with backoff, never a per-boot end */
+static struct crownlte_backoff acpm_mfd_shub_on_rl =
+	CROWNLTE_BACKOFF_INIT(ACPM_MFD_SHUB_ON_BURST, ACPM_MFD_SHUB_ON_WINDOW_MS,
+			      ACPM_MFD_SHUB_ON_BACKOFF_MS, ACPM_MFD_SHUB_ON_BACKOFF_MAX_MS);
+
+/* Caller holds acpm_mfd_shub_lock. Reads 0x6e before every update. */
+static int acpm_mfd_shub_rail_check(u8 value, u8 *l37)
+{
+	const char *why;
+	u8 mode;
+	int ret;
+
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SHUB_L37_REG, l37);
+	if (ret) {
+		pr_err(ACPM_MFD_PREFIX "shub rail val %#04x refused: precheck read failed %d\n",
+		       value, ret);
+		return ret;
+	}
+
+	mode = *l37 & ACPM_MFD_SHUB_RAIL_MASK;
+	why = "LDO37 vsel not 0x2c (1.8 V)";
+	if ((*l37 & ACPM_MFD_SHUB_VSEL_MASK) != ACPM_MFD_SHUB_L37_VSEL)
+		goto deny;
+	why = "LDO37 mode not 0b00/0b11";
+	if (mode != ACPM_MFD_SHUB_RAIL_OFF && mode != ACPM_MFD_SHUB_L37_ON)
+		goto deny;
+	if (value == ACPM_MFD_SHUB_L37_ON) {
+		unsigned long long left;
+		bool engaged;
+
+		left = crownlte_backoff_take(&acpm_mfd_shub_on_rl,
+					     ktime_get_boottime_ns() / NSEC_PER_MSEC,
+					     &engaged);
+		if (engaged)
+			pr_warn(ACPM_MFD_PREFIX "shub rail: more than %d LDO37 on-requests in %d s: backing off for %llu s\n",
+				ACPM_MFD_SHUB_ON_BURST, ACPM_MFD_SHUB_ON_WINDOW_MS / 1000,
+				left / 1000);
+		if (left) {
+			pr_err_ratelimited(ACPM_MFD_PREFIX "shub rail val %#04x refused: LDO37 on-request backoff, %llu s left (0x6e=%#04x)\n",
+					   value, (left + 999) / 1000, *l37);
+			return -EBUSY;
+		}
+	}
+	return 0;
+
+deny:
+	pr_err(ACPM_MFD_PREFIX "shub rail val %#04x refused: %s (0x6e=%#04x)\n",
+	       value, why, *l37);
+	return -EPERM;
+}
+
+/* Caller holds acpm_mfd_shub_lock. */
+static int acpm_mfd_shub_rail_verify(u8 value, u8 *l37)
+{
+	int ret;
+
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SHUB_L37_REG, l37);
+	if (ret) {
+		pr_err(ACPM_MFD_PREFIX "shub rail val %#04x: read-back failed %d\n",
+		       value, ret);
+		return ret;
+	}
+	if (*l37 != (ACPM_MFD_SHUB_L37_VSEL | value)) {
+		pr_err(ACPM_MFD_PREFIX "shub rail val %#04x: read-back 0x6e=%#04x, expected %#04x\n",
+		       value, *l37, ACPM_MFD_SHUB_L37_VSEL | value);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask)
 {
 	unsigned int channel_num = 0, size = 0;
@@ -665,8 +758,8 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 	 * firmware never forwards as a SPEEDY RMW, the four touch rail
 	 * requests, whose mask 0xc0 limits the firmware RMW to the LDO35/LDO43
 	 * enable field and which are checked against the PMIC state first,
-	 * and the two LDO34 (codec DCVDD) requests, same mask, checked before
-	 * and read back after.
+	 * the two LDO34 (codec DCVDD) requests and the two LDO37 (sensor hub)
+	 * requests, same mask, checked before and read back after.
 	 */
 	if (acpm_mfd_codec_rail_request(type, reg, value, mask) &&
 	    exynos_acpm_mfd_codec_rail_policy() == 1) {
@@ -705,6 +798,23 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 		mutex_unlock(&acpm_mfd_codec_lock);
 		pr_info(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
 			reg, value, mask, l33, before, after,
+			__builtin_return_address(0), ret);
+		return ret;
+	}
+	if (acpm_mfd_shub_rail_request(type, reg, value, mask) &&
+	    exynos_acpm_mfd_shub_rail_policy() == 1) {
+		u8 before = 0, after = 0;
+
+		might_sleep();
+		mutex_lock(&acpm_mfd_shub_lock);
+		ret = acpm_mfd_shub_rail_check(value, &before);
+		if (!ret)
+			ret = acpm_mfd_send_update(type, reg, value, mask);
+		if (!ret)
+			ret = acpm_mfd_shub_rail_verify(value, &after);
+		mutex_unlock(&acpm_mfd_shub_lock);
+		pr_info(ACPM_MFD_PREFIX "shub rail update reg=%#04x val=%#04x mask=%#04x 0x6e %#04x -> %#04x from %pS: %d\n",
+			reg, value, mask, before, after,
 			__builtin_return_address(0), ret);
 		return ret;
 	}

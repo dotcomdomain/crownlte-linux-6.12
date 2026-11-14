@@ -231,3 +231,11 @@ config EXYNOS9810_PM
 	  samsung,exynos9810-pm node and list samsung,suspend-s0 stages use
 	  it. The S0c pm_test stage needs PM_DEBUG.
 	  See Documentation/crownlte/suspend-s0.md.
+
+config CROWNLTE_SEC_CLASS
+	bool "crownlte minimal Samsung \"sec\" device class"
+	depends on OF
+	help
+	  Registers the device class "sec" and a constructor for its devices,
+	  so the vendor userspace finds the 4.9 paths /sys/class/sec/<name>/
+	  (gps/GPS_PWR_EN, sensorhub). Touches no hardware.
