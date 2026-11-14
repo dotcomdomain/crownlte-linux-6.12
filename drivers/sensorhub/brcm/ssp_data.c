@@ -656,7 +656,14 @@ static int handle_big_data(struct ssp_data *data, char *pchRcvDataFrame, int *pD
 	u8 bigType = 0;
 	struct ssp_big *big = kzalloc(sizeof(*big), GFP_KERNEL);
 
+	if (!big)
+		return FAIL;
 	big->data = data;
+	/*
+	 * crownlte S2 (Sol R7 audit): parsed by the session's RX worker, which
+	 * is drained before any generation bump, so this is the asking session
+	 */
+	big->gen = READ_ONCE(data->shub_gen);
 	bigType = pchRcvDataFrame[(*pDataIdx)++];
 	memcpy(&big->length, pchRcvDataFrame + *pDataIdx, 4);
 	*pDataIdx += 4;
@@ -687,6 +694,8 @@ static void handle_timestamp_sync(struct ssp_data *data, char *pchRcvDataFrame, 
 
 	memcpy(&mcu_timestamp, pchRcvDataFrame + *index, sizeof(mcu_timestamp));
 	data->timestamp_offset = current_timestamp - mcu_timestamp;
+	/* crownlte S2 (Sol R7 audit): the sync answers this session's hub only */
+	WRITE_ONCE(data->ts_sync_gen, READ_ONCE(data->shub_gen));
 	schedule_delayed_work(&data->work_ssp_tiemstamp_sync, msecs_to_jiffies(100));
 
 	*index += 8;

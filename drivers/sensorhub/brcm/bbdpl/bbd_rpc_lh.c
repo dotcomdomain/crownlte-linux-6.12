@@ -672,6 +672,28 @@ void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
 	}
 }
 
+/*
+ * crownlte S2 (Sol R7 audit): a frame the previous hub session left half
+ * decoded, or its TL sequence/ack state, must not shape how the next
+ * session's first frames are read. Back to the boot state (all statics
+ * zero), the state the first session after boot starts from.
+ */
+void bbd_parse_asic_reset(void)
+{
+	m_uiParserState = WAIT_FOR_ESC_SOP;
+	m_uiRxLen = 0;
+	m_uiEscLen = 0;
+	m_ulByteCntSinceLastValidPacket = 0;
+	memset(&m_otCurrentStats, 0, sizeof(m_otCurrentStats));
+	m_ucDelayAckCount = 0;
+	m_ucLastRxSeqId = 0;
+	m_ucLastAckSeqId = 0;
+	m_ucReliableSeqId = 0;
+	m_ucReliableCrc = 0;
+	m_usReliableLen = 0;
+	m_bOngoingSync = false;
+}
+
 #ifdef __KERNEL__
 EXPORT_SYMBOL(bbd_parse_asic_data);
 #endif

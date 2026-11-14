@@ -272,6 +272,7 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	priv->write_buf.head = priv->write_buf.tail = 0;
 	bbd_tl_filter_reset(priv->txf);
 	atomic_set(&priv->rx_stalled, 0);
+	bbd_parse_asic_reset();		/* Sol R7 audit */
 
 	priv->packet_received = 0;
 
@@ -397,6 +398,7 @@ void bcm_spi_session_retired(void)
 	priv->write_buf.head = priv->write_buf.tail = 0;
 	bbd_tl_filter_reset(priv->txf);
 	atomic_set(&priv->rx_stalled, 0);
+	bbd_parse_asic_reset();		/* Sol R7 audit */
 	gpiod_set_value(priv->mcu_req, 0);	/* bcm477x_bye() */
 	mutex_unlock(&priv->rlock);
 	mutex_unlock(&priv->wlock);
@@ -567,11 +569,12 @@ static unsigned int bcm_spi_poll(struct file *filp, poll_table *wait)
 	struct circ_buf *wr_circ = &priv->write_buf;
 	unsigned int mask = 0;
 
+	/* Sol R7 #2 (same pattern): register first, then check the session */
+	poll_wait(filp, &priv->poll_wait, wait);
+
 	/* Sol R4: a stale file of a retired session only reports an error */
 	if (!crownlte_shub_s2_session_current(bf->sess))
 		return POLLERR;
-
-	poll_wait(filp, &priv->poll_wait, wait);
 
 	if (CIRC_CNT(rd_circ->head, rd_circ->tail, BCM_SPI_READ_BUF_SIZE))
 		mask |= POLLIN;

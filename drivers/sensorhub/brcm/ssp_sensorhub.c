@@ -493,6 +493,8 @@ void ssp_read_big_library_task(struct work_struct *work)
 		msg->data = big->addr;
 		msg->buffer = hub_data->big_events.library_data + pos;
 		msg->free_buffer = 0;
+		msg->gen_tagged = 1;	/* crownlte S2 (Sol R7 audit) */
+		msg->gen = big->gen;
 
 		ret = ssp_spi_sync(big->data, msg, 1000);
 		if (ret != SUCCESS) {
@@ -530,6 +532,8 @@ void ssp_send_big_library_task(struct work_struct *work)
 		msg->data = big->addr;
 		msg->buffer = hub_data->big_send_events.library_data + pos;
 		msg->free_buffer = 0;
+		msg->gen_tagged = 1;	/* crownlte S2 (Sol R7 audit) */
+		msg->gen = big->gen;
 
 		ret = ssp_spi_sync(big->data, msg, 1000);
 		if (ret != SUCCESS) {

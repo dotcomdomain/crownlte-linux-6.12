@@ -1015,11 +1015,15 @@ static unsigned int bbd_common_poll(struct file *filp, poll_table *wait)
 
 	BUG_ON(minor >= BBD_DEVICE_INDEX);
 
+	/*
+	 * Sol R7 #2: register first, then check the session, so a retirement
+	 * (which wakes this queue after marking the session) is never missed
+	 */
+	poll_wait(filp, &bbd.priv[minor].poll_wait, wait);
+
 	/* Sol R4: a stale file of a retired session only reports an error */
 	if (!crownlte_shub_s2_session_current(filp->private_data))
 		return POLLERR;
-
-	poll_wait(filp, &bbd.priv[minor].poll_wait, wait);
 
 	if (CIRC_CNT(circ->head, circ->tail, BBD_BUFF_SIZE))
 		mask |= POLLIN;

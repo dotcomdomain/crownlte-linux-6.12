@@ -163,6 +163,12 @@ ssize_t bbd_request_mcu(bool on);
 void bcm_on_packet_received(void *_priv, unsigned char *data, unsigned int size);
 void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
 		void (*to_gpsd)(unsigned char *packet, unsigned short len, void *priv), void *priv);
+/*
+ * crownlte S2 (Sol R7 audit): RX decoder (framing, escape buffer, TL
+ * sequence/ack state) back to its boot state; the RX worker must be drained
+ * or not yet running (ttyBCM open and retirement call it)
+ */
+void bbd_parse_asic_reset(void);
 
 /*
  * crownlte S2 (Sol R1 #3b): TX policy for /dev/ttyBCM (bbd_rpc_lh.c) and

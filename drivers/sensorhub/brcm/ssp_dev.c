@@ -571,6 +571,8 @@ void ssp_timestamp_sync_work_func(struct work_struct *work)
 	struct ssp_msg *msg = kzalloc(sizeof(*msg), GFP_KERNEL);
 
 	msg->cmd = MSG2AP_INST_TIMESTAMP_OFFSET;
+	msg->gen_tagged = 1;	/* crownlte S2 (Sol R7 audit) */
+	msg->gen = READ_ONCE(data->ts_sync_gen);
 	msg->length = sizeof(data->timestamp_offset);
 	msg->options = AP2HUB_WRITE;
 	msg->buffer = kzalloc(sizeof(data->timestamp_offset), GFP_KERNEL);

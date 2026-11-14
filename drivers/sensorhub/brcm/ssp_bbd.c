@@ -98,6 +98,12 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 
 	ssp_down = data->bSspShutdown;
 	gen = data->shub_gen;	/* crownlte S2 (Sol R5 #3) */
+	/* crownlte S2 (Sol R7 audit): a request queued by an ended session */
+	if (!ssp_down && msg->gen_tagged && msg->gen != gen) {
+		pr_info("[SSPBBD]: request of an ended hub session dropped (generation %u, now %u)\n",
+			msg->gen, gen);
+		ssp_down = true;
+	}
 
 	if (ssp_down) {
 		pr_err("[SSPBBD]: ssp_down == true. returning\n");
@@ -403,6 +409,20 @@ int callback_bbd_on_mcu_reset(void *ssh_data, bool IsNoResp)
  *
  * @return:	none
  */
+/*
+ * crownlte S2 (Sol R7 #1): fresh per-sensor "last event" stamps, so
+ * check_wait_event() never judges a session by the previous one's events.
+ * comm_mutex held.
+ */
+static void ssp_bbd_fresh_wait_stamps(struct ssp_data *data)
+{
+	u64 now = get_current_timestamp();
+	int i;
+
+	for (i = 0; i < SENSOR_MAX; i++)
+		data->LastSensorTimeforReset[i] = now;
+}
+
 void bbd_mcu_ready_work_func(struct work_struct *work)
 {
 	struct ssp_data *data = container_of(work,
@@ -451,8 +471,18 @@ retries:
 		mdelay(100);
 		if (++retries > 3) {
 			pr_err("[SSPBBD] fail to initialize mcu\n");
-			ssp_enable(data, false);
-                        data->resetting = false;
+			/*
+			 * crownlte S2 (Sol R7 #1): only for its own session;
+			 * a stale work leaves SSP and reset state alone
+			 */
+			mutex_lock(&data->comm_mutex);
+			if (gen == data->shub_gen) {
+				ssp_enable(data, false);
+				data->resetting = false;
+			} else {
+				pr_info("[SSPBBD] MCU init give-up of an ended hub session: no state change\n");
+			}
+			mutex_unlock(&data->comm_mutex);
 			return;
 		}
 		goto retries;
@@ -473,7 +503,19 @@ retries:
 	if (data->uLastResumeState != 0)
 		ssp_send_cmd(data, data->uLastResumeState, 0);
 
-	data->resetting = false;
+	/*
+	 * crownlte S2 (Sol R7 #1): the hub of this session is up. Only for its
+	 * own generation (checked under comm_mutex, which the generation bump
+	 * holds); then check_wait_event() starts from fresh stamps.
+	 */
+	mutex_lock(&data->comm_mutex);
+	if (gen == data->shub_gen) {
+		ssp_bbd_fresh_wait_stamps(data);
+		data->resetting = false;
+	} else {
+		pr_info("[SSPBBD] MCU init completion of an ended hub session: no state change\n");
+	}
+	mutex_unlock(&data->comm_mutex);
 }
 
 /*
@@ -485,7 +527,9 @@ retries:
  * again. A pending MCU-ready work item is cancelled; a running one stops at
  * its next generation check. Hub resets (reset work, debug work) check the
  * generation under comm_mutex together with their side effects
- * (reset_mcu_gen(), Sol R6 #1), so a running one cannot outlive this.
+ * (reset_mcu_gen(), Sol R6 #1), so a running one cannot outlive this; the
+ * MCU-ready work's completion likewise (Sol R7 #1). Works queued by the old
+ * hub's messages carry its generation (Sol R7 audit).
  */
 void ssp_bbd_session_retired(void *ssp_data)
 {
@@ -506,9 +550,24 @@ void ssp_bbd_session_retired(void *ssp_data)
 	data->uTimeOutCnt = 0;
 	data->uComFailCnt = 0;
 	data->mcuAbnormal = false;
+	/*
+	 * Sol R7: nothing the old hub left behind reaches the next session.
+	 * The RX worker that parses hub packets (bcm_rxtx_work_func ->
+	 * bbd_parse_asic_data -> callback_bbd_on_packet) was drained by
+	 * bcm_spi_session_retired() / the ttyBCM release before this.
+	 */
+	data->pktErrCnt = 0;
+	ssp_bbd_fresh_wait_stamps(data);
+	ssp_pkt.rxlen = 0;			/* reset_ssp_pkt() */
+	ssp_pkt.required = 4;
+	ssp_pkt.state = WAITFOR_PKT_HEADER;
+	ssp_pkt.msg = NULL;			/* its waiter was woken or timed out */
+	if (data->hub_data)			/* an unconsumed old INIT_DONE */
+		reinit_completion(&data->hub_data->mcu_init_done);
 	mutex_unlock(&data->comm_mutex);
 	cancel_work(&data->work_bbd_mcu_ready);
 	cancel_delayed_work(&data->work_ssp_reset);
+	cancel_delayed_work(&data->work_ssp_tiemstamp_sync);
 	clean_pending_list(data);
 	pr_info("[SSPBBD] SSP stopped for the hub session change (generation %u)\n",
 		data->shub_gen);

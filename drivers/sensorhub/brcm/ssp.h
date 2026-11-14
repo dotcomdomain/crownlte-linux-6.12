@@ -601,6 +601,13 @@ struct ssp_msg {
 	u8 free_buffer;
 	bool *dead_hook;
 	bool dead;
+	/*
+	 * crownlte S2 (Sol R7 audit): requests issued by works that a hub
+	 * session queued (big-data tasks, timestamp sync) carry its generation;
+	 * bbd_do_transfer() refuses them in a later session. 0: untagged.
+	 */
+	u8 gen_tagged;
+	u32 gen;
 } __attribute__((__packed__));
 
 enum {
@@ -666,6 +673,7 @@ struct ssp_data {
 	unsigned int shub_gen;
 	unsigned int mcu_ready_gen;
 	unsigned int reset_gen;		/* of the transfer that queued work_ssp_reset */
+	unsigned int ts_sync_gen;	/* of the hub message that queued the timestamp sync */
 
 #if defined(CONFIG_SSP_MOTOR_CALLBACK)
 	struct workqueue_struct *ssp_motor_wq;
@@ -949,6 +957,7 @@ struct ssp_big {
 	struct work_struct work;
 	u32 length;
 	u32 addr;
+	unsigned int gen;	/* crownlte S2: hub session generation that asked */
 };
 
 #ifdef CONFIG_SENSORS_SSP_MOBEAM
