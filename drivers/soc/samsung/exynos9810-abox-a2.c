@@ -1239,6 +1239,7 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 	u32 st, cst = 0, opt = 0, cfg = 0;
 	ktime_t t;
 	int ret, ret2;
+	bool on;
 
 	if (a2_bus_suspect(a) || a2_irq_mask_level(a) != A2_IRQ_OPEN) {
 		*why = "pd-aud-cycle (sysmmu fault state)";
@@ -1311,7 +1312,8 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 		n, A2_PD_AUD_CAL_ID);
 	t = ktime_get();
 	ret2 = cal_pd_control(A2_PD_AUD_CAL_ID, 1);
-	if (ret2 || !a2_pd_aud_on(&st)) {
+	on = a2_pd_aud_on(&st);	/* always read: the log shows the real AUD_STATUS */
+	if (ret2 || !on) {
 		/*
 		 * Power, DTZPC restore and CMU_AUD restore are only proven by
 		 * a power-on that completed without error. Otherwise the domain

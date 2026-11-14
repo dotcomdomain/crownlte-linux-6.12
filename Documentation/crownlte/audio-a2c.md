@@ -156,10 +156,8 @@ Failures, all without starting the DSP again:
 | Where | Handling | fails |
 |---|---|---|
 | step 1 or 2 refused | nothing powered off | `pd-aud-cycle (...)` |
-| off fails, pd-aud still on | SysMMU programmed again | `pd-aud-off` |
-| off fails half-way | the on sequence is tried | `pd-aud-off` |
-| on fails, AUD_STATUS not 0xf | `pd_lost`: nothing inside pd-aud is touched again in this boot (SysMMU stays unpowered with its IRQ masked, no DSP) | `pd-aud-lost` |
-| on returns an error but AUD_STATUS is 0xf | SysMMU programmed again | `pd-aud-on` |
+| off fails (timeout or error, any AUD_STATUS) | the full 4.9 power-on always runs first (cancels the off request, restores DTZPC and CMU_AUD); the SysMMU is programmed again only if that power-on returned 0 and reads on | `pd-aud-off` |
+| on returns an error, or AUD_STATUS/CAL do not read on | `pd_lost`: nothing inside pd-aud is touched again (not even the SysMMU), IRQs stay masked, no DSP; the boot ends via the reset fallback (watchdog final stop, then diagnostic restart) | `pd-aud-lost` |
 | SysMMU readback wrong | IRQ stays masked, no DSP | `sysmmu-restore` |
 
 ### 3.2 ABOX SysMMU across the cycle (`drivers/iommu/exynos-iommu.c`)
