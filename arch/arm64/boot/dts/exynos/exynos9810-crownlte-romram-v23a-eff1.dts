@@ -14,11 +14,12 @@
  *    needs none, and a loss in this trial quarantines C2 for later boots
  *    exactly as in int7;
  *  - the idle wakeup statistics self-test (drivers/cpuidle/
- *    crownlte-idle-stats.c): four 60 s windows from 180 s, 60 s apart
- *    (180-240, 300-360, 420-480, 540-600 s, inside the 700 s trial gate,
- *    after the int10 self-tests at 20-150 s), governors menu, teo, menu,
- *    teo; a manual window on demand: echo <s> > /sys/devices/platform/
- *    crownlte-idle-stats/run (root), full report in .../report.
+ *    crownlte-idle-stats.c): four 60 s windows from 180 s, 30 s apart
+ *    (180-240, 270-330, 360-420, 450-510 s: after the int10 self-tests
+ *    at 20-150 s, and done before ROM-RAM PID1 restarts at 600 s),
+ *    governors menu, teo, menu, teo; a manual window on demand:
+ *    echo <s> > /sys/devices/platform/crownlte-idle-stats/run (root),
+ *    full report in .../report.
  * See Documentation/crownlte/efficiency-1.md.
  *
  * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
@@ -33,7 +34,7 @@
 		compatible = "samsung,crownlte-idle-stats";
 		samsung,idle-stats-start-ms = <180000>;
 		samsung,idle-stats-window-ms = <60000>;
-		samsung,idle-stats-gap-ms = <60000>;
+		samsung,idle-stats-gap-ms = <30000>;
 		samsung,idle-stats-windows = <4>;
 		samsung,idle-stats-governors = "menu", "teo", "menu", "teo";
 	};

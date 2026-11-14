@@ -264,8 +264,9 @@ pack (`eff1-hz100`).
 
 - `exynos9810-crownlte-romram-v23a-eff1.dts` (trial) = int10 trial DTB plus:
   - `samsung,c2-boot-cpus = <0xf0>` and `samsung,c2-arm-delay-ms = <45000>` (int7);
-  - the `crownlte-idle-stats` node: four 60 s windows from 180 s, 60 s apart, governors menu,
-    teo, menu, teo.
+  - the `crownlte-idle-stats` node: four 60 s windows from 180 s, 30 s apart (180-240,
+    270-330, 360-420, 450-510 s: after the int10 self-tests, done before ROM-RAM PID1
+    restarts at 600 s), governors menu, teo, menu, teo.
   - No trial token: the quarantine record is clear (floor 0xc2c20005 since int7), and a C2
     loss during this trial quarantines C2 for later boots, as in int7.
   - Flattened diff against int10's 89981283 (which this tree rebuilds byte for byte): exactly
@@ -304,8 +305,9 @@ interrupts off, it counts:
 
 Windows:
 
-- DT: `samsung,idle-stats-start-ms` (180000), `-window-ms` (60000, 5-600 s), `-gap-ms`
-  (60000), `-windows` (≤ 8), `-governors` (optional, one per window).
+- DT: `samsung,idle-stats-start-ms` (default 180000), `-window-ms` (60000, 5-600 s),
+  `-gap-ms` (60000; the eff1 trial DTB uses 30000), `-windows` (≤ 8), `-governors`
+  (optional, one per window).
 - The driver switches to a window's governor (`cpuidle_switch_governor()`, under
   `cpuidle_lock`, the sysfs path) before the window and back to the boot governor after it.
 - Manual windows: `echo 60 > /sys/devices/platform/crownlte-idle-stats/run` (root). The
