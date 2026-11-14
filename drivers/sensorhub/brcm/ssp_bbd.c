@@ -64,6 +64,7 @@ struct ssp_packet_state {
 };
 struct ssp_packet_state ssp_pkt;
 static unsigned int ssp_pkt_unmatched;	/* hub answers without a request (Sol R9-S2) */
+static unsigned int ssp_pkt_badlen;	/* answers whose length differs from the request (X1) */
 /*
  * crownlte S2 (Sol R8): serialises the assembler (RX worker) with its resets
  * (MCU ready, hub restart, session change). Lock order: xfer_lock ->
@@ -327,6 +328,14 @@ int callback_bbd_on_packet_alarm(void *ssh_data)
  *
  * @return:	0 = success, -1 = failure
  */
+/* X2: ESW:READY assembler reset; called with xfer_lock held */
+static void ssp_bbd_ready_drop(void *ssp_data)
+{
+	mutex_lock(&ssp_pkt_lock);
+	ssp_pkt_drop_locked(ssp_data, "hub ready");
+	mutex_unlock(&ssp_pkt_lock);
+}
+
 int callback_bbd_on_mcu_ready(void *ssh_data, bool ready)
 {
 	struct ssp_data *data = (struct ssp_data *)ssh_data;
@@ -339,10 +348,14 @@ int callback_bbd_on_mcu_ready(void *ssh_data, bool ready)
 		data->bFirstRef == true ? data->bFirstRef = false : data->uResetCnt++;
 		if (data->IsGpsWorking)
 			data->resetCntGPSisOn++;
-		/* crownlte S2 (Sol R8 S1): a half-received answer is reclaimed, not lost */
-		mutex_lock(&ssp_pkt_lock);
-		ssp_pkt_drop_locked(data, "hub ready");
-		mutex_unlock(&ssp_pkt_lock);
+		/*
+		 * crownlte S2 (Sol R8 S1): a half-received answer is reclaimed,
+		 * not lost. X2: inside an xfer_lock section, so no RX pass is cut
+		 * by it (order xfer_lock -> ssp_pkt_lock -> pending_mutex). Runs
+		 * in lhd's ESW:READY control write (bbd_control()), never in the
+		 * RX worker, so xfer_lock is not held here.
+		 */
+		bcm_spi_rx_serialized(ssp_bbd_ready_drop, data);
 		wake_lock_timeout(&data->ssp_wake_lock, HZ);
 		/* crownlte S2 (Sol R5 #3): the work serves this session generation */
 		WRITE_ONCE(data->mcu_ready_gen, READ_ONCE(data->shub_gen));
@@ -941,9 +954,27 @@ static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size
 			ssp_pkt.type = ssp_pkt.opts & SSP_SPI_MASK;
 
 			switch (ssp_pkt.type) {
-			case AP2HUB_READ:
+			case AP2HUB_READ: {
+				u16 len, req = 0;
+
+				/* answer header: opts (2 bytes), payload length (2 bytes) */
+				memcpy(&len, &ssp_pkt.buf[2], 2);
 				msg = bbd_find_ssp_msg(data);
-				if (!msg) {
+				if (msg && len != msg->length) {
+					/*
+					 * crownlte S2 (X1): the answer's own length decides
+					 * where the next header starts; the request fails
+					 * (shorter or longer: no partial data to the caller)
+					 */
+					req = msg->length;
+					mutex_lock(&data->pending_mutex);
+					ssp_msg_abort_locked(msg);
+					mutex_unlock(&data->pending_mutex);
+					msg = NULL;
+					ssp_pkt_badlen++;
+					pr_err_ratelimited("[SSPBBD] hub answer length %u, request %u (opts %d): request failed, answer skipped (%u so far)\n",
+							   len, req, ssp_pkt.opts, ssp_pkt_badlen);
+				} else if (!msg) {
 					/*
 					 * crownlte S2 (Sol R9-S2): an answer without a
 					 * request (e.g. its request timed out): skip its
@@ -951,12 +982,11 @@ static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size
 					 * next header; 4.9 threw away the rest of the chunk
 					 * and parsed the payload as headers
 					 */
-					u16 len;
-
-					memcpy(&len, &ssp_pkt.buf[2], 2);
 					ssp_pkt_unmatched++;
 					pr_err_ratelimited("[SSPBBD] unmatched hub answer skipped (opts %d, %u bytes; %u so far)\n",
 							   ssp_pkt.opts, len, ssp_pkt_unmatched);
+				}
+				if (!msg) {
 					if (len) {
 						ssp_pkt.state = WAITFOR_PKT_COMPLETE;
 						ssp_pkt.type = AP2HUB_READ;
@@ -971,6 +1001,7 @@ static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size
 				ssp_pkt.msg = msg;
 				ssp_pkt.required = msg->length;
 				break;
+			}
 			case HUB2AP_WRITE:
 				ssp_pkt.state = WAITFOR_PKT_COMPLETE;
 				memcpy(&ssp_pkt.required, &ssp_pkt.buf[2], 2);

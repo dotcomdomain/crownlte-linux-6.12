@@ -173,6 +173,8 @@ void bbd_parse_asic_reset_framing(void);
 void bbd_parse_asic_reset_link(void);
 /* the hub was powered on or a patch download starts (takes xfer_lock) */
 void bcm_spi_hub_restarted(const char *why, void (*also_reset)(void *), void *arg);
+/* X2: fn under xfer_lock (serialised with the RX worker); xfer_lock not held */
+void bcm_spi_rx_serialized(void (*fn)(void *), void *arg);
 void bbd_hub_restarted(const char *why);
 void ssp_bbd_link_restarted(void *ssp_data);
 

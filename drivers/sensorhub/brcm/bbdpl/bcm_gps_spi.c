@@ -448,6 +448,24 @@ void bcm_spi_hub_restarted(const char *why, void (*also_reset)(void *), void *ar
 	pr_info("[SSPBBD]: hub restart (%s): RX link state reset, the next reliable packet sets the base\n", why);
 }
 
+/*
+ * crownlte S2 (X2): run fn in an xfer_lock section, serialised with the RX
+ * worker (which holds xfer_lock for a whole pass, decoder and SSP assembler
+ * included). The caller must not hold xfer_lock.
+ */
+void bcm_spi_rx_serialized(void (*fn)(void *), void *arg)
+{
+	struct bcm_spi_priv *priv = g_bcm_gps;
+
+	if (!priv) {
+		fn(arg);
+		return;
+	}
+	mutex_lock(&priv->xfer_lock);
+	fn(arg);
+	mutex_unlock(&priv->xfer_lock);
+}
+
 static int bcm_spi_release(struct inode *inode, struct file *filp)
 {
 	struct bcm_spi_file *bf = filp->private_data;
