@@ -14,7 +14,7 @@
 #include "exynos9810-display-model.h"
 
 static int checks, fails;
-static int tot[2][4];
+static int tot[2][6];
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (fails < 30) { printf("FAIL: " __VA_ARGS__); printf("\n"); } } } while (0)
 
 static unsigned int rng = 12345;
@@ -33,6 +33,7 @@ static int chance(unsigned int pct, int enabled)
 enum { ON, OFF, FAILED };
 struct hw {
 	int domain, phy_iso, dsim, decon, panel_awake, lit, te, mmu;
+	int dma;			/* a fetch may be outstanding (R2-S1) */
 };
 struct dp {
 	struct hw h;
@@ -40,6 +41,7 @@ struct dp {
 	int hw_touched_off;		/* commits that touched DECON while off */
 	unsigned int active, programmed;	/* frame ids */
 	int ons, offs, unwinds, refused;
+	int bypass_with_dma, dma_refusals, suspend_aborts;
 };
 
 static void hw_on_ok(struct hw *h)
@@ -64,6 +66,13 @@ static int dp_domain_off(struct dp *p)
 {
 	struct hw *h = &p->h;
 
+	/* R2-S1: the bypass only with DECON stopped and the DMA idle */
+	if (!e9810_dp_dma_idle(h->decon, h->dma)) {
+		p->dma_refusals++;
+		return -1;		/* translation kept, domain on */
+	}
+	if (h->dma || h->decon)
+		p->bypass_with_dma++;
 	h->mmu = 0;
 	if (chance(3, p->inject)) {
 		h->mmu = 1;		/* still powered: restored */
@@ -109,7 +118,11 @@ static int dp_off(struct dp *p)
 		}
 		p->golden = 1;
 	}
-	h->decon = 0;
+	/* DECON stop may time out; an idle DECON may leave a channel busy (IDMA reset) */
+	h->decon = chance(3, p->inject);
+	h->dma = h->decon || (chance(3, p->inject) && chance(50, 1));
+	if (h->decon)
+		err = -1;		/* "DECON stop" error: FAILED */
 	h->lit = 0;
 	h->panel_awake = 0;
 	if (p->domain_level) {
@@ -153,6 +166,7 @@ static int dp_on(struct dp *p)
 		goto fail;
 	done |= E9810_DP_DECON;
 	h->decon = 1;
+	h->dma = 1;
 	if (chance(4, p->inject))
 		goto fail;
 	done |= E9810_DP_LIT;
@@ -173,8 +187,12 @@ fail:
 
 		if (!(u & b))
 			continue;
-		if (b == E9810_UNDO_DECON)
-			h->decon = 0;
+		if (b == E9810_UNDO_DECON) {
+			h->decon = chance(3, p->inject);	/* stop may time out */
+			h->dma = h->decon;
+			if (h->decon)
+				cleanup_ok = 0;		/* kernel: "cleanup FAILED at DECON stop" */
+		}
 		if (b == E9810_UNDO_PANEL)
 			h->panel_awake = h->lit = 0;
 		if (b == E9810_UNDO_DSIM)
@@ -230,7 +248,7 @@ static void run_display(int domain_level, unsigned int seed)
 	memset(&p, 0, sizeof(p));
 	rng = seed;
 	p.domain_level = domain_level;
-	p.h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1 };
+	p.h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1, 1 };
 	p.state = ON;
 	p.want_on = 1;
 	p.inject = 1;
@@ -242,13 +260,20 @@ static void run_display(int domain_level, unsigned int seed)
 			break;
 		case 1:
 			p.want_on = 1;
+			if (p.state == FAILED)
+				dp_off(&p);	/* dpu_power_set(): down first */
 			dp_on(&p);
 			break;
 		case 2:		/* system suspend / resume (dpu_power_suspend/resume) */
 			suspended_on = p.want_on;
 			s = dp_off(&p);
-			CHECK(s != 0 || p.state != ON || !p.domain_level || p.h.domain,
-			      "suspend: state ON but domain off");
+			if (s == -11) {
+				/* R2-S5: refused off -> the suspend is aborted, awake and lit */
+				CHECK(p.state == ON, "refused off but not ON");
+				p.suspend_aborts++;
+				break;
+			}
+			CHECK(p.state != ON, "R2-S5: system sleep with the screen lit");
 			if (suspended_on)
 				dp_on(&p);
 			break;
@@ -265,6 +290,7 @@ static void run_display(int domain_level, unsigned int seed)
 		if (p.state == OFF)
 			CHECK(hw_safe(&p), "state OFF with hardware up");
 		CHECK(!p.hw_touched_off, "a commit touched DECON while off");
+		CHECK(!p.bypass_with_dma, "R2-S1: SysMMU bypass with DMA outstanding");
 		CHECK(!(p.h.mmu && p.domain_level && !p.h.domain), "SysMMU on with the domain off");
 		CHECK(!(p.h.domain && p.domain_level && !p.h.mmu && p.state == ON),
 		      "translation off while scanning");
@@ -300,6 +326,8 @@ static void run_display(int domain_level, unsigned int seed)
 	tot[domain_level][1] += p.offs;
 	tot[domain_level][2] += p.unwinds;
 	tot[domain_level][3] += p.refused;
+	tot[domain_level][4] += p.dma_refusals;
+	tot[domain_level][5] += p.suspend_aborts;
 }
 
 /* ---- brightness worker --------------------------------------------------- */
@@ -457,9 +485,9 @@ int main(void)
 		run_touch(seed);
 	}
 	for (seed = 0; seed < 2; seed++)
-		printf("display model (%s level, 40 runs): %d screen on, %d screen off, %d unwinds, %d refused first offs\n",
+		printf("display model (%s level, 40 runs): %d screen on, %d screen off, %d unwinds, %d refused first offs, %d DMA-busy refusals, %d suspend aborts\n",
 		       seed ? "domain" : "panel", tot[seed][0], tot[seed][1], tot[seed][2],
-		       tot[seed][3]);
+		       tot[seed][3], tot[seed][4], tot[seed][5]);
 	printf("display-model-test: %d checks, %d failures\n", checks, fails);
 	return fails != 0;
 }
