@@ -33,12 +33,30 @@ Kernel (`crownlte-sensors-s2`):
 | 1eedd0a62 | `Documentation: crownlte sensor hub S2 after Sol R1` |
 | 21c5f192f `sensorhub: S2: setup-task authorisation, bound lhd, bounded TX writer (Sol R2)` | Sol R2 #2, #3, #4; patch-content measure/enforce mode |
 | ec01a6e65 `tools/testing: crownlte TX policy test: split ESC and ring capacity (Sol R2 #3)` | the R2 #3 case and an exhaustive split/ring test (30,752 cases) |
-| (this file, R2) | `Documentation: crownlte sensor hub S2 after Sol R2` |
+| 9ae4ec1a9 | `Documentation: crownlte sensor hub S2 after Sol R2` |
+| 7e2069004 `yama: read-only accessor for the ptrace scope` | `include/linux/yama.h` `yama_ptrace_scope()` |
+| 31ef1ee78 `sensorhub: S2: ptrace scope lock, exec-bound authorisation, tail compare (Sol R3)` | Sol R3 #1, #2, #3; `CONFIG_SECURITY_YAMA=y` |
+| e24064142 `tools/testing: crownlte TX policy test: patch-content compare (Sol R3 #3)` | 12 compare cases incl. the short tail |
+| (this file, R3) | `Documentation: crownlte sensor hub S2 after Sol R3` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
 the pinned lhd identity to the kernel (Sol R1 #3a)`; dc36070 `romram SHUB_S2: global pid 1
-authorises the setup task (Sol R2 #2)`.
+authorises the setup task (Sol R2 #2)`; 32396aa `romram SHUB_S2: Yama ptrace_scope 2 before
+Android starts (Sol R3 #1)`.
+
+### Owner decision and Sol R3
+
+Owner decision (2026-11-14): the hub follows the same rule as 4.9. Only the checksum-verified
+vendor lhd, launched by the trusted setup, may talk to the hub, through the transport checks and
+size limits (G10); command meanings stay unclassified. Sol R3 accepted that, the setup_task
+handoff and pid lifetime, and the bounded TX ring path, and returned:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 HIGH | Protection began only at lhd's first hub open; same-uid gpsd/gllogd could attach to a dumpable lhd before that, and the dumpability change raced with ptrace admission | Yama, system-wide from before Android: the real init writes `kernel.yama.ptrace_scope = 2` right before `clone()` creates the Android container (`init.c` `shub_lock_ptrace()`). Yama then decides every PTRACE_MODE_ATTACH access inside ptrace admission, for every lhd start and re-exec. `CONFIG_SECURITY_YAMA=y` (it was already in `CONFIG_LSM`). The driver refuses `setup_task`, every hub open and every hub I/O while the scope is < 2 (`s2_ptrace_locked()`), so a missing lock fails closed. The untraced check and non-dumpable stay as extra layers. Section 4, "ptrace model" |
+| 2 HIGH | Authorisation survived exec (same TGID) | Bound to the execution instance: the opener's `mm` is recorded and `mmgrab`'d (its address cannot be reused while held), and exec always replaces the `mm`. Opens and I/O require the same `mm`. Every I/O also re-checks that the executable is still the pinned inode on a read-only mount. A pinned re-exec is authorised again only after all nodes of the old execution are closed, under the full open checks |
+| 3 MEDIUM | Enforce mode rejected valid short tails (`k + 16 < n` even after the header was learned) | `bbd_blob_follow()` (`bbd_rpc_lh.c`): header discovery needs >= 16 data bytes; after that, any positive data length that stays inside the blob is compared. Used by `bbd_dlw_account()`. 12 host cases, including the 24-byte (16 + 8) tail; re-imposing the old minimum fails 2 of them |
 
 ### Sol R2 (review of 7bda7115e/1eedd0a62 + ramdisk 4d006cc) and how each finding is fixed
 
@@ -93,6 +111,9 @@ ROM-RAM PID1 (build-33):
   files the HAL reads (`version`, `predefine0..15`) and the calibration that 4.9's kernel read
   (`gyro_cal_data`, `baro_delta`).
 - It writes `gyro_cal_data` and `baro_delta` once into `<spi20.0>/efs_cal/`, then writes `seal`.
+- Right before it creates the Android container, the real init raises
+  `kernel.yama.ptrace_scope` to 2: from then on only CAP_SYS_PTRACE holders can attach to any
+  process (section 4, ptrace model).
 - The ROM stage runs in a CLONE_NEWPID child: pid 1 of its own namespace, not global pid 1. The
   real init (global pid 1, `init.c`) authorises that child's global pid once through
   `<spi20.0>/setup_task`. Only that task may then write the identity, the calibration and the
@@ -147,7 +168,7 @@ and no hub flash is ever written. The BCM47752 has no flash: ROM + RAM patch (de
 | M2 | Bounded resets. The kernel makes at most 3 hub resets per boot (LHD kill or RESET_REQ, from the debug timer, transfer timeouts or the 10 s patch timer), then leaves the hub down until reboot. The LHD killer holds a pid reference (no use-after-free). LDO37 allows at most 4 "on" per boot. lhd's own limit is 3 (pinned conf) | `bbd.c`, `acpm_mfd.c` | `bbd: reset request from sensor hub (n of 3, ...)`; `hub reset request refused: limit 3 reached` |
 | M3 | Calibrated from a read-only RAM copy of /efs. The HAL reads `/efs/FactoryApp/{version,predefine*}` from the read-only tmpfs. The kernel gets `gyro_cal_data` (25 B) and `baro_delta` (1 B) through `efs_cal/`: each slot accepts one write of the right size, nothing after `seal` or after the first hub init, and only root (0200) can write. `calibration_data` and `hw_offset` are absent on this phone (4.9 ran accel cal 0,0,0 too) | `crownlte_shub_s2.c`, rom-ram | `efs-ro: kernel cal gyro_cal_data: 25 bytes ok`; `efs_cal sealed (writer): 2 of 4` |
 
-| G9 | Trusted lhd only (Sol R1 #3a, R2 #2/#4). Setup: only global pid 1 may name the setup task (`setup_task`, write-once), and only that task may hand over the lhd identity (`trusted_lhd`) and the calibration (`efs_cal`). `/dev/ttyBCM`, `/dev/bbd_sensor`, `/dev/bbd_control` and `/dev/bbd_patch` open only if: the identity was handed over; the caller's euid is gps (1021, the vendor `init.gps.rc` user of lhd); `get_task_exe_file()` is exactly that inode (`s_dev` + `i_ino`) on a read-only superblock; the caller is a direct child of the setup task (Android init); no thread of it is traced; and no other process holds a hub node. On success it is made non-dumpable. ttyBCM has one opener. Every read/write on those nodes, and every store to `/sys/bbd/*`, re-checks that the caller is that thread group and untraced. **What it guarantees:** no other executable, uid, parent or process can open or use the hub nodes, including through inherited or passed FDs; the executable is the file whose sha256 the setup task checked (b31c1080...), and it cannot have changed since because its ext4 mount is read-only; a same-uid process cannot attach a tracer to lhd after authorisation (non-dumpable), and a traced lhd is refused. **What it does not:** a process with CAP_SYS_PTRACE (root) can still attach or inject, remount, or write kernel memory. Android init itself (the setup task) is trusted. ROM-RAM is permissive | `crownlte_shub_s2.c` `setup_task_store()`, `s2_writer_is_setup()`, `crownlte_shub_s2_trusted_open()`, `crownlte_shub_s2_trusted_io()`; `bbd.c` open/read/write/sysfs; `bcm_gps_spi.c` read/write; rom-ram `shub_authorize()` (init.c), `rr_shub_setup_ok()`, `rr_shub_trust()` | `setup task authorised by global pid 1: global pid N`; `shub setup task authorised by global pid 1: outer_pid=N errno=0` (init.c); `shub setup: this task is authorised`; `trusted lhd identity set by PID1`; `<node> open by pinned lhd pid P (...; child of the setup task, untraced, now non-dumpable): ok`; `... refused: <reason>`; `<node> I/O by pid P (...) refused: <reason>` |
+| G9 | Trusted lhd only (Sol R1 #3a, R2 #2/#4). Setup: only global pid 1 may name the setup task (`setup_task`, write-once), and only that task may hand over the lhd identity (`trusted_lhd`) and the calibration (`efs_cal`). `/dev/ttyBCM`, `/dev/bbd_sensor`, `/dev/bbd_control` and `/dev/bbd_patch` open only if: the identity was handed over; the caller's euid is gps (1021, the vendor `init.gps.rc` user of lhd); `get_task_exe_file()` is exactly that inode (`s_dev` + `i_ino`) on a read-only superblock; the caller is a direct child of the setup task (Android init); `kernel.yama.ptrace_scope` >= 2; no thread of it is traced; and no other process or earlier execution holds a hub node. On success the open is bound to this execution (its `mm`, held with `mmgrab`), and the process is made non-dumpable. ttyBCM has one opener. Every read/write on those nodes, and every store to `/sys/bbd/*`, re-checks: the caller is that thread group; it has the same `mm` (no exec since); its executable is still the pinned inode on a read-only mount; the scope is >= 2; and it is untraced. **What it guarantees:** no other executable, uid, parent, process or later execution can open or use the hub nodes, including through inherited, passed or exec-surviving FDs; the executable is the file whose sha256 the setup task checked (b31c1080...), and it cannot have changed since because its ext4 mount is read-only; no process without CAP_SYS_PTRACE can attach to lhd or read/write its memory at any point of its life (ptrace model below). **What it does not:** see "What remains" below | `crownlte_shub_s2.c` `setup_task_store()`, `s2_writer_is_setup()`, `crownlte_shub_s2_trusted_open()`, `crownlte_shub_s2_trusted_io()`; `bbd.c` open/read/write/sysfs; `bcm_gps_spi.c` read/write; rom-ram `shub_authorize()` (init.c), `rr_shub_setup_ok()`, `rr_shub_trust()` | `setup task authorised by global pid 1: global pid N`; `shub setup task authorised by global pid 1: outer_pid=N errno=0` (init.c); `shub setup: this task is authorised`; `trusted lhd identity set by PID1`; `<node> open by pinned lhd pid P (...; child of the setup task, untraced, now non-dumpable): ok`; `... refused: <reason>`; `<node> I/O by pid P (...) refused: <reason>` |
 | G10 | ttyBCM TX policy (Sol R1 #3b). lhd's byte stream is reassembled into transport frames, and only accepted frames reach the TX ring. A frame is accepted if it is well formed (escapes, size, CRC, only the 10 known flag bits). Every RPC id must be in the 4.9 host->chip codec set: 0..31 `IRpcA..IRpcL`, 32 `IRpcSensorRequest`. 33 (`IRpcSensorResponse`, chip->host) and ids >= 34 are refused. Every `IRpcSensorRequest` must be an SSP packet the kernel itself queued on `/dev/bbd_sensor`, alone or as a size-prefixed run, each used once, so M1's exclusions also hold on this path. An internal packet must be <= 16 bytes, or inside the patch download window (`BBD:PassThru=1`..`=0`, after lhd opened `/dev/bbd_patch` in it, <= 851,283 bytes in all). Outside frames only autobaud bytes (0x80) pass. Anything else is dropped and the `write()` fails with -EPERM. Host test `tools/testing/crownlte/shub-tlf-test.sh`: 17 cases PASS, including the 4.9 ROM GetVersion frame forwarded byte for byte, which validates the CRC/flag parsing against real chip traffic | `bbd_rpc_lh.c` `bbd_tl_filter_tx()`; `bbd.c` relay ring, download window | `ttyBCM TX refused: <reason> (<value>)` (ratelimited); `patch download window open/closed (...): N internal data packets, B bytes; M matched the pinned blob ...`; `ttyBCM TX policy: F frames forwarded, R items refused, A autobaud bytes` |
 | R1-1 | `LHD:STOP` reset info is bounded and always terminated (writer, `makeResetInfoString()`, both sysfs readers, the debug print), serialised by `ssp_reset_info_lock` | `ssp_bbd.c`, `ssp_sysfs.c`, `ssp_debug.c` | `LHD:STOP info truncated to N bytes` |
 | R1-2 | One `xfer_lock` around every SSI transaction; open and close quiesce HOST_REQ and the worker; the IRQ is enabled only after a complete open | `bcm_gps_spi.c` | (lockdep: `bcm_spi_sync()` asserts the lock) |
@@ -179,15 +200,60 @@ Residual risks:
   - `IRpcSensorRequest` carries the queued `{size, SSP packet}` bytes, or a run of them;
   - runtime internal packets are <= 16 bytes;
   - lhd uses no RPC id above 32.
-- The setup task (Android init after the exec) is trusted to start the right lhd. A process
-  with CAP_SYS_PTRACE can still attach to lhd. The owner policy question on the unclassified RPC
-  ids 0..31, the internal commands <= 16 bytes and the download window (Sol R2 BLOCKER) is open.
+- The setup task (Android init after the exec) is trusted to start the right lhd. Owner decision
+  (2026-11-14): command meanings stay unclassified, as on 4.9; only the pinned lhd launched by
+  the trusted setup talks to the hub, through G10's transport checks and size limits.
+
+### ptrace model (Sol R3 #1)
+
+On 4.9 SELinux is enforcing, and the policy keeps gpsd, gllogd and other same-uid domains away from
+lhd. ROM-RAM runs permissive, so 6.12 needs another barrier, active before lhd's first instruction:
+- `CONFIG_SECURITY_YAMA=y` (Yama was already listed in `CONFIG_LSM`, but was not built). Default
+  scope 1 (relational).
+- The real init (global pid 1) writes `2` to `/proc/sys/kernel/yama/ptrace_scope`
+  (`shub_lock_ptrace()`) right before `clone()` creates the container that becomes Android. At
+  that point no Android process has run, so every lhd start and re-exec begins under scope 2.
+- Scope 2: every access in PTRACE_MODE_ATTACH needs CAP_SYS_PTRACE (in the target's user
+  namespace). Yama decides this inside ptrace admission itself (`ptrace_attach()` under
+  `cred_guard_mutex`), so there is no window. The covered accesses:
+  - `PTRACE_ATTACH`/`SEIZE`;
+  - `/proc/<pid>/mem` (`proc_mem_open()`), `process_vm_readv`/`writev` (`mm_access()`);
+  - `pidfd_getfd`.
+
+  `PTRACE_TRACEME` needs a parent with CAP_SYS_PTRACE.
+- The driver re-checks the scope at `setup_task`, on every open and on every I/O. If root lowers
+  it, the hub stops.
+
+**What remains:**
+- A process with CAP_SYS_PTRACE can still attach or write lhd's memory: root (adbd with
+  ADB_ROOT=1, Android init, root shells).
+- So can a root process that first lowers the scope and raises it again between two hub I/Os.
+- So can anything with CAP_SYS_ADMIN/kernel write access (modules, `/dev/mem` if present,
+  remounting vendor).
+
+All of this is the root boundary, the same as on 4.9 with root. Scope 3 (no attach at all, not
+reversible) would also stop root ptrace. It is not used: it would make every debugger and crash
+dumper unusable until reboot, and root has other ways in anyway.
+
+**Effects of scope 2 during a trial:**
+- Android's `crash_dump` attaches to the crashing process with PTRACE_SEIZE.
+  - For root crashers it is root and keeps working.
+  - For crashers that are not root (apps, system_server, HALs) the attach is refused: no tombstone
+    and no backtrace in logcat. The process still dies as before, and the abort message stays in
+    logcat.
+- `strace`, `gdb` and `simpleperf --app` as a non-root user stop working.
+- `adb root` shells (CAP_SYS_PTRACE) are not affected.
 
 ### Enabling patch-content enforcement
 
-`bbd_dlw_account()` (`bbd.c`) checks every internal data packet in the download window (> 16 bytes):
-- it looks for a header length k (0..31, fixed after the first match) such that `payload[k..]`
-  equals the decoded pinned blob (416,468 bytes) at the next offset;
+### Enabling patch-content enforcement
+
+`bbd_dlw_account()` (`bbd.c`) checks every internal data packet in the download window (> 16 bytes)
+with `bbd_blob_follow()` (`bbd_rpc_lh.c`, host-tested):
+- it looks for a header length k (0..31) such that `payload[k..]` equals the decoded pinned blob
+  (416,468 bytes) at the next offset. The first match needs >= 16 data bytes, and k is then fixed;
+- after that, any positive data length that stays inside the blob counts, so a short last packet
+  matches;
 - it then advances the offset.
 
 Measure-only (default, r2 DTB): mismatches are only counted. Enforce (DT
@@ -217,22 +283,23 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (R2: ec01a6e65 = code 21c5f192f, `/mnt/ssd/shub/out`) | 8b6f235a14c648d1aacb3a40ff02e690acf1770d65dc9af8b8eb2f9854b399b8 |
-| config (`crownlte-shub-s2.config` = `out/.config`) | 48b9b1e63ae445440ec471a77fca35a041882b36ed15b529541d69d23bdcf5ff |
+| Image (R3: e24064142 = code 31ef1ee78, `/mnt/ssd/shub/out`) | f3b1ec321589ddfd7ca7b1c9a458db92c718538668814a71b287361b468762fd |
+| config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
-| ramdisk `rom-ram/build-35/diagnostic-initramfs.cpio.gz` (dc36070) | 210c32736137267010bad6bd3426bdc7341f58e16d3c335612e17d91387c0055 |
-| build-35 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959) | a6b3baa480b18331ea72270d71c3673fb595708f10cd0ee94f40ea3d6f51deda |
-| `rom-ram/pack-romram-shub-s2-r2/recovery.img` | 7dad31ebddf1d77513f16560b91e4455db6d24e72bc1400046a32e36fe0b9885 |
-| `pack-romram-shub-s2-r2/manifest.json` | dcb1177e52511928d2cbf23cbdfd29880d59493e75f469759176e6a6f3eaafaa |
+| ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
+| build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
+| loader (shim bbea959) | 5e0849defc116f4802aa50e1db37d8f8e767f2661d8a743a13023b00cadff021 |
+| `rom-ram/pack-romram-shub-s2-r3/recovery.img` | 0d726884634bd9e926537d7001b09c4b0add89c1a0df8ac9b119d0a0e16e80a0 |
+| `pack-romram-shub-s2-r3/manifest.json` | 5a8493ab5246afd952c7aa6cce323fb366606bc68ca25255ced5907f70a8ff0c |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
-864823d3...) and `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
-its setup writes always failed, Sol R2 #2).
+864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
+its setup writes always failed, Sol R2 #2) and `pack-romram-shub-s2-r2` (recovery 7dad31eb...,
+ramdisk build-35 210c3273...; no ptrace lock, Sol R3).
 
-Pack: `/mnt/ssd/shub/pack-s2-r2.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
-`RAMDISK=rom-ram/build-35/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
-`rom-ram/build-35/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
+Pack: `/mnt/ssd/shub/pack-s2-r3.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+`RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
+`rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
 plus 19 FactoryApp files taken from `EFS.img` 20261105-215828 (add9ce72...), which was mounted
 read-only and then deleted. **The ramdisk and recovery.img contain device data (MACs, sensor
@@ -244,8 +311,8 @@ clean for every new or changed object (`drivers/sensorhub/brcm/**`, `drivers/gps
 rebuilds byte for byte (8dd5a0de), and the decompiled S1 -> S2 diff is only the nodes named in
 the DTS commit. The ramdisk host test passes (manifest positive/negative, efs-ro 21 files
 positive, wrong-sha negative). `tools/testing/crownlte/shub-tlf-test.sh` (TX policy): all PASS
-(17 frame cases, 9 R2 #3 ring checks, 30,752 exhaustive split/ring cases). The patch-content
-compare in `bbd.c` has no host test; it is off by default.
+(17 frame cases, 9 R2 #3 ring checks, 30,752 exhaustive split/ring cases, 12 patch-content
+compare cases).
 
 ## 6. Expected PASS
 
@@ -273,6 +340,7 @@ crownlte-romram: efs-ro: 21 files, sha ok
 crownlte-romram: efs-ro: kernel cal fed 2 of 2, import sealed (errno=0)
 [SSP] shub s2: efs_cal sealed (writer): 2 of 4 calibration files imported, no further imports
 [SSPBBD] bbd: patch download content check: measure-only (DT samsung,shub-patch-enforce absent)
+<init.c> shub ptrace lock: kernel.yama.ptrace_scope := 2 errno=0, reads 2 (needs >= 2 before Android starts)
 <init.c> shub setup task authorised by global pid 1: outer_pid=<N> errno=0
 [SSP] shub s2: setup task authorised by global pid 1: global pid <N> (start ... ns)
 crownlte-romram: shub setup: this task is authorised by global pid 1
@@ -369,6 +437,10 @@ are not enforced (ROM-RAM is permissive).
 | `instruction 0x.. refused (S2 allowlist)` | the HAL sent a non-library command to `/dev/ssp_sensorhub` | that context feature is off; note the value for review |
 | `efs-ro: kernel cal: ... missing` / `REFUSED` | hub driver absent or the slot was rejected | uncalibrated (gyro/mag/baro offsets 0) |
 | `shub setup authorisation: ... absent after 10 s` (init.c), or `shub setup: not authorised by global pid 1 after 10 s` | the hub driver's node was missing when the real init tried, or the write failed | nothing handed over, fail closed: sensors off, uncalibrated |
+| `shub ptrace lock: ... errno!=0` or `reads 1`, then `setup_task: refused: kernel.yama.ptrace_scope is 1, needs >= 2` | Yama missing or the write failed | setup not authorised, so nothing is handed over: fail closed, sensors off |
+| `<node> open ... refused: kernel.yama.ptrace_scope < 2` / `<node> I/O ... refused: kernel.yama.ptrace_scope < 2` | someone (root) lowered the scope after boot | hub stops until the scope is 2 again |
+| `<node> I/O by pid P (...) refused: caller exec'd since the hub nodes were opened` / `... executable is not the pinned lhd` | an FD survived exec into another (or the same) executable | refused; the new execution is authorised only after all old nodes are closed |
+| `<node> open ... refused: an earlier execution of this process holds the hub nodes (exec since)` | lhd re-exec'd while FDs of the old execution are still open | refused until those are closed |
 | `setup_task: write by pid N (...) refused: only global pid 1` / `<file>: write by pid N refused: not the setup task authorised by global pid 1` | a process other than the real init / the setup task tried | refused (expected only for intruders) |
 | `<node> open ... refused: no trusted lhd identity from the setup task` (and no `shub trust:` line, or one with errno) | G9 handover missing (setup not authorised, ramdisk without SHUB_S2) | fail closed: lhd cannot open the hub, sensors off |
 | `<node> open ... refused: not started by the trusted setup task (Android init)` | lhd started by something other than Android init (e.g. a shell) | refused |
@@ -434,8 +506,12 @@ sensors.
 - R10: Sol R1 reviewed 14abe88b0 (CHANGES: 4 findings). Sol R2 confirmed R1 #1, #2 and #4 and
   raised #2-#4 (fixed in R2) plus the owner-policy BLOCKER (open). R2 is not re-reviewed and has
   not run on hardware.
-- R11: the non-dumpable flag on lhd also stops same-uid debugging tools (debuggerd tombstones for
-  lhd need root). Intended.
+- R11: Yama scope 2 (system-wide, from before Android) stops tombstones and backtraces for
+  crashing non-root processes, and non-root debugging (section 4, ptrace model). Diagnosing a crash
+  in this trial needs an `adb root` shell. The non-dumpable flag on lhd also stops same-uid tools.
+  Intended.
+- R13: Sol R3 is not re-reviewed (R1/R2 fixes were confirmed by R2/R3), and nothing has run on
+  hardware.
 - R12: if Android init restarts lhd while the old process still holds a hub node, the new one is
   refused until the old one has exited (`another process holds the hub nodes`). Bounded by lhd's
   restarts.
