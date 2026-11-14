@@ -489,3 +489,17 @@ busy channel, the DMA-idle gate, and system suspends aborted by a refused first 
 invariants: never a SysMMU bypass with a fetch outstanding, and never asleep with the screen lit.
 Result: 2,407,828 checks, 0 failures; 40 runs per level with 1,638 DMA-busy refusals and 38 aborted
 suspends. `e9810-sleep-test.sh`: 125/0. `panel-brt-test.sh`: 198/0.
+
+**r2 build and artifacts (packed at `26d30a457`):**
+- Full Image builds with 0 warnings outside vendor `bcmdhd_101_16`; W=1 is clean on all touched
+  objects.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep2/ko-r2`) | `7e5358292dc52632722ec84467529422a826e6e47156b5a62c0c2dae03f8bf96` |
+| config, DTBs | unchanged |
+| gekko `rom-ram/pack-romram-sleep2-r2/recovery.img` | `31ac5a7c941206b7a4cd36b675f0f832ac89569c9e9892e66e6837d3ca0fff41` |
+| `manifest.json` | `9db1f1777227cb8dbf1ba4d524acfb616f1e0d8a7f47f08c44e3715d43c62521` |
+
+Copy with `SHA256SUMS` and `PROVENANCE.txt`: `C:\Users\Patrick\tools\trial-romram-20261104\sleep2-r2\`.
+The r1 `recovery.img` was deleted after r2 verified.
