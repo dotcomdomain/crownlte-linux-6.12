@@ -1,0 +1,41 @@
+# crownlte audio stages A4a + A5 (A4b) + A5b (Documentation/crownlte/
+# audio-a4.md, audio-a5.md, audio-a5b.md). Apply on top of crownlte-int9
+# (= crownlte-int8.config, which already has the A2/A3 fragment), then
+# olddefconfig. Written for integration-10 from the delta
+# crownlte-audio-a5b.config minus crownlte-audio-a3.config (the audio
+# branches carried only full configs); olddefconfig adds the selected rest
+# (SND_PCM, SND_JACK, SND_SOC_MADERA, FW_CS_DSP, REGMAP_I2C, ...).
+
+# A4a codec headset tone (built; its DT node stays disabled in int10)
+CONFIG_EXYNOS9810_AUDIO_A4A=y
+
+# A5: ALSA/ASoC, the ABOX ASoC driver and the Star-Madera card
+CONFIG_SOUND=y
+CONFIG_SND=y
+CONFIG_SND_SOC=y
+CONFIG_SND_SOC_SAMSUNG=y
+CONFIG_SND_SOC_SAMSUNG_CROWNLTE_A5=y
+CONFIG_SND_SOC_CS47L92=y
+CONFIG_SND_COMPRESS_OFFLOAD=y
+CONFIG_SND_SOC_COMPRESS=y
+CONFIG_SND_PROC_FS=y
+CONFIG_SND_VERBOSE_PROCFS=y
+CONFIG_SND_SUPPORT_OLD_API=y
+CONFIG_SND_CTL_FAST_LOOKUP=y
+CONFIG_SND_HDA_PREALLOC_SIZE=64
+# A5b: MICVDD (madera micsupp) and the extcon-madera accessory detection
+CONFIG_REGULATOR_ARIZONA_MICSUPP=y
+CONFIG_EXTCON=y
+CONFIG_EXTCON_MADERA=y
+CONFIG_EXTCON_MADERA_INPUT_EVENT=y
+CONFIG_SND_JACK_INPUT_DEV=y
+
+# as crownlte-audio-a5b.config: no generic ALSA driver menus
+# CONFIG_SND_DRIVERS is not set
+# CONFIG_SND_PCI is not set
+# CONFIG_SND_SPI is not set
+
+# amps stay unbound (A6): no MAX98512 driver; no userspace bus access
+# CONFIG_EXYNOS9810_AUDIO_A1 is not set
+# CONFIG_I2C_CHARDEV is not set
+# CONFIG_SPI_SPIDEV is not set
