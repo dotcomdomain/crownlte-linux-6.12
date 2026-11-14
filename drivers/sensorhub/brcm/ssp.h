@@ -923,7 +923,18 @@ struct ssp_data {
 	const char *vdd_mcu_1p8_name;
 
 	struct gpio_desc *ap_sleep;	/* gpa0-5, output, 4.9 init 1 */
-	int irq_shub_int;		/* < 0: no SHUB_INT IRQ (S2) */
+	int irq_shub_int;		/* < 0: no SHUB_INT IRQ */
+	struct gpio_desc *shub_int;	/* S3: gpa4-0, 4.9 ssp-shub-int */
+	/*
+	 * S3: bSspShutdown and the SHUB_INT enable state change together
+	 * (leaf lock; ssp_enable() callers hold comm_mutex or
+	 * ssp_enable_mutex or nothing, never a spinlock)
+	 */
+	struct mutex ssp_state_lock;
+	bool shub_int_on;
+	/* S3: the SHUB_INT handler vs the VDIS timestamp parser (irq-safe) */
+	spinlock_t ts_lock;
+	unsigned long ts_bad_index;	/* VDIS timestamp indexes out of range */
 	bool intendedMcuReset;
 	char registerValue[5];
 	u8 dhrAccelScaleRange;
@@ -1169,7 +1180,8 @@ void bbd_send_packet_work_func(struct work_struct *work);
 #endif	/* SSP_BBD_USE_SEND_WORK  */
 #ifdef CONFIG_SSP_MOTOR_CALLBACK
 void ssp_motor_work_func(struct work_struct *work);
-int get_current_motor_state(void);
+void ssp_motor_register(struct ssp_data *data);
+void ssp_motor_unregister(struct ssp_data *data);
 #endif
 int set_time(struct ssp_data *data);
 int get_time(struct ssp_data *data);
@@ -1177,6 +1189,8 @@ int get_time(struct ssp_data *data);
 u64 get_current_timestamp(void);
 void ssp_reset_batching_resources(struct ssp_data *data);
 irqreturn_t ssp_shub_int_handler(int irq, void *device);
+void ssp_shub_int_release(struct ssp_data *data);
+void ssp_ts_stacked_reset(struct ssp_data *data);
 #endif
 
 //#if defined (CONFIG_SENSORS_SSP_VLTE)

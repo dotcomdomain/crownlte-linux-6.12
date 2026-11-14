@@ -99,19 +99,36 @@ static void get_timestamp(struct ssp_data *data, char *pchRcvDataFrame,
 		memcpy(&ts_index, pchRcvDataFrame + *iDataIdx, 4);
 		memcpy(&ts_flag, pchRcvDataFrame + *iDataIdx + 4, 4);
 
+		/*
+		 * S3: the index comes from the hub; 4.9 used it unchecked (an
+		 * out-of-range one read past ts_index_buffer and never ended
+		 * the fill loop below). Out of range: hub time, as a bad flag.
+		 */
+		if (ts_flag == VDIS_TIMESTAMP_FORMAT &&
+		    ts_index >= SIZE_TIMESTAMP_BUFFER) {
+			data->ts_bad_index++;
+			pr_err_ratelimited("[SSP_TIME] VDIS ts_index %u out of range (%lu so far): hub time used\n",
+					   ts_index, data->ts_bad_index);
+			ts_flag = 0;
+			goto normal_parse;
+		}
 		if (ts_flag == VDIS_TIMESTAMP_FORMAT) {
 			u64 prev_index = get_prev_index(ts_index);
+			unsigned long flags;
 
+			/* S3: vs the SHUB_INT handler filling the buffer */
+			spin_lock_irqsave(&data->ts_lock, flags);
 			if (data->ts_index_buffer[ts_index] < data->ts_index_buffer[prev_index]) {
 				int i = 0;
-				ssp_debug_time("[SSP_DEBUG_TIME] ts_index: %u prev_index: %llu stacked_cnt: %d", 
+				ssp_debug_time("[SSP_DEBUG_TIME] ts_index: %u prev_index: %llu stacked_cnt: %d",
 						ts_index, prev_index, data->ts_stacked_cnt);
 				for (i = data->ts_stacked_cnt; i != ts_index; i = get_next_index(i)) {
-					data->ts_index_buffer[get_next_index(i)] = data->ts_index_buffer[i] 
+					data->ts_index_buffer[get_next_index(i)] = data->ts_index_buffer[i]
 						+ data->adDelayBuf[GYROSCOPE_SENSOR];
 				}
 			}
 			time_delta_ns = data->ts_index_buffer[ts_index];
+			spin_unlock_irqrestore(&data->ts_lock, flags);
 		} else {
 			pr_err("[SSP_TIME] ts_flag(%x), error\n", ts_flag);
 			goto normal_parse;

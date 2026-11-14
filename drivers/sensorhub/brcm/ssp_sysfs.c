@@ -42,12 +42,12 @@ static s32 SettingVDIS_Support(struct ssp_data *data, int64_t *dNewDelay)
 	if ((NewDelay == CAMERA_GYROSCOPE_SYNC || NewDelay == CAMERA_GYROSCOPE_VDIS_SYNC)
 		&& !data->IsVDIS_Enabled) {
 		data->IsVDIS_Enabled = true;
-		data->ts_stacked_cnt = 0;
+		ssp_ts_stacked_reset(data);	/* S3: under ts_lock */
 		send_vdis_flag(data, data->IsVDIS_Enabled);
 	} else if (!(NewDelay == CAMERA_GYROSCOPE_SYNC || NewDelay == CAMERA_GYROSCOPE_VDIS_SYNC)
 		&& data->IsVDIS_Enabled) {
 		data->IsVDIS_Enabled = false;
-		data->ts_stacked_cnt = 0;
+		ssp_ts_stacked_reset(data);	/* S3: under ts_lock */
 		send_vdis_flag(data, data->IsVDIS_Enabled);
 	}
 	if (NewDelay == CAMERA_GYROSCOPE_SYNC) {
@@ -579,56 +579,47 @@ static ssize_t sensor_dump_store(struct device *dev,
 	return (ret == SUCCESS) ? size : ret;
 }
 
-static ssize_t show_thermistor_channel0(struct device *dev,
-	struct device_attribute *attr, char *buf)
+/*
+ * S3: the two hub thermistor temperatures (4.9 show_thermistor_channel0/1):
+ * a hub READ (2 bytes raw ADC), converted with the DT tables, degC. The
+ * request is checked (4.9 dereferenced an unchecked allocation and converted
+ * a failed read); a failed read returns -EIO instead of an empty file.
+ */
+static ssize_t show_thermistor_channel(struct ssp_data *data, int ch,
+				       char *buf)
 {
-	struct ssp_data *data = dev_get_drvdata(dev);
 	struct ssp_msg *msg = kzalloc(sizeof(*msg), GFP_KERNEL);
 	short buffer = 0;
-	int iRet = 0;
+	int iRet;
 
-	msg->cmd = MSG2SSP_AP_THERMISTOR_CHANNEL_0;
+	if (!msg)
+		return -ENOMEM;
+	msg->cmd = ch ? MSG2SSP_AP_THERMISTOR_CHANNEL_1 :
+			MSG2SSP_AP_THERMISTOR_CHANNEL_0;
 	msg->length = sizeof(buffer);
 	msg->options = AP2HUB_READ;
 	msg->buffer = (char *)&buffer;
 
 	iRet = ssp_spi_sync(data, msg, 1000);
-	buffer = thermistor_rawToTemperature(data, 0, buffer);
-
 	if (iRet != SUCCESS) {
-		pr_err("[SSP]: %s - fail %d\n", __func__, iRet);
-		return 0;
-	} else {
-		pr_err("[SSP]: %s -- %d\n", __func__, (int)buffer / 10);
-
-		return sprintf(buf, "%d\n", (int)buffer / 10);
+		pr_err("[SSP]: %s %d - fail %d\n", __func__, ch, iRet);
+		return -EIO;
 	}
+	buffer = thermistor_rawToTemperature(data, ch, buffer);
+	pr_info("[SSP]: %s %d -- %d\n", __func__, ch, (int)buffer / 10);
+	return sprintf(buf, "%d\n", (int)buffer / 10);
+}
+
+static ssize_t show_thermistor_channel0(struct device *dev,
+	struct device_attribute *attr, char *buf)
+{
+	return show_thermistor_channel(dev_get_drvdata(dev), 0, buf);
 }
 
 static ssize_t show_thermistor_channel1(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
-	struct ssp_data *data = dev_get_drvdata(dev);
-	struct ssp_msg *msg = kzalloc(sizeof(*msg), GFP_KERNEL);
-	short buffer = 0;
-	int iRet = 0;
-
-	msg->cmd = MSG2SSP_AP_THERMISTOR_CHANNEL_1;
-	msg->length = sizeof(buffer);
-	msg->options = AP2HUB_READ;
-	msg->buffer = (char *)&buffer;
-
-	iRet = ssp_spi_sync(data, msg, 1000);
-	buffer = thermistor_rawToTemperature(data, 1, buffer);
-
-	if (iRet != SUCCESS) {
-		pr_err("[SSP]: %s - fail %d\n", __func__, iRet);
-		return 0;
-	} else {
-		pr_err("[SSP]: %s -- %d\n", __func__, (int)buffer / 10);
-
-		return sprintf(buf, "%d\n", (int)buffer / 10);
-	}
+	return show_thermistor_channel(dev_get_drvdata(dev), 1, buf);
 }
 
 #if defined(CONFIG_SSP_REGISTER_RW)
@@ -846,8 +837,9 @@ static DEVICE_ATTR(bcm_minidump, 0440, bcm_minidump_show, NULL);
 static DEVICE_ATTR(reset_info, 0440, reset_info_show, NULL);
 static DEVICE_ATTR(sensor_state, 0444, show_sensor_state, NULL);
 
-static DEVICE_ATTR(thermistor_channel_0, 0444, show_thermistor_channel0, NULL);
-static DEVICE_ATTR(thermistor_channel_1, 0444, show_thermistor_channel1, NULL);
+/* S3: 0440 (4.9 0444): each read is a hub transaction; rc chowns system:radio */
+static DEVICE_ATTR(thermistor_channel_0, 0440, show_thermistor_channel0, NULL);
+static DEVICE_ATTR(thermistor_channel_1, 0440, show_thermistor_channel1, NULL);
 
 static struct device_attribute *mcu_attrs[] = {
 	&dev_attr_enable,

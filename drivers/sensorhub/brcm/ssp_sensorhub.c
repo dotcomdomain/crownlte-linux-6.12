@@ -630,6 +630,8 @@ int ssp_sensorhub_initialize(struct ssp_data *ssp_data)
 
 	/* allocate memory for sensorhub data */
 	hub_data = kzalloc(sizeof(*hub_data), GFP_KERNEL);
+	if (!hub_data)
+		return -ENOMEM;	/* S3: 4.9 dereferenced it unchecked */
 	hub_data->ssp_data = ssp_data;
 	ssp_data->hub_data = hub_data;
 
@@ -711,6 +713,7 @@ err_input_allocate_device_sensorhub:
 	complete_all(&hub_data->big_read_done);
 	complete_all(&hub_data->read_done);
 	wake_lock_destroy(&hub_data->sensorhub_wake_lock);
+	ssp_data->hub_data = NULL;	/* S3: no dangling pointer */
 	kfree(hub_data);
 
 	return ret;

@@ -1083,18 +1083,25 @@ void set_gyro_cal_lib_enable(struct ssp_data *data, bool bEnable)
 int send_motor_state(struct ssp_data *data)
 {
 	int iRet = 0;
+	int state = READ_ONCE(data->motor_state);	/* S3: set by setSensorCallback() */
 	struct ssp_msg *msg;
 
 	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;		/* S3: 4.9 did not check */
 
 	msg->cmd = MSG2SSP_AP_MCU_SET_MOTOR_STATUS;
 	msg->length = 1;
 	msg->options = AP2HUB_WRITE;
 	msg->buffer = kzalloc(1, GFP_KERNEL);
+	if (!msg->buffer) {
+		kfree(msg);
+		return -ENOMEM;
+	}
 	msg->free_buffer = 1;
 
 	/*if 1: start, 0: stop*/
-	msg->buffer[0] = data->motor_state;
+	msg->buffer[0] = state;
 
 	iRet = ssp_spi_async(data, msg);
 	if (iRet != SUCCESS) {
@@ -1102,8 +1109,8 @@ int send_motor_state(struct ssp_data *data)
 				__func__, iRet);
 		return iRet;
 	}
-	pr_info("[SSP] %s - En : %u\n", __func__, data->motor_state);
-	return data->motor_state;
+	pr_info("[SSP] %s - En : %u\n", __func__, state);
+	return state;
 }
 #endif
 u8 get_accel_range(struct ssp_data *data)
