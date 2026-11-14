@@ -35,7 +35,7 @@ enum e9810_veto {
 	E9810_VETO_USB_HOST,	/* VBUS from a USB host (BC1.2 SDP/CDP): 4.9 never slept */
 	E9810_VETO_USB_UNKNOWN,	/* BC status unreadable or no MUIC: treated as a host */
 	E9810_VETO_UFS,		/* UFS host unbound, or bound without the link-off opt-in */
-	E9810_VETO_DPU,		/* DECON-F present without the deep stop opt-in */
+	E9810_VETO_DPU,		/* display scanning out and not provably off/restorable (Sol R1-S2/S3) */
 	E9810_VETO_TMU,		/* no TMU AP_SUSPEND IPC configured */
 	E9810_VETO_EINT,	/* the pinctrl EINT wake mask (PMU 0x60c) is not armed */
 	E9810_VETO_FAULT,	/* a latched fault (enum e9810_fault) ended deep sleep */
@@ -103,11 +103,48 @@ struct e9810_policy {
 struct e9810_inputs {
 	int bc_status;		/* MAX77705 BC_STATUS byte, or -errno (-ENODEV: no MUIC) */
 	int ufs_ok;		/* 1 deep-safe UFS (bound + opt-in) or no UFS in the DT, 0 not */
-	int dpu_ok;		/* 1 stop opt-in or no DPU, 0 DPU without opt-in */
+	int dpu_ok;		/* e9810_display_arbiter_ok() */
 	int tmu_ok;		/* 1 AP_SUSPEND IPC configured, 0 not */
 	int eint_armed;		/* 1 pinctrl armed PMU 0x60c, 0 not */
 	int user_allowed;	/* sysfs deep_allowed */
 };
+
+/*
+ * Display gate (Sol R1-S2/S3). The hardware is read directly: the DPU power
+ * domain (PMU DPU_STATUS 0x4024, 0xf = on) and, only while it is on, DECON-F
+ * GLOBAL_CONTROL: DECON_EN_F (bit 0) or RUN_STATUS (bit 4) = scanning out
+ * (SBoot leaves adopt-mode scanout running whether a driver is bound or not;
+ * 4.9 decon_reg_stop leaves DECON_EN set with EN_F and RUN_STATUS clear).
+ */
+#define E9810_DECON_EN_F	0x01
+#define E9810_DECON_RUN_STATUS	0x10
+
+static inline int e9810_decon_scanning(unsigned int gc)
+{
+	return !!(gc & (E9810_DECON_EN_F | E9810_DECON_RUN_STATUS));
+}
+
+/*
+ * Before anything is suspended: deep only if nothing scans out (domain off,
+ * or DECON stopped), or, with the scanout running, only in the display
+ * retention trial (DT samsung,deep-display-retention-trial) with a BOUND
+ * DPU driver that has the stop opt-in and no fault (@drv_capable == 1).
+ * A daily DT has no trial property: a running display always means s2idle
+ * until the display off/on path exists (sleep-1.md 6.3).
+ */
+static inline int e9810_display_arbiter_ok(int domain_on, int scanning,
+					   int drv_capable, int trial)
+{
+	if (!domain_on || !scanning)
+		return 1;
+	return drv_capable == 1 && trial;
+}
+
+/* After the device suspend, again in syscore: the hardware must prove it. */
+static inline int e9810_display_late_ok(int domain_on, int scanning)
+{
+	return !domain_on || !scanning;
+}
 
 /* MAX77705 BC_STATUS: VBUSDet bit 7, ChgTyp bits 1:0 (1 SDP, 2 CDP, 3 DCP) */
 #define E9810_BC_VBUSDET	0x80

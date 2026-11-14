@@ -281,8 +281,13 @@ struct dpu_dev {
 	bool deep_was_running;
 	bool deep_fault;			/* a stop/restart failed (latched) */
 	u32 deep_trig, deep_gc;
-	u32 deep_snap[6];
-	u32 deep_dsim[4];
+	/* registers recorded at the deep stop, compared at resume (Sol R1-S3) */
+#define DPU_DEEP_NSNAP	48
+	unsigned int deep_n;
+	void __iomem *deep_addr[DPU_DEEP_NSNAP];
+	u32 deep_val[DPU_DEEP_NSNAP], deep_mask[DPU_DEEP_NSNAP];
+	u16 deep_off[DPU_DEEP_NSNAP];
+	char deep_blk[DPU_DEEP_NSNAP];
 	u32 dsim_ntx, dsim_nrx, dsim_nerr, dsim_nnote;
 	u32 dsim_max_tx_us, dsim_max_rx_us;
 	/* IRQ-latency sentinel: longest TE interrupt interval in a window */

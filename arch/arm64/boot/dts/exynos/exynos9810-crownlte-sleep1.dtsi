@@ -86,8 +86,9 @@
 		compatible = "samsung,exynos9810-sleep";
 		reg = <0x0 0x14070000 0x1000>,
 		      <0x0 0x14050000 0x1000>,
-		      <0x0 0x10101000 0x1000>;
-		reg-names = "intr-gen", "gpio-alive", "gicd";
+		      <0x0 0x10101000 0x1000>,
+		      <0x0 0x16030000 0x1000>;
+		reg-names = "intr-gen", "gpio-alive", "gicd", "decon";
 		samsung,pmu-syscon = <&{/soc@0/system-controller@14060000}>;
 		samsung,sleep-mode-idx = <8>;
 		samsung,sleep-psci-state = <0x03000000>;
@@ -103,6 +104,8 @@
 		samsung,usb-phy-pmu-offsets = <0x72c 0x704>;
 		samsung,ufs-phy-pmu-offset = <0x724>;
 		samsung,ufs-host = <&{/soc@0/ufs@11120000}>;
+		/* Sol R1-S2: the display gate reads the hardware (PMU DPU_STATUS, DECON-F) */
+		samsung,dpu-pmu-status = <0x4024>;
 		samsung,mem-sleep-default = "s2idle";
 		status = "okay";
 	};

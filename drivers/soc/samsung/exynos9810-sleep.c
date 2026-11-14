@@ -199,6 +199,7 @@ static struct e9s {
 	struct device *dev;
 	struct regmap *pmu;
 	void __iomem *intr_gen, *alive, *gicd;
+	void __iomem *decon;		/* DECON-F, read only (Sol R1-S2) */
 	struct irq_domain *gic_domain;
 
 	unsigned int phycpu[NR_CPUS];
@@ -215,6 +216,8 @@ static struct e9s {
 	bool has_ufs_phy;
 	bool sleep_with_cp_off;
 	bool deep_default;
+	u32 dpu_status_off;		/* PMU DPU_STATUS */
+	bool display_trial;		/* samsung,deep-display-retention-trial */
 	struct device_node *ufs_np;	/* NULL: no UFS host in the DT */
 
 	/* policy (arb_lock) */
@@ -480,6 +483,27 @@ static const char *e9s_setup_hooks(void)
 /* Arbiter: deep or s2idle, before anything is suspended                    */
 /* ------------------------------------------------------------------------ */
 
+/*
+ * Sol R1-S2: the display hardware itself, independent of the DPU driver
+ * (SBoot's adopt-mode scanout runs whether a driver is bound or not). DPU
+ * domain off = nothing scans out; fully on = DECON-F GLOBAL_CONTROL decides;
+ * partly on (in transition) = counted as scanning, DECON not read. Read
+ * only; any context.
+ */
+static void e9s_display_hw(int *domain_on, int *scanning, u32 *gc_out)
+{
+	u32 st = pmu_rd(e9s.dpu_status_off) & 0xf, gc = 0;
+
+	*domain_on = st != 0;
+	*scanning = st != 0;
+	if (st == 0xf) {
+		gc = readl(e9s.decon);
+		*scanning = e9810_decon_scanning(gc);
+	}
+	if (gc_out)
+		*gc_out = gc;
+}
+
 /* 1: deep-safe UFS or no UFS host in the DT; 0: not */
 static int e9s_ufs_ok(void)
 {
@@ -505,12 +529,16 @@ static int e9s_ufs_ok(void)
 
 static void e9s_gather(struct e9810_inputs *in)
 {
+	int dom, scan;
 	u32 mask;
 
 	in->bc_status = exynos9810_max77705_bc_status();
 	in->ufs_ok = e9s_ufs_ok();
-	/* -ENODEV: no bound DPU, nothing scans out */
-	in->dpu_ok = exynos9810_dpu_deep_capable() != 0;
+	/* Sol R1-S2/S3: hardware read; a running display needs the trial + a bound DPU */
+	e9s_display_hw(&dom, &scan, NULL);
+	in->dpu_ok = e9810_display_arbiter_ok(dom, scan,
+					      exynos9810_dpu_deep_capable(),
+					      e9s.display_trial);
 	in->tmu_ok = exynos9810_acpm_tmu_suspend_configured();
 	in->eint_armed = !exynos9810_eint_wake_query(&mask);
 }
@@ -611,8 +639,8 @@ static bool e9s_phys_isolated(const u32 *off, unsigned int n, u32 *bad)
 static int e9s_prepare(void)
 {
 	bool dpu_fault = false;
-	u32 bad = 0, reply[4] = { };
-	int dpu;
+	u32 bad = 0, reply[4] = { }, gc = 0;
+	int dom, scan;
 
 	if (!e9s.cyc.deep)
 		return 0;
@@ -629,12 +657,15 @@ static int e9s_prepare(void)
 		e9s_refuse(E9810_REF_UFS_PHY);
 		return -EBUSY;
 	}
-	dpu = exynos9810_dpu_deep_state(&dpu_fault);
+	exynos9810_dpu_deep_state(&dpu_fault);
 	if (dpu_fault)
 		e9s_fault(E9810_FAULT_DPU);
-	if (dpu == 0) {
-		pr_err("deep refused: DECON-F not stopped%s\n",
-		       dpu_fault ? " (stop failed: latched)" : "");
+	/* Sol R1-S2: the hardware must prove that nothing scans out */
+	e9s_display_hw(&dom, &scan, &gc);
+	if (!e9810_display_late_ok(dom, scan)) {
+		pr_err("deep refused: the display still scans out (DPU domain %s, GLOBAL_CONTROL %#x)%s\n",
+		       dom ? "on" : "off", gc,
+		       dpu_fault ? " (DPU stop failed: latched)" : "");
 		e9s_refuse(E9810_REF_DPU);
 		return -EBUSY;
 	}
@@ -763,8 +794,8 @@ static int e9s_syscore_suspend(void)
 {
 	struct e9s_cycle *c = &e9s.cyc;
 	unsigned int cpu, phy0 = e9s.phycpu[smp_processor_id()];
-	u32 cp, st, bad = 0;
-	int ret;
+	u32 cp, st, bad = 0, gc = 0;
+	int ret, dom, scan;
 
 	c->sys_entered = false;
 	if (!c->deep)
@@ -786,6 +817,13 @@ static int e9s_syscore_suspend(void)
 			e9s_refuse(E9810_REF_CORES);
 			return -EBUSY;
 		}
+	}
+	e9s_display_hw(&dom, &scan, &gc);
+	if (!e9810_display_late_ok(dom, scan)) {
+		pr_err("deep refused: the display scans out at syscore (GLOBAL_CONTROL %#x)\n",
+		       gc);
+		e9s_refuse(E9810_REF_DPU);
+		return -EBUSY;
 	}
 	/* re-read the PHYs: nothing after .prepare may have powered them */
 	if (!e9s_phys_isolated(e9s.usb_phy_off, e9s.nr_usb_phy, &bad) ||
@@ -950,9 +988,17 @@ static void e9s_end(void)
 	u64 ms = 0;
 
 	if (c->deep) {
+		bool dpu_fault = false;
+
 		tmu_ok = exynos9810_acpm_tmu_resume_status(NULL, NULL, NULL);
 		if (!tmu_ok && exynos9810_acpm_tmu_suspend_configured())
 			e9s_fault(E9810_FAULT_TMU_RESUME);
+		/* Sol R1-S3: a display not restored is a fault, never a success */
+		exynos9810_dpu_deep_state(&dpu_fault);
+		if (dpu_fault) {
+			e9s_fault(E9810_FAULT_DPU);
+			pr_err("deep cycle: the display was NOT restored (see the DPU deep resume line)\n");
+		}
 	}
 
 	mutex_lock(&e9s.arb_lock);
@@ -1025,6 +1071,14 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 			   e9s.cnt_deep_req, e9s.cnt_demoted, e9s.cnt_s2idle,
 			   e9s.cnt_slept, e9s.cnt_early, e9s.cnt_aborted,
 			   e9s.cnt_refused, ms);
+	{
+		int dom, scan;
+		u32 gc;
+
+		e9s_display_hw(&dom, &scan, &gc);
+		n += sysfs_emit_at(buf, n, "display domain_on %d scanning %d gc %#x retention_trial %d\n",
+				   dom, scan, gc, e9s.display_trial);
+	}
 	n += sysfs_emit_at(buf, n, "vetoes_now");
 	for (i = 0; i < E9810_NR_VETO; i++)
 		if (e9s.last_vetoes & BIT(i))
@@ -1154,6 +1208,11 @@ static int e9s_parse(struct device *dev, struct device_node *np)
 		return -EINVAL;
 
 	e9s.sleep_with_cp_off = of_property_read_bool(np, "samsung,sleep-with-cp-off");
+	/* Sol R1-S2: the display is gated on its own hardware state */
+	if (of_property_read_u32(np, "samsung,dpu-pmu-status", &e9s.dpu_status_off))
+		return -EINVAL;
+	e9s.display_trial = of_property_read_bool(np,
+						  "samsung,deep-display-retention-trial");
 	of_property_read_string(np, "samsung,mem-sleep-default", &def);
 	if (def && strcmp(def, "deep") && strcmp(def, "s2idle"))
 		return -EINVAL;
@@ -1199,7 +1258,8 @@ static int e9s_probe(struct platform_device *pdev)
 	e9s.intr_gen = e9s_map(pdev, "intr-gen");
 	e9s.alive = e9s_map(pdev, "gpio-alive");
 	e9s.gicd = e9s_map(pdev, "gicd");
-	if (!e9s.intr_gen || !e9s.alive || !e9s.gicd)
+	e9s.decon = e9s_map(pdev, "decon");
+	if (!e9s.intr_gen || !e9s.alive || !e9s.gicd || !e9s.decon)
 		return e9s_fail(dev, -ENOMEM, "register maps");
 	if (!cal_if_is_initialized())
 		return dev_err_probe(dev, -EPROBE_DEFER, "CAL not ready\n");
@@ -1231,6 +1291,10 @@ static int e9s_probe(struct platform_device *pdev)
 		 e9s.nr_usb_phy ? "" : " (none checked)",
 		 e9s.ufs_np ? "gated" : "not in the DT",
 		 pmu_rd(PMU_EMBEDDED_G3D_STATUS));
+	dev_info(dev, "display: deep only while nothing scans out%s\n",
+		 e9s.display_trial ?
+		 ", or with the DPU stop opt-in in the DISPLAY RETENTION TRIAL (the display may stay dead until reboot after a deep sleep)" :
+		 " (no display off/on path yet: a running display means s2idle)");
 	return 0;
 }
 

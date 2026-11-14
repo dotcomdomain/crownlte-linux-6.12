@@ -3668,41 +3668,117 @@ int dpu_cmd_window_resume(struct dpu_dev *d)
 
 /*
  * DT samsung,stop-on-deep-suspend (Documentation/crownlte/sleep-1.md 6.3).
- * The 4.9 kernel always had the display off (decon_disable() ->
- * decon_reg_stop(), DSIM and panel off) before a system sleep; adopt mode
- * has no display off/on path yet. For a deep (PM_SUSPEND_MEM) sleep only:
+ *
+ * Sol R1-S3: a daily deep sleep needs the 4.9 display off/on path (panel
+ * sleep-in/display off, DSIM/DECON disable, DPU domain, full re-init and
+ * restore on resume); adopt mode does not have it yet (design: sleep-1.md
+ * 6.3.1). Until then the sleep driver vetoes deep while the display scans
+ * out, except in the display retention trial (DT
+ * samsung,deep-display-retention-trial on the sleep node, trial DTBs only),
+ * which uses this stop/restart to find out whether BLK_DPU keeps its state
+ * in SYS_SLEEP. For a deep (PM_SUSPEND_MEM) sleep only:
  *  suspend  hw_lock taken (held until resume), TE trigger masked, frames
- *           drained (as a command window), then 4.9 decon_reg_stop():
- *           DECON_EN_F off + global shadow update, wait for RUN_STATUS 0
- *           (1/fps + 20 % + 5 ms), instant off (DECON_EN too) only on a
- *           timeout. Six static DECON registers are recorded.
- *  resume   if the six read back unchanged (BLK_DPU kept its registers in
- *           SYS_SLEEP): 4.9 decon_reg_start(): the saved DECON_EN/_EN_F,
- *           global shadow update, wait for RUN_STATUS 1 (20 ms), trigger
- *           restored, then FRAME_COUNT must advance within 200 ms. If they
- *           changed, nothing is written (a reset DECON cannot be restarted
- *           in adopt mode) and a fault is latched: the sleep driver stops
- *           using deep sleep for this boot.
- * The device suspend never fails because of it; the sleep driver reads
- * exynos9810_dpu_deep_state() and refuses deep sleep when not stopped.
+ *           drained, then 4.9 decon_reg_stop(): DECON_EN_F off + global
+ *           shadow update, wait for RUN_STATUS 0 (1/fps + 20 % + 5 ms),
+ *           instant off (DECON_EN too) only on a timeout. Then every static
+ *           register adopt mode depends on is recorded (dpu_deep_snapshot():
+ *           DECON global/data path/DSIM connection, the fb0 window block,
+ *           the fb0 IDMA channel's format and base, DSIM0 configuration, the
+ *           SysMMU enables).
+ *  resume   only if all of them read back unchanged: 4.9 decon_reg_start()
+ *           (saved DECON_EN/EN_F, global update, RUN_STATUS 1 within 20 ms),
+ *           trigger restored, FRAME_COUNT must advance within 200 ms.
+ *           Anything lost or not restarting: nothing is written (a reset
+ *           DECON cannot be re-initialised in adopt mode), a fault is
+ *           latched (deep sleep off for the boot) and resume returns -EIO so
+ *           the PM core reports the failure; the panel keeps its last GRAM
+ *           picture until a reboot.
  * s2idle (and any non-deep suspend) is untouched.
  */
 #define DPU_DEEP_STOP_TIMEOUT_US	((1000 / 60 * 12 / 10 + 5) * 1000)
 #define DPU_DEEP_RUN_TIMEOUT_US		20000
 #define DPU_DEEP_FRAME_MS		200
 
-static const u16 dpu_deep_snap_off[] = {
-	INTERRUPT_ENABLE, SPLITTER_SIZE_CONTROL_0, OUTFIFO_SIZE_CONTROL_0,
-	BLENDER_BG_IMAGE_SIZE_0, DATA_PATH_CONTROL_0, DSIM_CONNECTION_CONTROL,
+/* DECON-F registers that only the boot loader programs in adopt mode */
+static const u16 dpu_deep_decon_off[] = {
+	INTERRUPT_ENABLE, SPLITTER_SIZE_CONTROL_0, SPLITTER_SPLIT_IDX_CONTROL,
+	OUTFIFO_SIZE_CONTROL_0, OUTFIFO_SIZE_CONTROL_1, OUTFIFO_SIZE_CONTROL_2,
+	OUTFIFO_DATA_ORDER_CONTROL, BLENDER_BG_IMAGE_SIZE_0,
+	BLENDER_BG_IMAGE_COLOR_0, LRMERGER_MODE_CONTROL, DATA_PATH_CONTROL_0,
+	DATA_PATH_CONTROL_1, DATA_PATH_CONTROL_2, DSIM_CONNECTION_CONTROL,
+	DSIM0_TE_TIMEOUT_CONTROL, DSIM0_START_TIME_CONTROL,
 };
 
-/* DSIM0 static configuration (the link the panel sees), read only */
+/* DSIM0 static configuration (the link the panel sees) */
 static const u16 dpu_deep_dsim_off[] = {
-	0x20 /* DSIM_CLK_CTRL */, 0x4c /* DSIM_CONFIG */,
-	0x80 /* DSIM_CMD_CONFIG */, 0x84 /* DSIM_CMD_TE_CTRL0 */,
+	0x20 /* DSIM_CLK_CTRL */, 0x28 /* DSIM_TIMEOUT */, 0x4c /* DSIM_CONFIG */,
+	0x54 /* DSIM_INTMSK */, 0x80 /* DSIM_CMD_CONFIG */,
+	0x84 /* DSIM_CMD_TE_CTRL0 */, 0x88 /* DSIM_CMD_TE_CTRL1 */,
 };
+
+#define DPU_DEEP_WIN_WORDS	12	/* WIN_CONTROL_0(win) .. +0x2c */
+
+static_assert(ARRAY_SIZE(dpu_deep_decon_off) + DPU_DEEP_WIN_WORDS + 2 +
+	      ARRAY_SIZE(dpu_deep_dsim_off) + DPU_NR_SYSMMU <= DPU_DEEP_NSNAP);
 
 static struct dpu_dev *dpu_sleep_dev;	/* the bound instance */
+
+static void dpu_deep_add(struct dpu_dev *d, void __iomem *base, u32 off,
+			 u32 mask, char blk)
+{
+	unsigned int n = d->deep_n;
+
+	if (WARN_ON_ONCE(n >= DPU_DEEP_NSNAP))
+		return;
+	d->deep_addr[n] = base + off;
+	d->deep_off[n] = off;
+	d->deep_blk[n] = blk;
+	d->deep_mask[n] = mask;
+	d->deep_val[n] = readl(base + off) & mask;
+	d->deep_n = n + 1;
+}
+
+static void dpu_deep_snapshot(struct dpu_dev *d)
+{
+	unsigned int i;
+
+	d->deep_n = 0;
+	for (i = 0; i < ARRAY_SIZE(dpu_deep_decon_off); i++)
+		dpu_deep_add(d, d->regs, dpu_deep_decon_off[i], ~0U, 'D');
+	if (d->boot_win >= 0)
+		for (i = 0; i < DPU_DEEP_WIN_WORDS; i++)
+			dpu_deep_add(d, d->regs, WIN_CONTROL_0(d->boot_win) + 4 * i,
+				     ~0U, 'W');
+	if (d->boot_dpp >= 0) {
+		void __iomem *dma = d->dma_regs + 0x1000 * d->boot_dpp;
+
+		dpu_deep_add(d, dma, IDMA_IN_CON, ~0U, 'I');
+		dpu_deep_add(d, dma, IDMA_IN_BASE_ADDR_Y, ~0U, 'I');
+	}
+	for (i = 0; d->dsim && i < ARRAY_SIZE(dpu_deep_dsim_off); i++)
+		dpu_deep_add(d, d->dsim, dpu_deep_dsim_off[i], ~0U, 'S');
+	/* SysMMU: translation enable only (the IOMMU driver restores it) */
+	for (i = 0; i < DPU_NR_SYSMMU; i++)
+		if (d->sysmmu[i])
+			dpu_deep_add(d, d->sysmmu[i], DPU_SYSMMU_CTRL, BIT(0), 'M');
+}
+
+/* Number of recorded registers that changed (each one logged). */
+static unsigned int dpu_deep_compare(struct dpu_dev *d)
+{
+	unsigned int i, bad = 0;
+	u32 v;
+
+	for (i = 0; i < d->deep_n; i++) {
+		v = readl(d->deep_addr[i]) & d->deep_mask[i];
+		if (v == d->deep_val[i])
+			continue;
+		bad++;
+		dev_err(d->dev, "deep resume: %c %#x = %#x, was %#x before the sleep\n",
+			d->deep_blk[i], d->deep_off[i], v, d->deep_val[i]);
+	}
+	return bad;
+}
 
 static bool dpu_deep_wait_run(struct dpu_dev *d, bool run, u32 *gc)
 {
@@ -3728,7 +3804,7 @@ static int dpu_pm_suspend(struct device *dev)
 	struct dpu_dev *d = dev_get_drvdata(dev);
 	u32 gc0, gc = 0, fc0, fc1;
 	bool off, inst = false;
-	unsigned int i, tries;
+	unsigned int tries;
 
 	if (!d || !d->deep_optin || pm_suspend_target_state != PM_SUSPEND_MEM)
 		return 0;
@@ -3769,10 +3845,7 @@ static int dpu_pm_suspend(struct device *dev)
 	} else {
 		off = dpu_deep_wait_run(d, false, &gc);
 	}
-	for (i = 0; i < ARRAY_SIZE(dpu_deep_snap_off); i++)
-		d->deep_snap[i] = decon_rd(d, dpu_deep_snap_off[i]);
-	for (i = 0; i < ARRAY_SIZE(dpu_deep_dsim_off); i++)
-		d->deep_dsim[i] = d->dsim ? readl(d->dsim + dpu_deep_dsim_off[i]) : 0;
+	dpu_deep_snapshot(d);
 	d->deep_stopped = off;
 	if (!off) {
 		/* put it back as it was: no deep sleep this time */
@@ -3782,21 +3855,21 @@ static int dpu_pm_suspend(struct device *dev)
 		dpu_hw_trigger_restore(d, d->deep_trig);
 		WRITE_ONCE(d->deep_fault, true);
 	}
-	dev_info(dev, "deep suspend: DECON-F stop (4.9 decon_reg_stop): GLOBAL_CONTROL %#x -> %#x, %s%s, frames %s, FRAME_COUNT %u\n",
+	dev_info(dev, "deep suspend: DECON-F stop (4.9 decon_reg_stop): GLOBAL_CONTROL %#x -> %#x, %s%s, frames %s, FRAME_COUNT %u, %u registers recorded\n",
 		 gc0, gc, inst ? "instant stop after a per-frame timeout, " : "",
 		 off ? "RUN_STATUS 0 (stopped)" : "RUN_STATUS STILL 1: restored, fault latched",
 		 tries < DPU_CMD_IDLE_TRIES ? "drained" : "still advancing",
-		 dpu_hw_frame_count(d));
+		 dpu_hw_frame_count(d), d->deep_n);
 	return 0;
 }
 
 static int dpu_pm_resume(struct device *dev)
 {
 	struct dpu_dev *d = dev_get_drvdata(dev);
-	u32 gc = 0, fc0, fc1 = 0, v;
-	bool kept = true, run, frames = false;
+	u32 gc = 0, fc0, fc1 = 0;
+	bool run, frames = false;
+	unsigned int bad;
 	unsigned long t;
-	unsigned int i;
 
 	if (!d || !d->deep_locked)
 		return 0;
@@ -3809,30 +3882,16 @@ static int dpu_pm_resume(struct device *dev)
 	if (!dpu_hw_powered(d)) {
 		WRITE_ONCE(d->deep_fault, true);
 		mutex_unlock(&d->hw_lock);
-		dev_err(dev, "deep resume: DPU power domain OFF after the sleep: DECON-F not restarted, fault latched\n");
-		return 0;
+		dev_err(dev, "deep resume: DPU power domain OFF after the sleep: DECON-F not restarted, display unusable until reboot, fault latched\n");
+		return -EIO;
 	}
-	for (i = 0; i < ARRAY_SIZE(dpu_deep_snap_off); i++) {
-		v = decon_rd(d, dpu_deep_snap_off[i]);
-		if (v != d->deep_snap[i]) {
-			dev_err(dev, "deep resume: DECON %#x = %#x, was %#x before the sleep\n",
-				dpu_deep_snap_off[i], v, d->deep_snap[i]);
-			kept = false;
-		}
-	}
-	for (i = 0; d->dsim && i < ARRAY_SIZE(dpu_deep_dsim_off); i++) {
-		v = readl(d->dsim + dpu_deep_dsim_off[i]);
-		if (v != d->deep_dsim[i]) {
-			dev_err(dev, "deep resume: DSIM0 %#x = %#x, was %#x before the sleep\n",
-				dpu_deep_dsim_off[i], v, d->deep_dsim[i]);
-			kept = false;
-		}
-	}
-	if (!kept) {
+	bad = dpu_deep_compare(d);
+	if (bad) {
 		WRITE_ONCE(d->deep_fault, true);
 		mutex_unlock(&d->hw_lock);
-		dev_err(dev, "deep resume: BLK_DPU (DECON-F/DSIM0) lost its registers in SYS_SLEEP: DECON-F not restarted (adopt mode cannot re-initialise it), fault latched\n");
-		return 0;
+		dev_err(dev, "deep resume: BLK_DPU lost %u of %u recorded registers in SYS_SLEEP: DECON-F not restarted (adopt mode cannot re-initialise it), display unusable until reboot, fault latched\n",
+			bad, d->deep_n);
+		return -EIO;
 	}
 	/* 4.9 decon_reg_start(): enable, global update, wait run, trigger */
 	decon_wr_mask(d, GLOBAL_CONTROL, d->deep_gc, GLOBAL_CONTROL_DECON_EN |
@@ -3853,15 +3912,13 @@ static int dpu_pm_resume(struct device *dev)
 	if (!run || !frames)
 		WRITE_ONCE(d->deep_fault, true);
 	mutex_unlock(&d->hw_lock);
-	dev_info(dev, "deep resume: DECON-F restart (4.9 decon_reg_start): GLOBAL_CONTROL %#x, %s, trigger %#x, FRAME_COUNT %u -> %u%s\n",
-		 gc, run ? "RUN_STATUS 1" : "RUN_STATUS STILL 0",
+	dev_info(dev, "deep resume: DECON-F restart (4.9 decon_reg_start): %u registers retained, GLOBAL_CONTROL %#x, %s, trigger %#x, FRAME_COUNT %u -> %u%s\n",
+		 d->deep_n, gc, run ? "RUN_STATUS 1" : "RUN_STATUS STILL 0",
 		 decon_rd(d, HW_SW_TRIG_CONTROL), fc0, fc1,
-		 run && frames ? "" : ": NOT restarted, fault latched");
-	return 0;
+		 run && frames ? "" : ": NOT restarted, display unusable until reboot, fault latched");
+	return run && frames ? 0 : -EIO;
 }
 
-static_assert(ARRAY_SIZE(dpu_deep_snap_off) == ARRAY_SIZE(((struct dpu_dev *)0)->deep_snap));
-static_assert(ARRAY_SIZE(dpu_deep_dsim_off) == ARRAY_SIZE(((struct dpu_dev *)0)->deep_dsim));
 static DEFINE_SIMPLE_DEV_PM_OPS(dpu_pm_ops, dpu_pm_suspend, dpu_pm_resume);
 
 int exynos9810_dpu_deep_capable(void)

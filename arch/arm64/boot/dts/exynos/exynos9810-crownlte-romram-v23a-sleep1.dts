@@ -22,6 +22,17 @@
 	model = "Samsung Note9 ROM-in-RAM v23a sleep-1 (int10 + deep sleep opt-ins, PMIC RTC off)";
 };
 
+/*
+ * Sol R1-S3: the DISPLAY RETENTION TRIAL (sleep-1.md 6.3, test T2). Without
+ * this property (any daily DT) deep sleep is vetoed while the display scans
+ * out, because adopt mode has no display off/on path yet. With it, the DPU
+ * stop/restart decides whether BLK_DPU keeps its state in SYS_SLEEP; if not,
+ * the display stays dead until a reboot in that boot.
+ */
+&{/exynos9810-sleep} {
+	samsung,deep-display-retention-trial;
+};
+
 &{/chosen} {
 	bootargs = "panic=30 ro sched_verbose no_console_suspend";
 };
