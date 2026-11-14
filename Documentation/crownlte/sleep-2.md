@@ -530,3 +530,17 @@ have aborted with no retry and no wakeup source; it is fixed by clearing the ver
 is seen off and aborting only while powered. Result: 3,078,589 checks, 0 failures; 40 runs per level
 with 903 suspend aborts, 840 suspend attempts held off and 32 calibration retries.
 `e9810-sleep-test.sh`: 125/0. `panel-brt-test.sh`: 198/0.
+
+**r3 build and artifacts (packed at `c666b9c88`):**
+- Full Image builds with 0 warnings outside vendor `bcmdhd_101_16`; W=1 is clean on all touched
+  objects.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep2/ko-r3`) | `9663bae752047702f0d0816c0e1dafdf2e75152337c56dd95387981b4d369063` |
+| config, DTBs | unchanged |
+| gekko `rom-ram/pack-romram-sleep2-r3/recovery.img` | `1812eec85075b3b588fe0b42984fe590f72bfcdaff15fd4bf394cd7b37c18ed0` |
+| `manifest.json` | `2d2198648805d0e3a9288783e826a84d942b6811d446f20f9e32a7503ac64e42` |
+
+Copy with `SHA256SUMS` and `PROVENANCE.txt`: `C:\Users\Patrick\tools\trial-romram-20261104\sleep2-r3\`.
+The r2 `recovery.img` was deleted after r3 verified.
