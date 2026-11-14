@@ -59,7 +59,9 @@ Kernel (`crownlte-sensors-s2`):
 | b1d1ae577 `sensorhub: S2: validate READ answer length; serialise the ESW:READY reset with RX (X1, X2)` | the two rare paths left open after R9 |
 | 9aca881ef | `Documentation: crownlte sensor hub S2: X1, X2` |
 | 3c2e34979 `sensorhub: S2: assembler reset on READ skip; sticky link-reset-owed (Sol R10)` | Sol R10 S1, S2 + host test |
-| (this file, R10) | `Documentation: crownlte sensor hub S2 after Sol R10` |
+| 641dcbaba | `Documentation: crownlte sensor hub S2 after Sol R10` |
+| c22818523 `sensorhub: S2: one power-op section for rail, settle and link reset (Sol R11)` | Sol R11 S1 + race model |
+| (this file, R11) | `Documentation: crownlte sensor hub S2 after Sol R11` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -181,6 +183,37 @@ driven by an old stamp.
 
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
+
+### Sol R11
+
+Sol R11 on 641dcbaba resolved R10-S1 and confirmed the sequential R10-S2 cases. It raised one
+race, S1. The owed flag was cleared under `s2_power_lock`, but the link reset ran later, after an
+unlocked sleep. A delayed caller could therefore reset after another caller's off/on and reset,
+or after a session change. That stale reset wiped the new framing and aborted a new answer.
+
+Fix (c22818523): `s2_power_lock` becomes the hub power-op mutex.
+- **Power write:** it now covers the whole operation: pre-read, rail write, verify, the 20 ms
+  settle sleep and the RX link reset. The flag is cleared and the reset is done in one section.
+- **Other link resets take it too:**
+  - session cleanup, i.e. retirement and final close (`s2_session_cleanup_locked()`);
+  - the patch-download start (`crownlte_shub_s2_hub_restarted()`, called from `bbd_control()`).
+
+Lock order:
+- **Main chain:** `s2_session_mutex` -> `s2_power_lock` -> `xfer_lock` -> `ssp_pkt_lock` -> `pending_mutex`.
+- **Session cleanup also takes,** under `s2_power_lock`: `comm_mutex` -> `pending_mutex`, and the bbd node locks.
+- **`s2_trust_lock`** is released before a retirement, so it never nests with `s2_power_lock`.
+
+Who takes `s2_power_lock` (process context only, never with an inner lock held):
+- the `mcu_power` store (lhd syscall);
+- probe;
+- `bbd_control()` (lhd's control write or the `/sys/bbd/bbd` store);
+- retirement and final close (lhd open/close syscalls, store holds, the `s2_watch` work).
+
+It is never taken in the RX worker. `mcu_power_get()`, which runs under `comm_mutex`, takes no
+lock.
+
+Host model: two power-ons, a session change and RX answers, all interleavings. R11 has 0 stale
+resets in 210 interleavings; the 641dcbaba design has 840 in 3,780.
 
 ### Sol R10
 
@@ -589,14 +622,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (r11: 3c2e34979, `/mnt/ssd/shub/out`) | 21ce5219d9514f0b4b99d106259af97fefee3f1a59435a0a20bcc45ab7435cd5 |
+| Image (r12: c22818523, `/mnt/ssd/shub/out`) | 169b4f6cd1bd994ae0970c610faafbbaac8b1a83bb1f1078303a3179484e7fd4 |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959, rebuilt per pack) | 82f66247a74fe543f9ffbc6eaccccfe1e14d21bfb2f845e568a2154e8acddef0 |
-| `rom-ram/pack-romram-shub-s2-r11/recovery.img` | f12b0b816b03d8872a72c037084792fa67352dbefe90e42c79f6f545bf0fc919 |
-| `pack-romram-shub-s2-r11/manifest.json` | ecaaed246dbee5222e16a30c5f0c306dcda656cd5973302b393fc6123c460c3b |
+| loader (shim bbea959, rebuilt per pack) | d53e8e8d16f0e682b1e62ac7a40332087db8eea05550eebf782e6bae0b7e910d |
+| `rom-ram/pack-romram-shub-s2-r12/recovery.img` | 9e4a0b601e9bda8db827b24ac86a5e16f0b13af476e779c9d41805ac8dea24ed |
+| `pack-romram-shub-s2-r12/manifest.json` | 8c1eb12310b9ed5249be8c8c1caf5d7e19afad9fe3b014251448d88fc3dcd1ac |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -612,11 +645,12 @@ leaks, published partial big data, reliable state reset at reopen, descriptor cu
 and `pack-romram-shub-s2-r8` (recovery f0305d6d...; dropped write payload reported as success,
 unmatched answers misparsed, link reset on idempotent power writes, non-atomic RX reset, Sol R9)
 `pack-romram-shub-s2-r9` (recovery ae388492...; READ answer length not checked, ESW:READY
-reset outside `xfer_lock`, X1/X2) and `pack-romram-shub-s2-r10` (recovery cca8a3b1...; READ skip
-without an assembler reset, link reset missed on PMIC errors, Sol R10). r11 uses the same ramdisk
-as r3-r10 (build-36).
+reset outside `xfer_lock`, X1/X2), `pack-romram-shub-s2-r10` (recovery cca8a3b1...; READ skip
+without an assembler reset, link reset missed on PMIC errors, Sol R10) and
+`pack-romram-shub-s2-r11` (recovery f12b0b81...; deferred link reset could overtake a power op or
+a session change, Sol R11). r12 uses the same ramdisk as r3-r11 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r11.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r12.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -634,8 +668,8 @@ positive, wrong-sha negative). `tools/testing/crownlte/shub-tlf-test.sh` (TX pol
 compare cases, a 24-step hub session lifecycle, a 15-step session liveness test, a 5-step store
 hold test, the R6 reset protocol model with 4 mutations, the R7 MCU-ready completion model
 with 4 mutations, the R8 request ownership model (R8 vs R7), a 12-step RX decoder reliable-sequence
-test, an 8-step big-data descriptor test, and the R10 link-reset-owed test over 33,824 power-write
-sequences).
+test, an 8-step big-data descriptor test, the R10 link-reset-owed test over 33,824 power-write
+sequences, and the R11 power-op race model).
 
 ## 6. Expected PASS
 
@@ -867,6 +901,9 @@ sensors.
   waits for the hub's answer. Pending transfers are completed first, so the wait is normally
   short; at worst it is the transfer timeout (bounded, seconds), with the session mutex held.
   Since R6 a hub reset also holds `comm_mutex` for its side effects; that is short (no waits).
+  Since R11, session cleanup also holds `s2_power_lock`. A concurrent `mcu_power` write therefore
+  waits for the cleanup to finish, and a cleanup waits for at most one power operation: an ACPM
+  write, two reads, the 20 ms settle and the link reset.
 - R18: between a session change and the new session's first completed hub init, the hub counts
   as resetting (R6 #1), so the debug timer does not reset it. If the new session's init gives up
   after 4 failures, the flag is cleared as on 4.9. The debug timer may then retry with a reset,
