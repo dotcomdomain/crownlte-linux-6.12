@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw1: hardware keys and cover (hall) sensors, as 4.9.
+ * Documentation/crownlte/hardware-survey.md, items "keys" and "hall".
+ *
+ * 4.9 DT (exynos9810-crownlte_eur_open_26.dts):
+ *  - gpio_keys: KEY_WINK (703, Bixby) gpa0-6 wakeup, KEY_VOLUMEDOWN gpa0-4,
+ *    KEY_VOLUMEUP gpa0-3, KEY_POWER gpa2-4 wakeup; all active low (flags
+ *    15 has OF_GPIO_ACTIVE_LOW), pins key-wink/key-vol function 0xf pud 0
+ *    drv 0, key-power function 0xf (pud/drv untouched).
+ *  - hall (drivers/input/hall.c): input "hall", SW_LID, gpa3-6 function 0xf
+ *    pud 1, CONFIG_HALL_EVENT_REVERSE=y so SW_LID = 1 when the line is low
+ *    (cover closed); IRQ both edges, always a wake source; 50 ms settle.
+ *  - certify_hall: input "certify_hall", SW_MACHINE_COVER = !level (gpa0-2,
+ *    function 0xf pud 0 drv 0), always a wake source.
+ * The generic gpio-keys driver does all of it: no new driver, no PMIC write.
+ * The input names match the vendor keylayout (/vendor/usr/keylayout/
+ * gpio_keys.kl maps 703 to ASSIST). The 4.9 sysfs nodes /sys/class/sec/
+ * hall_ic/hall_detect and certify_hall_detect have no consumer in the
+ * Lineage vendor/system images and are not provided.
+ *
+ * Hardware writes: GPIO CON/PUD/DRV of gpa0-2/3/4/6, gpa2-4, gpa3-6 (EINT
+ * function, as 4.9), the EINT filter/type set by the EINT irqchip, and the
+ * PMU EINT wake mask bits (S3 code) for the wakeup buttons at suspend.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+&{/soc@0/pinctrl@14050000} {
+	hw1_key_wink: hw1-key-wink-pins {
+		samsung,pins = "gpa0-6";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+
+	hw1_key_vol: hw1-key-vol-pins {
+		samsung,pins = "gpa0-3", "gpa0-4";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+
+	hw1_key_power: hw1-key-power-pins {
+		samsung,pins = "gpa2-4";
+		samsung,pin-function = <0xf>;
+	};
+
+	hw1_hall_irq: hw1-hall-irq-pins {
+		samsung,pins = "gpa3-6";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <0>;
+	};
+
+	hw1_certify_hall_irq: hw1-certify-hall-irq-pins {
+		samsung,pins = "gpa0-2";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+/ {
+	hw1_gpio_keys: gpio_keys {
+		compatible = "gpio-keys";
+		label = "gpio_keys";	/* input name: matches gpio_keys.kl */
+		pinctrl-names = "default";
+		pinctrl-0 = <&hw1_key_wink &hw1_key_vol &hw1_key_power>;
+		status = "okay";
+
+		button-wink {
+			label = "gpio-keys: KEY_WINK";
+			linux,code = <703>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa0-gpio-bank} 6 GPIO_ACTIVE_LOW>;
+			wakeup-source;
+		};
+
+		button-volume-down {
+			label = "gpio-keys: KEY_VOLUMEDOWN";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa0-gpio-bank} 4 GPIO_ACTIVE_LOW>;
+		};
+
+		button-volume-up {
+			label = "gpio-keys: KEY_VOLUMEUP";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa0-gpio-bank} 3 GPIO_ACTIVE_LOW>;
+		};
+
+		button-power {
+			label = "gpio-keys: KEY_POWER";
+			linux,code = <KEY_POWER>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa2-gpio-bank} 4 GPIO_ACTIVE_LOW>;
+			wakeup-source;
+		};
+	};
+
+	hw1_hall: hall {
+		compatible = "gpio-keys";
+		label = "hall";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hw1_hall_irq>;
+		status = "okay";
+
+		switch-flip-cover {
+			label = "hall: SW_LID";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa3-gpio-bank} 6 GPIO_ACTIVE_LOW>;
+			debounce-interval = <50>;
+			wakeup-source;
+		};
+	};
+
+	hw1_certify_hall: certify_hall {
+		compatible = "gpio-keys";
+		label = "certify_hall";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hw1_certify_hall_irq>;
+		status = "okay";
+
+		switch-certify-cover {
+			label = "certify_hall: SW_MACHINE_COVER";
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_MACHINE_COVER>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa0-gpio-bank} 2 GPIO_ACTIVE_LOW>;
+			debounce-interval = <50>;
+			wakeup-source;
+		};
+	};
+};
