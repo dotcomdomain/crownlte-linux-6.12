@@ -26,6 +26,7 @@
 #include <linux/of.h>
 #include <linux/soc/samsung/exynos9810-max77705-muic.h>
 #include <linux/workqueue.h>
+#include <soc/samsung/exynos9810-sleep.h>
 
 #define REG_UIC_HW_REV		0x00
 #define REG_UIC_FW_REV		0x01
@@ -182,6 +183,23 @@ static void muic_poll(struct work_struct *work)
 		schedule_delayed_work(&m->work, msecs_to_jiffies(s9p_muic_poll_ms));
 }
 
+/* The bound instance, for exynos9810_max77705_bc_status(). */
+static struct s9p_muic *s9p_muic_global;
+
+/*
+ * crownlte sleep-1 (include/soc/samsung/exynos9810-sleep.h): a fresh read of
+ * BC_STATUS for the sleep arbiter. Read only; process context (I2C).
+ */
+int exynos9810_max77705_bc_status(void)
+{
+	struct s9p_muic *m = READ_ONCE(s9p_muic_global);
+
+	if (!m)
+		return -ENODEV;
+	return muic_read(m, REG_BC_STATUS);
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_bc_status);
+
 static int s9p_muic_probe(struct i2c_client *client)
 {
 	struct s9p_muic *m;
@@ -215,6 +233,7 @@ static int s9p_muic_probe(struct i2c_client *client)
 	INIT_DELAYED_WORK(&m->work, muic_poll);
 	if (s9p_muic_poll_ms > 0)
 		schedule_delayed_work(&m->work, msecs_to_jiffies(s9p_muic_poll_ms));
+	WRITE_ONCE(s9p_muic_global, m);
 	return 0;
 }
 
@@ -222,6 +241,7 @@ static void s9p_muic_remove(struct i2c_client *client)
 {
 	struct s9p_muic *m = i2c_get_clientdata(client);
 
+	WRITE_ONCE(s9p_muic_global, NULL);
 	cancel_delayed_work_sync(&m->work);
 }
 
