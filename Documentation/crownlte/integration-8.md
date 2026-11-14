@@ -328,7 +328,22 @@ tree): **84 PASS, 0 failures, exit 0**. That is every S2 case (82) plus two new 
 
 ## 7. Artifacts (gekko)
 
-**r1 (current)**, tree 3b3934b8f (code), KO `/mnt/ssd/int8/ko-r1`, pack script
+**r2 (current)**, tree 57e42155e (code), KO `/mnt/ssd/int8/ko-r2`, pack script
+`/mnt/ssd/int8/pack-int8-r2.sh` (same packer, shim, ramdisk, parent and restore):
+
+| File | sha256 |
+|---|---|
+| `/mnt/ssd/int8/ko-r2/arch/arm64/boot/Image` | 6a63ebe315e5e83e8b2017b400ac1c45914e79b9776c12034c71444c97542bc2 |
+| `.../exynos9810-crownlte-romram-v23a-int8.dtb` (trial, unchanged since r0) | 7671f82013dbd07d72c8634b73a3ca6ca79a667cbc4c19f79a60569ac16d8b5f |
+| `.../exynos9810-crownlte-int8.dtb` (daily, unchanged since r1, not packed) | 4e172c7c6dc6ab9c7bcf97cde9a3dedcc514d90077cb3e1b8bc4cc6a0c33fbb8 |
+| config (unchanged) | 6ea8e93df4aaa73022fd4145db1754b6e06c7fe4270884a0a7a1e2083f645cda |
+| `rom-ram/pack-romram-int8-r2/recovery.img` (68149248 bytes, 0600; loader f552d466) | ef5af84f029f8ceb77858ceec46aa52a5c7ca95c87c2701a1fb1bc8f7013e535 |
+| `rom-ram/pack-romram-int8-r2/manifest.json` (0600) | da988d52a94ac3bada2d9b5c8393b15a6d83ba9f687066cafe36ee96389de873 |
+
+Copied to `C:\Users\Patrick\tools\trial-romram-20261104\int8-r2\` with PROVENANCE.txt
+(sha256 verified). The r1 `int8-r1\recovery.img` on the PC was deleted after that check.
+
+**r1** (superseded), tree 3b3934b8f (code), KO `/mnt/ssd/int8/ko-r1`, pack script
 `/mnt/ssd/int8/pack-int8-r1.sh` (same packer, shim, ramdisk, parent and restore as r0):
 
 | File | sha256 |
@@ -459,8 +474,11 @@ audio-a3.md 9 and sensors-s2.md 7 apply unchanged)
 |---|---|
 | `write policy sealed: ... codec_rail=0` or `shub_rail=0` | wrong DTB (the trial DTB sets both) |
 | `codec rail: more than 60 LDO34 on-requests in 60 s: backing off for N s` / `codec rail val 0xc0 refused: LDO34 on-request backoff, N s left` | something resumes the codec in a loop (nothing should in int8: no ASoC). The rail stays off for the backoff; never permanent. Find the resumer |
-| `LDO34 on refused by the on-request backoff (nothing sent)` | the regulator side of the line above |
-| `LDO34 on failed (<err>); rail confirmed off by the transport`, then `regulator ... -EAGAIN` / madera `Failed to enable DCVDD: -11` | a transient ACPM failure on an "on"; the codec stays suspended and the next use retries (int8: no runtime error latched) |
+| `LDO34 on: on-request backoff, nothing sent` (r2; r1: `LDO34 on refused by the on-request backoff (nothing sent)`) | the regulator side of the line above |
+| `LDO34 on failed: <err> (failed, rail confirmed off by the transport), returning -11`, then madera `Failed to enable DCVDD: -11` | a transient ACPM failure on an "on" (also a transport `-EBUSY` since r2); the codec stays suspended and the next use retries (no runtime error latched) |
+| `LDO34 on|off: <err> (off NOT confirmed), unsafe latch 1: off is not confirmed`, then `audio selftest A3: ... ending this boot via the watchdog` | r2: any request result with the latch set, whatever the errno (Sol R1-S1) | final stop |
+| `audio selftest A2: bounded pd-aud access "<what>" on CPU<n> not finished after <ms> ms: ending this boot via the watchdog` | r2, no-deadline gate only: a CMU_AUD/SysMMU access section did not return (bus stall) | CL0 watchdog final stop, else diagnostic restart, else orderly reboot |
+| `bounded pd-aud access "<what>" finished after its timeout fired` | the section returned just after the timeout acted | the boot is ending anyway |
 | `expander: N write transfer errors this boot, more than 1 in 600 s: writes held back for N s` / `expander writes held back after write transfer errors` | repeated I2C errors on the BT expander bus; BT power changes refused (-EBUSY) for the hold, then work again; `expander UNSAFE` would still mean a failed validation |
 | `audio A2 gate open (no-deadline gate)` / `audio A2 guard: no-deadline gate` in a trial | the daily DTB was packed instead of the trial DTB |
 | `audio A3 self-test not armed` / `report: not armed (no samsung,shub-s2-report)` in a trial | same |
@@ -586,10 +604,16 @@ Owner decisions needed: where it ships (device tree vs an overlay), and whether 
   the read-only validation passed. The validation compares every non-volatile register with
   the probe baseline (bit 7 masked) before any later write, and any difference still latches
   UNSAFE. The new risk is extra I2C traffic on a flaky bus, bounded to one attempt per hold.
-- R5: no-deadline gate. It touches pd-aud (clock rate reads, AUD clock enable) without a
-  deadline. The safety net is the running CL0 watchdog with its reset enabled, verified at
-  probe and at every guard call. A hang inside pd-aud during the gate probe would be ended
-  by that watchdog (not petted while hung) instead of by the deadline. Not hardware-tested.
+- R5 (r2, Sol R1-S2): no-deadline gate. Every pd-aud access section it allows is
+  bounded (section 12.2). The timeout runs on another CPU and ends in the final stop. The
+  hard-lockup detector (`hardlockup_panic` = 1, int7) is a second layer for a CPU stalled
+  with interrupts off. Residual risks:
+  - The 5 s gate clock bound could trip falsely if a clock lock is held more than 5 s by
+    another driver at boot. That would be a reset, not a hang.
+  - Sections not bounded: the domain-free path (under spinlocks; needs a domain, so a
+    master, and none exists in the daily DTB) and root-initiated debugfs reads of CMU_AUD
+    clock rates (`clk_summary`).
+  - Not hardware-tested.
 - R6 (resolved in r1): the int7 self-tests are off in the daily DTB (section 5). Residual:
   the daily DTB is the only DTB with all of them off, so the "skip" path of each driver is
   new on hardware (it only skips scheduling a work item).
@@ -605,5 +629,121 @@ Owner decisions needed: where it ships (device tree vs an overlay), and whether 
   affected. S2 requires it (Sol R3 #1). An alternative to weigh is scope 1 plus the
   kernel's own non-dumpable lhd check, which is a Sol-reviewed design change and not part
   of this round.
+- R11 (r2, Sol R1-S1): the A3 regulator now decides on the transport's outcome. Two
+  results changed error code from r1: a transport `-EBUSY` on an "on", and a precheck
+  read that failed with `-EPERM`. Both are now FAILED and return `-EAGAIN`, so runtime
+  PM retries them. Both are transient with the rail confirmed off; r1 returned
+  `-EBUSY`/`-EPERM`.
 - R8: build-36 ramdisk contains device data (calibration, MACs): the pack is mode 0600 on
   gekko and must never be published.
+
+## 12. Sol R1 on eeb93b35b (r2)
+
+### 12.1 R1-S1: LDO34/LDO37 requests report an outcome (ed24a5f07)
+
+`-EBUSY` was both the "on" backoff refusal and an ACPM channel/transport failure
+(`acpm_mfd_send_update()`, the precheck reads). That includes an "on" whose off
+recovery then failed. `a3_dcvdd_enable()` returned early on `-EBUSY` before its
+unsafe-latch check. Fix:
+
+- `include/soc/samsung/acpm_mfd_rail.h` (new, pure, host-tested):
+  - `enum acpm_mfd_rail_outcome` (`:21`): OK, BACKOFF (nothing sent), REFUSED (policy,
+    nothing sent), FAILED (LDO34: rail confirmed off), UNSAFE (latched).
+  - The precheck kinds: OK, READ_FAILED, DENIED, BACKOFF.
+  - `acpm_mfd_rail_classify()` (`:47`): the latch first. BACKOFF only for a backoff
+    precheck with nothing sent.
+  - `a3_dcvdd_decide()` (`:79`): the latch first, even after a success (an idempotent
+    stop). Then BACKOFF returns `-EBUSY`, a failed "on" `-EAGAIN`, and REFUSED the
+    policy's error. The errno alone never decides.
+- `acpm_mfd.c`:
+  - The prechecks set their kind (`:627`, `:759`), and the off loop stops on DENIED, not
+    on `-EPERM` (`:681`).
+  - `acpm_mfd_update()` (`:852`) records what it did (refused early, sent at `:879`,
+    `:896`, `:933`, and the latch), then classifies (`:910`, `:939`).
+  - `exynos_acpm_mfd_rail_update()` (`:992`) returns the outcome through an
+    out-parameter. `exynos_acpm_update_reg()` (`:986`) is unchanged for every other caller.
+  - `rail_stats` counts by outcome (`:484`): a transport `-EBUSY` is "failed".
+- `exynos9810-audio-a3.c`: enable/disable (`:169`, `:177`) go through
+  `a3_dcvdd_result()` (`:141`), which logs per outcome and calls `a3_fail_trial()`
+  whenever the decision says so.
+
+Audit of every LDO34/LDO37 caller:
+
+| Caller | Decides on | Result |
+|---|---|---|
+| A3 `a3_dcvdd_enable/disable` | was the errno, before the latch | fixed (above) |
+| A3 `a3_dcvdd_shutdown` | logs only; the reboot is under way, rail closed | outcome passed, unchanged |
+| A3 self-test | no rail request of its own (runtime resume -> the regulator above); reads L33/L34 | ok |
+| S2 `crownlte_shub_s2_mcu_power_set()` | the L37 read-back before and after (`shub_power_link_step()`); the errno only goes back to lhd's `mcu_power` write | no ambiguity; unchanged |
+| S1 self-test (`crownlte_shub_selftest.c`) | - | not built in int8 (`SENSORS_SSP_BBD_S1` off) |
+| touch (`sec_ts`), G3D (`cal-if`) | own paths, no backoff | unaffected |
+
+Host test `tools/testing/crownlte/rail-outcome-test.sh` runs 864 combinations (on/off ×
+refused early × precheck kind × sent × 9 errnos × latch before/now) against 4 invariants:
+- the latch always stops;
+- BACKOFF only for a backoff precheck with nothing sent, never a transport `-EBUSY`;
+- no stop without the latch;
+- backoff and a failed "on" return transient errnos.
+
+It passes. The r1 rule, modelled in the test, misses the latch in 64 combinations,
+including the Sol case: a transport `-EBUSY` with a failed recovery. A mutation without
+the latch check fails 320.
+
+### 12.2 R1-S2: bounded pd-aud sections under the no-deadline gate (3e6149504)
+
+With no deadline, a CMU_AUD or SysMMU access that stalls on one CPU while the others pet
+the watchdog was unbounded. `exynos9810_abox_a2_bound_begin()`/`_end()` (header
+`exynos9810-abox-a2.h:46`, code `exynos9810-abox-a2.c:348-420`) fix this:
+- `begin()` takes the hotplug read lock (before the pin, never while pinned), pins the
+  caller (`migrate_disable()`) and queues a delayed work on another online CPU.
+- `end()` unpins, then moves the state ARMED -> DONE with one `cmpxchg`, then cancels the
+  work synchronously.
+- The work moves ARMED -> FIRED with the same `cmpxchg`, or does nothing. So it never acts
+  after a completed section, and `end()` after a firing only logs.
+- On firing it runs the existing final stop: CL0 watchdog stop, else the diagnostic
+  restart from an unbound work (not the per-CPU worker: it takes the hotplug lock), else
+  an orderly reboot.
+- There is no boot-lifetime deadline, and both calls are no-ops with the trial gate.
+
+Bounded sections:
+
+| Section | Bound | Where |
+|---|---|---|
+| A2 gate AUD clock setup (rate reads, AUDIF rate, two enables; may sleep on clock locks) | 5 s | `a2_gate_clocks()` `exynos9810-abox-a2.c:485`, call `:604` |
+| ABOX SysMMU probe: state-check reads, version reads | 1 s each | `exynos-iommu.c:1118`, `:1159` |
+| ABOX SysMMU runtime suspend/resume register writes | 1 s each | `exynos-iommu.c:1250`, `:1270` |
+| ABOX SysMMU detach/attach under `rpm_lock` | 1 s each | `exynos-iommu.c:1422`, `:1486` |
+
+Runtime-PM cycles cannot trip a bound falsely. Each bound covers only the register
+section, microseconds long, never a wait. The daily DTB has no ABOX master, so the SysMMU
+never runtime-resumes there. The gate's clock section runs once, at probe. The
+domain-free path, under spinlocks, is not bounded; it needs a domain, so a master
+(R5).
+
+### 12.3 R1-S3: batch log failure rule (57e42155e)
+
+`ssp_sysfs.c:975`: the line is now always logged when `(batch.timeout && ret <= 0)`.
+That is exactly when `ssp_batch_ioctl()` returns `-EINVAL`: `send_instruction()` FAIL is
+0. Without a batch timeout the function always returns 0, because `ret` stays 0 on a
+plain delay change, which is a success. So the condition is not a plain `ret <= 0`, which
+would put every successful delay change at info.
+
+Audit of the other limiter call sites:
+- `enable_sensor()` uses `ret <= 0`, the function's own failure rule.
+- acpm_mfd codec/shub and `set_mcu_power` log any errno != 0.
+- BT power and `GPS_PWR_EN` use the limiter only on the success path.
+- `bbd_control`, meta, thermistor, library dumps/list, batch read/report carry no result;
+  their failures log separately at err.
+
+### 12.4 Build and tests (r2)
+
+- W=1, forced recompile of the 6 changed C files (`acpm_mfd.c`, `exynos9810-audio-a3.c`,
+  `exynos9810-abox-a2.c`, `exynos-iommu.c`, `ssp_sysfs.c`, `s2mps18-acpm.c`): 0 warnings,
+  0 errors.
+- Objects that only include the changed headers also recompiled. Two of them, `cal-if.c`
+  (`-Wmissing-prototypes`) and the Mali vendor `mali_kbase_ctx_sched.c`
+  (`-Wunused-but-set-variable`), fail W=1 with errors that were already there; neither
+  file has changed since int7.
+- Image: incremental, 48 objects, 0 warnings. A further `make` compiles nothing.
+- The S2 guard passes. Host tests: `shub-tlf-test.sh` 84 PASS, `loglimit-test.sh` PASS,
+  `rail-outcome-test.sh` PASS.
