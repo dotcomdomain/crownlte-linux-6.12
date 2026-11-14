@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 11, daily-driver shaped (branch crownlte-integration-11).
+ *
+ * = the gpu-pm-1 daily DTB (exynos9810-crownlte-gpupm1.dts = eff1 daily:
+ *   int10 daily + big C2 from 45 s; GPU system suspend needs no DT change)
+ * + exynos9810-crownlte-int11.dtsi: sleep-1's sleep path (s2idle default,
+ *   deep only through the arbiter, which vetoes while the display is not
+ *   proven off: no retention trial here), the UFS fix, keys (power and
+ *   Bixby wake), hall, S Pen, grip, MAX77705 gates closed.
+ * Audio and sensors as int10 daily (A2 boots + A3 check as card
+ * prerequisites, no A5 self-test). No self-test or trial of any branch: no
+ * audio/GPU PM trial, no idle-stats node, no display retention trial, no
+ * PMIC RTC alarm (S-RTC), no no_console_suspend. Not hardware-tested: run
+ * the int11 trial DTB first. See Documentation/crownlte/integration-11.md.
+ */
+#include "exynos9810-crownlte-gpupm1.dts"
+#include "exynos9810-crownlte-int11.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 11 (int10 daily + big C2, GPU PM, sleep-1 s2idle/deep arbiter, keys/hall/S Pen/grip; no trials)";
+};

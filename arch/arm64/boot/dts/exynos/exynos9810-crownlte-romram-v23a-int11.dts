@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 11 (branch crownlte-integration-11). Trial DTB.
+ *
+ * = the gpu-pm-1 trial DTB (exynos9810-crownlte-romram-v23a-gpupm1.dts:
+ *   the int10 trial with every int10 self-test and the 700 s A2 deadline,
+ *   + big C2 from 45 s, + the idle-stats windows, + the GPU PM trial)
+ * + exynos9810-crownlte-int11.dtsi (as the daily DTB: sleep-1 path, UFS
+ *   fix, keys/hall/S Pen/grip, MAX77705 gates closed, one gpio-keys node)
+ * + the sleep-1 trial opt-ins: the display retention trial (deep may stop
+ *   DECON-F and checks it after the sleep, sleep-1.md 6.3, test T2) and
+ *   no_console_suspend (the pstore ring keeps every line up to the
+ *   firmware call).
+ *
+ * Timed trials (earliest starts; each claims the one-trial-at-a-time token
+ * of crownlte-trial.h, so none runs during another's window whatever the
+ * durations; integration-11.md section 4):
+ *   A3 20 s, A2 boots 25 s (+ service boot), C2 armed 45 s, A5 self-test
+ *   90 s (reads), audio PM trial 130 s, shub report 150 s (reads), GPU PM
+ *   trial 160 s, idle-stats windows 180-240, 270-330, 360-420, 450-510 s;
+ *   ROM-RAM PID1 restarts after 600 s of awake time (CLOCK_MONOTONIC).
+ * The owner's sleep tests T1/T2 (integration-11.md section 8) come after
+ * "idle-stats: 4 scheduled window(s) done". PMIC RTC alarm off (OWNER GATE
+ * S-RTC): exynos9810-crownlte-romram-v23a-int11-rtc.dts.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-gpupm1.dts"
+#include "exynos9810-crownlte-int11.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 11 (gpupm1 trial + sleep-1 + hw1; PMIC RTC off)";
+};
+
+/* sleep-1 trial opt-in (sleep-1.md 6.3, test T2): never in a daily DT */
+&{/exynos9810-sleep} {
+	samsung,deep-display-retention-trial;
+};
+
+/* int10 trial bootargs + sleep-1's no_console_suspend */
+&{/chosen} {
+	bootargs = "panic=30 ro sched_verbose no_console_suspend";
+};
