@@ -30,7 +30,7 @@
  *  the CS47L92/93 register patch and the 32 kHz clock setup, then runtime
  *  suspended it (DCVDD off, LDO34 off). The self-test checks the A2 guard,
  *  reads L33/L34 (codec off), resumes the codec through runtime PM (the
- *  madera resume: reset, LDO34 on #2, release, boot wait, register cache
+ *  madera resume: reset, LDO34 on, release, boot wait, register cache
  *  sync), reads the ID, revision and the enable bits of every output,
  *  input, clock, FLL, tone generator, charge pump and mic bias straight
  *  from the hardware (cache bypass, reads only), lets the codec suspend
@@ -394,7 +394,7 @@ static void a3_work_fn(struct work_struct *w)
 		goto unlock;
 	}
 
-	/* madera_runtime_resume(): reset, LDO34 on (#2), release, boot, cache sync */
+	/* madera_runtime_resume(): reset, LDO34 on, release, boot, cache sync */
 	ret = pm_runtime_resume_and_get(cdev);
 	if (ret) {
 		pr_err(A3 "runtime resume of the codec failed: %d\n", ret);

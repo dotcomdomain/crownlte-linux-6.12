@@ -534,9 +534,13 @@ new warnings; W=1 clean for `acpm_mfd.c`, `madera-core.c`,
 - R6: madera-irq fails to bind (no IRQ in DT) and pinctrl-madera binds
   with no mappings: expected, logged once. A later stage that adds the
   codec IRQ must decide the trigger (4.9 cell 0 vs madera level-low).
-- R7: the 4-on limit makes any extra codec runtime resume (e.g. root
-  writing `power/control` of spi2.0) fail; that is the intended fail-safe
-  for A3, and the A3 self-test then reports `ldo34-on-count` or `resume`.
+- R7: the 4-on limit allows one extra codec runtime resume (the spare
+  fourth on); a fifth on (e.g. root writing `power/control` of spi2.0 more
+  than once) is refused, the codec stays suspended with DCVDD off, and the
+  self-test reports `resume`. An unexpected extra resume during the self-test
+  window shows as `ldo34-on-count` (the delta from the logged `on_before` is
+  not exactly one); one that happens before the self-test's snapshot is not
+  detected by the delta check, only visible in the transport log lines.
 - R8: everything in `audio-a2.md`/`-a2b.md`/`-a2c.md` risks applies to the
   A2 part unchanged; A2 and A3 never touch the same hardware (pd-aud vs
   PERIC0/PMIC/codec).
