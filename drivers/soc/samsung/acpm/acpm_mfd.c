@@ -8,6 +8,7 @@
  */
 
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
@@ -452,6 +453,18 @@ static bool acpm_mfd_codec_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 
 static DEFINE_MUTEX(acpm_mfd_codec_lock);	/* read-check-update-verify, on count */
 static unsigned int acpm_mfd_codec_on;
+static bool acpm_mfd_codec_unsafe;	/* off not confirmed once: latched for the boot */
+
+/* true once an LDO34 off could not be confirmed (see acpm_mfd.h) */
+bool exynos_acpm_mfd_codec_rail_unsafe(void)
+{
+	bool unsafe;
+
+	mutex_lock(&acpm_mfd_codec_lock);
+	unsafe = acpm_mfd_codec_unsafe;
+	mutex_unlock(&acpm_mfd_codec_lock);
+	return unsafe;
+}
 
 /* "on" requests that passed the precheck in this boot (A3 self-test report) */
 unsigned int exynos_acpm_mfd_codec_rail_on_count(void)
@@ -524,6 +537,50 @@ static int acpm_mfd_codec_rail_verify(u8 value, u8 *l34)
 	return 0;
 }
 
+static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask);
+
+/*
+ * Caller holds acpm_mfd_codec_lock. Establish LDO34 off: bounded rounds of
+ * precheck (vsel/mode; an off never counts as an "on"), done if 0x6b
+ * already reads 0x28, else the exact off request and its read-back. Only
+ * value 0x00 is ever sent here. Latches acpm_mfd_codec_unsafe if off is
+ * not confirmed.
+ */
+static int acpm_mfd_codec_rail_off(const char *why, u8 *l33, u8 *before, u8 *after)
+{
+	int i, ret = -EIO;
+
+	for (i = 0; i < ACPM_MFD_CODEC_OFF_TRIES; i++) {
+		if (i)
+			usleep_range(1000, 2000);
+		ret = acpm_mfd_codec_rail_check(ACPM_MFD_CODEC_RAIL_OFF, l33, after);
+		if (!i)
+			*before = *after;
+		if (ret == -EPERM)
+			break;		/* register not as the policy expects: send nothing */
+		if (ret)
+			continue;	/* precheck read failed: next round */
+		if (*after == ACPM_MFD_CODEC_L34_VSEL)
+			break;		/* reads off */
+		ret = acpm_mfd_send_update(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L34_REG,
+					   ACPM_MFD_CODEC_RAIL_OFF,
+					   ACPM_MFD_CODEC_RAIL_MASK);
+		if (!ret)
+			ret = acpm_mfd_codec_rail_verify(ACPM_MFD_CODEC_RAIL_OFF, after);
+		if (!ret)
+			break;
+	}
+	if (ret) {
+		acpm_mfd_codec_unsafe = true;
+		pr_emerg(ACPM_MFD_PREFIX "codec rail: LDO34 off NOT confirmed (%s) after %d round(s): %d, 0x6b=%#04x; rail latched unconfirmed, further LDO34 on refused\n",
+			 why, i < ACPM_MFD_CODEC_OFF_TRIES ? i + 1 : i, ret, *after);
+	} else if (i) {
+		pr_warn(ACPM_MFD_PREFIX "codec rail: LDO34 off confirmed (%s) in round %d\n",
+			why, i + 1);
+	}
+	return ret;
+}
+
 static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask)
 {
 	unsigned int channel_num = 0, size = 0;
@@ -577,15 +634,33 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 	 */
 	if (acpm_mfd_codec_rail_request(type, reg, value, mask) &&
 	    exynos_acpm_mfd_codec_rail_policy() == 1) {
-		u8 l33 = 0, before = 0, after = 0;
+		u8 l33 = 0, before = 0, after = 0, b2 = 0;
+		int rec;
 
 		might_sleep();
 		mutex_lock(&acpm_mfd_codec_lock);
-		ret = acpm_mfd_codec_rail_check(value, &l33, &before);
-		if (!ret)
-			ret = acpm_mfd_send_update(type, reg, value, mask);
-		if (!ret)
-			ret = acpm_mfd_codec_rail_verify(value, &after);
+		if (value == ACPM_MFD_CODEC_RAIL_OFF) {
+			/* every off is a bounded, verified off */
+			ret = acpm_mfd_codec_rail_off("off request", &l33, &before, &after);
+		} else if (acpm_mfd_codec_unsafe) {
+			ret = -EPERM;
+			pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: an earlier LDO34 off was not confirmed\n",
+			       value);
+		} else {
+			ret = acpm_mfd_codec_rail_check(value, &l33, &before);
+			if (!ret) {
+				/* sent: from here on the firmware may have switched it on */
+				ret = acpm_mfd_send_update(type, reg, value, mask);
+				if (!ret)
+					ret = acpm_mfd_codec_rail_verify(value, &after);
+				if (ret) {
+					rec = acpm_mfd_codec_rail_off("failed on request",
+								      &l33, &b2, &after);
+					pr_err(ACPM_MFD_PREFIX "codec rail on failed (%d): off recovery %s (%d), 0x6b=%#04x\n",
+					       ret, rec ? "FAILED" : "confirmed", rec, after);
+				}
+			}
+		}
 		mutex_unlock(&acpm_mfd_codec_lock);
 		pr_info(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
 			reg, value, mask, l33, before, after,

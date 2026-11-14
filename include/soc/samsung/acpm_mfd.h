@@ -132,6 +132,21 @@ enum mfd_func {
  * this boot (A3: the madera probe and one self-test runtime resume).
  * After sending, it reads 0x6b back and returns -EIO unless the register
  * is exactly vsel | requested mode.
+ *
+ * Off is always established, not just requested (audio A3 fix round 1):
+ *  - an "on" whose request was sent (firmware may have applied it) but
+ *    whose reply or read-back failed is followed, under the same lock, by
+ *    the off sequence below; the "on" still returns its error;
+ *  - every off request (and that recovery) is up to ACPM_MFD_CODEC_OFF_TRIES
+ *    rounds of: read 0x6a/0x6b with the vsel/mode check, done if 0x6b
+ *    already reads 0x28, else send update(0x6b, 0x00, 0xc0) and read back
+ *    0x28. Off rounds never count against ACPM_MFD_CODEC_MAX_ON and never
+ *    send anything but value 0x00.
+ * If no round confirms 0x6b == 0x28 (or the vsel/mode check fails, so the
+ * register is not what the policy expects and nothing is sent), the rail
+ * state is latched "unconfirmed" for the boot: every later "on" is refused,
+ * off requests keep trying, and exynos_acpm_mfd_codec_rail_unsafe()
+ * returns true so the caller can end the trial (A3: watchdog final stop).
  */
 #define ACPM_MFD_CODEC_RAIL_MASK	0xc0
 #define ACPM_MFD_CODEC_VSEL_MASK	0x3f
@@ -142,6 +157,7 @@ enum mfd_func {
 #define ACPM_MFD_CODEC_L34_ON		0xc0
 #define ACPM_MFD_CODEC_RAIL_OFF		0x00
 #define ACPM_MFD_CODEC_MAX_ON		2
+#define ACPM_MFD_CODEC_OFF_TRIES	3
 
 /*
  * Write policy of the ACPM PMIC transport. Until a policy is sealed every
@@ -173,6 +189,7 @@ int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy
 int exynos_acpm_mfd_touch_rails_policy(void);
 int exynos_acpm_mfd_codec_rail_policy(void);
 unsigned int exynos_acpm_mfd_codec_rail_on_count(void);
+bool exynos_acpm_mfd_codec_rail_unsafe(void);
 extern int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest);
 extern int exynos_acpm_bulk_read(u16 type, u8 reg, int count, u8 *buf);
 extern int exynos_acpm_write_reg(u16 type, u8 reg, u8 value);
@@ -196,6 +213,10 @@ static inline int exynos_acpm_mfd_codec_rail_policy(void)
 static inline unsigned int exynos_acpm_mfd_codec_rail_on_count(void)
 {
 	return 0;
+}
+static inline bool exynos_acpm_mfd_codec_rail_unsafe(void)
+{
+	return false;
 }
 static inline int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest)
 {
