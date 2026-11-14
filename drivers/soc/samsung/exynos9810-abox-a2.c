@@ -398,6 +398,9 @@ static const char *a2_wdt_live(u32 margin_ms)
 #define A2_PM_TEST_MAX_MS	900000
 #define A2_PM_TEST_POLL_MS	1000
 #define A2_PM_TEST_WAIT_MS	120000	/* for the service to run before the cycle */
+/* int10 r2 (Sol R2-S2): for the client to be usable after the resume boot */
+#define A2_PM_TEST_READY_MS	40000
+#define A2_PM_TEST_READY_POLL_MS 100
 
 
 static const char a2_bound_why[] = "audio A2: bounded pd-aud access timed out";
@@ -845,7 +848,7 @@ struct abox_a2 {
 	struct exynos9810_a2_bound pm_bound;		/* PM callbacks, resume work */
 	u32 pm_test_ms;		/* samsung,abox-a2-pm-test-ms (trial DTB), 0 = none */
 	struct delayed_work pm_test_work;
-	char pm_test_result[192];
+	char pm_test_result[288];
 	ktime_t pm_t0;		/* start of the current cycle */
 	spinlock_t pm_lock;	/* the counters below, read by sysfs */
 	struct {
@@ -3016,6 +3019,18 @@ static struct abox_svc_client *a2_pm_client(struct abox_a2 *a)
 	return c;
 }
 
+/* the service client, if it reports its readiness (int10 r2, the PM trial) */
+static struct abox_svc_client *a2_pm_ready_client(struct abox_a2 *a)
+{
+	struct abox_svc_client *c;
+	unsigned long flags;
+
+	spin_lock_irqsave(&a->svc_lock, flags);
+	c = a->svc_client && a->svc_client->ready ? a->svc_client : NULL;
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	return c;
+}
+
 /* 0, or why a system suspend must wait (-EBUSY); counted and logged */
 static int a2_pm_check(struct abox_a2 *a, bool client)
 {
@@ -3272,19 +3287,23 @@ static void a2_resume_work_fn(struct work_struct *w)
  * one suspend/resume cycle of the audio stack through the same callbacks,
  * outside a system suspend, once the service runs: prepare, suspend,
  * suspend_noirq (pd-aud off), the A2c off time, resume_noirq (pd-aud on),
- * resume, then the resume boot is waited for. On the freezable workqueue, so
- * it never overlaps a real system suspend. Result: "audio selftest PM:" and
- * the audio_pm attribute.
+ * resume, then the resume boot is waited for, and (int10 r2, Sol R2-S2) the
+ * client's readiness (register sync and replay done) for up to
+ * A2_PM_TEST_READY_MS: PASS only with PCM usable again. On the freezable
+ * workqueue, so it never overlaps a real system suspend. Result: "audio
+ * selftest PM:" and the audio_pm attribute.
  */
 static void a2_pm_test_fn(struct work_struct *w)
 {
 	struct abox_a2 *a = container_of(to_delayed_work(w), struct abox_a2, pm_test_work);
 	const char *why = NULL, *fail = NULL;
 	unsigned int fails0 = a->pm.resume_failed, dirty0 = a->pm.stop_dirty, ipcf0;
+	struct abox_svc_client *c;
 	enum abox_svc_state st;
+	s64 ready_ms = -1;
+	int ret, client = 0;
 	bool off;
 	ktime_t t0;
-	int ret;
 
 	st = exynos9810_abox_svc_state(a->dev, &why);
 	if (st == ABOX_SVC_PENDING &&
@@ -3336,9 +3355,39 @@ static void a2_pm_test_fn(struct work_struct *w)
 		fail = "pd-aud lost or SysMMU hold";
 	else if (!off)
 		fail = "pd-aud off not confirmed";
+	/*
+	 * int10 r2 (Sol R2-S2): RUNNING is only the DSP; PCM is usable once
+	 * the client synced and replayed after started() (its own work, which
+	 * may be pending or backing off). Wait for that, bounded.
+	 */
+	if (!fail) {
+		ktime_t t1 = ktime_get();
+
+		c = a2_pm_ready_client(a);
+		if (!c) {
+			fail = "no ASoC client (or no readiness callback) attached";
+		} else {
+			for (;;) {
+				client = c->ready(c);
+				ready_ms = ktime_ms_delta(ktime_get(), t1);
+				if (client == 1)
+					break;
+				if (client == -ESHUTDOWN) {
+					fail = "client failed or audio quarantined after the resume";
+					break;
+				}
+				if (ready_ms >= A2_PM_TEST_READY_MS) {
+					fail = client ? "client not usable: register sync / replay failing" :
+							"client not usable: register sync / replay still pending";
+					break;
+				}
+				msleep(A2_PM_TEST_READY_POLL_MS);
+			}
+		}
+	}
 	snprintf(a->pm_test_result, sizeof(a->pm_test_result),
-		 "%s cycle_ms=%lld state=%s pd_off=%s stop=%s ipc_fail_delta=%d suspends=%u resumed=%u%s%s",
-		 fail ? "FAIL" : "PASS", ktime_ms_delta(ktime_get(), t0), why,
+		 "%s cycle_ms=%lld state=%s client_ready_ms=%lld client=%d pd_off=%s stop=%s ipc_fail_delta=%d suspends=%u resumed=%u%s%s",
+		 fail ? "FAIL" : "PASS", ktime_ms_delta(ktime_get(), t0), why, ready_ms, client,
 		 off ? "confirmed" : "NOT-confirmed",
 		 a->pm.stop_dirty != dirty0 ? "dirty" : "clean",
 		 atomic_read(&a->svc_ipc_fail) - (int)ipcf0, a->pm.suspends, a->pm.resumed,

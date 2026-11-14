@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """
-crownlte int10 r1 (Sol R1-S1): exhaustive host model of the audio
+crownlte int10 r1/r2 (Sol R1-S1, R2-S1/S2): exhaustive host model of the audio
 suspend/resume protocol between the A2 ABOX service
 (drivers/soc/samsung/exynos9810-abox-a2.c: a2_pm_prepare/_suspend/_resume,
 a2_resume_work_fn) and its client (sound/soc/samsung/crownlte/abox-a5.c:
 a5_svc_suspend, a5_pcm_open, a5_uaif_startup, a5_start_work).
 
 Threads (every interleaving of their atomic steps is explored):
-  OPEN   a PCM open (lockless pre-check, sub_mutex re-check, open IPC that
-         needs the service RUNNING), later closed
-  UAIF   a UAIF startup (pre-check, a->lock re-check, users++), later
-         shut down
+  OPEN   a PCM open at any time, also during a resume boot or the replay
+         (r2: waits for readiness = svc_up and RUNNING, woken by start_work
+         or the failure; the bound may expire at any point; sub_mutex
+         re-check, a failed re-check waits again; the open IPC needs
+         RUNNING), later closed
+  UAIF   a UAIF startup (r2: the same wait, a->lock re-check, users++),
+         later shut down
   PM     two system suspend/resume cycles: prepare check, client commit
          (cancel start_work synchronously, svc_up cleared under a->lock,
          users counted under a->lock and sub_mutex, restore on busy), the
@@ -20,7 +23,10 @@ Threads (every interleaving of their atomic steps is explored):
   RBOOT  the resume boot: succeeds (RUNNING, started() queues start_work)
          or fails (FAILED, the client's failed(): dead)
   START  start_work: lockless state check, then under a->lock the cache
-         sync (every write needs RUNNING) and svc_up
+         sync (every write needs RUNNING) and svc_up; r2: one attempt may
+         also fail while RUNNING ("replay failing"), retried
+  PM     r2: after each resume, the trial's readiness check (PASS only
+         with the client ready; its bound may expire)
   FAULT  optionally one firmware fault at any time (FAILED, dead)
 
 Invariants:
@@ -30,10 +36,16 @@ Invariants:
   I3 no deadlock: some thread can always step until all are done;
   I4 at the end, a service that came back RUNNING is up (svc_up) unless
      dead, and no suspend was refused for a reason other than an open
-     stream (no permanent veto, also after a failed resume).
+     stream (no permanent veto, also after a failed resume);
+  I6 (r2) an open/startup is never refused while the ABOX is coming back
+     (only dead or its bound), and an open that passed the wait never
+     fails its open IPC unless dead;
+  I7 (r2) the trial reports PASS only with the client ready (svc_up).
 Mutations (each must be caught): no sub_mutex re-check in the open, no
 a->lock re-check in the UAIF startup, commit after SUSPENDED without the
-synchronous start_work cancel, a busy commit that does not restore svc_up.
+synchronous start_work cancel, a busy commit that does not restore svc_up;
+r2: opens refused instead of waiting (no-wait), the trial passing on the
+DSP state alone (trial-no-ready).
 
 Usage: audio-pm-model.py [--mutation NAME]   (exit 0 = expected result)
 """
@@ -48,7 +60,8 @@ FIELDS = ("svc", "svc_up", "dead", "substream", "users", "regcache_only",
           "sw", "sw_tries",
           "o_pc", "o_opened", "u_pc", "u_opened",
           "p_pc", "p_cycle", "p_was_up", "p_busy", "p_refused_other",
-          "rb_pc", "f_pc", "fault_used", "came_back")
+          "rb_pc", "f_pc", "fault_used", "came_back",
+          "o_result", "sw_fail", "trial")
 
 
 def S(**kw):
@@ -64,7 +77,8 @@ INIT = S(svc="RUNNING", svc_up=True, dead=False, substream=False, users=0,
          sw="idle", sw_tries=0,
          o_pc="o0", o_opened=False, u_pc="u0", u_opened=False,
          p_pc="p0", p_cycle=0, p_was_up=False, p_busy=False, p_refused_other=False,
-         rb_pc="idle", f_pc="f0", fault_used=False, came_back=False)
+         rb_pc="idle", f_pc="f0", fault_used=False, came_back=False,
+         o_result=None, sw_fail=0, trial=None)
 
 CYCLES = 2
 
@@ -101,14 +115,44 @@ def svc_failed(st):
         st["dead"] = True
 
 
+def ready(st):
+    """abox-a5 a5_ready_state(): -1 never (dead/FAILED), 1 usable, 0 not yet"""
+    if st["dead"] or st["svc"] == "FAILED":
+        return -1
+    return 1 if (st["svc_up"] and st["svc"] == "RUNNING") else 0
+
+
+def wait_steps(st, pcname, again, result_key=None):
+    """a bounded interruptible wait: woken when ready() != 0, or the bound expires"""
+    out = []
+    if ready(st) != 0:
+        a = dict(st)
+        a[pcname] = again
+        out.append(a)
+    b = dict(st)
+    b[pcname] = "done"
+    if result_key:
+        b[result_key] = "timeout"
+    out.append(b)
+    return out
+
+
 def step_open(st):
     pc = st["o_pc"]
     if pc == "o0":
-        if st["dead"] or not st["svc_up"] or st["svc"] != "RUNNING":
+        r = ready(st)
+        if r < 0:
+            st["o_result"] = "dead"
             st["o_pc"] = "done"
-        else:
+        elif r > 0:
             st["o_pc"] = "o1"
+        elif MUT == "no-wait":
+            fail(st, "I6: open refused while the ABOX is coming back")
+        else:
+            st["o_pc"] = "ow"
         return [st]
+    if pc == "ow":
+        return wait_steps(st, "o_pc", "o0", "o_result")
     if pc == "o1":
         if not lock(st, "sub_mutex", "O"):
             return []
@@ -117,7 +161,7 @@ def step_open(st):
     if pc == "o2":
         if MUT != "no-open-recheck" and not st["svc_up"]:
             unlock(st, "sub_mutex", "O")
-            st["o_pc"] = "done"
+            st["o_pc"] = "o0"           # r2: wait again (same deadline)
             return [st]
         st["substream"] = True
         unlock(st, "sub_mutex", "O")
@@ -138,11 +182,15 @@ def step_open(st):
             return []
         st["substream"] = False
         unlock(st, "sub_mutex", "O")
+        if not st["dead"] and MUT != "no-open-recheck":
+            fail(st, "I6: open IPC failed after the readiness wait")
+        st["o_result"] = "ipcfail"
         st["o_pc"] = "done"
         return [st]
     if pc == "o4":  # close
         if not lock(st, "sub_mutex", "O"):
             return []
+        st["o_result"] = "opened"
         st["o_opened"] = False
         st["substream"] = False
         unlock(st, "sub_mutex", "O")
@@ -154,14 +202,24 @@ def step_open(st):
 def step_uaif(st):
     pc = st["u_pc"]
     if pc == "u0":
-        st["u_pc"] = "done" if (not st["svc_up"] or st["svc"] != "RUNNING") else "u1"
+        r = ready(st)
+        if r < 0:
+            st["u_pc"] = "done"
+        elif r > 0:
+            st["u_pc"] = "u1"
+        elif MUT == "no-wait":
+            fail(st, "I6: UAIF startup refused while the ABOX is coming back")
+        else:
+            st["u_pc"] = "uw"
         return [st]
+    if pc == "uw":
+        return wait_steps(st, "u_pc", "u0")
     if pc == "u1":
         if not lock(st, "a_lock", "U"):
             return []
         if MUT != "no-uaif-recheck" and not st["svc_up"]:
             unlock(st, "a_lock", "U")
-            st["u_pc"] = "done"
+            st["u_pc"] = "u0"           # r2: wait again
             return [st]
         st["users"] += 1
         st["u_opened"] = True
@@ -273,9 +331,38 @@ def step_pm(st):
         if st["svc"] == "SUSPENDED":
             st["svc"] = "PENDING"
             st["rb_pc"] = "queued"
+            st["p_pc"] = "p8"
+        else:
+            st["p_pc"] = "p0"
         st["p_cycle"] += 1
-        st["p_pc"] = "p0"
         return [st]
+    if pc == "p8":  # r2 trial: flush the resume boot, then wait for the client
+        if st["rb_pc"] != "idle":
+            return []
+        if st["svc"] != "RUNNING":
+            st["trial"] = "fail"
+            st["p_pc"] = "p0"
+            return [st]
+        if MUT == "trial-no-ready":
+            st["trial"] = "pass"
+            if not st["svc_up"]:
+                fail(st, "I7: trial PASS with the client not ready")
+            st["p_pc"] = "p0"
+            return [st]
+        out = []
+        r = ready(st)
+        if r != 0:
+            a = dict(st)
+            a["trial"] = "pass" if r > 0 else "fail"
+            if a["trial"] == "pass" and not a["svc_up"]:
+                fail(a, "I7: trial PASS with the client not ready")
+            a["p_pc"] = "p0"
+            out.append(a)
+        b = dict(st)                    # the readiness bound expires: FAIL, reported
+        b["trial"] = "fail-timeout"
+        b["p_pc"] = "p0"
+        out.append(b)
+        return out
     return []
 
 
@@ -310,18 +397,30 @@ def step_start(st):
         # the sync: every write goes through the svc API (RUNNING, svc_mutex)
         if st["svc_mutex"] is not None:
             return []
+        outs = []
         if st["svc_up"]:
-            pass
+            outs.append(dict(st))
         elif st["svc"] == "RUNNING":
-            st["svc_up"] = True
-            st["regcache_only"] = False
+            okk = dict(st)
+            okk["svc_up"] = True        # + wake_up_all(ready_wq)
+            okk["regcache_only"] = False
+            outs.append(okk)
+            if st["sw_fail"] == 0:      # r2: a sync/replay attempt fails, retried
+                bad = dict(st)
+                bad["sw_fail"] = 1
+                bad["regcache_only"] = True
+                bad["sw_tries"] += 1
+                outs.append(bad)
         else:
-            st["regcache_only"] = True
-            st["sw_tries"] += 1         # retried with a backoff
-        unlock(st, "a_lock", "W")
-        st["sw"] = "pending" if (not st["svc_up"] and not st["dead"] and
-                                 st["svc"] == "RUNNING") else "idle"
-        return [st]
+            bad = dict(st)
+            bad["regcache_only"] = True
+            bad["sw_tries"] += 1        # retried with a backoff
+            outs.append(bad)
+        for o in outs:
+            unlock(o, "a_lock", "W")
+            o["sw"] = "pending" if (not o["svc_up"] and not o["dead"] and
+                                    o["svc"] == "RUNNING") else "idle"
+        return outs
     return []
 
 
@@ -375,6 +474,8 @@ def explore():
                 fail(st, "I4: service RUNNING but the client never came up")
             if st["svc"] in ("SUSPENDED", "PENDING"):
                 fail(st, "I4: left " + st["svc"])
+            if st["o_result"] == "ipcfail" and not st["dead"]:
+                fail(st, "I6: open failed although the ABOX came back")
             finals += 1
             continue
         for n in nxt:

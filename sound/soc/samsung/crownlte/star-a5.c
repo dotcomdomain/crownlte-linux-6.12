@@ -814,6 +814,8 @@ static void a5_fail_closed(struct star_a5 *s, const char *why)
 
 	if (xchg(&s->blocked, true))
 		return;
+	/* int10 r2: opens waiting for the ABOX fail now instead of at their bound */
+	crownlte_abox_a5_quarantine();
 	dev_emerg(s->dev, A5 "%s: fail closed: muting, codec power cut, audio blocked for this boot\n",
 		  why);
 	if (rm) {

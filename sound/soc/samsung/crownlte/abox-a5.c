@@ -371,6 +371,15 @@ struct a5 {
 	struct work_struct comp_work;
 	struct mutex ctl_mutex;		/* one REQUEST_COMPONENT_CONTROL at a time */
 	wait_queue_head_t ctl_wait;
+	/*
+	 * int10 r2 (Sol R2-S1): PCM opens and UAIF startups wait here
+	 * (interruptibly, bounded) until the ABOX is usable for streams:
+	 * svc_up (service RUNNING, register cache synced, config and firmware
+	 * values replayed), or fail at once when it cannot become usable
+	 * (service failed, card quarantine). Woken on every change of those.
+	 */
+	wait_queue_head_t ready_wq;
+	bool quarantined;		/* the card cut audio for the boot */
 	struct a5_msg ctl_report;	/* last ABOX_REPORT_COMPONENT_CONTROL */
 	u32 ctl_report_seq;		/* under comp_lock */
 };
@@ -2053,6 +2062,7 @@ static void a5_svc_failed(struct abox_svc_client *client)
 
 	WRITE_ONCE(a->dead, true);
 	schedule_work(&a->dead_work);
+	wake_up_all(&a->ready_wq);	/* int10 r2: waiting opens fail now */
 }
 
 /* A5b: the service went RUNNING (A2 service lock held, cannot sleep) */
@@ -2138,6 +2148,8 @@ static int a5_svc_suspend(struct abox_svc_client *client, bool check)
 		mutex_unlock(&a->lock);
 		if (!was_up)
 			mod_delayed_work(system_wq, &a->start_work, 0);
+		else
+			wake_up_all(&a->ready_wq);
 		return -EBUSY;
 	}
 	mutex_lock(&a->lock);
@@ -2250,6 +2262,7 @@ static void a5_start_work(struct work_struct *w)
 	if (err)
 		goto fail;
 	mutex_unlock(&a->lock);
+	wake_up_all(&a->ready_wq);	/* int10 r2: waiting opens go on */
 	if (crownlte_loglimit(&a5_start_ll))
 		dev_info(a->dev, A5 "ABOX service running: register cache synced, config replayed (attempt %u), PCM opens allowed\n",
 			 try);
@@ -2286,6 +2299,121 @@ int crownlte_abox_a5_svc_up(void)
 	return READ_ONCE(a->svc_up) ? 1 : READ_ONCE(a->sync_err);	/* <0 failed, 0 pending */
 }
 EXPORT_SYMBOL_GPL(crownlte_abox_a5_svc_up);
+
+/*
+ * ---- readiness for streams (int10 r2, Sol R2-S1) --------------------------
+ * After a system resume the card is back in D0 through the ASoC resume
+ * work, independent of the ABOX: the service boots again on the freezable
+ * workqueue and start_work then syncs and replays (svc_up). An open in
+ * between used to get -ENODEV, which ALSA's open loop does not retry. Now
+ * the open waits for svc_up (woken by start_work), interruptibly and at
+ * most A5_READY_WAIT_MS (the 30 s bound of the resume boot plus the sync
+ * and replay); it fails at once, or wakes and fails, when the ABOX cannot
+ * become usable: the service OFF or FAILED (a5_svc_failed() wakes) or the
+ * card quarantine (crownlte_abox_a5_quarantine() wakes). A timeout fails
+ * with -ETIMEDOUT (never -EAGAIN for a blocking open: ALSA's open loop
+ * would then sleep on the PCM's open_wait without a bound).
+ *
+ * The same rule holds at the first boot, before the first service start:
+ * the card registers at ~21 s, the service runs at ~40 s, and audioserver
+ * opens the primary output in between. Waiting turns that into a delay
+ * instead of a failed first open (dropped boot/notification sound, an
+ * output marked broken until the next use); the bound keeps audioserver's
+ * start from hanging if the A2 bring-up is slow (firmware load up to 60 s)
+ * or fails.
+ *
+ * O_NONBLOCK (the FE substream's f_flags, set by snd_pcm_attach_substream()
+ * before the open ops; a BE startup looks at its FE clients) does not
+ * wait: -EAGAIN, which ALSA's open loop turns into -EBUSY for a
+ * non-blocking open, its "would block".
+ */
+#define A5_READY_WAIT_MS	40000
+
+static int a5_ready_state(struct a5 *a)
+{
+	enum abox_svc_state st;
+
+	if (READ_ONCE(a->dead) || READ_ONCE(a->quarantined))
+		return -ENODEV;
+	st = exynos9810_abox_svc_state(a->abox, NULL);
+	if (st == ABOX_SVC_OFF || st == ABOX_SVC_FAILED)
+		return -ENODEV;
+	return READ_ONCE(a->svc_up) && st == ABOX_SVC_RUNNING ? 1 : 0;
+}
+
+/* 0: usable now; -errno: refused (see above). @deadline: jiffies, 0 = start one */
+static int a5_wait_ready(struct a5 *a, bool nonblock, unsigned long *deadline)
+{
+	long left;
+	int r;
+
+	if (!*deadline)
+		*deadline = jiffies + msecs_to_jiffies(A5_READY_WAIT_MS);
+	r = a5_ready_state(a);
+	if (r)
+		return r < 0 ? r : 0;
+	if (nonblock)
+		return -EAGAIN;
+	if (time_after_eq(jiffies, *deadline))
+		left = 0;
+	else
+		left = wait_event_interruptible_timeout(a->ready_wq, a5_ready_state(a) != 0,
+							*deadline - jiffies);
+	if (left < 0)
+		return left;	/* -ERESTARTSYS: a signal or the freezer; the open restarts */
+	r = a5_ready_state(a);
+	if (r > 0)
+		return 0;
+	if (r < 0)
+		return r;
+	/* a failure: never limited */
+	dev_err(a->dev, A5 "open: ABOX not usable within %u ms (service %s, start %d): -ETIMEDOUT\n",
+		A5_READY_WAIT_MS,
+		exynos9810_abox_svc_state(a->abox, NULL) == ABOX_SVC_RUNNING ? "running" : "not running",
+		READ_ONCE(a->sync_err));
+	return -ETIMEDOUT;
+}
+
+/* O_NONBLOCK of @ss, or for a BE of the FE that opens it (dpcm lock held by the caller) */
+static bool a5_nonblock(struct snd_pcm_substream *ss)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
+	struct snd_soc_dpcm *dpcm;
+	int stream = ss->stream;
+
+	if (!rtd->dai_link->no_pcm)
+		return ss->f_flags & O_NONBLOCK;
+	for_each_dpcm_fe(rtd, stream, dpcm) {
+		struct snd_pcm_substream *fe = snd_soc_dpcm_get_substream(dpcm->fe, stream);
+
+		if (fe && (fe->f_flags & O_NONBLOCK))
+			return true;
+	}
+	return false;
+}
+
+void crownlte_abox_a5_quarantine(void)
+{
+	struct a5 *a = READ_ONCE(a5_global);
+
+	if (!a)
+		return;
+	WRITE_ONCE(a->quarantined, true);
+	wake_up_all(&a->ready_wq);
+}
+EXPORT_SYMBOL_GPL(crownlte_abox_a5_quarantine);
+
+/* the A2 client's readiness (int10 r2, Sol R2-S2: the PM trial waits for it) */
+static int a5_svc_ready(struct abox_svc_client *client)
+{
+	struct a5 *a = container_of(client, struct a5, client);
+
+	if (READ_ONCE(a->dead) || READ_ONCE(a->quarantined))
+		return -ESHUTDOWN;
+	if (READ_ONCE(a->svc_up))
+		return 1;
+	return READ_ONCE(a->sync_err);	/* 0 pending, <0 the last start attempt failed (retried) */
+}
 
 /*
  * Every open stream ends DISCONNECTED (the service does not come back in
@@ -2386,6 +2514,7 @@ static int a5_pcm_open(struct snd_soc_component *c, struct snd_pcm_substream *ss
 {
 	struct a5 *a = snd_soc_component_get_drvdata(c);
 	struct a5_dma *d = a5_dma_of(a, ss);
+	unsigned long deadline = 0;
 	int ret;
 
 	if (a5_is_placeholder(ss)) {
@@ -2400,11 +2529,13 @@ static int a5_pcm_open(struct snd_soc_component *c, struct snd_pcm_substream *ss
 				     d->capture ? 'W' : 'R', d->id);
 		return -ENODEV;
 	}
-	if (READ_ONCE(a->dead) || !READ_ONCE(a->svc_up) ||
-	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
-		return -ENODEV;
 	if (!d->mapped)
 		return -ENOMEM;
+again:
+	/* int10 r2: wait (bounded) until the ABOX is usable, see a5_wait_ready() */
+	ret = a5_wait_ready(a, a5_nonblock(ss), &deadline);
+	if (ret)
+		return ret;
 	ret = snd_soc_set_runtime_hwparams(ss, &a5_pcm_hw);
 	if (ret)
 		return ret;
@@ -2417,7 +2548,7 @@ static int a5_pcm_open(struct snd_soc_component *c, struct snd_pcm_substream *ss
 	 */
 	if (!READ_ONCE(a->svc_up)) {
 		mutex_unlock(&d->sub_mutex);
-		return -ENODEV;
+		goto again;	/* a suspend got in between: wait again, same deadline */
 	}
 	d->substream = ss;
 	d->running = false;
@@ -2778,20 +2909,23 @@ static int a5_uaif_startup(struct snd_pcm_substream *ss, struct snd_soc_dai *dai
 	struct a5 *a = snd_soc_dai_get_drvdata(dai);
 	int n = dai->id - A5_UAIF0;
 	struct a5_uaif *f = &a->uaif[n];
+	unsigned long deadline = 0;
 	int ret = 0;
 
 	if (n == 1) {
 		crownlte_a5_speaker_route_dropped(a->dev, "UAIF1 (MAX98512 link) start");
 		return -EPERM;
 	}
-	if (!READ_ONCE(a->svc_up) ||
-	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
-		return -ENODEV;
+again:
+	/* int10 r2: wait (bounded) until the ABOX is usable, see a5_wait_ready() */
+	ret = a5_wait_ready(a, a5_nonblock(ss), &deadline);
+	if (ret)
+		return ret;
 	mutex_lock(&a->lock);
 	/* int10 r1: a system suspend clears svc_up and counts the users under a->lock */
 	if (!a->svc_up) {
-		ret = -ENODEV;
-		goto out;
+		mutex_unlock(&a->lock);
+		goto again;	/* a suspend got in between: wait again, same deadline */
 	}
 	if (!f->users) {
 		if (!f->pins) {
@@ -3392,6 +3526,7 @@ static int a5_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	init_waitqueue_head(&a->ctl_wait);
+	init_waitqueue_head(&a->ready_wq);
 	INIT_WORK(&a->comp_work, a5_comp_work);
 	platform_set_drvdata(pdev, a);
 	for (i = 0; i < A5_NUM_SIF; i++) {
@@ -3437,6 +3572,7 @@ static int a5_probe(struct platform_device *pdev)
 	a->client.failed = a5_svc_failed;
 	a->client.started = a5_svc_started;
 	a->client.suspend = a5_svc_suspend;
+	a->client.ready = a5_svc_ready;
 	ret = exynos9810_abox_svc_attach(a->abox, &a->client);
 	if (ret)
 		return dev_err_probe(dev, ret, "ABOX service attach\n");

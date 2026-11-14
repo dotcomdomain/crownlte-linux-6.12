@@ -123,6 +123,14 @@ struct abox_svc_client {
 	 * Without this callback the service is suspended unconditionally.
 	 */
 	int (*suspend)(struct abox_svc_client *c, bool check);
+	/*
+	 * Optional (int10 r2). Whether the client can serve streams: 1 yes
+	 * (after started(): register cache synced, config and firmware values
+	 * replayed); 0 not yet; -ESHUTDOWN never in this boot (service failed,
+	 * audio quarantined); another -errno: its last start attempt failed and
+	 * is being retried. Any context but hard IRQ, no A2 lock held.
+	 */
+	int (*ready)(struct abox_svc_client *c);
 };
 
 #ifdef CONFIG_EXYNOS9810_ABOX_A2
