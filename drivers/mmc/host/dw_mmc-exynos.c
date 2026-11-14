@@ -40,6 +40,10 @@ struct dw_mci_exynos_priv_data {
 	u32				ddr_timing;
 	u32				hs400_timing;
 	u32				tuned_sample;
+	bool				is_9810;
+	bool				uhs_tuned;
+	u32				sdr50_timing;
+	u32				sdr104_timing;
 	u32				cur_speed;
 	u32				dqs_delay;
 	u32				saved_dqs_en;
@@ -187,7 +191,18 @@ static void dw_mci_exynos_set_clksel_timing(struct dw_mci *host, u32 timing)
 	else
 		clksel = mci_readl(host, CLKSEL);
 
-	clksel = (clksel & ~SDMMC_CLKSEL_TIMING_MASK) | timing;
+	if (priv->is_9810)
+		/*
+		 * 4.9 Exynos9810: the timing field includes the fine drive
+		 * (bits 23:22, 0 in every 4.9 crownlte timing) and the
+		 * ultra-low-power bits 30/19 are cleared outside HS400 (an
+		 * SD host never runs HS400).
+		 */
+		clksel = (clksel & ~(SDMMC_CLKSEL_TIMING_MASK |
+				     SDMMC_CLKSEL_CCLK_FINE_DRIVE(3) |
+				     SDMMC_CLKSEL_ULP_MASK)) | timing;
+	else
+		clksel = (clksel & ~SDMMC_CLKSEL_TIMING_MASK) | timing;
 
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
 		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
@@ -373,6 +388,19 @@ static void dw_mci_exynos_set_ios(struct dw_mci *host, struct mmc_ios *ios)
 		break;
 	case MMC_TIMING_UHS_SDR104:
 	case MMC_TIMING_UHS_SDR50:
+		if (priv->is_9810) {
+			/*
+			 * 4.9: the mode's own timing (SDR50 <3 0 4 2>,
+			 * SDR104 <3 0 3 0>), its sample replaced by the tuned
+			 * one once tuning found one for this card.
+			 */
+			clksel = timing == MMC_TIMING_UHS_SDR104 ?
+				 priv->sdr104_timing : priv->sdr50_timing;
+			if (priv->uhs_tuned)
+				clksel = SDMMC_CLKSEL_UP_SAMPLE(clksel,
+							 priv->tuned_sample);
+			break;
+		}
 		clksel = (priv->sdr_timing & 0xfff8ffff) |
 			(priv->ciu_div << 16);
 		break;
@@ -383,6 +411,14 @@ static void dw_mci_exynos_set_ios(struct dw_mci *host, struct mmc_ios *ios)
 	default:
 		clksel = priv->sdr_timing;
 	}
+
+	/*
+	 * A tuned sample belongs to one card in one UHS mode: any other mode
+	 * (card init after insert, power cycle, fallback) forgets it, the next
+	 * tuning sets it again.
+	 */
+	if (timing != MMC_TIMING_UHS_SDR104 && timing != MMC_TIMING_UHS_SDR50)
+		priv->uhs_tuned = false;
 
 	/* Set clock timing for the requested speed mode*/
 	dw_mci_exynos_set_clksel_timing(host, clksel);
@@ -411,6 +447,7 @@ static int dw_mci_exynos_parse_dt(struct dw_mci *host)
 		if (of_device_is_compatible(np, exynos_compat[idx].compatible))
 			priv->ctrl_type = exynos_compat[idx].ctrl_type;
 	}
+	priv->is_9810 = of_device_is_compatible(np, "samsung,exynos9810-dw-mshc-smu");
 
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS4412)
 		priv->ciu_div = EXYNOS4412_FIXED_CIU_CLK_DIV - 1;
@@ -427,6 +464,18 @@ static int dw_mci_exynos_parse_dt(struct dw_mci *host)
 		return ret;
 
 	priv->sdr_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
+
+	if (priv->is_9810) {
+		/* 4.9: absent mode timing -> the SDR timing */
+		priv->sdr50_timing = priv->sdr_timing;
+		priv->sdr104_timing = priv->sdr_timing;
+		if (!of_property_read_u32_array(np, "samsung,dw-mshc-sdr50-timing",
+						timing, 2))
+			priv->sdr50_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
+		if (!of_property_read_u32_array(np, "samsung,dw-mshc-sdr104-timing",
+						timing, 2))
+			priv->sdr104_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
+	}
 
 	ret = of_property_read_u32_array(np,
 			"samsung,dw-mshc-ddr-timing", timing, 2);
@@ -578,6 +627,7 @@ static int dw_mci_exynos_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 	if (found >= 0) {
 		dw_mci_exynos_set_clksmpl(host, found);
 		priv->tuned_sample = found;
+		priv->uhs_tuned = true;
 	} else {
 		ret = -EIO;
 		dev_warn(&mmc->class_dev,
