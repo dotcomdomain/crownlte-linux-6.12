@@ -122,6 +122,7 @@ struct dw_mci_dma_slave {
  * @pull_data: Pointer to FIFO pull function.
  * @quirks: Set of quirks that apply to specific versions of the IP.
  * @vqmmc_enabled: Status of vqmmc, should be true or false.
+ * @vqmmc_off_failed: The last vqmmc disable failed (still enabled).
  * @irq_flags: The flags to be passed to request_irq.
  * @irq: The irq value to be passed to request_irq.
  * @sdio_id0: Number of slot0 in the SDIO interrupt registers.
@@ -229,6 +230,7 @@ struct dw_mci {
 
 	u32			quirks;
 	bool			vqmmc_enabled;
+	bool			vqmmc_off_failed;
 	unsigned long		irq_flags; /* IRQ flags */
 	int			irq;
 
