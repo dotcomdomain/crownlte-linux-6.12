@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Hardware stage hw1, daily-driver shaped (branch crownlte-hw-1).
+ *
+ * = the integration-10 daily DTB (exynos9810-crownlte-int10.dts, unchanged:
+ *   no trial diagnostics, no-deadline A2 gate, S3 EINT wake mask armed, C2
+ *   not armed) plus the hw1 daily features:
+ *  - hw1-input: gpio-keys (power, volume, Bixby), hall, certify hall;
+ *  - hw1-spen: W9018 S Pen, input only, no firmware path;
+ *  - hw1-grip: SX9320 grip (SAR) sensor;
+ *  - hw1-max77705: MAX77705 PMIC client with G-HAPTIC and G-LED CLOSED
+ *    (reads only; opening them is an owner decision).
+ * The hw1 "selftest" lines are one-time probe reports, no timed trials.
+ * See Documentation/crownlte/hardware-survey.md. Not hardware-tested.
+ */
+#include "exynos9810-crownlte-int10.dts"
+#include "exynos9810-crownlte-hw1-input.dtsi"
+#include "exynos9810-crownlte-hw1-max77705.dtsi"
+#include "exynos9810-crownlte-hw1-spen.dtsi"
+#include "exynos9810-crownlte-hw1-grip.dtsi"
+
+&{/} {
+	model = "Samsung Note9 hw1 daily (int10 + keys/hall/S Pen/grip, MAX77705 gates closed, C2 off)";
+};

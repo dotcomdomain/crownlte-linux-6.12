@@ -542,6 +542,7 @@ static int pwm_samsung_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct samsung_pwm_chip *our_chip;
 	struct pwm_chip *chip;
+	struct clk *pclk;
 	unsigned int chan;
 	int ret;
 
@@ -569,6 +570,16 @@ static int pwm_samsung_probe(struct platform_device *pdev)
 	our_chip->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(our_chip->base))
 		return PTR_ERR(our_chip->base);
+
+	/*
+	 * Optional SFR interface clock, held for the life of the device. On
+	 * Exynos9810 (crownlte) the timers count OSCCLK ("timers", the 4.9
+	 * pwm_sclk) while register access goes through the PERIC0 PWM gate
+	 * (the 4.9 pwm_pclk). Absent on every other platform.
+	 */
+	pclk = devm_clk_get_optional_enabled(&pdev->dev, "pwm-pclk");
+	if (IS_ERR(pclk))
+		return dev_err_probe(dev, PTR_ERR(pclk), "failed to get pwm-pclk\n");
 
 	our_chip->base_clk = devm_clk_get_enabled(&pdev->dev, "timers");
 	if (IS_ERR(our_chip->base_clk))

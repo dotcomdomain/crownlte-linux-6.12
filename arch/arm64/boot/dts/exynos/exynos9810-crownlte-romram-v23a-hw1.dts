@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM hardware stage hw1 (branch crownlte-hw-1). Trial DTB.
+ *
+ * = the integration-10 trial DTB (exynos9810-crownlte-romram-v23a-int10.dts,
+ *   unchanged: display, GPU, touch, Wi-Fi, BT, sensor hub S1-S3, audio
+ *   A2-A5b, every int10 self-test, C2 not armed) plus the hw1 opt-ins:
+ *  - hw1-input: gpio-keys (power, volume, Bixby), hall, certify hall;
+ *  - hw1-max77705: MAX77705 PMIC block client (haptic + RGB LED) with
+ *    gates G-HAPTIC and G-LED CLOSED: reads only;
+ *  - hw1-spen: Wacom W9018 S Pen digitizer, input only, no firmware path;
+ *  - hw1-grip: SX9320 grip (SAR) sensor.
+ * See Documentation/crownlte/hardware-survey.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int10.dts"
+#include "exynos9810-crownlte-hw1-input.dtsi"
+#include "exynos9810-crownlte-hw1-max77705.dtsi"
+#include "exynos9810-crownlte-hw1-spen.dtsi"
+#include "exynos9810-crownlte-hw1-grip.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw1 (int10 + keys/hall/S Pen/grip, MAX77705 gates closed)";
+};

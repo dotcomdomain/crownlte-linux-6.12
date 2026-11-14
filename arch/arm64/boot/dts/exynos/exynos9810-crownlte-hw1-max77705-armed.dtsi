@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OWNER GATES G-HAPTIC and G-LED OPEN. Not included by any packed DTB in
+ * hw1: only a compile check (exynos9810-crownlte-romram-v23a-hw1-gates-open)
+ * so the armed tree is known to build. Including it enables MAX77705 writes
+ * (MAINCTRL1 BIASEN, MCONFIG LRA/EN/DIVIDER; LEDEN, LED1-3BRT, LEDRMP,
+ * LEDBLNK), the AP PWM timer 1 and the gpg1-7 motor boost line.
+ */
+
+&hw1_pwm {
+	status = "okay";
+};
+
+&hw1_max77705_pmic {
+	haptic {
+		samsung,g-haptic-armed;
+	};
+
+	rgb {
+		samsung,g-led-armed;
+	};
+};

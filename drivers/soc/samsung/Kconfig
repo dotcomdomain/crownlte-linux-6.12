@@ -276,3 +276,23 @@ config CROWNLTE_SEC_CLASS
 	  Registers the device class "sec" and a constructor for its devices,
 	  so the vendor userspace finds the 4.9 paths /sys/class/sec/<name>/
 	  (gps/GPS_PWR_EN, sensorhub). Touches no hardware.
+
+config CROWNLTE_HALL_SYSFS
+	bool "crownlte 4.9 hall sysfs nodes over gpio-keys"
+	depends on INPUT && CROWNLTE_SEC_CLASS
+	help
+	  /sys/class/sec/hall_ic/hall_detect and certify_hall_detect ("OPEN"/
+	  "CLOSE") for the vendor sensors HAL, answered from the switch state
+	  of the gpio-keys inputs "hall" and "certify_hall". No hardware access.
+
+config CROWNLTE_MAX77705_PMIC
+	bool "crownlte MAX77705 PMIC block: haptic motor and RGB LED (gated)"
+	depends on I2C && OF && CROWNLTE_SEC_CLASS
+	help
+	  MAX77705 PMIC slave 0x66 on the Galaxy Note9: the 4.9 timed_output
+	  vibrator (PWM timer 1 + MCONFIG) with the sensor hub motor callback,
+	  and the 4.9 /sys/class/sec/led notification LED. Every register
+	  write is behind a per-function owner gate in the DT
+	  (samsung,g-haptic-armed, samsung,g-led-armed); without it the driver
+	  only reads. The haptic needs PWM_SAMSUNG once its gate is open.
+	  See Documentation/crownlte/hardware-survey.md.
