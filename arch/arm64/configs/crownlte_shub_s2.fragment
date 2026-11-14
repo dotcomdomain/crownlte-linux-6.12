@@ -1,0 +1,8 @@
+# crownlte BCM47752 sensor hub stage S2 (Documentation/crownlte/sensors-s2.md).
+# Apply on top of crownlte-shub-s1.config, then olddefconfig.
+
+# no S1 self-test: the S2 driver owns the hub node
+# CONFIG_SENSORS_SSP_BBD_S1 is not set
+# 4.9 SSP/BBD for the vendor lhd and sensors HAL (selects IIO_BUFFER,
+# IIO_KFIFO_BUF, IIO_SSP_LEGACY_LAYOUT, CRYPTO_LIB_SHA256)
+CONFIG_SENSORS_SSP_BBD=y
