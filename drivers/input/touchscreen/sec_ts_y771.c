@@ -61,6 +61,7 @@
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_mfd.h>
 #include <soc/samsung/exynos9810-sleep.h>
+#include <soc/samsung/exynos9810-display-model.h>
 #include <linux/notifier.h>
 #include <linux/pm.h>
 
@@ -169,10 +170,14 @@ struct sec_ts {
 	 * 4.9's FB blank notifier), and around a system sleep (PM callbacks).
 	 */
 	bool follow_display;
-	bool sense_off;			/* SENSE_OFF sent, IRQ disabled */
-	bool pm_suspended;
+	bool want_off;			/* screen off (display notifier) */
+	bool pm_suspended;		/* system suspend */
+	bool sense_off;			/* SENSE_OFF acknowledged by the IC */
+	bool scr_irq_off;		/* IRQ disabled for the screen */
 	struct mutex screen_lock;	/* screen off/on vs. PM callbacks */
 	struct notifier_block disp_nb;
+	struct delayed_work screen_work;	/* retry of a failed SENSE_OFF/ON */
+	unsigned int screen_retries;
 	unsigned int screen_offs, screen_ons, screen_errs;
 	unsigned long active;		/* bitmap of slots down */
 };
@@ -957,6 +962,7 @@ static void sec_ts_cancel_selftest(void *data)
 }
 
 static int sec_ts_display_event(struct notifier_block *nb, unsigned long ev, void *data);
+static void sec_ts_screen_work(struct work_struct *work);
 static void sec_ts_display_unhook(void *data);
 
 static int sec_ts_probe(struct i2c_client *client)
@@ -1055,9 +1061,11 @@ static int sec_ts_probe(struct i2c_client *client)
 
 	ts->state = SEC_TS_RUNNING;
 	mutex_init(&ts->screen_lock);
+	INIT_DELAYED_WORK(&ts->screen_work, sec_ts_screen_work);
 	ts->follow_display = device_property_read_bool(dev, "samsung,touch-follow-display");
 	if (ts->follow_display) {
 		ts->disp_nb.notifier_call = sec_ts_display_event;
+		/* applies the current display state before it returns (S11) */
 		ret = exynos9810_display_register_notifier(&ts->disp_nb);
 		if (!ret)
 			ret = devm_add_action_or_reset(dev, sec_ts_display_unhook, ts);
@@ -1083,53 +1091,97 @@ static int sec_ts_probe(struct i2c_client *client)
  * released; the screen on sends SENSE_ON (0x10), drains stale events and
  * re-enables the IRQ. No PMIC access.
  */
-static void sec_ts_screen_off(struct sec_ts *ts, const char *why)
+/*
+ * Sol R1-S9: what is wanted (screen off, system suspend) and what the IC
+ * acknowledged are kept apart; e9810_ts_plan() gives the steps. A failed
+ * SENSE_OFF or SENSE_ON stops there (the IRQ stays off) and is retried
+ * (screen_work, freezable: never during a system sleep) while it is still
+ * wanted, at 100 ms doubling up to 5 s.
+ */
+#define SEC_TS_SCREEN_RETRY_MS		100
+#define SEC_TS_SCREEN_RETRY_MAX_MS	5000
+
+static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 {
+	struct e9810_ts_state st;
+	unsigned int a, ms;
+	const char *step;
 	int ret;
 
 	lockdep_assert_held(&ts->screen_lock);
-	if (ts->state != SEC_TS_RUNNING || ts->sense_off)
+	if (ts->state != SEC_TS_RUNNING)
 		return;
-	if (!ts->irq_disabled)
+	st.want_off = ts->want_off;
+	st.pm_suspended = ts->pm_suspended;
+	st.ic_off = ts->sense_off;
+	st.irq_off = ts->scr_irq_off;
+	a = e9810_ts_plan(&st);
+	if (a & E9810_TS_IRQ_OFF) {
 		disable_irq(ts->client->irq);
-	ret = sec_ts_write(ts, SEC_TS_CMD_SENSE_OFF, NULL, 0);
-	mutex_lock(&ts->event_lock);
-	sec_ts_release_all(ts);
-	mutex_unlock(&ts->event_lock);
-	ts->sense_off = true;
-	ts->screen_offs++;
-	if (ret)
-		ts->screen_errs++;
-	dev_info(&ts->client->dev, "sensing off (%s): SENSE_OFF %d, IRQ off\n", why, ret);
-}
-
-static void sec_ts_screen_on(struct sec_ts *ts, const char *why)
-{
-	int ret;
-
-	lockdep_assert_held(&ts->screen_lock);
-	if (ts->state != SEC_TS_RUNNING || !ts->sense_off || ts->pm_suspended)
-		return;
-	ret = sec_ts_write(ts, SEC_TS_CMD_SENSE_ON, NULL, 0);
-	sec_ts_drain_pending(ts);
-	ts->sense_off = false;
-	ts->screen_ons++;
-	if (ret)
-		ts->screen_errs++;
-	if (!ts->irq_disabled)
+		ts->scr_irq_off = true;
+		mutex_lock(&ts->event_lock);
+		sec_ts_release_all(ts);
+		mutex_unlock(&ts->event_lock);
+	}
+	if (a & E9810_TS_SENSE_OFF) {
+		step = "SENSE_OFF";
+		ret = sec_ts_write(ts, SEC_TS_CMD_SENSE_OFF, NULL, 0);
+		if (ret)
+			goto retry;
+		ts->sense_off = true;
+		ts->screen_offs++;
+		dev_info(&ts->client->dev, "sensing off (%s): SENSE_OFF ok, IRQ off\n", why);
+	}
+	if (a & E9810_TS_SENSE_ON) {
+		step = "SENSE_ON";
+		ret = sec_ts_write(ts, SEC_TS_CMD_SENSE_ON, NULL, 0);
+		if (ret)
+			goto retry;		/* the IRQ stays off */
+		ts->sense_off = false;
+		ts->screen_ons++;
+	}
+	if (a & E9810_TS_IRQ_ON) {
+		sec_ts_drain_pending(ts);
+		ts->scr_irq_off = false;
 		enable_irq(ts->client->irq);
-	dev_info(&ts->client->dev, "sensing on (%s): SENSE_ON %d\n", why, ret);
+		dev_info(&ts->client->dev, "sensing on (%s)%s\n", why,
+			 a & E9810_TS_SENSE_ON ? ": SENSE_ON ok" : "");
+	}
+	ts->screen_retries = 0;
+	return;
+
+retry:
+	ts->screen_errs++;
+	ms = min_t(unsigned int, SEC_TS_SCREEN_RETRY_MS << min(ts->screen_retries, 6U),
+		   SEC_TS_SCREEN_RETRY_MAX_MS);
+	ts->screen_retries++;
+	dev_warn_ratelimited(&ts->client->dev, "%s (%s) failed: %d, retry %u in %u ms\n",
+			     step, why, ret, ts->screen_retries, ms);
+	queue_delayed_work(system_freezable_wq, &ts->screen_work, msecs_to_jiffies(ms));
 }
 
+static void sec_ts_screen_work(struct work_struct *work)
+{
+	struct sec_ts *ts = container_of(to_delayed_work(work), struct sec_ts, screen_work);
+
+	mutex_lock(&ts->screen_lock);
+	sec_ts_screen_apply(ts, "retry");
+	mutex_unlock(&ts->screen_lock);
+}
+
+/*
+ * Display notifier; the registration itself delivers the current state
+ * (Sol R1-S11), so a probe after the screen off starts with sensing off.
+ */
 static int sec_ts_display_event(struct notifier_block *nb, unsigned long ev, void *data)
 {
 	struct sec_ts *ts = container_of(nb, struct sec_ts, disp_nb);
 
+	if (ev != EXYNOS9810_DISPLAY_OFF && ev != EXYNOS9810_DISPLAY_ON)
+		return NOTIFY_DONE;
 	mutex_lock(&ts->screen_lock);
-	if (ev == EXYNOS9810_DISPLAY_OFF)
-		sec_ts_screen_off(ts, "screen off");
-	else if (ev == EXYNOS9810_DISPLAY_ON)
-		sec_ts_screen_on(ts, "screen on");
+	ts->want_off = ev == EXYNOS9810_DISPLAY_OFF;
+	sec_ts_screen_apply(ts, ts->want_off ? "screen off" : "screen on");
 	mutex_unlock(&ts->screen_lock);
 	return NOTIFY_OK;
 }
@@ -1142,8 +1194,8 @@ static int sec_ts_pm_suspend(struct device *dev)
 	if (!ts || !ts->follow_display)
 		return 0;
 	mutex_lock(&ts->screen_lock);
-	sec_ts_screen_off(ts, "system suspend");
 	ts->pm_suspended = true;
+	sec_ts_screen_apply(ts, "system suspend");
 	mutex_unlock(&ts->screen_lock);
 	return 0;
 }
@@ -1156,9 +1208,8 @@ static int sec_ts_pm_resume(struct device *dev)
 		return 0;
 	mutex_lock(&ts->screen_lock);
 	ts->pm_suspended = false;
-	/* the screen may still be off: then its screen on restarts sensing */
-	if (exynos9810_display_is_on() != 0)
-		sec_ts_screen_on(ts, "system resume");
+	/* want_off follows the display notifier: still off -> stays off */
+	sec_ts_screen_apply(ts, "system resume");
 	mutex_unlock(&ts->screen_lock);
 	return 0;
 }
@@ -1170,6 +1221,7 @@ static void sec_ts_display_unhook(void *data)
 	struct sec_ts *ts = data;
 
 	exynos9810_display_unregister_notifier(&ts->disp_nb);
+	cancel_delayed_work_sync(&ts->screen_work);
 }
 
 /* 4.9 sec_ts_shutdown() -> sec_ts_remove() -> power(off): LDO43 first. */
