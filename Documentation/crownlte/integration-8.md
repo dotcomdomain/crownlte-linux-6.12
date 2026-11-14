@@ -17,7 +17,11 @@ New in this integration, beyond the merges:
 - per-boot "on"/error caps that a runtime path can hit are replaced by the S2 rate limit +
   backoff (`include/soc/samsung/crownlte_backoff.h`): section 2;
 - the A2/A3 self-tests and the shub report are DT opt-ins, and the A2 gate has a no-deadline
-  mode, so a daily-driver-shaped DTB exists next to the trial DTB: sections 3 and 5.
+  mode, so a daily-driver-shaped DTB exists next to the trial DTB: sections 3 and 5;
+- r1: routine hot-path log lines are bounded (first N, then debug + hourly summary), and
+  the LDO34/LDO37 counters are in `rail_stats` (section 2.3). The daily DTB also turns off
+  every int7 self-test and report (section 5). Section 10.1 covers what a plain Lineage
+  boot still needs for the sensor hub.
 
 ## 1. Merges and conflict resolutions
 
@@ -110,6 +114,53 @@ enable and the DP switch on the same expander. `write_errors` stays as a statist
 `include/soc/samsung/crownlte_backoff.h:68-77` adds `crownlte_backoff_left()`, a pure peek
 that changes nothing (host-tested). The existing `crownlte_backoff_take()` is unchanged.
 
+### 2.3 Hot-path logging (r1, 860834d5d)
+
+A daily driver must not log a line per codec power cycle, rfkill toggle or sensor enable:
+the kernel log would lose everything useful within hours once ASoC playback exists. The
+new `include/soc/samsung/crownlte_loglimit.h` handles this. A routine, successful event
+is logged at its usual level for the first N events of the boot, then at debug level
+(`pr_debug`/`dev_dbg`; `CONFIG_DYNAMIC_DEBUG` is off, so those are compiled out). At the
+first quiet event, one summary line is printed at info:
+`crownlte: <name>: <n> since boot (the first N logged, later ones at debug level; this
+summary at most hourly)`. After that it repeats at most once per hour, and only while
+events keep coming. The helper is lock-free (atomics). Failures, refusals, backoffs and
+faults never go through it: every one of them is still logged as before. This is the
+scheme the G3D power domain already used (`XG_PD_VERBOSE`).
+
+| Line (event) | N | Where |
+|---|---|---|
+| `ACPM-MFD: codec rail update ...` (LDO34 on/off; `ret != 0` always logged) | 16 | `acpm_mfd.c:883` |
+| `ACPM-MFD: codec rail: LDO34 on waits N us` | 16 | `acpm_mfd.c:528` |
+| `ACPM-MFD: shub rail update ...` (LDO37; `ret != 0` always) | 16 | `acpm_mfd.c:906` |
+| BT `power on` / `power off` from ON (a power off from UNKNOWN or the bootloader state is always logged) | 16 | `samsung-bcm43xx-bt.c:84`, `:603`, `:649` |
+| `GPS_PWR_EN := N (userspace ...)` (refusals always) | 16 | `sec_gps_bcm47531.c:59`, `:82`, `:97` |
+| `[SSP] set_mcu_power: ...` (`ret != 0` always) | 16 | `crownlte_shub_s2.c:237`, `:283` |
+| 4.9 `[SSP], delay ...` / `[SSP] batch ...` per HAL enable/batch (failures always) | 64 | `ssp_sysfs.c:149`, `:970` |
+| 4.9 `bbd_control : <cmd>` | 64 | `bbdpl/bbd.c:984` |
+| 4.9 `report_meta_data` (flush) / thermistor conversion | 32 / 32 | `ssp_iio.c:136`, `:493` |
+| 4.9 sensorhub library dumps (later ones are not even formatted) / list events | 64 / 32 | `ssp_sensorhub.c:37`, `:389` |
+| 4.9 `[SSP_BAT] read batch data` / `report start/finish` | 32 / 32 | `ssp_data.c:636`, `:651` |
+
+The 4.9 SSP 5 s debug dump (`debug_work_func`, `print_sensordata`) was already silent
+(`ssp_dbg`, `SSP_DBG 0`). Every PASS line of the trial (section 8) falls within the first N
+of a trial boot.
+
+On-demand counters: `/sys/devices/platform/s2mps18-pmic/rail_stats` (read-only, 0444;
+`s2mps18-acpm.c:498-521`, `exynos_acpm_mfd_rail_stats()` at `acpm_mfd.c:812`):
+
+```
+codec LDO34: on N off N failed N backoff N refused N unconfirmed 0|1 closed 0|1
+shub LDO37: on N off N failed N backoff N refused N
+```
+
+The counters are updated under each rail's mutex (`acpm_mfd.c:881`, `:904`): `backoff` = a
+`-EBUSY` refusal, `refused` = `-EPERM`/`-ESHUTDOWN`, `failed` = any other error. Host test
+`tools/testing/crownlte/loglimit-test.sh` covers the first N, the summary at the first
+quiet event, at most one summary per hour (one per hour over 10 h of per-minute events),
+and no summary without events. It passes. A mutation that drops the hourly check fails it
+(6 failures, 10605 summaries).
+
 ## 3. Trial diagnostics behind DT opt-ins
 
 | Diagnostic | Opt-in | Without it |
@@ -191,8 +242,33 @@ model
 Same hardware otherwise: the gate holds the AUD clocks, the ABOX SysMMU probes (guarded,
 runtime-suspended, no master), and the LDO34 DCVDD regulator, USI01 SPI and CS47L93 probe as
 in the trial. The S2 hub, LDO37/GPS_PWR_EN and C2 settings are as in the trial (not armed,
-page reserved). The int7 base keeps its own read-only self-tests: BT no-power 40 s, ADC,
-booster 95 s, display/touch/PMIC/TMU reports. They are out of scope here (risk R6).
+page reserved).
+
+r1 (3b3934b8f): no self-test or diagnostic report runs on a daily boot. The int7 ones are
+DT opt-ins too, and the daily DTB removes each of them. The trial DTB keeps them all
+(still 7671f820):
+
+| Node | Property removed | What it ran (all read-only one-shots) |
+|---|---|---|
+| `/soc@0/timer@10040000` | `samsung,mct-bc-report` | MCT broadcast report at 86 s |
+| `/soc@0/adc@14230000` | `samsung,adc-selftest-ms` | exynos_adc self-test |
+| `/soc@0/display-handover@16030000` | `samsung,display-selftest` | test pattern held 10 s at 108 s |
+| `.../i2c@104b0000/touchscreen@48` | `samsung,touch-selftest` | sec_ts report |
+| `.../i2c@14360000/battery-monitor@36` | `samsung,selftest-ms`, `samsung,adc-selftest-ms` | max77705 fuel-gauge and ADC self-tests |
+| `.../i2c@14350000/pmic-diagnostic@60` | `status = "disabled"` (the node is only the diagnostic) | s2dos05 snapshots at 1-120 s, incl. a clear-on-read IRQ read |
+| `/s2mps18-pmic` | `samsung,pmic-selftest` | S2MPS18 report at 106 s |
+| `/acpm-tmu` | `samsung,tmu-selftest` | TMU self-test |
+| `/cpufreq` | `samsung,perf-report-ms` | EAS/perf report at 60 s |
+| `/input-booster` | `samsung,booster-selftest-ms` | booster self-test at 95 s |
+| `/bluetooth` | `samsung,bt-selftest`, `-ms`, `-no-power` | BT no-power self-test at 40 s |
+
+Each driver was checked: without the property it only skips the scheduled work (probe and
+function unchanged). Kept, because they are functional and not diagnostics:
+`crownlte,read-only-diagnostic` on UFS (the read-only mode), the `diagnostic-restart` node
+(the emergency path of the A2/A3 guards), and the panel `fault-display-brightness(-at-ms)`
+and `panel-recovery-at-ms` (display brightness and recovery fixes). Flattened and diffed,
+the daily DTB (4e172c7c) differs from the trial DTB by exactly these 11 nodes, the 5 A2/A3/S2
+opt-outs above and `model`.
 
 Build: `KSRC=/mnt/ssd/int8/src KO=/mnt/ssd/int8/out rom-ram/src/build-dtb.sh <dts> <dtb>`.
 
@@ -206,8 +282,18 @@ be00bfd02 Merge crownlte-audio-a3 (b8baaf18d) into crownlte-integration-8
 16ec71f51 crownlte: per-boot caps -> rate limit + backoff (LDO34 codec rail, BT expander)
 3a6a41219 crownlte audio A2/A3, shub S2: trial diagnostics behind DT opt-ins
 e973d607c arm64: dts/configs: crownlte integration-8 trial and daily DTBs, int8 config
-(this doc)
+1b8e1a0e0 Documentation: crownlte integration-8
+860834d5d crownlte: bounded routine logging on hot paths, LDO34/LDO37 rail counters   (r1)
+3b3934b8f arm64: dts: crownlte int8 daily DTB: int7 self-tests and reports off        (r1)
+(this doc, r1)
 ```
+
+r1 build (incremental on the same output directory): 51 objects recompiled, 0 warnings.
+`bcmdhd_101_16` was not touched, so its 73 warnings from the full build stand. W=1: 0
+warnings in 37 objects (`acpm_mfd.o`, `s2mps18-acpm.o`, `samsung-bcm43xx-bt.o`,
+`drivers/gps/`, all of `drivers/sensorhub/`). The guard (s2) passes, and a further
+`make Image` compiles nothing. Host tests: `shub-tlf-test.sh` 84 PASS, 0 failures;
+`loglimit-test.sh` PASS.
 
 `make O=/mnt/ssd/int8/out ARCH=arm64 LLVM=-18 -j4 Image dtbs` with `crownlte-int8.config`
 (fresh output directory): 73 warnings, all in `bcmdhd_101_16` (15 array-bounds, 9
@@ -222,8 +308,10 @@ W=1, 0 warnings in 47 objects: `acpm_mfd.o`, `s2mps18-acpm.o`, `exynos9810-abox-
 `madera-core.o`, `exynos-iommu.o`, `spi-s3c64xx.o`, `i2c-exynos5.o`, `exynos-usi.o`,
 `crownlte-sec-class.o`, `sec_ts_y771.o`.
 
-DTBs (`rom-ram/src/build-dtb.sh`) produce only the existing panel-reset-gpios dtc warning of
-the v23a base. From this tree, `romram-v23a-int7` rebuilds to int7's 55c7e4ef and
+DTBs (`rom-ram/src/build-dtb.sh`): 36 dtc warnings, all phandle-cell checks of the v23a
+base. int7, the int8 trial and the int8 daily DTB give the same 36 (diffed); there are no
+new ones. (r0 of this doc said "only the panel-reset-gpios warning"; that was wrong, from
+reading only the last line.) From this tree, `romram-v23a-int7` rebuilds to int7's 55c7e4ef and
 `romram-v23a-int7-audio-a3` to the hardware-passed 2cde5160 (byte for byte).
 
 Host tests (`tools/testing/crownlte/shub-tlf-test.sh`, as in sensors-s2.md, on the merged
@@ -239,6 +327,24 @@ tree): **84 PASS, 0 failures, exit 0**. That is every S2 case (82) plus two new 
   rest of the boot.
 
 ## 7. Artifacts (gekko)
+
+**r1 (current)**, tree 3b3934b8f (code), KO `/mnt/ssd/int8/ko-r1`, pack script
+`/mnt/ssd/int8/pack-int8-r1.sh` (same packer, shim, ramdisk, parent and restore as r0):
+
+| File | sha256 |
+|---|---|
+| `/mnt/ssd/int8/ko-r1/arch/arm64/boot/Image` | f1ea32c5aaca9d34db966c466143b1e18c624fce450d10765fda5c4b267700d3 |
+| `.../exynos9810-crownlte-romram-v23a-int8.dtb` (trial, unchanged from r0) | 7671f82013dbd07d72c8634b73a3ca6ca79a667cbc4c19f79a60569ac16d8b5f |
+| `.../exynos9810-crownlte-int8.dtb` (daily, not packed) | 4e172c7c6dc6ab9c7bcf97cde9a3dedcc514d90077cb3e1b8bc4cc6a0c33fbb8 |
+| config (unchanged) | 6ea8e93df4aaa73022fd4145db1754b6e06c7fe4270884a0a7a1e2083f645cda |
+| `rom-ram/pack-romram-int8-r1/recovery.img` (68149248 bytes, 0600; loader 0a5bd6d0) | 8dc170f043e8a33bef3662b603d9b84d5fc147516b7ca7ad4b415b658cd13a77 |
+| `rom-ram/pack-romram-int8-r1/manifest.json` (0600) | 9469eef7e3b9752c7c03bf9bdf081f34330ca7da3a3f5b59d0e218bb06100cc1 |
+
+Copied to `C:\Users\Patrick\tools\trial-romram-20261104\int8-r1\` with PROVENANCE.txt
+(sha256 verified). The r0 `int8\recovery.img` on the PC was deleted after that check. r0
+stays on gekko (`pack-romram-int8`).
+
+**r0** (superseded):
 
 | File | sha256 |
 |---|---|
@@ -369,10 +475,96 @@ first boot is itself a trial: the no-deadline gate has never run on hardware. It
 watchdog running with reset`, `audio A2 guard: no-deadline gate, ... allowed`, the codec
 probe lines as in the trial, `audio A3 self-test not armed`, `report: not armed`, no
 `selftest A2:`/`A3:` lines, no `deadline` line from the A2 gate, and the boot survives past
-700 s. Before it can be a daily kernel, these remain (see risks): the S2 trust chain
-(trusted lhd, setup task, efs-ro calibration) comes from the ROM-RAM PID1, so a plain
-Lineage boot needs an S3 replacement or the sensors fail closed. Real suspend is not
-included. There is no ASoC, so no sound yet (A4 and later).
+700 s. Since r1 it also has none of the int7 lines `bt selftest:`, `adc selftest`, `display
+selftest`, `touch selftest:`, `pmic selftest`, `tmu selftest`, `perf report:`, `booster
+selftest`, `s2dos05-diag:`, the MCT `report:` line, or the fuel-gauge self-test.
+
+## 10.1 Before daily use
+
+Missing, so that int8 can be the BOOT kernel of a plain Lineage boot:
+
+1. **Sensor hub trust chain**: below. Without it the hub fails closed: every lhd open is
+   refused with `no trusted lhd identity from the setup task`. Sensors and GNSS stay off,
+   and nothing is powered.
+2. Real system suspend (crownlte-suspend-s1r, not included); C2 for LITTLE.
+3. Audio output: no ASoC/amps yet (A4 and later).
+4. The daily DTB's first boot is itself a trial: the no-deadline A2 gate and the int8
+   combination have not run on hardware.
+
+### The S2 trust chain on a plain boot: what the ROM-RAM PID1 does today
+
+The S2 kernel (`crownlte_shub_s2.c`) only lets lhd reach the hub when all of these hold:
+
+| Kernel check | Set by (ROM-RAM build-36 PID1) | File |
+|---|---|---|
+| `kernel.yama.ptrace_scope` >= 2 at `setup_task`, at every hub open and on every I/O | build-36 `init.c:851-873`, before Android starts | `crownlte_shub_s2.c:412`, `:461`, `:712`, `:801` |
+| `<spi20.0>/setup_task`: written once by **global pid 1**, naming a thread-group leader **other than pid 1** (`nr <= 1` is `-EINVAL`) | the real init names its CLONE_NEWPID ROM child, which later execs Android init | `:445-508` (`nr <= 1` at `:465`) |
+| `trusted_lhd` = `"<maj>:<min> <ino>"` of `/vendor/bin/hw/lhd`, written once by the setup task, after PID1 hashed lhd and lhd.conf against the pins (G6) | build-36 `romram.h:741` `rr_shub_trust()` | `:928-954` |
+| lhd's euid is gps, its executable matches that dev:ino on a read-only mount, its `real_parent` is the setup task, it is not traced | Android init starts lhd (class main) | `:708-725`, `s2_parent_is_setup()` `:528` |
+| `efs_cal/{gyro_cal_data,calibration_data,baro_delta,hw_offset}`: write-once imports by the setup task, then `efs_cal/seal` | PID1 from the read-only RAM `/efs` copy | `:1037-1104` |
+
+### Minimal design for a plain boot (proposal only, not implemented in r1)
+
+On a plain boot, Android init is global pid 1 and the parent of lhd. So the simplest correct
+setup task is **init itself**. Everything else can then be done by init `.rc` commands,
+which init executes as pid 1. No first-stage init change and no boot-image ramdisk change
+is needed.
+
+Kernel (one small change, in `crownlte_shub_s2.c`):
+- K1: `setup_task` accepts `self` (or `1`) from global pid 1 and records init's own
+  `task_tgid()`. It stays write-once, still requires `ptrace_scope >= 2` at the write, and
+  still allows no other writer. `s2_parent_is_setup()` then holds for lhd as started by init.
+  The ROM-RAM form (a child's pid) stays as it is. Nothing else in the kernel changes:
+  `trusted_lhd`, the cal imports and `seal` already accept any authorised setup task.
+
+Userspace (an `init.crownlte.shub.rc` plus one static helper; ships in the Lineage device
+tree, e.g. `/vendor/etc/init/` and `/vendor/bin/`, labelled by the device sepolicy):
+
+```
+on early-init                                   # before any service: G-ptrace
+    write /proc/sys/kernel/yama/ptrace_scope 2
+    write /sys/bus/spi/devices/spi20.0/setup_task self          # K1
+
+on post-fs                                      # /vendor and /mnt/vendor/efs are mounted
+    # G6: pins checked outside the kernel (the S2 guard forbids kernel file I/O)
+    exec_start crownlte_shub_pins               # oneshot helper, see below
+    # G9: only after the helper vouched for the pinned lhd
+on property:vendor.crownlte.shub.pins=ok
+    write /sys/bus/spi/devices/spi20.0/trusted_lhd ${vendor.crownlte.shub.lhd_id}
+    copy /mnt/vendor/efs/FactoryApp/gyro_cal_data /sys/bus/spi/devices/spi20.0/efs_cal/gyro_cal_data
+    copy /mnt/vendor/efs/FactoryApp/baro_delta /sys/bus/spi/devices/spi20.0/efs_cal/baro_delta
+    # (calibration_data, hw_offset only if present; a missing file just stays unimported)
+    write /sys/bus/spi/devices/spi20.0/efs_cal/seal 1
+```
+
+- `crownlte_shub_pins` (oneshot, root, its own SELinux domain, read-only access to
+  `/vendor/bin/hw/lhd` and `/vendor/etc/sensor/lhd.conf`): sha256 of both against the pins
+  compiled into it (b31c1080..., 19a120f1...). It checks that `/vendor` is mounted
+  read-only, then `stat()`s lhd and sets `vendor.crownlte.shub.lhd_id = "<maj>:<min> <ino>"`
+  and `vendor.crownlte.shub.pins=ok`. On any mismatch it sets nothing, so trusted_lhd is
+  never written and the hub fails closed, as with ROM-RAM. Only this helper's domain may
+  set the two properties (property_contexts + sepolicy).
+- Every write is still done by pid 1, so the kernel's "setup task only" rule holds. init
+  runs `exec_start` synchronously, before `class_start main`, so lhd cannot start before the
+  identity is set. If it did, it would only be refused and retry.
+- The `copy` commands read the real `/mnt/vendor/efs` (mounted by Lineage), not a RAM copy.
+  The kernel still keeps the hub's calibration updates in RAM only. Persisting a
+  recalibration back to `/efs`, as 4.9 did, is a separate later decision.
+- SELinux (enforcing on Lineage): init needs write access to the new sysfs nodes
+  (`genfscon` labels for `setup_task`, `trusted_lhd`, `efs_cal/*`) and to
+  `proc_security`-labelled `yama/ptrace_scope`. The helper domain needs read on
+  `vendor_file`/the lhd exec type and `set_prop` on its own property type. The 4.9 vendor
+  policy already labels the hub nodes lhd uses (same names).
+
+Alternatives considered: (a) a first-stage `/init` shim in the boot ramdisk, the ROM-RAM
+PID1 approach. It keeps all checks in one C program, but it must mount `/vendor` and `/efs`
+itself before Android's first stage, and it is a much larger change to the boot path.
+(b) The kernel resolves `/vendor/bin/hw/lhd` by path (`kern_path`, no content read) and
+drops the hash pin. That is simpler, but G6 then rests only on `/vendor` being read-only
+or verity-protected. Recommendation: K1 + rc + helper, as above.
+
+Owner decisions needed: where it ships (device tree vs an overlay), and whether Yama scope
+2 is acceptable on a daily phone (risk R10).
 
 ## 11. Risks
 
@@ -398,11 +590,20 @@ included. There is no ASoC, so no sound yet (A4 and later).
   deadline. The safety net is the running CL0 watchdog with its reset enabled, verified at
   probe and at every guard call. A hang inside pd-aud during the gate probe would be ended
   by that watchdog (not petted while hung) instead of by the deadline. Not hardware-tested.
-- R6: the int7 base self-tests (BT no-power at 40 s, ADC, booster at 95 s, PMIC/TMU/touch/
-  display reports) stay armed in the daily DTB. They are read-only one-shots from earlier
-  stages. Turning them off is a separate change across int2-int7 DTS files.
-- R7: the per-request `codec rail update ...` and `shub rail update ...` pr_info lines stay.
-  With a future ASoC (one "on"/"off" per use) they would flood the log, so A4 should
-  ratelimit or demote them.
+- R6 (resolved in r1): the int7 self-tests are off in the daily DTB (section 5). Residual:
+  the daily DTB is the only DTB with all of them off, so the "skip" path of each driver is
+  new on hardware (it only skips scheduling a work item).
+- R7 (resolved in r1): routine on/off lines are bounded (section 2.3). Residual: after
+  the first N, a routine success is visible only as a count (`rail_stats`, the hourly
+  summary), not as a line. A misbehaving consumer shows up as a high count, or as
+  backoff/refusal lines, which always print.
+- R9: sensors on a plain Lineage boot stay off (fail closed) until the trust chain of
+  section 10.1 exists. That needs K1 (kernel) and the rc/helper/sepolicy (userspace).
+- R10: Yama `ptrace_scope` 2 on a daily phone. Only CAP_SYS_PTRACE holders can attach.
+  debuggerd's `crash_dump` may then get no tombstones or backtraces for crashing apps or
+  daemons. `simpleperf`, `heapprofd` and app debugging (`run-as`/jdwp native) are
+  affected. S2 requires it (Sol R3 #1). An alternative to weigh is scope 1 plus the
+  kernel's own non-dumpable lhd check, which is a Sol-reviewed design change and not part
+  of this round.
 - R8: build-36 ramdisk contains device data (calibration, MACs): the pack is mode 0600 on
   gekko and must never be published.
