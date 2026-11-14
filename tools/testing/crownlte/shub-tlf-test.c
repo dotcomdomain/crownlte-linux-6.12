@@ -43,6 +43,110 @@ struct bbd_tl_filter;
 #include "crownlte_shub_session.h"
 
 /*
+ * Sol R7 #1: model of the MCU-ready completion vs a session change, all
+ * interleavings (depth-first). Processes, each step atomic:
+ *   M   the old session's MCU-ready work (generation 0): enable gate (R5),
+ *       then init succeeds or gives up after 4 failures, then its completion
+ *       (resetting := 0; success also refreshes the check_wait_event() stamps)
+ *   R   retirement or final close: generation 0 -> 1 (resetting := 1,
+ *       optionally fresh stamps), then the replacement lhd is authorised
+ *   N   the new session's MCU-ready work (same work item, so it runs only
+ *       after M returned, and only after the authorisation): success or
+ *       give-up, completion as above
+ *   D   the debug work, twice: reads the generation and its reset condition
+ *       (!resetting && an old-session stamp looks stale), then the
+ *       generation-gated reset (R6)
+ * Violations: a completion of generation 0 that changes state after the
+ * bump; a reset after the authorisation driven by an old-session stamp.
+ * Switches: mgate = completion checked against the generation under
+ * comm_mutex; fresh_ok = success refreshes the stamps; fresh_bump = the
+ * bump refreshes them.
+ */
+struct mr {
+	signed char m, r, n, d, dn;
+	signed char gen, resetting, oldstamp, auth, dg, dcond;
+};
+struct mr_cfg { int mgate, fresh_ok, fresh_bump; long paths, viol, dead; };
+
+static void mr_complete(struct mr_cfg *c, struct mr *n, int mgen, int ok)
+{
+	if (c->mgate && mgen != n->gen)
+		return;				/* stale: no state change */
+	if (mgen != n->gen)
+		c->viol++;			/* stale completion changed state */
+	n->resetting = 0;
+	if (ok && c->fresh_ok)
+		n->oldstamp = 0;
+}
+
+static void mr_dfs(struct mr_cfg *c, struct mr s)
+{
+	struct mr n;
+	int moved = 0;
+
+	/* M (generation 0) */
+	if (s.m == 0) {
+		n = s; n.m = n.gen == 0 ? 1 : 9; mr_dfs(c, n); moved = 1;
+	}
+	if (s.m == 1) {
+		n = s; n.m = 2; mr_dfs(c, n);	/* init succeeds */
+		n = s; n.m = 3; mr_dfs(c, n);	/* gives up after 4 failures */
+		moved = 1;
+	}
+	if (s.m == 2 || s.m == 3) {
+		n = s; mr_complete(c, &n, 0, s.m == 2); n.m = 9; mr_dfs(c, n); moved = 1;
+	}
+	/* R */
+	if (s.r == 0) {
+		n = s; n.gen = 1; n.resetting = 1;
+		if (c->fresh_bump)
+			n.oldstamp = 0;
+		n.r = 1; mr_dfs(c, n); moved = 1;
+	}
+	if (s.r == 1) {
+		n = s; n.auth = 1; n.r = 9; mr_dfs(c, n); moved = 1;
+	}
+	/* N (generation 1): after M returned and after the authorisation */
+	if (s.n == 0 && s.m == 9 && s.auth) {
+		n = s; n.n = 1; mr_dfs(c, n);
+		n = s; n.n = 2; mr_dfs(c, n);
+		moved = 1;
+	}
+	if (s.n == 1 || s.n == 2) {
+		n = s; mr_complete(c, &n, 1, s.n == 1); n.n = 9; mr_dfs(c, n); moved = 1;
+	}
+	/* D, twice */
+	if (s.dn < 2 && s.d == 0) {
+		n = s; n.dg = n.gen; n.dcond = !n.resetting && n.oldstamp; n.d = 1; mr_dfs(c, n); moved = 1;
+	}
+	if (s.d == 1) {
+		n = s;
+		if (n.dcond && n.dg == n.gen && n.auth)
+			c->viol++;		/* the replacement reset for old stamps */
+		n.d = 0; n.dn++; mr_dfs(c, n); moved = 1;
+	}
+	if (!moved) {
+		c->paths++;
+		if (s.m != 9 || s.r != 9 || s.n != 9 || s.dn != 2)
+			c->dead++;
+	}
+}
+
+static long mr_run(int mgate, int fresh_ok, int fresh_bump, long *paths, long *dead)
+{
+	struct mr_cfg c = { mgate, fresh_ok, fresh_bump, 0, 0, 0 };
+	struct mr s;
+
+	memset(&s, 0, sizeof(s));
+	s.resetting = 1;	/* the old hub is being (re)initialised */
+	s.oldstamp = 1;		/* an enabled sensor's last event is the old hub's */
+	mr_dfs(&c, s);
+	*paths = c.paths;
+	*dead = c.dead;
+	return c.viol;
+}
+
+/*
  * Sol R6 #1: model of the hub reset / session change protocol, all
  * interleavings (depth-first). Processes, each step atomic:
  *   T  an SSP transfer of the old session that times out
@@ -617,6 +721,27 @@ int main(void)
 			int ok = dead == 0 && (v[i].must_fail ? viol > 0 : viol == 0);
 
 			printf("%s R6 reset model %s: %ld interleavings, %ld resets after the authorisation, %ld stuck\n",
+			       ok ? "PASS" : "FAIL", v[i].what, paths, viol, dead);
+			bad += !ok;
+		}
+		fails += bad != 0;
+	}
+	{
+		/* Sol R7 #1: MCU-ready completion vs session change, every interleaving */
+		static const struct { int mgate, fresh_ok, fresh_bump; const char *what; int must_fail; } v[] = {
+			{ 1, 1, 1, "R7 (gated completion, fresh stamps at the bump and on success)", 0 },
+			{ 0, 0, 0, "R6 (completion not gated, no fresh stamps)", 1 },
+			{ 0, 1, 1, "R7 without the completion gate", 1 },
+			{ 1, 1, 0, "R7 without fresh stamps at the bump", 1 },
+			{ 1, 0, 1, "R7 without fresh stamps on success", 0 },
+		};
+		int i, bad = 0;
+
+		for (i = 0; i < (int)(sizeof(v) / sizeof(v[0])); i++) {
+			long paths, dead, viol = mr_run(v[i].mgate, v[i].fresh_ok, v[i].fresh_bump, &paths, &dead);
+			int ok = dead == 0 && (v[i].must_fail ? viol > 0 : viol == 0);
+
+			printf("%s R7 MCU-ready model %s: %ld interleavings, %ld violations, %ld stuck\n",
 			       ok ? "PASS" : "FAIL", v[i].what, paths, viol, dead);
 			bad += !ok;
 		}
