@@ -26,10 +26,24 @@ Kernel (`crownlte-sensors-s2`):
 | e00737504 `arm64: configs: crownlte sensor hub S2 kernel config` | `crownlte-shub-s2.config` = S1 config + `crownlte_shub_s2.fragment` |
 | c38b8f945 `sensorhub: S2: undo the ttyBCM IRQ wake only if it was enabled` | no "Unbalanced IRQ wake" WARN on lhd close |
 | f84eca617 `sensorhub: S2: do not log the accel calibration values` | device data stays out of the log |
-| (this file) | `Documentation: crownlte sensor hub stage S2` |
+| 14abe88b0 | `Documentation: crownlte sensor hub stage S2` |
+| d8e51c1a5 `sensorhub: S2: bounded LHD:STOP reset info (Sol R1 #1)` | the reset info is always terminated; bounded writers and readers under one lock |
+| 7bda7115e `sensorhub: S2: trusted lhd only, ttyBCM TX policy, serialised SSI (Sol R1 #2-#4)` | `xfer_lock` + quiesced open/close; hub nodes only for the pinned lhd; TX policy on `/dev/ttyBCM` writes; `IRQF_NO_AUTOEN` and probe order |
+| 9f392ecc5 `tools/testing: crownlte sensor hub ttyBCM TX policy host test` | `tools/testing/crownlte/shub-tlf-test.sh`, 17 cases, all PASS |
+| (this file, R1) | `Documentation: crownlte sensor hub S2 after Sol R1` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
-SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`.
+SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
+the pinned lhd identity to the kernel (Sol R1 #3a)`.
+
+### Sol R1 (review of 14abe88b0) and how each finding is fixed
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 HIGH | `LHD:STOP` + >= 1024 bytes left `resetInfo` unterminated, so `strlen()` read out of bounds (and `LHD:STOP` alone gave copyLen -1) | `ssp_bbd.c` `callback_bbd_on_control()`: prefix match, copy at most `sizeof - 1` into a zeroed buffer, truncation logged. `makeResetInfoString()` takes source length and destination size and always terminates. `ssp_sysfs.c` `bcm_minidump_show()`/`reset_info_show()` and `ssp_debug.c` use strnlen/memchr/scnprintf only. One mutex covers the writer and the readers |
+| 2 HIGH | open enabled HOST_REQ before the protocol init, and the register dump shared tx/rx buffers with the worker without a lock | `bcm_gps_spi.c`: `xfer_lock` held around every SSI transaction (construction, the allowlist check in `bcm_spi_sync()` with `lockdep_assert_held`, the transfer, the response, both halves of an indirect read). `bcm_spi_open()` disables HOST_REQ, cancels the work, takes `xfer_lock`/`wlock`/`rlock` for the ring reset, the protocol setup and the dump, and enables HOST_REQ last. `bcm_spi_release()` disables HOST_REQ and drains the work first. The worker re-checks "open" and re-enables the IRQ only while open, and resume does the same |
+| 3 HIGH | any opener of ttyBCM could send any RPC | (a) only the pinned lhd (G9); (b) TX policy on the write path (G10). See section 4 and the residual risks |
+| 4 MEDIUM | IRQ and misc device registered before the state they use | `bcm_spi_probe()`: everything is initialised first, HOST_REQ is requested with `IRQF_NO_AUTOEN`, `/dev/ttyBCM` is registered last (before `bbd_init()`), and the error path unwinds in reverse |
 
 The S1 configuration does not build on this branch: the S1 guard mode forbids the char devices
 and the patch file that S2 adds. S1 stays on `crownlte-sensors-s1`.
@@ -40,8 +54,9 @@ Kernel (DT `spi@13ac0000/sensorhub@0`, `ssp,BCM4773`):
 
 1. `bcm_spi_probe()` (`bbdpl/bcm_gps_spi.c`) defers until the gps driver and the sealed ACPM write
    policy exist. It then checks that SW_CONF reads SPI and USI_CON is out of reset (no bus access
-   otherwise), takes MCU_REQ (driven 0), MCU_RESP and HOST_REQ (level IRQ "ttyBCM", left disabled
-   until `/dev/ttyBCM` is opened) and registers `/dev/ttyBCM`.
+   otherwise), takes MCU_REQ (driven 0), MCU_RESP and HOST_REQ, initialises all transport state,
+   requests the level IRQ "ttyBCM" with `IRQF_NO_AUTOEN` (enabled only when a trusted open has
+   finished its setup), and registers `/dev/ttyBCM` last.
 2. `bbd_init()` (`bbdpl/bbd.c`) checks the patch pin (G2) and creates `/dev/bbd_sensor`,
    `/dev/bbd_control`, `/dev/bbd_patch` (dynamic major; userspace uses the names), `/sys/bbd/*` and
    the PM notifier.
@@ -61,6 +76,9 @@ ROM-RAM PID1 (build-33):
   files the HAL reads (`version`, `predefine0..15`) and the calibration that 4.9's kernel read
   (`gyro_cal_data`, `baro_delta`).
 - It writes `gyro_cal_data` and `baro_delta` once into `<spi20.0>/efs_cal/`, then writes `seal`.
+- Once sysfs is mounted, it writes the `<major>:<minor> <inode>` of the `/vendor/bin/hw/lhd` it hashed
+  to `<spi20.0>/trusted_lhd`. From then on the kernel opens the hub nodes only for that executable
+  (G9). The node, like `efs_cal`, accepts writes from global pid 1 only, and only once.
 
 Android (vendor, unchanged): `init.gps.rc` starts `lhd` (user gps, group system) and `gpsd`
 (class main). The sensors HAL (`android.hardware.sensors@1.0-service`, `hals.conf` ->
@@ -79,12 +97,12 @@ Anything not listed is a read. "As S1" means unchanged from `sensors-s1.md` sect
 |---|---|---|
 | boot | CHUB sysreg SW_CONF = SPI, USI_CON reset clear, SPI controller init, the S1 pin groups, CS gph0-3 high, MCU_REQ gph0-5 = 0, GPS_PWR_EN gpg0-2 = 0 | as S1 |
 | boot | gpa0-5 (AP_SLEEP) pin group: function output, pdn output0 (4.9 `ssp-batch-wake-irq`, DTS49 423-431); then driven 1 | as 4.9 `ssp_parse_dt()`. gpa0-5 has no other user in the int7 DT |
-| boot | HOST_REQ gpa1-7: `request_irq(level high)` programs the alive EINT for that pin, then disabled | as 4.9 `bcm_spi_probe()`. First IRQ use of this pin on 6.12 (S1 only read the level) |
+| boot | HOST_REQ gpa1-7: `request_irq(level high, IRQF_NO_AUTOEN)` programs the alive EINT for that pin; it stays disabled until lhd's `/dev/ttyBCM` open finishes its setup | as 4.9 `bcm_spi_probe()`. First IRQ use of this pin on 6.12 (S1 only read the level) |
 | lhd: `mcu_power` 0/1 | S2MPS18 L37CTRL 0x6e bits 7:6 (0x2c <-> 0xec) | only `crownlte_shub_s2_mcu_power_set()` -> the ACPM exact-rail policy proven in S1: DT `samsung,acpm-shub-power` + sealed `shub_rail`; type 1 / reg 0x6e / mask 0xc0 / value 0xc0 or 0x00 only; vsel must read 0x2c; read-back; **at most 4 "on" per boot** (lhd start + 3 restarts). "0" first drops GPS_PWR_EN, then the rail |
 | lhd: `GPS_PWR_EN/value` 0/1 | gpg0-2 | the S2 driver holds the claim. A user write is refused without a claimant, and a 1 is refused while LDO37 is off. Every write is logged |
 | every transfer | MCU_REQ pulses (hello/bye) | 4.9 `bcm477x_hello()` |
 | every `/dev/ttyBCM` open | 32 SSI debug frames: indirect AHB **reads** of 16 HSI words | as S1 (4.9 `bcm_spi_open()` dump) |
-| lhd traffic | SSI **stream** frames (control byte 0x58/0x70, set by the kernel): lhd's RPCs, including the ESW RAM patch to chip RAM 0x00800161 | G2/G5/G6 below. The patch is volatile and byte-identical to 4.9's (owner-approved 2026-11-14) |
+| lhd traffic | SSI **stream** frames (control byte 0x58/0x70, set by the kernel): lhd's RPCs, including the ESW RAM patch to chip RAM 0x00800161 | only the pinned lhd can write (G9), and only frames the TX policy accepts (G10); G2/G5/G6 below. The patch is volatile and byte-identical to 4.9's (owner-approved 2026-11-14) |
 | PZC error with FC retries | SSI debug write-1-to-clear of HSI_ERROR_STATUS (0x2c, value 0x17) | the only kernel debug-mode write (G4), as 4.9 `bcm_ssi_chk_pzc()` |
 | hub init and HAL use | SSP messages through lhd: sensor positions, glass type, mag matrix and cal, thermistor table, time, gyro/accel cal, prox thresholds, light coefficients, enable/delay/batch, context-library instructions | 4.9 normal-operation commands only. Factory, self-test, register-write, dump and injection paths are unreachable (section 4) |
 | suspend / resume | AP_SLEEP 0 -> 1 pulse; `MSG2SSP_AP_STATUS_RESUME` | as 4.9 `ssp_suspend()`/`ssp_resume()` |
@@ -108,9 +126,39 @@ and no hub flash is ever written. The BCM47752 has no flash: ROM + RAM patch (de
 | M2 | Bounded resets. The kernel makes at most 3 hub resets per boot (LHD kill or RESET_REQ, from the debug timer, transfer timeouts or the 10 s patch timer), then leaves the hub down until reboot. The LHD killer holds a pid reference (no use-after-free). LDO37 allows at most 4 "on" per boot. lhd's own limit is 3 (pinned conf) | `bbd.c`, `acpm_mfd.c` | `bbd: reset request from sensor hub (n of 3, ...)`; `hub reset request refused: limit 3 reached` |
 | M3 | Calibrated from a read-only RAM copy of /efs. The HAL reads `/efs/FactoryApp/{version,predefine*}` from the read-only tmpfs. The kernel gets `gyro_cal_data` (25 B) and `baro_delta` (1 B) through `efs_cal/`: each slot accepts one write of the right size, nothing after `seal` or after the first hub init, and only root (0200) can write. `calibration_data` and `hw_offset` are absent on this phone (4.9 ran accel cal 0,0,0 too) | `crownlte_shub_s2.c`, rom-ram | `efs-ro: kernel cal gyro_cal_data: 25 bytes ok`; `efs_cal sealed (writer): 2 of 4` |
 
-Residual risk (design section 6): from the kernel it cannot be proven that lhd's proprietary RPC set
-has no non-volatile command. This is mitigated because the lhd binary, lhd.conf and the patch are
-byte-identical to what the owner's 4.9 runs on every boot (G2, G6).
+| G9 | Trusted lhd only (Sol R1 #3a). `/dev/ttyBCM`, `/dev/bbd_sensor`, `/dev/bbd_control` and `/dev/bbd_patch` open only if: PID1 has handed over the lhd identity; the caller's euid is gps (1021, the vendor `init.gps.rc` user of lhd); `get_task_exe_file()` is exactly that inode (`s_dev` + `i_ino`) on a read-only superblock; and no other process holds a hub node. ttyBCM has one opener. `trusted_lhd` (and `efs_cal`) accept writes only from global pid 1, once. **What it guarantees:** no other executable, uid or process can open the hub nodes; the executable is the file whose sha256 PID1 checked (b31c1080...), and it cannot have changed since because its ext4 mount is read-only. **What it does not:** a root process can still ptrace or inject code into the running lhd, or remount; no in-kernel identity check survives root, and ROM-RAM is permissive | `crownlte_shub_s2.c` `crownlte_shub_s2_trusted_open()`, `trusted_lhd_store()`; `bbd.c` `bbd_common_open()`; rom-ram `rr_shub_trust()` | `trusted lhd identity set by PID1: dev M:m inode N`; `ttyBCM open by pinned lhd pid P (...): ok`; `... refused: <reason>` |
+| G10 | ttyBCM TX policy (Sol R1 #3b). lhd's byte stream is reassembled into transport frames, and only accepted frames reach the TX ring. A frame is accepted if it is well formed (escapes, size, CRC, only the 10 known flag bits). Every RPC id must be in the 4.9 host->chip codec set: 0..31 `IRpcA..IRpcL`, 32 `IRpcSensorRequest`. 33 (`IRpcSensorResponse`, chip->host) and ids >= 34 are refused. Every `IRpcSensorRequest` must be an SSP packet the kernel itself queued on `/dev/bbd_sensor`, alone or as a size-prefixed run, each used once, so M1's exclusions also hold on this path. An internal packet must be <= 16 bytes, or inside the patch download window (`BBD:PassThru=1`..`=0`, after lhd opened `/dev/bbd_patch` in it, <= 851,283 bytes in all). Outside frames only autobaud bytes (0x80) pass. Anything else is dropped and the `write()` fails with -EPERM. Host test `tools/testing/crownlte/shub-tlf-test.sh`: 17 cases PASS, including the 4.9 ROM GetVersion frame forwarded byte for byte, which validates the CRC/flag parsing against real chip traffic | `bbd_rpc_lh.c` `bbd_tl_filter_tx()`; `bbd.c` relay ring, download window | `ttyBCM TX refused: <reason> (<value>)` (ratelimited); `patch download window open/closed (...): N internal data packets, B bytes; M matched the pinned blob ...`; `ttyBCM TX policy: F frames forwarded, R items refused, A autobaud bytes` |
+| R1-1 | `LHD:STOP` reset info is bounded and always terminated (writer, `makeResetInfoString()`, both sysfs readers, the debug print), serialised by `ssp_reset_info_lock` | `ssp_bbd.c`, `ssp_sysfs.c`, `ssp_debug.c` | `LHD:STOP info truncated to N bytes` |
+| R1-2 | One `xfer_lock` around every SSI transaction; open and close quiesce HOST_REQ and the worker; the IRQ is enabled only after a complete open | `bcm_gps_spi.c` | (lockdep: `bcm_spi_sync()` asserts the lock) |
+| R1-4 | Probe: full init, then `request_irq(IRQF_NO_AUTOEN)`, then `misc_register()`, then `bbd_init()` | `bcm_gps_spi.c` | `[SSPBBD]: Probe OK` after the registration |
+
+Residual risks:
+- Design section 6: from the kernel it cannot be proven that lhd's proprietary RPC set has no
+  non-volatile command. This is mitigated because the lhd binary, lhd.conf and the patch are
+  byte-identical to what the owner's 4.9 runs on every boot (G2, G6), because only that lhd can
+  write (G9), and because G10 narrows what it can send.
+- **What G10 cannot classify.** There is no protocol description; the only sources are the 4.9
+  bridge (`bbd_rpc_lh.c`) and lhd's strings:
+  - The meaning of RPC ids 0..31. The 4.9 source names them only `IRpcA..IRpcL` (A..L classes,
+    1-5 methods each); they are the GNSS/LHE engine RPCs. G10 lets all of them through, so a
+    persistent-state, OTP or factory operation hidden inside them cannot be recognised. lhd's
+    strings show a factory interface (`lhe_factory.cpp`, linked in) and "urgent"/"forced" patch
+    paths (`UrgentPatch=`, `checkForcedPatch`, `OnDirectPatchDownload`). The pinned lhd.conf has no
+    `UrgentPatch` and `/dev/bbd_urgent_patch` does not exist (G3), but whether a GNSS RPC can
+    reach factory functions is unknown.
+  - The internal-packet (transport/ROM firmware downloader) command set. G10 only bounds it: size,
+    window, `/dev/bbd_patch` opened, byte budget. Binding each downloaded byte to the pinned blob
+    needs the downloader's packet format. The kernel measures it (data packets matching the
+    decoded blob at sequential offsets) without enforcing it. The first hardware run will show
+    whether the format is "blob bytes verbatim", which would let a later round enforce it.
+  - The BCM47752 has no flash (design 1.6). A non-volatile target would be OTP/eFuse inside the
+    chip, and no such RPC could be identified.
+- G10 encodes three assumptions about lhd's traffic, each checked only by the first hardware
+  run. Each refusal is logged with its reason, so a wrong assumption shows up in the log; the
+  only cost is that the hub does not come up:
+  - `IRpcSensorRequest` carries the queued `{size, SSP packet}` bytes, or a run of them;
+  - runtime internal packets are <= 16 bytes;
+  - lhd uses no RPC id above 32.
 
 ## 5. Hash pins and artifacts
 
@@ -120,18 +168,21 @@ byte-identical to what the owner's 4.9 runs on every boot (G2, G6).
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (f84eca617, `/mnt/ssd/shub/out`) | 9a44c328ad5e11b442f7dbf88107959e28d17e453577ae4866f96243b33e3ae2 |
+| Image (R1: 9f392ecc5 = code 7bda7115e, `/mnt/ssd/shub/out`) | 9f7d175ceffa296a3607556dbd37074df8ad4fc0b9be9532a80f72f2c813d7d6 |
 | config (`crownlte-shub-s2.config` = `out/.config`) | 48b9b1e63ae445440ec471a77fca35a041882b36ed15b529541d69d23bdcf5ff |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
-| ramdisk `rom-ram/build-33/diagnostic-initramfs.cpio.gz` (ca375b9) | 864823d34cbec8e0b7d2da06b5744bb77fb92c01eb613687c90c13c3309e3162 |
-| build-33 manifest.txt / efs-ro list / shub-pins | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959) | fca5f05d616661c2aa9fb3a5e530309294f4842468c5d13dad74f6369582c8ee |
-| `rom-ram/pack-romram-shub-s2/recovery.img` | c90e787ddde0ff041fe31c211e853fe4d5d9988303103d12da4f759d5ce02970 |
-| `pack-romram-shub-s2/manifest.json` | 04f44e300d8da8bba063224501981cacfab2fe9b516d341462049dac63f9a765 |
+| ramdisk `rom-ram/build-34/diagnostic-initramfs.cpio.gz` (4d006cc) | 0579522c864a26be07b542a7d7be7dfad3d926b84df3425d2478f51a46c93ec0 |
+| build-34 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
+| loader (shim bbea959) | 73e5766b8b715f498bb79a7f99000ccb24d1d4a7bbc0e92d25aaf0ebad43e135 |
+| `rom-ram/pack-romram-shub-s2-r1/recovery.img` | 4085d87bc81923f853dde8cad17f4204b4ec5ce220222eeb2e34a1e441c81e6b |
+| `pack-romram-shub-s2-r1/manifest.json` | 2b9d1b0cfbefe6c26c5b25d06ad283ee17f8fa0718255e3902fb4d62776ef1dc |
 
-Pack: `/mnt/ssd/shub/pack-s2.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
-`RAMDISK=rom-ram/build-33/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
-`rom-ram/build-33/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
+Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
+864823d3...).
+
+Pack: `/mnt/ssd/shub/pack-s2-r1.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+`RAMDISK=rom-ram/build-34/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
+`rom-ram/build-34/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
 plus 19 FactoryApp files taken from `EFS.img` 20261105-215828 (add9ce72...), which was mounted
 read-only and then deleted. **The ramdisk and recovery.img contain device data (MACs, sensor
@@ -142,7 +193,7 @@ clean for every new or changed object (`drivers/sensorhub/brcm/**`, `drivers/gps
 `drivers/iio/industrialio-buffer.o`). The DTB adds no dtc warning over S1, the S1 DTB still
 rebuilds byte for byte (8dd5a0de), and the decompiled S1 -> S2 diff is only the nodes named in
 the DTS commit. The ramdisk host test passes (manifest positive/negative, efs-ro 21 files
-positive, wrong-sha negative).
+positive, wrong-sha negative). `tools/testing/crownlte/shub-tlf-test.sh` (TX policy): 17/17 PASS.
 
 ## 6. Expected PASS
 
@@ -169,6 +220,8 @@ crownlte-romram: efs-ro: 21 files, sha ok
 [SSP] shub s2: efs_cal/baro_delta imported: 1 bytes (...)
 crownlte-romram: efs-ro: kernel cal fed 2 of 2, import sealed (errno=0)
 [SSP] shub s2: efs_cal sealed (writer): 2 of 4 calibration files imported, no further imports
+[SSP] shub s2: trusted lhd identity set by PID1: dev <M>:<m> inode <N>
+crownlte-romram: shub trust: pinned lhd dev <M>:<m> inode <N> handed to the kernel (errno=0)
 ```
 
 When lhd starts (Android class main), the 4.9 sequence (LOG49 753-1604) appears:
@@ -178,11 +231,15 @@ When lhd starts (Android class main), the 4.9 sequence (LOG49 753-1604) appears:
 ACPM-MFD: shub rail update reg=0x6e val=0xc0 mask=0xc0 0x6e 0x2c -> 0xec ...: 0
 [SSP] set_mcu_power: enable vdd_mcu_1p8(1), is enabled 1 (... L37CTRL=0xec ...)
 crownlte-gps-bcm47531 gps: GPS_PWR_EN := 1 (userspace, via claimant shub-s2)
+[SSP] shub s2: bbd_control open by pinned lhd pid <P> (.../vendor/bin/hw/lhd): ok
+[SSP] shub s2: ttyBCM open by pinned lhd pid <P> (...): ok
 bcm_spi_open++ ... [SSPBBD]: SPI @ 12000: Full Duplex Strm mode, 2B Len, with FC, Frame Len 8192 : tx ctrl 58, rx ctrl 70
 [SSPBBD]: REG HSI_CTRL  @ : ...          (4 lines, as S1)
-bbd_control : BBD:PassThru=1 / [SSPBBD] PatchTimer Start
-bbd_common_open++ bbd_patch
-bbd_control : BBD:PassThru=0 / [SSPBBD] Patch Done Timer Off / bbd_control : ESW:READY
+bbd_control : BBD:PassThru=1 / [SSPBBD] PatchTimer Start / [SSPBBD] bbd: patch download window open
+[SSP] shub s2: bbd_patch open by pinned lhd pid <P> (...): ok
+bbd_control : BBD:PassThru=0 / [SSPBBD] Patch Done Timer Off
+[SSPBBD] bbd: patch download window closed (BBD:PassThru=0): <N> internal data packets, <B> bytes; <M> matched the pinned blob at sequential offsets (measurement only)
+bbd_control : ESW:READY
 [SSPBBD] Sensors of MCU are ready!
 [SSP] MCU device ID = 85, reading ID = 85
 [SSP] MCU Firm Rev : New = 19121600
@@ -219,7 +276,10 @@ PASS:
 - With an app or `dumpsys` showing active connections, the recent events show live data: accelerometer
   |a| ~ 9.8 m/s^2 at rest, light changes when the sensor is covered, proximity near/far.
 - `mcu_rev` = `BR0119121600,BR0119121600`.
-- No `SSI frame refused`, no `hub reset request`, no WARN or BUG, and no `bytes_per_datum mismatch`.
+- No `SSI frame refused`, no `ttyBCM TX refused`, no `open ... refused` for lhd, no `hub reset
+  request`, no WARN, BUG or lockdep splat, and no `bytes_per_datum mismatch`.
+- Record the download-window line (packets, bytes, blob matches): it decides whether a later round
+  can bind the downloaded bytes to the pinned blob.
 
 **Never** read `/sys/class/sensors/ssp_sensor/mcu_reset` (on 4.9 a read resets the hub). It does not
 exist in S2, and the allowlist keeps it that way. Do not `cat` whole directories.
@@ -248,6 +308,14 @@ are not enforced (ROM-RAM is permissive).
 | `iio ... MISMATCH` or `bytes_per_datum ... !=` | IIO layout differs from 4.9 | HAL reads garbage or nothing |
 | `instruction 0x.. refused (S2 allowlist)` | the HAL sent a non-library command to `/dev/ssp_sensorhub` | that context feature is off; note the value for review |
 | `efs-ro: kernel cal: ... missing` / `REFUSED` | hub driver absent or the slot was rejected | uncalibrated (gyro/mag/baro offsets 0) |
+| `ttyBCM open ... refused: no trusted lhd identity from PID1` (and no `shub trust:` line, or one with errno) | G9 handover missing (node absent at PID1 time, ramdisk without SHUB_S2) | fail closed: lhd cannot open the hub, sensors off |
+| `... open ... refused: euid is not gps / executable is not the pinned lhd / not on a read-only mount` | a process other than the pinned lhd tried a hub node | refused (expected only for intruders) |
+| `... refused: another process holds the hub nodes` | a second lhd while the first still holds nodes (e.g. init restarted lhd before the old one closed) | retry after the old one exits; persistent: note for review |
+| `ttyBCM TX refused: rpc id outside the host->chip codec set 0..32 (<id>)` | lhd uses a newer RPC id than the 4.9 enum | that RPC is dropped (GNSS or hub control may fail); note the id for review |
+| `ttyBCM TX refused: sensor request not queued by the kernel SSP driver, len (<n>)` | lhd wraps SSP packets differently than assumed, or sent its own | sensor commands dropped; hub init may time out (bounded resets) |
+| `ttyBCM TX refused: internal data packet outside the patch download window / before lhd opened /dev/bbd_patch / byte budget exceeded` | downloader or runtime TL control bigger than 16 bytes outside the assumed window | download or link sync fails; lhd retries (bounded) |
+| `ttyBCM TX refused: bad frame crc / byte outside a frame / bad escape / unknown transport flag` | stream not in the 4.9 transport format | write fails with -EPERM; lhd retries or exits |
+| `LHD:STOP info truncated to N bytes` | lhd sent an over-long stop reason | stored truncated, harmless |
 | SError/panic at boot | CHUB access fault (unlikely: S1 passed) | `panic=30` -> reboot to 4.9 |
 
 ## 8. Recovery
@@ -290,4 +358,11 @@ sensors.
 - R6: suspend while sensors run: the AP_SLEEP pulse works, but there is no HOST_REQ wake (S3).
   Missed events can cause timeouts and then (bounded) resets.
 - R7: gpsd can start GNSS through lhd on a location request (no kernel write beyond section 3).
-- R8: not reviewed (no Sol loop yet) and not run on hardware.
+  G10 lets GNSS RPCs (ids 0..31) through unclassified.
+- R8: the G10 TX policy rests on three unverified assumptions about lhd's traffic (section 4,
+  residual risks). If one is wrong, the hub does not come up, and the refusal lines name which
+  one. Nothing unsafe is forwarded in that case.
+- R9: the write-path filtering adds a copy and a parse to every lhd write (frames <= ~4 KB). The
+  10 s download window has a ~10x margin on 4.9's 1.0 s.
+- R10: Sol R1 reviewed 14abe88b0 (CHANGES: 4 findings, fixed here). R1 is not re-reviewed yet and
+  has not run on hardware.
