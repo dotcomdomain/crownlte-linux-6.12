@@ -793,7 +793,7 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		pr_err(DPU_PR_PFX "no status window after the display on (%d)\n", ret);
 	pb_status_log("after recovery", &sa);
 	if (!r.ret_bl)
-		pb_publish(d->pb_target);
+		pb_publish(d->pb_level);
 
 	pm_ok = !sa.ret && (sa.pm[0] & 0x7c) == 0x1c;
 	ee_ok = sa.keyed && !sa.ret_k && !(sa.ee_k & 0x4c);

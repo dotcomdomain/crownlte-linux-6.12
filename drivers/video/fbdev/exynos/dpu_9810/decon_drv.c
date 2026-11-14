@@ -67,6 +67,7 @@
 
 #include <linux/suspend.h>
 #include <soc/samsung/exynos9810-sleep.h>
+#include <soc/samsung/exynos9810-display-model.h>
 
 #include "dpu9810.h"
 
@@ -1648,7 +1649,7 @@ static void dpu_process(struct dpu_dev *d, struct dpu_commit *c)
 {
 	struct dpu_commit *old = NULL;
 	LIST_HEAD(txt);
-	bool quiesced;
+	bool quiesced, off;
 	int i, ret;
 
 	/*
@@ -1678,12 +1679,27 @@ static void dpu_process(struct dpu_dev *d, struct dpu_commit *c)
 	 * any slot, and drop this frame while one is still pending (nothing
 	 * copied, nothing programmed).
 	 */
+	/*
+	 * sleep-2 (Sol R1-S3): from here to the publication of d->active and
+	 * the release of the previous commit, no screen off/on (dpu_power.c
+	 * restores d->active under the same lock).
+	 */
+	mutex_lock(&d->commit_lock);
 	mutex_lock(&d->hw_lock);
-	/* SysMMU: also the bounded recovery of an update a fault mask holds */
-	ret = dpu_pending_resolve(d, "commit");
+	/*
+	 * sleep-2 (Sol R1-S2): with the screen off nothing may touch DECON,
+	 * not even the pending-update resolution: the frame is dropped as 4.9
+	 * decon_set_win_config() does while DECON is off.
+	 */
+	off = !e9810_dp_commit_ok(!dpu_power_off_now(d), dpu_hw_powered(d));
+	ret = off ? 0 : dpu_pending_resolve(d, "commit");
 	quiesced = d->fault_quiesced;
 	mutex_unlock(&d->hw_lock);
-	if (ret) {
+	if (off) {
+		d->nr_off_drops++;
+		dev_dbg_ratelimited(d->dev, "screen off: frame dropped (%u)\n", d->nr_off_drops);
+		c->result = -EAGAIN;
+	} else if (ret) {
 		/* quiesced: logged once by dpu_pending_resolve() */
 		if (!quiesced)
 			dev_warn_ratelimited(d->dev, "previous shadow update still pending, frame skipped before any copy\n");
@@ -1727,7 +1743,12 @@ static void dpu_process(struct dpu_dev *d, struct dpu_commit *c)
 					 msecs_to_jiffies(DPU_IDLE_SNAP_MS));
 
 	if (c->fence) {
-		if (c->result)
+		/*
+		 * a frame dropped with the screen off: user (HWC) fences signal
+		 * without an error, as 4.9 decon_signal_fence() while off;
+		 * kernel commits (fb takeover, self-test) see -EAGAIN
+		 */
+		if (c->result && !(c->result == -EAGAIN && !c->internal))
 			dma_fence_set_error(c->fence, c->result);
 		dma_fence_signal(c->fence);
 	}
@@ -1770,6 +1791,7 @@ static void dpu_process(struct dpu_dev *d, struct dpu_commit *c)
 		old = c;
 	}
 	dpu_commit_free(old);
+	mutex_unlock(&d->commit_lock);
 }
 
 static void dpu_update_work(struct kthread_work *work)
@@ -4149,6 +4171,7 @@ static int dpu_probe(struct platform_device *pdev)
 	d->te_irq = -1;
 	mutex_init(&d->lock);
 	mutex_init(&d->hw_lock);
+	mutex_init(&d->commit_lock);
 	spin_lock_init(&d->regs_lock);
 	mutex_init(&d->panel_lock);
 	spin_lock_init(&d->queue_lock);

@@ -334,6 +334,7 @@ static inline int exynos9810_max77705_bc_status(void)
 
 #if IS_ENABLED(CONFIG_FB_EXYNOS9810_DPU)
 struct notifier_block;
+/* calls @nb with the current state (ON/OFF) before it returns, serialised with events */
 int exynos9810_display_register_notifier(struct notifier_block *nb);
 int exynos9810_display_unregister_notifier(struct notifier_block *nb);
 /* 1 on, 0 off or failed (dark), -ENODEV no display power control */

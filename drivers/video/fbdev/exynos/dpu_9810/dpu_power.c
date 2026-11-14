@@ -64,7 +64,10 @@
 #include <linux/slab.h>
 #include <linux/suspend.h>
 #include <soc/samsung/cal-if.h>
+#include <soc/samsung/exynos9810-clk-pd.h>
+#include <soc/samsung/exynos9810-display-model.h>
 #include <soc/samsung/exynos9810-sleep.h>
+#include <soc/samsung/exynos9810-sysmmu-sink.h>
 
 #include "dpu9810.h"
 #include "panel_bright.h"
@@ -83,6 +86,7 @@
 #define DS_CLK_CTRL		0x20
 #define  DS_CLOCK_SEL		BIT(26)
 #define  DS_NONCONT_CLOCK	BIT(25)
+#define  DS_CLKLANE_ONOFF	BIT(24)
 #define  DS_TX_REQUEST_HSCLK	BIT(20)
 #define  DS_WORDCLK_EN		BIT(17)
 #define  DS_ESCCLK_EN		BIT(16)
@@ -172,8 +176,6 @@ static const u16 dp_sysreg[] = { DISP_DPU_MIPI_PHY_CON, DISP_DPU_TE_QACTIVE_PLL_
 #define DP_STOP_US		((1000 / 60 * 12 / 10 + 5) * 1000)
 #define DP_FRAME_MS		500	/* first frame before the display on */
 
-static const unsigned int dp_retry_ms[] = { 1000, 4000, 16000, 64000 };
-#define DP_RETRY_SLOW_MS	300000
 
 enum dp_state { DP_ON, DP_OFF, DP_FAILED };
 static const char * const dp_state_name[] = { "on", "off", "FAILED" };
@@ -186,7 +188,6 @@ struct dpu_pwr {
 	bool domain;			/* samsung,display-power-off-domain */
 	bool suspended_on;		/* system PM turned an "on" display off */
 	bool stopped;			/* driver stopping: no more transitions */
-	bool rpm_dropped;		/* our pm_runtime ref (SysMMUs) given back */
 	unsigned int retries;
 	struct delayed_work retry_work;
 
@@ -213,6 +214,7 @@ struct dpu_pwr {
 
 	/* counters (sysfs display_power) */
 	u32 nr_off, nr_on, nr_fail, nr_retry, nr_domain_off, nr_domain_on;
+	u32 nr_off_refused, nr_unwind, nr_unwind_fail;
 	u32 last_off_us, last_on_us;
 	const char *last_err;
 
@@ -223,20 +225,39 @@ struct dpu_pwr {
 };
 
 static BLOCKING_NOTIFIER_HEAD(dp_notifier);
+static struct dpu_pwr *dp_global;
+/*
+ * Sol R1-S11: notifications and registrations are serialised, and a new
+ * subscriber gets the current state (OFF while the screen is off or
+ * FAILED) from inside the registration, before any later event.
+ */
+static DEFINE_MUTEX(dp_nb_lock);
+static bool dp_disp_on = true;
 
 int exynos9810_display_register_notifier(struct notifier_block *nb)
 {
-	return blocking_notifier_chain_register(&dp_notifier, nb);
+	int ret;
+
+	mutex_lock(&dp_nb_lock);
+	ret = blocking_notifier_chain_register(&dp_notifier, nb);
+	if (!ret && READ_ONCE(dp_global))
+		nb->notifier_call(nb, dp_disp_on ? EXYNOS9810_DISPLAY_ON :
+				  EXYNOS9810_DISPLAY_OFF, NULL);
+	mutex_unlock(&dp_nb_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos9810_display_register_notifier);
 
 int exynos9810_display_unregister_notifier(struct notifier_block *nb)
 {
-	return blocking_notifier_chain_unregister(&dp_notifier, nb);
+	int ret;
+
+	mutex_lock(&dp_nb_lock);
+	ret = blocking_notifier_chain_unregister(&dp_notifier, nb);
+	mutex_unlock(&dp_nb_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos9810_display_unregister_notifier);
-
-static struct dpu_pwr *dp_global;
 
 /* 1 on, 0 off or failed, -ENODEV no display power control */
 int exynos9810_display_is_on(void)
@@ -423,7 +444,17 @@ static int dp_dsim_init(struct dpu_pwr *p, const char **why)
 	ds_wr_mask(d, DS_CLK_CTRL, DS_CLOCK_SEL, DS_CLOCK_SEL);
 	ds_wr_mask(d, DS_CLK_CTRL, p->ds_clk_ctrl, DS_LANE_ESCCLK_MASK);
 	ds_wr_mask(d, DS_CLK_CTRL, DS_WORDCLK_EN, DS_WORDCLK_EN);
-	/* dsim_reg_set_config(): CONFIG (video/DSC bits) under the shadow enable */
+	/*
+	 * dsim_reg_set_config(): first the persistent clock-lane setting
+	 * (4.9 dsim_reg_enable_noncont_clock() in command mode: CLK_CTRL bits
+	 * 25/24, which the masked writes above leave alone; Sol R1-S4), then
+	 * the configuration words, CONFIG (video/DSC bits) under the shadow
+	 */
+	ds_wr_mask(d, DS_CLK_CTRL, p->ds_clk_ctrl, DS_NONCONT_CLOCK | DS_CLKLANE_ONOFF);
+	if ((ds_rd(d, DS_CLK_CTRL) ^ p->ds_clk_ctrl) & (DS_NONCONT_CLOCK | DS_CLKLANE_ONOFF)) {
+		*why = "DSIM clock-lane mode (CLK_CTRL bits 25/24)";
+		return -EIO;
+	}
 	for (i = 0; i < ARRAY_SIZE(dp_dsim_cfg1); i++)
 		ds_wr(d, dp_dsim_cfg1[i], p->ds_cfg1[i]);
 	ds_wr_mask(d, DS_SFR_CTRL, DS_SHADOW_EN, DS_SHADOW_EN);
@@ -566,48 +597,76 @@ static int dp_decon_start(struct dpu_pwr *p, u32 trig, const char **why)
 
 /* ---- the DPU power domain --------------------------------------------- */
 
+/*
+ * Sol R1-S1/S10. DECON-F stays runtime-active (its runtime-PM reference is
+ * never given back: a device-link put only queues the SysMMU suspend, and
+ * during a system suspend device_prepare() holds an extra reference). Off:
+ * the SysMMUs are disabled synchronously by their driver
+ * (exynos_iommu_master_pd_off_prepare(): 4.9 __sysmmu_disable(), clocks
+ * off, IRQ masked; their PM callbacks keep off the registers while the
+ * domain is off), the lockless register readers are gated and the CMU_DPU
+ * clocks fenced in the clock provider (cached state while off), then
+ * pd-dpu off. On: pd-dpu on, clocks and readers released, then the
+ * SysMMUs programmed again: nothing touches a SysMMU before the domain is
+ * back, also when the SysMMU driver's system resume runs first.
+ */
 static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 {
 	struct dpu_dev *d = p->d;
-	int ret;
+	const char *w2 = NULL;
+	int ret, r;
 
 	if (!on) {
-		if (d->rpm_held && !p->rpm_dropped) {
-			pm_runtime_put_sync(d->dev);	/* SysMMUs save and stop */
-			p->rpm_dropped = true;
+		if (d->iommu) {
+			ret = exynos_iommu_master_pd_off_prepare(d->dev);
+			if (ret) {
+				*why = "SysMMU power-off prepare";
+				return ret;
+			}
 		}
-		/* lockless readers (diagnostics, sleep driver) stop first */
 		dpu_regs_gate(d, true);
-	}
-	ret = cal_pd_control(p->cal_id, on);
-	if (!ret && dpu_hw_powered(d) != on)
-		ret = -EIO;
-	if (ret) {
-		*why = on ? "DPU domain on (cal_pd_control)" : "DPU domain off (cal_pd_control)";
-		if (!on && dpu_hw_powered(d)) {
-			dpu_regs_gate(d, false);
-			/* still powered: back to translating */
-			if (p->rpm_dropped && !pm_runtime_resume_and_get(d->dev))
-				p->rpm_dropped = false;
-		}
-		return ret;
-	}
-	if (on && p->rpm_dropped) {
-		ret = pm_runtime_resume_and_get(d->dev);	/* SysMMUs restore */
+		exynos9810_clk_pd_fence(EXYNOS9810_CLK_PD_DPU, true);
+		ret = cal_pd_control(p->cal_id, 0);
+		if (!ret && dpu_hw_powered(d))
+			ret = -EIO;
 		if (ret) {
-			/* no scanout without translation: domain off again, retried */
-			*why = "SysMMU resume";
-			cal_pd_control(p->cal_id, false);
+			*why = "DPU domain off (cal_pd_control)";
+			if (dpu_hw_powered(d)) {
+				/* still powered: back to a working, translating DPU */
+				exynos9810_clk_pd_fence(EXYNOS9810_CLK_PD_DPU, false);
+				dpu_regs_gate(d, false);
+				if (d->iommu && exynos_iommu_master_pd_on_restore(d->dev))
+					dev_err(d->dev, DP_PFX "SysMMU restore after the failed domain off failed too\n");
+			}
 			return ret;
 		}
-		p->rpm_dropped = false;
-	}
-	if (on)
-		dpu_regs_gate(d, false);
-	if (on)
-		p->nr_domain_on++;
-	else
 		p->nr_domain_off++;
+		return 0;
+	}
+
+	ret = cal_pd_control(p->cal_id, 1);
+	if (!ret && !dpu_hw_powered(d))
+		ret = -EIO;
+	if (ret) {
+		/* still off (or partly on: not readable): readers and clocks stay fenced */
+		*why = "DPU domain on (cal_pd_control)";
+		return ret;
+	}
+	exynos9810_clk_pd_fence(EXYNOS9810_CLK_PD_DPU, false);
+	dpu_regs_gate(d, false);
+	p->nr_domain_on++;
+	if (d->iommu) {
+		ret = exynos_iommu_master_pd_on_restore(d->dev);
+		if (ret) {
+			/* no scanout without translation: the domain off again, retried */
+			*why = "SysMMU restore";
+			r = dp_domain(p, false, &w2);
+			if (r)
+				dev_err(d->dev, DP_PFX "domain off after the failed SysMMU restore: %s %d\n",
+					w2, r);
+			return ret;
+		}
+	}
 	return 0;
 }
 
@@ -615,7 +674,10 @@ static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 
 static void dp_notify(unsigned long ev)
 {
+	mutex_lock(&dp_nb_lock);
+	dp_disp_on = ev == EXYNOS9810_DISPLAY_ON;
 	blocking_notifier_call_chain(&dp_notifier, ev, NULL);
+	mutex_unlock(&dp_nb_lock);
 }
 
 /*
@@ -634,6 +696,7 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 
 	if (p->state == DP_OFF)
 		return 0;
+	mutex_lock(&d->commit_lock);	/* Sol R1-S3: no commit published meanwhile */
 	mutex_lock(&d->panel_lock);
 	mutex_lock(&d->hw_lock);
 	if (!dpu_hw_powered(d)) {
@@ -652,10 +715,32 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 	usleep_range(20000, 21000);	/* the frame in flight (60 Hz) */
 	d->cmd_window = true;
 	if (p->state == DP_ON) {
-		/* brightness calibration while the panel is still awake */
+		struct pb_calib c;
+
+		/*
+		 * Brightness calibration while the panel is still awake, into a
+		 * scratch copy: a failed read keeps the known-good one. Without
+		 * any (Sol R1-S5) the screen stays on: every later screen on
+		 * needs it. Retried while the screen should be off.
+		 */
 		pb_status_init(&sb);
-		if (!pb_prepare(d, &sb, &p->calib))
+		r = pb_prepare(d, &sb, &c);
+		if (!r) {
+			p->calib = c;
 			p->calib_ok = true;
+		}
+		if (e9810_dp_off_gate(p->calib_ok, !r)) {
+			dpu_hw_trigger_restore(d, p->off_trig);
+			d->cmd_window = false;
+			mutex_unlock(&d->hw_lock);
+			mutex_unlock(&d->panel_lock);
+			mutex_unlock(&d->commit_lock);
+			p->nr_off_refused++;
+			p->last_err = "no panel calibration yet: screen kept on";
+			dev_err(d->dev, DP_PFX "screen off (%s) REFUSED: no panel calibration (%d) yet, the screen stays on (retried)\n",
+				who, r);
+			return -EAGAIN;
+		}
 		/* brightness 0 through the 4.9 tables first, as Android's screen off */
 		r = pb_send_off_level(d);
 		if (r)
@@ -698,6 +783,7 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 done:
 	mutex_unlock(&d->hw_lock);
 	mutex_unlock(&d->panel_lock);
+	mutex_unlock(&d->commit_lock);
 	p->last_off_us = ktime_us_delta(ktime_get(), t0);
 	p->nr_off++;
 	/* a display that did not go cleanly off is dark anyway: FAILED, retried */
@@ -722,11 +808,86 @@ static u32 dp_trig_run(u32 trig)
 	return (trig | HW_TRIG_EN) & ~HW_TRIG_MASK_DECON;
 }
 
+/*
+ * Sol R1-S6: after a failed screen on, undo the completed steps at once
+ * (e9810_dp_unwind()): TE trigger masked, DECON stopped, the panel asleep,
+ * DSIM stopped, the PHY isolated, TE IRQ off, SysMMUs off and the domain
+ * off, then verify. The caller keeps the original error; cleanup failures
+ * are logged and counted. hw_lock held.
+ */
+static void dp_unwind(struct dpu_pwr *p, unsigned int done)
+{
+	struct dpu_dev *d = p->d;
+	unsigned int u = e9810_dp_unwind(done, p->domain, dpu_hw_powered(d));
+	const char *w = NULL, *fail = NULL;
+	int r, err = 0;
+
+	if (u & E9810_UNDO_TRIG)
+		dpu_hw_trigger(d, false);
+	if (u & E9810_UNDO_DECON) {
+		r = dp_decon_stop(d);
+		if (r && !err) {
+			err = r;
+			fail = "DECON stop";
+		}
+	}
+	if (u & E9810_UNDO_PANEL) {
+		d->cmd_window = true;
+		r = dpu_panel_screen_off(d);
+		d->cmd_window = false;
+		if (r && !err) {
+			err = r;
+			fail = "panel display off / sleep in";
+		}
+	}
+	if (u & E9810_UNDO_DSIM) {
+		r = dp_dsim_stop(p);
+		if (r && !err) {
+			err = r;
+			fail = "DSIM stop";
+		}
+	}
+	if (u & E9810_UNDO_PHY) {
+		r = regmap_update_bits(d->pmu, p->phy_iso, BIT(0), 0);
+		if (r && !err) {
+			err = r;
+			fail = "MIPI PHY isolation";
+		}
+	}
+	if ((u & E9810_UNDO_TE) && d->te_irq > 0 && !p->te_off) {
+		disable_irq(d->te_irq);
+		p->te_off = true;
+	}
+	if (u & E9810_UNDO_DOMAIN) {
+		r = dp_domain(p, false, &w);
+		if (r && !err) {
+			err = r;
+			fail = w;
+		}
+	}
+	/* verified end state: domain off (domain level) / DECON not running */
+	if (!err && (p->domain ? dpu_hw_powered(d) :
+		     (decon_rd(d, GLOBAL_CONTROL) & GLOBAL_CONTROL_RUN_STATUS))) {
+		err = -EIO;
+		fail = p->domain ? "domain still on" : "DECON still running";
+	}
+	p->nr_unwind++;
+	if (err) {
+		p->nr_unwind_fail++;
+		dev_err(d->dev, DP_PFX "screen on unwind (steps %#x, undo %#x): cleanup FAILED at %s: %d (domain %s)\n",
+			done, u, fail, err, dpu_hw_powered(d) ? "on" : "off");
+	} else {
+		dev_warn(d->dev, DP_PFX "screen on unwind (steps %#x, undo %#x): stopped, panel asleep%s\n",
+			 done, u, p->domain ? ", PHY isolated, domain off" : "");
+	}
+}
+
 static int dp_on(struct dpu_pwr *p, const char *who)
 {
 	struct dpu_dev *d = p->d;
 	const char *why = NULL;
 	struct pb_status sa;
+	unsigned int done = 0;
 	u32 fc;
 	ktime_t t0 = ktime_get();
 	int ret, i;
@@ -739,6 +900,7 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 		ret = -ENODATA;
 		goto fail_unlocked;
 	}
+	mutex_lock(&d->commit_lock);	/* Sol R1-S3: d->active stays put */
 	mutex_lock(&d->panel_lock);
 	mutex_lock(&d->hw_lock);
 	if (p->domain) {
@@ -747,11 +909,14 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 			if (ret)
 				goto fail;
 		}
+		done |= E9810_DP_DOMAIN;
+		done |= E9810_DP_TE;
 		if (d->te_irq > 0 && p->te_off) {
 			enable_irq(d->te_irq);
 			p->te_off = false;
 		}
 		/* 4.9 _dsim_enable(): link up to LP-11, panel reset, HS clock */
+		done |= E9810_DP_DSIM;
 		ret = dp_dsim_init(p, &why);
 		if (ret)
 			goto fail;
@@ -772,6 +937,7 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	}
 	/* panel sleep out: init table with DSC/PPS, PANEL_SET_BL_SEQ, COPR */
 	dpu_hw_trigger(d, false);
+	done |= E9810_DP_PANEL;
 	d->cmd_window = true;
 	ret = dpu_panel_screen_on_init(d, &p->calib);
 	d->cmd_window = false;
@@ -781,6 +947,7 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	}
 	/* 4.9 decon_reg_start(), then the display on at the first frame */
 	fc = dpu_hw_frame_count(d);
+	done |= E9810_DP_DECON;
 	ret = dp_decon_start(p, dp_trig_run(p->off_trig), &why);
 	if (ret)
 		goto fail;
@@ -796,6 +963,7 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	}
 	dpu_hw_trigger(d, false);
 	usleep_range(20000, 21000);	/* that frame completes */
+	done |= E9810_DP_LIT;
 	d->cmd_window = true;
 	ret = dpu_panel_screen_on_display(d);
 	if (!ret)
@@ -813,7 +981,8 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	dpu_hw_trigger_restore(d, p->off_trig);
 	mutex_unlock(&d->hw_lock);
 	mutex_unlock(&d->panel_lock);
-	pb_publish(d->pb_target);
+	mutex_unlock(&d->commit_lock);
+	pb_publish(d->pb_level);
 	p->state = DP_ON;
 	p->retries = 0;
 	p->nr_on++;
@@ -825,26 +994,26 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 
 fail:
 	d->cmd_window = false;
-	/* never leave frames running on a half-initialised display */
-	if (dpu_hw_powered(d))
-		dpu_hw_trigger(d, false);
+	/* Sol R1-S6: back to stopped / asleep / isolated / domain off now */
+	dp_unwind(p, done);
 	mutex_unlock(&d->hw_lock);
 	mutex_unlock(&d->panel_lock);
+	mutex_unlock(&d->commit_lock);
 fail_unlocked:
 	p->state = DP_FAILED;
 	p->nr_fail++;
 	p->last_err = why;
-	dev_err(d->dev, DP_PFX "screen on (%s) FAILED at %s: %d (RDDPM %#04x); display left dark, retry scheduled\n",
-		who, why, ret, sa.pm[0]);
+	dev_err(d->dev, DP_PFX "screen on (%s) FAILED at %s: %d (RDDPM %#04x, steps %#x); display dark, retry scheduled\n",
+		who, why, ret, sa.pm[0], done);
 	return ret;
 }
 
 static void dp_schedule_retry(struct dpu_pwr *p)
 {
-	unsigned int ms = p->retries < ARRAY_SIZE(dp_retry_ms) ?
-			  dp_retry_ms[p->retries] : DP_RETRY_SLOW_MS;
+	unsigned int ms = e9810_dp_retry_ms(p->retries);
 
-	if (p->state == DP_FAILED && p->want_on)
+	/* FAILED (either way), or a refused screen off (S5) */
+	if (p->state == DP_FAILED || (p->state == DP_ON && !p->want_on))
 		schedule_delayed_work(&p->retry_work, msecs_to_jiffies(ms));
 }
 
@@ -861,6 +1030,14 @@ static void dp_retry_work(struct work_struct *work)
 		dev_warn(p->d->dev, DP_PFX "retry %u of the screen on\n", p->retries);
 		dp_off(p, "retry");	/* whatever is still up goes down first */
 		dp_on(p, "retry");
+		dp_schedule_retry(p);
+	} else if (p->state != DP_OFF && !p->want_on && !p->stopped) {
+		/* a refused (S5) or failed screen off: to a clean off */
+		p->retries++;
+		p->nr_retry++;
+		dev_warn(p->d->dev, DP_PFX "retry %u of the screen off\n", p->retries);
+		if (!dp_off(p, "retry"))
+			p->retries = 0;
 		dp_schedule_retry(p);
 	}
 	mutex_unlock(&p->lock);
@@ -883,8 +1060,10 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 	}
 	p->want_on = on;
 	ret = on ? dp_on(p, who) : dp_off(p, who);
-	if (on && ret)
-		dp_schedule_retry(p);
+	if (ret)
+		dp_schedule_retry(p);	/* FAILED on, or a refused off */
+	else
+		p->retries = 0;
 	mutex_unlock(&p->lock);
 	/* a display-only failure: the caller (blank, PM) goes on */
 	return ret;
@@ -929,6 +1108,8 @@ int dpu_power_resume(struct dpu_dev *d)
 		p->suspended_on = false;
 		if (dp_on(p, "system resume"))
 			dp_schedule_retry(p);
+	} else if (!p->stopped) {
+		dp_schedule_retry(p);	/* a screen off refused before the suspend (S5) */
 	}
 	mutex_unlock(&p->lock);
 	return 0;
@@ -1002,15 +1183,16 @@ ssize_t dpu_power_show(struct dpu_dev *d, char *buf)
 
 	if (!p)
 		return sysfs_emit(buf, "off (no samsung,display-power-control)\n");
-	return sysfs_emit(buf, "state %s want_on %d level %s domain %s off %u on %u failed %u retries %u domain_off %u domain_on %u last_off_us %u last_on_us %u last_error %s trial_pass %u trial_fail %u brightness %u request %u floor %u sent %u failed %u deferred %u same %u\n",
+	return sysfs_emit(buf, "state %s want_on %d level %s domain %s off %u on %u failed %u retries %u domain_off %u domain_on %u last_off_us %u last_on_us %u last_error %s trial_pass %u trial_fail %u brightness %u request %u floor %u sent %u failed %u deferred %u same %u rate %u off_refused %u unwind %u unwind_failed %u\n",
 			  dp_state_name[READ_ONCE(p->state)], p->want_on,
 			  p->domain ? "domain" : "panel",
 			  dpu_hw_powered(d) ? "on" : "off", p->nr_off, p->nr_on,
 			  p->nr_fail, p->nr_retry, p->nr_domain_off, p->nr_domain_on,
 			  p->last_off_us, p->last_on_us,
 			  p->last_err ? p->last_err : "-", p->trial_pass, p->trial_fail,
-			  d->pb_target, READ_ONCE(d->pb_req), d->pb_floor, d->pb_nset,
-			  d->pb_nset_fail, d->pb_nset_deferred, d->pb_nset_same);
+			  d->pb_level, READ_ONCE(d->pb_req), d->pb_floor, d->pb_nset,
+			  d->pb_nset_fail, d->pb_nset_deferred, d->pb_nset_same,
+			  d->pb_nset_rate, p->nr_off_refused, p->nr_unwind, p->nr_unwind_fail);
 }
 
 int dpu_power_init(struct dpu_dev *d)
@@ -1076,17 +1258,12 @@ void dpu_power_stop(struct dpu_dev *d)
 		return;
 	cancel_delayed_work_sync(&p->trial_work);
 	mutex_lock(&p->lock);
-	p->stopped = true;
 	/*
-	 * Screen off at unbind/shutdown: it stays off (SBoot initialises the
-	 * display at the next boot). Our pm_runtime reference is already
-	 * given back, so dpu_iommu_release() must not put it again.
+	 * Screen off at shutdown: it stays off (SBoot initialises the display
+	 * at the next boot). The runtime-PM reference was never given back
+	 * (S1), so the teardown has nothing to rebalance.
 	 */
-	if (p->rpm_dropped && d->rpm_held) {
-		pm_runtime_disable(d->dev);
-		d->rpm_held = false;
-		p->rpm_dropped = false;
-	}
+	p->stopped = true;
 	mutex_unlock(&p->lock);
 	cancel_delayed_work_sync(&p->retry_work);
 	WRITE_ONCE(dp_global, NULL);

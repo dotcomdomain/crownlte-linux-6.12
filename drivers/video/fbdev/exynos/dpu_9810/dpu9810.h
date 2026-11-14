@@ -213,6 +213,14 @@ struct dpu_dev {
 	struct mutex lock;			/* ioctl serialisation */
 	struct mutex hw_lock;			/* register programming */
 	/*
+	 * sleep-2 (Sol R1-S3): a commit from its pending-update resolution to
+	 * the publication of d->active (and the release of the previous one)
+	 * vs. the screen off/on (dpu_power.c), which restores d->active.
+	 * Order: commit_lock, panel_lock, hw_lock.
+	 */
+	struct mutex commit_lock;
+	u32 nr_off_drops;			/* commits dropped with the screen off */
+	/*
 	 * sleep-2: lockless register readers (diagnostics, workers, the sleep
 	 * driver) vs. the screen off powering pd-dpu off: regs_off is set under
 	 * regs_lock before the domain goes off and cleared after it is back.
@@ -328,7 +336,8 @@ struct dpu_dev {
 	u8 pb_mtp[34];				/* DT samsung,mtp-expect */
 	struct delayed_work pb_set_work;
 	unsigned long pb_set_last;		/* jiffies of the last send */
-	u32 pb_nset, pb_nset_fail, pb_nset_deferred, pb_nset_same;
+	u32 pb_nset, pb_nset_fail, pb_nset_deferred, pb_nset_same, pb_nset_rate;
+	u32 pb_level;		/* level last sent (0 at the screen off); pb_target = boot level */
 	/* one 4.9 screen off / on panel cycle (panel_recovery.c), opt-in via DT */
 	struct delayed_work pr_work;
 	u32 pr_level, pr_at_ms;			/* level 0 = off */
