@@ -14,7 +14,11 @@ status (2026-11-14):
   0 resets and 0 timeouts; live accel; no WARN, BUG or lockdep splat.
 - **r16 passed** (~07:51): the normal path is identical to r15. The teardown code only runs on
   driver removal, so the trial did not exercise it.
-- **r17 is build-only.**
+- **r17 passed** (~08:23): one session, the whole patch in order, ESW:READY, fw 19121600, 0 resets
+  and 0 timeouts, live accel, no WARN, BUG, lockdep or `s2_gate` splat. The final restart went
+  through the new shutdown gate: pstore shows `bcm_spi_shutdown ++`, `**`, `--`, then
+  `reboot: Restarting`, and Lineage came back.
+- **r18 is build-only.**
 
 Design: `roadmap/sensors-design.md`, sections 2, 3, 5 (S2)
 and 6.
@@ -85,7 +89,9 @@ Kernel (`crownlte-sensors-s2`):
 | 404b59450 `sensorhub: S2: terminal hub-stack teardown on removal; no re-probe over live state (Sol R15)` | Sol R15-S1 + teardown order model |
 | 9869289c8 | `Documentation: crownlte sensor hub S2 after Sol R15` |
 | 312a88a43 `sensorhub: S2: hub-stack teardown gate; retryable failed probe (Sol R16)` | Sol R16 S1-S4 + teardown-gate model |
-| (this file, R17) | `Documentation: crownlte sensor hub S2 after Sol R16 and the r16 hardware run` |
+| 39ddf4d88, 65f2f39ee | `Documentation: crownlte sensor hub S2 after Sol R16 and the r16 hardware run`; `... the shutdown closes the teardown gate at every restart` |
+| 8bcc6bb1a `sensorhub: S2: enable_irq=0 drains the debug work outside ssp_enable_mutex (Sol R17)` | Sol R17-S1 + model + the synchronous-wait audit |
+| (this file, R18) | `Documentation: crownlte sensor hub S2 after Sol R17 and the r17 hardware run` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -207,6 +213,70 @@ driven by an old stamp.
 
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
+
+### Sol R17 (r17 passed on hardware) and R18: no lock held across a wait for its own taker
+
+Sol R17 on 65f2f39ee resolved R16-S1, S3 and S4; read and poll do not hold the gate across
+waits. One item remained.
+
+R17-S1: `enable_irq=0` held `ssp_enable_mutex` (inside the shared gate) while
+`disable_debug_timer()` waited in `cancel_work_sync()` for the debug work. The debug work takes
+`ssp_enable_mutex` for its hub reset. That deadlock comes from 4.9, but since R17 shutdown and
+removal also wait on the gate behind it, so a reboot could hang.
+
+Fix (8bcc6bb1a, `ssp_sysfs.c`):
+- The store serialises itself with its own `ssp_enable_irq_lock`. Order: `s2_gate` ->
+  `ssp_enable_irq_lock` -> `ssp_enable_mutex`; no work takes it.
+- `enable_irq=0` drains the timer and the work with `ssp_enable_mutex` not held, then takes it
+  for `ssp_enable(0)`.
+- `enable_irq=1` keeps the reset and the timer arm under `ssp_enable_mutex`; it waits for nothing.
+- A debug work that runs between the drain and `ssp_enable(0)` can do no more than it could
+  already do just before the store.
+- `disable_debug_timer()` / `shutdown_debug_timer()` now say: never call with
+  `ssp_enable_mutex`, `comm_mutex` or `reset_mutex` held.
+
+Model: `enable_irq=0` and `=1` racing a running debug work, then the removal closing the gate.
+R18: 0 of 2041 interleavings deadlock. 65f2f39ee: 151 of 888 deadlock.
+
+Audit of every synchronous wait in `drivers/sensorhub/brcm` (line numbers at 8bcc6bb1a). A
+wait deadlocks only if its caller holds a lock that the awaited work, timer or IRQ takes, directly
+or through a chain. What the awaited items take:
+- debug work and SSP reset work: `ssp_enable_mutex` -> `comm_mutex` -> `reset_mutex`;
+- MCU-ready work: `comm_mutex`, `s2_cal_lock`;
+- packet, timestamp-sync and big-data works: `comm_mutex`, `pending_mutex`, `ssp_pkt_lock`,
+  `batch_events_lock`;
+- LHD-killer work and retry work: `reset_mutex` (-> node lock, `bbd.lk.lock`);
+- ttyBCM rx/tx works: `xfer_lock`, `wlock`, `rlock`, `ssp_pkt_lock`, `pending_mutex`, node lock,
+  and `reset_mutex` only after dropping `xfer_lock`;
+- `s2_watch`: `s2_session_mutex` -> everything; `s2_report_work`: nothing of ours;
+- the timer callbacks and the HOST_REQ handler: nothing, or `irq_lock` only.
+
+None of these takes the gate, `misc_mtx` or a device lock.
+
+| Site | Caller holds | Waits for | Verdict |
+|---|---|---|---|
+| `ssp_sysfs.c:321` `enable_irq=0` `disable_debug_timer()` | gate (shared), `ssp_enable_irq_lock` | debug timer, debug work | **fixed** (was under `ssp_enable_mutex`) |
+| `ssp_dev.c:854` `ssp_bbd_suspend()` `disable_debug_timer()` | PM notifier chain (read) | debug timer, debug work | ok: nothing of ours; no `ssp_enable_mutex`/`comm_mutex` holder waits on the chain |
+| `ssp_debug.c:527-528` `disable_debug_timer()` | (callers above) | — | ok, see callers |
+| `ssp_debug.c:538-539` `shutdown_debug_timer()` via `ssp_bbd.c:669` | gate (exclusive) + spi device lock | debug timer, debug work | ok: `ssp_enable_mutex` holders (the `=1` store: drained; debug/reset works) never wait on the gate |
+| `ssp_bbd.c:670-673` MCU-ready, packet, reset, timestamp-sync works | gate (exclusive) + device lock | those works | ok: none takes the gate or the device lock |
+| `ssp_bbd.c:675`, `:678` flush `debug_wq`, `batch_wq` | same | big-data and batch tasks | ok, same |
+| `bbd.c:1880` `unregister_pm_notifier()` | same | a running `bbd_suspend`/`resume` (-> `disable_debug_timer()`) | ok: chain above, no gate |
+| `bbd.c:1884-1889` LHD-killer timer and work, retry work, workqueue | same | `reset_mutex` takers | ok: no `reset_mutex` holder waits on the gate |
+| `bbd.c:341`, `:356` `bbd_enable_lk()` / `bbd_disable_lk()` `del_timer_sync()` | gate (shared) in `bbd_control()` | LHD-killer timer callback | ok: the callback takes no lock |
+| `bbd.c:637`, `:639` `bbd_session_retired()` | `s2_session_mutex`, `s2_power_lock` (+ gate when reached from a syscall) | timer callback, LHD-killer work (`reset_mutex`) | ok: nothing under `reset_mutex` takes the session or power lock (R15 rule) |
+| `bcm_gps_spi.c:262-264` ttyBCM open | `misc_mtx`, gate (shared) | IRQ handler, rx/tx works | ok: they take neither |
+| `bcm_gps_spi.c:400-402` `bcm_spi_session_retired()` | `s2_session_mutex`, `s2_power_lock` | IRQ, rx/tx works | ok: the workers take neither; their `reset_mutex` holders never wait on these |
+| `bcm_gps_spi.c:486-488` ttyBCM release | gate (hold), `s2_session_mutex` (`close_begin`) | IRQ, rx/tx works | ok, same |
+| `bcm_gps_spi.c:1457` `bcm_spi_suspend()` flush `serial_wq` | spi device lock | rx/tx works | ok: they take no device lock |
+| `bcm_gps_spi.c:1518-1525` shutdown | gate (exclusive) + device lock | IRQ, `tx_work`, `serial_wq` drain | ok: the workers take neither |
+| `bcm_gps_spi.c:1752-1757`, `:1771` removal | gate (exclusive) + device lock | IRQ, `serial_wq` drain, `free_irq()` | ok, same |
+| `crownlte_shub_s2.c:1239`, `:1241` `s2_watch`, `s2_report_work` | gate (exclusive) + device lock | `s2_watch` (session lock and below) | ok: called outside `s2_session_mutex`; neither takes the gate |
+| `bcm_gps_spi.c:1699`, `:1705`; `bbd.c:1923`; `ssp_dev.c:785-796` | probe failure paths | nothing queued (no open or node was admitted) | ok |
+| `bbd.c:201-202`, `:266-267` 1 Hz stat | — | — | not built (`DEBUG_1HZ_STAT` is commented out) |
+
+No other `flush_work`, `drain_workqueue` or `kthread_stop` calls are built (`ssp_sensorhub.c`
+has only a commented-out `kthread_stop()` and a log string).
 
 ### Sol R16 (r16 passed on hardware) and R17: the teardown gate
 
@@ -901,14 +971,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (r17: 312a88a43, `/mnt/ssd/shub/out`) | 571498ce5d008475a870793e3438c90302185c2901001fd7879831a6759ae249 |
+| Image (r18: 8bcc6bb1a, `/mnt/ssd/shub/out`) | 6b4a2e8f7900a9630239275b4f2fcaa94ac46272ef7fd120b90f5adaca02a87c |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959, rebuilt per pack; r17) | ad8e3c8718e27bbd156905af123800d8b5d75366ea930be3c0c221e6297a522d |
-| `rom-ram/pack-romram-shub-s2-r17/recovery.img` | f4e750b0190b2170b38e43d4950323ffa783ea6813e908c07e4e345e58510787 |
-| `pack-romram-shub-s2-r17/manifest.json` | 48e3c28d083fe76f24e57160c5e903bd772104e40a332800db42827dcca87f82 |
+| loader (shim bbea959, rebuilt per pack; r18) | 38e9cf6ed48d08d5284318310a3b61be0133ecc9e602d93d5c570cf67dc6a0ed |
+| `rom-ram/pack-romram-shub-s2-r18/recovery.img` | 913b1fe275bdfc0353db08a69d6a41176da3833d61ae7a1325501afca2deab57 |
+| `pack-romram-shub-s2-r18/manifest.json` | d1ada44799ebb78988dcae744c7ed967452001f402569d6373f220d2fb3bfe14 |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -934,10 +1004,11 @@ by the Sol R13 fixes: refused resets never retried, sysfs session ended at once,
 patch measure), `pack-romram-shub-s2-r14` (recovery d3f5ac97...; PASSED on hardware,
 superseded only by the Sol R14 fixes), `pack-romram-shub-s2-r15` (recovery 19b654dd...; PASSED
 on hardware, superseded only by the Sol R15 teardown fix) and `pack-romram-shub-s2-r16` (recovery
-51605960...; PASSED on hardware, superseded only by the Sol R16 teardown-gate fix). r17 uses the
-same ramdisk as r3-r16 (build-36).
+51605960...; PASSED on hardware, superseded only by the Sol R16 teardown-gate fix) and
+`pack-romram-shub-s2-r17` (recovery f4e750b0...; PASSED on hardware, superseded only by the Sol
+R17 `enable_irq=0` fix). r18 uses the same ramdisk as r3-r17 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r17.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r18.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -957,8 +1028,8 @@ hold test, the R6 reset protocol model with 4 mutations, the R7 MCU-ready comple
 with 4 mutations, the R8 request ownership model (R8 vs R7), a 12-step RX decoder reliable-sequence
 test, an 8-step big-data descriptor test, the R10 link-reset-owed test over 33,824 power-write
 sequences, the R11 power-op race model, the R14 deferred-reset and patch-measure tests, the R15
-reset-retry model, the R16 teardown-order model and the R17 teardown-gate model with four
-scenarios). The guard `scripts/crownlte-shub-guard.sh s2 drivers/sensorhub` passes.
+reset-retry model, the R16 teardown-order model, the R17 teardown-gate model with four
+scenarios and the R18 `enable_irq` vs debug-work deadlock model). The guard `scripts/crownlte-shub-guard.sh s2 drivers/sensorhub` passes.
 
 ## 6. Expected PASS
 
@@ -1237,7 +1308,9 @@ sensors.
   (bounded, seconds). A deadlock would need a gated path that waits for something the teardown
   holds. The teardown holds only the gate (write) and the device lock, takes `misc_mtx` before
   the gate, removes no sysfs node, and waits only on works, timers and the PM notifier chain,
-  none of which take the gate. This is reasoned and modelled, not observed: the trial never
+  none of which take the gate. A gated path must also never wait for a work while holding a
+  lock that work takes: R18 fixed the one case (`enable_irq=0`), and the R18 audit covers the
+  rest. This is reasoned and modelled, not observed: the trial never
   unbinds the driver. Lockdep would report any nesting of the gate.
 - R12: if Android init restarts lhd while the old process still holds a hub node, the new one is
   refused until the old one has exited (`another process holds the hub nodes`). Bounded by lhd's
