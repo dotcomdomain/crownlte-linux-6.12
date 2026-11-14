@@ -5,8 +5,9 @@ Design: gekko `roadmap/audio-design.md` sections 1.5, 3.2, 3.3 (R5, R6),
 `crownlte-audio-a4` c15267c62 (A4a r1, Sol-approved, not run: needs a
 headset). **Build only; not run on the phone.** Sol R1 on 6fbd208ca:
 CHANGES (8 items), fixed in fix round 1; Sol R2 on 7a055f737: 6 resolved,
-4 left, fixed in fix round 2 (section 15), not re-reviewed yet.
-**Current pack: `rom-ram/pack-romram-audio-a5-r2`** (section 12).
+4 left, fixed in fix round 2; Sol R3 on e2c890074: 4 resolved, 3 left,
+fixed in fix round 3 (section 15), not re-reviewed yet.
+**Current pack: `rom-ram/pack-romram-audio-a5-r3`** (section 12).
 
 Owner decisions kept (G1-G5 "Yes to all", 2026-11-14, with the design's
 rule): the MAX98512 amps stay **unbound and untouched** until A6 (G3/G4
@@ -218,7 +219,24 @@ codec links UAIF0/UAIF2, every other back end, the trace link) is refused
 with one log line ("audio blocked for this boot ...") and then only
 counted (`blocked_refusals=` in the self-test, `/sys/devices/platform/
 sound/audio_blocked`). Only if the LDO34 off cannot be confirmed (the A3
-unsafe latch) does the boot end (A3 end-trial path).
+unsafe latch) does the boot end (A3 end-trial path). Compressed opens and
+set_params (RDMA5, the trace link) are refused the same way (fix round 3).
+
+**Codec quarantine before the rail cut** (fix round 3): nothing may reach
+the unpowered CS47L93 over SPI. Every bus path of the madera MFD goes
+through its two regmaps, and both go cache-only (the operation in flight
+completes under the regmap lock; afterwards writes only update the cache
+and volatile reads return -EBUSY). Async paths audited:
+
+| Path | Bus access | Handling |
+|---|---|---|
+| madera host IRQ: regmap-irq thread, DSP IRQ1, DSP bus-error IRQ | 16-bit regmap | `disable_irq_nosync()` (no wait: a handler in flight only reaches the cache-only regmaps; waiting under the DAPM lock could deadlock) |
+| wm_adsp boot work (DSP firmware download, queued at DSP PRE_PMU), cs_dsp | 32-bit regmap (raw writes) | 32-bit regmap cache-only, then `cancel_work_sync()` (the work never takes the DAPM lock) |
+| wm_adsp control work | none (kcontrol creation) | none needed |
+| arizona-micsupp CP check work | 16-bit regmap + DAPM lock | regmap cache-only; not waited for (it takes the DAPM lock) |
+| madera runtime PM | regulator first, then regmap | the card holds a reference; a resume fails at the closed DCVDD rail before any SPI |
+| DAPM power changes, FLL lock polls, control writes, pinctrl, MICVDD regulator | 16-bit regmap | cache-only |
+| extcon-madera (jack) | - | not built in A5; the jack stage must hook into this quarantine |
 The card registration itself refuses if the initial clip is not verified. With the cap the DAC output is at
 most -40 dBFS for a full-scale signal: the digital mixer and EQ paths
 saturate at full scale before the DAC volume, and no HPOUT2 analogue gain
@@ -470,3 +488,11 @@ speaker calibration); do not publish.
 | R2-S2 comp_work could capture a removed component | `abox-a5.c` `a5_cmpnt_remove()`: cmpnt cleared under comp_mutex first, then `cancel_work_sync()` |
 | R2-S3 probe error / remove left callback work queued | `abox-a5.c` `a5_quiesce()`: detach from the service, then cancel comp_work, dead_work and the period works; used by the probe error path and `a5_remove()` |
 | R2-S4 a failed control creation was never retried | `abox-a5.c`: per control `.added` and a name allocated once; a component is `complete` only when all its controls are on the card; incomplete ones are retried at every later report / component probe; duplicates tracked separately (`.dup`) |
+
+### Fix round 3 (Sol R3 on e2c890074: R1-S3, R1-S4, R2-S2, R2-S3 resolved; 1 should + 2 nits left)
+
+| Item | Change |
+|---|---|
+| R3-S1 only the 16-bit regmap was quarantined | `star-a5.c` `a5_quarantine_codec()`, called by `a5_fail_closed()` before the A3 power cut: madera host IRQ off (nosync), 16-bit and 32-bit regmaps cache-only, wm_adsp boot work cancelled; async-path audit in section 6 |
+| R3-S2 compressed opens not guarded | `star-a5.c` `a5_link_compr_ops` (startup, set_params -> `a5_blocked()`) on every link (RDMA5 compress FE and the trace link included) |
+| R3-S3 registration state survived component removal | `abox-a5.c` `a5_cmpnt_remove()`: after clearing cmpnt and draining the work, every `.added`, every `.complete` and `nctl_registered` reset (names kept) |
