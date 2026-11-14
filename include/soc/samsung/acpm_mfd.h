@@ -110,6 +110,40 @@ enum mfd_func {
 #define ACPM_MFD_TOUCH_MAX_ON		2
 
 /*
+ * Codec DCVDD rail (audio stage A3, owner gate G1): Cirrus CS47L93 DCVDD
+ * and CPVDD2 = S2MPS18 LDO34 "vdd_codec_1p2" (4.9 DT LDO34 node, min = max
+ * 1200000 uV, no regulator-always-on, no regulator-initial-mode).
+ * 4.9 s2mps18.c: LDO34 is _LDO(_MIN1) 700000 uV + _LDO(_STEP1) 12500 uV
+ * per code, so 1.2 V = vsel 0x28 (bits 5:0); L34CTRL is register 0x6b
+ * (s2mps18-private.h S2MPS18_PMIC_REG_L34CTRL); without an initial mode
+ * opmode[LDO34] = enable_mask = 0xc0 (s2mps18.c regulator probe), and
+ * s2m_enable() / s2m_disable_regmap() send update(0x6b, 0xc0 / 0x00,
+ * mask 0xc0). So only bits 7:6 change:
+ *   LDO34 L34CTRL 0x6b: on 0xc0 -> 0xe8, off 0x00 -> 0x28
+ * The codec I/O and analogue rail (AVDD, DBVDD1, CPVDD1) is LDO33
+ * "vdd_pmic_codec_1p8", L33CTRL 0x6a, always-on/boot-on, initial mode 3:
+ * 0xec (vsel 0x2c = 700000 + 44 * 25000 uV = 1.8 V, mode 0b11); audio A1
+ * read L33 = 0xec and L34 = 0x28 on 6.12. Same FUNC_UPDATE type 1, mask
+ * 0xc0 firmware RMW as the touch rails. Before sending, the transport
+ * reads 0x6a and 0x6b and refuses unless the 0x6b vsel field is 0x28 and
+ * its mode is 0b00 or 0b11; an "on" also needs 0x6a to read exactly 0xec
+ * (codec I/O rail up first, as 4.9 madera enables AVDD/DBVDD1 before
+ * DCVDD) and fewer than ACPM_MFD_CODEC_MAX_ON earlier "on" requests in
+ * this boot (A3: the madera probe and one self-test runtime resume).
+ * After sending, it reads 0x6b back and returns -EIO unless the register
+ * is exactly vsel | requested mode.
+ */
+#define ACPM_MFD_CODEC_RAIL_MASK	0xc0
+#define ACPM_MFD_CODEC_VSEL_MASK	0x3f
+#define ACPM_MFD_CODEC_L33_REG		0x6a
+#define ACPM_MFD_CODEC_L33_ON		0xec
+#define ACPM_MFD_CODEC_L34_REG		0x6b
+#define ACPM_MFD_CODEC_L34_VSEL		0x28
+#define ACPM_MFD_CODEC_L34_ON		0xc0
+#define ACPM_MFD_CODEC_RAIL_OFF		0x00
+#define ACPM_MFD_CODEC_MAX_ON		2
+
+/*
  * Write policy of the ACPM PMIC transport. Until a policy is sealed every
  * write/bulk-write/update request is refused with -EPERM. A sealed policy
  * can only open registers 0..31 of the RTC slave (type 2); writes to TOP,
@@ -117,9 +151,12 @@ enum mfd_func {
  * refused. A write to @update_reg must not set any bit in @update_forbidden.
  * FUNC_UPDATE is refused, except, if @g3d_rail is set, the two exact G3D
  * rail requests above (type 3, reg 0x2a, mask 0xc0, value 0xc0 or 0x00),
- * and, if @touch_rails is set, the four exact touch rail requests above
- * with their read-back preconditions. FUNC_WRITE/FUNC_BULK_WRITE to the
- * PMIC stay refused in every case. The policy can be sealed once per boot.
+ * if @touch_rails is set, the four exact touch rail requests above
+ * with their read-back preconditions, and, if @codec_rail is set, the two
+ * exact LDO34 requests above (reg 0x6b, mask 0xc0, value 0xc0 or 0x00)
+ * with their read-back pre- and postconditions. FUNC_WRITE/FUNC_BULK_WRITE
+ * to the PMIC stay refused in every case. The policy can be sealed once
+ * per boot.
  */
 struct acpm_mfd_write_policy {
 	u32 rtc_reg_mask;
@@ -127,12 +164,15 @@ struct acpm_mfd_write_policy {
 	u8 update_forbidden;
 	bool g3d_rail;
 	bool touch_rails;
+	bool codec_rail;
 };
 
 #ifdef CONFIG_EXYNOS_ACPM
 bool exynos_acpm_mfd_is_ready(void);
 int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy);
 int exynos_acpm_mfd_touch_rails_policy(void);
+int exynos_acpm_mfd_codec_rail_policy(void);
+unsigned int exynos_acpm_mfd_codec_rail_on_count(void);
 extern int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest);
 extern int exynos_acpm_bulk_read(u16 type, u8 reg, int count, u8 *buf);
 extern int exynos_acpm_write_reg(u16 type, u8 reg, u8 value);
@@ -148,6 +188,14 @@ exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy)
 static inline int exynos_acpm_mfd_touch_rails_policy(void)
 {
 	return -ENODEV;
+}
+static inline int exynos_acpm_mfd_codec_rail_policy(void)
+{
+	return -ENODEV;
+}
+static inline unsigned int exynos_acpm_mfd_codec_rail_on_count(void)
+{
+	return 0;
 }
 static inline int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest)
 {

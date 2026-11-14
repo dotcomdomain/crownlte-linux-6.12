@@ -70,10 +70,10 @@ int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy
 	if (ret)
 		pr_err(ACPM_MFD_PREFIX "write policy already sealed\n");
 	else
-		pr_info(ACPM_MFD_PREFIX "write policy sealed: rtc_reg_mask=%#010x update_reg=%#04x forbidden=%#04x g3d_rail=%d touch_rails=%d (TOP/PMIC/other writes always refused)\n",
+		pr_info(ACPM_MFD_PREFIX "write policy sealed: rtc_reg_mask=%#010x update_reg=%#04x forbidden=%#04x g3d_rail=%d touch_rails=%d codec_rail=%d (TOP/PMIC/other writes always refused)\n",
 			policy->rtc_reg_mask, policy->update_reg,
 			policy->update_forbidden, policy->g3d_rail,
-			policy->touch_rails);
+			policy->touch_rails, policy->codec_rail);
 	return ret;
 }
 
@@ -85,6 +85,18 @@ int exynos_acpm_mfd_touch_rails_policy(void)
 
 	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
 	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.touch_rails;
+	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
+	return ret;
+}
+
+/* -EAGAIN until a policy is sealed, then 1 if LDO34 (codec DCVDD) updates are allowed. */
+int exynos_acpm_mfd_codec_rail_policy(void)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
+	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.codec_rail;
 	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
 	return ret;
 }
@@ -430,6 +442,88 @@ deny:
 	return -EPERM;
 }
 
+/* The two LDO34 requests, see acpm_mfd.h. Exact match on type, reg, value, mask. */
+static bool acpm_mfd_codec_rail_request(u16 type, u8 reg, u8 value, u8 mask)
+{
+	return type == ACPM_MFD_TYPE_PMIC && reg == ACPM_MFD_CODEC_L34_REG &&
+	       mask == ACPM_MFD_CODEC_RAIL_MASK &&
+	       (value == ACPM_MFD_CODEC_L34_ON || value == ACPM_MFD_CODEC_RAIL_OFF);
+}
+
+static DEFINE_MUTEX(acpm_mfd_codec_lock);	/* read-check-update-verify, on count */
+static unsigned int acpm_mfd_codec_on;
+
+/* "on" requests that passed the precheck in this boot (A3 self-test report) */
+unsigned int exynos_acpm_mfd_codec_rail_on_count(void)
+{
+	unsigned int n;
+
+	mutex_lock(&acpm_mfd_codec_lock);
+	n = acpm_mfd_codec_on;
+	mutex_unlock(&acpm_mfd_codec_lock);
+	return n;
+}
+
+/* Caller holds acpm_mfd_codec_lock. Reads 0x6a and 0x6b before every update. */
+static int acpm_mfd_codec_rail_check(u8 value, u8 *l33, u8 *l34)
+{
+	const char *why;
+	u8 mode;
+	int ret;
+
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L33_REG, l33);
+	if (!ret)
+		ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC,
+					   ACPM_MFD_CODEC_L34_REG, l34);
+	if (ret) {
+		pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: precheck read failed %d\n",
+		       value, ret);
+		return ret;
+	}
+
+	mode = *l34 & ACPM_MFD_CODEC_RAIL_MASK;
+	why = "LDO34 vsel not 0x28 (1.2 V)";
+	if ((*l34 & ACPM_MFD_CODEC_VSEL_MASK) != ACPM_MFD_CODEC_L34_VSEL)
+		goto deny;
+	why = "LDO34 mode not 0b00/0b11";
+	if (mode != ACPM_MFD_CODEC_RAIL_OFF && mode != ACPM_MFD_CODEC_L34_ON)
+		goto deny;
+	if (value == ACPM_MFD_CODEC_L34_ON) {
+		why = "LDO33 (codec 1.8 V I/O rail) not on (0x6a != 0xec)";
+		if (*l33 != ACPM_MFD_CODEC_L33_ON)
+			goto deny;
+		why = "LDO34 on-request limit reached";
+		if (acpm_mfd_codec_on >= ACPM_MFD_CODEC_MAX_ON)
+			goto deny;
+		acpm_mfd_codec_on++;
+	}
+	return 0;
+
+deny:
+	pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: %s (0x6a=%#04x 0x6b=%#04x)\n",
+	       value, why, *l33, *l34);
+	return -EPERM;
+}
+
+/* Caller holds acpm_mfd_codec_lock. */
+static int acpm_mfd_codec_rail_verify(u8 value, u8 *l34)
+{
+	int ret;
+
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L34_REG, l34);
+	if (ret) {
+		pr_err(ACPM_MFD_PREFIX "codec rail val %#04x: read-back failed %d\n",
+		       value, ret);
+		return ret;
+	}
+	if (*l34 != (ACPM_MFD_CODEC_L34_VSEL | value)) {
+		pr_err(ACPM_MFD_PREFIX "codec rail val %#04x: read-back 0x6b=%#04x, expected %#04x\n",
+		       value, *l34, ACPM_MFD_CODEC_L34_VSEL | value);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask)
 {
 	unsigned int channel_num = 0, size = 0;
@@ -475,10 +569,29 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 	 * value << 8 | mask << 16) is never sent: the firmware would write bits
 	 * the policy cannot see. The exceptions, each only if the sealed policy
 	 * enables it: the G3D rail request of cal_pd_control(), which the APM
-	 * firmware never forwards as a SPEEDY RMW, and the four touch rail
+	 * firmware never forwards as a SPEEDY RMW, the four touch rail
 	 * requests, whose mask 0xc0 limits the firmware RMW to the LDO35/LDO43
-	 * enable field and which are checked against the PMIC state first.
+	 * enable field and which are checked against the PMIC state first,
+	 * and the two LDO34 (codec DCVDD) requests, same mask, checked before
+	 * and read back after.
 	 */
+	if (acpm_mfd_codec_rail_request(type, reg, value, mask) &&
+	    exynos_acpm_mfd_codec_rail_policy() == 1) {
+		u8 l33 = 0, before = 0, after = 0;
+
+		might_sleep();
+		mutex_lock(&acpm_mfd_codec_lock);
+		ret = acpm_mfd_codec_rail_check(value, &l33, &before);
+		if (!ret)
+			ret = acpm_mfd_send_update(type, reg, value, mask);
+		if (!ret)
+			ret = acpm_mfd_codec_rail_verify(value, &after);
+		mutex_unlock(&acpm_mfd_codec_lock);
+		pr_info(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
+			reg, value, mask, l33, before, after,
+			__builtin_return_address(0), ret);
+		return ret;
+	}
 	if (acpm_mfd_touch_rail_request(type, reg, value, mask) &&
 	    exynos_acpm_mfd_touch_rails_policy() == 1) {
 		might_sleep();
