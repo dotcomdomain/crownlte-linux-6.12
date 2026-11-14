@@ -84,6 +84,15 @@ struct lhd_killer {
 	struct workqueue_struct *workq;
 	spinlock_t lock;
 
+	/*
+	 * R13-S1 (R14): a reset the rate limit refused is kept pending and
+	 * retried when the backoff ends (retry_work). reset_epoch changes when
+	 * the hub restarts, recovers (BBD:PassThru=0, ESW:READY) or the session
+	 * changes; a pending reset of an older epoch is dropped.
+	 */
+	struct delayed_work retry_work;
+	bool reset_pending, reset_pending_noresp;
+	unsigned int reset_epoch, reset_pending_epoch;
 };
 
 struct bbd_device {
@@ -250,6 +259,46 @@ void bbd_disable_stat(void)
 
 #ifdef CONFIG_LHD_KILLER
 
+static int __bbd_mcu_reset(bool IsNoResp, bool retry, unsigned int epoch);
+
+/* R14 (Sol R13-S1): the backoff ended; run the reset it refused, if still due */
+static void bbd_reset_retry_work(struct work_struct *work)
+{
+	bool pending, noresp;
+	unsigned int epoch;
+
+	spin_lock(&bbd.lk.lock);
+	pending = bbd.lk.reset_pending;
+	noresp = bbd.lk.reset_pending_noresp;
+	epoch = bbd.lk.reset_pending_epoch;
+	bbd.lk.reset_pending = false;
+	spin_unlock(&bbd.lk.lock);
+	if (pending)
+		__bbd_mcu_reset(noresp, true, epoch);
+}
+
+/*
+ * R14 (Sol R13-S1): the hub restarted or recovered, or the session changed:
+ * a deferred reset no longer applies. sync: also wait for a running retry
+ * (session cleanup; the retry takes none of the cleanup's locks).
+ */
+static void bbd_reset_retry_drop(const char *why, bool sync)
+{
+	bool was;
+
+	spin_lock(&bbd.lk.lock);
+	bbd.lk.reset_epoch++;
+	was = bbd.lk.reset_pending;
+	bbd.lk.reset_pending = false;
+	spin_unlock(&bbd.lk.lock);
+	if (sync)
+		cancel_delayed_work_sync(&bbd.lk.retry_work);
+	else
+		cancel_delayed_work(&bbd.lk.retry_work);
+	if (was)
+		pr_info("[SSPBBD] bbd: deferred hub reset dropped (%s)\n", why);
+}
+
 static void bbd_lk_work(struct work_struct *work)
 {
 	if (bbd.lk.timer_enabled)
@@ -292,6 +341,7 @@ static void bbd_init_lk(void)
 	/* Sol R4: valid from boot, so a session retirement can always cancel them */
 	INIT_WORK(&bbd.lk.work, bbd_lk_work);
 	timer_setup(&bbd.lk.timer, bbd_lk_timer_func, 0);
+	INIT_DELAYED_WORK(&bbd.lk.retry_work, bbd_reset_retry_work);	/* R14 */
 	bbd.lk.enabled = true;
 	bbd.lk.timeout_sec = 10;
 	bbd.lk.workq = create_singlethread_workqueue("BBD_LHD_KILLER");
@@ -428,7 +478,7 @@ static DEFINE_SPINLOCK(bbd_dlw_lock);
 static struct {
 	unsigned int frames, matched;
 	size_t bytes, cursor;
-	int hdr;
+	int hdr, skip;		/* learned payload header, blob bytes skipped per frame */
 } bbd_dlw_rpc[BBD_DLW_RPC_IDS];
 static unsigned int bbd_dlw_rpc_other;
 static unsigned char *bbd_blob;		/* decoded <Blob=...> of bbd_patch[] */
@@ -452,12 +502,25 @@ static void bbd_dlw_open(void)
 
 void bbd_dlw_close(const char *why)
 {
-	int i;
-	bool was;
+	/*
+	 * Sol R13-S3: every counter is snapshot in one bbd_dlw_lock hold (a
+	 * concurrent PassThru=1 cannot reset some of them in between) and
+	 * printed outside it; the snapshot buffer is serialised by
+	 * bbd_dlw_report_mutex (all callers sleep: lhd control write, ttyBCM
+	 * release, session cleanup).
+	 */
+	static DEFINE_MUTEX(bbd_dlw_report_mutex);
+	static struct {
+		unsigned int frames, matched;
+		size_t bytes, cursor;
+		int hdr, skip;
+	} snap[BBD_DLW_RPC_IDS];
+	unsigned int packets, matched, missed, other;
 	size_t bytes, cursor, miss_len;
-	unsigned int packets, matched, missed;
-	int hdr;
+	bool was;
+	int i, hdr;
 
+	mutex_lock(&bbd_dlw_report_mutex);
 	spin_lock(&bbd_dlw_lock);
 	was = bbd_dlw.open;
 	bytes = bbd_dlw.bytes;
@@ -467,11 +530,22 @@ void bbd_dlw_close(const char *why)
 	matched = bbd_dlw.matched;
 	missed = bbd_dlw.missed;
 	hdr = bbd_dlw.hdr;
+	for (i = 0; i < BBD_DLW_RPC_IDS; i++) {
+		snap[i].frames = bbd_dlw_rpc[i].frames;
+		snap[i].matched = bbd_dlw_rpc[i].matched;
+		snap[i].bytes = bbd_dlw_rpc[i].bytes;
+		snap[i].cursor = bbd_dlw_rpc[i].cursor;
+		snap[i].hdr = bbd_dlw_rpc[i].hdr;
+		snap[i].skip = bbd_dlw_rpc[i].skip;
+	}
+	other = bbd_dlw_rpc_other;
 	bbd_dlw.open = false;
 	bbd_dlw.patch_seen = false;
 	spin_unlock(&bbd_dlw_lock);
-	if (!was)
+	if (!was) {
+		mutex_unlock(&bbd_dlw_report_mutex);
 		return;
+	}
 	pr_info("[SSPBBD] bbd: patch download window closed (%s): %u internal data packets, %zu bytes; %u matched the pinned blob (header %d bytes), %u did not (first %zu bytes); next blob offset %zu of %zu; mode %s\n",
 		why, packets, bytes, matched, hdr, missed, miss_len, cursor,
 		bbd_blob_len, bbd_patch_enforce ? "enforce" : "measure-only");
@@ -480,20 +554,18 @@ void bbd_dlw_close(const char *why)
 		"ordered slice of the pinned blob (enforce mode can be enabled)" :
 		"not shown to be an ordered slice of the pinned blob");
 	/* R13 F2: what lhd actually sent in the window, per RPC id */
-	spin_lock(&bbd_dlw_lock);
 	for (i = 0; i < BBD_DLW_RPC_IDS; i++)
-		if (bbd_dlw_rpc[i].frames)
-			pr_info("[SSPBBD] bbd: patch window rpc id %d: %u frames, %zu data bytes; %u followed the pinned blob (header %d), blob offset %zu of %zu%s\n",
-				i, bbd_dlw_rpc[i].frames, bbd_dlw_rpc[i].bytes,
-				bbd_dlw_rpc[i].matched, bbd_dlw_rpc[i].hdr,
-				bbd_dlw_rpc[i].cursor, bbd_blob_len,
-				bbd_dlw_rpc[i].cursor == bbd_blob_len &&
-				bbd_dlw_rpc[i].matched == bbd_dlw_rpc[i].frames ?
+		if (snap[i].frames)
+			pr_info("[SSPBBD] bbd: patch window rpc id %d: %u frames, %zu data bytes; %u followed the pinned blob (header %d, blob skip %d per frame), blob offset %zu of %zu%s\n",
+				i, snap[i].frames, snap[i].bytes, snap[i].matched,
+				snap[i].hdr, snap[i].skip, snap[i].cursor, bbd_blob_len,
+				snap[i].cursor == bbd_blob_len &&
+				snap[i].matched == snap[i].frames ?
 				": the whole patch, in order" : "");
-	if (bbd_dlw_rpc_other)
+	if (other)
 		pr_info("[SSPBBD] bbd: patch window: %u rpcs with ids >= %d\n",
-			bbd_dlw_rpc_other, BBD_DLW_RPC_IDS);
-	spin_unlock(&bbd_dlw_lock);
+			other, BBD_DLW_RPC_IDS);
+	mutex_unlock(&bbd_dlw_report_mutex);
 }
 
 void bbd_dlw_note_rpc(unsigned int id, const unsigned char *p, size_t n)
@@ -503,9 +575,10 @@ void bbd_dlw_note_rpc(unsigned int id, const unsigned char *p, size_t n)
 		if (id < BBD_DLW_RPC_IDS) {
 			bbd_dlw_rpc[id].frames++;
 			bbd_dlw_rpc[id].bytes += n;
-			if (n && bbd_blob_follow(bbd_blob, bbd_blob_len,
-						 &bbd_dlw_rpc[id].cursor,
-						 &bbd_dlw_rpc[id].hdr, p, n) >= 0)
+			if (n && bbd_blob_follow_rec(bbd_blob, bbd_blob_len,
+						     &bbd_dlw_rpc[id].cursor,
+						     &bbd_dlw_rpc[id].hdr,
+						     &bbd_dlw_rpc[id].skip, p, n) >= 0)
 				bbd_dlw_rpc[id].matched++;
 		} else {
 			bbd_dlw_rpc_other++;
@@ -541,6 +614,7 @@ void bbd_session_retired(void)
 	del_timer_sync(&bbd.lk.timer);	/* initialised in bbd_init_lk() */
 	bbd.lk.timer_enabled = false;
 	cancel_work_sync(&bbd.lk.work);
+	bbd_reset_retry_drop("hub session change", true);	/* R14 */
 #endif
 	spin_lock(&bbd.lk.lock);
 	old = bbd.lk.lhd;
@@ -565,6 +639,7 @@ void bbd_session_retired(void)
  */
 void bbd_hub_restarted(const char *why)
 {
+	bbd_reset_retry_drop(why, false);	/* R14: the hub restarts anyway */
 	/* Sol R9-S4: decoder and assembler reset in one xfer_lock section */
 	bcm_spi_hub_restarted(why, bbd.ssp_priv ? ssp_bbd_link_restarted : NULL,
 			      bbd.ssp_priv);
@@ -764,6 +839,18 @@ static struct crownlte_backoff bbd_reset_rl =
 
 int bbd_mcu_reset(bool IsNoResp)
 {
+	return __bbd_mcu_reset(IsNoResp, false, 0);
+}
+EXPORT_SYMBOL(bbd_mcu_reset);
+
+/*
+ * retry: a deferred reset of reset epoch `epoch` (bbd_reset_retry_work());
+ * it is dropped if the epoch changed. Every caller of the limiter (LHD
+ * killer patch timeout, the ttyBCM worker's no-response, the SSP reset and
+ * debug works via reset_mcu_gen()) gets the same deferral when refused.
+ */
+static int __bbd_mcu_reset(bool IsNoResp, bool retry, unsigned int epoch)
+{
 	unsigned long long left;
 	unsigned int n = 0;
 	bool engaged;
@@ -776,21 +863,35 @@ int bbd_mcu_reset(bool IsNoResp)
 	 * ACPM LDO37 policy rate-limits "on" requests the same way.
 	 */
 	spin_lock(&bbd.lk.lock);
+	if (retry && epoch != bbd.lk.reset_epoch) {
+		spin_unlock(&bbd.lk.lock);
+		pr_info("[SSPBBD] bbd: deferred hub reset dropped (hub restarted, recovered or session changed)\n");
+		return 0;
+	}
 	left = crownlte_backoff_take(&bbd_reset_rl,
 				     ktime_get_boottime_ns() / NSEC_PER_MSEC, &engaged);
-	if (!left)
+	if (!left) {
 		n = ++bbd.lk.kernel_resets;
+	} else {
+		/* R14 (Sol R13-S1): keep it pending, retry when the backoff ends */
+		bbd.lk.reset_pending = true;
+		bbd.lk.reset_pending_noresp = IsNoResp;
+		bbd.lk.reset_pending_epoch = bbd.lk.reset_epoch;
+	}
 	spin_unlock(&bbd.lk.lock);
 	if (engaged)
 		pr_warn("[SSPBBD] bbd: more than %d hub resets in %d s: backing off for %llu s\n",
 			BBD_RESET_BURST, BBD_RESET_WINDOW_MS / 1000, left / 1000);
 	if (left) {
-		pr_err_ratelimited("[SSPBBD] bbd: hub reset request refused: backoff, %llu s left\n",
+		if (bbd.lk.workq)
+			mod_delayed_work(bbd.lk.workq, &bbd.lk.retry_work,
+					 msecs_to_jiffies(left) + 1);
+		pr_err_ratelimited("[SSPBBD] bbd: hub reset request deferred: backoff, retried in %llu s\n",
 				   (left + 999) / 1000);
 		return -EBUSY;
 	}
-	pr_info("[SSPBBD] bbd: reset request from sensor hub (#%u this boot, %s)\n",
-		n, IsNoResp ? "no response" : "lhd timer");
+	pr_info("[SSPBBD] bbd: reset request from sensor hub (#%u this boot, %s%s)\n",
+		n, IsNoResp ? "no response" : "lhd timer", retry ? ", deferred" : "");
 
 	if (bbd.ssp_cb && bbd.ssp_cb->on_mcu_reset)
 		bbd.ssp_cb->on_mcu_reset(bbd.ssp_priv, IsNoResp);
@@ -799,7 +900,10 @@ int bbd_mcu_reset(bool IsNoResp)
 		int ret;
 		/* to fix lhd hang issue, we don't use lhd's control interface to reset mcu.  */
 		spin_lock(&bbd.lk.lock);
-		if (bbd.lk.lhd == NULL || bbd.lk.resetting) {
+		if (retry && epoch != bbd.lk.reset_epoch) {
+			/* R14: superseded meanwhile (checked again at the kill) */
+			ret = 0;
+		} else if (bbd.lk.lhd == NULL || bbd.lk.resetting) {
 			pr_err("[SSP] lhd is NULL or resetting");
 			ret = -1;
 		} else {
@@ -811,7 +915,6 @@ int bbd_mcu_reset(bool IsNoResp)
 	} else
 		return bbd_on_read(BBD_MINOR_CONTROL, BBD_CTRL_RESET_REQ, strlen(BBD_CTRL_RESET_REQ)+1);
 }
-EXPORT_SYMBOL(bbd_mcu_reset);
 
 
 
@@ -851,6 +954,7 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 	}
 
 	if (strstr(buf, ESW_CTRL_READY)) {
+		bbd_reset_retry_drop("hub ready", false);	/* R14: recovered */
 
 		if (bbd.ssp_cb && bbd.ssp_cb->on_mcu_ready)
 			bbd.ssp_cb->on_mcu_ready(bbd.ssp_priv, true);
@@ -902,6 +1006,7 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 	} else if (strstr(buf, BBD_CTRL_PASSTHRU_OFF)) {
 		pr_info("[SSPBBD] Patch Done Timer Off\n");
 		bbd_disable_lk();
+		bbd_reset_retry_drop("patch download finished", false);	/* R14 */
 		bbd_dlw_close("BBD:PassThru=0");
 #endif /* CONFIG_LHD_KILLER */
 	} else if (bbd.ssp_cb && bbd.ssp_cb->on_control) {

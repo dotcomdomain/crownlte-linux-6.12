@@ -199,6 +199,9 @@ int bbd_tl_filter_tx_ring(struct bbd_tl_filter *f, const unsigned char *in, size
 int bbd_dlw_account(const unsigned char *payload, size_t n, const char **why);
 int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
 		    int *hdr, const unsigned char *p, size_t n);
+/* R14: as bbd_blob_follow(), plus a learned per-frame blob-side skip */
+int bbd_blob_follow_rec(const unsigned char *blob, size_t blob_len, size_t *cursor,
+			int *hdr, int *skip, const unsigned char *p, size_t n);
 void bbd_dlw_close(const char *why);
 bool bbd_sensor_req_match(const unsigned char *payload, size_t n);
 /*

@@ -1072,12 +1072,13 @@ int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
  */
 #define BLOB_SAMPLE	16
 #define BLOB_MAX_HDR	32
+#define BLOB_MAX_SKIP	8
 
-int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
-		    int *hdr, const unsigned char *p, size_t n)
+static int blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
+		       int *hdr, int *skip, int max_skip, const unsigned char *p, size_t n)
 {
 	size_t left;
-	int k;
+	int k, s;
 
 	if (!blob || *cursor > blob_len)
 		return -1;
@@ -1085,24 +1086,50 @@ int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
 	if (*hdr >= 0) {
 		size_t m;
 
-		if (n <= (size_t)*hdr)
+		if (n <= (size_t)*hdr || (size_t)*skip > left)
 			return -1;
 		m = n - *hdr;
-		if (m > left || memcmp(p + *hdr, blob + *cursor, m))
+		if (m > left - *skip || memcmp(p + *hdr, blob + *cursor + *skip, m))
 			return -1;
-		*cursor += m;
+		*cursor += *skip + m;
 		return *hdr;
 	}
-	for (k = 0; k < BLOB_MAX_HDR && (size_t)k + BLOB_SAMPLE <= n; k++) {
-		size_t m = n - k;
+	for (s = 0; s < max_skip && (size_t)s <= left; s++) {
+		for (k = 0; k < BLOB_MAX_HDR && (size_t)k + BLOB_SAMPLE <= n; k++) {
+			size_t m = n - k;
 
-		if (m <= left && !memcmp(p + k, blob + *cursor, m)) {
-			*hdr = k;
-			*cursor += m;
-			return k;
+			if (m <= left - s && !memcmp(p + k, blob + *cursor + s, m)) {
+				*hdr = k;
+				*skip = s;
+				*cursor += s + m;
+				return k;
+			}
 		}
 	}
 	return -1;
+}
+
+int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
+		    int *hdr, const unsigned char *p, size_t n)
+{
+	int skip = 0;
+
+	return blob_follow(blob, blob_len, cursor, hdr, &skip, 1, p, n);
+}
+
+/*
+ * R14 (r13 hardware log): the vendor lhd sends the patch as rpc id 5, one
+ * frame per blob record. The pinned blob is 455 records of [0xF1][len16
+ * LE][len data bytes]; each frame carries a record without its 0xF1 type
+ * byte (455 frames, 416013 = 416468 - 455 data bytes). Besides a header of k
+ * payload bytes, the data may also skip s bytes of the blob per frame
+ * (learned once with k, s < BLOB_MAX_SKIP): payload[k..n) must equal
+ * blob[cursor + s ..); the cursor then advances by s + n - k.
+ */
+int bbd_blob_follow_rec(const unsigned char *blob, size_t blob_len, size_t *cursor,
+			int *hdr, int *skip, const unsigned char *p, size_t n)
+{
+	return blob_follow(blob, blob_len, cursor, hdr, skip, BLOB_MAX_SKIP, p, n);
 }
 
 /*

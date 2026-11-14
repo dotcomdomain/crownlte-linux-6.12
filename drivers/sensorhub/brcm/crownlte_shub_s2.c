@@ -482,6 +482,15 @@ struct s2_session {
 	struct kref ref;	/* one per open file, plus one while current */
 	struct pid *pid;	/* the execution's thread group */
 	struct mm_struct *mm;	/* its address space (mmgrab'd) */
+	/*
+	 * Sol R13-S2 (R14): started by a /sys/bbd store before any hub node
+	 * was open. The session then holds one extra file count, so the
+	 * store's own release does not end it; the first hub node open of the
+	 * same execution drops it, after which the last node close ends the
+	 * session as usual. If lhd dies or execs first, the watchdog (or the
+	 * next lhd's open) retires it.
+	 */
+	bool sysfs_pin;
 };
 
 static DEFINE_MUTEX(s2_session_mutex);
@@ -604,8 +613,16 @@ bool crownlte_shub_s2_session_current(struct s2_session *s)
 	return live;
 }
 
+static struct s2_session *s2_trusted_open(const char *node, bool store);
+
 struct s2_session *crownlte_shub_s2_trusted_open(const char *node)
 {
+	return s2_trusted_open(node, false);
+}
+
+static struct s2_session *s2_trusted_open(const char *node, bool store)
+{
+	bool started = false;
 	struct file *exe = get_task_exe_file(current);
 	uid_t uid = from_kuid(&init_user_ns, current_euid());
 	struct pid *tgid = task_tgid(current);
@@ -657,6 +674,8 @@ struct s2_session *crownlte_shub_s2_trusted_open(const char *node)
 		case SHUB_SESS_NEW:
 			if (!s2_session_start(tgid))
 				why = "no memory for a session";
+			else
+				started = true;
 			break;
 		case SHUB_SESS_JOIN:
 			break;
@@ -664,6 +683,15 @@ struct s2_session *crownlte_shub_s2_trusted_open(const char *node)
 	}
 	if (!why) {
 		s = s2_cur;
+		if (store && started) {
+			/* Sol R13-S2: the store must not be the last reference */
+			s->sysfs_pin = true;
+			s->core.files++;
+		} else if (!store && s->sysfs_pin) {
+			/* the first hub node of this execution takes over */
+			s->sysfs_pin = false;
+			s->core.files--;
+		}
 		s->core.files++;
 		kref_get(&s->ref);
 	}
@@ -744,7 +772,7 @@ struct s2_session *crownlte_shub_s2_io_hold(const char *node)
 	member = shub_sess_io_ok(s2_cur_core(), NULL, task_tgid(current), current->mm);
 	mutex_unlock(&s2_session_mutex);
 	if (!member) {
-		s = crownlte_shub_s2_trusted_open(node);
+		s = s2_trusted_open(node, true);
 		return IS_ERR(s) ? NULL : s;
 	}
 

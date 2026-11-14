@@ -1245,6 +1245,87 @@ int main(void)
 		       bad ? "FAIL" : "PASS", step, bad, allowed, refused, maxw);
 		fails += bad != 0;
 	}
+	{
+		/*
+		 * R14 (Sol R13-S1): a reset the limit refused is kept pending and
+		 * retried when the backoff ends (bbd.c: 3 per 5 min, 1 min doubling
+		 * to 5 min). Patch-timeout resets every 10 s for 1 h, then silence:
+		 * every refused request is followed by an executed reset within the
+		 * backoff, and the last pending one runs after the stream stops.
+		 */
+		struct crownlte_backoff b = CROWNLTE_BACKOFF_INIT(3, 300000, 60000, 300000);
+		unsigned long long t, w, retry_at = 0, refused_at = 0, worst = 0;
+		long executed = 0, deferred = 0;
+		bool pending = false, eng;
+		int bad = 0;
+
+		for (t = 10000; t < 10000 + 3600000ULL + 900000ULL; t += 1000) {
+			if (pending && t >= retry_at) {		/* the retry work */
+				w = crownlte_backoff_take(&b, t, &eng);
+				if (!w) {
+					pending = false;
+					executed++;
+					if (t - refused_at > worst)
+						worst = t - refused_at;
+				} else {
+					retry_at = t + w;
+				}
+			}
+			if (t < 10000 + 3600000ULL && (t - 10000) % 10000 == 0) {	/* a reset request */
+				w = crownlte_backoff_take(&b, t, &eng);
+				if (!w) {
+					executed++;
+				} else {
+					if (!pending)
+						refused_at = t;
+					pending = true;
+					retry_at = t + w;
+					deferred++;
+				}
+			}
+		}
+		if (pending || !deferred || worst > 300000 + 1000)
+			bad++;
+		printf("%s R14 refused reset is eventually executed: %ld executed, %ld refused (deferred), longest wait %llu ms, nothing left pending\n",
+		       bad ? "FAIL" : "PASS", executed, deferred, worst);
+		fails += bad;
+	}
+	{
+		/*
+		 * R14 (r13 hardware log): the pinned blob is records of [0xF1][len16
+		 * LE][data] and lhd sends each record without its type byte as
+		 * rpc id 5. Three records (916, 139, 16 data bytes, as the real
+		 * blob's last ones): bbd_blob_follow_rec() follows all three to the
+		 * blob end (header 0, skip 1); the 4.9-format bbd_blob_follow()
+		 * matches none (the r13 symptom "0 followed the pinned blob").
+		 */
+		static unsigned char blob[3 + 916 + 3 + 139 + 3 + 16];
+		static const int dl[3] = { 916, 139, 16 };
+		size_t off[3], o2 = 0, cur = 0, cur2 = 0;
+		int i, hdr = -1, skip = 0, hdr2 = -1, m = 0, m2 = 0;
+
+		for (i = 0; i < 3; i++) {
+			int j;
+
+			off[i] = o2;
+			blob[o2++] = 0xF1;
+			blob[o2++] = dl[i] & 0xff;
+			blob[o2++] = dl[i] >> 8;
+			for (j = 0; j < dl[i]; j++)
+				blob[o2++] = (unsigned char)(j * 7 + i * 31 + 1);
+		}
+		for (i = 0; i < 3; i++) {
+			const unsigned char *fr = blob + off[i] + 1;	/* record minus 0xF1 */
+			size_t n = 2 + dl[i];
+
+			m += bbd_blob_follow_rec(blob, sizeof(blob), &cur, &hdr, &skip, fr, n) >= 0;
+			m2 += bbd_blob_follow(blob, sizeof(blob), &cur2, &hdr2, fr, n) >= 0;
+		}
+		i = m == 3 && cur == sizeof(blob) && hdr == 0 && skip == 1 && m2 == 0;
+		printf("%s R14 patch measure on the real record format: rec %d/3 (header %d, skip %d, offset %zu of %zu); 4.9-format compare %d/3\n",
+		       i ? "PASS" : "FAIL", m, hdr, skip, cur, sizeof(blob), m2);
+		fails += !i;
+	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
 }
