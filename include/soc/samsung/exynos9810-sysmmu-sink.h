@@ -63,6 +63,14 @@ int exynos_iommu_map_fault_sink(struct iommu_domain *dom, unsigned long iova,
  */
 int exynos_iommu_a2_pd_off_prepare(struct device *master);
 int exynos_iommu_a2_pd_on_restore(struct device *master);
+/*
+ * crownlte sleep-2: a runtime-active master (DECON-F) powering its domain
+ * off and on: every SysMMU of @master disabled synchronously before
+ * (-EBUSY: nothing changed) and programmed again after (-EIO: readback
+ * not translating). See drivers/iommu/exynos-iommu.c.
+ */
+int exynos_iommu_master_pd_off_prepare(struct device *master);
+int exynos_iommu_master_pd_on_restore(struct device *master);
 #else
 static inline int exynos_iommu_map_fault_sink(struct iommu_domain *dom, unsigned long iova,
 					      phys_addr_t sink)
@@ -74,6 +82,14 @@ static inline int exynos_iommu_a2_pd_off_prepare(struct device *master)
 	return -ENODEV;
 }
 static inline int exynos_iommu_a2_pd_on_restore(struct device *master)
+{
+	return -ENODEV;
+}
+static inline int exynos_iommu_master_pd_off_prepare(struct device *master)
+{
+	return -ENODEV;
+}
+static inline int exynos_iommu_master_pd_on_restore(struct device *master)
 {
 	return -ENODEV;
 }

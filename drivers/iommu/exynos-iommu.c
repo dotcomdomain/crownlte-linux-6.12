@@ -373,6 +373,14 @@ struct sysmmu_drvdata {
 	 */
 	int irq;
 	bool pd_off;
+	/*
+	 * crownlte sleep-2 (Sol R1-S1): the master's power domain is off with
+	 * the screen (pd-dpu); this SysMMU was disabled by
+	 * exynos_iommu_master_pd_off_prepare() (clocks off, IRQ masked) and no
+	 * PM callback or attach may touch its registers until
+	 * exynos_iommu_master_pd_on_restore().
+	 */
+	bool mpd_off;
 };
 
 #define SYSMMU_REG(data, reg) ((data)->sfrbase + (data)->variant->reg)
@@ -1267,7 +1275,8 @@ static int __maybe_unused exynos_sysmmu_suspend(struct device *dev)
 		struct exynos_iommu_owner *owner = dev_iommu_priv_get(master);
 
 		mutex_lock(&owner->rpm_lock);
-		if (data->domain) {
+		/* sleep-2: nothing to save while the master's domain is off */
+		if (data->domain && !data->mpd_off) {
 			dev_dbg(data->sysmmu, "saving state\n");
 			sysmmu_a2_bound_begin(data, "ABOX SysMMU runtime suspend");
 			__sysmmu_disable(data);
@@ -1287,7 +1296,12 @@ static int __maybe_unused exynos_sysmmu_resume(struct device *dev)
 		struct exynos_iommu_owner *owner = dev_iommu_priv_get(master);
 
 		mutex_lock(&owner->rpm_lock);
-		if (data->domain) {
+		/*
+		 * sleep-2: not while the master's domain is off (this runs before
+		 * the master's resume in a system resume): the master programs
+		 * it after the domain is back (exynos_iommu_master_pd_on_restore)
+		 */
+		if (data->domain && !data->mpd_off) {
 			dev_dbg(data->sysmmu, "restoring state\n");
 			sysmmu_a2_bound_begin(data, "ABOX SysMMU runtime resume");
 			__sysmmu_enable(data);
@@ -1468,7 +1482,12 @@ static int exynos_iommu_identity_attach(struct iommu_domain *identity_domain,
 
 	list_for_each_entry(data, &owner->controllers, owner_node) {
 		pm_runtime_get_noresume(data->sysmmu);
-		if (pm_runtime_active(data->sysmmu)) {
+		if (pm_runtime_active(data->sysmmu) && data->mpd_off) {
+			/* sleep-2: already disabled, clocks off, registers lost */
+			data->mpd_off = false;
+			if (data->irq > 0)
+				enable_irq(data->irq);
+		} else if (pm_runtime_active(data->sysmmu)) {
 			sysmmu_a2_bound_begin(data, "ABOX SysMMU detach");
 			__sysmmu_disable(data);
 			sysmmu_a2_bound_end(data);
@@ -1532,7 +1551,8 @@ static int exynos_iommu_attach_device(struct iommu_domain *iommu_domain,
 
 	list_for_each_entry(data, &owner->controllers, owner_node) {
 		pm_runtime_get_noresume(data->sysmmu);
-		if (pm_runtime_active(data->sysmmu)) {
+		/* sleep-2: while the master's domain is off its restore programs it */
+		if (pm_runtime_active(data->sysmmu) && !data->mpd_off) {
 			sysmmu_a2_bound_begin(data, "ABOX SysMMU attach");
 			__sysmmu_enable(data);
 			sysmmu_a2_bound_end(data);
@@ -2115,6 +2135,103 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos_iommu_a2_pd_on_restore);
+
+/*
+ * crownlte sleep-2 (Documentation/crownlte/sleep-2.md section 2, Sol
+ * R1-S1). The DECON-F master powers pd-dpu off with the screen, as 4.9
+ * runtime PM did, but stays runtime-active itself: its device links would
+ * only queue the SysMMU suspend (and system suspend holds an extra
+ * runtime-PM reference anyway). So the master calls these, synchronously,
+ * around the domain transition:
+ *  - exynos_iommu_master_pd_off_prepare(): under rpm_lock, every SysMMU of
+ *    @master is disabled as its runtime suspend (4.9 __sysmmu_disable():
+ *    bypass, clocks off) with its IRQ masked, and marked @mpd_off; -EBUSY
+ *    (nothing changed) unless all are attached and runtime-active.
+ *  - exynos_iommu_master_pd_on_restore(): after the domain is back, the 4.9
+ *    enable writes with the attached page table, readback checked, IRQ
+ *    unmasked; -EIO if one does not read back translating (it is then left
+ *    programmed but @mpd_off cleared: the master turns the domain off again
+ *    through a new prepare).
+ * While @mpd_off, the runtime and system PM callbacks and attach skip the
+ * registers, and a detach just clears the flag.
+ */
+static struct crownlte_loglimit sysmmu_mpd_ll =
+	CROWNLTE_LOGLIMIT_INIT("SysMMU master power-domain lines", 16);
+
+int exynos_iommu_master_pd_off_prepare(struct device *master)
+{
+	struct exynos_iommu_owner *owner = master ? dev_iommu_priv_get(master) : NULL;
+	struct sysmmu_drvdata *data;
+	unsigned long flags;
+	int ret = 0, n = 0;
+
+	if (!owner)
+		return -ENODEV;
+	mutex_lock(&owner->rpm_lock);
+	list_for_each_entry(data, &owner->controllers, owner_node)
+		if (data->a2 || data->mpd_off || !data->domain ||
+		    !pm_runtime_active(data->sysmmu))
+			ret = -EBUSY;
+	if (ret)
+		goto out;
+	list_for_each_entry(data, &owner->controllers, owner_node) {
+		if (data->irq > 0)
+			disable_irq(data->irq);	/* waits for a handler in progress */
+		clk_enable(data->clk_master);
+		spin_lock_irqsave(&data->lock, flags);
+		writel(CTRL_DISABLE, data->sfrbase + REG_MMU_CTRL);
+		writel(0, data->sfrbase + REG_MMU_CFG);
+		data->active = false;		/* no TLB maintenance MMIO while off */
+		data->mpd_off = true;
+		spin_unlock_irqrestore(&data->lock, flags);
+		__sysmmu_disable_clocks(data);
+		n++;
+	}
+out:
+	mutex_unlock(&owner->rpm_lock);
+	if (ret)
+		dev_err(master, "SysMMUs not ready for the power-domain off (-EBUSY)\n");
+	else if (crownlte_loglimit(&sysmmu_mpd_ll))
+		dev_info(master, "%d SysMMU(s) disabled (bypass, clocks off, IRQ masked) for the power-domain off\n",
+			 n);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos_iommu_master_pd_off_prepare);
+
+int exynos_iommu_master_pd_on_restore(struct device *master)
+{
+	struct exynos_iommu_owner *owner = master ? dev_iommu_priv_get(master) : NULL;
+	struct sysmmu_drvdata *data;
+	unsigned long flags;
+	int ret = 0;
+	u32 ctrl0;
+
+	if (!owner)
+		return -ENODEV;
+	mutex_lock(&owner->rpm_lock);
+	list_for_each_entry(data, &owner->controllers, owner_node) {
+		if (!data->mpd_off)
+			continue;
+		__sysmmu_enable_clocks(data);
+		spin_lock_irqsave(&data->lock, flags);
+		ctrl0 = readl(data->sfrbase + REG_MMU_CTRL);
+		__sysmmu_program(data);
+		data->active = true;
+		data->mpd_off = false;
+		spin_unlock_irqrestore(&data->lock, flags);
+		if (!__sysmmu_log_program_lvl(data, "power-domain restore", ctrl0,
+					      crownlte_loglimit(&sysmmu_mpd_ll))) {
+			dev_err(data->sysmmu, "power-domain restore not confirmed by the readback\n");
+			ret = -EIO;
+		}
+		clk_disable(data->clk_master);	/* as __sysmmu_enable() */
+		if (data->irq > 0)
+			enable_irq(data->irq);
+	}
+	mutex_unlock(&owner->rpm_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos_iommu_master_pd_on_restore);
 
 static int __init exynos_iommu_init(void)
 {
