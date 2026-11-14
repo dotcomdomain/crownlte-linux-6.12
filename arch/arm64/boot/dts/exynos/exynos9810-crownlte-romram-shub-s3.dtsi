@@ -21,28 +21,4 @@
  */
 
 #include "exynos9810-crownlte-romram-shub-s2.dtsi"
-
-&{/soc@0/pinctrl@14050000} {
-	samsung,pmu-syscon = <&{/soc@0/system-controller@14060000}>;
-	samsung,eint-wakeup-mask-offset = <0x60c>;
-
-	/* 4.9 ssp-shub-int (DTS49 442-449) */
-	ssp_shub_int: ssp-shub-int-pins {
-		samsung,pins = "gpa4-0";
-		samsung,pin-function = <0xf>;
-		samsung,pin-pud = <1>;
-		samsung,pin-drv = <3>;
-	};
-};
-
-&{/soc@0/pinctrl@14050000/gpa4-gpio-bank} {
-	interrupt-parent = <&{/soc@0/interrupt-controller@10101000}>;
-	interrupts = <0 446 4>, <0 447 4>;
-};
-
-&{/spi@13ac0000/sensorhub@0} {
-	pinctrl-0 = <&ssp_host_req &ssp_mcu_req &ssp_mcu_resp &ssp_ap_sleep
-		     &ssp_shub_int>;
-	/* 4.9 ssp-shub-int = <gpa4 0 0>; IRQ falling edge (4.9 ssp_dev.c:793-805) */
-	ssp-shub-int-gpios = <&{/soc@0/pinctrl@14050000/gpa4-gpio-bank} 0 0>;
-};
+#include "exynos9810-crownlte-romram-shub-s3-delta.dtsi"

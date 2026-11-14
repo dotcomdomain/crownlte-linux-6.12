@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 9 (branch crownlte-integration-9). Trial DTB.
+ *
+ * The integration-8 trial DTB (exynos9810-crownlte-romram-v23a-int8.dts:
+ * int7 + audio A2/A3 + sensor hub S2, every self-test armed, A2 gate with
+ * its 700 s deadline) plus the sensor hub S3 delta
+ * (exynos9810-crownlte-romram-shub-s3-delta.dtsi): gpa4 alive EINTs,
+ * SHUB_INT with HIFI timestamps, and the exynos9810 EINT wake mask (PMU
+ * 0x60c) and filter switch armed on the ALIVE pinctrl. No S1c (the suspend
+ * node stays disabled), C2 NOT armed, 0xff607000 reserved.
+ * See Documentation/crownlte/integration-9.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int8.dts"
+#include "exynos9810-crownlte-romram-shub-s3-delta.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 9 (int7 + audio A2/A3 + sensor hub S3, C2 off)";
+};

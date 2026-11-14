@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 9, daily-driver shaped (branch crownlte-integration-9).
+ *
+ * The integration-8 daily DTB (exynos9810-crownlte-int8.dts: no self-test,
+ * no report, the no-deadline A2 gate, ABOX boot-test node disabled) plus
+ * the sensor hub S3 delta, including the EINT wake-mask arming. Armed on
+ * purpose (integration-9.md section 4): the PMU 0x60c write happens only
+ * in a platform sleep, which 6.12 does not have (s2idle never writes it);
+ * the arming also masks gpa4s EINTs at probe before S3s new chained
+ * parents (SPI 446/447) exist, and sets the 4.9 digital filters; and the
+ * trial DTB runs the same arming. No S1c, C2 not armed, 0xff607000
+ * reserved. Not hardware-tested.
+ */
+#include "exynos9810-crownlte-int8.dts"
+#include "exynos9810-crownlte-romram-shub-s3-delta.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 9 (int7 + audio A3 codec + sensor hub S3, no trial diagnostics, C2 off)";
+};
