@@ -1,0 +1,347 @@
+# crownlte 6.12: sleep-2, the 4.9 screen off/on, touch at screen off, brightness control
+
+Branch `crownlte-sleep-2` from `c62845115` (sleep-1, approved in Sol R3). Build-only stage: nothing
+here has run on the phone. K49 = the 4.9 tree on gekko `/root/crownlte-hid-kernel`.
+
+What sleep-2 adds, each behind a DT opt-in (`exynos9810-crownlte-sleep2.dtsi`):
+
+1. **Screen off/on as 4.9 does it** for Android's blank (`FBIOBLANK`) and for system suspend
+   (`dpu_power.c`, section 2). The DPU power domain is really switched off, so the sleep-1 deep-sleep
+   display veto lifts while the hardware check stays.
+2. **Touch at screen off**: sensing stops and restarts with the screen (section 4).
+3. **Brightness control**: the 4.9 brightness sequence for every level, the owner's 4.9 floor, and
+   brightness 0 at screen off (section 5). This was requested after hw-2's review found the
+   backlight read-only.
+4. **Trial**: one screen off/on cycle and one suspend/resume with the screen off, at 200 s, with
+   PASS/FAIL lines (section 8).
+
+**No PMIC write anywhere in sleep-2.** No new owner gate is opened (section 3).
+
+## 1. 4.9 references
+
+| What | K49 |
+|---|---|
+| Screen off | `dpu_9810/decon_core.c` `_decon_disable()`: `decon_reg_stop()`, panel suspend; `dsim_drv.c` `_dsim_disable()`: `dsim_reg_stop()`, `phy_power_off()`, panel power off; `pm_runtime_put` (genpd pd-dpu off) |
+| Screen on | `_decon_enable()` / `_dsim_enable()`: pd-dpu on, `dpu_sysreg_set_dphy()`, `phy_power_on()`, `dsim_reg_init()` (`dsim_reg_set_clocks()`, lanes, `dsim_reg_set_config()`), panel reset, `dsim_reg_start()`, panel init, `decon_reg_init()`, DPP init, windows, `decon_reg_start()`, display on after the first frame |
+| pd-dpu | 4.9 DT `pd-dpu@14064020`: `cal_id 0xB1380004`, `need_smc 0x16010204` (DTZPC save/restore SMC `0x82000410`) |
+| MIPI PHY isolation | PMU `0x70C` bit 0 (`phy_power_on/off`) |
+| Panel tables | `panel/s6e3ha8/s6e3ha8_crown_a3_s0_panel.h`: display off, exit (sleep in), init (incl. DSC/PPS, set-bl), COPR, display on |
+| Touch | `input/touchscreen/sec_ts/sec_ts.c` `touch_fb_notifier_callback()` -> input close/open; `SEC_TS_CMD_SENSE_OFF 0x11` / `SENSE_ON 0x10` (`sec_ts.h:200`) |
+| Brightness | `panel/panel_bl.c` (`panel_bl_set_brightness()`, PAC steps, AOR/IRC interpolation, fault floor 0f2943f3), `panel/s6e3ha8/s6e3ha8.c` (gamma/HBM/maptbls), `panel/dimming.c`, `s6e3ha8_crown_a3_s0_panel_dimming.h` |
+
+## 2. Screen off/on (`drivers/video/fbdev/exynos/dpu_9810/dpu_power.c`)
+
+Opt-in is `samsung,display-power-control` on `decon_f`. With `samsung,display-power-off-domain`
+the domain is switched too ("domain level", which both sleep2 DTBs use); without it only the panel
+sleeps and DECON stops ("panel level").
+
+**Off** (`dp_off()`, under `panel_lock` + `hw_lock`, TE trigger masked, DSIM command window open):
+1. Panel calibration (`pb_prepare()`, read only).
+2. Brightness 0 through the 4.9 tables (section 5).
+3. The first time only: record SBoot's DSIM/DPHY/DECON/DSC/DMA/SYSREG configuration ("golden").
+4. Record the frame on screen.
+5. DECON stop: per-frame, then instant off on a timeout (4.9 `decon_reg_stop()`).
+6. Panel display off + exit (sleep in) tables; report 0 to the backlight.
+7. Domain level only:
+   - `dsim_reg_stop()` (HS clock off, OSC, lanes off, escape/word clocks off, PLL off, SW reset);
+   - PHY isolation (PMU `0x70C` bit 0 = 0);
+   - TE IRQ disabled;
+   - runtime-PM reference dropped, so the SysMMUs save and stop;
+   - lockless register readers gated (section 7);
+   - `cal_pd_control(0xB1380004, 0)`.
+8. Then `DP_OFF`, or `DP_FAILED` on any error. `EXYNOS9810_DISPLAY_OFF` is notified.
+
+**On** (`dp_on()`), in the 4.9 order:
+1. Domain on, verified on PMU `DPU_STATUS` 0x4024; SysMMUs restored; TE IRQ on.
+2. SYSREG_DPU `MIPI_PHY_CON`/`TE_QACTIVE`; PHY isolation released.
+3. `_dsim_enable()` replay with the recorded values: OSC, DPHY reset, SW reset, escape prescaler,
+   DPHY timing/BIAS/DTB/ACTRL/PLL PMS, PLLTMR, PLL lock, lanes, 400 µs, DPHY reset release, word
+   clock, lane escape clocks, `dsim_reg_set_config()` with the CONFIG shadow. Then wait for LP-11.
+4. `decon_reg_init()` (recorded global/DSC/data path values, DMA common).
+5. DPP init, then the windows of the commit still held (`d->active`, through the driver's own
+   `dpu_hw_dpp_config()`/`dpu_hw_win_config()`), else the recorded frame.
+6. Panel reset pulse; `dsim_reg_start()` (HS clock).
+7. Panel init table (incl. DSC/PPS and set-bl at the current level) + COPR.
+8. `decon_reg_start()`; first frame (≤500 ms).
+9. Display on; RDDPM must read normal display (`(pm & 0x7c) == 0x1c`).
+10. Trigger restored, brightness published, `EXYNOS9810_DISPLAY_ON` notified.
+
+**Failure** never hangs: every wait is bounded (4.9 limits). Any failed step leaves the display dark
+in `DP_FAILED`, logs `display power: screen on (...) FAILED at <step>: <err>`, and a retry worker
+repeats the whole off/on cycle at 1, 4, 16 and 64 s, then every 5 min, while the screen should be
+on.
+
+**Entry points:**
+- `dpu_fb_blank()`: UNBLANK = on; POWERDOWN or NORMAL = off. It always returns 0 (display-only
+  failure).
+- `dpu_pm_suspend/resume`: the screen is always off across a system sleep, and is on again after
+  resume only if it was on before.
+- `dpu_apply` and the command window refuse while the screen is off.
+
+**Lifetime:** unbind or shutdown with the screen off leaves it off and does not drop the runtime-PM
+reference twice. The trial never cancels itself. No transition runs after stop.
+
+## 3. Every hardware write and its gate
+
+| Where | Write | Value | Gate |
+|---|---|---|---|
+| screen off/on (domain level) | PMU `0x70C` bit 0 (MIPI PHY isolation) | 0 at off, 1 at on (4.9 `phy_power_off/on`) | DT `samsung,display-power-off-domain` + `samsung,dsim-phy-isolation = <0x70c>` (exact value required) |
+| same | pd-dpu through `cal_pd_control()` (CMU_DPU save/restore by CAL, DTZPC SMC `0x82000410` with `need_smc 0x16010204`) | off / on | DT `samsung,dpu-pd-cal-id = <0xb1380004>` + `samsung,dpu-pd-need-smc = <0x16010204>` (exact values required, as 4.9) |
+| same | DSIM link (`0x16080000`): INTSRC/INTMSK, CLK_CTRL, CONFIG, SWRST, PLLCTRL, PLLTMR, SFR_CTRL, config words (4.9 `dsim_reg_set_config()` list) | SBoot's own, recorded at the first screen off | as above |
+| same | DSIM DPHY (`0x16160000`, new DT window): DCTRL MC/MD0..3, BIAS, DTB, ACTRL, PLL_CTRL | recorded | as above |
+| same | SYSREG_DPU (`0x16010000`, new DT window): `DISP_DPU_MIPI_PHY_CON`, `DISP_DPU_TE_QACTIVE_PLL_EN` | recorded | as above |
+| screen off/on (both levels) | DECON-F `GLOBAL_CONTROL`, `HW_SW_TRIG_CONTROL`, `SHADOW_REG_UPDATE_REQ`; at on also the `decon_reg_init()` list + DSC0/DSC1 (32 words each) | 4.9 stop/start; recorded values | DT `samsung,display-power-control` |
+| same | DPU DMA common (6 words), IDMA/DPP per channel, windows | recorded / the held commit | same |
+| same | Panel DCS: display off, exit (sleep in), init (incl. DSC/PPS), COPR, display on | the 4.9 crown_a3_s0 tables, per-packet allowlist (`pr_active` only inside each call) | same |
+| same | Panel reset GPIO gpa3-4: low 10 ms, high 5 ms (4.9 `__set_panel_power()` reset part) | as the level-2 recovery, pin state verified before and after | same |
+| brightness (section 5) | Panel DCS: the 4.9 `PANEL_SET_BL_SEQ` packets only (F0 key, CA gamma, B1 AOR, B5 TSET/MPS/ELVSS, B5[22] ELVSS temp, F4 VGH/VINT, B4 ACL, 55 ACL on/off, B8[18] IRC, B8 IRC on, B1[6]/B8[0x53] POC comp, F7, F0 key off) | the 4.9 table-mode values for the level | DT `samsung,brightness-control` on the panel node; the existing `pb_write()` shape allowlist (unchanged); MTP cross-check |
+| touch | I2C `SENSE_OFF` (0x11) / `SENSE_ON` (0x10), length 0 | 4.9 opcodes | DT `samsung,touch-follow-display`; the driver's write allowlist (SENSE_OFF added) |
+
+Reads only: PMU `DPU_STATUS`, DSIM/DPHY/DECON/DMA/DPP/SYSREG (recording, waits), panel RDDPM/ID/
+status, and the panel's B3 (HBM gamma), B5[22]/B5[23] (ELVSS temp), C8 (MTP) and the set-bl
+registers for the read-back.
+
+**PMIC:**
+- No PMIC register is written and no regulator is touched, so the panel's S2DOS05 rails stay on.
+  At screen off the panel only sleeps; it draws more than with 4.9's rail cut. 4.9's rail-off
+  variant would need PMIC writes under a named, closed owner gate (`OWNER GATE S2-PANEL-RAIL`: not
+  implemented, closed).
+- The touch rails are not touched either; the variant that cuts them is `OWNER GATE S2-TOUCH-RAIL`:
+  not implemented, closed.
+
+## 4. Touch (`drivers/input/touchscreen/sec_ts_y771.c`)
+
+At screen off, 4.9 closes the input device and powers the IC off. This 6.12 driver may power the
+rails on only twice per boot (ACPM touch policy, `ACPM_MFD_TOUCH_MAX_ON`, enforced in the driver
+and in the ACPM transport). So a rail cycle per screen off is impossible without changing that
+policy, which needs a PMIC gate.
+
+Instead, as the minimal change requested for hw-2 compatibility:
+- **Off**: IRQ off, `SENSE_OFF` (the 4.9 opcode), every finger released.
+- **On**: `SENSE_ON`, stale events drained, IRQ on.
+
+Both run from a display notifier (`EXYNOS9810_DISPLAY_OFF/ON`) and from the touch driver's own
+system PM callbacks. Resume restarts sensing only if the screen is on. Lowpower/double-tap/AOD are
+not supported, as before. Counters appear in the driver's log lines.
+
+## 5. Brightness control
+
+hw-2's review found that `panel_ro_update_status()` refused every change (int6 design), and the
+boot sent a fixed 44700. So the slider did nothing, and "brightness 0 through the existing path"
+was impossible. sleep-2 now sends real brightness as 4.9 does.
+
+**What is sent.** The 4.9 crown_a3_s0 `PANEL_SET_BL_SEQ` for the requested level, in table mode
+(4.9 `dim:table`):
+
+| Item | Source |
+|---|---|
+| Gamma, rows 0..73 | 4.9's `dimming.c` from the panel's MTP (C8) |
+| Gamma, HBM rows | interpolated between row 73 and the panel's HBM gamma (B3), per brightness step, as `generate_hbm_gamma()` |
+| AOR | `aor_interpolation()` over `crown_a3_s0_dimming_aor_table`, at the PAC step's brightness |
+| ELVSS, VINT | the table-mode `crown_a3_s0_dimming_*` tables, 25 °C plane |
+| ELVSS temp | B5[22] below row 74, B5[23] from row 74 |
+| MPS | per `getidx_mps_table()` |
+| ACL | power save on; OPR 15 %, or 8 % in HBM; start point by HBM |
+| IRC | `irc_interpolation()` of row 73, mode byte 0x69 |
+| POC comp 2 | per row |
+
+Everything else is the fixed 4.9 bytes.
+
+**Code:**
+- `panel49/dimming.c`, `dimming.h`, `dimming_gamma.h` are the 4.9 files, with mechanical edits only
+  (`tools/testing/crownlte/fix_dimming.py`): helpers static, exported names prefixed `panel49_`,
+  `in_range` renamed `dim_in_range`.
+- `panel49/s6e3ha8_crown_tables.h` is generated by `extract49.py` from the 4.9 headers
+  (initialisers copied, made const).
+- `panel49/panel_brt49.c` ports the 4.9 `panel_bl.c`/`s6e3ha8.c` functions, keeping their names.
+
+4.9 later loads the panel's dim flash (POC reads) and switches to flash mode. This port does not
+read the flash, so it stays in table mode, which is what 4.9 sends at probe or whenever the flash
+is not loaded.
+
+**Verification (host, `tools/testing/crownlte/panel-brt-test.sh`):** 198 checks, 0 failures.
+- **Oracle.** The 4.9 kernel printed, for this phone, the MTP offsets (`init_dimming_mtp`) and all
+  87 rows of its table-mode gamma (`print_gamma_table`). These were recovered from 11 last_kmsg
+  captures by majority vote (`vote49.py`; every line agreed in ≥5 captures, no ties) into
+  `panel-brt-oracle.h` (`oracle49.py`).
+- **Gamma.** The port, given that MTP, reproduces all 87 rows bit for bit.
+- **4.9 log line.** For brightness 20000 the 4.9 log says
+  `plat_br:20000 br[1736]:20014 nit:301(299.39) acl:on(5)`; the port computes the same step,
+  brightness of step, luminance, interpolated luminance and ACL.
+- **44700.** The port's sequence equals the 44700 sequence verified byte by byte against the 4.9
+  object (`panel-brightness.md`).
+- **Coverage.** Every level 0..44700 builds 15 packets, with a non-decreasing luminance and an AOR
+  within vtotal.
+- **Table dimensions.** Compile-time asserts confirm that the table-mode tables have the maptbl
+  dimensions, so 4.9's `maptbl_memcpy()` really replaces them.
+- **DT.** The DT `samsung,mtp-expect` equals the oracle MTP.
+
+**Runtime.**
+
+*Calibration.*
+- The MTP (C8, 34 bytes) and ELVSS temp 0 are read once with the existing calibration reads, under
+  the level 2 key, read only.
+- The MTP is cross-checked against DT `samsung,mtp-expect`: bytes 1..33 and the one bit of byte 0
+  that 4.9 uses. A mismatch disables brightness control and keeps the 44700 fault-display level.
+- Then the 4.9 gamma table is computed once. 4.9's own `[GAMMA_CENTER]` dump goes to the log, so
+  it can be compared with the 4.9 logs.
+
+*Requests.*
+- The `panel` backlight's `update_status` hands the request to the DECON driver, which reports the
+  level the panel will show. That level is max(request, `samsung,brightness-floor` = 20000, the
+  owner's 4.9 floor from commit 0f2943f3), capped at 44700.
+- A work item sends the sequence. Requests coalesce, at most one sequence goes out per 20 ms, and
+  the latest request wins. Each send runs under `panel_lock`, inside the DECON command window
+  (`dpu_cmd_window_begin()`: hw_lock, TE trigger masked).
+
+*Keys.* Level 2 key on `F0 5A 5A`, off `F0 A5 A5` (the 4.9 bytes). The key off goes out after any
+failed packet. No other key is used by the brightness sequence. The screen off/on tables use the
+4.9 KEY1 `9F A5 A5` (on) / `9F 5A 5A` (off) and KEY3 `FC 5A 5A` / `FC A5 A5`, checked against K49
+`CROWN_A3_S0_KEY*_ENABLE/DISABLE`.
+
+*Volatile registers only.* Only the set-bl packet shapes the existing `pb_write()` allowlist
+already permits (unchanged), and no MTP/OTP/NVM write, POC/flash command or F1/FC-keyed write.
+
+*Screen off and on.*
+- Screen off sends brightness 0 (row 0, 2 nit) before the display off.
+- Screen on (init table) and the panel recovery send the current level.
+- Requests while the screen is off are kept and sent at the screen on.
+- Before the boot sequence (`fault-display-brightness-at-ms`), a request only updates the level
+  that the boot sequence then sends.
+
+*Read-back.* It compares CA/B1/B5/F4/B8 with the sequence actually sent.
+
+*Counters* in `/sys/devices/platform/16030000.decon_f/display_power`: `brightness request floor
+sent failed deferred same`.
+
+*hw-2 compatibility (int12 merge).*
+- `dpu_cmd_window_begin()` is unchanged.
+- Every brightness sequence opens and closes its own level 2 key in one window, so hw-2's shared
+  outstanding-keys state (`panel_keys_left`) never sees a key left on by sleep-2.
+- hw-2's `dpu_panel_reapply_state()` should restore brightness with `pb_send_level(d,
+  d->pb_target, true)` (or `pb_send_bl()`), the same call the recovery here uses.
+
+## 6. The deep-sleep display gate
+
+`e9810_display_arbiter_ok(domain_on, scanning, drv_capable, trial)` allows deep when:
+- the DPU domain is off;
+- or the driver reports `drv_capable == 2`, meaning sleep-2 at the domain level will power it off
+  in its suspend callback;
+- or, only in the retention trial, as in sleep-1.
+
+The late (noirq/syscore) check is unchanged: on the daily DT it still requires the hardware
+(PMU `DPU_STATUS`) to show the domain off. `exynos9810_dpu_deep_state()` reports "stopped" only
+when the screen is off and the domain is off.
+
+Host test `e9810-sleep-test`: 125 checks, 0 failures.
+
+## 7. Register gate and lifetime fixes
+
+Readers outside `hw_lock` must not touch a powered-off domain, or they cause a bus error. These are
+the diagnostics, the idle/fb0 snapshot works, `EXYNOS_DPU_DUMP`, the self-test, the rate/selftest
+works and the sleep driver's DECON read. All of them now go through `regs_lock`/`regs_off`:
+- `regs_off` is set before `cal_pd_control(off)` and cleared after the domain is back.
+- The sleep driver reads GLOBAL_CONTROL through `exynos9810_dpu_decon_gc()`.
+- The runtime-PM reference handed back at the domain off is tracked. A failed SysMMU resume turns
+  the domain off again and retries, rather than scanning out untranslated.
+
+## 8. Trial and test plan
+
+**Prerequisite for any real system sleep (T-S below):** the GPU system-sleep fix
+`crownlte-gpu-pm-1` (sleep-1 R2-S8). Without it, bound Mali vetoes every suspend. The 200 s trial
+does not need it: it calls the DPU's own PM callbacks, not a system suspend.
+
+Vehicle: ROM-RAM RECOVERY as int10 (`pack-romram-sleep2`, shim bbea959, ramdisk build-37), trial
+DTB `exynos9810-crownlte-romram-v23a-sleep2`.
+
+**T0, boot (expect in the log):**
+- `display power: domain level: blank and system suspend turn the screen off as 4.9 (...); no PMIC write, trial scheduled`
+- `panel-bright: brightness control: 4.9 table-mode sequence, floor 20000 ...`
+- touch `running, sensing follows the screen (sleep-2)`
+- sleep `display: deep only with the DPU domain off ...`
+- at the boot brightness: `panel-bright: 4.9 table-mode brightness ready (0): MTP 00 49 12 70 ... (DT check match)`,
+  4.9's `[GAMMA_CENTER_START]` table, then `panel-bright: RESULT PASS ... read-back MATCH`.
+
+**What the owner sees:**
+1. Boot as usual.
+2. Once Lineage is up, moving the brightness slider changes the brightness. Anything below the
+   floor shows as the floor (about 300 nit).
+3. At 200 s uptime:
+   - the screen dims to minimum for an instant and goes black for 5 s;
+   - it comes back at the same brightness with the same picture;
+   - 5 s later it goes black again for about 10 s. Touch does nothing while it is black;
+   - it comes back.
+
+**Log for the trial:**
+- `display power: trial start ...`
+- `screen off (trial): domain level, N us, domain off`
+- `screen on (trial): domain level, N us, RDDPM 0x9c`
+- `trial 1 screen off/on: PASS`
+- the second `screen off (trial)`; the suspend callback finds the screen already off and the
+  resume callback leaves it off; then `screen on (trial)` and
+  `trial 2 suspend/resume with the screen off: PASS`
+- `trial done: 2 PASS 0 FAIL`
+
+Touch: `sensing off (screen off): SENSE_OFF 0` / `sensing on (screen on): SENSE_ON 0`.
+
+`cat /sys/devices/platform/16030000.decon_f/display_power` shows the state and all counters.
+
+**T1, Android blank (no gate):** press power to blank, wait 10 s, press power.
+- Expect `screen off (blank)` / `screen on (unblank)` and touch off/on lines.
+- The picture comes back at the slider's brightness.
+- Repeat 20 times; the `display_power` counters show `failed 0`.
+
+**T2, brightness:** slider from minimum to maximum and back.
+- Expect counters `sent` rising, `failed 0`, and visible steps.
+- Values below 20000 stay at 20000.
+- Auto-brightness ramps coalesce (`same` / at most 50 sequences per second).
+
+**T-S, system sleep with the screen off** (needs `crownlte-gpu-pm-1`):
+- s2idle as sleep-1 T1.
+- Deep as sleep-1 T2, which is no longer vetoed by the display: `deep request: deep allowed`,
+  sleep driver `display domain_on 0`.
+- After the wake, the screen comes back on with power.
+
+**Failure signatures:**
+
+| Seen | Meaning |
+|---|---|
+| `screen off (...) FAILED at <step>` | that step failed; the screen is dark (`FAILED`); the retry worker runs a full cycle |
+| `screen on (...) FAILED at DPHY PLL lock / DSIM HS clock / DPHY clock lane not in stop state` | the DSIM replay did not bring the link up: report the `SBoot configuration recorded:` line |
+| `... FAILED at no frame after the DECON start` / `panel RDDPM not normal display` | DECON or panel did not start; retries follow; a reboot restores the display |
+| `... FAILED at DPU domain on (cal_pd_control)` / `SysMMU resume` | domain or SysMMU did not come back; the screen stays dark and retries; reboot |
+| `panel-bright: MTP (C8) ... differs from DT samsung,mtp-expect` | different panel MTP: brightness stays at 44700, as before sleep-2 |
+| `panel-bright: brightness N: <err>` | a set-bl packet failed; the level is retried on the next request |
+| `brightness 0 before the screen off: <err>` | not fatal; the screen off went on |
+
+**Recovery:** as sleep-1 section 11.5. A dark screen with the system running is recovered by
+power + volume down, or by a reboot from adb.
+
+## 9. Risks
+
+1. **The DSIM/DPHY replay has never run.** The recorded SBoot values are the same registers 4.9
+   computes, but the order and wait points are checked only against the 4.9 source. Signatures are
+   in section 8.
+2. **Clock framework reads while the domain is off.** Clock reads of CMU_DPU while the domain is
+   off are not gated; nothing in 6.12 is known to read them, but a debugfs/clk_summary read could
+   fault.
+3. **Panel rails stay on**, so the screen-off current is above 4.9's. That costs battery, not
+   correctness.
+4. **Brightness is table mode, not flash mode.** The owner's running 4.9 uses the panel's dim flash
+   after ~0.5 s. The two differ slightly in gamma/AOR per level; the floor (20000) and 44700 rows
+   are the same 4.9 algorithm, verified on this panel's data.
+5. **Fixed temperature and ACL.** Temperature is fixed at 25 °C (4.9 changes the ELVSS/VINT plane
+   only when userspace writes the panel temperature node), and ACL power save is fixed on
+   (4.9 `adaptive_control` default).
+6. **Brightness 0 at screen off** is a 2-nit frame for a few milliseconds before display off. 4.9
+   does the same when Android sets 0 first.
+7. **Doze.** HWC's `S3CFB_POWER_MODE` (doze) is still ignored; only `FBIOBLANK` blanks.
+8. **Calibration needs a normal display state.** `pb_prepare()` needs normal display at the screen
+   off. If the panel is in a bad state then, the next screen on is refused (`FAILED`, retries) until
+   a calibration succeeds.
+9. **No real suspend before `crownlte-gpu-pm-1`.** Only the trial and blank paths can be exercised
+   before it.
+
+## 10. Commits, build results, artifacts
+
+See section 11 (filled in by the artifacts commit).
