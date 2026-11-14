@@ -44,6 +44,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
@@ -157,6 +158,7 @@ static struct acpm_tmu_core {
 	/* DT samsung,suspend-ipc: 4.9 AP_SUSPEND/AP_RESUME at system PM */
 	bool suspend_ipc;
 	bool suspend_acked;		/* AP_SUSPEND acknowledged, no resume yet */
+	bool pm_sent;			/* AP_SUSPEND attempted: AP_RESUME owed */
 	u32 suspend_reply[4];
 	unsigned int suspends, resumes;
 	/* AP_RESUME results (fix round 1, Sol finding 4) */
@@ -951,10 +953,17 @@ static int acpm_tmu_pm_suspend(struct device *dev)
 	u32 msg[4] = { };
 	int ret;
 
-	if (!acpm_tmu.suspend_ipc)
+	/*
+	 * crownlte sleep-1: only before a platform ("deep") sleep. s2idle keeps
+	 * the integration-10 behaviour (no IPC): the plugin keeps running while
+	 * the SoC stays up.
+	 */
+	WRITE_ONCE(acpm_tmu.suspend_acked, false);
+	acpm_tmu.pm_sent = false;
+	if (!acpm_tmu.suspend_ipc || pm_suspend_target_state != PM_SUSPEND_MEM)
 		return 0;
 	acpm_tmu.suspends++;
-	WRITE_ONCE(acpm_tmu.suspend_acked, false);
+	acpm_tmu.pm_sent = true;
 	if (!READ_ONCE(acpm_tmu.ready)) {
 		dev_err(dev, "AP_SUSPEND not sent: plugin/channel not ready\n");
 		return 0;
@@ -973,8 +982,10 @@ static int acpm_tmu_pm_resume(struct device *dev)
 	u32 msg[4] = { };
 	int ret;
 
-	if (!acpm_tmu.suspend_ipc)
+	/* Only after an AP_SUSPEND attempt (deep sleep), see above. */
+	if (!acpm_tmu.suspend_ipc || !acpm_tmu.pm_sent)
 		return 0;
+	acpm_tmu.pm_sent = false;
 	acpm_tmu.resumes++;
 	WRITE_ONCE(acpm_tmu.suspend_acked, false);
 	if (!READ_ONCE(acpm_tmu.ready))
@@ -1003,6 +1014,13 @@ static int acpm_tmu_pm_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(acpm_tmu_pm_ops, acpm_tmu_pm_suspend,
 				acpm_tmu_pm_resume);
+
+/* sleep-1 arbiter: AP_SUSPEND/AP_RESUME configured and no AP_RESUME failed. */
+bool exynos9810_acpm_tmu_suspend_configured(void)
+{
+	return acpm_tmu.suspend_ipc && READ_ONCE(acpm_tmu.ready) &&
+	       !READ_ONCE(acpm_tmu.resume_failed);
+}
 
 /* For the suspend driver's syscore gate (crownlte-suspend.h). */
 bool exynos9810_acpm_tmu_suspend_acked(u32 reply[4])

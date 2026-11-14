@@ -20,6 +20,12 @@
  */
 bool exynos9810_acpm_tmu_suspend_acked(u32 reply[4]);
 /*
+ * crownlte sleep-1: true when DT samsung,suspend-ipc is set, the plugin
+ * channel is ready and no AP_RESUME of this boot failed. AP_SUSPEND is
+ * only sent before a deep (PM_SUSPEND_MEM) sleep.
+ */
+bool exynos9810_acpm_tmu_suspend_configured(void);
+/*
  * AP_RESUME bookkeeping: false once any AP_RESUME of this boot was not
  * acknowledged (latched; suspend_acked() then reports false too).
  * @acked: number of acknowledged AP_RESUMEs; @last_ret, @reply: the last
@@ -29,6 +35,11 @@ bool exynos9810_acpm_tmu_resume_status(unsigned int *acked, int *last_ret,
 				       u32 reply[4]);
 #else
 static inline bool exynos9810_acpm_tmu_suspend_acked(u32 reply[4])
+{
+	return false;
+}
+
+static inline bool exynos9810_acpm_tmu_suspend_configured(void)
 {
 	return false;
 }
