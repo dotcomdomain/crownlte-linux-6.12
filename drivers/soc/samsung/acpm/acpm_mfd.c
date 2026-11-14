@@ -80,6 +80,9 @@ int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy
 			policy->update_forbidden, policy->g3d_rail,
 			policy->touch_rails, policy->codec_rail,
 			policy->shub_rail);
+	if (!ret)
+		pr_info(ACPM_MFD_PREFIX "microSD rail requests (gate G-SD) %s\n",
+			policy->sd_rails ? "ALLOWED" : "refused");
 	return ret;
 }
 
@@ -103,6 +106,18 @@ int exynos_acpm_mfd_codec_rail_policy(void)
 
 	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
 	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.codec_rail;
+	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
+	return ret;
+}
+
+/* -EAGAIN until a policy is sealed, then 1 if the microSD rails (G-SD) are allowed. */
+int exynos_acpm_mfd_sd_rails_policy(void)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
+	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.sd_rails;
 	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
 	return ret;
 }
@@ -789,6 +804,127 @@ static int acpm_mfd_shub_rail_verify(u8 value, u8 *l37)
 	return 0;
 }
 
+/*
+ * The microSD requests (gate G-SD, acpm_mfd.h). Exact match: LDO31 enable
+ * (mask 0xc0, 0xc0/0x00), LDO2 enable (mask 0xc0, 0xc0/0x00), LDO2 vsel
+ * (mask 0x3f, 0x3c/0x00).
+ */
+static bool acpm_mfd_sd_rail_request(u16 type, u8 reg, u8 value, u8 mask)
+{
+	if (type != ACPM_MFD_TYPE_PMIC)
+		return false;
+	if (mask == ACPM_MFD_SD_RAIL_MASK &&
+	    (reg == ACPM_MFD_SD_L31_REG || reg == ACPM_MFD_SD_L2_REG))
+		return value == ACPM_MFD_SD_RAIL_ON || value == ACPM_MFD_SD_RAIL_OFF;
+	return reg == ACPM_MFD_SD_L2_REG && mask == ACPM_MFD_SD_VSEL_MASK &&
+	       (value == ACPM_MFD_SD_L2_VSEL_3V3 || value == ACPM_MFD_SD_L2_VSEL_1V8);
+}
+
+static DEFINE_MUTEX(acpm_mfd_sd_lock);	/* read-check-update-verify, on rate */
+static struct acpm_mfd_rail_stat acpm_mfd_sd_stat;	/* under acpm_mfd_sd_lock */
+static struct crownlte_backoff acpm_mfd_sd_on_rl =
+	CROWNLTE_BACKOFF_INIT(ACPM_MFD_SD_ON_BURST, ACPM_MFD_SD_ON_WINDOW_MS,
+			      ACPM_MFD_SD_ON_BACKOFF_MS, ACPM_MFD_SD_ON_BACKOFF_MAX_MS);
+static struct crownlte_loglimit acpm_mfd_sd_ll =
+	CROWNLTE_LOGLIMIT_INIT("acpm-mfd microSD rail updates", 32);
+
+static bool acpm_mfd_sd_vsel_ok(u8 reg, u8 v)
+{
+	v &= ACPM_MFD_SD_VSEL_MASK;
+	if (reg == ACPM_MFD_SD_L31_REG)
+		return v == ACPM_MFD_SD_L31_VSEL;
+	return v == ACPM_MFD_SD_L2_VSEL_3V3 || v == ACPM_MFD_SD_L2_VSEL_1V8;
+}
+
+/* Caller holds acpm_mfd_sd_lock. Reads the register; refuses unknown states. */
+static int acpm_mfd_sd_rail_check(u8 reg, u8 value, u8 mask, u8 *cur,
+				  enum acpm_mfd_rail_check *kind)
+{
+	u8 mode;
+	int ret;
+
+	*kind = ACPM_MFD_CHK_READ_FAILED;
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, reg, cur);
+	if (ret) {
+		pr_err(ACPM_MFD_PREFIX "sd rail %#04x val %#04x refused: precheck read failed %d\n",
+		       reg, value, ret);
+		return ret;
+	}
+	mode = *cur & ACPM_MFD_SD_RAIL_MASK;
+	if (!acpm_mfd_sd_vsel_ok(reg, *cur) ||
+	    (mode != ACPM_MFD_SD_RAIL_OFF && mode != ACPM_MFD_SD_RAIL_ON)) {
+		pr_err(ACPM_MFD_PREFIX "sd rail %#04x val %#04x mask %#04x refused: unexpected state %#04x\n",
+		       reg, value, mask, *cur);
+		*kind = ACPM_MFD_CHK_DENIED;
+		return -EPERM;
+	}
+	if (mask == ACPM_MFD_SD_RAIL_MASK && value == ACPM_MFD_SD_RAIL_ON) {
+		unsigned long long left;
+		bool engaged;
+
+		left = crownlte_backoff_take(&acpm_mfd_sd_on_rl,
+					     ktime_get_boottime_ns() / NSEC_PER_MSEC,
+					     &engaged);
+		if (left) {
+			pr_err_ratelimited(ACPM_MFD_PREFIX "sd rail %#04x on refused: backoff, %llu s left\n",
+					   reg, (left + 999) / 1000);
+			*kind = ACPM_MFD_CHK_BACKOFF;
+			return -EBUSY;
+		}
+	}
+	*kind = ACPM_MFD_CHK_OK;
+	return 0;
+}
+
+/* Caller holds acpm_mfd_sd_lock: the register must read exactly the merge. */
+static int acpm_mfd_sd_rail_verify(u8 reg, u8 value, u8 mask, u8 before, u8 *after)
+{
+	u8 want = (before & ~mask) | value;
+	int ret;
+
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, reg, after);
+	if (ret)
+		return ret;
+	if (*after != want) {
+		pr_err(ACPM_MFD_PREFIX "sd rail %#04x: read-back %#04x, expected %#04x\n",
+		       reg, *after, want);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask);
+
+static int acpm_mfd_sd_rail_update(u16 type, u8 reg, u8 value, u8 mask,
+				   enum acpm_mfd_rail_outcome *out, void *caller)
+{
+	struct acpm_mfd_rail_step st = { .chk = ACPM_MFD_CHK_OK };
+	enum acpm_mfd_rail_outcome o;
+	u8 before = 0, after = 0;
+	int ret;
+
+	might_sleep();
+	mutex_lock(&acpm_mfd_sd_lock);
+	ret = acpm_mfd_sd_rail_check(reg, value, mask, &before, &st.chk);
+	if (!ret) {
+		st.sent = true;
+		ret = acpm_mfd_send_update(type, reg, value, mask);
+	}
+	if (!ret)
+		ret = acpm_mfd_sd_rail_verify(reg, value, mask, before, &after);
+	st.ret = ret;
+	o = acpm_mfd_rail_classify(&st);
+	acpm_mfd_rail_count(&acpm_mfd_sd_stat,
+			    mask == ACPM_MFD_SD_RAIL_MASK && value == ACPM_MFD_SD_RAIL_ON, o);
+	mutex_unlock(&acpm_mfd_sd_lock);
+	if (ret || crownlte_loglimit(&acpm_mfd_sd_ll))
+		pr_info(ACPM_MFD_PREFIX "sd rail update reg=%#04x val=%#04x mask=%#04x %#04x -> %#04x from %pS: %d\n",
+			reg, value, mask, before, after, caller, ret);
+	if (out)
+		*out = o;
+	return ret;
+}
+
 static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask)
 {
 	unsigned int channel_num = 0, size = 0;
@@ -922,6 +1058,9 @@ static int acpm_mfd_update(u16 type, u8 reg, u8 value, u8 mask,
 			*out = o;
 		return ret;
 	}
+	if (acpm_mfd_sd_rail_request(type, reg, value, mask) &&
+	    exynos_acpm_mfd_sd_rails_policy() == 1)
+		return acpm_mfd_sd_rail_update(type, reg, value, mask, out, caller);
 	if (acpm_mfd_shub_rail_request(type, reg, value, mask) &&
 	    exynos_acpm_mfd_shub_rail_policy() == 1) {
 		u8 before = 0, after = 0;
