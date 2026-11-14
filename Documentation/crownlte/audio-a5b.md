@@ -1,7 +1,10 @@
 # crownlte 6.12: audio stage A5b, jack detection, capture, earlier card
 
 Branch `crownlte-audio-a5b` from `crownlte-audio-a5` f4de96c89 (A4b/A5 r4,
-Sol R5 APPROVED). **Build only; not run on the phone.** Same owner rules as
+Sol R5 APPROVED). **Build only; not run on the phone.** Sol R1 on
+5c738aafd: CHANGES (2 should, 2 nits) + the owner's firmware-control item,
+fixed in fix round 1 (section 12). **Current pack:
+`rom-ram/pack-romram-audio-a5b-r1`.** Same owner rules as
 A5 (`audio-a5.md`): the MAX98512 amps stay unbound and untouched until A6;
 no speaker or earpiece path; nothing audible except the headset at the
 A4a level (HPOUT2 cap -40 dB); `/efs` never written; no PMIC write except
@@ -72,6 +75,15 @@ mainline madera:
   lock; a failure cuts the codec). It only restores HPOUT2: the mask is
   OUT(output) and `cirrus,accdet/acc@2` has reg 2; a bigger output index
   is refused at probe.
+- **Manual mic measurement** (`mic_impedance` attribute of the extcon
+  device, the 4.9 entry point; fix round 1): serialised, refused once
+  detection is stopped, completion re-armed per request, the state
+  timeout armed (4.9 never armed it), wait bounded at micd-timeout-ms +
+  2 s; quarantine and removal wake waiters (-ENODEV). The card's
+  `earjack/mic_adc` does not use it.
+- **Remove / probe unwind** (fix round 1): stop flag, waiters woken,
+  sysfs files removed, IRQs freed, both delayed works drained, then
+  release.
 - **Headset mic mute.** 4.9 `madera_in_ev()` does not unmute IN1L at
   power-up while extcon holds the headset mic muted (button press);
   mainline lacked this: added (`sound/soc/codecs/madera.c`).
@@ -160,9 +172,13 @@ A5b:
   `a5_start_work()` then syncs the cache (only values that differ from the
   4.9 defaults, `regcache_mark_dirty()` + `regcache_sync()`, as 4.9
   `abox_restore_register()`) and replays the config (4.9
-  `abox_restore_data()`; VI sense forced 0). PCM and UAIF opens are
-  refused (-ENODEV) until that succeeded; a failed sync keeps them refused
-  for the boot (self-test `abox-sync`).
+  `abox_restore_data()`; VI sense forced 0). The service counts as up
+  (`svc_up`) only after the sync **and** every replayed IPC succeeded
+  (fix round 1); PCM and UAIF opens are refused (-ENODEV) until then. A
+  failure (an IPC not acked while the firmware settles is the transient
+  case) puts the regmap back to cache-only and retries the whole sync +
+  replay 1 s later, at most 3 attempts; after the third the opens stay
+  refused for the boot and the self-test fails `abox-sync`.
 - **A5 self-test 150 s -> 90 s.**
 
 | Time (expected) | Event |
@@ -175,17 +191,40 @@ A5b:
 | ~40 s | service RUNNING: cache synced, config replayed, PCM opens allowed; the firmware reports its components: "ERAP info ...", "OEM ...", "Speech ...", "PCM ext ..." controls appear |
 | 90 s | `audio selftest A5` |
 
-**Caveat (the firmware component controls):** a HAL that opened the mixer
-before ~40 s does not see controls added later (tinyalsa enumerates at
-`mixer_open`). Of the 141 mixer_paths names, those are "ABOX ERAP info
-Bypass On/DSM On/FM Radio On/USB On", "ABOX OEM AP Call BW/AP Call
-type/Bargein type/NXP Mode", "ABOX PCM ext VPCMIN ON", "ABOX Speech
-Param/Update Flag": call, VoIP, FM, USB and amp items, none used by
-headset playback or recording; audio_route skips a missing control with a
-warning. PCM opens before ~40 s fail (-ENODEV) and the HAL retries on the
-next stream. To have every control in the HAL from its start, audioserver
-must start after the service (a ramdisk change, not made: build-37 kept;
-owner decision) or be restarted once.
+**Firmware component controls from card registration (fix round 1).**
+A HAL that opens the mixer before the service runs would not see controls
+added later (tinyalsa enumerates at `mixer_open`). The firmware components
+the mixer_paths uses ("ERAP info", "OEM", "Speech", "PCM ext") are
+therefore registered at card registration as placeholders, from a static
+table taken from the shipped firmware: vendor `calliope_dram.bin` (sha256
+2c26b1c4...) holds the ABOX_COMPONENT_DESCRIPTIOR structures at 0x17c770
+(ERAP info, id 9: DSM On, Bypass On, Mute Primary, FM Radio On, USB On,
+A2DP Offload On (0..1), A2DP PARAM (9 values 0..255), A2DP DYN PARAM),
+0x17eff0 (OEM, id 1: NXP Mode 0..4, AP Call type 0..85, AP Call BW
+0..INT_MAX, Bargein type 0..12, Energyinfo 0..INT_MAX, Conference 0..2, REF
+LCH MUTE 0..2), 0x17f170 (Speech, id 0xd5d5: DHA data 14 x 0..255, Param,
+Volume, Antishock, Update Flag 0..255) and 0x17c5c4 (PCM ext, id 7:
+APCALL BUFFTYPE, VPCMIN ON 0..1). 4.9 itself had no static list (it added
+what the firmware reported), so names, ids, counts and ranges come from
+the firmware image, which is the source 4.9 read at run time; nothing had
+to be guessed. Behaviour:
+- before the firmware reported the component and the service is up:
+  writes are range-checked and gated exactly as the reported controls
+  ("ERAP info DSM On"/"Bypass On" only 0, counted), stored and marked
+  pending; reads return the last written value, or the minimum (0) before
+  any write (the firmware does not publish defaults);
+- when the firmware reports the component and its descriptor equals the
+  table (id, every control id/count/min/max), the placeholders become the
+  real controls (no re-add); pending values are sent then (or by
+  start_work before the service counts as up); a failed send stays
+  pending, is counted and is sent again at the next write; after that
+  reads ask the firmware as before;
+- if a report differs from the table, its placeholders are removed and
+  the reported controls added late (logged); a firmware component not in
+  the table is added late as in A5.
+Unchanged gates: VI Sensing, UAIF1/UAIF4 SPK, DSM On / Bypass On.
+PCM opens before the service is up still fail (-ENODEV); the HAL retries
+at the next stream.
 
 ## 6. Every new hardware write, and its guard
 
@@ -195,8 +234,8 @@ owner decision) or be restarted once.
 | ~21 s, card registration | MIC_BIAS_CTRL_1/2 level/bypass/rate (table above); CTRL_5/6 discharge bits (no change from reset) | MICBIAS1/2 must be disabled; read back; after the cap is verified |
 | ~21 s, extcon-madera probe | MICD/HPDET/accessory-detect config (MIC_DETECT_1_CONTROL_0/1/2, MIC_DETECT_1_LEVEL_1-4, ACCESSORY_DETECT_MODE_1, HEADPHONE_DETECT_0/1, JACK_DETECT_ANALOGUE, MICD_CLAMP_CONTROL, INTERRUPT_DEBOUNCE_7, IRQ1_MASK_6/STATUS_6, GP_SWITCH_1, OUTPUT_PATH_CONFIG_2 HP2 ground select, the cs47l92 HP tuning patch 0x460-0x47e) | card instantiated and not blocked; refused after a quarantine; none of these is a volume or an enable other than below |
 | jack events | HPOUT2 clamp (HEADPHONE_DETECT_0 HPD_OVD), OUTPUT_ENABLES_1 OUT2L/R off at clamp, **OUT2L/R restored from hp_ena at unclamp**, MICBIAS2A/MICVDD via DAPM pins during detection, IN1L mute bit (button) | restore only after `a5_enforce()` passed (cap verified, else codec cut); only OUT2 bits; nothing when quarantined |
-| ~40 s, service RUNNING | ABOX SFRs that differ from the 4.9 reset defaults (ROUTE, SPUS/SPUM, SIFS CNT, UAIF0-4 CTRL0/1, DSIF, Q-channel), the recorded config IPCs, VOL_FACTOR3 | writeable list excludes SYSPOWER, remap, SYSTEM_CONFIG0, DYN_CLOCK_OFF; A2 SFR allow-list; UAIF1/UAIF4/DSM/VI gates act at control put time, before caching |
-| shutdown | extcon quarantine first, then the A5 shutdown | |
+| ~40 s, service RUNNING | ABOX SFRs that differ from the 4.9 reset defaults (ROUTE, SPUS/SPUM, SIFS CNT, UAIF0-4 CTRL0/1, DSIF, Q-channel), the recorded config IPCs, VOL_FACTOR3, pending firmware-control values (UPDATE_COMPONENT_CONTROL); up to 3 attempts | writeable list excludes SYSPOWER, remap, SYSTEM_CONFIG0, DYN_CLOCK_OFF; A2 SFR allow-list; UAIF1/UAIF4/DSM/VI gates act at control put time, before caching |
+| shutdown | no output restore from now on, extcon quarantine + drain (IRQ thread, both works, manual readers, outside the DAPM lock), then the A5 output-off write | fix round 1 |
 
 Unchanged: amps unbound (no node, no driver); PLL_AUD never written;
 `/efs` never written; PMIC only LDO34 through A3. Not written by
@@ -304,7 +343,7 @@ review; left as the next step.
 | B1 | extcon unclamp re-enables HPOUT2 outside DAPM | cap verified first (`out_restore_check` = `a5_enforce()`), else codec cut |
 | B2 | the 4.9 clamp flag meaning is inverted in mainline | ported to mainline meaning; a wrong port would keep HPOUT2 off (silent), not louder |
 | B3 | ABOX register cache vs firmware-written SFRs | 4.9 used the same cache and defaults; status registers volatile |
-| B4 | firmware controls missing from a HAL started before ~40 s | section 5 caveat; call/FM/USB/amp items only |
+| B4 | firmware controls missing from a HAL started before ~40 s | placeholders from card registration (fix round 1); a firmware whose descriptors differ from the table gets its controls late again (logged) |
 | B5 | A2 at 25 s before /vendor is readable | user-helper fallback waits 60 s; A2 FAILs cleanly (no audio this boot, card still registers, opens refused) |
 | B6 | MICBIAS1 1.8 V lower than the 2.2 V reset level | the 4.9 value for the DMICs |
 | B7 | impedance step raises the level | held at the cap 0x30, counted |
@@ -336,3 +375,15 @@ DTB semantic diff against A5: `/mnt/ssd/a5b/dtb/a5-to-a5b.semantic.diff`
 else). Copied with PROVENANCE.txt and manifest.json to the PC trial folder
 `audio-a5b`, sha256 verified there. The recovery.img holds device data:
 never publish.
+
+## 12. Fix log
+
+### Fix round 1 (Sol R1 on 5c738aafd: 2 should, 2 nits; + owner item)
+
+| Item | Change |
+|---|---|
+| R1-S1 manual mic measurement | `extcon-madera.c` `madera_extcon_manual_mic_reading()`: `manual_lock` serialises, refused when stopped, `reinit_completion()` per request, `madera_jds_start_timeout()` armed, `wait_for_completion_timeout()` (micd-timeout-ms + 2 s), old state restored if the measurement is still current; quarantine/remove `complete_all()`, waiters return -ENODEV |
+| R1-S2 readiness after replay | `abox-a5.c` `a5_start_work()` (delayed work): config IPCs sent with `replaying` (not `svc_up`); every error recorded in `sync_err`; `svc_up` published only after sync + replay + pending firmware-control values all succeeded (under ctl_mutex); on failure cache-only again, retried after 1 s, at most 3 attempts, then opens stay refused |
+| R1-S3 remove/unwind | `extcon-madera.c` `madera_extcon_remove()` and the probe error path after the IRQs: `stopping` flag (all entry checks via `madera_extcon_stopped()`), readers woken, sysfs removed, IRQs freed, `madera_extcon_stop_works()` drains both works (twice: one may queue the other), then release; probe re-applies a quarantine that raced it |
+| R1-S4 shutdown | `star-a5.c` `star_a5_shutdown()`: `shutting_down` (the restore check refuses), quarantine, new `madera_extcon_drain()` (synchronize_irq on the madera IRQ, both works, manual readers) outside the DAPM lock, then the output-off write; the unclamp path re-checks the stop flag under the DAPM lock |
+| owner: early firmware controls | `abox-a5.c` `a5_fw_pre[]` placeholders from the shipped firmware descriptors, added at component probe, bound to the report or replaced (section 5) |
