@@ -972,6 +972,51 @@ int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
 }
 
 /*
+ * crownlte S2 patch-content compare (bbd.c bbd_dlw_account(); Sol R3 #3).
+ * Does packet p[0..n) continue the decoded pinned blob at *cursor after a
+ * header of k bytes? Header discovery (*hdr < 0) tries k = 0..31 and needs
+ * at least BLOB_SAMPLE data bytes, so a short packet cannot fix the header
+ * by accident. Once learned, only that k is used and any positive data
+ * length that stays inside the blob counts (short tails included). On a
+ * match *cursor advances, *hdr is set, and k is returned; else -1 and
+ * nothing changes.
+ */
+#define BLOB_SAMPLE	16
+#define BLOB_MAX_HDR	32
+
+int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
+		    int *hdr, const unsigned char *p, size_t n)
+{
+	size_t left;
+	int k;
+
+	if (!blob || *cursor > blob_len)
+		return -1;
+	left = blob_len - *cursor;
+	if (*hdr >= 0) {
+		size_t m;
+
+		if (n <= (size_t)*hdr)
+			return -1;
+		m = n - *hdr;
+		if (m > left || memcmp(p + *hdr, blob + *cursor, m))
+			return -1;
+		*cursor += m;
+		return *hdr;
+	}
+	for (k = 0; k < BLOB_MAX_HDR && (size_t)k + BLOB_SAMPLE <= n; k++) {
+		size_t m = n - k;
+
+		if (m <= left && !memcmp(p + k, blob + *cursor, m)) {
+			*hdr = k;
+			*cursor += m;
+			return k;
+		}
+	}
+	return -1;
+}
+
+/*
  * Sol R2 #3: feed n bytes and append the accepted output to the TX ring in at
  * most two bounded copies (no loop that can stall). n must be <=
  * bbd_tl_filter_room(f, CIRC_SPACE(...)), else -ENOSPC and nothing changes;

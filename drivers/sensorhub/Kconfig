@@ -20,6 +20,8 @@ config SENSORS_SSP_BBD
 	depends on SPI_MASTER && OF && GPIOLIB && MFD_SYSCON && INPUT
 	depends on EXYNOS_ACPM && CROWNLTE_GPS_BCM47531 && CROWNLTE_SEC_CLASS
 	depends on IIO
+	# Sol R3 #1: the hub is refused unless kernel.yama.ptrace_scope >= 2
+	depends on SECURITY_YAMA
 	select IIO_BUFFER
 	select IIO_KFIFO_BUF
 	select IIO_SSP_LEGACY_LAYOUT

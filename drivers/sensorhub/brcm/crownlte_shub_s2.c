@@ -49,10 +49,12 @@
 #include <linux/pid.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/mm_types.h>
 #include <linux/sched/coredump.h>
 #include <linux/sched/signal.h>
 #include <linux/pid_namespace.h>
 #include <linux/rcupdate.h>
+#include <linux/yama.h>
 #include <linux/crownlte_gps.h>
 #include <linux/crownlte_sec_class.h>
 #include <soc/samsung/acpm_mfd.h>
@@ -268,7 +270,25 @@ static bool s2_trust_set;
 static dev_t s2_trust_dev;
 static unsigned long s2_trust_ino;
 static struct pid *s2_owner;		/* tgid of the lhd holding hub nodes */
+static struct mm_struct *s2_owner_mm;	/* its execution instance (mmgrab'd) */
 static unsigned int s2_owner_refs;
+
+/*
+ * Sol R3 #1: on ROM-RAM (SELinux permissive) only Yama stops a same-uid
+ * process (gpsd, gllogd) from attaching to lhd, or writing its memory through
+ * /proc/<pid>/mem or process_vm_writev() (all PTRACE_MODE_ATTACH checks).
+ * The real init sets kernel.yama.ptrace_scope = 2 before it creates the
+ * container that runs Android, so from the first userspace instruction of
+ * every lhd only CAP_SYS_PTRACE holders can attach; Yama decides inside
+ * ptrace admission itself (ptrace_attach() under cred_guard_mutex). The hub
+ * is authorised, opened and used only while the scope is >= 2.
+ */
+#define S2_MIN_PTRACE_SCOPE	2
+
+static bool s2_ptrace_locked(void)
+{
+	return yama_ptrace_scope() >= S2_MIN_PTRACE_SCOPE;
+}
 
 /*
  * Sol R2 #2: the ROM-RAM setup runs in the CLONE_NEWPID child of the real
@@ -313,6 +333,11 @@ static ssize_t setup_task_store(struct device *dev, struct device_attribute *att
 	if (!s2_caller_is_global_init()) {
 		pr_err("[SSP] " S2_TAG "setup_task: write by pid %d (%s) refused: only global pid 1\n",
 		       task_pid_nr(current), current->comm);
+		return -EPERM;
+	}
+	if (!s2_ptrace_locked()) {
+		pr_err("[SSP] " S2_TAG "setup_task: refused: kernel.yama.ptrace_scope is %d, needs >= %d before Android starts\n",
+		       yama_ptrace_scope(), S2_MIN_PTRACE_SCOPE);
 		return -EPERM;
 	}
 	if (kstrtouint(buf, 10, &nr) || nr <= 1)
@@ -400,7 +425,9 @@ int crownlte_shub_s2_trusted_open(const char *node)
 
 	mutex_lock(&s2_trust_lock);
 	inode = exe ? file_inode(exe) : NULL;
-	if (!s2_trust_set)
+	if (!s2_ptrace_locked())
+		why = "kernel.yama.ptrace_scope < 2 (same-uid ptrace possible)";
+	else if (!s2_trust_set)
 		why = "no trusted lhd identity from the setup task";
 	else if (uid != S2_AID_GPS)
 		why = "euid is not gps";
@@ -414,6 +441,8 @@ int crownlte_shub_s2_trusted_open(const char *node)
 		why = "not started by the trusted setup task (Android init)";
 	else if (s2_owner && s2_owner != tgid)
 		why = "another process holds the hub nodes";
+	else if (s2_owner && s2_owner_mm != current->mm)
+		why = "an earlier execution of this process holds the hub nodes (exec since)";
 	if (!why) {
 		/*
 		 * Sol R2 #4: no same-uid ptrace attach from now on (a non-dumpable
@@ -425,8 +454,12 @@ int crownlte_shub_s2_trusted_open(const char *node)
 			why = "traced";
 	}
 	if (!why) {
-		if (!s2_owner)
+		if (!s2_owner) {
+			/* Sol R3 #2: bound to this execution (exec replaces the mm) */
 			s2_owner = get_pid(tgid);
+			s2_owner_mm = current->mm;
+			mmgrab(s2_owner_mm);
+		}
 		s2_owner_refs++;
 	}
 	mutex_unlock(&s2_trust_lock);
@@ -445,12 +478,29 @@ int crownlte_shub_s2_trusted_open(const char *node)
 
 int crownlte_shub_s2_trusted_io(const char *node)
 {
+	struct file *exe = NULL;
 	const char *why = NULL;
 
 	mutex_lock(&s2_trust_lock);
 	if (!s2_owner || task_tgid(current) != s2_owner)
 		why = "caller is not the lhd that opened the hub nodes";
+	else if (current->mm != s2_owner_mm)
+		why = "caller exec'd since the hub nodes were opened";
+	else if (!s2_ptrace_locked())
+		why = "kernel.yama.ptrace_scope < 2";
 	mutex_unlock(&s2_trust_lock);
+	if (!why) {
+		/* Sol R3 #2: the pinned executable, on every operation */
+		struct inode *inode;
+
+		exe = get_task_exe_file(current);
+		inode = exe ? file_inode(exe) : NULL;
+		if (!inode || inode->i_sb->s_dev != s2_trust_dev ||
+		    inode->i_ino != s2_trust_ino || !sb_rdonly(inode->i_sb))
+			why = "executable is not the pinned lhd";
+		if (exe)
+			fput(exe);
+	}
 	if (!why && s2_group_traced(current))
 		why = "traced";
 	if (why) {
@@ -464,15 +514,20 @@ int crownlte_shub_s2_trusted_io(const char *node)
 
 void crownlte_shub_s2_trusted_close(void)
 {
+	struct mm_struct *old_mm = NULL;
 	struct pid *old = NULL;
 
 	mutex_lock(&s2_trust_lock);
 	if (s2_owner_refs && !--s2_owner_refs) {
 		old = s2_owner;
+		old_mm = s2_owner_mm;
 		s2_owner = NULL;
+		s2_owner_mm = NULL;
 	}
 	mutex_unlock(&s2_trust_lock);
 	put_pid(old);
+	if (old_mm)
+		mmdrop(old_mm);
 }
 
 /* "<major>:<minor> <inode>" of /vendor/bin/hw/lhd, after PID1 hashed it */

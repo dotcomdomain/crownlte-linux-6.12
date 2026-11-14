@@ -183,6 +183,8 @@ int bbd_tl_filter_tx_ring(struct bbd_tl_filter *f, const unsigned char *in, size
 			  struct circ_buf *circ, size_t ringsize,
 			  unsigned char *scratch, size_t scratchcap, size_t *queued);
 int bbd_dlw_account(const unsigned char *payload, size_t n, const char **why);
+int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
+		    int *hdr, const unsigned char *p, size_t n);
 void bbd_dlw_close(const char *why);
 bool bbd_sensor_req_match(const unsigned char *payload, size_t n);
 

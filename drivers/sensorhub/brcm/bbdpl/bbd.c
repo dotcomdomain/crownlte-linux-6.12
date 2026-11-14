@@ -401,7 +401,8 @@ bool bbd_sensor_req_match(const unsigned char *payload, size_t n)
  * lhd opened /dev/bbd_patch in it, and up to BBD_PATCH_SIZE bytes in all.
  * Each data packet is also compared with the decoded pinned blob at the next
  * sequential offset, after a header of k bytes (0..31, learned from the first
- * match and then fixed). Default: measure only (the downloader's packet
+ * match of >= 16 data bytes and then fixed; later packets may be shorter,
+ * see bbd_blob_follow()). Default: measure only (the downloader's packet
  * format is not documented). With DT samsung,shub-patch-enforce on the hub
  * node: a data packet that does not continue the pinned blob at the expected
  * offset is refused (Sol R2 / owner request; enable only after a hardware
@@ -468,7 +469,7 @@ static void bbd_dlw_patch_opened(void)
 
 int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 {
-	int ret = 0, k, hit = -1;
+	int ret = 0, hit;
 
 	spin_lock(&bbd_dlw_lock);
 	if (!bbd_dlw.open) {
@@ -481,21 +482,10 @@ int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 		*why = "patch download window byte budget exceeded, len";
 		ret = -EPERM;
 	} else {
-		for (k = 0; bbd_blob && k < 32 && (size_t)k + 16 < n; k++) {
-			size_t m = n - k;
-
-			if (bbd_dlw.hdr >= 0 && k != bbd_dlw.hdr)
-				continue;
-			if (bbd_dlw.cursor + m <= bbd_blob_len &&
-			    !memcmp(p + k, bbd_blob + bbd_dlw.cursor, m)) {
-				hit = k;
-				break;
-			}
-		}
+		/* Sol R3 #3: bbd_rpc_lh.c, host-tested incl. short tails */
+		hit = bbd_blob_follow(bbd_blob, bbd_blob_len, &bbd_dlw.cursor,
+				      &bbd_dlw.hdr, p, n);
 		if (hit >= 0) {
-			if (bbd_dlw.hdr < 0)
-				bbd_dlw.hdr = hit;
-			bbd_dlw.cursor += n - hit;
 			bbd_dlw.matched++;
 		} else {
 			bbd_dlw.missed++;
