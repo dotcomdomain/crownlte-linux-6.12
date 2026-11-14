@@ -72,6 +72,10 @@ static struct dw_mci_exynos_compatible {
 		.compatible	= "samsung,exynos7-dw-mshc-smu",
 		.ctrl_type	= DW_MCI_TYPE_EXYNOS7_SMU,
 	}, {
+		/* Exynos9810 (crownlte microSD): the exynos7 SMU IP, 4.9 SMU bypass */
+		.compatible	= "samsung,exynos9810-dw-mshc-smu",
+		.ctrl_type	= DW_MCI_TYPE_EXYNOS7_SMU,
+	}, {
 		.compatible	= "samsung,exynos7870-dw-mshc",
 		.ctrl_type	= DW_MCI_TYPE_EXYNOS7870,
 	}, {
@@ -109,6 +113,22 @@ static void dw_mci_exynos_config_smu(struct dw_mci *host)
 	 * If Exynos is provided the Security management,
 	 * set for non-ecryption mode at this time.
 	 */
+	/*
+	 * Exynos9810: exactly the 4.9 exynos_mmc_smu_entry0_init() (no SMU
+	 * device): sector 0..~0 for every LUN, bypass in both worlds.
+	 */
+	if (of_device_is_compatible(host->dev->of_node,
+				    "samsung,exynos9810-dw-mshc-smu")) {
+		mci_writel(host, MPSBEGIN0, 0);
+		mci_writel(host, MPSEND0, 0xffffffff);
+		mci_writel(host, MPSLUN0, 0xff);
+		mci_writel(host, MPSCTRL0, SDMMC_MPSCTRL_SECURE_READ_BIT |
+			   SDMMC_MPSCTRL_SECURE_WRITE_BIT |
+			   SDMMC_MPSCTRL_NON_SECURE_READ_BIT |
+			   SDMMC_MPSCTRL_NON_SECURE_WRITE_BIT |
+			   SDMMC_MPSCTRL_VALID);
+		return;
+	}
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS5420_SMU ||
 		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
 		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870_SMU) {
@@ -668,6 +688,8 @@ static const struct of_device_id dw_mci_exynos_match[] = {
 	{ .compatible = "samsung,exynos7-dw-mshc-smu",
 			.data = &exynos_drv_data, },
 	{ .compatible = "samsung,exynos7870-dw-mshc",
+			.data = &exynos_drv_data, },
+	{ .compatible = "samsung,exynos9810-dw-mshc-smu",
 			.data = &exynos_drv_data, },
 	{ .compatible = "samsung,exynos7870-dw-mshc-smu",
 			.data = &exynos_drv_data, },
