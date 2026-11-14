@@ -578,22 +578,28 @@ out:
 	kfree(rows);
 }
 
-static const char *is_irq_name(unsigned int irq, char *aff, size_t sz)
+#define IS_NAME_LEN	32
+
+/*
+ * Name and effective affinity of @irq, copied under desc->lock (Sol R1-S4:
+ * free_irq() unlinks and frees the action, and its name, under that lock;
+ * irq_lock_sparse() in the caller keeps the descriptor itself).
+ */
+static void is_irq_name(unsigned int irq, char *name, char *aff, size_t asz)
 {
 	struct irq_desc *desc = irq_to_desc(irq);
-	const char *name = "?";
 	unsigned long flags;
 
+	strscpy(name, "?", IS_NAME_LEN);
 	aff[0] = '\0';
 	if (!desc)
-		return name;
+		return;
 	raw_spin_lock_irqsave(&desc->lock, flags);
 	if (desc->action && desc->action->name)
-		name = desc->action->name;	/* static or devm: lives on */
-	scnprintf(aff, sz, "%*pbl", cpumask_pr_args(
+		strscpy(name, desc->action->name, IS_NAME_LEN);
+	scnprintf(aff, asz, "%*pbl", cpumask_pr_args(
 		  irq_data_get_effective_affinity_mask(&desc->irq_data)));
 	raw_spin_unlock_irqrestore(&desc->lock, flags);
-	return name;
 }
 
 /* devices and IPIs of one CPU, by wakes then count */
@@ -601,7 +607,7 @@ static noinline_for_stack void is_print_cpu_irqs(unsigned int cpu, u64 ms)
 {
 	struct is_cpu *c = per_cpu_ptr(is_pcpu, cpu);
 	unsigned int shown = 0, i, irq, best;
-	char line[400], aff[48];
+	char line[400], aff[48], name[IS_NAME_LEN];
 	size_t n = 0;
 	u32 done[IS_TOP];
 
@@ -640,10 +646,10 @@ static noinline_for_stack void is_print_cpu_irqs(unsigned int cpu, u64 ms)
 			break;
 		done[shown++] = best;
 		{
-			const char *name = is_irq_name(best, aff, sizeof(aff));
 			u32 r = IS_R(c->irq_n[best], ms);
 			u32 w = IS_R(c->irq_wake[best], ms);
 
+			is_irq_name(best, name, aff, sizeof(aff));
 			if (!strcmp(name, "IPI"))
 				continue;	/* listed by reason above */
 			n += scnprintf(line + n, sizeof(line) - n,
@@ -673,19 +679,17 @@ static noinline_for_stack void is_print_cpu(unsigned int cpu,
 	char line[480];
 	size_t n;
 	unsigned int i, irq;
-	char aff[8];
+	char aff[8], name[IS_NAME_LEN];
 
 	for (i = 0; i < IS_IDX; i++) {
 		all_e += c->entries[i];
 		tick_e += c->entries_tick[i];
 	}
 	for (irq = 0; irq < is_nr_irqs; irq++) {
-		const char *name;
-
 		if (!c->irq_wake[irq])
 			continue;
 		irqw += c->irq_wake[irq];
-		name = is_irq_name(irq, aff, sizeof(aff));
+		is_irq_name(irq, name, aff, sizeof(aff));
 		if (!strcmp(name, "arch_timer"))
 			timer_w += c->irq_wake[irq];
 		else if (!strcmp(name, "IPI"))
@@ -810,7 +814,8 @@ static noinline_for_stack void is_print(const char *gov, u64 ms,
 /* ---- windows ----------------------------------------------------------- */
 
 /* is_lock held */
-static int is_window_begin(unsigned int ms, const char *gov)
+/* is_lock held; sets the window type only when the window starts (R1-S2) */
+static int is_window_begin(unsigned int ms, const char *gov, bool manual)
 {
 	int ret;
 
@@ -831,6 +836,7 @@ static int is_window_begin(unsigned int ms, const char *gov)
 		pr_err("tracepoints not registered (%d): no window\n", ret);
 		return ret;
 	}
+	is_win_manual = manual;
 	mod_delayed_work(system_long_wq, &is_end_work, msecs_to_jiffies(ms));
 	return 0;
 }
@@ -859,12 +865,15 @@ static void is_end_fn(struct work_struct *w)
 		gov = is_switch_governor(NULL);
 		is_print(gov, ms, u1);
 		kfree(u1);
-		/* the gap after a DT window runs on the original governor */
-		if (!is_win_manual && is_gov_orig[0])
-			is_switch_governor(is_gov_orig);
 	} else {
-		pr_err("no memory for the report\n");
+		pr_err("no memory for the report of window %u\n", is_runs + 1);
 	}
+	/*
+	 * The gap after a DT window runs on the original governor, whether or
+	 * not the report could be built (R1-S3).
+	 */
+	if (!is_win_manual && is_gov_orig[0])
+		is_switch_governor(is_gov_orig);
 	is_free();
 	if (!is_win_manual)
 		is_schedule_next();
@@ -904,8 +913,7 @@ static void is_start_fn(struct work_struct *w)
 		goto out;
 	}
 	i = is_win_next++;
-	is_win_manual = false;
-	ret = is_window_begin(is_win_ms, is_gov[i]);
+	ret = is_window_begin(is_win_ms, is_gov[i], false);
 	if (ret) {
 		if (is_gov_orig[0])
 			is_switch_governor(is_gov_orig);
@@ -933,8 +941,7 @@ static ssize_t run_store(struct device *dev, struct device_attribute *attr,
 	if (s * 1000ULL < IS_WIN_MIN_MS || s * 1000ULL > IS_WIN_MAX_MS)
 		return -ERANGE;
 	mutex_lock(&is_lock);
-	is_win_manual = true;
-	ret = is_window_begin(s * 1000, NULL);
+	ret = is_window_begin(s * 1000, NULL, true);
 	if (!ret)
 		pr_info("manual window started: %u s\n", s);
 	mutex_unlock(&is_lock);
