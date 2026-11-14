@@ -57,7 +57,9 @@ Kernel (`crownlte-sensors-s2`):
 | 3a23d7e68 `sensorhub: S2: full-enqueue writes, unmatched-answer resync, real power-on, atomic RX reset (Sol R9)` | Sol R9 S1-S4 |
 | f379193ec | `Documentation: crownlte sensor hub S2 after Sol R9` |
 | b1d1ae577 `sensorhub: S2: validate READ answer length; serialise the ESW:READY reset with RX (X1, X2)` | the two rare paths left open after R9 |
-| (this file, X1/X2) | `Documentation: crownlte sensor hub S2: X1, X2` |
+| 9aca881ef | `Documentation: crownlte sensor hub S2: X1, X2` |
+| 3c2e34979 `sensorhub: S2: assembler reset on READ skip; sticky link-reset-owed (Sol R10)` | Sol R10 S1, S2 + host test |
+| (this file, R10) | `Documentation: crownlte sensor hub S2 after Sol R10` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -179,6 +181,28 @@ driven by an old stamp.
 
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
+
+### Sol R10
+
+Sol R10 on 9aca881ef resolved R9-S1, S2 and S4. It accepted the X1 abort (safe against a
+waiter timeout and against buffer detachment) and X2's contexts and lock order. It raised
+two rare-path items, both fixed in 3c2e34979:
+
+| # | Finding | Fix |
+|---|---|---|
+| S1 | The matched-READ length-mismatch path did not reset the assembler. With a header length of 0 it stayed in the header state with `required == 0` and reprocessed the same header, which could wrongly abort a newly queued request with the same options | `ssp_bbd.c`: both the mismatch path and the unmatched path first reset to "4 fresh header bytes", and only then set up discard mode for a non-empty payload |
+| S2 | PMIC error paths could skip a needed RX link reset. (a) An enable whose verify read failed recorded no transition, so a retry saw "already on". (b) A failed off-verify left a cached "on" that a later failed read trusted | A sticky "link reset owed" flag (`crownlte_shub_s2.c`). The pure helper `shub_power_link_step()` lives in `crownlte_shub_session.h`; the flag is held under `s2_power_lock` and is true at boot. Rules below |
+
+S2 flag rules:
+- **Set** by every off attempt (any outcome), by an on that doesn't start from a verified on, and by a failed preliminary read.
+- **Cleared** only by the link reset done after an on that reads back on.
+- **Never trusted:** the cached state is not used for this decision.
+- **Bias:** when the state is unknown, it errs toward resetting. A missed reset after a real chip restart breaks the sensors, while a spurious one at worst admits one duplicate retransmission.
+
+Host test: every sequence of up to 3 power writes over the attempt/verify matrix, 33,824 in all.
+It finds no reset without a read-back on, no missed reset, and no reset on an idempotent verified
+on. The R9 rule misses 4,161 resets. Removing the "on not starting from a verified on" rule fails
+300 sequences.
 
 ### X1, X2 (after Sol R9, before R10)
 
@@ -565,14 +589,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (r10: b1d1ae577, `/mnt/ssd/shub/out`) | e7a43a23e902fbd800709f5f93d6a9e3c4bb1b845f7243eaa6111e61f0eb45a1 |
+| Image (r11: 3c2e34979, `/mnt/ssd/shub/out`) | 21ce5219d9514f0b4b99d106259af97fefee3f1a59435a0a20bcc45ab7435cd5 |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959, rebuilt per pack) | f10b7b5e675dd2980e701559b0fdbe6abf98e9f877482d92aa522de609221a9f |
-| `rom-ram/pack-romram-shub-s2-r10/recovery.img` | cca8a3b17c4a93ac4ae74c627efd245689dc9da011ecbc0c4d034897da2a6fe1 |
-| `pack-romram-shub-s2-r10/manifest.json` | 323a2a0ef5ed55348e9df008119497644c78c536861851781f1c4fd07ac8e5ba |
+| loader (shim bbea959, rebuilt per pack) | 82f66247a74fe543f9ffbc6eaccccfe1e14d21bfb2f845e568a2154e8acddef0 |
+| `rom-ram/pack-romram-shub-s2-r11/recovery.img` | f12b0b816b03d8872a72c037084792fa67352dbefe90e42c79f6f545bf0fc919 |
+| `pack-romram-shub-s2-r11/manifest.json` | ecaaed246dbee5222e16a30c5f0c306dcda656cd5973302b393fc6123c460c3b |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -587,10 +611,12 @@ replacement's guard, Sol R7), `pack-romram-shub-s2-r7` (recovery e38dcc85...; re
 leaks, published partial big data, reliable state reset at reopen, descriptor cursor, Sol R8)
 and `pack-romram-shub-s2-r8` (recovery f0305d6d...; dropped write payload reported as success,
 unmatched answers misparsed, link reset on idempotent power writes, non-atomic RX reset, Sol R9)
-and `pack-romram-shub-s2-r9` (recovery ae388492...; READ answer length not checked, ESW:READY
-reset outside `xfer_lock`, X1/X2). r10 uses the same ramdisk as r3-r9 (build-36).
+`pack-romram-shub-s2-r9` (recovery ae388492...; READ answer length not checked, ESW:READY
+reset outside `xfer_lock`, X1/X2) and `pack-romram-shub-s2-r10` (recovery cca8a3b1...; READ skip
+without an assembler reset, link reset missed on PMIC errors, Sol R10). r11 uses the same ramdisk
+as r3-r10 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r10.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r11.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -608,7 +634,8 @@ positive, wrong-sha negative). `tools/testing/crownlte/shub-tlf-test.sh` (TX pol
 compare cases, a 24-step hub session lifecycle, a 15-step session liveness test, a 5-step store
 hold test, the R6 reset protocol model with 4 mutations, the R7 MCU-ready completion model
 with 4 mutations, the R8 request ownership model (R8 vs R7), a 12-step RX decoder reliable-sequence
-test and an 8-step big-data descriptor test).
+test, an 8-step big-data descriptor test, and the R10 link-reset-owed test over 33,824 power-write
+sequences).
 
 ## 6. Expected PASS
 
@@ -746,7 +773,7 @@ are not enforced (ROM-RAM is permissive).
 | `MCU init completion of an ended hub session: no state change` / `MCU init give-up of an ended hub session: no state change` | an MCU-ready work outlived its session (Sol R7 #1) | expected only around an lhd restart; the new session's guard and SSP state are untouched |
 | `partially received hub answer dropped (<why>)` | a request was mid-answer when the assembler reset (session change, hub ready, hub restarted, oversize packet) | its transfer fails; expected around lhd restarts or hub resets |
 | `big library data (N bytes) discarded: <why>` / `big library data of an ended hub session discarded` | a big-library read failed or belongs to an ended session | not published; the HAL sees no data |
-| `hub restart (<why>): RX link state reset, the next reliable packet sets the base` | LDO37 off -> on, or a patch download starts (R9: not on an idempotent `mcu_power=1`) | expected once per hub start |
+| `hub restart (<why>): RX link state reset, the next reliable packet sets the base` | `LDO37 on after off/unknown` (a reset is owed and the rail reads back on, R10-S2), or a patch download starts; not on an idempotent `mcu_power=1` while LDO37 verifiably runs | expected once per hub start; an extra one after a PMIC read error is intended |
 | `unmatched hub answer skipped (opts O, N bytes; K so far)` / `unmatched hub write request skipped` | a hub answer arrived after its request timed out (R9 S2) | skipped; parsing continues; a growing K means the hub answers too late |
 | `hub answer length N, request M (opts O): request failed, answer skipped (K so far)` | an answer's header length differs from its request (X1) | that request fails, the stream stays in sync; many of these right after ESW:READY would mean this firmware does not fill the header length (then X1 needs revisiting) |
 | `bbd_send_packet failed(AP2HUB_WRITE)` | the sensor ring to lhd was full or the request's waiter left (R9 S1) | that write request fails at once |
