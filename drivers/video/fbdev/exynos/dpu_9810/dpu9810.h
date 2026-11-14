@@ -379,9 +379,44 @@ int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig);
 #define DPU_KEY1	BIT(0)	/* 9F */
 #define DPU_KEY2	BIT(1)	/* F0 */
 #define DPU_KEY3	BIT(2)	/* FC */
+
+/*
+ * S6E3HA8 level keys, the only definition (Sol hw2 R4 R1-S7). 4.9
+ * drivers/video/fbdev/exynos/panel/s6e3ha8/s6e3ha8_crown_a3_s0_panel.h:648-653:
+ *   CROWN_A3_S0_KEY1_ENABLE  = 9F A5 A5   CROWN_A3_S0_KEY1_DISABLE = 9F 5A 5A
+ *   CROWN_A3_S0_KEY2_ENABLE  = F0 5A 5A   CROWN_A3_S0_KEY2_DISABLE = F0 A5 A5
+ *   CROWN_A3_S0_KEY3_ENABLE  = FC 5A 5A   CROWN_A3_S0_KEY3_DISABLE = FC A5 A5
+ * KEY1 has the opposite polarity of KEY2/KEY3. Every keyed sequence uses
+ * the DPU_KEYn_{ON,OFF}_PKT initializers, never literal bytes.
+ */
+#define DPU_KEY1_REG		0x9F
+#define DPU_KEY2_REG		0xF0
+#define DPU_KEY3_REG		0xFC
+#define DPU_KEY1_ON_VAL		0xA5
+#define DPU_KEY1_OFF_VAL	0x5A
+#define DPU_KEY2_ON_VAL		0x5A
+#define DPU_KEY2_OFF_VAL	0xA5
+#define DPU_KEY3_ON_VAL		0x5A
+#define DPU_KEY3_OFF_VAL	0xA5
+#define DPU_KEY_PKT(reg, val)	{ (reg), (val), (val) }
+#define DPU_KEY1_ON_PKT		DPU_KEY_PKT(DPU_KEY1_REG, DPU_KEY1_ON_VAL)
+#define DPU_KEY1_OFF_PKT	DPU_KEY_PKT(DPU_KEY1_REG, DPU_KEY1_OFF_VAL)
+#define DPU_KEY2_ON_PKT		DPU_KEY_PKT(DPU_KEY2_REG, DPU_KEY2_ON_VAL)
+#define DPU_KEY2_OFF_PKT	DPU_KEY_PKT(DPU_KEY2_REG, DPU_KEY2_OFF_VAL)
+#define DPU_KEY3_ON_PKT		DPU_KEY_PKT(DPU_KEY3_REG, DPU_KEY3_ON_VAL)
+#define DPU_KEY3_OFF_PKT	DPU_KEY_PKT(DPU_KEY3_REG, DPU_KEY3_OFF_VAL)
+static_assert(DPU_KEY1_ON_VAL == 0xA5 && DPU_KEY1_OFF_VAL == 0x5A,
+	      "4.9 CROWN_A3_S0_KEY1_ENABLE 9F A5 A5 / DISABLE 9F 5A 5A");
+static_assert(DPU_KEY2_ON_VAL == 0x5A && DPU_KEY2_OFF_VAL == 0xA5,
+	      "4.9 CROWN_A3_S0_KEY2_ENABLE F0 5A 5A / DISABLE F0 A5 A5");
+static_assert(DPU_KEY3_ON_VAL == 0x5A && DPU_KEY3_OFF_VAL == 0xA5,
+	      "4.9 CROWN_A3_S0_KEY3_ENABLE FC 5A 5A / DISABLE FC A5 A5");
+static_assert(DPU_KEY1_ON_VAL != DPU_KEY1_OFF_VAL && DPU_KEY2_ON_VAL != DPU_KEY2_OFF_VAL &&
+	      DPU_KEY3_ON_VAL != DPU_KEY3_OFF_VAL, "a level key on/off pair is not distinct");
 int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on);
 int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask);
 bool dpu_panel_keys_recover(struct dpu_dev *d);
+int dpu_panel_reapply_state(struct dpu_dev *d);
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig);
 void dpu_cmd_window_pause(struct dpu_dev *d, u32 trig);	/* frames run, hw_lock kept */
 int dpu_cmd_window_resume(struct dpu_dev *d);

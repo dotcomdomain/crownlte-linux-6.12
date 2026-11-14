@@ -113,10 +113,10 @@ enum { PR_RD_EXIT_EE, PR_RD_EXIT_DSIE, PR_RD_INIT_DIAG, PR_NRD };
 #define PR_DUMP(_r, _s, _what)	{ .kind = PR_RD, .reg = _r, .slot = _s, .len = 1, .what = _what }
 
 /* s6e3ha8_crown_a3_s0_panel.h:648-657 */
-static const u8 pr_key1_on[] = { 0x9F, 0xA5, 0xA5 };
-static const u8 pr_key1_off[] = { 0x9F, 0x5A, 0x5A };
-static const u8 pr_key3_on[] = { 0xFC, 0x5A, 0x5A };
-static const u8 pr_key3_off[] = { 0xFC, 0xA5, 0xA5 };
+static const u8 pr_key1_on[] = DPU_KEY1_ON_PKT;	/* dpu9810.h, 4.9 table */
+static const u8 pr_key1_off[] = DPU_KEY1_OFF_PKT;
+static const u8 pr_key3_on[] = DPU_KEY3_ON_PKT;
+static const u8 pr_key3_off[] = DPU_KEY3_OFF_PKT;
 static const u8 pr_sleep_out[] = { MIPI_DCS_EXIT_SLEEP_MODE };
 static const u8 pr_sleep_in[] = { MIPI_DCS_ENTER_SLEEP_MODE };
 static const u8 pr_display_off[] = { MIPI_DCS_SET_DISPLAY_OFF };
@@ -849,10 +849,13 @@ out:
 				d->panel_keys_left);
 		}
 	}
-	mutex_unlock(&d->panel_lock);
-	/* brightness refused meanwhile: applied now, at most one recovery late */
+	/*
+	 * Sol hw2 R4 R3-S1: after a key recovery the panel state is replayed
+	 * under the same panel_lock (a real re-send, no once-only gate).
+	 */
 	if (keys_run && !READ_ONCE(d->stopping))
-		queue_delayed_work(system_long_wq, &d->pb_work, 0);
+		dpu_panel_reapply_state(d);
+	mutex_unlock(&d->panel_lock);
 }
 
 /* decon_drv.c probe, after dpu_panel_bright_init() succeeded */

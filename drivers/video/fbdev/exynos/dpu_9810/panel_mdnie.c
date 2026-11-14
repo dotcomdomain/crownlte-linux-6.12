@@ -180,8 +180,9 @@ struct dpu_mdnie {
 static struct crownlte_loglimit md_ll_apply = CROWNLTE_LOGLIMIT_INIT("panel-mdnie applies", 20);
 static struct crownlte_loglimit md_ll_store = CROWNLTE_LOGLIMIT_INIT("panel-mdnie sysfs stores", 40);
 
-static const u8 md_key1_on[3] = { 0x9F, 0x5A, 0x5A };
-static const u8 md_key3_on[3] = { 0xFC, 0x5A, 0x5A };
+/* 4.9 CROWN_A3_S0_KEY1/KEY3_ENABLE (dpu9810.h: KEY1 is A5 A5) */
+static const u8 md_key1_on[3] = DPU_KEY1_ON_PKT;
+static const u8 md_key3_on[3] = DPU_KEY3_ON_PKT;
 
 /* ---- names (4.9 mdnie.c, for the "mdnie" dump) ------------------------ */
 

@@ -3621,8 +3621,9 @@ err:
  */
 int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask)
 {
+	/* index = DPU_KEYn bit; 4.9 CROWN_A3_S0_KEY{1,2,3}_DISABLE */
 	static const u8 off[3][3] = {
-		{ 0x9F, 0xA5, 0xA5 }, { 0xF0, 0xA5, 0xA5 }, { 0xFC, 0xA5, 0xA5 },
+		DPU_KEY1_OFF_PKT, DPU_KEY2_OFF_PKT, DPU_KEY3_OFF_PKT,
 	};
 	int i, t;
 
@@ -3708,7 +3709,13 @@ int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on)
 	if (d->panel_keys_degraded) {
 		/* degraded: commands proceed; recoveries keep being tried (rate-limited) */
 		dpu_panel_keys_recover(d);
-		pr_warn_ratelimited(DPU_PB_PFX "display degraded: level key(s) %#x possibly on, command proceeds\n",
+		/*
+		 * This tree has no brightness control (the backlight device is
+		 * read-only, panel_ro.c) and no panel power-off on screen off
+		 * (FB_BLANK is accepted and ignored): degraded mode does not
+		 * make either work, it only keeps the existing paths running.
+		 */
+		pr_warn_ratelimited(DPU_PB_PFX "display degraded: level key(s) %#x possibly on, command proceeds (no brightness control / screen-off power-off in this tree)\n",
 				    d->panel_keys_left);
 		return 0;
 	}
