@@ -80,10 +80,11 @@ static int a3_pmic_read(u8 reg, u8 *val)
 	return exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, reg, val);
 }
 
-static int a3_dcvdd_update(u8 value)
+/* r2 (Sol R1-S1): the transport's outcome, not just the errno */
+static int a3_dcvdd_update(u8 value, enum acpm_mfd_rail_outcome *o)
 {
-	return exynos_acpm_update_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L34_REG,
-				      value, ACPM_MFD_CODEC_RAIL_MASK);
+	return exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L34_REG,
+					   value, ACPM_MFD_CODEC_RAIL_MASK, o);
 }
 
 /*
@@ -121,54 +122,64 @@ static void a3_fail_trial(void)
 	queue_work(system_unbound_wq, &a3_fail_work);
 }
 
-/* After a failed request: the transport has tried to establish off. */
-static void a3_dcvdd_failed(struct regulator_dev *rdev, const char *op, int ret)
+static const char * const a3_outcome_names[] = {
+	[ACPM_MFD_RAIL_OK] = "ok",
+	[ACPM_MFD_RAIL_BACKOFF] = "on-request backoff, nothing sent",
+	[ACPM_MFD_RAIL_REFUSED] = "refused by the policy, nothing sent",
+	[ACPM_MFD_RAIL_FAILED] = "failed, rail confirmed off by the transport",
+	[ACPM_MFD_RAIL_UNSAFE] = "off NOT confirmed",
+};
+
+/*
+ * Every LDO34 request result (r2, Sol R1-S1). a3_dcvdd_decide()
+ * (acpm_mfd_rail.h, host-tested) looks at the unsafe latch first, then at
+ * the transport's outcome; the errno alone never decides. -EBUSY from the
+ * ACPM channel (also on an "on" whose off recovery failed) is therefore
+ * never mistaken for the backoff, and an unconfirmed off always reaches
+ * the final stop.
+ */
+static int a3_dcvdd_result(struct regulator_dev *rdev, bool on, int ret,
+			   enum acpm_mfd_rail_outcome o)
 {
-	if (!exynos_acpm_mfd_codec_rail_unsafe()) {
-		dev_err(rdev_get_dev(rdev), "LDO34 %s failed (%d); rail confirmed off by the transport\n",
-			op, ret);
-		return;
+	bool unsafe = exynos_acpm_mfd_codec_rail_unsafe();
+	bool fail_trial;
+	int err = a3_dcvdd_decide(on, ret, o, unsafe, &fail_trial);
+	const char *what = (unsigned int)o < ARRAY_SIZE(a3_outcome_names) ?
+			   a3_outcome_names[o] : "?";
+
+	if (fail_trial) {
+		dev_emerg(rdev_get_dev(rdev), "LDO34 %s: %d (%s), unsafe latch %d: off is not confirmed\n",
+			  on ? "on" : "off", ret, what, unsafe);
+		a3_fail_trial();
+	} else if (o == ACPM_MFD_RAIL_BACKOFF) {
+		dev_err_ratelimited(rdev_get_dev(rdev), "LDO34 on: %s\n", what);
+	} else if (err) {
+		/*
+		 * Daily driver: a failed "on" (rail confirmed off) returns
+		 * -EAGAIN, so runtime PM keeps the codec suspended without
+		 * latching runtime_error and the next use retries through the
+		 * rate limit; a refusal keeps the policy's error.
+		 */
+		dev_err(rdev_get_dev(rdev), "LDO34 %s failed: %d (%s), returning %d\n",
+			on ? "on" : "off", ret, what, err);
 	}
-	dev_emerg(rdev_get_dev(rdev), "LDO34 %s failed (%d) and off is not confirmed\n", op, ret);
-	a3_fail_trial();
+	return err;
 }
 
 static int a3_dcvdd_enable(struct regulator_dev *rdev)
 {
-	int ret = a3_dcvdd_update(ACPM_MFD_CODEC_L34_ON);
+	enum acpm_mfd_rail_outcome o;
+	int ret = a3_dcvdd_update(ACPM_MFD_CODEC_L34_ON, &o);
 
-	if (!ret)
-		return 0;
-	if (ret == -EBUSY) {
-		/* on-request backoff: nothing sent, the rail stays off */
-		dev_err_ratelimited(rdev_get_dev(rdev),
-				    "LDO34 on refused by the on-request backoff (nothing sent)\n");
-		return ret;
-	}
-	a3_dcvdd_failed(rdev, "on", ret);
-	/*
-	 * Daily driver (integration-8): an "on" that failed on a read or on
-	 * the request itself, with the rail confirmed off by the transport,
-	 * is reported as -EAGAIN. Runtime PM then leaves the codec suspended
-	 * without latching runtime_error (rpm_callback() keeps -EAGAIN and
-	 * -EBUSY transient), so the next use retries through the rate limit
-	 * instead of audio ending for the rest of the boot. A policy refusal
-	 * (-EPERM: register state not the 4.9 one, or an unconfirmed off),
-	 * the shutdown close (-ESHUTDOWN) and the unsafe latch keep their
-	 * error.
-	 */
-	if (ret != -EPERM && ret != -ESHUTDOWN && !exynos_acpm_mfd_codec_rail_unsafe())
-		return -EAGAIN;
-	return ret;
+	return a3_dcvdd_result(rdev, true, ret, o);
 }
 
 static int a3_dcvdd_disable(struct regulator_dev *rdev)
 {
-	int ret = a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF);
+	enum acpm_mfd_rail_outcome o;
+	int ret = a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF, &o);
 
-	if (ret)
-		a3_dcvdd_failed(rdev, "off", ret);
-	return ret;
+	return a3_dcvdd_result(rdev, false, ret, o);
 }
 
 static int a3_dcvdd_is_enabled(struct regulator_dev *rdev)
@@ -264,6 +275,7 @@ static int a3_dcvdd_probe(struct platform_device *pdev)
 
 static void a3_dcvdd_shutdown(struct platform_device *pdev)
 {
+	enum acpm_mfd_rail_outcome o;
 	int ret;
 
 	if (!platform_get_drvdata(pdev))
@@ -278,7 +290,7 @@ static void a3_dcvdd_shutdown(struct platform_device *pdev)
 	 * off. The reboot is already under way.
 	 */
 	exynos_acpm_mfd_codec_rail_close();
-	ret = a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF);
+	ret = a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF, &o);
 	if (ret)
 		dev_emerg(&pdev->dev, "shutdown: codec DCVDD (LDO34) off NOT confirmed (%d)\n", ret);
 	else

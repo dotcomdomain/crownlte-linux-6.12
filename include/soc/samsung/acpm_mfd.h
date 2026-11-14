@@ -242,6 +242,8 @@ struct acpm_mfd_write_policy {
 	bool shub_rail;
 };
 
+#include <soc/samsung/acpm_mfd_rail.h>
+
 #ifdef CONFIG_EXYNOS_ACPM
 bool exynos_acpm_mfd_is_ready(void);
 int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy);
@@ -252,6 +254,14 @@ bool exynos_acpm_mfd_codec_rail_unsafe(void);
 void exynos_acpm_mfd_codec_rail_close(void);
 int exynos_acpm_mfd_shub_rail_policy(void);
 ssize_t exynos_acpm_mfd_rail_stats(char *buf);
+/*
+ * integration-8 r2 (Sol R1-S1): exynos_acpm_update_reg() plus what happened
+ * to the request (acpm_mfd_rail.h); the LDO34/LDO37 callers decide on *out,
+ * never on the errno alone (-EBUSY is both the backoff and a transport
+ * failure). *out is always set.
+ */
+int exynos_acpm_mfd_rail_update(u16 type, u8 reg, u8 value, u8 mask,
+				enum acpm_mfd_rail_outcome *out);
 extern int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest);
 extern int exynos_acpm_bulk_read(u16 type, u8 reg, int count, u8 *buf);
 extern int exynos_acpm_write_reg(u16 type, u8 reg, u8 value);
@@ -289,6 +299,12 @@ static inline int exynos_acpm_mfd_shub_rail_policy(void)
 }
 static inline ssize_t exynos_acpm_mfd_rail_stats(char *buf)
 {
+	return -ENODEV;
+}
+static inline int exynos_acpm_mfd_rail_update(u16 type, u8 reg, u8 value, u8 mask,
+					      enum acpm_mfd_rail_outcome *out)
+{
+	*out = ACPM_MFD_RAIL_REFUSED;
 	return -ENODEV;
 }
 static inline int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest)

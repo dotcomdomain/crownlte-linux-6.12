@@ -480,19 +480,26 @@ struct acpm_mfd_rail_stat {
 	unsigned long on, off, failed, backoff, refused;
 };
 
-static void acpm_mfd_rail_count(struct acpm_mfd_rail_stat *st, bool on, int ret)
+/* r2 (Sol R1-S1): by outcome; -EBUSY is also an ACPM transport failure */
+static void acpm_mfd_rail_count(struct acpm_mfd_rail_stat *st, bool on,
+				enum acpm_mfd_rail_outcome o)
 {
-	if (!ret) {
+	switch (o) {
+	case ACPM_MFD_RAIL_OK:
 		if (on)
 			st->on++;
 		else
 			st->off++;
-	} else if (ret == -EBUSY) {
+		break;
+	case ACPM_MFD_RAIL_BACKOFF:
 		st->backoff++;
-	} else if (ret == -EPERM || ret == -ESHUTDOWN) {
+		break;
+	case ACPM_MFD_RAIL_REFUSED:
 		st->refused++;
-	} else {
+		break;
+	default:		/* FAILED, UNSAFE */
 		st->failed++;
+		break;
 	}
 }
 
@@ -571,13 +578,18 @@ unsigned int exynos_acpm_mfd_codec_rail_on_count(void)
 	return n;
 }
 
-/* Caller holds acpm_mfd_codec_lock. Reads 0x6a and 0x6b before every update. */
-static int acpm_mfd_codec_rail_check(u8 value, u8 *l33, u8 *l34)
+/*
+ * Caller holds acpm_mfd_codec_lock. Reads 0x6a and 0x6b before every update.
+ * *kind says why it refused (r2, Sol R1-S1: the errno alone is ambiguous).
+ */
+static int acpm_mfd_codec_rail_check(u8 value, u8 *l33, u8 *l34,
+				     enum acpm_mfd_rail_check *kind)
 {
 	const char *why;
 	u8 mode;
 	int ret;
 
+	*kind = ACPM_MFD_CHK_READ_FAILED;
 	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L33_REG, l33);
 	if (!ret)
 		ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC,
@@ -612,15 +624,18 @@ static int acpm_mfd_codec_rail_check(u8 value, u8 *l33, u8 *l34)
 		if (left) {
 			pr_err_ratelimited(ACPM_MFD_PREFIX "codec rail val %#04x refused: LDO34 on-request backoff, %llu s left (0x6a=%#04x 0x6b=%#04x)\n",
 					   value, (left + 999) / 1000, *l33, *l34);
+			*kind = ACPM_MFD_CHK_BACKOFF;
 			return -EBUSY;
 		}
 		acpm_mfd_codec_on++;
 	}
+	*kind = ACPM_MFD_CHK_OK;
 	return 0;
 
 deny:
 	pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: %s (0x6a=%#04x 0x6b=%#04x)\n",
 	       value, why, *l33, *l34);
+	*kind = ACPM_MFD_CHK_DENIED;
 	return -EPERM;
 }
 
@@ -654,15 +669,16 @@ static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask);
  */
 static int acpm_mfd_codec_rail_off(const char *why, u8 *l33, u8 *before, u8 *after)
 {
+	enum acpm_mfd_rail_check kind;
 	int i, ret = -EIO;
 
 	for (i = 0; i < ACPM_MFD_CODEC_OFF_TRIES; i++) {
 		if (i)
 			usleep_range(1000, 2000);
-		ret = acpm_mfd_codec_rail_check(ACPM_MFD_CODEC_RAIL_OFF, l33, after);
+		ret = acpm_mfd_codec_rail_check(ACPM_MFD_CODEC_RAIL_OFF, l33, after, &kind);
 		if (!i)
 			*before = *after;
-		if (ret == -EPERM)
+		if (kind == ACPM_MFD_CHK_DENIED)
 			break;		/* register not as the policy expects: send nothing */
 		if (ret)
 			continue;	/* precheck read failed: next round */
@@ -704,13 +720,14 @@ static struct crownlte_backoff acpm_mfd_shub_on_rl =
 	CROWNLTE_BACKOFF_INIT(ACPM_MFD_SHUB_ON_BURST, ACPM_MFD_SHUB_ON_WINDOW_MS,
 			      ACPM_MFD_SHUB_ON_BACKOFF_MS, ACPM_MFD_SHUB_ON_BACKOFF_MAX_MS);
 
-/* Caller holds acpm_mfd_shub_lock. Reads 0x6e before every update. */
-static int acpm_mfd_shub_rail_check(u8 value, u8 *l37)
+/* Caller holds acpm_mfd_shub_lock. Reads 0x6e before every update; *kind as the codec check. */
+static int acpm_mfd_shub_rail_check(u8 value, u8 *l37, enum acpm_mfd_rail_check *kind)
 {
 	const char *why;
 	u8 mode;
 	int ret;
 
+	*kind = ACPM_MFD_CHK_READ_FAILED;
 	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SHUB_L37_REG, l37);
 	if (ret) {
 		pr_err(ACPM_MFD_PREFIX "shub rail val %#04x refused: precheck read failed %d\n",
@@ -739,14 +756,17 @@ static int acpm_mfd_shub_rail_check(u8 value, u8 *l37)
 		if (left) {
 			pr_err_ratelimited(ACPM_MFD_PREFIX "shub rail val %#04x refused: LDO37 on-request backoff, %llu s left (0x6e=%#04x)\n",
 					   value, (left + 999) / 1000, *l37);
+			*kind = ACPM_MFD_CHK_BACKOFF;
 			return -EBUSY;
 		}
 	}
+	*kind = ACPM_MFD_CHK_OK;
 	return 0;
 
 deny:
 	pr_err(ACPM_MFD_PREFIX "shub rail val %#04x refused: %s (0x6e=%#04x)\n",
 	       value, why, *l37);
+	*kind = ACPM_MFD_CHK_DENIED;
 	return -EPERM;
 }
 
@@ -829,8 +849,11 @@ ssize_t exynos_acpm_mfd_rail_stats(char *buf)
 			  h.on, h.off, h.failed, h.backoff, h.refused);
 }
 
-int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
+static int acpm_mfd_update(u16 type, u8 reg, u8 value, u8 mask,
+			   enum acpm_mfd_rail_outcome *out, void *caller)
 {
+	struct acpm_mfd_rail_step st = { .chk = ACPM_MFD_CHK_OK };
+	enum acpm_mfd_rail_outcome o;
 	int ret;
 
 	/*
@@ -853,20 +876,24 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 		mutex_lock(&acpm_mfd_codec_lock);
 		if (value == ACPM_MFD_CODEC_RAIL_OFF) {
 			/* every off is a bounded, verified off */
+			st.sent = true;	/* (or may have been) */
 			ret = acpm_mfd_codec_rail_off("off request", &l33, &before, &after);
 		} else if (acpm_mfd_codec_unsafe) {
+			st.refused_early = true;
 			ret = -EPERM;
 			pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: an earlier LDO34 off was not confirmed\n",
 			       value);
 		} else if (acpm_mfd_codec_closed) {
+			st.refused_early = true;
 			ret = -ESHUTDOWN;
 			pr_warn(ACPM_MFD_PREFIX "codec rail val %#04x refused: closed for shutdown\n",
 				value);
 		} else {
 			acpm_mfd_codec_off_on_wait();
-			ret = acpm_mfd_codec_rail_check(value, &l33, &before);
+			ret = acpm_mfd_codec_rail_check(value, &l33, &before, &st.chk);
 			if (!ret) {
 				/* sent: from here on the firmware may have switched it on */
+				st.sent = true;
 				ret = acpm_mfd_send_update(type, reg, value, mask);
 				if (!ret)
 					ret = acpm_mfd_codec_rail_verify(value, &after);
@@ -878,16 +905,21 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 				}
 			}
 		}
-		acpm_mfd_rail_count(&acpm_mfd_codec_stat, value == ACPM_MFD_CODEC_L34_ON, ret);
+		st.ret = ret;
+		st.unsafe = acpm_mfd_codec_unsafe;
+		o = acpm_mfd_rail_classify(&st);
+		acpm_mfd_rail_count(&acpm_mfd_codec_stat, value == ACPM_MFD_CODEC_L34_ON, o);
 		mutex_unlock(&acpm_mfd_codec_lock);
 		if (ret || crownlte_loglimit(&acpm_mfd_codec_ll))
 			pr_info(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
 				reg, value, mask, l33, before, after,
-				__builtin_return_address(0), ret);
+				caller, ret);
 		else
 			pr_debug(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
 				 reg, value, mask, l33, before, after,
-				 __builtin_return_address(0), ret);
+				 caller, ret);
+		if (out)
+			*out = o;
 		return ret;
 	}
 	if (acpm_mfd_shub_rail_request(type, reg, value, mask) &&
@@ -896,21 +928,27 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 
 		might_sleep();
 		mutex_lock(&acpm_mfd_shub_lock);
-		ret = acpm_mfd_shub_rail_check(value, &before);
-		if (!ret)
+		ret = acpm_mfd_shub_rail_check(value, &before, &st.chk);
+		if (!ret) {
+			st.sent = true;
 			ret = acpm_mfd_send_update(type, reg, value, mask);
+		}
 		if (!ret)
 			ret = acpm_mfd_shub_rail_verify(value, &after);
-		acpm_mfd_rail_count(&acpm_mfd_shub_stat, value == ACPM_MFD_SHUB_L37_ON, ret);
+		st.ret = ret;
+		o = acpm_mfd_rail_classify(&st);	/* no unsafe latch for LDO37 */
+		acpm_mfd_rail_count(&acpm_mfd_shub_stat, value == ACPM_MFD_SHUB_L37_ON, o);
 		mutex_unlock(&acpm_mfd_shub_lock);
 		if (ret || crownlte_loglimit(&acpm_mfd_shub_ll))
 			pr_info(ACPM_MFD_PREFIX "shub rail update reg=%#04x val=%#04x mask=%#04x 0x6e %#04x -> %#04x from %pS: %d\n",
 				reg, value, mask, before, after,
-				__builtin_return_address(0), ret);
+				caller, ret);
 		else
 			pr_debug(ACPM_MFD_PREFIX "shub rail update reg=%#04x val=%#04x mask=%#04x 0x6e %#04x -> %#04x from %pS: %d\n",
 				 reg, value, mask, before, after,
-				 __builtin_return_address(0), ret);
+				 caller, ret);
+		if (out)
+			*out = o;
 		return ret;
 	}
 	if (acpm_mfd_touch_rail_request(type, reg, value, mask) &&
@@ -922,13 +960,17 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 			ret = acpm_mfd_send_update(type, reg, value, mask);
 		mutex_unlock(&acpm_mfd_touch_lock);
 		pr_info(ACPM_MFD_PREFIX "touch rail update reg=%#04x val=%#04x mask=%#04x from %pS: %d\n",
-			reg, value, mask, __builtin_return_address(0), ret);
+			reg, value, mask, caller, ret);
+		if (out)
+			*out = ret ? ACPM_MFD_RAIL_FAILED : ACPM_MFD_RAIL_OK;
 		return ret;
 	}
 
 	if (!acpm_mfd_g3d_rail_allowed(type, reg, value, mask)) {
 		pr_warn_ratelimited(ACPM_MFD_PREFIX "refused update type=%#x reg=%#04x val=%#04x mask=%#04x from %pS\n",
-				    type, reg, value, mask, __builtin_return_address(0));
+				    type, reg, value, mask, caller);
+		if (out)
+			*out = ACPM_MFD_RAIL_REFUSED;	/* also: rail policy not sealed */
 		return -EPERM;
 	}
 
@@ -936,5 +978,19 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 	if (ret == -EREMOTEIO)
 		pr_err(ACPM_MFD_PREFIX "G3D rail %s: firmware refused the request\n",
 		       value ? "on" : "off");
+	if (out)
+		*out = ret ? ACPM_MFD_RAIL_FAILED : ACPM_MFD_RAIL_OK;
 	return ret;
+}
+
+int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
+{
+	return acpm_mfd_update(type, reg, value, mask, NULL, __builtin_return_address(0));
+}
+
+/* r2 (Sol R1-S1): see acpm_mfd.h; *out is always set */
+int exynos_acpm_mfd_rail_update(u16 type, u8 reg, u8 value, u8 mask,
+				enum acpm_mfd_rail_outcome *out)
+{
+	return acpm_mfd_update(type, reg, value, mask, out, __builtin_return_address(0));
 }
