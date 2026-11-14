@@ -2385,10 +2385,26 @@ static void a5_cmpnt_remove(struct snd_soc_component *c)
 	 * Clear first, then drain (Sol R2 A5 S2): a worker that captured the
 	 * component finishes before this returns, any later one sees NULL.
 	 */
+	struct a5_fw_comp *fc;
+	unsigned int i;
+
 	mutex_lock(&a->comp_mutex);
 	a->cmpnt = NULL;
 	mutex_unlock(&a->comp_mutex);
 	cancel_work_sync(&a->comp_work);
+	/*
+	 * The card's cleanup frees the kcontrols: forget what was added, so a
+	 * re-probe of the card registers every firmware control again (Sol R3
+	 * A5 S3). The allocated names (.kname) are kept and reused.
+	 */
+	mutex_lock(&a->comp_mutex);
+	for (fc = a->comp; fc < a->comp + ARRAY_SIZE(a->comp); fc++) {
+		fc->complete = false;
+		for (i = 0; i < fc->nctl; i++)
+			fc->ctl[i].added = false;
+	}
+	a->nctl_registered = 0;
+	mutex_unlock(&a->comp_mutex);
 }
 
 static const struct snd_soc_component_driver a5_cmpnt = {

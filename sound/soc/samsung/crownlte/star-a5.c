@@ -47,6 +47,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
+#include <sound/compress_driver.h>
 #include <sound/control.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -644,16 +645,56 @@ static int a5_check_codec(struct star_a5 *s, bool fix, int *bad)
 }
 
 /*
+ * Quarantine of the codec before its rail goes (Sol R3 A5 S1): nothing may
+ * reach the unpowered CS47L93 over SPI afterwards. Every bus path of the
+ * madera MFD goes through its two regmaps (16-bit: core, codec, FLLs,
+ * pinctrl, MICVDD regulator, the regmap-irq chip; 32-bit: the DSP, cs_dsp /
+ * wm_adsp firmware download and coefficient controls); both go cache-only,
+ * which completes the operation in flight (map lock) and turns every later
+ * write into a cache update and every volatile read into -EBUSY. Async
+ * paths (audit in audio-a5.md section 6):
+ *  - the madera host IRQ (regmap-irq thread, DSP IRQ, bus error IRQ):
+ *    disabled without waiting (disable_irq_nosync(): a handler in flight
+ *    can only reach the regmaps, which are cache-only from here on; waiting
+ *    here could deadlock under the DAPM lock);
+ *  - wm_adsp boot work (firmware download, queued by the DSP PRE_PMU):
+ *    cancelled and waited for (it never takes the DAPM lock: wm_adsp_event()
+ *    flushes it under that lock);
+ *  - arizona-micsupp CP check work: takes the DAPM lock, so it is not
+ *    waited for here; its regmap access is cache-only;
+ *  - madera runtime PM: the card holds a reference (no callback runs; a
+ *    resume would fail at the closed DCVDD rail before any SPI);
+ *  - DAPM power changes, FLL lock polls, control writes: regmap only;
+ *  - extcon-madera: not built in A5.
+ */
+static void a5_quarantine_codec(struct star_a5 *s)
+{
+	struct madera *madera = s->codec ? dev_get_drvdata(s->codec->dev->parent) : NULL;
+	struct madera_priv *priv = s->codec ? snd_soc_component_get_drvdata(s->codec) : NULL;
+
+	if (!madera)
+		return;
+	if (madera->irq > 0)
+		disable_irq_nosync(madera->irq);
+	regcache_cache_only(madera->regmap, true);
+	if (madera->regmap_32bit)
+		regcache_cache_only(madera->regmap_32bit, true);
+	if (priv)
+		cancel_work_sync(&priv->adsp[0].boot_work);	/* CS47L92/93: one DSP */
+	dev_emerg(s->dev, A5 "codec quarantined: IRQ off, 16/32-bit regmaps cache-only, DSP boot work drained\n");
+}
+
+/*
  * The cap or the output gate cannot be verified: fail closed, without
  * ending the boot for a recoverable audio failure (Sol R2 A5 S1). Best
- * effort first (HPOUT2 muted, every codec output enable off), then the A3
- * codec power cut: the codec rail is closed for the rest of the boot (every
- * later LDO34 on refused) and LDO34 is switched off with the bounded,
- * verified off. Audio stays blocked for the boot: every open and prepare on
- * the card (both codec links included) is refused and counted
- * (a5_blocked()), the codec regmap goes cache-only (no SPI traffic to the
- * unpowered codec). Only if the LDO34 off cannot be confirmed (the A3 unsafe
- * latch) does the boot end (A3 end-trial path), as in A3/A4a.
+ * effort first (HPOUT2 muted, every codec output enable off), then the
+ * codec quarantine (no SPI to the codec any more, Sol R3 A5 S1), then the
+ * A3 codec power cut: the codec rail is closed for the rest of the boot
+ * (every later LDO34 on refused) and LDO34 is switched off with the bounded,
+ * verified off. Audio stays blocked for the boot: every open, prepare and
+ * compressed open on the card is refused and counted (a5_blocked()). Only
+ * if the LDO34 off cannot be confirmed (the A3 unsafe latch) does the boot
+ * end (A3 end-trial path), as in A3/A4a.
  */
 static void a5_fail_closed(struct star_a5 *s, const char *why)
 {
@@ -671,6 +712,7 @@ static void a5_fail_closed(struct star_a5 *s, const char *why)
 				   MADERA_OUT2L_MUTE);
 		regmap_update_bits(rm, MADERA_OUTPUT_ENABLES_1, A5_HP_ENA | A5_OTHER_OUT_ENA, 0);
 	}
+	a5_quarantine_codec(s);
 	ret = exynos9810_audio_a3_codec_force_off();
 	if (ret) {
 		dev_emerg(s->dev, A5 "codec power cut NOT confirmed (%d): the LDO34 rail is unsafe, ending the boot\n",
@@ -678,8 +720,6 @@ static void a5_fail_closed(struct star_a5 *s, const char *why)
 		exynos9810_audio_a3_end_trial("audio A5: codec rail off not confirmed");
 		return;
 	}
-	if (rm)
-		regcache_cache_only(rm, true);
 	dev_emerg(s->dev, A5 "codec power cut confirmed (LDO34 off, rail closed): audio stays off for this boot, every open/prepare is refused\n");
 }
 
@@ -719,6 +759,30 @@ static int a5_link_prepare(struct snd_pcm_substream *ss)
 static const struct snd_soc_ops a5_link_ops = {
 	.startup = a5_link_startup,
 	.prepare = a5_link_prepare,
+};
+
+/*
+ * The compressed links (RDMA5 offload, 24 CPU-DSP trace) open through
+ * snd_soc_link_compr_startup() / _set_params(), i.e. .compr_ops, not .ops
+ * (Sol R3 A5 S2).
+ */
+static int a5_compr_startup(struct snd_compr_stream *cs)
+{
+	struct snd_soc_pcm_runtime *rtd = cs->private_data;
+
+	return a5_blocked(snd_soc_card_get_drvdata(rtd->card), rtd, "compressed open");
+}
+
+static int a5_compr_set_params(struct snd_compr_stream *cs)
+{
+	struct snd_soc_pcm_runtime *rtd = cs->private_data;
+
+	return a5_blocked(snd_soc_card_get_drvdata(rtd->card), rtd, "compressed set_params");
+}
+
+static const struct snd_soc_compr_ops a5_link_compr_ops = {
+	.startup = a5_compr_startup,
+	.set_params = a5_compr_set_params,
 };
 
 /*
@@ -938,6 +1002,7 @@ static int a5_link(struct star_a5 *s, int i, const char *name, const char *cpu_d
 	l->ignore_suspend = 1;
 	l->nonatomic = 1;	/* ABOX IPC sleeps (process context, 4.9 queued it) */
 	l->ops = &a5_link_ops;	/* refuses once audio is blocked (Sol R2 A5 S1) */
+	l->compr_ops = &a5_link_compr_ops;	/* compress links (Sol R3 A5 S2) */
 	return 0;
 }
 
@@ -1015,6 +1080,7 @@ static int a5_build_links(struct star_a5 *s)
 		return -ENOMEM;
 	l->num_cpus = l->num_codecs = l->num_platforms = 1;
 	l->ops = &a5_link_ops;
+	l->compr_ops = &a5_link_compr_ops;
 	return 0;
 }
 
