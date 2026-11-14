@@ -37,7 +37,10 @@ Kernel (`crownlte-sensors-s2`):
 | 7e2069004 `yama: read-only accessor for the ptrace scope` | `include/linux/yama.h` `yama_ptrace_scope()` |
 | 31ef1ee78 `sensorhub: S2: ptrace scope lock, exec-bound authorisation, tail compare (Sol R3)` | Sol R3 #1, #2, #3; `CONFIG_SECURITY_YAMA=y` |
 | e24064142 `tools/testing: crownlte TX policy test: patch-content compare (Sol R3 #3)` | 12 compare cases incl. the short tail |
-| (this file, R3) | `Documentation: crownlte sensor hub S2 after Sol R3` |
+| 44bdbbb0e | `Documentation: crownlte sensor hub S2 after Sol R3` |
+| 509cd6280 `sensorhub: S2: hub sessions; retire a dead lhd execution (Sol R4)` | per-execution sessions, per-file session references, dead-execution retirement with transport reset |
+| 36a89a9da `tools/testing: crownlte hub session lifecycle (Sol R4)` | 24-step session lifecycle test |
+| (this file, R4) | `Documentation: crownlte sensor hub S2 after Sol R4` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -57,6 +60,14 @@ handoff and pid lifetime, and the bounded TX ring path, and returned:
 | 1 HIGH | Protection began only at lhd's first hub open; same-uid gpsd/gllogd could attach to a dumpable lhd before that, and the dumpability change raced with ptrace admission | Yama, system-wide from before Android: the real init writes `kernel.yama.ptrace_scope = 2` right before `clone()` creates the Android container (`init.c` `shub_lock_ptrace()`). Yama then decides every PTRACE_MODE_ATTACH access inside ptrace admission, for every lhd start and re-exec. `CONFIG_SECURITY_YAMA=y` (it was already in `CONFIG_LSM`). The driver refuses `setup_task`, every hub open and every hub I/O while the scope is < 2 (`s2_ptrace_locked()`), so a missing lock fails closed. The untraced check and non-dumpable stay as extra layers. Section 4, "ptrace model" |
 | 2 HIGH | Authorisation survived exec (same TGID) | Bound to the execution instance: the opener's `mm` is recorded and `mmgrab`'d (its address cannot be reused while held), and exec always replaces the `mm`. Opens and I/O require the same `mm`. Every I/O also re-checks that the executable is still the pinned inode on a read-only mount. A pinned re-exec is authorised again only after all nodes of the old execution are closed, under the full open checks |
 | 3 MEDIUM | Enforce mode rejected valid short tails (`k + 16 < n` even after the header was learned) | `bbd_blob_follow()` (`bbd_rpc_lh.c`): header discovery needs >= 16 data bytes; after that, any positive data length that stays inside the blob is compared. Used by `bbd_dlw_account()`. 12 host cases, including the 24-byte (16 + 8) tail; re-imposing the old minimum fails 2 of them |
+
+### Sol R4
+
+Sol R4 confirmed the three R3 fixes and raised one finding:
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 MEDIUM | A restart stayed blocked after the old execution died if one of its descriptors survived elsewhere (e.g. lhd's vfork/exec child inherited it). The global open count stayed positive, and init's replacement lhd got EPERM forever; mmgrab() does not detect death | Hub sessions (section 4, "Hub sessions"). Each open file holds its session, and a dead execution's session is retired by the next legitimate lhd open or by a 1 s watchdog. Retirement quiesces and resets the whole transport and the BBD state first. Stale files stay refused, report POLLERR, and their release touches nothing of the current session. The core logic is pure (`crownlte_shub_session.h`) and host-tested in 24 steps |
 
 ### Sol R2 (review of 7bda7115e/1eedd0a62 + ramdisk 4d006cc) and how each finding is fixed
 
@@ -204,6 +215,43 @@ Residual risks:
   (2026-11-14): command meanings stay unclassified, as on 4.9; only the pinned lhd launched by
   the trusted setup talks to the hub, through G10's transport checks and size limits.
 
+### Hub sessions (Sol R4)
+
+A session is one execution of the pinned lhd: its thread group (`struct pid`) and its address
+space (`mm`), both held. The core logic is in `crownlte_shub_session.h` (pure functions, host-tested);
+`crownlte_shub_s2.c` wraps it with the kernel objects.
+- Every open hub file holds a reference to its session: `/dev/ttyBCM` through
+  `struct bcm_spi_file` in `private_data`, the `bbd_*` nodes through `private_data` itself.
+  Exactly one session is current.
+- An open that passes every G9 check:
+  - joins the current session if it is the same execution;
+  - starts a session if none exists;
+  - is refused while another *live* execution holds the hub.
+- A session is dead when its thread group has no task left, or its `mm` has no users (it exited
+  or exec'd). A CLONE_VM or not-yet-exec'd vfork child keeping the `mm` does not keep the session
+  alive. A dead current session is retired:
+  - at the next legitimate open (the replacement lhd has already passed every check, so no other
+    process can trigger it);
+  - or by a watchdog work that checks the current session once a second.
+- Retirement runs under the session mutex (lock order: session -> trust -> transport) and resets
+  everything before a new session can start:
+  - `bcm_spi_session_retired()`: HOST_REQ off and the IRQ synced, rx/tx work cancelled, the wake
+    disabled, both rings and the TX policy emptied under `xfer_lock`/`wlock`/`rlock`, MCU_REQ low,
+    the single-opener slot freed;
+  - `bbd_session_retired()`: node busy flags and read rings cleared, the LHD killer stopped and
+    its pid dropped, the relay ring cleared, the download window closed, and SSP marked not ready
+    until the next `ESW:READY`.
+- Stale files (of a retired or ended session):
+  - I/O refused (`stale descriptor of a retired session`), poll returns POLLERR;
+  - release goes through `close_begin()`/`close_end()`, serialised with retirement, tears
+    nothing down, and only drops its own reference.
+- The session ends normally when its last file closes.
+
+Host test (`shub-tlf-test.sh`), the scenario Sol described: lhd A opens three nodes, its child C
+inherits them, A dies, B retires A's session and starts its own. The stale files are refused for
+C and for B. Their release changes nothing of B's session. B's own closes end it. Treating
+every file as live (the R3 global count) fails 5 of the 24 steps.
+
 ### ptrace model (Sol R3 #1)
 
 On 4.9 SELinux is enforcing, and the policy keeps gpsd, gllogd and other same-uid domains away from
@@ -283,21 +331,22 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (R3: e24064142 = code 31ef1ee78, `/mnt/ssd/shub/out`) | f3b1ec321589ddfd7ca7b1c9a458db92c718538668814a71b287361b468762fd |
+| Image (R4: 36a89a9da = code 509cd6280, `/mnt/ssd/shub/out`) | fc9a08c3bf9128de33694f8d60a136f238f5850c4a33f63aa24ea115ddf9a8c9 |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959) | 5e0849defc116f4802aa50e1db37d8f8e767f2661d8a743a13023b00cadff021 |
-| `rom-ram/pack-romram-shub-s2-r3/recovery.img` | 0d726884634bd9e926537d7001b09c4b0add89c1a0df8ac9b119d0a0e16e80a0 |
-| `pack-romram-shub-s2-r3/manifest.json` | 5a8493ab5246afd952c7aa6cce323fb366606bc68ca25255ced5907f70a8ff0c |
+| loader (shim bbea959) | fdbcb096868d47f68cbcd463ee435078581558533b7e938c134ac78beb44bdb3 |
+| `rom-ram/pack-romram-shub-s2-r4/recovery.img` | 23305e3e66b0d6d09600c477114a91068ceaf433a60e18f4d669da54708cf172 |
+| `pack-romram-shub-s2-r4/manifest.json` | 60741cb048e9c58a353522786c4c30a314513500d7aaaf556252d4362d4e46f4 |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
-its setup writes always failed, Sol R2 #2) and `pack-romram-shub-s2-r2` (recovery 7dad31eb...,
-ramdisk build-35 210c3273...; no ptrace lock, Sol R3).
+its setup writes always failed, Sol R2 #2), `pack-romram-shub-s2-r2` (recovery 7dad31eb...,
+ramdisk build-35 210c3273...; no ptrace lock, Sol R3) and `pack-romram-shub-s2-r3` (recovery
+0d726884...; restart could stay blocked, Sol R4). r4 uses the same ramdisk as r3 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r3.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r4.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -312,7 +361,7 @@ rebuilds byte for byte (8dd5a0de), and the decompiled S1 -> S2 diff is only the 
 the DTS commit. The ramdisk host test passes (manifest positive/negative, efs-ro 21 files
 positive, wrong-sha negative). `tools/testing/crownlte/shub-tlf-test.sh` (TX policy): all PASS
 (17 frame cases, 9 R2 #3 ring checks, 30,752 exhaustive split/ring cases, 12 patch-content
-compare cases).
+compare cases, a 24-step hub session lifecycle).
 
 ## 6. Expected PASS
 
@@ -358,7 +407,8 @@ When lhd starts (Android class main), the 4.9 sequence (LOG49 753-1604) appears:
 ACPM-MFD: shub rail update reg=0x6e val=0xc0 mask=0xc0 0x6e 0x2c -> 0xec ...: 0
 [SSP] set_mcu_power: enable vdd_mcu_1p8(1), is enabled 1 (... L37CTRL=0xec ...)
 crownlte-gps-bcm47531 gps: GPS_PWR_EN := 1 (userspace, via claimant shub-s2)
-[SSP] shub s2: bbd_control open by pinned lhd pid <P> (.../vendor/bin/hw/lhd; child of the setup task, untraced, now non-dumpable): ok
+[SSP] shub s2: session 1 started for lhd pid <P>
+[SSP] shub s2: bbd_control open by pinned lhd pid <P> (.../vendor/bin/hw/lhd; child of the setup task, untraced, now non-dumpable): ok, session 1
 [SSP] shub s2: ttyBCM open by pinned lhd pid <P> (...): ok
 bcm_spi_open++ ... [SSPBBD]: SPI @ 12000: Full Duplex Strm mode, 2B Len, with FC, Frame Len 8192 : tx ctrl 58, rx ctrl 70
 [SSPBBD]: REG HSI_CTRL  @ : ...          (4 lines, as S1)
@@ -440,7 +490,9 @@ are not enforced (ROM-RAM is permissive).
 | `shub ptrace lock: ... errno!=0` or `reads 1`, then `setup_task: refused: kernel.yama.ptrace_scope is 1, needs >= 2` | Yama missing or the write failed | setup not authorised, so nothing is handed over: fail closed, sensors off |
 | `<node> open ... refused: kernel.yama.ptrace_scope < 2` / `<node> I/O ... refused: kernel.yama.ptrace_scope < 2` | someone (root) lowered the scope after boot | hub stops until the scope is 2 again |
 | `<node> I/O by pid P (...) refused: caller exec'd since the hub nodes were opened` / `... executable is not the pinned lhd` | an FD survived exec into another (or the same) executable | refused; the new execution is authorised only after all old nodes are closed |
-| `<node> open ... refused: an earlier execution of this process holds the hub nodes (exec since)` | lhd re-exec'd while FDs of the old execution are still open | refused until those are closed |
+| `<node> open ... refused: an earlier, still running execution of this process holds the hub nodes` / `another live process holds the hub nodes` | the holder of the current session is still alive | refused until it exits; then the next open (or the 1 s watchdog) retires it |
+| `session N (lhd pid P) retired: execution ended ...; its K open descriptor(s) stay refused`, then `ttyBCM quiesced for the next session` and `bbd: state reset for the next session` | the previous lhd died or exec'd while a descriptor survived elsewhere | expected on such a restart; the new lhd starts session N+1 and redownloads the patch |
+| `<node> I/O by pid P (...) refused: stale descriptor of a retired session` | a surviving descriptor of a retired session was used | refused (POLLERR on poll) |
 | `setup_task: write by pid N (...) refused: only global pid 1` / `<file>: write by pid N refused: not the setup task authorised by global pid 1` | a process other than the real init / the setup task tried | refused (expected only for intruders) |
 | `<node> open ... refused: no trusted lhd identity from the setup task` (and no `shub trust:` line, or one with errno) | G9 handover missing (setup not authorised, ramdisk without SHUB_S2) | fail closed: lhd cannot open the hub, sensors off |
 | `<node> open ... refused: not started by the trusted setup task (Android init)` | lhd started by something other than Android init (e.g. a shell) | refused |
@@ -510,8 +562,11 @@ sensors.
   crashing non-root processes, and non-root debugging (section 4, ptrace model). Diagnosing a crash
   in this trial needs an `adb root` shell. The non-dumpable flag on lhd also stops same-uid tools.
   Intended.
-- R13: Sol R3 is not re-reviewed (R1/R2 fixes were confirmed by R2/R3), and nothing has run on
+- R13: Sol R4 confirmed the R3 fixes. R4 (sessions) is not re-reviewed, and nothing has run on
   hardware.
+- R14: until a dead session is retired (at most ~1 s via the watchdog, or at once when the new lhd
+  opens), the transport of the dead execution may still run: an rx worker can fill the read ring
+  that nobody reads (the 4.9 behaviour while lhd is stuck). Retirement stops it.
 - R12: if Android init restarts lhd while the old process still holds a hub node, the new one is
   refused until the old one has exited (`another process holds the hub nodes`). Bounded by lhd's
   restarts.
