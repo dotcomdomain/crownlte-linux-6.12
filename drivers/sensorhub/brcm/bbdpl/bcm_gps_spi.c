@@ -361,6 +361,7 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 		enable_irq(priv->spi->irq);
 	spin_unlock_irqrestore(&priv->irq_lock, flags);
 
+	crownlte_shub_s2_open_done(sess);	/* Sol R14-S4 */
 	pr_info("%s--\n", __func__);
 	return 0;
 }

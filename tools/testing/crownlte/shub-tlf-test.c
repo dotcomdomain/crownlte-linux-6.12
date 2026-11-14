@@ -45,6 +45,96 @@ int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 }
 struct bbd_tl_filter;
 #include "crownlte_shub_session.h"
+
+/*
+ * Sol R14-S1..S3: model of a deferred hub reset (pending, retry work) vs a
+ * drop (session change / hub restart), a recovery (ESW:READY drop, then MCU
+ * init clears SSP "resetting") and a new refused reset request, all
+ * interleavings. r15 = one reset mutex around every drop and the whole retry
+ * execution, no cancel; else the 9ff63b014 code (spinlock sections, a
+ * non-sync cancel after the drop, two epoch checks around on_mcu_reset, no
+ * check before RESET_REQ). lk = LHD killer on (SIGKILL) or off (RESET_REQ).
+ * Violations: a pending reset whose work was cancelled (lost), SSP left
+ * "resetting" by a suppressed kill (stuck), a RESET_REQ of an older epoch
+ * (stale).
+ */
+struct rr {
+	signed char w, n, d, r, wruns;
+	signed char epoch, pending, pep, queued, resetting, ep;
+};
+struct rr_cfg { int r15, lk; long paths, lost, stuck, stale; };
+
+static void rr_dfs(struct rr_cfg *c, struct rr s)
+{
+	struct rr n;
+	int moved = 0;
+
+	/* W: the retry work, up to two runs */
+	if (s.w == 0 && s.queued && s.wruns < 2) {
+		n = s; n.queued = 0; n.wruns++;
+		if (c->r15) {			/* the whole execution under the mutex */
+			if (n.pending) {
+				n.pending = 0;
+				if (n.pep == n.epoch)
+					n.resetting = 1;	/* kill or RESET_REQ follows */
+			}
+		} else if (n.pending) {
+			n.pending = 0; n.ep = n.pep; n.w = 1;
+		}
+		rr_dfs(c, n); moved = 1;
+	}
+	if (s.w == 1) {				/* first epoch check */
+		n = s; n.w = n.ep == n.epoch ? 2 : 0; rr_dfs(c, n); moved = 1;
+	}
+	if (s.w == 2) {				/* on_mcu_reset */
+		n = s; n.resetting = 1; n.w = 3; rr_dfs(c, n); moved = 1;
+	}
+	if (s.w == 3) {				/* kill (checked again) or RESET_REQ */
+		n = s;
+		if (c->lk) {
+			if (n.ep != n.epoch)
+				c->stuck++;	/* suppressed after resetting = 1 */
+		} else if (n.ep != n.epoch) {
+			c->stale++;
+		}
+		n.w = 0; rr_dfs(c, n); moved = 1;
+	}
+	/* N: a new reset request, refused by the backoff: pending + schedule */
+	if (s.n == 0) {
+		n = s; n.pending = 1; n.pep = n.epoch; n.queued = 1; n.n = 9; rr_dfs(c, n); moved = 1;
+	}
+	/* D: a drop; the old code then cancels the work non-synchronously */
+	if (s.d == 0) {
+		n = s; n.epoch++; n.pending = 0; n.d = c->r15 ? 9 : 1; rr_dfs(c, n); moved = 1;
+	}
+	if (s.d == 1) {
+		n = s; n.queued = 0; n.d = 9; rr_dfs(c, n); moved = 1;
+	}
+	/* R: recovery: ESW:READY drop (+ cancel in the old code), then init completes */
+	if (s.r == 0) {
+		n = s; n.epoch++; n.pending = 0; n.r = c->r15 ? 2 : 1; rr_dfs(c, n); moved = 1;
+	}
+	if (s.r == 1) {
+		n = s; n.queued = 0; n.r = 2; rr_dfs(c, n); moved = 1;
+	}
+	if (s.r == 2) {
+		n = s; n.resetting = 0; n.r = 9; rr_dfs(c, n); moved = 1;
+	}
+	if (!moved) {
+		c->paths++;
+		if (s.pending && !s.queued)
+			c->lost++;
+	}
+}
+
+static void rr_run(struct rr_cfg *c)
+{
+	struct rr s;
+
+	memset(&s, 0, sizeof(s));
+	s.pending = 1; s.queued = 1;	/* a refused reset is waiting */
+	rr_dfs(c, s);
+}
 #include "crownlte_backoff.h"
 
 /*
@@ -1325,6 +1415,22 @@ int main(void)
 		printf("%s R14 patch measure on the real record format: rec %d/3 (header %d, skip %d, offset %zu of %zu); 4.9-format compare %d/3\n",
 		       i ? "PASS" : "FAIL", m, hdr, skip, cur, sizeof(blob), m2);
 		fails += !i;
+	}
+	{
+		/* Sol R14-S1..S3: deferred reset vs drop, recovery, new request */
+		struct rr_cfg v[4] = { { 0, 1 }, { 0, 0 }, { 1, 1 }, { 1, 0 } };
+		int i, ok;
+
+		for (i = 0; i < 4; i++) {
+			rr_run(&v[i]);
+			ok = v[i].r15 ? !v[i].lost && !v[i].stuck && !v[i].stale :
+				v[i].lost && (v[i].lk ? v[i].stuck : v[i].stale);
+			printf("%s R15 reset retry model %s, LHD killer %s: %ld interleavings, %ld lost, %ld stuck, %ld stale RESET_REQ%s\n",
+			       ok ? "PASS" : "FAIL", v[i].r15 ? "R15" : "9ff63b014 (must fail)",
+			       v[i].lk ? "on" : "off", v[i].paths, v[i].lost, v[i].stuck,
+			       v[i].stale, "");
+			fails += !ok;
+		}
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;

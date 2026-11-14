@@ -687,11 +687,12 @@ static struct s2_session *s2_trusted_open(const char *node, bool store)
 			/* Sol R13-S2: the store must not be the last reference */
 			s->sysfs_pin = true;
 			s->core.files++;
-		} else if (!store && s->sysfs_pin) {
-			/* the first hub node of this execution takes over */
-			s->sysfs_pin = false;
-			s->core.files--;
 		}
+		/*
+		 * Sol R14-S4: a hub node takes the pin over only once its open
+		 * succeeded (crownlte_shub_s2_open_done()); an open that fails
+		 * after this point releases its own count and leaves the pin
+		 */
 		s->core.files++;
 		kref_get(&s->ref);
 	}
@@ -754,6 +755,21 @@ int crownlte_shub_s2_trusted_io(struct s2_session *s, const char *node)
  * the store turns out to be the last holder, crownlte_shub_s2_trusted_close()
  * ends the session after it, with the full cleanup. NULL: refused.
  */
+/*
+ * Sol R14-S4: a hub node open of s completed. The first one of a session a
+ * /sys/bbd store started takes over its pin, from then on the last node
+ * close ends the session as usual.
+ */
+void crownlte_shub_s2_open_done(struct s2_session *s)
+{
+	mutex_lock(&s2_session_mutex);
+	if (s && s->sysfs_pin && shub_sess_live(s2_cur_core(), &s->core)) {
+		s->sysfs_pin = false;
+		s->core.files--;	/* this open's own count remains */
+	}
+	mutex_unlock(&s2_session_mutex);
+}
+
 struct s2_session *crownlte_shub_s2_io_hold(const char *node)
 {
 	struct s2_session *s = NULL;

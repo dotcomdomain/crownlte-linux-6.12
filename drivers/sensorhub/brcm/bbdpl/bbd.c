@@ -89,7 +89,11 @@ struct lhd_killer {
 	 * retried when the backoff ends (retry_work). reset_epoch changes when
 	 * the hub restarts, recovers (BBD:PassThru=0, ESW:READY) or the session
 	 * changes; a pending reset of an older epoch is dropped.
+	 * R15 (Sol R14-S1..S3): reset_mutex (sleepable) guards the epoch, the
+	 * pending state, the rate limit, and the whole execution of every
+	 * reset (epoch check, on_mcu_reset side effects, SIGKILL or RESET_REQ).
 	 */
+	struct mutex reset_mutex;
 	struct delayed_work retry_work;
 	bool reset_pending, reset_pending_noresp;
 	unsigned int reset_epoch, reset_pending_epoch;
@@ -259,42 +263,46 @@ void bbd_disable_stat(void)
 
 #ifdef CONFIG_LHD_KILLER
 
-static int __bbd_mcu_reset(bool IsNoResp, bool retry, unsigned int epoch);
+static int bbd_mcu_reset_locked(bool IsNoResp, bool retry, unsigned int epoch);
 
-/* R14 (Sol R13-S1): the backoff ended; run the reset it refused, if still due */
+/*
+ * R15 (Sol R14-S1..S3): bbd.lk.reset_mutex serialises every reset execution
+ * (epoch check, rate limit, pending + scheduling, on_mcu_reset side effects,
+ * SIGKILL or RESET_REQ) with every epoch bump. The retry work is never
+ * cancelled: a stale run finds no pending reset or a changed epoch and does
+ * nothing, so a new pending reset can never lose its scheduled run.
+ * Lock order: s2_session_mutex -> s2_power_lock -> reset_mutex (session
+ * cleanup, hub restart); comm_mutex (reset_mcu_gen()) -> reset_mutex;
+ * reset_mutex -> bbd node lock (RESET_REQ), bbd.lk.lock. Nothing holding
+ * reset_mutex takes s2_session_mutex, s2_power_lock, xfer_lock (the ttyBCM
+ * worker drops it before it resets), ssp_pkt_lock, pending_mutex or
+ * comm_mutex. Every taker runs in process context.
+ */
 static void bbd_reset_retry_work(struct work_struct *work)
 {
-	bool pending, noresp;
-	unsigned int epoch;
-
-	spin_lock(&bbd.lk.lock);
-	pending = bbd.lk.reset_pending;
-	noresp = bbd.lk.reset_pending_noresp;
-	epoch = bbd.lk.reset_pending_epoch;
-	bbd.lk.reset_pending = false;
-	spin_unlock(&bbd.lk.lock);
-	if (pending)
-		__bbd_mcu_reset(noresp, true, epoch);
+	mutex_lock(&bbd.lk.reset_mutex);
+	if (bbd.lk.reset_pending) {
+		bbd.lk.reset_pending = false;
+		bbd_mcu_reset_locked(bbd.lk.reset_pending_noresp, true,
+				     bbd.lk.reset_pending_epoch);
+	}
+	mutex_unlock(&bbd.lk.reset_mutex);
 }
 
 /*
- * R14 (Sol R13-S1): the hub restarted or recovered, or the session changed:
- * a deferred reset no longer applies. sync: also wait for a running retry
- * (session cleanup; the retry takes none of the cleanup's locks).
+ * R14/R15: the hub restarted or recovered, or the session changed: a
+ * deferred reset no longer applies. Under reset_mutex, so it cannot
+ * interleave with a reset in progress; no cancel (see above).
  */
-static void bbd_reset_retry_drop(const char *why, bool sync)
+static void bbd_reset_retry_drop(const char *why)
 {
 	bool was;
 
-	spin_lock(&bbd.lk.lock);
+	mutex_lock(&bbd.lk.reset_mutex);
 	bbd.lk.reset_epoch++;
 	was = bbd.lk.reset_pending;
 	bbd.lk.reset_pending = false;
-	spin_unlock(&bbd.lk.lock);
-	if (sync)
-		cancel_delayed_work_sync(&bbd.lk.retry_work);
-	else
-		cancel_delayed_work(&bbd.lk.retry_work);
+	mutex_unlock(&bbd.lk.reset_mutex);
 	if (was)
 		pr_info("[SSPBBD] bbd: deferred hub reset dropped (%s)\n", why);
 }
@@ -342,6 +350,7 @@ static void bbd_init_lk(void)
 	INIT_WORK(&bbd.lk.work, bbd_lk_work);
 	timer_setup(&bbd.lk.timer, bbd_lk_timer_func, 0);
 	INIT_DELAYED_WORK(&bbd.lk.retry_work, bbd_reset_retry_work);	/* R14 */
+	mutex_init(&bbd.lk.reset_mutex);				/* R15 */
 	bbd.lk.enabled = true;
 	bbd.lk.timeout_sec = 10;
 	bbd.lk.workq = create_singlethread_workqueue("BBD_LHD_KILLER");
@@ -614,7 +623,7 @@ void bbd_session_retired(void)
 	del_timer_sync(&bbd.lk.timer);	/* initialised in bbd_init_lk() */
 	bbd.lk.timer_enabled = false;
 	cancel_work_sync(&bbd.lk.work);
-	bbd_reset_retry_drop("hub session change", true);	/* R14 */
+	bbd_reset_retry_drop("hub session change");	/* R14 */
 #endif
 	spin_lock(&bbd.lk.lock);
 	old = bbd.lk.lhd;
@@ -639,7 +648,7 @@ void bbd_session_retired(void)
  */
 void bbd_hub_restarted(const char *why)
 {
-	bbd_reset_retry_drop(why, false);	/* R14: the hub restarts anyway */
+	bbd_reset_retry_drop(why);	/* R14: the hub restarts anyway */
 	/* Sol R9-S4: decoder and assembler reset in one xfer_lock section */
 	bcm_spi_hub_restarted(why, bbd.ssp_priv ? ssp_bbd_link_restarted : NULL,
 			      bbd.ssp_priv);
@@ -839,7 +848,13 @@ static struct crownlte_backoff bbd_reset_rl =
 
 int bbd_mcu_reset(bool IsNoResp)
 {
-	return __bbd_mcu_reset(IsNoResp, false, 0);
+	int ret;
+
+	/* R15: process context only (works and lhd syscalls), never atomic */
+	mutex_lock(&bbd.lk.reset_mutex);
+	ret = bbd_mcu_reset_locked(IsNoResp, false, 0);
+	mutex_unlock(&bbd.lk.reset_mutex);
+	return ret;
 }
 EXPORT_SYMBOL(bbd_mcu_reset);
 
@@ -849,7 +864,8 @@ EXPORT_SYMBOL(bbd_mcu_reset);
  * killer patch timeout, the ttyBCM worker's no-response, the SSP reset and
  * debug works via reset_mcu_gen()) gets the same deferral when refused.
  */
-static int __bbd_mcu_reset(bool IsNoResp, bool retry, unsigned int epoch)
+/* bbd.lk.reset_mutex held */
+static int bbd_mcu_reset_locked(bool IsNoResp, bool retry, unsigned int epoch)
 {
 	unsigned long long left;
 	unsigned int n = 0;
@@ -862,9 +878,7 @@ static int __bbd_mcu_reset(bool IsNoResp, bool retry, unsigned int epoch)
 	 * end. lhd has its own limit (lhd.conf LheMaxMcuResetTries) and the
 	 * ACPM LDO37 policy rate-limits "on" requests the same way.
 	 */
-	spin_lock(&bbd.lk.lock);
 	if (retry && epoch != bbd.lk.reset_epoch) {
-		spin_unlock(&bbd.lk.lock);
 		pr_info("[SSPBBD] bbd: deferred hub reset dropped (hub restarted, recovered or session changed)\n");
 		return 0;
 	}
@@ -878,7 +892,6 @@ static int __bbd_mcu_reset(bool IsNoResp, bool retry, unsigned int epoch)
 		bbd.lk.reset_pending_noresp = IsNoResp;
 		bbd.lk.reset_pending_epoch = bbd.lk.reset_epoch;
 	}
-	spin_unlock(&bbd.lk.lock);
 	if (engaged)
 		pr_warn("[SSPBBD] bbd: more than %d hub resets in %d s: backing off for %llu s\n",
 			BBD_RESET_BURST, BBD_RESET_WINDOW_MS / 1000, left / 1000);
@@ -899,11 +912,9 @@ static int __bbd_mcu_reset(bool IsNoResp, bool retry, unsigned int epoch)
 	if (bbd.lk.enabled) {
 		int ret;
 		/* to fix lhd hang issue, we don't use lhd's control interface to reset mcu.  */
+		/* R15: the epoch cannot change while reset_mutex is held */
 		spin_lock(&bbd.lk.lock);
-		if (retry && epoch != bbd.lk.reset_epoch) {
-			/* R14: superseded meanwhile (checked again at the kill) */
-			ret = 0;
-		} else if (bbd.lk.lhd == NULL || bbd.lk.resetting) {
+		if (bbd.lk.lhd == NULL || bbd.lk.resetting) {
 			pr_err("[SSP] lhd is NULL or resetting");
 			ret = -1;
 		} else {
@@ -954,7 +965,7 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 	}
 
 	if (strstr(buf, ESW_CTRL_READY)) {
-		bbd_reset_retry_drop("hub ready", false);	/* R14: recovered */
+		bbd_reset_retry_drop("hub ready");	/* R14: recovered */
 
 		if (bbd.ssp_cb && bbd.ssp_cb->on_mcu_ready)
 			bbd.ssp_cb->on_mcu_ready(bbd.ssp_priv, true);
@@ -1006,7 +1017,7 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 	} else if (strstr(buf, BBD_CTRL_PASSTHRU_OFF)) {
 		pr_info("[SSPBBD] Patch Done Timer Off\n");
 		bbd_disable_lk();
-		bbd_reset_retry_drop("patch download finished", false);	/* R14 */
+		bbd_reset_retry_drop("patch download finished");	/* R14 */
 		bbd_dlw_close("BBD:PassThru=0");
 #endif /* CONFIG_LHD_KILLER */
 	} else if (bbd.ssp_cb && bbd.ssp_cb->on_control) {
@@ -1081,6 +1092,7 @@ static int bbd_common_open(struct inode *inode, struct file *filp)
 		spin_unlock(&bbd.lk.lock);
 		put_pid(old);
 	}
+	crownlte_shub_s2_open_done(sess);	/* Sol R14-S4 */
 	return 0;
 }
 

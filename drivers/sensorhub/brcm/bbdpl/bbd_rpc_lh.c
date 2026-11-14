@@ -1118,13 +1118,15 @@ int bbd_blob_follow(const unsigned char *blob, size_t blob_len, size_t *cursor,
 }
 
 /*
- * R14 (r13 hardware log): the vendor lhd sends the patch as rpc id 5, one
- * frame per blob record. The pinned blob is 455 records of [0xF1][len16
- * LE][len data bytes]; each frame carries a record without its 0xF1 type
- * byte (455 frames, 416013 = 416468 - 455 data bytes). Besides a header of k
+ * R14: the vendor lhd sends the patch as rpc id 5, one frame per blob
+ * record (the pinned blob is 455 records of [0xF1][len16 LE][len bytes];
+ * 455 frames, 416013 = 416468 - 455 data bytes). Besides a header of k
  * payload bytes, the data may also skip s bytes of the blob per frame
  * (learned once with k, s < BLOB_MAX_SKIP): payload[k..n) must equal
- * blob[cursor + s ..); the cursor then advances by s + n - k.
+ * blob[cursor + s ..); the cursor then advances by s + n - k. Hardware (r14,
+ * 2026-11-14): header 6, blob skip 7, all 455 frames followed the blob to
+ * its end, i.e. each frame is 6 bytes of lhd's own followed by the record
+ * from its 8th byte on (the 4 bytes after the length are not sent as is).
  */
 int bbd_blob_follow_rec(const unsigned char *blob, size_t blob_len, size_t *cursor,
 			int *hdr, int *skip, const unsigned char *p, size_t n)
