@@ -3,8 +3,9 @@
 Design: gekko `roadmap/audio-design.md` sections 1.5, 3.2, 3.3 (R5, R6),
 4.3, 4.4, 5 "A4" (A4b, A4c) and "A5". Branch `crownlte-audio-a5` from
 `crownlte-audio-a4` c15267c62 (A4a r1, Sol-approved, not run: needs a
-headset). **Build only; not run on the phone.** No Sol review yet.
-**Current pack: `rom-ram/pack-romram-audio-a5`** (section 12).
+headset). **Build only; not run on the phone.** Sol R1 on 6fbd208ca:
+CHANGES (8 items), fixed in fix round 1 (section 15), not re-reviewed yet.
+**Current pack: `rom-ram/pack-romram-audio-a5-r1`** (section 12).
 
 Owner decisions kept (G1-G5 "Yes to all", 2026-11-14, with the design's
 rule): the MAX98512 amps stay **unbound and untouched** until A6 (G3/G4
@@ -94,7 +95,9 @@ The ABOX ASoC driver (the only client) reaches the DSP through
 | client `rx` | from the ABOX IRQ: every non-system message and REPORT_COMPONENT / REPORT_COMPONENT_CONTROL, also while the service is pending (the firmware reports its components right after boot done) | client detached |
 
 A firmware `ABOX_REPORT_FAULT` or a SysMMU hold marks the service failed:
-every later call refuses. Shutdown takes the IPC mutex (waits for an IPC
+every later call refuses, and the client's `failed()` callback runs once
+(under the service lock, any context; fix round 1): the ABOX ASoC driver
+then disconnects every open stream from a work (section 4). Shutdown takes the IPC mutex (waits for an IPC
 in flight), marks the service failed, and stops the service DSP with the
 full A2 stop (SUSPEND, WFI, CPU off). System suspend stays refused (A2).
 sysfs: `/sys/devices/platform/17c50000.abox/a5_service` (state, ipc counts).
@@ -114,6 +117,11 @@ sysfs: `/sys/devices/platform/17c50000.abox/a5_service` (state, ipc counts).
   position and queues a work that calls `snd_pcm_period_elapsed()`;
   `pointer` = firmware position - IOVA (bounds-checked, warned 3x).
   `ack` sends `PCM_PLTDAI_ACK` only after the firmware asked for it.
+- **Service failure** (fix round 1): `failed()` marks the driver dead and
+  a work ends every open stream as DISCONNECTED (`snd_pcm_stop()` for a
+  running one, the state otherwise, poll/drain waiters woken, as
+  `snd_pcm_dev_disconnect()`); the triggers then skip the IPC, opens
+  refuse, and every svc call refuses: no ABOX access after the failure.
 - **hw_free** waits up to 40 ms for the DMA enable bit to clear (4.9
   barrier), playback then 0.6-1.2 ms (UAIF FIFO).
 - **UAIF**: start = bit clock + gate on, pins to I2S (per-UAIF pinctrl
@@ -192,9 +200,18 @@ Enforcement: (1) ASoC `platform_max` (`snd_soc_limit_volume()`: info
 reports the cap, `snd_soc_put_volsw*()` rejects above it, and the current
 value is clipped at registration: the codec reset default is 0 dB); (2) a
 wrapper on the control's put that refuses above the cap (counted in the
-log); (3) a register check before every UAIF0 stream (prepare) and on
-HEADPHONE power-up/down that writes back anything above the cap and
-counts it (`clamped=` in the self-test). With the cap the DAC output is at
+log); (3) a register check (fix round 1: every regmap read and write
+checked, each corrected field read back and verified) **before the codec
+writes an HPOUT2 enable**: card supply widgets "A5 HPOUT2L/R Guard" feed
+the codec's OUT2L/OUT2R PGAs, and DAPM powers supplies before PGAs in
+every power-up sequence, including one caused by a control change; also
+before every UAIF0 stream (prepare: an error refuses the stream) and after
+the HEADPHONE endpoint changes. Anything above the cap is written back and
+counted (`clamped=`). If a field cannot be read, written or verified, the
+card **fails closed**: HPOUT2 muted and every codec output enable cleared
+(best effort), then the A3 codec power cut (LDO34 off for the boot) and
+the end of the boot (A3 end-trial path); every later stream is refused.
+The card registration itself refuses if the initial clip is not verified. With the cap the DAC output is at
 most -40 dBFS for a full-scale signal: the digital mixer and EQ paths
 saturate at full scale before the DAC volume, and no HPOUT2 analogue gain
 exists on this codec.
@@ -202,7 +219,16 @@ exists on this codec.
 **Output gate:** "HPOUT1L/R", "HPOUT3L/R" (4.9 "RECEIVER", wiring unknown:
 R8) and "SPKDAT1L/R" mixer inputs 1..4 accept only "None" (refusals count
 as `speaker_routes_dropped`); the same register check clears any of these
-mixer sources and any OUT1/OUT3/OUT5 enable bit it finds (counted). The
+mixer sources and any OUT1/OUT3/OUT5 enable bit it finds (counted, verified).
+A card supply "A5 Output Gate" feeds OUT1L/R, OUT3L/R, OUT5L/R: if one of
+them ever starts to power up (only possible past the mixer gate), the card
+fails closed before its enable bit is written (fix round 1).
+
+**Codec links stereo only** (fix round 1): UAIF0 and UAIF2 run 2-channel
+I2S (madera frames I2S as two slots; the 4.9 HAL uses 2 channels there).
+"ABOX UAIF0/UAIF2 channel" accept only 2, and the link hw_params refuse
+anything else. FLL2's reference is the BCLK the UAIF drives, rate x
+channels x width (1.536 MHz at 48 kHz/16 bit). The
 4.9 card routes RECEIVER <- HPOUT3 and SPEAKER <- amp "HiFi Playback" are
 not added.
 
@@ -263,6 +289,9 @@ input cap 0 dB in place (<n> register(s) brought down) ...`.
 | `pcm NN MISMATCH` / `pcm_mismatch=` | the 4.9 PCM order is broken (R5): the HAL would open the wrong device; do not run the HAL |
 | `missing control "..."` other than the five expected | a HAL route will fail to apply: firmware components not reported (`fw_components=0`: REPORT_COMPONENT not seen), or a codec name missing |
 | `hpout2-cap` / `over_cap>0` / `clamped>0` | a register above the cap was found (and written back): stop, investigate |
+| `HPOUT2 cap / output gate not verified: muting, codec power cut, ending the boot` | a cap/gate register could not be read, written or verified, or a gated output started to power up: the card failed closed (fix round 1) |
+| `RDMAn: ABOX service failed, stream disconnected` | the service failed during a stream: the stream ended DISCONNECTED |
+| `UAIF0: N channels refused (stereo I2S only)` | a non-stereo UAIF0/UAIF2 configuration |
 | `abox-service` | the service stopped (firmware fault, SysMMU hold): all PCM opens fail with -ENODEV |
 | `IPC ... not acked`, `firmware control ...: no report within 1000 ms` | firmware not answering (A2 log tail) |
 | `RDMA0: firmware pointer ... outside` | IOVA/buffer mismatch with the firmware |
@@ -408,4 +437,15 @@ speaker calibration); do not publish.
 
 ## 15. Fix log
 
-(none yet)
+### Fix round 1 (Sol R1 on 6fbd208ca: CHANGES, 4 should + 4 nits)
+
+| Item | Change |
+|---|---|
+| S1 cap check fails open on codec I/O errors | `star-a5.c` `a5_cap_field()`/`a5_check_codec()`: checked `regmap_read()`/`regmap_update_bits()`, each corrected field read back and verified, first error returned; `a5_enforce()` returns it; UAIF0 prepare refuses on error; `a5_fail_closed()`: mute + output enables off, A3 codec power cut, end of boot, later streams refused; registration refuses on error |
+| S2 HP event runs after the output enable | `star-a5.c`: supplies "A5 HPOUT2L/R Guard" (PRE_PMU) on the codec OUT2L/OUT2R PGAs, check before every HPOUT2 power-up (also control-driven); "A5 Output Gate" supply on OUT1/OUT3/OUT5 fails closed; the HEADPHONE event stays as a post check |
+| S3 firmware crash leaves streams hanging | `exynos9810-abox-a2.h/.c`: `abox_svc_client.failed()` called once from `a2_svc_fail()`; `abox-a5.c` `a5_svc_failed()` + `a5_dead_work()`: every open stream DISCONNECTED (stop if running, waiters woken), triggers skip the IPC, opens refuse |
+| S4 ABBA a->lock vs controls_rwsem | `abox-a5.c` `a5_comp_work()`: descriptors read and claimed under the new `comp_mutex`, controls added with no driver lock held; `cmpnt` under `comp_mutex`, the work is cancelled before the component goes |
+| S5 retry after a partial descriptor read | `abox-a5.c` `a5_fw_comp_read()`: built in local state, published only on success (devm release action per component) |
+| S6 PCM window check underflow | `exynos9810-abox-a2.c` `a2_svc_pcm_window()`: `iova < END` before `END - iova` |
+| S7 clock setup errors swallowed | `star-a5.c` `a5_set_bias_level()`: first error returned, MCLK/SYSCLK/FLL1 unwound; BIAS_OFF returns the first error; `a5_uaif0_prepare()`: tristate result checked, ASYNCCLK/FLL2 errors returned with unwind |
+| S8 FLL2 slots vs UAIF0 channels | stereo only on the codec links (UAIF0, UAIF2): channel control and link hw_params refuse non-stereo; FLL2 ref = rate x channels x width (= the UAIF BCLK) |
