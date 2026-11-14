@@ -514,7 +514,7 @@ static int exynos_ufs_parse_dt(struct exynos9810_ufs *ufs)
 				     "no samsung,pmu-syscon\n");
 	ufs->sleep_optin = of_property_read_bool(np, "crownlte,deep-sleep-link-off");
 	if (ufs->sleep_optin)
-		dev_info(ufs->dev, "system sleep: SSU SLEEP/POWERDOWN allowed while suspending; deep sleep uses spm_lvl 5 (device POWERDOWN, link OFF, as 4.9)\n");
+		dev_info(ufs->dev, "system sleep: spm_lvl 5 (device POWERDOWN, link OFF, full init at resume, as 4.9); SSU POWERDOWN allowed while suspending\n");
 
 	/*
 	 * IO coherency: a bit in the FSYS0 system register has to agree with
@@ -1016,6 +1016,15 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	if (status == PRE_CHANGE)
 		return 0;
 
+	/*
+	 * crownlte sleep-1, Sol R1-S1: 4.9 __exynos_ufs_suspend() asserts the
+	 * device reset and isolates the PHY, which is only right with the link
+	 * OFF (its system PM always used spm_lvl 5; it had no runtime PM). A
+	 * link kept in HIBERN8 (or active) must keep the device out of reset
+	 * and the PHY powered, or its exit fails and needs error recovery.
+	 */
+	if (!ufshcd_is_link_off(hba))
+		return 0;
 	hci_writel(ufs, 0, HCI_GPIO_OUT);
 	exynos_ufs_ctrl_phy_pwr(ufs, false);
 
@@ -1224,12 +1233,15 @@ MODULE_DEVICE_TABLE(of, exynos9810_ufs_match);
 
 /*
  * crownlte sleep-1 (Documentation/crownlte/sleep-1.md 6.4), only with DT
- * crownlte,deep-sleep-link-off: a deep (PM_SUSPEND_MEM) sleep uses the 4.9
- * system-PM level, UFS_PM_LVL_5 (device POWERDOWN, link OFF; 4.9
- * ufshcd_parse_pm_lvl_policy() default), because BLK_FSYS0 loses power in
- * SYS_SLEEP; every system sleep lets the read-only guard pass the SSU it
- * sends (ufshcd_crownlte_pm_ssu()). s2idle keeps the 6.12 default level.
- * The previous spm_lvl is put back at .complete (or a failed .prepare).
+ * crownlte,deep-sleep-link-off: every system sleep (s2idle and deep) uses
+ * the 4.9 system-PM level, UFS_PM_LVL_5 (device POWERDOWN, link OFF; 4.9
+ * ufshcd_parse_pm_lvl_policy() default, with 4.9's vendor suspend/resume:
+ * reset + PHY isolation at suspend, full reset/init at resume), and lets
+ * the read-only guard pass the SSU POWERDOWN it sends
+ * (ufshcd_crownlte_pm_ssu()). BLK_FSYS0 loses power in SYS_SLEEP; Sol
+ * R1-S1: HIBERN8 for s2idle would meet the vendor reset/isolation. Runtime
+ * PM keeps its 6.12 level (4.9 had no runtime PM). The previous spm_lvl is
+ * put back at .complete (or a failed .prepare).
  */
 static void exynos9810_ufs_sleep_end(struct ufs_hba *hba)
 {
@@ -1248,11 +1260,10 @@ static int exynos9810_ufs_suspend_prepare(struct device *dev)
 	int ret;
 
 	if (ufs && ufs->sleep_optin) {
-		ufs->sleep_spm_set = pm_suspend_target_state == PM_SUSPEND_MEM;
-		if (ufs->sleep_spm_set) {
-			ufs->sleep_saved_spm = hba->spm_lvl;
-			hba->spm_lvl = UFS_PM_LVL_5;
-		}
+		/* Sol R1-S1: link OFF + full init for every system sleep, as 4.9 */
+		ufs->sleep_spm_set = true;
+		ufs->sleep_saved_spm = hba->spm_lvl;
+		hba->spm_lvl = UFS_PM_LVL_5;
 		WRITE_ONCE(hba->crownlte_sys_pm, true);
 	}
 	ret = ufshcd_suspend_prepare(dev);

@@ -3039,9 +3039,10 @@ static void ufshcd_init_lrb(struct ufs_hba *hba, struct ufshcd_lrb *lrb, int i)
 /*
  * crownlte sleep-1 (Documentation/crownlte/sleep-1.md 6.4): the START STOP
  * UNIT that ufshcd_set_dev_pwr_mode() sends while a system sleep is
- * suspending (SLEEP for s2idle, POWERDOWN for deep = 4.9 spm_lvl 5): no
- * IMMED, no LOEJ/START, power condition only, no data. It writes no data;
- * resume sends ACTIVE (0x10), which the guard always allowed.
+ * suspending (POWERDOWN: every opted-in system sleep uses the 4.9 spm_lvl
+ * 5, Sol R1-S1): no IMMED, no LOEJ/START, power condition only, no data.
+ * It writes no data; resume sends ACTIVE (0x10), which the guard always
+ * allowed.
  */
 static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, const struct scsi_cmnd *cmd)
 {
@@ -3050,8 +3051,7 @@ static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, const struct scsi_cmnd *
 	return READ_ONCE(hba->crownlte_sys_pm) && hba->pm_op_in_progress &&
 	       cmd->cmd_len == 6 && c[0] == START_STOP && !c[1] && !c[2] &&
 	       !c[3] && !c[5] && cmd->sc_data_direction == DMA_NONE &&
-	       (c[4] == UFS_SLEEP_PWR_MODE << 4 ||
-		c[4] == UFS_POWERDOWN_PWR_MODE << 4);
+	       c[4] == UFS_POWERDOWN_PWR_MODE << 4;
 }
 
 /**
