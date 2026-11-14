@@ -456,6 +456,18 @@ config GENERIC_ADC_THERMAL
 	  to this driver. This driver reports the temperature by reading ADC
 	  channel and converts it to temperature based on lookup table.
 
+config CROWNLTE_SEC_THERMISTOR
+	bool "Samsung crownlte NTC thermistors (4.9 sec_thermistor) as thermal zones"
+	depends on IIO && OF
+	help
+	  Galaxy Note9 (crownlte) port of the 4.9 sec_thermistor driver:
+	  each "samsung,sec-thermistor" DT node (AP, Wi-Fi and PA NTCs on the
+	  SoC ADC) becomes a read-only thermal zone named after its
+	  thermistor_name, in millidegrees Celsius, with no trips. With
+	  CROWNLTE_SEC_CLASS it also creates the 4.9 files
+	  /sys/class/sec/<thermistor_name>/{temperature,temp_adc,name}.
+	  Reads the ADC through IIO only.
+
 menu "Qualcomm thermal drivers"
 depends on (ARCH_QCOM && OF) || COMPILE_TEST
 source "drivers/thermal/qcom/Kconfig"

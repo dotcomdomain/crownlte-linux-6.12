@@ -31,6 +31,33 @@
  *    big cores offline at hotplug_out_threshold and brought them back below
  *    hotplug_in_threshold. Here the cluster is held at its lowest frequency
  *    instead (a freq QoS maximum), which needs no CPU hotplug.
+ *  - samsung,limited-freq = <kHz> + samsung,cooling-cpu: 4.9
+ *    exynos9810_tmu_read() capped cluster 1 at the ECT PIDTM
+ *    limited_frequency while the plugin's READ_TEMP status byte was 2 and
+ *    released it on status 0 or 1. Same freq QoS request as the hotplug
+ *    cap; the hotplug cap (lowest level) wins when both apply.
+ *  - samsung,ect-pidtm no longer needs samsung,cooling-cpu, so G3D gets the
+ *    same guarded power_allocator switch (it stays step_wise until the GPU
+ *    cooling device is a power actor).
+ *
+ * Power management (4.9 exynos_tmu_suspend/resume):
+ *  - acpm-tmu samsung,suspend-ipc (opt-in): TMU_IPC_AP_SUSPEND (flag 0: no
+ *    CP network on 6.12) when the core device suspends, after every sensor
+ *    (device links), and TMU_IPC_AP_RESUME when it resumes. Temperature
+ *    reads are refused in between. Without the property nothing is sent
+ *    (the S0/s2idle behaviour of integration 10).
+ *  - every sensor re-reads TMU CONTROL at resume (read only). A changed
+ *    CORE_EN or THERM_TRIP_EN is logged at crit level; with CORE_EN clear
+ *    the zone stops reporting and the unreadable-sensor rule below shuts
+ *    the phone down, because the plugin would then return stale values.
+ *    4.9 reprogrammed the TMU here; this driver does not write TMU
+ *    registers.
+ *
+ * acpm-tmu samsung,hw2-selftest-zones / -cdevs (string lists): about 90 s
+ * after boot, one "hw2 selftest: thermal PASS|FAIL" line checks that each
+ * listed zone exists exactly once with a plausible temperature and each
+ * listed cooling device exists exactly once (the vendor thermal HAL links
+ * them by name, once, at boot).
  */
 
 #include <linux/bitops.h>
@@ -45,8 +72,10 @@
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
 #include <linux/types.h>
+#include <linux/pm.h>
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/ect_parser.h>
 
 #include "../thermal_core.h"
@@ -56,10 +85,16 @@
 #define ACPM_TMU_SELFTEST_MS	105000
 #define ACPM_TMU_PARITY_PERIOD_MS	1000
 #define ACPM_TMU_PARITY_TRIES		180	/* give up after ~3 min */
+#define ACPM_TMU_HW2_SELFTEST_MS	90000
+#define ACPM_TMU_HW2_MIN_MC		(-40000)	/* plausible zone range */
+#define ACPM_TMU_HW2_MAX_MC		130000
+#define ACPM_TMU_HW2_MAX_NAMES		16
 
 /* 4.9 exynos_acpm_tmu.h */
 #define TMU_IPC_INIT		0x01
 #define TMU_IPC_READ_TEMP	0x02
+#define TMU_IPC_AP_SUSPEND	0x04
+#define TMU_IPC_AP_RESUME	0x10
 #define CAP_APM_IRQ		0x1
 #define CAP_APM_DIVIDER		0x2
 
@@ -75,6 +110,14 @@
 #define TMU_W1_TZID(w)		(((w) >> 16) & 0xff)
 #define TMU_W1_TEMP(w)		(((w) >> 24) & 0xff)
 #define TMU_W2_STAT(w)		((w) & 0xff)
+/* AP_SUSPEND flag (4.9 req.rsvd); AP_RESUME reply rsvd = cold count, rsvd2 = APM irq */
+#define TMU_W1_REQ_FLAG(type, flag)	((u32)(type) | ((u32)(flag) << 8))
+#define TMU_W2_RSVD(w)		(((w) >> 8) & 0xff)
+#define TMU_W2_RSVD2(w)		(((w) >> 16) & 0xff)
+/* 4.9 exynos9810_tmu_read(): status 2 applies limited_frequency, 0/1 release */
+#define TMU_STAT_LIMIT		2
+#define CAP_TAG_HOTPLUG		BIT(0)
+#define CAP_TAG_LIMITED		BIT(1)
 
 /* 4.9 exynos_tmu.c register map (CONFIG_SOC_EXYNOS9810). Read only here. */
 #define TMU_REG_TRIMINFO(p)	((p) <= 7 ? (p) * 4 : ((p) - 8) * 4 + 0x400)
@@ -110,6 +153,7 @@ struct acpm_tmu_sensor {
 	bool trip_en;
 	int rise7_min_c;	/* lowest decoded rise7 threshold, TMU_NO_TEMP if none */
 	struct thermal_zone_device *tzd;
+	void __iomem *base;	/* TMU block, read only (resume check) */
 	unsigned int failures;	/* consecutive get_temp failures */
 	/* opt-in 4.9 parity */
 	const char *ect_thermal;	/* ECT THERMAL function name */
@@ -119,8 +163,11 @@ struct acpm_tmu_sensor {
 	unsigned int parity_tries;
 	bool pa_done;			/* power_allocator switch decided */
 	int hp_out, hp_in;		/* mC; hp_out == 0: off */
-	bool hp_want;			/* cap wanted (written in get_temp) */
-	bool hp_capped;			/* cap applied (hp_lock) */
+	bool hp_want;			/* hotplug cap wanted (written in get_temp) */
+	unsigned int lim_khz;		/* samsung,limited-freq; 0: off */
+	bool lim_want;			/* limited-frequency cap wanted (get_temp) */
+	bool cap_on;			/* freq QoS machinery published */
+	u8 cap_tag;			/* applied CAP_TAG_* (hp_lock) */
 	struct mutex hp_lock;
 	struct work_struct hp_work;
 	struct freq_qos_request hp_req;
@@ -148,10 +195,18 @@ static struct acpm_tmu_core {
 	u32 init_reply[4];
 	u8 caps;
 	bool ready;
+	bool suspend_ipc;		/* DT samsung,suspend-ipc */
+	bool ipc_suspended;		/* AP_SUSPEND sent, AP_RESUME not yet */
 	struct acpm_tmu_sensor *sensors[ACPM_TMU_MAX_SENSORS];
 	unsigned int num_sensors;
 	struct delayed_work selftest;
+	struct delayed_work hw2_selftest;
 } acpm_tmu;
+
+static struct crownlte_loglimit acpm_tmu_cap_ll =
+	CROWNLTE_LOGLIMIT_INIT("acpm-tmu cluster cap changes", 20);
+static struct crownlte_loglimit acpm_tmu_pm_ll =
+	CROWNLTE_LOGLIMIT_INIT("acpm-tmu suspend/resume", 10);
 
 /* acpm_tmu.dev/ready/sensors[]; IPC is serialized separately. */
 static DEFINE_MUTEX(acpm_tmu_state_lock);
@@ -173,7 +228,8 @@ static int acpm_tmu_xfer(u32 msg[4])
 	return ret;
 }
 
-static int acpm_tmu_read(struct acpm_tmu_sensor *s, int *millicelsius, u32 raw[4])
+static int acpm_tmu_read(struct acpm_tmu_sensor *s, int *millicelsius, int *stat,
+			 u32 raw[4])
 {
 	u32 msg[4] = { 0, TMU_W1_REQ(TMU_IPC_READ_TEMP, s->id), 0, 0 };
 	int ret;
@@ -182,8 +238,11 @@ static int acpm_tmu_read(struct acpm_tmu_sensor *s, int *millicelsius, u32 raw[4
 		memset(raw, 0, 4 * sizeof(u32));
 	if (!READ_ONCE(acpm_tmu.ready))
 		return -ENODEV;
-	if (!s->core_en)
+	if (!READ_ONCE(s->core_en))
 		return -ENODATA;
+	/* the plugin was told that the AP sleeps: no request until AP_RESUME */
+	if (READ_ONCE(acpm_tmu.ipc_suspended))
+		return -EAGAIN;
 	ret = acpm_tmu_xfer(msg);
 	if (raw)
 		memcpy(raw, msg, sizeof(msg));
@@ -202,37 +261,64 @@ static int acpm_tmu_read(struct acpm_tmu_sensor *s, int *millicelsius, u32 raw[4
 	if (TMU_W1_RET(msg[1]) < 0)
 		return -EIO;
 	*millicelsius = TMU_W1_TEMP(msg[1]) * 1000;
+	if (stat)
+		*stat = TMU_W2_STAT(msg[2]);
 	return 0;
+}
+
+static u8 acpm_tmu_cap_tag(bool hp, bool lim)
+{
+	return (hp ? CAP_TAG_HOTPLUG : 0) | (lim ? CAP_TAG_LIMITED : 0);
+}
+
+/* get_temp context (zone lock held); the QoS update itself runs in hp_work */
+static void acpm_tmu_cap_eval(struct acpm_tmu_sensor *s, int temp, int stat)
+{
+	bool hp = READ_ONCE(s->hp_want), lim = READ_ONCE(s->lim_want);
+
+	/* 4.9 exynos_throttle_cpu_hotplug(): out at >= out, back below in */
+	if (s->hp_out) {
+		if (!hp && temp >= s->hp_out)
+			hp = true;
+		else if (hp && temp < s->hp_in)
+			hp = false;
+	}
+	/* 4.9 exynos9810_tmu_read(): any other status keeps the state */
+	if (s->lim_khz) {
+		if (stat == TMU_STAT_LIMIT)
+			lim = true;
+		else if (stat == 0 || stat == 1)
+			lim = false;
+	}
+	if (hp != READ_ONCE(s->hp_want) || lim != READ_ONCE(s->lim_want)) {
+		if (crownlte_loglimit(&acpm_tmu_cap_ll))
+			dev_info(s->dev, "%s: %d mC status %d: cpu%d cluster hotplug cap %s (out %d / in %d mC), limited-frequency cap %s (%u kHz on status 2)\n",
+				 s->name, temp, stat, s->cooling_cpu,
+				 hp ? "wanted" : "not wanted", s->hp_out, s->hp_in,
+				 lim ? "wanted" : "not wanted", s->lim_khz);
+		WRITE_ONCE(s->hp_want, hp);
+		WRITE_ONCE(s->lim_want, lim);
+	}
+	/* also retries a cap that could not be applied yet */
+	if (acpm_tmu_cap_tag(hp, lim) != READ_ONCE(s->cap_tag))
+		schedule_work(&s->hp_work);
 }
 
 static int acpm_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
 {
 	struct acpm_tmu_sensor *s = thermal_zone_device_priv(tz);
-	int ret = acpm_tmu_read(s, temp, NULL);
+	int stat = -1;
+	int ret = acpm_tmu_read(s, temp, &stat, NULL);
 
 	if (!ret) {
 		s->failures = 0;
-		/* 4.9 exynos_throttle_cpu_hotplug(): out at >= out, back below in */
-		if (READ_ONCE(s->hp_out)) {
-			bool want = READ_ONCE(s->hp_want);
-
-			if (!want && *temp >= s->hp_out)
-				want = true;
-			else if (want && *temp < s->hp_in)
-				want = false;
-			if (want != READ_ONCE(s->hp_want)) {
-				WRITE_ONCE(s->hp_want, want);
-				dev_info(s->dev, "%s: %d mC: %s the cpu%d cluster cap (hotplug-%s %d mC)\n",
-					 s->name, *temp, want ? "applying" : "releasing",
-					 s->cooling_cpu, want ? "out" : "in",
-					 want ? s->hp_out : s->hp_in);
-			}
-			/* also retries a cap that could not be applied yet */
-			if (want != READ_ONCE(s->hp_capped))
-				schedule_work(&s->hp_work);
-		}
+		if (smp_load_acquire(&s->cap_on))
+			acpm_tmu_cap_eval(s, *temp, stat);
 		return 0;
 	}
+	/* suspend-IPC window: not a sensor fault (the core does not poll then) */
+	if (ret == -EAGAIN)
+		return ret;
 	if (++s->failures == ACPM_TMU_MAX_FAILURES) {
 		dev_crit(s->dev, "%s: temperature unreadable %u times (last %d); treating as critical\n",
 			 s->name, s->failures, ret);
@@ -250,28 +336,45 @@ static const struct thermal_zone_device_ops acpm_tmu_ops = {
 static void acpm_tmu_hp_sync(struct acpm_tmu_sensor *s)
 {
 	struct cpufreq_policy *policy;
-	bool want;
+	bool hp, lim;
+	s32 khz;
+	u8 tag;
 	int ret;
 
 	mutex_lock(&s->hp_lock);
-	want = READ_ONCE(s->hp_want);
-	if (!freq_qos_request_active(&s->hp_req) || want == s->hp_capped) {
+	hp = READ_ONCE(s->hp_want);
+	lim = READ_ONCE(s->lim_want);
+	tag = acpm_tmu_cap_tag(hp, lim);
+	if (!freq_qos_request_active(&s->hp_req) || tag == s->cap_tag) {
 		mutex_unlock(&s->hp_lock);
 		return;
 	}
 	policy = cpufreq_cpu_get(s->cooling_cpu);
-	if (want && !policy) {
+	if (hp && !policy) {
 		/* no policy to read the lowest level from: retried from get_temp */
 		mutex_unlock(&s->hp_lock);
 		return;
 	}
-	ret = freq_qos_update_request(&s->hp_req, want ? policy->cpuinfo.min_freq :
-				      FREQ_QOS_MAX_DEFAULT_VALUE);
+	if (hp)
+		khz = policy->cpuinfo.min_freq;
+	else if (lim)
+		khz = min_t(u32, s->lim_khz, FREQ_QOS_MAX_DEFAULT_VALUE);
+	else
+		khz = FREQ_QOS_MAX_DEFAULT_VALUE;
+	ret = freq_qos_update_request(&s->hp_req, khz);
 	if (ret >= 0)
-		WRITE_ONCE(s->hp_capped, want);
-	dev_info(s->dev, "%s: cpu%d cluster max %s %u kHz ret=%d\n", s->name,
-		 s->cooling_cpu, want ? "capped at" : "released, cap was",
-		 policy ? policy->cpuinfo.min_freq : 0, ret);
+		WRITE_ONCE(s->cap_tag, tag);
+	if (ret < 0)
+		dev_err(s->dev, "%s: cpu%d cluster max request %d kHz failed: %d (retried on the next read)\n",
+			s->name, s->cooling_cpu, khz, ret);
+	else if (crownlte_loglimit(&acpm_tmu_cap_ll))
+		dev_info(s->dev, "%s: cpu%d cluster max %s %d kHz (hotplug cap %d, limited-frequency cap %d)%s ret=%d\n",
+			 s->name, s->cooling_cpu,
+			 khz == FREQ_QOS_MAX_DEFAULT_VALUE ? "released, request" : "capped at",
+			 khz == FREQ_QOS_MAX_DEFAULT_VALUE ? 0 : khz, hp, lim,
+			 policy && khz != FREQ_QOS_MAX_DEFAULT_VALUE &&
+			 khz >= policy->cpuinfo.max_freq ? " (at or above cpuinfo max: no effect)" : "",
+			 ret);
 	if (policy)
 		cpufreq_cpu_put(policy);
 	mutex_unlock(&s->hp_lock);
@@ -293,12 +396,17 @@ static void acpm_tmu_hp_attach(struct acpm_tmu_sensor *s, struct cpufreq_policy 
 		mutex_unlock(&s->hp_lock);
 		return;
 	}
-	s->hp_capped = false;
+	s->cap_tag = 0;
 	ret = freq_qos_add_request(&policy->constraints, &s->hp_req, FREQ_QOS_MAX,
 				   FREQ_QOS_MAX_DEFAULT_VALUE);
 	mutex_unlock(&s->hp_lock);
-	dev_info(s->dev, "%s: hotplug-equivalent cap armed on policy%u: cap at %u kHz from %d mC, release below %d mC (ret=%d)\n",
-		 s->name, policy->cpu, policy->cpuinfo.min_freq, s->hp_out, s->hp_in, ret);
+	if (ret < 0)
+		dev_err(s->dev, "%s: cluster cap request on policy%u failed: %d\n",
+			s->name, policy->cpu, ret);
+	else
+		dev_info(s->dev, "%s: cluster cap armed on policy%u: hotplug-equivalent cap at %u kHz from %d mC, release below %d mC (0: off); limited-frequency %u kHz on ACPM status 2 (0: off) (ret=%d)\n",
+			 s->name, policy->cpu, policy->cpuinfo.min_freq, s->hp_out,
+			 s->hp_in, s->lim_khz, ret);
 	acpm_tmu_hp_sync(s);
 }
 
@@ -315,7 +423,7 @@ static int acpm_tmu_hp_notify(struct notifier_block *nb, unsigned long event, vo
 		mutex_lock(&s->hp_lock);
 		if (freq_qos_request_active(&s->hp_req))
 			freq_qos_remove_request(&s->hp_req);
-		s->hp_capped = false;
+		s->cap_tag = 0;
 		mutex_unlock(&s->hp_lock);
 	}
 	return NOTIFY_OK;
@@ -325,26 +433,45 @@ static void acpm_tmu_hp_init(struct acpm_tmu_sensor *s)
 {
 	struct device_node *np = s->dev->of_node;
 	struct cpufreq_policy *policy;
-	u32 t[2];
+	u32 t[2] = { 0, 0 }, lim = 0;
+	bool has_hp, has_lim;
 	int ret;
 
-	if (of_property_read_u32_array(np, "samsung,hotplug-temps", t, 2))
+	has_hp = !of_property_read_u32_array(np, "samsung,hotplug-temps", t, 2);
+	has_lim = !of_property_read_u32(np, "samsung,limited-freq", &lim);
+	if (!has_hp && !has_lim)
 		return;
-	if (s->cooling_cpu < 0 || !t[0] || t[1] >= t[0] || t[0] > 125000) {
-		dev_err(s->dev, "%s: samsung,hotplug-temps <%u %u> needs out > in and samsung,cooling-cpu; ignored\n",
-			s->name, t[0], t[1]);
+	if (s->cooling_cpu < 0) {
+		dev_err(s->dev, "%s: samsung,hotplug-temps/limited-freq need samsung,cooling-cpu; ignored\n",
+			s->name);
 		return;
 	}
+	if (has_hp && (!t[0] || t[1] >= t[0] || t[0] > 125000)) {
+		dev_err(s->dev, "%s: samsung,hotplug-temps <%u %u> needs out > in and out <= 125000; ignored\n",
+			s->name, t[0], t[1]);
+		has_hp = false;
+	}
+	if (has_lim && !lim) {
+		dev_err(s->dev, "%s: samsung,limited-freq 0 ignored\n", s->name);
+		has_lim = false;
+	}
+	if (!has_hp && !has_lim)
+		return;
+	if (has_hp) {
+		s->hp_out = t[0];
+		s->hp_in = t[1];
+	}
+	if (has_lim)
+		s->lim_khz = lim;
 	mutex_init(&s->hp_lock);
 	INIT_WORK(&s->hp_work, acpm_tmu_hp_work);
 	s->hp_nb.notifier_call = acpm_tmu_hp_notify;
 	ret = cpufreq_register_notifier(&s->hp_nb, CPUFREQ_POLICY_NOTIFIER);
 	if (ret) {
-		dev_err(s->dev, "%s: hotplug-equivalent cap unavailable: %d\n", s->name, ret);
+		dev_err(s->dev, "%s: cluster cap unavailable: %d\n", s->name, ret);
 		return;
 	}
-	s->hp_in = t[1];
-	WRITE_ONCE(s->hp_out, t[0]);	/* get_temp may run from here on */
+	smp_store_release(&s->cap_on, true);	/* get_temp may use it from here on */
 	policy = cpufreq_cpu_get(s->cooling_cpu);
 	if (policy) {
 		acpm_tmu_hp_attach(s, policy);
@@ -483,6 +610,27 @@ static void acpm_tmu_report_trips(struct acpm_tmu_sensor *s, struct cpufreq_poli
 	mutex_unlock(&tz->lock);
 }
 
+/* The DT copies of the ECT PIDTM hotplug and limited-frequency values. */
+static void acpm_tmu_ect_crosscheck(struct acpm_tmu_sensor *s, struct ect_pidtm_block *b)
+{
+	int lf = acpm_tmu_ect_param(b, "limited_frequency");
+	int out = acpm_tmu_ect_param(b, "hotplug_out_threshold");
+	int in = acpm_tmu_ect_param(b, "hotplug_in_threshold");
+
+	if (lf > 0 && !s->lim_khz)
+		dev_warn(s->dev, "%s: ECT limited_frequency %d kHz not applied (no samsung,limited-freq)\n",
+			 s->name, lf);
+	else if (lf > 0 && (u32)lf != s->lim_khz)
+		dev_warn(s->dev, "%s: DT samsung,limited-freq %u kHz != ECT limited_frequency %d kHz\n",
+			 s->name, s->lim_khz, lf);
+	if (out > 0 && in > 0 && !s->hp_out)
+		dev_warn(s->dev, "%s: ECT hotplug out/in %d/%d C not applied (no samsung,hotplug-temps)\n",
+			 s->name, out, in);
+	else if (out > 0 && in > 0 && (out * 1000 != s->hp_out || in * 1000 != s->hp_in))
+		dev_warn(s->dev, "%s: DT samsung,hotplug-temps %d/%d mC != ECT %d/%d C\n",
+			 s->name, s->hp_out, s->hp_in, out, in);
+}
+
 /* 4.9 exynos_tmu.c: PID constants from the ECT PIDTM block (<< FRAC_BITS). */
 static void acpm_tmu_power_allocator(struct acpm_tmu_sensor *s)
 {
@@ -510,6 +658,7 @@ static void acpm_tmu_power_allocator(struct acpm_tmu_sensor *s)
 		 acpm_tmu_ect_param(b, "hotplug_out_threshold"),
 		 acpm_tmu_ect_param(b, "hotplug_in_threshold"),
 		 acpm_tmu_ect_param(b, "limited_frequency"));
+	acpm_tmu_ect_crosscheck(s, b);
 	if (k_po < 0 || k_pu < 0 || k_i < 0 || cutoff < 0 || p_control <= 0 ||
 	    k_po > 10000 || k_pu > 10000 || k_i > 10000) {
 		dev_err(s->dev, "%s: ECT PID constants incomplete: governor unchanged\n", s->name);
@@ -585,11 +734,8 @@ static void acpm_tmu_parity_init(struct acpm_tmu_sensor *s)
 		of_node_put(cpu_np);
 	}
 	of_property_read_string(np, "samsung,ect-thermal", &s->ect_thermal);
+	/* without samsung,cooling-cpu only the frequency report is missing */
 	of_property_read_string(np, "samsung,ect-pidtm", &s->ect_pidtm);
-	if (s->ect_pidtm && s->cooling_cpu < 0) {
-		dev_err(s->dev, "%s: samsung,ect-pidtm needs samsung,cooling-cpu; ignored\n", s->name);
-		s->ect_pidtm = NULL;
-	}
 	acpm_tmu_hp_init(s);
 	if (!s->ect_thermal && !s->ect_pidtm)
 		return;
@@ -634,7 +780,7 @@ static void acpm_tmu_selftest(struct work_struct *work)
 			int mc = 0, zone_mc = 0, zone_ret = -ENODEV, ret;
 			u32 raw[4];
 
-			ret = acpm_tmu_read(sensors[i], &mc, raw);
+			ret = acpm_tmu_read(sensors[i], &mc, NULL, raw);
 			if (sensors[i]->tzd)
 				zone_ret = thermal_zone_get_temp(sensors[i]->tzd, &zone_mc);
 			pr_info("acpm-tmu selftest: round %d %s tzid=%u ret=%d temp=%d mC stat=%u resp_type=%#x resp_ret=%d resp_tzid=%u raw=%08x %08x %08x %08x zone_ret=%d zone=%d mC\n",
@@ -649,6 +795,169 @@ static void acpm_tmu_selftest(struct work_struct *work)
 	}
 	pr_info("acpm-tmu selftest: done sensors=%u\n", count);
 }
+
+struct acpm_tmu_hw2_cdev {
+	const char *name;
+	unsigned int found;
+	int id;
+	unsigned long max_state;
+};
+
+static int acpm_tmu_hw2_cdev_cb(struct thermal_cooling_device *cdev, void *data)
+{
+	struct acpm_tmu_hw2_cdev *c = data;
+
+	if (strncmp(cdev->type, c->name, THERMAL_NAME_LENGTH))
+		return 0;
+	c->found++;
+	c->id = cdev->id;
+	c->max_state = cdev->max_state;
+	return 0;
+}
+
+static void acpm_tmu_hw2_fail(int *err, char *stage, size_t size, int ret,
+			      const char *kind, const char *name)
+{
+	if (*err)
+		return;
+	*err = ret;
+	snprintf(stage, size, "%s:%s", kind, name);
+}
+
+/* "hw2 selftest: thermal": the names the vendor thermal HAL links at boot */
+static void acpm_tmu_hw2_selftest(struct work_struct *work)
+{
+	struct device_node *np = NULL;
+	unsigned int tmu = 0, tmu_reg = 0, zones = 0, cdevs = 0, i;
+	char buf[640], stage[48] = "";
+	size_t len = 0;
+	int nz, nc, err = 0;
+
+	mutex_lock(&acpm_tmu_state_lock);
+	if (acpm_tmu.dev)
+		np = of_node_get(acpm_tmu.dev->of_node);
+	for (i = 0; i < acpm_tmu.num_sensors; i++) {
+		tmu++;
+		if (acpm_tmu.sensors[i]->tzd)
+			tmu_reg++;
+	}
+	mutex_unlock(&acpm_tmu_state_lock);
+	if (!np)
+		return;
+
+	buf[0] = '\0';
+	if (!READ_ONCE(acpm_tmu.ready))
+		acpm_tmu_hw2_fail(&err, stage, sizeof(stage),
+				  acpm_tmu.init_ret ? acpm_tmu.init_ret : -ENODEV, "acpm", "init");
+	if (!tmu || tmu_reg != tmu)
+		acpm_tmu_hw2_fail(&err, stage, sizeof(stage), -ENODEV, "tmu", "zones");
+
+	nz = of_property_count_strings(np, "samsung,hw2-selftest-zones");
+	for (i = 0; nz > 0 && i < nz && i < ACPM_TMU_HW2_MAX_NAMES; i++) {
+		struct thermal_zone_device *tz;
+		const char *name;
+		int t = 0, ret;
+
+		if (of_property_read_string_index(np, "samsung,hw2-selftest-zones", i, &name))
+			continue;
+		tz = thermal_zone_get_zone_by_name(name);
+		if (IS_ERR(tz)) {
+			ret = PTR_ERR(tz);
+			len += scnprintf(buf + len, sizeof(buf) - len, " %s=%s", name,
+					 ret == -EEXIST ? "dup" : "missing");
+			acpm_tmu_hw2_fail(&err, stage, sizeof(stage), ret, "zone", name);
+			continue;
+		}
+		ret = thermal_zone_get_temp(tz, &t);
+		if (ret) {
+			len += scnprintf(buf + len, sizeof(buf) - len, " %s=err%d", name, ret);
+			acpm_tmu_hw2_fail(&err, stage, sizeof(stage), ret, "temp", name);
+			continue;
+		}
+		len += scnprintf(buf + len, sizeof(buf) - len, " %s=%d", name, t);
+		if (t < ACPM_TMU_HW2_MIN_MC || t > ACPM_TMU_HW2_MAX_MC) {
+			acpm_tmu_hw2_fail(&err, stage, sizeof(stage), -ERANGE, "range", name);
+			continue;
+		}
+		zones++;
+	}
+
+	nc = of_property_count_strings(np, "samsung,hw2-selftest-cdevs");
+	for (i = 0; nc > 0 && i < nc && i < ACPM_TMU_HW2_MAX_NAMES; i++) {
+		struct acpm_tmu_hw2_cdev c = { };
+
+		if (of_property_read_string_index(np, "samsung,hw2-selftest-cdevs", i, &c.name))
+			continue;
+		for_each_thermal_cooling_device(acpm_tmu_hw2_cdev_cb, &c);
+		if (c.found != 1) {
+			len += scnprintf(buf + len, sizeof(buf) - len, " %s=%s", c.name,
+					 c.found ? "dup" : "missing");
+			acpm_tmu_hw2_fail(&err, stage, sizeof(stage),
+					  c.found ? -EEXIST : -ENODEV, "cdev", c.name);
+			continue;
+		}
+		len += scnprintf(buf + len, sizeof(buf) - len, " %s=cdev%d/max%lu",
+				 c.name, c.id, c.max_state);
+		cdevs++;
+	}
+	of_node_put(np);
+
+	if (err)
+		pr_err("hw2 selftest: thermal FAIL stage=%s err=%d tmu=%u/%u zones=%u/%d cdevs=%u/%d suspend-ipc=%u:%s\n",
+		       stage, err, tmu_reg, tmu, zones, max(nz, 0), cdevs, max(nc, 0),
+		       acpm_tmu.suspend_ipc, buf);
+	else
+		pr_info("hw2 selftest: thermal PASS tmu=%u/%u zones=%u/%d cdevs=%u/%d suspend-ipc=%u:%s\n",
+			tmu_reg, tmu, zones, max(nz, 0), cdevs, max(nc, 0),
+			acpm_tmu.suspend_ipc, buf);
+}
+
+/* 4.9 exynos_tmu_suspend(): AP_SUSPEND once every zone has suspended. */
+static int acpm_tmu_core_suspend(struct device *dev)
+{
+	u32 msg[4] = { 0, TMU_W1_REQ_FLAG(TMU_IPC_AP_SUSPEND, 0), 0, 0 };
+	int ret;
+
+	if (!acpm_tmu.suspend_ipc || !READ_ONCE(acpm_tmu.ready))
+		return 0;
+	/* refuse READ_TEMP from now on; IPC is serialized by acpm_tmu_xfer() */
+	WRITE_ONCE(acpm_tmu.ipc_suspended, true);
+	ret = acpm_tmu_xfer(msg);
+	if (!ret && TMU_W1_TYPE(msg[1]) != TMU_IPC_AP_SUSPEND)
+		ret = -EPROTO;
+	/* 4.9 ignored the result and suspended anyway; so does this. */
+	if (ret)
+		dev_err(dev, "TMU_IPC_AP_SUSPEND (flag 0) failed: %d reply=%08x %08x %08x %08x\n",
+			ret, msg[0], msg[1], msg[2], msg[3]);
+	else if (crownlte_loglimit(&acpm_tmu_pm_ll))
+		dev_info(dev, "TMU_IPC_AP_SUSPEND (flag 0: no CP network) reply=%08x %08x %08x %08x\n",
+			 msg[0], msg[1], msg[2], msg[3]);
+	return 0;
+}
+
+/* 4.9 exynos_tmu_resume(): AP_RESUME before the zones resume. */
+static int acpm_tmu_core_resume(struct device *dev)
+{
+	u32 msg[4] = { 0, TMU_W1_REQ(TMU_IPC_AP_RESUME, 0), 0, 0 };
+	int ret;
+
+	if (!READ_ONCE(acpm_tmu.ipc_suspended))
+		return 0;
+	ret = acpm_tmu_xfer(msg);
+	if (!ret && TMU_W1_TYPE(msg[1]) != TMU_IPC_AP_RESUME)
+		ret = -EPROTO;
+	/* reads resume even without an ack: a stale plugin state is logged */
+	WRITE_ONCE(acpm_tmu.ipc_suspended, false);
+	if (ret)
+		dev_err(dev, "TMU_IPC_AP_RESUME failed: %d reply=%08x %08x %08x %08x\n",
+			ret, msg[0], msg[1], msg[2], msg[3]);
+	else if (crownlte_loglimit(&acpm_tmu_pm_ll))
+		dev_info(dev, "TMU_IPC_AP_RESUME: acpm irq %u cold cnt %u stat %u\n",
+			 TMU_W2_RSVD2(msg[2]), TMU_W2_RSVD(msg[2]), TMU_W2_STAT(msg[2]));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(acpm_tmu_core_pm, acpm_tmu_core_suspend, acpm_tmu_core_resume);
 
 static int acpm_tmu_core_probe(struct platform_device *pdev)
 {
@@ -708,10 +1017,23 @@ static int acpm_tmu_core_probe(struct platform_device *pdev)
 			 acpm_tmu.channel, ret, msg[0], msg[1], msg[2], msg[3], acpm_tmu.caps);
 	}
 
+	acpm_tmu.suspend_ipc = of_property_read_bool(np, "samsung,suspend-ipc");
 	mutex_lock(&acpm_tmu_state_lock);
 	acpm_tmu.dev = dev;
 	WRITE_ONCE(acpm_tmu.ready, acpm_tmu.init_sent && !acpm_tmu.init_ret);
 	mutex_unlock(&acpm_tmu_state_lock);
+	dev_info(dev, "suspend IPC (AP_SUSPEND/AP_RESUME) %s\n",
+		 acpm_tmu.suspend_ipc ? "on (samsung,suspend-ipc)" : "off");
+
+	if (of_property_present(np, "samsung,hw2-selftest-zones") ||
+	    of_property_present(np, "samsung,hw2-selftest-cdevs")) {
+		unsigned long now = jiffies - INITIAL_JIFFIES;
+		unsigned long at = msecs_to_jiffies(ACPM_TMU_HW2_SELFTEST_MS);
+
+		INIT_DELAYED_WORK(&acpm_tmu.hw2_selftest, acpm_tmu_hw2_selftest);
+		queue_delayed_work(system_long_wq, &acpm_tmu.hw2_selftest,
+				   at > now ? at - now : 0);
+	}
 
 	if (of_property_read_bool(np, "samsung,tmu-selftest")) {
 		unsigned long now = jiffies - INITIAL_JIFFIES;
@@ -834,6 +1156,45 @@ static void acpm_tmu_register_stub_cdev(struct device *dev, struct device_node *
 			 type, cdev->id);
 }
 
+/*
+ * 4.9 re-initialised the TMU here (trim, thresholds, CORE_EN, THERM_TRIP_EN).
+ * This driver writes no TMU register: it only checks whether the block kept
+ * the bootloader's state across sleep.
+ */
+static int acpm_tmu_sensor_resume(struct device *dev)
+{
+	struct acpm_tmu_sensor *s = dev_get_drvdata(dev);
+	bool core_en, trip_en;
+	u32 control;
+
+	if (!s || !s->base)
+		return 0;
+	control = readl(s->base + TMU_REG_CONTROL);
+	if (control == s->control)
+		return 0;
+	/* other CONTROL bits may be the plugin's business: note them quietly */
+	if (!((control ^ s->control) & (TMU_CORE_EN | TMU_THERM_TRIP_EN))) {
+		if (crownlte_loglimit(&acpm_tmu_pm_ll))
+			dev_info(dev, "%s: TMU CONTROL %#010x -> %#010x across sleep (CORE_EN/THERM_TRIP_EN unchanged)\n",
+				 s->name, s->control, control);
+		s->control = control;
+		return 0;
+	}
+	core_en = control & TMU_CORE_EN;
+	trip_en = control & TMU_THERM_TRIP_EN;
+	dev_crit(dev, "%s: TMU CONTROL %#010x -> %#010x across sleep: CORE_EN %u->%u THERM_TRIP_EN %u->%u%s%s\n",
+		 s->name, s->control, control, s->core_en, core_en, s->trip_en, trip_en,
+		 s->trip_en && !trip_en ? "; hardware thermal trip LOST (software critical trips remain)" : "",
+		 s->tzd && s->core_en && !core_en ?
+		 "; temperatures stale: zone reports errors and goes critical" : "");
+	s->control = control;
+	s->trip_en = trip_en;
+	WRITE_ONCE(s->core_en, core_en);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(acpm_tmu_sensor_pm, NULL, acpm_tmu_sensor_resume);
+
 static int acpm_tmu_sensor_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -855,6 +1216,7 @@ static int acpm_tmu_sensor_probe(struct platform_device *pdev)
 	if (!s)
 		return -ENOMEM;
 	s->dev = dev;
+	s->cooling_cpu = -1;
 	if (of_property_read_u32(np, "id", &s->id) || s->id > 0xff)
 		return dev_err_probe(dev, -EINVAL, "missing or invalid id\n");
 	if (of_property_read_u32(np, "sensors", &s->sensors) || !s->sensors ||
@@ -871,7 +1233,12 @@ static int acpm_tmu_sensor_probe(struct platform_device *pdev)
 	if (!base)
 		return -ENOMEM;
 	acpm_tmu_report_hw_trip(s, base);
-	devm_iounmap(dev, base);
+	s->base = base;		/* kept for the read-only resume check */
+
+	/* suspend after, resume before the core (4.9: AP_SUSPEND after all zones) */
+	if (!device_link_add(dev, acpm_tmu.dev, DL_FLAG_STATELESS))
+		dev_warn(dev, "%s: no device link to the ACPM TMU core (PM order by probe order only)\n",
+			 s->name);
 
 	if (ready && s->core_en) {
 		s->tzd = devm_thermal_of_zone_register(dev, 0, s, &acpm_tmu_ops);
@@ -887,6 +1254,7 @@ static int acpm_tmu_sensor_probe(struct platform_device *pdev)
 	}
 
 	acpm_tmu_register_stub_cdev(dev, np);
+	platform_set_drvdata(pdev, s);
 
 	mutex_lock(&acpm_tmu_state_lock);
 	if (acpm_tmu.num_sensors < ACPM_TMU_MAX_SENSORS)
@@ -910,6 +1278,7 @@ static struct platform_driver acpm_tmu_core_driver = {
 	.driver = {
 		.name = "exynos9810-acpm-tmu",
 		.of_match_table = acpm_tmu_core_match,
+		.pm = pm_sleep_ptr(&acpm_tmu_core_pm),
 		.suppress_bind_attrs = true,
 	},
 };
@@ -919,6 +1288,7 @@ static struct platform_driver acpm_tmu_sensor_driver = {
 	.driver = {
 		.name = "exynos9810-tmu",
 		.of_match_table = acpm_tmu_sensor_match,
+		.pm = pm_sleep_ptr(&acpm_tmu_sensor_pm),
 		.suppress_bind_attrs = true,
 	},
 };
