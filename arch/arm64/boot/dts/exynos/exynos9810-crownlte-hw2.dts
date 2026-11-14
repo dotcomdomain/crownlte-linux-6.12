@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Hardware stage hw2, daily-driver shaped (branch crownlte-hw-2).
+ * = the hw1 daily DTB (exynos9810-crownlte-hw1.dts) + hw2-thermal +
+ * hw2-display (the same fragments as the trial DTB; their self-test lines
+ * are one-time reports). Not hardware-tested.
+ */
+#include "exynos9810-crownlte-hw1.dts"
+#include "exynos9810-crownlte-hw2-touch.dtsi"
+#include "exynos9810-crownlte-hw2-thermal.dtsi"
+#include "exynos9810-crownlte-hw2-display.dtsi"
+
+&{/} {
+	model = "Samsung Note9 hw2 daily (hw1 + touch cmd/pen hook, thermal parity, mDNIe, C2 off)";
+};

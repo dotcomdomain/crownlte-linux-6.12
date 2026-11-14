@@ -69,6 +69,7 @@
 #include <soc/samsung/exynos9810-sleep.h>
 #include <soc/samsung/exynos9810-display-model.h>
 
+#include <video/mipi_display.h>
 #include "dpu9810.h"
 
 #define DPU_SHADOW_PRE_US	50000
@@ -2309,6 +2310,9 @@ static int dpu_fb_blank(int mode, struct fb_info *info)
 	}
 	/* panel power is not ours yet: blanking is accepted and ignored */
 	dev_info(d->dev, "blank %d ignored (adopt mode, no panel driver)\n", mode);
+	/* the mDNIe part of 4.9's unblank (light notification off, resend) */
+	if (mode == FB_BLANK_UNBLANK)
+		dpu_panel_mdnie_event(d, DPU_MDNIE_EV_UNBLANK);
 	return 0;
 }
 
@@ -3630,7 +3634,7 @@ static int dpu_adopt(struct dpu_dev *d)
  * in flight on the DSI link. Returns 0 with hw_lock held (no window update
  * can start); dpu_cmd_window_end() restores the trigger bits.
  */
-int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
+static int __dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
 {
 	u32 fc0, fc1 = 0, gc;
 	int i, ret;
@@ -3683,6 +3687,132 @@ int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
 err:
 	mutex_unlock(&d->hw_lock);
 	return ret;
+}
+
+/*
+ * Window held. Send the level-key off packet (FC, F0, 9F order: the reverse
+ * of the 4.9 key-on order) for every key in *@mask, up to 3 times each. A
+ * bit is cleared only when its packet went out without a DSIM error (the
+ * DDI has no readable key state: the confirmation is the DSI transfer).
+ * -EIO while any key stays possibly on.
+ */
+int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask)
+{
+	/* index = DPU_KEYn bit; 4.9 CROWN_A3_S0_KEY{1,2,3}_DISABLE */
+	static const u8 off[3][3] = {
+		DPU_KEY1_OFF_PKT, DPU_KEY2_OFF_PKT, DPU_KEY3_OFF_PKT,
+	};
+	int i, t;
+
+	for (i = 2; i >= 0; i--) {
+		if (!(*mask & BIT(i)))
+			continue;
+		for (t = 0; t < 3; t++) {
+			if (!dpu_dsim_tx(d, MIPI_DSI_DCS_LONG_WRITE, off[i], 3)) {
+				*mask &= ~BIT(i);
+				break;
+			}
+			usleep_range(1000, 1500);
+		}
+	}
+	return *mask ? -EIO : 0;
+}
+
+#define DPU_KEYREC_MAX		3		/* key recoveries per window */
+#define DPU_KEYREC_WINDOW_MS	(10 * 60 * 1000)
+#define DPU_KEYREC_BACKOFF_MS	5000		/* doubled up to DPU_KEYREC_BACKOFF_MAX */
+#define DPU_KEYREC_BACKOFF_MAX	(5 * 60 * 1000)
+
+/*
+ * panel_lock held. Queue a key recovery (Sol hw2 R3-S1): the panel
+ * recovery work as a reset-pulse run for outstanding level keys, outside
+ * the boot-once rule and the ELVDD gate; at most DPU_KEYREC_MAX per
+ * DPU_KEYREC_WINDOW_MS with a doubling backoff, never permanently off.
+ * Returns true while one is queued or running.
+ */
+bool dpu_panel_keys_recover(struct dpu_dev *d)
+{
+	unsigned long now = jiffies;
+
+	lockdep_assert_held(&d->panel_lock);
+	if (!d->pr_armed || READ_ONCE(d->stopping))
+		return false;
+	if (d->pr_cause_keys)
+		return true;
+	if (!d->keyrec_window ||
+	    time_after(now, d->keyrec_window + msecs_to_jiffies(DPU_KEYREC_WINDOW_MS))) {
+		d->keyrec_window = now;
+		d->keyrec_count = 0;
+	}
+	if (d->keyrec_count >= DPU_KEYREC_MAX ||
+	    (d->keyrec_backoff_ms && time_before(now, d->keyrec_next)))
+		return false;
+	d->keyrec_count++;
+	d->keyrec_backoff_ms = d->keyrec_backoff_ms ?
+			       min(d->keyrec_backoff_ms * 2, (u32)DPU_KEYREC_BACKOFF_MAX) :
+			       DPU_KEYREC_BACKOFF_MS;
+	d->keyrec_next = now + msecs_to_jiffies(d->keyrec_backoff_ms);
+	d->pr_cause_keys = true;
+	pr_err(DPU_PB_PFX "level key(s) %#x possibly on: key recovery %u/%u queued (next earliest in %u ms)\n",
+	       d->panel_keys_left, d->keyrec_count, DPU_KEYREC_MAX, d->keyrec_backoff_ms);
+	mod_delayed_work(system_long_wq, &d->pr_work, 0);
+	return true;
+}
+
+/*
+ * Every panel command path (brightness, status, ALPM, recovery, mDNIe)
+ * enters here with panel_lock held. Level keys an earlier sequence could not
+ * confirm off are turned off first; if one stays possibly on, the window is
+ * refused (-EIO) except for the panel recovery (@allow_keys_on), whose reset
+ * pulse is the way out (Sol hw2 R2-S4).
+ */
+int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on)
+{
+	int ret;
+
+	lockdep_assert_held(&d->panel_lock);
+	ret = __dpu_cmd_window_begin(d, trig);
+	if (ret || !d->panel_keys_left)
+		return ret;
+	if (!dpu_panel_keys_off(d, &d->panel_keys_left)) {
+		pr_info(DPU_PB_PFX "outstanding level keys turned off\n");
+		return 0;
+	}
+	if (allow_keys_on) {
+		pr_err(DPU_PB_PFX "level key(s) %#x possibly still on: recovery proceeds\n",
+		       d->panel_keys_left);
+		return 0;
+	}
+	if (d->panel_keys_degraded) {
+		/* degraded: commands proceed; recoveries keep being tried (rate-limited) */
+		dpu_panel_keys_recover(d);
+		/*
+		 * This tree has no brightness control (the backlight device is
+		 * read-only, panel_ro.c) and no panel power-off on screen off
+		 * (FB_BLANK is accepted and ignored): degraded mode does not
+		 * make either work, it only keeps the existing paths running.
+		 */
+		pr_warn_ratelimited(DPU_PB_PFX "display degraded: level key(s) %#x possibly on, command proceeds (no brightness control / screen-off power-off in this tree)\n",
+				    d->panel_keys_left);
+		return 0;
+	}
+	if (dpu_panel_keys_recover(d)) {
+		/* refused only while a key recovery is queued or running */
+		pr_err_ratelimited(DPU_PB_PFX "level key(s) %#x possibly still on: command refused until the key recovery ran\n",
+				   d->panel_keys_left);
+		dpu_cmd_window_end(d, *trig);
+		return -EIO;
+	}
+	/* no recovery possible now (not configured / rate limit): never block */
+	d->panel_keys_degraded = true;
+	pr_crit(DPU_PB_PFX "level key(s) %#x possibly on and no key recovery possible now: display degraded, commands proceed\n",
+		d->panel_keys_left);
+	return 0;
+}
+
+int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
+{
+	return dpu_cmd_window_begin_keys(d, trig, false);
 }
 
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig)
@@ -4376,12 +4506,17 @@ static int dpu_probe(struct platform_device *pdev)
 				d->pr_at_ms, d->pr_level,
 				d->pr_level == 1 ? "DCS sleep cycle" : "reset pulse + DCS cycle",
 				d->pr_only_elvdd ? ", only on an ELVDD error" : "");
+			d->pr_armed = true;	/* key recoveries possible; mDNIe waits for the boot run */
 			queue_delayed_work(system_long_wq, &d->pr_work,
 					   msecs_to_jiffies(d->pr_at_ms > now ?
 							    d->pr_at_ms - now : 0));
 		} else if (ret != -ENODEV) {
 			dev_warn(dev, "panel-recovery disabled: %d\n", ret);
 		}
+		/* opt-in: 4.9 mDNIe + lcd/mdnie sysfs (panel_mdnie.c), needs the dsim window */
+		ret = dpu_panel_mdnie_init(d);
+		if (ret && ret != -ENODEV)
+			dev_warn(dev, "panel-mdnie disabled: %d\n", ret);
 	} else if (ret != -ENODEV) {
 		dev_warn(dev, "panel-bright disabled: %d\n", ret);
 	}
@@ -4429,6 +4564,7 @@ static void dpu_stop(struct dpu_dev *d)
 	cancel_delayed_work_sync(&d->pb_alpm_work);	/* exit + brightness even when stopping */
 	/* not started: cancelled; started: runs to its display on, then returns */
 	cancel_delayed_work_sync(&d->pr_work);
+	dpu_panel_mdnie_stop(d);	/* waits for a running apply */
 	cancel_delayed_work_sync(&d->st_work);
 	cancel_delayed_work_sync(&d->fb_snap_work);
 	if (d->mx_thread) {

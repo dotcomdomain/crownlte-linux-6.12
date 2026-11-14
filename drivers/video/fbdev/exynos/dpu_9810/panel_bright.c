@@ -218,8 +218,8 @@ int pb_read(struct dpu_dev *d, u8 reg, u8 ofs, u8 *buf, size_t len)
 	return dpu_dsim_dcs_read(d, reg, buf, len);
 }
 
-const u8 pb_key2_on[3] = { 0xF0, 0x5A, 0x5A };
-const u8 pb_key2_off[3] = { 0xF0, 0xA5, 0xA5 };
+const u8 pb_key2_on[3] = DPU_KEY2_ON_PKT;	/* dpu9810.h, 4.9 table */
+const u8 pb_key2_off[3] = DPU_KEY2_OFF_PKT;
 
 /* crown_a3_s0_dimming_irc_table[73] scaled to 700 nit = rows 85 and 86 */
 static const u8 pb_irc_value[] = { 0xB8, 0x25, 0x69, 0xD6, 0x62, 0x06, 0x57, 0x53, 0x89,
@@ -849,7 +849,11 @@ out:
 	return ret;
 }
 
-static void pb_bright_once(struct dpu_dev *d)
+/*
+ * panel_lock held. The 4.9 brightness sequence (pb_target, 44700 here) in
+ * one command window: the boot run and dpu_panel_reapply_state() share it.
+ */
+static int pb_bright_send(struct dpu_dev *d, const char *why)
 {
 	u64 ms = ktime_to_ms(ktime_get_boottime());
 	struct pb_status sb, sa;
@@ -857,19 +861,16 @@ static void pb_bright_once(struct dpu_dev *d)
 	ktime_t t0;
 	int ret;
 
-	if (d->pb_done || READ_ONCE(d->stopping))
-		return;
-	d->pb_done = true;		/* once, whatever the outcome */
 	pb_status_init(&sb);
 	pb_status_init(&sa);
-	pr_info(DPU_PB_PFX "start at %llu.%03llu s: target %u, DECON FRAME_COUNT=%u TE=%d\n",
-		ms / 1000, ms % 1000, d->pb_target, dpu_hw_frame_count(d),
+	pr_info(DPU_PB_PFX "%s at %llu.%03llu s: target %u, DECON FRAME_COUNT=%u TE=%d\n",
+		why, ms / 1000, ms % 1000, d->pb_target, dpu_hw_frame_count(d),
 		atomic_read(&d->te_count));
 
 	ret = dpu_cmd_window_begin(d, &trig);
 	if (ret) {
-		pr_err(DPU_PB_PFX "RESULT FAIL: no command window (%d), nothing sent\n", ret);
-		return;
+		pr_err(DPU_PB_PFX "%s RESULT FAIL: no command window (%d), nothing sent\n", why, ret);
+		return ret;
 	}
 	t0 = ktime_get();
 	ret = dpu_dsim_check(d);
@@ -886,10 +887,37 @@ static void pb_bright_once(struct dpu_dev *d)
 	if (!ret)
 		pb_publish(d->pb_level);
 	/* one console line: everything else is KERN_DEBUG (see pb_dbg) */
-	pr_info(DPU_PB_PFX "RESULT %s: %d, brightness %u, read-back %s, %u tx / %u rx, %u DSIM errors, %u notes, window %u us, max tx %u us, max rx %u us, longest TE irq interval %u us\n",
-		ret ? "FAIL" : "PASS", ret, ret ? 0 : d->pb_level, d->pb_readback,
+	pr_info(DPU_PB_PFX "%s RESULT %s: %d, brightness %u, read-back %s, %u tx / %u rx, %u DSIM errors, %u notes, window %u us, max tx %u us, max rx %u us, longest TE irq interval %u us\n",
+		why, ret ? "FAIL" : "PASS", ret, ret ? 0 : d->pb_level, d->pb_readback,
 		d->dsim_ntx, d->dsim_nrx, d->dsim_nerr, d->dsim_nnote, us,
 		d->dsim_max_tx_us, d->dsim_max_rx_us, d->te_gap_max_us);
+	return ret;
+}
+
+static void pb_bright_once(struct dpu_dev *d)
+{
+	if (d->pb_done || READ_ONCE(d->stopping))
+		return;
+	d->pb_done = true;		/* once, whatever the outcome */
+	pb_bright_send(d, "boot");
+}
+
+/*
+ * panel_lock held. THE hook that replays the panel state after a panel
+ * reset (today: the key recovery, panel_recovery.c). This tree has no
+ * brightness control (backlight read-only, panel_ro.c) and no panel
+ * power-off on screen off: the state replayed is the boot brightness
+ * sequence (pb_target), re-sent for real once the boot run has happened
+ * (whatever its outcome; before it, the boot run itself still comes).
+ * The display track (crownlte-sleep-2) extends this function with the
+ * user brightness and the panel power state.
+ */
+int dpu_panel_reapply_state(struct dpu_dev *d)
+{
+	lockdep_assert_held(&d->panel_lock);
+	if (!d->pb_enabled || !d->pb_done || READ_ONCE(d->stopping))
+		return 0;
+	return pb_bright_send(d, "reapply");
 }
 
 /* one panel sequence at a time (panel_recovery.c spans several windows) */
@@ -936,28 +964,28 @@ struct pb_step {
 };
 
 static const struct pb_step pb_alpm_enter[] = {
-	{ 0, 3, { 0xF0, 0x5A, 0x5A }, 0, "level 2 key on" },
+	{ 0, 3, DPU_KEY2_ON_PKT, 0, "level 2 key on" },
 	{ 0, 3, { 0xB1, 0x0B, 0x74 }, 0, "LPM AOR" },
 	{ 0, 2, { 0xF7, 0x03 }, 0, "gamma update" },
-	{ 0, 3, { 0xF0, 0xA5, 0xA5 }, 16700, "level 2 key off, 1 frame" },
-	{ 0, 3, { 0xF0, 0x5A, 0x5A }, 0, "level 2 key on" },
+	{ 0, 3, DPU_KEY2_OFF_PKT, 16700, "level 2 key off, 1 frame" },
+	{ 0, 3, DPU_KEY2_ON_PKT, 0, "level 2 key on" },
 	{ 0, 7, { 0xBB, 0x07, 0x0C, 0x0B, 0x10, 0x4F, 0x04 }, 0, "LPM nit (ALPM 60 nit)" },
 	{ 0x25, 3, { 0xBB, 0x88, 0x80 }, 0, "LPM voltage" },
-	{ 0, 3, { 0xFC, 0x5A, 0x5A }, 0, "level 3 key on" },
+	{ 0, 3, DPU_KEY3_ON_PKT, 0, "level 3 key on" },
 	{ 0x2B, 2, { 0xFD, 0x03 }, 0, "AVS on" },
-	{ 0, 3, { 0xFC, 0xA5, 0xA5 }, 0, "level 3 key off" },
+	{ 0, 3, DPU_KEY3_OFF_PKT, 0, "level 3 key off" },
 	{ 0, 2, { 0x53, 0x02 }, 0, "LPM mode (ALPM 60 nit)" },
 	{ 0, 6, { 0xF4, 0xEB, 0x23, 0x0B, 0x17, 0x8A }, 0, "AVC2 off" },
 	{ 0, 2, { 0xF7, 0x03 }, 0, "gamma update" },
-	{ 0, 3, { 0xF0, 0xA5, 0xA5 }, 0, "level 2 key off" },
+	{ 0, 3, DPU_KEY2_OFF_PKT, 0, "level 2 key off" },
 };
 
 static const struct pb_step pb_alpm_exit[] = {
-	{ 0, 3, { 0xF0, 0x5A, 0x5A }, 0, "level 2 key on" },
+	{ 0, 3, DPU_KEY2_ON_PKT, 0, "level 2 key on" },
 	{ 0, 2, { 0xBB, 0x03 }, 0, "LPM off nit" },
 	{ 0, 6, { 0xF4, 0xEB, 0x23, 0x0B, 0x17, 0xCA }, 0, "AVC2 on" },
 	{ 0, 2, { 0x53, 0x00 }, 0, "exit ALPM" },
-	{ 0, 3, { 0xF0, 0xA5, 0xA5 }, 0, "level 2 key off" },
+	{ 0, 3, DPU_KEY2_OFF_PKT, 0, "level 2 key off" },
 };
 
 /*
@@ -972,7 +1000,7 @@ static const struct pb_step pb_alpm_exit[] = {
 static int pb_steps(struct dpu_dev *d, const struct pb_step *st, int n, bool best_effort,
 		    int *attempted)
 {
-	static const u8 key3_off[] = { 0xFC, 0xA5, 0xA5 };
+	static const u8 key3_off[] = DPU_KEY3_OFF_PKT;
 	int i, r, ret = 0;
 
 	for (i = 0; i < n; i++) {
@@ -1104,6 +1132,8 @@ static void pb_alpm_cycle(struct dpu_dev *d)
 	pr_info(DPU_PB_PFX "alpm cycle RESULT %s: enter %d, exit %d, brightness %d, read-back %s\n",
 		!ret && !ret_exit && !ret_bl ? "PASS" : "FAIL", ret, ret_exit, ret_bl,
 		ret_bl ? "-" : d->pb_readback);
+	/* 4.9 runs mdnie_update() after fix_green()'s display on: resend (queued) */
+	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_REFRESH);
 }
 
 void dpu_panel_alpm_work(struct work_struct *work)

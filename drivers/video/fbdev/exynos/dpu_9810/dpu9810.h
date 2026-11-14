@@ -344,8 +344,32 @@ struct dpu_dev {
 	bool pr_only_elvdd;			/* DT: only when keyed EE shows ELVDD */
 	bool pr_done;
 	bool pr_active;				/* sleep/display DCS, DSC/PPS allowed */
-	/* one panel command sequence at a time: bright, status, alpm, recovery */
+	/* one panel command sequence at a time: bright, status, alpm, recovery, mdnie */
 	struct mutex panel_lock;
+	/*
+	 * Panel level keys possibly left on by a failed key-off (DPU_KEY*),
+	 * under panel_lock (Sol hw2 R2-S4). Every command window first turns
+	 * them off; while one stays possibly on, only the panel recovery may
+	 * send commands, and its reset pulse clears them.
+	 */
+	u8 panel_keys_left;
+	/*
+	 * Sol hw2 R3-S1, all under panel_lock: a key recovery is the panel
+	 * recovery run (reset pulse) for outstanding level keys, independent
+	 * of the boot-once run and its ELVDD gate, rate-limited. While one is
+	 * queued/running, other command windows are refused; when it cannot
+	 * clear the keys (or none may run now), the display is "degraded":
+	 * commands proceed with the keys possibly on, never silently nothing.
+	 */
+	bool pr_armed;				/* recovery configured and scheduled */
+	bool pr_boot_finished;			/* the boot run has ended */
+	bool pr_cause_keys;			/* a key recovery is queued/running */
+	bool pr_keys_run;			/* the current run is one (no ELVDD gate) */
+	bool panel_keys_degraded;
+	u32 keyrec_count, keyrec_backoff_ms;
+	unsigned long keyrec_window, keyrec_next;	/* jiffies */
+	/* mDNIe + lcd/mdnie sysfs (panel_mdnie.c), opt-in via DT; NULL = off */
+	struct dpu_mdnie *md;
 };
 
 /* decon_hw.c: register layer (ported from 4.9 decon_reg.c / dpp_reg.c) */
@@ -401,6 +425,48 @@ u32 dpu_hw_dpp_rd(struct dpu_dev *d, int dpp, u32 off);
 void dpu_regs_end(struct dpu_dev *d, unsigned long flags);
 void dpu_regs_gate(struct dpu_dev *d, bool off);
 int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig);
+/* level key bits of dpu_dev.panel_keys_left */
+#define DPU_KEY1	BIT(0)	/* 9F */
+#define DPU_KEY2	BIT(1)	/* F0 */
+#define DPU_KEY3	BIT(2)	/* FC */
+
+/*
+ * S6E3HA8 level keys, the only definition (Sol hw2 R4 R1-S7). 4.9
+ * drivers/video/fbdev/exynos/panel/s6e3ha8/s6e3ha8_crown_a3_s0_panel.h:648-653:
+ *   CROWN_A3_S0_KEY1_ENABLE  = 9F A5 A5   CROWN_A3_S0_KEY1_DISABLE = 9F 5A 5A
+ *   CROWN_A3_S0_KEY2_ENABLE  = F0 5A 5A   CROWN_A3_S0_KEY2_DISABLE = F0 A5 A5
+ *   CROWN_A3_S0_KEY3_ENABLE  = FC 5A 5A   CROWN_A3_S0_KEY3_DISABLE = FC A5 A5
+ * KEY1 has the opposite polarity of KEY2/KEY3. Every keyed sequence uses
+ * the DPU_KEYn_{ON,OFF}_PKT initializers, never literal bytes.
+ */
+#define DPU_KEY1_REG		0x9F
+#define DPU_KEY2_REG		0xF0
+#define DPU_KEY3_REG		0xFC
+#define DPU_KEY1_ON_VAL		0xA5
+#define DPU_KEY1_OFF_VAL	0x5A
+#define DPU_KEY2_ON_VAL		0x5A
+#define DPU_KEY2_OFF_VAL	0xA5
+#define DPU_KEY3_ON_VAL		0x5A
+#define DPU_KEY3_OFF_VAL	0xA5
+#define DPU_KEY_PKT(reg, val)	{ (reg), (val), (val) }
+#define DPU_KEY1_ON_PKT		DPU_KEY_PKT(DPU_KEY1_REG, DPU_KEY1_ON_VAL)
+#define DPU_KEY1_OFF_PKT	DPU_KEY_PKT(DPU_KEY1_REG, DPU_KEY1_OFF_VAL)
+#define DPU_KEY2_ON_PKT		DPU_KEY_PKT(DPU_KEY2_REG, DPU_KEY2_ON_VAL)
+#define DPU_KEY2_OFF_PKT	DPU_KEY_PKT(DPU_KEY2_REG, DPU_KEY2_OFF_VAL)
+#define DPU_KEY3_ON_PKT		DPU_KEY_PKT(DPU_KEY3_REG, DPU_KEY3_ON_VAL)
+#define DPU_KEY3_OFF_PKT	DPU_KEY_PKT(DPU_KEY3_REG, DPU_KEY3_OFF_VAL)
+static_assert(DPU_KEY1_ON_VAL == 0xA5 && DPU_KEY1_OFF_VAL == 0x5A,
+	      "4.9 CROWN_A3_S0_KEY1_ENABLE 9F A5 A5 / DISABLE 9F 5A 5A");
+static_assert(DPU_KEY2_ON_VAL == 0x5A && DPU_KEY2_OFF_VAL == 0xA5,
+	      "4.9 CROWN_A3_S0_KEY2_ENABLE F0 5A 5A / DISABLE F0 A5 A5");
+static_assert(DPU_KEY3_ON_VAL == 0x5A && DPU_KEY3_OFF_VAL == 0xA5,
+	      "4.9 CROWN_A3_S0_KEY3_ENABLE FC 5A 5A / DISABLE FC A5 A5");
+static_assert(DPU_KEY1_ON_VAL != DPU_KEY1_OFF_VAL && DPU_KEY2_ON_VAL != DPU_KEY2_OFF_VAL &&
+	      DPU_KEY3_ON_VAL != DPU_KEY3_OFF_VAL, "a level key on/off pair is not distinct");
+int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on);
+int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask);
+bool dpu_panel_keys_recover(struct dpu_dev *d);
+int dpu_panel_reapply_state(struct dpu_dev *d);
 
 /* crownlte sleep-2 display power (dpu_power.c), DT samsung,display-power-control */
 int dpu_power_init(struct dpu_dev *d);
@@ -439,5 +505,21 @@ void dpu_panel_ctl_stop(struct dpu_dev *d);
 /* panel_recovery.c: one 4.9 screen off / on cycle (levels 1 and 2) */
 int dpu_panel_recovery_init(struct dpu_dev *d);
 void dpu_panel_recovery_work(struct work_struct *work);
+
+/* panel_mdnie.c: 4.9 mDNIe, class lcd "panel" and class mdnie */
+enum dpu_mdnie_event {
+	DPU_MDNIE_EV_REFRESH,		/* resend the current state */
+	DPU_MDNIE_EV_PANEL_RESET,	/* panel went through sleep in/out or reset */
+	DPU_MDNIE_EV_UNBLANK,		/* FB_BLANK_UNBLANK (4.9 fb notifier) */
+};
+#ifdef CONFIG_FB_EXYNOS9810_PANEL_MDNIE
+int dpu_panel_mdnie_init(struct dpu_dev *d);
+void dpu_panel_mdnie_stop(struct dpu_dev *d);
+void dpu_panel_mdnie_event(struct dpu_dev *d, enum dpu_mdnie_event ev);
+#else
+static inline int dpu_panel_mdnie_init(struct dpu_dev *d) { return -ENODEV; }
+static inline void dpu_panel_mdnie_stop(struct dpu_dev *d) { }
+static inline void dpu_panel_mdnie_event(struct dpu_dev *d, enum dpu_mdnie_event ev) { }
+#endif
 
 #endif /* __DPU9810_H__ */

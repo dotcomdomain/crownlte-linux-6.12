@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw2: S6E3HA8 mDNIe and the 4.9 lcd/mdnie sysfs
+ * (drivers/video/fbdev/exynos/dpu_9810/panel_mdnie.c,
+ * CONFIG_FB_EXYNOS9810_PANEL_MDNIE). Opt-in: the first mDNIe write is
+ * 10 s after boot (after the panel-recovery window at 8 s); later writes
+ * follow the LiveDisplay HAL, resume, panel recovery and the ALPM cycle.
+ * Writes: volatile panel registers DF/DE/DD (+ E2 AFC) between level-2 key
+ * on/off (F0 5A 5A / F0 A5 A5) through the DECON command window, as the 4.9
+ * normal path. No MTP/OTP/flash write (G-PANEL-NVM refused, not present).
+ * See Documentation/crownlte/hardware-2.md.
+ */
+
+&{/panel_drv@001} {
+	samsung,mdnie-at-ms = <10000>;
+};

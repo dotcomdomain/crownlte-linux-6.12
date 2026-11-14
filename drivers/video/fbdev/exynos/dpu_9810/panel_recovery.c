@@ -113,10 +113,10 @@ enum { PR_RD_EXIT_EE, PR_RD_EXIT_DSIE, PR_RD_INIT_DIAG, PR_NRD };
 #define PR_DUMP(_r, _s, _what)	{ .kind = PR_RD, .reg = _r, .slot = _s, .len = 1, .what = _what }
 
 /* s6e3ha8_crown_a3_s0_panel.h:648-657 */
-static const u8 pr_key1_on[] = { 0x9F, 0xA5, 0xA5 };
-static const u8 pr_key1_off[] = { 0x9F, 0x5A, 0x5A };
-static const u8 pr_key3_on[] = { 0xFC, 0x5A, 0x5A };
-static const u8 pr_key3_off[] = { 0xFC, 0xA5, 0xA5 };
+static const u8 pr_key1_on[] = DPU_KEY1_ON_PKT;	/* dpu9810.h, 4.9 table */
+static const u8 pr_key1_off[] = DPU_KEY1_OFF_PKT;
+static const u8 pr_key3_on[] = DPU_KEY3_ON_PKT;
+static const u8 pr_key3_off[] = DPU_KEY3_OFF_PKT;
 static const u8 pr_sleep_out[] = { MIPI_DCS_EXIT_SLEEP_MODE };
 static const u8 pr_sleep_in[] = { MIPI_DCS_ENTER_SLEEP_MODE };
 static const u8 pr_display_off[] = { MIPI_DCS_SET_DISPLAY_OFF };
@@ -646,7 +646,8 @@ static int pr_window_off_on(struct dpu_dev *d, struct pb_status *sb, struct pb_c
 		*why = "panel state / id / calibration";
 		return ret;
 	}
-	if (d->pr_only_elvdd && !pr_ee_elvdd(sb)) {
+	/* a key recovery (Sol hw2 R3-S1) needs no ELVDD error */
+	if (d->pr_only_elvdd && !d->pr_keys_run && !pr_ee_elvdd(sb)) {
 		*why = "no ELVDD error in the keyed EE";
 		return -ECANCELED;
 	}
@@ -724,9 +725,19 @@ void dpu_panel_recovery_work(struct work_struct *work)
 	ktime_t t0;
 	int ret;
 
-	if (d->pr_done || READ_ONCE(d->stopping))
+	bool keys_run;
+
+	if (READ_ONCE(d->stopping))
 		return;
-	d->pr_done = true;		/* once, whatever the outcome */
+	mutex_lock(&d->panel_lock);
+	keys_run = d->pr_cause_keys;
+	if (d->pr_done && !keys_run) {
+		mutex_unlock(&d->panel_lock);
+		return;
+	}
+	d->pr_done = true;		/* the boot run once, whatever the outcome */
+	d->pr_keys_run = keys_run;
+	mutex_unlock(&d->panel_lock);
 	for (i = 0; i < PR_NRD; i++)
 		r.rd_ret[i] = -ENODATA;
 	pb_status_init(&sb);
@@ -739,7 +750,8 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		d->pr_only_elvdd ? " (only on ELVDD error)" : "", dpu_hw_frame_count(d),
 		atomic_read(&d->te_count));
 
-	ret = dpu_cmd_window_begin(d, &trig);
+	/* the recovery is the way out of a level key left on (Sol hw2 R2-S4) */
+	ret = dpu_cmd_window_begin_keys(d, &trig, true);
 	if (ret) {
 		pr_err(DPU_PR_PFX "RESULT REFUSED: no command window (%d), nothing sent\n", ret);
 		goto out;
@@ -809,8 +821,40 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		r.ret_bl, r.reset_skip ? "SKIPPED" : r.reset > 0 ? "not run" : r.reset ? "FAILED" : "ok",
 		r.frames, r.frame_wait_ms, d->pb_readback, sa.ret ? 0 : sa.pm[0], eeb, eea, us,
 		d->dsim_ntx - ntx0, d->dsim_nerr - nerr0);
+	/*
+	 * 4.9 mdnie_enable() -> mdnie_update() after display on: the panel
+	 * went through sleep in/out (level 2: reset), so its mDNIe registers
+	 * are at their defaults. Queued: runs after panel_lock is released.
+	 */
+	/* a hardware reset pulse returns every level key to off */
+	if (!r.reset_skip && r.reset == 0 && d->panel_keys_left) {
+		pr_info(DPU_PR_PFX "reset pulse: outstanding level keys %#x cleared\n",
+			d->panel_keys_left);
+		d->panel_keys_left = 0;
+	}
+	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_PANEL_RESET);
 out:
 	pr_gpio_put(&g);
+	d->pr_boot_finished = true;
+	d->pr_keys_run = false;
+	if (keys_run) {
+		d->pr_cause_keys = false;
+		if (!d->panel_keys_left) {
+			d->panel_keys_degraded = false;
+			d->keyrec_backoff_ms = 0;
+			pr_info(DPU_PR_PFX "key recovery: no level key outstanding\n");
+		} else {
+			d->panel_keys_degraded = true;
+			pr_crit(DPU_PR_PFX "key recovery did not clear level key(s) %#x: display degraded, commands proceed, recoveries continue rate-limited\n",
+				d->panel_keys_left);
+		}
+	}
+	/*
+	 * Sol hw2 R4 R3-S1: after a key recovery the panel state is replayed
+	 * under the same panel_lock (a real re-send, no once-only gate).
+	 */
+	if (keys_run && !READ_ONCE(d->stopping))
+		dpu_panel_reapply_state(d);
 	mutex_unlock(&d->panel_lock);
 }
 

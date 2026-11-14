@@ -31,12 +31,27 @@
  * transport (acpm_mfd.c) enforces the same values, order and limit.
  *
  * Every I2C transaction goes through sec_ts_read()/sec_ts_write(), which
- * refuse any opcode outside two fixed allowlists. The only opcodes ever
- * written are the two runtime commands 4.9 sends at normal boot to start
- * reporting: SET_TOUCHFUNCTION (0x30, 2 bytes, only if the default bits are
- * missing) and SENSE_ON (0x10, no data). 4.9 re-sends both after every
- * power-on (sec_ts_start_device()) and after an IC watchdog reset
- * (sec_ts_read_event()), i.e. the IC does not retain them.
+ * refuse any opcode outside two fixed allowlists. The opcodes ever written
+ * are the runtime commands 4.9 sends in its normal path, all volatile (the
+ * IC does not retain them; 4.9 sec_ts_reinit() re-sends them):
+ *  - SET_TOUCHFUNCTION (0x30, 2 bytes) and SENSE_ON (0x10) at start and
+ *    after an IC watchdog reset (4.9 sec_ts_start_device(),
+ *    sec_ts_read_event());
+ *  - hw2 (only with the DT opt-in samsung,hw2-touch-cmd; without it none of
+ *    the following exists and an IC reset re-sends SENSE_ON + the touch
+ *    functions exactly as before), the 4.9 sec_cmd mode commands
+ *    (/sys/class/sec/tsp/cmd) and their re-send after an IC reset: SET_TOUCHFUNCTION glove (bit 3) and cover
+ *    (bit 2) bits, SET_COVERTYPE (0x38), SET_CHARGER_MODE (0x32),
+ *    EDGE_DEADZONE (0xE5, re-sent once requested, also 0), SET_TOUCHABLE_AREA
+ *    (0xED), SET_BRUSH_MODE (0xEF), 1 byte each;
+ *  - hw2, the S Pen hook (4.9 set_spen_mode(), include/linux/
+ *    crownlte_touch_pen.h): SET_SPENMODE (0xF3, 1 byte: 0 global scan,
+ *    1 local scan while the pen is in range, 2 high noise).
+ * Refused (gate G-TSP-FW, not implemented): fw_update, run_force_calibration,
+ * the tsp test result / disassemble count NVM writes, pressure calibration
+ * and every factory command; the wake gestures (spay, aod, singletap) need
+ * the SPONGE library and a low-power suspend path this driver does not
+ * have and are not offered.
  *
  * Like 4.9 on this bus (DT samsung,stop-after-trans), every register read is
  * sent as two separate transfers: the 1-byte opcode write ends with STOP,
@@ -58,6 +73,14 @@
 #include <linux/property.h>
 #include <linux/ratelimit.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+#include <linux/crownlte_sec_class.h>
+#include <linux/crownlte_touch_pen.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_mfd.h>
 #include <soc/samsung/exynos9810-sleep.h>
@@ -76,6 +99,17 @@
 #define SEC_TS_READ_DEVICE_ID		0x22
 #define SEC_TS_READ_PANEL_INFO		0x23
 #define SEC_TS_CMD_SET_TOUCHFUNCTION	0x30	/* write = set, read = get */
+#define SET_TS_CMD_SET_CHARGER_MODE	0x32	/* 4.9 y771 sec_ts.h */
+#define SEC_TS_CMD_SET_COVERTYPE	0x38
+#define SEC_TS_CMD_EDGE_DEADZONE	0xE5
+#define SEC_TS_CMD_SET_TOUCHABLE_AREA	0xED
+#define SEC_TS_CMD_SET_BRUSH_MODE	0xEF
+#define SEC_TS_CMD_SET_SPENMODE		0xF3
+#define SEC_TS_BIT_SETFUNC_COVER	BIT(2)
+#define SEC_TS_BIT_SETFUNC_GLOVE	BIT(3)
+#define SEC_TS_CHARGER_MODE_NO		BIT(0)
+#define SEC_TS_CHARGER_MODE_WIRELESS	BIT(2)
+#define SEC_TS_CHARGER_MODE_PACK	BIT(3)
 #define SEC_TS_READ_ID			0x52
 #define SEC_TS_READ_BOOT_STATUS		0x55
 #define SEC_TS_READ_ONE_EVENT		0x60
@@ -118,6 +152,11 @@
 #define SEC_TS_SELFTEST_MS		109000
 #define SEC_TS_WAIT_RETRY		100	/* 4.9 SEC_TS_WAIT_RETRY_CNT, x 20 ms */
 #define SEC_TS_MAX_POWER_ON		2	/* power-on sequences per boot */
+#define SEC_TS_CMD_STR_LEN		256	/* 4.9 SEC_CMD_STR_LEN */
+#define SEC_TS_CMD_RESULT_LEN		(SEC_TS_CMD_STR_LEN + 64)
+#define SEC_TS_CMD_PARAM_NUM		8	/* 4.9 SEC_CMD_PARAM_NUM */
+#define SEC_TS_CMD_MAX_QUEUE		10	/* 4.9 SEC_CMD_MAX_QUEUE */
+#define SEC_TS_CMD_WAIT_MS		5000	/* cmd_result waits for a dispatch */
 
 enum sec_ts_state {
 	SEC_TS_ABSENT,		/* no ACK: IC not powered or not there */
@@ -179,7 +218,50 @@ struct sec_ts {
 	struct delayed_work screen_work;	/* retry of a failed SENSE_OFF/ON */
 	unsigned int screen_retries;
 	unsigned int screen_offs, screen_ons, screen_errs;
+	atomic_t ic_reset_off;		/* int12: IC reset seen while the screen was off */
+	bool state_stopping;		/* int12: shutdown: no screen apply any more (screen_lock) */
+	bool disp_hooked;		/* int12: notifier registered (unhook once) */
 	unsigned long active;		/* bitmap of slots down */
+
+	/* hw2 (DT samsung,hw2-touch-cmd): runtime modes, under mode_lock */
+	bool hw2;			/* opt-in, fixed at probe */
+	bool hw2_live;			/* hw2 paths active (mode_lock) */
+	struct mutex mode_lock;
+	struct device *sec_dev;		/* /sys/class/sec/tsp */
+	bool glove, flip_enable, dead_zone_set;
+	u8 cover_cmd, charger_mode, dead_zone, touchable_area, brush_mode;
+	int cover_type;
+	u8 spen_mode;			/* last written SET_SPENMODE */
+	bool spen_valid;		/* spen_mode is what the IC holds */
+	struct work_struct spen_work;
+	unsigned int writes_mode;
+
+	/*
+	 * hw2: the 4.9 sec_cmd engine (USE_SEC_CMD_QUEUE), under cmd_lock,
+	 * separate from the hardware mode_lock: one command "running" at a
+	 * time; commands that do not call 4.9 sec_cmd_set_cmd_exit() (info
+	 * reads) stay running until cmd_result is read; later commands queue.
+	 */
+	struct mutex cmd_lock;
+	struct work_struct cmd_work;
+	char cmd_queue[SEC_TS_CMD_MAX_QUEUE][SEC_TS_CMD_STR_LEN];
+	unsigned int q_head, q_len;
+	/*
+	 * Sol R2-S1: cmd_running = a command owns the interface (dispatched,
+	 * or awaiting its result read); cmd_executing = its dispatch is in
+	 * progress (result not yet published). A cmd_result read waits for
+	 * the dispatch, then consumes and releases that command.
+	 */
+	bool cmd_running, cmd_executing, cmd_dead;
+	/*
+	 * Sol R4 (R3-S2): cmd_running was set by an exit for the next queued
+	 * command, which the work has not taken yet. Released if that queue
+	 * is discarded (overflow).
+	 */
+	bool cmd_reserved;
+	wait_queue_head_t cmd_wq;
+	int cmd_state;
+	char cmd_result[SEC_TS_CMD_RESULT_LEN];
 };
 
 /*
@@ -209,12 +291,34 @@ static bool sec_ts_read_allowed(u8 op)
 	}
 }
 
-static bool sec_ts_write_allowed(u8 op, int len)
+static bool sec_ts_write_allowed(const struct sec_ts *ts, u8 op, int len)
 {
-	return (op == SEC_TS_CMD_SENSE_ON && len == 0) ||
-	       (op == SEC_TS_CMD_SENSE_OFF && len == 0) ||
-	       (op == SEC_TS_CMD_SET_TOUCHFUNCTION && len == 2);
+	switch (op) {
+	case SEC_TS_CMD_SENSE_ON:
+	case SEC_TS_CMD_SENSE_OFF:	/* sleep-2 screen off (4.9 sec_ts.h:200) */
+		return len == 0;
+	case SEC_TS_CMD_SET_TOUCHFUNCTION:
+		return len == 2;
+	case SET_TS_CMD_SET_CHARGER_MODE:	/* hw2, 4.9 normal-path mode commands */
+	case SEC_TS_CMD_SET_COVERTYPE:
+	case SEC_TS_CMD_EDGE_DEADZONE:
+	case SEC_TS_CMD_SET_TOUCHABLE_AREA:
+	case SEC_TS_CMD_SET_BRUSH_MODE:
+	case SEC_TS_CMD_SET_SPENMODE:
+		return ts->hw2 && len == 1;	/* only with samsung,hw2-touch-cmd */
+	default:
+		return false;
+	}
 }
+
+static struct crownlte_loglimit sec_ts_mode_ll =
+	CROWNLTE_LOGLIMIT_INIT("sec_ts mode writes", 64);
+/* integration-12: SENSE_ON/OFF and touch-function writes (probe, IC reset, every screen off/on) */
+static struct crownlte_loglimit sec_ts_sense_ll =
+	CROWNLTE_LOGLIMIT_INIT("sec_ts sensing / touch-function writes", 32);
+/* integration-12: the sleep-2 "sensing off/on" lines, one per screen off/on */
+static struct crownlte_loglimit sec_ts_screen_ll =
+	CROWNLTE_LOGLIMIT_INIT("sec_ts sensing follows the screen", 32);
 
 static int sec_ts_xfer_one(struct sec_ts *ts, struct i2c_msg *msg)
 {
@@ -271,7 +375,7 @@ static int sec_ts_write(struct sec_ts *ts, u8 op, const u8 *data, int len)
 	};
 	int retry, ret = -EIO;
 
-	if (!sec_ts_write_allowed(op, len) || len >= sizeof(ts->wbuf)) {
+	if (!sec_ts_write_allowed(ts, op, len) || len >= sizeof(ts->wbuf)) {
 		ts->refused++;
 		dev_err(&ts->client->dev, "refused write op %#04x len %d\n", op, len);
 		return -EPERM;
@@ -293,10 +397,22 @@ static int sec_ts_write(struct sec_ts *ts, u8 op, const u8 *data, int len)
 		ts->writes_sense_on++;
 	else if (op == SEC_TS_CMD_SENSE_OFF)
 		ts->writes_sense_off++;
-	else
+	else if (op == SEC_TS_CMD_SET_TOUCHFUNCTION)
 		ts->writes_touchfunc++;
+	else
+		ts->writes_mode++;
 	mutex_unlock(&ts->i2c_lock);
 
+	/*
+	 * Routine successful writes are rate limited: the S Pen hook writes on
+	 * every hover in/out (hw2); integration-12: every screen off/on writes
+	 * SENSE_OFF/SENSE_ON and the reinit modes (sleep-2 + hw2). Failures are
+	 * always logged.
+	 */
+	if (!ret && !crownlte_loglimit(op == SEC_TS_CMD_SENSE_ON || op == SEC_TS_CMD_SENSE_OFF ||
+				       op == SEC_TS_CMD_SET_TOUCHFUNCTION ?
+				       &sec_ts_sense_ll : &sec_ts_mode_ll))
+		return ret;
 	if (len)
 		dev_info(&ts->client->dev, "wrote op %#04x data %*ph: %d\n", op,
 			 len, data, ret);
@@ -396,6 +512,8 @@ static void sec_ts_coord_event(struct sec_ts *ts, const u8 *ev)
 	}
 }
 
+static void sec_ts_reapply_modes(struct sec_ts *ts);
+
 static void sec_ts_status_event(struct sec_ts *ts, const u8 *ev)
 {
 	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 10);
@@ -410,10 +528,29 @@ static void sec_ts_status_event(struct sec_ts *ts, const u8 *ev)
 	if (stype == TYPE_STATUS_EVENT_INFO && ev[1] == SEC_TS_ACK_BOOT_COMPLETE &&
 	    ev[2] == 0x20) {
 		ts->ic_resets++;
-		dev_warn(dev, "IC reset reported, re-sending SENSE_ON and touch functions\n");
 		sec_ts_release_all(ts);
-		sec_ts_write(ts, SEC_TS_CMD_SENSE_ON, NULL, 0);
-		sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
+		/*
+		 * integration-12 (sleep-2 + hw2): the reset handler respects the
+		 * screen. With the screen off (or a system suspend) wanted, no
+		 * SENSE_ON: the reset may have undone a SENSE_OFF, so the screen
+		 * work sends it again (the IRQ thread must not take screen_lock:
+		 * the screen path disables this IRQ under it). The modes are
+		 * restored either way (volatile in the IC); the screen on also
+		 * re-sends them after its SENSE_ON.
+		 */
+		if (ts->follow_display &&
+		    (READ_ONCE(ts->want_off) || READ_ONCE(ts->pm_suspended))) {
+			dev_warn(dev, "IC reset reported with the screen off: touch functions restored, sensing stays off\n");
+			atomic_set(&ts->ic_reset_off, 1);
+			queue_delayed_work(system_freezable_wq, &ts->screen_work, 0);
+		} else {
+			dev_warn(dev, "IC reset reported, re-sending SENSE_ON and touch functions\n");
+			sec_ts_write(ts, SEC_TS_CMD_SENSE_ON, NULL, 0);
+		}
+		if (ts->hw2)
+			sec_ts_reapply_modes(ts);	/* incl. SET_TOUCHFUNCTION */
+		else
+			sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
 		return;
 	}
 	if (stype == TYPE_STATUS_EVENT_ERR && ev[1] == SEC_TS_ERR_EVENT_QUEUE_FULL) {
@@ -511,7 +648,8 @@ static void sec_ts_drain_pending(struct sec_ts *ts)
 			break;		/* line high: nothing pending */
 		if (sec_ts_read(ts, SEC_TS_READ_ONE_EVENT, ev, sizeof(ev)))
 			break;
-		dev_info(&ts->client->dev, "pending event at probe: %8ph\n", ev);
+		if (crownlte_loglimit(&sec_ts_screen_ll))
+			dev_info(&ts->client->dev, "pending event drained: %8ph\n", ev);
 		if (!ev[0])
 			break;
 	}
@@ -965,6 +1103,617 @@ static int sec_ts_display_event(struct notifier_block *nb, unsigned long ev, voi
 static void sec_ts_screen_work(struct work_struct *work);
 static void sec_ts_display_unhook(void *data);
 
+/* ---------------------------------------------------------------- hw2 */
+
+/*
+ * 4.9 sec_ts_reinit() order after a power-on / IC reset: cover type (when a
+ * cover is set), touch functions (default bits + glove/cover), S Pen mode
+ * (when not global), brush, touchable area, charger mode (when not "no
+ * charger"). Every value is volatile in the IC.
+ */
+static void sec_ts_reapply_modes(struct sec_ts *ts)
+{
+	int ret = 0;
+
+	mutex_lock(&ts->mode_lock);
+	if (!ts->hw2_live) {
+		/* removal in progress: the base re-send only */
+		mutex_unlock(&ts->mode_lock);
+		sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
+		return;
+	}
+	if (ts->flip_enable) {
+		ret |= sec_ts_write(ts, SEC_TS_CMD_SET_COVERTYPE, &ts->cover_cmd, 1);
+		ts->touch_func[0] |= SEC_TS_BIT_SETFUNC_COVER;
+	} else {
+		ts->touch_func[0] &= ~SEC_TS_BIT_SETFUNC_COVER;
+	}
+	if (ts->glove)
+		ts->touch_func[0] |= SEC_TS_BIT_SETFUNC_GLOVE;
+	else
+		ts->touch_func[0] &= ~SEC_TS_BIT_SETFUNC_GLOVE;
+	ts->touch_func[0] |= SEC_TS_DEFAULT_SETFUNC;
+	ret |= sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
+	ts->spen_valid = false;
+	if (ts->spen_mode != CROWNLTE_SPEN_GLOBAL_SCAN)
+		ts->spen_valid = !sec_ts_write(ts, SEC_TS_CMD_SET_SPENMODE, &ts->spen_mode, 1);
+	else
+		ts->spen_valid = true;	/* the IC resets to global scan */
+	/* not in 4.9 sec_ts_reinit(): an IC reset would silently drop it */
+	if (ts->dead_zone_set)
+		ret |= sec_ts_write(ts, SEC_TS_CMD_EDGE_DEADZONE, &ts->dead_zone, 1);
+	if (ts->brush_mode)
+		ret |= sec_ts_write(ts, SEC_TS_CMD_SET_BRUSH_MODE, &ts->brush_mode, 1);
+	if (ts->touchable_area)
+		ret |= sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHABLE_AREA, &ts->touchable_area, 1);
+	if (ts->charger_mode != SEC_TS_CHARGER_MODE_NO)
+		ret |= sec_ts_write(ts, SET_TS_CMD_SET_CHARGER_MODE, &ts->charger_mode, 1);
+	/*
+	 * A hook request that raced the reset is applied now. Queued under
+	 * mode_lock while live (Sol R2-S3): the cleanup clears hw2_live under
+	 * the same lock before its final cancel_work_sync().
+	 */
+	queue_work(system_highpri_wq, &ts->spen_work);
+	mutex_unlock(&ts->mode_lock);
+	if (ret)
+		dev_err(&ts->client->dev, "re-sending the runtime modes failed\n");
+}
+
+/* ---- S Pen hook (4.9 set_spen_mode()) ---- */
+
+static DEFINE_SPINLOCK(sec_ts_spen_lock);
+static struct sec_ts *sec_ts_spen_ts;		/* NULL until the IC runs */
+static u8 sec_ts_spen_req = CROWNLTE_SPEN_GLOBAL_SCAN;
+
+/* Any context, either probe order: the write happens in the touch work. */
+void crownlte_touch_spen_mode(u8 mode)
+{
+	unsigned long flags;
+
+	if (mode > CROWNLTE_SPEN_HIGH_NOISE)
+		return;
+	spin_lock_irqsave(&sec_ts_spen_lock, flags);
+	sec_ts_spen_req = mode;
+	if (sec_ts_spen_ts)
+		queue_work(system_highpri_wq, &sec_ts_spen_ts->spen_work);
+	spin_unlock_irqrestore(&sec_ts_spen_lock, flags);
+}
+EXPORT_SYMBOL_GPL(crownlte_touch_spen_mode);
+
+static void sec_ts_spen_work(struct work_struct *work)
+{
+	struct sec_ts *ts = container_of(work, struct sec_ts, spen_work);
+	unsigned long flags;
+	u8 mode;
+
+	spin_lock_irqsave(&sec_ts_spen_lock, flags);
+	mode = sec_ts_spen_req;
+	spin_unlock_irqrestore(&sec_ts_spen_lock, flags);
+
+	mutex_lock(&ts->mode_lock);
+	if (ts->hw2_live && ts->state == SEC_TS_RUNNING &&
+	    (!ts->spen_valid || ts->spen_mode != mode)) {
+		ts->spen_valid = !sec_ts_write(ts, SEC_TS_CMD_SET_SPENMODE, &mode, 1);
+		/* on failure the next request (or IC reset) tries again */
+		ts->spen_mode = mode;
+	}
+	mutex_unlock(&ts->mode_lock);
+}
+
+/* ---- 4.9 sec_cmd: /sys/class/sec/tsp/{cmd,cmd_status,cmd_result,cmd_list} ---- */
+
+enum { SEC_CMD_WAITING, SEC_CMD_RUNNING, SEC_CMD_OK, SEC_CMD_FAIL, SEC_CMD_NA };
+
+struct sec_ts_cmd {
+	const char *name;
+	/* returns the SEC_CMD_* state; @out gets the result text */
+	int (*fn)(struct sec_ts *ts, const int *p, int np, char *out, size_t len);
+	bool listed;			/* shown in cmd_list */
+	/*
+	 * 4.9 sec_cmd_set_cmd_exit() at the end of the command: the next
+	 * queued command may run at once. Without it (4.9 info reads,
+	 * fw_update, run_force_calibration) the command stays running until
+	 * cmd_result is read.
+	 */
+	bool exit;
+};
+
+static bool sec_ts_ready(struct sec_ts *ts)
+{
+	return ts->hw2_live && ts->state == SEC_TS_RUNNING;
+}
+
+static int sec_ts_cmd_ok(char *out, size_t len, int ret)
+{
+	snprintf(out, len, "%s", ret ? "NG" : "OK");
+	return ret ? SEC_CMD_FAIL : SEC_CMD_OK;
+}
+
+static int sec_ts_c_vendor(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	snprintf(out, len, "SEC");
+	return SEC_CMD_OK;
+}
+
+static int sec_ts_c_name(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	if (!sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -ENODEV);
+	snprintf(out, len, "%s", sec_ts_family(ts->img_ver[0]));
+	return SEC_CMD_OK;
+}
+
+/* 4.9 "SE%02X%02X%02X": panel revision (not known here: 00), image version */
+static int sec_ts_c_fw_ic(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	if (!sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -ENODEV);
+	snprintf(out, len, "SE%02X%02X%02X", 0, ts->img_ver[2], ts->img_ver[3]);
+	return SEC_CMD_OK;
+}
+
+static int sec_ts_c_x_num(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	if (!sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -ENODEV);
+	snprintf(out, len, "%d", ts->tx_count);
+	return SEC_CMD_OK;
+}
+
+static int sec_ts_c_y_num(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	if (!sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -ENODEV);
+	snprintf(out, len, "%d", ts->rx_count);
+	return SEC_CMD_OK;
+}
+
+/* touch function bits (glove, cover): caller holds mode_lock */
+static int sec_ts_write_func(struct sec_ts *ts)
+{
+	ts->touch_func[0] |= SEC_TS_DEFAULT_SETFUNC;
+	return sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
+}
+
+/* 4.9 glove_mode -> sec_ts_glove_mode_enables() */
+static int sec_ts_c_glove(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	if (np < 1 || p[0] < 0 || p[0] > 1 || !sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -EINVAL);
+	ts->glove = p[0];
+	if (ts->glove)
+		ts->touch_func[0] |= SEC_TS_BIT_SETFUNC_GLOVE;
+	else
+		ts->touch_func[0] &= ~SEC_TS_BIT_SETFUNC_GLOVE;
+	return sec_ts_cmd_ok(out, len, sec_ts_write_func(ts));
+}
+
+/* 4.9 clear_cover_mode,<0..3>,<type> -> sec_ts_set_cover_type() */
+static int sec_ts_c_cover(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	int ret = 0;
+
+	if (np < 1 || p[0] < 0 || p[0] > 3 || !sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -EINVAL);
+	if (p[0] > 1) {
+		int type = np > 1 ? p[1] : 0;
+
+		ts->flip_enable = true;
+		ts->cover_type = type;
+		switch (type) {		/* 4.9 sec_ts_set_cover_type() */
+		case 0: case 1: case 3: case 6: case 7: case 8: case 9: case 10: case 100:
+			ts->cover_cmd = (u8)type;
+			break;
+		default:		/* charger cover, "nothing", unknown */
+			ts->cover_cmd = 0;
+			break;
+		}
+		ret = sec_ts_write(ts, SEC_TS_CMD_SET_COVERTYPE, &ts->cover_cmd, 1);
+		ts->touch_func[0] |= SEC_TS_BIT_SETFUNC_COVER;
+	} else {
+		ts->flip_enable = false;
+		ts->touch_func[0] &= ~SEC_TS_BIT_SETFUNC_COVER;
+	}
+	if (!ret)
+		ret = sec_ts_write_func(ts);
+	return sec_ts_cmd_ok(out, len, ret);
+}
+
+/* 4.9 dead_zone_enable (edge dead zone) */
+static int sec_ts_c_dead_zone(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	u8 v;
+
+	if (np < 1 || p[0] < 0 || p[0] > 1 || !sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -EINVAL);
+	v = p[0];
+	ts->dead_zone = v;
+	ts->dead_zone_set = true;	/* restored after an IC reset, also 0 */
+	return sec_ts_cmd_ok(out, len, sec_ts_write(ts, SEC_TS_CMD_EDGE_DEADZONE, &v, 1));
+}
+
+/* 4.9 set_wirelesscharger_mode,<0..3> */
+static int sec_ts_c_charger(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	u8 m;
+
+	if (np < 1 || p[0] < 0 || p[0] > 3 || !sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -EINVAL);
+	m = ts->charger_mode;
+	if (p[0] == 0)
+		m |= SEC_TS_CHARGER_MODE_NO;
+	else
+		m &= ~SEC_TS_CHARGER_MODE_NO;
+	if (p[0] == 1)
+		m |= SEC_TS_CHARGER_MODE_WIRELESS;
+	else if (p[0] == 3)
+		m |= SEC_TS_CHARGER_MODE_PACK;
+	else
+		m &= ~(SEC_TS_CHARGER_MODE_WIRELESS | SEC_TS_CHARGER_MODE_PACK);
+	ts->charger_mode = m;
+	return sec_ts_cmd_ok(out, len, sec_ts_write(ts, SET_TS_CMD_SET_CHARGER_MODE, &m, 1));
+}
+
+static int sec_ts_c_brush(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	if (np < 1 || p[0] < 0 || p[0] > 1 || !sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -EINVAL);
+	ts->brush_mode = p[0];
+	return sec_ts_cmd_ok(out, len, sec_ts_write(ts, SEC_TS_CMD_SET_BRUSH_MODE,
+						    &ts->brush_mode, 1));
+}
+
+static int sec_ts_c_touchable(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	if (np < 1 || p[0] < 0 || p[0] > 1 || !sec_ts_ready(ts))
+		return sec_ts_cmd_ok(out, len, -EINVAL);
+	ts->touchable_area = p[0];
+	return sec_ts_cmd_ok(out, len, sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHABLE_AREA,
+						    &ts->touchable_area, 1));
+}
+
+/* gate G-TSP-FW: firmware / NVM / calibration-store commands, refused */
+static int sec_ts_c_refused(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	snprintf(out, len, "NG");
+	return SEC_CMD_FAIL;
+}
+
+/* 4.9 not_support_cmd */
+static int sec_ts_c_na(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
+{
+	snprintf(out, len, "NA");
+	return SEC_CMD_NA;
+}
+
+/* listed, exit: as 4.9 y771 sec_ts_fn.c (exit = calls sec_cmd_set_cmd_exit()) */
+static const struct sec_ts_cmd sec_ts_cmds[] = {
+	{ "get_chip_vendor", sec_ts_c_vendor, true, false },
+	{ "get_chip_name", sec_ts_c_name, true, false },
+	{ "get_fw_ver_ic", sec_ts_c_fw_ic, true, false },
+	{ "get_x_num", sec_ts_c_x_num, true, false },
+	{ "get_y_num", sec_ts_c_y_num, true, false },
+	{ "glove_mode", sec_ts_c_glove, true, true },
+	{ "clear_cover_mode", sec_ts_c_cover, true, true },
+	{ "dead_zone_enable", sec_ts_c_dead_zone, true, true },
+	{ "set_wirelesscharger_mode", sec_ts_c_charger, true, true },
+	{ "brush_enable", sec_ts_c_brush, true, true },
+	{ "set_touchable_area", sec_ts_c_touchable, true, true },
+	/* G-TSP-FW (refused): would write the IC flash/NVM */
+	{ "fw_update", sec_ts_c_refused, false, false },
+	{ "run_force_calibration", sec_ts_c_refused, false, false },
+	{ "set_tsp_test_result", sec_ts_c_refused, false, true },
+	{ "clear_tsp_test_result", sec_ts_c_refused, false, true },
+	{ "increase_disassemble_count", sec_ts_c_refused, false, true },
+	{ "set_external_factory", sec_ts_c_refused, false, true },
+	{ "set_mis_cal_spec", sec_ts_c_refused, false, true },
+	{ "run_force_pressure_calibration", sec_ts_c_refused, false, true },
+	{ "set_pressure_user_level", sec_ts_c_refused, false, true },
+	{ "not_support_cmd", sec_ts_c_na, true, true },
+};
+
+static const char *const sec_ts_cmd_states[] = {
+	[SEC_CMD_WAITING] = "WAITING", [SEC_CMD_RUNNING] = "RUNNING",
+	[SEC_CMD_OK] = "OK", [SEC_CMD_FAIL] = "FAIL", [SEC_CMD_NA] = "NOT_APPLICABLE",
+};
+
+/*
+ * 4.9 sec_cmd_set_cmd_exit(), cmd_lock held: the command releases the
+ * interface; a queued command becomes the owner and runs from the work.
+ */
+static void sec_ts_cmd_exit_locked(struct sec_ts *ts)
+{
+	ts->cmd_running = false;
+	ts->cmd_reserved = false;
+	if (ts->q_len && !ts->cmd_dead) {
+		ts->cmd_running = true;
+		ts->cmd_reserved = true;	/* until the work takes the command */
+		ts->cmd_state = SEC_CMD_RUNNING;
+		queue_work(system_wq, &ts->cmd_work);
+	}
+}
+
+/* cmd_lock held, a queued command and none executing: take it */
+static void sec_ts_cmd_take_locked(struct sec_ts *ts, char *line, size_t len)
+{
+	strscpy(line, ts->cmd_queue[ts->q_head], len);
+	ts->q_head = (ts->q_head + 1) % SEC_TS_CMD_MAX_QUEUE;
+	ts->q_len--;
+	ts->cmd_executing = true;
+	ts->cmd_reserved = false;
+}
+
+/*
+ * 4.9 sec_cmd_store_function() for a command already taken (executing).
+ * Every comma-separated field after the name must be a decimal integer,
+ * a final empty one included (Sol R2-S2); otherwise the command fails
+ * (NG) before anything is dispatched. Result and state are published, and
+ * the command released if it exits, under cmd_lock in one step.
+ */
+static void sec_ts_cmd_execute(struct sec_ts *ts, char *line)
+{
+	struct device *dev = &ts->client->dev;
+	char work[SEC_TS_CMD_STR_LEN], res[64] = "";
+	const struct sec_ts_cmd *c = NULL;
+	int param[SEC_TS_CMD_PARAM_NUM] = { 0 }, np = 0, state;
+	bool exit_now = true, bad = false;
+	char *cur, *tok;
+	size_t i;
+
+	strscpy(work, line, sizeof(work));
+	cur = work;
+	tok = strsep(&cur, ",");
+	for (i = 0; i < ARRAY_SIZE(sec_ts_cmds); i++)
+		if (!strcmp(tok, sec_ts_cmds[i].name))
+			c = &sec_ts_cmds[i];
+	while (cur) {
+		tok = strsep(&cur, ",");
+		if (np >= SEC_TS_CMD_PARAM_NUM || kstrtoint(tok, 10, &param[np])) {
+			bad = true;
+			break;
+		}
+		np++;
+	}
+
+	if (bad) {
+		/* 4.9 returns before the dispatch: no state change, no write */
+		snprintf(res, sizeof(res), "NG");
+		state = SEC_CMD_FAIL;
+		dev_warn(dev, "sec cmd \"%s\": malformed parameter, not run\n", line);
+	} else if (!c) {
+		state = sec_ts_c_na(ts, param, np, res, sizeof(res));
+	} else {
+		mutex_lock(&ts->mode_lock);
+		state = c->fn(ts, param, np, res, sizeof(res));
+		mutex_unlock(&ts->mode_lock);
+		exit_now = c->exit;
+		if (c->fn == sec_ts_c_refused)
+			dev_warn(dev, "%s refused (gate G-TSP-FW: no IC flash/NVM writes)\n", line);
+	}
+
+	mutex_lock(&ts->cmd_lock);
+	/* 4.9: cmd_result = "<command as written>:<result>" */
+	snprintf(ts->cmd_result, sizeof(ts->cmd_result), "%s:%s", line, res);
+	ts->cmd_state = state;
+	ts->cmd_executing = false;
+	if (exit_now)
+		sec_ts_cmd_exit_locked(ts);
+	mutex_unlock(&ts->cmd_lock);
+	wake_up_all(&ts->cmd_wq);
+}
+
+/* the next queued command after an exit (4.9 cmd_exit_work) */
+static void sec_ts_cmd_work(struct work_struct *work)
+{
+	struct sec_ts *ts = container_of(work, struct sec_ts, cmd_work);
+	char line[SEC_TS_CMD_STR_LEN];
+
+	mutex_lock(&ts->cmd_lock);
+	if (ts->cmd_dead || !ts->cmd_running || ts->cmd_executing || !ts->q_len) {
+		mutex_unlock(&ts->cmd_lock);
+		return;
+	}
+	sec_ts_cmd_take_locked(ts, line, sizeof(line));
+	mutex_unlock(&ts->cmd_lock);
+	sec_ts_cmd_execute(ts, line);
+}
+
+/* 4.9 sec_cmd_store() with USE_SEC_CMD_QUEUE */
+static ssize_t cmd_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct sec_ts *ts = dev_get_drvdata(dev);
+	char line[SEC_TS_CMD_STR_LEN];
+	size_t len = count;
+	unsigned int slot;
+
+	if (!count || count >= SEC_TS_CMD_STR_LEN)
+		return -EINVAL;
+	if (buf[len - 1] == '\n')
+		len--;
+
+	mutex_lock(&ts->cmd_lock);
+	if (ts->cmd_dead) {
+		mutex_unlock(&ts->cmd_lock);
+		return -ENODEV;
+	}
+	if (ts->q_len >= SEC_TS_CMD_MAX_QUEUE) {
+		/*
+		 * 4.9: queue full -> drop the queued commands, -ENOSPC. The
+		 * active command keeps its ownership until its own completion
+		 * or result read releases it (Sol R3-S2).
+		 */
+		ts->q_len = 0;
+		if (ts->cmd_reserved) {
+			/* the reservation was for a discarded command */
+			ts->cmd_reserved = false;
+			ts->cmd_running = false;
+		}
+		mutex_unlock(&ts->cmd_lock);
+		return -ENOSPC;
+	}
+	slot = (ts->q_head + ts->q_len) % SEC_TS_CMD_MAX_QUEUE;
+	memcpy(ts->cmd_queue[slot], buf, len);
+	ts->cmd_queue[slot][len] = '\0';
+	ts->q_len++;
+	if (ts->cmd_running) {
+		/* 4.9: queued, runs when the running command exits */
+		mutex_unlock(&ts->cmd_lock);
+		return -EBUSY;
+	}
+	/* owner and executing in one step: no reader can release it meanwhile */
+	ts->cmd_running = true;
+	ts->cmd_state = SEC_CMD_RUNNING;
+	sec_ts_cmd_take_locked(ts, line, sizeof(line));
+	mutex_unlock(&ts->cmd_lock);
+
+	sec_ts_cmd_execute(ts, line);
+	return count;
+}
+static DEVICE_ATTR_WO(cmd);
+
+static ssize_t cmd_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct sec_ts *ts = dev_get_drvdata(dev);
+	int st;
+
+	mutex_lock(&ts->cmd_lock);
+	st = ts->cmd_state;
+	mutex_unlock(&ts->cmd_lock);
+	return sysfs_emit(buf, "%s\n", sec_ts_cmd_states[st]);
+}
+static DEVICE_ATTR_RO(cmd_status);
+
+/*
+ * 4.9 sec_cmd_show_result(): WAITING, the result, then
+ * sec_cmd_set_cmd_exit(). A dispatch in progress is waited for first
+ * (bounded, interruptible), so the result returned is that command's and
+ * only that command is released (Sol R2-S1).
+ */
+static ssize_t cmd_result_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct sec_ts *ts = dev_get_drvdata(dev);
+	long t;
+	ssize_t n;
+
+	mutex_lock(&ts->cmd_lock);
+	while (ts->cmd_executing) {
+		mutex_unlock(&ts->cmd_lock);
+		t = wait_event_interruptible_timeout(ts->cmd_wq,
+						     !READ_ONCE(ts->cmd_executing),
+						     msecs_to_jiffies(SEC_TS_CMD_WAIT_MS));
+		if (t < 0)
+			return t;
+		if (!t)
+			return -EBUSY;
+		mutex_lock(&ts->cmd_lock);
+	}
+	ts->cmd_state = SEC_CMD_WAITING;
+	n = sysfs_emit(buf, "%s\n", ts->cmd_result);
+	if (ts->cmd_running)
+		sec_ts_cmd_exit_locked(ts);
+	mutex_unlock(&ts->cmd_lock);
+	return n;
+}
+static DEVICE_ATTR_RO(cmd_result);
+
+static ssize_t cmd_list_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	size_t i;
+	int n = 0;
+
+	for (i = 0; i < ARRAY_SIZE(sec_ts_cmds); i++)
+		if (sec_ts_cmds[i].listed)
+			n += sysfs_emit_at(buf, n, "%s\n", sec_ts_cmds[i].name);
+	return n;
+}
+static DEVICE_ATTR_RO(cmd_list);
+
+static struct attribute *sec_ts_cmd_attrs[] = {
+	&dev_attr_cmd.attr,
+	&dev_attr_cmd_status.attr,
+	&dev_attr_cmd_result.attr,
+	&dev_attr_cmd_list.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(sec_ts_cmd);
+
+/*
+ * Quiesce every hw2 producer: no new sysfs stores (device removed; kernfs
+ * waits for running callbacks), the hook unpublished, the command and
+ * S Pen works drained, no further mode writes (hw2_live clear; an IC reset
+ * then re-sends only the base touch functions). Idempotent; called from
+ * the managed cleanup (unbind, module removal) and .shutdown.
+ */
+static void sec_ts_hw2_stop(struct sec_ts *ts)
+{
+	unsigned long flags;
+
+	if (!ts->hw2)
+		return;
+	if (ts->sec_dev) {
+		crownlte_sec_device_destroy(ts->sec_dev);
+		ts->sec_dev = NULL;
+	}
+	spin_lock_irqsave(&sec_ts_spen_lock, flags);
+	if (sec_ts_spen_ts == ts)
+		sec_ts_spen_ts = NULL;
+	spin_unlock_irqrestore(&sec_ts_spen_lock, flags);
+	mutex_lock(&ts->mode_lock);
+	ts->hw2_live = false;
+	mutex_unlock(&ts->mode_lock);
+	mutex_lock(&ts->cmd_lock);
+	ts->cmd_dead = true;	/* no further owner: nothing queues the work */
+	ts->q_len = 0;
+	mutex_unlock(&ts->cmd_lock);
+	cancel_work_sync(&ts->cmd_work);
+	cancel_work_sync(&ts->spen_work);
+	wake_up_all(&ts->cmd_wq);
+}
+
+static void sec_ts_hw2_release(void *data)
+{
+	sec_ts_hw2_stop(data);
+}
+
+/*
+ * Probe end, IC running, only with samsung,hw2-touch-cmd: sysfs + hook.
+ * Registered after the IRQ, so the managed cleanup runs before the IRQ is
+ * freed and before @ts is freed. Failures here never fail the probe.
+ */
+static void sec_ts_hw2_init(struct sec_ts *ts)
+{
+	struct device *dev = &ts->client->dev;
+	unsigned long flags;
+	size_t i, listed = 0;
+
+	if (!ts->hw2)
+		return;
+	if (devm_add_action_or_reset(dev, sec_ts_hw2_release, ts)) {
+		dev_err(dev, "hw2 selftest: touch FAIL stage=cleanup err=-ENOMEM\n");
+		return;
+	}
+	mutex_lock(&ts->mode_lock);
+	ts->hw2_live = true;
+	mutex_unlock(&ts->mode_lock);
+	for (i = 0; i < ARRAY_SIZE(sec_ts_cmds); i++)
+		listed += sec_ts_cmds[i].listed;
+	/* no parent: the vendor policy labels /sys/devices/virtual/sec/tsp */
+	ts->sec_dev = crownlte_sec_device_create(NULL, ts, sec_ts_cmd_groups, "tsp");
+	if (IS_ERR(ts->sec_dev)) {
+		dev_err(dev, "hw2 selftest: touch FAIL stage=sysfs err=%ld\n",
+			PTR_ERR(ts->sec_dev));
+		ts->sec_dev = NULL;
+	}
+	spin_lock_irqsave(&sec_ts_spen_lock, flags);
+	sec_ts_spen_ts = ts;
+	spin_unlock_irqrestore(&sec_ts_spen_lock, flags);
+	queue_work(system_highpri_wq, &ts->spen_work);	/* a request made before the probe */
+	if (ts->sec_dev)
+		dev_info(dev, "hw2 selftest: touch PASS sec/tsp cmd interface (%zu commands listed), S Pen scan-mode hook registered, functions %2ph\n",
+			 listed, ts->touch_func);
+}
+
 static int sec_ts_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -985,6 +1734,16 @@ static int sec_ts_probe(struct i2c_client *client)
 	ts->client = client;
 	mutex_init(&ts->i2c_lock);
 	mutex_init(&ts->event_lock);
+	mutex_init(&ts->mode_lock);
+	mutex_init(&ts->cmd_lock);
+	init_waitqueue_head(&ts->cmd_wq);
+	INIT_WORK(&ts->spen_work, sec_ts_spen_work);
+	INIT_WORK(&ts->cmd_work, sec_ts_cmd_work);
+	ts->hw2 = device_property_read_bool(dev, "samsung,hw2-touch-cmd");
+	ts->charger_mode = SEC_TS_CHARGER_MODE_NO;	/* 4.9 default */
+	ts->spen_mode = CROWNLTE_SPEN_GLOBAL_SCAN;
+	ts->spen_valid = true;				/* IC boots in global scan */
+	strscpy(ts->cmd_result, "NA", sizeof(ts->cmd_result));
 	INIT_DELAYED_WORK(&ts->selftest_work, sec_ts_selftest_work);
 	ts->selftest = device_property_read_bool(dev, "samsung,touch-selftest");
 	ts->power_ctl = device_property_read_bool(dev, "samsung,acpm-touch-power");
@@ -1067,8 +1826,10 @@ static int sec_ts_probe(struct i2c_client *client)
 		ts->disp_nb.notifier_call = sec_ts_display_event;
 		/* applies the current display state before it returns (S11) */
 		ret = exynos9810_display_register_notifier(&ts->disp_nb);
-		if (!ret)
+		if (!ret) {
+			ts->disp_hooked = true;
 			ret = devm_add_action_or_reset(dev, sec_ts_display_unhook, ts);
+		}
 		if (ret) {
 			dev_warn(dev, "display notifier: %d, touch stays on at screen off\n", ret);
 			ts->follow_display = false;
@@ -1076,6 +1837,12 @@ static int sec_ts_probe(struct i2c_client *client)
 	}
 	dev_info(dev, "running%s\n", ts->follow_display ?
 		 ", sensing follows the screen (sleep-2)" : "");
+	/*
+	 * integration-12: hw2 after the notifier. Both register managed
+	 * cleanups after the IRQ; at unbind hw2's runs first (sec/tsp gone,
+	 * cmd/S Pen works drained), then the display unhook (screen work).
+	 */
+	sec_ts_hw2_init(ts);
 	return 0;
 }
 
@@ -1109,8 +1876,11 @@ static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 	int ret;
 
 	lockdep_assert_held(&ts->screen_lock);
-	if (ts->state != SEC_TS_RUNNING)
+	if (ts->state != SEC_TS_RUNNING || ts->state_stopping)
 		return;
+	/* int12: an IC reset may have undone the SENSE_OFF: send it again */
+	if (atomic_xchg(&ts->ic_reset_off, 0))
+		ts->sense_off = false;
 	st.want_off = ts->want_off;
 	st.pm_suspended = ts->pm_suspended;
 	st.ic_off = ts->sense_off;
@@ -1130,7 +1900,10 @@ static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 			goto retry;
 		ts->sense_off = true;
 		ts->screen_offs++;
-		dev_info(&ts->client->dev, "sensing off (%s): SENSE_OFF ok, IRQ off\n", why);
+		if (crownlte_loglimit(&sec_ts_screen_ll))
+			dev_info(&ts->client->dev, "sensing off (%s): SENSE_OFF ok, IRQ off\n", why);
+		else
+			dev_dbg(&ts->client->dev, "sensing off (%s): SENSE_OFF ok, IRQ off\n", why);
 	}
 	if (a & E9810_TS_SENSE_ON) {
 		step = "SENSE_ON";
@@ -1139,13 +1912,30 @@ static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 			goto retry;		/* the IRQ stays off */
 		ts->sense_off = false;
 		ts->screen_ons++;
+		/*
+		 * integration-12: 4.9 powers the IC off at the screen off and runs
+		 * sec_ts_reinit() at every screen on. Here the IC only stopped
+		 * sensing, but an IC reset while the IRQ was off is never seen
+		 * (the drain below discards its event) and loses the volatile
+		 * modes: re-send them now (hw2: cover, functions, S Pen, dead
+		 * zone, brush, touchable area, charger; else the functions). A
+		 * failure is logged; the screen on goes on.
+		 */
+		if (ts->hw2)
+			sec_ts_reapply_modes(ts);
+		else
+			sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
 	}
 	if (a & E9810_TS_IRQ_ON) {
 		sec_ts_drain_pending(ts);
 		ts->scr_irq_off = false;
 		enable_irq(ts->client->irq);
-		dev_info(&ts->client->dev, "sensing on (%s)%s\n", why,
-			 a & E9810_TS_SENSE_ON ? ": SENSE_ON ok" : "");
+		if (crownlte_loglimit(&sec_ts_screen_ll))
+			dev_info(&ts->client->dev, "sensing on (%s)%s\n", why,
+				 a & E9810_TS_SENSE_ON ? ": SENSE_ON ok" : "");
+		else
+			dev_dbg(&ts->client->dev, "sensing on (%s)%s\n", why,
+				a & E9810_TS_SENSE_ON ? ": SENSE_ON ok" : "");
 	}
 	ts->screen_retries = 0;
 	return;
@@ -1216,11 +2006,20 @@ static int sec_ts_pm_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(sec_ts_pm_ops, sec_ts_pm_suspend, sec_ts_pm_resume);
 
+/*
+ * Idempotent (integration-12): from the managed cleanup and from .shutdown.
+ * After it no notifier call and no screen work runs; the work is drained
+ * (it re-queues only from apply, which runs only from the notifier, the
+ * PM callbacks and the work itself).
+ */
 static void sec_ts_display_unhook(void *data)
 {
 	struct sec_ts *ts = data;
 
-	exynos9810_display_unregister_notifier(&ts->disp_nb);
+	if (ts->disp_hooked) {
+		exynos9810_display_unregister_notifier(&ts->disp_nb);
+		ts->disp_hooked = false;
+	}
 	cancel_delayed_work_sync(&ts->screen_work);
 }
 
@@ -1231,6 +2030,14 @@ static void sec_ts_shutdown(struct i2c_client *client)
 
 	if (!ts || !ts->power_ctl || !ts->powered)
 		return;
+	/* integration-12: every producer drained before the rails go: hw2 cmd/S Pen, screen */
+	sec_ts_hw2_stop(ts);
+	if (ts->follow_display) {
+		mutex_lock(&ts->screen_lock);
+		ts->state_stopping = true;	/* no apply after this */
+		mutex_unlock(&ts->screen_lock);
+		sec_ts_display_unhook(ts);
+	}
 	if (ts->state == SEC_TS_RUNNING)
 		disable_irq(client->irq);
 	cancel_delayed_work_sync(&ts->selftest_work);
