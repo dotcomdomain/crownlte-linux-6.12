@@ -235,13 +235,20 @@ static void xg_kick(struct exynos9810_gpu *g)
  * expiry ends the timer, a start before then keeps it running). That sample
  * has already delivered everything up to its expiry, including the last
  * burst, so no powered activity goes unsampled (4.9 dropped the partial
- * window). The next power-on restarts it and drops only the time since the
- * parking sample, during which the GPU was off throughout (no busy time).
+ * window). The next power-on drops only the time since the parking sample,
+ * during which the GPU was off throughout (no busy time), and restarts the
+ * timer for a full period (Sol R2-S1): a parked timer may still have its
+ * final expiry queued, and a plain start would keep that expiry, giving a
+ * near-empty first sample right after power-on that would count toward a
+ * down step. 4.9's gpex_dvfs_start() likewise queued a fresh polling period.
  * While the workaround is active it owns start/stop, and nothing changes.
  *
- * Lock order: g->lock -> metrics.lock (kbase_pm_get_dvfs_metrics() below);
- * the timer callback drops metrics.lock before calling the event, so it
- * never holds both.
+ * Locking: parking runs in the timer callback under g->lock. The restart
+ * runs in the kbase power-on callback (process context, kbase pm.lock held)
+ * after g->lock is dropped, because kbase_pm_metrics_restart() waits for a
+ * running callback, which may be waiting for g->lock. Power callbacks are
+ * serialised by pm.lock and gpu_on is already true, so no sample can park
+ * the timer again meanwhile.
  */
 #define XG_METRICS_PARK_MS	50	/* 4.9 gpu_runtime_pm_delay_time */
 
@@ -267,26 +274,24 @@ static void xg_metrics_park_locked(struct exynos9810_gpu *g)
 	kbase_pm_metrics_stop(g->kbdev);
 }
 
-/* g->lock held, at power-on */
-static void xg_metrics_unpark_locked(struct exynos9810_gpu *g)
+/* power-on of a parked timer: process context, g->lock NOT held (above) */
+static void xg_metrics_unpark(struct exynos9810_gpu *g)
 {
 	struct kbase_device *kbdev = g->kbdev;
 	struct kbasep_pm_metrics gap;
 
-	if (!g->metrics_parked)
-		return;
-	g->metrics_parked = false;
+	might_sleep();
 	if (!xg_metrics_managed(kbdev))
 		return;
 	/*
-	 * Since the parking sample the GPU was off throughout: move dvfs_last
-	 * up to now (under metrics.lock, as the timer does), so the first
-	 * sample covers powered time only. The diff goes to a local, so
-	 * dvfs_diff stays the timer callback's own.
+	 * Since the parking sample the GPU was off throughout, and the final
+	 * expiry never samples: move dvfs_last up to now (under metrics.lock,
+	 * as the timer does), so the first sample covers powered time only.
+	 * The diff goes to a local, so dvfs_diff stays the timer callback's.
 	 */
 	kbase_pm_get_dvfs_metrics(kbdev, &kbdev->pm.backend.metrics.dvfs_last,
 				  &gap);
-	kbase_pm_metrics_start(kbdev);
+	kbase_pm_metrics_restart(kbdev);
 }
 
 /*
@@ -447,13 +452,17 @@ static void xg_idle_work_fn(struct work_struct *work)
 void xg_dvfs_power_on(struct exynos9810_gpu *g)
 {
 	unsigned long flags;
+	bool unpark;
 
 	spin_lock_irqsave(&g->lock, flags);
 	g->gpu_on = true;
-	xg_metrics_unpark_locked(g);
+	unpark = g->metrics_parked;
+	g->metrics_parked = false;
 	spin_unlock_irqrestore(&g->lock, flags);
 	if (g->wq)
 		cancel_delayed_work(&g->idle_work);
+	if (unpark)
+		xg_metrics_unpark(g);
 }
 
 void xg_dvfs_power_off(struct exynos9810_gpu *g)

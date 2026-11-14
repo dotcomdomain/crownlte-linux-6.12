@@ -454,6 +454,20 @@ void kbase_pm_metrics_stop(struct kbase_device *kbdev)
 	atomic_cmpxchg(&kbdev->pm.backend.metrics.timer_state, TIMER_ON, TIMER_STOPPED);
 }
 
+/* crownlte eff-1 (Sol R2-S1): see mali_kbase.h */
+void kbase_pm_metrics_restart(struct kbase_device *kbdev)
+{
+	struct kbasep_pm_metrics_state *metrics = &kbdev->pm.backend.metrics;
+
+	might_sleep();
+	if (unlikely(!metrics->initialized))
+		return;
+	/* no callback runs and no expiry is queued after this */
+	hrtimer_cancel(&metrics->timer);
+	atomic_set(&metrics->timer_state, TIMER_OFF);
+	kbase_pm_metrics_start(kbdev);	/* OFF -> ON: a full period from now */
+}
+
 
 #endif /* CONFIG_MALI_MIDGARD_DVFS */
 

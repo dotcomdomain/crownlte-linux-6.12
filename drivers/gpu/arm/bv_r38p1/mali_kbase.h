@@ -576,6 +576,18 @@ void kbase_pm_metrics_start(struct kbase_device *kbdev);
  */
 void kbase_pm_metrics_stop(struct kbase_device *kbdev);
 
+/**
+ * kbase_pm_metrics_restart - Restart the utilization metrics timer for a full
+ *                            period from now
+ * @kbdev: Pointer to the kbase device.
+ *
+ * crownlte eff-1: waits for a running timer callback (process context only)
+ * and drops a pending expiry, then starts the timer as from TIMER_OFF, so the
+ * next sample is a whole pm.dvfs_period away. The caller guarantees that
+ * nothing else starts or stops the timer concurrently.
+ */
+void kbase_pm_metrics_restart(struct kbase_device *kbdev);
+
 #if MALI_USE_CSF && defined(KBASE_PM_RUNTIME)
 /**
  * kbase_pm_handle_runtime_suspend - Handle the runtime suspend of GPU
