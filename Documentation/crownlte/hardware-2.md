@@ -162,6 +162,20 @@ Image 0 warnings, 7d06de67; guard pass; DTBs trial hw2 5e5cd3f4, daily hw2 ac7ef
 the touch opt-in); hw1 trial/daily byte-identical (93157c30 / c68265a1, no opt-in). Pack
 `rom-ram/pack-romram-hw2-r1`, PC `trial-romram-20261104\hw2-r1\`.
 
+## 3c. r2 (Sol R2 on 6de51d682: R1-S1/S2/S6/S8 resolved; four items)
+
+| Item | Fix | Where |
+|---|---|---|
+| R2-S1 (R1-S3) | `cmd_running` (a command owns the interface) and `cmd_executing` (its dispatch is in progress) are separate, both under `cmd_lock`. `cmd_store` takes ownership and starts executing in one locked step; the dispatch publishes result + state, clears executing and (for exit commands) releases in one locked step; a `cmd_result` read waits (interruptible, 5 s, then -EBUSY) for a dispatch in progress, then returns that command's result and releases only it; the queue work takes a command only while owned, not executing and not stopped | `sec_ts_y771.c` `sec_ts_cmd_exit_locked()` :1357, `sec_ts_cmd_take_locked()` :1368, `sec_ts_cmd_execute()` :1383, `cmd_result_show()` :1515 |
+| R2-S2 (R1-S4) | every comma-separated field after the name is parsed, a final empty one included: `clear_cover_mode,2,` fails with `NG` before dispatch | `sec_ts_y771.c` :1399 |
+| R2-S3 (R1-S5) | the reset path queues the S Pen work under `mode_lock` (it only gets there while live); the cleanup clears `hw2_live` under the same lock and sets `cmd_dead` under `cmd_lock` before its final `cancel_work_sync()`s | `sec_ts_y771.c` :1089, :1588 |
+| R2-S4 (R1-S7) | outstanding level keys are shared state, `dpu_dev.panel_keys_left` under `panel_lock`. Every panel command path (brightness, status, ALPM, recovery, mDNIe) enters through `dpu_cmd_window_begin()`, which first sends the key-off packets (FC, F0, 9F; 3 tries each; a key counts as off when its packet went out without a DSIM error: the DDI has no readable key state) and refuses the window (-EIO) while one stays possibly on. Only the panel recovery may proceed (`dpu_cmd_window_begin_keys(..., true)`); its hardware reset pulse clears the keys. mDNIe publishes its leftover keys there; its failed state ends only when no key is outstanding | `decon_drv.c` `dpu_panel_keys_off()` :3622, `dpu_cmd_window_begin_keys()` :3650; `dpu9810.h` :312; `panel_recovery.c` :743, :822; `panel_mdnie.c` `md_keys_account()` :696, :826 |
+
+Without the hw2 mDNIe opt-in nothing ever sets `panel_keys_left`, so the command window behaves as
+before. r2 build: config unchanged; W=1 0/0 on `sec_ts_y771.c`, `panel_mdnie.c`, `decon_drv.c`,
+`panel_recovery.c`; Image 0 warnings, d21bcb1e; guard pass; DTBs unchanged (hw2 trial 5e5cd3f4,
+daily ac7ef6c2; hw1 93157c30 / c68265a1 byte-identical). Pack `rom-ram/pack-romram-hw2-r2`.
+
 ## 4. Build
 
 Commits: see `git log 0227548c3..` (touch, thermal, display, DT/config, doc).
