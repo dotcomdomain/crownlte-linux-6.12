@@ -135,6 +135,7 @@ struct star_a5 {
 	atomic_t imp_clamped;		/* impedance volume + step cut at the cap */
 	int micbias_err;		/* 4.9 MICBIAS configuration result */
 	const char *accdet;		/* extcon-madera state for the self-test */
+	bool shutting_down;		/* A5b R1: no output restore from now on */
 	struct device *earjack;
 };
 
@@ -1036,6 +1037,8 @@ static int a5_out_restore_check(struct madera *madera)
 
 	if (!s || !s->codec)
 		return -ENODEV;
+	if (READ_ONCE(s->shutting_down))
+		return -ESHUTDOWN;	/* Sol R1 A5b S4: HPOUT2 stays off */
 	return a5_enforce(s, "headphone output restored after the jack clamp");
 }
 
@@ -1824,9 +1827,17 @@ static void star_a5_shutdown(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&s->reg_work);
 	cancel_delayed_work_sync(&s->test_work);
-	/* A5b: no detection work or handler touches the codec from here on */
-	if (s->mfd)
+	/*
+	 * A5b (Sol R1 A5b S4): no output restore from now on, detection
+	 * stopped, then drained synchronously (IRQ thread, both works, manual
+	 * readers; no DAPM lock held here), so nothing re-enables HPOUT2 after
+	 * the write below.
+	 */
+	WRITE_ONCE(s->shutting_down, true);
+	if (s->mfd) {
 		madera_extcon_quarantine(s->mfd);
+		madera_extcon_drain(s->mfd);
+	}
 	/* outputs off before the codec rail goes (the A3 shutdown runs after) */
 	if (s->codec)
 		snd_soc_component_update_bits(s->codec, MADERA_OUTPUT_ENABLES_1,

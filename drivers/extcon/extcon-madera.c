@@ -540,6 +540,20 @@ static ssize_t madera_extcon_show(struct device *dev,
 
 static DEVICE_ATTR(hp1_impedance, 0444, madera_extcon_show, NULL);
 
+/*
+ * crownlte A5b: no new codec access from this driver: the card
+ * quarantined the codec, or the driver is being removed / unwound.
+ */
+static void madera_jds_start_timeout(struct madera_extcon *info);
+
+static bool madera_extcon_stopped(struct madera_extcon *info)
+{
+	return READ_ONCE(info->quarantined) || READ_ONCE(info->stopping) ||
+	       READ_ONCE(info->madera->accdet_off);
+}
+
+#define MADERA_MANUAL_MIC_MARGIN_MS	2000
+
 static void madera_micd_manual_timeout(struct madera_extcon *info)
 {
 	dev_dbg(info->madera->dev, "Manual MICD timed out\n");
@@ -568,16 +582,62 @@ static const struct madera_jd_state madera_micd_manual = {
 	.timeout = madera_micd_manual_timeout,
 };
 
+/*
+ * One manual mic measurement (Sol R1 A5b S1): serialised, refused once
+ * the driver is stopped, the completion re-armed per request, the state
+ * timeout armed (4.9 never armed it here), and the wait bounded: the
+ * reading or the timeout normally completes it within micd-timeout-ms;
+ * quarantine/remove wake the waiter (complete_all), which then reports
+ * -ENODEV. A wait that ends without either puts the old state back if
+ * the measurement is still the current state.
+ */
 int madera_extcon_manual_mic_reading(struct madera_extcon *info)
 {
+	unsigned long left;
+	int ret;
+
+	if (!info)
+		return -ENODEV;
+	mutex_lock(&info->manual_lock);
 	mutex_lock(&info->lock);
+	if (madera_extcon_stopped(info)) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	reinit_completion(&info->manual_mic_completion);
+	info->mic_impedance = -EINVAL;
 	info->old_state = info->state;
-	madera_jds_set_state(info, &madera_micd_manual);
+	ret = madera_jds_set_state(info, &madera_micd_manual);
+	if (ret < 0 || info->state != &madera_micd_manual) {
+		if (!info->state && info->old_state)
+			madera_jds_set_state(info, info->old_state);
+		ret = ret < 0 ? ret : -EBUSY;
+		goto out_unlock;
+	}
+	madera_jds_start_timeout(info);
 	mutex_unlock(&info->lock);
 
-	wait_for_completion(&info->manual_mic_completion);
-
-	return madera_hohm_to_ohm(info->mic_impedance);
+	left = wait_for_completion_timeout(&info->manual_mic_completion,
+					   msecs_to_jiffies(madera_micd_mic_timeout_ms(info) +
+							    MADERA_MANUAL_MIC_MARGIN_MS));
+	if (!left && !madera_extcon_stopped(info))
+		cancel_delayed_work_sync(&info->state_timeout_work);
+	mutex_lock(&info->lock);
+	if (madera_extcon_stopped(info)) {
+		ret = -ENODEV;
+	} else if (!left) {
+		if (info->state == &madera_micd_manual)
+			madera_jds_set_state(info, info->old_state);
+		ret = -ETIMEDOUT;
+	} else if (info->mic_impedance < 0) {
+		ret = info->mic_impedance;
+	} else {
+		ret = madera_hohm_to_ohm(info->mic_impedance);
+	}
+out_unlock:
+	mutex_unlock(&info->lock);
+	mutex_unlock(&info->manual_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(madera_extcon_manual_mic_reading);
 
@@ -696,7 +756,7 @@ static void madera_jds_timeout_work(struct work_struct *work)
 		container_of(work, struct madera_extcon,
 			     state_timeout_work.work);
 
-	if (READ_ONCE(info->quarantined) || READ_ONCE(info->madera->accdet_off))	/* A5b: codec cut */
+	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return;
 	mutex_lock(&info->lock);
 
@@ -827,7 +887,9 @@ static void madera_extcon_hp_clamp(struct madera_extcon *info, bool clamp)
 					  info->hpdet_short_x100);
 
 		/* crownlte A5b: the card verifies the HPOUT2 cap first */
-		if (!madera->out_shorted[info->pdata->output - 1] && !ep_sel &&
+		if (madera_extcon_stopped(info)) {
+			dev_info(info->dev, "headphone output not restored: detection stopped\n");
+		} else if (!madera->out_shorted[info->pdata->output - 1] && !ep_sel &&
 		    madera->hp_ena &
 		    ((MADERA_OUT1L_ENA | MADERA_OUT1R_ENA) << (2 * (info->pdata->output - 1))) &&
 		    madera->out_restore_check && madera->out_restore_check(madera)) {
@@ -2359,7 +2421,7 @@ static irqreturn_t madera_hpdet_handler(int irq, void *data)
 	struct madera_extcon *info = data;
 	int ret;
 
-	if (READ_ONCE(info->quarantined) || READ_ONCE(info->madera->accdet_off))	/* A5b: codec cut */
+	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return IRQ_HANDLED;
 	dev_info(info->dev, "HPDET handler\n");
 
@@ -2409,7 +2471,7 @@ static void madera_micd_handler(struct work_struct *work)
 	enum madera_accdet_mode mode;
 	int ret;
 
-	if (READ_ONCE(info->quarantined) || READ_ONCE(info->madera->accdet_off))	/* A5b: codec cut */
+	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return;
 	dev_info(info->dev, "MICDET IRQ\n");
 
@@ -2477,7 +2539,7 @@ static irqreturn_t madera_micdet(int irq, void *data)
 	struct madera_extcon *info = data;
 	int debounce = info->pdata->micd_detect_debounce_ms;
 
-	if (READ_ONCE(info->quarantined) || READ_ONCE(info->madera->accdet_off))	/* A5b: codec cut */
+	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return IRQ_HANDLED;
 	dev_dbg(info->dev, "micdet IRQ");
 
@@ -2565,7 +2627,7 @@ static irqreturn_t madera_jackdet(int irq, void *data)
 	bool cancelled_state;
 	int i, present;
 
-	if (READ_ONCE(info->quarantined) || READ_ONCE(info->madera->accdet_off))	/* A5b: codec cut */
+	if (madera_extcon_stopped(info))	/* A5b: quarantined or stopping */
 		return IRQ_HANDLED;
 	dev_info(info->dev, "jackdet IRQ");
 
@@ -3278,6 +3340,20 @@ static void madera_extcon_xlate_pdata(struct madera_accdet_pdata *pdata)
 	}
 }
 
+/*
+ * Both delayed works, synchronously. The stop flag is set, so a work
+ * that starts now returns at its entry check; one already running may
+ * queue the other once, hence the second pass. Never with the DAPM lock
+ * held (the works take it).
+ */
+static void madera_extcon_stop_works(struct madera_extcon *info)
+{
+	cancel_delayed_work_sync(&info->micd_detect_work);
+	cancel_delayed_work_sync(&info->state_timeout_work);
+	cancel_delayed_work_sync(&info->micd_detect_work);
+	cancel_delayed_work_sync(&info->state_timeout_work);
+}
+
 static int madera_extcon_probe(struct platform_device *pdev)
 {
 	struct madera *madera = dev_get_drvdata(pdev->dev.parent);
@@ -3310,6 +3386,7 @@ static int madera_extcon_probe(struct platform_device *pdev)
 	info->dev = &pdev->dev;
 	mutex_init(&info->lock);
 	init_completion(&info->manual_mic_completion);
+	mutex_init(&info->manual_lock);
 	info->detection_wake_lock = wakeup_source_register(info->dev, "madera-jack-detection");
 	INIT_DELAYED_WORK(&info->micd_detect_work, madera_micd_handler);
 	INIT_DELAYED_WORK(&info->state_timeout_work, madera_jds_timeout_work);
@@ -3650,21 +3727,32 @@ static int madera_extcon_probe(struct platform_device *pdev)
 			ret);
 
 	madera->extcon_info = info;
+	/* a quarantine that raced this probe found no info: apply it now */
+	if (READ_ONCE(madera->accdet_off))
+		madera_extcon_quarantine(madera);
 
 	return 0;
 
 err_fall_wake:
+	WRITE_ONCE(info->stopping, true);
 	madera_set_irq_wake(madera, jack_irq_fall, 0);
 err_fall:
+	WRITE_ONCE(info->stopping, true);
 	madera_free_irq(madera, jack_irq_fall, info);
 err_rise_wake:
+	WRITE_ONCE(info->stopping, true);
 	madera_set_irq_wake(madera, jack_irq_rise, 0);
 err_rise:
+	WRITE_ONCE(info->stopping, true);
 	madera_free_irq(madera, jack_irq_rise, info);
 err_hpdet:
+	WRITE_ONCE(info->stopping, true);
 	madera_free_irq(madera, MADERA_IRQ_HPDET, info);
 err_micdet:
+	WRITE_ONCE(info->stopping, true);
 	madera_free_irq(madera, MADERA_IRQ_MICDET1, info);
+	/* IRQs gone (free_irq waits for a running handler): drain the works */
+	madera_extcon_stop_works(info);
 err_input:
 err_register:
 	pm_runtime_disable(&pdev->dev);
@@ -3679,13 +3767,32 @@ static void madera_extcon_remove(struct platform_device *pdev)
 	struct madera_extcon *info = platform_get_drvdata(pdev);
 	struct madera *madera = info->madera;
 	int jack_irq_rise, jack_irq_fall;
+	bool quiet;
+
+	/*
+	 * Sol R1 A5b S3: stop the producers first (no handler/work starts an
+	 * access, waiting manual readers woken and gone, the sysfs files that
+	 * start measurements removed), free the IRQs (waits for a running
+	 * handler), drain both works, then release.
+	 */
+	quiet = madera_extcon_stopped(info);	/* quarantined: no codec access */
+	/* under info->lock: a manual reader is either refused or woken */
+	mutex_lock(&info->lock);
+	WRITE_ONCE(info->stopping, true);
+	complete_all(&info->manual_mic_completion);
+	mutex_unlock(&info->lock);
+	device_remove_file(&pdev->dev, &dev_attr_hp1_impedance);
+	device_remove_file(&pdev->dev, &dev_attr_mic_impedance);
+	mutex_lock(&info->manual_lock);	/* the last manual reader left */
+	mutex_unlock(&info->manual_lock);
 
 	pm_runtime_disable(&pdev->dev);
 
 	madera->extcon_info = NULL;
 
-	regmap_update_bits(madera->regmap, MADERA_MICD_CLAMP_CONTROL,
-			   MADERA_MICD_CLAMP_MODE_MASK, 0);
+	if (!quiet)
+		regmap_update_bits(madera->regmap, MADERA_MICD_CLAMP_CONTROL,
+				   MADERA_MICD_CLAMP_MODE_MASK, 0);
 
 	if (info->pdata->jd_use_jd2) {
 		jack_irq_rise = MADERA_IRQ_MICD_CLAMP_RISE;
@@ -3701,11 +3808,11 @@ static void madera_extcon_remove(struct platform_device *pdev)
 	madera_free_irq(madera, MADERA_IRQ_MICDET1, info);
 	madera_free_irq(madera, jack_irq_rise, info);
 	madera_free_irq(madera, jack_irq_fall, info);
-	regmap_update_bits(madera->regmap, MADERA_JACK_DETECT_ANALOGUE,
-			   MADERA_JD1_ENA | MADERA_JD2_ENA, 0);
+	madera_extcon_stop_works(info);
+	if (!quiet)
+		regmap_update_bits(madera->regmap, MADERA_JACK_DETECT_ANALOGUE,
+				   MADERA_JD1_ENA | MADERA_JD2_ENA, 0);
 
-	device_remove_file(&pdev->dev, &dev_attr_hp1_impedance);
-	device_remove_file(&pdev->dev, &dev_attr_mic_impedance);
 	wakeup_source_unregister(info->detection_wake_lock);
 	kfree(info->hpdet_trims);
 }
@@ -3749,6 +3856,38 @@ void madera_extcon_quarantine(struct madera *madera)
 	WRITE_ONCE(info->quarantined, true);
 	cancel_delayed_work(&info->micd_detect_work);
 	cancel_delayed_work(&info->state_timeout_work);
+	/*
+	 * Waiters return -ENODEV. Not under info->lock (the caller may hold
+	 * the DAPM lock, taken inside info->lock): a reader that re-arms its
+	 * completion after this ends at its bounded wait instead.
+	 */
+	complete_all(&info->manual_mic_completion);
 	dev_emerg(info->dev, "accessory detection stopped (codec quarantined)\n");
 }
 EXPORT_SYMBOL_GPL(madera_extcon_quarantine);
+
+/*
+ * crownlte A5b (Sol R1 A5b S4): after madera_extcon_quarantine(), wait
+ * until nothing of this driver runs any more: the madera IRQ thread (the
+ * nested detection handlers), both delayed works, manual readers. Must
+ * not be called with the DAPM lock held. A handler or work that passed
+ * its entry check before the quarantine has finished when this returns;
+ * none restores an output afterwards (the unclamp path re-checks under
+ * the DAPM lock).
+ */
+void madera_extcon_drain(struct madera *madera)
+{
+	struct madera_extcon *info;
+
+	if (!madera)
+		return;
+	if (madera->irq > 0)
+		synchronize_irq(madera->irq);
+	info = READ_ONCE(madera->extcon_info);
+	if (!info)
+		return;
+	madera_extcon_stop_works(info);
+	mutex_lock(&info->manual_lock);
+	mutex_unlock(&info->manual_lock);
+}
+EXPORT_SYMBOL_GPL(madera_extcon_drain);

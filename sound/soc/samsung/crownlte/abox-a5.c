@@ -231,6 +231,7 @@ static_assert(sizeof(struct a5_fw_desc_head) == 24);
 
 #define A5_MAX_FW_COMPONENTS		16	/* 4.9 abox_data.components[16] */
 #define A5_MAX_FW_CONTROLS		32
+#define A5_NUM_FW_PRE			4	/* a5_fw_pre[] */
 #define A5_FW_CONTROL_WAIT_MS		1000
 
 enum a5_dma_type { DMA_NORMAL, DMA_SYNC, DMA_CALL, DMA_COMPRESS, DMA_REALTIME, DMA_VI };
@@ -282,6 +283,14 @@ struct a5_fw_ctl {
 	bool gated;		/* the DSM controls: only 0 is accepted */
 	const char *kname;	/* "<component> <control>", allocated once */
 	bool added;		/* the kcontrol exists on the card (Sol R2 A5 S4) */
+	/*
+	 * A5b R1: a placeholder registered at card registration from the
+	 * static firmware table (a5_fw_pre[]). Until the firmware reported
+	 * the same component and the service is up, get/put use .cache only
+	 * (.dirty = written since the firmware last got it); then it is
+	 * "live" and works as a reported control. Under ctl_mutex.
+	 */
+	bool pre, live, dirty;
 };
 
 struct a5_fw_comp {
@@ -289,6 +298,10 @@ struct a5_fw_comp {
 	bool read;		/* descriptor published */
 	bool dup;		/* same component name as an earlier report: ignored */
 	bool complete;		/* every control of it added to the card */
+	bool pre_checked;	/* A5b R1: compared with the placeholders */
+	bool pre_bound;		/* A5b R1: absorbed by its placeholder, not added */
+	bool bound;		/* A5b R1 placeholder: the firmware reported it */
+	bool abandoned;		/* A5b R1 placeholder: removed, the report is added */
 	u32 id;
 	char name[17];
 	unsigned int nctl;
@@ -309,9 +322,11 @@ struct a5 {
 	 * PCM/UAIF opens are refused.
 	 */
 	bool svc_up;
-	int sync_err;			/* last start_work result */
+	int sync_err;			/* last start_work failure, 0 = none */
+	bool replaying;			/* start_work sends the config IPCs (lock) */
+	unsigned int start_tries;	/* start_work attempts (lock) */
 	bool vol_factor3_set;
-	struct work_struct start_work;
+	struct delayed_work start_work;
 	struct work_struct dead_work;
 	struct clk *clk_audif, *clk_bus, *clk_pll;
 	struct pinctrl *pinctrl;
@@ -338,7 +353,9 @@ struct a5 {
 	struct mutex comp_mutex;
 	spinlock_t comp_lock;
 	struct a5_fw_comp comp[A5_MAX_FW_COMPONENTS];
+	struct a5_fw_comp pre[A5_NUM_FW_PRE];	/* A5b R1 placeholders */
 	unsigned int ncomp, nctl_registered;
+	unsigned int fw_replay_err;	/* A5b R1: placeholder replays that failed */
 	struct work_struct comp_work;
 	struct mutex ctl_mutex;		/* one REQUEST_COMPONENT_CONTROL at a time */
 	wait_queue_head_t ctl_wait;
@@ -523,7 +540,7 @@ static const struct regmap_config a5_regmap_config = {
  */
 static int a5_cfg_ipc(struct a5 *a, struct a5_msg *m)
 {
-	if (!a->svc_up)
+	if (!a->svc_up && !a->replaying)
 		return 0;
 	return a5_ipc(a, m);
 }
@@ -1329,6 +1346,60 @@ static bool a5_fw_ctl_gated(const char *desc, const char *ctl)
 	       (!strcmp(ctl, "DSM On") || !strcmp(ctl, "Bypass On"));
 }
 
+/*
+ * A5b R1: the firmware components the Lineage mixer_paths uses, as the
+ * shipped firmware describes them (vendor calliope_dram.bin sha256
+ * 2c26b1c4..., ABOX_COMPONENT_DESCRIPTIOR at 0x17c770 "ERAP info", 0x17eff0
+ * "OEM", 0x17f170 "Speech", 0x17c5c4 "PCM ext"; id, count, min, max of
+ * every control). 4.9 itself had no static list: it added what the
+ * firmware reported. Registered at card registration as placeholders; a
+ * report that differs from this table replaces them (removed, the
+ * reported controls added late).
+ */
+struct a5_fw_pre_ctl {
+	u32 id;
+	const char *name;
+	u32 count;
+	s32 min, max;
+};
+
+static const struct a5_fw_pre_ctl a5_pre_erap[] = {
+	{ 0x02, "DSM On", 1, 0, 1 }, { 0x0a, "Bypass On", 1, 0, 1 },
+	{ 0x0b, "Mute Primary", 1, 0, 1 }, { 0x03, "FM Radio On", 1, 0, 1 },
+	{ 0x04, "USB On", 1, 0, 1 }, { 0x14, "A2DP Offload On", 1, 0, 1 },
+	{ 0x15, "A2DP PARAM", 9, 0, 255 }, { 0x16, "A2DP DYN PARAM", 1, 0, 1 },
+};
+static const struct a5_fw_pre_ctl a5_pre_oem[] = {
+	{ 1, "NXP Mode", 1, 0, 4 }, { 2, "AP Call type", 1, 0, 85 },
+	{ 3, "AP Call BW", 1, 0, 2147483647 }, { 4, "Bargein type", 1, 0, 12 },
+	{ 5, "Energyinfo", 1, 0, 2147483647 }, { 6, "Conference", 1, 0, 2 },
+	{ 7, "REF LCH MUTE", 1, 0, 2 },
+};
+static const struct a5_fw_pre_ctl a5_pre_speech[] = {
+	{ 1, "DHA data", 14, 0, 255 }, { 2, "Param", 1, 0, 255 }, { 3, "Volume", 1, 0, 255 },
+	{ 4, "Antishock", 1, 0, 255 }, { 5, "Update Flag", 1, 0, 255 },
+};
+static const struct a5_fw_pre_ctl a5_pre_pcmext[] = {
+	{ 1, "APCALL BUFFTYPE", 1, 0, 1 }, { 2, "VPCMIN ON", 1, 0, 1 },
+};
+static const struct {
+	u32 id;
+	const char *name;
+	const struct a5_fw_pre_ctl *ctl;
+	unsigned int n;
+} a5_fw_pre[A5_NUM_FW_PRE] = {
+	{ 0x9, "ERAP info", a5_pre_erap, ARRAY_SIZE(a5_pre_erap) },
+	{ 0x1, "OEM", a5_pre_oem, ARRAY_SIZE(a5_pre_oem) },
+	{ 0xd5d5, "Speech", a5_pre_speech, ARRAY_SIZE(a5_pre_speech) },
+	{ 0x7, "PCM ext", a5_pre_pcmext, ARRAY_SIZE(a5_pre_pcmext) },
+};
+
+/* the placeholder serves from its cache (ctl_mutex held) */
+static bool a5_fw_ctl_cached(struct a5 *a, struct a5_fw_ctl *c)
+{
+	return c->pre && (!c->live || !READ_ONCE(a->svc_up) || c->dirty);
+}
+
 static int a5_fw_ctl_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *uinfo)
 {
 	struct a5_fw_ctl *c = (void *)k->private_value;
@@ -1353,6 +1424,13 @@ static int a5_fw_ctl_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 	m.p[0] = c->desc_id;
 	m.p[1] = c->ctl_id;
 	mutex_lock(&a->ctl_mutex);
+	if (a5_fw_ctl_cached(a, c)) {
+		/* A5b R1: last written value (or min) until the firmware has it */
+		for (i = 0; i < c->count; i++)
+			u->value.integer.value[i] = c->cache[i];
+		ret = 0;
+		goto out;
+	}
 	spin_lock_irqsave(&a->comp_lock, flags);
 	seq = a->ctl_report_seq;
 	spin_unlock_irqrestore(&a->comp_lock, flags);
@@ -1399,9 +1477,116 @@ static int a5_fw_ctl_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 	mutex_lock(&a->ctl_mutex);
 	for (i = 0; i < c->count; i++)
 		m.p[3 + i] = c->cache[i] = u->value.integer.value[i];
-	ret = a5_ipc(a, &m);
+	if (c->pre && (!c->live || !READ_ONCE(a->svc_up))) {
+		c->dirty = true;	/* A5b R1: sent when it goes live */
+		ret = 0;
+	} else {
+		ret = a5_ipc(a, &m);
+		if (c->pre)
+			c->dirty = !!ret;
+	}
 	mutex_unlock(&a->ctl_mutex);
 	return ret;
+}
+
+/*
+ * A5b R1: send every written placeholder value the firmware has not got
+ * yet (live ones only). ctl_mutex held; the service is running. Returns
+ * the first error; failed ones stay dirty (sent again at the next replay
+ * or write) and are counted.
+ */
+static int a5_fw_pre_replay(struct a5 *a)
+{
+	unsigned int i, j, k;
+	int ret, err = 0;
+
+	lockdep_assert_held(&a->ctl_mutex);
+	for (i = 0; i < ARRAY_SIZE(a->pre); i++) {
+		struct a5_fw_comp *fc = &a->pre[i];
+
+		for (j = 0; j < fc->nctl; j++) {
+			struct a5_fw_ctl *c = &fc->ctl[j];
+			struct a5_msg m = { .ipcid = IPC_SYSTEM,
+					    .msgtype = ABOX_UPDATE_COMPONENT_CONTROL };
+
+			if (!c->live || !c->dirty)
+				continue;
+			m.p[0] = c->desc_id;
+			m.p[1] = c->ctl_id;
+			for (k = 0; k < c->count; k++)
+				m.p[3 + k] = c->cache[k];
+			ret = a5_ipc(a, &m);
+			if (ret) {
+				a->fw_replay_err++;
+				if (!err)
+					err = ret;
+				continue;
+			}
+			c->dirty = false;
+		}
+	}
+	return err;
+}
+
+/* A5b R1: the placeholders, built once at probe (devm) */
+static int a5_fw_pre_init(struct a5 *a)
+{
+	unsigned int i, j, k;
+
+	for (i = 0; i < ARRAY_SIZE(a5_fw_pre); i++) {
+		struct a5_fw_comp *fc = &a->pre[i];
+
+		fc->ctl = devm_kcalloc(a->dev, a5_fw_pre[i].n, sizeof(*fc->ctl), GFP_KERNEL);
+		if (!fc->ctl)
+			return -ENOMEM;
+		fc->id = a5_fw_pre[i].id;
+		strscpy(fc->name, a5_fw_pre[i].name, sizeof(fc->name));
+		fc->nctl = a5_fw_pre[i].n;
+		fc->read = true;
+		for (j = 0; j < fc->nctl; j++) {
+			const struct a5_fw_pre_ctl *t = &a5_fw_pre[i].ctl[j];
+			struct a5_fw_ctl *c = &fc->ctl[j];
+
+			c->cache = devm_kcalloc(a->dev, t->count, sizeof(int), GFP_KERNEL);
+			c->kname = devm_kasprintf(a->dev, GFP_KERNEL, "%s %s", fc->name, t->name);
+			if (!c->cache || !c->kname)
+				return -ENOMEM;
+			c->a = a;
+			c->desc_id = fc->id;
+			c->ctl_id = t->id;
+			strscpy(c->desc_name, fc->name, sizeof(c->desc_name));
+			strscpy(c->ctl_name, t->name, sizeof(c->ctl_name));
+			c->count = t->count;
+			c->min = t->min;
+			c->max = t->max;
+			c->gated = a5_fw_ctl_gated(c->desc_name, c->ctl_name);
+			c->pre = true;
+			for (k = 0; k < c->count; k++)
+				c->cache[k] = c->min;
+		}
+	}
+	return 0;
+}
+
+/* does the reported @fc match placeholder @p exactly? (comp_mutex held) */
+static bool a5_fw_pre_same(const struct a5_fw_comp *p, const struct a5_fw_comp *fc)
+{
+	unsigned int i, j;
+
+	if (p->id != fc->id || p->nctl != fc->nctl)
+		return false;
+	for (i = 0; i < fc->nctl; i++) {
+		const struct a5_fw_ctl *r = &fc->ctl[i];
+
+		for (j = 0; j < p->nctl; j++)
+			if (!strcmp(p->ctl[j].ctl_name, r->ctl_name))
+				break;
+		if (j == p->nctl || p->ctl[j].ctl_id != r->ctl_id ||
+		    p->ctl[j].count != r->count || p->ctl[j].min != r->min ||
+		    p->ctl[j].max != r->max)
+			return false;
+	}
+	return true;
 }
 
 static void a5_fw_ctls_free(struct a5_fw_ctl *ctl, unsigned int n)
@@ -1561,12 +1746,38 @@ static unsigned int a5_fw_comp_register(struct a5 *a, struct snd_soc_component *
  * go away in between: a5_cmpnt_remove() cancels this work before it clears
  * cmpnt, and a published descriptor is not changed again until unbind.
  */
+/*
+ * A5b R1: take the placeholders of @p off the card (no driver lock held:
+ * snd_ctl_remove_id() takes controls_rwsem for writing, so no get/put of
+ * them is running when it returns; the objects stay, devm).
+ */
+static void a5_fw_pre_remove(struct snd_soc_component *cmpnt, struct a5_fw_comp *p)
+{
+	unsigned int j;
+
+	for (j = 0; j < p->nctl; j++) {
+		struct a5_fw_ctl *c = &p->ctl[j];
+		struct snd_ctl_elem_id id = { .iface = SNDRV_CTL_ELEM_IFACE_MIXER };
+
+		if (!c->added || !cmpnt || !cmpnt->card)
+			continue;
+		if (cmpnt->name_prefix)
+			snprintf(id.name, sizeof(id.name), "%s %s", cmpnt->name_prefix, c->kname);
+		else
+			strscpy(id.name, c->kname, sizeof(id.name));
+		snd_ctl_remove_id(cmpnt->card->snd_card, &id);
+		c->added = false;
+	}
+}
+
 static void a5_comp_work(struct work_struct *w)
 {
 	struct a5 *a = container_of(w, struct a5, comp_work);
 	struct a5_fw_comp *todo[A5_MAX_FW_COMPONENTS];
+	struct a5_fw_comp *drop[A5_NUM_FW_PRE];
 	struct snd_soc_component *cmpnt;
-	unsigned int i, j, n, ntodo = 0, added = 0;
+	unsigned int i, j, n, ntodo = 0, ndrop = 0, added = 0;
+	bool bind = false;
 	unsigned long flags;
 
 	mutex_lock(&a->comp_mutex);
@@ -1585,10 +1796,38 @@ static void a5_comp_work(struct work_struct *w)
 				    !strcmp(a->comp[j].name, fc->name))
 					fc->dup = true;	/* same component again */
 		}
-		if (fc->read && !fc->dup && !fc->complete && cmpnt)
+		/*
+		 * A5b R1: its placeholder, if any: bind or give way. Only with
+		 * the component on a card (the placeholders exist from then on).
+		 */
+		if (fc->read && !fc->dup && !fc->pre_checked && cmpnt) {
+			fc->pre_checked = true;
+			for (j = 0; j < ARRAY_SIZE(a->pre); j++) {
+				struct a5_fw_comp *p = &a->pre[j];
+
+				if (p->bound || p->abandoned || strcmp(p->name, fc->name))
+					continue;
+				if (a5_fw_pre_same(p, fc)) {
+					p->bound = true;
+					fc->pre_bound = true;
+					bind = true;
+				} else {
+					dev_warn(a->dev, A5 "firmware component \"%s\" differs from the static table: placeholders replaced by the reported controls\n",
+						 fc->name);
+					p->abandoned = true;
+					drop[ndrop++] = p;
+				}
+				break;
+			}
+		}
+		if (fc->read && !fc->dup && !fc->pre_bound && !fc->complete && cmpnt)
 			todo[ntodo++] = fc;
 	}
 	mutex_unlock(&a->comp_mutex);
+
+	/* placeholders that gave way go before the reported controls are added */
+	for (i = 0; i < ndrop; i++)
+		a5_fw_pre_remove(cmpnt, drop[i]);
 
 	for (i = 0; i < ntodo; i++)
 		added += a5_fw_comp_register(a, cmpnt, todo[i]);
@@ -1604,6 +1843,18 @@ static void a5_comp_work(struct work_struct *w)
 		fc->complete = all;	/* else retried at the next report */
 	}
 	mutex_unlock(&a->comp_mutex);
+
+	/* A5b R1: bound placeholders go live; written values reach the firmware */
+	if (bind) {
+		mutex_lock(&a->ctl_mutex);
+		for (i = 0; i < ARRAY_SIZE(a->pre); i++)
+			for (j = 0; a->pre[i].bound && j < a->pre[i].nctl; j++)
+				a->pre[i].ctl[j].live = true;
+		/* else start_work replays them, under ctl_mutex, before svc_up */
+		if (READ_ONCE(a->svc_up) && a5_fw_pre_replay(a))
+			dev_err(a->dev, A5 "firmware control replay failed: values kept, sent again at the next write\n");
+		mutex_unlock(&a->ctl_mutex);
+	}
 }
 
 unsigned int crownlte_abox_a5_fw_components(unsigned int *controls)
@@ -1622,6 +1873,14 @@ unsigned int crownlte_abox_a5_fw_components(unsigned int *controls)
 			n++;
 	if (controls)
 		*controls = a->nctl_registered;
+	/* A5b R1: placeholders bound to a report count as registered */
+	for (i = 0; i < ARRAY_SIZE(a->pre); i++) {
+		if (!a->pre[i].bound)
+			continue;
+		n++;
+		if (controls)
+			*controls += a->pre[i].nctl;
+	}
 	mutex_unlock(&a->comp_mutex);
 	return n;
 }
@@ -1717,7 +1976,7 @@ static void a5_svc_started(struct abox_svc_client *client)
 {
 	struct a5 *a = container_of(client, struct a5, client);
 
-	schedule_work(&a->start_work);
+	mod_delayed_work(system_wq, &a->start_work, 0);
 }
 
 /*
@@ -1729,57 +1988,97 @@ static void a5_svc_started(struct abox_svc_client *client)
  * set. PCM and UAIF opens are refused until this succeeded; a failed
  * sync keeps them refused for the boot (cache-only again).
  */
+#define A5_START_TRIES		3
+#define A5_START_RETRY_MS	1000
+
 static void a5_start_work(struct work_struct *w)
 {
-	struct a5 *a = container_of(w, struct a5, start_work);
-	unsigned int i, ipc_err = 0;
-	int ret;
+	struct a5 *a = container_of(to_delayed_work(w), struct a5, start_work);
+	unsigned int i, try;
+	bool retry;
+	int ret, err = 0;
 
 	if (READ_ONCE(a->dead) ||
 	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
 		return;
 	mutex_lock(&a->lock);
-	if (a->svc_up || a->sync_err) {
+	if (a->svc_up || a->start_tries >= A5_START_TRIES) {
 		mutex_unlock(&a->lock);
 		return;
 	}
+	try = ++a->start_tries;
 	regcache_cache_only(a->regmap, false);
 	regcache_mark_dirty(a->regmap);
-	ret = regcache_sync(a->regmap);
-	if (ret) {
-		regcache_cache_only(a->regmap, true);
-		a->sync_err = ret;
-		mutex_unlock(&a->lock);
-		dev_err(a->dev, A5 "ABOX register cache sync failed (%d): PCM opens stay refused for this boot\n",
-			ret);
-		return;
+	err = regcache_sync(a->regmap);
+	if (err)
+		goto fail;
+	/* the config IPCs go out now, svc_up is still false (opens refused) */
+	a->replaying = true;
+	for (i = SET_MIXER_SAMPLE_RATE; i <= SET_INMUX4_SAMPLE_RATE; i++) {
+		ret = a5_sif_rate_ipc(a, a->sif_rate[a5_sif_idx(i)], i);
+		err = err ?: ret;
 	}
-	WRITE_ONCE(a->svc_up, true);
-	for (i = SET_MIXER_SAMPLE_RATE; i <= SET_INMUX4_SAMPLE_RATE; i++)
-		ipc_err += !!a5_sif_rate_ipc(a, a->sif_rate[a5_sif_idx(i)], i);
-	for (i = SET_MIXER_FORMAT; i <= SET_INMUX4_FORMAT; i++)
-		ipc_err += !!a5_sif_format_ipc(a, a->sif_format[a5_sif_idx(i)],
-						 a->sif_channels[a5_sif_idx(i)], i);
-	ipc_err += !!a5_erap_ipc(a, ERAP_ECHO_CANCEL, a->erap_status[ERAP_ECHO_CANCEL]);
-	ipc_err += !!a5_erap_ipc(a, ERAP_VI_SENSE, 0);	/* gated: VI sensing stays off */
+	for (i = SET_MIXER_FORMAT; i <= SET_INMUX4_FORMAT; i++) {
+		ret = a5_sif_format_ipc(a, a->sif_format[a5_sif_idx(i)],
+					a->sif_channels[a5_sif_idx(i)], i);
+		err = err ?: ret;
+	}
+	ret = a5_erap_ipc(a, ERAP_ECHO_CANCEL, a->erap_status[ERAP_ECHO_CANCEL]);
+	err = err ?: ret;
+	ret = a5_erap_ipc(a, ERAP_VI_SENSE, 0);	/* gated: VI sensing stays off */
+	err = err ?: ret;
 	{
 		struct a5_msg m = { .ipcid = IPC_SYSTEM, .msgtype = ABOX_SET_MODE };
 
 		m.p[0] = a->audio_mode;
-		ipc_err += !!a5_ipc(a, &m);
+		ret = a5_ipc(a, &m);
+		err = err ?: ret;
 	}
 	if (a->sound_type) {
 		struct a5_msg m = { .ipcid = IPC_SYSTEM, .msgtype = ABOX_SET_TYPE };
 
 		m.p[0] = a->sound_type;
-		ipc_err += !!a5_ipc(a, &m);
+		ret = a5_ipc(a, &m);
+		err = err ?: ret;
 	}
-	if (a->vol_factor3_set)
-		ipc_err += !!exynos9810_abox_svc_sfr_update(a->abox, ABOX_RDMA_VOL_FACTOR3,
-								 GENMASK(23, 0), a->vol_factor3);
+	if (a->vol_factor3_set) {
+		ret = exynos9810_abox_svc_sfr_update(a->abox, ABOX_RDMA_VOL_FACTOR3,
+						     GENMASK(23, 0), a->vol_factor3);
+		err = err ?: ret;
+	}
+	a->replaying = false;
+	if (err)
+		goto fail;
+	/* firmware controls bound so far, then ready (both under ctl_mutex) */
+	mutex_lock(&a->ctl_mutex);
+	err = a5_fw_pre_replay(a);
+	if (!err) {
+		WRITE_ONCE(a->sync_err, 0);
+		WRITE_ONCE(a->svc_up, true);
+	}
+	mutex_unlock(&a->ctl_mutex);
+	if (err)
+		goto fail;
 	mutex_unlock(&a->lock);
-	dev_info(a->dev, A5 "ABOX service running: register cache synced, config replayed (%u IPC error(s)), PCM opens allowed\n",
-		 ipc_err);
+	dev_info(a->dev, A5 "ABOX service running: register cache synced, config replayed (attempt %u), PCM opens allowed\n",
+		 try);
+	return;
+
+fail:
+	/* opens stay refused; the next attempt syncs and replays everything again */
+	a->replaying = false;
+	regcache_cache_only(a->regmap, true);
+	WRITE_ONCE(a->sync_err, err);
+	retry = try < A5_START_TRIES && !READ_ONCE(a->dead);
+	mutex_unlock(&a->lock);
+	if (retry) {
+		dev_err(a->dev, A5 "ABOX register sync / config replay failed (%d), attempt %u of %u: retried in %u ms\n",
+			err, try, A5_START_TRIES, A5_START_RETRY_MS);
+		schedule_delayed_work(&a->start_work, msecs_to_jiffies(A5_START_RETRY_MS));
+	} else {
+		dev_err(a->dev, A5 "ABOX register sync / config replay failed (%d) after %u attempts: PCM opens stay refused for this boot\n",
+			err, try);
+	}
 }
 
 /* for the A5 self-test: 1 once the cache is synced, else -errno or 0 (pending) */
@@ -1789,7 +2088,7 @@ int crownlte_abox_a5_svc_up(void)
 
 	if (!a)
 		return -ENODEV;
-	return READ_ONCE(a->svc_up) ? 1 : READ_ONCE(a->sync_err);
+	return READ_ONCE(a->svc_up) ? 1 : READ_ONCE(a->sync_err);	/* <0 failed, 0 pending */
 }
 EXPORT_SYMBOL_GPL(crownlte_abox_a5_svc_up);
 
@@ -2591,12 +2890,50 @@ static struct snd_soc_dai_driver a5_dais[A5_NUM_DAIS] = {
 static int a5_cmpnt_probe(struct snd_soc_component *c)
 {
 	struct a5 *a = snd_soc_component_get_drvdata(c);
+	struct a5_fw_comp *fc;
+	unsigned int i;
 	int ret;
 
 	snd_soc_component_init_regmap(c, a->regmap);
 	ret = snd_soc_add_component_controls(c, a5_if_controls, ARRAY_SIZE(a5_if_controls));
 	if (ret)
 		return ret;
+	/*
+	 * A5b R1: the firmware controls of a5_fw_pre[] exist from card
+	 * registration on (placeholders). One that cannot be added gives way:
+	 * the reported component is then added late, as before. No lock:
+	 * comp_work touches the placeholders only once cmpnt is set below
+	 * (and cmpnt_remove drained it), and controls are never added under
+	 * comp_mutex (Sol R1 A5 S4).
+	 */
+	for (fc = a->pre; fc < a->pre + ARRAY_SIZE(a->pre); fc++) {
+		if (fc->abandoned)
+			continue;
+		for (i = 0; i < fc->nctl; i++) {
+			struct a5_fw_ctl *fctl = &fc->ctl[i];
+			struct snd_kcontrol_new kc = {
+				.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+				.access = SNDRV_CTL_ELEM_ACCESS_READWRITE,
+				.info = a5_fw_ctl_info,
+				.get = a5_fw_ctl_get,
+				.put = a5_fw_ctl_put,
+				.name = fctl->kname,
+				.private_value = (unsigned long)fctl,
+			};
+
+			if (fctl->added)
+				continue;
+			ret = snd_soc_add_component_controls(c, &kc, 1);
+			if (ret) {
+				dev_err(a->dev, A5 "placeholder \"%s\" not added (%d): component \"%s\" added when reported\n",
+					fctl->kname, ret, fc->name);
+				fc->abandoned = true;
+				a5_fw_pre_remove(c, fc);	/* the ones added so far */
+				break;
+			}
+			fctl->added = true;
+		}
+	}
 	mutex_lock(&a->comp_mutex);
 	a->cmpnt = c;
 	mutex_unlock(&a->comp_mutex);
@@ -2631,6 +2968,9 @@ static void a5_cmpnt_remove(struct snd_soc_component *c)
 		for (i = 0; i < fc->nctl; i++)
 			fc->ctl[i].added = false;
 	}
+	for (fc = a->pre; fc < a->pre + ARRAY_SIZE(a->pre); fc++)
+		for (i = 0; i < fc->nctl; i++)
+			fc->ctl[i].added = false;
 	a->nctl_registered = 0;
 	mutex_unlock(&a->comp_mutex);
 }
@@ -2742,7 +3082,7 @@ static void a5_quiesce(struct a5 *a)
 	exynos9810_abox_svc_detach(a->abox, &a->client);
 	cancel_work_sync(&a->comp_work);
 	cancel_work_sync(&a->dead_work);
-	cancel_work_sync(&a->start_work);
+	cancel_delayed_work_sync(&a->start_work);
 	for (i = 0; i < A5_NUM_RDMA; i++)
 		cancel_work_sync(&a->rdma[i].period_work);
 	for (i = 0; i < A5_NUM_WDMA; i++)
@@ -2782,7 +3122,10 @@ static int a5_probe(struct platform_device *pdev)
 	mutex_init(&a->comp_mutex);
 	spin_lock_init(&a->comp_lock);
 	INIT_WORK(&a->dead_work, a5_dead_work);
-	INIT_WORK(&a->start_work, a5_start_work);
+	INIT_DELAYED_WORK(&a->start_work, a5_start_work);
+	ret = a5_fw_pre_init(a);
+	if (ret)
+		return ret;
 	init_waitqueue_head(&a->ctl_wait);
 	INIT_WORK(&a->comp_work, a5_comp_work);
 	platform_set_drvdata(pdev, a);
@@ -2833,7 +3176,7 @@ static int a5_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "ABOX service attach\n");
 	/* A5b: already running (attached after the start): sync now */
 	if (exynos9810_abox_svc_state(a->abox, NULL) == ABOX_SVC_RUNNING)
-		schedule_work(&a->start_work);
+		mod_delayed_work(system_wq, &a->start_work, 0);
 	ret = devm_snd_soc_register_component(dev, &a5_cmpnt, a5_dais, ARRAY_SIZE(a5_dais));
 	if (ret) {
 		a5_quiesce(a);

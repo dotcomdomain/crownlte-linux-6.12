@@ -68,6 +68,8 @@ struct madera_extcon {
 	const struct madera_accdet_pdata *pdata;
 	struct mutex lock;
 	bool quarantined;	/* crownlte A5: codec cut, no access */
+	bool stopping;		/* crownlte A5b R1: remove / probe unwind */
+	struct mutex manual_lock;	/* one manual mic measurement at a time */
 	struct regulator *micvdd;
 	struct input_dev *input;
 	struct extcon_dev *edev;
@@ -176,5 +178,7 @@ int madera_extcon_manual_mic_reading(struct madera_extcon *info);
 struct madera;
 /* crownlte A5: stop accessory detection before the codec rail is cut */
 void madera_extcon_quarantine(struct madera *madera);
+/* crownlte A5b R1: wait for every detection handler/work (no DAPM lock held) */
+void madera_extcon_drain(struct madera *madera);
 
 #endif
