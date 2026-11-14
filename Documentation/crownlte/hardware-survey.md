@@ -459,3 +459,14 @@ on a screen-off suspend; pulling the pen out while suspended wakes the phone;
 `/sys/power/suspend_stats` shows no aborts from the pen; grip `verify=44/44` in its self-test;
 `echo 0 > /sys/class/sensors/grip_sensor/onoff`, grip the phone, `echo 1 > .../onoff` -> one
 REL_MISC 1 report.
+
+## 8. r2 (Sol R2 on b1ebbbb78: R1-S2/S3/S5-S9 resolved; two items)
+
+| Item | Fix | Where |
+|---|---|---|
+| R2-S1 (R1-S1) | Survey-entry packets can no longer abort the suspend. Each pen IRQ thread samples `wake_live` with acquire **before** it reads the packet and uses that snapshot, so a thread that started before wake accounting was published never counts its packet. `.suspend`, after entering survey and arming wake, lets the thread drain the entry packets (waits while the IRQ line stays asserted, bounded 100 ms, 5 ms polls; skipped when the IC is off or the IRQ parked), then `synchronize_irq()`, then publishes `wake_live` with release. A line still asserted past the bound is a pen at the panel: its next packet counts (genuine wake, logged). Pen-detect wake events are unchanged (their thread always counts) | `crownlte_w9018.c`: :82, :864, :895, `w9018_survey_settle()` :1480, `w9018_suspend()` :1531 |
+| R2-S4 (R1-S4) | Both verification passes compare `(read ^ expected) & mask` with the reserved-bit masks of the Semtech SX9320 register table (05:7f 06:7f 20:f0 23:01 26:01 28:3f 29:3f 2a:3f 2b:7f 2d:0f 30:3f 31:3f 34:7f 35:7f 42:1f 45:0f 46:3f 4d:7f 50:3f, others 0xff); differences only in reserved bits are logged at debug level, once per device (until an init succeeds) | `crownlte-sx9320.c`: `sx9320_reg_mask()` :434, `sx9320_verify_bad()` :459, passes :514, :542, :552 |
+
+r2 build: config unchanged; W=1 0/0 on the five files; Image 0 warnings, a7c2007a; guard pass;
+DTBs unchanged (trial 93157c30, daily c68265a1, gates-open 4f424b15; int10 trial/daily
+byte-identical). Pack `rom-ram/pack-romram-hw1-r2`, PC `trial-romram-20261104\hw1-r2\`.
