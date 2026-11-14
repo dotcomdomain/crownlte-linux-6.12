@@ -23,6 +23,9 @@ static int dead_rd[A_N];		/* all reads fail */
 static int fail_wr[A_N][256];		/* next N writes to reg fail */
 static long wr_count[A_N];
 static int disc_seen[3];		/* per latch: observed disconnect since set */
+static int hold_cancel_ok;		/* since the hold was set: CCStat 0 read or PR_Swap to source */
+static int hold_sink_seen;		/* sink observed while the hold existed or right before it (source edge possible) */
+static int last_usb_cc;			/* last CCStat 0/1/2 read successfully */
 static int write_faults;		/* charger write failures injected (mismatch allowed) */
 
 static int aidx(u16 addr)
@@ -98,8 +101,17 @@ int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char r
 		d->byte = reg[i][cmd];
 		if (i == A_USBC && cmd >= 0x02 && cmd <= 0x05)
 			reg[i][cmd] = 0;	/* clear on read */
-		if (i == A_USBC && cmd == 0x0a && (d->byte & 7) != 1 && (d->byte & 7) != 2)
+		/* only CCStat 0 "no connection" is a disconnect (R2-S3) */
+		if (i == A_USBC && cmd == 0x0a && (d->byte & 7) == 0) {
 			disc_seen[0] = disc_seen[1] = disc_seen[2] = 1;
+			hold_cancel_ok = 1;
+		}
+		if (i == A_USBC && cmd == 0x0a && (d->byte & 7) == 1)
+			hold_sink_seen = 1;
+		if (i == A_USBC && cmd == 0x0a && (d->byte & 7) <= 2)
+			last_usb_cc = d->byte & 7;
+		if (i == A_USBC && cmd == 0x0c && d->byte == 0x1d)
+			hold_cancel_ok = 1;	/* PR_Swap to source */
 		return 0;
 	}
 	if (fail_wr[i][cmd]) {
@@ -209,6 +221,8 @@ static struct i2c_adapter adap0;
 static struct i2c_client cl;
 static struct s9p_muic *M;
 static int prev_latch[3];
+static int prev_hold;
+static unsigned long prev_until;
 static const char *scen;
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL [%s] poll %d t=%lu: %s (line %d)\n", scen, polls, jiffies, #c, __LINE__); exit(1); } } while (0)
@@ -246,6 +260,24 @@ static void check(void)
 			disc_seen[i] = 0;
 		prev_latch[i] = lat[i];
 	}
+	/*
+	 * R2-S6: a PD hold ends only at a disconnect, at a PR_Swap to source,
+	 * at a sink -> source edge (edge hold) or at its deadline (timed hold).
+	 */
+	if (prev_hold != TC_HOLD_NONE && T->hold == TC_HOLD_NONE) {
+		if (prev_hold == TC_HOLD_EDGE)
+			CHECK(hold_cancel_ok || hold_sink_seen);
+		else
+			CHECK(hold_cancel_ok || (long)(jiffies - prev_until) >= 0);
+	}
+	if (T->hold != TC_HOLD_NONE && (T->hold != prev_hold || T->hold_until != prev_until))
+{
+		/* a new hold: set while sink, the next SOURCE is an edge */
+		hold_cancel_ok = 0;
+		hold_sink_seen = last_usb_cc == 1;
+	}
+	prev_hold = T->hold;
+	prev_until = T->hold_until;
 }
 
 static void run(unsigned long ms)
@@ -296,6 +328,10 @@ static void start(const char *name, int otg, int irq, u32 cpu_max)
 	cl.adapter = &adap0;
 	cl.dev.of_node = &np;
 	memset(prev_latch, 0, sizeof(prev_latch));
+	prev_hold = TC_HOLD_NONE;
+	prev_until = 0;
+	hold_cancel_ok = hold_sink_seen = 0;
+	last_usb_cc = 0;
 	polls = 0;
 	CHECK(s9p_muic_probe(&cl) == 0);
 	M = i2c_get_clientdata(&cl);
@@ -557,6 +593,7 @@ static void s_storm(int seed)
 		case 11: sw0.fail_host = rnd(2); break;
 		case 12: pol_avail = rnd(4) != 0; break;
 		case 13: reg[A_USBC][0x0d] ^= 0x80; break;
+		case 14: hw_cc(3 + rnd(5), rnd(2)); break;	/* accessory/error/disabled/RFU */
 		default: break;
 		}
 		run(rnd(1500));
@@ -568,21 +605,105 @@ static void s_storm(int seed)
 	teardown();
 }
 
+static void s_nonusb(void)
+{
+	int st;
+
+	start("R2-S3: accessory/error/disabled/RFU keep the latches", 1, 0, 1690000);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	reg[A_CHG][0xb5] = 1; run(300);		/* overcurrent */
+	CHECK(!vbus_hw() && T->ovc);
+	reg[A_CHG][0xb5] = 0;
+	for (st = 3; st <= 7; st++) {
+		hw_cc(st, 0); run(600);
+		CHECK(!vbus_hw() && T->ovc && !T->attached && sw0.actual == USB_ROLE_DEVICE);
+		hw_cc(2, 1); run(600);
+		CHECK(!vbus_hw() && T->ovc);	/* fails on 4c5f786eb */
+	}
+	hw_cc(0, 0); run(600);			/* the only disconnect */
+	CHECK(!T->ovc);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw() && sw0.actual == USB_ROLE_HOST);
+	hw_cc(5, 0); run(600);			/* error without a latch: safe state */
+	CHECK(!vbus_hw() && sw0.actual == USB_ROLE_DEVICE);
+	hw_cc(2, 1); run(600);
+	CHECK(vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+}
+
+static void s_comm_hold(void)
+{
+	unsigned long until;
+
+	start("R2-S6: PD holds survive communication loss and non-USB states", 1, 0, 1690000);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	hw_pdmsg(0x18); run(300);		/* Get_Vbus_turn_off */
+	CHECK(!vbus_hw() && T->hold == TC_HOLD_EDGE);
+	dead_rd[A_USBC] = 1; run(1000);
+	CHECK(T->comm_lost);
+	dead_rd[A_USBC] = 0; run(1000);		/* recovery, SOURCE unchanged */
+	CHECK(!T->comm_lost && !vbus_hw() && T->hold == TC_HOLD_EDGE);	/* fails on 4c5f786eb */
+	hw_cc(5, 0); run(300); hw_cc(2, 1); run(600);	/* error and back: no edge */
+	CHECK(!vbus_hw() && T->hold == TC_HOLD_EDGE);
+	hw_cc(1, 1); run(300); hw_cc(2, 1); run(600);	/* sink -> source: the edge */
+	CHECK(vbus_hw() && T->hold == TC_HOLD_NONE);
+
+	hw_pdmsg(0x16); run(120);		/* timed hold across a comm loss */
+	CHECK(T->hold == TC_HOLD_TIMED && !vbus_hw());
+	until = T->hold_until;
+	dead_rd[A_USBC] = 1; run(400);
+	dead_rd[A_USBC] = 0;
+	run(until - 100 - jiffies);
+	CHECK(!vbus_hw() && T->hold == TC_HOLD_TIMED);	/* not ended early */
+	run(300);
+	CHECK(vbus_hw() && T->hold == TC_HOLD_NONE);
+
+	hw_pdmsg(0x19); run(120);		/* timed hold ending in a non-USB state */
+	CHECK(T->hold == TC_HOLD_TIMED && ws0.active);
+	hw_cc(6, 0); run(1500);
+	CHECK(T->hold == TC_HOLD_NONE && !ws0.active && !vbus_hw());
+	hw_cc(2, 1); run(600);
+	CHECK(vbus_hw());
+	hw_pdmsg(0x16); run(120);		/* timed hold, MCU unreadable throughout */
+	dead_rd[A_USBC] = 1; run(1500);
+	CHECK(T->hold == TC_HOLD_NONE && !ws0.active && !vbus_hw());
+	dead_rd[A_USBC] = 0; run(600);
+	CHECK(vbus_hw());
+	hw_pdmsg(0x18); run(300);		/* edge hold, swap to sink and to source */
+	hw_pdmsg(0x1b); run(300);
+	CHECK(T->hold == TC_HOLD_EDGE);
+	hw_pdmsg(0x1d); run(300);
+	CHECK(T->hold == TC_HOLD_NONE && vbus_hw());
+	hw_pdmsg(0x18); run(300);		/* edge hold, then the disconnect */
+	hw_cc(0, 0); run(600);
+	CHECK(T->hold == TC_HOLD_NONE);
+	run(3000);
+	settled("end");
+	teardown();
+}
+
+static const struct { const char *name; void (*fn)(void); } scens[] = {
+	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
+	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
+	{ "dwc3", s_dwc3 }, { "monitor", s_monitor }, { "qos", s_qos },
+	{ "teardown", s_teardown }, { "nonusb", s_nonusb }, { "comm_hold", s_comm_hold },
+};
+
 int main(int argc, char **argv)
 {
 	int i, n = argc > 1 ? atoi(argv[1]) : 300;
+	const char *only = getenv("MODEL_SCEN");
 
 	model_verbose = getenv("MODEL_VERBOSE") != NULL;
-	s_gate_closed();
-	s_basic();
-	s_latches();
-	s_pd();
-	s_retry_off();
-	s_snapshot();
-	s_dwc3();
-	s_monitor();
-	s_qos();
-	s_teardown();
+	for (i = 0; i < (int)ARRAY_SIZE(scens); i++)
+		if (!only || !strcmp(only, scens[i].name))
+			scens[i].fn();
+	if (only)
+		n = 0;
 	if (getenv("MODEL_SEED"))
 		s_storm(atoi(getenv("MODEL_SEED")));
 	else
@@ -590,6 +711,7 @@ int main(int argc, char **argv)
 			s_storm(i);
 	printf("coverage (polls in state): vbus_on %ld ovc %ld lost %ld fault %ld comm_lost %ld host_failed %ld hold_timed %ld hold_edge %ld fields_pending %ld dwc3_none %ld\n",
 	       cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none);
-	printf("model: 10 scenarios + %d storms PASS (%d polls in the last run)\n", n, polls);
+	printf("model: %d scenarios + %d storms PASS (%d polls in the last run)\n",
+	       only ? 1 : (int)ARRAY_SIZE(scens), n, polls);
 	return 0;
 }
