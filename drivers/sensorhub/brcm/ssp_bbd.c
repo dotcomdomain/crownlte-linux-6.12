@@ -79,6 +79,7 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 	int status = 0;
 	bool msg_dead = false, ssp_down = false;
 	bool use_no_irq = false;
+	unsigned int gen;
 	int ssp_packet_size = 0;
 	int ssp_msg_type = 0;
 
@@ -96,6 +97,7 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 		wake_lock(&data->ssp_comm_wake_lock);
 
 	ssp_down = data->bSspShutdown;
+	gen = data->shub_gen;	/* crownlte S2 (Sol R5 #3) */
 
 	if (ssp_down) {
 		pr_err("[SSPBBD]: ssp_down == true. returning\n");
@@ -197,6 +199,7 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 
 		pr_err("[SSPBBD] %s(): queue work to sensorhub reset(%lld, %lld)\n",
 				__func__, data->resumeTimestamp, current_timestamp);
+		WRITE_ONCE(data->reset_gen, gen);
 		schedule_delayed_work(&data->work_ssp_reset, msecs_to_jiffies(100));
 	}
 
@@ -272,6 +275,8 @@ int callback_bbd_on_mcu_ready(void *ssh_data, bool ready)
 		memset(&ssp_pkt, 0, sizeof(ssp_pkt));
 		ssp_pkt.required = 4;
 		wake_lock_timeout(&data->ssp_wake_lock, HZ);
+		/* crownlte S2 (Sol R5 #3): the work serves this session generation */
+		WRITE_ONCE(data->mcu_ready_gen, READ_ONCE(data->shub_gen));
 		queue_work(data->bbd_mcu_ready_wq, &data->work_bbd_mcu_ready);
 	} else {
 		/* Disable SSP */
@@ -397,6 +402,7 @@ void bbd_mcu_ready_work_func(struct work_struct *work)
 					struct ssp_data, work_bbd_mcu_ready);
 	int ret = 0;
 	int retries = 0;
+	unsigned int gen = READ_ONCE(data->mcu_ready_gen);
 
 
 	if (data->vdd_mcu_1p8_name != NULL) {
@@ -414,9 +420,25 @@ void bbd_mcu_ready_work_func(struct work_struct *work)
 	/* crownlte S2: the calibration import closes before the first init */
 	crownlte_shub_s2_cal_seal("first hub init");
 
+	/*
+	 * crownlte S2 (Sol R5 #3): enable SSP only for the session that reported
+	 * ESW:READY; the generation check and the enable are atomic with
+	 * ssp_bbd_session_retired() (both under comm_mutex).
+	 */
+	mutex_lock(&data->comm_mutex);
+	if (gen != data->shub_gen) {
+		mutex_unlock(&data->comm_mutex);
+		pr_info("[SSPBBD] MCU-ready work of an ended hub session dropped\n");
+		return;
+	}
 	clean_pending_list(data);
 	ssp_enable(data, true);
+	mutex_unlock(&data->comm_mutex);
 retries:
+	if (READ_ONCE(data->shub_gen) != gen) {
+		pr_info("[SSPBBD] hub session ended during MCU init: stopped\n");
+		return;
+	}
 	ret = initialize_mcu(data);
 	if (ret != SUCCESS) {
 		mdelay(100);
@@ -445,6 +467,32 @@ retries:
 		ssp_send_cmd(data, data->uLastResumeState, 0);
 
 	data->resetting = false;
+}
+
+/*
+ * crownlte S2 (Sol R5 #3): called by bbd_session_retired() (session mutex
+ * held) before the BBD rings and the relay ring are cleared. Under
+ * comm_mutex (which every SSP transfer holds while it queues bytes for
+ * lhd): bump the generation and disable SSP, so no transfer queues anything
+ * after this and queued MCU-ready work of the old session cannot enable it
+ * again. A pending MCU-ready work item is cancelled; a running one stops at
+ * its next generation check.
+ */
+void ssp_bbd_session_retired(void *ssp_data)
+{
+	struct ssp_data *data = ssp_data;
+
+	/* wake a transfer waiting for an answer of the old hub (it holds comm_mutex) */
+	clean_pending_list(data);
+	mutex_lock(&data->comm_mutex);
+	data->shub_gen++;
+	ssp_enable(data, false);
+	mutex_unlock(&data->comm_mutex);
+	cancel_work(&data->work_bbd_mcu_ready);
+	cancel_delayed_work(&data->work_ssp_reset);
+	clean_pending_list(data);
+	pr_info("[SSPBBD] SSP stopped for the hub session change (generation %u)\n",
+		data->shub_gen);
 }
 
 /*

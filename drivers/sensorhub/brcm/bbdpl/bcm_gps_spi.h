@@ -206,6 +206,11 @@ struct bcm_spi_priv {
 	 * Lock order: xfer_lock -> wlock -> rlock.
 	 */
 	struct mutex xfer_lock;
+	/*
+	 * Sol R5 #1: 1 while RX is paused because lhd's read ring is full; the
+	 * worker then skips RX (TX still flows) and bcm_spi_read() resumes it.
+	 */
+	atomic_t rx_stalled;
 	unsigned long open_bit;		/* bit 0: /dev/ttyBCM is open (one opener) */
 
 	/* crownlte S2 (Sol R1 #3b): lhd TX policy, see bbd_rpc_lh.c */

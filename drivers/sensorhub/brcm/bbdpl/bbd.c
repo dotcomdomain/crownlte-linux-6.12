@@ -269,8 +269,7 @@ static void bbd_enable_lk(void)
 		del_timer_sync(&bbd.lk.timer);
 	}
 
-	INIT_WORK(&bbd.lk.work, bbd_lk_work);
-	timer_setup(&bbd.lk.timer, bbd_lk_timer_func, 0);
+	/* Sol R5 #4: work and timer are initialised once (bbd_init_lk) */
 	mod_timer(&bbd.lk.timer, jiffies + HZ*bbd.lk.timeout_sec);
 	bbd.lk.timer_enabled = true;
 }
@@ -469,6 +468,13 @@ void bbd_session_retired(void)
 	struct pid *old;
 	int minor, i;
 
+	/*
+	 * Sol R5 #3: first stop every SSP producer and invalidate queued
+	 * MCU-ready work, so nothing refills the rings or the relay ring below.
+	 */
+	if (bbd.ssp_priv)
+		ssp_bbd_session_retired(bbd.ssp_priv);
+
 	for (minor = BBD_MINOR_SENSOR; minor < BBD_DEVICE_INDEX; minor++) {
 		mutex_lock(&bbd.priv[minor].lock);
 		bbd.priv[minor].busy = false;
@@ -477,8 +483,10 @@ void bbd_session_retired(void)
 		wake_up(&bbd.priv[minor].poll_wait);
 	}
 #ifdef CONFIG_LHD_KILLER
-	bbd_disable_lk();
-	cancel_work_sync(&bbd.lk.work);	/* initialised in bbd_init_lk() */
+	/* Sol R5 #4: always stopped, armed or not, before a new lhd is authorised */
+	del_timer_sync(&bbd.lk.timer);	/* initialised in bbd_init_lk() */
+	bbd.lk.timer_enabled = false;
+	cancel_work_sync(&bbd.lk.work);
 #endif
 	spin_lock(&bbd.lk.lock);
 	old = bbd.lk.lhd;
@@ -492,10 +500,7 @@ void bbd_session_retired(void)
 		bbd_relay[i].len = 0;
 	spin_unlock_irqrestore(&bbd_relay_lock, flags);
 
-	bbd_dlw_close("session retired");
-	/* the hub is down until the next lhd reports ESW:READY */
-	if (bbd.ssp_cb && bbd.ssp_cb->on_mcu_ready)
-		bbd.ssp_cb->on_mcu_ready(bbd.ssp_priv, false);
+	bbd_dlw_close("session retired or ended");
 	pr_info("[SSPBBD] bbd: state reset for the next session (nodes free, rings empty, LHD killer idle)\n");
 }
 
@@ -1132,6 +1137,14 @@ static ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, 
 	return rd_size;
 }
 
+/* Sol R5 #5: always readable for its session; POLLERR for a stale descriptor */
+static unsigned int bbd_patch_poll(struct file *filp, poll_table *wait)
+{
+	if (!crownlte_shub_s2_session_current(filp->private_data))
+		return POLLERR;
+	return POLLIN | POLLRDNORM;
+}
+
 
 //--------------------------------------------------------------
 //
@@ -1428,7 +1441,7 @@ static const struct file_operations bbd_fops[BBD_DEVICE_INDEX] = {
 		.release	=  bbd_common_release,
 		.read		=  bbd_patch_read,
 		.write		=  NULL, /* /dev/bbd_patch is read-only */
-		.poll		=  NULL,
+		.poll		=  bbd_patch_poll,	/* Sol R5 #5 */
 	},
 };
 

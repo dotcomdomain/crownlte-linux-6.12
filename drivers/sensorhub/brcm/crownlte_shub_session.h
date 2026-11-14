@@ -31,7 +31,37 @@ enum shub_sess_verdict {
 	SHUB_SESS_BUSY_EARLIER,	/* this process exec'd; the old execution lives on */
 };
 
-/* for an authorised candidate (owner, mm); cur_dead: cur's mm has no users */
+/*
+ * Liveness (Sol R5 #2): a session is alive only while a thread of the owning
+ * thread group, not exiting, still runs on the recorded mm. Other users of
+ * that mm (a CLONE_VM child after lhd exec'd, /proc readers) do not count.
+ */
+struct shub_thread_view {
+	const void *mm;		/* the thread's current mm (NULL: none) */
+	bool exiting;
+};
+
+static inline bool shub_sess_thread_keeps_alive(const void *recorded_mm,
+						const void *thread_mm, bool exiting)
+{
+	return !exiting && thread_mm && thread_mm == recorded_mm;
+}
+
+/* threads: every thread of the owning thread group (n = 0: group gone) */
+static inline bool shub_sess_alive(const void *recorded_mm,
+				   const struct shub_thread_view *threads,
+				   unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		if (shub_sess_thread_keeps_alive(recorded_mm, threads[i].mm,
+						 threads[i].exiting))
+			return true;
+	return false;
+}
+
+/* for an authorised candidate (owner, mm); cur_dead: !shub_sess_alive() for cur */
 static inline enum shub_sess_verdict
 shub_sess_decide(const struct shub_sess *cur, const void *owner, const void *mm,
 		 bool cur_dead)

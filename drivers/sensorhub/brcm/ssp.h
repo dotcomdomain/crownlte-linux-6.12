@@ -658,6 +658,14 @@ struct ssp_data {
 	struct work_struct work_bbd_on_packet;
 	struct workqueue_struct *bbd_mcu_ready_wq;
 	struct work_struct work_bbd_mcu_ready;
+	/*
+	 * crownlte S2 (Sol R5 #3): hub session generation, bumped on every
+	 * session retirement/end under comm_mutex; MCU-ready work queued for an
+	 * older generation never enables SSP.
+	 */
+	unsigned int shub_gen;
+	unsigned int mcu_ready_gen;
+	unsigned int reset_gen;		/* of the transfer that queued work_ssp_reset */
 
 #if defined(CONFIG_SSP_MOTOR_CALLBACK)
 	struct workqueue_struct *ssp_motor_wq;

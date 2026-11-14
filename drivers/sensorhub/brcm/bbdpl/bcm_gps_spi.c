@@ -65,6 +65,9 @@ unsigned long g_rx_buffer_avail_bytes = HSI_PZC_MAX_RX_BUFFER; // Should be more
 
 static struct bcm_spi_priv *g_bcm_gps;
 
+/* Sol R5 #1: SSI transaction passes per worker run before it requeues itself */
+#define BCM_WORK_MAX_PASSES	64
+
 /* Sol R4: per open file of /dev/ttyBCM: the device and the file's session */
 struct bcm_spi_file {
 	struct bcm_spi_priv *priv;
@@ -268,6 +271,7 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	priv->read_buf.head = priv->read_buf.tail = 0;
 	priv->write_buf.head = priv->write_buf.tail = 0;
 	bbd_tl_filter_reset(priv->txf);
+	atomic_set(&priv->rx_stalled, 0);
 
 	priv->packet_received = 0;
 
@@ -392,6 +396,7 @@ void bcm_spi_session_retired(void)
 	priv->read_buf.head = priv->read_buf.tail = 0;
 	priv->write_buf.head = priv->write_buf.tail = 0;
 	bbd_tl_filter_reset(priv->txf);
+	atomic_set(&priv->rx_stalled, 0);
 	gpiod_set_value(priv->mcu_req, 0);	/* bcm477x_bye() */
 	mutex_unlock(&priv->rlock);
 	mutex_unlock(&priv->wlock);
@@ -479,6 +484,11 @@ static ssize_t bcm_spi_read(struct file *filp, char __user *buf, size_t size, lo
 
 	} while (size > 0 && CIRC_CNT(circ->head, circ->tail, BCM_SPI_READ_BUF_SIZE));
 	mutex_unlock(&priv->rlock);
+
+	/* Sol R5 #1: lhd made room: resume a paused RX */
+	if (rd_size && atomic_xchg(&priv->rx_stalled, 0) && READ_ONCE(priv->busy) &&
+	    !atomic_read(&priv->suspending))
+		queue_work(priv->serial_wq, (struct work_struct *)&priv->rx_work);
 
 #ifdef DEBUG_1HZ_STAT
 	bbd_update_stat(STAT_RX_LHD, rd_size);
@@ -1067,6 +1077,8 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 	struct circ_buf *wr_circ = &priv->write_buf;
 	struct bcm_spi_strm_protocol *strm = &priv->tx_strm;
 	unsigned short rx_pckt_len = priv->rx_strm.pckt_len;
+	unsigned int passes = 0;
+	bool stalled = atomic_read(&priv->rx_stalled), more = false;
 
 	/* crownlte S2 (Sol R1 #2): all SSI transactions of this pass under xfer_lock */
 	mutex_lock(&priv->xfer_lock);
@@ -1087,8 +1099,20 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 		int    ret = 0;
 		size_t avail = 0;
 
-		/* Read first */
-		ret = gpiod_get_value(priv->host_req);
+		/*
+		 * Sol R5 #1: leave between bounded transactions when the session is
+		 * closed or retired (busy cleared before cancel_work_sync()), and
+		 * after BCM_WORK_MAX_PASSES passes (requeued below).
+		 */
+		if (!READ_ONCE(priv->busy))
+			break;
+		if (++passes > BCM_WORK_MAX_PASSES) {
+			more = true;
+			break;
+		}
+
+		/* Read first (not while lhd's read ring is full) */
+		ret = stalled ? 0 : gpiod_get_value(priv->host_req);
 
 		//pr_info("[SSPBBD] %s - host_req %d\n", __func__,ret);
 		if ( ret ) {
@@ -1113,8 +1137,22 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 #endif
 				/* Call BBD */
 				bbd_parse_asic_data(priv->rx_buf->data + rx_pckt_len, avail, NULL, priv);  // 1/2 bytes for len
-			} else if (ret == -1)
+			} else if (ret == -1) {
 				break;
+			} else if (ret == -2) {
+				/*
+				 * Sol R5 #1: lhd's read ring is full: pause RX until
+				 * bcm_spi_read() makes room. Recheck after publishing
+				 * the flag (pairs with the xchg there), so a read that
+				 * emptied the ring just before cannot be missed.
+				 */
+				atomic_set(&priv->rx_stalled, 1);
+				smp_mb__after_atomic();
+				if (free_space_in_bbd(priv))
+					atomic_set(&priv->rx_stalled, 0);
+				else
+					stalled = true;
+			}
 		}
 
 		/* Next, write */
@@ -1170,10 +1208,17 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 #endif
 		}
 
-	} while (gpiod_get_value(priv->host_req) || CIRC_CNT(wr_circ->head, wr_circ->tail, BCM_SPI_WRITE_BUF_SIZE));
+	} while ((!stalled && gpiod_get_value(priv->host_req)) ||
+		 CIRC_CNT(wr_circ->head, wr_circ->tail, BCM_SPI_WRITE_BUF_SIZE));
 
 	bcm477x_bye(priv);
 	mutex_unlock(&priv->xfer_lock);
+
+	/* Sol R5 #1: bounded pass; continue in a new work item while open */
+	if (more && READ_ONCE(priv->busy) && !atomic_read(&priv->suspending)) {
+		queue_work(priv->serial_wq, work);
+		return;
+	}
 
 	/* Enable irq */
 	{
@@ -1181,8 +1226,12 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 
 		spin_lock_irqsave(&priv->irq_lock, flags);
 
-		/* we dont' want to enable irq when going to suspending, or closed */
-		if (!atomic_read(&priv->suspending) && priv->busy)
+		/*
+		 * we dont' want to enable irq when going to suspending, or closed;
+		 * Sol R5 #1: nor while RX is paused (a level-high HOST_REQ would
+		 * only re-fire), bcm_spi_read() resumes it
+		 */
+		if (!atomic_read(&priv->suspending) && priv->busy && !stalled)
 			if (!atomic_xchg(&priv->irq_enabled, 1))
 				enable_irq(priv->spi->irq);
 
@@ -1447,6 +1496,7 @@ static int bcm_spi_probe(struct spi_device *spi)
 	spin_lock_init(&priv->irq_lock);
 	atomic_set(&priv->irq_enabled, 0);
 	atomic_set(&priv->suspending, 0);
+	atomic_set(&priv->rx_stalled, 0);
 
 	/* Init - etc */
 	wake_lock_init(&priv->bcm_wake_lock, WAKE_LOCK_SUSPEND, "bcm_spi_wake_lock");

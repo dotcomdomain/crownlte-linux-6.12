@@ -589,6 +589,11 @@ void ssp_reset_work_func(struct work_struct *work)
 	u64 current_timestamp = get_current_timestamp();
 
 	pr_err("[SSP]: resumetimestamp %lld, current_timestamp %lld\n", data->resumeTimestamp, current_timestamp);
+	/* crownlte S2 (Sol R5 #3): never reset the hub of a later session */
+	if (READ_ONCE(data->reset_gen) != READ_ONCE(data->shub_gen)) {
+		pr_info("[SSP]: reset request of an ended hub session dropped\n");
+		return;
+	}
 	if (data->resetting == false && current_timestamp - data->resumeTimestamp < 3000000000ULL) {
 		mutex_lock(&data->ssp_enable_mutex);
 		pr_err("[SSP]: reset scenario, flip cover issue.\n");

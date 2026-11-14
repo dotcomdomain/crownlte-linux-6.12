@@ -449,18 +449,44 @@ static void s2_session_free(struct kref *ref)
 }
 
 /*
- * The execution behind s is gone: its thread group has no task left (a
- * CLONE_VM or not-yet-exec'd vfork child may still hold the mm), or no task
- * uses its address space any more (it exec'd, or everything exited).
+ * Sol R5 #2: the execution behind s is gone unless a live thread of its own
+ * thread group still runs on the recorded mm (shub_sess_alive()). So lhd
+ * exec'ing (new mm) or exiting ends it even if a CLONE_VM child or a
+ * not-yet-exec'd vfork child keeps the old mm in use.
  */
 static bool s2_session_dead(struct s2_session *s)
 {
-	return !pid_has_task(s->pid, PIDTYPE_TGID) || !atomic_read(&s->mm->mm_users);
+	struct task_struct *g, *t;
+	bool alive = false;
+
+	rcu_read_lock();
+	g = pid_task(s->pid, PIDTYPE_TGID);
+	if (g) {
+		for_each_thread(g, t) {
+			if (shub_sess_thread_keeps_alive(s->mm, READ_ONCE(t->mm),
+							 t->flags & PF_EXITING)) {
+				alive = true;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+	return !alive;
 }
 
 static struct shub_sess *s2_cur_core(void)
 {
 	return s2_cur ? &s2_cur->core : NULL;
+}
+
+/*
+ * s2_session_mutex held. Full transport/BBD/SSP cleanup, before any new
+ * session can be authorised: on retirement and on the final close (Sol R5 #4).
+ */
+static void s2_session_cleanup_locked(void)
+{
+	bcm_spi_session_retired();
+	bbd_session_retired();
 }
 
 /* s2_session_mutex held */
@@ -477,8 +503,7 @@ static void s2_retire_locked(const char *why)
 	pr_info("[SSP] " S2_TAG "session %llu (lhd pid %d) retired: %s; its %u open descriptor(s) stay refused\n",
 		s->core.id, pid_nr(s->pid), why, s->core.files);
 	/* quiesce and reset the transport before any new session can open it */
-	bcm_spi_session_retired();
-	bbd_session_retired();
+	s2_session_cleanup_locked();
 	kref_put(&s->ref, s2_session_free);	/* the "current" reference */
 }
 
@@ -661,6 +686,8 @@ void crownlte_shub_s2_close_end(struct s2_session *s)
 	if (ended) {
 		s2_cur = NULL;
 		cancel_delayed_work(&s2_watch);
+		/* Sol R5 #4: the same cleanup as a retirement (LHD killer, SSP, rings) */
+		s2_session_cleanup_locked();
 	}
 	mutex_unlock(&s2_session_mutex);
 	if (ended) {
