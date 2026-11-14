@@ -13,11 +13,16 @@
  *
  */
 #include "ssp.h"
+#include <soc/samsung/crownlte_loglimit.h>
 #include <linux/iio/iio.h>
 #include <linux/math64.h>
 #include <linux/string.h>
 #include "ssp_iio.h"
 #include "crownlte_shub_s2.h"	/* R17: the teardown gate */
+
+/* integration-8 r1: every HAL enable/batch call logs a 4.9 line; the first 64 at info */
+static struct crownlte_loglimit ssp_enable_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP sensor enable/batch calls", 64);
 #define BATCH_IOCTL_MAGIC		0xFC
 
 struct batch_config {
@@ -141,8 +146,12 @@ static void enable_sensor(struct ssp_data *data,
 		else
 			ret = send_instruction(data, ADD_SENSOR,
 				iSensorType, uBuf, 9);
-		pr_info("[SSP], delay %d, timeout %d, flag=%d, ret%d\n",
-			dMsDelay, maxBatchReportLatency, uBuf[8], ret);
+		if (ret <= 0 || crownlte_loglimit(&ssp_enable_ll))
+			pr_info("[SSP], delay %d, timeout %d, flag=%d, ret%d\n",
+				dMsDelay, maxBatchReportLatency, uBuf[8], ret);
+		else
+			pr_debug("[SSP], delay %d, timeout %d, flag=%d, ret%d\n",
+				 dMsDelay, maxBatchReportLatency, uBuf[8], ret);
 		if (ret <= 0) {
 			uNewEnable =
 				(u64)atomic64_read(&data->aSensorEnable)
@@ -958,8 +967,12 @@ static long ssp_batch_ioctl(struct file *file, unsigned int cmd,
 		}
 	}
 
-	pr_info("[SSP] batch %d: delay %lld, timeout %lld, flag %d, ret %d\n",
-		sensor_type, dNewDelay, batch.timeout, batch.flag, ret);
+	if (ret < 0 || crownlte_loglimit(&ssp_enable_ll))
+		pr_info("[SSP] batch %d: delay %lld, timeout %lld, flag %d, ret %d\n",
+			sensor_type, dNewDelay, batch.timeout, batch.flag, ret);
+	else
+		pr_debug("[SSP] batch %d: delay %lld, timeout %lld, flag %d, ret %d\n",
+			 sensor_type, dNewDelay, batch.timeout, batch.flag, ret);
 	if (!batch.timeout)
 		return 0;
 	if (ret <= 0)

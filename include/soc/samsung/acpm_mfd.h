@@ -251,6 +251,7 @@ unsigned int exynos_acpm_mfd_codec_rail_on_count(void);
 bool exynos_acpm_mfd_codec_rail_unsafe(void);
 void exynos_acpm_mfd_codec_rail_close(void);
 int exynos_acpm_mfd_shub_rail_policy(void);
+ssize_t exynos_acpm_mfd_rail_stats(char *buf);
 extern int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest);
 extern int exynos_acpm_bulk_read(u16 type, u8 reg, int count, u8 *buf);
 extern int exynos_acpm_write_reg(u16 type, u8 reg, u8 value);
@@ -283,6 +284,10 @@ static inline void exynos_acpm_mfd_codec_rail_close(void)
 {
 }
 static inline int exynos_acpm_mfd_shub_rail_policy(void)
+{
+	return -ENODEV;
+}
+static inline ssize_t exynos_acpm_mfd_rail_stats(char *buf)
 {
 	return -ENODEV;
 }

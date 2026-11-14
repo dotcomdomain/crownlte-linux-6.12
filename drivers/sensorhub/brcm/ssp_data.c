@@ -13,6 +13,13 @@
  *
  */
 #include "ssp.h"
+#include <soc/samsung/crownlte_loglimit.h>
+
+/* integration-8 r1: one per batch read and report; the first 32 at info */
+static struct crownlte_loglimit ssp_batch_read_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP batch data reads", 32);
+static struct crownlte_loglimit ssp_batch_report_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP batch reports", 32);
 #include "ssp_big_desc.h"
 #include <linux/math64.h>
 #include <linux/sched.h>
@@ -626,7 +633,10 @@ static void ssp_batch_data_read_task(struct work_struct *work)
 
 		pos += buf_len;
 		residue -= buf_len;
-		pr_info("[SSP_BAT] read batch data (%5d / %5d)\n", pos, big->length);
+		if (crownlte_loglimit(&ssp_batch_read_ll))
+			pr_info("[SSP_BAT] read batch data (%5d / %5d)\n", pos, big->length);
+		else
+			pr_debug("[SSP_BAT] read batch data (%5d / %5d)\n", pos, big->length);
 	}
 
 	// TODO: Do not parse, jut put in to FIFO, and wake_up thread.
@@ -638,10 +648,12 @@ static void ssp_batch_data_read_task(struct work_struct *work)
 
 		// PARSE DATA FRAMES, Should run loop
 		ts = get_current_timestamp();
-		pr_info("[SSP] report start %lld\n", ts);
+		if (crownlte_loglimit(&ssp_batch_report_ll))
+			pr_info("[SSP] report start %lld\n", ts);
 		ssp_batch_report(data);
 		ts = get_current_timestamp();
-		pr_info("[SSP] report finish %lld\n", ts);
+		if (atomic_read(&ssp_batch_report_ll.events) <= ssp_batch_report_ll.first)
+			pr_info("[SSP] report finish %lld\n", ts);
 	}
 
 	vfree(data->batch_event.batch_data);

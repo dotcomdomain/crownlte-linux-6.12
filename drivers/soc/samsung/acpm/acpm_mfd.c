@@ -16,8 +16,10 @@
 #include <linux/init.h>
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
+#include <linux/sysfs.h>
 #include <soc/samsung/acpm_mfd.h>
 #include <soc/samsung/crownlte_backoff.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
 
 static struct device_node *acpm_mfd_node;
@@ -466,7 +468,43 @@ static bool acpm_mfd_codec_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 	       (value == ACPM_MFD_CODEC_L34_ON || value == ACPM_MFD_CODEC_RAIL_OFF);
 }
 
+/*
+ * integration-8 r1: per-rail counters (rail_stats, s2mps18-acpm.c) and
+ * bounded routine logging. Each rail's counters are updated under its
+ * mutex. Successful on/off lines: the first ACPM_MFD_RAIL_LOG_FIRST at
+ * info, then debug with an hourly summary; failures and refusals always.
+ */
+#define ACPM_MFD_RAIL_LOG_FIRST		16
+
+struct acpm_mfd_rail_stat {
+	unsigned long on, off, failed, backoff, refused;
+};
+
+static void acpm_mfd_rail_count(struct acpm_mfd_rail_stat *st, bool on, int ret)
+{
+	if (!ret) {
+		if (on)
+			st->on++;
+		else
+			st->off++;
+	} else if (ret == -EBUSY) {
+		st->backoff++;
+	} else if (ret == -EPERM || ret == -ESHUTDOWN) {
+		st->refused++;
+	} else {
+		st->failed++;
+	}
+}
+
+static struct crownlte_loglimit acpm_mfd_codec_ll =
+	CROWNLTE_LOGLIMIT_INIT("ACPM-MFD codec rail (LDO34) on/off updates", ACPM_MFD_RAIL_LOG_FIRST);
+static struct crownlte_loglimit acpm_mfd_codec_wait_ll =
+	CROWNLTE_LOGLIMIT_INIT("ACPM-MFD codec rail (LDO34) off-to-on waits", ACPM_MFD_RAIL_LOG_FIRST);
+static struct crownlte_loglimit acpm_mfd_shub_ll =
+	CROWNLTE_LOGLIMIT_INIT("ACPM-MFD shub rail (LDO37) on/off updates", ACPM_MFD_RAIL_LOG_FIRST);
+
 static DEFINE_MUTEX(acpm_mfd_codec_lock);	/* read-check-update-verify, on rate */
+static struct acpm_mfd_rail_stat acpm_mfd_codec_stat;	/* under acpm_mfd_codec_lock */
 static unsigned int acpm_mfd_codec_on;	/* "on" requests past precheck and rate limit */
 /* integration-8: "on" requests rate-limited with backoff, never a per-boot end */
 static struct crownlte_backoff acpm_mfd_codec_on_rl =
@@ -487,8 +525,12 @@ static void acpm_mfd_codec_off_on_wait(void)
 	       ktime_us_delta(ktime_get(), acpm_mfd_codec_last_off);
 	if (left <= 0)
 		return;
-	pr_info(ACPM_MFD_PREFIX "codec rail: LDO34 on waits %lld us (off-to-on %u us)\n",
-		left, ACPM_MFD_CODEC_OFF_ON_US);
+	if (crownlte_loglimit(&acpm_mfd_codec_wait_ll))
+		pr_info(ACPM_MFD_PREFIX "codec rail: LDO34 on waits %lld us (off-to-on %u us)\n",
+			left, ACPM_MFD_CODEC_OFF_ON_US);
+	else
+		pr_debug(ACPM_MFD_PREFIX "codec rail: LDO34 on waits %lld us (off-to-on %u us)\n",
+			 left, ACPM_MFD_CODEC_OFF_ON_US);
 	fsleep((unsigned long)left);
 }
 
@@ -656,6 +698,7 @@ static bool acpm_mfd_shub_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 }
 
 static DEFINE_MUTEX(acpm_mfd_shub_lock);	/* read-check-update-verify, on rate */
+static struct acpm_mfd_rail_stat acpm_mfd_shub_stat;	/* under acpm_mfd_shub_lock */
 /* R13 F4: "on" requests rate-limited with backoff, never a per-boot end */
 static struct crownlte_backoff acpm_mfd_shub_on_rl =
 	CROWNLTE_BACKOFF_INIT(ACPM_MFD_SHUB_ON_BURST, ACPM_MFD_SHUB_ON_WINDOW_MS,
@@ -762,6 +805,30 @@ static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask)
 	return 0;
 }
 
+/*
+ * integration-8 r1: the counters behind the s2mps18-pmic rail_stats file
+ * (read-only). Each rail is read under its own mutex.
+ */
+ssize_t exynos_acpm_mfd_rail_stats(char *buf)
+{
+	struct acpm_mfd_rail_stat c, h;
+	bool unsafe, closed;
+
+	mutex_lock(&acpm_mfd_codec_lock);
+	c = acpm_mfd_codec_stat;
+	unsafe = acpm_mfd_codec_unsafe;
+	closed = acpm_mfd_codec_closed;
+	mutex_unlock(&acpm_mfd_codec_lock);
+	mutex_lock(&acpm_mfd_shub_lock);
+	h = acpm_mfd_shub_stat;
+	mutex_unlock(&acpm_mfd_shub_lock);
+	return sysfs_emit(buf,
+			  "codec LDO34: on %lu off %lu failed %lu backoff %lu refused %lu unconfirmed %d closed %d\n"
+			  "shub LDO37: on %lu off %lu failed %lu backoff %lu refused %lu\n",
+			  c.on, c.off, c.failed, c.backoff, c.refused, unsafe, closed,
+			  h.on, h.off, h.failed, h.backoff, h.refused);
+}
+
 int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 {
 	int ret;
@@ -811,10 +878,16 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 				}
 			}
 		}
+		acpm_mfd_rail_count(&acpm_mfd_codec_stat, value == ACPM_MFD_CODEC_L34_ON, ret);
 		mutex_unlock(&acpm_mfd_codec_lock);
-		pr_info(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
-			reg, value, mask, l33, before, after,
-			__builtin_return_address(0), ret);
+		if (ret || crownlte_loglimit(&acpm_mfd_codec_ll))
+			pr_info(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
+				reg, value, mask, l33, before, after,
+				__builtin_return_address(0), ret);
+		else
+			pr_debug(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
+				 reg, value, mask, l33, before, after,
+				 __builtin_return_address(0), ret);
 		return ret;
 	}
 	if (acpm_mfd_shub_rail_request(type, reg, value, mask) &&
@@ -828,10 +901,16 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 			ret = acpm_mfd_send_update(type, reg, value, mask);
 		if (!ret)
 			ret = acpm_mfd_shub_rail_verify(value, &after);
+		acpm_mfd_rail_count(&acpm_mfd_shub_stat, value == ACPM_MFD_SHUB_L37_ON, ret);
 		mutex_unlock(&acpm_mfd_shub_lock);
-		pr_info(ACPM_MFD_PREFIX "shub rail update reg=%#04x val=%#04x mask=%#04x 0x6e %#04x -> %#04x from %pS: %d\n",
-			reg, value, mask, before, after,
-			__builtin_return_address(0), ret);
+		if (ret || crownlte_loglimit(&acpm_mfd_shub_ll))
+			pr_info(ACPM_MFD_PREFIX "shub rail update reg=%#04x val=%#04x mask=%#04x 0x6e %#04x -> %#04x from %pS: %d\n",
+				reg, value, mask, before, after,
+				__builtin_return_address(0), ret);
+		else
+			pr_debug(ACPM_MFD_PREFIX "shub rail update reg=%#04x val=%#04x mask=%#04x 0x6e %#04x -> %#04x from %pS: %d\n",
+				 reg, value, mask, before, after,
+				 __builtin_return_address(0), ret);
 		return ret;
 	}
 	if (acpm_mfd_touch_rail_request(type, reg, value, mask) &&

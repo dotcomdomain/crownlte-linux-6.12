@@ -14,6 +14,17 @@
  */
 
 #include "ssp_sensorhub.h"
+#include <soc/samsung/crownlte_loglimit.h>
+
+/*
+ * integration-8 r1: library (context) data is dumped byte by byte on every
+ * HAL read/write and hub event; the first 64 dumps and 32 list lines at
+ * info, later dumps are not formatted at all (pr_debug of the length).
+ */
+static struct crownlte_loglimit ssp_hub_log_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP sensorhub library data dumps", 64);
+static struct crownlte_loglimit ssp_hub_list_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP sensorhub library events", 32);
 
 void ssp_sensorhub_log(const char *func_name,
 				const char *data, int length)
@@ -22,6 +33,11 @@ void ssp_sensorhub_log(const char *func_name,
 	char *log_str;
 	int log_size;
 	int i;
+
+	if (!crownlte_loglimit(&ssp_hub_log_ll)) {
+		pr_debug("[SSP]: %s - %d bytes\n", func_name, length);
+		return;
+	}
 
 	if (likely(length <= BIG_DATA_SIZE))
 		log_size = length;
@@ -370,7 +386,10 @@ static int ssp_sensorhub_list(struct ssp_sensorhub_data *hub_data,
 	}
 
 	ssp_sensorhub_log(__func__, dataframe, length);
-	pr_info("[SSP]: %s len: %d ev: %d\n", __func__, length, hub_data->event_number);
+	if (crownlte_loglimit(&ssp_hub_list_ll))
+		pr_info("[SSP]: %s len: %d ev: %d\n", __func__, length, hub_data->event_number);
+	else
+		pr_debug("[SSP]: %s len: %d ev: %d\n", __func__, length, hub_data->event_number);
 	/* overwrite new event if list is full */
 	if (unlikely(kfifo_is_full(&hub_data->fifo))) {
 		ret = kfifo_out(&hub_data->fifo, &event, sizeof(void *));

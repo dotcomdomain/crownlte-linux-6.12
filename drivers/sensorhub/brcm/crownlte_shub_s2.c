@@ -56,6 +56,7 @@
 #include <linux/pid_namespace.h>
 #include <linux/rcupdate.h>
 #include <linux/yama.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <linux/crownlte_gps.h>
 #include <linux/crownlte_sec_class.h>
 #include <soc/samsung/acpm_mfd.h>
@@ -232,6 +233,10 @@ static int s2_l37_set(bool on)
 				      ACPM_MFD_SHUB_RAIL_MASK);
 }
 
+/* integration-8 r1: lhd switches mcu_power at every start; the first 16 at info */
+static struct crownlte_loglimit s2_mcu_power_ll =
+	CROWNLTE_LOGLIMIT_INIT("shub s2 mcu_power switches", 16);
+
 int crownlte_shub_s2_mcu_power_set(bool on)
 {
 	u8 l37 = 0, l37_before = 0;
@@ -275,8 +280,12 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 
 	/* 4.9 set_mcu_power: msleep(20) after every switch */
 	msleep(20);
-	pr_info("[SSP] set_mcu_power: enable vdd_mcu_1p8(%d), is enabled %d (LDO37 via ACPM exact-rail: L37CTRL=%#04x, GPS_PWR_EN=%d, ret %d)\n",
-		on, s2_power_state, l37, pwr, ret);
+	if (ret || crownlte_loglimit(&s2_mcu_power_ll))
+		pr_info("[SSP] set_mcu_power: enable vdd_mcu_1p8(%d), is enabled %d (LDO37 via ACPM exact-rail: L37CTRL=%#04x, GPS_PWR_EN=%d, ret %d)\n",
+			on, s2_power_state, l37, pwr, ret);
+	else
+		pr_debug("[SSP] set_mcu_power: enable vdd_mcu_1p8(%d), is enabled %d (LDO37 via ACPM exact-rail: L37CTRL=%#04x, GPS_PWR_EN=%d, ret %d)\n",
+			 on, s2_power_state, l37, pwr, ret);
 	/*
 	 * Sol R8 S3: a powered-on hub starts its transport from scratch. Sol
 	 * R9-S3/R10-S2: only when owed (an off attempt, an on from a state not

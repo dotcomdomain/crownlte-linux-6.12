@@ -63,6 +63,7 @@
 #include <linux/workqueue.h>
 
 #include <soc/samsung/crownlte_backoff.h>
+#include <soc/samsung/crownlte_loglimit.h>
 
 /* PCAL6524 registers (4.9 include/linux/i2c/pcal6524.h + NXP datasheet) */
 #define PCAL_IN0		0x00
@@ -79,6 +80,10 @@
  * (crownlte_backoff.h). Never a per-boot end: rfkill toggles run all day.
  * A failed or differing validation or readback still latches unsafe.
  */
+/* integration-8 r1: rfkill toggles all day; the first 16 power lines at info */
+static struct crownlte_loglimit bt_power_ll =
+	CROWNLTE_LOGLIMIT_INIT("bcm43xx BT power on/off", 16);
+
 #define BT_XFER_ERR_BURST	1
 #define BT_XFER_ERR_WINDOW_MS	600000
 #define BT_XFER_ERR_BACKOFF_MS	30000
@@ -592,12 +597,15 @@ static int bt_power_off(struct bcm43xx_bt *bt)
 		return ret;
 	}
 	gpiod_set_value_cansleep(bt->bt_wake, 0);
-	if (from == BT_PWR_ON)
+	if (from != BT_PWR_ON)	/* recovery or the bootloader state: always */
+		dev_info(bt->dev, "power off from %s (BT_REG_ON=0, BT_WAKE=0)\n",
+			 bt_pwr_names[from]);
+	else if (crownlte_loglimit(&bt_power_ll))
 		dev_info(bt->dev, "power off (BT_REG_ON=0, BT_WAKE=0), host_wake_edges=%u\n",
 			 bt->host_wake_edges);
 	else
-		dev_info(bt->dev, "power off from %s (BT_REG_ON=0, BT_WAKE=0)\n",
-			 bt_pwr_names[from]);
+		dev_dbg(bt->dev, "power off (BT_REG_ON=0, BT_WAKE=0), host_wake_edges=%u\n",
+			bt->host_wake_edges);
 	return 0;
 }
 
@@ -638,7 +646,10 @@ static int bt_power_on(struct bcm43xx_bt *bt)
 	}
 	msleep(BT_POWER_ON_DELAY_MS);
 	bt_host_wake_irq_enable(bt);
-	dev_info(bt->dev, "power on (BT_WAKE=1, BT_REG_ON=1)\n");
+	if (crownlte_loglimit(&bt_power_ll))
+		dev_info(bt->dev, "power on (BT_WAKE=1, BT_REG_ON=1)\n");
+	else
+		dev_dbg(bt->dev, "power on (BT_WAKE=1, BT_REG_ON=1)\n");
 	return 0;
 }
 

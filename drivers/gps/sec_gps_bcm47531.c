@@ -25,6 +25,7 @@
  */
 
 #include <linux/crownlte_gps.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <linux/crownlte_sec_class.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -54,6 +55,10 @@ static ssize_t value_show(struct device *dev, struct device_attribute *attr,
 	return v < 0 ? v : sysfs_emit(buf, "%d\n", v);
 }
 
+/* integration-8 r1: lhd writes it at every start; the first 16 at info */
+static struct crownlte_loglimit gps_pwr_ll =
+	CROWNLTE_LOGLIMIT_INIT("GPS_PWR_EN userspace writes", 16);
+
 static ssize_t value_store(struct device *dev, struct device_attribute *attr,
 			   const char *buf, size_t count)
 {
@@ -74,9 +79,12 @@ static ssize_t value_store(struct device *dev, struct device_attribute *attr,
 		if (ret)
 			dev_err(dev, "GPS_PWR_EN := %d (userspace) refused: %s\n", on,
 				owner ? "claimant does not allow 1 (LDO37 off)" : "no claimant");
-		else
+		else if (crownlte_loglimit(&gps_pwr_ll))
 			dev_info(dev, "GPS_PWR_EN := %d (userspace, via claimant %s)\n",
 				 on, owner);
+		else
+			dev_dbg(dev, "GPS_PWR_EN := %d (userspace, via claimant %s)\n",
+				on, owner);
 		return ret ? ret : count;
 	}
 	if (!gps_pwr_en || !gps_pwr_user_write || gps_pwr_owner)
@@ -86,7 +94,10 @@ static ssize_t value_store(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&gps_pwr_lock);
 	if (ret)
 		return ret;
-	dev_info(dev, "GPS_PWR_EN := %d (userspace)\n", on);
+	if (crownlte_loglimit(&gps_pwr_ll))
+		dev_info(dev, "GPS_PWR_EN := %d (userspace)\n", on);
+	else
+		dev_dbg(dev, "GPS_PWR_EN := %d (userspace)\n", on);
 	return count;
 }
 

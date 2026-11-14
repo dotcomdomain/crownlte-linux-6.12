@@ -16,6 +16,7 @@
  */
 
 #include <linux/module.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <linux/moduleparam.h>
 #include <linux/device.h>
 #include <linux/cdev.h>
@@ -972,11 +973,18 @@ static const char * const bbd_refused_ctrl[] = {
 	"RNG:DEBUG=1", "SSP:DEBUG_TIME=1",
 };
 
+/* integration-8 r1: lhd sends a command per GNSS/hub state change; the first 64 at info */
+static struct crownlte_loglimit bbd_control_ll =
+	CROWNLTE_LOGLIMIT_INIT("bbd_control commands", 64);
+
 static ssize_t bbd_control(const char *buf, ssize_t len)
 {
 	int i;
 
-	pr_info("%s : %s\n", __func__, buf);
+	if (crownlte_loglimit(&bbd_control_ll))
+		pr_info("%s : %s\n", __func__, buf);
+	else
+		pr_debug("%s : %s\n", __func__, buf);
 
 	/*
 	 * R16: the hub stack was removed. R17 (Sol R16-S4): only a fast path;

@@ -490,6 +490,24 @@ static int s2mps18_acpm_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * integration-8 r1: read-only counters of the LDO34 (codec) and LDO37
+ * (sensor hub) exact-rail requests. Routine on/off lines go to debug
+ * level after the first 16 per rail, so this is where the totals are.
+ */
+static ssize_t rail_stats_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	return exynos_acpm_mfd_rail_stats(buf);
+}
+static DEVICE_ATTR_RO(rail_stats);
+
+static struct attribute *s2mps18_acpm_attrs[] = {
+	&dev_attr_rail_stats.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(s2mps18_acpm);
+
 static const struct of_device_id s2mps18_acpm_of_match[] = {
 	{ .compatible = "samsung,exynos9810-s2mps18-acpm" },
 	{ }
@@ -500,6 +518,7 @@ static struct platform_driver s2mps18_acpm_driver = {
 	.driver = {
 		.name = "s2mps18-acpm",
 		.of_match_table = s2mps18_acpm_of_match,
+		.dev_groups = s2mps18_acpm_groups,
 		.suppress_bind_attrs = true,
 	},
 	.probe = s2mps18_acpm_probe,

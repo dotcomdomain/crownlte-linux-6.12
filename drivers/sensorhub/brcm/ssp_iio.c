@@ -13,6 +13,7 @@
  *
  */
 #include "ssp.h"
+#include <soc/samsung/crownlte_loglimit.h>
 #include "ssp_iio.h"
 #include "ssp_sensorhub.h"
 #include <linux/iio/iio.h>
@@ -124,10 +125,20 @@ static int ssp_push_iio_buffer(struct iio_dev *indio_dev, u64 timestamp, u8 *dat
 	return iRet;
 }
 
+/* integration-8 r1: one per sensor flush / thermistor read; the first 32 at info */
+static struct crownlte_loglimit ssp_meta_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP meta data (flush) events", 32);
+static struct crownlte_loglimit ssp_thermi_ll =
+	CROWNLTE_LOGLIMIT_INIT("SSP thermistor conversions", 32);
+
 void report_meta_data(struct ssp_data *data, struct sensor_value *s)
 {
-	pr_info("[SSP]: %s - what: %d, sensor: %d\n", __func__,
-		s->meta_data.what, s->meta_data.sensor);
+	if (crownlte_loglimit(&ssp_meta_ll))
+		pr_info("[SSP]: %s - what: %d, sensor: %d\n", __func__,
+			s->meta_data.what, s->meta_data.sensor);
+	else
+		pr_debug("[SSP]: %s - what: %d, sensor: %d\n", __func__,
+			 s->meta_data.what, s->meta_data.sensor);
 
 	if (s->meta_data.sensor == ACCELEROMETER_SENSOR) {
 		s16 accel_buf[3];
@@ -479,7 +490,10 @@ short thermistor_rawToTemperature(struct ssp_data *data, int type, s16 raw)
 	}
 
 	temperature = temperature * 10 + temperature_norm;
-	pr_info("[SSP] %s type: %d raw: %d temper: %d", __func__, type, raw, temperature);
+	if (crownlte_loglimit(&ssp_thermi_ll))
+		pr_info("[SSP] %s type: %d raw: %d temper: %d", __func__, type, raw, temperature);
+	else
+		pr_debug("[SSP] %s type: %d raw: %d temper: %d", __func__, type, raw, temperature);
 	return temperature;
 }
 
