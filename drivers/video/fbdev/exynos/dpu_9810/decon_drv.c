@@ -3640,6 +3640,47 @@ int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask)
 	return *mask ? -EIO : 0;
 }
 
+#define DPU_KEYREC_MAX		3		/* key recoveries per window */
+#define DPU_KEYREC_WINDOW_MS	(10 * 60 * 1000)
+#define DPU_KEYREC_BACKOFF_MS	5000		/* doubled up to DPU_KEYREC_BACKOFF_MAX */
+#define DPU_KEYREC_BACKOFF_MAX	(5 * 60 * 1000)
+
+/*
+ * panel_lock held. Queue a key recovery (Sol hw2 R3-S1): the panel
+ * recovery work as a reset-pulse run for outstanding level keys, outside
+ * the boot-once rule and the ELVDD gate; at most DPU_KEYREC_MAX per
+ * DPU_KEYREC_WINDOW_MS with a doubling backoff, never permanently off.
+ * Returns true while one is queued or running.
+ */
+bool dpu_panel_keys_recover(struct dpu_dev *d)
+{
+	unsigned long now = jiffies;
+
+	lockdep_assert_held(&d->panel_lock);
+	if (!d->pr_armed || READ_ONCE(d->stopping))
+		return false;
+	if (d->pr_cause_keys)
+		return true;
+	if (!d->keyrec_window ||
+	    time_after(now, d->keyrec_window + msecs_to_jiffies(DPU_KEYREC_WINDOW_MS))) {
+		d->keyrec_window = now;
+		d->keyrec_count = 0;
+	}
+	if (d->keyrec_count >= DPU_KEYREC_MAX ||
+	    (d->keyrec_backoff_ms && time_before(now, d->keyrec_next)))
+		return false;
+	d->keyrec_count++;
+	d->keyrec_backoff_ms = d->keyrec_backoff_ms ?
+			       min(d->keyrec_backoff_ms * 2, (u32)DPU_KEYREC_BACKOFF_MAX) :
+			       DPU_KEYREC_BACKOFF_MS;
+	d->keyrec_next = now + msecs_to_jiffies(d->keyrec_backoff_ms);
+	d->pr_cause_keys = true;
+	pr_err(DPU_PB_PFX "level key(s) %#x possibly on: key recovery %u/%u queued (next earliest in %u ms)\n",
+	       d->panel_keys_left, d->keyrec_count, DPU_KEYREC_MAX, d->keyrec_backoff_ms);
+	mod_delayed_work(system_long_wq, &d->pr_work, 0);
+	return true;
+}
+
 /*
  * Every panel command path (brightness, status, ALPM, recovery, mDNIe)
  * enters here with panel_lock held. Level keys an earlier sequence could not
@@ -3664,10 +3705,25 @@ int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on)
 		       d->panel_keys_left);
 		return 0;
 	}
-	pr_err_ratelimited(DPU_PB_PFX "level key(s) %#x possibly still on: panel command refused\n",
-			   d->panel_keys_left);
-	dpu_cmd_window_end(d, *trig);
-	return -EIO;
+	if (d->panel_keys_degraded) {
+		/* degraded: commands proceed; recoveries keep being tried (rate-limited) */
+		dpu_panel_keys_recover(d);
+		pr_warn_ratelimited(DPU_PB_PFX "display degraded: level key(s) %#x possibly on, command proceeds\n",
+				    d->panel_keys_left);
+		return 0;
+	}
+	if (dpu_panel_keys_recover(d)) {
+		/* refused only while a key recovery is queued or running */
+		pr_err_ratelimited(DPU_PB_PFX "level key(s) %#x possibly still on: command refused until the key recovery ran\n",
+				   d->panel_keys_left);
+		dpu_cmd_window_end(d, *trig);
+		return -EIO;
+	}
+	/* no recovery possible now (not configured / rate limit): never block */
+	d->panel_keys_degraded = true;
+	pr_crit(DPU_PB_PFX "level key(s) %#x possibly on and no key recovery possible now: display degraded, commands proceed\n",
+		d->panel_keys_left);
+	return 0;
 }
 
 int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
@@ -4047,6 +4103,7 @@ static int dpu_probe(struct platform_device *pdev)
 				d->pr_at_ms, d->pr_level,
 				d->pr_level == 1 ? "DCS sleep cycle" : "reset pulse + DCS cycle",
 				d->pr_only_elvdd ? ", only on an ELVDD error" : "");
+			d->pr_armed = true;	/* key recoveries possible; mDNIe waits for the boot run */
 			queue_delayed_work(system_long_wq, &d->pr_work,
 					   msecs_to_jiffies(d->pr_at_ms > now ?
 							    d->pr_at_ms - now : 0));

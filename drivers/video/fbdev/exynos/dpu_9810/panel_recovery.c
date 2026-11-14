@@ -646,7 +646,8 @@ static int pr_window_off_on(struct dpu_dev *d, struct pb_status *sb, struct pb_c
 		*why = "panel state / id / calibration";
 		return ret;
 	}
-	if (d->pr_only_elvdd && !pr_ee_elvdd(sb)) {
+	/* a key recovery (Sol hw2 R3-S1) needs no ELVDD error */
+	if (d->pr_only_elvdd && !d->pr_keys_run && !pr_ee_elvdd(sb)) {
 		*why = "no ELVDD error in the keyed EE";
 		return -ECANCELED;
 	}
@@ -724,9 +725,19 @@ void dpu_panel_recovery_work(struct work_struct *work)
 	ktime_t t0;
 	int ret;
 
-	if (d->pr_done || READ_ONCE(d->stopping))
+	bool keys_run;
+
+	if (READ_ONCE(d->stopping))
 		return;
-	d->pr_done = true;		/* once, whatever the outcome */
+	mutex_lock(&d->panel_lock);
+	keys_run = d->pr_cause_keys;
+	if (d->pr_done && !keys_run) {
+		mutex_unlock(&d->panel_lock);
+		return;
+	}
+	d->pr_done = true;		/* the boot run once, whatever the outcome */
+	d->pr_keys_run = keys_run;
+	mutex_unlock(&d->panel_lock);
 	for (i = 0; i < PR_NRD; i++)
 		r.rd_ret[i] = -ENODATA;
 	pb_status_init(&sb);
@@ -824,7 +835,24 @@ void dpu_panel_recovery_work(struct work_struct *work)
 	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_PANEL_RESET);
 out:
 	pr_gpio_put(&g);
+	d->pr_boot_finished = true;
+	d->pr_keys_run = false;
+	if (keys_run) {
+		d->pr_cause_keys = false;
+		if (!d->panel_keys_left) {
+			d->panel_keys_degraded = false;
+			d->keyrec_backoff_ms = 0;
+			pr_info(DPU_PR_PFX "key recovery: no level key outstanding\n");
+		} else {
+			d->panel_keys_degraded = true;
+			pr_crit(DPU_PR_PFX "key recovery did not clear level key(s) %#x: display degraded, commands proceed, recoveries continue rate-limited\n",
+				d->panel_keys_left);
+		}
+	}
 	mutex_unlock(&d->panel_lock);
+	/* brightness refused meanwhile: applied now, at most one recovery late */
+	if (keys_run && !READ_ONCE(d->stopping))
+		queue_delayed_work(system_long_wq, &d->pb_work, 0);
 }
 
 /* decon_drv.c probe, after dpu_panel_bright_init() succeeded */

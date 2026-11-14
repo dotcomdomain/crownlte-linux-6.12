@@ -310,6 +310,21 @@ struct dpu_dev {
 	 * send commands, and its reset pulse clears them.
 	 */
 	u8 panel_keys_left;
+	/*
+	 * Sol hw2 R3-S1, all under panel_lock: a key recovery is the panel
+	 * recovery run (reset pulse) for outstanding level keys, independent
+	 * of the boot-once run and its ELVDD gate, rate-limited. While one is
+	 * queued/running, other command windows are refused; when it cannot
+	 * clear the keys (or none may run now), the display is "degraded":
+	 * commands proceed with the keys possibly on, never silently nothing.
+	 */
+	bool pr_armed;				/* recovery configured and scheduled */
+	bool pr_boot_finished;			/* the boot run has ended */
+	bool pr_cause_keys;			/* a key recovery is queued/running */
+	bool pr_keys_run;			/* the current run is one (no ELVDD gate) */
+	bool panel_keys_degraded;
+	u32 keyrec_count, keyrec_backoff_ms;
+	unsigned long keyrec_window, keyrec_next;	/* jiffies */
 	/* mDNIe + lcd/mdnie sysfs (panel_mdnie.c), opt-in via DT; NULL = off */
 	struct dpu_mdnie *md;
 };
@@ -366,6 +381,7 @@ int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig);
 #define DPU_KEY3	BIT(2)	/* FC */
 int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on);
 int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask);
+bool dpu_panel_keys_recover(struct dpu_dev *d);
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig);
 void dpu_cmd_window_pause(struct dpu_dev *d, u32 trig);	/* frames run, hw_lock kept */
 int dpu_cmd_window_resume(struct dpu_dev *d);

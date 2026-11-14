@@ -733,6 +733,12 @@ static void md_work(struct work_struct *work)
 		mutex_unlock(&m->lock);
 		return;
 	}
+	/* Sol hw2 R3-S1: nothing before the boot panel recovery has ended */
+	if (READ_ONCE(d->pr_armed) && !READ_ONCE(d->pr_boot_finished)) {
+		md_kick_locked(m, msecs_to_jiffies(1000));
+		mutex_unlock(&m->lock);
+		return;
+	}
 	keys = 0;
 	read_info = m->info.ret && m->info_tries < MD_INFO_TRIES;
 	read_id = m->info.ret_id != 0;		/* until it was read once */
