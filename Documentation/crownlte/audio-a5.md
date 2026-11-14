@@ -392,7 +392,8 @@ the read-only copy.
 | config | `arch/arm64/configs/crownlte-audio-a5.config` aeade602... = A4 config + SOUND, SND, SND_SOC, SND_SOC_SAMSUNG, SND_SOC_SAMSUNG_CROWNLTE_A5, SND_COMPRESS_OFFLOAD, REGULATOR_ARIZONA_MICSUPP (+ what they select) |
 | DTB | `exynos9810-crownlte-romram-v23a-int7-audio-a5.dtb` e60f39c06489521eaedc9cb2b0de3e830c1ce309c328b1b5d97c9ec4d614aa9e (`/mnt/ssd/a5/dtb/`; semantic diff vs A4: `a4-to-a5.semantic.diff`: C2 not armed, 0xff607000 reserved no-map, no amp node) |
 | pack | `rom-ram/pack-romram-audio-a5` via `/mnt/ssd/a5/scripts/pack-a5.sh`: recovery.img sha256 **56c1427524140aec9a54da2b67f6767dc38355b3b75e2ef12e3d4e63c8345077** (68149248 bytes, 0600), shim bbea959, parent a8198be0, restore 8763860c |
-| PC copy | `C:\Users\Patrick\tools\trial-romram-20261104\audio-a5\` (recovery.img, manifest.json, PROVENANCE.txt; sha256 verified) |
+| PC copy | `C:\Users\Patrick\tools\trial-romram-20261104\audio-a5\` (r0: manifest.json and PROVENANCE.txt kept, recovery.img deleted after r1 verified) |
+| **r1** (fix round 1) | kernel 252ef129b, Image 5651a420c1806c4daa59d1beb1d2f5eb2e7c41749750b41527d521d97be9bfd3, DTB and ramdisk unchanged (e60f39c0, build-37 8c6bdaee); `rom-ram/pack-romram-audio-a5-r1` via `/mnt/ssd/a5/scripts/pack-a5-r1.sh`: recovery.img sha256 **b7891cadd47289e3d05391aab298b16f4e2db71319f1a9901132e74b56fdcdb4** (68149248 bytes, 0600), loader e0597b8c; PC `C:\Users\Patrick\tools\trial-romram-20261104\audio-a5-r1\` (sha256 verified). r0 (56c14275) superseded: do not run |
 
 The recovery image contains device data (MAC/BT addresses, sensor and
 speaker calibration); do not publish.
