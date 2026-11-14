@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM GPU PM 1 (branch crownlte-gpu-pm-1). Trial DTB.
+ *
+ * The efficiency-1 trial DTB (exynos9810-crownlte-romram-v23a-eff1.dts:
+ * int10 trial + big C2 from 45 s + idle-stats windows 180-510 s) plus the
+ * GPU PM trial: at 160 s one kbase suspend/resume cycle through the system
+ * suspend path (kbase_pm_suspend(), the power_suspend callback: DVFS parked,
+ * MIF floor 0, G3D domain off through the runtime cal_pd_control sequence;
+ * kbase_pm_resume(): domain on, GPU reset, DVFS back), then a GPU power-up
+ * with a GPU_ID check. Result line "mali PM trial: PASS ..." and
+ * /sys/kernel/gpu/gpu_pm. No real system suspend is requested. The G3D
+ * domain, rail gate and power-control mode are unchanged (runtime, as
+ * int10). See Documentation/crownlte/gpu-pm-1.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-eff1.dts"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a GPU PM 1 (eff1 + GPU suspend/resume trial)";
+};
+
+&{/soc@0/gpu@17500000} {
+	/* after the int10 self-tests (A5 90 s, audio PM 130 s, shub 150 s), before idle-stats (180 s) */
+	samsung,gpu-pm-test-ms = <160000>;
+};
