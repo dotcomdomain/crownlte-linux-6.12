@@ -284,6 +284,16 @@ static ssize_t show_enable_irq(struct device *dev,
 	return sprintf(buf, "%d\n", !data->bSspShutdown);
 }
 
+/*
+ * R18 (Sol R17-S1): serialises enable_irq stores. The debug work and the
+ * reset work take ssp_enable_mutex, so the store must not wait for them
+ * (disable_debug_timer(): cancel_work_sync()) while it holds that mutex: the
+ * 4.9 code did, a deadlock that would now also hang shutdown and removal
+ * behind the teardown gate. Lock order: s2_gate -> ssp_enable_irq_lock ->
+ * ssp_enable_mutex; no work takes ssp_enable_irq_lock.
+ */
+static DEFINE_MUTEX(ssp_enable_irq_lock);
+
 static ssize_t set_enable_irq(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t size)
 {
@@ -300,16 +310,20 @@ static ssize_t set_enable_irq(struct device *dev,
 	if (!crownlte_shub_gate_enter())
 		return -ENODEV;
 	pr_info("[SSP] %s - %d start\n", __func__, dTemp);
-	mutex_lock(&data->ssp_enable_mutex);
+	mutex_lock(&ssp_enable_irq_lock);
 	if (dTemp) {
+		mutex_lock(&data->ssp_enable_mutex);
 		reset_mcu(data);
 		enable_debug_timer(data);
-	} else if (!dTemp) {
+		mutex_unlock(&data->ssp_enable_mutex);
+	} else {
+		/* R18: timer and work drained with ssp_enable_mutex not held */
 		disable_debug_timer(data);
+		mutex_lock(&data->ssp_enable_mutex);
 		ssp_enable(data, 0);
-	} else
-		pr_err("[SSP] %s - invalid value\n", __func__);
-	mutex_unlock(&data->ssp_enable_mutex);
+		mutex_unlock(&data->ssp_enable_mutex);
+	}
+	mutex_unlock(&ssp_enable_irq_lock);
 	crownlte_shub_gate_exit();
 	pr_info("[SSP] %s - %d end\n", __func__, dTemp);
 	return size;

@@ -515,6 +515,13 @@ void enable_debug_timer(struct ssp_data *data)
 		round_jiffies_up(jiffies + SSP_DEBUG_TIMER_SEC));
 }
 
+/*
+ * R18 (Sol R17-S1): waits for debug_work_func(), which takes
+ * ssp_enable_mutex (and, below it, comm_mutex and reset_mutex): never call
+ * this or shutdown_debug_timer() with one of those held. Callers: the
+ * enable_irq store (ssp_enable_irq_lock only), the PM notifier (none),
+ * ssp_bbd_teardown() (the teardown gate only).
+ */
 void disable_debug_timer(struct ssp_data *data)
 {
 	del_timer_sync(&data->debug_timer);

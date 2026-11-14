@@ -110,6 +110,94 @@ skip0:
  *    source, or no working hub at the end.
  * Any terminal state with the removal not finished is a deadlock (bad).
  */
+/*
+ * R18 (Sol R17-S1): enable_irq=0 vs a running debug work, then the removal
+ * (or shutdown) closing the teardown gate. The work takes ssp_enable_mutex
+ * (M). 65f2f39ee: the store takes M, then cancel_work_sync()s the work.
+ * R18: the store takes its own mutex, drains the timer and work with M not
+ * held, then takes M for ssp_enable(0). Two stores (=0 and =1) race; work
+ * w: 0 idle, 1 queued, 3 running before M, 2 holding M. A terminal state
+ * with any actor unfinished is a deadlock (the removal hangs on the gate).
+ */
+struct ei18 { signed char pc[3], m, s, w, rd, gate; };
+
+static int ei18_step(int r18, struct ei18 *s, int a)
+{
+	if (a == 2) {				/* the debug work */
+		if (s->w == 1) { s->w = 3; return 1; }
+		if (s->w == 3 && !s->m) { s->m = 3; s->w = 2; return 1; }
+		if (s->w == 2) { s->m = 0; s->w = 0; return 1; }
+		return 0;
+	}
+	if (a == 3) {				/* removal: gate close, drain */
+		if (s->pc[2] == 0) {
+			if (s->rd)
+				return 0;
+			s->gate = 1;
+			s->pc[2] = 1;
+			return 1;
+		}
+		if (s->pc[2] == 1 && (s->w == 0 || s->w == 1)) {
+			s->w = 0;		/* shutdown_debug_timer() */
+			s->pc[2] = 9;
+			return 1;
+		}
+		return 0;
+	}
+	/* a = 0: enable_irq=0; a = 1: enable_irq=1 */
+	switch (s->pc[a]) {
+	case 0:
+		if (s->gate) { s->pc[a] = 9; return 1; }	/* refused */
+		s->rd++; s->pc[a] = 1; return 1;
+	case 1:					/* R18: store mutex; 65f2f39ee: M */
+		if (r18) { if (s->s) return 0; s->s = a + 1; }
+		else { if (s->m) return 0; s->m = a + 1; }
+		s->pc[a] = a == 0 ? 2 : 3;
+		return 1;
+	case 2:					/* =0: del_timer_sync + cancel_work_sync */
+		if (s->w == 2 || s->w == 3)
+			return 0;
+		s->w = 0;
+		s->pc[a] = 3;
+		return 1;
+	case 3:					/* R18: M for ssp_enable() / the reset */
+		if (r18) { if (s->m) return 0; s->m = a + 1; }
+		if (a == 1 && s->w == 0)
+			s->w = 1;		/* enable_debug_timer(): fires later */
+		s->pc[a] = 4;
+		return 1;
+	case 4:
+		s->m = 0;
+		if (r18)
+			s->s = 0;
+		s->rd--;
+		s->pc[a] = 9;
+		return 1;
+	}
+	return 0;
+}
+
+static void ei18_dfs(int r18, struct ei18 *s, long *paths, long *dead)
+{
+	int a, moved = 0;
+
+	for (a = 0; a < 4; a++) {
+		struct ei18 n = *s;
+
+		if (a < 2 && n.pc[a] == 9)
+			continue;
+		if (ei18_step(r18, &n, a)) {
+			moved = 1;
+			ei18_dfs(r18, &n, paths, dead);
+		}
+	}
+	if (moved)
+		return;
+	(*paths)++;
+	if (s->pc[0] != 9 || s->pc[1] != 9 || s->pc[2] != 9 || s->w)
+		(*dead)++;
+}
+
 enum { G17_WRITE, G17_CTRL, G17_EIRQ, G17_PROBE };
 struct g17 {
 	signed char pc[3], pr[3], lat[3];
@@ -1734,6 +1822,20 @@ int main(void)
 			       ok ? "PASS" : "FAIL", nm[sc], r17.paths, r17.bad, old.bad, old.paths);
 			fails += !ok;
 		}
+	}
+	{
+		struct ei18 z;
+		long p18 = 0, d18 = 0, p17 = 0, d17 = 0;
+		int ok;
+
+		memset(&z, 0, sizeof(z));
+		z.w = 1;			/* the debug work is queued */
+		ei18_dfs(1, &z, &p18, &d18);
+		ei18_dfs(0, &z, &p17, &d17);
+		ok = !d18 && d17;
+		printf("%s R18 enable_irq=0 + enable_irq=1 vs running debug work, then remove: R18 %ld interleavings, %ld deadlocked; 65f2f39ee %ld of %ld deadlocked (must be > 0)\n",
+		       ok ? "PASS" : "FAIL", p18, d18, d17, p17);
+		fails += !ok;
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
