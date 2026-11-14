@@ -41,8 +41,26 @@ Every step is bounded:
 
 ### 3.1 GPU-only failure state
 
-`xg_pm_power_on_done()` checks after every kbase power-on that the PMU reports the domain on and
-the CMU_G3D user mux selects the G3D clock. If not (the domain failed to switch on twice, or
+`xg_pm_power_on_done()` decides after every kbase power-on whether kbase may touch GPU
+registers. It allows access only if both hold:
+
+- the power-on did not fail; that result is passed on from `xg_pd_power_on()` through
+  `xg_power_on()`;
+- `xg_pd_usable()` passes: PMU domain on, G3D rail status on (PWR_EMBEDDED_G3D bit 0, the same
+  check as the transition verifier; it reads 0x1 at probe and after every logged power-on in
+  the int7/S2 trial logs), CMU_G3D user mux on the G3D clock, and no incomplete transition.
+
+Incomplete transitions (r1, Sol R1-S1/S2):
+- `cal_pd_control(.., 1)` runs the ACPM rail update, PMUCAL `embedded_g3d_on` (PLL_G3D, mux,
+  CONFIGURATION, wait STATUS), then the DTZPC restore SMC. A DTZPC failure therefore leaves the
+  domain on with its clock selected.
+- Any failed or unverified power-on sets `pd_incomplete`, cleared only by a complete, verified
+  transition.
+- While it is set, the domain-on shortcut in `xg_pd_on_locked()` is skipped. Each attempt reruns
+  the whole approved on-sequence: same gates, at most two attempts per 5 s (`XG_PD_RETRY_MS`),
+  and inside that window the failure is reported without an attempt.
+
+If access is not allowed (the domain failed to switch on, a restore failed part-way, or
 `samsung,g3d-power-control` is off and a sleep cut the domain), it does the following:
 
 - sets `kbdev->reg_fenced` (new field, `bv_r38p1/mali_kbase_defs.h`). After that
@@ -52,7 +70,10 @@ the CMU_G3D user mux selects the G3D clock. If not (the domain failed to switch 
 - GPU_ID then reads 0, so `kbase_is_gpu_removed()` is true. kbase's wait loops (L2/shader power,
   cache clean, MMU, reset) already check it, built for an arbiter-removed GPU, so they bail out
   or time out. No bus access reaches an unpowered block, so there is no SError and no hang.
-- the power-on reports no reset, because a reset against a fenced GPU would only time out.
+- the power-on reports no reset, because a reset against a fenced GPU would only time out. The
+  reset owed after a system suspend (`sys_resume_reset`) stays pending until a usable power-on
+  can return it, whether or not that power-on is the resume one: the `PM_POST_SUSPEND` fallback
+  may have cleared `sys_suspended` first (r1, Sol R1-S3).
 - `xg_pd_power_on()` retries the domain at most every 5 s (`XG_PD_RETRY_MS`; two bounded
   `cal_pd_control` calls per attempt). The first power-on that finds the domain usable lifts
   the fence and has kbase reset the GPU. This recovery is best effort.
