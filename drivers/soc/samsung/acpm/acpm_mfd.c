@@ -455,6 +455,7 @@ static bool acpm_mfd_codec_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 static DEFINE_MUTEX(acpm_mfd_codec_lock);	/* read-check-update-verify, on count */
 static unsigned int acpm_mfd_codec_on;
 static bool acpm_mfd_codec_unsafe;	/* off not confirmed once: latched for the boot */
+static bool acpm_mfd_codec_closed;	/* shutdown: no "on" request for the rest of the boot */
 static ktime_t acpm_mfd_codec_last_off;	/* last confirmed off; 0 = none in this boot */
 
 /* Caller holds acpm_mfd_codec_lock. Keep the off-to-on interval of 4.9. */
@@ -482,6 +483,21 @@ bool exynos_acpm_mfd_codec_rail_unsafe(void)
 	unsafe = acpm_mfd_codec_unsafe;
 	mutex_unlock(&acpm_mfd_codec_lock);
 	return unsafe;
+}
+
+/*
+ * Shutdown (Sol R3 A3): from now on every "on" request is refused, so the
+ * final off of the shutdown cannot be undone by a later resume of the
+ * codec (e.g. the A3 self-test work during a reboot). Taken under the
+ * codec-rail mutex: an "on" already in progress finishes first, and the
+ * caller's final off then runs after it. Off requests stay allowed.
+ */
+void exynos_acpm_mfd_codec_rail_close(void)
+{
+	mutex_lock(&acpm_mfd_codec_lock);
+	acpm_mfd_codec_closed = true;
+	mutex_unlock(&acpm_mfd_codec_lock);
+	pr_info(ACPM_MFD_PREFIX "codec rail: closed for shutdown, LDO34 on requests refused from now on\n");
 }
 
 /* "on" requests that passed the precheck in this boot (A3 self-test report) */
@@ -666,6 +682,10 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 			ret = -EPERM;
 			pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: an earlier LDO34 off was not confirmed\n",
 			       value);
+		} else if (acpm_mfd_codec_closed) {
+			ret = -ESHUTDOWN;
+			pr_warn(ACPM_MFD_PREFIX "codec rail val %#04x refused: closed for shutdown\n",
+				value);
 		} else {
 			acpm_mfd_codec_off_on_wait();
 			ret = acpm_mfd_codec_rail_check(value, &l33, &before);

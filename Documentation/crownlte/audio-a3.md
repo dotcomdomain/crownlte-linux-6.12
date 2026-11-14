@@ -569,3 +569,9 @@ Line numbers as of 15c7fa188.
 
 Pack r2: `rom-ram/pack-romram-audio-a3-r2` recovery 63a9949b (Image
 ee6d194c, DTB 2cde5160 and config 7a22a60c unchanged).
+
+### Fix round 3 (Sol R3 on e50467bd9: CHANGES; round 2 confirmed)
+
+| # | Finding | Fix | Commit |
+|---|---|---|---|
+| 1 | MEDIUM `exynos9810-audio-a3.c`:255: the shutdown off was serialized but not terminal: the A3 self-test work (no shutdown cancellation) could resume the codec after "off confirmed" during a reboot near 115 s, and with the unsafe latch clear "on" #2 was still allowed | `exynos_acpm_mfd_codec_rail_close()` (new, `acpm_mfd.c`) sets `acpm_mfd_codec_closed` under the codec-rail mutex; every later "on" is refused (`-ESHUTDOWN`, "closed for shutdown"), an "on" in progress finishes first, offs stay allowed. `a3_dcvdd_shutdown()` closes the rail before its final verified off; the A3 driver gained a `.shutdown` that drains its self-test work (`cancel_delayed_work_sync`), so the order in which the two devices shut down does not matter. A refused "on" takes the existing failed-enable path, finds the rail confirmed off and only fails | (this commit) |

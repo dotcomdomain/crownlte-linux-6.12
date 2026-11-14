@@ -198,6 +198,7 @@ int exynos_acpm_mfd_touch_rails_policy(void);
 int exynos_acpm_mfd_codec_rail_policy(void);
 unsigned int exynos_acpm_mfd_codec_rail_on_count(void);
 bool exynos_acpm_mfd_codec_rail_unsafe(void);
+void exynos_acpm_mfd_codec_rail_close(void);
 extern int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest);
 extern int exynos_acpm_bulk_read(u16 type, u8 reg, int count, u8 *buf);
 extern int exynos_acpm_write_reg(u16 type, u8 reg, u8 value);
@@ -225,6 +226,9 @@ static inline unsigned int exynos_acpm_mfd_codec_rail_on_count(void)
 static inline bool exynos_acpm_mfd_codec_rail_unsafe(void)
 {
 	return false;
+}
+static inline void exynos_acpm_mfd_codec_rail_close(void)
+{
 }
 static inline int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest)
 {

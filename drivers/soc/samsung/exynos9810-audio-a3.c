@@ -248,10 +248,15 @@ static void a3_dcvdd_shutdown(struct platform_device *pdev)
 	if (!platform_get_drvdata(pdev))
 		return;	/* never registered: LDO34 never switched */
 	/*
-	 * Always the transport's bounded, verified off: it reads first (no
-	 * write if 0x6b already reads 0x28), retries read failures and logs
-	 * an unconfirmed off. The reboot is already under way.
+	 * Terminal (Sol R3 A3): close the rail first, so no later "on" (e.g.
+	 * the A3 self-test resuming the codec during the reboot) can undo the
+	 * final off; the A3 driver's own .shutdown also drains its work, in
+	 * whichever order the two devices shut down. Then always the
+	 * transport's bounded, verified off: it reads first (no write if 0x6b
+	 * already reads 0x28), retries read failures and logs an unconfirmed
+	 * off. The reboot is already under way.
 	 */
+	exynos_acpm_mfd_codec_rail_close();
 	ret = a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF);
 	if (ret)
 		dev_emerg(&pdev->dev, "shutdown: codec DCVDD (LDO34) off NOT confirmed (%d)\n", ret);
@@ -559,6 +564,15 @@ static const struct of_device_id a3_match[] = {
 	{ }
 };
 
+/* drain the self-test before the reboot (Sol R3 A3); the rail is closed by the DCVDD shutdown */
+static void a3_shutdown(struct platform_device *pdev)
+{
+	struct a3 *a = platform_get_drvdata(pdev);
+
+	if (a)
+		cancel_delayed_work_sync(&a->work);
+}
+
 static struct platform_driver a3_driver = {
 	.driver = {
 		.name = "exynos9810-audio-a3",
@@ -567,6 +581,7 @@ static struct platform_driver a3_driver = {
 		.suppress_bind_attrs = true,
 	},
 	.probe = a3_probe,
+	.shutdown = a3_shutdown,
 };
 
 static int __init a3_init(void)
