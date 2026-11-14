@@ -22,6 +22,7 @@
 #include <linux/iio/buffer.h>
 #include <linux/iio/types.h>
 #include <linux/iio/kfifo_buf.h>
+#include <linux/power/max77705_ro_battery.h>
 #include "crownlte_shub_s2.h"
 
 static struct sensor_info info_table[] = {
@@ -512,9 +513,11 @@ void report_thermistor_data(struct ssp_data *data,
 	data->buf[THERMISTOR_SENSOR].thermistor_raw = thermistor_data->thermistor_raw;
 
 	/*
-	 * crownlte S2: 4.9 sent POWER_SUPPLY_EXT_PROP_OVERHEAT_NOTIFY to the
-	 * Samsung battery driver here; 6.12 has no such property (S3).
+	 * S3: 4.9 set POWER_SUPPLY_EXT_PROP_OVERHEAT_NOTIFY on "battery" here
+	 * (sec_battery ran its monitor at once); the 6.12 read-only battery
+	 * monitor refreshes its sample instead (max77705-ro-battery.c).
 	 */
+	max77705_ro_battery_overheat_notify();
 }
 void report_temp_humidity_data(struct ssp_data *data,
 	struct sensor_value *temp_humi_data)

@@ -66,6 +66,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
+#include <linux/power/max77705_ro_battery.h>
 #include <linux/soc/samsung/exynos9810-max77705-muic.h>
 #include <linux/sysfs.h>
 #include <linux/thermal.h>
@@ -407,6 +408,10 @@ struct mx_ro {
 	struct delayed_work monitor;
 	struct delayed_work selftest;
 	struct delayed_work adc_selftest;
+	/* sensor hub overheat notify (crownlte sensors S3) */
+	struct delayed_work notify;
+	unsigned long notify_next;	/* jiffies: earliest next refresh */
+	unsigned long notifies;
 };
 
 /* The only bus access in this driver. */
@@ -1200,15 +1205,22 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 	m->kick_why = why;
 }
 
-static void mx_update(struct mx_ro *m)
+/*
+ * @kick: the regular monitor (charger watchdog kick supervised).
+ * !@kick: the sensor hub's overheat refresh (R1-S1): "battery" always gets a
+ * uevent after a good sample (the temperatures are not in @changed), "ac"
+ * when its temperature (the charger NTC) changed.
+ */
+static void mx_update(struct mx_ro *m, bool kick)
 {
 	struct mx_snap s = {};
-	bool changed;
+	bool changed, ac_temp;
 	int ret;
 
 	mutex_lock(&m->lock);
 	ret = mx_sample(m, &s);
-	mx_kick_supervise(m, ret ? NULL : &s);
+	if (kick)
+		mx_kick_supervise(m, ret ? NULL : &s);
 	if (ret) {
 		mutex_unlock(&m->lock);
 		dev_warn_ratelimited(m->dev, "sample failed: %d\n", ret);
@@ -1217,6 +1229,9 @@ static void mx_update(struct mx_ro *m)
 	changed = !m->snap.valid || s.status != m->snap.status ||
 		  s.cable != m->snap.cable || s.capacity != m->snap.capacity ||
 		  s.health != m->snap.health || s.present != m->snap.present;
+	ac_temp = s.therm_ok[THERM_CHG] != m->snap.therm_ok[THERM_CHG] ||
+		  (s.therm_ok[THERM_CHG] &&
+		   s.therm_dc[THERM_CHG] != m->snap.therm_dc[THERM_CHG]);
 	m->snap = s;
 	mutex_unlock(&m->lock);
 
@@ -1225,8 +1240,81 @@ static void mx_update(struct mx_ro *m)
 		power_supply_changed(m->psy_ac);
 		power_supply_changed(m->psy_usb);
 		power_supply_changed(m->psy_wl);
+	} else if (!kick) {
+		power_supply_changed(m->psy_bat);
+		if (ac_temp)
+			power_supply_changed(m->psy_ac);
 	}
 }
+
+/*
+ * Sensor hub overheat notify (crownlte sensors S3, sensors-s3.md). 4.9's
+ * SSP driver set POWER_SUPPLY_EXT_PROP_OVERHEAT_NOTIFY on "battery" for every
+ * hub thermistor event, and sec_battery then ran its monitor at once
+ * (sec_battery.c:4399-4404). Here the event refreshes the sample and the
+ * power_supply uevent right away (at most once a second, coalesced), without
+ * the charger watchdog kick, which stays on the regular monitor's period.
+ * This driver changes no charging state on temperature (read-only), so the
+ * refresh is what the notify can do: the health HAL and thermal see the new
+ * battery temperature without waiting for the next poll.
+ */
+static DEFINE_SPINLOCK(mx_notify_lock);
+static struct mx_ro *mx_notify_target;	/* NULL: not probed or stopping */
+
+/*
+ * R1-S7/R2-S2: the 1 s spacing runs from the END of the previous refresh.
+ * mx_update() may wait for m->lock (a slow regular sample), so the next
+ * permitted time is set under mx_notify_lock only after it completes. Any
+ * queued run rechecks it first and requeues itself for the rest. The work
+ * item never runs concurrently with itself (workqueue non-reentrancy), so a
+ * run queued during a refresh sees the deadline that refresh set.
+ */
+static void mx_notify_work(struct work_struct *work)
+{
+	struct mx_ro *m = container_of(to_delayed_work(work), struct mx_ro,
+				       notify);
+	unsigned long flags, now = jiffies;
+	bool run = true;
+
+	spin_lock_irqsave(&mx_notify_lock, flags);
+	if (time_before(now, m->notify_next)) {
+		run = false;
+		if (mx_notify_target == m)
+			queue_delayed_work(system_power_efficient_wq, &m->notify,
+					   m->notify_next - now);
+	}
+	spin_unlock_irqrestore(&mx_notify_lock, flags);
+	if (!run)
+		return;
+
+	mx_update(m, false);
+
+	spin_lock_irqsave(&mx_notify_lock, flags);
+	m->notify_next = jiffies + HZ;
+	spin_unlock_irqrestore(&mx_notify_lock, flags);
+}
+
+void max77705_ro_battery_overheat_notify(void)
+{
+	struct mx_ro *m;
+	unsigned long flags, now, delay = 0;
+	bool first = false;
+
+	spin_lock_irqsave(&mx_notify_lock, flags);
+	m = mx_notify_target;
+	if (m && !delayed_work_pending(&m->notify)) {
+		now = jiffies;
+		if (time_before(now, m->notify_next))
+			delay = m->notify_next - now;
+		first = !m->notifies++;
+		queue_delayed_work(system_power_efficient_wq, &m->notify, delay);
+	}
+	spin_unlock_irqrestore(&mx_notify_lock, flags);
+	/* m is not used after the unlock (a removal may free it) */
+	if (first)
+		pr_info("max77705-ro-battery: overheat notify from the sensor hub: battery sample refreshed at once (later ones at most 1/s)\n");
+}
+EXPORT_SYMBOL_GPL(max77705_ro_battery_overheat_notify);
 
 static void mx_monitor_work(struct work_struct *work)
 {
@@ -1235,7 +1323,7 @@ static void mx_monitor_work(struct work_struct *work)
 	bool stopping;
 	u32 ms;
 
-	mx_update(m);
+	mx_update(m, true);
 	mutex_lock(&m->lock);
 	ms = m->snap.cable != CABLE_NONE ? m->poll_chg_ms : m->poll_ms;
 	stopping = m->stopping;
@@ -1539,7 +1627,7 @@ static void mx_selftest_work(struct work_struct *work)
 	bool sane, pass;
 	struct mx_snap s;
 
-	mx_update(m);
+	mx_update(m, true);
 
 	mutex_lock(&m->lock);
 	s = m->snap;
@@ -1785,10 +1873,17 @@ static void mx_parse_dt(struct mx_ro *m)
 static void mx_cancel(void *data)
 {
 	struct mx_ro *m = data;
+	unsigned long flags;
 
+	/* S3: no hub notify queues after this; the queued one is cancelled */
+	spin_lock_irqsave(&mx_notify_lock, flags);
+	if (mx_notify_target == m)
+		mx_notify_target = NULL;
+	spin_unlock_irqrestore(&mx_notify_lock, flags);
 	mutex_lock(&m->lock);
 	m->stopping = true;
 	mutex_unlock(&m->lock);
+	cancel_delayed_work_sync(&m->notify);
 	cancel_delayed_work_sync(&m->adc_selftest);
 	cancel_delayed_work_sync(&m->selftest);
 	cancel_delayed_work_sync(&m->monitor);
@@ -1828,6 +1923,7 @@ static int mx_probe(struct i2c_client *client)
 	m->adap = client->adapter;
 	mutex_init(&m->lock);
 	INIT_DELAYED_WORK(&m->monitor, mx_monitor_work);
+	INIT_DELAYED_WORK(&m->notify, mx_notify_work);
 	INIT_DELAYED_WORK(&m->selftest, mx_selftest_work);
 	INIT_DELAYED_WORK(&m->adc_selftest, mx_adc_selftest_work);
 	i2c_set_clientdata(client, m);
@@ -1958,6 +2054,18 @@ static int mx_probe(struct i2c_client *client)
 	/* with the kick, the first poll (and kick) runs right away */
 	queue_delayed_work(system_power_efficient_wq, &m->monitor,
 			   m->kick_en ? 0 : msecs_to_jiffies(m->poll_chg_ms));
+
+	/* S3: the sensor hub's overheat notify may refresh from now on */
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&mx_notify_lock, flags);
+		if (!mx_notify_target) {
+			m->notify_next = jiffies;
+			mx_notify_target = m;
+		}
+		spin_unlock_irqrestore(&mx_notify_lock, flags);
+	}
 
 	if (m->selftest_ms) {
 		u64 now = ktime_to_ms(ktime_get_boottime());

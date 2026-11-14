@@ -215,6 +215,8 @@ void exynosautov920_pinctrl_resume(struct samsung_pin_bank *bank);
 void exynosautov920_pinctrl_suspend(struct samsung_pin_bank *bank);
 void exynos_pinctrl_suspend(struct samsung_pin_bank *bank);
 void exynos_pinctrl_resume(struct samsung_pin_bank *bank);
+void exynos9810_pinctrl_suspend(struct samsung_pin_bank *bank);
+void exynos9810_pinctrl_resume(struct samsung_pin_bank *bank);
 void gs101_pinctrl_suspend(struct samsung_pin_bank *bank);
 void gs101_pinctrl_resume(struct samsung_pin_bank *bank);
 struct samsung_retention_ctrl *

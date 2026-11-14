@@ -664,6 +664,12 @@ void ssp_bbd_teardown(void *ssp_data)
 	data->shub_gen++;
 	ssp_enable(data, false);
 	mutex_unlock(&data->comm_mutex);
+#ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING
+	ssp_shub_int_release(data);	/* S3: SHUB_INT off and freed */
+#endif
+#ifdef CONFIG_SSP_MOTOR_CALLBACK
+	ssp_motor_unregister(data);	/* S3: haptics no longer queue; drained */
+#endif
 	/* R17 (Sol R16-S2): timer_shutdown_sync: an enable_irq store or a resume
 	 * cannot re-arm it (enable_debug_timer() also checks torn_down) */
 	shutdown_debug_timer(data);		/* + cancel_work_sync */

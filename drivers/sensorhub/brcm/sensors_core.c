@@ -44,6 +44,14 @@ static const struct {
 	{ "ssp_sensor", "sensor_state" },
 	{ "ssp_sensor", "reset_info" },
 	{ "ssp_sensor", "bcm_minidump" },
+	/*
+	 * S3: the two hub thermistor temperatures (read-only; a hub READ of
+	 * MSG2SSP_AP_THERMISTOR_CHANNEL_0/1 converted with the DT tables;
+	 * vendor rc chowns them). The thermistor_sensor factory ADC dumps and
+	 * the threshold_up/sub stores (which rewrite the hub's table) stay off.
+	 */
+	{ "ssp_sensor", "thermistor_channel_0" },
+	{ "ssp_sensor", "thermistor_channel_1" },
 	/* HAL writes it at start: resend the light coefficients */
 	{ "hidden_hole", "hh_check_coef" },
 	{ "hidden_hole", "hh_ext_prox_th" },	/* read-only on S2 */

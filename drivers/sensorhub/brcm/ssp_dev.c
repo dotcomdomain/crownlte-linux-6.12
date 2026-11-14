@@ -33,27 +33,62 @@ static void ssp_late_resume(struct early_suspend *handler);
 DEFINE_MUTEX(shutdown_lock);
 bool ssp_debug_time_flag;
 
+/*
+ * S3: SHUB_INT follows the SSP state as on 4.9 (ssp_dev.c:60-66), but the
+ * IRQ enable is tracked on its own (shub_int_on) and both change under
+ * ssp_state_lock, so concurrent callers (comm_mutex holders, the enable_irq
+ * store, lhd's control write) can never unbalance the IRQ depth.
+ */
+static void ssp_shub_int_set_locked(struct ssp_data *data, bool on)
+{
+	if (data->irq_shub_int < 0 || data->shub_int_on == on)
+		return;
+	data->shub_int_on = on;
+	if (on)
+		enable_irq(data->irq_shub_int);
+	else
+		disable_irq(data->irq_shub_int);
+}
+
 void ssp_enable(struct ssp_data *data, bool enable)
 {
-	if (enable == !data->bSspShutdown)
+	mutex_lock(&data->ssp_state_lock);
+	if (enable == !data->bSspShutdown) {
+		mutex_unlock(&data->ssp_state_lock);
 		return;
+	}
 
 	pr_info("[SSP] %s, new enable = %d, old enable = %d\n",
 		__func__, enable, !data->bSspShutdown);
 
 #ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING
-	if (data->irq_shub_int >= 0) {
-		if (enable)
-			enable_irq(data->irq_shub_int);
-		else
-			disable_irq(data->irq_shub_int);
-	}
+	ssp_shub_int_set_locked(data, enable);
 #endif
 
 	if (enable && data->bSspShutdown)
 		data->bSspShutdown = false;
 	else if (!enable && !data->bSspShutdown)
 		data->bSspShutdown = true;
+	mutex_unlock(&data->ssp_state_lock);
+}
+
+/*
+ * S3: the hub stack is being removed (ssp_bbd_teardown(), SSP already off):
+ * SHUB_INT off for good and released.
+ */
+void ssp_shub_int_release(struct ssp_data *data)
+{
+	int irq;
+
+	mutex_lock(&data->ssp_state_lock);
+	ssp_shub_int_set_locked(data, false);
+	irq = data->irq_shub_int;
+	data->irq_shub_int = -1;
+	mutex_unlock(&data->ssp_state_lock);
+	if (irq >= 0) {
+		free_irq(irq, data);
+		pr_info("[SSP_IRQ]: SHUB_INT irq %d released (hub stack removed)\n", irq);
+	}
 }
 
 u64 get_current_timestamp(void)
@@ -280,14 +315,18 @@ static bbd_callbacks ssp_bbd_callbacks = {
 void ssp_reset_batching_resources(struct ssp_data *data)
 {
 	u64 ts = get_current_timestamp();
+	unsigned long flags;
 
 	pr_err("[SSP_RST] reset triggered %lld\n", ts);
+	spin_lock_irqsave(&data->ts_lock, flags);	/* S3: vs SHUB_INT */
 	data->ts_stacked_cnt = 0;
+	/* R1-S4: the whole ring (4.9 cleared only SENSOR_MAX entries) */
+	memset(data->ts_index_buffer, 0, sizeof(data->ts_index_buffer));
+	spin_unlock_irqrestore(&data->ts_lock, flags);
 	data->ts_stacked_offset = 0;
 	data->ts_irq_last = 0ULL;
 	data->resumeTimestamp = 0;
 	data->bIsResumed = false;
-	memset(data->ts_index_buffer, 0, sizeof(u64)*SENSOR_MAX);
 	memset(data->ts_prev_index, 0, sizeof(unsigned int)*SENSOR_MAX);
 	data->ts_last_enable_cmd_time = 0;
 	memset(data->ts_avg_buffer, 0,
@@ -301,13 +340,26 @@ void ssp_reset_batching_resources(struct ssp_data *data)
 	pr_err("[SSP_RST] reset finished %lld\n", ts);
 }
 
+/* S3: VDIS on/off restarts the SHUB_INT timestamp ring (4.9: unlocked) */
+void ssp_ts_stacked_reset(struct ssp_data *data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&data->ts_lock, flags);
+	data->ts_stacked_cnt = 0;
+	spin_unlock_irqrestore(&data->ts_lock, flags);
+}
+
 irqreturn_t ssp_shub_int_handler(int irq, void *device)
 {
 	struct ssp_data *data = (struct ssp_data *) device;
 	u64 timestamp = get_current_timestamp();
 
+	/* S3: the falling-edge time of each hub sample (VDIS gyro sync) */
+	spin_lock(&data->ts_lock);
 	data->ts_stacked_cnt = (data->ts_stacked_cnt + 1) % SIZE_TIMESTAMP_BUFFER;
 	data->ts_index_buffer[data->ts_stacked_cnt] = timestamp;
+	spin_unlock(&data->ts_lock);
 
 	//pr_err("[SSP_IRQ] ts_stacked_cnt %d timestamp %llu\n", data->ts_stacked_cnt, timestamp);
 	return IRQ_HANDLED;
@@ -325,6 +377,16 @@ static int ssp_parse_dt(struct device *dev, struct ssp_data *data)
 	if (!np) {
 		pr_err("[SSP] NO dt node!!\n");
 		return errorno;
+	}
+
+	/*
+	 * S3: SHUB_INT (gpa4-0, 4.9 ssp-shub-int): the pin group gives it the
+	 * EINT function; taken as is, request_irq() relies on that
+	 */
+	data->shub_int = devm_gpiod_get_optional(dev, "ssp-shub-int", GPIOD_ASIS);
+	if (IS_ERR(data->shub_int)) {
+		pr_info("[SSPBBD] SHUB INT gpio: %ld\n", PTR_ERR(data->shub_int));
+		data->shub_int = NULL;
 	}
 
 	/*
@@ -519,49 +581,7 @@ static int exynos_cpuidle_muic_notifier(struct notifier_block *nb,
  *#endif
  */
 
-#if defined(CONFIG_SSP_MOTOR_CALLBACK)
-static struct ssp_data *ssp_data_info;
-void set_ssp_data_info(struct ssp_data *data)
-{
-	if (data != NULL)
-		ssp_data_info = data;
-	else
-		pr_info("[SSP] %s : ssp data info is null\n", __func__);
-}
-
-int ssp_motor_callback(int state)
-{
-	int iRet = 0;
-
-	ssp_data_info->motor_state = state;
-
-	queue_work(ssp_data_info->ssp_motor_wq,
-			&ssp_data_info->work_ssp_motor);
-
-	pr_info("[SSP] %s : Motor state %d\n", __func__, state);
-
-	return iRet;
-}
-int get_current_motor_state(void)
-{
-	return ssp_data_info->motor_state;
-}
-int (*getMotorCallback(void))(int)
-{
-	pr_info("[SSP] %s : called\n", __func__);
-	return ssp_motor_callback;
-}
-
-void ssp_motor_work_func(struct work_struct *work)
-{
-	int iRet = 0;
-	struct ssp_data *data = container_of(work,
-					struct ssp_data, work_ssp_motor);
-
-	iRet = send_motor_state(data);
-	pr_info("[SSP] %s : Motor state %d, iRet %d\n", __func__, data->motor_state, iRet);
-}
-#endif
+/* S3: the motor callback (4.9 here) is ssp_motorcallback.c */
 
 
 void ssp_timestamp_sync_work_func(struct work_struct *work)
@@ -661,6 +681,8 @@ static int ssp_probe(struct spi_device *spi, struct ssp_data **out)
 	mutex_init(&data->pending_mutex);
 	mutex_init(&data->enable_mutex);
 	mutex_init(&data->ssp_enable_mutex);
+	mutex_init(&data->ssp_state_lock);	/* S3 */
+	spin_lock_init(&data->ts_lock);		/* S3 */
 
 	pr_info("\n#####################################################\n");
 
@@ -702,9 +724,15 @@ static int ssp_probe(struct spi_device *spi, struct ssp_data **out)
 	/* init sensorhub device */
 	iRet = ssp_sensorhub_initialize(data);
 	if (iRet < 0) {
+		/*
+		 * S3: initialize cleans up after itself (4.9 then called
+		 * remove again: a double free); the probe fails cleanly and
+		 * bbd_init() stays retryable
+		 */
 		pr_err("%s: ssp_sensorhub_initialize err(%d)\n",
 			__func__, iRet);
-		ssp_sensorhub_remove(data);
+		data->hub_data = NULL;
+		goto err_sensorhub;
 	}
 #endif
 #ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING
@@ -720,14 +748,46 @@ static int ssp_probe(struct spi_device *spi, struct ssp_data **out)
 	}
 
 	/*
-	 * crownlte S2: no SHUB_INT (gpa4-0) IRQ. The gpa4 muxed alive EINT is
-	 * not described on 6.12, and S2 does not need it: HIFI batching
-	 * timestamps fall back to the AP time (4.9 also continued when the
-	 * request failed). Wiring it is stage S3.
+	 * S3: SHUB_INT (gpa4-0), falling edge, as 4.9 (ssp_dev.c:793-805).
+	 * Off until SSP is enabled (IRQF_NO_AUTOEN instead of 4.9's request
+	 * + disable_irq()); ssp_enable() switches it. Not a wake source (4.9
+	 * neither). Without the gpio or the IRQ the VDIS gyro timestamps use
+	 * the hub time, as on 4.9 when the request failed.
 	 */
 	data->irq_shub_int = -1;
-	pr_info("[SSP_IRQ]: SHUB_INT irq not used in S2 (no HIFI timestamp IRQ)\n");
+	data->shub_int_on = false;
 	data->ts_stacked_cnt = 0;
+	if (data->shub_int) {
+		int irq = gpiod_to_irq(data->shub_int);
+
+		iRet = irq < 0 ? irq :
+			request_irq(irq, ssp_shub_int_handler,
+				    IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
+				    "ssp-shub-int", data);
+		if (iRet)
+			pr_info("[SSP_IRQ]: SHUB_INT request_irq(%d) failed (%d): no HIFI/VDIS timestamp IRQ\n",
+				irq, iRet);
+		else
+			data->irq_shub_int = irq;
+		iRet = 0;
+	}
+	pr_info("[SSP_IRQ]: SHUB_INT %s (irq %d)\n", data->irq_shub_int >= 0 ?
+		"requested, falling edge, enabled with SSP" :
+		"not used (no ssp-shub-int gpio or irq)", data->irq_shub_int);
+#endif
+#ifdef CONFIG_SSP_MOTOR_CALLBACK
+	/*
+	 * S3: the haptic motor state to the hub (4.9 ssp_dev.c:835-850),
+	 * created before anything can call it; registered at the end
+	 */
+	data->ssp_motor_wq = create_singlethread_workqueue("ssp_motor_wq");
+	if (!data->ssp_motor_wq) {
+		iRet = -ENOMEM;
+		pr_err("[SSP]: %s - could not create motor workqueue\n",
+			__func__);
+		goto err_create_motor_workqueue;
+	}
+	INIT_WORK(&data->work_ssp_motor, ssp_motor_work_func);
 #endif
 	bbd_register(data, &ssp_bbd_callbacks);
 
@@ -756,40 +816,32 @@ static int ssp_probe(struct spi_device *spi, struct ssp_data **out)
 	data->bProbeIsDone = true;
 	iRet = 0;
 
-#ifdef CONFIG_SSP_MOTOR_CALLBACK
-	pr_info("[SSP]: %s motor callback set!", __func__);
-	set_ssp_data_info(data);
-	//register motor
-	setMotorCallback(ssp_motor_callback);
-
-	data->ssp_motor_wq =
-		create_singlethread_workqueue("ssp_motor_wq");
-	if (!data->ssp_motor_wq) {
-		iRet = -1;
-		pr_err("[SSP]: %s - could not create motor workqueue\n",
-			__func__);
-		goto err_create_motor_workqueue;
-	}
-
-	INIT_WORK(&data->work_ssp_motor, ssp_motor_work_func);
-#endif
-
 	INIT_DELAYED_WORK(&data->work_ssp_tiemstamp_sync, ssp_timestamp_sync_work_func);
 	INIT_DELAYED_WORK(&data->work_ssp_reset, ssp_reset_work_func);
+
+#ifdef CONFIG_SSP_MOTOR_CALLBACK
+	ssp_motor_register(data);	/* S3: haptics may call from now on */
+#endif
 
 	*out = data;
 	goto exit;
 
 #ifdef CONFIG_SSP_MOTOR_CALLBACK
 err_create_motor_workqueue:
-	destroy_workqueue(data->ssp_motor_wq);
 #endif
 #ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING
+	if (data->irq_shub_int >= 0)
+		free_irq(data->irq_shub_int, data);	/* S3: never enabled */
+	destroy_workqueue(data->batch_wq);
 /* Test PIN for Camera - Gyro Sync */
 err_create_batch_workqueue:
-	destroy_workqueue(data->batch_wq);
 	mutex_destroy(&data->batch_events_lock);
 #endif
+#ifdef CONFIG_SENSORS_SSP_SENSORHUB
+	ssp_sensorhub_remove(data);
+err_sensorhub:
+#endif
+	remove_event_symlink(data);
 err_symlink_create:
 	remove_sysfs(data);
 err_sysfs_create:

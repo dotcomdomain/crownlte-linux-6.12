@@ -25,6 +25,8 @@
 #include <linux/spinlock.h>
 #include <linux/regmap.h>
 #include <linux/err.h>
+#include <linux/mfd/syscon.h>
+#include <linux/syscore_ops.h>
 #include <linux/soc/samsung/exynos-pmu.h>
 #include <linux/soc/samsung/exynos-regs-pmu.h>
 
@@ -572,6 +574,528 @@ static const struct exynos_irq_chip exynosautov920_wkup_irq_chip __initconst = {
 	.set_eint_wakeup_mask = exynos_pinctrl_set_eint_wakeup_mask,
 };
 
+/*
+ * Exynos9810 (crownlte) external wakeup interrupts, as the 4.9 vendor
+ * kernel ran them (4.9 pinctrl-exynos.c:340-380, 448-466, 600-630, 727-805;
+ * exynos-powermode.c:632-640). Documentation/crownlte/sensors-s3.md.
+ *
+ * Wake mask: PMU EINT_WAKEUP_MASK (0x60c), bit 2 * eint_offset + pin,
+ * 1 = masked, so gpa0..gpa3 own bits 0..31 and gpa4 has no bit (4.9 too:
+ * its mask was a u32). The bits follow enable_irq_wake()/disable_irq_wake()
+ * of the ALIVE controller's EINTs. The register is written only when the DT
+ * arms it (samsung,eint-wakeup-mask-offset = <0x60c> and samsung,pmu-syscon
+ * on that pinctrl node), from a syscore suspend callback (interrupts off,
+ * after every driver's wake setup), read back (a mismatch aborts the sleep)
+ * and put back to its earlier value by the syscore resume, so it only
+ * differs from its boot value during a system sleep. Without the DT
+ * property nothing is written (the 6.12 behaviour: wake is software only).
+ * The CMGP controller has no bits in that register (4.9 folded its gpm
+ * banks onto the gpa bits, a 4.9 bug): its wake requests stay software
+ * only and never touch the ALIVE mask.
+ *
+ * Filters: 4.9 runs every ALIVE EINT with the digital filter (EN | SEL,
+ * 0xc0 per pin, FLTCON 0x800 + 2 * eint_offset, pins 4-7 at +4) and
+ * switches to the analog filter (EN, 0x80), which works without the filter
+ * clock, at suspend; resume puts the digital filter back. Done here at
+ * probe, suspend_late and resume_early of the armed controller only.
+ *
+ * S1c (the exynos9810-pm suspend diagnostic) programs 0x60c and the gpa2
+ * filter itself: if its node is available with "c" in samsung,suspend-s1,
+ * this code arms nothing (no register is touched) and says so.
+ */
+#define E9810_EINT_WAKEUP_MASK		EXYNOS5433_EINT_WAKEUP_MASK	/* 0x60c */
+#define E9810_FLTCON_EN			BIT(7)
+#define E9810_FLTCON_SEL		BIT(6)	/* 1: digital */
+#define E9810_FLTCON_DIGITAL		(E9810_FLTCON_EN | E9810_FLTCON_SEL)
+#define E9810_FLTCON_ANALOG		E9810_FLTCON_EN
+
+/* e9810-pure-begin (host test: tools/testing/crownlte/e9810-eint-test.sh) */
+/* PMU EINT_WAKEUP_MASK bit of pin @hwirq of a bank at @eint_offset */
+static inline bool e9810_wake_bit(u32 eint_offset, unsigned long hwirq,
+				  unsigned int *bit)
+{
+	unsigned long b = 2UL * eint_offset + hwirq;
+
+	if (hwirq >= 8 || b >= 32)
+		return false;
+	*bit = b;
+	return true;
+}
+
+/* 1 = masked: a wake-enabled EINT clears its bit */
+static inline u32 e9810_wake_mask_set(u32 mask, unsigned int bit, bool on)
+{
+	return on ? mask & ~(1U << bit) : mask | (1U << bit);
+}
+
+/* FLTCON register @r (0: pins 0-3, 1: pins 4-7): each of @nr_pins := @flt */
+static inline u32 e9810_fltcon_value(u32 old, unsigned int r,
+				     unsigned int nr_pins, u8 flt)
+{
+	unsigned int pin;
+
+	for (pin = r * 4; pin < nr_pins && pin < r * 4 + 4; pin++) {
+		old &= ~(0xffU << (8 * (pin % 4)));
+		old |= (u32)flt << (8 * (pin % 4));
+	}
+	return old;
+}
+
+/*
+ * Arming decision, taken before any register is touched (R1-S6). NULL: arm;
+ * else the reason nothing is written (no EINT_MASK, FLTCON or PMU write).
+ */
+static inline const char *e9810_arm_refusal(bool has_prop, u32 offset,
+					    u32 want_offset, bool s1c_armed,
+					    bool already_armed, bool pmu_ok)
+{
+	if (!has_prop)
+		return "no samsung,eint-wakeup-mask-offset";
+	if (offset != want_offset)
+		return "mask offset is not the PMU EINT_WAKEUP_MASK";
+	if (s1c_armed)
+		return "the S1c diagnostic owns PMU 0x60c and the gpa filters in this DTB";
+	if (already_armed)
+		return "another controller is already armed";
+	if (!pmu_ok)
+		return "no PMU regmap";
+	return NULL;
+}
+
+/* PMU access for the sleep-time mask (R1-S2): 0 or -errno */
+struct e9810_pmu_io {
+	void *ctx;
+	int (*rd)(void *ctx, u32 *val);
+	int (*wr)(void *ctx, u32 val);
+};
+
+struct e9810_wake_state {
+	u32 saved;	/* the value before the first sleep write */
+	bool owned;	/* the register may hold our value: restore owed */
+};
+
+/*
+ * Put the saved value back; ownership ends only once it reads back. True
+ * when nothing is owed any more.
+ */
+static inline bool e9810_wake_restore(const struct e9810_pmu_io *io,
+				      struct e9810_wake_state *st)
+{
+	u32 rb = 0;
+
+	if (!st->owned)
+		return true;
+	if (io->wr(io->ctx, st->saved) || io->rd(io->ctx, &rb) ||
+	    rb != st->saved)
+		return false;
+	st->owned = false;
+	return true;
+}
+
+/*
+ * Install @mask for a sleep. The original value is saved only while nothing
+ * is owed (a failed earlier restore keeps the first saved value), and
+ * ownership starts before the write, so every later failure restores.
+ * 0: installed and read back. Else an error, with the saved value restored
+ * unless that restore failed too (still owed: retried by the next resume or
+ * install).
+ */
+static inline int e9810_wake_install(const struct e9810_pmu_io *io,
+				     struct e9810_wake_state *st, u32 mask,
+				     u32 *rb_out)
+{
+	u32 rb = 0;
+	int ret;
+
+	if (!st->owned) {
+		ret = io->rd(io->ctx, &st->saved);
+		if (ret)
+			return ret;	/* nothing written */
+		st->owned = true;
+	}
+	ret = io->wr(io->ctx, mask);
+	if (!ret)
+		ret = io->rd(io->ctx, &rb);
+	*rb_out = rb;
+	if (!ret && rb == mask)
+		return 0;
+	e9810_wake_restore(io, st);
+	return ret ? ret : -EIO;
+}
+/* e9810-pure-end */
+
+struct exynos9810_eint_wake {
+	struct samsung_pinctrl_drv_data *d;
+	struct regmap *pmu;
+	raw_spinlock_t lock;		/* mask */
+	u32 mask;			/* 1 = masked */
+	struct e9810_pmu_io io;		/* PMU 0x60c through @pmu */
+	struct e9810_wake_state st;	/* saved value, restore owed */
+};
+
+/* the armed ALIVE controller; NULL: nothing is written (6.12 behaviour) */
+static struct exynos9810_eint_wake *exynos9810_wake;
+/* software-only tracking when not armed (bounded shifts, per SoC) */
+static u32 exynos9810_soft_wake_mask = EXYNOS_EINT_WAKEUP_MASK_DISABLED;
+
+static bool exynos9810_wake_owns(struct samsung_pinctrl_drv_data *d)
+{
+	struct exynos9810_eint_wake *w = READ_ONCE(exynos9810_wake);
+
+	return w && w->d == d;
+}
+
+static int exynos9810_wkup_irq_set_wake(struct irq_data *irqd, unsigned int on)
+{
+	struct samsung_pin_bank *bank = irq_data_get_irq_chip_data(irqd);
+	struct exynos9810_eint_wake *w = READ_ONCE(exynos9810_wake);
+	unsigned int shift = 0;
+	bool has_bit = e9810_wake_bit(bank->eint_offset, irqd->hwirq, &shift);
+	unsigned long flags;
+
+	if (!w || w->d != bank->drvdata) {
+		pr_info("wake %s for irq %u (%s-%lu): software only (no PMU EINT wake mask armed for this controller)\n",
+			on ? "enabled" : "disabled", irqd->irq, bank->name,
+			irqd->hwirq);
+		if (has_bit && !w)
+			exynos9810_soft_wake_mask =
+				e9810_wake_mask_set(exynos9810_soft_wake_mask,
+						    shift, on);
+		return 0;
+	}
+
+	if (!has_bit) {
+		/* gpa4: no bit in EINT_WAKEUP_MASK (4.9 could not wake on it) */
+		if (!on)
+			return 0;
+		pr_warn("wake refused for irq %u (%s-%lu): no bit for it in PMU EINT_WAKEUP_MASK %#x\n",
+			irqd->irq, bank->name, irqd->hwirq,
+			E9810_EINT_WAKEUP_MASK);
+		return -EINVAL;
+	}
+
+	raw_spin_lock_irqsave(&w->lock, flags);
+	w->mask = e9810_wake_mask_set(w->mask, shift, on);
+	raw_spin_unlock_irqrestore(&w->lock, flags);
+
+	pr_info("wake %s for irq %u (%s-%lu): PMU EINT wake mask bit %u\n",
+		on ? "enabled" : "disabled", irqd->irq, bank->name,
+		irqd->hwirq, shift);
+	return 0;
+}
+
+static void
+exynos9810_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
+				struct exynos_irq_chip *irq_chip)
+{
+	/* armed: the syscore suspend writes the final mask */
+	if (exynos9810_wake_owns(drvdata))
+		return;
+	exynos_pinctrl_set_eint_wakeup_mask(drvdata, irq_chip);
+}
+
+static const struct exynos_irq_chip exynos9810_wkup_irq_chip __initconst = {
+	.chip = {
+		.name = "exynos9810_wkup_irq_chip",
+		.irq_unmask = exynos_irq_unmask,
+		.irq_mask = exynos_irq_mask,
+		.irq_ack = exynos_irq_ack,
+		.irq_set_type = exynos_irq_set_type,
+		.irq_set_wake = exynos9810_wkup_irq_set_wake,
+		.irq_request_resources = exynos_irq_request_resources,
+		.irq_release_resources = exynos_irq_release_resources,
+	},
+	.eint_con = EXYNOS7_WKUP_ECON_OFFSET,
+	.eint_mask = EXYNOS7_WKUP_EMASK_OFFSET,
+	.eint_pend = EXYNOS7_WKUP_EPEND_OFFSET,
+	.eint_wake_mask_value = &exynos9810_soft_wake_mask,
+	.eint_wake_mask_reg = E9810_EINT_WAKEUP_MASK,
+	.set_eint_wakeup_mask = exynos9810_set_eint_wakeup_mask,
+};
+
+static void __iomem *exynos9810_fltcon(struct samsung_pin_bank *bank)
+{
+	return bank->eint_base + EXYNOS_GPIO_EFLTCON_OFFSET +
+	       2 * bank->eint_offset;
+}
+
+/* every pin of @bank to @flt (4.9 exynos_eint_flt_config()); other bytes kept */
+static void exynos9810_eint_flt_set(struct samsung_pin_bank *bank, u8 flt)
+{
+	void __iomem *reg = exynos9810_fltcon(bank);
+	unsigned long flags;
+	unsigned int r;
+
+	raw_spin_lock_irqsave(&bank->slock, flags);
+	for (r = 0; r * 4 < bank->nr_pins; r++)
+		writel(e9810_fltcon_value(readl(reg + 4 * r), r, bank->nr_pins,
+					  flt), reg + 4 * r);
+	raw_spin_unlock_irqrestore(&bank->slock, flags);
+}
+
+static bool exynos9810_flt_bank(struct samsung_pin_bank *bank)
+{
+	return bank->eint_type == EINT_TYPE_WKUP ||
+	       bank->eint_type == EINT_TYPE_WKUP_MUX;
+}
+
+/* one log line: FLTCON0/1 of every wakeup bank of @d */
+static void exynos9810_flt_log(struct samsung_pinctrl_drv_data *d,
+			       const char *when)
+{
+	char buf[160];
+	int i, n = 0;
+
+	for (i = 0; i < d->nr_banks && n < sizeof(buf); i++) {
+		struct samsung_pin_bank *bank = &d->pin_banks[i];
+		void __iomem *reg = exynos9810_fltcon(bank);
+
+		if (!exynos9810_flt_bank(bank))
+			continue;
+		n += scnprintf(buf + n, sizeof(buf) - n, " %s %#x", bank->name,
+			       readl(reg));
+		if (bank->nr_pins > 4)
+			n += scnprintf(buf + n, sizeof(buf) - n, "/%#x",
+				       readl(reg + 4));
+	}
+	dev_info(d->dev, "exynos9810 EINT filters %s:%s\n", when, buf);
+}
+
+static int exynos9810_pmu_rd(void *ctx, u32 *val)
+{
+	struct exynos9810_eint_wake *w = ctx;
+	unsigned int v = 0;
+	int ret = regmap_read(w->pmu, E9810_EINT_WAKEUP_MASK, &v);
+
+	*val = v;
+	return ret;
+}
+
+static int exynos9810_pmu_wr(void *ctx, u32 val)
+{
+	struct exynos9810_eint_wake *w = ctx;
+
+	return regmap_write(w->pmu, E9810_EINT_WAKEUP_MASK, val);
+}
+
+/*
+ * A restore still owed (a failed restore in an aborted sleep or at resume):
+ * retried here. Interrupts off (syscore) or the pinctrl resume_early, which
+ * never overlap. Logged.
+ */
+static void exynos9810_eint_wake_restore_owed(struct exynos9810_eint_wake *w,
+					      const char *when)
+{
+	bool ok;
+
+	if (!w->st.owned)
+		return;
+	ok = e9810_wake_restore(&w->io, &w->st);
+	pr_info("exynos9810 EINT wake: PMU %#x back to %#x %s%s\n",
+		E9810_EINT_WAKEUP_MASK, w->st.saved, when,
+		ok ? "" : ": did NOT read back, still owed (retried at the next resume)");
+}
+
+static int exynos9810_eint_wake_syscore_suspend(void)
+{
+	struct exynos9810_eint_wake *w = READ_ONCE(exynos9810_wake);
+	unsigned long flags;
+	u32 mask, rb = 0;
+	int ret;
+
+	if (!w)
+		return 0;
+
+	raw_spin_lock_irqsave(&w->lock, flags);
+	mask = w->mask;
+	raw_spin_unlock_irqrestore(&w->lock, flags);
+
+	/* R1-S2: ownership from the save on; every failure restores */
+	ret = e9810_wake_install(&w->io, &w->st, mask, &rb);
+	if (ret) {
+		pr_err("exynos9810 EINT wake: PMU %#x write %#x failed (ret %d, read back %#x): sleep refused; %s\n",
+		       E9810_EINT_WAKEUP_MASK, mask, ret, rb,
+		       w->st.owned ? "original value NOT restored, still owed" :
+				     "original value in place");
+		return ret;
+	}
+	pr_info("exynos9810 EINT wake: PMU %#x %#x -> %#x for the sleep (clear bits = wake-enabled EINTs)\n",
+		E9810_EINT_WAKEUP_MASK, w->st.saved, mask);
+	exynos9810_flt_log(w->d, "in sleep (0x80 = analog)");
+	return 0;
+}
+
+static void exynos9810_eint_wake_syscore_resume(void)
+{
+	struct exynos9810_eint_wake *w = READ_ONCE(exynos9810_wake);
+
+	if (w)
+		exynos9810_eint_wake_restore_owed(w, "after the sleep");
+}
+
+static struct syscore_ops exynos9810_eint_wake_syscore_ops = {
+	.suspend = exynos9810_eint_wake_syscore_suspend,
+	.resume = exynos9810_eint_wake_syscore_resume,
+};
+
+/*
+ * R1-S5: devm action, registered right after the syscore ops: a pinctrl
+ * probe that fails later (gpiolib, pinctrl_enable) unregisters them and
+ * unpublishes the state before devm frees it (devm runs in reverse order;
+ * the state was allocated before this action).
+ */
+static void exynos9810_eint_wake_release(void *data)
+{
+	struct exynos9810_eint_wake *w = data;
+
+	unregister_syscore_ops(&exynos9810_eint_wake_syscore_ops);
+	if (READ_ONCE(exynos9810_wake) == w)
+		WRITE_ONCE(exynos9810_wake, NULL);
+	dev_info(w->d->dev, "exynos9810 EINT wake: released (probe unwound)\n");
+}
+
+/*
+ * Armed DT only, at probe, before the bank's chained parents are installed
+ * (S3 adds gpa4's, GIC SPI 446/447): every EINT of the bank masked, as no
+ * IRQ of it can be requested yet (request/startup unmasks). An EINT left
+ * unmasked by the boot loader would otherwise reach a chained handler with
+ * no mapped child and storm. Logged only if it changes something. Called
+ * only after exynos9810_eint_wake_prepare() accepted the arming (R1-S6).
+ */
+static __init void exynos9810_eint_mask_unrequested(struct samsung_pin_bank *bank)
+{
+	struct samsung_pinctrl_drv_data *d = bank->drvdata;
+	void __iomem *reg = bank->eint_base + bank->irq_chip->eint_mask +
+			    bank->eint_offset;
+	u32 all = GENMASK(bank->nr_pins - 1, 0), old;
+	unsigned long flags;
+
+	if (clk_enable(d->pclk))
+		return;
+	raw_spin_lock_irqsave(&bank->slock, flags);
+	old = readl(reg);
+	if ((old & all) != all)
+		writel(old | all, reg);
+	raw_spin_unlock_irqrestore(&bank->slock, flags);
+	clk_disable(d->pclk);
+	if ((old & all) != all)
+		dev_info(d->dev, "%s: EINT mask %#x -> %#x at probe (no IRQ requested yet)\n",
+			 bank->name, old, old | all);
+}
+
+/*
+ * R1-S6: every arming prerequisite is checked here, before the bank loop
+ * writes anything: the property, the exact offset, S1c, a second claim,
+ * the PMU regmap. NULL: not armed, and no register of this controller is
+ * written by this code (no EINT_MASK, FLTCON or PMU write).
+ */
+static __init struct exynos9810_eint_wake *
+exynos9810_eint_wake_prepare(struct samsung_pinctrl_drv_data *d)
+{
+	struct device_node *np = d->dev->of_node;
+	struct device_node *pm;
+	struct exynos9810_eint_wake *w;
+	struct regmap *pmu = NULL;
+	bool has_prop, s1c;
+	const char *why;
+	u32 reg = 0;
+
+	has_prop = !of_property_read_u32(np, "samsung,eint-wakeup-mask-offset",
+					 &reg);
+	if (!has_prop)
+		return NULL;	/* not armed; quiet (every non-S3 DTB) */
+	pm = of_find_compatible_node(NULL, NULL, "samsung,exynos9810-pm");
+	s1c = pm && of_device_is_available(pm) &&
+	      of_property_match_string(pm, "samsung,suspend-s1", "c") >= 0;
+	of_node_put(pm);
+	if (reg == E9810_EINT_WAKEUP_MASK && !s1c && !exynos9810_wake) {
+		pmu = syscon_regmap_lookup_by_phandle(np, "samsung,pmu-syscon");
+		if (IS_ERR(pmu)) {
+			dev_err(d->dev, "exynos9810 EINT wake: PMU regmap: %ld\n",
+				PTR_ERR(pmu));
+			pmu = NULL;
+		}
+	}
+	why = e9810_arm_refusal(has_prop, reg, E9810_EINT_WAKEUP_MASK, s1c,
+				exynos9810_wake != NULL, pmu != NULL);
+	if (why) {
+		dev_warn(d->dev, "exynos9810 EINT wake: not armed, nothing written: %s\n",
+			 why);
+		return NULL;
+	}
+	w = devm_kzalloc(d->dev, sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return NULL;
+	w->d = d;
+	w->pmu = pmu;
+	w->mask = EXYNOS_EINT_WAKEUP_MASK_DISABLED;
+	w->io.ctx = w;
+	w->io.rd = exynos9810_pmu_rd;
+	w->io.wr = exynos9810_pmu_wr;
+	raw_spin_lock_init(&w->lock);
+	return w;
+}
+
+/* after the bank loop: the 4.9 run-time filters, then publish */
+static __init void exynos9810_eint_wake_arm(struct exynos9810_eint_wake *w)
+{
+	struct samsung_pinctrl_drv_data *d = w->d;
+	u32 boot = 0;
+	int i, ret;
+
+	regmap_read(w->pmu, E9810_EINT_WAKEUP_MASK, &boot);
+	if (clk_enable(d->pclk)) {
+		dev_err(d->dev, "exynos9810 EINT wake: pclk: not armed\n");
+		return;
+	}
+	exynos9810_flt_log(d, "at boot");
+	for (i = 0; i < d->nr_banks; i++)
+		if (exynos9810_flt_bank(&d->pin_banks[i]))
+			exynos9810_eint_flt_set(&d->pin_banks[i],
+						E9810_FLTCON_DIGITAL);
+	exynos9810_flt_log(d, "now (0xc0 = digital, as 4.9)");
+	clk_disable(d->pclk);
+
+	WRITE_ONCE(exynos9810_wake, w);
+	register_syscore_ops(&exynos9810_eint_wake_syscore_ops);
+	ret = devm_add_action_or_reset(d->dev, exynos9810_eint_wake_release, w);
+	if (ret) {
+		dev_err(d->dev, "exynos9810 EINT wake: devm action %d: not armed\n",
+			ret);
+		return;
+	}
+	dev_info(d->dev, "exynos9810 EINT wake: armed; PMU %#x (boot %#x) is written at system sleep from the wake-enabled EINTs and restored at resume\n",
+		 E9810_EINT_WAKEUP_MASK, boot);
+}
+
+/* suspend_late / resume_early of the 9810 ALIVE controller */
+void exynos9810_pinctrl_suspend(struct samsung_pin_bank *bank)
+{
+	exynos_pinctrl_suspend(bank);
+	if (exynos9810_wake_owns(bank->drvdata) && exynos9810_flt_bank(bank))
+		exynos9810_eint_flt_set(bank, E9810_FLTCON_ANALOG);
+}
+
+void exynos9810_pinctrl_resume(struct samsung_pin_bank *bank)
+{
+	struct samsung_pinctrl_drv_data *d = bank->drvdata;
+
+	exynos_pinctrl_resume(bank);
+	if (!exynos9810_wake_owns(d))
+		return;
+	if (exynos9810_flt_bank(bank))
+		exynos9810_eint_flt_set(bank, E9810_FLTCON_DIGITAL);
+	if (bank == &d->pin_banks[d->nr_banks - 1]) {
+		exynos9810_flt_log(d, "after resume");
+		/*
+		 * R1-S2: an aborted sleep whose restore failed gets no syscore
+		 * resume; retry what is still owed here
+		 */
+		exynos9810_eint_wake_restore_owed(READ_ONCE(exynos9810_wake),
+						  "at resume_early (retry)");
+	}
+}
+
 /* list of external wakeup controllers supported */
 static const struct of_device_id exynos_wkup_irq_ids[] = {
 	{ .compatible = "samsung,s5pv210-wakeup-eint",
@@ -580,6 +1104,8 @@ static const struct of_device_id exynos_wkup_irq_ids[] = {
 			.data = &exynos4210_wkup_irq_chip },
 	{ .compatible = "samsung,exynos7-wakeup-eint",
 			.data = &exynos7_wkup_irq_chip },
+	{ .compatible = "samsung,exynos9810-wakeup-eint",
+			.data = &exynos9810_wkup_irq_chip },
 	{ .compatible = "samsung,exynos850-wakeup-eint",
 			.data = &exynos7_wkup_irq_chip },
 	{ .compatible = "samsung,exynosautov9-wakeup-eint",
@@ -670,6 +1196,7 @@ __init int exynos_eint_wkup_init(struct samsung_pinctrl_drv_data *d)
 	struct exynos_muxed_weint_data *muxed_data;
 	const struct exynos_irq_chip *irq_chip;
 	unsigned int muxed_banks = 0;
+	struct exynos9810_eint_wake *e9810_w = NULL;
 	unsigned int i;
 	int idx, irq;
 
@@ -686,6 +1213,10 @@ __init int exynos_eint_wkup_init(struct samsung_pinctrl_drv_data *d)
 	if (!wkup_np)
 		return -ENODEV;
 
+	/* R1-S6: decide (and validate) before any register write */
+	if (irq_chip == &exynos9810_wkup_irq_chip)
+		e9810_w = exynos9810_eint_wake_prepare(d);
+
 	bank = d->pin_banks;
 	for (i = 0; i < d->nr_banks; ++i, ++bank) {
 		if (bank->eint_type != EINT_TYPE_WKUP)
@@ -696,6 +1227,8 @@ __init int exynos_eint_wkup_init(struct samsung_pinctrl_drv_data *d)
 		if (!bank->irq_chip)
 			return -ENOMEM;
 		bank->irq_chip->chip.name = bank->name;
+		if (e9810_w)
+			exynos9810_eint_mask_unrequested(bank);
 
 		bank->irq_domain = irq_domain_create_linear(bank->fwnode,
 				bank->nr_pins, &exynos_eint_irqd_ops, bank);
@@ -730,6 +1263,9 @@ __init int exynos_eint_wkup_init(struct samsung_pinctrl_drv_data *d)
 							 &weint_data[idx]);
 		}
 	}
+
+	if (e9810_w)
+		exynos9810_eint_wake_arm(e9810_w);
 
 	if (!muxed_banks)
 		return 0;

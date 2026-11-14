@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Note9 (crownlte) BCM47752 sensor hub, stage S3 (branch
+ * crownlte-sensors-s3): the S2 nodes (exynos9810-crownlte-romram-shub-s2.dtsi)
+ * plus what 4.9 used beyond S2. See Documentation/crownlte/sensors-s3.md.
+ *
+ *  - gpa4: its two per-pin alive EINTs, GIC SPI 446/447 (4.9 DTS49
+ *    pinctrl@14050000 gpa4 "interrupts = <0 446 0 0 447 0>"). Without them
+ *    6.12 treated gpa4 as a muxed bank ("irq number for muxed EINTs not
+ *    found") and SHUB_INT had no IRQ.
+ *  - SHUB_INT gpa4-0 (4.9 ssp-shub-int, DTS49 442-449): EINT function,
+ *    pull-down, drive 3; ssp-shub-int-gpios on the hub node. The driver
+ *    requests it falling-edge, enabled only while SSP runs (as 4.9), for
+ *    the HIFI/VDIS gyro timestamps. Not a wake source (4.9 neither).
+ *  - EINT wake mask: the ALIVE pinctrl writes PMU EINT_WAKEUP_MASK (0x60c)
+ *    at system sleep from the wake-enabled EINTs (HOST_REQ gpa1-7 while lhd
+ *    holds ttyBCM, and any other alive EINT whose driver enables wake) and
+ *    restores it at resume; its EINT filters run digital as 4.9 and switch
+ *    to analog during the sleep. The S1c diagnostic is never armed in this
+ *    DTB (no samsung,suspend-s1 "c"); the pinctrl code also checks it.
+ */
+
+#include "exynos9810-crownlte-romram-shub-s2.dtsi"
+
+&{/soc@0/pinctrl@14050000} {
+	samsung,pmu-syscon = <&{/soc@0/system-controller@14060000}>;
+	samsung,eint-wakeup-mask-offset = <0x60c>;
+
+	/* 4.9 ssp-shub-int (DTS49 442-449) */
+	ssp_shub_int: ssp-shub-int-pins {
+		samsung,pins = "gpa4-0";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <3>;
+	};
+};
+
+&{/soc@0/pinctrl@14050000/gpa4-gpio-bank} {
+	interrupt-parent = <&{/soc@0/interrupt-controller@10101000}>;
+	interrupts = <0 446 4>, <0 447 4>;
+};
+
+&{/spi@13ac0000/sensorhub@0} {
+	pinctrl-0 = <&ssp_host_req &ssp_mcu_req &ssp_mcu_resp &ssp_ap_sleep
+		     &ssp_shub_int>;
+	/* 4.9 ssp-shub-int = <gpa4 0 0>; IRQ falling edge (4.9 ssp_dev.c:793-805) */
+	ssp-shub-int-gpios = <&{/soc@0/pinctrl@14050000/gpa4-gpio-bank} 0 0>;
+};

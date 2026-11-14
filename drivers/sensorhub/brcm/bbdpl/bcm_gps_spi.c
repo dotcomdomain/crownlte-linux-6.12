@@ -1424,6 +1424,14 @@ static irqreturn_t bcm_irq_handler(int irq, void *pdata)
 	 */
 	if (!priv->dead && !atomic_read(&priv->suspending))
 		queue_work(priv->serial_wq, (struct work_struct *)&priv->rx_work);
+	else if (!priv->dead && READ_ONCE(priv->irq_wake))
+		/*
+		 * S3: the hub has data while the AP suspends and HOST_REQ is
+		 * lhd's wake source: abort the suspend (or end s2idle); the
+		 * resume re-enables the IRQ and the level-high HOST_REQ fires
+		 * again. 4.9 relied on the PMU EINT wake alone.
+		 */
+		pm_system_wakeup();
 	spin_unlock(&priv->irq_lock);
 
 	return IRQ_HANDLED;
@@ -1456,7 +1464,22 @@ static int bcm_spi_suspend(struct device *dev)
 	if (priv->serial_wq)
 		flush_workqueue(priv->serial_wq);
 
-    ssi_pm_semaphore++; 
+	/*
+	 * S3 (sensors-s3.md, HOST_REQ wake): while lhd holds ttyBCM, HOST_REQ
+	 * is wake-enabled (bcm_spi_open()). Leave it enabled through the
+	 * sleep so the IRQ core arms it (s2idle) and the EINT keeps its PMU
+	 * wake bit live; the handler queues nothing while suspending, it
+	 * disables the IRQ again and aborts the suspend. Not while RX is
+	 * paused on a full ring (lhd is not reading; it would only re-fire).
+	 */
+	spin_lock_irqsave(&priv->irq_lock, flags);
+	if (READ_ONCE(priv->irq_wake) && priv->busy && !priv->dead &&
+	    !atomic_read(&priv->rx_stalled) &&
+	    !atomic_xchg(&priv->irq_enabled, 1))
+		enable_irq(spi->irq);
+	spin_unlock_irqrestore(&priv->irq_lock, flags);
+
+    ssi_pm_semaphore++;
 	pr_info("[SSPBBD]: %s --\n", __func__);
 	return 0;
 }
