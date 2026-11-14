@@ -13,6 +13,11 @@
  *    (S2DOS05) stay on, the panel sleeps.
  *  - touchscreen: sensing stops at the screen off, restarts at the screen
  *    on (SENSE_OFF/SENSE_ON, no rail change).
+ *  - panel: brightness control, the 4.9 table-mode PANEL_SET_BL_SEQ for
+ *    every level (panel49/), the owner's 4.9 floor 20000 (commit
+ *    0f2943f3), brightness 0 before the screen off. Cross-check: the MTP
+ *    the 4.9 kernel printed for this panel (init_dimming_mtp, the input of
+ *    the host-verified gamma); a different MTP keeps the fixed 44700.
  * The sleep-1 deep-sleep display gate then sees the DPU domain off.
  */
 
@@ -37,4 +42,13 @@
 
 &{/soc@0/usi@104b00c0/i2c@104b0000/touchscreen@48} {
 	samsung,touch-follow-display;
+};
+
+&{/panel_drv@001} {
+	samsung,brightness-control;
+	samsung,brightness-floor = <20000>;
+	/* byte 0: only bit 0 (V255 sign) is used by 4.9 and compared */
+	samsung,mtp-expect = [00 49 12 70 5c 5b 5e 5d 5c 5f 47 45 4b 4d 46 50
+			      5b 58 5b 58 52 5a 37 37 41 53 66 5c 29 4a 36 99
+			      92 32];
 };
