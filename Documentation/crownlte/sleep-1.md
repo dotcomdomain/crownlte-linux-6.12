@@ -2,7 +2,9 @@
 
 Branch `crownlte-sleep-1` on `crownlte-integration-10` 4bce5d125 (gekko `/mnt/ssd/sleep/src`).
 **BUILD-ONLY: nothing on this branch has run on the phone.** Sol R1: CHANGES, all seven fixed in r1
-(section 15); r1 not reviewed yet.
+(section 15); Sol R2: two left, fixed in r2 (section 16); r2 not reviewed yet. **T1-T3 need the
+separate GPU system-sleep fix (`crownlte-gpu-pm-1`) first: the bound Mali driver vetoes every
+system suspend (G12).**
 
 Everything is a DT opt-in. With the integration-10 DTBs nothing changes: no sleep node, no
 gpio-keys, no DPU/UFS/TMU/watchdog/PMIC opt-in, so the kernel behaves as int10 (s2idle only). The
@@ -23,6 +25,7 @@ in that boot and deep sleep stays off (section 6.3).
 
 | Stage | What | Gate |
 |---|---|---|
+| pre | **GPU system-sleep handling (branch `crownlte-gpu-pm-1`, in progress) merged**: until then the bound Mali driver refuses every system suspend (G12), so T1-T3 cannot reach their sleep paths with the int10 DT (Mali bound) | GPU branch review |
 | T1 | s2idle with the new power key as a wake source (sleep1 DTB, default mem_sleep) | none beyond the usual trial procedure |
 | T2 | one deep sleep, power key wake, USB cable unplugged (sleep1 DTB, `echo deep > /sys/power/mem_sleep`) | owner present, as S1c O1 (a failed wake = dark phone until Power + Vol Down) |
 | T3 | deep sleep woken by the PMIC RTC alarm (sleep1-rtc DTB) | **OWNER GATE S-RTC** (section 7) + owner present |
@@ -128,7 +131,7 @@ an early wakeup ("return to originator", :368-371), whatever the PSCI code.
 | G9 | no hotplug CAL hooks outside the S0 diagnostic | the S0 hooks in the sleep driver (cores stuck on = fault) |
 | G10 | **real display off/on (panel, DSIM, DPU domain)** | **not done** (Sol R1-S3, design 6.3.1): until it exists a daily DT never sleeps deep with the display on |
 | G11 | modem/CP | never booted on 6.12; CP_STAT checked as 4.9 ("CP reset" refuses); MIF stays up (higher sleep current, 3.6b) |
-| G12 | G3D | none needed: CMU_G3D is in BLK_G3D's always-on part (6.4 below) |
+| G12 | G3D / Mali: the bound Mali platform driver **vetoes every system suspend** (s2idle and deep) from its PM notifier at PM_SUSPEND_PREPARE (`drivers/gpu/arm/exynos9810/mali_exynos9810_platform.c:67-74`, "G3D domain sleep handling not ported (stage 1)"), so with Mali bound no suspend reaches the sleep driver at all | **not fixed here** (Sol R2-S8): the GPU system-sleep handling is a separate fix, branch `crownlte-gpu-pm-1` (in progress), and it is a **prerequisite for T1-T3**. The SYS_SLEEP CAL sequence itself needs no G3D gate: CMU_G3D is in BLK_G3D's always-on part (6.4 below) |
 | G13 | timekeeping: int10's only clocksource is the arch counter, flagged suspend-nonstop, but the system counter runs from the 26 MHz oscillator that the APM stops in SYS_SLEEP: BOOTTIME/REALTIME would miss every deep sleep | `arm,no-tick-in-suspend` on `/timer` (sleep1 dtsi): the sleep time comes from rtc0 = the PMIC RTC at resume (`drivers/rtc/class.c` rtc_suspend/rtc_resume, CONFIG_RTC_HCTOSYS_DEVICE "rtc0"), as 4.9 did with its MCT FRC clocksource (not suspend-nonstop). Cost: s2idle time is also accounted through rtc0 (1 s resolution, zero-mean error), as on 4.9 |
 
 ## 5. The sleep-1 design
@@ -289,8 +292,17 @@ G3D (gap G12): S0 refused when EMBEDDED_G3D_STATUS was off because the SYS_SLEEP
 CMU_G3D unconditionally. `embedded_g3d_off` (`cal-if/exynos9810/flexpmu_cal_local_exynos9810.h:
 486-491`) writes CMU_G3D (PLL_CON0/2_PLL_G3D, MUX_CLKCMU_EMBEDDED_G3D_USER) **after** the domain
 status reads off, and the vendor table conditions every gated block (AUD, VTS, MFC, ...) on its
-status but not CMU_G3D/SYSREG_G3D: they are in BLK_G3D's always-on part. No G3D gate here, so Mali
-runtime power-off does not block deep sleep.
+status but not CMU_G3D/SYSREG_G3D: they are in BLK_G3D's always-on part. No G3D gate in the sleep
+driver, so a G3D domain that Mali runtime-powered off does not block the SYS_SLEEP entry.
+**But (Sol R2-S8) the Mali platform driver itself blocks every system suspend while it is bound**:
+`xg_pm_notify()` returns NOTIFY_BAD for PM_SUSPEND_PREPARE (`mali_exynos9810_platform.c:67-74`),
+because its stage 1 does not port the 4.9 G3D domain off/on around a sleep (cal_pd_control with the
+PMIC request and the DTZPC SMC) and kbase would touch GPU registers at resume. Every
+`echo mem > /sys/power/state` then fails at `suspend_prepare()` before `.begin`, the arbiter
+runs but nothing else of sleep-1 does (no s2idle either). That GPU fix is separate (branch
+`crownlte-gpu-pm-1`, in progress, no GPU code here) and is a prerequisite for T1-T3. Until it is
+merged, a trial of sleep-1 needs that branch merged in (a later integration) or a DT with the Mali
+node disabled (not packed here: int10 binds Mali).
 
 ### 6.5 TMU: `drivers/thermal/samsung/exynos9810_acpm_tmu.c`
 The S1 commits c7d686f3b + ee342ee79 (cherry-picked, `samsung,suspend-ipc`), changed to send
@@ -342,6 +354,13 @@ r1 (Sol R1-S4/S6/S7):
   (`rtc-s2mps18-acpm.c:181`), so no caller holds an "accepted" alarm that cannot wake the phone
   (the alarmtimer then keeps the system awake and fires it from its hrtimer). `irq_stats` shows
   `wake_lost`.
+- r2 (Sol R2-S1): the latch cannot block its own recovery. Before accepting an enabled alarm the RTC
+  cell calls `s2mps18_acpm_wake_recover()` (`rtc-s2mps18-acpm.c:188`, `s2mps18-acpm.c:491`): while
+  `wake_lost` is set, one `enable_irq_wake()` immediately undone by `disable_irq_wake()` (depth
+  balanced; the arm for a sleep stays the PMIC suspend callback's), and `wake_lost` cleared on
+  success. So alarmtimer_suspend()'s alarm is accepted as soon as the arm works again, without
+  having to reach the PMIC suspend first; if it still fails, the alarm is refused as before.
+  `wake_mutex` serializes the retry with the suspend/resume callbacks (`irq_wake_on`, `wake_lost`).
 - Unhooking the RTC alarm callback waits for a running IRQ thread (`synchronize_irq()`,
   `s2mps18-acpm.c:323`) before the RTC data can be freed.
 
@@ -407,6 +426,12 @@ GPIO_ALIVE EINT_PEND, DECON/DSIM registers.
   bits 0x100002 (plus consistent auto-phandle renumbering).
 
 ## 11. Test plan (when tests resume)
+
+**Prerequisite (Sol R2-S8, G12):** the GPU system-sleep fix (`crownlte-gpu-pm-1`) merged with
+sleep-1, or every suspend below fails at once with `mali ... system suspend refused: G3D domain sleep
+handling not ported (stage 1)` (`PM: ... Some devices failed` / `suspend_prepare` -EBUSY). The r2
+packs are int10-based and still bind Mali: they cannot pass T1-T3 as packed; they are the sleep-1
+build for review and for the merge.
 
 Vehicle: ROM-RAM RECOVERY as int10 (shim bbea959, ramdisk build-37). The ACM serial log needs the
 cable; **deep sleep is vetoed while a USB host is attached**, so deep tests are started with a
@@ -572,3 +597,12 @@ node's `decon` reg, `samsung,dpu-pmu-status`, `samsung,deep-display-retention-tr
 
 The r0 images on the PC (`sleep1\recovery.img`, `sleep1-rtc\recovery.img`) were deleted after the
 r1 copies verified; their manifests, SHA256SUMS and PROVENANCE stay.
+
+## 16. Sol R2 (on c47efde70) and r2
+R1-S1, S2, S3, S5, S6, S7 resolved; host test 102/0; the policy (refuse sleep while an accepted
+wake alarm cannot be delivered) agreed. Two items:
+
+| # | Finding | r2 change |
+|---|---|---|
+| R2-S1 (R1-S4) | `wake_lost` refused the enabled alarm that alarmtimer_suspend() programs before the PMIC suspend callback could retry the arm: a transient failure blocked its own recovery | balanced retry before accepting an enabled alarm: `s2mps18_acpm_wake_recover()` (`s2mps18-acpm.c:491`: enable_irq_wake, then disable_irq_wake at `:504`, clears `wake_lost` on success), called from the RTC alarm check (`rtc-s2mps18-acpm.c:188`); `wake_mutex` (`s2mps18-acpm.h:90`, init `s2mps18-acpm.c:771`) serializes it with suspend (`:525`) and resume (`:554`). Section 7 |
+| R2-S8 (doc) | G12 said G3D needs no work, but the bound Mali platform vetoes every system suspend (`mali_exynos9810_platform.c:67-74`) | G12, section 1 (new "pre" stage), 6.4 and 11 corrected: the GPU system-sleep fix (`crownlte-gpu-pm-1`, in progress) is a prerequisite for T1-T3; no GPU code here |
