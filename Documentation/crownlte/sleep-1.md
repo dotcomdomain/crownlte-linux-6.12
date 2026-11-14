@@ -1,7 +1,8 @@
 # crownlte 6.12: sleep-1, a daily system sleep path (deep = SoC SYS_SLEEP, else s2idle)
 
 Branch `crownlte-sleep-1` on `crownlte-integration-10` 4bce5d125 (gekko `/mnt/ssd/sleep/src`).
-**BUILD-ONLY: nothing on this branch has run on the phone.** Not reviewed yet.
+**BUILD-ONLY: nothing on this branch has run on the phone.** Sol R1: CHANGES, all seven fixed in r1
+(section 15); r1 not reviewed yet.
 
 Everything is a DT opt-in. With the integration-10 DTBs nothing changes: no sleep node, no
 gpio-keys, no DPU/UFS/TMU/watchdog/PMIC opt-in, so the kernel behaves as int10 (s2idle only). The
@@ -11,11 +12,12 @@ trial DTBs are `exynos9810-crownlte-romram-v23a-sleep1` (deep path, PMIC RTC off
 Short version of what blocks real sleep today (section 4): int10 has no platform suspend ops at
 all, no wake source that works in SYS_SLEEP (no power key input device, no PMIC interrupt), no
 display off path, a UFS read-only guard that rejects the suspend SSU, and no gate for the USB
-gadget. sleep-1 adds all of them except a real display off/on path, which it works around with a
-DECON stop/restart that is checked on resume. **That workaround is the one item that may make deep
-sleep unusable on hardware**: 4.9 never slept with BLK_DPU powered, so whether DECON-F/DSIM keep
-their registers in SYS_SLEEP is unknown. The DPU resume code detects it and stops using deep sleep
-for the boot if not (section 6.3).
+gadget. sleep-1 adds all of them except a real display off/on path (design 6.3.1, next stage).
+**Without it a daily DT never sleeps deep while the display is on** (r1: the sleep driver reads the
+display hardware and vetoes; Sol R1-S2/S3). The trial DTBs carry a display retention trial that
+stops DECON-F, checks 41 registers after the sleep and restarts it, to learn whether BLK_DPU keeps
+its state in SYS_SLEEP (4.9 never slept with it powered); if not, the display is dead until reboot
+in that boot and deep sleep stays off (section 6.3).
 
 ## 1. Stages and owner gates
 
@@ -118,13 +120,13 @@ an early wakeup ("return to originator", :368-371), whatever the PSCI code.
 | G1 | no platform suspend ops, no deep state | `exynos9810-sleep.c`: deep = 4.9 SYS_SLEEP entry, default mem_sleep stays s2idle (core hook) |
 | G2 | no wake source that works in SYS_SLEEP | gpio-keys power key (and Bixby) through the S3 mask; PMIC IRQ + PMIC RTC wake alarm behind S-RTC |
 | G3 | USB: 4.9 never slept with a host attached | arbiter runs the request as s2idle while MAX77705 BC status says VBUS + SDP/CDP (or unknown); USB PHY isolation re-checked after the device suspend |
-| G4 | UFS read-only guard rejects the suspend SSU (SLEEP 0x20 / POWERDOWN 0x30): **every system suspend fails while UFS is bound, s2idle too** | `crownlte,deep-sleep-link-off`: the guard passes exactly the system-PM SSU; deep uses spm_lvl 5 (4.9); deep refused unless UFS is bound and its PHY reads isolated |
-| G5 | no display off path; DECON-F scans DRAM through the sleep | `samsung,stop-on-deep-suspend`: 4.9 decon_reg_stop before, decon_reg_start after, only if BLK_DPU kept its registers (checked) |
+| G4 | UFS read-only guard rejects the suspend SSU (SLEEP 0x20 / POWERDOWN 0x30): **every system suspend fails while UFS is bound, s2idle too** | `crownlte,deep-sleep-link-off`: every system sleep uses spm_lvl 5 (4.9: POWERDOWN, link off, full init at resume); the guard passes exactly that SSU; deep refused unless UFS is bound and its PHY reads isolated |
+| G5 | no display off path; DECON-F scans DRAM through the sleep | r1: the sleep driver reads DPU_STATUS/GLOBAL_CONTROL and vetoes deep while the display scans out; only the trial DTBs (`samsung,deep-display-retention-trial`) allow the checked DECON stop/restart (6.3) |
 | G6 | TMU plugin not told about the sleep | the S1 AP_SUSPEND/AP_RESUME IPC, deep only; AP_RESUME failure latched |
 | G7 | watchdog stopped by its suspend (int10) | `samsung,keep-armed-in-deep-suspend`: 4.9 behaviour for deep only (s2idle still stops it); routing repaired after a sleep |
 | G8 | no wakeup reason for a deep sleep | WAKEUP_STAT/EINT_PEND decode into `/sys/kernel/wakeup_reasons` (4.9 rule) |
 | G9 | no hotplug CAL hooks outside the S0 diagnostic | the S0 hooks in the sleep driver (cores stuck on = fault) |
-| G10 | **real display off/on (panel, DSIM, DPU domain)** | **not done**: needs the display track; until then deep relies on G5's retention check |
+| G10 | **real display off/on (panel, DSIM, DPU domain)** | **not done** (Sol R1-S3, design 6.3.1): until it exists a daily DT never sleeps deep with the display on |
 | G11 | modem/CP | never booted on 6.12; CP_STAT checked as 4.9 ("CP reset" refuses); MIF stays up (higher sleep current, 3.6b) |
 | G12 | G3D | none needed: CMU_G3D is in BLK_G3D's always-on part (6.4 below) |
 | G13 | timekeeping: int10's only clocksource is the arch counter, flagged suspend-nonstop, but the system counter runs from the 26 MHz oscillator that the APM stops in SYS_SLEEP: BOOTTIME/REALTIME would miss every deep sleep | `arm,no-tick-in-suspend` on `/timer` (sleep1 dtsi): the sleep time comes from rtc0 = the PMIC RTC at resume (`drivers/rtc/class.c` rtc_suspend/rtc_resume, CONFIG_RTC_HCTOSYS_DEVICE "rtc0"), as 4.9 did with its MCT FRC clocksource (not suspend-nonstop). Cost: s2idle time is also accounted through rtc0 (1 s resolution, zero-mean error), as on 4.9 |
@@ -212,29 +214,74 @@ is not armed; DFD dump enabled; topology/MPIDR checks fail (S0 code); CAL not re
 sysfs on the device: `status` (counts, vetoes, refusals, faults, last deep cycle) and
 `deep_allowed` (rw).
 
-### 6.3 DPU: `drivers/video/fbdev/exynos/dpu_9810/decon_drv.c`
-`samsung,stop-on-deep-suspend` on `decon_f`. Deep only (`pm_suspend_target_state`):
-- suspend: hw_lock held until resume, TE trigger masked, frames drained (command-window style),
-  4.9 `decon_reg_stop`: DECON_EN_F off + global shadow update, RUN_STATUS 0 within 1/fps + 20 % +
-  5 ms, instant off on a timeout. Six static DECON registers and four DSIM0 config registers are
-  recorded. A failed stop is undone at once and latches a fault (deep refused, then off for the boot).
-- resume: if all ten registers read back unchanged, 4.9 `decon_reg_start` (saved DECON_EN/EN_F,
-  global update, RUN_STATUS 1 within 20 ms), trigger restored, FRAME_COUNT must advance within 200
-  ms. If any changed (BLK_DPU lost state in SYS_SLEEP) nothing is written and a fault is latched:
-  the panel then shows its last GRAM picture until a reboot, **the display is not usable again in
-  that boot** (adopt mode has no re-init). This is the main open risk of T2; a pass needs these
-  lines (section 11.2).
+### 6.3 Display: the gate (sleep driver) and the retention trial (DPU)
+**Gate (Sol R1-S2).** The sleep driver reads the display hardware itself, whatever the DPU driver
+says (SBoot's adopt-mode scanout runs whether a driver is bound or not): PMU DPU_STATUS (0x4024)
+and, only when the domain reads fully on, DECON-F GLOBAL_CONTROL through its own read-only mapping
+(`reg-names = "decon"`). Scanning = DECON_EN_F or RUN_STATUS (4.9 decon_reg_stop leaves DECON_EN
+with both clear); a domain in transition counts as scanning. Model:
+`e9810_display_arbiter_ok()` / `e9810_display_late_ok()` (header, host-tested).
+- arbiter: deep only if nothing scans out, **or** in the display retention trial (below) with a
+  *bound* DPU driver that has the stop opt-in and no fault. An unbound/deferred DPU with scanout
+  running is a veto, trial or not.
+- `.prepare` and syscore: the hardware must read "not scanning" (refusal `decon-not-stopped`).
+- `.end`: a DPU fault (stop or restart failed, state lost) latches the sleep fault and logs
+  `deep cycle: the display was NOT restored`.
+
+**R1-S3 choice: veto, plus a retention trial; the full off/on path is the next stage (6.3.1).** A
+daily DT has no `samsung,deep-display-retention-trial`, so a running display always means s2idle
+until the off/on path exists: deep is never allowed with the display not provably off and
+restorable. Only the trial DTBs (`exynos9810-crownlte-romram-v23a-sleep1[-rtc]`, test T2) set the
+property, to learn whether BLK_DPU keeps its state in SYS_SLEEP, with the stop/restart below.
+
+**Retention trial (DPU, `samsung,stop-on-deep-suspend` on `decon_f`, deep only):**
+- suspend: hw_lock held until resume, TE trigger masked, frames drained, 4.9 `decon_reg_stop`
+  (DECON_EN_F off + global shadow update, RUN_STATUS 0 within 1/fps + 20 % + 5 ms, instant off on a
+  timeout). Then up to 41 registers are recorded (`dpu_deep_snapshot()`): 16 DECON-F global/data
+  path/DSIM connection/TE registers, the fb0 window block (12 words), the fb0 IDMA channel's
+  IN_CON and IN_BASE_ADDR_Y, 7 DSIM0 configuration registers, the SysMMU enables (the IOMMU driver
+  saves/restores the SysMMUs around system sleep: device links order it after the DPU stop and
+  before the restart). A failed stop is undone at once and latches a fault.
+- resume: only if every recorded register reads back unchanged, 4.9 `decon_reg_start` (saved
+  DECON_EN/EN_F, global update, RUN_STATUS 1 within 20 ms), trigger restored, FRAME_COUNT must
+  advance within 200 ms. Otherwise nothing is written, a fault is latched (deep off for the boot)
+  and **resume returns -EIO** (the PM core reports the failure; no silent success): the panel keeps
+  its last picture until a reboot.
 - `exynos9810_dpu_deep_capable()` / `exynos9810_dpu_deep_state()` for the sleep driver.
+
+#### 6.3.1 Next stage: the 4.9 display off/on path (design, not in sleep-1)
+Needed for a daily deep sleep with a working screen. 4.9 (`dpu_9810/decon_core.c`, `dsim_drv.c`,
+the S6E3HA8 panel driver) around every system sleep, triggered by the screen-off blank:
+1. off: panel `DISPLAY_OFF` (0x28), wait one frame, `SLEEP_IN` (0x10), wait 120 ms (panel
+   datasheet/4.9 timing); DECON `decon_reg_stop` + `decon_reg_reset`; DSIM: LP-11, clock lane off,
+   DSIM SW reset, D-PHY off (PMU MIPI PHY control); DPP channels stopped; SysMMU suspended; panel
+   rails off (ELVDD/VCI via the panel PMIC/GPIO as 4.9's `panel_power_off`); pm_runtime put ->
+   genpd turns BLK_DPU off.
+2. on (unblank, after resume): BLK_DPU on, clocks, SysMMU resume (page table), D-PHY on + DSIM
+   init (clock/lane timing, the 4.9 `dsim_reg_init` table for this panel), panel rails on + reset
+   GPIO sequence, panel init sequence (SLEEP_OUT, 120 ms, the crown_a3_s0 init table, DSC/PPS,
+   brightness from panel_bright), `DISPLAY_ON`, DECON init from the saved configuration (DSC,
+   outfifo, splitter, data path, TE trigger, window/DPP of the last commit), first frame.
+3. Port plan: reuse int7's adopt-mode knowledge (panel_ro/panel_recovery already send DCS sleep
+   in/out and the key sequences; panel_bright owns brightness; dsim_cmd has the command path), add
+   the DSIM/DECON init from 4.9 register by register, hook fb blank (FB_BLANK_POWERDOWN/UNBLANK
+   from the HWC), and make the sleep gate's "display off" condition the DPU domain reading off.
+   Owner-gated trial of its own (panel power sequencing is a hardware risk).
 
 ### 6.4 UFS: `drivers/ufs/host/ufs-exynos9810.c`, `drivers/ufs/core/ufshcd.c`
 `crownlte,deep-sleep-link-off` on the UFS node:
+- **Every** opted-in system sleep (s2idle and deep, Sol R1-S1) uses `spm_lvl` = UFS_PM_LVL_5
+  (device POWERDOWN, link OFF), 4.9's level (`ufshcd_parse_pm_lvl_policy()` default; 4.9 had no
+  runtime PM: `CONFIG_PM_RUNTIME` unset, so its rpm level 2 never applied). Resume does the full
+  reset/init (`ufshcd_reset_and_restore()` -> device reset with the VCC cycle -> link startup), as
+  4.9's link-off resume. The previous `spm_lvl` comes back at `.complete` (or a failed `.prepare`).
+- The vendor suspend callback asserts the device reset and isolates the PHY (4.9
+  `__exynos_ufs_suspend()`) **only when the link is off** (`ufs-exynos9810.c:1026`): a link kept
+  in HIBERN8 or active (runtime PM, any other level) keeps the device out of reset and the PHY on.
 - `.prepare` of every system sleep sets `hba->crownlte_sys_pm`; the read-only guard then passes
-  exactly `START STOP UNIT` with power condition SLEEP (0x20) or POWERDOWN (0x30), IMMED/LOEJ/START
-  0, no data, while a PM op is in progress. No data is written; resume sends ACTIVE (0x10), always
-  allowed. Runtime PM is unchanged (the flag is only set between `.prepare` and `.complete`).
-- deep: `spm_lvl` = UFS_PM_LVL_5 (device POWERDOWN, link OFF, 4.9's level) because FSYS0 loses power
-  in SYS_SLEEP; resume does the full link startup. s2idle keeps the 6.12 default (SLEEP + hibern8).
-  The previous `spm_lvl` comes back at `.complete`.
+  exactly `START STOP UNIT` POWERDOWN (0x30), IMMED/LOEJ/START 0, no data, while a PM op is in
+  progress (`ufshcd.c:3054`; SLEEP 0x20 is no longer needed and stays refused). No data is written;
+  resume sends ACTIVE (0x10), always allowed. Runtime PM is unchanged.
 - Without the property: int10 behaviour, i.e. every system suspend still fails with UFS bound
   (gap G4; the int10 daily DTB inherits it).
 
@@ -281,8 +328,22 @@ sealing, then seals the transport policy (`acpm_mfd.c`, once per boot) with exac
 | RTC 0x02 | UPDATE | probe base \| RUDR (0x01) or \| AUDR (0x10); base = value read at probe without RUDR/WUDR/FREEZE/AUDR, so WAKE (bit 3) and every static bit keep their value. WUDR and FREEZE refused | before each time/alarm read (RUDR) and after each alarm write (AUDR) | strobes are self-clearing commit/latch bits; the static part is written back unchanged |
 | RTC 0x0c-0x12 | A0SEC..A0YEAR (alarm 0) | the alarm time (binary, 24 h, one-hot weekday as 4.9) with bit 7 (enable) set on all seven or none | rtc set_alarm / alarm_irq_enable (alarmtimer, Android alarms) | alarm 0 is overwritten by every later set_alarm; 4.9 owns and rewrites it the same way; disabling clears the enables. Alarm 0 is not the power-on alarm (that is alarm 1 + WAKE, never written) |
 | PMIC 0x07, 0x09-0x0d | INT1M, INT3M..INT7M | 0xff | probe; shutdown | interrupt masks only gate the PMIC IRQ output; 4.9 writes all of them at every boot (`s2mps18_irq_init()`), a PMIC power cycle resets them |
-| PMIC 0x08 | INT2M | 0xff, then 0xfb (only RTCA0 unmasked) | probe; 0xff on failure and at shutdown | same |
-| TOP 0x02 | INTSRC_MASK | 0xff, then 0xfe (PMIC source unmasked = the 4.9 value) | probe; 0xff on failure and at shutdown | same |
+| PMIC 0x08 | INT2M | 0xff, then 0xfb (only RTCA0 unmasked) | probe; 0xff on failure, at shutdown and before the IRQ is released (failed probe/unbind) | same |
+| TOP 0x02 | INTSRC_MASK | 0xff, then 0xfe (PMIC source unmasked = the 4.9 value) | probe; 0xff on failure, at shutdown and before the IRQ is released | same |
+
+r1 (Sol R1-S4/S6/S7):
+- A managed cleanup installed right after a successful IRQ setup (`s2mps18-acpm.c:462`) runs before
+  devres frees the IRQ: IRQ disabled, every source masked (0xff values above), so a later probe
+  failure (e.g. the MFD cell) or an unbind never leaves PMIC sources unmasked.
+- Wake: if `enable_irq_wake()` fails while wake is requested (`device_may_wakeup`), the PMIC
+  suspend returns the error (the suspend is refused) and `wake_lost` is latched until a later arm
+  succeeds; while it is set (or the IRQ is not armed/disabled after failures),
+  `s2mps18_acpm_rtc_alarm_ok()` is false and the RTC cell refuses *enabled* alarms with -EIO
+  (`rtc-s2mps18-acpm.c:181`), so no caller holds an "accepted" alarm that cannot wake the phone
+  (the alarmtimer then keeps the system awake and fires it from its hrtimer). `irq_stats` shows
+  `wake_lost`.
+- Unhooking the RTC alarm callback waits for a running IRQ thread (`synchronize_irq()`,
+  `s2mps18-acpm.c:323`) before the RTC data can be freed.
 
 - Every mask write is read back (mismatch: everything masked again, no wake alarms); every alarm
   write is read back through an RUDR latch (mismatch: -EIO and the alarm enables are cleared).
@@ -355,13 +416,17 @@ wakelock is held.
 ### 11.1 T1: s2idle with power key wake (no owner gate)
 1. Boot sleep1 as int10 (READY/PROBE/START). Expect: `gpio-keys` input device (4 keys),
    `exynos9810 EINT wake: armed`, `sleep: ... armed: deep = SYS_SLEEP ... default mem_sleep
-   s2idle`, `deep system sleep stops DECON-F`, UFS `system sleep: SSU SLEEP/POWERDOWN allowed`,
+   s2idle`, `display: deep only while nothing scans out, or ... DISPLAY RETENTION TRIAL`, `deep
+   system sleep stops DECON-F`, UFS `system sleep: spm_lvl 5 (device POWERDOWN, link OFF ...)`,
    `deep system sleep keeps it armed (timeout 60 s); s2idle stops it`, TMU `system PM:
-   AP_SUSPEND/AP_RESUME`. `cat /sys/power/mem_sleep` = `[s2idle] deep`.
+   AP_SUSPEND/AP_RESUME`. `cat /sys/power/mem_sleep` = `[s2idle] deep`;
+   `.../exynos9810-sleep/status` line `display domain_on 1 scanning 1 ... retention_trial 1`.
 2. `getevent -l`: press power, vol up/down, Bixby: one press/release each.
 3. `adb shell 'nohup sh -c "sleep 15; echo mem > /sys/power/state" >/dev/null 2>&1 &'`, keep the
-   cable in (s2idle anyway). PASS: `PM: suspend entry (s2idle)`, UFS SSU SLEEP accepted (no
-   `diagnostic rejects SCSI opcode 1b`), resume on a power press within 1 s,
+   cable in (s2idle anyway). PASS: `PM: suspend entry (s2idle)`, UFS SSU POWERDOWN accepted (no
+   `diagnostic rejects SCSI opcode 1b`), at resume the UFS full reset/init (`vcc off/on`,
+   `device reset done`, link startup) and then normal reads (no `hibern8 exit failed`, no
+   error-handler reset), resume on a power press within 1 s,
    `last_resume_reason` names the gpio-keys IRQ, KEY_POWER seen by Android, `suspend exit`.
 4. Again with Lineage's own suspend (screen off, wait 60 s): `cat /sys/kernel/debug/suspend_stats`.
 
@@ -382,6 +447,10 @@ wakelock is held.
    by the real elapsed time within ±2 s; the `deep cycle: ... N ms` value is the CNTPCT delta
    (~0 ms if the counter stopped, as expected).
 4. Then a second sleep with the cable in: `deep request: s2idle instead, vetoes usb-host`.
+5. If the DPU resume reports lost registers or no restart (F6/F7, resume -EIO): deep stays off for
+   the boot (`fault latched: decon-stop-restart`), the display needs a reboot. That outcome means
+   6.3.1 (the display off/on path) is required before any daily deep sleep; a pass means the
+   retention trial may become the interim daily path only by a separate owner decision.
 
 ### 11.3 T3: deep sleep woken by the PMIC RTC alarm (OWNER GATE S-RTC + owner present)
 1. sleep1-rtc pack. Expect at probe: `PMIC IRQ masks at probe: INTSRC_MASK .. INT1M..INT7M ..`
@@ -448,11 +517,14 @@ Packs (`/mnt/ssd/sleep/pack-sleep1.sh`, pattern of int10-r4; shim bbea959, ramdi
 Each PC folder has recovery.img, manifest.json, SHA256SUMS and PROVENANCE.txt.
 
 ## 14. Risks
-- R1 (high, T2): BLK_DPU state through SYS_SLEEP unknown (F6). Contained: checked, fault latched,
-  system keeps running; but the display stays dead until reboot in that boot.
+- R1 (high, T2 only): BLK_DPU state through SYS_SLEEP unknown (F6). Only the retention-trial DTBs
+  can hit it: checked (41 registers), fault latched, resume -EIO, system keeps running; the display
+  stays dead until reboot in that boot. A daily DT vetoes deep while the display is on (r1).
 - R2: the firmware may still hang on the way down with something not 4.9-like (r4/r7 were dark for
   other reasons, so this is untested): kept-armed watchdog + ring + O1.
-- R3: UFS resume from link off (6.12 path) untested on this host; s2idle uses hibern8.
+- R3: UFS resume from link off (6.12 `ufshcd_reset_and_restore()` with the VCC cycle) is untested on
+  this host and now runs at **every** opted-in system resume, s2idle too (r1, as 4.9): T1 checks it
+  first, without any deep sleep.
 - R4: the arbiter's USB rule is conservative (VBUS with charger type 0 = host): some chargers may keep
   the phone on s2idle; never the other way.
 - R5: `required-eint-wake-bits` refuses deep if userspace disables wakeup on the power key
@@ -466,3 +538,21 @@ Each PC folder has recovery.img, manifest.json, SHA256SUMS and PROVENANCE.txt.
   `deep cycle: ... N ms` line (CNTPCT delta: ~0 ms = the counter stopped).
 - R8: The core hook is a kernel/power change (two small functions); `pm_suspend()` callers other
   than sysfs/autosleep get the same arbitration.
+- R10 (r1): with the S-RTC DTB, a PMIC wake that cannot be armed refuses every suspend and every
+  enabled alarm (correct but costs battery); `irq_stats` `wake_lost 1` shows it.
+
+## 15. Sol R1 (CHANGES) and r1
+
+| # | Finding | r1 change |
+|---|---|---|
+| R1-S1 should | s2idle SLEEP/HIBERN8 met the vendor suspend (device reset + PHY isolation) with no reset release before the HIBERN8 exit | every opted-in system sleep uses spm_lvl 5 = 4.9 (POWERDOWN, link off, full init at resume) (`ufs-exynos9810.c:1264`); the vendor suspend resets/isolates only with the link off (`:1026`); the guard passes only SSU POWERDOWN (`ufshcd.c:3054`). 6.4 |
+| R1-S2 should | an unbound DPU counted as safe, arbiter and late check | the sleep driver reads PMU DPU_STATUS and DECON-F GLOBAL_CONTROL itself (`exynos9810-sleep.c:493`, new `decon` reg + `samsung,dpu-pmu-status`, required); arbiter (`:539`), `.prepare` (`:666`) and syscore (`:823`) need the hardware to prove "not scanning"; a scanning display passes the arbiter only in the trial with a bound capable driver. Model `e9810_display_*()` (header `:122-146`) + host tests |
+| R1-S3 should | lost display state = dead display, resume reports success, coverage too small | **choice: veto** (a daily DT never sleeps deep with the display on) + the retention trial only in the trial DTBs (`samsung,deep-display-retention-trial`); coverage 41 registers (DECON 16, fb0 window 12, IDMA 2, DSIM 7, SysMMU enables) (`decon_drv.c:3741`, compare `:3767`); resume returns -EIO on loss/no restart (`:3892`, `:3919`); `.end` latches the fault and logs `the display was NOT restored` (`exynos9810-sleep.c:1000`). The 4.9 off/on path is designed in 6.3.1 as the next stage |
+| R1-S4 nit | `enable_irq_wake()` failure swallowed | propagated (suspend refused), `wake_lost` latched until an arm works (`s2mps18-acpm.c:498`), `alarm_ok` false, the RTC refuses enabled alarms (`rtc-s2mps18-acpm.c:181`, `:198`, `:222`), `irq_stats` shows it. 7 |
+| R1-S5 nit | MUIC global without lifetime protection | `s9p_muic_global_lock` around the lookup and the whole read; remove clears the pointer under it before cancelling the work (`exynos9810-max77705-muic.c:192`) |
+| R1-S6 nit | unhooking did not drain a running callback | `s2mps18_acpm_set_alarm_handler(NULL)` synchronizes the IRQ after clearing (`s2mps18-acpm.c:323`); the RTC unhook (devres, before the RTC data goes) uses it |
+| R1-S7 nit | failed probe after IRQ setup left sources unmasked | managed teardown installed after the IRQ request, so it runs before devres frees the IRQ: disable, mask everything (`s2mps18-acpm.c:398`, `:462`) |
+
+Host test: 102 checks, 0 failures (47 new: the display gate over every domain/GLOBAL_CONTROL/driver
+state/trial combination, late checks, the veto wiring); mutations caught: arbiter accepting an
+unbound driver (2 failures), late check trusting anything (2), scanning without EN_F (3).
