@@ -21,6 +21,8 @@ Commits:
 477f3a0df arm64: dts: crownlte integration-10 trial: one audio suspend/resume cycle at 130 s
 30ffe9023 Documentation: crownlte integration-10 r1 (Sol R1: system suspend with the A5 service)
 fd866d049 crownlte audio: int10 r2: opens wait for the ABOX; the PM trial waits for the client   (Sol R2, section 12.10)
+8c784171b Documentation: crownlte integration-10 r2 (Sol R2: opens wait for the ABOX, trial waits for the client)
+d13f28959 crownlte audio: int10 r3: the PM trial never holds the freezer   (Sol R3, section 12.11)
 (this doc update)
 ```
 
@@ -33,6 +35,10 @@ CPU (R1-S4). Build only, no phone.
 12.10: PCM opens and UAIF startups wait (bounded, interruptible) for the ABOX to be usable
 instead of failing during a resume or before the first service start (R2-S1), and the PM
 trial passes only once the client synced and replayed (R2-S2).
+
+**int10 r3** (Sol R3 on 8c784171b: R1-S1, R2-S1, R2-S2 resolved; one trial-only nit) is section
+12.11: the PM trial runs as short re-armed steps instead of polling inside one item of the
+freezable workqueue, and a real suspend in between invalidates it.
 
 ## 1. Conflicts and resolutions (7f58f8fe5)
 
@@ -398,6 +404,8 @@ audio-a5.md 9 and audio-a5b.md, int9's and int8's tables apply. New:
 | `audio selftest A3: FAIL ... attempt=<n> fails: <x> (retry in <ms> ms)` / `(permanent: no retry)` | r1 S2: a recoverable A3 failure retried with a backoff / a permanent one |
 | `audio A5: open: ABOX not usable within 40000 ms (service running|not running, start <err>): -ETIMEDOUT` | r2: an open waited its full bound (resume boot or the sync/replay did not finish) |
 | `audio selftest PM: FAIL ... fails: client not usable: register sync / replay failing|still pending` / `client failed or audio quarantined after the resume` | r2: the trial's client readiness check |
+| `audio selftest PM: INVALID trial invalidated: real suspend intervened (...)` | r3: a real system suspend ran the ABOX .suspend during the trial; no verdict (rerun with the screen on / a wakelock) |
+| `audio selftest PM: FAIL ... fails: resume boot not finished within its bound` | r3: the trial's resume-boot wait (35 s) expired |
 | `audio A5: card waits for the A3 PASS (<n> ms so far, polled every 10000 ms)` | r1 S2: A3 still retrying after 600 s; the card keeps waiting |
 
 ## 11. Risks
@@ -638,3 +646,58 @@ the ABOX is coming back (only dead or its bound), and an open past the wait neve
 IPC unless dead; I7 the trial passes only with the client ready. Result: PASS, 23178 states,
 222 final states; mutations `no-wait` (I6) and `trial-no-ready` (I7) are caught, as are the
 four r1 mutations.
+
+### 12.11 int10 r3 (Sol R3): the PM trial never holds the freezer
+
+Line numbers at d13f28959. **R3-S1 [nit]:** the r2 trial polled the client with `msleep()`
+inside one item of `system_freezable_wq` for up to 40 s. The freezer waits for in-flight items
+of freezable workqueues and gives up after 20 s, so a system suspend starting while the replay
+retried could be aborted.
+
+Now `a2_pm_test_fn()` (`exynos9810-abox-a2.c:3403`) is a state machine (`A2_PMT_*`, `:406`;
+state in `struct abox_a2`, `:860`) whose invocations are all short and re-armed
+(`a2_pm_test_rearm()`, `:3356`) with persistent deadlines:
+
+| Phase | One invocation | Re-armed | Deadline |
+|---|---|---|---|
+| WAIT_RUNNING | service state read | 1 s | 120 s past the trial time (as before) |
+| the cycle (`a2_pm_test_cycle()`, `:3362`) | prepare check, suspend, suspend_noirq, the 10 ms A2c off time (the only sleep), resume_noirq, resume (queues the resume boot) | - | the steps' own bounds (5 s each); normally well under 1 s |
+| WAIT_BOOT (`:3432`) | resume boot pending/busy? then the service checks | 100 ms | `A2_PM_TEST_BOOT_MS` 35 s (`:405`; the boot's own bound is 30 s) |
+| WAIT_READY (`:3465`) | `ready()` of the client | 100 ms | 40 s |
+
+Between invocations the item is a timer only; a timer that expires while the workqueue is frozen
+queues the item as inactive, which the freezer does not wait for. A real system suspend in
+between is seen by a counter that only the PM core's `.suspend` entry bumps
+(`a2_pm_sys_suspend()`, `:3589`; the trial calls the inner functions): the next invocation ends
+the trial with `INVALID trial invalidated: real suspend intervened (...)` and no verdict
+(`a2_pm_test_invalidated()`, `:3343`). A suspend that the ABOX refused at `.prepare` (e.g. the
+resume boot still busy) or never reached changes nothing and does not invalidate it. Reports:
+`a2_pm_test_report()` (`:3324`), unchanged PASS/FAIL line.
+
+**Audit of the other freezable items of the audio stack** (no change needed; none sleeps long
+in one item):
+
+| Item | Longest time in one invocation |
+|---|---|
+| A2 resume boot (`resume_work`) | the sum of its bounded waits, ~5.5 s: CPU on poll 0.1 s, "ready to sing" 5 s, ABOX_RESUME IPC 10 ms, the A2c cycle's CAL waits and 10 ms off time, firmware copy (memory); on a failure path the stop adds 0.2 s. A stall beyond that is what its 30 s bound turns into the A2 final stop; if a suspend's freezer gave up first, that suspend is only retried later |
+| A3 check (`a3_work_fn`, retries re-armed) | codec runtime resume + SPI reads + the 2 s suspend wait |
+| star-a5 registration (`reg_work`, waits re-armed) | one card registration (codec resume, cap check, extcon attach) |
+| star-a5 self-test (`test_work`) | no sleep (reads) |
+| star-a5 resume check (`pm_work`) | one state read, re-armed every 500 ms; on FAILED `a5_fail_closed()` (bounded ACPM off) |
+| abox-a5 `start_work`, `comp_work`, `dead_work` | `system_wq`, not freezable; the start backoff is a re-armed delayed work, no sleep |
+
+**r3 build and tests** (tree d13f28959): incremental Image 0 warnings, a further `make Image`
+compiles nothing; W=1 (forced) 0 warnings / 0 errors on `exynos-iommu.c`,
+`exynos9810-abox-a2.c`, `exynos9810-audio-a3.c`, `exynos9810-audio-a4a.c`, `abox-a5.c`,
+`star-a5.c`; guard rc 0; shub-tlf 84 PASS, e9810-eint 102/0, shub-s3-model PASS, loglimit PASS,
+rail-outcome 864/0; `audio-pm-model.py` PASS (23178 states, 222 final states) with its six
+mutations caught; A5b r2 15497/0, r3 34267/0.
+
+**r3 artifacts** (`/mnt/ssd/int10/ko-r3`): Image
+a48c5000ba27f2b74781f58bd7b0356e987b3532f84afb657e69512fce2432fe; trial DTB 89981283, daily DTB
+134f46d4, config c81676b4 unchanged. `rom-ram/pack-romram-int10-r3/recovery.img` (68149248
+bytes, 0600; loader 42369cfe) 509bb82934ef5db79bb8756210586ae2aadb035efa2eefbd853854638342bec0,
+`manifest.json` (0600) 56872839f5009f336d97aa1cbdc5f2a3e7c3a6dacea71fdb99bbdf9ef811ca1f;
+`/mnt/ssd/int10/pack-int10-r3.sh`. Copied to
+`C:\Users\Patrick\tools\trial-romram-20261104\int10-r3\` with PROVENANCE.txt (sha256
+verified); `...\int10-r2\recovery.img` deleted after that.
