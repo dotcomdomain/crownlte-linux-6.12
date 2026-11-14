@@ -401,6 +401,9 @@ static const char *a2_wdt_live(u32 margin_ms)
 /* int10 r2 (Sol R2-S2): for the client to be usable after the resume boot */
 #define A2_PM_TEST_READY_MS	40000
 #define A2_PM_TEST_READY_POLL_MS 100
+/* int10 r3: for the resume boot (its own bound is 30 s) */
+#define A2_PM_TEST_BOOT_MS	(A2_BOUND_RESUME_MS + 5000)
+enum { A2_PMT_WAIT_RUNNING, A2_PMT_WAIT_BOOT, A2_PMT_WAIT_READY, A2_PMT_DONE };
 
 
 static const char a2_bound_why[] = "audio A2: bounded pd-aud access timed out";
@@ -849,6 +852,17 @@ struct abox_a2 {
 	u32 pm_test_ms;		/* samsung,abox-a2-pm-test-ms (trial DTB), 0 = none */
 	struct delayed_work pm_test_work;
 	char pm_test_result[288];
+	/*
+	 * int10 r3 (Sol R3-S1): the trial is a sequence of short invocations
+	 * of pm_test_work (re-armed, never a long sleep inside one item of
+	 * the freezable workqueue). Only pm_test_work touches these.
+	 */
+	int pm_test_phase;		/* A2_PMT_* */
+	ktime_t pm_test_t0, pm_test_t1;	/* cycle start, start of the current wait */
+	unsigned int pm_test_fails0, pm_test_dirty0, pm_test_sys0;
+	int pm_test_ipcf0, pm_test_client;
+	bool pm_test_off;
+	unsigned int pm_sys_suspends;	/* .suspend calls by the PM core (real system suspends) */
 	ktime_t pm_t0;		/* start of the current cycle */
 	spinlock_t pm_lock;	/* the counters below, read by sysfs */
 	struct {
@@ -3287,115 +3301,197 @@ static void a2_resume_work_fn(struct work_struct *w)
  * one suspend/resume cycle of the audio stack through the same callbacks,
  * outside a system suspend, once the service runs: prepare, suspend,
  * suspend_noirq (pd-aud off), the A2c off time, resume_noirq (pd-aud on),
- * resume, then the resume boot is waited for, and (int10 r2, Sol R2-S2) the
- * client's readiness (register sync and replay done) for up to
- * A2_PM_TEST_READY_MS: PASS only with PCM usable again. On the freezable
- * workqueue, so it never overlaps a real system suspend. Result: "audio
- * selftest PM:" and the audio_pm attribute.
+ * resume; then the resume boot, and (int10 r2, Sol R2-S2) the client's
+ * readiness (register sync and replay done) for up to A2_PM_TEST_READY_MS:
+ * PASS only with PCM usable again. Result: "audio selftest PM:" and the
+ * audio_pm attribute.
+ *
+ * int10 r3 (Sol R3-S1): pm_test_work is on the freezable workqueue, whose
+ * in-flight items the freezer waits for (20 s, then the suspend aborts).
+ * So the trial is a sequence of short invocations, re-armed every
+ * A2_PMT_*_POLL_MS with a persistent deadline, never a sleep longer than
+ * the A2c off time inside one item: WAIT_RUNNING (the service before the
+ * cycle), the cycle itself (one invocation: the same bounded steps as a
+ * system suspend, normally well under a second), WAIT_BOOT (the resume
+ * boot, A2_PM_TEST_BOOT_MS), WAIT_READY (the client, A2_PM_TEST_READY_MS).
+ * Between two invocations the item is only a timer, which does not hold
+ * the freezer. A real system suspend in between (pm_sys_suspends moved:
+ * the PM core ran the ABOX .suspend) changes the state the trial measures:
+ * the trial ends as "INVALID ... real suspend intervened", neither PASS
+ * nor FAIL. A real suspend that the ABOX refused or never reached changes
+ * nothing and does not invalidate it.
  */
-static void a2_pm_test_fn(struct work_struct *w)
+static void a2_pm_test_report(struct abox_a2 *a, const char *fail, const char *why)
 {
-	struct abox_a2 *a = container_of(to_delayed_work(w), struct abox_a2, pm_test_work);
-	const char *why = NULL, *fail = NULL;
-	unsigned int fails0 = a->pm.resume_failed, dirty0 = a->pm.stop_dirty, ipcf0;
-	struct abox_svc_client *c;
-	enum abox_svc_state st;
-	s64 ready_ms = -1;
-	int ret, client = 0;
-	bool off;
-	ktime_t t0;
-
-	st = exynos9810_abox_svc_state(a->dev, &why);
-	if (st == ABOX_SVC_PENDING &&
-	    ktime_to_ms(ktime_get_boottime()) < (s64)a->pm_test_ms + A2_PM_TEST_WAIT_MS) {
-		queue_delayed_work(system_freezable_wq, &a->pm_test_work,
-				   msecs_to_jiffies(A2_PM_TEST_POLL_MS));
-		return;
-	}
-	if (st != ABOX_SVC_RUNNING) {
-		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
-			 "FAIL service not running before the cycle (state %d: %s)", st, why);
+	snprintf(a->pm_test_result, sizeof(a->pm_test_result),
+		 "%s cycle_ms=%lld state=%s client_ready_ms=%lld client=%d pd_off=%s stop=%s ipc_fail_delta=%d suspends=%u resumed=%u%s%s",
+		 fail ? "FAIL" : "PASS", ktime_ms_delta(ktime_get(), a->pm_test_t0), why,
+		 a->pm_test_phase == A2_PMT_WAIT_READY ?
+		 ktime_ms_delta(ktime_get(), a->pm_test_t1) : -1LL,
+		 a->pm_test_client, a->pm_test_off ? "confirmed" : "NOT-confirmed",
+		 a->pm.stop_dirty != a->pm_test_dirty0 ? "dirty" : "clean",
+		 atomic_read(&a->svc_ipc_fail) - a->pm_test_ipcf0, a->pm.suspends, a->pm.resumed,
+		 fail ? " fails: " : "", fail ? fail : "");
+	a->pm_test_phase = A2_PMT_DONE;
+	if (fail)
 		pr_err("audio selftest PM: %s\n", a->pm_test_result);
-		return;
-	}
-	ipcf0 = atomic_read(&a->svc_ipc_fail);
-	t0 = ktime_get();
+	else
+		pr_info("audio selftest PM: %s\n", a->pm_test_result);
+}
+
+/* true (and the trial ended) if a real system suspend ran the ABOX .suspend */
+static bool a2_pm_test_invalidated(struct abox_a2 *a)
+{
+	if (READ_ONCE(a->pm_sys_suspends) == a->pm_test_sys0)
+		return false;
+	snprintf(a->pm_test_result, sizeof(a->pm_test_result),
+		 "INVALID trial invalidated: real suspend intervened (%u system suspend(s) during the cycle, phase %d after %lld ms): no verdict",
+		 READ_ONCE(a->pm_sys_suspends) - a->pm_test_sys0, a->pm_test_phase,
+		 ktime_ms_delta(ktime_get(), a->pm_test_t0));
+	a->pm_test_phase = A2_PMT_DONE;
+	pr_warn("audio selftest PM: %s\n", a->pm_test_result);
+	return true;
+}
+
+static void a2_pm_test_rearm(struct abox_a2 *a, unsigned int ms)
+{
+	queue_delayed_work(system_freezable_wq, &a->pm_test_work, msecs_to_jiffies(ms));
+}
+
+/* the cycle itself, one invocation: 0 = resumed, the resume boot queued */
+static int a2_pm_test_cycle(struct abox_a2 *a)
+{
+	int ret;
+
+	a->pm_test_fails0 = a->pm.resume_failed;
+	a->pm_test_dirty0 = a->pm.stop_dirty;
+	a->pm_test_ipcf0 = atomic_read(&a->svc_ipc_fail);
+	a->pm_test_sys0 = READ_ONCE(a->pm_sys_suspends);
+	a->pm_test_client = 0;
+	a->pm_test_t0 = ktime_get();
 	pr_info("audio selftest PM: one audio suspend/resume cycle (service running, %u cycles so far)\n",
 		a->pm.suspends);
-	ret = a2_pm_prepare(a->dev);
+	ret = a2_pm_check(a, true);
 	if (ret) {
 		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
 			 "SKIP suspend refused at prepare (%d): %s", ret, a->pm_last);
+		a->pm_test_phase = A2_PMT_DONE;
 		pr_warn("audio selftest PM: %s\n", a->pm_test_result);
-		return;
+		return ret;
 	}
 	ret = a2_pm_suspend(a->dev);
 	if (ret) {
 		snprintf(a->pm_test_result, sizeof(a->pm_test_result),
 			 "FAIL suspend (%d): %s", ret, a->pm_last);
+		a->pm_test_phase = A2_PMT_DONE;
 		pr_err("audio selftest PM: %s\n", a->pm_test_result);
-		return;
+		return ret;
 	}
 	a2_pm_suspend_noirq(a->dev);
-	off = a->pd_down;
+	a->pm_test_off = a->pd_down;
 	pr_info("audio selftest PM: suspended: DSP %s, pd-aud %s, pd-aud power %s\n",
 		READ_ONCE(a->dsp_running) ? "RUNNING" : "off",
-		off ? "off (confirmed)" : "on", READ_ONCE(a->pd_lost) ? "LOST" : "proven");
-	if (off)
-		msleep(A2_PD_AUD_OFF_MS);
+		a->pm_test_off ? "off (confirmed)" : "on",
+		READ_ONCE(a->pd_lost) ? "LOST" : "proven");
+	if (a->pm_test_off)
+		msleep(A2_PD_AUD_OFF_MS);	/* the A2c off time: 10 ms */
 	a2_pm_resume_noirq(a->dev);
-	a2_pm_resume(a->dev);
-	flush_work(&a->resume_work);
-	st = exynos9810_abox_svc_state(a->dev, &why);
-	if (st != ABOX_SVC_RUNNING)
-		fail = "service not running after the resume boot";
-	else if (a->pm.resume_failed != fails0)
-		fail = "resume failure counted";
-	else if (READ_ONCE(a->pd_lost) || READ_ONCE(a->mmu_hold))
-		fail = "pd-aud lost or SysMMU hold";
-	else if (!off)
-		fail = "pd-aud off not confirmed";
-	/*
-	 * int10 r2 (Sol R2-S2): RUNNING is only the DSP; PCM is usable once
-	 * the client synced and replayed after started() (its own work, which
-	 * may be pending or backing off). Wait for that, bounded.
-	 */
-	if (!fail) {
-		ktime_t t1 = ktime_get();
+	a2_pm_resume(a->dev);		/* queues the resume boot (freezable) */
+	return 0;
+}
 
+static void a2_pm_test_fn(struct work_struct *w)
+{
+	struct abox_a2 *a = container_of(to_delayed_work(w), struct abox_a2, pm_test_work);
+	struct abox_svc_client *c;
+	const char *why = NULL, *fail = NULL;
+	enum abox_svc_state st;
+
+	switch (a->pm_test_phase) {
+	case A2_PMT_WAIT_RUNNING:
+		st = exynos9810_abox_svc_state(a->dev, &why);
+		if (st == ABOX_SVC_PENDING &&
+		    ktime_to_ms(ktime_get_boottime()) < (s64)a->pm_test_ms + A2_PM_TEST_WAIT_MS) {
+			a2_pm_test_rearm(a, A2_PM_TEST_POLL_MS);
+			return;
+		}
+		if (st != ABOX_SVC_RUNNING) {
+			snprintf(a->pm_test_result, sizeof(a->pm_test_result),
+				 "FAIL service not running before the cycle (state %d: %s)", st, why);
+			a->pm_test_phase = A2_PMT_DONE;
+			pr_err("audio selftest PM: %s\n", a->pm_test_result);
+			return;
+		}
+		if (a2_pm_test_cycle(a))
+			return;
+		a->pm_test_phase = A2_PMT_WAIT_BOOT;
+		a->pm_test_t1 = ktime_get();
+		a2_pm_test_rearm(a, A2_PM_TEST_READY_POLL_MS);
+		return;
+
+	case A2_PMT_WAIT_BOOT:
+		if (a2_pm_test_invalidated(a))
+			return;
+		if (work_pending(&a->resume_work) || work_busy(&a->resume_work)) {
+			if (ktime_ms_delta(ktime_get(), a->pm_test_t1) < A2_PM_TEST_BOOT_MS) {
+				a2_pm_test_rearm(a, A2_PM_TEST_READY_POLL_MS);
+				return;
+			}
+			a2_pm_test_report(a, "resume boot not finished within its bound", "pending");
+			return;
+		}
+		st = exynos9810_abox_svc_state(a->dev, &why);
+		if (st != ABOX_SVC_RUNNING)
+			fail = "service not running after the resume boot";
+		else if (a->pm.resume_failed != a->pm_test_fails0)
+			fail = "resume failure counted";
+		else if (READ_ONCE(a->pd_lost) || READ_ONCE(a->mmu_hold))
+			fail = "pd-aud lost or SysMMU hold";
+		else if (!a->pm_test_off)
+			fail = "pd-aud off not confirmed";
+		if (fail) {
+			a2_pm_test_report(a, fail, why);
+			return;
+		}
+		/*
+		 * int10 r2 (Sol R2-S2): RUNNING is only the DSP; PCM is usable
+		 * once the client synced and replayed after started() (its own
+		 * work, which may be pending or backing off). Wait for that.
+		 */
+		a->pm_test_phase = A2_PMT_WAIT_READY;
+		a->pm_test_t1 = ktime_get();
+		fallthrough;
+
+	case A2_PMT_WAIT_READY:
+		if (a2_pm_test_invalidated(a))
+			return;
+		st = exynos9810_abox_svc_state(a->dev, &why);
 		c = a2_pm_ready_client(a);
 		if (!c) {
-			fail = "no ASoC client (or no readiness callback) attached";
-		} else {
-			for (;;) {
-				client = c->ready(c);
-				ready_ms = ktime_ms_delta(ktime_get(), t1);
-				if (client == 1)
-					break;
-				if (client == -ESHUTDOWN) {
-					fail = "client failed or audio quarantined after the resume";
-					break;
-				}
-				if (ready_ms >= A2_PM_TEST_READY_MS) {
-					fail = client ? "client not usable: register sync / replay failing" :
-							"client not usable: register sync / replay still pending";
-					break;
-				}
-				msleep(A2_PM_TEST_READY_POLL_MS);
-			}
+			a2_pm_test_report(a, "no ASoC client (or no readiness callback) attached", why);
+			return;
 		}
+		a->pm_test_client = c->ready(c);
+		if (a->pm_test_client == 1) {
+			a2_pm_test_report(a, NULL, why);
+			return;
+		}
+		if (a->pm_test_client == -ESHUTDOWN) {
+			a2_pm_test_report(a, "client failed or audio quarantined after the resume", why);
+			return;
+		}
+		if (ktime_ms_delta(ktime_get(), a->pm_test_t1) >= A2_PM_TEST_READY_MS) {
+			a2_pm_test_report(a, a->pm_test_client ?
+					  "client not usable: register sync / replay failing" :
+					  "client not usable: register sync / replay still pending", why);
+			return;
+		}
+		a2_pm_test_rearm(a, A2_PM_TEST_READY_POLL_MS);
+		return;
+
+	default:
+		return;
 	}
-	snprintf(a->pm_test_result, sizeof(a->pm_test_result),
-		 "%s cycle_ms=%lld state=%s client_ready_ms=%lld client=%d pd_off=%s stop=%s ipc_fail_delta=%d suspends=%u resumed=%u%s%s",
-		 fail ? "FAIL" : "PASS", ktime_ms_delta(ktime_get(), t0), why, ready_ms, client,
-		 off ? "confirmed" : "NOT-confirmed",
-		 a->pm.stop_dirty != dirty0 ? "dirty" : "clean",
-		 atomic_read(&a->svc_ipc_fail) - (int)ipcf0, a->pm.suspends, a->pm.resumed,
-		 fail ? " fails: " : "", fail ? fail : "");
-	if (fail)
-		pr_err("audio selftest PM: %s\n", a->pm_test_result);
-	else
-		pr_info("audio selftest PM: %s\n", a->pm_test_result);
 }
 
 static ssize_t audio_pm_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -3489,9 +3585,18 @@ static void a2_abox_shutdown(struct platform_device *pdev)
 			 st);
 }
 
+/* int10 r3: the PM core's .suspend (a real system suspend), counted for the trial */
+static int a2_pm_sys_suspend(struct device *dev)
+{
+	struct abox_a2 *a = dev_get_drvdata(dev);
+
+	WRITE_ONCE(a->pm_sys_suspends, a->pm_sys_suspends + 1);
+	return a2_pm_suspend(dev);
+}
+
 static const struct dev_pm_ops a2_abox_pm = {
 	.prepare = a2_pm_prepare,
-	SYSTEM_SLEEP_PM_OPS(a2_pm_suspend, a2_pm_resume)
+	SYSTEM_SLEEP_PM_OPS(a2_pm_sys_suspend, a2_pm_resume)
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(a2_pm_suspend_noirq, a2_pm_resume_noirq)
 };
 
