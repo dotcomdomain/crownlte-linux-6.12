@@ -454,3 +454,38 @@ Eleven items, all fixed on top of `9c087e990`. Line numbers are at `aec16c54b`.
 Packer: `/mnt/ssd/sleep2/pack-sleep2-r1.sh`. Copy with `SHA256SUMS` and `PROVENANCE.txt`:
 `C:\Users\Patrick\tools\trial-romram-20261104\sleep2-r1\`. The sleep2 (r0) `recovery.img`
 was deleted after r1 verified.
+
+## 13. Sol R2 (on `a7b6c20f7`) and r2
+
+Sol R2 resolved R1-S2, S3, S4, S6, S7, S8, S9 and S11, and its rerun of the model gave
+2,090,539/0. Three items remained; all are fixed on top of `a7b6c20f7`. Line numbers are at
+`7db835a48`.
+
+| # | Fix (file:line) |
+|---|---|
+| S10 blocker | `cal_vclk_gate_recalc_rate()` (`clk-exynos9810-composite.c:1590`): a tagged gate reads its parent mux under `vclk_pd_lock`, and the parent rate recorded at the fence while the domain is off (`:1608`). `cal_vclk_set_rate()` (`:1628`) holds `vclk_pd_lock` from the fence check through `cal_clk_setrate()` (same order as enable: `vclk_pd_lock`, then `vclk->lock`). Tagging refuses DFS/QACTIVE vclks, whose ops are outside the fence (`:1402`). |
+| S1 | `dp_domain(off)` calls `dp_dma_idle()` first (`dpu_power.c:633`, `:668`); this also covers the screen-on unwind. It requires DECON RUN_STATUS 0 and IDMA/DPP `OP_STATUS` idle on all six channels (`dp_dma_busy()`, `:614`; 4.9 `dpp_reg_wait_idle_status()`), polling every 10 µs for up to 20 ms. A channel still busy gets the 4.9 IDMA software reset (`IDMA_SRSET`) while still translated, then one more wait. If still busy, the domain off is refused: SysMMU translating, domain on, screen off FAILED and retried. The decision is `e9810_dp_dma_idle()` in the model header. |
+| S5 | `dp_suspend()` (`:1133`) returns -EBUSY when the screen off is refused for want of calibration. `dpu_power_suspend()` aborts the system suspend with `system suspend ABORTED: the screen cannot go off yet (no panel calibration); retried while awake` (`:1167`). The retry is rescheduled at once and `suspended_on` cleared, since no resume callback follows. |
+| model finds | The unwind now always stops DECON (`exynos9810-display-model.h:52`; `dp_decon_stop()` is a no-op when stopped): a screen on from FAILED could find DECON still running after a timed-out stop. `dpu_power_set(on)` from FAILED takes everything down first, as the retry does (`dpu_power.c:1116`). |
+
+**Clock-op audit (S10).** The tagged clocks are `UMUX_CLKCMU_DPU_BUS` (`vclk_ops`) and the seven
+`GATE_DPU*`/`GATE_SYSMMU_DPUD*` (`vclk_gate_ops`, parent the UMUX).
+
+| Op | Fenced / no hardware |
+|---|---|
+| `enable`, `disable` | fenced (recorded, applied at the release); for a QCH gate, no CMU access at all |
+| `is_enabled` | fenced |
+| `recalc_rate` | fenced (UMUX: its own record; gates: the parent's record) |
+| `set_rate` | lock held across the check and the write |
+| `round_rate` | arithmetic only |
+| `determine_rate`, `get_parent`/`set_parent` (single parent), `get_phase`/`set_phase`, duty, `recalc_accuracy`, `debug_init` | none provided |
+
+The clk core debugfs (`clk_summary`, `clk_dump`, per-clock rate/enable files) reaches only
+`is_enabled` and `recalc_rate` (`CLK_GET_RATE_NOCACHE`). `CLK_IGNORE_UNUSED` keeps them out of
+`clk_disable_unused`, and `cal_vclk_qch_init()` runs only at registration, with the domain on.
+
+**Model** (`display-model-test.sh`): it now has outstanding DMA after a timed-out DECON stop or a
+busy channel, the DMA-idle gate, and system suspends aborted by a refused first off. New
+invariants: never a SysMMU bypass with a fetch outstanding, and never asleep with the screen lit.
+Result: 2,407,828 checks, 0 failures; 40 runs per level with 1,638 DMA-busy refusals and 38 aborted
+suspends. `e9810-sleep-test.sh`: 125/0. `panel-brt-test.sh`: 198/0.
