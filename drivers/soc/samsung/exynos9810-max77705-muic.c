@@ -23,6 +23,7 @@
 #include <linux/export.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/soc/samsung/exynos9810-max77705-muic.h>
 #include <linux/workqueue.h>
@@ -183,7 +184,12 @@ static void muic_poll(struct work_struct *work)
 		schedule_delayed_work(&m->work, msecs_to_jiffies(s9p_muic_poll_ms));
 }
 
-/* The bound instance, for exynos9810_max77705_bc_status(). */
+/*
+ * The bound instance, for exynos9810_max77705_bc_status(). Sol R1-S5: the
+ * lookup and the whole read run under s9p_muic_global_lock, and remove
+ * clears the pointer under it first, so a read never outlives the instance.
+ */
+static DEFINE_MUTEX(s9p_muic_global_lock);
 static struct s9p_muic *s9p_muic_global;
 
 /*
@@ -192,11 +198,15 @@ static struct s9p_muic *s9p_muic_global;
  */
 int exynos9810_max77705_bc_status(void)
 {
-	struct s9p_muic *m = READ_ONCE(s9p_muic_global);
+	struct s9p_muic *m;
+	int ret = -ENODEV;
 
-	if (!m)
-		return -ENODEV;
-	return muic_read(m, REG_BC_STATUS);
+	mutex_lock(&s9p_muic_global_lock);
+	m = s9p_muic_global;
+	if (m)
+		ret = muic_read(m, REG_BC_STATUS);
+	mutex_unlock(&s9p_muic_global_lock);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_bc_status);
 
@@ -233,7 +243,9 @@ static int s9p_muic_probe(struct i2c_client *client)
 	INIT_DELAYED_WORK(&m->work, muic_poll);
 	if (s9p_muic_poll_ms > 0)
 		schedule_delayed_work(&m->work, msecs_to_jiffies(s9p_muic_poll_ms));
-	WRITE_ONCE(s9p_muic_global, m);
+	mutex_lock(&s9p_muic_global_lock);
+	s9p_muic_global = m;
+	mutex_unlock(&s9p_muic_global_lock);
 	return 0;
 }
 
@@ -241,7 +253,9 @@ static void s9p_muic_remove(struct i2c_client *client)
 {
 	struct s9p_muic *m = i2c_get_clientdata(client);
 
-	WRITE_ONCE(s9p_muic_global, NULL);
+	mutex_lock(&s9p_muic_global_lock);
+	s9p_muic_global = NULL;
+	mutex_unlock(&s9p_muic_global_lock);
 	cancel_delayed_work_sync(&m->work);
 }
 
