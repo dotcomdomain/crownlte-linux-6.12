@@ -101,7 +101,7 @@ int xg_pm_power_on_done(struct exynos9810_gpu *g, int pd_ret)
 	struct kbase_device *kbdev = g->kbdev;
 	u32 cfg = 0, st = 0, pwr = 0, mux = 0;
 	unsigned long flags;
-	bool resumed, reset;
+	bool resumed, reset, usable;
 	int lost = 0;
 
 	spin_lock_irqsave(&g->lock, flags);
@@ -113,7 +113,9 @@ int xg_pm_power_on_done(struct exynos9810_gpu *g, int pd_ret)
 		xg_dvfs_resume(g);
 	}
 
-	if (pd_ret < 0 || !xg_pd_usable(g, &cfg, &st, &pwr, &mux)) {
+	/* read the registers first so the fence line shows them even when pd_ret < 0 */
+	usable = xg_pd_usable(g, &cfg, &st, &pwr, &mux);
+	if (pd_ret < 0 || !usable) {
 		if (!g->fenced) {
 			g->fenced = true;
 			g->nr_fence++;
