@@ -1392,6 +1392,17 @@ void __init exynos9810_legacy_vclk_set_pd(struct exynos9810_legacy_clk_provider 
 			pr_err("%s: %s not fenceable\n", __func__, list[i].name);
 			continue;
 		}
+		/*
+		 * Sol R2-S10 audit: only the ops that take vclk_pd_lock may
+		 * serve a fenceable clock (vclk_ops / vclk_gate_ops: enable,
+		 * disable, is_enabled, recalc_rate, set_rate; round_rate is
+		 * arithmetic; no parent, phase, duty or debugfs ops)
+		 */
+		if (list[i].vclk_flags & (VCLK_DFS | VCLK_DFS_SWITCH | VCLK_QACTIVE)) {
+			pr_err("%s: %s has ops outside the fence: not tagged\n", __func__,
+			       list[i].name);
+			continue;
+		}
 		to_vclk(__clk_get_hw(clk))->pd = pd;
 		vclk_pd_list[vclk_pd_n++] = to_vclk(__clk_get_hw(clk));
 	}
@@ -1580,14 +1591,27 @@ unsigned long cal_vclk_gate_recalc_rate(struct clk_hw *hw, unsigned long parent_
 {
 	struct exynos9810_legacy_vclk *vclk;
 	struct clk_hw *parent;
-	unsigned long ret = 0;
+	unsigned long ret = 0, pflags;
 
 	exynos_ss_clk(hw, __func__, 0, ESS_FLAG_IN);
 	parent = clk_hw_get_parent(hw);
 	if (parent) {
 		vclk = to_vclk(parent);
-		/* call cal api to recalculate rate */
-		ret = cal_clk_getrate(vclk->id);
+		/*
+		 * sleep-2 (Sol R2-S10): a gate of a fenceable block reads its
+		 * parent's rate from CMU_DPU: under vclk_pd_lock, and the rate
+		 * recorded at the fence while the domain is off. The parent of
+		 * every tagged gate is a tagged vclk (UMUX_CLKCMU_DPU_BUS).
+		 */
+		if (to_vclk(hw)->pd || vclk->pd) {
+			spin_lock_irqsave(&vclk_pd_lock, pflags);
+			ret = (vclk_fenced(vclk) || vclk_fenced(to_vclk(hw))) ?
+			      vclk->pd_rate : cal_clk_getrate(vclk->id);
+			spin_unlock_irqrestore(&vclk_pd_lock, pflags);
+		} else {
+			/* call cal api to recalculate rate */
+			ret = cal_clk_getrate(vclk->id);
+		}
 	}
 	exynos_ss_clk(hw, __func__, ret, ESS_FLAG_OUT);
 
@@ -1604,12 +1628,21 @@ long cal_vclk_round_rate(struct clk_hw *hw, unsigned long rate,
 int cal_vclk_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long prate)
 {
 	struct exynos9810_legacy_vclk *vclk = to_vclk(hw);
-	unsigned long flags = 0;
+	unsigned long flags = 0, pflags = 0;
 	int ret = 0;
 
-	/* sleep-2: no rate change of a block whose domain is off (racy hint only) */
-	if (vclk->pd && vclk_fenced(vclk))
-		return -EBUSY;
+	/*
+	 * sleep-2 (Sol R2-S10): no rate change of a block whose domain is off;
+	 * vclk_pd_lock is held from the fence check through the CAL write, so
+	 * the fence (and the domain off after it) cannot come in between
+	 */
+	if (vclk->pd) {
+		spin_lock_irqsave(&vclk_pd_lock, pflags);
+		if (vclk_fenced(vclk)) {
+			spin_unlock_irqrestore(&vclk_pd_lock, pflags);
+			return -EBUSY;
+		}
+	}
 
 	if (vclk->lock)
 		spin_lock_irqsave(vclk->lock, flags);
@@ -1623,12 +1656,14 @@ int cal_vclk_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long prate
 		exynos_ss_clk(hw, __func__, rate, ESS_FLAG_ON);
 		if (vclk->lock)
 			spin_unlock_irqrestore(vclk->lock, flags);
+		vclk_pd_done(vclk, pflags);
 		return -EAGAIN;
 	}
 	exynos_ss_clk(hw, __func__, rate, ESS_FLAG_OUT);
 
 	if (vclk->lock)
 		spin_unlock_irqrestore(vclk->lock, flags);
+	vclk_pd_done(vclk, pflags);
 
 	return ret;
 }
