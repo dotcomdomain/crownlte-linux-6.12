@@ -141,6 +141,37 @@ Fail-safes beyond 4.9:
   refused (-EBUSY) while that is owed; remove/shutdown stop first.
 - Sysfs stores validated (intensity > 10000 -> -EINVAL); a run that fails half way is stopped.
 
+**Is "PWM held at 50 % duty" really no drive? (Sol question, answered in r1.)** Not provably.
+Maxim has not published the MAX77705 datasheet; the 4.9 source is the only reference, and it
+supports, but does not prove, the claim:
+- MCONFIG bit 5 = 0 (`EXT_PWM`) selects the external PWM input, bit 7 `MOTOR_LRA` the LRA type,
+  `DIVIDER_128` divides the 20.48 kHz input (period 48828 ns) down to the 160 Hz LRA drive.
+- `sec_haptic_set_intensity()` maps intensity -10000..10000 to duty `period - max_duty` ..
+  `max_duty` with 0 at exactly `period/2`, and 4.9 "off" is duty `period/2`: the driver treats the
+  output as bidirectional, proportional to (2 * duty - 1). By that model 50 % is zero drive, and a
+  **stopped** PWM (TOUT1 at a static level = 0 % or 100 % duty) is full drive in one direction.
+- No I2C-independent cut is known: `VDD_MOTOR_3P3` in the 4.9 DT is never used by the 4.9 driver
+  and its rail is unidentified; the function of the gpg1-7 "motor-boost-en" line is undocumented
+  and 4.9 never drives it low (its boost callback is a no-op). The fail-safe is only reached when
+  the MOTOR_EN clear cannot be confirmed over I2C, so no register path is available then either.
+
+So the 50 % neutral PWM stays as the best available fail-safe (the alternative, stopping the PWM,
+is worse by the same model), and r1 makes it testable on hardware: an intensity-0 run now sets
+MOTOR_EN with the neutral 50 % PWM running (4.9 stopped the PWM there, the static-level case).
+**First test after G-HAPTIC opens:** `echo 0 > intensity; echo 1000 > enable` must give no
+vibration and no audible buzz; if the motor moves, the fail-safe is wrong and G-HAPTIC closes
+again until it is redesigned.
+
+r1 (R1-S8): probe ownership. The haptic object is published before the first hardware change.
+Order: neutral PWM running, pins (TOUT1, boost enable), then MOTOR_EN off, then BIASEN/LRA/
+DIVIDER_128 (4.9 cleared EN after BIASEN; r1 clears it first). If MOTOR_EN off cannot be
+confirmed, the object stays as a quarantined haptic: never registered, never runs, gate kept
+open for that one write, retries 100 ms doubling to 5 s, suspend refused, self-test
+`haptic=quarantined-off-owed`. Any later failure (registers, class, device) happens with
+MOTOR_EN confirmed off and the PWM stopped, so the object is released; the pins stay in the 4.9
+boot state, which 4.9 applied unconditionally. Only lookups (PWM, pins) can defer, before any
+write; the LED never defers.
+
 Gate: the `haptic {}` child needs `samsung,g-haptic-armed` and the PWM node must be enabled
 (`exynos9810-crownlte-hw1-max77705-armed.dtsi`, built but **not** in any packed DTB). With the
 gate closed the driver registers nothing and writes nothing; the probe reads PMICID1, PMICREV,
@@ -389,4 +420,42 @@ Android; `echo "0x00ff0000 500 500" > /sys/class/sec/led/led_blink` (red blink),
 | Cameras, iris | last | G-CAMPMIC, G-FLASH, G-IRIS-LED (G-OIS-FW refused) |
 | Grip -> modem SAR | userspace piece (ROM) once the modem works | - |
 | MOBEAM, HRM | low value (no Lineage consumer) | - |
-| Daily DTB | `exynos9810-crownlte-hw1.dts` (int10 daily + the same opt-ins) after the trial | - |
+| Daily DTB | built in r1 (`exynos9810-crownlte-hw1.dts`), not packed | - |
+
+## 7. r1 (Sol R1 on 4a413b369: CHANGES, 2 should + 7 nits)
+
+| Item | Fix | Where |
+|---|---|---|
+| R1-S1 should | System suspend now always enters the 4.9 screen-off state (garage survey 0x3B, pen + pen-detect wake armed) whatever the evdev open count (Android keeps `sec_e-pen` open across display off); resume restores what the open count wants (0x2D 20 ms later via resume_work if open). Wake is armed only on a powered IC confirmed in survey, never on a parked IRQ; survey packets count as wake events only after `.suspend` finished (`wake_live`), a pdct edge during `.suspend` still aborts it; `.resume` takes the 3 s wakeup event itself when `pm_wakeup_irq()` is ours. Never fails the suspend; recovery runs after resume | `crownlte_w9018.c`: `w9018_wake_arm()` :287, `w9018_apply()` :992, `w9018_suspend()` :1463, `w9018_resume()` :1505 |
+| R1-S2 should | Re-enabling `onoff` forces a fresh report (STAT0 read; unreadable -> the tracked state), as enable does; REL_MISC is not deduplicated by the input core | `crownlte-sx9320.c`: `sx9320_check_status()` :589, `onoff_store()` :1176 |
+| R1-S3 nit | Failed IRQ reads retry at 100/200/400/800 ms, the 5th goes to the existing mute backoff; a failure while disabled resets the count and schedules nothing | `crownlte-sx9320.c`: `sx9320_irq_work_func()` :641 |
+| R1-S4 nit | A read-back mismatch fails the init attempt (3 attempts); after the threshold and PHEN writes all 44 registers are re-read against their final values before compensation and before the device is exposed; self-test `FAIL stage=verify` | `crownlte-sx9320.c`: `sx9320_final_val()` :430, `sx9320_init_chip()` :447, probe :1626 |
+| R1-S5 nit | `w9018_set_survey()` returns its error; `w9018_reset_restore()` fails when the garage 0x3B fails, so recovery keeps retrying with its backoff | `crownlte_w9018.c` :627, :668 |
+| R1-S6 nit | A failed power-off (regulator disable) fails the reset, which is retried whole with backoff; a reset reports success only after a real power cycle | `crownlte_w9018.c` `w9018_reset_restore()` :668 |
+| R1-S7 nit | A failed DSP reset 0xEF sets the reset flag and schedules hardware recovery | `crownlte_w9018.c` fullscan work (~:810) |
+| R1-S8 nit | Haptic probe ownership and quarantine (section 2.3); intensity-0 run uses the neutral 50 % PWM | `crownlte-max77705-pmic.c`: `mx_haptic_pwm_neutral()` :285, run :390, probe :547-:610, caller :1085, resume :1171, self-test :1050 |
+| R1-S9 nit | `sx9320_get_data()` returns an error and commits measurements only after the select write and all six reads succeed; `raw_data`, `reset`, `menual_calibrate` return the error; IRQ/debug paths skip the sample (the STAT0 event is still delivered) | `crownlte-sx9320.c` :519, callers :617, :744, :1006, :1041, :1075 |
+
+Also found and fixed by the r1 sub-agents: suspend aborted by the IC's own survey packets; pen
+wake event lost when the IRQ thread runs after `.resume`; reset backoff collapsing on good packet
+reads; a park racing a reset start; duplicate resets; open/close before the end of probe dropped
+(W9018). Enabling while `onoff` = 0 left a stale state; `menual_calibrate` printed 0 on an I2C
+error (SX9320).
+
+New risk (R1-S4): the 4.9 driver only logged read-back mismatches. If a register reads back
+differently on the real chip (reserved bits), the grip probe now fails `stage=verify err=-5`;
+the `reg/final reg 0x..` dmesg lines name it.
+
+Daily DTB (Sol request): `exynos9810-crownlte-hw1.dts` = int10 daily + hw1-input, hw1-spen,
+hw1-grip, hw1-max77705 (gates closed). c68265a1, built, not packed. The int10 daily DTB rebuilt
+from this tree is byte-identical (134f46d4).
+
+r1 build: config unchanged; W=1 0/0 on the five files; Image 0 warnings, db51822a; guard pass;
+trial DTB unchanged 93157c30 (r1 changed no DT used by the trial); gates-open 4f424b15. Pack
+`rom-ram/pack-romram-hw1-r1` (same ramdisk build-37), PC `trial-romram-20261104\hw1-r1\`.
+
+Extra r1 test-plan checks: `dmesg | grep "suspend: survey"` shows `survey 1 wake pen 1 pdct 1`
+on a screen-off suspend; pulling the pen out while suspended wakes the phone;
+`/sys/power/suspend_stats` shows no aborts from the pen; grip `verify=44/44` in its self-test;
+`echo 0 > /sys/class/sensors/grip_sensor/onoff`, grip the phone, `echo 1 > .../onoff` -> one
+REL_MISC 1 report.
