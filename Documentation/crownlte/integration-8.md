@@ -328,7 +328,20 @@ tree): **84 PASS, 0 failures, exit 0**. That is every S2 case (82) plus two new 
 
 ## 7. Artifacts (gekko)
 
-**r2 (current)**, tree 57e42155e (code), KO `/mnt/ssd/int8/ko-r2`, pack script
+**r3 (current)**, tree 1856be6cb (code), KO `/mnt/ssd/int8/ko-r3`, pack script
+`/mnt/ssd/int8/pack-int8-r3.sh` (same packer, shim, ramdisk, parent and restore). Trial
+DTB 7671f820, daily DTB 4e172c7c and config 6ea8e93d are unchanged.
+
+| File | sha256 |
+|---|---|
+| `/mnt/ssd/int8/ko-r3/arch/arm64/boot/Image` | aa8b599748bd5259ea92642cae6e490892e40a2a2f4a362fb86fc1460f83b525 |
+| `rom-ram/pack-romram-int8-r3/recovery.img` (68149248 bytes, 0600; loader 16ec0133) | c941935fb18578c5c56f62413721bf3824b4db14f2cae6024eff5a04dbdacd10 |
+| `rom-ram/pack-romram-int8-r3/manifest.json` (0600) | 3e1b0e8f033c3a390172dc8010da96c8dd6b00bbe08e486e2996a3d4f59ad1bf |
+
+Copied to `C:\Users\Patrick\tools\trial-romram-20261104\int8-r3\` with PROVENANCE.txt
+(sha256 verified). The r2 `int8-r2\recovery.img` on the PC was deleted after that check.
+
+**r2** (superseded), tree 57e42155e (code), KO `/mnt/ssd/int8/ko-r2`, pack script
 `/mnt/ssd/int8/pack-int8-r2.sh` (same packer, shim, ramdisk, parent and restore):
 
 | File | sha256 |
@@ -747,3 +760,19 @@ Audit of the other limiter call sites:
 - Image: incremental, 48 objects, 0 warnings. A further `make` compiles nothing.
 - The S2 guard passes. Host tests: `shub-tlf-test.sh` 84 PASS, `loglimit-test.sh` PASS,
   `rail-outcome-test.sh` PASS.
+
+### 12.5 Sol R2-S1: end() waits for the timeout worker (r3, 1856be6cb)
+
+`exynos9810-abox-a2.c`. Before r3, if the timeout worker won the `cmpxchg` and was
+preempted before it read the slot, `end()` returned. A failing SysMMU probe could then
+free its devm slot while the worker still read it. Now:
+- The worker copies `what`/`ms`/`cpu` before the `cmpxchg` (`:360`) and never touches
+  the slot afterwards.
+- `end()` calls `cancel_delayed_work_sync()` in the FIRED branch too (`:429`), so the
+  worker has finished before the caller can free or reuse the slot.
+- `begin()` never re-arms a FIRED slot (`:395`).
+
+The wait cannot deadlock with the final stop. The worker only takes the watchdog
+spinlock and queues the restart on its own static unbound work, which nothing waits for.
+The stop still runs to completion. W=1 is clean, the guard passes, and the host tests
+pass (84 + loglimit + rail-outcome).
