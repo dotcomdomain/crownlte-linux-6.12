@@ -167,7 +167,7 @@ static void shub_selftest_fn(struct work_struct *work)
 	unsigned long rate_pre, rate_post;
 	u8 l37 = 0, l37_end = 0;
 	ktime_t t0;
-	int i, ret, err = 0, pwr = -1;
+	int i, ret, rret, mreq, err = 0, pwr = -1;
 
 	pr_info(SHUB_TAG "start uptime=%u ms (S1: no lhd, no patch, no ttyBCM)\n",
 		jiffies_to_msecs(jiffies - INITIAL_JIFFIES));
@@ -318,20 +318,36 @@ out:
 			msleep(10);
 			ret = shub_l37_set(false);
 		}
-		shub_l37_read(&l37_end);
-		if (ret || l37_end != SHUB_L37_OFF_VAL)
-			pr_err(SHUB_TAG "POWER DOWN FAILED: LDO37 L37CTRL=%#04x (ret %d), LDO37 MAY BE LEFT ON\n",
-			       l37_end, ret);
-		if (!err && ret)
-			err = ret;
-		if (!strcmp(stage, "none") && ret)
-			stage = "power down";
+		rret = shub_l37_read(&l37_end);
+		/*
+		 * PASS needs the power-down confirmed (Sol R1 sensors S1):
+		 * a failed off, a failed read-back or any end value other
+		 * than the probe-time 0x2c fails the verdict.
+		 */
+		if (ret || rret || l37_end != SHUB_L37_OFF_VAL) {
+			pr_err(SHUB_TAG "POWER DOWN FAILED: LDO37 L37CTRL=%#04x (set %d, read %d), LDO37 MAY BE LEFT ON\n",
+			       l37_end, ret, rret);
+			if (!err)
+				err = ret ? ret : rret ? rret : -EIO;
+			if (!strcmp(stage, "none"))
+				stage = "power down";
+		}
 	}
-	if (claimed)
+	if (claimed) {
+		mreq = gpiod_get_value_cansleep(s->ssi.mcu_req);
 		pr_info(SHUB_TAG "power down l37ctrl %#04x -> %#04x pwr_en=%d mcu_req=%d (nstdby was %s)\n",
 			ldo_on ? SHUB_L37_ON_VAL : l37, ldo_on ? l37_end : l37,
-			pwr, gpiod_get_value_cansleep(s->ssi.mcu_req),
-			nstdby ? "raised" : "never raised");
+			pwr, mreq, nstdby ? "raised" : "never raised");
+		/* GPS_PWR_EN and MCU_REQ must read 0 (a negative value is a read error) */
+		if (pwr != 0 || mreq != 0) {
+			pr_err(SHUB_TAG "POWER DOWN FAILED: GPS_PWR_EN=%d MCU_REQ=%d (both must read 0)\n",
+			       pwr, mreq);
+			if (!err)
+				err = -EIO;
+			if (!strcmp(stage, "none"))
+				stage = "power down";
+		}
+	}
 
 	if (err)
 		pr_info(SHUB_TAG "RESULT FAIL stage=%s err=%d\n", stage, err);
