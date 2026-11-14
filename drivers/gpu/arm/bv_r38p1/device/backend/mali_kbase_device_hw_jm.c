@@ -110,6 +110,8 @@ void kbase_gpu_interrupt(struct kbase_device *kbdev, u32 val)
 void kbase_reg_write(struct kbase_device *kbdev, u32 offset, u32 value)
 {
 	WARN_ON(!kbdev->pm.backend.gpu_powered);
+	if (unlikely(READ_ONCE(kbdev->reg_fenced)))	/* crownlte gpu-pm-1 */
+		return;
 
 	writel(value, kbdev->reg + offset);
 
@@ -127,6 +129,8 @@ u32 kbase_reg_read(struct kbase_device *kbdev, u32 offset)
 	u32 val;
 
 	WARN_ON(!kbdev->pm.backend.gpu_powered);
+	if (unlikely(READ_ONCE(kbdev->reg_fenced)))	/* crownlte gpu-pm-1 */
+		return 0;
 
 	val = readl(kbdev->reg + offset);
 

@@ -1005,6 +1005,15 @@ struct kbase_device {
 	u64 reg_start;
 	size_t reg_size;
 	void __iomem *reg;
+	/*
+	 * crownlte gpu-pm-1: set by the platform while the G3D power domain
+	 * is off although kbase believes the GPU powered (a failed domain
+	 * power-on). kbase_reg_read() then returns 0 (GPU_ID 0, so
+	 * kbase_is_gpu_removed() is true and kbase's wait loops bail out) and
+	 * kbase_reg_write() is dropped, instead of a bus access to an
+	 * unpowered block.
+	 */
+	bool reg_fenced;
 
 	struct {
 		int irq;
