@@ -159,6 +159,66 @@ config EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET
 	  This may fail to reset or return. Manual Download Mode restore and an
 	  available owner are still required. Never enable for Android production.
 
+config EXYNOS9810_AUDIO_A1
+	bool "crownlte audio stage A1: read-only hardware probe"
+	depends on ARM64 && OF && I2C && MFD_SYSCON && MFD_S2MPS18_ACPM
+	# i2c-dev would give userspace a /dev/i2c-N for the amp bus (I2C_RDWR)
+	depends on I2C_CHARDEV = n
+	help
+	  Exynos 9810 (crownlte) audio stage A1: a DT-started self-test
+	  ("audio selftest A1:") that only reads the pd-aud and ABOX CPU
+	  status in the PMU, the codec/amp GPIOs, S2MPS18 LDO33/LDO34 over
+	  the read-only ACPM path and the MAX98512 revision and enable
+	  registers over HSI2C18, on a CPU other than CPU0. Nothing inside
+	  pd-aud is read. The CL0 watchdog deadline is armed at probe; the
+	  amp bus (DT samsung,audio-a1-guard) only comes up after that. No
+	  SPI traffic, no amp or codec driver. Idle unless the node has
+	  samsung,audio-a1-selftest-ms. Not available with I2C_CHARDEV:
+	  userspace must not reach the amp bus. Also makes the exynos-usi
+	  and exynos5-hsi2c drivers suppress their sysfs bind/unbind files.
+	  See Documentation/crownlte/audio-a1.md.
+
+config EXYNOS9810_AUDIO_A3
+	bool "crownlte audio stage A3: CS47L93 codec DCVDD rail and probe self-test"
+	depends on ARM64 && OF && EXYNOS_ACPM && REGULATOR && SPI_MASTER
+	depends on EXYNOS9810_ABOX_A2
+	depends on S3C2410_WATCHDOG && EXYNOS9810_DIAGNOSTIC_RESTART
+	depends on MFD_MADERA=y && MFD_MADERA_SPI=y && MFD_CS47L92
+	help
+	  Exynos 9810 (crownlte) audio stage A3 (owner gate G1). Registers
+	  the codec DCVDD regulator "vdd_codec_1p2" = S2MPS18 LDO34, whose
+	  only writes are the two exact ACPM rail requests update(0x6b,
+	  0xc0/0x00, mask 0xc0) that the sealed ACPM write policy passes with
+	  samsung,codec-rail-update (vsel 0x28 = 1.2 V and LDO33 on checked,
+	  read back, at most two "on" per boot). The mainline madera core then
+	  probes the CS47L93 on SPI USI01. A one-shot self-test (DT
+	  samsung,audio-a3-selftest-ms) resumes the codec once, reads its ID,
+	  revision and the enable bits of every output, input, clock and mic
+	  bias, lets it suspend and reports "audio selftest A3:". Needs the
+	  audio A2 gate (watchdog deadline). Codec outputs stay off; no amp,
+	  no ASoC. See Documentation/crownlte/audio-a3.md.
+
+config EXYNOS9810_ABOX_A2
+	bool "crownlte audio stage A2: ABOX DSP firmware boot test"
+	depends on ARM64 && OF && MFD_SYSCON && FW_LOADER
+	depends on EXYNOS_IOMMU && S3C2410_WATCHDOG
+	depends on EXYNOS9810_DIAGNOSTIC_RESTART
+	help
+	  Exynos 9810 (crownlte) audio stage A2: boots the ABOX ("Calliope")
+	  audio DSP firmware from /vendor/firmware (calliope_sram/dram/iva.bin
+	  and the DT ext firmware list) into its volatile SRAM/DRAM, waits for
+	  "Calliope is ready to sing", suspends and powers the DSP CPU off,
+	  twice, and reports "audio selftest A2:". The minimal boot path of
+	  the Samsung 4.9 ABOX driver: own IOMMU domain with the fixed
+	  firmware IOVAs, ABOX GIC, PMU ABOX CPU power/enable. The DT gate
+	  arms the CL0 watchdog deadline and takes the AUD clocks before the
+	  ABOX SysMMU (samsung,abox-a2-guard) may touch pd-aud. The ABOX
+	  SysMMU stays translating until the next reset; a DSP that cannot be
+	  stopped ends the boot via the watchdog, else the diagnostic
+	  restart (PMU SWRESET). No codec, amp, PMIC, /efs, pad retention
+	  or pd-aud power control. Idle unless
+	  the DT enables the gate. See Documentation/crownlte/audio-a2.md.
+
 config EXYNOS9810_PM
 	bool "crownlte system suspend, stage S0 (no firmware sleep)"
 	depends on EXYNOS9810_LEGACY_CAL && OF && ARM64

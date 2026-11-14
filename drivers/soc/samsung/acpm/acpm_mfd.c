@@ -8,6 +8,8 @@
  */
 
 #include <linux/bits.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/kernel.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
@@ -70,10 +72,10 @@ int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy
 	if (ret)
 		pr_err(ACPM_MFD_PREFIX "write policy already sealed\n");
 	else
-		pr_info(ACPM_MFD_PREFIX "write policy sealed: rtc_reg_mask=%#010x update_reg=%#04x forbidden=%#04x g3d_rail=%d touch_rails=%d (TOP/PMIC/other writes always refused)\n",
+		pr_info(ACPM_MFD_PREFIX "write policy sealed: rtc_reg_mask=%#010x update_reg=%#04x forbidden=%#04x g3d_rail=%d touch_rails=%d codec_rail=%d (TOP/PMIC/other writes always refused)\n",
 			policy->rtc_reg_mask, policy->update_reg,
 			policy->update_forbidden, policy->g3d_rail,
-			policy->touch_rails);
+			policy->touch_rails, policy->codec_rail);
 	return ret;
 }
 
@@ -85,6 +87,18 @@ int exynos_acpm_mfd_touch_rails_policy(void)
 
 	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
 	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.touch_rails;
+	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
+	return ret;
+}
+
+/* -EAGAIN until a policy is sealed, then 1 if LDO34 (codec DCVDD) updates are allowed. */
+int exynos_acpm_mfd_codec_rail_policy(void)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
+	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.codec_rail;
 	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
 	return ret;
 }
@@ -430,6 +444,179 @@ deny:
 	return -EPERM;
 }
 
+/* The two LDO34 requests, see acpm_mfd.h. Exact match on type, reg, value, mask. */
+static bool acpm_mfd_codec_rail_request(u16 type, u8 reg, u8 value, u8 mask)
+{
+	return type == ACPM_MFD_TYPE_PMIC && reg == ACPM_MFD_CODEC_L34_REG &&
+	       mask == ACPM_MFD_CODEC_RAIL_MASK &&
+	       (value == ACPM_MFD_CODEC_L34_ON || value == ACPM_MFD_CODEC_RAIL_OFF);
+}
+
+static DEFINE_MUTEX(acpm_mfd_codec_lock);	/* read-check-update-verify, on count */
+static unsigned int acpm_mfd_codec_on;
+static bool acpm_mfd_codec_unsafe;	/* off not confirmed once: latched for the boot */
+static bool acpm_mfd_codec_closed;	/* shutdown: no "on" request for the rest of the boot */
+static ktime_t acpm_mfd_codec_last_off;	/* last confirmed off; 0 = none in this boot */
+
+/* Caller holds acpm_mfd_codec_lock. Keep the off-to-on interval of 4.9. */
+static void acpm_mfd_codec_off_on_wait(void)
+{
+	s64 left;
+
+	if (!acpm_mfd_codec_last_off)
+		return;
+	left = ACPM_MFD_CODEC_OFF_ON_US -
+	       ktime_us_delta(ktime_get(), acpm_mfd_codec_last_off);
+	if (left <= 0)
+		return;
+	pr_info(ACPM_MFD_PREFIX "codec rail: LDO34 on waits %lld us (off-to-on %u us)\n",
+		left, ACPM_MFD_CODEC_OFF_ON_US);
+	fsleep((unsigned long)left);
+}
+
+/* true once an LDO34 off could not be confirmed (see acpm_mfd.h) */
+bool exynos_acpm_mfd_codec_rail_unsafe(void)
+{
+	bool unsafe;
+
+	mutex_lock(&acpm_mfd_codec_lock);
+	unsafe = acpm_mfd_codec_unsafe;
+	mutex_unlock(&acpm_mfd_codec_lock);
+	return unsafe;
+}
+
+/*
+ * Shutdown (Sol R3 A3): from now on every "on" request is refused, so the
+ * final off of the shutdown cannot be undone by a later resume of the
+ * codec (e.g. the A3 self-test work during a reboot). Taken under the
+ * codec-rail mutex: an "on" already in progress finishes first, and the
+ * caller's final off then runs after it. Off requests stay allowed.
+ */
+void exynos_acpm_mfd_codec_rail_close(void)
+{
+	mutex_lock(&acpm_mfd_codec_lock);
+	acpm_mfd_codec_closed = true;
+	mutex_unlock(&acpm_mfd_codec_lock);
+	pr_info(ACPM_MFD_PREFIX "codec rail: closed for shutdown, LDO34 on requests refused from now on\n");
+}
+
+/* "on" requests that passed the precheck in this boot (A3 self-test report) */
+unsigned int exynos_acpm_mfd_codec_rail_on_count(void)
+{
+	unsigned int n;
+
+	mutex_lock(&acpm_mfd_codec_lock);
+	n = acpm_mfd_codec_on;
+	mutex_unlock(&acpm_mfd_codec_lock);
+	return n;
+}
+
+/* Caller holds acpm_mfd_codec_lock. Reads 0x6a and 0x6b before every update. */
+static int acpm_mfd_codec_rail_check(u8 value, u8 *l33, u8 *l34)
+{
+	const char *why;
+	u8 mode;
+	int ret;
+
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L33_REG, l33);
+	if (!ret)
+		ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC,
+					   ACPM_MFD_CODEC_L34_REG, l34);
+	if (ret) {
+		pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: precheck read failed %d\n",
+		       value, ret);
+		return ret;
+	}
+
+	mode = *l34 & ACPM_MFD_CODEC_RAIL_MASK;
+	why = "LDO34 vsel not 0x28 (1.2 V)";
+	if ((*l34 & ACPM_MFD_CODEC_VSEL_MASK) != ACPM_MFD_CODEC_L34_VSEL)
+		goto deny;
+	why = "LDO34 mode not 0b00/0b11";
+	if (mode != ACPM_MFD_CODEC_RAIL_OFF && mode != ACPM_MFD_CODEC_L34_ON)
+		goto deny;
+	if (value == ACPM_MFD_CODEC_L34_ON) {
+		why = "LDO33 (codec 1.8 V I/O rail) not on (0x6a != 0xec)";
+		if (*l33 != ACPM_MFD_CODEC_L33_ON)
+			goto deny;
+		why = "LDO34 on-request limit reached";
+		if (acpm_mfd_codec_on >= ACPM_MFD_CODEC_MAX_ON)
+			goto deny;
+		acpm_mfd_codec_on++;
+	}
+	return 0;
+
+deny:
+	pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: %s (0x6a=%#04x 0x6b=%#04x)\n",
+	       value, why, *l33, *l34);
+	return -EPERM;
+}
+
+/* Caller holds acpm_mfd_codec_lock. */
+static int acpm_mfd_codec_rail_verify(u8 value, u8 *l34)
+{
+	int ret;
+
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L34_REG, l34);
+	if (ret) {
+		pr_err(ACPM_MFD_PREFIX "codec rail val %#04x: read-back failed %d\n",
+		       value, ret);
+		return ret;
+	}
+	if (*l34 != (ACPM_MFD_CODEC_L34_VSEL | value)) {
+		pr_err(ACPM_MFD_PREFIX "codec rail val %#04x: read-back 0x6b=%#04x, expected %#04x\n",
+		       value, *l34, ACPM_MFD_CODEC_L34_VSEL | value);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask);
+
+/*
+ * Caller holds acpm_mfd_codec_lock. Establish LDO34 off: bounded rounds of
+ * precheck (vsel/mode; an off never counts as an "on"), done if 0x6b
+ * already reads 0x28, else the exact off request and its read-back. Only
+ * value 0x00 is ever sent here. Latches acpm_mfd_codec_unsafe if off is
+ * not confirmed.
+ */
+static int acpm_mfd_codec_rail_off(const char *why, u8 *l33, u8 *before, u8 *after)
+{
+	int i, ret = -EIO;
+
+	for (i = 0; i < ACPM_MFD_CODEC_OFF_TRIES; i++) {
+		if (i)
+			usleep_range(1000, 2000);
+		ret = acpm_mfd_codec_rail_check(ACPM_MFD_CODEC_RAIL_OFF, l33, after);
+		if (!i)
+			*before = *after;
+		if (ret == -EPERM)
+			break;		/* register not as the policy expects: send nothing */
+		if (ret)
+			continue;	/* precheck read failed: next round */
+		if (*after == ACPM_MFD_CODEC_L34_VSEL)
+			break;		/* reads off */
+		ret = acpm_mfd_send_update(ACPM_MFD_TYPE_PMIC, ACPM_MFD_CODEC_L34_REG,
+					   ACPM_MFD_CODEC_RAIL_OFF,
+					   ACPM_MFD_CODEC_RAIL_MASK);
+		if (!ret)
+			ret = acpm_mfd_codec_rail_verify(ACPM_MFD_CODEC_RAIL_OFF, after);
+		if (!ret)
+			break;
+	}
+	if (!ret)
+		acpm_mfd_codec_last_off = ktime_get();	/* also "already off" */
+	if (ret) {
+		acpm_mfd_codec_unsafe = true;
+		pr_emerg(ACPM_MFD_PREFIX "codec rail: LDO34 off NOT confirmed (%s) after %d round(s): %d, 0x6b=%#04x; rail latched unconfirmed, further LDO34 on refused\n",
+			 why, i < ACPM_MFD_CODEC_OFF_TRIES ? i + 1 : i, ret, *after);
+	} else if (i) {
+		pr_warn(ACPM_MFD_PREFIX "codec rail: LDO34 off confirmed (%s) in round %d\n",
+			why, i + 1);
+	}
+	return ret;
+}
+
 static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask)
 {
 	unsigned int channel_num = 0, size = 0;
@@ -475,10 +662,52 @@ int exynos_acpm_update_reg(u16 type, u8 reg, u8 value, u8 mask)
 	 * value << 8 | mask << 16) is never sent: the firmware would write bits
 	 * the policy cannot see. The exceptions, each only if the sealed policy
 	 * enables it: the G3D rail request of cal_pd_control(), which the APM
-	 * firmware never forwards as a SPEEDY RMW, and the four touch rail
+	 * firmware never forwards as a SPEEDY RMW, the four touch rail
 	 * requests, whose mask 0xc0 limits the firmware RMW to the LDO35/LDO43
-	 * enable field and which are checked against the PMIC state first.
+	 * enable field and which are checked against the PMIC state first,
+	 * and the two LDO34 (codec DCVDD) requests, same mask, checked before
+	 * and read back after.
 	 */
+	if (acpm_mfd_codec_rail_request(type, reg, value, mask) &&
+	    exynos_acpm_mfd_codec_rail_policy() == 1) {
+		u8 l33 = 0, before = 0, after = 0, b2 = 0;
+		int rec;
+
+		might_sleep();
+		mutex_lock(&acpm_mfd_codec_lock);
+		if (value == ACPM_MFD_CODEC_RAIL_OFF) {
+			/* every off is a bounded, verified off */
+			ret = acpm_mfd_codec_rail_off("off request", &l33, &before, &after);
+		} else if (acpm_mfd_codec_unsafe) {
+			ret = -EPERM;
+			pr_err(ACPM_MFD_PREFIX "codec rail val %#04x refused: an earlier LDO34 off was not confirmed\n",
+			       value);
+		} else if (acpm_mfd_codec_closed) {
+			ret = -ESHUTDOWN;
+			pr_warn(ACPM_MFD_PREFIX "codec rail val %#04x refused: closed for shutdown\n",
+				value);
+		} else {
+			acpm_mfd_codec_off_on_wait();
+			ret = acpm_mfd_codec_rail_check(value, &l33, &before);
+			if (!ret) {
+				/* sent: from here on the firmware may have switched it on */
+				ret = acpm_mfd_send_update(type, reg, value, mask);
+				if (!ret)
+					ret = acpm_mfd_codec_rail_verify(value, &after);
+				if (ret) {
+					rec = acpm_mfd_codec_rail_off("failed on request",
+								      &l33, &b2, &after);
+					pr_err(ACPM_MFD_PREFIX "codec rail on failed (%d): off recovery %s (%d), 0x6b=%#04x\n",
+					       ret, rec ? "FAILED" : "confirmed", rec, after);
+				}
+			}
+		}
+		mutex_unlock(&acpm_mfd_codec_lock);
+		pr_info(ACPM_MFD_PREFIX "codec rail update reg=%#04x val=%#04x mask=%#04x 0x6a=%#04x 0x6b %#04x -> %#04x from %pS: %d\n",
+			reg, value, mask, l33, before, after,
+			__builtin_return_address(0), ret);
+		return ret;
+	}
 	if (acpm_mfd_touch_rail_request(type, reg, value, mask) &&
 	    exynos_acpm_mfd_touch_rails_policy() == 1) {
 		might_sleep();
