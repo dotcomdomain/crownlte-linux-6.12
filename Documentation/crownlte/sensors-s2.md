@@ -10,7 +10,9 @@ status (2026-11-14):
 - **r14 passed** (~07:27): one session per lhd start, `rpc id 5: 455 followed the pinned blob
   (header 6, blob skip 7 per frame) ... the whole patch, in order`; ESW:READY, fw 19121600;
   resets 0, timeouts 0; live accel; no WARN, BUG or lockdep splat.
-- **r15 is build-only.**
+- **r15 passed** (~07:38): one session, the whole patch in order, ESW:READY, fw 19121600;
+  0 resets and 0 timeouts; live accel; no WARN, BUG or lockdep splat.
+- **r16 is build-only.**
 
 Design: `roadmap/sensors-design.md`, sections 2, 3, 5 (S2)
 and 6.
@@ -77,7 +79,9 @@ Kernel (`crownlte-sensors-s2`):
 | 76360674d `sensorhub: S2: deferred reset retry, persistent sysfs session, window snapshot, rpc-5 patch measure (Sol R13, r13 log)` | Sol R13 S1-S3 + the r13 log observations |
 | 9ff63b014 | `Documentation: crownlte sensor hub S2 after Sol R13 and the r13 hardware run` |
 | 1996bf942 `sensorhub: S2: one reset mutex for deferred resets; pin hand-over after a successful open (Sol R14)` | Sol R14 S1-S4 + model |
-| (this file, R15) | `Documentation: crownlte sensor hub S2 after Sol R14 and the r14 hardware run` |
+| d931eae6a | `Documentation: crownlte sensor hub S2 after Sol R14 and the r14 hardware run` |
+| 404b59450 `sensorhub: S2: terminal hub-stack teardown on removal; no re-probe over live state (Sol R15)` | Sol R15-S1 + teardown order model |
+| (this file, R16) | `Documentation: crownlte sensor hub S2 after Sol R15` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -199,6 +203,53 @@ driven by an old stamp.
 
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
+
+### Sol R15 (r15 passed on hardware) and R16: terminal teardown
+
+Sol R15 on d931eae6a resolved R14-S1 to S4, R13-S1 and R13-S2, and found no reverse lock edge.
+One item remained, R15-S1. The never-cancelled retry work stayed timer-queued across a driver
+removal. `bcm_spi_remove()` left every BBD/SSP timer and work running, and a re-probe then
+memset `bbd` over them. This is reachable by unbinding the parent SPI controller.
+
+Fix (404b59450): removal is terminal, and drains everything in three steps.
+1. `crownlte_shub_s2_teardown()` (`crownlte_shub_s2.c`): no new hub session (`s2_dead`). The
+   current session is retired while the transport still exists (full cleanup); its files become
+   stale, so their I/O, poll and release touch nothing. The session watchdog and the 150 s report
+   work are cancelled synchronously.
+2. `bcm_spi_remove()`: `/dev/ttyBCM` is deregistered (it was not before). The HOST_REQ IRQ is
+   switched off and synced, and `serial_wq` is flushed and destroyed.
+3. `bbd_teardown()` (`bbd.c`):
+   - `dead` is set under `reset_mutex` before any drain, so no control command, reset, retry
+     scheduling or LHD-killer queueing happens afterwards;
+   - the PM notifier is unregistered (it re-armed the SSP debug timer);
+   - the LHD-killer timer and work and the retry work are cancelled synchronously (the retry
+     outside `reset_mutex`), and the BBD workqueue is destroyed;
+   - `ssp_bbd_teardown()` then stops SSP (see the table).
+
+A failed `bbd_init()` runs the same `bbd_teardown()`. `bbd_init()` refuses a second probe
+(`bbd_probed`), so it never memsets state whose works may be live; the hub stays down until
+reboot. `priv` is kept, not freed, because a stale ttyBCM file may still poll its wait queue: a
+one-time leak on a terminal removal. Normal epoch drops stay cancellation-free.
+
+Works and timers handled on removal:
+
+| Owner | Item | Handling |
+|---|---|---|
+| BBD | LHD-killer timer and work | sync cancel |
+| BBD | retry work | sync cancel, outside `reset_mutex` |
+| BBD | its workqueue | destroyed |
+| BBD | PM notifier | unregistered |
+| SSP | SSP state | off, and `torn_down` set under `comm_mutex` (no MCU-ready work can enable it again) |
+| SSP | debug timer and work; MCU-ready, packet, reset and timestamp-sync works | sync cancel |
+| SSP | big-data tasks on `debug_wq` | flushed |
+| S2 glue | session watchdog; 150 s report work | sync cancel |
+| ttyBCM | its workqueue | flushed and destroyed |
+| ttyBCM | its IRQ | off, synced, freed |
+| — | not built: the 1 Hz stat timer (stopped if built), motor, HIFI batch and send-packet works | — |
+| — | the sensorhub library thread | left: it only waits for events |
+
+Host model: with `dead` set before the synchronous cancel, nothing is left scheduled in any
+interleaving; cancelling first and then setting `dead` leaves work scheduled.
 
 ### Sol R14 (r14 passed on hardware) and R15
 
@@ -746,14 +797,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (r15: 1996bf942, `/mnt/ssd/shub/out`) | 25a128df1d3469c7e0c14ae5189fbda81cc8e69fde56126ebd8923ce6285a38f |
+| Image (r16: 404b59450, `/mnt/ssd/shub/out`) | 700d2bba6298a251fd1b3cd635f5b64288398fbfb0e1e8d34973878f87c9a250 |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
 | loader (shim bbea959, rebuilt per pack) | d53e8e8d16f0e682b1e62ac7a40332087db8eea05550eebf782e6bae0b7e910d |
-| `rom-ram/pack-romram-shub-s2-r15/recovery.img` | 19b654dd1a50ebd5ff65b5cb1a5faa8f41605aa3a2fb303c4037e135ac041157 |
-| `pack-romram-shub-s2-r15/manifest.json` | 23a738d4c7db9b8108484e6a5884eafeeca9dda7997ae607f02b59c80328cdea |
+| `rom-ram/pack-romram-shub-s2-r16/recovery.img` | 516059606851cae5af4a4786c7cb5255c17f61ef7bedfad7ba9e6a413c44992e |
+| `pack-romram-shub-s2-r16/manifest.json` | 99d41933aafb78942255011274ced7d6d1c974819f7179c18157572757c3299c |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -776,10 +827,12 @@ a session change, Sol R11) and `pack-romram-shub-s2-r12` (recovery 9e4a0b60...; 
 but FAILED on hardware: the vendor lhd crash-looped on the S2 restrictions, see "r12 hardware
 trial") and `pack-romram-shub-s2-r13` (recovery 338e63a9...; PASSED on hardware, superseded only
 by the Sol R13 fixes: refused resets never retried, sysfs session ended at once, window snapshot,
-patch measure) and `pack-romram-shub-s2-r14` (recovery d3f5ac97...; PASSED on hardware,
-superseded only by the Sol R14 fixes). r15 uses the same ramdisk as r3-r14 (build-36).
+patch measure), `pack-romram-shub-s2-r14` (recovery d3f5ac97...; PASSED on hardware,
+superseded only by the Sol R14 fixes) and `pack-romram-shub-s2-r15` (recovery 19b654dd...; PASSED
+on hardware, superseded only by the Sol R15 teardown fix). r16 uses the same ramdisk as r3-r15
+(build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r15.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r16.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -982,6 +1035,9 @@ effects are RAM, GPIO levels, the LDO37 enable bit and the volatile patch in chi
   between attempts), lhd's own limit is 3; nothing ends the hub for the rest of the boot (R13 F4).
 - Kernel hang: CL0 watchdog (30 s) or `panic=30`. Stuck with no reset: hold Power + Volume Down
   for ~10 s; if the phone loops into RECOVERY, use Odin with bright-recovery.tar (RUN-SHEET).
+- Driver unbound (e.g. the parent SPI controller): the hub stack tears itself down (R16) and logs
+  `bbd: torn down (ttyBCM removed) ...`. A rebind logs `bbd: second probe refused`; the sensors
+  stay off until reboot.
 - C2 is not armed (as S1): a failed trial cannot leave the quarantine record UNCLEAN and spends no
   trial token.
 - After return: save the serial log, read `/sys/fs/pstore/pmsg-ramoops-0`, restore bright RECOVERY
