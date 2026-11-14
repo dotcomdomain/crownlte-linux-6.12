@@ -23,13 +23,19 @@ b4e121303 crownlte: one timed trial at a time (integration-11)
 2e361ea05 arm64: dts/configs: crownlte integration-11 daily, trial and -rtc DTBs, int11 config
 506b85590 Documentation: crownlte integration-11
 1af72470e arm64: dts: crownlte int11 trial: the A2 no-deadline gate for the sleep tests   (r1, section 12)
-(this doc update)
+516660fe8 Documentation: crownlte integration-11 r1 (A2 no-deadline gate, deadline audit)
+(this doc update: r2, section 13)
 ```
 
 **r1** (Sol R1 on 506b85590: CHANGES, one blocker): the trial DTBs (trial and -rtc) use the A2
 no-deadline gate instead of the inherited 700 s A2 watchdog deadline, which refused every s2idle
 and would have run out during a deep sleep. Section 12 has the change and the audit of every
 watchdog, deadline and timer in the trial DTBs.
+
+**r2** (Sol R2 on 516660fe8, doc only): s2idle does not stop the clocks on this port (no
+`enter_s2idle`), so s2idle time counts toward the PID1 deadline and jiffies run through it. The
+timeline (3.1), the per-test time budget (section 8), the audit (section 12) and the risks are
+corrected; section 13 has the details.
 
 ## 1. Conflicts and resolutions
 
@@ -130,11 +136,12 @@ builds from its own file.
 | 150 s | shub report | report (reads) |
 | 160 s | **GPU PM trial** (< 1 s) | trial, token |
 | 180-240, 270-330, 360-420, 450-510 s | **idle-stats windows** (menu, teo, menu, teo) | trial, token |
-| > 510 s | sleep tests T1/T2 (section 8) | owner |
-| 600 s awake | ROM-RAM PID1 restart (CLOCK_MONOTONIC: time in system sleep does not count) | |
+| > 510 s | one sleep test per boot, within its budget (section 8) | owner |
+| 600 s CLOCK_MONOTONIC | ROM-RAM PID1 restart. r2: **s2idle time counts** (timekeeping runs through s2idle on this port); deep sleep (SYS_SLEEP) time does not | |
 
 r1: no A2 deadline any more (the int10 trial's 700 s end-of-boot reset); the PID1 restart ends
-the trial boot.
+the trial boot. PID1's clock is CLOCK_MONOTONIC: `grep -m1 "now at" /proc/timer_list` (ns, root);
+in a boot without a deep sleep `/proc/uptime` shows the same value.
 
 ## 4. Config: `arch/arm64/configs/crownlte-int11.config`
 
@@ -208,7 +215,8 @@ The -rtc pack is for OWNER GATE S-RTC only.
 ## 7. Combined PASS checklist (trial DTB, ROM-RAM build-37)
 
 Vehicle as before: ROM-RAM RECOVERY (shim bbea959, ramdisk build-37), restore RECOVERY 8763860c
-afterwards. Finish everything by ~570 s of awake time.
+afterwards. Finish everything by ~585 s on PID1's clock (CLOCK_MONOTONIC: includes s2idle,
+excludes deep sleep; budgets in section 8).
 
 **Boot (int10 + eff-1 + gpu-pm-1 + hw-1 + sleep-1 probe lines):**
 - r1, the A2 gate: `audio A2 gate open (no-deadline gate): no watchdog deadline; CL0 watchdog
@@ -242,15 +250,40 @@ afterwards. Finish everything by ~570 s of awake time.
 ## 8. Sleep test plan (after `idle-stats: 4 scheduled window(s) done`, ~510 s)
 
 Order: T1 (no gate) -> T2 (owner present) -> T3 (OWNER GATE S-RTC, the -rtc pack). Details,
-failure signatures F1-F10 and recovery: `sleep-1.md` 11.1-11.5. The ROM-RAM 600 s PID1 deadline
-counts awake time only (CLOCK_MONOTONIC), so time spent asleep does not use it up; start each
-test before ~540 s awake.
+failure signatures F1-F10 and recovery: `sleep-1.md` 11.1-11.5.
+
+**Clocks and the PID1 budget (r2).** ROM-RAM PID1 restarts once CLOCK_MONOTONIC passes 600 s
+(it is frozen during a suspend and acts right after the thaw, i.e. right after the wake).
+- **s2idle** (T1, Lineage's own suspend, and any deep request the arbiter demotes to s2idle):
+  `cpuidle-exynos9810.c:646` sets `enter_s2idle = NULL`, so the CPUs use their ordinary idle
+  states and timekeeping is never frozen (`tick_freeze()` is reached only through
+  `cpuidle_enter_s2idle()`). CLOCK_MONOTONIC, BOOTTIME and jiffies advance: **every second of
+  s2idle counts toward the 600 s**.
+- **deep** (SYS_SLEEP, T2/T3): timekeeping is suspended in syscore; CLOCK_MONOTONIC and jiffies
+  stop, BOOTTIME/REALTIME get the slept time from rtc0 at resume (`arm,no-tick-in-suspend`).
+  Deep sleep time does not count.
+- One sleep test per boot, started right after `idle-stats: 4 scheduled window(s) done` (~510 s;
+  later if a trial waited for the token). Read PID1's clock before each step:
+  `grep -m1 "now at" /proc/timer_list` (ns). Never start a step whose end could pass ~585 s.
+
+| Boot | Steps | Latest start (PID1 clock) | Sleep length | Ends by |
+|---|---|---|---|---|
+| T1 (int11-r1) | T1.2 keys (~10 s), T1.3 `sleep 15; echo mem` (s2idle), T1.4 checks | T1.3 command by 525 s | **s2idle <= 15 s**: press power within 15 s of the entry line | ~565 s |
+| T1 (same boot, optional) | T1.6 cable-in demotion check: `echo deep > /sys/power/mem_sleep`, `sleep 5; echo mem` | 570 s | demoted to **s2idle <= 5 s** | ~585 s |
+| T1b (int11-r1, a fresh boot) | T1.5 Lineage's own suspend | screen off by 520 s | **s2idle <= 60 s**, then power | ~590 s |
+| T2 (int11-r1, a fresh boot) | `echo deep`, `sleep 25; echo mem`, cable pulled, 3 min, power, checks <= 30 s | command by 520 s | deep 3 min (not counted) | ~575 s |
+| T3 (int11-rtc-r1) | awake alarm `+10` (~15 s), then `echo deep`, `echo +120 > .../wakealarm`, `sleep 25; echo mem`, cable pulled | awake alarm by 515 s, deep command by 535 s | deep ~95 s (not counted) | ~580 s |
+
+If T2's or T3's deep request is demoted to s2idle (a veto: `deep request: s2idle instead,
+vetoes ...` in the ring), the sleep **does** count: PID1 restarts right after the wake. That is a
+valid T2/T3 outcome (the veto line is the result); repeat with the veto removed.
 
 **T1: s2idle, power-key wake (no owner gate).**
 1. Boot int11 trial; the section 7 boot lines.
 2. `getevent -l`: power, vol up/down, Bixby, one press/release each, on `gpio_keys`.
-3. `adb shell 'nohup sh -c "sleep 15; echo mem > /sys/power/state" >/dev/null 2>&1 &'` (cable
-   in: s2idle anyway). PASS: `PM: suspend entry (s2idle)`, the audio service stops
+3. By 525 s on PID1's clock: `adb shell 'nohup sh -c "sleep 15; echo mem >
+   /sys/power/state" >/dev/null 2>&1 &'` (cable in: s2idle anyway); press power within 15 s of
+   `PM: suspend entry (s2idle)`. PASS: `PM: suspend entry (s2idle)`, the audio service stops
    (`audio A5: system suspend: service suspended, DSP stopped (clean)`), Mali `system suspend
    N: DVFS parked ... G3D domain off`, UFS SSU POWERDOWN accepted (no `diagnostic rejects SCSI
    opcode 1b`), resume on a power press within 1 s: UFS full reset/init, then normal reads;
@@ -260,8 +293,12 @@ test before ~540 s awake.
 4. After it: `/sys/devices/platform/17c50000.abox/audio_pm` `suspends>=2 resumed>=2 failed=0`
    (trial + T1), `/sys/kernel/gpu/gpu_pm` `suspends=2 resumes=2`, a sound plays (if the HAL
    plays one), the UI renders, touch works.
-5. Lineage's own suspend: screen off, wait 60 s, power key; `cat
-   /sys/kernel/debug/suspend_stats` shows success, no `fail`.
+5. (T1b, a fresh boot: it does not fit after steps 3-4) Lineage's own suspend: screen off by
+   520 s, wait at most 60 s, power key; `cat /sys/kernel/debug/suspend_stats` shows success, no
+   `fail`.
+6. (optional, by 570 s) the cable-in demotion: `echo deep > /sys/power/mem_sleep`, `nohup sh -c
+   "sleep 5; echo mem > /sys/power/state" &`, power within 5 s: `deep request: s2idle instead,
+   vetoes usb-host`.
 
 **T2: deep sleep, power-key wake, cable unplugged (owner present).** As `sleep-1.md` 11.2:
 `echo deep > /sys/power/mem_sleep`, `nohup sh -c "sleep 25; echo mem > /sys/power/state" &`,
@@ -271,9 +308,10 @@ allowed` (the retention trial lets the display gate pass), `PM: suspend entry (d
 CPUs`, `exynos9810 EINT wake: PMU 0x60c ...`, `sleep: deep: CPU_SUSPEND ...`; after the press
 `deep resume: DECON-F restart ... FRAME_COUNT a -> b`, `deep cycle: slept ... WAKEUP_STAT=0x1 ...
 EINT_PEND ... 0x10`, `last_resume_reason` = power key, audio and GPU resume lines as T1, screen
-and touch usable, `/proc/uptime` and `date` advanced by the real time (±2 s). A second sleep
-with the cable in: `deep request: s2idle instead, vetoes usb-host`. F6/F7 (display not
-restorable) = the display off/on path is needed before any daily deep sleep (section 9).
+and touch usable, `/proc/uptime` and `date` advanced by the real time (±2 s), PID1's clock
+(`/proc/timer_list` "now at") by only the awake part. The cable-in demotion is T1 step 6.
+F6/F7 (display not restorable) = the display off/on path is needed before any daily deep sleep
+(section 9).
 
 **T3: deep sleep, PMIC RTC alarm wake (OWNER GATE S-RTC + owner present; the int11-rtc pack).**
 As `sleep-1.md` 11.3: probe lines `PMIC IRQ armed ...`, `write policy sealed ...`; an awake
@@ -330,6 +368,16 @@ New:
 - R9 (r1): the trial now runs every A2/A5 pd-aud bound (no deadline). They have run in no
   trial so far (only in the daily DTBs, never booted); a false trip would end the boot through
   the CL0 watchdog with a `bounded pd-aud access "..."` line naming the section.
+- R10 (r1, r2): the C2-LOST detector has never run across a system sleep. In s2idle it keeps
+  pinging the big cores in C2 every 2 s (section 12 row 8); a real failure of a core to wake from
+  C2 during s2idle would end the boot through C2-LOST, as at run time.
+- R11 (r2): s2idle is only ordinary idle on this port (`enter_s2idle = NULL`,
+  `cpuidle-exynos9810.c:646`): the tick is not frozen, the timers and non-freezable works keep
+  running (C2 detector scans, MUIC poll, ...), and the LITTLE cluster only has WFI, so s2idle
+  saves less than it could. **Next step (efficiency/sleep tracks, not a change here):** evaluate a
+  real `enter_s2idle` on the deepest safe cpuidle state (big C2; what LITTLE and CPU0 may use),
+  which freezes the tick and timekeeping in s2idle, and what the C2 detector and the MCT
+  broadcast need for it.
 
 ## 12. r1 (Sol R1): the A2 no-deadline gate in the sleep-test DTBs; deadline audit
 
@@ -340,8 +388,8 @@ every suspend that would stop the watchdog while a deadline is installed
 (`s3c2410_wdt.c:1834`, `suspend refused: watchdog under a deadline`): every s2idle, T1
 included, and a deep request the arbiter demotes to s2idle (the deep-only keep-armed path
 applies only to `PM_SUSPEND_MEM`). The deadline is CLOCK_BOOTTIME (`ktime_get_boot_fast_ns()`),
-so a deep sleep (T2/T3, 3 min) would also eat its remaining time, while the PID1 deadline
-counts awake time.
+so a deep sleep (T2/T3, 3 min) would also eat its remaining time, while PID1's CLOCK_MONOTONIC
+deadline does not count deep sleep (r2: it does count s2idle, section 13).
 
 **Change (1af72470e).** `exynos9810-crownlte-romram-v23a-int11.dts` deletes the property (the
 -rtc DTB includes it): the A2 gate is the int8/int10 no-deadline gate, as in the daily DTB.
@@ -350,13 +398,16 @@ the guard's requirement that the CL0 watchdog runs, is petted and has the reset 
 bounded pd-aud section (bring-up 90 s, first reads 1 s, service calls 1 s, the stop 5 s, the PM
 steps 5 s, the resume boot 30 s), which are no-ops under a deadline and therefore run now; the
 final stops (CL0 watchdog stop, diagnostic restart). What goes: the 700 s end-of-boot reset of
-the trial gate (the PID1 restart at 600 s of awake time ends the trial boot) and the A2
+the trial gate (the PID1 restart at 600 s of CLOCK_MONOTONIC ends the trial boot) and the A2
 `too close to the watchdog deadline` refusal. Nothing else in the trial depended on the A2
 deadline: the A3 check and DCVDD, the A5 card and the audio PM trial use the guard and the
 bounds, which work in both modes (the daily DTB already runs exactly this). Kernel unchanged.
 
 **Audit: every watchdog, deadline and timer in the int11 trial DTBs** (both variants) that could
-refuse a suspend or expire across a sleep:
+refuse a suspend or expire across a sleep. r2: the two sleep types differ. In **s2idle** the CPUs
+only idle (`enter_s2idle = NULL`), timekeeping runs, jiffies and CLOCK_MONOTONIC advance, and
+timers and non-freezable work items run (frozen: user space and freezable workqueues). In **deep**
+(SYS_SLEEP) timekeeping is suspended, the secondaries are offline and jiffies stop.
 
 | # | Item | Clock / mechanism | Across a sleep | Status |
 |---|---|---|---|---|
@@ -365,14 +416,17 @@ refuse a suspend or expire across a sleep:
 | 3 | suspend S0 deadline (`exynos9810-pm.c`) | wdt deadline | would refuse suspend | inactive: no `samsung,exynos9810-pm` node (S0 diagnostics are not in int11) |
 | 4 | CL0 watchdog itself (`timeout-sec` 30) | hardware counter, petted by the driver | s2idle: stopped by its suspend and restarted at resume (sleep-1 keeps that); deep: `samsung,keep-armed-in-deep-suspend` keeps it counting with the 60 s suspend timeout | as sleep-1 designed; T2 waits 3 min on purpose to learn whether it counts in SYS_SLEEP (`sleep-1.md` F5); the sleep driver refuses deep if an armed watchdog has no reset or petting stopped |
 | 5 | final stops (`s3c2410wdt_crownlte_stop_petting()`): A2 bounds/SysMMU hold/left running, A3 unconfirmed LDO34 off, C2-LOST, MCT fault | latch: no reload ever again | a latched stop refuses every later suspend (`... no longer petted`) | correct: fault states only, the boot is ending |
-| 6 | A2/A5 bounds (r1: active) | delayed work on another CPU (jiffies), per section | no section spans a sleep: the PM steps run inside the suspend/resume callbacks, the resume boot after the thaw; jiffies do not advance while asleep | fine |
+| 6 | A2/A5 bounds (r1: active) | delayed work on another CPU (jiffies), per section | no section is open across either sleep: the PM steps begin and end inside the suspend/resume callbacks (before the s2idle loop / the deep entry, after the wake), the resume boot runs after the thaw, and the A5 open wait is in user tasks that the freezer unwinds (`-ERESTARTSYS`). s2idle: jiffies run, but no bound timer is pending. deep: jiffies stop | fine: cannot false-fire in either |
 | 7 | C2: `samsung,c2-arm-delay-ms` 45 s | one-shot | before any sleep | fine |
-| 8 | C2-LOST detector (`cpuidle-exynos9810.c` `e9810_det_*`) | jiffies scan; a CPU in the firmware stage > `E9810_DET_FW_MIN_MS`, then a ping, 200 ms, a reschedule IPI, 200 ms | skips offline CPUs (deep takes the secondaries offline) and CPUs that left the sampled firmware entry; jiffies exclude the sleep; a ping that cannot be enqueued gives no verdict | fine by design; no `samsung,c2-lost-drill`, no `samsung,mct-local-timers` in the DTBs. Never exercised across a system sleep (risk R10) |
+| 8 | C2-LOST detector (`cpuidle-exynos9810.c` `e9810_det_*`) | scan every 2 s (`system_highpri_wq` on CPU0, not freezable); a CPU in the firmware stage > `E9810_DET_FW_MIN_MS` (1 s), then a ping, 200 ms, a reschedule IPI, 200 ms | **s2idle: keeps scanning**; the big cores sit in C2 (the deepest state `cpuidle_find_deepest_state()` picks) for the whole sleep, so every scan pings them; a core in C2 answers within its exit latency (IPIs are SGIs, not touched by `suspend_device_irqs()`), so no false verdict, only a real loss is reported; each scan wakes the big cores (power, R11). **deep**: the scan does not run (jiffies stop), the secondaries are offline and skipped; after the wake the stage timestamps are fresh | fine by design; no `samsung,c2-lost-drill`, no `samsung,mct-local-timers`. Never exercised across a system sleep (R10) |
 | 9 | A2 resume boot / audio PM trial / GPU PM trial | freezable work, bounded | run after the thaw; a real suspend in the audio trial's cycle makes it INVALID (int10 r4) | fine |
-| 10 | idle-stats windows 180-510 s | `system_long_wq` delayed works (jiffies) | a sleep inside a window would stretch it in wall time | the sleep tests run after the windows (section 8) |
+| 10 | idle-stats windows 180-510 s | `system_long_wq` delayed works (jiffies, not freezable) | s2idle inside a window: the window ends on time and measures the s2idle period; deep inside a window: jiffies stop, the window stretches in wall time | the sleep tests run after the windows (section 8) |
 | 11 | one-shot self-tests: A3 20 s, A2 25 s, BT 40 s, boot QoS 40 s, perf 60 s, booster 95 s, ADC/battery 104-107 s, A5 90 s, shub 150 s | one-shot works | all before the sleep tests | fine |
 | 12 | A4a tone times | - | - | node disabled |
-| 13 | ROM-RAM PID1 (build-37 `init.c`) | the 600 s deadline: CLOCK_MONOTONIC samples plus a tick bound of (600 + 30) s of 100 ms `nanosleep()` ticks (also CLOCK_MONOTONIC); the log loop's 2-50 ms `nanosleep()` | awake time only: a sleep neither uses the budget nor trips the tick bound; no BOOTTIME, `alarm()`, `timerfd` or itimer in PID1 | fine |
+| 13 | ROM-RAM PID1 (build-37 `init.c`) | the 600 s deadline: CLOCK_MONOTONIC samples plus a tick bound of (600 + 30) s of 100 ms `nanosleep()` ticks; the log loop's 2-50 ms `nanosleep()`; no BOOTTIME, `alarm()`, `timerfd` or itimer | **s2idle counts** (CLOCK_MONOTONIC runs; PID1 is frozen and restarts the boot right after the thaw if 600 s passed); **deep does not** (CLOCK_MONOTONIC stops). The tick bound only counts PID1's own wakeups, so it never runs out first | per-test budget in section 8 (r2) |
+| 15 | sensor hub: the SSP debug watchdog (`ssp_debug.c` `debug_timer`, 5 s: `reset_mcu` on missing IRQs/timeouts) | timer_list (jiffies) | stopped before every suspend and re-armed after it: bbd's PM notifier (`bbd.c:1678` PM_SUSPEND_PREPARE -> `ssp_bbd_suspend()` -> `disable_debug_timer()`, `:1683` PM_POST_SUSPEND -> `ssp_bbd_resume()`), s2idle and deep alike (4.9 behaviour) | fine |
+| 16 | sensor hub: the S2 session watch (`crownlte_shub_s2.c` `s2_watch`, 1 s) | delayed work | checks whether lhd still has a live thread, not a time-out; a frozen lhd counts as alive | fine |
+| 17 | MAX77705 MUIC poll (2 s, `system_wq`, not freezable) | delayed work + I2C read | s2idle: keeps polling (a 2 s wakeup on CPU0); a read that fails while the I2C controller is suspended is ignored (no action, no log); deep: stops with jiffies | fine (power only, R11) |
 | 14 | the PMIC RTC alarm (-rtc only) | RTC alarm 0 | the intended T3 wake | OWNER GATE S-RTC |
 
 **r1 build and tests (tree 1af72470e).** Kernel unchanged (Image 915ae403, config 1b89933b);
@@ -406,3 +460,31 @@ and the GNU build ID derived from them (32 bytes in all).
 `...\int11-rtc-r1\` with PROVENANCE.txt (sha256 verified); the r0 `int11\recovery.img` and
 `int11-rtc\recovery.img` deleted after that. The r0 packs refuse every s2idle (R1-S1): do not
 use them for the sleep tests.
+
+## 13. r2 (Sol R2): s2idle keeps the clocks running
+
+**R2-S1 [should].** The r1 text said the PID1 deadline counts "awake time only". That holds for
+deep sleep, not for s2idle: `cpuidle-exynos9810.c:646` sets `enter_s2idle = NULL` on the C2 state,
+so `cpuidle_idle_call()` takes `cpuidle_find_deepest_state()` and the ordinary `enter` in s2idle,
+`tick_freeze()` (reached only through `cpuidle_enter_s2idle()`) never runs and timekeeping is
+never suspended. CLOCK_MONOTONIC and jiffies advance through s2idle. A 60 s s2idle started near
+the old ~540 s limit would pass PID1's 600 s and restart the boot at the wake.
+
+Corrected (doc only, no code or DT change):
+- the timeline (3.1): the 600 s PID1 restart is CLOCK_MONOTONIC: s2idle counts, deep does not;
+- section 8: the clock rules, how to read PID1's clock, and a budget per test boot (T1 s2idle
+  <= 15 s with its command by 525 s; T1.6 demotion check <= 5 s by 570 s; Lineage's own suspend
+  in its own boot, <= 60 s from 520 s; T2 command by 520 s; T3 by 515/535 s; everything ends by
+  ~585 s); a demoted deep request counts as s2idle;
+- the audit (section 12): rows 6, 8, 10 and 13 split by sleep type, rows 15-17 added (the SSP
+  debug watchdog, the S2 session watch, the MUIC poll). Re-checked: no jiffies-based bound or
+  detector can false-fire across an s2idle period. The A2/A5 bounds have no section open across
+  either sleep; the C2-LOST detector keeps pinging in s2idle and the pinged cores answer; the SSP
+  debug watchdog is stopped around every suspend by bbd's PM notifier; the S2 watch is a liveness
+  check, not a time-out; the CL0 watchdog is stopped in s2idle (row 4);
+- risks R10 (C2 detector across a sleep) and R11 (s2idle without `enter_s2idle`: limited
+  savings; next step for the efficiency/sleep tracks: a real `enter_s2idle` on the deepest safe
+  state).
+
+The r1 packs (`int11-r1`, `int11-rtc-r1`) are unchanged; their PROVENANCE.txt quote the new
+budget.
