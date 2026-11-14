@@ -50,6 +50,8 @@ int crownlte_abox_a5_uaif_tristate(struct snd_soc_pcm_runtime *rtd, int tristate
 
 /* for the A5 self-test: firmware components and controls registered so far */
 unsigned int crownlte_abox_a5_fw_components(unsigned int *controls);
+/* A5b: 1 once the ABOX register cache is synced (service running), 0 pending, -errno */
+int crownlte_abox_a5_svc_up(void);
 
 /*
  * star-a5.c: -EIO (logged once, counted in blocked_refusals) if the

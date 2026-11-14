@@ -55,6 +55,14 @@ struct abox_svc_client {
 	 * call refuses from then on; the client stops its streams.
 	 */
 	void (*failed)(struct abox_svc_client *c);
+	/*
+	 * Optional (A5b). Called once when the service goes PENDING ->
+	 * RUNNING while the client is attached, under the A2 service lock
+	 * from the A2 worker: must not sleep and must not call back into the
+	 * svc API (queue a work). A client attached later sees RUNNING in
+	 * exynos9810_abox_svc_state().
+	 */
+	void (*started)(struct abox_svc_client *c);
 };
 
 #ifdef CONFIG_EXYNOS9810_ABOX_A2

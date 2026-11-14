@@ -1354,6 +1354,9 @@ static bool a2_service_start(struct abox_a2 *a, int n)
 	if (a->svc_state == ABOX_SVC_PENDING) {
 		WRITE_ONCE(a->svc_state, ABOX_SVC_RUNNING);
 		a->svc_why = "running";
+		/* A5b: the ASoC side syncs its cached registers and config */
+		if (a->svc_client && a->svc_client->started)
+			a->svc_client->started(a->svc_client);
 	}
 	spin_unlock_irqrestore(&a->svc_lock, flags);
 	ver = READ_ONCE(a->version);

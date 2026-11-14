@@ -29,14 +29,24 @@
  *    accept only "None"; refusals count as speaker_routes_dropped, and a
  *    POST widget clears any non-HPOUT2 output enable it finds.
  *  - The ABOX side gates UAIF1/UAIF4 and the DSM controls (abox-a5.c).
- * The card registers only once the A3 self-test passed in this boot and
- * the A2 ABOX service runs; it then keeps the codec runtime-resumed (one
- * LDO34 on for the rest of the boot instead of one per stream).
+ * The card registers once the A3 self-test passed in this boot, while the
+ * A2 ABOX service is pending or running (A5b: the ABOX side caches its
+ * registers and configuration until the service runs, abox-a5.c); it then
+ * keeps the codec runtime-resumed (one LDO34 on for the rest of the boot
+ * instead of one per stream).
+ *
+ * A5b (Documentation/crownlte/audio-a5b.md): accessory detection through
+ * extcon-madera (the 4.9 mechanism: extcon cables + input switch/key
+ * events), the 4.9 headphone impedance step (still under the cap), the 4.9
+ * MICBIAS configuration, /sys/class/audio/earjack, and the jack/capture
+ * lines of the self-test.
  */
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/extcon/extcon-madera.h>
+#include <linux/input.h>
 #include <linux/mfd/madera/core.h>
 #include <linux/mfd/madera/registers.h>
 #include <linux/mfd/syscon.h>
@@ -112,7 +122,20 @@ struct star_a5 {
 	atomic_t cap_clamped, out_cleared;
 	bool blocked;			/* cap not verified: codec cut, audio off for the boot */
 	atomic_t blocked_refusals;	/* opens/prepares refused while blocked */
-	char result[256];
+	char result[400];
+
+	/* A5b: accessory detection (extcon-madera notifier) and MICBIAS */
+	struct madera *mfd;
+	struct notifier_block madera_nb;
+	bool nb_registered;
+	bool jack_det, ear_mic;		/* 4.9 madera_jack_det / madera_ear_mic */
+	int hp_imp_ohms;		/* last HPDET, -1 = none yet */
+	unsigned int mic_imp_ohms;	/* last MICDET */
+	unsigned int imp_step;		/* 4.9 hp_impedance_step (0.5 dB) */
+	atomic_t imp_clamped;		/* impedance volume + step cut at the cap */
+	int micbias_err;		/* 4.9 MICBIAS configuration result */
+	const char *accdet;		/* extcon-madera state for the self-test */
+	struct device *earjack;
 };
 
 /* ---- MCLK1 ------------------------------------------------------------ */
@@ -482,7 +505,8 @@ static int a5_imp_vol_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(snd_kcontrol_chip(k));
 	unsigned int reg = k->private_value;
-	long v = u->value.integer.value[0];	/* + impedance step 0 (no jack detection yet) */
+	long v = u->value.integer.value[0];
+	unsigned int step = READ_ONCE(s->imp_step), val;
 
 	if (!s->codec)
 		return -ENODEV;
@@ -491,7 +515,66 @@ static int a5_imp_vol_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 				     k->id.name, v);
 		return -EINVAL;
 	}
-	return snd_soc_component_update_bits(s->codec, reg, MADERA_OUT_VOL_MASK, v);
+	/* 4.9 madera_put_impedance_volsw(): value + impedance step; A5b: capped */
+	val = v + step;
+	if (val > A5_HPOUT2_VOL_CAP) {
+		atomic_inc(&s->imp_clamped);
+		dev_info_ratelimited(s->dev, A5 "%s %ld + impedance step %u = %#x: held at the cap %#x\n",
+				     k->id.name, v, step, val, A5_HPOUT2_VOL_CAP);
+		val = A5_HPOUT2_VOL_CAP;
+	}
+	return snd_soc_component_update_bits(s->codec, reg, MADERA_OUT_VOL_MASK, val);
+}
+
+/*
+ * 4.9 star_madera.c imp_table (the crownlte DT has no "imp_table"): ohms
+ * range -> step added to the "HPOUT2L/R Impedance Volume" value. The last
+ * matching row wins, as 4.9 star_madera_hpdet_cb().
+ */
+static const struct {
+	int min, max;
+	unsigned int step;
+} a5_imp_table[] = {
+	{ 0, 13, 0 }, { 14, 25, 5 }, { 26, 42, 7 }, { 43, 100, 14 }, { 101, 200, 18 },
+	{ 201, 450, 20 }, { 451, 1000, 20 }, { 1001, INT_MAX, 16 },
+};
+
+/* 4.9 madera_notify(): HPDET -> jack + impedance step, MICDET -> headset mic */
+static int a5_madera_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct star_a5 *s = container_of(nb, struct star_a5, madera_nb);
+	unsigned int i, step = 0;
+	int meas;
+
+	switch (event) {
+	case MADERA_NOTIFY_HPDET: {
+		const struct madera_hpdet_notify_data *d = data;
+
+		meas = d->impedance_x100 / 100;
+		for (i = 0; i < ARRAY_SIZE(a5_imp_table); i++)
+			if (meas >= a5_imp_table[i].min && meas <= a5_imp_table[i].max)
+				step = a5_imp_table[i].step;
+		WRITE_ONCE(s->jack_det, meas != INT_MAX / 100);
+		WRITE_ONCE(s->hp_imp_ohms, meas);
+		WRITE_ONCE(s->imp_step, step);
+		dev_info(s->dev, A5 "HPDET %d.%02u ohms: jack %s, impedance step %u (applied at the next Impedance Volume write, capped at %#x)\n",
+			 meas, d->impedance_x100 % 100, meas != INT_MAX / 100 ? "in" : "out",
+			 step, A5_HPOUT2_VOL_CAP);
+		break;
+	}
+	case MADERA_NOTIFY_MICDET: {
+		const struct madera_micdet_notify_data *d = data;
+
+		WRITE_ONCE(s->ear_mic, d->present);
+		WRITE_ONCE(s->mic_imp_ohms, d->impedance_x100 / 100);
+		dev_info(s->dev, A5 "MICDET: headset mic %s (%u ohms)\n",
+			 d->present ? "present" : "absent", d->impedance_x100 / 100);
+		break;
+	}
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
 }
 
 static int a5_imp_vol_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *uinfo)
@@ -667,7 +750,10 @@ static int a5_check_codec(struct star_a5 *s, bool fix, int *bad)
  *  - madera runtime PM: the card holds a reference (no callback runs; a
  *    resume would fail at the closed DCVDD rail before any SPI);
  *  - DAPM power changes, FLL lock polls, control writes: regmap only;
- *  - extcon-madera: not built in A5.
+ *  - extcon-madera (A5b): madera_extcon_quarantine() first: a later probe
+ *    refuses, every IRQ handler and detection work returns before any
+ *    access, the pending works are cancelled (not waited for: they take
+ *    the DAPM lock); one already past the check reaches cache-only regmaps.
  */
 static void a5_quarantine_codec(struct star_a5 *s)
 {
@@ -676,6 +762,8 @@ static void a5_quarantine_codec(struct star_a5 *s)
 
 	if (!madera)
 		return;
+	/* A5b: no detection handler or work starts an access from here on */
+	madera_extcon_quarantine(madera);
 	if (madera->irq > 0)
 		disable_irq_nosync(madera->irq);
 	regcache_cache_only(madera->regmap, true);
@@ -683,7 +771,7 @@ static void a5_quarantine_codec(struct star_a5 *s)
 		regcache_cache_only(madera->regmap_32bit, true);
 	if (priv)
 		cancel_work_sync(&priv->adsp[0].boot_work);	/* CS47L92/93: one DSP */
-	dev_emerg(s->dev, A5 "codec quarantined: IRQ off, 16/32-bit regmaps cache-only, DSP boot work drained\n");
+	dev_emerg(s->dev, A5 "codec quarantined: accessory detection stopped, IRQ off, 16/32-bit regmaps cache-only, DSP boot work drained\n");
 }
 
 /*
@@ -937,6 +1025,70 @@ static const struct snd_soc_dapm_route a5_routes[] = {
 	{ "ABOX UAIF2 Capture", NULL, "VINPUTCALL" },
 };
 
+/*
+ * extcon-madera re-enables HPOUT2 after its clamp (jack inserted and
+ * measured) outside DAPM: the cap is verified first, under the DAPM lock as
+ * the guard supplies (a failure cuts the codec, a5_enforce()).
+ */
+static int a5_out_restore_check(struct madera *madera)
+{
+	struct star_a5 *s = READ_ONCE(a5_card_drv);
+
+	if (!s || !s->codec)
+		return -ENODEV;
+	return a5_enforce(s, "headphone output restored after the jack clamp");
+}
+
+/*
+ * 4.9 madera_configure_micbias() with the crownlte DT (mainline madera has
+ * no micbias regulators): MICBIAS1 1.8 V (DMICs), MICBIAS2 2.8 V soft start
+ * (headset mic), no bypass, no external cap (4.9 read "wlf,ext-cap", the DT
+ * has "cirrus,ext-cap": 0), active discharge on 1A/1B/1C and 2A (register
+ * defaults already). Before any micbias is enabled (card registration, no
+ * stream, extcon not started); each write read back.
+ */
+static const struct {
+	unsigned int reg, mask, val;
+} a5_micbias[] = {
+	{ MADERA_MIC_BIAS_CTRL_1, 0x81ea, 0x0060 },	/* LVL 3, EXT_CAP/BYPASS/RATE 0 */
+	{ MADERA_MIC_BIAS_CTRL_2, 0x81ea, 0x01a8 },	/* LVL 0xd, RATE */
+	{ MADERA_MIC_BIAS_CTRL_5, 0x0222, 0x0222 },	/* MICB1A/1B/1C DISCH */
+	{ MADERA_MIC_BIAS_CTRL_6, 0x0002, 0x0002 },	/* MICB2A DISCH */
+};
+
+static int a5_micbias_config(struct star_a5 *s)
+{
+	struct regmap *rm = s->codec->regmap;
+	unsigned int i, v;
+	int ret;
+
+	for (i = 0; i < 2; i++) {
+		ret = regmap_read(rm, a5_micbias[i].reg, &v);
+		if (ret)
+			return ret;
+		if (v & MADERA_MICB1_ENA) {
+			dev_err(s->dev, A5 "MICBIAS%u already enabled (%#x): not reconfigured\n",
+				i + 1, v);
+			return -EBUSY;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(a5_micbias); i++) {
+		ret = regmap_update_bits(rm, a5_micbias[i].reg, a5_micbias[i].mask,
+					 a5_micbias[i].val);
+		if (!ret)
+			ret = regmap_read(rm, a5_micbias[i].reg, &v);
+		if (!ret && (v & a5_micbias[i].mask) != a5_micbias[i].val)
+			ret = -EIO;
+		if (ret) {
+			dev_err(s->dev, A5 "MICBIAS register %#x not set (%d, %#x)\n",
+				a5_micbias[i].reg, ret, v);
+			return ret;
+		}
+	}
+	dev_info(s->dev, A5 "MICBIAS1 1.8 V, MICBIAS2 2.8 V soft start, no bypass (4.9 values)\n");
+	return 0;
+}
+
 static int a5_late_probe(struct snd_soc_card *card)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
@@ -972,6 +1124,18 @@ static int a5_late_probe(struct snd_soc_card *card)
 	}
 	dev_info(s->dev, A5 "HPOUT2 cap %#x (-40 dB) and mixer input cap 0 dB in place and verified (%d field(s) brought down), HPOUT1/HPOUT3/SPKDAT1 gated\n",
 		 A5_HPOUT2_VOL_CAP, bad);
+	/* not a safety item: a failure is reported by the self-test */
+	s->micbias_err = a5_micbias_config(s);
+	/* A5b: before extcon-madera can probe (it waits for card->instantiated) */
+	s->mfd = dev_get_drvdata(s->madera);
+	s->mfd->out_restore_check = a5_out_restore_check;
+	if (!s->nb_registered) {
+		s->madera_nb.notifier_call = a5_madera_notify;
+		ret = blocking_notifier_chain_register(&s->mfd->notifier, &s->madera_nb);
+		if (ret)
+			return ret;
+		s->nb_registered = true;
+	}
 	return 0;
 }
 
@@ -979,6 +1143,12 @@ static int a5_card_remove(struct snd_soc_card *card)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
 
+	if (s->mfd)
+		s->mfd->out_restore_check = NULL;
+	if (s->nb_registered) {
+		blocking_notifier_chain_unregister(&s->mfd->notifier, &s->madera_nb);
+		s->nb_registered = false;
+	}
 	if (s->madera_held) {
 		pm_runtime_put(s->madera);
 		s->madera_held = false;
@@ -1196,6 +1366,37 @@ static bool a5_amp_unbound(void)
 	return true;
 }
 
+/*
+ * The 4.9 capture paths (mixer_paths + the card routes), widget by widget,
+ * card source to the UAIF0 capture DAI (AIF1TX1/2 -> UAIF0, the 4.9 HAL
+ * capture link; the "AIF1TX1/2 Input 1" muxes are HAL controls).
+ */
+static const struct {
+	const char *name;
+	const char *w[6];
+} a5_capture[] = {
+	{ "headset mic", { "HEADSETMIC", "MICBIAS2A", "IN1BLN", "IN1L PGA", "AIF1TX1",
+			   "ABOX UAIF0 Capture" } },
+	{ "main mic (DMIC1)", { "DMIC1", "MICBIAS1A", "IN3L", "IN3L PGA", "AIF1TX1",
+				"ABOX UAIF0 Capture" } },
+	{ "sub mic (DMIC2)", { "DMIC2", "MICBIAS1B", "IN2ALN", "IN2L PGA", "AIF1TX2",
+			       "ABOX UAIF0 Capture" } },
+	{ "DMIC3", { "DMIC3", "MICBIAS1C", "IN3R", "IN3R PGA", "AIF1TX2",
+		     "ABOX UAIF0 Capture" } },
+	{ "DMIC4", { "DMIC4", "MICBIAS1B", "IN4L", "IN4L PGA", "AIF1TX2",
+		     "ABOX UAIF0 Capture" } },
+};
+
+static bool a5_widget(struct snd_soc_card *card, const char *name)
+{
+	struct snd_soc_dapm_widget *w;
+
+	for_each_card_widgets(card, w)
+		if (w->name && !strcmp(w->name, name))
+			return true;
+	return false;
+}
+
 static void a5_selftest(struct work_struct *w)
 {
 	struct star_a5 *s = container_of(to_delayed_work(w), struct star_a5, test_work);
@@ -1206,6 +1407,7 @@ static void a5_selftest(struct work_struct *w)
 	const char *why = NULL;
 	bool amp_unbound, pass;
 	int cap_bad, cap_err;
+	unsigned int cap_ok = 0, j;
 
 	pr_info(A5T "start uptime=%lld ms\n", ktime_to_ms(ktime_get_boottime()));
 	if (!s->registered || !card->instantiated) {
@@ -1290,6 +1492,28 @@ mismatch:
 	}
 	fwc = crownlte_abox_a5_fw_components(&fwctl);
 	amp_unbound = a5_amp_unbound();
+
+	/* A5b: capture paths (widgets only, nothing powered) */
+	for (i = 0; i < ARRAY_SIZE(a5_capture); i++) {
+		const char *gone = NULL;
+
+		for (j = 0; j < ARRAY_SIZE(a5_capture[i].w) && !gone; j++)
+			if (!a5_widget(card, a5_capture[i].w[j]))
+				gone = a5_capture[i].w[j];
+		if (!gone)
+			cap_ok++;
+		pr_info(A5T "capture path %s: %s -> %s -> %s -> %s -> %s -> %s: %s%s\n",
+			a5_capture[i].name, a5_capture[i].w[0], a5_capture[i].w[1],
+			a5_capture[i].w[2], a5_capture[i].w[3], a5_capture[i].w[4],
+			a5_capture[i].w[5], gone ? "MISSING " : "ok", gone ? gone : "");
+	}
+	/* A5b: jack state, read-only (last extcon-madera reports) */
+	s->accdet = !s->mfd ? "no-codec" : READ_ONCE(s->mfd->accdet_off) ? "quarantined" :
+		    s->mfd->extcon_info ? "running" : "not-bound";
+	pr_info(A5T "jack: accessory detection %s, headphone %s (%d ohms, step %u), headset mic %s (%u ohms), MICBIAS config %d\n",
+		s->accdet, READ_ONCE(s->jack_det) ? "in" : "out", READ_ONCE(s->hp_imp_ohms),
+		READ_ONCE(s->imp_step), READ_ONCE(s->ear_mic) ? "present" : "absent",
+		READ_ONCE(s->mic_imp_ohms), s->micbias_err);
 	cap_err = a5_check_codec(s, false, &cap_bad);
 
 	if (pcm_bad)
@@ -1306,13 +1530,23 @@ mismatch:
 		why = "hpout2-cap";
 	else if (exynos9810_abox_svc_state(s->abox_svc, NULL) != ABOX_SVC_RUNNING)
 		why = "abox-service";
+	else if (crownlte_abox_a5_svc_up() != 1)
+		why = "abox-sync";
+	else if (cap_ok != ARRAY_SIZE(a5_capture))
+		why = "capture-paths";
+	else if (s->micbias_err)
+		why = "micbias";
+	else if (strcmp(s->accdet, "running"))
+		why = "accdet";
 	pass = !why;
 	snprintf(s->result, sizeof(s->result),
-		 "%s amp=%s links=%u missing_ctls=%u speaker_routes_dropped=%u pcm_mismatch=%u unexpected_missing=%u fw_components=%u fw_ctls=%u hpout2_cap=%#x over_cap=%d clamped=%d audio_blocked=%d blocked_refusals=%d%s%s",
+		 "%s amp=%s links=%u missing_ctls=%u speaker_routes_dropped=%u pcm_mismatch=%u unexpected_missing=%u fw_components=%u fw_ctls=%u hpout2_cap=%#x over_cap=%d clamped=%d audio_blocked=%d blocked_refusals=%d capture_paths=%u/%zu accdet=%s jack=%s mic=%s hp_ohms=%d imp_step=%u imp_clamped=%d%s%s",
 		 pass ? "PASS" : "FAIL", amp_unbound ? "unbound" : "BOUND", links, missing,
 		 crownlte_a5_speaker_routes_dropped(), pcm_bad, unexpected, fwc, fwctl,
 		 A5_HPOUT2_VOL_CAP, cap_bad, atomic_read(&s->cap_clamped), READ_ONCE(s->blocked),
-		 atomic_read(&s->blocked_refusals),
+		 atomic_read(&s->blocked_refusals), cap_ok, ARRAY_SIZE(a5_capture), s->accdet,
+		 READ_ONCE(s->jack_det) ? "in" : "out", READ_ONCE(s->ear_mic) ? "yes" : "no",
+		 READ_ONCE(s->hp_imp_ohms), READ_ONCE(s->imp_step), atomic_read(&s->imp_clamped),
 		 why ? " fails: " : "", why ? why : "");
 	if (pass)
 		pr_info(A5T "%s\n", s->result);
@@ -1353,7 +1587,109 @@ static struct attribute *a5_attrs[] = {
 };
 ATTRIBUTE_GROUPS(a5);
 
-/* ---- registration: after A3 passed and with the A2 service running ---- */
+/*
+ * ---- /sys/class/audio/earjack (4.9 sec_audio_sysfs.c + jack_madera_sysfs_cb.c)
+ * state: jack or headset mic (4.9 get_jack_status); key_state: 1 while the
+ * MICD level is the KEY_MEDIA range (4.9 get_key_status, one codec register
+ * read); mic_adc: the last MICDET impedance in ohms (4.9 ran a manual mic
+ * measurement here; A5b reports the last automatic one, no codec write);
+ * select_jack: accepted and ignored (4.9: "To be developed").
+ */
+static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct star_a5 *s = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(s->jack_det) || READ_ONCE(s->ear_mic));
+}
+static DEVICE_ATTR_RO(state);
+
+static ssize_t key_state_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct star_a5 *s = dev_get_drvdata(dev);
+	struct madera *m = s->mfd;
+	unsigned int val, lvl, n;
+	int key = 0;
+
+	if (m && READ_ONCE(s->ear_mic) && !READ_ONCE(s->blocked) && !READ_ONCE(m->accdet_off) &&
+	    !regmap_read(m->regmap, MADERA_MIC_DETECT_1_CONTROL_3, &val) &&
+	    (val & MADERA_MICD_LVL_0_TO_7)) {
+		lvl = (val & MADERA_MICD_LVL_MASK) >> MADERA_MICD_LVL_SHIFT;
+		n = lvl ? ffs(lvl) - 1 : 0;
+		if (lvl && n < m->pdata.accdet[0].num_micd_ranges &&
+		    m->pdata.accdet[0].micd_ranges &&
+		    m->pdata.accdet[0].micd_ranges[n].key == KEY_MEDIA)
+			key = 1;
+	}
+	return sysfs_emit(buf, "%d\n", key);
+}
+static DEVICE_ATTR_RO(key_state);
+
+static ssize_t mic_adc_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct star_a5 *s = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(s->ear_mic) ? READ_ONCE(s->mic_imp_ohms) : 0);
+}
+static DEVICE_ATTR_RO(mic_adc);
+
+static ssize_t select_jack_store(struct device *dev, struct device_attribute *attr,
+				 const char *buf, size_t size)
+{
+	dev_info(dev, A5 "select_jack %c: ignored (4.9 had no implementation)\n",
+		 size ? buf[0] : '-');
+	return size;
+}
+static DEVICE_ATTR_WO(select_jack);
+
+static struct attribute *a5_earjack_attrs[] = {
+	&dev_attr_state.attr,
+	&dev_attr_key_state.attr,
+	&dev_attr_mic_adc.attr,
+	&dev_attr_select_jack.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(a5_earjack);
+
+static const struct class a5_audio_class = {
+	.name = "audio",
+};
+
+/*
+ * After the card is instantiated: /sys/class/audio/earjack, then bind
+ * extcon-madera (the madera MFD cell created at boot; its probe deferred
+ * until the card is instantiated). Errors only reported: playback and the
+ * cap do not depend on accessory detection.
+ */
+static void a5_accdet_start(struct star_a5 *s)
+{
+	struct device *ext;
+	int ret;
+
+	ret = class_register(&a5_audio_class);
+	if (ret) {
+		dev_err(s->dev, A5 "class audio: %d (no earjack sysfs)\n", ret);
+	} else {
+		s->earjack = device_create_with_groups(&a5_audio_class, s->dev, 0, s,
+						       a5_earjack_groups, "earjack");
+		if (IS_ERR(s->earjack)) {
+			dev_err(s->dev, A5 "earjack device: %ld\n", PTR_ERR(s->earjack));
+			s->earjack = NULL;
+		}
+	}
+	if (READ_ONCE(s->blocked))
+		return;
+	ext = device_find_child_by_name(s->madera, "madera-extcon");
+	if (!ext) {
+		dev_err(s->dev, A5 "no madera-extcon device: accessory detection off\n");
+		return;
+	}
+	ret = device_attach(ext);
+	dev_info(s->dev, A5 "accessory detection (extcon-madera): %s (%d)\n",
+		 ext->driver ? "bound" : "not bound", ret);
+	put_device(ext);
+}
+
+/* ---- registration: after A3 passed (A5b: service pending or running) ---- */
 
 static void a5_register(struct work_struct *w)
 {
@@ -1369,12 +1705,11 @@ static void a5_register(struct work_struct *w)
 		pr_err(A5T "%s\n", s->result);
 		return;
 	}
-	if (st != ABOX_SVC_RUNNING || !exynos9810_audio_a3_passed()) {
+	if (!exynos9810_audio_a3_passed()) {
 		if (waited > A5_GIVE_UP_MS) {
 			snprintf(s->result, sizeof(s->result),
-				 "FAIL card=not-registered (after %lld ms: abox service %s, A3 %s)",
-				 waited, st == ABOX_SVC_RUNNING ? "running" : "pending",
-				 exynos9810_audio_a3_passed() ? "passed" : "not passed");
+				 "FAIL card=not-registered (after %lld ms: abox service %s, A3 not passed)",
+				 waited, st == ABOX_SVC_RUNNING ? "running" : "pending");
 			pr_err(A5T "%s\n", s->result);
 			return;
 		}
@@ -1392,8 +1727,11 @@ static void a5_register(struct work_struct *w)
 		return;
 	}
 	s->registered = true;
-	dev_info(s->dev, A5 "card \"%s\" registered (A3 passed, ABOX service running)\n",
-		 s->card.name);
+	dev_info(s->dev, A5 "card \"%s\" registered at %lld ms (A3 passed, ABOX service %s)\n",
+		 s->card.name, ktime_to_ms(ktime_get_boottime()),
+		 exynos9810_abox_svc_state(s->abox_svc, NULL) == ABOX_SVC_RUNNING ? "running" :
+		 "pending: PCM opens refused until it runs");
+	a5_accdet_start(s);
 	/* self-test at samsung,audio-a5-selftest-ms, at least 20 s after the card */
 	now = ktime_to_ms(ktime_get_boottime());
 	at = max_t(s64, s->selftest_ms, now + 20000);
@@ -1424,6 +1762,7 @@ static int star_a5_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	s->dev = dev;
 	s->t0 = ktime_get();
+	s->hp_imp_ohms = -1;
 	platform_set_drvdata(pdev, s);
 	if (of_property_read_u32(dev->of_node, "samsung,audio-a5-selftest-ms", &s->selftest_ms) ||
 	    s->selftest_ms < 60000 || s->selftest_ms > 600000)
@@ -1474,7 +1813,7 @@ static int star_a5_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&s->reg_work, a5_register);
 	INIT_DELAYED_WORK(&s->test_work, a5_selftest);
 	queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
-	dev_info(dev, A5 "Star-Madera card waits for the A3 PASS and the ABOX service; self-test at >= %u ms\n",
+	dev_info(dev, A5 "Star-Madera card waits for the A3 PASS; self-test at >= %u ms\n",
 		 s->selftest_ms);
 	return 0;
 }
@@ -1485,6 +1824,9 @@ static void star_a5_shutdown(struct platform_device *pdev)
 
 	cancel_delayed_work_sync(&s->reg_work);
 	cancel_delayed_work_sync(&s->test_work);
+	/* A5b: no detection work or handler touches the codec from here on */
+	if (s->mfd)
+		madera_extcon_quarantine(s->mfd);
 	/* outputs off before the codec rail goes (the A3 shutdown runs after) */
 	if (s->codec)
 		snd_soc_component_update_bits(s->codec, MADERA_OUTPUT_ENABLES_1,

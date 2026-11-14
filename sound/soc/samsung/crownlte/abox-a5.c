@@ -125,6 +125,14 @@ static_assert(sizeof(struct a5_fw_desc_head) == 24);
 
 /* ---- 4.9 sound/soc/samsung/abox/abox.h (SFR) -------------------------- */
 
+#define ABOX_IP_INDEX			0x0000
+#define ABOX_VERSION			0x0004
+#define ABOX_SYSPOWER_CTRL		0x0010
+#define ABOX_SYSPOWER_STATUS		0x0014
+#define ABOX_SYSTEM_CONFIG0		0x0020
+#define ABOX_REMAP_MASK			0x0024
+#define ABOX_REMAP_ADDR			0x0028
+#define ABOX_DYN_CLOCK_OFF		0x0030
 #define ABOX_QCHANNEL_DISABLE		0x0038
 #define ABOX_ROUTE_CTRL0		0x0040
 #define ABOX_ROUTE_CTRL1		0x0044
@@ -141,7 +149,10 @@ static_assert(sizeof(struct a5_fw_desc_head) == 24);
 #define ABOX_SPUM_CTRL3			0x030c
 #define ABOX_UAIF_CTRL0(x)		(0x0500 + (x) * 0x10)
 #define ABOX_UAIF_CTRL1(x)		(0x0504 + (x) * 0x10)
+#define ABOX_UAIF_STATUS(x)		(0x050c + (x) * 0x10)
 #define ABOX_DSIF_CTRL			0x0550
+#define ABOX_DSIF_STATUS		0x0554
+#define ABOX_RDMA_VOL_FACTOR3		0x1318
 #define ABOX_RDMA_CTRL0(x)		(0x1000 + (x) * 0x100)
 #define ABOX_WDMA_CTRL(x)		(0x2000 + (x) * 0x100)
 #define  ABOX_DMA_ENABLE		BIT(0)
@@ -291,6 +302,16 @@ struct a5 {
 	struct snd_soc_component *cmpnt;	/* under comp_mutex */
 	struct abox_svc_client client;
 	bool dead;			/* the A2 service failed for good */
+	/*
+	 * A5b: false until the service runs and start_work synced the
+	 * register cache and replayed the config IPCs (under lock); until
+	 * then the regmap is cache-only, config IPCs are only recorded and
+	 * PCM/UAIF opens are refused.
+	 */
+	bool svc_up;
+	int sync_err;			/* last start_work result */
+	bool vol_factor3_set;
+	struct work_struct start_work;
 	struct work_struct dead_work;
 	struct clk *clk_audif, *clk_bus, *clk_pll;
 	struct pinctrl *pinctrl;
@@ -381,6 +402,103 @@ static int a5_reg_update_bits(void *ctx, unsigned int reg, unsigned int mask,
 	return exynos9810_abox_svc_sfr_update(a->abox, reg, mask, val);
 }
 
+/*
+ * A5b: the 4.9 ABOX regmap cache (abox.c abox_regmap_config: rbtree cache,
+ * abox_reg_defaults_9810, the volatile and readable lists), so the card
+ * can register before the service runs: until then every access is
+ * cache-only, and start_work syncs what differs from the defaults (4.9
+ * abox_restore_register() after each firmware boot). Writeable: only the
+ * registers this driver writes (4.9 also listed SYSPOWER_CTRL, the remap,
+ * SYSTEM_CONFIG0, DYN_CLOCK_OFF and VOL_FACTOR: never written from here).
+ */
+static const struct reg_default a5_reg_defaults[] = {
+	{ 0x0000, 0x41424F58 }, { 0x0010, 0x00000000 }, { 0x0014, 0x00000000 },
+	{ 0x0020, 0x00004444 }, { 0x0024, 0xFFF00000 }, { 0x0028, 0x17D00000 },
+	{ 0x0030, 0x7FFFFFFF }, { 0x0038, 0x00000000 }, { 0x0040, 0x00000000 },
+	{ 0x0044, 0x00000000 }, { 0x0048, 0x00000000 }, { 0x0200, 0x00000000 },
+	{ 0x0204, 0x00000000 }, { 0x0208, 0x00000000 }, { 0x020C, 0x00000000 },
+	{ 0x0220, 0x00000000 }, { 0x0224, 0x00000000 }, { 0x0228, 0x00000000 },
+	{ 0x022C, 0x00000000 }, { 0x0230, 0x00000000 }, { 0x0234, 0x00000000 },
+	{ 0x0238, 0x00000000 }, { 0x023C, 0x00000000 }, { 0x0240, 0x00000000 },
+	{ 0x0260, 0x00000000 }, { 0x0280, 0x00000000 }, { 0x0284, 0x00000000 },
+	{ 0x0300, 0x00000000 }, { 0x0304, 0x00000000 }, { 0x0308, 0x00000000 },
+	{ 0x030C, 0x00000000 }, { 0x0320, 0x00000000 }, { 0x0324, 0x00000000 },
+	{ 0x0328, 0x00000000 }, { 0x032C, 0x00000000 }, { 0x0330, 0x00000000 },
+	{ 0x0334, 0x00000000 }, { 0x0338, 0x00000000 }, { 0x033C, 0x00000000 },
+	{ 0x0340, 0x00000000 }, { 0x0344, 0x00000000 }, { 0x0348, 0x00000000 },
+	{ 0x0500, 0x01000010 }, { 0x0504, 0x00000000 }, { 0x050C, 0x00000000 },
+	{ 0x0510, 0x01000010 }, { 0x0514, 0x00000000 }, { 0x051C, 0x00000000 },
+	{ 0x0520, 0x01000010 }, { 0x0524, 0x00000000 }, { 0x052C, 0x00000000 },
+	{ 0x0530, 0x01000010 }, { 0x0534, 0x00000000 }, { 0x053C, 0x00000000 },
+	{ 0x0540, 0x01000010 }, { 0x0544, 0x00000000 }, { 0x054C, 0x00000000 },
+	{ 0x0550, 0x00000000 }, { 0x0554, 0x00000000 }, { 0x1318, 0x00000000 },
+};
+
+static bool a5_volatile_reg(struct device *dev, unsigned int reg)
+{
+	switch (reg) {
+	case ABOX_SYSPOWER_CTRL:
+	case ABOX_SYSPOWER_STATUS:
+	case ABOX_SPUS_CTRL2:
+	case ABOX_SPUS_CTRL3:
+	case ABOX_SPUM_CTRL2:
+	case ABOX_SPUM_CTRL3:
+	case ABOX_UAIF_STATUS(0):
+	case ABOX_UAIF_STATUS(1):
+	case ABOX_UAIF_STATUS(2):
+	case ABOX_UAIF_STATUS(3):
+	case ABOX_UAIF_STATUS(4):
+	case ABOX_DSIF_STATUS:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool a5_writeable_reg(struct device *dev, unsigned int reg)
+{
+	switch (reg) {
+	case ABOX_QCHANNEL_DISABLE:
+	case ABOX_ROUTE_CTRL0:
+	case ABOX_ROUTE_CTRL1:
+	case ABOX_ROUTE_CTRL2:
+	case ABOX_SPUS_CTRL0:
+	case ABOX_SPUS_CTRL1:
+	case ABOX_SPUS_CTRL2:
+	case ABOX_SPUS_CTRL3:
+	case ABOX_SPUS_CTRL_SIFS_CNT0:
+	case ABOX_SPUS_CTRL_SIFS_CNT1:
+	case ABOX_SPUM_CTRL0:
+	case ABOX_SPUM_CTRL1:
+	case ABOX_SPUM_CTRL2:
+	case ABOX_SPUM_CTRL3:
+	case ABOX_DSIF_CTRL:
+		return true;
+	default:
+		return reg >= ABOX_UAIF_CTRL0(0) && reg <= ABOX_UAIF_CTRL1(4) &&
+		       (reg - ABOX_UAIF_CTRL0(0)) % 0x10 <= 4;
+	}
+}
+
+static bool a5_readable_reg(struct device *dev, unsigned int reg)
+{
+	switch (reg) {
+	case ABOX_IP_INDEX:
+	case ABOX_VERSION:
+	case ABOX_SYSPOWER_CTRL:
+	case ABOX_SYSPOWER_STATUS:
+	case ABOX_SYSTEM_CONFIG0:
+	case ABOX_REMAP_MASK:
+	case ABOX_REMAP_ADDR:
+	case ABOX_DYN_CLOCK_OFF:
+	case ABOX_DSIF_STATUS:
+	case ABOX_RDMA_VOL_FACTOR3:
+		return true;
+	default:
+		return a5_writeable_reg(dev, reg) || a5_volatile_reg(dev, reg);
+	}
+}
+
 static const struct regmap_config a5_regmap_config = {
 	.reg_bits = 32,
 	.val_bits = 32,
@@ -389,8 +507,26 @@ static const struct regmap_config a5_regmap_config = {
 	.reg_read = a5_reg_read,
 	.reg_write = a5_reg_write,
 	.reg_update_bits = a5_reg_update_bits,
-	.cache_type = REGCACHE_NONE,
+	.volatile_reg = a5_volatile_reg,
+	.readable_reg = a5_readable_reg,
+	.writeable_reg = a5_writeable_reg,
+	.reg_defaults = a5_reg_defaults,
+	.num_reg_defaults = ARRAY_SIZE(a5_reg_defaults),
+	.cache_type = REGCACHE_MAPLE,
 };
+
+/*
+ * Config IPCs (SIF rate/format, ERAP, audio mode, sound type): sent while
+ * the service is up; before that only the state is kept (the callers
+ * store it) and start_work replays it (4.9 abox_restore_data()). a->lock
+ * held.
+ */
+static int a5_cfg_ipc(struct a5 *a, struct a5_msg *m)
+{
+	if (!a->svc_up)
+		return 0;
+	return a5_ipc(a, m);
+}
 
 static u32 a5_sfr(struct a5 *a, u32 reg)
 {
@@ -472,7 +608,7 @@ static int a5_sif_rate_ipc(struct a5 *a, unsigned int val, unsigned int rate_msg
 
 	a->sif_rate[a5_sif_idx(rate_msg)] = val;
 	m.p[0] = a5_get_sif_rate(a, rate_msg);
-	return a5_ipc(a, &m);
+	return a5_cfg_ipc(a, &m);
 }
 
 /* 4.9 abox_sif_format_put_ipc(); a->lock held */
@@ -500,7 +636,7 @@ static int a5_sif_format_ipc(struct a5 *a, snd_pcm_format_t format, int channels
 	}
 	m.p[0] = width;
 	m.p[1] = a5_get_sif_channels(a, fmt_msg);
-	return a5_ipc(a, &m);
+	return a5_cfg_ipc(a, &m);
 }
 
 /* ---- controls (4.9 abox_cmpnt_controls) -------------------------------- */
@@ -644,7 +780,7 @@ static int a5_erap_ipc(struct a5 *a, unsigned int type, unsigned int val)
 	m.p[1] = 0;
 	m.p[2] = val;
 	a->erap_status[type] = val;
-	return a5_ipc(a, &m);
+	return a5_cfg_ipc(a, &m);
 }
 
 static int a5_erap_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
@@ -711,7 +847,7 @@ static int a5_mode_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 		a->audio_mode = m.p[0];
 	else
 		a->sound_type = m.p[0];
-	ret = a5_ipc(a, &m);
+	ret = a5_cfg_ipc(a, &m);
 	mutex_unlock(&a->lock);
 	return ret;
 }
@@ -746,9 +882,14 @@ static int a5_vol_factor_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *
 
 	if (v < 0 || v > DMA_VOL_FACTOR_MAX_STEPS)
 		return -EINVAL;
-	ret = exynos9810_abox_svc_sfr_update(a->abox, 0x1318, GENMASK(23, 0), v);
-	if (!ret)
+	mutex_lock(&a->lock);
+	ret = a->svc_up ? exynos9810_abox_svc_sfr_update(a->abox, ABOX_RDMA_VOL_FACTOR3,
+							 GENMASK(23, 0), v) : 0;
+	if (!ret) {
 		WRITE_ONCE(a->vol_factor3, v);
+		a->vol_factor3_set = true;	/* replayed by start_work */
+	}
+	mutex_unlock(&a->lock);
 	return ret;
 }
 static const DECLARE_TLV_DB_LINEAR(a5_vol_factor_gain, 0, 0);
@@ -1571,6 +1712,87 @@ static void a5_svc_failed(struct abox_svc_client *client)
 	schedule_work(&a->dead_work);
 }
 
+/* A5b: the service went RUNNING (A2 service lock held, cannot sleep) */
+static void a5_svc_started(struct abox_svc_client *client)
+{
+	struct a5 *a = container_of(client, struct a5, client);
+
+	schedule_work(&a->start_work);
+}
+
+/*
+ * A5b, once per boot when the service runs: the cached registers that
+ * differ from the 4.9 defaults are written (the service boot started
+ * from a pd-aud cycle: reset values), then the config IPCs are replayed
+ * (4.9 abox_restore_data(): SIF rates and formats, ERAP echo cancel and
+ * VI sense (gated: 0), audio mode, sound type) and VOL_FACTOR3 if it was
+ * set. PCM and UAIF opens are refused until this succeeded; a failed
+ * sync keeps them refused for the boot (cache-only again).
+ */
+static void a5_start_work(struct work_struct *w)
+{
+	struct a5 *a = container_of(w, struct a5, start_work);
+	unsigned int i, ipc_err = 0;
+	int ret;
+
+	if (READ_ONCE(a->dead) ||
+	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
+		return;
+	mutex_lock(&a->lock);
+	if (a->svc_up || a->sync_err) {
+		mutex_unlock(&a->lock);
+		return;
+	}
+	regcache_cache_only(a->regmap, false);
+	regcache_mark_dirty(a->regmap);
+	ret = regcache_sync(a->regmap);
+	if (ret) {
+		regcache_cache_only(a->regmap, true);
+		a->sync_err = ret;
+		mutex_unlock(&a->lock);
+		dev_err(a->dev, A5 "ABOX register cache sync failed (%d): PCM opens stay refused for this boot\n",
+			ret);
+		return;
+	}
+	WRITE_ONCE(a->svc_up, true);
+	for (i = SET_MIXER_SAMPLE_RATE; i <= SET_INMUX4_SAMPLE_RATE; i++)
+		ipc_err += !!a5_sif_rate_ipc(a, a->sif_rate[a5_sif_idx(i)], i);
+	for (i = SET_MIXER_FORMAT; i <= SET_INMUX4_FORMAT; i++)
+		ipc_err += !!a5_sif_format_ipc(a, a->sif_format[a5_sif_idx(i)],
+						 a->sif_channels[a5_sif_idx(i)], i);
+	ipc_err += !!a5_erap_ipc(a, ERAP_ECHO_CANCEL, a->erap_status[ERAP_ECHO_CANCEL]);
+	ipc_err += !!a5_erap_ipc(a, ERAP_VI_SENSE, 0);	/* gated: VI sensing stays off */
+	{
+		struct a5_msg m = { .ipcid = IPC_SYSTEM, .msgtype = ABOX_SET_MODE };
+
+		m.p[0] = a->audio_mode;
+		ipc_err += !!a5_ipc(a, &m);
+	}
+	if (a->sound_type) {
+		struct a5_msg m = { .ipcid = IPC_SYSTEM, .msgtype = ABOX_SET_TYPE };
+
+		m.p[0] = a->sound_type;
+		ipc_err += !!a5_ipc(a, &m);
+	}
+	if (a->vol_factor3_set)
+		ipc_err += !!exynos9810_abox_svc_sfr_update(a->abox, ABOX_RDMA_VOL_FACTOR3,
+								 GENMASK(23, 0), a->vol_factor3);
+	mutex_unlock(&a->lock);
+	dev_info(a->dev, A5 "ABOX service running: register cache synced, config replayed (%u IPC error(s)), PCM opens allowed\n",
+		 ipc_err);
+}
+
+/* for the A5 self-test: 1 once the cache is synced, else -errno or 0 (pending) */
+int crownlte_abox_a5_svc_up(void)
+{
+	struct a5 *a = READ_ONCE(a5_global);
+
+	if (!a)
+		return -ENODEV;
+	return READ_ONCE(a->svc_up) ? 1 : READ_ONCE(a->sync_err);
+}
+EXPORT_SYMBOL_GPL(crownlte_abox_a5_svc_up);
+
 /*
  * Every open stream ends DISCONNECTED (the service does not come back in
  * this boot), as snd_pcm_dev_disconnect() does: a running stream through
@@ -1684,7 +1906,7 @@ static int a5_pcm_open(struct snd_soc_component *c, struct snd_pcm_substream *ss
 				     d->capture ? 'W' : 'R', d->id);
 		return -ENODEV;
 	}
-	if (READ_ONCE(a->dead) ||
+	if (READ_ONCE(a->dead) || !READ_ONCE(a->svc_up) ||
 	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
 		return -ENODEV;
 	if (!d->mapped)
@@ -2026,7 +2248,8 @@ static int a5_uaif_startup(struct snd_pcm_substream *ss, struct snd_soc_dai *dai
 		crownlte_a5_speaker_route_dropped(a->dev, "UAIF1 (MAX98512 link) start");
 		return -EPERM;
 	}
-	if (exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
+	if (!READ_ONCE(a->svc_up) ||
+	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
 		return -ENODEV;
 	mutex_lock(&a->lock);
 	if (!f->users) {
@@ -2519,6 +2742,7 @@ static void a5_quiesce(struct a5 *a)
 	exynos9810_abox_svc_detach(a->abox, &a->client);
 	cancel_work_sync(&a->comp_work);
 	cancel_work_sync(&a->dead_work);
+	cancel_work_sync(&a->start_work);
 	for (i = 0; i < A5_NUM_RDMA; i++)
 		cancel_work_sync(&a->rdma[i].period_work);
 	for (i = 0; i < A5_NUM_WDMA; i++)
@@ -2558,6 +2782,7 @@ static int a5_probe(struct platform_device *pdev)
 	mutex_init(&a->comp_mutex);
 	spin_lock_init(&a->comp_lock);
 	INIT_WORK(&a->dead_work, a5_dead_work);
+	INIT_WORK(&a->start_work, a5_start_work);
 	init_waitqueue_head(&a->ctl_wait);
 	INIT_WORK(&a->comp_work, a5_comp_work);
 	platform_set_drvdata(pdev, a);
@@ -2570,6 +2795,8 @@ static int a5_probe(struct platform_device *pdev)
 	a->regmap = devm_regmap_init(dev, NULL, a, &a5_regmap_config);
 	if (IS_ERR(a->regmap))
 		return PTR_ERR(a->regmap);
+	/* A5b: no ABOX access until start_work (service running) */
+	regcache_cache_only(a->regmap, true);
 	a->clk_audif = devm_clk_get(dev, "audif");
 	a->clk_bus = devm_clk_get(dev, "bus");
 	a->clk_pll = devm_clk_get(dev, "pll");
@@ -2600,9 +2827,13 @@ static int a5_probe(struct platform_device *pdev)
 
 	a->client.rx = a5_rx;
 	a->client.failed = a5_svc_failed;
+	a->client.started = a5_svc_started;
 	ret = exynos9810_abox_svc_attach(a->abox, &a->client);
 	if (ret)
 		return dev_err_probe(dev, ret, "ABOX service attach\n");
+	/* A5b: already running (attached after the start): sync now */
+	if (exynos9810_abox_svc_state(a->abox, NULL) == ABOX_SVC_RUNNING)
+		schedule_work(&a->start_work);
 	ret = devm_snd_soc_register_component(dev, &a5_cmpnt, a5_dais, ARRAY_SIZE(a5_dais));
 	if (ret) {
 		a5_quiesce(a);
