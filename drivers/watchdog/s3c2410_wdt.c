@@ -32,6 +32,7 @@
 #include <linux/ktime.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
+#include <linux/suspend.h>
 
 #include <soc/samsung/crownlte-wdt.h>
 
@@ -260,6 +261,7 @@ struct s3c2410_wdt {
 	 * restored on resume.
 	 */
 	bool			keep_armed_suspend;
+	bool			keep_armed_deep;	/* sleep-1: deep only */
 	bool			suspended_armed;
 	unsigned int		resume_timeout;
 	/*
@@ -1660,6 +1662,12 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 			return ret;
 		wdt->keep_armed_suspend = of_property_read_bool(dev->of_node,
 						"samsung,keep-armed-in-suspend");
+		wdt->keep_armed_deep = of_property_read_bool(dev->of_node,
+						"samsung,keep-armed-in-deep-suspend");
+		if (wdt->keep_armed_deep && !wdt->keep_armed_suspend)
+			dev_info(dev, "deep system sleep keeps it armed (timeout %u s); s2idle stops it\n",
+				 min_t(unsigned int, S3C2410_WDT_SUSPEND_TIMEOUT,
+				       wdt->wdt_device.max_timeout));
 		if (wdt->keep_armed_suspend)
 			dev_info(dev, "system suspend keeps it armed (timeout %u s while suspended)\n",
 				 min_t(unsigned int, S3C2410_WDT_SUSPEND_TIMEOUT,
@@ -1803,7 +1811,15 @@ static int s3c2410wdt_suspend(struct device *dev)
 	unsigned long flags;
 
 	wdt->suspended_armed = false;
-	if (wdt->keep_armed_suspend && (wtcon & S3C2410_WTCON_ENABLE))
+	/*
+	 * crownlte sleep-1: samsung,keep-armed-in-deep-suspend keeps it armed
+	 * only for a platform ("deep") sleep, as the 4.9 kernel did (its
+	 * syscore suspend only pets); s2idle stops it as before, since nothing
+	 * pets it while the CPUs idle.
+	 */
+	if ((wdt->keep_armed_suspend ||
+	     (wdt->keep_armed_deep && pm_suspend_target_state == PM_SUSPEND_MEM)) &&
+	    (wtcon & S3C2410_WTCON_ENABLE))
 		return s3c2410wdt_suspend_keep_armed(wdt, wtcon);
 	/*
 	 * A crownlte deadline or the final stop: never stop it either. The
