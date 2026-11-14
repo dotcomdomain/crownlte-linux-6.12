@@ -14,7 +14,7 @@
 #include "exynos9810-display-model.h"
 
 static int checks, fails;
-static int tot[2][6];
+static int tot[2][8];
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; if (fails < 30) { printf("FAIL: " __VA_ARGS__); printf("\n"); } } } while (0)
 
 static unsigned int rng = 12345;
@@ -42,6 +42,10 @@ struct dp {
 	unsigned int active, programmed;	/* frame ids */
 	int ons, offs, unwinds, refused;
 	int bypass_with_dma, dma_refusals, suspend_aborts;
+	/* R3: master DMA verdict, calibration recovery, retry deadline, wakeup source */
+	int dma_busy, calib_pending, retry_armed, aborts_since_retry;
+	unsigned long now, retry_at, ws_until;
+	int suspends_blocked, supplier_bypass_busy, calibrations;
 };
 
 static void hw_on_ok(struct hw *h)
@@ -69,8 +73,10 @@ static int dp_domain_off(struct dp *p)
 	/* R2-S1: the bypass only with DECON stopped and the DMA idle */
 	if (!e9810_dp_dma_idle(h->decon, h->dma)) {
 		p->dma_refusals++;
+		p->dma_busy = 1;	/* R3-S1: the SysMMU must not bypass either */
 		return -1;		/* translation kept, domain on */
 	}
+	p->dma_busy = 0;
 	if (h->dma || h->decon)
 		p->bypass_with_dma++;
 	h->mmu = 0;
@@ -104,14 +110,19 @@ static int dp_off(struct dp *p)
 
 	if (p->state == OFF)
 		return 0;
-	if (p->domain_level && !h->domain)
+	if (p->domain_level && !h->domain) {
+		p->dma_busy = 0;	/* no DMA without power: verdict cleared */
 		goto done;
+	}
 	if (p->state == ON) {
 		/* a calibration read fails more often before the first success */
 		calib_now = !chance(p->calib ? 20 : 60, p->inject);
-		if (calib_now)
+		if (calib_now) {
 			p->calib = 1;
+			p->calib_pending = 0;
+		}
 		if (e9810_dp_off_gate(p->calib, calib_now)) {
+			p->calib_pending = 1;	/* R3-S5 */
 			p->refused++;
 			hw_on_ok(h);	/* untouched, still on */
 			return -11;
@@ -212,8 +223,39 @@ fail_unlocked:
 	return -1;
 }
 
+/* dp_schedule_retry(): one deadline per backoff step; the wakeup source */
+static void dp_schedule(struct dp *p)
+{
+	if (!e9810_dp_retry_needed(p->state == ON, p->state == FAILED, p->want_on,
+				   p->calib_pending)) {
+		p->retry_armed = 0;
+		p->ws_until = 0;
+		p->aborts_since_retry = 0;	/* recovery complete */
+		return;
+	}
+	if (!p->retry_armed) {
+		p->retry_at = p->now + e9810_dp_retry_ms(p->retries);
+		p->retry_armed = 1;
+	}
+	if (p->calib_pending || p->dma_busy)
+		p->ws_until = p->retry_at + 200;
+}
+
+/* dp_calibrate(): the calibration alone, the screen staying on */
+static int dp_calibrate(struct dp *p)
+{
+	p->calibrations++;
+	if (chance(50, p->inject))
+		return -1;
+	p->calib = 1;
+	p->calib_pending = 0;
+	return 0;
+}
+
 static void dp_retry(struct dp *p)
 {
+	p->retry_armed = 0;
+	p->aborts_since_retry = 0;
 	if (p->state == FAILED && p->want_on) {
 		p->retries++;
 		dp_off(p);
@@ -222,7 +264,25 @@ static void dp_retry(struct dp *p)
 		p->retries++;
 		if (!dp_off(p))
 			p->retries = 0;
+	} else if (p->state == ON && p->calib_pending) {
+		p->retries++;
+		if (!dp_calibrate(p))
+			p->retries = 0;
 	}
+	dp_schedule(p);
+}
+
+/* the SysMMU (supplier) system suspend after DECON's (R3-S1) */
+static int sysmmu_sys_suspend(struct dp *p)
+{
+	if (!p->domain_level || !p->h.domain || !p->h.mmu)
+		return 0;		/* domain off: mpd_off, registers skipped */
+	if (p->dma_busy)
+		return -16;		/* exynos_sysmmu_suspend(): -EBUSY, no bypass */
+	if (p->h.dma || p->h.decon)
+		p->supplier_bypass_busy++;
+	p->h.mmu = 0;			/* __sysmmu_disable(): bypass */
+	return 0;
 }
 
 static void dp_commit(struct dp *p, unsigned int id)
@@ -253,34 +313,65 @@ static void run_display(int domain_level, unsigned int seed)
 	p.want_on = 1;
 	p.inject = 1;
 	for (i = 0; i < 4000; i++) {
-		switch (rnd(6)) {
+		p.now += rnd(800);
+		/* the retry work fires at its deadline */
+		if (p.retry_armed && p.now >= p.retry_at)
+			dp_retry(&p);
+		switch (rnd(7)) {
 		case 0:
 			p.want_on = 0;
 			dp_off(&p);
+			dp_schedule(&p);
 			break;
 		case 1:
 			p.want_on = 1;
 			if (p.state == FAILED)
 				dp_off(&p);	/* dpu_power_set(): down first */
 			dp_on(&p);
+			dp_schedule(&p);
 			break;
-		case 2:		/* system suspend / resume (dpu_power_suspend/resume) */
-			suspended_on = p.want_on;
-			s = dp_off(&p);
-			if (s == -11) {
-				/* R2-S5: refused off -> the suspend is aborted, awake and lit */
-				CHECK(p.state == ON, "refused off but not ON");
-				p.suspend_aborts++;
+		case 2:
+		case 5:		/* system suspend attempts (Android / autosleep) */
+			if (p.now < p.ws_until) {
+				p.suspends_blocked++;	/* R3-S5: wakeup source held */
 				break;
 			}
-			CHECK(p.state != ON, "R2-S5: system sleep with the screen lit");
+			suspended_on = p.want_on;
+			s = p.state != OFF ? dp_off(&p) : 0;
+			if (e9810_dp_suspend_abort(s == -11, p.dma_busy && p.h.domain)) {
+				unsigned long at = p.retry_at;
+				int armed = p.retry_armed;
+
+				p.suspend_aborts++;
+				p.aborts_since_retry++;
+				dp_schedule(&p);
+				/* R3-S5: the backoff deadline survives the attempt */
+				CHECK(!armed || p.retry_at == at, "suspend attempt moved the retry deadline");
+				CHECK(p.aborts_since_retry <= 1,
+				      "suspend spinning before the retry (state %d want %d calib_pending %d dma_busy %d domain %d armed %d at %lu now %lu ws %lu s %d)",
+				      p.state, p.want_on, p.calib_pending, p.dma_busy, p.h.domain,
+				      p.retry_armed, p.retry_at, p.now, p.ws_until, s);
+				CHECK(p.now < p.ws_until, "aborted suspend without a wakeup source");
+				break;
+			}
+			if (sysmmu_sys_suspend(&p)) {
+				CHECK(0, "R3-S1: supplier refused after DECON accepted");
+				break;
+			}
+			CHECK(p.state != ON, "system sleep with the screen lit");
+			/* resume: the SysMMU first (no register access with mpd_off), then DECON */
+			if (p.domain_level && p.h.domain && !p.h.mmu)
+				p.h.mmu = 1;
 			if (suspended_on)
 				dp_on(&p);
+			dp_schedule(&p);
 			break;
 		case 3:
 			dp_commit(&p, ++id);
 			break;
 		default:
+			if (p.retry_armed)
+				break;	/* the work is queued: it runs at its deadline */
 			dp_retry(&p);
 			break;
 		}
@@ -291,6 +382,9 @@ static void run_display(int domain_level, unsigned int seed)
 			CHECK(hw_safe(&p), "state OFF with hardware up");
 		CHECK(!p.hw_touched_off, "a commit touched DECON while off");
 		CHECK(!p.bypass_with_dma, "R2-S1: SysMMU bypass with DMA outstanding");
+		CHECK(!p.supplier_bypass_busy, "R3-S1: SysMMU suspend bypass with DMA outstanding");
+		CHECK(!(p.calib_pending && p.state == ON && !p.retry_armed),
+		      "R3-S5: calibration recovery without a retry");
 		CHECK(!(p.h.mmu && p.domain_level && !p.h.domain), "SysMMU on with the domain off");
 		CHECK(!(p.h.domain && p.domain_level && !p.h.mmu && p.state == ON),
 		      "translation off while scanning");
@@ -300,6 +394,10 @@ static void run_display(int domain_level, unsigned int seed)
 	/* liveness: failures stop -> the wanted state is reached */
 	p.inject = 0;
 	p.want_on = 1;
+	if (p.state == ON && p.calib_pending) {
+		dp_retry(&p);
+		CHECK(!p.calib_pending, "R3-S5: calibration not recovered with the screen on");
+	}
 	if (p.state != ON)
 		dp_on(&p);
 	for (i = 0; i < 5 && p.state != ON; i++)
@@ -328,6 +426,8 @@ static void run_display(int domain_level, unsigned int seed)
 	tot[domain_level][3] += p.refused;
 	tot[domain_level][4] += p.dma_refusals;
 	tot[domain_level][5] += p.suspend_aborts;
+	tot[domain_level][6] += p.suspends_blocked;
+	tot[domain_level][7] += p.calibrations;
 }
 
 /* ---- brightness worker --------------------------------------------------- */
@@ -467,6 +567,11 @@ int main(void)
 	}
 	CHECK(e9810_dp_off_gate(0, 0) && !e9810_dp_off_gate(1, 0) && !e9810_dp_off_gate(0, 1),
 	      "first-off calibration gate");
+	CHECK(e9810_dp_retry_needed(1, 0, 1, 1) && !e9810_dp_retry_needed(1, 0, 1, 0) &&
+	      e9810_dp_retry_needed(0, 1, 1, 0) && e9810_dp_retry_needed(1, 0, 0, 0),
+	      "retry needed");
+	CHECK(e9810_dp_suspend_abort(1, 0) && e9810_dp_suspend_abort(0, 1) &&
+	      !e9810_dp_suspend_abort(0, 0), "suspend abort");
 	CHECK(!e9810_dp_commit_ok(0, 1) && !e9810_dp_commit_ok(1, 0) && e9810_dp_commit_ok(1, 1),
 	      "commit gate");
 	CHECK(e9810_dp_retry_ms(0) == 1000 && e9810_dp_retry_ms(3) == 64000 &&
@@ -485,9 +590,9 @@ int main(void)
 		run_touch(seed);
 	}
 	for (seed = 0; seed < 2; seed++)
-		printf("display model (%s level, 40 runs): %d screen on, %d screen off, %d unwinds, %d refused first offs, %d DMA-busy refusals, %d suspend aborts\n",
+		printf("display model (%s level, 40 runs): %d screen on, %d screen off, %d unwinds, %d refused first offs, %d DMA-busy refusals, %d suspend aborts, %d suspends held off, %d calibration retries\n",
 		       seed ? "domain" : "panel", tot[seed][0], tot[seed][1], tot[seed][2],
-		       tot[seed][3], tot[seed][4], tot[seed][5]);
+		       tot[seed][3], tot[seed][4], tot[seed][5], tot[seed][6], tot[seed][7]);
 	printf("display-model-test: %d checks, %d failures\n", checks, fails);
 	return fails != 0;
 }
