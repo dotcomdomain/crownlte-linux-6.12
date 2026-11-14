@@ -1661,6 +1661,14 @@ static const struct of_device_id s3c64xx_spi_dt_match[] = {
 	{ .compatible = "samsung,exynos850-spi",
 			.data = &exynos850_spi_port_config,
 	},
+	/*
+	 * Exynos9810 USIv2 SPI (crownlte sensor hub, USI_CHUB00): 64-byte
+	 * FIFO, V2 level fields, clk_div 4, CMU-fed clock, as the 4.9 vendor
+	 * driver (fifosize 64, rx_lvl_offset 15, tx_st_done 25, high speed).
+	 */
+	{ .compatible = "samsung,exynos9810-spi",
+			.data = &exynos850_spi_port_config,
+	},
 	{ .compatible = "samsung,exynosautov9-spi",
 			.data = &exynosautov9_spi_port_config,
 	},
