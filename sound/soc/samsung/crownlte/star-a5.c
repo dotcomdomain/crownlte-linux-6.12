@@ -107,7 +107,8 @@ struct star_a5 {
 	u32 selftest_ms;
 	bool registered;
 	atomic_t cap_clamped, out_cleared;
-	bool blocked;			/* cap not verifiable: codec cut, boot ends */
+	bool blocked;			/* cap not verified: codec cut, audio off for the boot */
+	atomic_t blocked_refusals;	/* opens/prepares refused while blocked */
 	char result[256];
 };
 
@@ -153,6 +154,7 @@ static int a5_clkout(struct star_a5 *s, bool on)
 }
 
 static int a5_enforce(struct star_a5 *s, const char *when);
+static int a5_blocked(struct star_a5 *s, struct snd_soc_pcm_runtime *rtd, const char *op);
 
 /* ---- codec clocks (4.9 star_set_bias_level / uaif0 ops) ----------------- */
 
@@ -259,6 +261,9 @@ static int a5_uaif0_prepare(struct snd_pcm_substream *ss)
 	struct snd_soc_component *c = snd_soc_rtd_to_codec(rtd, 0)->component;
 	int ret;
 
+	ret = a5_blocked(s, rtd, "prepare");
+	if (ret)
+		return ret;
 	/* the cap verified before the stream, else no stream (Sol R1 A5 S1) */
 	ret = a5_enforce(s, "UAIF0 prepare");
 	if (ret)
@@ -309,7 +314,11 @@ static void a5_uaif0_shutdown(struct snd_pcm_substream *ss)
 	crownlte_abox_a5_uaif_tristate(rtd, 1);
 }
 
+static int a5_link_startup(struct snd_pcm_substream *ss);
+static int a5_link_prepare(struct snd_pcm_substream *ss);
+
 static const struct snd_soc_ops a5_uaif0_ops = {
+	.startup = a5_link_startup,
 	.hw_params = a5_uaif0_hw_params,
 	.prepare = a5_uaif0_prepare,
 	.shutdown = a5_uaif0_shutdown,
@@ -323,7 +332,9 @@ static int a5_uaif2_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_pa
 }
 
 static const struct snd_soc_ops a5_uaif2_ops = {
+	.startup = a5_link_startup,
 	.hw_params = a5_uaif2_hw_params,
+	.prepare = a5_link_prepare,
 };
 
 /* 4.9 star_uaif0_init(): codec clocks, AIF1 on ASYNCCLK */
@@ -633,10 +644,16 @@ static int a5_check_codec(struct star_a5 *s, bool fix, int *bad)
 }
 
 /*
- * The cap or the output gate cannot be verified: fail closed. Best effort
- * first (HPOUT2 muted, every codec output enable off), then the A3 codec
- * power cut (LDO34 off for the rest of the boot) and the end of the boot,
- * whatever the best effort achieved. Further streams are refused.
+ * The cap or the output gate cannot be verified: fail closed, without
+ * ending the boot for a recoverable audio failure (Sol R2 A5 S1). Best
+ * effort first (HPOUT2 muted, every codec output enable off), then the A3
+ * codec power cut: the codec rail is closed for the rest of the boot (every
+ * later LDO34 on refused) and LDO34 is switched off with the bounded,
+ * verified off. Audio stays blocked for the boot: every open and prepare on
+ * the card (both codec links included) is refused and counted
+ * (a5_blocked()), the codec regmap goes cache-only (no SPI traffic to the
+ * unpowered codec). Only if the LDO34 off cannot be confirmed (the A3 unsafe
+ * latch) does the boot end (A3 end-trial path), as in A3/A4a.
  */
 static void a5_fail_closed(struct star_a5 *s, const char *why)
 {
@@ -645,7 +662,7 @@ static void a5_fail_closed(struct star_a5 *s, const char *why)
 
 	if (xchg(&s->blocked, true))
 		return;
-	dev_emerg(s->dev, A5 "%s: HPOUT2 cap / output gate not verified: muting, codec power cut, ending the boot\n",
+	dev_emerg(s->dev, A5 "%s: HPOUT2 cap / output gate not verified: muting, codec power cut, audio blocked for this boot\n",
 		  why);
 	if (rm) {
 		regmap_update_bits(rm, MADERA_DAC_DIGITAL_VOLUME_2L, MADERA_OUT2L_MUTE,
@@ -655,10 +672,54 @@ static void a5_fail_closed(struct star_a5 *s, const char *why)
 		regmap_update_bits(rm, MADERA_OUTPUT_ENABLES_1, A5_HP_ENA | A5_OTHER_OUT_ENA, 0);
 	}
 	ret = exynos9810_audio_a3_codec_force_off();
-	dev_emerg(s->dev, A5 "codec power cut: %s (%d)\n", ret ? "NOT confirmed" : "LDO34 off",
-		  ret);
-	exynos9810_audio_a3_end_trial("audio A5: HPOUT2 cap not verified");
+	if (ret) {
+		dev_emerg(s->dev, A5 "codec power cut NOT confirmed (%d): the LDO34 rail is unsafe, ending the boot\n",
+			  ret);
+		exynos9810_audio_a3_end_trial("audio A5: codec rail off not confirmed");
+		return;
+	}
+	if (rm)
+		regcache_cache_only(rm, true);
+	dev_emerg(s->dev, A5 "codec power cut confirmed (LDO34 off, rail closed): audio stays off for this boot, every open/prepare is refused\n");
 }
+
+/*
+ * Every open (startup) and prepare on the card, front ends, both codec links
+ * and the other back ends: refused once the card failed closed. One log
+ * line, then only the counter.
+ */
+static int a5_blocked(struct star_a5 *s, struct snd_soc_pcm_runtime *rtd, const char *op)
+{
+	int n;
+
+	if (!READ_ONCE(s->blocked))
+		return 0;
+	n = atomic_inc_return(&s->blocked_refusals);
+	if (n == 1)
+		dev_err(s->dev, A5 "audio blocked for this boot (HPOUT2 cap / output gate failure): %s %s refused; further refusals only counted (blocked_refusals)\n",
+			rtd->dai_link->name, op);
+	return -EIO;
+}
+
+static int a5_link_startup(struct snd_pcm_substream *ss)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
+
+	return a5_blocked(snd_soc_card_get_drvdata(rtd->card), rtd, "open");
+}
+
+static int a5_link_prepare(struct snd_pcm_substream *ss)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
+
+	return a5_blocked(snd_soc_card_get_drvdata(rtd->card), rtd, "prepare");
+}
+
+/* every link that has no other ops (front ends, UAIF1/3, DSIF, SIFS, trace) */
+static const struct snd_soc_ops a5_link_ops = {
+	.startup = a5_link_startup,
+	.prepare = a5_link_prepare,
+};
 
 /*
  * Before every UAIF0 stream (prepare) and before each HPOUT2 output powers
@@ -876,6 +937,7 @@ static int a5_link(struct star_a5 *s, int i, const char *name, const char *cpu_d
 	l->num_codecs = 1;
 	l->ignore_suspend = 1;
 	l->nonatomic = 1;	/* ABOX IPC sleeps (process context, 4.9 queued it) */
+	l->ops = &a5_link_ops;	/* refuses once audio is blocked (Sol R2 A5 S1) */
 	return 0;
 }
 
@@ -952,6 +1014,7 @@ static int a5_build_links(struct star_a5 *s)
 	if (!l->cpus || !l->codecs || !l->platforms)
 		return -ENOMEM;
 	l->num_cpus = l->num_codecs = l->num_platforms = 1;
+	l->ops = &a5_link_ops;
 	return 0;
 }
 
@@ -1164,10 +1227,11 @@ mismatch:
 		why = "abox-service";
 	pass = !why;
 	snprintf(s->result, sizeof(s->result),
-		 "%s amp=%s links=%u missing_ctls=%u speaker_routes_dropped=%u pcm_mismatch=%u unexpected_missing=%u fw_components=%u fw_ctls=%u hpout2_cap=%#x over_cap=%d clamped=%d%s%s",
+		 "%s amp=%s links=%u missing_ctls=%u speaker_routes_dropped=%u pcm_mismatch=%u unexpected_missing=%u fw_components=%u fw_ctls=%u hpout2_cap=%#x over_cap=%d clamped=%d audio_blocked=%d blocked_refusals=%d%s%s",
 		 pass ? "PASS" : "FAIL", amp_unbound ? "unbound" : "BOUND", links, missing,
 		 crownlte_a5_speaker_routes_dropped(), pcm_bad, unexpected, fwc, fwctl,
-		 A5_HPOUT2_VOL_CAP, cap_bad, atomic_read(&s->cap_clamped),
+		 A5_HPOUT2_VOL_CAP, cap_bad, atomic_read(&s->cap_clamped), READ_ONCE(s->blocked),
+		 atomic_read(&s->blocked_refusals),
 		 why ? " fails: " : "", why ? why : "");
 	if (pass)
 		pr_info(A5T "%s\n", s->result);
@@ -1190,7 +1254,18 @@ static ssize_t speaker_routes_dropped_show(struct device *dev, struct device_att
 }
 static DEVICE_ATTR_RO(speaker_routes_dropped);
 
+static ssize_t audio_blocked_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	struct star_a5 *s = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d refusals=%d\n", READ_ONCE(s->blocked),
+			  atomic_read(&s->blocked_refusals));
+}
+static DEVICE_ATTR_RO(audio_blocked);
+
 static struct attribute *a5_attrs[] = {
+	&dev_attr_audio_blocked.attr,
 	&dev_attr_a5_result.attr,
 	&dev_attr_speaker_routes_dropped.attr,
 	NULL

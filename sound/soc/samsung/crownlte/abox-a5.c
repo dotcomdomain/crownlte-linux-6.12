@@ -269,11 +269,15 @@ struct a5_fw_ctl {
 	int min, max;
 	int *cache;
 	bool gated;		/* the DSM controls: only 0 is accepted */
+	const char *kname;	/* "<component> <control>", allocated once */
+	bool added;		/* the kcontrol exists on the card (Sol R2 A5 S4) */
 };
 
 struct a5_fw_comp {
 	u32 addr;		/* firmware address of the descriptor */
-	bool read, registered;
+	bool read;		/* descriptor published */
+	bool dup;		/* same component name as an earlier report: ignored */
+	bool complete;		/* every control of it added to the card */
 	u32 id;
 	char name[17];
 	unsigned int nctl;
@@ -1279,6 +1283,7 @@ static void a5_fw_comp_release(void *data)
 	fc->ctl = NULL;
 	fc->nctl = 0;
 	fc->read = false;
+	fc->complete = false;
 }
 
 /*
@@ -1356,11 +1361,17 @@ fail:
 	return ret;
 }
 
-/* comp_mutex NOT held: snd_ctl_add() takes the card's controls_rwsem */
+/*
+ * comp_mutex NOT held: snd_ctl_add() takes the card's controls_rwsem.
+ * Adds the controls of @fc that are not on the card yet (a failed name
+ * allocation or add is retried at the next report or component probe, Sol
+ * R2 A5 S4); returns how many were added now. Only this work changes
+ * .kname/.added, and the work never runs concurrently with itself.
+ */
 static unsigned int a5_fw_comp_register(struct a5 *a, struct snd_soc_component *cmpnt,
 					struct a5_fw_comp *fc)
 {
-	unsigned int i, added = 0;
+	unsigned int i, added = 0, have = 0;
 	int ret;
 
 	for (i = 0; i < fc->nctl; i++) {
@@ -1373,23 +1384,32 @@ static unsigned int a5_fw_comp_register(struct a5 *a, struct snd_soc_component *
 			.put = a5_fw_ctl_put,
 			.private_value = (unsigned long)c,
 		};
-		char *name = devm_kasprintf(a->dev, GFP_KERNEL, "%s %s", c->desc_name,
-					    c->ctl_name);
 
-		if (!name) {
-			dev_err(a->dev, A5 "firmware control %s %s: no memory\n", c->desc_name,
-				c->ctl_name);
+		if (c->added) {
+			have++;
 			continue;
 		}
-		kc.name = name;
+		if (!c->kname)
+			c->kname = devm_kasprintf(a->dev, GFP_KERNEL, "%s %s", c->desc_name,
+						  c->ctl_name);
+		if (!c->kname) {
+			dev_err_ratelimited(a->dev, A5 "firmware control %s %s: no memory, retried later\n",
+					    c->desc_name, c->ctl_name);
+			continue;
+		}
+		kc.name = c->kname;
 		ret = snd_soc_add_component_controls(cmpnt, &kc, 1);
-		if (ret)
-			dev_err(a->dev, A5 "firmware control \"%s\" not added: %d\n", name, ret);
-		else
-			added++;
+		if (ret) {
+			dev_err_ratelimited(a->dev, A5 "firmware control \"%s\" not added (%d), retried later\n",
+					    c->kname, ret);
+			continue;
+		}
+		c->added = true;
+		added++;
 	}
-	dev_info(a->dev, A5 "firmware component %u \"%s\": %u/%u controls%s\n", fc->id, fc->name,
-		 added, fc->nctl, fc->nctl && fc->ctl[0].gated ? " (DSM gated)" : "");
+	dev_info(a->dev, A5 "firmware component %u \"%s\": %u/%u controls on the card%s\n", fc->id,
+		 fc->name, have + added, fc->nctl,
+		 fc->nctl && fc->ctl[0].gated ? " (DSM gated)" : "");
 	return added;
 }
 
@@ -1419,25 +1439,30 @@ static void a5_comp_work(struct work_struct *w)
 		if (!fc->read) {
 			if (a5_fw_comp_read(a, fc))
 				continue;
-			for (j = 0; j < i; j++)
-				if (a->comp[j].read && !strcmp(a->comp[j].name, fc->name))
-					fc->registered = true;	/* same component again */
+			for (j = 0; j < n; j++)
+				if (j != i && a->comp[j].read && !a->comp[j].dup &&
+				    !strcmp(a->comp[j].name, fc->name))
+					fc->dup = true;	/* same component again */
 		}
-		if (fc->read && !fc->registered && cmpnt) {
-			fc->registered = true;
+		if (fc->read && !fc->dup && !fc->complete && cmpnt)
 			todo[ntodo++] = fc;
-		}
 	}
 	mutex_unlock(&a->comp_mutex);
 
 	for (i = 0; i < ntodo; i++)
 		added += a5_fw_comp_register(a, cmpnt, todo[i]);
 
-	if (added) {
-		mutex_lock(&a->comp_mutex);
-		a->nctl_registered += added;
-		mutex_unlock(&a->comp_mutex);
+	mutex_lock(&a->comp_mutex);
+	a->nctl_registered += added;
+	for (i = 0; i < ntodo; i++) {
+		struct a5_fw_comp *fc = todo[i];
+		bool all = true;
+
+		for (j = 0; j < fc->nctl; j++)
+			all &= fc->ctl[j].added;
+		fc->complete = all;	/* else retried at the next report */
 	}
+	mutex_unlock(&a->comp_mutex);
 }
 
 unsigned int crownlte_abox_a5_fw_components(unsigned int *controls)
@@ -1451,7 +1476,8 @@ unsigned int crownlte_abox_a5_fw_components(unsigned int *controls)
 		return 0;
 	mutex_lock(&a->comp_mutex);
 	for (i = 0; i < ARRAY_SIZE(a->comp); i++)
-		if (a->comp[i].read && a->comp[i].registered && a->comp[i].nctl)
+		if (a->comp[i].read && !a->comp[i].dup && a->comp[i].complete &&
+		    a->comp[i].nctl)
 			n++;
 	if (controls)
 		*controls = a->nctl_registered;
@@ -2355,10 +2381,14 @@ static void a5_cmpnt_remove(struct snd_soc_component *c)
 {
 	struct a5 *a = snd_soc_component_get_drvdata(c);
 
-	cancel_work_sync(&a->comp_work);
+	/*
+	 * Clear first, then drain (Sol R2 A5 S2): a worker that captured the
+	 * component finishes before this returns, any later one sees NULL.
+	 */
 	mutex_lock(&a->comp_mutex);
 	a->cmpnt = NULL;
 	mutex_unlock(&a->comp_mutex);
+	cancel_work_sync(&a->comp_work);
 }
 
 static const struct snd_soc_component_driver a5_cmpnt = {
@@ -2456,6 +2486,24 @@ static void a5_put_dev(void *dev)
 	put_device(dev);
 }
 
+/*
+ * Detach from the A2 service (no rx/failed callback runs or will run after
+ * it returns), then drain every work the callbacks or the component may
+ * have queued, before devm frees the state they use (Sol R2 A5 S3).
+ */
+static void a5_quiesce(struct a5 *a)
+{
+	int i;
+
+	exynos9810_abox_svc_detach(a->abox, &a->client);
+	cancel_work_sync(&a->comp_work);
+	cancel_work_sync(&a->dead_work);
+	for (i = 0; i < A5_NUM_RDMA; i++)
+		cancel_work_sync(&a->rdma[i].period_work);
+	for (i = 0; i < A5_NUM_WDMA; i++)
+		cancel_work_sync(&a->wdma[i].period_work);
+}
+
 static int a5_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2536,7 +2584,7 @@ static int a5_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "ABOX service attach\n");
 	ret = devm_snd_soc_register_component(dev, &a5_cmpnt, a5_dais, ARRAY_SIZE(a5_dais));
 	if (ret) {
-		exynos9810_abox_svc_detach(a->abox, &a->client);
+		a5_quiesce(a);
 		return ret;
 	}
 	WRITE_ONCE(a5_global, a);
@@ -2549,16 +2597,13 @@ static int a5_probe(struct platform_device *pdev)
 static void a5_remove(struct platform_device *pdev)
 {
 	struct a5 *a = platform_get_drvdata(pdev);
-	int i;
 
+	/*
+	 * The component (devm) is unregistered after this returns; its remove
+	 * clears cmpnt and drains comp_work again (a5_cmpnt_remove()).
+	 */
 	WRITE_ONCE(a5_global, NULL);
-	exynos9810_abox_svc_detach(a->abox, &a->client);
-	cancel_work_sync(&a->comp_work);
-	cancel_work_sync(&a->dead_work);
-	for (i = 0; i < A5_NUM_RDMA; i++)
-		cancel_work_sync(&a->rdma[i].period_work);
-	for (i = 0; i < A5_NUM_WDMA; i++)
-		cancel_work_sync(&a->wdma[i].period_work);
+	a5_quiesce(a);
 }
 
 static const struct of_device_id a5_match[] = {
