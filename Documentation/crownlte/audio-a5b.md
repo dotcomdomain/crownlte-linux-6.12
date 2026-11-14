@@ -3,8 +3,8 @@
 Branch `crownlte-audio-a5b` from `crownlte-audio-a5` f4de96c89 (A4b/A5 r4,
 Sol R5 APPROVED). **Build only; not run on the phone.** Sol R1 on
 5c738aafd: CHANGES (2 should, 2 nits) + the owner's firmware-control item,
-fixed in fix round 1 (section 12). **Current pack:
-`rom-ram/pack-romram-audio-a5b-r1`.** Same owner rules as
+fixed in fix round 1 (section 12); Sol R2 on 3d0158e0b: 1 item left,
+fixed in fix round 2. **Current pack: `rom-ram/pack-romram-audio-a5b-r2`.** Same owner rules as
 A5 (`audio-a5.md`): the MAX98512 amps stay unbound and untouched until A6;
 no speaker or earpiece path; nothing audible except the headset at the
 A4a level (HPOUT2 cap -40 dB); `/efs` never written; no PMIC write except
@@ -387,3 +387,18 @@ never publish.
 | R1-S3 remove/unwind | `extcon-madera.c` `madera_extcon_remove()` and the probe error path after the IRQs: `stopping` flag (all entry checks via `madera_extcon_stopped()`), readers woken, sysfs removed, IRQs freed, `madera_extcon_stop_works()` drains both works (twice: one may queue the other), then release; probe re-applies a quarantine that raced it |
 | R1-S4 shutdown | `star-a5.c` `star_a5_shutdown()`: `shutting_down` (the restore check refuses), quarantine, new `madera_extcon_drain()` (synchronize_irq on the madera IRQ, both works, manual readers) outside the DAPM lock, then the output-off write; the unclamp path re-checks the stop flag under the DAPM lock |
 | owner: early firmware controls | `abox-a5.c` `a5_fw_pre[]` placeholders from the shipped firmware descriptors, added at component probe, bound to the report or replaced (section 5) |
+
+### Fix round 2 (Sol R2 on 3d0158e0b: R1-S2/S3/S4 resolved; R2-S1 left)
+
+| Item | Change |
+|---|---|
+| R2-S1 manual read vs a newer state timeout | `extcon-madera.c` `madera_extcon_manual_mic_reading()`: any earlier deadline is cancelled (synchronously, before info->lock) and the manual state gets a fresh one with `mod_delayed_work()`; an expired reader, after its synchronous cancel, takes info->lock, restores the old state only if the measurement is still current, and re-arms the timeout of the state that is current then (`madera_jds_start_timeout()`), also the restored one; a refused start re-arms the deadline it cancelled |
+
+Host-side check (`/mnt/ssd/a5b/r2_model.py`, not part of the kernel): every
+interleaving of the reader, the detection IRQ thread (unplug / insert / mic
+reading: cancel outside the lock, locked body ending in start_timeout) and
+the shared timer, from IDLE and from an armed MIC state, up to two
+detection events. R1 algorithm: 382 of 7300 end with a timeout state and
+no timer (e.g. insert while an expired reader runs: MIC left without its
+deadline). R2 algorithm: 0 of 15497. The model treats each step as atomic
+and does not cover the codec side; it checks only the timer ownership.

@@ -590,6 +590,15 @@ static const struct madera_jd_state madera_micd_manual = {
  * quarantine/remove wake the waiter (complete_all), which then reports
  * -ENODEV. A wait that ends without either puts the old state back if
  * the measurement is still the current state.
+ *
+ * Sol R2 A5b S1: the timeout work is one timer shared by every state. The
+ * manual state gets a fresh deadline (any earlier one is cancelled first
+ * and mod_delayed_work() replaces a deadline armed in between). An expired
+ * reader cancels the timer synchronously (outside info->lock: the timeout
+ * work takes it), then, under info->lock, restores the old state only if
+ * the measurement is still current and re-arms the timeout of whatever
+ * state is current now: the cancel may have removed the deadline of a
+ * newer detection state, and the restored state needs its own.
  */
 int madera_extcon_manual_mic_reading(struct madera_extcon *info)
 {
@@ -599,6 +608,8 @@ int madera_extcon_manual_mic_reading(struct madera_extcon *info)
 	if (!info)
 		return -ENODEV;
 	mutex_lock(&info->manual_lock);
+	/* no earlier deadline may fire into the manual state */
+	cancel_delayed_work_sync(&info->state_timeout_work);
 	mutex_lock(&info->lock);
 	if (madera_extcon_stopped(info)) {
 		ret = -ENODEV;
@@ -612,9 +623,11 @@ int madera_extcon_manual_mic_reading(struct madera_extcon *info)
 		if (!info->state && info->old_state)
 			madera_jds_set_state(info, info->old_state);
 		ret = ret < 0 ? ret : -EBUSY;
+		madera_jds_start_timeout(info);	/* the deadline cancelled above */
 		goto out_unlock;
 	}
-	madera_jds_start_timeout(info);
+	mod_delayed_work(system_wq, &info->state_timeout_work,
+			 msecs_to_jiffies(madera_micd_mic_timeout_ms(info)));
 	mutex_unlock(&info->lock);
 
 	left = wait_for_completion_timeout(&info->manual_mic_completion,
@@ -628,6 +641,8 @@ int madera_extcon_manual_mic_reading(struct madera_extcon *info)
 	} else if (!left) {
 		if (info->state == &madera_micd_manual)
 			madera_jds_set_state(info, info->old_state);
+		/* the current state's deadline (none pending after the cancel) */
+		madera_jds_start_timeout(info);
 		ret = -ETIMEDOUT;
 	} else if (info->mic_impedance < 0) {
 		ret = info->mic_impedance;
