@@ -466,8 +466,12 @@ static bool acpm_mfd_codec_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 	       (value == ACPM_MFD_CODEC_L34_ON || value == ACPM_MFD_CODEC_RAIL_OFF);
 }
 
-static DEFINE_MUTEX(acpm_mfd_codec_lock);	/* read-check-update-verify, on count */
-static unsigned int acpm_mfd_codec_on;
+static DEFINE_MUTEX(acpm_mfd_codec_lock);	/* read-check-update-verify, on rate */
+static unsigned int acpm_mfd_codec_on;	/* "on" requests past precheck and rate limit */
+/* integration-8: "on" requests rate-limited with backoff, never a per-boot end */
+static struct crownlte_backoff acpm_mfd_codec_on_rl =
+	CROWNLTE_BACKOFF_INIT(ACPM_MFD_CODEC_ON_BURST, ACPM_MFD_CODEC_ON_WINDOW_MS,
+			      ACPM_MFD_CODEC_ON_BACKOFF_MS, ACPM_MFD_CODEC_ON_BACKOFF_MAX_MS);
 static bool acpm_mfd_codec_unsafe;	/* off not confirmed once: latched for the boot */
 static bool acpm_mfd_codec_closed;	/* shutdown: no "on" request for the rest of the boot */
 static ktime_t acpm_mfd_codec_last_off;	/* last confirmed off; 0 = none in this boot */
@@ -514,7 +518,7 @@ void exynos_acpm_mfd_codec_rail_close(void)
 	pr_info(ACPM_MFD_PREFIX "codec rail: closed for shutdown, LDO34 on requests refused from now on\n");
 }
 
-/* "on" requests that passed the precheck in this boot (A3 self-test report) */
+/* "on" requests that passed the precheck and the rate limit in this boot (A3 self-test report) */
 unsigned int exynos_acpm_mfd_codec_rail_on_count(void)
 {
 	unsigned int n;
@@ -550,12 +554,24 @@ static int acpm_mfd_codec_rail_check(u8 value, u8 *l33, u8 *l34)
 	if (mode != ACPM_MFD_CODEC_RAIL_OFF && mode != ACPM_MFD_CODEC_L34_ON)
 		goto deny;
 	if (value == ACPM_MFD_CODEC_L34_ON) {
+		unsigned long long left;
+		bool engaged;
+
 		why = "LDO33 (codec 1.8 V I/O rail) not on (0x6a != 0xec)";
 		if (*l33 != ACPM_MFD_CODEC_L33_ON)
 			goto deny;
-		why = "LDO34 on-request limit reached";
-		if (acpm_mfd_codec_on >= ACPM_MFD_CODEC_MAX_ON)
-			goto deny;
+		left = crownlte_backoff_take(&acpm_mfd_codec_on_rl,
+					     ktime_get_boottime_ns() / NSEC_PER_MSEC,
+					     &engaged);
+		if (engaged)
+			pr_warn(ACPM_MFD_PREFIX "codec rail: more than %d LDO34 on-requests in %d s: backing off for %llu s\n",
+				ACPM_MFD_CODEC_ON_BURST, ACPM_MFD_CODEC_ON_WINDOW_MS / 1000,
+				left / 1000);
+		if (left) {
+			pr_err_ratelimited(ACPM_MFD_PREFIX "codec rail val %#04x refused: LDO34 on-request backoff, %llu s left (0x6a=%#04x 0x6b=%#04x)\n",
+					   value, (left + 999) / 1000, *l33, *l34);
+			return -EBUSY;
+		}
 		acpm_mfd_codec_on++;
 	}
 	return 0;

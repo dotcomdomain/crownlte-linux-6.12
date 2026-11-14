@@ -1691,6 +1691,119 @@ int main(void)
 	}
 	{
 		/*
+		 * integration-8: the LDO34 codec rail "on" limit (acpm_mfd.h
+		 * ACPM_MFD_CODEC_ON_*: 60 per 60 s, 10 s doubling to 5 min)
+		 * replaces the A3 limit of 4 per boot.
+		 */
+		struct crownlte_backoff b0 = CROWNLTE_BACKOFF_INIT(60, 60000, 10000, 300000), b, c;
+		unsigned long long t, w, last, gap = 0, maxw = 0;
+		long allowed = 0, refused = 0, i;
+		int bad = 0, step = 0;
+		bool eng;
+
+#define T(cond) do { step++; if (!(cond)) { printf("FAIL int8 LDO34 backoff step %d: %s\n", step, #cond); bad++; } } while (0)
+		b = b0;		/* daily use: a codec resume every 1.5 s for a day */
+		for (t = 5000; t < 86400000ULL; t += 1500)
+			if (crownlte_backoff_take(&b, t, &eng))
+				refused++;
+		T(refused == 0);
+		b = b0;		/* typing: 5 resumes/s for 10 s, then 50 s quiet, for 2 h */
+		refused = 0;
+		for (t = 5000; t < 5000 + 7200000ULL; t += 60000)
+			for (i = 0; i < 50; i++)
+				if (crownlte_backoff_take(&b, t + i * 200, &eng))
+					refused++;
+		T(refused == 0);
+		b = b0;		/* runaway resume/suspend loop every 130 ms for 2 h */
+		refused = 0;
+		last = 5000;
+		for (t = 5000; t < 5000 + 7200000ULL; t += 130) {
+			w = crownlte_backoff_take(&b, t, &eng);
+			if (!w) {
+				if (t - last > gap)
+					gap = t - last;
+				last = t;
+				allowed++;
+			} else {
+				refused++;
+				if (w > maxw)
+					maxw = w;
+			}
+		}
+		T(refused > 0);				/* it does back off */
+		T(maxw <= 300000);			/* never longer than 5 min */
+		T(gap <= 300000 + 2 * 130);		/* an "on" gets through at least every 5 min */
+		T(allowed <= 60 * (7200000 / 60000 + 1));	/* <= 1 per second on average */
+		/* 40 min quiet (the level, <= 32, drops by one per quiet window): base backoff */
+		t += 2400000;
+		for (w = 0; w < 60; w++)
+			T(!crownlte_backoff_take(&b, t + w * 10, &eng));
+		w = crownlte_backoff_take(&b, t + 600, &eng);
+		T(eng && w == 10000);
+		/* crownlte_backoff_left(): reports the time left and changes nothing */
+		c = b;
+		T(crownlte_backoff_left(&b, t + 600) == 10000);
+		T(crownlte_backoff_left(&b, t + 5600) == 5000);
+		T(crownlte_backoff_left(&b, t + 10600) == 0);
+		T(!memcmp(&b, &c, sizeof(b)));
+		T(crownlte_backoff_left(&b0, 0) == 0 && crownlte_backoff_left(&b0, ~0ULL) == 0);
+#undef T
+		printf("%s int8 LDO34 backoff: %d steps, %d failed (runaway loop: %ld allowed, %ld refused, longest wait %llu ms)\n",
+		       bad ? "FAIL" : "PASS", step, bad, allowed, refused, maxw);
+		fails += bad != 0;
+	}
+	{
+		/*
+		 * integration-8: BT expander write transfer errors
+		 * (samsung-bcm43xx-bt.c BT_XFER_ERR_*: 1 per 10 min, 30 s
+		 * doubling to 5 min) replace "a second one per boot latches
+		 * unsafe". bt_reg_on_set() refuses while crownlte_backoff_left()
+		 * > 0 and counts each transfer error with crownlte_backoff_take().
+		 */
+		struct crownlte_backoff b0 = CROWNLTE_BACKOFF_INIT(1, 600000, 30000, 300000), b;
+		unsigned long long t, w, maxw = 0, last_ok = 0, gap = 0;
+		long held = 0;
+		int bad = 0, step = 0;
+		bool eng;
+
+#define T(cond) do { step++; if (!(cond)) { printf("FAIL int8 BT xfer backoff step %d: %s\n", step, #cond); bad++; } } while (0)
+		b = b0;		/* one transient error per hour for a day: never held back */
+		for (t = 60000; t < 86400000ULL; t += 3600000) {
+			T(!crownlte_backoff_left(&b, t));
+			T(!crownlte_backoff_take(&b, t, &eng));
+		}
+		b = b0;		/* two errors 1 min apart: 30 s hold, then writes again */
+		T(!crownlte_backoff_take(&b, 100000, &eng));
+		w = crownlte_backoff_take(&b, 160000, &eng);
+		T(eng && w == 30000);
+		T(crownlte_backoff_left(&b, 170000) == 20000);
+		T(crownlte_backoff_left(&b, 190000) == 0);
+		T(!crownlte_backoff_take(&b, 200000, &eng));	/* next error after the hold */
+		b = b0;		/* dead bus: an rfkill toggle (and error) every 2 s for 1 h */
+		last_ok = 0;
+		for (t = 0; t < 3600000ULL; t += 2000) {
+			if (crownlte_backoff_left(&b, t)) {
+				held++;
+				continue;
+			}
+			if (t - last_ok > gap && last_ok)
+				gap = t - last_ok;
+			last_ok = t;
+			w = crownlte_backoff_take(&b, t, &eng);
+			if (w > maxw)
+				maxw = w;
+		}
+		T(held > 0);
+		T(maxw == 300000);			/* capped at 5 min */
+		T(gap <= 300000 + 2000);		/* a write attempt at least every 5 min */
+		T(!crownlte_backoff_left(&b, t + 300000));	/* never for the rest of the boot */
+#undef T
+		printf("%s int8 BT xfer backoff: %d steps, %d failed (dead bus: %ld attempts held back, longest hold %llu ms)\n",
+		       bad ? "FAIL" : "PASS", step, bad, held, maxw);
+		fails += bad != 0;
+	}
+	{
+		/*
 		 * R14 (Sol R13-S1): a reset the limit refused is kept pending and
 		 * retried when the backoff ends (bbd.c: 3 per 5 min, 1 min doubling
 		 * to 5 min). Patch-timeout resets every 10 s for 1 h, then silence:

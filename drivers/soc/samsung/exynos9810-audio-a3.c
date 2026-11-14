@@ -16,8 +16,8 @@
  *  s2m_disable_regmap() for LDO34 (opmode 0xc0, no initial mode). The
  *  transport (acpm_mfd.c, samsung,codec-rail-update) checks vsel 0x28
  *  (1.2 V) and the mode before every request, LDO33 = 0xec before every
- *  "on", at most ACPM_MFD_CODEC_MAX_ON "on" requests per boot, and reads
- *  the register back afterwards. The voltage is fixed (no set_voltage,
+ *  "on", rate-limits "on" requests with a backoff (never a per-boot
+ *  limit, integration-8), and reads the register back afterwards. The voltage is fixed (no set_voltage,
  *  the vsel field is never sent). The probe waits for the audio A2 gate
  *  (watchdog deadline armed) and for the sealed policy, then reads 0x6a
  *  and 0x6b and registers only if they hold the 4.9 values. Without this
@@ -136,8 +136,28 @@ static int a3_dcvdd_enable(struct regulator_dev *rdev)
 {
 	int ret = a3_dcvdd_update(ACPM_MFD_CODEC_L34_ON);
 
-	if (ret)
-		a3_dcvdd_failed(rdev, "on", ret);
+	if (!ret)
+		return 0;
+	if (ret == -EBUSY) {
+		/* on-request backoff: nothing sent, the rail stays off */
+		dev_err_ratelimited(rdev_get_dev(rdev),
+				    "LDO34 on refused by the on-request backoff (nothing sent)\n");
+		return ret;
+	}
+	a3_dcvdd_failed(rdev, "on", ret);
+	/*
+	 * Daily driver (integration-8): an "on" that failed on a read or on
+	 * the request itself, with the rail confirmed off by the transport,
+	 * is reported as -EAGAIN. Runtime PM then leaves the codec suspended
+	 * without latching runtime_error (rpm_callback() keeps -EAGAIN and
+	 * -EBUSY transient), so the next use retries through the rate limit
+	 * instead of audio ending for the rest of the boot. A policy refusal
+	 * (-EPERM: register state not the 4.9 one, or an unconfirmed off),
+	 * the shutdown close (-ESHUTDOWN) and the unsafe latch keep their
+	 * error.
+	 */
+	if (ret != -EPERM && ret != -ESHUTDOWN && !exynos_acpm_mfd_codec_rail_unsafe())
+		return -EAGAIN;
 	return ret;
 }
 
@@ -236,8 +256,8 @@ static int a3_dcvdd_probe(struct platform_device *pdev)
 	if (IS_ERR(rdev))
 		return dev_err_probe(dev, PTR_ERR(rdev), "regulator register failed\n");
 	platform_set_drvdata(pdev, rdev);
-	dev_info(dev, "codec DCVDD vdd_codec_1p2 (S2MPS18 LDO34, fixed 1.2 V) registered: only update(0x6b, 0xc0/0x00, mask 0xc0) through the ACPM exact-rail policy, at most %u on per boot\n",
-		 ACPM_MFD_CODEC_MAX_ON);
+	dev_info(dev, "codec DCVDD vdd_codec_1p2 (S2MPS18 LDO34, fixed 1.2 V) registered: only update(0x6b, 0xc0/0x00, mask 0xc0) through the ACPM exact-rail policy, on requests at most %u per %u s then backoff\n",
+		 ACPM_MFD_CODEC_ON_BURST, ACPM_MFD_CODEC_ON_WINDOW_MS / 1000);
 	return 0;
 }
 

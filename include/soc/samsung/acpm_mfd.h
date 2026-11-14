@@ -128,10 +128,13 @@ enum mfd_func {
  * reads 0x6a and 0x6b and refuses unless the 0x6b vsel field is 0x28 and
  * its mode is 0b00 or 0b11; an "on" also needs 0x6a to read exactly 0xec
  * (codec I/O rail up first, as 4.9 madera enables AVDD/DBVDD1 before
- * DCVDD) and fewer than ACPM_MFD_CODEC_MAX_ON earlier "on" requests in
- * this boot (A3: the madera probe and one self-test runtime resume).
- * After sending, it reads 0x6b back and returns -EIO unless the register
- * is exactly vsel | requested mode.
+ * DCVDD). "On" requests are rate-limited (integration-8, the scheme of the
+ * S2 LDO37 rail below): at most ACPM_MFD_CODEC_ON_BURST per
+ * ACPM_MFD_CODEC_ON_WINDOW_MS, then -EBUSY with nothing sent for a backoff
+ * of 10 s doubling up to 5 min (crownlte_backoff.h); never a per-boot
+ * limit (madera runtime-resumes the codec for every use after its 100 ms
+ * autosuspend). After sending, it reads 0x6b back and returns -EIO unless
+ * the register is exactly vsel | requested mode.
  *
  * Off is always established, not just requested (audio A3 fix round 1):
  *  - an "on" whose request was sent (firmware may have applied it) but
@@ -140,7 +143,7 @@ enum mfd_func {
  *  - every off request (and that recovery) is up to ACPM_MFD_CODEC_OFF_TRIES
  *    rounds of: read 0x6a/0x6b with the vsel/mode check, done if 0x6b
  *    already reads 0x28, else send update(0x6b, 0x00, 0xc0) and read back
- *    0x28. Off rounds never count against ACPM_MFD_CODEC_MAX_ON and never
+ *    0x28. Off rounds never count against the "on" rate limit and never
  *    send anything but value 0x00.
  * If no round confirms 0x6b == 0x28 (or the vsel/mode check fails, so the
  * register is not what the policy expects and nothing is sent), the rail
@@ -164,12 +167,20 @@ enum mfd_func {
 #define ACPM_MFD_CODEC_L34_ON		0xc0
 #define ACPM_MFD_CODEC_RAIL_OFF		0x00
 /*
- * 4 = madera probe (2: power-on reset + ID, then a runtime resume while it
- * registers its children; seen on hardware 2026-11-14) + the A3 self-test
- * resume (1) + one spare. Each on keeps the precheck, read-back and the
- * verified off; offs never count.
+ * "On" rate limit (integration-8; replaces the A3 limit of 4 per boot, the
+ * owner's daily-driver rule: no limit may end a function for the rest of
+ * the boot). The A3 trial boot needs 3 (madera probe: power-on reset + ID,
+ * then a runtime resume while it registers its children, seen on hardware
+ * 2026-11-14; the A3 self-test resume). With madera's 100 ms autosuspend
+ * every use after a pause is one "on", so the burst leaves room for normal
+ * use and only stops a runaway resume/suspend loop (at most one LDO34
+ * cycle per second on average). Each on keeps the precheck, read-back,
+ * off-to-on interval and the verified off; offs never count.
  */
-#define ACPM_MFD_CODEC_MAX_ON		4
+#define ACPM_MFD_CODEC_ON_BURST		60
+#define ACPM_MFD_CODEC_ON_WINDOW_MS	60000
+#define ACPM_MFD_CODEC_ON_BACKOFF_MS	10000
+#define ACPM_MFD_CODEC_ON_BACKOFF_MAX_MS	300000
 #define ACPM_MFD_CODEC_OFF_TRIES	3
 #define ACPM_MFD_CODEC_OFF_ON_US	20000
 

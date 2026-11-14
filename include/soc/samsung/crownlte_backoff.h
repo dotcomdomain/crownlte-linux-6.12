@@ -65,4 +65,15 @@ static inline unsigned long long crownlte_backoff_take(struct crownlte_backoff *
 	return 0;
 }
 
+/*
+ * Backoff left in ms at now_ms (0: not backing off), without counting a
+ * request or changing any state (integration-8: callers that count events
+ * after the fact, e.g. transfer errors, refuse new work while it is > 0).
+ */
+static inline unsigned long long crownlte_backoff_left(const struct crownlte_backoff *b,
+						       unsigned long long now_ms)
+{
+	return b->until && now_ms < b->until ? b->until - now_ms : 0;
+}
+
 #endif /* __CROWNLTE_BACKOFF_H */

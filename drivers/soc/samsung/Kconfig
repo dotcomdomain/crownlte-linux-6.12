@@ -190,7 +190,8 @@ config EXYNOS9810_AUDIO_A3
 	  only writes are the two exact ACPM rail requests update(0x6b,
 	  0xc0/0x00, mask 0xc0) that the sealed ACPM write policy passes with
 	  samsung,codec-rail-update (vsel 0x28 = 1.2 V and LDO33 on checked,
-	  read back, at most two "on" per boot). The mainline madera core then
+	  read back, "on" requests rate-limited with a backoff, never a
+	  per-boot limit). The mainline madera core then
 	  probes the CS47L93 on SPI USI01. A one-shot self-test (DT
 	  samsung,audio-a3-selftest-ms) resumes the codec once, reads its ID,
 	  revision and the enable bits of every output, input, clock and mic

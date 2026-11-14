@@ -14,7 +14,9 @@
  *    port 0) and only ever changes bit 7, read-modify-write, with readback.
  *    Before and after every write it re-reads every non-volatile register
  *    and compares it with the probe baseline; any failed read or difference
- *    latches the expander "unsafe" and nothing is ever written again;
+ *    latches the expander "unsafe" and nothing is ever written again
+ *    (write transfer errors whose read-only check passes only hold writes
+ *    back for a while, see BT_XFER_ERR_*);
  *  - BT_REG_ON power state OFF / ON / ON (bootloader) / UNKNOWN. The
  *    bootloader leaves P0_7 an output driven high; probe records that as
  *    "ON (bootloader)" and writes nothing. The first rfkill block or
@@ -60,6 +62,8 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
+#include <soc/samsung/crownlte_backoff.h>
+
 /* PCAL6524 registers (4.9 include/linux/i2c/pcal6524.h + NXP datasheet) */
 #define PCAL_IN0		0x00
 #define PCAL_OUT0		0x04
@@ -67,6 +71,18 @@
 #define PCAL_CFG0		0x0c	/* 1 = input */
 #define PCAL_OUT_CFG		0x5c	/* bit n: port n open-drain */
 #define BT_EXP_BIT		BIT(7)	/* P0_7 = BT_REG_ON, the only pin we touch */
+
+/*
+ * Expander write transfer errors (integration-8, replaces "a second one per
+ * boot latches unsafe"): one per 10 min is tolerated; the next one holds
+ * every expander write back for 30 s, doubling up to 5 min
+ * (crownlte_backoff.h). Never a per-boot end: rfkill toggles run all day.
+ * A failed or differing validation or readback still latches unsafe.
+ */
+#define BT_XFER_ERR_BURST	1
+#define BT_XFER_ERR_WINDOW_MS	600000
+#define BT_XFER_ERR_BACKOFF_MS	30000
+#define BT_XFER_ERR_BACKOFF_MAX_MS	300000
 
 struct pcal_dump_group {
 	const char *name;
@@ -164,6 +180,7 @@ struct bcm43xx_bt {
 	enum bt_pwr pwr;
 	bool exp_unsafe;		/* latched: never write the expander again */
 	unsigned int write_errors;	/* I2C write transfer errors this boot */
+	struct crownlte_backoff xfer_rl;	/* transfer errors: rate limit + backoff */
 	struct pcal_dump baseline;	/* at probe */
 	u8 exp_out0, exp_cfg0;		/* expected output/config port 0 */
 	bool quiescing;			/* suspend/shutdown: no new transitions */
@@ -434,12 +451,19 @@ static int bt_reg_on_set(struct bcm43xx_bt *bt, bool on)
 	const char *pre = NULL, *post = NULL;
 	struct pcal_dump d;
 	u8 out0, cfg0, want_out, want_cfg;
-	bool xfer = false;
+	unsigned long long left;
+	bool xfer = false, engaged;
 	int ret;
 
 	if (bt->st_verbose) {
 		pre = on ? "bt selftest: before power on" : "bt selftest: before power off";
 		post = on ? "bt selftest: after power on" : "bt selftest: after power off";
+	}
+	left = crownlte_backoff_left(&bt->xfer_rl, ktime_get_boottime_ns() / NSEC_PER_MSEC);
+	if (left) {
+		dev_err_ratelimited(bt->dev, "expander writes held back after write transfer errors: %llu s left (BT_REG_ON state %s)\n",
+				    (left + 999) / 1000, bt_pwr_names[bt->pwr]);
+		return -EBUSY;
 	}
 	ret = pcal_validate(bt, pre, &d, bt->pwr == BT_PWR_UNKNOWN);
 	if (ret)
@@ -459,12 +483,22 @@ static int bt_reg_on_set(struct bcm43xx_bt *bt, bool on)
 			/*
 			 * A failed transfer may or may not have reached the
 			 * chip: check everything else read-only (bit 7
-			 * ignored). One transfer error per boot is tolerated
-			 * so that a validated power-off can recover; a second
-			 * one, or a failed check, latches unsafe.
+			 * ignored); a failed check latches unsafe. Transfer
+			 * errors are rate-limited (integration-8): more than
+			 * BT_XFER_ERR_BURST per window holds every expander
+			 * write back for a backoff (never for the rest of the
+			 * boot), after which a validated power-off recovers.
 			 */
-			if (xfer && ++bt->write_errors > 1)
-				pcal_set_unsafe(bt, "second write transfer error", ret);
+			if (xfer) {
+				bt->write_errors++;
+				left = crownlte_backoff_take(&bt->xfer_rl,
+							     ktime_get_boottime_ns() / NSEC_PER_MSEC,
+							     &engaged);
+				if (engaged)
+					dev_err(bt->dev, "expander: %u write transfer errors this boot, more than %d in %d s: writes held back for %llu s\n",
+						bt->write_errors, BT_XFER_ERR_BURST,
+						BT_XFER_ERR_WINDOW_MS / 1000, left / 1000);
+			}
 			if (xfer && !bt->exp_unsafe)
 				pcal_validate(bt, "after failed write", &d, true);
 			return ret;
@@ -1335,6 +1369,9 @@ static int bcm43xx_bt_probe(struct platform_device *pdev)
 	if (!bt)
 		return -ENOMEM;
 	bt->dev = dev;
+	bt->xfer_rl = (struct crownlte_backoff)
+		CROWNLTE_BACKOFF_INIT(BT_XFER_ERR_BURST, BT_XFER_ERR_WINDOW_MS,
+				      BT_XFER_ERR_BACKOFF_MS, BT_XFER_ERR_BACKOFF_MAX_MS);
 	mutex_init(&bt->lock);
 	spin_lock_init(&bt->irq_lock);
 	spin_lock_init(&bt->rx_lock);
