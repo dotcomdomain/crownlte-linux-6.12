@@ -60,6 +60,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
@@ -188,6 +189,15 @@ struct dpu_pwr {
 	bool domain;			/* samsung,display-power-off-domain */
 	bool suspended_on;		/* system PM turned an "on" display off */
 	bool stopped;			/* driver stopping: no more transitions */
+	/*
+	 * Sol R3: the teardown could not establish DMA idle (domain on,
+	 * translation kept; the SysMMUs refuse their suspend), a calibration
+	 * recovery is pending (refused first off), the retry deadline (kept
+	 * across suspend attempts) and the wakeup source held until it.
+	 */
+	bool dma_busy, calib_pending, retry_armed;
+	unsigned long retry_at;
+	struct wakeup_source *ws;
 	unsigned int retries;
 	struct delayed_work retry_work;
 
@@ -657,6 +667,16 @@ static int dp_dma_idle(struct dpu_pwr *p)
 	return -EBUSY;
 }
 
+/* Sol R3-S1: the teardown verdict, also for the SysMMU suspend callbacks */
+static void dp_set_dma_busy(struct dpu_pwr *p, bool busy)
+{
+	if (p->dma_busy == busy)
+		return;
+	p->dma_busy = busy;
+	if (p->d->iommu)
+		exynos_iommu_master_dma_busy(p->d->dev, busy);
+}
+
 static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 {
 	struct dpu_dev *d = p->d;
@@ -666,6 +686,7 @@ static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 	if (!on) {
 		/* Sol R2-S1: no bypass while a fetch may be outstanding */
 		ret = dp_dma_idle(p);
+		dp_set_dma_busy(p, ret != 0);
 		if (ret) {
 			*why = "DPU DMA not idle (translation kept, domain on)";
 			return ret;
@@ -757,6 +778,7 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 			why = "DPU domain unexpectedly off";
 			ret = -EIO;
 		}
+		dp_set_dma_busy(p, false);	/* no DMA without power */
 		goto done;	/* domain level: already off */
 	}
 	if (p->state == DP_ON) {
@@ -781,8 +803,10 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 		if (!r) {
 			p->calib = c;
 			p->calib_ok = true;
+			p->calib_pending = false;
 		}
 		if (e9810_dp_off_gate(p->calib_ok, !r)) {
+			p->calib_pending = true;	/* R3-S5: recovered by the retry */
 			dpu_hw_trigger_restore(d, p->off_trig);
 			d->cmd_window = false;
 			mutex_unlock(&d->hw_lock);
@@ -1061,13 +1085,71 @@ fail_unlocked:
 	return ret;
 }
 
+/*
+ * Sol R3-S5: the calibration alone (screen wanted on, a first off was
+ * refused), in a DECON command window; p->lock held.
+ */
+static int dp_calibrate(struct dpu_pwr *p)
+{
+	struct dpu_dev *d = p->d;
+	struct pb_status sb;
+	struct pb_calib c;
+	u32 trig = 0;
+	int r;
+
+	mutex_lock(&d->panel_lock);
+	r = dpu_cmd_window_begin(d, &trig);
+	if (!r) {
+		r = dpu_dsim_check(d);
+		if (!r) {
+			dpu_dsim_clear_status(d);
+			pb_status_init(&sb);
+			r = pb_prepare(d, &sb, &c);
+		}
+		dpu_cmd_window_end(d, trig);
+	}
+	mutex_unlock(&d->panel_lock);
+	if (!r) {
+		p->calib = c;
+		p->calib_ok = true;
+		p->calib_pending = false;
+	}
+	dev_info(d->dev, DP_PFX "calibration recovery: %d%s\n", r,
+		 r ? ", retried" : ": screen off possible again");
+	return r;
+}
+
+#define DP_WS_SLACK_MS		200
+
+/*
+ * One deadline per backoff step (retry_at), kept across cancellations by
+ * system suspend attempts (Sol R3-S5). While a recovery that keeps the
+ * system from sleeping is pending (calibration, DMA not idle), a wakeup
+ * source is held until just after that retry, so repeated suspend attempts
+ * (autosleep, Android's suspend service) wait instead of spinning on the
+ * DECON-F suspend refusal. p->lock held.
+ */
 static void dp_schedule_retry(struct dpu_pwr *p)
 {
-	unsigned int ms = e9810_dp_retry_ms(p->retries);
+	unsigned long now = jiffies, delay;
 
-	/* FAILED (either way), or a refused screen off (S5) */
-	if (p->state == DP_FAILED || (p->state == DP_ON && !p->want_on))
-		schedule_delayed_work(&p->retry_work, msecs_to_jiffies(ms));
+	if (p->stopped || !e9810_dp_retry_needed(p->state == DP_ON, p->state == DP_FAILED,
+						 p->want_on, p->calib_pending)) {
+		p->retry_armed = false;
+		if (p->ws)
+			__pm_relax(p->ws);
+		return;
+	}
+	if (!p->retry_armed) {
+		p->retry_at = now + msecs_to_jiffies(e9810_dp_retry_ms(p->retries));
+		p->retry_armed = true;
+	}
+	delay = time_after(p->retry_at, now) ? p->retry_at - now : 0;
+	mod_delayed_work(system_wq, &p->retry_work, delay);
+	if (p->ws && (p->calib_pending || p->dma_busy))
+		pm_wakeup_ws_event(p->ws, jiffies_to_msecs(delay) + DP_WS_SLACK_MS, false);
+	else if (p->ws)
+		__pm_relax(p->ws);
 }
 
 /* FAILED with the screen wanted on: a full off/on cycle */
@@ -1077,6 +1159,7 @@ static void dp_retry_work(struct work_struct *work)
 					 retry_work);
 
 	mutex_lock(&p->lock);
+	p->retry_armed = false;		/* this deadline is consumed */
 	if (p->state == DP_FAILED && p->want_on && !p->suspended_on && !p->stopped) {
 		p->retries++;
 		p->nr_retry++;
@@ -1092,6 +1175,15 @@ static void dp_retry_work(struct work_struct *work)
 		if (!dp_off(p, "retry"))
 			p->retries = 0;
 		dp_schedule_retry(p);
+	} else if (p->state == DP_ON && p->calib_pending && !p->stopped) {
+		/* R3-S5: the screen stays on (wanted): the calibration alone */
+		p->retries++;
+		p->nr_retry++;
+		if (!dp_calibrate(p))
+			p->retries = 0;
+		dp_schedule_retry(p);
+	} else {
+		dp_schedule_retry(p);	/* re-evaluate (relaxes the wakeup source) */
 	}
 	mutex_unlock(&p->lock);
 }
@@ -1116,10 +1208,9 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 	if (on && p->state == DP_FAILED)
 		dp_off(p, who);
 	ret = on ? dp_on(p, who) : dp_off(p, who);
-	if (ret)
-		dp_schedule_retry(p);	/* FAILED on, or a refused off */
-	else
+	if (!ret)
 		p->retries = 0;
+	dp_schedule_retry(p);	/* FAILED, refused off, pending calibration, or nothing */
 	mutex_unlock(&p->lock);
 	/* a display-only failure: the caller (blank, PM) goes on */
 	return ret;
@@ -1127,22 +1218,28 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 
 /* the system PM screen off; the trial work is not cancelled (it calls this) */
 /*
- * -EBUSY: the screen off was refused (S5: no panel calibration yet), the
- * screen is still lit; the retries keep running (we stay awake).
+ * -EAGAIN: the screen off was refused (S5: no panel calibration yet), the
+ * screen is still lit. -EBUSY (Sol R3-S1): the teardown could not
+ * establish DMA idle, the domain stays on with translation (the SysMMUs
+ * refuse their suspend too). Either way the system suspend is aborted, the
+ * retry keeps its deadline and runs while awake, and a wakeup source holds
+ * off further suspend attempts until it (R3-S5).
  */
 static int dp_suspend(struct dpu_pwr *p)
 {
-	int ret = 0;
+	int ret = 0, r = 0;
 
-	cancel_delayed_work_sync(&p->retry_work);
+	cancel_delayed_work_sync(&p->retry_work);	/* retry_at is kept */
 	mutex_lock(&p->lock);
 	if (!p->stopped) {
 		p->suspended_on = p->want_on;
-		if (p->state != DP_OFF && dp_off(p, "system suspend") == -EAGAIN) {
+		if (p->state != DP_OFF)
+			r = dp_off(p, "system suspend");
+		if (e9810_dp_suspend_abort(r == -EAGAIN, p->dma_busy && dpu_hw_powered(p->d))) {
 			p->suspended_on = false;	/* no resume callback follows */
-			dp_schedule_retry(p);
-			ret = -EBUSY;
+			ret = r == -EAGAIN ? -EAGAIN : -EBUSY;
 		}
+		dp_schedule_retry(p);
 	}
 	mutex_unlock(&p->lock);
 	return ret;
@@ -1155,6 +1252,7 @@ static int dp_suspend(struct dpu_pwr *p)
 int dpu_power_suspend(struct dpu_dev *d)
 {
 	struct dpu_pwr *p = d->pwr;
+	int ret;
 
 	if (!p)
 		return 0;
@@ -1163,8 +1261,11 @@ int dpu_power_suspend(struct dpu_dev *d)
 	 * Sol R2-S5: a refused screen off aborts the system suspend (the PM
 	 * core resumes what already suspended) instead of sleeping lit
 	 */
-	if (dp_suspend(p)) {
-		dev_err(d->dev, DP_PFX "system suspend ABORTED: the screen cannot go off yet (no panel calibration); retried while awake\n");
+	ret = dp_suspend(p);
+	if (ret) {
+		dev_err(d->dev, DP_PFX "system suspend ABORTED: %s; retried while awake, suspend held off until then\n",
+			ret == -EAGAIN ? "the screen cannot go off yet (no panel calibration)" :
+			"DMA not idle at the screen off (translation kept, domain on)");
 		return -EBUSY;
 	}
 	return 0;
@@ -1181,9 +1282,8 @@ int dpu_power_resume(struct dpu_dev *d)
 		p->suspended_on = false;
 		if (dp_on(p, "system resume"))
 			dp_schedule_retry(p);
-	} else if (!p->stopped) {
-		dp_schedule_retry(p);	/* a screen off refused before the suspend (S5) */
 	}
+	dp_schedule_retry(p);	/* refused/failed off, pending calibration, or nothing */
 	mutex_unlock(&p->lock);
 	return 0;
 }
@@ -1308,6 +1408,10 @@ int dpu_power_init(struct dpu_dev *d)
 			return dev_err_probe(d->dev, -ENODEV, DP_PFX "cal_pd_set_smc_id: %d\n", ret);
 	}
 	of_property_read_u32(np, "samsung,display-power-trial-ms", &p->trial_ms);
+	/* R3-S5: holds suspend attempts off until a pending recovery retry */
+	p->ws = wakeup_source_register(d->dev, "dpu-display-recovery");
+	if (!p->ws)
+		dev_warn(d->dev, DP_PFX "no wakeup source: suspend attempts are not held off during a recovery\n");
 	d->pwr = p;
 	WRITE_ONCE(dp_global, p);
 	if (p->trial_ms) {
@@ -1340,4 +1444,8 @@ void dpu_power_stop(struct dpu_dev *d)
 	mutex_unlock(&p->lock);
 	cancel_delayed_work_sync(&p->retry_work);
 	WRITE_ONCE(dp_global, NULL);
+	if (p->ws) {
+		wakeup_source_unregister(p->ws);
+		p->ws = NULL;
+	}
 }

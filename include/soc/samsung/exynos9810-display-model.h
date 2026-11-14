@@ -99,6 +99,26 @@ static inline int e9810_dp_commit_ok(int screen_on, int powered)
 
 /* ---- retries ---------------------------------------------------------- */
 
+/*
+ * Sol R3-S5: a retry is wanted for a FAILED display (either way), a
+ * refused/failed screen off, and a pending calibration recovery while the
+ * screen stays on (independent of want_on)
+ */
+static inline int e9810_dp_retry_needed(int on, int failed, int want_on, int calib_pending)
+{
+	return failed || (on && (!want_on || calib_pending));
+}
+
+/*
+ * Sol R3-S1/S5: the system suspend is aborted when the screen could not go
+ * off for want of a calibration, or when the teardown could not establish
+ * DMA idle (translation kept: the SysMMU must not be suspended into bypass)
+ */
+static inline int e9810_dp_suspend_abort(int off_refused, int dma_busy)
+{
+	return off_refused || dma_busy;
+}
+
 static inline unsigned int e9810_dp_retry_ms(unsigned int retries)
 {
 	static const unsigned int ms[] = { 1000, 4000, 16000, 64000 };

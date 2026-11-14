@@ -71,6 +71,8 @@ int exynos_iommu_a2_pd_on_restore(struct device *master);
  */
 int exynos_iommu_master_pd_off_prepare(struct device *master);
 int exynos_iommu_master_pd_on_restore(struct device *master);
+/* the master could not establish DMA idle: SysMMU suspend refuses (no bypass) */
+int exynos_iommu_master_dma_busy(struct device *master, bool busy);
 #else
 static inline int exynos_iommu_map_fault_sink(struct iommu_domain *dom, unsigned long iova,
 					      phys_addr_t sink)
@@ -90,6 +92,10 @@ static inline int exynos_iommu_master_pd_off_prepare(struct device *master)
 	return -ENODEV;
 }
 static inline int exynos_iommu_master_pd_on_restore(struct device *master)
+{
+	return -ENODEV;
+}
+static inline int exynos_iommu_master_dma_busy(struct device *master, bool busy)
 {
 	return -ENODEV;
 }

@@ -381,6 +381,14 @@ struct sysmmu_drvdata {
 	 * exynos_iommu_master_pd_on_restore().
 	 */
 	bool mpd_off;
+	/*
+	 * crownlte sleep-2 (Sol R3-S1): the master could not establish DMA
+	 * idle (exynos_iommu_master_dma_busy()): an outstanding fetch must keep
+	 * its translation, so the runtime/system suspend refuses (-EBUSY)
+	 * instead of the bypass write. mpd_off (registers gone) takes
+	 * precedence.
+	 */
+	bool mpd_dma_busy;
 };
 
 #define SYSMMU_REG(data, reg) ((data)->sfrbase + (data)->variant->reg)
@@ -1270,13 +1278,19 @@ static int __maybe_unused exynos_sysmmu_suspend(struct device *dev)
 {
 	struct sysmmu_drvdata *data = dev_get_drvdata(dev);
 	struct device *master = data->master;
+	int ret = 0;
 
 	if (master) {
 		struct exynos_iommu_owner *owner = dev_iommu_priv_get(master);
 
 		mutex_lock(&owner->rpm_lock);
 		/* sleep-2: nothing to save while the master's domain is off */
-		if (data->domain && !data->mpd_off) {
+		if (data->domain && !data->mpd_off && data->mpd_dma_busy) {
+			/* Sol R3-S1: keep translating for an outstanding fetch */
+			dev_err(data->sysmmu, "suspend refused: %s reports DMA not idle (translation kept)\n",
+				dev_name(master));
+			ret = -EBUSY;
+		} else if (data->domain && !data->mpd_off) {
 			dev_dbg(data->sysmmu, "saving state\n");
 			sysmmu_a2_bound_begin(data, "ABOX SysMMU runtime suspend");
 			__sysmmu_disable(data);
@@ -1284,7 +1298,7 @@ static int __maybe_unused exynos_sysmmu_suspend(struct device *dev)
 		}
 		mutex_unlock(&owner->rpm_lock);
 	}
-	return 0;
+	return ret;
 }
 
 static int __maybe_unused exynos_sysmmu_resume(struct device *dev)
@@ -2232,6 +2246,26 @@ int exynos_iommu_master_pd_on_restore(struct device *master)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos_iommu_master_pd_on_restore);
+
+/*
+ * Sol R3-S1: the master's teardown verdict. @busy: DMA could not be
+ * established idle, the SysMMUs of @master refuse their runtime/system
+ * suspend (no bypass) until the master clears it.
+ */
+int exynos_iommu_master_dma_busy(struct device *master, bool busy)
+{
+	struct exynos_iommu_owner *owner = master ? dev_iommu_priv_get(master) : NULL;
+	struct sysmmu_drvdata *data;
+
+	if (!owner)
+		return -ENODEV;
+	mutex_lock(&owner->rpm_lock);
+	list_for_each_entry(data, &owner->controllers, owner_node)
+		data->mpd_dma_busy = busy;
+	mutex_unlock(&owner->rpm_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(exynos_iommu_master_dma_busy);
 
 static int __init exynos_iommu_init(void)
 {
