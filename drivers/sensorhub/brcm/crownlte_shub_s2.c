@@ -137,6 +137,20 @@ int crownlte_shub_s2_deps_ready(struct device *dev)
 
 /* ---------------------------------------------------------------- power */
 
+/*
+ * Sol R11: s2_power_lock is the hub power-op mutex. It covers a whole power
+ * operation (pre-read, rail write, verify, settle sleep and the RX link
+ * reset), every session cleanup (retirement, final close) and the patch
+ * download link reset, so no link reset can be deferred past another power
+ * operation or a session change.
+ * Lock order: s2_session_mutex -> s2_power_lock -> xfer_lock -> ssp_pkt_lock
+ * -> pending_mutex; s2_power_lock -> comm_mutex -> pending_mutex and
+ * s2_power_lock -> bbd node locks (session cleanup). s2_trust_lock is never
+ * held with it. Taken only in process context: the mcu_power store (lhd
+ * syscall), probe, session cleanup (lhd open/close syscalls, /sys/bbd store
+ * holds, the s2_watch work) and bbd_control() (lhd control write); never in
+ * the RX worker, never with an inner lock held.
+ */
 static DEFINE_MUTEX(s2_power_lock);
 static bool s2_power_dt;	/* DT samsung,acpm-shub-power */
 static bool s2_power_claimed;	/* GPS_PWR_EN claimant held */
@@ -189,11 +203,15 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 		s2_power_state = on;
 	post_rd = s2_l37_read(&l37);
 	pwr = crownlte_gps_pwr_en_get();
-	/* Sol R10-S2: reset only after an on that reads back on, if owed */
+	/*
+	 * Sol R10-S2: reset only after an on that reads back on, if owed. Sol
+	 * R11: the flag is cleared here and the reset below runs in the same
+	 * s2_power_lock section, so it cannot be overtaken by another power
+	 * operation or a session change.
+	 */
 	restarted = shub_power_link_step(&s2_link_reset_owed, on, !pre_rd,
 		(l37_before & ACPM_MFD_SHUB_RAIL_MASK) == ACPM_MFD_SHUB_L37_ON,
 		!post_rd, (l37 & ACPM_MFD_SHUB_RAIL_MASK) == ACPM_MFD_SHUB_L37_ON);
-	mutex_unlock(&s2_power_lock);
 
 	/* 4.9 set_mcu_power: msleep(20) after every switch */
 	msleep(20);
@@ -207,7 +225,20 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 	 */
 	if (restarted)
 		bbd_hub_restarted("LDO37 on after off/unknown");
+	mutex_unlock(&s2_power_lock);
 	return ret;
+}
+
+/*
+ * Sol R11: an RX link reset outside a power write (patch download start),
+ * serialised with power operations and session cleanup. Process context,
+ * no inner lock held (bbd_control(), lhd's control write).
+ */
+void crownlte_shub_s2_hub_restarted(const char *why)
+{
+	mutex_lock(&s2_power_lock);
+	bbd_hub_restarted(why);
+	mutex_unlock(&s2_power_lock);
 }
 
 int crownlte_shub_s2_mcu_power_get(void)
@@ -505,8 +536,11 @@ static struct shub_sess *s2_cur_core(void)
  */
 static void s2_session_cleanup_locked(void)
 {
+	/* Sol R11: serialised with power operations and their link resets */
+	mutex_lock(&s2_power_lock);
 	bcm_spi_session_retired();
 	bbd_session_retired();
+	mutex_unlock(&s2_power_lock);
 }
 
 /* s2_session_mutex held */

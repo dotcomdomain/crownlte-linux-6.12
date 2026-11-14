@@ -833,7 +833,7 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 	} else if (strstr(buf, BBD_CTRL_PASSTHRU_ON)) {
 		pr_info("[SSPBBD] PatchTimer Start\n");
 		/* Sol R8 S3: a new patch: the hub's transport starts again */
-		bbd_hub_restarted("patch download starts");
+		crownlte_shub_s2_hub_restarted("patch download starts");	/* Sol R11 */
 		bbd_enable_lk();
 		bbd_dlw_open();
 	} else if (strstr(buf, BBD_CTRL_PASSTHRU_OFF)) {

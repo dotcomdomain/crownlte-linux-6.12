@@ -44,6 +44,85 @@ struct bbd_tl_filter;
 #include "crownlte_shub_session.h"
 
 /*
+ * Sol R11: model of power operations racing each other, a session change
+ * and RX. Every RX link reset kills an answer RX is assembling. Events: a
+ * power-on of the chip (A, B) or a session change (R) bump `ev`; a reset
+ * carries the event it belongs to, an answer carries the event current
+ * when RX started it. A reset killing an answer started after a newer
+ * event than its own is the R11 bug (a stale reset wiping the new chip's or
+ * the new session's traffic). split = 641dcbaba: the power op's locked part
+ * (rail on, flag cleared) and its reset are separate steps, and the session
+ * change does not take the power lock; else R11: one locked section.
+ */
+struct pr {
+	signed char a, b, r, x, ev, aev, bev, rx, rxev;
+};
+struct pr_cfg { int split; long paths, viol; };
+
+static void pr_reset(struct pr_cfg *c, struct pr *n, int my_ev)
+{
+	if (n->rx && n->rxev > my_ev)
+		c->viol++;
+	n->rx = 0;
+}
+
+static void pr_dfs(struct pr_cfg *c, struct pr s)
+{
+	struct pr n;
+	int moved = 0, i;
+
+	for (i = 0; i < 2; i++) {	/* A, B: one power-on each */
+		signed char *pc = i ? &s.b : &s.a;
+
+		if (*pc == 0) {
+			n = s;
+			n.ev++;
+			if (i)
+				n.bev = n.ev;
+			else
+				n.aev = n.ev;
+			if (c->split) {
+				(i ? &n.b : &n.a)[0] = 1;	/* lock dropped, reset deferred */
+			} else {
+				pr_reset(c, &n, n.ev);
+				(i ? &n.b : &n.a)[0] = 9;
+			}
+			pr_dfs(c, n); moved = 1;
+		}
+		if (*pc == 1) {
+			n = s;
+			pr_reset(c, &n, i ? n.bev : n.aev);
+			(i ? &n.b : &n.a)[0] = 9;
+			pr_dfs(c, n); moved = 1;
+		}
+	}
+	/* R: session change (its own reset), under the power lock in R11 */
+	if (s.r == 0) {
+		n = s; n.ev++; pr_reset(c, &n, n.ev); n.r = 9; pr_dfs(c, n); moved = 1;
+	}
+	/* X: RX starts an answer, then finishes it; twice */
+	if (s.x < 4) {
+		n = s;
+		if (!n.rx) {
+			n.rx = 1; n.rxev = n.ev;
+		} else {
+			n.rx = 0;
+		}
+		n.x++; pr_dfs(c, n); moved = 1;
+	}
+	if (!moved)
+		c->paths++;
+}
+
+static void pr_run(struct pr_cfg *c)
+{
+	struct pr s;
+
+	memset(&s, 0, sizeof(s));
+	pr_dfs(c, s);
+}
+
+/*
  * Sol R8 S1: model of one SSP request's ownership, all interleavings. Every
  * step is one pending_mutex section (or the caller's return):
  *   W  the waiter (bbd_do_transfer): its wait ends (answered -> success, or
@@ -1054,6 +1133,16 @@ int main(void)
 		printf("%s R10 S2 link-reset-owed: %ld power-write sequences, %ld failed; R9 rule misses %ld (must be > 0)\n",
 		       !bad && r9_miss ? "PASS" : "FAIL", seqs, bad, r9_miss);
 		fails += bad || !r9_miss;
+	}
+	{
+		/* Sol R11: deferred link reset vs power ops, session change, RX */
+		struct pr_cfg old = { 1 }, r11 = { 0 };
+
+		pr_run(&old);
+		pr_run(&r11);
+		printf("%s R11 power-op serialisation: R11 %ld interleavings, %ld stale resets; 641dcbaba %ld interleavings, %ld stale resets (must be > 0)\n",
+		       !r11.viol && old.viol ? "PASS" : "FAIL", r11.paths, r11.viol, old.paths, old.viol);
+		fails += r11.viol || !old.viol;
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;

@@ -26,6 +26,8 @@ int crownlte_shub_s2_deps_ready(struct device *dev);
 int crownlte_shub_s2_power_init(struct device *dev);
 int crownlte_shub_s2_mcu_power_set(bool on);
 int crownlte_shub_s2_mcu_power_get(void);
+/* Sol R11: RX link reset serialised with power operations (patch download) */
+void crownlte_shub_s2_hub_restarted(const char *why);
 
 /*
  * Read-only RAM copy of /efs/FactoryApp sensor calibration, imported once
