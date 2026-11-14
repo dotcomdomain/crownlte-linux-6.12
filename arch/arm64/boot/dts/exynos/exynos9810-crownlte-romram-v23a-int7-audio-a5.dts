@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 7 + audio stages A4b/A5 (branch crownlte-audio-a5).
+ * Build-only trial DTB.
+ *
+ * = exynos9810-crownlte-romram-v23a-int7-audio-a4.dts (int7, A2 ABOX boot
+ * test at 60 s, A3 codec probe + self-test at 115 s, C2 NOT armed, the
+ * quarantine page 0xff607000 still reserved) with the A4a tone node
+ * disabled (no audio without a headset present), + the A5 ABOX service,
+ * ABOX ASoC component and Star-Madera card
+ * (exynos9810-crownlte-romram-audio-a5.dtsi), self-test A5 at >= 150 s.
+ * See Documentation/crownlte/audio-a5.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory); kbuild does not build the flattened ROM-in-RAM DTBs.
+ */
+#include "exynos9810-crownlte-romram-v23a-int7-audio-a4.dts"
+#include "exynos9810-crownlte-romram-audio-a5.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 7 + audio A2/A3/A5 (A4a off, C2 off)";
+};
+
+&{/audio-a4a} {
+	status = "disabled";
+};

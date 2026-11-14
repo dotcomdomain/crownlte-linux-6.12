@@ -25,3 +25,4 @@ obj-$(CONFIG_EXYNOS9810_AUDIO_A1) += exynos9810-audio-a1.o
 obj-$(CONFIG_EXYNOS9810_ABOX_A2) += exynos9810-abox-a2.o
 obj-$(CONFIG_EXYNOS9810_AUDIO_A3) += exynos9810-audio-a3.o
 obj-$(CONFIG_CROWNLTE_SEC_CLASS) += crownlte-sec-class.o
+obj-$(CONFIG_EXYNOS9810_AUDIO_A4A) += exynos9810-audio-a4a.o

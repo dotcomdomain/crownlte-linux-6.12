@@ -2280,8 +2280,12 @@ int madera_in_ev(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		break;
 	case SND_SOC_DAPM_POST_PMU:
 		priv->in_pending--;
-		snd_soc_component_update_bits(component, reg,
-					      MADERA_IN1L_MUTE, 0);
+		/* 4.9: extcon-madera may hold the headset mic muted (button press) */
+		if (!priv->madera->pdata.accdet[0].enabled ||
+		    priv->madera->pdata.accdet[0].hs_mic != (w->shift ^ 1) + 1 ||
+		    !READ_ONCE(priv->madera->hs_mic_muted))
+			snd_soc_component_update_bits(component, reg,
+						      MADERA_IN1L_MUTE, 0);
 
 		/* If this is the last input pending then allow VU */
 		if (priv->in_pending == 0) {

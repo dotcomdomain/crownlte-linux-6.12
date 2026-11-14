@@ -51,6 +51,15 @@
  * Not touched: codec, amps, PMIC, /efs, UAIF/DSIF pins and pad retention,
  * AUD DVFS. pd-aud power only in the A2c cycle between boots (CAL
  * sequence + DTZPC SMC of 4.9); pd-aud ends on, as SBoot left it.
+ *
+ * Audio stage A5 (samsung,abox-a2-service, Documentation/crownlte/
+ * audio-a5.md): after a PASS, one more boot (fresh pd-aud, the same path)
+ * is kept running as the ABOX "service" for the ABOX ASoC driver, which
+ * reaches the DSP only through the exynos9810_abox_svc_*() calls: IPC
+ * (no DSP life-cycle messages), an allow-list of ASoC SFR registers, PCM
+ * windows 0x91000000..0x92ffffff in A2's domain, firmware memory reads.
+ * Every call refuses while a DSP access may be stalled in the SysMMU, after
+ * a firmware fault and after shutdown, which stops the DSP the A2 way.
  */
 
 #include <linux/bitfield.h>
@@ -70,6 +79,7 @@
 #include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -208,6 +218,7 @@ enum {
 	ABOX_REPORT_DUMP = 0x20,
 	ABOX_FLUSH_DUMP = 0x22,
 	ABOX_REPORT_COMPONENT = 0xc0,
+	ABOX_REPORT_COMPONENT_CONTROL = 0xc3,
 	ABOX_REPORT_FAULT = 0xfa,
 };
 
@@ -707,6 +718,21 @@ struct abox_a2 {
 	bool cpu_touched;	/* A2 wrote the ABOX CPU power request */
 	bool pd_lost;		/* pd-aud not confirmed on: nothing inside it touched again */
 	char result[224];
+
+	/*
+	 * A5 service (samsung,abox-a2-service, Documentation/crownlte/
+	 * audio-a5.md): after a PASS one more boot is kept running for the
+	 * ABOX ASoC driver. svc_state is written under svc_lock (and read
+	 * with READ_ONCE); svc_client is only used under svc_lock;
+	 * svc_mutex serializes IPC senders, SFR updates and the shutdown stop.
+	 */
+	bool svc_wanted;
+	int svc_state;			/* enum abox_svc_state */
+	const char *svc_why;		/* static string */
+	spinlock_t svc_lock;
+	struct abox_svc_client *svc_client;
+	struct mutex svc_mutex;
+	atomic_t svc_ipc_tx, svc_ipc_fail, svc_rx;
 };
 
 static void a2_dump_gpr(struct abox_a2 *a, const char *why)
@@ -721,6 +747,29 @@ static void a2_dump_gpr(struct abox_a2 *a, const char *why)
 			 i + 2, readl(a->sfr + ABOX_CPU_R(i + 2)));
 	dev_info(a->dev, "  PC %08x L2C_STATUS %08x\n",
 		 readl(a->sfr + ABOX_CPU_PC), readl(a->sfr + ABOX_CPU_L2C_STATUS));
+}
+
+/*
+ * A5 service: from now on every svc call refuses (any context). PENDING or
+ * RUNNING -> FAILED; OFF stays OFF. @why: static string.
+ */
+static void a2_svc_fail(struct abox_a2 *a, const char *why)
+{
+	unsigned long flags;
+	bool was;
+
+	spin_lock_irqsave(&a->svc_lock, flags);
+	was = a->svc_state == ABOX_SVC_PENDING || a->svc_state == ABOX_SVC_RUNNING;
+	if (was) {
+		WRITE_ONCE(a->svc_state, ABOX_SVC_FAILED);
+		a->svc_why = why;
+		/* terminal: the client stops its streams (Sol R1 A5 S3) */
+		if (a->svc_client && a->svc_client->failed)
+			a->svc_client->failed(a->svc_client);
+	}
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	if (was)
+		dev_err(a->dev, "audio A5: ABOX service stopped for this boot: %s\n", why);
 }
 
 /*
@@ -844,6 +893,7 @@ static int a2_iommu_fault(struct iommu_domain *domain, struct device *dev,
 	a->hold_err = ret;
 	WRITE_ONCE(a->mmu_hold, true);
 	a2_irq_mask(a, A2_IRQ_HOLD);
+	a2_svc_fail(a, "SysMMU hold");
 	dev_emerg(dev, "audio A2: fault #%d at IOVA %#lx cannot be backed by the sink (%d): SysMMU held blocked, ABOX GIC IRQ masked, no further ABOX access in this boot\n",
 		  n, iova, ret);
 	s = s3c2410wdt_crownlte_stop_petting("audio A2: SysMMU hold");
@@ -894,12 +944,33 @@ static void a2_system_msg(struct abox_a2 *a, const struct abox_a2_msg *m)
 		atomic_inc(&a->faults_fw);
 		dev_err(a->dev, "fault %d (%#x, %#x, %#x) reported from calliope (1 data abort, 2 prefetch abort, 3 os error, 4 vss error, 5 undefined)\n",
 			m->param1, m->param1, m->param2, m->param3);
+		/* a crashed firmware takes no more PCM IPC (4.9: failsafe reset) */
+		if (READ_ONCE(a->svc_state) == ABOX_SVC_RUNNING)
+			a2_svc_fail(a, "firmware fault");
 		break;
 	default:
 		dev_info_ratelimited(a->dev, "system message %#x (%d, %d, %d) not handled in A2\n",
 				     m->msgtype, m->param1, m->param2, m->param3);
 		break;
 	}
+}
+
+/* A5: hand a non-A2 message to the service client; false if there is none */
+static bool a2_svc_rx(struct abox_a2 *a, const struct abox_a2_msg *m)
+{
+	struct abox_svc_client *c;
+	bool done = false;
+
+	spin_lock(&a->svc_lock);	/* hard IRQ: interrupts already off */
+	c = a->svc_client;
+	/* PENDING too: the firmware reports its components right after boot done */
+	if (c && (a->svc_state == ABOX_SVC_RUNNING || a->svc_state == ABOX_SVC_PENDING)) {
+		atomic_inc(&a->svc_rx);
+		c->rx(c, m);
+		done = true;
+	}
+	spin_unlock(&a->svc_lock);
+	return done;
 }
 
 /* 4.9 abox_gic_irq_handler() + abox_irq_handler(), system messages only */
@@ -926,11 +997,13 @@ static irqreturn_t a2_irq(int irq, void *data)
 			memcpy_fromio(&m, a->sram + a->rx, sizeof(m));
 			writel(0, a->sram + a->rx_ack);
 			atomic_inc(&a->ipc_rx);
-			if (m.ipcid == IPC_SYSTEM)
+			if (m.ipcid == IPC_SYSTEM &&
+			    m.msgtype != ABOX_REPORT_COMPONENT &&
+			    m.msgtype != ABOX_REPORT_COMPONENT_CONTROL)
 				a2_system_msg(a, &m);
-			else
-				dev_info_ratelimited(a->dev, "IPC %u from calliope (SGI %u) not handled in A2\n",
-						     m.ipcid, nr);
+			else if (!a2_svc_rx(a, &m))
+				dev_info_ratelimited(a->dev, "IPC %u (msgtype %#x) from calliope (SGI %u) not handled in A2\n",
+						     m.ipcid, m.msgtype, nr);
 			ret = IRQ_HANDLED;
 		} else if (nr < 1021) {
 			writel(iar, a->gicc + GIC_CPU_EOI);
@@ -976,17 +1049,20 @@ static void a2_gic_state(struct abox_a2 *a, const char *when)
 		pend[0], pend[1], pend[2], pend[3], pend[4], en[0], en[1], en[2], en[3], en[4]);
 }
 
-/* 4.9 __abox_process_ipc(), one try, no failsafe */
-static int a2_ipc_send(struct abox_a2 *a, u32 msgtype)
+/*
+ * 4.9 __abox_process_ipc(), one try, no failsafe: the whole message to the
+ * SRAM mailbox, tx_ack = 1, SGI (4.9 hw_irq = ipcid) to the DSP, then poll
+ * tx_ack for up to 10 ms. A5 sends any message type through this.
+ */
+static int a2_ipc_send_msg(struct abox_a2 *a, const struct abox_a2_msg *m)
 {
-	struct abox_a2_msg m = { .ipcid = IPC_SYSTEM, .msgtype = msgtype };
 	unsigned long flags;
 	int i, ret = 0;
 
 	spin_lock_irqsave(&a->ipc_lock, flags);
-	memcpy_toio(a->sram + a->tx, &m, sizeof(m));
+	memcpy_toio(a->sram + a->tx, m, sizeof(*m));
 	writel(1, a->sram + a->tx_ack);
-	writel((1 << 16) | (IPC_SYSTEM & 0xf), a->gicd + GIC_DIST_SOFTINT);
+	writel((1 << 16) | (m->ipcid & 0xf), a->gicd + GIC_DIST_SOFTINT);
 	for (i = A2_IPC_TIMEOUT_US; i && readl(a->sram + a->tx_ack); i--)
 		udelay(1);
 	if (readl(a->sram + a->tx_ack)) {
@@ -995,6 +1071,13 @@ static int a2_ipc_send(struct abox_a2 *a, u32 msgtype)
 	}
 	spin_unlock_irqrestore(&a->ipc_lock, flags);
 	return ret;
+}
+
+static int a2_ipc_send(struct abox_a2 *a, u32 msgtype)
+{
+	struct abox_a2_msg m = { .ipcid = IPC_SYSTEM, .msgtype = msgtype };
+
+	return a2_ipc_send_msg(a, &m);
 }
 
 static void a2_pmu_snapshot(struct abox_a2 *a, const char *when)
@@ -1280,8 +1363,13 @@ static void a2_end_left_running(struct abox_a2 *a)
 	orderly_reboot();
 }
 
-/* one firmware boot, 4.9 abox_enable() order; 0 = booted, answered, stopped */
-static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
+/*
+ * Start one firmware boot, 4.9 abox_enable() order, up to ABOX_RESUME.
+ * 0 = booted and resumed, the DSP runs; -EPROTO = booted, but ABOX_RESUME
+ * not acked, the DSP runs; any other error = the DSP was stopped
+ * (a2_stop(), which may leave it running: see a->dsp_running).
+ */
+static int a2_boot_start(struct abox_a2 *a, int n, unsigned int *boot_ms)
 {
 	ktime_t t0;
 	long left;
@@ -1355,14 +1443,98 @@ static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
 
 	/* 4.9 abox_boot_done_work_func(): ABOX_RESUME (no restore of mixer data) */
 	ret = a2_ipc_send(a, ABOX_RESUME);
-	pr_info(A2 "boot %d: ABOX_RESUME ipc %s; DSP runs %u ms\n", n,
-		ret ? "NOT acked" : "acked", a->run_ms);
+	pr_info(A2 "boot %d: ABOX_RESUME ipc %s\n", n, ret ? "NOT acked" : "acked");
+	return ret ? -EPROTO : 0;
+}
+
+/* one firmware boot, 4.9 abox_enable() order; 0 = booted, answered, stopped */
+static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
+{
+	int ret = a2_boot_start(a, n, boot_ms);
+
+	if (ret && ret != -EPROTO)
+		return ret;	/* a2_boot_start() already stopped the DSP */
+	pr_info(A2 "boot %d: DSP runs %u ms\n", n, a->run_ms);
 	msleep(a->run_ms);
 	a2_log_tail(a);
 
 	if (a2_stop(a, n) != A2_STOP_CLEAN)
 		return -EIO;
 	return ret ? -EPROTO : 0;
+}
+
+static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why);
+
+/*
+ * A5 service boot (samsung,abox-a2-service), only after a PASS: the same
+ * path as an A2 boot (fresh pd-aud as 4.9 runtime PM, GIC init, firmware
+ * copy, CPU on, "ready to sing", ABOX_RESUME), but the DSP is not stopped
+ * afterwards: it keeps running for the ABOX ASoC driver until shutdown or
+ * the watchdog deadline ends the boot. Runs in the A2 worker, still pinned
+ * (same lock audit as the boots). Returns true if the DSP may still run
+ * after a failure (the caller ends the boot via a2_end_left_running()).
+ */
+static bool a2_service_start(struct abox_a2 *a, int n)
+{
+	unsigned int boot_ms = 0;
+	const char *why = NULL;
+	unsigned long flags;
+	char v[4];
+	u32 ver;
+	int ret;
+
+	pr_info(A2 "A5 service: boot %d (kept running for the ABOX ASoC driver)\n", n);
+	why = a2_wdt_live(A2_GUARD_MARGIN_MS);
+	if (!why)
+		why = exynos9810_diagnostic_restart_check();
+	if (!why)
+		why = a2_bus_suspect(a);
+	if (why) {
+		pr_err(A2 "A5 service: boot %d not started: %s\n", n, why);
+		a2_svc_fail(a, "service boot not started (wdt, restart or SysMMU state)");
+		return false;
+	}
+	if (a2_pd_aud_cycle(a, n - 1, &why)) {
+		pr_err(A2 "A5 service: pd-aud cycle failed: %s\n", why);
+		a2_svc_fail(a, "service pd-aud cycle failed");
+		return READ_ONCE(a->pd_lost);
+	}
+	ret = a2_boot_start(a, n, &boot_ms);
+	if (!ret && READ_ONCE(a->incompatible))
+		ret = -EPROTONOSUPPORT;
+	if (!ret && (a2_bus_suspect(a) || atomic_read(&a->faults_fw)))
+		ret = -EIO;
+	if (ret) {
+		pr_err(A2 "A5 service: boot %d failed (%d)\n", n, ret);
+		a2_svc_fail(a, "service boot failed");
+		/* -EPROTO, an incompatible or faulted firmware: still running */
+		if (READ_ONCE(a->dsp_running) && !a2_bus_suspect(a))
+			a2_stop(a, n);
+		if (a->irq_enabled) {
+			if (a2_bus_suspect(a) || a2_irq_mask_level(a) != A2_IRQ_OPEN) {
+				a2_irq_mask(a, A2_IRQ_HOLD);
+			} else {
+				disable_irq(a->irq);
+			}
+			a->irq_enabled = false;
+		}
+		return READ_ONCE(a->dsp_running) || READ_ONCE(a->pd_lost);
+	}
+
+	spin_lock_irqsave(&a->svc_lock, flags);
+	if (a->svc_state == ABOX_SVC_PENDING) {
+		WRITE_ONCE(a->svc_state, ABOX_SVC_RUNNING);
+		a->svc_why = "running";
+		/* A5b: the ASoC side syncs its cached registers and config */
+		if (a->svc_client && a->svc_client->started)
+			a->svc_client->started(a->svc_client);
+	}
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	ver = READ_ONCE(a->version);
+	memcpy(v, &ver, sizeof(v));
+	pr_info(A2 "A5 service: ABOX firmware %c%c%c%c running after %u ms (state %d); DSP kept running until shutdown or the watchdog deadline\n",
+		v[3], v[2], v[1], v[0], boot_ms, READ_ONCE(a->svc_state));
+	return false;
 }
 
 static bool a2_pd_aud_on(u32 *st)
@@ -1575,7 +1747,7 @@ static void a2_work_fn(struct work_struct *w)
 	unsigned int boot_ms = 0, boot_ms_max = 0;
 	const char *why, *fails = NULL;
 	u32 st, cst, opt, cfg, sbsp;
-	bool left_running = false;
+	bool left_running = false, pass;
 	int i, ret, boots = 0;
 
 	/*
@@ -1780,8 +1952,10 @@ static void a2_work_fn(struct work_struct *w)
 			boot_ms_max, A2_BOOT_PASS_MS);
 	if (!fails && READ_ONCE(a->incompatible))
 		fails = "incompatible";
-	a2_finish(a, !fails && !left_running && boots == a->boots_wanted, fails, boots,
-		  boot_ms_max);
+	pass = !fails && !left_running && boots == a->boots_wanted;
+	a2_finish(a, pass, fails, boots, boot_ms_max);
+	if (pass && a->svc_wanted)
+		left_running = a2_service_start(a, boots + 1);
 out:
 	/*
 	 * The one exit, so the pin ends exactly once on every path, after
@@ -1791,6 +1965,9 @@ out:
 	 * early exit.
 	 */
 	migrate_enable();
+	/* A5: no service unless the PASS above started it */
+	if (READ_ONCE(a->svc_state) == ABOX_SVC_PENDING)
+		a2_svc_fail(a, "A2 self-test did not pass");
 	/* CPU-side copies, the DSP never sees them; NULL (never requested) is a no-op */
 	a2_release_firmware(a);
 	if (left_running || READ_ONCE(a->pd_lost))
@@ -2093,12 +2270,305 @@ static ssize_t a2_result_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(a2_result);
 
+static const char * const a2_svc_names[] = {
+	[ABOX_SVC_OFF] = "off", [ABOX_SVC_PENDING] = "pending",
+	[ABOX_SVC_RUNNING] = "running", [ABOX_SVC_FAILED] = "failed",
+};
+
+static ssize_t a5_service_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct abox_a2 *a = dev_get_drvdata(dev);
+	const char *why;
+	unsigned long flags;
+	int st;
+
+	spin_lock_irqsave(&a->svc_lock, flags);
+	st = a->svc_state;
+	why = a->svc_why;
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	return sysfs_emit(buf, "%s (%s) ipc_tx=%d ipc_fail=%d rx=%d\n", a2_svc_names[st],
+			  why ? why : "-", atomic_read(&a->svc_ipc_tx),
+			  atomic_read(&a->svc_ipc_fail), atomic_read(&a->svc_rx));
+}
+static DEVICE_ATTR_RO(a5_service);
+
 static struct attribute *a2_attrs[] = {
 	&dev_attr_calliope_version.attr,
 	&dev_attr_a2_result.attr,
+	&dev_attr_a5_service.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(a2);
+
+/* ---- A5 service API (include/soc/samsung/exynos9810-abox-a2.h) ---------- */
+
+static struct platform_driver a2_abox_driver;
+
+static struct abox_a2 *a2_svc_get(struct device *abox)
+{
+	if (!abox || abox->driver != &a2_abox_driver.driver)
+		return NULL;
+	return dev_get_drvdata(abox);
+}
+
+/* the client may touch the ABOX now: service running, no stalled DSP access */
+static int a2_svc_usable(struct abox_a2 *a)
+{
+	if (READ_ONCE(a->svc_state) != ABOX_SVC_RUNNING)
+		return -ENODEV;
+	if (a2_bus_suspect(a) || a2_irq_mask_level(a) != A2_IRQ_OPEN || READ_ONCE(a->pd_lost))
+		return -EIO;
+	return 0;
+}
+
+enum abox_svc_state exynos9810_abox_svc_state(struct device *abox, const char **why)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+	unsigned long flags;
+	int st;
+
+	if (!a) {
+		if (why)
+			*why = "no ABOX boot driver";
+		return ABOX_SVC_FAILED;
+	}
+	spin_lock_irqsave(&a->svc_lock, flags);
+	st = a->svc_state;
+	if (why)
+		*why = a->svc_why ? a->svc_why : "-";
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	return st;
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_state);
+
+int exynos9810_abox_svc_attach(struct device *abox, struct abox_svc_client *c)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+	unsigned long flags;
+	int ret = 0;
+
+	if (!a || !c || !c->rx)
+		return -EINVAL;
+	if (!a->svc_wanted)
+		return -ENODEV;
+	spin_lock_irqsave(&a->svc_lock, flags);
+	if (a->svc_client)
+		ret = -EBUSY;
+	else
+		a->svc_client = c;
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_attach);
+
+/* on return no rx callback of @c runs or will run */
+void exynos9810_abox_svc_detach(struct device *abox, struct abox_svc_client *c)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+	unsigned long flags;
+
+	if (!a)
+		return;
+	spin_lock_irqsave(&a->svc_lock, flags);
+	if (a->svc_client == c)
+		a->svc_client = NULL;
+	spin_unlock_irqrestore(&a->svc_lock, flags);
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_detach);
+
+/*
+ * The DSP life cycle stays with A2: of the system messages a client may
+ * only send the ones the 4.9 ASoC side sends at run time (mode, sound type,
+ * component controls), never SUSPEND/RESUME, gears, VSS, L2C or debug.
+ */
+static bool a2_svc_msg_allowed(const struct abox_a2_msg *m)
+{
+	if (m->ipcid == 0 || m->ipcid > 0xf)
+		return false;
+	if (m->ipcid != IPC_SYSTEM)
+		return true;
+	switch (m->msgtype) {
+	case 0x50:	/* ABOX_SET_MODE */
+	case 0x60:	/* ABOX_SET_TYPE */
+	case 0xc1:	/* ABOX_UPDATE_COMPONENT_CONTROL */
+	case 0xc2:	/* ABOX_REQUEST_COMPONENT_CONTROL */
+		return true;
+	default:
+		return false;
+	}
+}
+
+int exynos9810_abox_svc_ipc(struct device *abox, const void *msg, size_t len)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+	struct abox_a2_msg m = { };
+	int ret;
+
+	if (!a)
+		return -ENODEV;
+	if (!msg || len < 12 || len > sizeof(m))
+		return -EINVAL;
+	memcpy(&m, msg, len);
+	if (!a2_svc_msg_allowed(&m)) {
+		dev_err_ratelimited(a->dev, "audio A5: IPC %u msgtype %#x refused (DSP life cycle stays with A2)\n",
+				    m.ipcid, m.msgtype);
+		return -EPERM;
+	}
+	mutex_lock(&a->svc_mutex);
+	ret = a2_svc_usable(a);
+	if (!ret) {
+		atomic_inc(&a->svc_ipc_tx);
+		ret = a2_ipc_send_msg(a, &m);
+		if (ret) {
+			atomic_inc(&a->svc_ipc_fail);
+			dev_warn_ratelimited(a->dev, "audio A5: IPC %u msgtype %#x not acked within %u us\n",
+					     m.ipcid, m.msgtype, A2_IPC_TIMEOUT_US);
+		}
+	}
+	mutex_unlock(&a->svc_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_ipc);
+
+/* SFR registers the ABOX ASoC driver may write (4.9 abox_writeable_reg() minus A2's own) */
+static bool a2_svc_sfr_writable(u32 off)
+{
+	switch (off) {
+	case 0x0038:			/* QCHANNEL_DISABLE */
+	case 0x0040 ... 0x0048:		/* ROUTE_CTRL0..2 */
+	case 0x0200 ... 0x020c:		/* SPUS_CTRL0..3 */
+	case 0x0280 ... 0x0284:		/* SPUS_CTRL_SIFS_CNT0/1 */
+	case 0x0300 ... 0x030c:		/* SPUM_CTRL0..3 */
+	case 0x0500 ... 0x0504:		/* UAIF0 CTRL0/1 */
+	case 0x0510 ... 0x0514:		/* UAIF1 CTRL0/1 */
+	case 0x0520 ... 0x0524:		/* UAIF2 CTRL0/1 */
+	case 0x0530 ... 0x0534:		/* UAIF3 CTRL0/1 */
+	case 0x0540 ... 0x0544:		/* UAIF4 CTRL0/1 */
+	case 0x0550:			/* DSIF_CTRL */
+	case 0x1318:			/* RDMA3 VOL_FACTOR ("RDMA VOL FACTOR3") */
+		return true;
+	default:
+		return false;
+	}
+}
+
+int exynos9810_abox_svc_sfr_read(struct device *abox, u32 off, u32 *val)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+	int ret;
+
+	if (!a)
+		return -ENODEV;
+	if (off >= 0x3000 || (off & 3))
+		return -EINVAL;
+	mutex_lock(&a->svc_mutex);
+	ret = a2_svc_usable(a);
+	if (!ret)
+		*val = readl(a->sfr + off);
+	mutex_unlock(&a->svc_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_sfr_read);
+
+int exynos9810_abox_svc_sfr_update(struct device *abox, u32 off, u32 mask, u32 val)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+	u32 old, new;
+	int ret;
+
+	if (!a)
+		return -ENODEV;
+	if ((off & 3) || !a2_svc_sfr_writable(off)) {
+		dev_err_ratelimited(a->dev, "audio A5: SFR write %#x refused (not an ASoC register)\n",
+				    off);
+		return -EPERM;
+	}
+	mutex_lock(&a->svc_mutex);
+	ret = a2_svc_usable(a);
+	if (!ret) {
+		old = readl(a->sfr + off);
+		new = (old & ~mask) | (val & mask);
+		if (new != old)
+			writel(new, a->sfr + off);
+	}
+	mutex_unlock(&a->svc_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_sfr_update);
+
+#define A2_SVC_PCM_IOVA_START	0x91000000UL	/* 4.9 IOVA_RDMA_BUFFER_BASE */
+#define A2_SVC_PCM_IOVA_END	0x93000000UL	/* end of IOVA_WDMA_BUFFER_BASE + 16 MiB */
+
+static bool a2_svc_pcm_window(unsigned long iova, size_t size)
+{
+	/* iova < END first: END - iova must not wrap (Sol R1 A5 S6) */
+	return size && PAGE_ALIGNED(iova) && PAGE_ALIGNED(size) &&
+	       iova >= A2_SVC_PCM_IOVA_START && iova < A2_SVC_PCM_IOVA_END &&
+	       size <= A2_SVC_PCM_IOVA_END - iova;
+}
+
+int exynos9810_abox_svc_map(struct device *abox, unsigned long iova, phys_addr_t pa,
+			    size_t size)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+	int ret;
+
+	if (!a || !a->svc_wanted)
+		return -ENODEV;
+	if (!a2_svc_pcm_window(iova, size) || !PAGE_ALIGNED(pa))
+		return -EINVAL;
+	mutex_lock(&a->svc_mutex);
+	if (READ_ONCE(a->mmu_hold) || READ_ONCE(a->pd_lost))
+		ret = -EIO;
+	else
+		ret = iommu_map(a->domain, iova, pa, size, IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	mutex_unlock(&a->svc_mutex);
+	if (ret)
+		dev_err(a->dev, "audio A5: PCM window %#lx (+%#zx) not mapped: %d%s\n", iova, size,
+			ret, ret == -EEXIST ? " (already backed by the fault sink?)" : "");
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_map);
+
+void exynos9810_abox_svc_unmap(struct device *abox, unsigned long iova, size_t size)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+
+	if (!a || !a2_svc_pcm_window(iova, size))
+		return;
+	mutex_lock(&a->svc_mutex);
+	if (!READ_ONCE(a->mmu_hold) && !READ_ONCE(a->pd_lost) &&
+	    iommu_unmap(a->domain, iova, size) != size)
+		dev_err(a->dev, "audio A5: PCM window %#lx (+%#zx) not fully unmapped\n", iova,
+			size);
+	mutex_unlock(&a->svc_mutex);
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_unmap);
+
+int exynos9810_abox_svc_fw_read(struct device *abox, u32 addr, void *dst, size_t len)
+{
+	struct abox_a2 *a = a2_svc_get(abox);
+	u64 end = (u64)addr + len;
+	int ret = 0;
+
+	if (!a)
+		return -ENODEV;
+	if (!len)
+		return 0;
+	if (addr >= IOVA_DRAM_FIRMWARE && end <= IOVA_DRAM_FIRMWARE + DRAM_FIRMWARE_SIZE) {
+		memcpy(dst, a->dram + (addr - IOVA_DRAM_FIRMWARE), len);	/* NC view */
+		return 0;
+	}
+	if (end > a->sram_size)
+		return -EINVAL;
+	mutex_lock(&a->svc_mutex);
+	ret = a2_svc_usable(a);
+	if (!ret)
+		memcpy_fromio(dst, a->sram + addr, len);
+	mutex_unlock(&a->svc_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_svc_fw_read);
 
 static int a2_abox_probe(struct platform_device *pdev)
 {
@@ -2127,6 +2597,11 @@ static int a2_abox_probe(struct platform_device *pdev)
 	init_completion(&a->boot_done);
 	spin_lock_init(&a->ipc_lock);
 	INIT_DELAYED_WORK(&a->work, a2_work_fn);
+	spin_lock_init(&a->svc_lock);
+	mutex_init(&a->svc_mutex);
+	a->svc_wanted = of_property_read_bool(np, "samsung,abox-a2-service");
+	a->svc_state = a->svc_wanted ? ABOX_SVC_PENDING : ABOX_SVC_OFF;
+	a->svc_why = a->svc_wanted ? "A2 self-test pending" : "not requested";
 
 	a->sfr = devm_platform_ioremap_resource_byname(pdev, "sfr");
 	a->sysreg = devm_platform_ioremap_resource_byname(pdev, "sysreg");
@@ -2194,8 +2669,9 @@ static int a2_abox_probe(struct platform_device *pdev)
 	now = div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC);
 	delay = gate.start_ms > now ? gate.start_ms - now : 0;
 	queue_delayed_work_on(gate.cpu, system_long_wq, &a->work, msecs_to_jiffies(delay));
-	dev_info(dev, "audio A2 ABOX boot test scheduled at ~%u ms on CPU%u (%u boots, %d ext firmware files); nothing inside pd-aud touched yet\n",
-		 gate.start_ms, gate.cpu, a->boots_wanted, a->ext_num);
+	dev_info(dev, "audio A2 ABOX boot test scheduled at ~%u ms on CPU%u (%u boots, %d ext firmware files%s); nothing inside pd-aud touched yet\n",
+		 gate.start_ms, gate.cpu, a->boots_wanted, a->ext_num,
+		 a->svc_wanted ? ", then the A5 service boot" : "");
 	return 0;
 }
 
@@ -2233,15 +2709,30 @@ static void a2_abox_shutdown(struct platform_device *pdev)
 	struct abox_a2 *a = platform_get_drvdata(pdev);
 	u32 st = 0;
 
+	bool svc;
+
 	if (!a)
 		return;
 	WRITE_ONCE(a->aborting, true);
 	cancel_delayed_work_sync(&a->work);
+	/* A5: no client access from here on (waits for an IPC in flight) */
+	mutex_lock(&a->svc_mutex);
+	svc = READ_ONCE(a->svc_state) == ABOX_SVC_RUNNING;
+	a2_svc_fail(a, "shutdown");
+	mutex_unlock(&a->svc_mutex);
 	if (!READ_ONCE(a->dsp_running))
 		return;
 	if (a2_bus_suspect(a)) {
 		dev_emerg(&pdev->dev, "audio A2: %s at shutdown: ABOX CPU power not touched, containment kept until the reset\n",
 			  a2_bus_suspect(a));
+		return;
+	}
+	if (svc) {
+		/* the A5 service DSP: the full A2 stop (SUSPEND, WFI, CPU off) */
+		if (a2_stop(a, 0) == A2_STOP_UNCONFIRMED)
+			dev_emerg(&pdev->dev, "audio A5: ABOX CPU not confirmed off at shutdown: DRAM request and SysMMU translation kept until the reset\n");
+		else
+			dev_info(&pdev->dev, "audio A5: ABOX service DSP stopped at shutdown; SysMMU translation kept until the reset\n");
 		return;
 	}
 	if (a2_cpu_off(a, "shutdown", &st))
