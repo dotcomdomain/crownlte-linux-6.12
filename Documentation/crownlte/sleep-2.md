@@ -345,3 +345,47 @@ power + volume down, or by a reboot from adb.
 ## 10. Commits, build results, artifacts
 
 See section 11 (filled in by the artifacts commit).
+
+## 11. Commits, build results, artifacts (build-only, not run, not reviewed)
+
+Commits on `c62845115`:
+
+| Commit | What |
+|---|---|
+| `f56e3a2d3` | sleep gate model (`drv_capable == 2`), display off/on notifier API, host test |
+| `3f80cfba7` | `dpu_power.c`: the 4.9 screen off/on, panel wrappers, blank/PM/apply guards |
+| `bc1f849fd` | touch sensing follows the screen |
+| `2a937aac8` | `exynos9810-crownlte-sleep2.dtsi`, trial + daily DTS, `crownlte-sleep2.config` |
+| `8ec82885c` | register gate, trial self-cancel, runtime-PM tracking, stop |
+| `09b4f5c7b` | `panel49/` (4.9 dimming, generated tables, brightness engine), host test + oracle |
+| `23d5cb13f` | brightness control |
+| `79c6f16b1` | DT brightness opt-in (floor 20000, MTP check) |
+| `a1c8d0fd2` | this document (packed at this commit) |
+
+Build:
+- Full `Image` builds with 0 warnings outside the pre-existing vendor `bcmdhd_101_16` (73, as in
+  the sleep-1 baseline). A re-make at `a1c8d0fd2` compiles nothing.
+- W=1 (forced): 0 warnings on `dpu_9810/` (including `panel49/`), `sec_ts_y771.o` and
+  `exynos9810-sleep.o`.
+- Host tests: `e9810-sleep-test.sh` 125/0, `panel-brt-test.sh` 198/0.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep2/ko`) | `a3f7ea7deb6c3bb96e0e3a5e480550d0bf8c4a9acdf5f8502c1a3a789f3b2e0b` |
+| config (`crownlte-sleep2.config` = sleep-1) | `dcceff371fcbcab94c478f1427a654a1e662c92d5c13541235bde0b13cf2c708` |
+| DTB trial `exynos9810-crownlte-romram-v23a-sleep2` | `c51b0466be8f97ad682e2cad1338c1514bc39b327df55c4768a68275f9ce717d` |
+| DTB daily `exynos9810-crownlte-sleep2` (built, not packed) | `e37225cbe538840d202319df0b6b24c592ad955b9bca06943d81cb3134599fdb` |
+| gekko `rom-ram/pack-romram-sleep2/recovery.img` (68149248 bytes) | `342b395ae79202bcd1c89c362ce413e615797e342ec55cff844654c9203ca9fc` |
+| `manifest.json` | `634f13b9991904bb9333825c5cbf7a0117bb7e5dd560b1f9916a4b952aedf899` |
+
+The pack used ramdisk build-37 `8c6bdaee...`, shim `bbea959`, loader `51c4c9af`, parent `a8198be0`
+and restore RECOVERY `8763860c`. Packer: `/mnt/ssd/sleep2/pack-sleep2.sh`. Copy with
+`SHA256SUMS` and `PROVENANCE.txt`: `C:\Users\Patrick\tools\trial-romram-20261104\sleep2\`. The
+image contains device data, so do not publish it.
+
+DTB differences against the bases (decompiled):
+- trial against the sleep-1 trial: `decon_f` (7 register windows, the power-control properties,
+  trial 200000 ms, no `stop-on-deep-suspend`), the touchscreen `follow-display`, the panel
+  brightness properties, and the sleep node without `deep-display-retention-trial`;
+- daily against int10 daily: the sleep-1 opt-ins plus the same sleep-2 nodes, with no trial and no
+  `no_console_suspend`.
