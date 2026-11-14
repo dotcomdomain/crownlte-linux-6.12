@@ -592,6 +592,9 @@ static void a2_svc_fail(struct abox_a2 *a, const char *why)
 	if (was) {
 		WRITE_ONCE(a->svc_state, ABOX_SVC_FAILED);
 		a->svc_why = why;
+		/* terminal: the client stops its streams (Sol R1 A5 S3) */
+		if (a->svc_client && a->svc_client->failed)
+			a->svc_client->failed(a->svc_client);
 	}
 	spin_unlock_irqrestore(&a->svc_lock, flags);
 	if (was)
@@ -2324,8 +2327,10 @@ EXPORT_SYMBOL_GPL(exynos9810_abox_svc_sfr_update);
 
 static bool a2_svc_pcm_window(unsigned long iova, size_t size)
 {
+	/* iova < END first: END - iova must not wrap (Sol R1 A5 S6) */
 	return size && PAGE_ALIGNED(iova) && PAGE_ALIGNED(size) &&
-	       iova >= A2_SVC_PCM_IOVA_START && size <= A2_SVC_PCM_IOVA_END - iova;
+	       iova >= A2_SVC_PCM_IOVA_START && iova < A2_SVC_PCM_IOVA_END &&
+	       size <= A2_SVC_PCM_IOVA_END - iova;
 }
 
 int exynos9810_abox_svc_map(struct device *abox, unsigned long iova, phys_addr_t pa,

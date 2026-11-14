@@ -47,6 +47,14 @@ struct abox_svc_client {
 	 * whole ABOX_SVC_MSG_SIZE bytes. Must not sleep.
 	 */
 	void (*rx)(struct abox_svc_client *c, const void *msg);
+	/*
+	 * Optional. Called once when the service leaves PENDING/RUNNING for
+	 * good (firmware fault, SysMMU hold, failed boot, shutdown), from any
+	 * context (also the ABOX or SysMMU IRQ), under the A2 service lock:
+	 * must not sleep and must not call back into the svc API. Every svc
+	 * call refuses from then on; the client stops its streams.
+	 */
+	void (*failed)(struct abox_svc_client *c);
 };
 
 #ifdef CONFIG_EXYNOS9810_ABOX_A2
