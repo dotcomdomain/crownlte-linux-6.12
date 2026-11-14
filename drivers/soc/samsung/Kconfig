@@ -198,6 +198,21 @@ config EXYNOS9810_AUDIO_A3
 	  audio A2 gate (watchdog deadline). Codec outputs stay off; no amp,
 	  no ASoC. See Documentation/crownlte/audio-a3.md.
 
+config EXYNOS9810_AUDIO_A4A
+	bool "crownlte audio stage A4a: codec-only headset tone (owner gate G2)"
+	depends on EXYNOS9810_AUDIO_A3 && MFD_SYSCON
+	help
+	  Exynos 9810 (crownlte) audio stage A4a (owner gate G2): three 3 s
+	  1 kHz tones from the CS47L93 Tone Generator 1 into HPOUT2L/R (the
+	  3.5 mm headset) at the boot times in DT samsung,audio-a4a-tone-ms,
+	  each announced 5 s before ("tone in 5 s"). MCLK1 = AP CLKOUT0
+	  TCXO 26 MHz (PMU 0xa00, as the 4.9 star-madera xclkout clock),
+	  FLL1 -> SYSCLK 98.304 MHz, HPOUT2 digital volume fixed at the
+	  compile-time cap of -40 dB. Every codec write is read back and
+	  undone after each tone, the codec then powers off (LDO34 off).
+	  Refuses unless the A3 self-test passed in the same boot. No amp,
+	  no speaker or earpiece path. See Documentation/crownlte/audio-a4.md.
+
 config EXYNOS9810_ABOX_A2
 	bool "crownlte audio stage A2: ABOX DSP firmware boot test"
 	depends on ARM64 && OF && MFD_SYSCON && FW_LOADER
