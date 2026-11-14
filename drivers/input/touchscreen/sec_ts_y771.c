@@ -76,6 +76,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/crownlte_sec_class.h>
 #include <linux/crownlte_touch_pen.h>
@@ -150,6 +151,7 @@
 #define SEC_TS_CMD_RESULT_LEN		(SEC_TS_CMD_STR_LEN + 64)
 #define SEC_TS_CMD_PARAM_NUM		8	/* 4.9 SEC_CMD_PARAM_NUM */
 #define SEC_TS_CMD_MAX_QUEUE		10	/* 4.9 SEC_CMD_MAX_QUEUE */
+#define SEC_TS_CMD_WAIT_MS		5000	/* cmd_result waits for a dispatch */
 
 enum sec_ts_state {
 	SEC_TS_ABSENT,		/* no ACK: IC not powered or not there */
@@ -219,7 +221,14 @@ struct sec_ts {
 	struct work_struct cmd_work;
 	char cmd_queue[SEC_TS_CMD_MAX_QUEUE][SEC_TS_CMD_STR_LEN];
 	unsigned int q_head, q_len;
-	bool cmd_running;
+	/*
+	 * Sol R2-S1: cmd_running = a command owns the interface (dispatched,
+	 * or awaiting its result read); cmd_executing = its dispatch is in
+	 * progress (result not yet published). A cmd_result read waits for
+	 * the dispatch, then consumes and releases that command.
+	 */
+	bool cmd_running, cmd_executing, cmd_dead;
+	wait_queue_head_t cmd_wq;
 	int cmd_state;
 	char cmd_result[SEC_TS_CMD_RESULT_LEN];
 };
@@ -1072,11 +1081,15 @@ static void sec_ts_reapply_modes(struct sec_ts *ts)
 		ret |= sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHABLE_AREA, &ts->touchable_area, 1);
 	if (ts->charger_mode != SEC_TS_CHARGER_MODE_NO)
 		ret |= sec_ts_write(ts, SET_TS_CMD_SET_CHARGER_MODE, &ts->charger_mode, 1);
+	/*
+	 * A hook request that raced the reset is applied now. Queued under
+	 * mode_lock while live (Sol R2-S3): the cleanup clears hw2_live under
+	 * the same lock before its final cancel_work_sync().
+	 */
+	queue_work(system_highpri_wq, &ts->spen_work);
 	mutex_unlock(&ts->mode_lock);
 	if (ret)
 		dev_err(&ts->client->dev, "re-sending the runtime modes failed\n");
-	/* a hook request that raced the reset is applied now */
-	queue_work(system_highpri_wq, &ts->spen_work);
 }
 
 /* ---- S Pen hook (4.9 set_spen_mode()) ---- */
@@ -1337,44 +1350,45 @@ static const char *const sec_ts_cmd_states[] = {
 	[SEC_CMD_OK] = "OK", [SEC_CMD_FAIL] = "FAIL", [SEC_CMD_NA] = "NOT_APPLICABLE",
 };
 
-/* 4.9 sec_cmd_set_cmd_exit(): not running; start the next queued command */
-static void sec_ts_cmd_exit(struct sec_ts *ts)
+/*
+ * 4.9 sec_cmd_set_cmd_exit(), cmd_lock held: the command releases the
+ * interface; a queued command becomes the owner and runs from the work.
+ */
+static void sec_ts_cmd_exit_locked(struct sec_ts *ts)
 {
-	mutex_lock(&ts->cmd_lock);
 	ts->cmd_running = false;
-	if (ts->q_len && ts->hw2_live) {
+	if (ts->q_len && !ts->cmd_dead) {
 		ts->cmd_running = true;
 		ts->cmd_state = SEC_CMD_RUNNING;
 		queue_work(system_wq, &ts->cmd_work);
 	}
-	mutex_unlock(&ts->cmd_lock);
+}
+
+/* cmd_lock held, a queued command and none executing: take it */
+static void sec_ts_cmd_take_locked(struct sec_ts *ts, char *line, size_t len)
+{
+	strscpy(line, ts->cmd_queue[ts->q_head], len);
+	ts->q_head = (ts->q_head + 1) % SEC_TS_CMD_MAX_QUEUE;
+	ts->q_len--;
+	ts->cmd_executing = true;
 }
 
 /*
- * 4.9 sec_cmd_store_function(): take the oldest queued command and run it.
- * The caller made this command "running". Parameters are validated before
- * anything is dispatched (a malformed one: FAIL, nothing changed).
+ * 4.9 sec_cmd_store_function() for a command already taken (executing).
+ * Every comma-separated field after the name must be a decimal integer,
+ * a final empty one included (Sol R2-S2); otherwise the command fails
+ * (NG) before anything is dispatched. Result and state are published, and
+ * the command released if it exits, under cmd_lock in one step.
  */
-static void sec_ts_cmd_run_next(struct sec_ts *ts)
+static void sec_ts_cmd_execute(struct sec_ts *ts, char *line)
 {
 	struct device *dev = &ts->client->dev;
-	char line[SEC_TS_CMD_STR_LEN], work[SEC_TS_CMD_STR_LEN], res[64] = "";
+	char work[SEC_TS_CMD_STR_LEN], res[64] = "";
 	const struct sec_ts_cmd *c = NULL;
 	int param[SEC_TS_CMD_PARAM_NUM] = { 0 }, np = 0, state;
 	bool exit_now = true, bad = false;
 	char *cur, *tok;
 	size_t i;
-
-	mutex_lock(&ts->cmd_lock);
-	if (!ts->q_len) {
-		ts->cmd_running = false;
-		mutex_unlock(&ts->cmd_lock);
-		return;
-	}
-	strscpy(line, ts->cmd_queue[ts->q_head], sizeof(line));
-	ts->q_head = (ts->q_head + 1) % SEC_TS_CMD_MAX_QUEUE;
-	ts->q_len--;
-	mutex_unlock(&ts->cmd_lock);
 
 	strscpy(work, line, sizeof(work));
 	cur = work;
@@ -1382,7 +1396,7 @@ static void sec_ts_cmd_run_next(struct sec_ts *ts)
 	for (i = 0; i < ARRAY_SIZE(sec_ts_cmds); i++)
 		if (!strcmp(tok, sec_ts_cmds[i].name))
 			c = &sec_ts_cmds[i];
-	while (cur && *cur) {
+	while (cur) {
 		tok = strsep(&cur, ",");
 		if (np >= SEC_TS_CMD_PARAM_NUM || kstrtoint(tok, 10, &param[np])) {
 			bad = true;
@@ -1411,14 +1425,27 @@ static void sec_ts_cmd_run_next(struct sec_ts *ts)
 	/* 4.9: cmd_result = "<command as written>:<result>" */
 	snprintf(ts->cmd_result, sizeof(ts->cmd_result), "%s:%s", line, res);
 	ts->cmd_state = state;
-	mutex_unlock(&ts->cmd_lock);
+	ts->cmd_executing = false;
 	if (exit_now)
-		sec_ts_cmd_exit(ts);
+		sec_ts_cmd_exit_locked(ts);
+	mutex_unlock(&ts->cmd_lock);
+	wake_up_all(&ts->cmd_wq);
 }
 
+/* the next queued command after an exit (4.9 cmd_exit_work) */
 static void sec_ts_cmd_work(struct work_struct *work)
 {
-	sec_ts_cmd_run_next(container_of(work, struct sec_ts, cmd_work));
+	struct sec_ts *ts = container_of(work, struct sec_ts, cmd_work);
+	char line[SEC_TS_CMD_STR_LEN];
+
+	mutex_lock(&ts->cmd_lock);
+	if (ts->cmd_dead || !ts->cmd_running || ts->cmd_executing || !ts->q_len) {
+		mutex_unlock(&ts->cmd_lock);
+		return;
+	}
+	sec_ts_cmd_take_locked(ts, line, sizeof(line));
+	mutex_unlock(&ts->cmd_lock);
+	sec_ts_cmd_execute(ts, line);
 }
 
 /* 4.9 sec_cmd_store() with USE_SEC_CMD_QUEUE */
@@ -1426,6 +1453,7 @@ static ssize_t cmd_store(struct device *dev, struct device_attribute *attr,
 			 const char *buf, size_t count)
 {
 	struct sec_ts *ts = dev_get_drvdata(dev);
+	char line[SEC_TS_CMD_STR_LEN];
 	size_t len = count;
 	unsigned int slot;
 
@@ -1435,7 +1463,7 @@ static ssize_t cmd_store(struct device *dev, struct device_attribute *attr,
 		len--;
 
 	mutex_lock(&ts->cmd_lock);
-	if (!ts->hw2_live) {
+	if (ts->cmd_dead) {
 		mutex_unlock(&ts->cmd_lock);
 		return -ENODEV;
 	}
@@ -1455,11 +1483,13 @@ static ssize_t cmd_store(struct device *dev, struct device_attribute *attr,
 		mutex_unlock(&ts->cmd_lock);
 		return -EBUSY;
 	}
+	/* owner and executing in one step: no reader can release it meanwhile */
 	ts->cmd_running = true;
 	ts->cmd_state = SEC_CMD_RUNNING;
+	sec_ts_cmd_take_locked(ts, line, sizeof(line));
 	mutex_unlock(&ts->cmd_lock);
 
-	sec_ts_cmd_run_next(ts);
+	sec_ts_cmd_execute(ts, line);
 	return count;
 }
 static DEVICE_ATTR_WO(cmd);
@@ -1476,17 +1506,35 @@ static ssize_t cmd_status_show(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_RO(cmd_status);
 
-/* 4.9 sec_cmd_show_result(): WAITING, the result, then sec_cmd_set_cmd_exit() */
+/*
+ * 4.9 sec_cmd_show_result(): WAITING, the result, then
+ * sec_cmd_set_cmd_exit(). A dispatch in progress is waited for first
+ * (bounded, interruptible), so the result returned is that command's and
+ * only that command is released (Sol R2-S1).
+ */
 static ssize_t cmd_result_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct sec_ts *ts = dev_get_drvdata(dev);
+	long t;
 	ssize_t n;
 
 	mutex_lock(&ts->cmd_lock);
+	while (ts->cmd_executing) {
+		mutex_unlock(&ts->cmd_lock);
+		t = wait_event_interruptible_timeout(ts->cmd_wq,
+						     !READ_ONCE(ts->cmd_executing),
+						     msecs_to_jiffies(SEC_TS_CMD_WAIT_MS));
+		if (t < 0)
+			return t;
+		if (!t)
+			return -EBUSY;
+		mutex_lock(&ts->cmd_lock);
+	}
 	ts->cmd_state = SEC_CMD_WAITING;
 	n = sysfs_emit(buf, "%s\n", ts->cmd_result);
+	if (ts->cmd_running)
+		sec_ts_cmd_exit_locked(ts);
 	mutex_unlock(&ts->cmd_lock);
-	sec_ts_cmd_exit(ts);
 	return n;
 }
 static DEVICE_ATTR_RO(cmd_result);
@@ -1537,10 +1585,12 @@ static void sec_ts_hw2_stop(struct sec_ts *ts)
 	ts->hw2_live = false;
 	mutex_unlock(&ts->mode_lock);
 	mutex_lock(&ts->cmd_lock);
+	ts->cmd_dead = true;	/* no further owner: nothing queues the work */
 	ts->q_len = 0;
 	mutex_unlock(&ts->cmd_lock);
 	cancel_work_sync(&ts->cmd_work);
 	cancel_work_sync(&ts->spen_work);
+	wake_up_all(&ts->cmd_wq);
 }
 
 static void sec_ts_hw2_release(void *data)
@@ -1608,6 +1658,7 @@ static int sec_ts_probe(struct i2c_client *client)
 	mutex_init(&ts->event_lock);
 	mutex_init(&ts->mode_lock);
 	mutex_init(&ts->cmd_lock);
+	init_waitqueue_head(&ts->cmd_wq);
 	INIT_WORK(&ts->spen_work, sec_ts_spen_work);
 	INIT_WORK(&ts->cmd_work, sec_ts_cmd_work);
 	ts->hw2 = device_property_read_bool(dev, "samsung,hw2-touch-cmd");
