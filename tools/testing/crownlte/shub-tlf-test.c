@@ -42,6 +42,115 @@ int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 struct bbd_tl_filter;
 #include "crownlte_shub_session.h"
 
+/*
+ * Sol R6 #1: model of the hub reset / session change protocol, all
+ * interleavings (depth-first). Processes, each step atomic:
+ *   T  an SSP transfer of the old session that times out
+ *      (comm_mutex; captures the generation; queues the reset work)
+ *   W  the reset work (early generation check, then the reset)
+ *   D  the debug work (reads the generation and the timeout counter, resets)
+ *   R  retirement or final close (comm_mutex: generation++, SSP off,
+ *      counters cleared; cancel the pending reset work; then the
+ *      replacement lhd is authorised)
+ * A reset side effect after the authorisation is a violation (it would
+ * disable SSP of / kill the replacement lhd).
+ * Switches: gate = check + side effects under comm_mutex (reset_mcu_gen());
+ * inlock = reset work queued before comm_mutex is released;
+ * clear = counters cleared with the generation bump.
+ */
+struct rm {
+	signed char t, w, r, d;
+	signed char lock, gen, down, pending, rgen, tg, wg, dg, dcond, tmo, auth;
+};
+struct rm_cfg { int gate, inlock, clear; long paths, viol, dead; };
+
+static void rm_effect(struct rm_cfg *c, const struct rm *s)
+{
+	if (s->auth)
+		c->viol++;
+}
+
+static void rm_dfs(struct rm_cfg *c, struct rm s)
+{
+	struct rm n;
+	int moved = 0;
+
+	/* T */
+	if (s.t == 0 && !s.lock) {
+		n = s;
+		if (n.down) {
+			n.t = 9;		/* bbd_do_transfer: ssp_down, returns */
+		} else {
+			n.lock = 1; n.tg = n.gen; n.t = 1;
+		}
+		rm_dfs(c, n); moved = 1;
+	}
+	if (s.t == 1) {
+		n = s; n.tmo++;
+		if (c->inlock) { n.rgen = n.tg; n.pending = 1; }
+		n.t = 2; rm_dfs(c, n); moved = 1;
+	}
+	if (s.t == 2) {
+		n = s; n.lock = 0; n.t = c->inlock ? 9 : 3; rm_dfs(c, n); moved = 1;
+	}
+	if (s.t == 3) {
+		n = s; n.rgen = n.tg; n.pending = 1; n.t = 9; rm_dfs(c, n); moved = 1;
+	}
+	/* W */
+	if (s.w == 0 && s.pending) {
+		n = s; n.pending = 0; n.w = 1; rm_dfs(c, n); moved = 1;
+	}
+	if (s.w == 1) {
+		n = s; n.wg = n.rgen; n.w = n.wg == n.gen ? 2 : 0; rm_dfs(c, n); moved = 1;
+	}
+	if (s.w == 2 && (!c->gate || !s.lock)) {
+		n = s;
+		if (!c->gate || n.wg == n.gen)
+			rm_effect(c, &n);
+		n.w = 0; rm_dfs(c, n); moved = 1;
+	}
+	/* D */
+	if (s.d == 0) {
+		n = s; n.dg = n.gen; n.dcond = n.tmo > 0; n.d = 1; rm_dfs(c, n); moved = 1;
+	}
+	if (s.d == 1 && (!c->gate || !s.lock)) {
+		n = s;
+		if (n.dcond && (!c->gate || n.dg == n.gen))
+			rm_effect(c, &n);
+		n.d = 9; rm_dfs(c, n); moved = 1;
+	}
+	/* R */
+	if (s.r == 0 && !s.lock) {
+		n = s; n.gen++; n.down = 1;
+		if (c->clear)
+			n.tmo = 0;
+		n.r = 1; rm_dfs(c, n); moved = 1;
+	}
+	if (s.r == 1) {
+		n = s; n.pending = 0; n.r = 2; rm_dfs(c, n); moved = 1;
+	}
+	if (s.r == 2) {
+		n = s; n.auth = 1; n.r = 9; rm_dfs(c, n); moved = 1;
+	}
+	if (!moved) {
+		c->paths++;
+		if (s.t != 9 || s.r != 9 || s.d != 9 || s.w != 0 || s.pending)
+			c->dead++;
+	}
+}
+
+static long rm_run(int gate, int inlock, int clear, long *paths, long *dead)
+{
+	struct rm_cfg c = { gate, inlock, clear, 0, 0, 0 };
+	struct rm s;
+
+	memset(&s, 0, sizeof(s));
+	rm_dfs(&c, s);
+	*paths = c.paths;
+	*dead = c.dead;
+	return c.viol;
+}
+
 #include "bbd_rpc_lh_test.c"
 
 static int fails;
@@ -490,6 +599,27 @@ int main(void)
 		T(!shub_sess_io_ok(cur, NULL, &b, &mb));	/* no session: next store refused */
 #undef T
 		printf("%s R5 store hold: %d steps, %d failed\n", bad ? "FAIL" : "PASS", step, bad);
+		fails += bad != 0;
+	}
+	{
+		/* Sol R6 #1: reset vs session change, every interleaving */
+		static const struct { int gate, inlock, clear; const char *what; int must_fail; } v[] = {
+			{ 1, 1, 1, "R6 (gate under comm_mutex, queued in lock, counters cleared)", 0 },
+			{ 0, 0, 0, "R5 (generation checked outside the lock)", 1 },
+			{ 0, 1, 1, "R6 without the locked gate", 1 },
+			{ 1, 1, 0, "R6 without clearing the counters", 1 },
+			{ 1, 0, 1, "R6 with the work queued after the unlock", 0 },
+		};
+		int i, bad = 0;
+
+		for (i = 0; i < (int)(sizeof(v) / sizeof(v[0])); i++) {
+			long paths, dead, viol = rm_run(v[i].gate, v[i].inlock, v[i].clear, &paths, &dead);
+			int ok = dead == 0 && (v[i].must_fail ? viol > 0 : viol == 0);
+
+			printf("%s R6 reset model %s: %ld interleavings, %ld resets after the authorisation, %ld stuck\n",
+			       ok ? "PASS" : "FAIL", v[i].what, paths, viol, dead);
+			bad += !ok;
+		}
 		fails += bad != 0;
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
