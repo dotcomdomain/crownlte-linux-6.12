@@ -663,6 +663,34 @@ int crownlte_shub_s2_trusted_io(struct s2_session *s, const char *node)
 	return 0;
 }
 
+/*
+ * Sol R5 #4, sysfs side: a /sys/bbd store has no file of its own, and its
+ * action (bbd_control(): PassThru=1 arms the LHD killer, ESW:READY queues
+ * SSP init) must not run after the session's final cleanup. The store holds
+ * the current session like an open file while it acts (files++, a kref):
+ * a final close cannot end the session in the middle of the store, and if
+ * the store turns out to be the last holder, crownlte_shub_s2_trusted_close()
+ * ends the session after it, with the full cleanup. NULL: refused.
+ */
+struct s2_session *crownlte_shub_s2_io_hold(const char *node)
+{
+	struct s2_session *s = NULL;
+
+	if (crownlte_shub_s2_trusted_io(NULL, node))
+		return NULL;
+	mutex_lock(&s2_session_mutex);
+	if (shub_sess_io_ok(s2_cur_core(), NULL, task_tgid(current), current->mm)) {
+		s = s2_cur;
+		s->core.files++;
+		kref_get(&s->ref);
+	}
+	mutex_unlock(&s2_session_mutex);
+	if (!s)
+		pr_err_ratelimited("[SSP] " S2_TAG "%s I/O by pid %d (%s) refused: the hub session ended\n",
+				   node, task_tgid_nr(current), current->comm);
+	return s;
+}
+
 
 /*
  * Release of a hub file, in two steps so the transport tears down only a

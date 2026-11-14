@@ -1153,10 +1153,15 @@ static unsigned int bbd_patch_poll(struct file *filp, poll_table *wait)
 //--------------------------------------------------------------
 static ssize_t store_sysfs_bbd_control(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
+	struct s2_session *hold;
+
 	/* Sol R2 #4: control strings only from the authorised lhd */
-	if (crownlte_shub_s2_trusted_io(NULL, "/sys/bbd/bbd"))
+	/* Sol R5 #4: held like an open file, so no final cleanup runs under it */
+	hold = crownlte_shub_s2_io_hold("/sys/bbd/bbd");
+	if (!hold)
 		return -EPERM;
 	bbd_control(buf, strnlen(buf, len) + 1);
+	crownlte_shub_s2_trusted_close(hold);
 	return len;
 }
 
@@ -1198,14 +1203,17 @@ static ssize_t show_sysfs_bbd_pl(struct kobject *kobj, struct kobj_attribute *at
 
 static ssize_t store_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
+	struct s2_session *hold;
 	int status;
 
-	if (crownlte_shub_s2_trusted_io(NULL, "/sys/bbd/lk_timeout"))
+	hold = crownlte_shub_s2_io_hold("/sys/bbd/lk_timeout");
+	if (!hold)
 		return -EPERM;
 	status = kstrtol(buf, 0, &bbd.lk.timeout_sec);
 
 	if (bbd.lk.timeout_sec < 10)
 		bbd.lk.timeout_sec = 10; //base timeout 10sec
+	crownlte_shub_s2_trusted_close(hold);
 	return status ? : len;
 }
 static ssize_t show_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
@@ -1214,10 +1222,14 @@ static ssize_t show_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute
 }
 static ssize_t store_sysfs_lk_enable(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
-	if (crownlte_shub_s2_trusted_io(NULL, "/sys/bbd/lk_enable"))
+	struct s2_session *hold;
+
+	hold = crownlte_shub_s2_io_hold("/sys/bbd/lk_enable");
+	if (!hold)
 		return -EPERM;
 	if (len)
 		bbd.lk.enabled = buf[0] == '0' ? false : true;
+	crownlte_shub_s2_trusted_close(hold);
 
 	return len;
 }

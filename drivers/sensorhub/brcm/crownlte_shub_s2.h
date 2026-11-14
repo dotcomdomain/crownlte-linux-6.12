@@ -75,6 +75,12 @@ bool crownlte_shub_s2_session_current(struct s2_session *s);
  * traced; s NULL (sysfs stores) means the current session. 0 or -EPERM.
  */
 int crownlte_shub_s2_trusted_io(struct s2_session *s, const char *node);
+/*
+ * Sol R5 #4: a /sys/bbd store holds the current session like an open file
+ * for the duration of its action; release with crownlte_shub_s2_trusted_close().
+ * NULL: refused.
+ */
+struct s2_session *crownlte_shub_s2_io_hold(const char *node);
 
 /* passive S2 report (IIO record sizes, patch pin, counters), once */
 void crownlte_shub_s2_report_iio(struct iio_dev *indio_dev,

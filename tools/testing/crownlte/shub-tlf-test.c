@@ -466,6 +466,32 @@ int main(void)
 		printf("%s R5 session liveness: %d steps, %d failed\n", bad ? "FAIL" : "PASS", step, bad);
 		fails += bad != 0;
 	}
+	{
+		/*
+		 * Sol R5 #4: a /sys/bbd store holds the session like a file
+		 * (crownlte_shub_s2_io_hold()), so the final close of lhd's last
+		 * node cannot end the session (and run the cleanup) under it.
+		 */
+		static char b, mb, c, mc;
+		struct shub_sess sb = { .id = 7, .owner = &b, .mm = &mb };
+		struct shub_sess *cur = &sb;
+		bool ended = false, live;
+		int bad = 0, step = 0;
+
+#define T(cond) do { step++; if (!(cond)) { printf("FAIL R5 store hold step %d: %s\n", step, #cond); bad++; } } while (0)
+		sb.files = 1;					/* lhd's last open node */
+		T(shub_sess_io_ok(cur, NULL, &b, &mb));		/* store by lhd: held */
+		sb.files++;
+		T(!shub_sess_io_ok(cur, NULL, &c, &mc));	/* store by another process */
+		live = shub_sess_close(&cur, &sb, &ended);	/* lhd closes its last node */
+		T(live && !ended && cur == &sb);		/* not ended under the store */
+		live = shub_sess_close(&cur, &sb, &ended);	/* the store releases */
+		T(live && ended && !cur);			/* ends now, cleanup after the store */
+		T(!shub_sess_io_ok(cur, NULL, &b, &mb));	/* no session: next store refused */
+#undef T
+		printf("%s R5 store hold: %d steps, %d failed\n", bad ? "FAIL" : "PASS", step, bad);
+		fails += bad != 0;
+	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
 }
