@@ -86,6 +86,7 @@ struct s2mps18_acpm {
 	bool irq_ok;			/* PMIC IRQ armed: masks installed, handler on */
 	int irq;			/* gpa0-1 EINT, level low */
 	bool irq_wake_on;		/* enable_irq_wake() done for this suspend */
+	bool wake_lost;			/* the last enable_irq_wake() failed (Sol R1-S4) */
 	unsigned int irq_fail_streak;	/* handler threads in a row with a failed read */
 	atomic_t irq_events, irq_alarms;
 	u8 boot_masks[8];		/* INTSRC_MASK, INT1M..INT7M as found at probe */

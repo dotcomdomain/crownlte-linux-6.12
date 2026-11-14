@@ -174,6 +174,18 @@ static int s2mps18_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	return 0;
 }
 
+/*
+ * Sol R1-S4: with wake alarms opted in, an enabled alarm is accepted only
+ * while the PMIC interrupt can wake the system (armed, last wake arm OK).
+ */
+static bool s2mps18_rtc_wake_ok(struct s2mps18_rtc *info)
+{
+	if (!info->pmic->rtc_wake || s2mps18_acpm_rtc_alarm_ok(info->pmic))
+		return true;
+	dev_err_ratelimited(info->dev, "enabled alarm refused: the PMIC interrupt cannot wake the system (not armed, disabled after failures, or wake arm failed)\n");
+	return false;
+}
+
 /* 4.9 s2m_rtc_set_alarm() with alarm_check: disable, commit, then enable. */
 static int s2mps18_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 {
@@ -183,6 +195,8 @@ static int s2mps18_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 
 	if (alrm->time.tm_year < 100 || alrm->time.tm_year > 199)
 		return -EINVAL;
+	if (alrm->enabled && !s2mps18_rtc_wake_ok(info))
+		return -EIO;
 	s2mps18_rtc_encode(&alrm->time, d);
 	dev_info(dev, "set_alarm %ptR enabled=%d\n", &alrm->time, alrm->enabled);
 
@@ -204,6 +218,9 @@ static int s2mps18_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled
 	struct s2mps18_rtc *info = dev_get_drvdata(dev);
 	u8 d[S2MPS18_RTC_NR_TIME];
 	int i, ret;
+
+	if (enabled && !s2mps18_rtc_wake_ok(info))
+		return -EIO;
 
 	mutex_lock(&info->lock);
 	ret = s2mps18_rtc_read_a0(info, d);
@@ -243,6 +260,7 @@ static void s2mps18_rtc_alarm_event(void *data)
 	rtc_update_irq(info->rtc, 1, RTC_IRQF | RTC_AF);
 }
 
+/* Sol R1-S6: clears the handler and waits for a running IRQ thread. */
 static void s2mps18_rtc_alarm_unhook(void *data)
 {
 	struct s2mps18_rtc *info = data;

@@ -314,12 +314,20 @@ void s2mps18_acpm_set_alarm_handler(struct s2mps18_acpm *pmic,
 	pmic->alarm_cb = cb;
 	pmic->alarm_data = data;
 	spin_unlock_irqrestore(&pmic->cb_lock, flags);
+	/*
+	 * Sol R1-S6: the IRQ thread copies the callback under the lock and
+	 * calls it outside; when unhooking, wait for a run that may hold the
+	 * old one, so the caller can free its data afterwards. Sleeps.
+	 */
+	if (!cb && pmic->irq > 0)
+		synchronize_irq(pmic->irq);
 }
 EXPORT_SYMBOL_GPL(s2mps18_acpm_set_alarm_handler);
 
 bool s2mps18_acpm_rtc_alarm_ok(struct s2mps18_acpm *pmic)
 {
-	return pmic->rtc_wake && READ_ONCE(pmic->irq_ok);
+	return pmic->rtc_wake && READ_ONCE(pmic->irq_ok) &&
+	       !READ_ONCE(pmic->wake_lost);
 }
 EXPORT_SYMBOL_GPL(s2mps18_acpm_rtc_alarm_ok);
 
@@ -383,6 +391,20 @@ static irqreturn_t s2mps18_irq_thread(int irq, void *data)
 }
 
 /*
+ * Sol R1-S7: devres runs this before it frees the IRQ (registered after
+ * devm_request_threaded_irq(), LIFO), on a failed probe or an unbind: the
+ * PMIC must not keep sources unmasked with nobody to read them.
+ */
+static void s2mps18_irq_teardown(void *data)
+{
+	struct s2mps18_acpm *pmic = data;
+
+	WRITE_ONCE(pmic->irq_ok, false);
+	disable_irq(pmic->irq);
+	s2mps18_mask_all(pmic);
+}
+
+/*
  * 4.9 s2mps18_irq_init(): every source masked, the handler requested, then
  * RTCA0 and the PMIC source unmasked. Any failure: all masked again, the
  * IRQ released, no wake alarms (the RTC still reads time).
@@ -437,6 +459,14 @@ static void s2mps18_irq_setup(struct platform_device *pdev,
 		why = "unmasking RTCA0/PMIC did not read back";
 		goto masked;
 	}
+	ret = devm_add_action_or_reset(dev, s2mps18_irq_teardown, pmic);
+	if (ret) {
+		/* the teardown ran: IRQ disabled, everything masked */
+		devm_free_irq(dev, irq, pmic);
+		pmic->irq = 0;
+		why = "managed mask cleanup could not be installed";
+		goto off;
+	}
 	device_init_wakeup(dev, true);
 	WRITE_ONCE(pmic->irq_ok, true);
 	dev_info(dev, "PMIC IRQ armed on irq %d (gpa0-1, wake-capable): INT2M 0xfb (RTCA0 only), INTSRC_MASK 0xfe (PMIC source), others 0xff\n",
@@ -453,9 +483,25 @@ static int s2mps18_acpm_suspend(struct device *dev)
 {
 	struct s2mps18_acpm *pmic = dev_get_drvdata(dev);
 
+	int ret;
+
 	if (pmic && READ_ONCE(pmic->irq_ok) && device_may_wakeup(dev) &&
-	    !pmic->irq_wake_on)
-		pmic->irq_wake_on = !enable_irq_wake(pmic->irq);
+	    !pmic->irq_wake_on) {
+		/*
+		 * Sol R1-S4: wake requested but not armed = an accepted alarm
+		 * might not wake the system: refuse the suspend, and refuse
+		 * enabled alarms (s2mps18_acpm_rtc_alarm_ok()) until it works.
+		 */
+		ret = enable_irq_wake(pmic->irq);
+		if (ret) {
+			WRITE_ONCE(pmic->wake_lost, true);
+			dev_err(dev, "PMIC IRQ wake arm failed (%d): suspend refused; RTC wake alarms refused until it works\n",
+				ret);
+			return ret;
+		}
+		pmic->irq_wake_on = true;
+		WRITE_ONCE(pmic->wake_lost, false);
+	}
 	return 0;
 }
 
@@ -794,8 +840,9 @@ static ssize_t irq_stats_show(struct device *dev, struct device_attribute *attr,
 
 	if (!pmic)
 		return -ENODEV;
-	return sysfs_emit(buf, "wake_alarm %d irq_armed %d events %d alarms %d fail_streak %u boot_masks %*ph\n",
+	return sysfs_emit(buf, "wake_alarm %d irq_armed %d wake_lost %d events %d alarms %d fail_streak %u boot_masks %*ph\n",
 			  pmic->rtc_wake, READ_ONCE(pmic->irq_ok),
+			  READ_ONCE(pmic->wake_lost),
 			  atomic_read(&pmic->irq_events),
 			  atomic_read(&pmic->irq_alarms),
 			  READ_ONCE(pmic->irq_fail_streak), 8, pmic->boot_masks);
