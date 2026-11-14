@@ -22,6 +22,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/suspend.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -125,6 +126,11 @@ struct exynos9810_ufs {
 	struct regmap *pmu;
 	u32 pmu_phy_ctrl;
 	u32 hw_rev;
+
+	/* crownlte sleep-1: system sleep with crownlte,deep-sleep-link-off */
+	bool sleep_optin;
+	bool sleep_spm_set;		/* spm_lvl replaced for this deep sleep */
+	enum ufs_pm_level sleep_saved_spm;
 
 	struct regmap *sysreg;		/* FSYS0 system register: IO coherency */
 	u32 sysreg_offset;
@@ -506,6 +512,9 @@ static int exynos_ufs_parse_dt(struct exynos9810_ufs *ufs)
 	if (IS_ERR(ufs->pmu))
 		return dev_err_probe(ufs->dev, PTR_ERR(ufs->pmu),
 				     "no samsung,pmu-syscon\n");
+	ufs->sleep_optin = of_property_read_bool(np, "crownlte,deep-sleep-link-off");
+	if (ufs->sleep_optin)
+		dev_info(ufs->dev, "system sleep: spm_lvl 5 (device POWERDOWN, link OFF, full init at resume, as 4.9); SSU POWERDOWN allowed while suspending\n");
 
 	/*
 	 * IO coherency: a bit in the FSYS0 system register has to agree with
@@ -1007,6 +1016,15 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	if (status == PRE_CHANGE)
 		return 0;
 
+	/*
+	 * crownlte sleep-1, Sol R1-S1: 4.9 __exynos_ufs_suspend() asserts the
+	 * device reset and isolates the PHY, which is only right with the link
+	 * OFF (its system PM always used spm_lvl 5; it had no runtime PM). A
+	 * link kept in HIBERN8 (or active) must keep the device out of reset
+	 * and the PHY powered, or its exit fails and needs error recovery.
+	 */
+	if (!ufshcd_is_link_off(hba))
+		return 0;
 	hci_writel(ufs, 0, HCI_GPIO_OUT);
 	exynos_ufs_ctrl_phy_pwr(ufs, false);
 
@@ -1213,11 +1231,62 @@ static const struct of_device_id exynos9810_ufs_match[] = {
 };
 MODULE_DEVICE_TABLE(of, exynos9810_ufs_match);
 
+/*
+ * crownlte sleep-1 (Documentation/crownlte/sleep-1.md 6.4), only with DT
+ * crownlte,deep-sleep-link-off: every system sleep (s2idle and deep) uses
+ * the 4.9 system-PM level, UFS_PM_LVL_5 (device POWERDOWN, link OFF; 4.9
+ * ufshcd_parse_pm_lvl_policy() default, with 4.9's vendor suspend/resume:
+ * reset + PHY isolation at suspend, full reset/init at resume), and lets
+ * the read-only guard pass the SSU POWERDOWN it sends
+ * (ufshcd_crownlte_pm_ssu()). BLK_FSYS0 loses power in SYS_SLEEP; Sol
+ * R1-S1: HIBERN8 for s2idle would meet the vendor reset/isolation. Runtime
+ * PM keeps its 6.12 level (4.9 had no runtime PM). The previous spm_lvl is
+ * put back at .complete (or a failed .prepare).
+ */
+static void exynos9810_ufs_sleep_end(struct ufs_hba *hba)
+{
+	struct exynos9810_ufs *ufs = to_exynos_ufs(hba);
+
+	if (ufs->sleep_spm_set)
+		hba->spm_lvl = ufs->sleep_saved_spm;
+	ufs->sleep_spm_set = false;
+	WRITE_ONCE(hba->crownlte_sys_pm, false);
+}
+
+static int exynos9810_ufs_suspend_prepare(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct exynos9810_ufs *ufs = hba ? to_exynos_ufs(hba) : NULL;
+	int ret;
+
+	if (ufs && ufs->sleep_optin) {
+		/* Sol R1-S1: link OFF + full init for every system sleep, as 4.9 */
+		ufs->sleep_spm_set = true;
+		ufs->sleep_saved_spm = hba->spm_lvl;
+		hba->spm_lvl = UFS_PM_LVL_5;
+		WRITE_ONCE(hba->crownlte_sys_pm, true);
+	}
+	ret = ufshcd_suspend_prepare(dev);
+	if (ret && ufs && ufs->sleep_optin)
+		exynos9810_ufs_sleep_end(hba);
+	return ret;
+}
+
+static void exynos9810_ufs_resume_complete(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct exynos9810_ufs *ufs = hba ? to_exynos_ufs(hba) : NULL;
+
+	ufshcd_resume_complete(dev);
+	if (ufs && ufs->sleep_optin)
+		exynos9810_ufs_sleep_end(hba);
+}
+
 static const struct dev_pm_ops exynos9810_ufs_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(ufshcd_system_suspend, ufshcd_system_resume)
 	SET_RUNTIME_PM_OPS(ufshcd_runtime_suspend, ufshcd_runtime_resume, NULL)
-	.prepare	= ufshcd_suspend_prepare,
-	.complete	= ufshcd_resume_complete,
+	.prepare	= exynos9810_ufs_suspend_prepare,
+	.complete	= exynos9810_ufs_resume_complete,
 };
 
 static struct platform_driver exynos9810_ufs_driver = {

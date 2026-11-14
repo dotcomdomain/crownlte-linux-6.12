@@ -31,6 +31,7 @@
 #include <linux/soc/samsung/exynos-regs-pmu.h>
 
 #include <soc/samsung/crownlte_loglimit.h>
+#include <soc/samsung/exynos9810-sleep.h>
 
 #include "pinctrl-samsung.h"
 #include "pinctrl-exynos.h"
@@ -816,6 +817,56 @@ exynos9810_set_eint_wakeup_mask(struct samsung_pinctrl_drv_data *drvdata,
 		return;
 	exynos_pinctrl_set_eint_wakeup_mask(drvdata, irq_chip);
 }
+
+/*
+ * crownlte sleep-1 (drivers/soc/samsung/exynos9810-sleep.c,
+ * include/soc/samsung/exynos9810-sleep.h): the armed mask as the next
+ * syscore suspend writes it, and the Linux IRQ of a wake bit for the
+ * wakeup reason. Read only, any context (raw lock / RCU lookup).
+ */
+int exynos9810_eint_wake_query(u32 *mask)
+{
+	struct exynos9810_eint_wake *w = READ_ONCE(exynos9810_wake);
+	unsigned long flags;
+
+	if (!w)
+		return -ENODEV;
+	raw_spin_lock_irqsave(&w->lock, flags);
+	*mask = w->mask;
+	raw_spin_unlock_irqrestore(&w->lock, flags);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(exynos9810_eint_wake_query);
+
+int exynos9810_eint_wake_virq(unsigned int bit, const char **bank_name,
+			      unsigned int *pin)
+{
+	struct exynos9810_eint_wake *w = READ_ONCE(exynos9810_wake);
+	unsigned int i, shift;
+
+	if (!w)
+		return -ENODEV;
+	for (i = 0; i < w->d->nr_banks; i++) {
+		struct samsung_pin_bank *b = &w->d->pin_banks[i];
+		unsigned long hw;
+
+		if (b->eint_type != EINT_TYPE_WKUP)
+			continue;
+		for (hw = 0; hw < b->nr_pins; hw++) {
+			if (!e9810_wake_bit(b->eint_offset, hw, &shift) ||
+			    shift != bit)
+				continue;
+			if (bank_name)
+				*bank_name = b->name;
+			if (pin)
+				*pin = hw;
+			return b->irq_domain ?
+			       (int)irq_find_mapping(b->irq_domain, hw) : 0;
+		}
+	}
+	return -ENOENT;
+}
+EXPORT_SYMBOL_GPL(exynos9810_eint_wake_virq);
 
 static const struct exynos_irq_chip exynos9810_wkup_irq_chip __initconst = {
 	.chip = {

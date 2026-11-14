@@ -3036,6 +3036,24 @@ static void ufshcd_init_lrb(struct ufs_hba *hba, struct ufshcd_lrb *lrb, int i)
 	lrb->ucd_prdt_dma_addr = cmd_desc_element_addr + prdt_offset;
 }
 
+/*
+ * crownlte sleep-1 (Documentation/crownlte/sleep-1.md 6.4): the START STOP
+ * UNIT that ufshcd_set_dev_pwr_mode() sends while a system sleep is
+ * suspending (POWERDOWN: every opted-in system sleep uses the 4.9 spm_lvl
+ * 5, Sol R1-S1): no IMMED, no LOEJ/START, power condition only, no data.
+ * It writes no data; resume sends ACTIVE (0x10), which the guard always
+ * allowed.
+ */
+static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, const struct scsi_cmnd *cmd)
+{
+	const unsigned char *c = cmd->cmnd;
+
+	return READ_ONCE(hba->crownlte_sys_pm) && hba->pm_op_in_progress &&
+	       cmd->cmd_len == 6 && c[0] == START_STOP && !c[1] && !c[2] &&
+	       !c[3] && !c[5] && cmd->sc_data_direction == DMA_NONE &&
+	       c[4] == UFS_POWERDOWN_PWR_MODE << 4;
+}
+
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
  * @host: SCSI host pointer
@@ -3057,7 +3075,8 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	    of_property_read_bool(hba->dev->of_node, "crownlte,read-only-diagnostic") &&
 	    !ufshcd_read_only_command(cmd->cmnd, cmd->cmd_len,
 		cmd->sc_data_direction == DMA_TO_DEVICE ||
-		cmd->sc_data_direction == DMA_BIDIRECTIONAL)) {
+		cmd->sc_data_direction == DMA_BIDIRECTIONAL) &&
+	    !ufshcd_crownlte_pm_ssu(hba, cmd)) {
 		dev_warn_ratelimited(hba->dev, "diagnostic rejects SCSI opcode %02x\n",
 				    cmd->cmnd[0]);
 		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);

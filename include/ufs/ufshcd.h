@@ -1029,6 +1029,12 @@ struct ufs_hba {
 	/* Desired UFS power management level during system PM */
 	enum ufs_pm_level spm_lvl;
 	int pm_op_in_progress;
+	/*
+	 * crownlte sleep-1: set by ufs-exynos9810 from .prepare to .complete of
+	 * a system sleep when its node has crownlte,deep-sleep-link-off; lets
+	 * the read-only diagnostic guard pass the system-PM START STOP UNIT.
+	 */
+	bool crownlte_sys_pm;
 
 	/* Auto-Hibernate Idle Timer register value */
 	u32 ahit;

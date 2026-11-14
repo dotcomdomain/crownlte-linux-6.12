@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte sleep-1 opt-ins (branch crownlte-sleep-1,
+ * Documentation/crownlte/sleep-1.md). Included after an integration-10 DT
+ * (ROM-RAM paths). Without this file int10 behaves as before: s2idle only.
+ *
+ *  - gpio-keys: KEY_POWER gpa2-4 (wakeup), Bixby (703) gpa0-6 (wakeup),
+ *    KEY_VOLUMEDOWN gpa0-4, KEY_VOLUMEUP gpa0-3: the 4.9 gpio_keys node
+ *    (exynos9810-crownlte_eur_open_26.dts:12978-13010, pins :320-342).
+ *    Wake goes through the sensors-S3 EINT wake mask (PMU 0x60c, bits 20
+ *    and 6), which this DT already arms (samsung,eint-wakeup-mask-offset).
+ *  - samsung,exynos9810-sleep: the deep (SYS_SLEEP) path, mem_sleep
+ *    default stays s2idle; deep needs "echo deep > /sys/power/mem_sleep".
+ *  - DECON-F stop/restart around a deep sleep, the TMU AP_SUSPEND IPC
+ *    before a deep sleep, UFS link-off for a deep sleep and the system-PM
+ *    SSU through the read-only guard, the CL0 watchdog kept armed through
+ *    a deep sleep (s2idle still stops it).
+ * The PMIC RTC wake alarm is NOT here (OWNER GATE S-RTC): see
+ * exynos9810-crownlte-romram-v23a-sleep1-rtc.dts.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+&{/soc@0/pinctrl@14050000} {
+	sleep1_key_power: sleep1-key-power-pins {
+		samsung,pins = "gpa2-4";
+		samsung,pin-function = <0xf>;
+	};
+
+	sleep1_key_vol: sleep1-key-vol-pins {
+		samsung,pins = "gpa0-3", "gpa0-4";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+
+	sleep1_key_wink: sleep1-key-wink-pins {
+		samsung,pins = "gpa0-6";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+&{/} {
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&sleep1_key_wink &sleep1_key_vol &sleep1_key_power>;
+
+		key-wink {
+			label = "gpio-keys: KEY_WINK";
+			linux,code = <703>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa0-gpio-bank} 6 GPIO_ACTIVE_LOW>;
+			wakeup-source;
+		};
+
+		key-volumedown {
+			label = "gpio-keys: KEY_VOLUMEDOWN";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa0-gpio-bank} 4 GPIO_ACTIVE_LOW>;
+		};
+
+		key-volumeup {
+			label = "gpio-keys: KEY_VOLUMEUP";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa0-gpio-bank} 3 GPIO_ACTIVE_LOW>;
+		};
+
+		key-power {
+			label = "gpio-keys: KEY_POWER";
+			linux,code = <KEY_POWER>;
+			gpios = <&{/soc@0/pinctrl@14050000/gpa2-gpio-bank} 4 GPIO_ACTIVE_LOW>;
+			wakeup-source;
+		};
+	};
+
+	/*
+	 * Values from the 4.9 exynos-pm / exynos-powermode nodes
+	 * (exynos9810-crownlte_eur_open_26.dts:4875-4934): suspend_mode_idx 8,
+	 * psci 0x03000000, the SYS_SLEEP column of wakeup-masks (0x610 masks
+	 * the AP RTC, bit 1, as 4.9), wakeup_stat_irqno.
+	 */
+	exynos9810-sleep {
+		compatible = "samsung,exynos9810-sleep";
+		reg = <0x0 0x14070000 0x1000>,
+		      <0x0 0x14050000 0x1000>,
+		      <0x0 0x10101000 0x1000>,
+		      <0x0 0x16030000 0x1000>;
+		reg-names = "intr-gen", "gpio-alive", "gicd", "decon";
+		samsung,pmu-syscon = <&{/soc@0/system-controller@14060000}>;
+		samsung,sleep-mode-idx = <8>;
+		samsung,sleep-psci-state = <0x03000000>;
+		samsung,wakeup-mask-offsets = <0x610 0x614 0x618 0x644>;
+		samsung,wakeup-masks = <0xd00f7e7e 0xffff00ff 0xffff00ff 0x0>;
+		samsung,wakeup-stat-irqno = <0 31 32 33 34 253 254 0
+					     0 0 0 249 0 0 466 0
+					     94 95 0 68 440 441 442 75
+					     69 74 71 0 0 70 0 0>;
+		/* deep only if the power key (gpa2-4, 0x60c bit 20) may wake */
+		samsung,required-eint-wake-bits = <0x00100000>;
+		/* PMU USB2 / USB3-DP PHY and UFS PHY controls: bit 0 = enabled */
+		samsung,usb-phy-pmu-offsets = <0x72c 0x704>;
+		samsung,ufs-phy-pmu-offset = <0x724>;
+		samsung,ufs-host = <&{/soc@0/ufs@11120000}>;
+		/* Sol R1-S2: the display gate reads the hardware (PMU DPU_STATUS, DECON-F) */
+		samsung,dpu-pmu-status = <0x4024>;
+		samsung,mem-sleep-default = "s2idle";
+		status = "okay";
+	};
+};
+
+/*
+ * The arm64 system counter runs from the 26 MHz oscillator, which the APM
+ * stops in SYS_SLEEP; int10's only clocksource is the arch counter, flagged
+ * suspend-nonstop, so BOOTTIME/REALTIME would miss every deep sleep. 4.9 ran
+ * timekeeping on the MCT FRC (not suspend-nonstop) and got the sleep time
+ * from rtc0 (the S2MPS18 RTC) at resume; this does the same with the arch
+ * counter (drivers/rtc/class.c rtc_suspend/rtc_resume, rtc0 = PMIC RTC).
+ */
+&{/timer} {
+	arm,no-tick-in-suspend;
+};
+
+&{/decon_f@16030000} {
+	samsung,stop-on-deep-suspend;
+};
+
+&{/acpm-tmu} {
+	samsung,suspend-ipc;
+};
+
+&{/soc@0/ufs@11120000} {
+	crownlte,deep-sleep-link-off;
+};
+
+&{/soc@0/watchdog@10050000} {
+	samsung,keep-armed-in-deep-suspend;
+};

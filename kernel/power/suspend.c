@@ -238,6 +238,47 @@ void suspend_set_ops(const struct platform_suspend_ops *ops)
 }
 EXPORT_SYMBOL_GPL(suspend_set_ops);
 
+/*
+ * crownlte sleep-1 (see include/linux/suspend.h). Without a command line
+ * mem_sleep_default=, suspend_set_ops() makes "deep" the default as soon
+ * as the ops are valid for PM_SUSPEND_MEM; this variant keeps "s2idle"
+ * unless the caller asks for "deep".
+ */
+void suspend_set_ops_mem_default(const struct platform_suspend_ops *ops,
+				 bool deep_default)
+{
+	unsigned int sleep_flags;
+
+	sleep_flags = lock_system_sleep();
+	if (mem_sleep_default == PM_SUSPEND_MAX && !deep_default)
+		mem_sleep_default = PM_SUSPEND_TO_IDLE;
+	unlock_system_sleep(sleep_flags);
+	suspend_set_ops(ops);
+}
+EXPORT_SYMBOL_GPL(suspend_set_ops_mem_default);
+
+static suspend_state_t (*suspend_mem_arbiter)(void);
+
+void suspend_set_mem_arbiter(suspend_state_t (*fn)(void))
+{
+	unsigned int sleep_flags;
+
+	sleep_flags = lock_system_sleep();
+	WRITE_ONCE(suspend_mem_arbiter, fn);
+	unlock_system_sleep(sleep_flags);
+}
+EXPORT_SYMBOL_GPL(suspend_set_mem_arbiter);
+
+/* Only PM_SUSPEND_MEM is ever changed, and only to PM_SUSPEND_TO_IDLE. */
+static suspend_state_t suspend_arbitrate(suspend_state_t state)
+{
+	suspend_state_t (*fn)(void) = READ_ONCE(suspend_mem_arbiter);
+
+	if (state != PM_SUSPEND_MEM || !fn)
+		return state;
+	return fn() == PM_SUSPEND_MEM ? PM_SUSPEND_MEM : PM_SUSPEND_TO_IDLE;
+}
+
 /**
  * suspend_valid_only_mem - Generic memory-only valid callback.
  * @state: Target system sleep state.
@@ -676,6 +717,7 @@ int pm_suspend(suspend_state_t state)
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;
 
+	state = suspend_arbitrate(state);
 	pr_info("suspend entry (%s)\n", mem_sleep_labels[state]);
 	error = enter_state(state);
 	pm_suspend_account(error);

@@ -40,6 +40,15 @@
  * also needs LDO33 0x6a = 0xec; see acpm_mfd.h). Only the crownlte audio
  * A3 DCVDD regulator (exynos9810-audio-a3.c) issues them.
  *
+ * samsung,rtc-wake-alarm (default off; sleep-1 OWNER GATE S-RTC,
+ * Documentation/crownlte/sleep-1.md section 7) makes this RTC the alarm RTC
+ * with wake alarms, as 4.9: alarm 0 (0x0c-0x12) with AUDR commits, RUDR
+ * latched reads, and the PMIC interrupt on gpa0-1 (level low, wake-capable;
+ * 4.9 s2mps18_irq.c) with exactly these mask writes, each read back:
+ * INT1M..INT7M = 0xff, INTSRC_MASK = 0xff, then INT2M = 0xfb (RTCA0 only)
+ * and INTSRC_MASK = 0xfe (PMIC source); all back to 0xff on any failure and
+ * at shutdown. The time registers stay behind samsung,rtc-write-enable.
+ *
  * samsung,shub-rail-update (default off) lets the transport pass the two
  * exact LDO37 requests of the BCM47752 sensor hub I/O rail (FUNC_UPDATE
  * type 1, reg 0x6e, mask 0xc0, value 0xc0 / 0x00; vsel must read 0x2c,
@@ -48,6 +57,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/samsung/s2mps18-acpm.h>
@@ -62,6 +72,9 @@
 
 #define S2MPS18_ACPM_CHANNEL		2
 #define S2MPS18_SELFTEST_MS		106000
+
+#define S2MPS18_IRQ_FAIL_MAX		50	/* failed handler reads in a row */
+#define S2MPS18_IRQ_FAIL_SLEEP_MS	100
 
 static const struct mfd_cell s2mps18_acpm_cells[] = {
 	{ .name = "s2mps18-acpm-rtc", },
@@ -109,6 +122,18 @@ int s2mps18_acpm_bulk_read(struct s2mps18_acpm *pmic, u8 type, u8 reg,
 }
 EXPORT_SYMBOL_GPL(s2mps18_acpm_bulk_read);
 
+/* UPDATE strobes this boot may write (the sealed policy says the same). */
+static u8 s2mps18_update_strobes(struct s2mps18_acpm *pmic)
+{
+	u8 strobes = S2MPS18_RTC_UPDATE_RUDR;
+
+	if (pmic->rtc_write)
+		strobes |= S2MPS18_RTC_UPDATE_WUDR | S2MPS18_RTC_UPDATE_AUDR;
+	if (pmic->rtc_wake)
+		strobes |= S2MPS18_RTC_UPDATE_AUDR;
+	return strobes;
+}
+
 /* Driver-level gate; acpm_mfd.c enforces the same sealed policy again. */
 static bool s2mps18_rtc_write_ok(struct s2mps18_acpm *pmic, u8 reg, int count,
 				 const u8 *buf)
@@ -120,19 +145,21 @@ static bool s2mps18_rtc_write_ok(struct s2mps18_acpm *pmic, u8 reg, int count,
 			/*
 			 * UPDATE must be exactly the probe-time base (WAKE and
 			 * other static bits unchanged) plus permitted strobes:
-			 * RUDR with latch, WUDR/AUDR with write. Never FREEZE.
+			 * RUDR with latch, WUDR with write, AUDR with write or
+			 * wake alarm. Never FREEZE.
 			 */
-			u8 strobes = S2MPS18_RTC_UPDATE_RUDR;
-
-			if (!pmic->rtc_latch && !pmic->rtc_write)
+			if (!pmic->rtc_latch && !pmic->rtc_write && !pmic->rtc_wake)
 				return false;
-			if (pmic->rtc_write)
-				strobes |= S2MPS18_RTC_UPDATE_WUDR |
-					   S2MPS18_RTC_UPDATE_AUDR;
-			if ((buf[i] & ~strobes) != pmic->rtc_update_base)
+			if ((buf[i] & ~s2mps18_update_strobes(pmic)) !=
+			    pmic->rtc_update_base)
 				return false;
-		} else if (!pmic->rtc_write ||
-			   reg < S2MPS18_RTC_SEC || reg > S2MPS18_RTC_A0YEAR) {
+		} else if (reg >= S2MPS18_RTC_A0SEC && reg <= S2MPS18_RTC_A0YEAR) {
+			if (!pmic->rtc_write && !pmic->rtc_wake)
+				return false;
+		} else if (reg >= S2MPS18_RTC_SEC && reg <= S2MPS18_RTC_YEAR) {
+			if (!pmic->rtc_write)
+				return false;
+		} else {
 			return false;
 		}
 	}
@@ -196,7 +223,7 @@ int s2mps18_acpm_rtc_read_time_regs(struct s2mps18_acpm *pmic,
 				    u8 data[S2MPS18_RTC_NR_TIME], bool *latched)
 {
 	u8 v = pmic->rtc_update_base | S2MPS18_RTC_UPDATE_RUDR;
-	bool latch = pmic->rtc_latch || pmic->rtc_write;
+	bool latch = pmic->rtc_latch || pmic->rtc_write || pmic->rtc_wake;
 	int ret = 0;
 
 	mutex_lock(&pmic->io_lock);
@@ -231,6 +258,322 @@ void s2mps18_acpm_rtc_decode(const u8 d[S2MPS18_RTC_NR_TIME], struct rtc_time *t
 	tm->tm_isdst = 0;
 }
 EXPORT_SYMBOL_GPL(s2mps18_acpm_rtc_decode);
+
+/*
+ * ---- sleep-1 OWNER GATE S-RTC: the PMIC interrupt (4.9 s2mps18_irq.c) ----
+ * Only with samsung,rtc-wake-alarm. Every mask write is one of the exact
+ * register/value pairs of acpm_mfd_irq_mask_write_ok() (the transport
+ * checks the same list again) and is read back.
+ */
+static int s2mps18_mask_write(struct s2mps18_acpm *pmic, u8 type, u8 reg, u8 val)
+{
+	u8 rb = 0;
+	int ret;
+
+	if (!pmic->rtc_wake || !acpm_mfd_irq_mask_write_ok(type, reg, val))
+		return -EPERM;
+	mutex_lock(&pmic->io_lock);
+	ret = exynos_acpm_write_reg(type, reg, val);
+	if (!ret) {
+		atomic_inc(&pmic->writes);
+		ret = exynos_acpm_read_reg(type, reg, &rb);
+	}
+	mutex_unlock(&pmic->io_lock);
+	if (!ret && rb != val)
+		ret = -EIO;
+	if (ret)
+		dev_err(pmic->dev, "IRQ mask %s[%#04x] <= %#04x failed (%d, read back %#04x)\n",
+			type == ACPM_MFD_TYPE_TOP ? "TOP" : "PMIC", reg, val, ret, rb);
+	return ret;
+}
+
+/* Every source masked; best effort, every failure logged. 0 if all held. */
+static int s2mps18_mask_all(struct s2mps18_acpm *pmic)
+{
+	int ret, err = 0;
+	u8 reg;
+
+	ret = s2mps18_mask_write(pmic, ACPM_MFD_TYPE_TOP,
+				 S2MPS18_TOP_INTSRC_MASK, 0xff);
+	if (ret)
+		err = ret;
+	for (reg = S2MPS18_PMIC_INT1M; reg <= S2MPS18_PMIC_INT7M; reg++) {
+		ret = s2mps18_mask_write(pmic, ACPM_MFD_TYPE_PMIC, reg, 0xff);
+		if (ret && !err)
+			err = ret;
+	}
+	return err;
+}
+
+void s2mps18_acpm_set_alarm_handler(struct s2mps18_acpm *pmic,
+				    void (*cb)(void *data), void *data)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pmic->cb_lock, flags);
+	pmic->alarm_cb = cb;
+	pmic->alarm_data = data;
+	spin_unlock_irqrestore(&pmic->cb_lock, flags);
+	/*
+	 * Sol R1-S6: the IRQ thread copies the callback under the lock and
+	 * calls it outside; when unhooking, wait for a run that may hold the
+	 * old one, so the caller can free its data afterwards. Sleeps.
+	 */
+	if (!cb && pmic->irq > 0)
+		synchronize_irq(pmic->irq);
+}
+EXPORT_SYMBOL_GPL(s2mps18_acpm_set_alarm_handler);
+
+bool s2mps18_acpm_rtc_alarm_ok(struct s2mps18_acpm *pmic)
+{
+	return pmic->rtc_wake && READ_ONCE(pmic->irq_ok) &&
+	       !READ_ONCE(pmic->wake_lost);
+}
+EXPORT_SYMBOL_GPL(s2mps18_acpm_rtc_alarm_ok);
+
+/*
+ * 4.9 s2mps18_irq_thread(): INTSRC, then INT1..INT7 (clear on read: this
+ * releases the level-low line). Only RTCA0 is handled; any other unmasked
+ * bit cannot happen with the masks above and is only logged. A failed read
+ * leaves the line low: the thread then sleeps (oneshot keeps the line
+ * masked meanwhile) and after S2MPS18_IRQ_FAIL_MAX failures in a row the
+ * interrupt is disabled for the boot (no storm; alarms are no longer
+ * delivered, irq_stats says so).
+ */
+static irqreturn_t s2mps18_irq_thread(int irq, void *data)
+{
+	struct s2mps18_acpm *pmic = data;
+	u8 src = 0, ints[S2MPS18_PMIC_NR_INT] = { };
+	void (*cb)(void *data);
+	void *cb_data;
+	unsigned long flags;
+	int ret;
+
+	ret = s2mps18_acpm_read(pmic, ACPM_MFD_TYPE_TOP, S2MPS18_TOP_INTSRC, &src);
+	if (!ret && (src & S2MPS18_TOP_INTSRC_PMIC))
+		ret = s2mps18_acpm_bulk_read(pmic, ACPM_MFD_TYPE_PMIC,
+					     S2MPS18_PMIC_INT1,
+					     S2MPS18_PMIC_NR_INT, ints);
+	if (ret || !(src & S2MPS18_TOP_INTSRC_PMIC)) {
+		unsigned int n = ++pmic->irq_fail_streak;
+
+		if (n >= S2MPS18_IRQ_FAIL_MAX) {
+			disable_irq_nosync(irq);
+			WRITE_ONCE(pmic->irq_ok, false);
+			dev_err(pmic->dev, "PMIC interrupt: %u handler runs in a row without a PMIC source (last ret %d, INTSRC %#04x): interrupt disabled, RTC wake alarms no longer delivered\n",
+				n, ret, src);
+		} else {
+			dev_warn_ratelimited(pmic->dev, "PMIC interrupt: read ret %d INTSRC %#04x (run %u in a row)\n",
+					     ret, src, n);
+			msleep(S2MPS18_IRQ_FAIL_SLEEP_MS);
+		}
+		return IRQ_HANDLED;
+	}
+	pmic->irq_fail_streak = 0;
+	atomic_inc(&pmic->irq_events);
+	if ((ints[1] & S2MPS18_INT2_RTCA0) || ints[0] || (ints[1] & ~S2MPS18_INT2_RTCA0) ||
+	    ints[2] || ints[3] || ints[4] || ints[5] || ints[6])
+		dev_info_ratelimited(pmic->dev, "PMIC interrupt: INTSRC %#04x INT1..7 %*ph%s\n",
+				     src, S2MPS18_PMIC_NR_INT, ints,
+				     ints[1] & S2MPS18_INT2_RTCA0 ? " (RTC alarm 0)" : "");
+	if (ints[1] & S2MPS18_INT2_RTCA0) {
+		atomic_inc(&pmic->irq_alarms);
+		spin_lock_irqsave(&pmic->cb_lock, flags);
+		cb = pmic->alarm_cb;
+		cb_data = pmic->alarm_data;
+		spin_unlock_irqrestore(&pmic->cb_lock, flags);
+		if (cb)
+			cb(cb_data);
+		else
+			pm_wakeup_event(pmic->dev, 500);
+	}
+	return IRQ_HANDLED;
+}
+
+/*
+ * Sol R1-S7: devres runs this before it frees the IRQ (registered after
+ * devm_request_threaded_irq(), LIFO), on a failed probe or an unbind: the
+ * PMIC must not keep sources unmasked with nobody to read them.
+ */
+static void s2mps18_irq_teardown(void *data)
+{
+	struct s2mps18_acpm *pmic = data;
+
+	WRITE_ONCE(pmic->irq_ok, false);
+	disable_irq(pmic->irq);
+	s2mps18_mask_all(pmic);
+}
+
+/*
+ * 4.9 s2mps18_irq_init(): every source masked, the handler requested, then
+ * RTCA0 and the PMIC source unmasked. Any failure: all masked again, the
+ * IRQ released, no wake alarms (the RTC still reads time).
+ */
+static void s2mps18_irq_setup(struct platform_device *pdev,
+			      struct s2mps18_acpm *pmic)
+{
+	struct device *dev = &pdev->dev;
+	u8 stale[S2MPS18_PMIC_NR_INT] = { };
+	const char *why;
+	int ret, irq;
+
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq <= 0) {
+		why = "no interrupt in the DT (gpa0-1)";
+		goto off;
+	}
+	ret = s2mps18_acpm_read(pmic, ACPM_MFD_TYPE_TOP, S2MPS18_TOP_INTSRC_MASK,
+				&pmic->boot_masks[0]);
+	if (!ret)
+		ret = s2mps18_acpm_bulk_read(pmic, ACPM_MFD_TYPE_PMIC,
+					     S2MPS18_PMIC_INT1M, 7,
+					     &pmic->boot_masks[1]);
+	if (ret) {
+		why = "mask read failed";
+		goto off;
+	}
+	dev_info(dev, "PMIC IRQ masks at probe: INTSRC_MASK %#04x INT1M..INT7M %*ph\n",
+		 pmic->boot_masks[0], 7, &pmic->boot_masks[1]);
+	if (s2mps18_mask_all(pmic)) {
+		why = "masking every source did not read back";
+		goto masked;
+	}
+	/* stale events (clear on read), as the first 4.9 handler run would */
+	if (!s2mps18_acpm_bulk_read(pmic, ACPM_MFD_TYPE_PMIC, S2MPS18_PMIC_INT1,
+				    S2MPS18_PMIC_NR_INT, stale))
+		dev_info(dev, "PMIC IRQ stale events cleared: INT1..7 %*ph\n",
+			 S2MPS18_PMIC_NR_INT, stale);
+	ret = devm_request_threaded_irq(dev, irq, NULL, s2mps18_irq_thread,
+					IRQF_ONESHOT, "s2mps18-irq", pmic);
+	if (ret) {
+		why = "request_threaded_irq failed";
+		goto masked;
+	}
+	pmic->irq = irq;
+	if (s2mps18_mask_write(pmic, ACPM_MFD_TYPE_PMIC, S2MPS18_PMIC_INT2M,
+			       (u8)~S2MPS18_INT2_RTCA0) ||
+	    s2mps18_mask_write(pmic, ACPM_MFD_TYPE_TOP, S2MPS18_TOP_INTSRC_MASK,
+			       (u8)~S2MPS18_TOP_INTSRC_PMIC)) {
+		devm_free_irq(dev, irq, pmic);
+		pmic->irq = 0;
+		why = "unmasking RTCA0/PMIC did not read back";
+		goto masked;
+	}
+	ret = devm_add_action_or_reset(dev, s2mps18_irq_teardown, pmic);
+	if (ret) {
+		/* the teardown ran: IRQ disabled, everything masked */
+		devm_free_irq(dev, irq, pmic);
+		pmic->irq = 0;
+		why = "managed mask cleanup could not be installed";
+		goto off;
+	}
+	device_init_wakeup(dev, true);
+	WRITE_ONCE(pmic->irq_ok, true);
+	dev_info(dev, "PMIC IRQ armed on irq %d (gpa0-1, wake-capable): INT2M 0xfb (RTCA0 only), INTSRC_MASK 0xfe (PMIC source), others 0xff\n",
+		 irq);
+	return;
+
+masked:
+	s2mps18_mask_all(pmic);
+off:
+	dev_err(dev, "PMIC IRQ not armed: %s; RTC wake alarms not delivered\n", why);
+}
+
+/*
+ * Sol R2-S1: a failed wake arm (wake_lost) must not block its own recovery:
+ * the RTC refuses enabled alarms while it is set, so alarmtimer_suspend()
+ * fails before this device's suspend could retry. The RTC's alarm path
+ * calls this first: one enable_irq_wake() as a probe, undone at once with
+ * disable_irq_wake() (the depth stays balanced; the real arm for a sleep is
+ * the suspend callback's), and wake_lost cleared on success. wake_mutex
+ * serializes it with the suspend/resume callbacks.
+ */
+bool s2mps18_acpm_wake_recover(struct s2mps18_acpm *pmic)
+{
+	bool ok;
+	int ret;
+
+	if (!READ_ONCE(pmic->wake_lost))
+		return true;
+	if (!pmic->rtc_wake || !READ_ONCE(pmic->irq_ok) || pmic->irq <= 0)
+		return false;
+	mutex_lock(&pmic->wake_mutex);
+	if (pmic->wake_lost && !pmic->irq_wake_on) {
+		ret = enable_irq_wake(pmic->irq);
+		if (!ret) {
+			disable_irq_wake(pmic->irq);
+			WRITE_ONCE(pmic->wake_lost, false);
+			dev_info(pmic->dev, "PMIC IRQ wake arm works again: RTC wake alarms accepted\n");
+		} else {
+			dev_err_ratelimited(pmic->dev, "PMIC IRQ wake arm still fails (%d): enabled alarms refused\n",
+					    ret);
+		}
+	}
+	ok = !pmic->wake_lost;
+	mutex_unlock(&pmic->wake_mutex);
+	return ok;
+}
+EXPORT_SYMBOL_GPL(s2mps18_acpm_wake_recover);
+
+static int s2mps18_acpm_suspend(struct device *dev)
+{
+	struct s2mps18_acpm *pmic = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (!pmic)
+		return 0;
+	mutex_lock(&pmic->wake_mutex);
+	if (READ_ONCE(pmic->irq_ok) && device_may_wakeup(dev) &&
+	    !pmic->irq_wake_on) {
+		/*
+		 * Sol R1-S4: wake requested but not armed = an accepted alarm
+		 * might not wake the system: refuse the suspend, and refuse
+		 * enabled alarms (s2mps18_acpm_rtc_alarm_ok()) until a retry
+		 * (s2mps18_acpm_wake_recover() or the next suspend) works.
+		 */
+		ret = enable_irq_wake(pmic->irq);
+		if (ret) {
+			WRITE_ONCE(pmic->wake_lost, true);
+			dev_err(dev, "PMIC IRQ wake arm failed (%d): suspend refused; RTC wake alarms refused until it works\n",
+				ret);
+		} else {
+			pmic->irq_wake_on = true;
+			WRITE_ONCE(pmic->wake_lost, false);
+		}
+	}
+	mutex_unlock(&pmic->wake_mutex);
+	return ret;
+}
+
+static int s2mps18_acpm_resume(struct device *dev)
+{
+	struct s2mps18_acpm *pmic = dev_get_drvdata(dev);
+
+	if (!pmic)
+		return 0;
+	mutex_lock(&pmic->wake_mutex);
+	if (pmic->irq_wake_on) {
+		disable_irq_wake(pmic->irq);
+		pmic->irq_wake_on = false;
+	}
+	mutex_unlock(&pmic->wake_mutex);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s2mps18_acpm_pm_ops, s2mps18_acpm_suspend,
+				s2mps18_acpm_resume);
+
+/* Leave nothing unmasked behind (4.9 rewrites every mask at its boot). */
+static void s2mps18_acpm_shutdown(struct platform_device *pdev)
+{
+	struct s2mps18_acpm *pmic = platform_get_drvdata(pdev);
+
+	if (!pmic || !pmic->rtc_wake || !pmic->irq)
+		return;
+	disable_irq(pmic->irq);
+	WRITE_ONCE(pmic->irq_ok, false);
+	s2mps18_mask_all(pmic);
+}
 
 /*
  * ---- DT-gated self-test (diagnostic DT only): reads only ----
@@ -392,8 +735,9 @@ static int s2mps18_acpm_probe(struct platform_device *pdev)
 	struct device_node *np = dev->of_node;
 	struct acpm_mfd_write_policy policy = { .update_reg = S2MPS18_RTC_UPDATE };
 	struct s2mps18_acpm *pmic;
+	int upd_ret;
 	u32 ch;
-	u8 v;
+	u8 v = 0;
 	int ret;
 
 	if (of_property_read_u32(np, "acpm-ipc-channel", &ch) ||
@@ -422,9 +766,29 @@ static int s2mps18_acpm_probe(struct platform_device *pdev)
 	mutex_init(&pmic->io_lock);
 	atomic_set(&pmic->writes, 0);
 	pmic->rtc_write = of_property_read_bool(np, "samsung,rtc-write-enable");
+	pmic->rtc_wake = of_property_read_bool(np, "samsung,rtc-wake-alarm");
+	spin_lock_init(&pmic->cb_lock);
+	mutex_init(&pmic->wake_mutex);
+	atomic_set(&pmic->irq_events, 0);
+	atomic_set(&pmic->irq_alarms, 0);
 	/* set_time/alarms need latched reads to verify them: write implies latch */
-	pmic->rtc_latch = pmic->rtc_write ||
+	pmic->rtc_latch = pmic->rtc_write || pmic->rtc_wake ||
 			  of_property_read_bool(np, "samsung,rtc-read-latch");
+
+	/*
+	 * sleep-1: the UPDATE base is read before the seal (a read needs no
+	 * policy), so the exact-value rule can be sealed with it. Without a
+	 * base there is no wake alarm.
+	 */
+	upd_ret = s2mps18_acpm_read(pmic, ACPM_MFD_TYPE_RTC, S2MPS18_RTC_UPDATE, &v);
+	pmic->rtc_update_base = v & ~(S2MPS18_RTC_UPDATE_RUDR |
+				      S2MPS18_RTC_UPDATE_WUDR |
+				      S2MPS18_RTC_UPDATE_FREEZE |
+				      S2MPS18_RTC_UPDATE_AUDR);
+	if (upd_ret && pmic->rtc_wake) {
+		dev_err(dev, "RTC UPDATE read failed (%d): samsung,rtc-wake-alarm not armed\n", upd_ret);
+		pmic->rtc_wake = false;
+	}
 
 	/*
 	 * Seal the transport write policy before anything else can: zero mask
@@ -440,6 +804,18 @@ static int s2mps18_acpm_probe(struct platform_device *pdev)
 	if (pmic->rtc_write) {
 		policy.rtc_reg_mask |= GENMASK(S2MPS18_RTC_A0YEAR, S2MPS18_RTC_SEC);
 		policy.update_forbidden = S2MPS18_RTC_UPDATE_FREEZE;
+	}
+	if (pmic->rtc_wake) {
+		/* alarm 0 only: never the time (without rtc-write), never alarm 1 */
+		policy.rtc_reg_mask |= BIT(S2MPS18_RTC_UPDATE) |
+			GENMASK(S2MPS18_RTC_A0YEAR, S2MPS18_RTC_A0SEC);
+		if (!pmic->rtc_write)
+			policy.update_forbidden = S2MPS18_RTC_UPDATE_WUDR |
+						  S2MPS18_RTC_UPDATE_FREEZE;
+		policy.update_exact = true;
+		policy.update_base = pmic->rtc_update_base;
+		policy.update_strobes = s2mps18_update_strobes(pmic);
+		policy.irq_masks = true;
 	}
 	policy.g3d_rail = of_property_read_bool(np, "samsung,g3d-rail-update");
 	policy.touch_rails = of_property_read_bool(np, "samsung,touch-rail-update");
@@ -459,19 +835,15 @@ static int s2mps18_acpm_probe(struct platform_device *pdev)
 	ret = s2mps18_acpm_read(pmic, ACPM_MFD_TYPE_RTC, S2MPS18_RTC_CTRL,
 				&pmic->rtc_ctrl);
 	if (!ret)
-		ret = s2mps18_acpm_read(pmic, ACPM_MFD_TYPE_RTC,
-					S2MPS18_RTC_UPDATE, &v);
+		ret = upd_ret;
 	if (ret)
 		return dev_err_probe(dev, st_fail("RTC CTRL/UPDATE read", ret),
 				     "RTC CTRL/UPDATE read failed\n");
 	/* 4.9 s2m_rtc_init_reg(): keep everything but the self-clearing strobes */
-	pmic->rtc_update_base = v & ~(S2MPS18_RTC_UPDATE_RUDR |
-				      S2MPS18_RTC_UPDATE_WUDR |
-				      S2MPS18_RTC_UPDATE_FREEZE |
-				      S2MPS18_RTC_UPDATE_AUDR);
 
-	dev_info(dev, "S2MPS18 chip id %#04x via ACPM ch%u; RTC CTRL=%#04x UPDATE=%#04x; RTC latch %s, RTC write %s, G3D rail requests %s, touch rail requests %s, codec LDO34 requests %s, shub LDO37 requests %s; TOP/PMIC writes refused, no regulators registered\n",
+	dev_info(dev, "S2MPS18 chip id %#04x via ACPM ch%u; RTC CTRL=%#04x UPDATE=%#04x; RTC wake alarm %s; RTC latch %s, RTC write %s, G3D rail requests %s, touch rail requests %s, codec LDO34 requests %s, shub LDO37 requests %s; TOP/PMIC writes refused except the S-RTC IRQ masks, no regulators registered\n",
 		 pmic->chip_id, ch, pmic->rtc_ctrl, v,
+		 pmic->rtc_wake ? "OPTED IN (OWNER GATE S-RTC)" : "off",
 		 pmic->rtc_latch ? "on" : "off", pmic->rtc_write ? "on" : "off",
 		 policy.g3d_rail ? "allowed" : "refused",
 		 policy.touch_rails ? "allowed" : "refused",
@@ -479,6 +851,9 @@ static int s2mps18_acpm_probe(struct platform_device *pdev)
 		 policy.shub_rail ? "allowed" : "refused");
 
 	platform_set_drvdata(pdev, pmic);
+
+	if (pmic->rtc_wake)
+		s2mps18_irq_setup(pdev, pmic);
 
 	ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE, s2mps18_acpm_cells,
 				   ARRAY_SIZE(s2mps18_acpm_cells), NULL, 0, NULL);
@@ -502,8 +877,26 @@ static ssize_t rail_stats_show(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_RO(rail_stats);
 
+/* sleep-1: PMIC interrupt counters (read only) */
+static ssize_t irq_stats_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct s2mps18_acpm *pmic = dev_get_drvdata(dev);
+
+	if (!pmic)
+		return -ENODEV;
+	return sysfs_emit(buf, "wake_alarm %d irq_armed %d wake_lost %d events %d alarms %d fail_streak %u boot_masks %*ph\n",
+			  pmic->rtc_wake, READ_ONCE(pmic->irq_ok),
+			  READ_ONCE(pmic->wake_lost),
+			  atomic_read(&pmic->irq_events),
+			  atomic_read(&pmic->irq_alarms),
+			  READ_ONCE(pmic->irq_fail_streak), 8, pmic->boot_masks);
+}
+static DEVICE_ATTR_RO(irq_stats);
+
 static struct attribute *s2mps18_acpm_attrs[] = {
 	&dev_attr_rail_stats.attr,
+	&dev_attr_irq_stats.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(s2mps18_acpm);
@@ -519,9 +912,11 @@ static struct platform_driver s2mps18_acpm_driver = {
 		.name = "s2mps18-acpm",
 		.of_match_table = s2mps18_acpm_of_match,
 		.dev_groups = s2mps18_acpm_groups,
+		.pm = pm_sleep_ptr(&s2mps18_acpm_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 	.probe = s2mps18_acpm_probe,
+	.shutdown = s2mps18_acpm_shutdown,
 };
 
 static int __init s2mps18_acpm_init(void)
