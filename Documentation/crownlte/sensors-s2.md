@@ -53,7 +53,9 @@ Kernel (`crownlte-sensors-s2`):
 | 86aab1de6 | `Documentation: crownlte sensor hub S2 after Sol R7` |
 | 6ab08f5d3 `sensorhub: S2: request ownership, big-data results, RX link resets (Sol R8)` | Sol R8 S1-S4 and the request-protocol fixes around S1 |
 | 37f334c84 `tools/testing: crownlte request ownership, RX reliable sequence, big-data cursor (Sol R8)` | S1 ownership model, S3 decoder test, S4 cursor test |
-| (this file, R8) | `Documentation: crownlte sensor hub S2 after Sol R8` |
+| 7f0991015 | `Documentation: crownlte sensor hub S2 after Sol R8` |
+| 3a23d7e68 `sensorhub: S2: full-enqueue writes, unmatched-answer resync, real power-on, atomic RX reset (Sol R9)` | Sol R9 S1-S4 |
+| (this file, R9) | `Documentation: crownlte sensor hub S2 after Sol R9` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -175,6 +177,18 @@ driven by an old stamp.
 
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
+
+### Sol R9
+
+Sol R9 reviewed 7f0991015 against 86aab1de6 and resolved R8 S1, S2 and S4. R8 S3 stays open, and
+is covered by S3 and S4 below. All four findings are fixed in 3a23d7e68:
+
+| # | Finding | Fix |
+|---|---|---|
+| S1 | AP2HUB_WRITE reported success when its payload was dropped: `bbd_send_packet()` returns 0 when the sensor ring is full, and the `< 0` check accepted that | `ssp_bbd.c`: only the full enqueue (payload + 2-byte size) counts. Anything else aborts the request at once: its waiter fails, and a RETURN request is no longer queued for an answer that cannot come |
+| S2 | An answer without a request (its request had timed out) broke the stream. The assembler threw away the rest of that chunk, which could include valid packets, and then parsed the answer's payload as headers. `bbd_find_ssp_msg()` had already reset to the header state, so it was misparsing rather than the exact wedge Sol described | An unmatched READ answer is skipped by the length in its header, in a new discard mode that stores nothing and has no size limit. An unmatched WRITE request has no payload and is simply skipped. Parsing then continues with the next header. Logs are rate-limited, with a counter |
+| S3 | Every `mcu_power=1` reset the RX link history, including an idempotent write while LDO37 was already on | `crownlte_shub_s2.c` reads the previous LDO37 state back from the PMIC first (the last successful value if the read fails). The link resets only on a real off -> on transition |
+| S4 | The decoder reset and the SSP assembler reset were two separate lock sections, so an RX pass between them could be cut | `bcm_spi_hub_restarted()` runs the assembler reset inside its own `xfer_lock` section, in the RX worker's order: `xfer_lock` -> `ssp_pkt_lock` -> `pending_mutex`. No path takes these locks in reverse |
 
 ### Sol R8
 
@@ -536,14 +550,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (R8: 37f334c84 = code 6ab08f5d3, `/mnt/ssd/shub/out`) | 9c77829d70a03c899fc21de2bd8580cd8260cd085c3a8f9122dcbfbbcc44a0aa |
+| Image (R9: 3a23d7e68, `/mnt/ssd/shub/out`) | d543be72552eee1ef3d832a1a68a7a22a421f51742d8a33144f231f0ca3e9d2b |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
-| loader (shim bbea959, rebuilt per pack) | 4aa711512771597ae66348f322585fd04be275d047fa9a9e504781b7319edd67 |
-| `rom-ram/pack-romram-shub-s2-r8/recovery.img` | f0305d6d5d8aec232a1ecb3cdeb8feae694cec10ff96ea9e4735bf525f64f2a6 |
-| `pack-romram-shub-s2-r8/manifest.json` | 8f45809e94bade6efdb028859bd687e9dd98c0661fb3726fb205561c7729cb23 |
+| loader (shim bbea959, rebuilt per pack) | 120f56e42d561fd59df8b27cf8b417f95ca31f8a9e2f49a28f97be8c6c05b288 |
+| `rom-ram/pack-romram-shub-s2-r9/recovery.img` | ae3884924c7d9664f034a33c5c2bc44b523f15d0b025c9874f14c3b6061a5848 |
+| `pack-romram-shub-s2-r9/manifest.json` | 9c22a1780a5bbfbb0c184237d781127aac483c419f1402c4a2e33eb5866b62a0 |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -554,11 +568,13 @@ ramdisk build-35 210c3273...; no ptrace lock, Sol R3), `pack-romram-shub-s2-r3` 
 work and LHD killer could outlive a session, Sol R5), `pack-romram-shub-s2-r5` (recovery
 8fff6ffa...; a running reset work could outlive a session change, Sol R6),
 `pack-romram-shub-s2-r6` (recovery fe7f0af2...; a stale MCU-ready completion could clear the
-replacement's guard, Sol R7) and `pack-romram-shub-s2-r7` (recovery e38dcc85...; request
-leaks, published partial big data, reliable state reset at reopen, descriptor cursor, Sol R8).
-r8 uses the same ramdisk as r3-r7 (build-36).
+replacement's guard, Sol R7), `pack-romram-shub-s2-r7` (recovery e38dcc85...; request
+leaks, published partial big data, reliable state reset at reopen, descriptor cursor, Sol R8)
+and `pack-romram-shub-s2-r8` (recovery f0305d6d...; dropped write payload reported as success,
+unmatched answers misparsed, link reset on idempotent power writes, non-atomic RX reset, Sol R9).
+r9 uses the same ramdisk as r3-r8 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r8.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r9.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -714,7 +730,9 @@ are not enforced (ROM-RAM is permissive).
 | `MCU init completion of an ended hub session: no state change` / `MCU init give-up of an ended hub session: no state change` | an MCU-ready work outlived its session (Sol R7 #1) | expected only around an lhd restart; the new session's guard and SSP state are untouched |
 | `partially received hub answer dropped (<why>)` | a request was mid-answer when the assembler reset (session change, hub ready, hub restarted, oversize packet) | its transfer fails; expected around lhd restarts or hub resets |
 | `big library data (N bytes) discarded: <why>` / `big library data of an ended hub session discarded` | a big-library read failed or belongs to an ended session | not published; the HAL sees no data |
-| `hub restart (<why>): RX link state reset, the next reliable packet sets the base` | LDO37 on or a patch download starts | expected once per hub start |
+| `hub restart (<why>): RX link state reset, the next reliable packet sets the base` | LDO37 off -> on, or a patch download starts (R9: not on an idempotent `mcu_power=1`) | expected once per hub start |
+| `unmatched hub answer skipped (opts O, N bytes; K so far)` / `unmatched hub write request skipped` | a hub answer arrived after its request timed out (R9 S2) | skipped; parsing continues; a growing K means the hub answers too late |
+| `bbd_send_packet failed(AP2HUB_WRITE)` | the sensor ring to lhd was full or the request's waiter left (R9 S1) | that write request fails at once |
 | `big data descriptor truncated` / `big data type N not handled` | a malformed or unsupported big-data request from the hub | frame ends (truncated, counted as a packet error) / descriptor skipped |
 | `request of an ended hub session dropped (generation G, now H)` | a big-data task or the timestamp sync queued by the old hub ran in a later session (R7 audit) | refused; expected only around an lhd restart |
 | `reset request of an ended hub session dropped` (reset work, early check) or `... dropped (generation G, now H)` (the gate under `comm_mutex`) | a reset decided in the old session (transfer timeout or debug timer) ran after the session changed | expected only around an lhd restart; the new lhd is not touched |
@@ -791,9 +809,9 @@ sensors.
 - R13: Sol R5 accepted the R4 session design (per-file references, serialised stale release) and
   raised 5 findings, fixed in 21072b325 and 430b72cdc. Sol R6 accepted those and raised 2, fixed in
   b9b4c7a85. Sol R7 accepted those and raised 2, fixed with the audit findings in b80f55fcd. Sol R8
-  confirmed those and raised 4, fixed with the related request-protocol defects in 6ab08f5d3. The
-  R8 fixes are not re-reviewed, and nothing has run on hardware (see "What only the kernel on
-  hardware can show" in section 4).
+  confirmed those and raised 4, fixed with the related request-protocol defects in 6ab08f5d3. Sol
+  R9 resolved three of them and raised 4, fixed in 3a23d7e68. The R9 fixes are not re-reviewed, and
+  nothing has run on hardware (see "What only the kernel on hardware can show" in section 4).
 - R14: until a dead session is retired (at most ~1 s via the watchdog, or at once when the new lhd
   opens), the transport of the dead execution may still run: an rx worker can fill the read ring
   that nobody reads, then pauses RX (R5 #1). Retirement stops it.
