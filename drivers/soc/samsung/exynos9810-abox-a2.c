@@ -55,6 +55,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/cpu.h>
 #include <linux/completion.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
@@ -329,6 +330,96 @@ static const char *a2_wdt_live(u32 margin_ms)
 	return NULL;
 }
 
+/* ---- bounded pd-aud sections (r2, Sol R1-S2; see exynos9810-abox-a2.h) -- */
+
+#define A2_BOUND_CLK_MS		5000	/* gate AUD clock setup: may sleep on clock locks */
+
+static const char a2_bound_why[] = "audio A2: bounded pd-aud access timed out";
+
+static void a2_bound_restart_fn(struct work_struct *w)
+{
+	int ret = exynos9810_diagnostic_emergency_restart(a2_bound_why);
+
+	pr_emerg(A2 "diagnostic emergency restart refused (%d): orderly reboot\n", ret);
+	orderly_reboot();
+}
+static DECLARE_WORK(a2_bound_restart_work, a2_bound_restart_fn);
+
+static void a2_bound_fn(struct work_struct *w)
+{
+	struct exynos9810_a2_bound *b =
+		container_of(to_delayed_work(w), struct exynos9810_a2_bound, work);
+	int ret;
+
+	/* completed meanwhile: end() owns the slot, nothing to do */
+	if (atomic_cmpxchg(&b->state, EXYNOS9810_A2_BOUND_ARMED,
+			   EXYNOS9810_A2_BOUND_FIRED) != EXYNOS9810_A2_BOUND_ARMED)
+		return;
+	pr_emerg(A2 "bounded pd-aud access \"%s\" on CPU%d not finished after %u ms: ending this boot via the watchdog\n",
+		 b->what, b->cpu, b->ms);
+	ret = s3c2410wdt_crownlte_stop_petting(a2_bound_why);
+	if (ret >= 0)
+		return;
+	pr_emerg(A2 "CL0 watchdog final stop not possible (%d): diagnostic emergency restart\n",
+		 ret);
+	/* not from this per-CPU worker: the restart takes the hotplug lock */
+	queue_work(system_unbound_wq, &a2_bound_restart_work);
+}
+
+void exynos9810_abox_a2_bound_begin(struct exynos9810_a2_bound *b, const char *what,
+				    unsigned int ms)
+{
+	int cpu;
+
+	if (!b)
+		return;
+	might_sleep();
+	b->active = false;
+	if (!READ_ONCE(gate.no_deadline))
+		return;		/* the trial gate's deadline bounds every access */
+	if (!b->init) {
+		INIT_DELAYED_WORK(&b->work, a2_bound_fn);
+		b->init = true;
+	}
+	b->what = what;
+	b->ms = ms;
+	b->active = true;
+	atomic_set(&b->state, EXYNOS9810_A2_BOUND_ARMED);
+	/*
+	 * The timeout runs on another online CPU: a CPU stalled in a bus
+	 * access takes no interrupt. The hotplug read lock (taken before the
+	 * migration pin, never while pinned) keeps that CPU online until its
+	 * timer is queued; afterwards an offline migrates the timer to a live
+	 * CPU. The caller stays on its CPU until end().
+	 */
+	cpus_read_lock();
+	migrate_disable();
+	b->cpu = smp_processor_id();
+	cpu = cpumask_any_but(cpu_online_mask, b->cpu);
+	if (cpu >= nr_cpu_ids)
+		cpu = WORK_CPU_UNBOUND;	/* one CPU online: best effort */
+	queue_delayed_work_on(cpu, system_highpri_wq, &b->work, msecs_to_jiffies(ms));
+	cpus_read_unlock();
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_a2_bound_begin);
+
+void exynos9810_abox_a2_bound_end(struct exynos9810_a2_bound *b)
+{
+	if (!b || !b->active)
+		return;
+	b->active = false;
+	migrate_enable();
+	if (atomic_cmpxchg(&b->state, EXYNOS9810_A2_BOUND_ARMED,
+			   EXYNOS9810_A2_BOUND_DONE) != EXYNOS9810_A2_BOUND_ARMED) {
+		pr_emerg(A2 "bounded pd-aud access \"%s\" finished after its timeout fired: the boot is ending anyway\n",
+			 b->what);
+		return;
+	}
+	cancel_delayed_work_sync(&b->work);
+	atomic_set(&b->state, EXYNOS9810_A2_BOUND_IDLE);
+}
+EXPORT_SYMBOL_GPL(exynos9810_abox_a2_bound_end);
+
 /* ---- guard -------------------------------------------------------------- */
 
 int exynos9810_abox_a2_guard(struct device *consumer)
@@ -389,6 +480,31 @@ static void a2_log_rates(struct device *dev, const char *when)
 		 clk_get_rate(gate.clk[CLK_AUDIF]), clk_get_rate(gate.clk[CLK_DMIC]),
 		 clk_get_rate(gate.clk[CLK_BUS]));
 }
+
+/* step 3 of the gate probe: NULL, or why the gate refuses */
+static const char *a2_gate_clocks(struct device *dev)
+{
+	int ret;
+
+	a2_log_rates(dev, "before");
+	if (!clk_get_rate(gate.clk[CLK_PLL]) || !clk_get_rate(gate.clk[CLK_BUS]))
+		return "PLL_AUD or the ABOX bus clock reads 0 Hz";
+	ret = clk_set_rate(gate.clk[CLK_AUDIF], AUDIF_RATE_HZ);
+	if (ret)
+		dev_warn(dev, "AUDIF rate %u Hz not set (%d): left as found\n", AUDIF_RATE_HZ, ret);
+	ret = clk_prepare_enable(gate.clk[CLK_CPU]);
+	if (ret)
+		return "ABOX cpu clock enable failed";
+	ret = clk_prepare_enable(gate.clk[CLK_AUDIF]);
+	if (ret) {
+		clk_disable_unprepare(gate.clk[CLK_CPU]);
+		return "AUDIF clock enable failed";
+	}
+	a2_log_rates(dev, "after");
+	return NULL;
+}
+
+static struct exynos9810_a2_bound a2_gate_bound;
 
 static int a2_gate_probe(struct platform_device *pdev)
 {
@@ -485,21 +601,12 @@ static int a2_gate_probe(struct platform_device *pdev)
 	 * enable is a no-op and enabling the AUDIF divider is a no-op too;
 	 * the rate reads go through CAL into CMU_AUD (inside pd-aud).
 	 */
-	a2_log_rates(dev, "before");
-	if (!clk_get_rate(gate.clk[CLK_PLL]) || !clk_get_rate(gate.clk[CLK_BUS]))
-		return a2_gate_refuse(dev, "PLL_AUD or the ABOX bus clock reads 0 Hz");
-	ret = clk_set_rate(gate.clk[CLK_AUDIF], AUDIF_RATE_HZ);
-	if (ret)
-		dev_warn(dev, "AUDIF rate %u Hz not set (%d): left as found\n", AUDIF_RATE_HZ, ret);
-	ret = clk_prepare_enable(gate.clk[CLK_CPU]);
-	if (ret)
-		return a2_gate_refuse(dev, "ABOX cpu clock enable failed");
-	ret = clk_prepare_enable(gate.clk[CLK_AUDIF]);
-	if (ret) {
-		clk_disable_unprepare(gate.clk[CLK_CPU]);
-		return a2_gate_refuse(dev, "AUDIF clock enable failed");
-	}
-	a2_log_rates(dev, "after");
+	exynos9810_abox_a2_bound_begin(&a2_gate_bound, "A2 gate: AUD clock setup (CMU_AUD)",
+				       A2_BOUND_CLK_MS);
+	why = a2_gate_clocks(dev);
+	exynos9810_abox_a2_bound_end(&a2_gate_bound);
+	if (why)
+		return a2_gate_refuse(dev, why);
 
 	smp_store_release(&gate.state, A2_ARMED);
 	if (gate.no_deadline)

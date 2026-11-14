@@ -360,6 +360,7 @@ struct sysmmu_drvdata {
 	 * <soc/samsung/exynos9810-sysmmu-sink.h>. Written under @lock.
 	 */
 	bool a2;
+	struct exynos9810_a2_bound a2_bound;	/* r2: bounded pd-aud sections (no-deadline gate) */
 	bool held;			/* blocked and IRQ masked until reset */
 	unsigned int report_n;		/* fault number of the last report */
 	u64 report_ns;			/* time of the last report */
@@ -623,6 +624,26 @@ static void __sysmmu_get_vcr(struct sysmmu_drvdata *data)
 	u32 capa1 = readl(data->sfrbase + REG_V7_CAPA1);
 
 	data->has_vcr = capa1 & CAPA1_VCR_ENABLED;
+}
+
+/*
+ * crownlte audio A2, integration-8 r2 (Sol R1-S2): register sections of the
+ * ABOX SysMMU (inside pd-aud) are bounded under the no-deadline A2 gate
+ * (exynos9810-abox-a2.h); no-ops for every other SysMMU and the trial gate.
+ * Process context only: probe, runtime PM and attach/detach under rpm_lock.
+ */
+#define SYSMMU_A2_BOUND_MS	1000
+
+static void sysmmu_a2_bound_begin(struct sysmmu_drvdata *data, const char *what)
+{
+	if (data->a2)
+		exynos9810_abox_a2_bound_begin(&data->a2_bound, what, SYSMMU_A2_BOUND_MS);
+}
+
+static void sysmmu_a2_bound_end(struct sysmmu_drvdata *data)
+{
+	if (data->a2)
+		exynos9810_abox_a2_bound_end(&data->a2_bound);
 }
 
 static void __sysmmu_get_version(struct sysmmu_drvdata *data)
@@ -1094,7 +1115,9 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
 		return PTR_ERR(data->sfrbase);
 
 	if (data->legacy_v7) {
+		sysmmu_a2_bound_begin(data, "ABOX SysMMU probe: state check reads");
 		ret = exynos_sysmmu_legacy_check(dev, data);
+		sysmmu_a2_bound_end(data);
 		if (ret)
 			return ret;
 	}
@@ -1133,7 +1156,9 @@ static int exynos_sysmmu_probe(struct platform_device *pdev)
 	spin_lock_init(&data->lock);
 
 	/* the variant must be known before the fault IRQ can fire */
+	sysmmu_a2_bound_begin(data, "ABOX SysMMU probe: version reads");
 	__sysmmu_get_version(data);
+	sysmmu_a2_bound_end(data);
 
 	if (data->legacy_v7 && data->variant != &sysmmu_legacy_v7_variant) {
 		dev_err(dev, "v%u.%u with VM layout (VCR): not the 9810 non-VM layout, refusing\n",
@@ -1222,7 +1247,9 @@ static int __maybe_unused exynos_sysmmu_suspend(struct device *dev)
 		mutex_lock(&owner->rpm_lock);
 		if (data->domain) {
 			dev_dbg(data->sysmmu, "saving state\n");
+			sysmmu_a2_bound_begin(data, "ABOX SysMMU runtime suspend");
 			__sysmmu_disable(data);
+			sysmmu_a2_bound_end(data);
 		}
 		mutex_unlock(&owner->rpm_lock);
 	}
@@ -1240,7 +1267,9 @@ static int __maybe_unused exynos_sysmmu_resume(struct device *dev)
 		mutex_lock(&owner->rpm_lock);
 		if (data->domain) {
 			dev_dbg(data->sysmmu, "restoring state\n");
+			sysmmu_a2_bound_begin(data, "ABOX SysMMU runtime resume");
 			__sysmmu_enable(data);
+			sysmmu_a2_bound_end(data);
 		}
 		mutex_unlock(&owner->rpm_lock);
 	}
@@ -1389,8 +1418,11 @@ static int exynos_iommu_identity_attach(struct iommu_domain *identity_domain,
 
 	list_for_each_entry(data, &owner->controllers, owner_node) {
 		pm_runtime_get_noresume(data->sysmmu);
-		if (pm_runtime_active(data->sysmmu))
+		if (pm_runtime_active(data->sysmmu)) {
+			sysmmu_a2_bound_begin(data, "ABOX SysMMU detach");
 			__sysmmu_disable(data);
+			sysmmu_a2_bound_end(data);
+		}
 		pm_runtime_put(data->sysmmu);
 	}
 
@@ -1450,8 +1482,11 @@ static int exynos_iommu_attach_device(struct iommu_domain *iommu_domain,
 
 	list_for_each_entry(data, &owner->controllers, owner_node) {
 		pm_runtime_get_noresume(data->sysmmu);
-		if (pm_runtime_active(data->sysmmu))
+		if (pm_runtime_active(data->sysmmu)) {
+			sysmmu_a2_bound_begin(data, "ABOX SysMMU attach");
 			__sysmmu_enable(data);
+			sysmmu_a2_bound_end(data);
+		}
 		pm_runtime_put(data->sysmmu);
 	}
 
