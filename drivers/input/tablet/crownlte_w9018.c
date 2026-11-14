@@ -8,9 +8,11 @@
  * capabilities, the coordinate packet decoding (origin, X invert, X/Y swap,
  * tilt signs, first sample of a hover dropped, release frames), the pen
  * detect (pdct) switch SW_PEN_INSERTED with the 4.9 value (1 = pen OUT of
- * the garage), garage-only survey mode while the input device is closed,
- * survey exit on open, wake on the pen IRQ and pdct while closed, the power
- * on/off/reset delays and the full-scan DSP reset.
+ * the garage), garage-only survey mode while the input device is closed
+ * and over every system suspend (4.9's screen-off state; Android keeps the
+ * evdev node open, so open/close does not follow the display here), survey
+ * exit on open/resume, wake on the pen IRQ and pdct while suspended, the
+ * power on/off/reset delays and the full-scan DSP reset.
  *
  * G-SPEN-FW (refused): there is no firmware update path. No flash code, no
  * boot-loader client (0x09) is created, the FWE line (gpm41-0) is only ever
@@ -46,6 +48,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
 #include <linux/crownlte_sec_class.h>
@@ -146,15 +149,15 @@ struct w9018 {
 	/* state, protected by @lock */
 	struct mutex lock;
 	bool powered;			/* also read locklessly (READ_ONCE) */
-	bool screen_on;			/* input open; read locklessly */
+	bool want_active;		/* input open (or never closed) */
+	bool screen_on;			/* normal mode (wanted, not suspended); lockless reads */
 	enum w9018_survey survey_mode;	/* read locklessly */
-	bool wake_armed;		/* closed: wake requested */
-	bool wake_irq, wake_pdct;	/* enable_irq_wake() succeeded */
+	bool wake_irq, wake_pdct;	/* enable_irq_wake() done (suspend only) */
 	bool ready;			/* probe finished */
 	ktime_t off_time;
 	bool reset_flag;		/* set from any context: WRITE_ONCE */
 	unsigned int fail_streak;	/* recovery backoff index, lockless */
-	unsigned int recover_fails;
+	unsigned int recover_fails;	/* failed IC resets in a row; lockless reads */
 
 	/* IRQ enable bookkeeping, protected by @irq_mutex */
 	struct mutex irq_mutex;
@@ -176,7 +179,8 @@ struct w9018 {
 	struct w9018_storm irq_storm;	/* main IRQ thread only */
 	struct w9018_storm pdct_storm;	/* pdct IRQ thread only */
 
-	bool pm_suspended;
+	bool pm_suspended;		/* written under @lock, read locklessly */
+	bool wake_live;			/* .suspend done: survey packets are wake events */
 	bool removing;			/* lockless, set once */
 
 	atomic_t i2c_fail_count;
@@ -273,36 +277,59 @@ static void w9018_irqs_on(struct w9018 *w)
 	mutex_unlock(&w->irq_mutex);
 }
 
-/* @lock held */
+/*
+ * @lock held. Armed at system suspend once the IC is in garage survey, and
+ * disarmed at resume: 4.9 armed it on screen off, and the IRQ wake state only
+ * matters while suspended. An IRQ that is parked (storm, read failure) or a
+ * line the unpowered IC leaves floating is never armed, so a broken IC cannot
+ * keep aborting suspend; the pen IRQ also needs the IC confirmed in survey.
+ */
 static void w9018_wake_arm(struct w9018 *w, bool arm)
 {
+	bool irq_ok, pdct_ok;
 	int ret;
 
-	if (w->wake_armed == arm)
-		return;
-	if (arm) {
-		if (!device_may_wakeup(w->dev))
-			return;
-		ret = enable_irq_wake(w->irq);
-		if (ret)
-			dev_err(w->dev, "wake: enable on pen IRQ %d failed: %d\n",
-				w->irq, ret);
-		w->wake_irq = !ret;
-		/* 4.9: pdct wakes too because the garage is used */
-		ret = enable_irq_wake(w->irq_pdct);
-		if (ret)
-			dev_err(w->dev, "wake: enable on pdct IRQ %d failed: %d\n",
-				w->irq_pdct, ret);
-		w->wake_pdct = !ret;
-	} else {
+	if (!arm) {
 		if (w->wake_irq)
 			disable_irq_wake(w->irq);
 		if (w->wake_pdct)
 			disable_irq_wake(w->irq_pdct);
 		w->wake_irq = false;
 		w->wake_pdct = false;
+		return;
 	}
-	w->wake_armed = arm;
+	if (!device_may_wakeup(w->dev))
+		return;
+	if (!w->powered) {
+		dev_warn_ratelimited(w->dev, "wake: IC unpowered (reset pending), pen wake not armed\n");
+		return;
+	}
+
+	mutex_lock(&w->irq_mutex);
+	irq_ok = !w->irq_off;
+	pdct_ok = !w->pdct_off;
+	mutex_unlock(&w->irq_mutex);
+	irq_ok = irq_ok && !READ_ONCE(w->reset_flag) &&
+		 w->survey_mode == W9018_SURVEY_GARAGE;
+
+	if (irq_ok && !w->wake_irq) {
+		ret = enable_irq_wake(w->irq);
+		if (ret)
+			dev_err_ratelimited(w->dev, "wake: enable on pen IRQ %d failed: %d\n",
+					    w->irq, ret);
+		w->wake_irq = !ret;
+	}
+	/* 4.9: pdct wakes too because the garage is used */
+	if (pdct_ok && !w->wake_pdct) {
+		ret = enable_irq_wake(w->irq_pdct);
+		if (ret)
+			dev_err_ratelimited(w->dev, "wake: enable on pdct IRQ %d failed: %d\n",
+					    w->irq_pdct, ret);
+		w->wake_pdct = !ret;
+	}
+	if (!irq_ok || !pdct_ok)
+		dev_warn_ratelimited(w->dev, "wake: %s%s not armed (parked or IC not in survey)\n",
+				     irq_ok ? "" : "pen IRQ ", pdct_ok ? "" : "pdct");
 }
 
 static bool w9018_storm(struct w9018_storm *s, unsigned int limit)
@@ -560,14 +587,21 @@ static void w9018_coord(struct w9018 *w, const u8 *d)
 
 /* ---------------------------------------------------------------- recovery */
 
+/*
+ * Backoff index: the larger of the read-failure streak (zeroed by any good
+ * packet) and the failed-reset streak (zeroed only by a complete reset), so
+ * a chip that still answers reads cannot drive a failing reset back to 20 ms.
+ */
 static void w9018_schedule_recover(struct w9018 *w)
 {
-	unsigned int i = min_t(unsigned int, READ_ONCE(w->fail_streak),
+	unsigned int streak = READ_ONCE(w->fail_streak);
+	unsigned int i = min_t(unsigned int,
+			       max(streak, READ_ONCE(w->recover_fails)),
 			       ARRAY_SIZE(w9018_backoff_ms) - 1);
 
 	if (READ_ONCE(w->removing))
 		return;
-	WRITE_ONCE(w->fail_streak, READ_ONCE(w->fail_streak) + 1);
+	WRITE_ONCE(w->fail_streak, streak + 1);
 	mod_delayed_work(system_freezable_wq, &w->recover_work,
 			 msecs_to_jiffies(w9018_backoff_ms[i]));
 }
@@ -586,8 +620,11 @@ static void w9018_park(struct w9018 *w, const char *why)
 	w9018_schedule_recover(w);
 }
 
-/* @lock held. 4.9 wacom_i2c_set_survey_mode() for NONE / GARAGE_ONLY */
-static void w9018_set_survey(struct w9018 *w, enum w9018_survey mode)
+/*
+ * @lock held. 4.9 wacom_i2c_set_survey_mode() for NONE / GARAGE_ONLY.
+ * On failure the reset flag is set; the caller resets or schedules recovery.
+ */
+static int w9018_set_survey(struct w9018 *w, enum w9018_survey mode)
 {
 	u8 cmd = mode == W9018_SURVEY_GARAGE ? W9018_CMD_SURVEY_GARAGE :
 					      W9018_CMD_SURVEY_EXIT;
@@ -599,12 +636,13 @@ static void w9018_set_survey(struct w9018 *w, enum w9018_survey mode)
 		dev_err(w->dev, "survey mode %d (cmd 0x%02x) failed: %d, IC reset pending\n",
 			mode, cmd, ret);
 		WRITE_ONCE(w->reset_flag, true);
-		return;
+		return ret;
 	}
 	if (mode != W9018_SURVEY_NONE)
 		msleep(W9018_SURVEY_DELAY_MS);
 	W9018_LL(&w9018_state_ll, w->dev, "survey mode %s (0x%02x)\n",
 		 mode == W9018_SURVEY_GARAGE ? "garage only" : "exit", cmd);
+	return 0;
 }
 
 /* @lock held: read and drop a pending packet if the IRQ line is asserted */
@@ -623,32 +661,43 @@ static void w9018_drain(struct w9018 *w)
  * @lock held. 4.9 "IC reset" block of wacom_i2c_resume_work() /
  * wacom_sleep_sequence(): IRQs off, power off 100 ms, on, 200 ms; then the
  * mode the current screen state needs, pdct re-read, IRQs back on.
- * Returns 0 if the IC is powered again.
+ * Returns 0 only if the IC was really power cycled and, while not in normal
+ * mode, accepted the garage survey command. On any failure the reset flag
+ * stays set and the caller retries or schedules recovery (bounded backoff).
  */
 static int w9018_reset_restore(struct w9018 *w, const char *why)
 {
+	unsigned int fails;
 	int ret, pdct;
 
 	atomic_inc(&w->abnormal_reset_count);
-	WRITE_ONCE(w->reset_flag, false);
-	WRITE_ONCE(w->survey_mode, W9018_SURVEY_NONE);
 	dev_warn(w->dev, "IC reset (%s), count %d\n", why,
 		 atomic_read(&w->abnormal_reset_count));
 
 	w9018_irqs_off_sync(w);
+	/* after the sync: a thread that parked meanwhile is not lost */
+	WRITE_ONCE(w->reset_flag, false);
 	mutex_lock(&w->report_lock);
 	w9018_release(w);
 	w->fullscan_mode = false;
 	w->localscan_mode = false;
 	mutex_unlock(&w->report_lock);
 
-	w9018_power(w, false);
+	ret = w9018_power(w, false);
+	if (ret) {
+		/*
+		 * Not cycled: the next power-on would be a no-op, so never call
+		 * a possibly hung IC restored. It is still powered in its old
+		 * mode: IRQs back on so pdct keeps working until the retry.
+		 */
+		w9018_irqs_on(w);
+		goto fail;
+	}
+	WRITE_ONCE(w->survey_mode, W9018_SURVEY_NONE);
 	msleep(W9018_RESET_OFF_MS);
 	ret = w9018_power(w, true);
-	if (ret) {
-		WRITE_ONCE(w->reset_flag, true);
-		return ret;	/* IRQs stay off; caller schedules a retry */
-	}
+	if (ret)
+		goto fail;	/* IRQs stay off: the line floats unpowered */
 	msleep(W9018_RESET_ON_MS);
 
 	pdct = gpiod_get_value_cansleep(w->pdct_gpio);
@@ -658,33 +707,43 @@ static int w9018_reset_restore(struct w9018 *w, const char *why)
 		mutex_unlock(&w->report_lock);
 	}
 
+	/* a failed 0x3B leaves the flag set; IRQs still on for pdct */
 	if (!w->screen_on)
-		w9018_set_survey(w, W9018_SURVEY_GARAGE);
+		ret = w9018_set_survey(w, W9018_SURVEY_GARAGE);
 	w9018_drain(w);
 	w9018_irqs_on(w);
+	if (ret)
+		goto fail;
+	WRITE_ONCE(w->recover_fails, 0);
 	return 0;
+
+fail:
+	WRITE_ONCE(w->reset_flag, true);
+	fails = w->recover_fails + 1;
+	WRITE_ONCE(w->recover_fails, fails);
+	if (fails < 10 || !(fails % 60))
+		dev_err(w->dev, "IC reset failed: %d (%u in a row)\n", ret, fails);
+	return ret;
 }
 
 static void w9018_recover_work(struct work_struct *work)
 {
 	struct w9018 *w = container_of(work, struct w9018, recover_work.work);
-	int ret;
 
 	if (READ_ONCE(w->removing))
 		return;
 
 	mutex_lock(&w->lock);
-	ret = w9018_reset_restore(w, "pen IRQ read failure or storm");
-	if (ret) {
-		w->recover_fails++;
-		if (w->recover_fails < 10 || !(w->recover_fails % 60))
-			dev_err(w->dev, "IC reset failed: %d (%u in a row)\n",
-				ret, w->recover_fails);
+	/* suspended: .resume reschedules; flag clear: another path reset it */
+	if (!w->ready || w->pm_suspended || !READ_ONCE(w->reset_flag)) {
+		mutex_unlock(&w->lock);
+		return;
+	}
+	if (w9018_reset_restore(w, "recovery")) {
 		mutex_unlock(&w->lock);
 		w9018_schedule_recover(w);
 		return;
 	}
-	w->recover_fails = 0;
 	mutex_unlock(&w->lock);
 }
 
@@ -702,19 +761,23 @@ static void w9018_resume_work(struct work_struct *work)
 		goto out;
 
 	if (!w->powered) {
-		if (w9018_power(w, true))
+		if (w9018_power(w, true)) {
+			WRITE_ONCE(w->reset_flag, true);
 			goto out;
+		}
 		msleep(W9018_POWER_ON_DELAY_MS);
 		w9018_irqs_on(w);
 	}
 again:
-	if (READ_ONCE(w->reset_flag) &&
-	    w9018_reset_restore(w, "survey command failure"))
-		goto out;
-	if (w->survey_mode != W9018_SURVEY_NONE)
+	if (READ_ONCE(w->reset_flag))
+		w9018_reset_restore(w, "survey command failure");
+	/* also when a reset could not power cycle: the IC kept its old mode */
+	if (w->powered && w->survey_mode != W9018_SURVEY_NONE)
 		w9018_set_survey(w, W9018_SURVEY_NONE);
 	if (READ_ONCE(w->reset_flag) && retry--)
 		goto again;
+	if (!w->powered)
+		goto out;
 
 	w9018_drain(w);
 	W9018_LL(&w9018_state_ll, w->dev, "resume: survey %d pdct %d\n",
@@ -742,8 +805,12 @@ static void w9018_fullscan_work(struct work_struct *work)
 	if (stuck && w->powered && w->screen_on) {
 		W9018_LL(&w9018_stat_ll, w->dev, "full scan stuck 2 s: DSP reset (0x%02x)\n",
 			 W9018_CMD_RESET_DSP);
-		if (w9018_cmd(w, W9018_CMD_RESET_DSP))
-			dev_err(w->dev, "DSP reset command failed\n");
+		if (w9018_cmd(w, W9018_CMD_RESET_DSP)) {
+			/* may stay stuck with no packet to notice it: reset */
+			dev_err(w->dev, "DSP reset command failed, IC reset pending\n");
+			WRITE_ONCE(w->reset_flag, true);
+			w9018_schedule_recover(w);
+		}
 	}
 	mutex_unlock(&w->lock);
 }
@@ -810,8 +877,12 @@ static irqreturn_t w9018_irq_thread(int irq, void *data)
 	WRITE_ONCE(w->fail_streak, 0);
 
 	if (!READ_ONCE(w->screen_on) && READ_ONCE(w->survey_mode)) {
-		/* 4.9 wacom_get_status_data(): AOP is off, nothing reported */
-		if (READ_ONCE(w->pm_suspended))
+		/*
+		 * 4.9 wacom_get_status_data(): AOP is off, nothing reported.
+		 * 4.9 entered survey long before suspend; here .suspend enters
+		 * it, so packets of that transition must not abort the suspend.
+		 */
+		if (READ_ONCE(w->wake_live))
 			pm_wakeup_event(w->dev, W9018_WAKE_EVENT_MS);
 		W9018_LL(&w9018_stat_ll, w->dev, "survey packet %*ph\n",
 			 W9018_COORD_LEN, d);
@@ -872,50 +943,80 @@ static irqreturn_t w9018_pdct_thread(int irq, void *data)
 
 /* ---------------------------------------------------------------- open/close */
 
-static int w9018_open(struct input_dev *in)
+/*
+ * @lock held, screen_on already false: garage-only survey (0x3B). As 4.9, a
+ * failure gets one IC reset and retry right away; still failing, recovery
+ * is scheduled with the bounded backoff.
+ */
+static void w9018_garage(struct w9018 *w)
 {
-	struct w9018 *w = input_get_drvdata(in);
+	int retry = 1;
 
-	mutex_lock(&w->lock);
-	if (!w->ready || READ_ONCE(w->removing) || w->screen_on) {
-		mutex_unlock(&w->lock);
-		return 0;
-	}
-	W9018_LL(&w9018_state_ll, w->dev, "open: survey %d resets %d i2c fails %d\n",
-		 w->survey_mode, atomic_read(&w->abnormal_reset_count),
-		 atomic_read(&w->i2c_fail_count));
-	w9018_wake_arm(w, false);
-	WRITE_ONCE(w->screen_on, true);
-	mod_delayed_work(system_freezable_wq, &w->resume_work,
-			 msecs_to_jiffies(W9018_RESUME_DELAY_MS));
-	mutex_unlock(&w->lock);
-	return 0;
+again:
+	/* screen_on is false: a reset that power cycles sends 0x3B itself */
+	if (READ_ONCE(w->reset_flag))
+		w9018_reset_restore(w, "pending reset before survey");
+	/*
+	 * Not sent yet (normal mode), or the reset could not power cycle and
+	 * the IC kept its old mode. survey_mode is GARAGE once 0x3B was tried
+	 * (a failure then also leaves the reset flag set), and still GARAGE if
+	 * .resume put us back in normal mode before resume_work sent 0x2D.
+	 */
+	if (w->powered && w->survey_mode != W9018_SURVEY_GARAGE)
+		w9018_set_survey(w, W9018_SURVEY_GARAGE);
+	if (READ_ONCE(w->reset_flag) && retry--)
+		goto again;
+	if (READ_ONCE(w->reset_flag))
+		w9018_schedule_recover(w);
 }
 
 /* @lock held: 4.9 wacom_sleep_sequence(), non-AOP garage case */
 static void w9018_sleep_seq(struct w9018 *w)
 {
-	int retry = 1;
-
-again:
-	if (READ_ONCE(w->reset_flag) &&
-	    w9018_reset_restore(w, "survey command failure"))
-		goto done;
-	if (w->powered)
-		w9018_set_survey(w, W9018_SURVEY_GARAGE);
+	/* first, so that the DSP-reset work and pdct resync stay out */
+	WRITE_ONCE(w->screen_on, false);
+	w9018_garage(w);
 
 	mutex_lock(&w->report_lock);
 	w9018_release(w);
 	w->fullscan_mode = false;
 	mutex_unlock(&w->report_lock);
+}
 
-	if (READ_ONCE(w->reset_flag) && retry--)
-		goto again;
-done:
-	if (READ_ONCE(w->reset_flag))
-		w9018_schedule_recover(w);
-	w9018_wake_arm(w, true);
-	WRITE_ONCE(w->screen_on, false);
+/*
+ * @lock held. Normal mode while the input is wanted open and the system is
+ * not suspended, garage survey otherwise: 4.9 wacom_wakeup_sequence() /
+ * wacom_sleep_sequence(). Open/close before probe finished are recorded in
+ * want_active and applied at the end of probe (4.9 dropped them).
+ */
+static void w9018_apply(struct w9018 *w, const char *why)
+{
+	bool active = w->want_active && !w->pm_suspended;
+
+	if (!w->ready || READ_ONCE(w->removing) || active == w->screen_on)
+		return;
+	W9018_LL(&w9018_state_ll, w->dev, "%s: %s, survey %d pen %s resets %d i2c fails %d\n",
+		 why, active ? "normal mode" : "garage survey", w->survey_mode,
+		 w->pen_out ? "out" : "in", atomic_read(&w->abnormal_reset_count),
+		 atomic_read(&w->i2c_fail_count));
+	if (active) {
+		WRITE_ONCE(w->screen_on, true);
+		mod_delayed_work(system_freezable_wq, &w->resume_work,
+				 msecs_to_jiffies(W9018_RESUME_DELAY_MS));
+	} else {
+		w9018_sleep_seq(w);
+	}
+}
+
+static int w9018_open(struct input_dev *in)
+{
+	struct w9018 *w = input_get_drvdata(in);
+
+	mutex_lock(&w->lock);
+	w->want_active = true;
+	w9018_apply(w, "open");
+	mutex_unlock(&w->lock);
+	return 0;
 }
 
 static void w9018_close(struct input_dev *in)
@@ -927,11 +1028,8 @@ static void w9018_close(struct input_dev *in)
 	cancel_delayed_work_sync(&w->fullscan_work);
 
 	mutex_lock(&w->lock);
-	if (w->ready && !READ_ONCE(w->removing) && w->screen_on) {
-		W9018_LL(&w9018_state_ll, w->dev, "close: pen %s\n",
-			 w->pen_out ? "out" : "in");
-		w9018_sleep_seq(w);
-	}
+	w->want_active = false;
+	w9018_apply(w, "close");
 	mutex_unlock(&w->lock);
 }
 
@@ -1195,6 +1293,7 @@ static int w9018_probe(struct i2c_client *client)
 	w->sw_reported = -1;
 	w->pen_out = true;	/* 4.9: function_result = EPEN_EVENT_PEN_OUT */
 	w->screen_on = true;	/* 4.9 probe: screen_on = true */
+	w->want_active = true;	/* normal mode until the first close */
 	mutex_init(&w->lock);
 	mutex_init(&w->irq_mutex);
 	mutex_init(&w->report_lock);
@@ -1253,7 +1352,10 @@ static int w9018_probe(struct i2c_client *client)
 		/* one 4.9 IC reset (power cycle) before giving up */
 		dev_warn(dev, "query failed (%d): power cycle and retry\n", ret);
 		atomic_inc(&w->abnormal_reset_count);
-		w9018_power(w, false);
+		ret = w9018_power(w, false);
+		if (ret)
+			dev_warn(dev, "power cycle not done (%d): query retried as is\n",
+				 ret);
 		msleep(W9018_RESET_OFF_MS);
 		ret = w9018_power(w, true);
 		if (ret)
@@ -1323,6 +1425,7 @@ static int w9018_probe(struct i2c_client *client)
 	w9018_drain(w);
 	w->ready = true;
 	w9018_irqs_on(w);
+	w9018_apply(w, "probe");	/* a close that came before ready */
 	mutex_unlock(&w->lock);
 
 	/* 4.9 init_pen_insert(): re-read the pen state 5 s later */
@@ -1348,27 +1451,88 @@ static void w9018_shutdown(struct i2c_client *client)
 	mutex_unlock(&w->lock);
 }
 
+/*
+ * System suspend = 4.9 screen off, whatever the open count: Android keeps the
+ * evdev node open across display off, so close never runs. Garage survey
+ * (0x3B) and the pen/pdct wake, then .resume restores what the open count
+ * wants. Never fails the suspend: a broken IC is left to recovery, which
+ * runs after resume (the works are freezable and recover_work also checks
+ * pm_suspended). IRQ threads keep running until the noirq phase; they read
+ * screen_on/survey_mode/pm_suspended locklessly and never take @lock.
+ */
 static int w9018_suspend(struct device *dev)
 {
 	struct w9018 *w = dev_get_drvdata(dev);
 
+	/* works take @lock (normally frozen already): cancel before taking it */
+	cancel_delayed_work_sync(&w->resume_work);
+	cancel_delayed_work_sync(&w->fullscan_work);
+
+	mutex_lock(&w->lock);
 	WRITE_ONCE(w->pm_suspended, true);
-	/* no stuck touch or button over a suspend */
+	/* no stuck touch or button over a suspend; coordinates ignored now */
 	mutex_lock(&w->report_lock);
 	w->suspending = true;
 	w9018_release(w);
 	mutex_unlock(&w->report_lock);
+
+	if (w->ready && !READ_ONCE(w->removing)) {
+		if (w->screen_on)
+			w9018_apply(w, "suspend");
+		else if (READ_ONCE(w->reset_flag))
+			/* closed earlier, but the 0x3B (or a reset) failed */
+			w9018_garage(w);
+		w9018_wake_arm(w, true);
+		WRITE_ONCE(w->wake_live, true);
+		W9018_LL(&w9018_state_ll, w->dev, "suspend: survey %d wake pen %d pdct %d reset %d\n",
+			 w->survey_mode, w->wake_irq, w->wake_pdct,
+			 READ_ONCE(w->reset_flag));
+	}
+	mutex_unlock(&w->lock);
 	return 0;
+}
+
+/* the IRQ that ended this suspend (no stub without CONFIG_PM_SLEEP) */
+static unsigned int w9018_wakeup_irq(void)
+{
+#ifdef CONFIG_PM_SLEEP
+	return pm_wakeup_irq();
+#else
+	return 0;
+#endif
 }
 
 static int w9018_resume(struct device *dev)
 {
 	struct w9018 *w = dev_get_drvdata(dev);
+	unsigned int wirq = w9018_wakeup_irq();
+	bool woke;
 
+	mutex_lock(&w->lock);
+	WRITE_ONCE(w->wake_live, false);
+	woke = (w->wake_irq && wirq == (unsigned int)w->irq) ||
+	       (w->wake_pdct && wirq == (unsigned int)w->irq_pdct);
+	w9018_wake_arm(w, false);
 	mutex_lock(&w->report_lock);
 	w->suspending = false;
 	mutex_unlock(&w->report_lock);
 	WRITE_ONCE(w->pm_suspended, false);
+
+	if (woke) {
+		/* 4.9 wake_lock_timeout(3 s): the thread may run after this */
+		pm_wakeup_event(dev, W9018_WAKE_EVENT_MS);
+		W9018_LL(&w9018_pdct_ll, dev, "woke the system (IRQ %u)\n", wirq);
+	}
+	if (w->ready && !READ_ONCE(w->removing)) {
+		/* open: survey exit 20 ms later (resume_work); closed: stay */
+		w9018_apply(w, "resume");
+		/* recover_work skipped while suspended, or failed in .suspend */
+		if (READ_ONCE(w->reset_flag) &&
+		    !delayed_work_pending(&w->recover_work))
+			w9018_schedule_recover(w);
+	}
+	mutex_unlock(&w->lock);
+
 	/* the pen may have moved while edges were not delivered */
 	if (!READ_ONCE(w->removing))
 		mod_delayed_work(system_freezable_wq, &w->pdct_work, 0);
