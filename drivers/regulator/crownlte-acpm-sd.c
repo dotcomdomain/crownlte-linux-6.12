@@ -15,6 +15,8 @@
  * asks for the state the rail is already in succeeds, anything else
  * returns -EPERM and says so once per boot and request kind. So a card
  * works only if the rails are already as needed; the card host reports it.
+ * A register that does not decode to on/off at an expected vsel (sd_decode)
+ * is an error for every operation, never "already as wanted".
  */
 
 #include <linux/err.h>
@@ -67,34 +69,68 @@ static int sd_change(struct regulator_dev *rdev, int kind, u8 value, u8 mask)
 	return ret;
 }
 
-static int sd_is_enabled(struct regulator_dev *rdev)
+/*
+ * Decode a control register: 1 = on, 0 = off, -EIO = a state 4.9 never set
+ * (mode 0b01/0b10, i.e. a sequencer-controlled or low-power mode, or a vsel
+ * other than the expected ones). Every caller rejects -EIO before any
+ * "already as wanted" success, so an unknown state is never reported or
+ * used as on or off.
+ */
+static int sd_decode(int id, u8 v)
 {
+	u8 vsel = v & ACPM_MFD_SD_VSEL_MASK;
+
+	if (id == SD_VMMC ? vsel != ACPM_MFD_SD_L31_VSEL :
+	    vsel != ACPM_MFD_SD_L2_VSEL_3V3 && vsel != ACPM_MFD_SD_L2_VSEL_1V8)
+		return -EIO;
+	switch (v & ACPM_MFD_SD_RAIL_MASK) {
+	case ACPM_MFD_SD_RAIL_ON:
+		return 1;
+	case ACPM_MFD_SD_RAIL_OFF:
+		return 0;
+	default:
+		return -EIO;
+	}
+}
+
+static int sd_state(struct regulator_dev *rdev)
+{
+	struct sd_rails *s = rdev_get_drvdata(rdev);
 	u8 v;
 	int ret = sd_read(rdev, &v);
 
 	if (ret)
 		return ret;
-	return (v & ACPM_MFD_SD_RAIL_MASK) == ACPM_MFD_SD_RAIL_ON;
+	ret = sd_decode(rdev_get_id(rdev), v);
+	if (ret < 0)
+		dev_err_ratelimited(s->dev, "%s: unknown rail state %#04x, refused\n",
+				    rdev_get_name(rdev), v);
+	return ret;
+}
+
+static int sd_is_enabled(struct regulator_dev *rdev)
+{
+	return sd_state(rdev);
 }
 
 static int sd_enable(struct regulator_dev *rdev)
 {
-	int on = sd_is_enabled(rdev);
+	int on = sd_state(rdev);
 
 	if (on < 0)
-		return on;
-	if (on)
-		return 0;		/* already as wanted: nothing written */
+		return on;	/* read failed or unknown: never "already on" */
+	if (on == 1)
+		return 0;	/* already as wanted: nothing written */
 	return sd_change(rdev, 0, ACPM_MFD_SD_RAIL_ON, ACPM_MFD_SD_RAIL_MASK);
 }
 
 static int sd_disable(struct regulator_dev *rdev)
 {
-	int on = sd_is_enabled(rdev);
+	int on = sd_state(rdev);
 
 	if (on < 0)
-		return on;
-	if (!on)
+		return on;	/* read failed or unknown: never "already off" */
+	if (on == 0)
 		return 0;
 	return sd_change(rdev, 1, ACPM_MFD_SD_RAIL_OFF, ACPM_MFD_SD_RAIL_MASK);
 }
@@ -186,10 +222,28 @@ static int sd_probe(struct platform_device *pdev)
 		if (IS_ERR(rdev))
 			return dev_err_probe(dev, PTR_ERR(rdev), "%s\n", sd_desc[i].name);
 	}
-	dev_info(dev, "hw3 selftest: sd-rails PASS L31CTRL(0x68)=%#04x%s L2CTRL1(0x4a)=%#04x%s, gate G-SD %s\n",
-		 v[SD_VMMC], rr[SD_VMMC] ? " (read failed)" : "",
-		 v[SD_VQMMC], rr[SD_VQMMC] ? " (read failed)" : "",
-		 policy == 1 ? "OPEN" : "closed (read only)");
+	/*
+	 * PASS only if both registers were read and both decode to a state
+	 * 4.9 set (on/off, expected vsel); a failed read is "unavailable",
+	 * an unknown state FAIL. The rails stay registered either way (each
+	 * operation re-reads and refuses what it cannot decode).
+	 */
+	if (rr[SD_VMMC] || rr[SD_VQMMC])
+		dev_err(dev, "hw3 selftest: sd-rails FAIL unavailable: L31CTRL(0x68) read %d, L2CTRL1(0x4a) read %d, gate G-SD %s\n",
+			rr[SD_VMMC], rr[SD_VQMMC],
+			policy == 1 ? "OPEN" : "closed (read only)");
+	else if (sd_decode(SD_VMMC, v[SD_VMMC]) < 0 ||
+		 sd_decode(SD_VQMMC, v[SD_VQMMC]) < 0)
+		dev_err(dev, "hw3 selftest: sd-rails FAIL unknown state L31CTRL(0x68)=%#04x L2CTRL1(0x4a)=%#04x, gate G-SD %s\n",
+			v[SD_VMMC], v[SD_VQMMC],
+			policy == 1 ? "OPEN" : "closed (read only)");
+	else
+		dev_info(dev, "hw3 selftest: sd-rails PASS L31CTRL(0x68)=%#04x (vmmc %s) L2CTRL1(0x4a)=%#04x (vqmmc %s %s), gate G-SD %s\n",
+			 v[SD_VMMC], sd_decode(SD_VMMC, v[SD_VMMC]) ? "on" : "off",
+			 v[SD_VQMMC], sd_decode(SD_VQMMC, v[SD_VQMMC]) ? "on" : "off",
+			 (v[SD_VQMMC] & ACPM_MFD_SD_VSEL_MASK) == ACPM_MFD_SD_L2_VSEL_3V3 ?
+			 "3.3 V" : "1.8 V",
+			 policy == 1 ? "OPEN" : "closed (read only)");
 	return 0;
 }
 
