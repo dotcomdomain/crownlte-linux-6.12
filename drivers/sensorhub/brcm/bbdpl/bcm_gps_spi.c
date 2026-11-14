@@ -392,6 +392,10 @@ static ssize_t bcm_spi_read(struct file *filp, char __user *buf, size_t size, lo
 	struct circ_buf *circ = &priv->read_buf;
 	size_t rd_size = 0;
 
+	/* Sol R2 #4: only the lhd that opened the hub nodes, untraced */
+	if (crownlte_shub_s2_trusted_io("ttyBCM"))
+		return -EPERM;
+
 	//pr_info("[SSPBBD] %s++\n", __func__);
 	mutex_lock(&priv->rlock);
 
@@ -431,15 +435,24 @@ static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t s
 	 * frames that the policy accepts (and autobaud bytes) reach the TX
 	 * ring; the rest is dropped with a log line and the write fails.
 	 */
+	/* Sol R2 #4: only the lhd that opened the hub nodes, untraced */
+	if (crownlte_shub_s2_trusted_io("ttyBCM"))
+		return -EPERM;
+
 	mutex_lock(&priv->wlock);
 	while (done < size) {
-		size_t space = CIRC_SPACE(circ->head, circ->tail, BCM_SPI_WRITE_BUF_SIZE);
-		size_t pend = bbd_tl_filter_pending(priv->txf);
-		size_t chunk, out = 0, i = 0;
+		/*
+		 * Sol R2 #3: feed only what the ring can take including what the
+		 * policy retains (a partial frame or an opening ESC); the output
+		 * then always fits and is copied in at most two bounded pieces.
+		 */
+		size_t room = bbd_tl_filter_room(priv->txf,
+				CIRC_SPACE(circ->head, circ->tail, BCM_SPI_WRITE_BUF_SIZE));
+		size_t chunk = min3(size - done, room, (size_t)BCM_TX_CHUNK), q = 0;
+		int r;
 
-		if (space <= pend)
+		if (!chunk)
 			break;
-		chunk = min3(size - done, space - pend, (size_t)BCM_TX_CHUNK);
 		if (copy_from_user(priv->wbounce, buf + done, chunk)) {
 			if (!done) {
 				mutex_unlock(&priv->wlock);
@@ -447,18 +460,13 @@ static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t s
 			}
 			break;
 		}
-		refused += bbd_tl_filter_tx(priv->txf, priv->wbounce, chunk, priv->wout, &out);
-
-		/* Copy into circ buffer; we may require 2 copies */
-		while (i < out) {
-			size_t space_to_end = CIRC_SPACE_TO_END(circ->head, circ->tail, BCM_SPI_WRITE_BUF_SIZE);
-			size_t copied = min(space_to_end, out - i);
-
-			memcpy(circ->buf + circ->head, priv->wout + i, copied);
-			i += copied;
-			circ->head = (circ->head + copied) & (BCM_SPI_WRITE_BUF_SIZE - 1);
-		}
-		queued += out;
+		r = bbd_tl_filter_tx_ring(priv->txf, priv->wbounce, chunk, circ,
+					  BCM_SPI_WRITE_BUF_SIZE, priv->wout,
+					  BCM_TX_CHUNK + bbd_tl_filter_max_pending(), &q);
+		if (WARN_ON_ONCE(r < 0))
+			break;
+		refused += r;
+		queued += q;
 		done += chunk;
 	}
 	mutex_unlock(&priv->wlock);
@@ -486,7 +494,9 @@ static unsigned int bcm_spi_poll(struct file *filp, poll_table *wait)
 	if (CIRC_CNT(rd_circ->head, rd_circ->tail, BCM_SPI_READ_BUF_SIZE))
 		mask |= POLLIN;
 
-	if (CIRC_SPACE(wr_circ->head, wr_circ->tail, BCM_SPI_WRITE_BUF_SIZE))
+	/* Sol R2 #3: writable only if a write can make progress */
+	if (bbd_tl_filter_room(priv->txf,
+			       CIRC_SPACE(wr_circ->head, wr_circ->tail, BCM_SPI_WRITE_BUF_SIZE)))
 		mask |= POLLOUT;
 
 	return mask;

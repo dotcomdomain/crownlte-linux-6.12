@@ -399,15 +399,21 @@ bool bbd_sensor_req_match(const unsigned char *payload, size_t n)
  * "BBD:PassThru=0" or when ttyBCM closes. Large internal transport packets
  * (the ROM firmware downloader's data) are only accepted inside it, after
  * lhd opened /dev/bbd_patch in it, and up to BBD_PATCH_SIZE bytes in all.
- * As a measurement only (the downloader's packet format is not documented),
- * each data packet is also compared with the decoded pinned blob at the
- * next sequential offset.
+ * Each data packet is also compared with the decoded pinned blob at the next
+ * sequential offset, after a header of k bytes (0..31, learned from the first
+ * match and then fixed). Default: measure only (the downloader's packet
+ * format is not documented). With DT samsung,shub-patch-enforce on the hub
+ * node: a data packet that does not continue the pinned blob at the expected
+ * offset is refused (Sol R2 / owner request; enable only after a hardware
+ * log showed "format: ordered slice of the pinned blob").
  */
 static struct {
 	bool open, patch_seen;
-	size_t bytes, cursor;
-	unsigned int packets, matched;
+	size_t bytes, cursor, first_miss_len;
+	int hdr;			/* learned header length, -1 unknown */
+	unsigned int packets, matched, missed;
 } bbd_dlw;
+static bool bbd_patch_enforce;
 static DEFINE_SPINLOCK(bbd_dlw_lock);
 static unsigned char *bbd_blob;		/* decoded <Blob=...> of bbd_patch[] */
 static size_t bbd_blob_len;
@@ -416,6 +422,7 @@ static void bbd_dlw_open(void)
 {
 	spin_lock(&bbd_dlw_lock);
 	memset(&bbd_dlw, 0, sizeof(bbd_dlw));
+	bbd_dlw.hdr = -1;
 	bbd_dlw.open = true;
 	spin_unlock(&bbd_dlw_lock);
 	pr_info("[SSPBBD] bbd: patch download window open\n");
@@ -424,20 +431,31 @@ static void bbd_dlw_open(void)
 void bbd_dlw_close(const char *why)
 {
 	bool was;
-	size_t bytes;
-	unsigned int packets, matched;
+	size_t bytes, cursor, miss_len;
+	unsigned int packets, matched, missed;
+	int hdr;
 
 	spin_lock(&bbd_dlw_lock);
 	was = bbd_dlw.open;
 	bytes = bbd_dlw.bytes;
+	cursor = bbd_dlw.cursor;
+	miss_len = bbd_dlw.first_miss_len;
 	packets = bbd_dlw.packets;
 	matched = bbd_dlw.matched;
+	missed = bbd_dlw.missed;
+	hdr = bbd_dlw.hdr;
 	bbd_dlw.open = false;
 	bbd_dlw.patch_seen = false;
 	spin_unlock(&bbd_dlw_lock);
-	if (was)
-		pr_info("[SSPBBD] bbd: patch download window closed (%s): %u internal data packets, %zu bytes; %u matched the pinned blob at sequential offsets (measurement only)\n",
-			why, packets, bytes, matched);
+	if (!was)
+		return;
+	pr_info("[SSPBBD] bbd: patch download window closed (%s): %u internal data packets, %zu bytes; %u matched the pinned blob (header %d bytes), %u did not (first %zu bytes); next blob offset %zu of %zu; mode %s\n",
+		why, packets, bytes, matched, hdr, missed, miss_len, cursor,
+		bbd_blob_len, bbd_patch_enforce ? "enforce" : "measure-only");
+	pr_info("[SSPBBD] bbd: patch download format: %s\n",
+		packets && matched == packets && cursor == bbd_blob_len ?
+		"ordered slice of the pinned blob (enforce mode can be enabled)" :
+		"not shown to be an ordered slice of the pinned blob");
 }
 
 static void bbd_dlw_patch_opened(void)
@@ -450,8 +468,7 @@ static void bbd_dlw_patch_opened(void)
 
 int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 {
-	int ret = 0;
-	size_t k;
+	int ret = 0, k, hit = -1;
 
 	spin_lock(&bbd_dlw_lock);
 	if (!bbd_dlw.open) {
@@ -464,17 +481,34 @@ int bbd_dlw_account(const unsigned char *p, size_t n, const char **why)
 		*why = "patch download window byte budget exceeded, len";
 		ret = -EPERM;
 	} else {
-		bbd_dlw.bytes += n;
-		bbd_dlw.packets++;
-		for (k = 0; bbd_blob && k < 32 && k + 16 < n; k++) {
+		for (k = 0; bbd_blob && k < 32 && (size_t)k + 16 < n; k++) {
 			size_t m = n - k;
 
+			if (bbd_dlw.hdr >= 0 && k != bbd_dlw.hdr)
+				continue;
 			if (bbd_dlw.cursor + m <= bbd_blob_len &&
 			    !memcmp(p + k, bbd_blob + bbd_dlw.cursor, m)) {
-				bbd_dlw.cursor += m;
-				bbd_dlw.matched++;
+				hit = k;
 				break;
 			}
+		}
+		if (hit >= 0) {
+			if (bbd_dlw.hdr < 0)
+				bbd_dlw.hdr = hit;
+			bbd_dlw.cursor += n - hit;
+			bbd_dlw.matched++;
+		} else {
+			bbd_dlw.missed++;
+			if (!bbd_dlw.first_miss_len)
+				bbd_dlw.first_miss_len = n;
+			if (bbd_patch_enforce) {
+				*why = "download data does not continue the pinned patch, len";
+				ret = -EPERM;
+			}
+		}
+		if (!ret) {
+			bbd_dlw.bytes += n;
+			bbd_dlw.packets++;
 		}
 	}
 	spin_unlock(&bbd_dlw_lock);
@@ -873,6 +907,9 @@ static ssize_t bbd_common_read(struct file *filp, char __user *buf, size_t size,
 	size_t rd_size = 0;
 
 	BUG_ON(minor >= BBD_DEVICE_INDEX);
+	/* Sol R2 #4: only the lhd that opened the hub nodes, untraced */
+	if (crownlte_shub_s2_trusted_io(bbd.priv[minor].name))
+		return -EPERM;
 	//pr_info("%s[%s]++\n", __func__, bbd.priv[minor].name);
 
 	mutex_lock(&bbd.priv[minor].lock);
@@ -1021,6 +1058,9 @@ static ssize_t bbd_control_write(struct file *filp, const char __user *buf, size
 	unsigned int minor = iminor(file_inode(filp));
 	//struct bbd_device *bbd = filp->private_data;
 
+	if (crownlte_shub_s2_trusted_io("bbd_control"))
+		return -EPERM;
+
 	/* get command string first */
 	ssize_t len = bbd_common_write(filp, buf, size, ppos);
 
@@ -1037,6 +1077,8 @@ static ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, 
 	size_t  offset = filp->f_pos;
 
 	if (!bbd.patch_ok)	/* G2: never reached, the node is not created */
+		return -EPERM;
+	if (crownlte_shub_s2_trusted_io("bbd_patch"))
 		return -EPERM;
 
 	if (offset >= sizeof(bbd_patch)) {	   /* signal EOF */
@@ -1061,6 +1103,9 @@ static ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, 
 //--------------------------------------------------------------
 static ssize_t store_sysfs_bbd_control(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
+	/* Sol R2 #4: control strings only from the authorised lhd */
+	if (crownlte_shub_s2_trusted_io("/sys/bbd/bbd"))
+		return -EPERM;
 	bbd_control(buf, strnlen(buf, len) + 1);
 	return len;
 }
@@ -1103,7 +1148,11 @@ static ssize_t show_sysfs_bbd_pl(struct kobject *kobj, struct kobj_attribute *at
 
 static ssize_t store_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
-	int status = kstrtol(buf, 0, &bbd.lk.timeout_sec);
+	int status;
+
+	if (crownlte_shub_s2_trusted_io("/sys/bbd/lk_timeout"))
+		return -EPERM;
+	status = kstrtol(buf, 0, &bbd.lk.timeout_sec);
 
 	if (bbd.lk.timeout_sec < 10)
 		bbd.lk.timeout_sec = 10; //base timeout 10sec
@@ -1115,6 +1164,8 @@ static ssize_t show_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute
 }
 static ssize_t store_sysfs_lk_enable(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
+	if (crownlte_shub_s2_trusted_io("/sys/bbd/lk_enable"))
+		return -EPERM;
 	if (len)
 		bbd.lk.enabled = buf[0] == '0' ? false : true;
 
@@ -1400,6 +1451,10 @@ int bbd_init(struct device *dev)
 	bbd.patch_ok = bbd_patch_check();
 	if (bbd.patch_ok)
 		bbd_blob_decode();
+	bbd_patch_enforce = of_property_read_bool(dev->of_node, "samsung,shub-patch-enforce");
+	pr_info("[SSPBBD] bbd: patch download content check: %s\n",
+		bbd_patch_enforce ? "enforce (data must continue the pinned blob)" :
+				    "measure-only (DT samsung,shub-patch-enforce absent)");
 
 	/* Create class which is required for device_create() */
 	bbd.class = class_create("bbd");

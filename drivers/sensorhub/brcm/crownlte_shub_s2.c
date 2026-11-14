@@ -20,10 +20,11 @@
  *    in the kernel opens a file. Contents are never logged (sizes only).
  * 4. Passive report: IIO record sizes against the 4.9 table, the patch pin
  *    and the reset/timeout counters, once, ~150 s after boot.
- * 5. Trusted lhd (Sol R1 #3a): the hub nodes open only for the pinned vendor
- *    lhd; PID1 hands over its identity once through <spi20.0>/trusted_lhd.
- *    The calibration import and that handover accept writes from global
- *    pid 1 only.
+ * 5. Trusted lhd (Sol R1 #3a, R2 #2/#4): global pid 1 authorises the ROM-RAM
+ *    setup task (<spi20.0>/setup_task); only that task may hand over the
+ *    pinned lhd identity (trusted_lhd) and the calibration. The hub nodes
+ *    open only for that lhd, started by that task (Android init), untraced;
+ *    it is made non-dumpable and every I/O re-checks the caller.
  */
 
 #include <linux/delay.h>
@@ -48,6 +49,10 @@
 #include <linux/pid.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/coredump.h>
+#include <linux/sched/signal.h>
+#include <linux/pid_namespace.h>
+#include <linux/rcupdate.h>
 #include <linux/crownlte_gps.h>
 #include <linux/crownlte_sec_class.h>
 #include <soc/samsung/acpm_mfd.h>
@@ -265,14 +270,124 @@ static unsigned long s2_trust_ino;
 static struct pid *s2_owner;		/* tgid of the lhd holding hub nodes */
 static unsigned int s2_owner_refs;
 
-/* writes from anything but the ROM-RAM PID1 (global pid 1) are refused */
-static bool s2_writer_is_pid1(const char *what)
+/*
+ * Sol R2 #2: the ROM-RAM setup runs in the CLONE_NEWPID child of the real
+ * init (init.c container_spawn()): pid 1 of its own namespace, not global
+ * pid 1. Global pid 1 writes that child's global pid to <spi20.0>/setup_task
+ * right after clone(), once. Only that exact task (its struct pid is held,
+ * so a reused number never matches) may then write trusted_lhd, the efs_cal files
+ * and seal. The same task later execs Android init, which starts lhd, so
+ * G9 also requires lhd's parent to be it. An arbitrary namespace pid 1 is
+ * never authorised.
+ */
+static struct pid *s2_setup_pid;
+
+static bool s2_caller_is_global_init(void)
 {
-	if (task_pid_nr(current) == 1)
-		return true;
-	pr_err("[SSP] " S2_TAG "%s: write by pid %d (%s) refused: only PID1 may write it\n",
-	       what, task_pid_nr(current), current->comm);
-	return false;
+	return task_active_pid_ns(current) == &init_pid_ns && task_pid_nr(current) == 1;
+}
+
+static bool s2_writer_is_setup(const char *what)
+{
+	bool ok;
+
+	mutex_lock(&s2_trust_lock);
+	ok = s2_setup_pid && task_tgid(current) == s2_setup_pid;
+	mutex_unlock(&s2_trust_lock);
+	if (!ok)
+		pr_err("[SSP] " S2_TAG "%s: write by pid %d (%s) refused: not the setup task authorised by global pid 1\n",
+		       what, task_pid_nr(current), current->comm);
+	return ok;
+}
+
+static ssize_t setup_task_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct task_struct *t;
+	struct pid *pid;
+	unsigned int nr;
+	bool leader = false;
+	u64 start = 0;
+	int ret = -EPERM;
+
+	if (!s2_caller_is_global_init()) {
+		pr_err("[SSP] " S2_TAG "setup_task: write by pid %d (%s) refused: only global pid 1\n",
+		       task_pid_nr(current), current->comm);
+		return -EPERM;
+	}
+	if (kstrtouint(buf, 10, &nr) || nr <= 1)
+		return -EINVAL;
+	pid = find_get_pid(nr);		/* the caller is in the initial pid namespace */
+	if (!pid)
+		return -ESRCH;
+	rcu_read_lock();
+	t = pid_task(pid, PIDTYPE_PID);
+	if (t && thread_group_leader(t)) {
+		leader = true;
+		start = t->start_boottime;
+	}
+	rcu_read_unlock();
+	if (!leader) {
+		put_pid(pid);
+		return -ESRCH;
+	}
+	mutex_lock(&s2_trust_lock);
+	if (!s2_setup_pid) {
+		s2_setup_pid = pid;
+		pid = NULL;
+		ret = 0;
+	}
+	mutex_unlock(&s2_trust_lock);
+	put_pid(pid);
+	if (ret)
+		pr_err("[SSP] " S2_TAG "setup_task already set (write-once): refused\n");
+	else
+		pr_info("[SSP] " S2_TAG "setup task authorised by global pid 1: global pid %u (start %llu ns)\n",
+			nr, start);
+	return ret ? ret : count;
+}
+
+/* "1" only for the authorised setup task itself (it waits for this) */
+static ssize_t setup_task_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	bool me;
+
+	mutex_lock(&s2_trust_lock);
+	me = s2_setup_pid && task_tgid(current) == s2_setup_pid;
+	mutex_unlock(&s2_trust_lock);
+	return sysfs_emit(buf, "%d\n", me);
+}
+static DEVICE_ATTR_RW(setup_task);
+
+/* any thread of p traced? (Sol R2 #4) */
+static bool s2_group_traced(struct task_struct *p)
+{
+	struct task_struct *t;
+	bool traced = false;
+
+	rcu_read_lock();
+	for_each_thread(p, t) {
+		if (t->ptrace) {
+			traced = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return traced;
+}
+
+/* caller holds s2_trust_lock */
+static bool s2_parent_is_setup(void)
+{
+	struct task_struct *parent;
+	bool ok;
+
+	rcu_read_lock();
+	parent = rcu_dereference(current->real_parent);
+	ok = s2_setup_pid && parent && task_tgid(parent) == s2_setup_pid;
+	rcu_read_unlock();
+	return ok;
 }
 
 int crownlte_shub_s2_trusted_open(const char *node)
@@ -286,7 +401,7 @@ int crownlte_shub_s2_trusted_open(const char *node)
 	mutex_lock(&s2_trust_lock);
 	inode = exe ? file_inode(exe) : NULL;
 	if (!s2_trust_set)
-		why = "no trusted lhd identity from PID1";
+		why = "no trusted lhd identity from the setup task";
 	else if (uid != S2_AID_GPS)
 		why = "euid is not gps";
 	else if (!inode)
@@ -295,8 +410,20 @@ int crownlte_shub_s2_trusted_open(const char *node)
 		why = "executable is not the pinned lhd";
 	else if (!sb_rdonly(inode->i_sb))
 		why = "executable is not on a read-only mount";
+	else if (!s2_parent_is_setup())
+		why = "not started by the trusted setup task (Android init)";
 	else if (s2_owner && s2_owner != tgid)
 		why = "another process holds the hub nodes";
+	if (!why) {
+		/*
+		 * Sol R2 #4: no same-uid ptrace attach from now on (a non-dumpable
+		 * target needs CAP_SYS_PTRACE), then refuse if already traced.
+		 */
+		if (current->mm)
+			set_dumpable(current->mm, SUID_DUMP_DISABLE);
+		if (s2_group_traced(current))
+			why = "traced";
+	}
 	if (!why) {
 		if (!s2_owner)
 			s2_owner = get_pid(tgid);
@@ -309,12 +436,31 @@ int crownlte_shub_s2_trusted_open(const char *node)
 				   node, task_tgid_nr(current), current->comm, uid,
 				   exe ? ", " : "", exe, why);
 	else
-		pr_info("[SSP] " S2_TAG "%s open by pinned lhd pid %d (%pD4): ok\n",
+		pr_info("[SSP] " S2_TAG "%s open by pinned lhd pid %d (%pD4; child of the setup task, untraced, now non-dumpable): ok\n",
 			node, task_tgid_nr(current), exe);
 	if (exe)
 		fput(exe);
 	return why ? -EPERM : 0;
 }
+
+int crownlte_shub_s2_trusted_io(const char *node)
+{
+	const char *why = NULL;
+
+	mutex_lock(&s2_trust_lock);
+	if (!s2_owner || task_tgid(current) != s2_owner)
+		why = "caller is not the lhd that opened the hub nodes";
+	mutex_unlock(&s2_trust_lock);
+	if (!why && s2_group_traced(current))
+		why = "traced";
+	if (why) {
+		pr_err_ratelimited("[SSP] " S2_TAG "%s I/O by pid %d (%s) refused: %s\n",
+				   node, task_tgid_nr(current), current->comm, why);
+		return -EPERM;
+	}
+	return 0;
+}
+
 
 void crownlte_shub_s2_trusted_close(void)
 {
@@ -337,7 +483,7 @@ static ssize_t trusted_lhd_store(struct device *dev, struct device_attribute *at
 	unsigned long ino;
 	int ret = -EPERM;
 
-	if (!s2_writer_is_pid1("trusted_lhd"))
+	if (!s2_writer_is_setup("trusted_lhd"))
 		return -EPERM;
 	if (sscanf(buf, "%u:%u %lu", &maj, &min, &ino) != 3 || !ino)
 		return -EINVAL;
@@ -447,7 +593,7 @@ static ssize_t s2_cal_store(enum shub_cal_slot slot, const char *buf,
 	u8 *copy;
 
 	/* Sol R1: only the ROM-RAM PID1 imports calibration */
-	if (!s2_writer_is_pid1(c->name))
+	if (!s2_writer_is_setup(c->name))
 		return -EPERM;
 	if (count > c->max) {
 		pr_err("[SSP] " S2_TAG "efs_cal/%s import refused: size out of range (%zu bytes)\n",
@@ -501,7 +647,7 @@ S2_CAL_ATTR(SHUB_CAL_MAG_HWOFFSET, hw_offset);
 static ssize_t seal_store(struct device *dev, struct device_attribute *attr,
 			  const char *buf, size_t count)
 {
-	if (!s2_writer_is_pid1("efs_cal/seal"))
+	if (!s2_writer_is_setup("efs_cal/seal"))
 		return -EPERM;
 	crownlte_shub_s2_cal_seal("writer");
 	return count;
@@ -546,6 +692,8 @@ int crownlte_shub_s2_cal_init(struct device *dev)
 
 	if (!ret)
 		ret = device_create_file(dev, &dev_attr_trusted_lhd);
+	if (!ret)
+		ret = device_create_file(dev, &dev_attr_setup_task);
 
 	if (ret)
 		dev_err(dev, S2_TAG "efs_cal sysfs failed %d: uncalibrated\n", ret);

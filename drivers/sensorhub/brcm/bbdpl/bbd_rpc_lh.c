@@ -22,6 +22,9 @@
 #include <linux/types.h>
 #include <linux/bug.h>
 #include <linux/printk.h>
+#include <linux/circ_buf.h>
+#include <linux/minmax.h>
+#include <linux/slab.h>
 #include "bbd.h"
 // bbd_sensor_write(), bcm_on_packet_received(): bbd.h
 #else
@@ -742,14 +745,27 @@ void bbd_tl_filter_reset(struct bbd_tl_filter *f)
 	f->frames_ok = f->refused = f->autobaud = 0;
 }
 
+/*
+ * Bytes the filter holds that it may still emit: the frame so far, plus a
+ * retained opening ESC (TLF_OUT_ESC), which becomes two output bytes with
+ * the SOP that follows (Sol R2 #3). Output of one call <= n + pending.
+ */
 size_t bbd_tl_filter_pending(struct bbd_tl_filter *f)
 {
-	return f->rawlen;
+	return f->rawlen + (f->state == TLF_OUT_ESC ? 1 : 0);
 }
 
 size_t bbd_tl_filter_max_pending(void)
 {
-	return TLF_RAW_MAX;
+	return TLF_RAW_MAX + 1;
+}
+
+/* user bytes the writer may feed for ring_space free TX-ring bytes */
+size_t bbd_tl_filter_room(struct bbd_tl_filter *f, size_t ring_space)
+{
+	size_t p = bbd_tl_filter_pending(f);
+
+	return ring_space > p ? ring_space - p : 0;
 }
 
 static int tlf_refuse(struct bbd_tl_filter *f, const char *why, unsigned int a)
@@ -875,7 +891,7 @@ static void tlf_start(struct bbd_tl_filter *f)
  * before the call). Returns the number of refused items.
  */
 int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
-		     unsigned char *out, size_t *outlen)
+		     unsigned char *out, size_t outcap, size_t *outlen)
 {
 	int refused = 0;
 	size_t i, o = 0;
@@ -888,6 +904,10 @@ int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
 			if (b == ESCAPE_CHARACTER) {
 				f->state = TLF_OUT_ESC;
 			} else if (b == TLF_AUTOBAUD) {
+				if (o >= outcap) {
+					refused += tlf_refuse(f, "no TX ring space for autobaud", b);
+					break;
+				}
 				out[o++] = b;
 				f->autobaud++;
 			} else {
@@ -920,6 +940,9 @@ int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
 			if (b == EOP_CHARACTER) {
 				if (tlf_check_frame(f)) {
 					refused++;
+				} else if (o + f->rawlen > outcap) {
+					/* cannot happen when the caller honours bbd_tl_filter_room() */
+					refused += tlf_refuse(f, "no TX ring space for a frame", f->rawlen);
 				} else {
 					memcpy(out + o, f->raw, f->rawlen);
 					o += f->rawlen;
@@ -945,6 +968,36 @@ int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
 		}
 	}
 	*outlen = o;
+	return refused;
+}
+
+/*
+ * Sol R2 #3: feed n bytes and append the accepted output to the TX ring in at
+ * most two bounded copies (no loop that can stall). n must be <=
+ * bbd_tl_filter_room(f, CIRC_SPACE(...)), else -ENOSPC and nothing changes;
+ * then the output always fits the ring. Returns refused items, *queued =
+ * bytes added to the ring.
+ */
+int bbd_tl_filter_tx_ring(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
+			  struct circ_buf *circ, size_t ringsize,
+			  unsigned char *scratch, size_t scratchcap, size_t *queued)
+{
+	size_t space = CIRC_SPACE(circ->head, circ->tail, ringsize);
+	size_t cap = min(space, scratchcap), out = 0, first;
+	int refused;
+
+	*queued = 0;
+	if (n > bbd_tl_filter_room(f, space) || n + bbd_tl_filter_pending(f) > scratchcap)
+		return -ENOSPC;
+	refused = bbd_tl_filter_tx(f, in, n, scratch, cap, &out);
+	first = min(out, (size_t)CIRC_SPACE_TO_END(circ->head, circ->tail, ringsize));
+	memcpy(circ->buf + circ->head, scratch, first);
+	circ->head = (circ->head + first) & (ringsize - 1);
+	if (out > first) {
+		memcpy(circ->buf + circ->head, scratch + first, out - first);
+		circ->head = (circ->head + out - first) & (ringsize - 1);
+	}
+	*queued = out;
 	return refused;
 }
 #endif /* __KERNEL__ */

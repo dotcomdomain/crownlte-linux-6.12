@@ -176,7 +176,12 @@ void bbd_tl_filter_reset(struct bbd_tl_filter *f);
 size_t bbd_tl_filter_pending(struct bbd_tl_filter *f);
 size_t bbd_tl_filter_max_pending(void);
 int bbd_tl_filter_tx(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
-		     unsigned char *out, size_t *outlen);
+		     unsigned char *out, size_t outcap, size_t *outlen);
+struct circ_buf;
+size_t bbd_tl_filter_room(struct bbd_tl_filter *f, size_t ring_space);
+int bbd_tl_filter_tx_ring(struct bbd_tl_filter *f, const unsigned char *in, size_t n,
+			  struct circ_buf *circ, size_t ringsize,
+			  unsigned char *scratch, size_t scratchcap, size_t *queued);
 int bbd_dlw_account(const unsigned char *payload, size_t n, const char **why);
 void bbd_dlw_close(const char *why);
 bool bbd_sensor_req_match(const unsigned char *payload, size_t n);
