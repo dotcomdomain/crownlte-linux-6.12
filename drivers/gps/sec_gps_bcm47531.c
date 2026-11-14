@@ -17,6 +17,10 @@
  *  - in-kernel users (the S1 sensor hub self-test) drive the pin only after
  *    crownlte_gps_pwr_en_claim(), which is refused while userspace may
  *    write. Kernel and userspace never drive it both.
+ *  - samsung,gps-pwr-en-claimant-gated (sensor hub S2): the file is
+ *    writable, but every write goes through the in-kernel claimant (the S2
+ *    hub driver): refused unless a claimant holds the pin, and a 1 only
+ *    while the claimant allows it (LDO37 on). Each write is logged.
  * release() always leaves the pin at 0 (standby), as found at probe.
  */
 
@@ -35,6 +39,8 @@
 static DEFINE_MUTEX(gps_pwr_lock);
 static struct gpio_desc *gps_pwr_en;	/* set once probe succeeded */
 static bool gps_pwr_user_write;		/* DT samsung,gps-pwr-en-user-write */
+static bool gps_pwr_gated;		/* DT samsung,gps-pwr-en-claimant-gated */
+static bool gps_pwr_user_high_ok;	/* claimant allows a userspace 1 */
 static const char *gps_pwr_owner;	/* in-kernel claimant, or NULL */
 
 static ssize_t value_show(struct device *dev, struct device_attribute *attr,
@@ -57,6 +63,22 @@ static ssize_t value_store(struct device *dev, struct device_attribute *attr,
 	if (ret)
 		return ret;
 	mutex_lock(&gps_pwr_lock);
+	if (gps_pwr_en && gps_pwr_gated) {
+		const char *owner = gps_pwr_owner;
+
+		if (!owner || (on && !gps_pwr_user_high_ok))
+			ret = -EPERM;
+		else
+			gpiod_set_value_cansleep(gps_pwr_en, on);
+		mutex_unlock(&gps_pwr_lock);
+		if (ret)
+			dev_err(dev, "GPS_PWR_EN := %d (userspace) refused: %s\n", on,
+				owner ? "claimant does not allow 1 (LDO37 off)" : "no claimant");
+		else
+			dev_info(dev, "GPS_PWR_EN := %d (userspace, via claimant %s)\n",
+				 on, owner);
+		return ret ? ret : count;
+	}
 	if (!gps_pwr_en || !gps_pwr_user_write || gps_pwr_owner)
 		ret = -EPERM;
 	else
@@ -133,16 +155,33 @@ void crownlte_gps_pwr_en_release(const char *who)
 	if (gps_pwr_en && gps_pwr_owner == who) {
 		gpiod_set_value_cansleep(gps_pwr_en, 0);
 		gps_pwr_owner = NULL;
+		gps_pwr_user_high_ok = false;
 	}
 	mutex_unlock(&gps_pwr_lock);
 }
 EXPORT_SYMBOL_GPL(crownlte_gps_pwr_en_release);
+
+int crownlte_gps_pwr_en_user_gate(const char *who, bool allow_high)
+{
+	int ret = 0;
+
+	mutex_lock(&gps_pwr_lock);
+	if (!gps_pwr_en || !gps_pwr_gated || gps_pwr_owner != who)
+		ret = -EPERM;
+	else
+		gps_pwr_user_high_ok = allow_high;
+	mutex_unlock(&gps_pwr_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(crownlte_gps_pwr_en_user_gate);
 
 static int gps_bcm47531_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	bool user_write = of_property_read_bool(dev->of_node,
 						"samsung,gps-pwr-en-user-write");
+	bool gated = of_property_read_bool(dev->of_node,
+					   "samsung,gps-pwr-en-claimant-gated");
 	struct gpio_desc *gpio;
 	struct device *sec;
 
@@ -152,13 +191,18 @@ static int gps_bcm47531_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(gpio), "GPS_PWR_EN gpio\n");
 	gpiod_set_consumer_name(gpio, "GPS_PWR_EN");
 
+	if (user_write && gated)
+		return dev_err_probe(dev, -EINVAL,
+				     "user-write and claimant-gated are exclusive\n");
+
 	mutex_lock(&gps_pwr_lock);
 	gps_pwr_user_write = user_write;
+	gps_pwr_gated = gated;
 	mutex_unlock(&gps_pwr_lock);
 
 	sec = crownlte_sec_device_create(NULL, NULL,
-					 user_write ? gps_pwr_rw_groups :
-						      gps_pwr_ro_groups,
+					 user_write || gated ? gps_pwr_rw_groups :
+							       gps_pwr_ro_groups,
 					 "gps");
 	if (IS_ERR(sec))
 		return dev_err_probe(dev, PTR_ERR(sec), "sec device \"gps\"\n");
@@ -170,7 +214,8 @@ static int gps_bcm47531_probe(struct platform_device *pdev)
 
 	dev_info(dev, "GPS_PWR_EN driven 0 (standby); /sys/class/sec/gps/GPS_PWR_EN/value %s\n",
 		 user_write ? "read-write (userspace owns it)" :
-			      "read-only (kernel claim only)");
+		 gated ? "writable through the in-kernel claimant only" :
+			 "read-only (kernel claim only)");
 	return 0;
 }
 
