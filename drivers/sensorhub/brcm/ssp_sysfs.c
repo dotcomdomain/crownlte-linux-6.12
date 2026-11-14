@@ -744,33 +744,40 @@ static DEVICE_ATTR(register_rw, 0664,
 	register_rw_show, register_rw_store);
 
 #endif //CONFIG_SSP_REGISTER_RW
-char resetString[1024] = {0, };
+/*
+ * crownlte S2 (Sol R1 #1): bounded readers of resetInfo (always terminated,
+ * see callback_bbd_on_control()). resetString keeps the part before ';'
+ * for one reset_info read after bcm_minidump cleared resetInfo, as 4.9.
+ */
+static char resetString[1024];
+
+static size_t ssp_reset_info_head(const char *s, size_t cap)
+{
+	size_t n = strnlen(s, cap);
+	const char *semi = memchr(s, ';', n);
+
+	return semi ? (size_t)(semi - s) : n;
+}
+
 static ssize_t bcm_minidump_show(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
 	struct ssp_data *data  = dev_get_drvdata(dev);
-	int ret = 0;
-	int totalLen = 0, index = 0;
-        const char token = ';';
+	const char *gps = data->IsGpsWorking ? "GPS ON " : "GPS OFF ";
+	size_t n, head;
+	ssize_t ret;
 
-	totalLen = (int)strlen(data->resetInfo)
-		+ (data->IsGpsWorking ? (int)strlen("GPS ON ") : (int)strlen("GPS OFF "));
-
-	if ((int)strlen(data->resetInfo)) {
-                memset(resetString, 0, ARRAY_SIZE(resetString));
-                for(index = 0; index < (int)strlen(data->resetInfo); index++) {
-                        if(data->resetInfo[index] == token)
-                            break;
-                        resetString[index] = data->resetInfo[index];
-                }
-                ret = snprintf(buf, totalLen + 1, "%s%s",
-                        (data->IsGpsWorking ? "GPS ON " : "GPS OFF "), data->resetInfo);
-
-        } else
-		ret =  snprintf(buf, totalLen + 1, "%s", (data->IsGpsWorking ? "GPS ON " : "GPS OFF "));
-
-	memset(data->resetInfo, 0, ARRAY_SIZE(data->resetInfo));
-
+	mutex_lock(&ssp_reset_info_lock);
+	n = strnlen(data->resetInfo, sizeof(data->resetInfo));
+	head = min(ssp_reset_info_head(data->resetInfo, sizeof(data->resetInfo)),
+		   sizeof(resetString) - 1);
+	if (n) {
+		memcpy(resetString, data->resetInfo, head);
+		resetString[head] = 0;
+	}
+	ret = scnprintf(buf, PAGE_SIZE, "%s%.*s", gps, (int)n, data->resetInfo);
+	memset(data->resetInfo, 0, sizeof(data->resetInfo));
+	mutex_unlock(&ssp_reset_info_lock);
 	return ret;
 }
 
@@ -778,30 +785,19 @@ static ssize_t reset_info_show(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
 	struct ssp_data *data  = dev_get_drvdata(dev);
-	int ret = 0;
-	int totalLen = 0, index = 0;
-        const char token = ';';
-        
-	totalLen = (int)strlen(data->resetInfo)
-		+ (data->IsGpsWorking ? (int)strlen("GPS ON ") : (int)strlen("GPS OFF "));
+	const char *gps = data->IsGpsWorking ? "GPS ON " : "GPS OFF ";
+	size_t head;
+	ssize_t ret;
 
-	if ((int)strlen(data->resetInfo)) {
-                for(index = 0; index < (int)strlen(data->resetInfo); index++) {
-                        if(data->resetInfo[index] == token)
-                            break;
-                        resetString[index] = data->resetInfo[index];
-                }
-        } else
-		ret =  snprintf(buf, totalLen + 1, "%s", (data->IsGpsWorking ? "GPS ON " : "GPS OFF "));
-
-        if((int)strlen(resetString)) {
-                totalLen = (int)strlen(resetString)
-		    + (data->IsGpsWorking ? (int)strlen("GPS ON ") : (int)strlen("GPS OFF "));
-        	ret = snprintf(buf, totalLen + 1, "%s%s",
-			(data->IsGpsWorking ? "GPS ON " : "GPS OFF "), resetString);
-        }
-        
-        memset(resetString, 0, ARRAY_SIZE(resetString));
+	mutex_lock(&ssp_reset_info_lock);
+	head = ssp_reset_info_head(data->resetInfo, sizeof(data->resetInfo));
+	if (head)
+		ret = scnprintf(buf, PAGE_SIZE, "%s%.*s", gps, (int)head, data->resetInfo);
+	else
+		ret = scnprintf(buf, PAGE_SIZE, "%s%.*s", gps,
+				(int)strnlen(resetString, sizeof(resetString)), resetString);
+	memset(resetString, 0, sizeof(resetString));
+	mutex_unlock(&ssp_reset_info_lock);
 	return ret;
 }
 

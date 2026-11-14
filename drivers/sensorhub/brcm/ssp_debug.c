@@ -417,8 +417,15 @@ static void debug_work_func(struct work_struct *work)
 		data->resetCntGPSisOn, data->uComFailCnt, data->uTimeOutCnt, data->uNoRespSensorCnt, data->errorCount,
 		data->IsGpsWorking ? "true" : "false");
     
-        if(!strstr("", data->resetInfoDebug))
-            pr_info("[SSP]: %s(%lld, %lld)\n", data->resetInfoDebug, data->resetInfoDebugTime, get_current_timestamp());
+	/* crownlte S2 (Sol R1 #1): bounded, printed once per LHD:STOP */
+	mutex_lock(&ssp_reset_info_lock);
+	if (data->resetInfoDebug[0]) {
+		pr_info("[SSP]: %.*s(%lld, %lld)\n",
+			(int)strnlen(data->resetInfoDebug, sizeof(data->resetInfoDebug)),
+			data->resetInfoDebug, data->resetInfoDebugTime, get_current_timestamp());
+		data->resetInfoDebug[0] = 0;
+	}
+	mutex_unlock(&ssp_reset_info_lock);
 
 	for (uSensorCnt = 0; uSensorCnt < SENSOR_MAX; uSensorCnt++) {
 		if ((atomic64_read(&data->aSensorEnable) & (1ULL << uSensorCnt))

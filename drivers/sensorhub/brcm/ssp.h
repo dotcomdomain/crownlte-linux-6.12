@@ -56,6 +56,9 @@
 
 #include "ssp_dump.h"
 
+/* crownlte S2 (Sol R1 #1): resetInfo/resetInfoDebug, always NUL-terminated */
+extern struct mutex ssp_reset_info_lock;
+
 struct remove_af_noise;
 int remove_af_noise_register(struct remove_af_noise *af_cam);
 void remove_af_noise_unregister(struct remove_af_noise *af_cam);

@@ -291,17 +291,26 @@ int callback_bbd_on_mcu_ready(void *ssh_data, bool ready)
  *
  * @return:	0 = success, -1 = failure
  */
-static void makeResetInfoString(char *src, char *dst)
+DEFINE_MUTEX(ssp_reset_info_lock);
+
+/*
+ * crownlte S2 (Sol R1 #1): bounded. Copies src (at most srclen bytes, up to
+ * the first ';', without '"', '<' and '>') into dst and always terminates it.
+ */
+static void makeResetInfoString(const char *src, size_t srclen, char *dst, size_t dstsize)
 {
-        int i, idx = 0, dstLen = (int)strlen(dst), totalLen = (int)strlen(src);
-        
-        for(i = 0; i < totalLen && idx < dstLen; i++) {
-            if(src[i] == '"' || src[i] == '<' || src[i] == '>')
-                continue;
-            if(src[i] == ';')
-                break;
-            dst[idx++] = src[i];
-        }
+	size_t i, idx = 0;
+
+	if (!dstsize)
+		return;
+	for (i = 0; i < srclen && src[i] && idx < dstsize - 1; i++) {
+		if (src[i] == '"' || src[i] == '<' || src[i] == '>')
+			continue;
+		if (src[i] == ';')
+			break;
+		dst[idx++] = src[i];
+	}
+	dst[idx] = 0;
 }
 int callback_bbd_on_control(void *ssh_data, const char *str_ctrl)
 {
@@ -315,20 +324,30 @@ int callback_bbd_on_control(void *ssh_data, const char *str_ctrl)
 		data->mcuCrashedCnt++;
 	} else if (strstr(str_ctrl, BBD_CTRL_GPS_OFF) || strstr(str_ctrl, BBD_CTRL_GPS_ON)) {
 		data->IsGpsWorking = (strstr(str_ctrl, "CORE_OFF") ? 0 : 1);
-	} else if (strstr(str_ctrl, BBD_CTRL_LHD_STOP)) {
-		int prefixLen = (int)strlen(BBD_CTRL_LHD_STOP) + 1; //puls one is for blank ex) "LHD:STOP "
-		int totalLen = (int)strlen(str_ctrl);
-		int copyLen = totalLen - prefixLen <= sizeof(data->resetInfo) ? totalLen - prefixLen : sizeof(data->resetInfo);
+	} else if (!strncmp(str_ctrl, BBD_CTRL_LHD_STOP, strlen(BBD_CTRL_LHD_STOP))) {
+		/*
+		 * crownlte S2 (Sol R1 #1): "LHD:STOP[ <info>]" at the start only;
+		 * the info is truncated to resetInfo minus its terminator.
+		 */
+		const char *info = str_ctrl + strlen(BBD_CTRL_LHD_STOP);
+		size_t n, full;
 
-		memcpy(data->resetInfo, str_ctrl + prefixLen, copyLen);
-		
-			if(totalLen != prefixLen) {
-					
-					/* this value is used on debug work func */
-					memset(data->resetInfoDebug, 0, sizeof(data->resetInfoDebug));
-					makeResetInfoString(data->resetInfo, data->resetInfoDebug);
-					data->resetInfoDebugTime = get_current_timestamp();
-			}
+		if (*info == ' ')
+			info++;
+		full = strnlen(info, sizeof(data->resetInfo));
+		n = min(full, sizeof(data->resetInfo) - 1);
+		mutex_lock(&ssp_reset_info_lock);
+		memset(data->resetInfo, 0, sizeof(data->resetInfo));
+		memcpy(data->resetInfo, info, n);
+		if (n) {
+			/* this value is used on debug work func */
+			makeResetInfoString(data->resetInfo, n, data->resetInfoDebug,
+					    sizeof(data->resetInfoDebug));
+			data->resetInfoDebugTime = get_current_timestamp();
+		}
+		mutex_unlock(&ssp_reset_info_lock);
+		if (full > n)
+			pr_warn("[SSPBBD] LHD:STOP info truncated to %zu bytes\n", n);
 	}
 	dprint("Received string command from LHD(=%s)\n", str_ctrl);
 
