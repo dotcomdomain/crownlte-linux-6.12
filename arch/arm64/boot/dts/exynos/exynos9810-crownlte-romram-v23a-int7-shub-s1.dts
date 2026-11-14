@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 7 + BCM47752 sensor hub stage S1 (branch
+ * crownlte-sensors-s1). Build-only trial DTB.
+ *
+ * Integration 7 (display, GPU, touch, Wi-Fi, BT, perf; see
+ * Documentation/crownlte/integration-7.md) with:
+ *  - the sensor hub S1 nodes (exynos9810-crownlte-romram-shub-s1.dtsi):
+ *    spi20 on the CHUB USI00, the hub node with the one-shot kernel
+ *    self-test at 112 s, GPS_PWR_EN, and the S2MPS18
+ *    samsung,shub-rail-update policy (LDO37 exact-rail requests only);
+ *  - C2 NOT armed: no samsung,c2-boot-cpus, no trial token, no arm delay.
+ *    The quarantine page 0xff607000 stays reserved (memory-region kept),
+ *    so the record is read and kept, but no session is ever opened: a
+ *    failed sensor trial cannot leave the record unclean.
+ * See Documentation/crownlte/sensors-s1.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory); kbuild does not build the flattened ROM-in-RAM DTBs.
+ */
+#include "exynos9810-crownlte-romram-v23a-int7.dts"
+#include "exynos9810-crownlte-romram-shub-s1.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 7 + sensor hub S1 (C2 off)";
+};
+
+&{/soc@0/cpuidle@14070000} {
+	/delete-property/ samsung,c2-boot-cpus;
+	/delete-property/ samsung,c2-arm-delay-ms;
+	/delete-property/ samsung,c2-quarantine-trial-token;
+};
