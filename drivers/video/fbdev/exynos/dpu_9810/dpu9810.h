@@ -274,6 +274,15 @@ struct dpu_dev {
 	/* DSIM0 command path (dsim_cmd.c), only inside a command window */
 	void __iomem *dsim;
 	bool cmd_window;			/* hw_lock held, trigger masked, no frame */
+	/* crownlte sleep-1 (decon_drv.c dpu_pm_suspend/resume) */
+	bool deep_optin;			/* DT samsung,stop-on-deep-suspend */
+	bool deep_locked;			/* hw_lock held from suspend to resume */
+	bool deep_stopped;			/* stopped (or DPU off) for this deep sleep */
+	bool deep_was_running;
+	bool deep_fault;			/* a stop/restart failed (latched) */
+	u32 deep_trig, deep_gc;
+	u32 deep_snap[6];
+	u32 deep_dsim[4];
 	u32 dsim_ntx, dsim_nrx, dsim_nerr, dsim_nnote;
 	u32 dsim_max_tx_us, dsim_max_rx_us;
 	/* IRQ-latency sentinel: longest TE interrupt interval in a window */
