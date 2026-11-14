@@ -61,6 +61,7 @@
 #include <soc/samsung/acpm_mfd.h>
 #include <soc/samsung/crownlte-wdt.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
+#include <soc/samsung/exynos9810-audio-a3.h>
 #include <soc/samsung/exynos9810-diagnostic-restart.h>
 
 #define A3 "audio selftest A3: "
@@ -94,30 +95,49 @@ static int a3_dcvdd_update(u8 value)
  */
 static const char a3_fail_why[] = "audio A3: codec DCVDD (LDO34) off not confirmed";
 static atomic_t a3_failing = ATOMIC_INIT(0);
+static const char *a3_end_why = a3_fail_why;	/* set before the work is queued */
 
 static void a3_fail_work_fn(struct work_struct *w)
 {
-	int ret = exynos9810_diagnostic_emergency_restart(a3_fail_why);
+	int ret = exynos9810_diagnostic_emergency_restart(READ_ONCE(a3_end_why));
 
 	pr_emerg(A3 "diagnostic emergency restart refused (%d): orderly reboot\n", ret);
 	orderly_reboot();
 }
 static DECLARE_WORK(a3_fail_work, a3_fail_work_fn);
 
-static void a3_fail_trial(void)
+/* the end of the boot, once; the caller has logged why */
+static void a3_end(const char *why)
 {
 	int ret;
 
 	if (atomic_xchg(&a3_failing, 1))
 		return;
-	pr_emerg(A3 "%s: further LDO34 on refused by the transport; ending this boot via the watchdog\n",
-		 a3_fail_why);
-	ret = s3c2410wdt_crownlte_stop_petting(a3_fail_why);
+	WRITE_ONCE(a3_end_why, why);
+	ret = s3c2410wdt_crownlte_stop_petting(why);
 	if (ret >= 0)
 		return;
 	pr_emerg(A3 "CL0 watchdog final stop not possible (%d): diagnostic emergency restart\n",
 		 ret);
 	queue_work(system_unbound_wq, &a3_fail_work);
+}
+
+static void a3_fail_trial(void)
+{
+	if (atomic_read(&a3_failing))
+		return;
+	pr_emerg(A3 "%s: further LDO34 on refused by the transport; ending this boot via the watchdog\n",
+		 a3_fail_why);
+	a3_end(a3_fail_why);
+}
+
+/* audio A4a: a tone whose silence cannot be confirmed ends the boot */
+void exynos9810_audio_a3_end_trial(const char *why)
+{
+	if (atomic_read(&a3_failing))
+		return;
+	pr_emerg(A3 "%s: ending this boot via the watchdog\n", why);
+	a3_end(why);
 }
 
 /* After a failed request: the transport has tried to establish off. */
@@ -158,6 +178,17 @@ static int a3_dcvdd_is_enabled(struct regulator_dev *rdev)
 	if (ret)
 		return ret;
 	return !!(v & ACPM_MFD_CODEC_RAIL_MASK);
+}
+
+/*
+ * audio A4a emergency cut: no later "on" (the transport refuses with
+ * -ESHUTDOWN), then the transport's bounded, verified off, as the DCVDD
+ * shutdown does. madera is not told; the caller ends the boot.
+ */
+int exynos9810_audio_a3_codec_force_off(void)
+{
+	exynos_acpm_mfd_codec_rail_close();
+	return a3_dcvdd_update(ACPM_MFD_CODEC_RAIL_OFF);
 }
 
 static const struct regulator_ops a3_dcvdd_ops = {
@@ -281,14 +312,11 @@ static struct platform_driver a3_dcvdd_driver = {
 
 /* ---- the A3 self-test ---------------------------------------------------- */
 
-struct a3_reg {
-	unsigned int reg;
-	unsigned int must_be_zero;	/* enable bits that must read 0 */
-	const char *name;
-};
-
-/* Read-only after the resume; every enable bit of a path that can make sound. */
-static const struct a3_reg a3_off_regs[] = {
+/*
+ * Read-only after the resume; every enable bit of a path that can make sound.
+ * Also the before/after check of every audio A4a tone.
+ */
+const struct exynos9810_audio_a3_reg exynos9810_audio_a3_off_regs[] = {
 	{ MADERA_TONE_GENERATOR_1,  MADERA_TONE1_ENA | MADERA_TONE2_ENA, "TONE_GEN_1" },
 	{ MADERA_SYSTEM_CLOCK_1,    MADERA_SYSCLK_ENA, "SYSCLK_1" },
 	{ MADERA_ASYNC_CLOCK_1,     MADERA_ASYNC_CLK_ENA, "ASYNCCLK_1" },
@@ -306,6 +334,14 @@ static const struct a3_reg a3_off_regs[] = {
 	{ MADERA_AIF1_TX_ENABLES,   0xffff, "AIF1_TX_EN" },
 	{ MADERA_AIF1_RX_ENABLES,   0xffff, "AIF1_RX_EN" },
 };
+const unsigned int exynos9810_audio_a3_nr_off_regs = ARRAY_SIZE(exynos9810_audio_a3_off_regs);
+
+static bool a3_pass;	/* set once by a PASS, never cleared */
+
+bool exynos9810_audio_a3_passed(void)
+{
+	return smp_load_acquire(&a3_pass);
+}
 
 struct a3 {
 	struct device *dev;
@@ -430,8 +466,8 @@ static void a3_work_fn(struct work_struct *w)
 		goto put;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(a3_off_regs); i++) {
-		const struct a3_reg *r = &a3_off_regs[i];
+	for (i = 0; i < exynos9810_audio_a3_nr_off_regs; i++) {
+		const struct exynos9810_audio_a3_reg *r = &exynos9810_audio_a3_off_regs[i];
 
 		if (a3_read_hw(m, r->reg, &val)) {
 			fail = "spi-read";
@@ -485,6 +521,8 @@ out:
 	if (bad)
 		strlcat(res, offs, sizeof(res));
 	a3_set_result(a, res);
+	if (!fail)
+		smp_store_release(&a3_pass, true);	/* audio A4a may start */
 	if (fail)
 		pr_err(A3 "%s\n", res);
 	else
