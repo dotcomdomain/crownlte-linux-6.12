@@ -212,6 +212,21 @@ struct dpu_dev {
 	/* commit pipeline */
 	struct mutex lock;			/* ioctl serialisation */
 	struct mutex hw_lock;			/* register programming */
+	/*
+	 * sleep-2 (Sol R1-S3): a commit from its pending-update resolution to
+	 * the publication of d->active (and the release of the previous one)
+	 * vs. the screen off/on (dpu_power.c), which restores d->active.
+	 * Order: commit_lock, panel_lock, hw_lock.
+	 */
+	struct mutex commit_lock;
+	u32 nr_off_drops;			/* commits dropped with the screen off */
+	/*
+	 * sleep-2: lockless register readers (diagnostics, workers, the sleep
+	 * driver) vs. the screen off powering pd-dpu off: regs_off is set under
+	 * regs_lock before the domain goes off and cleared after it is back.
+	 */
+	spinlock_t regs_lock;
+	bool regs_off;
 	spinlock_t queue_lock;
 	struct list_head queue;
 	struct kthread_worker *worker;
@@ -274,6 +289,7 @@ struct dpu_dev {
 	/* DSIM0 command path (dsim_cmd.c), only inside a command window */
 	void __iomem *dsim;
 	bool cmd_window;			/* hw_lock held, trigger masked, no frame */
+	struct dpu_pwr *pwr;			/* sleep-2 display power (dpu_power.c) */
 	/* crownlte sleep-1 (decon_drv.c dpu_pm_suspend/resume) */
 	bool deep_optin;			/* DT samsung,stop-on-deep-suspend */
 	bool deep_locked;			/* hw_lock held from suspend to resume */
@@ -309,6 +325,19 @@ struct dpu_dev {
 	struct delayed_work pb_alpm_work;
 	u32 pb_alpm_at_ms;			/* 0 = off */
 	bool pb_alpm_active;			/* alpm packet shapes allowed */
+	/*
+	 * crownlte sleep-2 brightness control (DT samsung,brightness-control
+	 * on the panel node): backlight requests -> pb_set_work -> the 4.9
+	 * table-mode sequence for max(request, floor); pb_target is then the
+	 * level the screen on and the recovery restore.
+	 */
+	bool pb_ctl, pb_has_mtp, pb_req_set;
+	u32 pb_floor, pb_req;
+	u8 pb_mtp[34];				/* DT samsung,mtp-expect */
+	struct delayed_work pb_set_work;
+	unsigned long pb_set_last;		/* jiffies of the last send */
+	u32 pb_nset, pb_nset_fail, pb_nset_deferred, pb_nset_same, pb_nset_rate;
+	u32 pb_level;		/* level last sent (0 at the screen off); pb_target = boot level */
 	/* one 4.9 screen off / on panel cycle (panel_recovery.c), opt-in via DT */
 	struct delayed_work pr_work;
 	u32 pr_level, pr_at_ms;			/* level 0 = off */
@@ -364,7 +393,24 @@ int dpu_fmt_planes(u32 dpp_fmt, u32 f_w, u32 f_h, u64 need[2]);
 bool dpu_fmt_is_yuv(u32 dpp_fmt);
 
 /* decon_drv.c: DECON-side guard around panel commands */
+/* IDMA active (shadow) copy of the SFRs */
+#define IDMA_ACTIVE_OFS	0x800
+bool dpu_regs_begin(struct dpu_dev *d, unsigned long *flags);
+u32 dpu_hw_decon_rd(struct dpu_dev *d, u32 off);
+u32 dpu_hw_dpp_rd(struct dpu_dev *d, int dpp, u32 off);
+void dpu_regs_end(struct dpu_dev *d, unsigned long flags);
+void dpu_regs_gate(struct dpu_dev *d, bool off);
 int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig);
+
+/* crownlte sleep-2 display power (dpu_power.c), DT samsung,display-power-control */
+int dpu_power_init(struct dpu_dev *d);
+void dpu_power_stop(struct dpu_dev *d);
+int dpu_power_set(struct dpu_dev *d, bool on, const char *who);
+int dpu_power_suspend(struct dpu_dev *d);
+int dpu_power_resume(struct dpu_dev *d);
+int dpu_power_deep_capable(struct dpu_dev *d);
+bool dpu_power_off_now(struct dpu_dev *d);
+ssize_t dpu_power_show(struct dpu_dev *d, char *buf);
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig);
 void dpu_cmd_window_pause(struct dpu_dev *d, u32 trig);	/* frames run, hw_lock kept */
 int dpu_cmd_window_resume(struct dpu_dev *d);
@@ -385,6 +431,10 @@ void dpu_panel_status_work(struct work_struct *work);
 void dpu_panel_status_schedule(struct dpu_dev *d);
 void dpu_panel_alpm_work(struct work_struct *work);
 u32 dpu9810_panel_brightness(void);	/* also used by panel_ro.c */
+int dpu9810_panel_set_brightness(u32 req);	/* panel_ro.c, sleep-2 */
+void dpu_panel_set_work(struct work_struct *work);
+void dpu_panel_ctl_start(struct dpu_dev *d);
+void dpu_panel_ctl_stop(struct dpu_dev *d);
 
 /* panel_recovery.c: one 4.9 screen off / on cycle (levels 1 and 2) */
 int dpu_panel_recovery_init(struct dpu_dev *d);

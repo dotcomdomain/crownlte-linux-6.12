@@ -60,6 +60,8 @@
 #include <video/mipi_display.h>
 
 #include "panel_bright.h"
+#include "panel49/panel_brt49.h"
+#include <soc/samsung/exynos9810-display-model.h>
 
 #define PB_BRT_EXT_HBM		44700	/* BRT(447), crown_a3_s0_brt_tbl[86] */
 #define PB_HBM_GAMMA_OFS	2	/* S6E3HA8_HBM_GAMMA_OFS */
@@ -67,6 +69,8 @@
 #define PB_ELVSS_TEMP_1_OFS	23	/* S6E3HA8_ELVSS_TEMP_1_OFS */
 #define PB_IRC_VALUE_OFS	18	/* S6E3HA8_IRC_VALUE_OFS */
 #define PB_MAX_PKT		35
+#define PB_MTP_REG		0xC8	/* S6E3HA8_MTP_REG, 34 bytes at offset 0 */
+#define PB_SET_MIN_MS		20	/* sleep-2: at most one sequence per 20 ms */
 
 static u32 pb_reported;		/* brightness the panel was set to, 0 = untouched */
 
@@ -74,6 +78,22 @@ u32 dpu9810_panel_brightness(void)
 {
 	return READ_ONCE(pb_reported);
 }
+
+/*
+ * crownlte sleep-2: brightness control (Documentation/crownlte/sleep-2.md
+ * section 5): the 4.9 table-mode PANEL_SET_BL_SEQ for any level
+ * (panel49/panel_brt49.c), computed once from the panel's MTP; the
+ * calibration of the last successful pb_prepare(); the last sequence sent
+ * (read-back). All under d->panel_lock.
+ */
+static struct brt49_panel pb_b49;
+static int pb_b49_state;		/* 0 not yet, 1 ready, < 0 refused / failed */
+static struct pb_calib pb_cal;
+static bool pb_cal_ok;
+static struct brt49_seq pb_last;
+static bool pb_last_valid;
+static DEFINE_SPINLOCK(pb_ctl_lock);	/* pb_ctl_dev vs. backlight requests */
+static struct dpu_dev *pb_ctl_dev;
 
 struct pb_pkt {
 	u8 ofs;
@@ -146,6 +166,7 @@ static bool pb_read_allowed(u8 reg)
 	switch (reg) {
 	case MIPI_DCS_GET_POWER_MODE:	/* 0x0A */
 	case 0x04:			/* ID */
+	case PB_MTP_REG:		/* sleep-2: MTP, as 4.9 READ_MTP (read only) */
 	case 0xB1: case 0xB3: case 0xB4: case 0xB5: case 0xB8: case 0xCA: case 0xF4:
 	/* status, as 4.9's panel dump (see pb_status_read()) */
 	case MIPI_DCS_GET_SIGNAL_MODE:		/* 0x0E */
@@ -470,6 +491,38 @@ next:
  * precondition check of the panel recovery (panel_recovery.c), which
  * sends the set-bl sequence from @c later, inside its init table.
  */
+/*
+ * sleep-2: the 4.9 gamma maptbl from this panel's MTP, once. With DT
+ * samsung,mtp-expect (the MTP the 4.9 kernel printed for this phone, the
+ * input of the host-verified computation) a different MTP refuses it: the
+ * brightness then stays at the 4.9 fault-display 44700.
+ */
+static void pb_b49_setup(struct dpu_dev *d, const struct pb_calib *c)
+{
+	int ret;
+
+	if (pb_b49_state)
+		return;
+	/* what mtp_ctoi_v0() uses: byte 0 bit 0 (V255 sign), bytes 1..33 */
+	if (d->pb_has_mtp && ((c->mtp[0] ^ d->pb_mtp[0]) & 0x01 ||
+			      memcmp(c->mtp + 1, d->pb_mtp + 1, sizeof(c->mtp) - 1))) {
+		pr_err(DPU_PB_PFX "MTP (C8) %*ph differs from DT samsung,mtp-expect %*ph: no brightness control, %u only\n",
+		       (int)sizeof(c->mtp), c->mtp, (int)sizeof(d->pb_mtp), d->pb_mtp,
+		       PB_BRT_EXT_HBM);
+		pb_b49_state = -EINVAL;
+		return;
+	}
+	memcpy(pb_b49.mtp, c->mtp, sizeof(pb_b49.mtp));
+	memcpy(pb_b49.hbm, c->gamma, sizeof(pb_b49.hbm));
+	pb_b49.elvss_temp0 = c->et0;
+	pb_b49.elvss_temp1 = c->et1;
+	ret = brt49_init(&pb_b49);
+	pb_b49_state = ret ? ret : 1;
+	pr_info(DPU_PB_PFX "4.9 table-mode brightness %s (%d): MTP %*ph (DT check %s), ELVSS temp %#04x/%#04x\n",
+		ret ? "FAILED" : "ready", ret, (int)sizeof(c->mtp), c->mtp,
+		d->pb_has_mtp ? "match" : "off", c->et0, c->et1);
+}
+
 int pb_prepare(struct dpu_dev *d, struct pb_status *sb, struct pb_calib *c)
 {
 	u8 rddpm, id[3], hbm[PB_HBM_GAMMA_LEN];
@@ -510,6 +563,11 @@ int pb_prepare(struct dpu_dev *d, struct pb_status *sb, struct pb_calib *c)
 		ret = pb_read(d, 0xB3, PB_HBM_GAMMA_OFS, hbm, sizeof(hbm));
 	if (!ret)
 		ret = pb_read(d, 0xB5, PB_ELVSS_TEMP_1_OFS, &c->et1, 1);
+	/* sleep-2: the other 4.9 probe resources the brightness tables use */
+	if (!ret)
+		ret = pb_read(d, 0xB5, PB_ELVSS_TEMP_0_OFS, &c->et0, 1);
+	if (!ret)
+		ret = pb_read(d, PB_MTP_REG, 0, c->mtp, sizeof(c->mtp));
 	if (!ret)
 		ret = pb_snapshot(d, &c->before);
 	if (!ret)
@@ -534,6 +592,9 @@ int pb_prepare(struct dpu_dev *d, struct pb_status *sb, struct pb_calib *c)
 		       c->before.f4[0]);
 		return -EINVAL;
 	}
+	pb_cal = *c;
+	pb_cal_ok = true;
+	pb_b49_setup(d, c);
 	return 0;
 
 fail:
@@ -549,12 +610,80 @@ fail:
  * panel, so it tries every remaining packet (voltages, ACL, IRC, gamma
  * update) and the key off, and returns the first error.
  */
-int pb_send_bl(struct dpu_dev *d, const struct pb_calib *c, bool all)
+/*
+ * sleep-2: the 4.9 table-mode PANEL_SET_BL_SEQ for @level (0..44700), the
+ * error handling of pb_send_bl() (level 2 key off owed from the key-on
+ * attempt on). Caller: panel_lock, inside a command window.
+ */
+int pb_send_level(struct dpu_dev *d, u32 level, bool all)
+{
+	struct brt49_seq s;
+	int i, r, ret;
+	bool key_off_ok = false;
+
+	if (pb_b49_state != 1)
+		return -ENODATA;
+	ret = brt49_build(&pb_b49, level, &s);
+	if (ret)
+		return ret;
+	pb_dbg("4.9 set-bl %u: step %d (%d) row %d nit %d (%d.%02d) acl %d aor %#06x\n",
+		level, s.step, s.brightness_of_step, s.index, s.luminance,
+		s.lum_intrp / 100, s.lum_intrp % 100, s.acl_opr, s.aor);
+	pb_last_valid = false;
+	for (i = 0; i < s.n; i++) {
+		r = pb_write(d, s.pkt[i].ofs, s.pkt[i].data, s.pkt[i].len);
+		if (r) {
+			pr_err(DPU_PB_PFX "set-bl %u packet %d/%d (%02X): %d\n", level, i + 1, s.n,
+			       s.pkt[i].data[0], r);
+			if (!ret)
+				ret = r;
+			if (!all)
+				break;
+			continue;
+		}
+		if (i == s.n - 1)
+			key_off_ok = true;	/* the last packet is the key off */
+	}
+	if (ret && !key_off_ok && pb_write(d, 0, pb_key2_off, sizeof(pb_key2_off)))
+		pr_err(DPU_PB_PFX "could not send level 2 key off\n");
+	if (!ret) {
+		pb_last = s;
+		pb_last_valid = true;
+		d->pb_level = level;
+	}
+	return ret;
+}
+
+/*
+ * Sol R1-S7: the level for the panel now. Requests are kept apart
+ * (d->pb_req); without the 4.9 table-mode sequence (MTP refused, not yet
+ * calibrated) or before any request it is the boot fault-display level
+ * d->pb_target (44700), the only level the fixed sequence has.
+ */
+static u32 pb_hw_level(struct dpu_dev *d)
+{
+	return e9810_pb_hw_level(pb_b49_state == 1, READ_ONCE(d->pb_req_set),
+				 READ_ONCE(d->pb_req), d->pb_floor, d->pb_target, BRT49_MAX);
+}
+
+/* sleep-2 screen off: brightness 0 before the display off, as Android's */
+int pb_send_off_level(struct dpu_dev *d)
+{
+	return pb_b49_state == 1 ? pb_send_level(d, 0, false) : 0;
+}
+
+u32 pb_effective(struct dpu_dev *d, u32 req)
+{
+	return min_t(u32, max(req, d->pb_floor), BRT49_MAX);
+}
+
+static int pb_send_fixed(struct dpu_dev *d, const struct pb_calib *c, bool all)
 {
 	struct pb_pkt pkt[16];
 	int i, n, r, ret = 0;
 	bool key_off_ok = false;
 
+	pb_last_valid = false;
 	n = pb_build(pkt, c->gamma, c->et1);
 	pb_dbg("sending the 4.9 PANEL_SET_BL_SEQ for %u (%d packets%s)\n",
 		d->pb_target, n, all ? ", all tried" : "");
@@ -576,6 +705,23 @@ int pb_send_bl(struct dpu_dev *d, const struct pb_calib *c, bool all)
 	/* after any error, unless the final key off itself went out: send it (again) */
 	if (ret && !key_off_ok && pb_write(d, 0, pb_key2_off, sizeof(pb_key2_off)))
 		pr_err(DPU_PB_PFX "could not send level 2 key off\n");
+	return ret;
+}
+
+/*
+ * The set-bl sequence at pb_hw_level(): any level through the 4.9 tables
+ * once they are computed, else the fixed 44700 sequence (the only level
+ * pb_hw_level() gives then, Sol R1-S7).
+ */
+int pb_send_bl(struct dpu_dev *d, const struct pb_calib *c, bool all)
+{
+	int ret;
+
+	if (pb_b49_state == 1)
+		return pb_send_level(d, pb_hw_level(d), all);
+	ret = pb_send_fixed(d, c, all);
+	if (!ret)
+		d->pb_level = d->pb_target;
 	return ret;
 }
 
@@ -607,16 +753,25 @@ void pb_readback(struct dpu_dev *d, struct pb_status *sa, const struct pb_calib 
 		d->pb_readback = "FAILED";
 		pb_dbg("read-back failed (%d); the sequence itself completed\n", ret);
 	} else {
-		bool ok = !memcmp(after.ca, c->gamma, sizeof(c->gamma)) &&
-			  after.b1[0] == 0x00 && after.b1[1] == 0x0C &&
-			  after.b5[0] == 0x19 && after.b5[1] == 0xDC && after.b5[2] == 0x00 &&
-			  after.f4[0] == 0xEB && after.f4[1] == 0x26 &&
-			  !memcmp(after.b8, pb_irc_value + 1, sizeof(after.b8));
+		/* sleep-2: compared with the sequence actually sent */
+		const u8 *ca = pb_last_valid ? &pb_last.pkt[1].data[1] : c->gamma;
+		const u8 *b8 = pb_last_valid ? &pb_last.pkt[9].data[1] : pb_irc_value + 1;
+		u8 b1[2] = { 0x00, 0x0C }, b5[3] = { 0x19, 0xDC, 0x00 }, f4[2] = { 0xEB, 0x26 };
+		bool ok;
+
+		if (pb_last_valid) {
+			memcpy(b1, &pb_last.pkt[2].data[1], sizeof(b1));
+			memcpy(b5, &pb_last.pkt[3].data[1], sizeof(b5));
+			memcpy(f4, &pb_last.pkt[5].data[1], sizeof(f4));
+		}
+		ok = !memcmp(after.ca, ca, sizeof(after.ca)) && !memcmp(after.b1, b1, sizeof(b1)) &&
+		     !memcmp(after.b5, b5, sizeof(b5)) && !memcmp(after.f4, f4, sizeof(f4)) &&
+		     !memcmp(after.b8, b8, sizeof(after.b8));
 
 		d->pb_readback = ok ? "MATCH" : "MISMATCH";
 		pb_dbg("read-back %s: CA %s, B1 %*ph -> %*ph, B5 %*ph -> %*ph, F4 %*ph -> %*ph, B8[18..] %*ph -> %*ph\n",
 			ok ? "MATCH" : "MISMATCH",
-			memcmp(after.ca, c->gamma, sizeof(c->gamma)) ? "differs" : "matches",
+			memcmp(after.ca, ca, sizeof(after.ca)) ? "differs" : "matches",
 			2, before->b1, 2, after.b1, 3, before->b5, 3, after.b5,
 			2, before->f4, 2, after.f4, 17, before->b8, 17, after.b8);
 		pb_dbg("CA before %*ph\n", PB_HBM_GAMMA_LEN, before->ca);
@@ -663,6 +818,14 @@ int dpu_panel_bright_init(struct dpu_dev *d)
 	if (!d->pb_has_id || !d->pb_has_gamma)
 		dev_warn(d->dev, "panel-bright: no %s cross-check in DT\n",
 			 d->pb_has_id ? "gamma" : "panel id");
+	/* sleep-2: brightness control, the owner's 4.9 floor, the MTP cross-check */
+	d->pb_ctl = of_property_read_bool(np, "samsung,brightness-control");
+	d->pb_floor = 0;
+	of_property_read_u32(np, "samsung,brightness-floor", &d->pb_floor);
+	d->pb_floor = min_t(u32, d->pb_floor, BRT49_MAX);
+	d->pb_has_mtp = !of_property_read_u8_array(np, "samsung,mtp-expect", d->pb_mtp,
+						  sizeof(d->pb_mtp));
+	d->pb_set_last = jiffies - msecs_to_jiffies(PB_SET_MIN_MS);
 	/* off by default: level 2 key around the EE/EA reads at 5.5 s / 25 s */
 	d->pb_status_key2 = of_property_read_bool(np, "samsung,panel-status-key2");
 	/* off by default: one 4.9 fix_green() ALPM cycle (dpu_panel_alpm_work) */
@@ -721,10 +884,10 @@ static void pb_bright_once(struct dpu_dev *d)
 	pb_status_log("after brightness", &sa);
 
 	if (!ret)
-		pb_publish(d->pb_target);
+		pb_publish(d->pb_level);
 	/* one console line: everything else is KERN_DEBUG (see pb_dbg) */
 	pr_info(DPU_PB_PFX "RESULT %s: %d, brightness %u, read-back %s, %u tx / %u rx, %u DSIM errors, %u notes, window %u us, max tx %u us, max rx %u us, longest TE irq interval %u us\n",
-		ret ? "FAIL" : "PASS", ret, ret ? 0 : d->pb_target, d->pb_readback,
+		ret ? "FAIL" : "PASS", ret, ret ? 0 : d->pb_level, d->pb_readback,
 		d->dsim_ntx, d->dsim_nrx, d->dsim_nerr, d->dsim_nnote, us,
 		d->dsim_max_tx_us, d->dsim_max_rx_us, d->te_gap_max_us);
 }
@@ -873,9 +1036,9 @@ static void pb_alpm_cycle(struct dpu_dev *d)
 
 	if (READ_ONCE(d->stopping))
 		return;
-	if (READ_ONCE(pb_reported) != d->pb_target) {
+	if (!d->pb_level || READ_ONCE(pb_reported) != d->pb_level) {
 		pr_info(DPU_PB_PFX "alpm cycle at %llu.%03llu s: skipped, brightness %u not applied\n",
-			ms / 1000, ms % 1000, d->pb_target);
+			ms / 1000, ms % 1000, d->pb_level);
 		return;
 	}
 	pb_status_init(&s0);
@@ -950,4 +1113,123 @@ void dpu_panel_alpm_work(struct work_struct *work)
 	mutex_lock(&d->panel_lock);
 	pb_alpm_cycle(d);
 	mutex_unlock(&d->panel_lock);
+}
+
+/* ---- crownlte sleep-2: brightness control (sleep-2.md section 5) -------- */
+
+/*
+ * panel_ro.c update_status (backlight core, ops_lock held): record the
+ * request, schedule one sequence (coalesced: the latest request wins; at
+ * most one per PB_SET_MIN_MS). Returns the level the panel will show (the
+ * owner's 4.9 floor applied, 4.9 commit 0f2943f3), or -ENODEV.
+ */
+int dpu9810_panel_set_brightness(u32 req)
+{
+	unsigned long flags, now = jiffies, next, delay = 0;
+	struct dpu_dev *d;
+	int ret = -ENODEV;
+
+	spin_lock_irqsave(&pb_ctl_lock, flags);
+	d = pb_ctl_dev;
+	if (d) {
+		req = min_t(u32, req, BRT49_MAX);
+		WRITE_ONCE(d->pb_req, req);
+		WRITE_ONCE(d->pb_req_set, true);
+		next = READ_ONCE(d->pb_set_last) + msecs_to_jiffies(PB_SET_MIN_MS);
+		if (time_before(now, next))
+			delay = min(next - now, msecs_to_jiffies(PB_SET_MIN_MS));
+		mod_delayed_work(system_long_wq, &d->pb_set_work, delay);
+		/* what the panel will show: 44700 while the tables are refused (S7) */
+		ret = pb_b49_state < 0 ? d->pb_target : pb_effective(d, req);
+	}
+	spin_unlock_irqrestore(&pb_ctl_lock, flags);
+	return ret;
+}
+
+void dpu_panel_set_work(struct work_struct *work)
+{
+	struct dpu_dev *d = container_of(to_delayed_work(work), struct dpu_dev, pb_set_work);
+	u32 want, trig = 0;
+	int ret;
+
+	unsigned long wait;
+
+	mutex_lock(&d->panel_lock);
+	if (READ_ONCE(d->stopping) || !READ_ONCE(d->pb_req_set))
+		goto out;
+	/*
+	 * Sol R1-S8: the interval is enforced here, under panel_lock, against
+	 * the end of the last sequence (a request queued while one ran saw
+	 * the old time): too early -> run again when it is due.
+	 */
+	wait = e9810_pb_wait(jiffies, READ_ONCE(d->pb_set_last),
+			     msecs_to_jiffies(PB_SET_MIN_MS));
+	if (wait) {
+		d->pb_nset_rate++;
+		mod_delayed_work(system_long_wq, &d->pb_set_work, wait);
+		goto out;
+	}
+	/* Sol R1-S7: the request stays in pb_req; the panel gets pb_hw_level() */
+	want = pb_hw_level(d);
+	if (want == d->pb_level && READ_ONCE(pb_reported) == want) {
+		d->pb_nset_same++;
+		goto out;
+	}
+	if (!d->pb_done)
+		goto out;		/* the boot sequence (pb_work) sends pb_hw_level() */
+	if (!pb_cal_ok) {
+		d->pb_nset_fail++;
+		pr_err_ratelimited(DPU_PB_PFX "brightness %u not sent: no panel calibration (%d)\n",
+				   want, pb_b49_state);
+		goto out;
+	}
+	ret = dpu_cmd_window_begin(d, &trig);
+	if (ret) {
+		/* screen off (-EAGAIN) / no command window: the screen on sends it */
+		d->pb_nset_deferred++;
+		goto out;
+	}
+	ret = dpu_dsim_check(d);
+	if (!ret) {
+		dpu_dsim_clear_status(d);
+		ret = pb_send_bl(d, &pb_cal, false);	/* at pb_hw_level() */
+	}
+	dpu_cmd_window_end(d, trig);
+	WRITE_ONCE(d->pb_set_last, jiffies);
+	if (ret) {
+		d->pb_nset_fail++;
+		pr_err_ratelimited(DPU_PB_PFX "brightness %u: %d (panel keeps %u)\n", want, ret,
+				   READ_ONCE(pb_reported));
+	} else {
+		d->pb_nset++;
+		pb_publish(d->pb_level);
+	}
+out:
+	mutex_unlock(&d->panel_lock);
+}
+
+/* decon_drv.c probe, after the brightness opt-in was accepted */
+void dpu_panel_ctl_start(struct dpu_dev *d)
+{
+	unsigned long flags;
+
+	if (!d->pb_ctl)
+		return;
+	spin_lock_irqsave(&pb_ctl_lock, flags);
+	pb_ctl_dev = d;
+	spin_unlock_irqrestore(&pb_ctl_lock, flags);
+	pr_info(DPU_PB_PFX "brightness control: 4.9 table-mode sequence, floor %u (4.9 0f2943f3), max %u, MTP check %s, at most one sequence per %u ms\n",
+		d->pb_floor, BRT49_MAX, d->pb_has_mtp ? "on" : "off", PB_SET_MIN_MS);
+}
+
+/* dpu_stop(): no request queues work any more, then the work is cancelled */
+void dpu_panel_ctl_stop(struct dpu_dev *d)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pb_ctl_lock, flags);
+	if (pb_ctl_dev == d)
+		pb_ctl_dev = NULL;
+	spin_unlock_irqrestore(&pb_ctl_lock, flags);
+	cancel_delayed_work_sync(&d->pb_set_work);
 }

@@ -125,25 +125,32 @@ static inline int e9810_decon_scanning(unsigned int gc)
 }
 
 /*
- * Before anything is suspended: deep only if nothing scans out (domain off,
- * or DECON stopped), or, with the scanout running, only in the display
- * retention trial (DT samsung,deep-display-retention-trial) with a BOUND
- * DPU driver that has the stop opt-in and no fault (@drv_capable == 1).
- * A daily DT has no trial property: a running display always means s2idle
- * until the display off/on path exists (sleep-1.md 6.3).
+ * Before anything is suspended (sleep-2, Documentation/crownlte/sleep-2.md
+ * section 5): deep if the DPU domain is already off, or if a BOUND DPU
+ * driver will power it off in its suspend (@drv_capable == 2: the sleep-2
+ * screen off at the domain level, 4.9's display off). A powered display,
+ * scanning or merely stopped, is not proven restorable after SYS_SLEEP:
+ * only the sleep-1 display retention trial (DT
+ * samsung,deep-display-retention-trial) accepts it, stopped, or scanning
+ * with a bound driver that has the stop opt-in (@drv_capable == 1).
  */
 static inline int e9810_display_arbiter_ok(int domain_on, int scanning,
 					   int drv_capable, int trial)
 {
-	if (!domain_on || !scanning)
+	if (!domain_on || drv_capable == 2)
 		return 1;
-	return drv_capable == 1 && trial;
+	if (!trial)
+		return 0;
+	return !scanning || drv_capable == 1;
 }
 
-/* After the device suspend, again in syscore: the hardware must prove it. */
-static inline int e9810_display_late_ok(int domain_on, int scanning)
+/*
+ * After the device suspend, again in syscore: the hardware must prove it:
+ * the DPU domain off, or (retention trial only) DECON stopped.
+ */
+static inline int e9810_display_late_ok(int domain_on, int scanning, int trial)
 {
-	return !domain_on || !scanning;
+	return !domain_on || (trial && !scanning);
 }
 
 /* MAX77705 BC_STATUS: VBUSDet bit 7, ChgTyp bits 1:0 (1 SDP, 2 CDP, 3 DCP) */
@@ -318,17 +325,49 @@ static inline int exynos9810_max77705_bc_status(void)
 }
 #endif
 
+/*
+ * sleep-2 display power: notifier events (after the screen went off / on;
+ * 4.9 sent FB_EVENT_BLANK the same way), for the touchscreen.
+ */
+#define EXYNOS9810_DISPLAY_OFF	1
+#define EXYNOS9810_DISPLAY_ON	2
+
 #if IS_ENABLED(CONFIG_FB_EXYNOS9810_DPU)
+struct notifier_block;
+/* calls @nb with the current state (ON/OFF) before it returns, serialised with events */
+int exynos9810_display_register_notifier(struct notifier_block *nb);
+int exynos9810_display_unregister_notifier(struct notifier_block *nb);
+/* 1 on, 0 off or failed (dark), -ENODEV no display power control */
+int exynos9810_display_is_on(void);
 /*
  * DECON-F for the sleep driver (DT samsung,stop-on-deep-suspend on the
  * decon node): exynos9810_dpu_deep_capable() 1 with the opt-in, 0 without,
- * -ENODEV no bound DPU. exynos9810_dpu_deep_state() 1 stopped for this deep
+ * -ENODEV no bound DPU; 2 with the sleep-2 display power control at the
+ * domain level (the screen off powers pd-dpu off). exynos9810_dpu_deep_state() 1 stopped for this deep
  * sleep, 0 not stopped, -ENODEV no bound DPU; @fault (may be NULL) is set
  * when a stop or a restart failed (latched).
  */
 int exynos9810_dpu_deep_capable(void);
 int exynos9810_dpu_deep_state(bool *fault);
+/* sleep-2: DECON-F GLOBAL_CONTROL under the DPU register gate (decon_drv.c) */
+int exynos9810_dpu_decon_gc(u32 *gc);
 #else
+struct notifier_block;
+static inline int exynos9810_display_register_notifier(struct notifier_block *nb)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_display_unregister_notifier(struct notifier_block *nb)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_display_is_on(void)
+{
+	return -ENODEV;
+}
+
 static inline int exynos9810_dpu_deep_capable(void)
 {
 	return -ENODEV;
@@ -338,6 +377,12 @@ static inline int exynos9810_dpu_deep_state(bool *fault)
 {
 	if (fault)
 		*fault = false;
+	return -ENODEV;
+}
+
+static inline int exynos9810_dpu_decon_gc(u32 *gc)
+{
+	*gc = 0;
 	return -ENODEV;
 }
 #endif

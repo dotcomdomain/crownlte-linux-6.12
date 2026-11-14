@@ -470,6 +470,11 @@ struct exynos9810_legacy_vclk {
 	void __iomem		*addr;
 	u32			mask;
 	u32			val;
+	/* sleep-2 (Sol R1-S10): power-domain fence, <soc/samsung/exynos9810-clk-pd.h> */
+	u8			pd;		/* 0 = always-on CMU */
+	bool			pd_en;		/* enabled, as recorded / requested while fenced */
+	bool			pd_dirty;	/* an enable/disable came while fenced */
+	unsigned long		pd_rate;	/* rate recorded at the fence */
 };
 
 #define VCLK(_id, _calid, _name, f, vf, a)	\
@@ -506,7 +511,30 @@ struct exynos9810_legacy_vclk {
 		.val		= _val,		\
 	}
 
-extern void __init exynos9810_legacy_register_vclk(struct exynos9810_legacy_clk_provider *ctx,
+extern /*
+ * Defined in clk-exynos9810-composite.c (vendor CAL ops); declared so the
+ * file builds W=1-clean (sleep-2 touches it for the pd-dpu clock fence).
+ */
+int exynos9810_legacy_add_clk_gate_list(struct clk *clk, unsigned long offset, u8 bit_idx,
+					const char *name);
+struct clk *exynos9810_legacy_clk_get_by_reg(unsigned long offset, u8 bit_idx);
+int cal_vclk_enable(struct clk_hw *hw);
+void cal_vclk_disable(struct clk_hw *hw);
+int cal_vclk_is_enabled(struct clk_hw *hw);
+unsigned long cal_vclk_recalc_rate(struct clk_hw *hw, unsigned long parent_rate);
+unsigned long cal_vclk_gate_recalc_rate(struct clk_hw *hw, unsigned long parent_rate);
+long cal_vclk_round_rate(struct clk_hw *hw, unsigned long rate, unsigned long *prate);
+int cal_vclk_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long prate);
+unsigned long cal_vclk_dfs_sw_recalc_rate(struct clk_hw *hw, unsigned long parent_rate);
+unsigned long cal_vclk_dfs_recalc_rate(struct clk_hw *hw, unsigned long parent_rate);
+int cal_vclk_dfs_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long prate);
+int cal_vclk_dfs_set_rate_switch(struct clk_hw *hw, unsigned long rate, unsigned long prate);
+int cal_vclk_qactive_enable(struct clk_hw *hw);
+void cal_vclk_qactive_disable(struct clk_hw *hw);
+
+void __init exynos9810_legacy_vclk_set_pd(struct exynos9810_legacy_clk_provider *ctx,
+		struct init_vclk *list, unsigned int nr_vclk, unsigned int pd);
+void __init exynos9810_legacy_register_vclk(struct exynos9810_legacy_clk_provider *ctx,
 		struct init_vclk *list, unsigned int nr_vclk);
 
 extern struct exynos9810_legacy_clk_provider *__init exynos9810_legacy_clk_init(

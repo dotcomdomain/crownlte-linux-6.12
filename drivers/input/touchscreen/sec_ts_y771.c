@@ -60,6 +60,10 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_mfd.h>
+#include <soc/samsung/exynos9810-sleep.h>
+#include <soc/samsung/exynos9810-display-model.h>
+#include <linux/notifier.h>
+#include <linux/pm.h>
 
 #define SEC_TS_DRV_NAME			"sec_ts"
 /* 4.9 sec_ts.c:2501 input_dev->name, kept so userspace sees the 4.9 name. */
@@ -67,6 +71,7 @@
 
 /* Opcodes, 4.9 y771/sec_ts.h:202-284 */
 #define SEC_TS_CMD_SENSE_ON		0x10
+#define SEC_TS_CMD_SENSE_OFF		0x11	/* sleep-2 screen off, 4.9 sec_ts.h:200 */
 #define SEC_TS_READ_FIRMWARE_INTEGRITY	0x21
 #define SEC_TS_READ_DEVICE_ID		0x22
 #define SEC_TS_READ_PANEL_INFO		0x23
@@ -157,6 +162,23 @@ struct sec_ts {
 	unsigned int press, move, release, status_events, gesture_events;
 	unsigned int ic_resets, logged;
 	unsigned int writes_sense_on, writes_touchfunc, refused;
+	unsigned int writes_sense_off;
+
+	/*
+	 * crownlte sleep-2: DT samsung,touch-follow-display: sensing stops at
+	 * the screen off and restarts at the screen on (display notifier, as
+	 * 4.9's FB blank notifier), and around a system sleep (PM callbacks).
+	 */
+	bool follow_display;
+	bool want_off;			/* screen off (display notifier) */
+	bool pm_suspended;		/* system suspend */
+	bool sense_off;			/* SENSE_OFF acknowledged by the IC */
+	bool scr_irq_off;		/* IRQ disabled for the screen */
+	struct mutex screen_lock;	/* screen off/on vs. PM callbacks */
+	struct notifier_block disp_nb;
+	struct delayed_work screen_work;	/* retry of a failed SENSE_OFF/ON */
+	unsigned int screen_retries;
+	unsigned int screen_offs, screen_ons, screen_errs;
 	unsigned long active;		/* bitmap of slots down */
 };
 
@@ -190,6 +212,7 @@ static bool sec_ts_read_allowed(u8 op)
 static bool sec_ts_write_allowed(u8 op, int len)
 {
 	return (op == SEC_TS_CMD_SENSE_ON && len == 0) ||
+	       (op == SEC_TS_CMD_SENSE_OFF && len == 0) ||
 	       (op == SEC_TS_CMD_SET_TOUCHFUNCTION && len == 2);
 }
 
@@ -268,6 +291,8 @@ static int sec_ts_write(struct sec_ts *ts, u8 op, const u8 *data, int len)
 		ts->i2c_errors++;
 	else if (op == SEC_TS_CMD_SENSE_ON)
 		ts->writes_sense_on++;
+	else if (op == SEC_TS_CMD_SENSE_OFF)
+		ts->writes_sense_off++;
 	else
 		ts->writes_touchfunc++;
 	mutex_unlock(&ts->i2c_lock);
@@ -936,6 +961,10 @@ static void sec_ts_cancel_selftest(void *data)
 	cancel_delayed_work_sync(&ts->selftest_work);
 }
 
+static int sec_ts_display_event(struct notifier_block *nb, unsigned long ev, void *data);
+static void sec_ts_screen_work(struct work_struct *work);
+static void sec_ts_display_unhook(void *data);
+
 static int sec_ts_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -1031,8 +1060,168 @@ static int sec_ts_probe(struct i2c_client *client)
 	}
 
 	ts->state = SEC_TS_RUNNING;
-	dev_info(dev, "running\n");
+	mutex_init(&ts->screen_lock);
+	INIT_DELAYED_WORK(&ts->screen_work, sec_ts_screen_work);
+	ts->follow_display = device_property_read_bool(dev, "samsung,touch-follow-display");
+	if (ts->follow_display) {
+		ts->disp_nb.notifier_call = sec_ts_display_event;
+		/* applies the current display state before it returns (S11) */
+		ret = exynos9810_display_register_notifier(&ts->disp_nb);
+		if (!ret)
+			ret = devm_add_action_or_reset(dev, sec_ts_display_unhook, ts);
+		if (ret) {
+			dev_warn(dev, "display notifier: %d, touch stays on at screen off\n", ret);
+			ts->follow_display = false;
+		}
+	}
+	dev_info(dev, "running%s\n", ts->follow_display ?
+		 ", sensing follows the screen (sleep-2)" : "");
 	return 0;
+}
+
+/*
+ * ---- crownlte sleep-2: touch at screen off / on (Documentation/crownlte/
+ * sleep-2.md section 4) ----
+ * 4.9 (sec_ts.c touch_fb_notifier_callback() -> input_close/open) turns the
+ * IC off at the screen off, or into its low-power mode when userspace set
+ * lowpower_mode for double-tap/AOD (not supported here: no such mode is
+ * set). This driver may power the rails on only twice per boot (ACPM touch
+ * policy, ACPM_MFD_TOUCH_MAX_ON), so instead of the rail power-off it stops
+ * the IC's sensing: IRQ off, SENSE_OFF (0x11, the 4.9 opcode), every finger
+ * released; the screen on sends SENSE_ON (0x10), drains stale events and
+ * re-enables the IRQ. No PMIC access.
+ */
+/*
+ * Sol R1-S9: what is wanted (screen off, system suspend) and what the IC
+ * acknowledged are kept apart; e9810_ts_plan() gives the steps. A failed
+ * SENSE_OFF or SENSE_ON stops there (the IRQ stays off) and is retried
+ * (screen_work, freezable: never during a system sleep) while it is still
+ * wanted, at 100 ms doubling up to 5 s.
+ */
+#define SEC_TS_SCREEN_RETRY_MS		100
+#define SEC_TS_SCREEN_RETRY_MAX_MS	5000
+
+static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
+{
+	struct e9810_ts_state st;
+	unsigned int a, ms;
+	const char *step;
+	int ret;
+
+	lockdep_assert_held(&ts->screen_lock);
+	if (ts->state != SEC_TS_RUNNING)
+		return;
+	st.want_off = ts->want_off;
+	st.pm_suspended = ts->pm_suspended;
+	st.ic_off = ts->sense_off;
+	st.irq_off = ts->scr_irq_off;
+	a = e9810_ts_plan(&st);
+	if (a & E9810_TS_IRQ_OFF) {
+		disable_irq(ts->client->irq);
+		ts->scr_irq_off = true;
+		mutex_lock(&ts->event_lock);
+		sec_ts_release_all(ts);
+		mutex_unlock(&ts->event_lock);
+	}
+	if (a & E9810_TS_SENSE_OFF) {
+		step = "SENSE_OFF";
+		ret = sec_ts_write(ts, SEC_TS_CMD_SENSE_OFF, NULL, 0);
+		if (ret)
+			goto retry;
+		ts->sense_off = true;
+		ts->screen_offs++;
+		dev_info(&ts->client->dev, "sensing off (%s): SENSE_OFF ok, IRQ off\n", why);
+	}
+	if (a & E9810_TS_SENSE_ON) {
+		step = "SENSE_ON";
+		ret = sec_ts_write(ts, SEC_TS_CMD_SENSE_ON, NULL, 0);
+		if (ret)
+			goto retry;		/* the IRQ stays off */
+		ts->sense_off = false;
+		ts->screen_ons++;
+	}
+	if (a & E9810_TS_IRQ_ON) {
+		sec_ts_drain_pending(ts);
+		ts->scr_irq_off = false;
+		enable_irq(ts->client->irq);
+		dev_info(&ts->client->dev, "sensing on (%s)%s\n", why,
+			 a & E9810_TS_SENSE_ON ? ": SENSE_ON ok" : "");
+	}
+	ts->screen_retries = 0;
+	return;
+
+retry:
+	ts->screen_errs++;
+	ms = min_t(unsigned int, SEC_TS_SCREEN_RETRY_MS << min(ts->screen_retries, 6U),
+		   SEC_TS_SCREEN_RETRY_MAX_MS);
+	ts->screen_retries++;
+	dev_warn_ratelimited(&ts->client->dev, "%s (%s) failed: %d, retry %u in %u ms\n",
+			     step, why, ret, ts->screen_retries, ms);
+	queue_delayed_work(system_freezable_wq, &ts->screen_work, msecs_to_jiffies(ms));
+}
+
+static void sec_ts_screen_work(struct work_struct *work)
+{
+	struct sec_ts *ts = container_of(to_delayed_work(work), struct sec_ts, screen_work);
+
+	mutex_lock(&ts->screen_lock);
+	sec_ts_screen_apply(ts, "retry");
+	mutex_unlock(&ts->screen_lock);
+}
+
+/*
+ * Display notifier; the registration itself delivers the current state
+ * (Sol R1-S11), so a probe after the screen off starts with sensing off.
+ */
+static int sec_ts_display_event(struct notifier_block *nb, unsigned long ev, void *data)
+{
+	struct sec_ts *ts = container_of(nb, struct sec_ts, disp_nb);
+
+	if (ev != EXYNOS9810_DISPLAY_OFF && ev != EXYNOS9810_DISPLAY_ON)
+		return NOTIFY_DONE;
+	mutex_lock(&ts->screen_lock);
+	ts->want_off = ev == EXYNOS9810_DISPLAY_OFF;
+	sec_ts_screen_apply(ts, ts->want_off ? "screen off" : "screen on");
+	mutex_unlock(&ts->screen_lock);
+	return NOTIFY_OK;
+}
+
+/* a system sleep with the screen still on: sensing off first (4.9 too) */
+static int sec_ts_pm_suspend(struct device *dev)
+{
+	struct sec_ts *ts = dev_get_drvdata(dev);
+
+	if (!ts || !ts->follow_display)
+		return 0;
+	mutex_lock(&ts->screen_lock);
+	ts->pm_suspended = true;
+	sec_ts_screen_apply(ts, "system suspend");
+	mutex_unlock(&ts->screen_lock);
+	return 0;
+}
+
+static int sec_ts_pm_resume(struct device *dev)
+{
+	struct sec_ts *ts = dev_get_drvdata(dev);
+
+	if (!ts || !ts->follow_display)
+		return 0;
+	mutex_lock(&ts->screen_lock);
+	ts->pm_suspended = false;
+	/* want_off follows the display notifier: still off -> stays off */
+	sec_ts_screen_apply(ts, "system resume");
+	mutex_unlock(&ts->screen_lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sec_ts_pm_ops, sec_ts_pm_suspend, sec_ts_pm_resume);
+
+static void sec_ts_display_unhook(void *data)
+{
+	struct sec_ts *ts = data;
+
+	exynos9810_display_unregister_notifier(&ts->disp_nb);
+	cancel_delayed_work_sync(&ts->screen_work);
 }
 
 /* 4.9 sec_ts_shutdown() -> sec_ts_remove() -> power(off): LDO43 first. */
@@ -1065,6 +1254,7 @@ static struct i2c_driver sec_ts_driver = {
 		.name = SEC_TS_DRV_NAME,
 		.of_match_table = sec_ts_of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.pm = pm_sleep_ptr(&sec_ts_pm_ops),
 		/* no unbind/rebind power cycles from sysfs */
 		.suppress_bind_attrs = true,
 	},

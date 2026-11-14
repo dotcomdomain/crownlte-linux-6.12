@@ -18,10 +18,13 @@
 
 /* panel_bright.c (CONFIG_FB_EXYNOS9810_DPU): 0 until it changed the panel */
 u32 dpu9810_panel_brightness(void);
+/* sleep-2 brightness control: the level the panel will show, or -ENODEV */
+int dpu9810_panel_set_brightness(u32 req);
 
 struct panel_ro {
 	struct backlight_device *bd;
 	u32 brightness;
+	bool ctl;	/* sleep-2: DT samsung,brightness-control */
 };
 
 static u32 panel_ro_current(struct panel_ro *p)
@@ -36,6 +39,20 @@ static int panel_ro_update_status(struct backlight_device *bd)
 	struct panel_ro *p = bl_get_data(bd);
 	u32 cur = panel_ro_current(p);
 
+	/*
+	 * crownlte sleep-2: with DT samsung,brightness-control the DECON
+	 * driver sends the 4.9 brightness sequence (panel_bright.c); the
+	 * reported value is the level the panel will show (the owner's 4.9
+	 * floor applied, as 4.9 panel_set_brightness() reports it).
+	 */
+	if (IS_ENABLED(CONFIG_FB_EXYNOS9810_DPU) && p->ctl) {
+		int v = dpu9810_panel_set_brightness(bd->props.brightness);
+
+		if (v >= 0) {
+			bd->props.brightness = v;
+			return 0;
+		}
+	}
 	if (bd->props.brightness == cur)
 		return 0;
 	dev_info_ratelimited(&bd->dev, "read-only: brightness %d refused, panel stays at %u\n",
@@ -68,6 +85,7 @@ static int panel_ro_probe(struct platform_device *pdev)
 	of_property_read_u32(dev->of_node, "samsung,max-brightness", &max);
 	of_property_read_u32(dev->of_node, "samsung,boot-brightness", &p->brightness);
 	p->brightness = min(p->brightness, max);
+	p->ctl = of_property_read_bool(dev->of_node, "samsung,brightness-control");
 
 	props.type = BACKLIGHT_RAW;
 	props.max_brightness = max;
@@ -75,7 +93,9 @@ static int panel_ro_probe(struct platform_device *pdev)
 	p->bd = devm_backlight_device_register(dev, "panel", dev, p, &panel_ro_ops, &props);
 	if (IS_ERR(p->bd))
 		return PTR_ERR(p->bd);
-	dev_info(dev, "read-only backlight \"panel\": %u/%u (%s)\n", props.brightness, max,
+	dev_info(dev, "%s backlight \"panel\": %u/%u (%s)\n",
+		 p->ctl ? "4.9 table-mode" : "read-only", props.brightness, max,
+		 p->ctl ? "DECON driver sends every level (sleep-2)" :
 		 of_property_present(dev->of_node, "samsung,fault-display-brightness") ?
 		 "DECON driver sets the 4.9 fault-display brightness" : "no panel driver yet");
 	return 0;

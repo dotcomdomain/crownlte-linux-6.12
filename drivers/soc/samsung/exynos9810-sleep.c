@@ -493,12 +493,20 @@ static const char *e9s_setup_hooks(void)
 static void e9s_display_hw(int *domain_on, int *scanning, u32 *gc_out)
 {
 	u32 st = pmu_rd(e9s.dpu_status_off) & 0xf, gc = 0;
+	int r;
 
 	*domain_on = st != 0;
 	*scanning = st != 0;
 	if (st == 0xf) {
-		gc = readl(e9s.decon);
-		*scanning = e9810_decon_scanning(gc);
+		/*
+		 * sleep-2: through the DPU driver's register gate when it can
+		 * power the domain off (a screen off between the status read
+		 * and this read); 0 = being powered off, DECON already stopped.
+		 */
+		r = exynos9810_dpu_decon_gc(&gc);
+		if (r == -ENODEV)
+			gc = readl(e9s.decon);
+		*scanning = r == 0 ? 0 : e9810_decon_scanning(gc);
 	}
 	if (gc_out)
 		*gc_out = gc;
@@ -662,8 +670,8 @@ static int e9s_prepare(void)
 		e9s_fault(E9810_FAULT_DPU);
 	/* Sol R1-S2: the hardware must prove that nothing scans out */
 	e9s_display_hw(&dom, &scan, &gc);
-	if (!e9810_display_late_ok(dom, scan)) {
-		pr_err("deep refused: the display still scans out (DPU domain %s, GLOBAL_CONTROL %#x)%s\n",
+	if (!e9810_display_late_ok(dom, scan, e9s.display_trial)) {
+		pr_err("deep refused: the display is not proven off: DPU domain on, still scanning out or not in the retention trial (DPU domain %s, GLOBAL_CONTROL %#x)%s\n",
 		       dom ? "on" : "off", gc,
 		       dpu_fault ? " (DPU stop failed: latched)" : "");
 		e9s_refuse(E9810_REF_DPU);
@@ -819,9 +827,9 @@ static int e9s_syscore_suspend(void)
 		}
 	}
 	e9s_display_hw(&dom, &scan, &gc);
-	if (!e9810_display_late_ok(dom, scan)) {
-		pr_err("deep refused: the display scans out at syscore (GLOBAL_CONTROL %#x)\n",
-		       gc);
+	if (!e9810_display_late_ok(dom, scan, e9s.display_trial)) {
+		pr_err("deep refused: the display is not proven off at syscore (domain %s, GLOBAL_CONTROL %#x)\n",
+		       dom ? "on" : "off", gc);
 		e9s_refuse(E9810_REF_DPU);
 		return -EBUSY;
 	}
@@ -1291,10 +1299,10 @@ static int e9s_probe(struct platform_device *pdev)
 		 e9s.nr_usb_phy ? "" : " (none checked)",
 		 e9s.ufs_np ? "gated" : "not in the DT",
 		 pmu_rd(PMU_EMBEDDED_G3D_STATUS));
-	dev_info(dev, "display: deep only while nothing scans out%s\n",
+	dev_info(dev, "display: deep only with the DPU domain off (sleep-2 screen off powers it off)%s\n",
 		 e9s.display_trial ?
-		 ", or with the DPU stop opt-in in the DISPLAY RETENTION TRIAL (the display may stay dead until reboot after a deep sleep)" :
-		 " (no display off/on path yet: a running display means s2idle)");
+		 ", or stopped/with the DPU stop opt-in in the DISPLAY RETENTION TRIAL (the display may stay dead until reboot after a deep sleep)" :
+		 "");
 	return 0;
 }
 

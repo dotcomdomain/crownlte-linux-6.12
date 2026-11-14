@@ -793,7 +793,7 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		pr_err(DPU_PR_PFX "no status window after the display on (%d)\n", ret);
 	pb_status_log("after recovery", &sa);
 	if (!r.ret_bl)
-		pb_publish(d->pb_target);
+		pb_publish(d->pb_level);
 
 	pm_ok = !sa.ret && (sa.pm[0] & 0x7c) == 0x1c;
 	ee_ok = sa.keyed && !sa.ret_k && !(sa.ee_k & 0x4c);
@@ -812,6 +812,95 @@ void dpu_panel_recovery_work(struct work_struct *work)
 out:
 	pr_gpio_put(&g);
 	mutex_unlock(&d->panel_lock);
+}
+
+/* ---- crownlte sleep-2: screen off / on (dpu_power.c) -------------------- */
+
+/*
+ * The same 4.9 tables for Android's screen off/on and system suspend
+ * (Documentation/crownlte/sleep-2.md). Caller: dpu_power.c, with
+ * d->panel_lock and hw_lock held, the DECON TE trigger masked and
+ * d->cmd_window set. Every packet goes through pr_tx() and its per-packet
+ * allowlist; pr_active is open only inside each call.
+ */
+
+/* 4.9 panel suspend: display off table, then the exit (sleep in) table */
+int dpu_panel_screen_off(struct dpu_dev *d)
+{
+	struct pr_result r = { .reset = 1 };
+
+	lockdep_assert_held(&d->hw_lock);
+	dpu_dsim_clear_status(d);
+	d->pr_active = true;
+	pr_run(d, "screen off: display off", pr_tbl_display_off,
+	       ARRAY_SIZE(pr_tbl_display_off), &r);
+	pr_run(d, "screen off: exit", pr_tbl_exit, ARRAY_SIZE(pr_tbl_exit), &r);
+	d->pr_active = false;
+	if (r.err)
+		pr_err(DPU_PR_PFX "screen off: %u of %u packets failed, first error %d\n",
+		       r.failed, r.sent, r.err);
+	return r.err;
+}
+
+/*
+ * The 4.9 panel power-on reset pulse (__set_panel_power(): reset low 10 ms,
+ * high 5 ms), the level-2 recovery's pin checks. The caller guarantees the
+ * DSIM lanes are in LP-11 (freshly initialised, HS clock not requested).
+ */
+int dpu_panel_screen_reset(struct dpu_dev *d)
+{
+	struct pr_gpio g = { };
+	int ret;
+
+	lockdep_assert_held(&d->hw_lock);
+	ret = pr_gpio_get(d, &g);
+	if (!ret)
+		ret = pr_gpio_verify(&g, 1, "before");
+	if (!ret)
+		ret = pr_reset_pulse(d, &g);
+	pr_gpio_put(&g);
+	if (ret)
+		pr_err(DPU_PR_PFX "screen on: panel reset pulse failed: %d\n", ret);
+	return ret;
+}
+
+/* 4.9 panel sleep out: PANEL_INIT_SEQ with PANEL_SET_BL_SEQ, then COPR */
+int dpu_panel_screen_on_init(struct dpu_dev *d, const struct pb_calib *c)
+{
+	struct pr_result r = { .reset = 1 };
+	int ret;
+
+	lockdep_assert_held(&d->hw_lock);
+	ret = dpu_dsim_check(d);
+	if (ret) {
+		pr_err(DPU_PR_PFX "screen on: DSIM not ready for commands: %d\n", ret);
+		return ret;
+	}
+	dpu_dsim_clear_status(d);
+	d->pr_active = true;
+	pr_run(d, "screen on: init", pr_tbl_init, ARRAY_SIZE(pr_tbl_init), &r);
+	r.ret_bl = pb_send_bl(d, c, true);
+	pr_note_err(&r, r.ret_bl);
+	pr_run(d, "screen on: copr", pr_tbl_copr, ARRAY_SIZE(pr_tbl_copr), &r);
+	d->pr_active = false;
+	if (r.err)
+		pr_err(DPU_PR_PFX "screen on: init/set-bl/COPR: %u of %u packets failed, first error %d (set-bl %d)\n",
+		       r.failed, r.sent, r.err, r.ret_bl);
+	return r.err;
+}
+
+/* 4.9 panel_display_on() after the first frame */
+int dpu_panel_screen_on_display(struct dpu_dev *d)
+{
+	struct pr_result r = { .reset = 1 };
+
+	lockdep_assert_held(&d->hw_lock);
+	dpu_dsim_clear_status(d);
+	d->pr_active = true;
+	pr_run(d, "screen on: display on", pr_tbl_display_on,
+	       ARRAY_SIZE(pr_tbl_display_on), &r);
+	d->pr_active = false;
+	return r.err;
 }
 
 /* decon_drv.c probe, after dpu_panel_bright_init() succeeded */
