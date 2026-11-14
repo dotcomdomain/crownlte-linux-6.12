@@ -196,6 +196,13 @@ struct bcm_spi_priv {
 	/* crownlte S2: SSI frames refused by the G4/G5 allowlist */
 	unsigned int frames_refused;
 	bool irq_wake;	/* enable_irq_wake() succeeded at open */
+	/*
+	 * R17 (Sol R16): ready: bbd_init() succeeded, ttyBCM opens are admitted
+	 * (set once, at the end of the probe); dead: removal or shutdown, no
+	 * HOST_REQ hand-off to serial_wq any more (set under irq_lock)
+	 */
+	bool ready;
+	bool dead;
 
 	/*
 	 * crownlte S2 (Sol R1 #2): one lock for every SSI transaction. The

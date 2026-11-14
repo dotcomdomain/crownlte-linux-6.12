@@ -214,7 +214,7 @@ static unsigned long bcm_ssi_chk_pzc(struct bcm_spi_priv *priv, unsigned char st
 //			   File Operations
 //
 //--------------------------------------------------------------
-static int bcm_spi_open(struct inode *inode, struct file *filp)
+static int bcm_spi_do_open(struct inode *inode, struct file *filp)
 {
 	/* Initially, file->private_data points device itself and we can get our priv structs from it. */
 	struct bcm_spi_priv *priv = container_of(filp->private_data, struct bcm_spi_priv, misc);
@@ -467,7 +467,7 @@ void bcm_spi_rx_serialized(void (*fn)(void *), void *arg)
 	mutex_unlock(&priv->xfer_lock);
 }
 
-static int bcm_spi_release(struct inode *inode, struct file *filp)
+static int bcm_spi_do_release(struct inode *inode, struct file *filp)
 {
 	struct bcm_spi_file *bf = filp->private_data;
 	struct bcm_spi_priv *priv = bf->priv;
@@ -516,7 +516,7 @@ static int bcm_spi_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static ssize_t bcm_spi_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
+static ssize_t bcm_spi_do_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
 {
 	struct bcm_spi_file *bf = filp->private_data;
 	struct bcm_spi_priv *priv = bf->priv;
@@ -545,7 +545,10 @@ static ssize_t bcm_spi_read(struct file *filp, char __user *buf, size_t size, lo
 	} while (size > 0 && CIRC_CNT(circ->head, circ->tail, BCM_SPI_READ_BUF_SIZE));
 	mutex_unlock(&priv->rlock);
 
-	/* Sol R5 #1: lhd made room: resume a paused RX */
+	/*
+	 * Sol R5 #1: lhd made room: resume a paused RX. R17 (Sol R16-S1): inside
+	 * the teardown gate (bcm_spi_read()), so serial_wq still exists here.
+	 */
 	if (rd_size && atomic_xchg(&priv->rx_stalled, 0) && READ_ONCE(priv->busy) &&
 	    !atomic_read(&priv->suspending))
 		queue_work(priv->serial_wq, (struct work_struct *)&priv->rx_work);
@@ -558,7 +561,7 @@ static ssize_t bcm_spi_read(struct file *filp, char __user *buf, size_t size, lo
 	return rd_size;
 }
 
-static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
+static ssize_t bcm_spi_do_write(struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
 {
 	struct bcm_spi_file *bf = filp->private_data;
 	struct bcm_spi_priv *priv = bf->priv;
@@ -610,6 +613,7 @@ static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t s
 
 	/* kick start rxtx thread */
 	/* we don't want to queue work in suspending and shutdown */
+	/* R17 (Sol R16-S1): inside the teardown gate (bcm_spi_write()): serial_wq exists */
 	if (queued && !atomic_read(&priv->suspending))
 		queue_work(priv->serial_wq, (struct work_struct *)&priv->tx_work);
 
@@ -626,7 +630,7 @@ static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t s
 	return refused && bbd_tl_filter_enforce ? -EPERM : done;
 }
 
-static unsigned int bcm_spi_poll(struct file *filp, poll_table *wait)
+static unsigned int bcm_spi_do_poll(struct file *filp, poll_table *wait)
 {
 	struct bcm_spi_file *bf = filp->private_data;
 	struct bcm_spi_priv *priv = bf->priv;
@@ -652,6 +656,70 @@ static unsigned int bcm_spi_poll(struct file *filp, poll_table *wait)
 	return mask;
 }
 
+/*
+ * R17 (Sol R16-S1): every ttyBCM file operation runs inside the hub-stack
+ * teardown gate (crownlte_shub_s2.c), so the removal and the shutdown wait
+ * for a read or write that already passed its checks (and may still queue
+ * rx/tx work) before they destroy serial_wq, and refuse every later one.
+ * An open is admitted only once the probe completed (bbd_init() included:
+ * Sol R16-S3, a failed probe unwinds with no ttyBCM file ever opened).
+ */
+static int bcm_spi_open(struct inode *inode, struct file *filp)
+{
+	struct bcm_spi_priv *priv = container_of(filp->private_data, struct bcm_spi_priv, misc);
+	int ret = -ENODEV;
+
+	if (!crownlte_shub_gate_enter())
+		return -ENODEV;
+	if (smp_load_acquire(&priv->ready))
+		ret = bcm_spi_do_open(inode, filp);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+/* always runs (the session of a removed stack is retired: touches nothing) */
+static int bcm_spi_release(struct inode *inode, struct file *filp)
+{
+	int ret;
+
+	crownlte_shub_gate_hold();
+	ret = bcm_spi_do_release(inode, filp);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+static ssize_t bcm_spi_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
+{
+	ssize_t ret;
+
+	if (!crownlte_shub_gate_enter())
+		return -ENODEV;
+	ret = bcm_spi_do_read(filp, buf, size, ppos);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+static ssize_t bcm_spi_write(struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
+{
+	ssize_t ret;
+
+	if (!crownlte_shub_gate_enter())
+		return -ENODEV;
+	ret = bcm_spi_do_write(filp, buf, size, ppos);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+static unsigned int bcm_spi_poll(struct file *filp, poll_table *wait)
+{
+	unsigned int mask;
+
+	if (!crownlte_shub_gate_enter())
+		return POLLERR;
+	mask = bcm_spi_do_poll(filp, wait);
+	crownlte_shub_gate_exit();
+	return mask;
+}
 
 static const struct file_operations bcm_spi_fops = {
 	.owner		  =  THIS_MODULE,
@@ -1349,11 +1417,14 @@ static irqreturn_t bcm_irq_handler(int irq, void *pdata)
 	if (atomic_xchg(&priv->irq_enabled, 0))
 		disable_irq_nosync(priv->spi->irq);
 
-	spin_unlock(&priv->irq_lock);
-
-	/* we don't want to queue work in suspending and shutdown */
-	if (!atomic_read(&priv->suspending))
+	/*
+	 * we don't want to queue work in suspending and shutdown. R17 (Sol
+	 * R16-S1): the hand-off happens under irq_lock; the removal and the
+	 * shutdown set dead under it (then sync the IRQ) before serial_wq goes.
+	 */
+	if (!priv->dead && !atomic_read(&priv->suspending))
 		queue_work(priv->serial_wq, (struct work_struct *)&priv->rx_work);
+	spin_unlock(&priv->irq_lock);
 
 	return IRQ_HANDLED;
 }
@@ -1426,15 +1497,25 @@ static void bcm_spi_shutdown(struct spi_device *spi)
 #ifdef CONFIG_TRANSFER_STAT
 	bcm_ssi_print_trans_stat(priv);
 #endif
-    
+
+	/*
+	 * R17 (Sol R16-S1): serial_wq is destroyed below while lhd may still
+	 * run. Close the teardown gate first (waits for every admitted ttyBCM
+	 * or BBD operation, refuses every later one), then stop the IRQ
+	 * hand-off under irq_lock and the worker's re-queueing (busy).
+	 */
+	crownlte_shub_gate_close();
 	atomic_set(&priv->suspending, 1);
 
 	/* Disable irq */
 	spin_lock_irqsave(&priv->irq_lock, flags);
+	priv->dead = true;
+	priv->busy = false;
 	if (atomic_xchg(&priv->irq_enabled, 0))
 		disable_irq_nosync(spi->irq);
 
 	spin_unlock_irqrestore(&priv->irq_lock, flags);
+	synchronize_irq(spi->irq);
 
 	pr_info("[SSPBBD]: %s **\n", __func__);
 
@@ -1444,6 +1525,7 @@ static void bcm_spi_shutdown(struct spi_device *spi)
 		destroy_workqueue(priv->serial_wq);
 		priv->serial_wq = NULL;
 	}
+	crownlte_shub_gate_close_done();
 
 	pr_info("[SSPBBD]: %s --\n", __func__);
 }
@@ -1452,7 +1534,7 @@ static int bcm_spi_probe(struct spi_device *spi)
 {
 	struct gpio_desc *host_req, *mcu_req, *mcu_resp;
 	struct bcm_spi_priv *priv;
-	int ret;
+	int ret, err = -ENODEV;
 
 	if (!spi->dev.of_node) {
 		pr_err("[SSPBBD]: Failed to find of_node\n");
@@ -1592,13 +1674,24 @@ static int bcm_spi_probe(struct spi_device *spi)
 		goto free_irq;
 	}
 
-	pr_notice("[SSPBBD]: Probe OK. irq=%d, priv=0x%pK\n", spi->irq, priv);
-
-	/* Init BBD & SSP */
+	/*
+	 * Init BBD & SSP. R17 (Sol R16-S3): ttyBCM opens are refused until it
+	 * succeeded (priv->ready), so a failure unwinds everything with no
+	 * ttyBCM file ever opened (misc_deregister() waits for an open in
+	 * progress: misc_open() holds misc_mtx) and the error propagates; the
+	 * BBD side made itself retryable (bbd_init()), so a later probe can
+	 * succeed.
+	 */
 	ret = bbd_init(&spi->dev);
-	if (ret)
-		pr_err("[SSPBBD]: bbd_init failed %d: /dev/bbd_* and the SSP hub are not available\n",
+	if (ret) {
+		pr_err("[SSPBBD]: bbd_init failed %d: probe failed and unwound (retryable)\n",
 		       ret);
+		misc_deregister(&priv->misc);
+		err = ret;
+		goto free_irq;
+	}
+	smp_store_release(&priv->ready, true);
+	pr_notice("[SSPBBD]: Probe OK. irq=%d, priv=0x%pK\n", spi->irq, priv);
 
 	return 0;
 
@@ -1618,7 +1711,7 @@ free_mem:
 	kfree(priv->rx_buf);
 	kfree(priv);
 err_exit:
-	return -ENODEV;
+	return err;
 }
 
 
@@ -1635,14 +1728,22 @@ static void bcm_spi_remove(struct spi_device *spi)
 	 * stale: their I/O is refused and their release touches nothing);
 	 * 2. no new ttyBCM open, RX/TX stopped; 3. every BBD/SSP timer and work
 	 * stopped (bbd_teardown()).
+	 * R17 (Sol R16): no new ttyBCM open first (misc_deregister() takes
+	 * misc_mtx, under which misc_open() calls our open, which takes the
+	 * gate: so before the gate, never under it). Then the teardown gate is
+	 * closed: every admitted ttyBCM/BBD file operation and store (which may
+	 * still queue work, take a wakelock or arm a timer) has returned, every
+	 * later one is refused; it stays held until the end.
 	 */
-	crownlte_shub_s2_teardown();
 	misc_deregister(&priv->misc);
+	crownlte_shub_gate_close();
+	crownlte_shub_s2_teardown();
 
 	atomic_set(&priv->suspending, 1);
 
-	/* Disable irq */
+	/* Disable irq; R17: dead under irq_lock ends the HOST_REQ hand-off */
 	spin_lock_irqsave(&priv->irq_lock, flags);
+	priv->dead = true;
 	priv->busy = false;
 	if (atomic_xchg(&priv->irq_enabled, 0))
 		disable_irq_nosync(spi->irq);
@@ -1651,19 +1752,24 @@ static void bcm_spi_remove(struct spi_device *spi)
 	synchronize_irq(spi->irq);
 
 	/* Flush work */
-	flush_workqueue(priv->serial_wq);
-	destroy_workqueue(priv->serial_wq);
+	if (priv->serial_wq) {
+		flush_workqueue(priv->serial_wq);
+		destroy_workqueue(priv->serial_wq);
+		priv->serial_wq = NULL;
+	}
 
 	g_bcm_gps = NULL;
-	bbd_teardown("ttyBCM removed");
+	bbd_teardown("ttyBCM removed");	/* R17: releases the BBD wakelocks too */
 
 	/*
 	 * R16: priv (and its buffers) is kept, not freed: a stale /dev/ttyBCM
 	 * file that is still open may poll its wait queue (bcm_spi_poll()
 	 * registers before it checks the session). A one-time leak on a
-	 * terminal removal; the hub needs a reboot anyway.
+	 * terminal removal; the hub needs a reboot anyway. bcm_wake_lock is
+	 * never taken (nothing to release).
 	 */
 	free_irq(spi->irq, priv);
+	crownlte_shub_gate_close_done();
 }
 
 void bcm4773_debug_info(void)

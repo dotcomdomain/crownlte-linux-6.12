@@ -1086,6 +1086,7 @@ u8 get_accel_range(struct ssp_data *data);
 int parse_dataframe(struct ssp_data *data, char *pchRcvDataFrame, int iLength);
 void enable_debug_timer(struct ssp_data *data);
 void disable_debug_timer(struct ssp_data *data);
+void shutdown_debug_timer(struct ssp_data *data);	/* R17: terminal */
 int initialize_debug_timer(struct ssp_data *data);
 void get_proximity_threshold(struct ssp_data *data);
 void report_meta_data(struct ssp_data *data, struct sensor_value *s);

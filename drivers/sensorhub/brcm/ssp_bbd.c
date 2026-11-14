@@ -660,11 +660,13 @@ void ssp_bbd_teardown(void *ssp_data)
 
 	clean_pending_list(data);
 	mutex_lock(&data->comm_mutex);
-	data->torn_down = true;
+	WRITE_ONCE(data->torn_down, true);	/* R17: read unlocked by the debug timer */
 	data->shub_gen++;
 	ssp_enable(data, false);
 	mutex_unlock(&data->comm_mutex);
-	disable_debug_timer(data);		/* del_timer_sync + cancel_work_sync */
+	/* R17 (Sol R16-S2): timer_shutdown_sync: an enable_irq store or a resume
+	 * cannot re-arm it (enable_debug_timer() also checks torn_down) */
+	shutdown_debug_timer(data);		/* + cancel_work_sync */
 	cancel_work_sync(&data->work_bbd_mcu_ready);
 	cancel_work_sync(&data->work_bbd_on_packet);
 	cancel_delayed_work_sync(&data->work_ssp_reset);

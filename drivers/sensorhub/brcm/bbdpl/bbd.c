@@ -59,7 +59,7 @@ void bbd_log_hex(const char *pIntroduction, const unsigned char *pData, unsigned
 #define BBD_BUFF_SIZE (PAGE_SIZE*2)
 struct bbd_cdev_priv {
 	const char *name;
-	struct cdev dev;			/* char device */
+	struct cdev *dev;			/* char device (R17: cdev_alloc()) */
 	bool busy;
 	struct circ_buf read_buf;		/* LHD reads from BBD */
 	struct mutex lock;			/* Lock for read_buf */
@@ -652,6 +652,12 @@ void bbd_session_retired(void)
 	spin_unlock_irqrestore(&bbd_relay_lock, flags);
 
 	bbd_dlw_close("session retired or ended");
+	/*
+	 * R17: a patch download the ended lhd started (BBD:SSI_PATCH_BEGIN)
+	 * never sends its ESW:READY/NOTREADY: do not let it block suspend
+	 */
+	if (wake_lock_active(&bbd.patch_wake_lock))
+		wake_unlock(&bbd.patch_wake_lock);
 	pr_info("[SSPBBD] bbd: state reset for the next session (nodes free, rings empty, LHD killer idle)\n");
 }
 
@@ -972,7 +978,13 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 
 	pr_info("%s : %s\n", __func__, buf);
 
-	if (READ_ONCE(bbd.dead)) {	/* R16: the hub stack was removed */
+	/*
+	 * R16: the hub stack was removed. R17 (Sol R16-S4): only a fast path;
+	 * every caller runs inside the teardown gate, which bbd_teardown()'s
+	 * caller holds exclusively, so no command (PATCH_BEGIN: patch_wake_lock)
+	 * can still be past this check when the teardown releases the wakelocks.
+	 */
+	if (READ_ONCE(bbd.dead)) {
 		pr_err_ratelimited("[SSPBBD] bbd: control ignored: hub stack removed\n");
 		return -ENODEV;
 	}
@@ -1061,6 +1073,25 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
  * bbd_common_open - Common open function for BBD devices
  *
  */
+/*
+ * R17 (Sol R16): every BBD entry point (the file operations and the
+ * /sys/bbd stores) runs inside the hub-stack teardown gate (outermost
+ * lock, crownlte_shub_s2.c) and only once bbd_init() completed
+ * (bbd_ready, Sol R16-S3: a failed init unwinds with no node or store
+ * ever admitted, so a retry may re-initialise its state).
+ */
+static bool bbd_ready;
+
+static bool bbd_enter(void)
+{
+	if (!crownlte_shub_gate_enter())
+		return false;
+	if (smp_load_acquire(&bbd_ready))
+		return true;
+	crownlte_shub_gate_exit();
+	return false;
+}
+
 static int bbd_common_open(struct inode *inode, struct file *filp)
 {
 	unsigned int minor = iminor(inode);
@@ -1379,14 +1410,17 @@ static ssize_t store_sysfs_bbd_control(struct kobject *kobj, struct kobj_attribu
 {
 	struct s2_session *hold;
 
+	if (!bbd_enter())	/* R17 (Sol R16-S4) */
+		return -ENODEV;
 	/* Sol R2 #4: control strings only from the authorised lhd */
 	/* Sol R5 #4: held like an open file, so no final cleanup runs under it */
 	hold = crownlte_shub_s2_io_hold("/sys/bbd/bbd");
-	if (!hold)
-		return -EPERM;
-	bbd_control(buf, strnlen(buf, len) + 1);
-	crownlte_shub_s2_trusted_close(hold);
-	return len;
+	if (hold) {
+		bbd_control(buf, strnlen(buf, len) + 1);
+		crownlte_shub_s2_trusted_close(hold);
+	}
+	crownlte_shub_gate_exit();
+	return hold ? len : -EPERM;
 }
 
 static ssize_t show_sysfs_bbd_pl(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
@@ -1430,14 +1464,19 @@ static ssize_t store_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribut
 	struct s2_session *hold;
 	int status;
 
+	if (!bbd_enter())	/* R17 */
+		return -ENODEV;
 	hold = crownlte_shub_s2_io_hold("/sys/bbd/lk_timeout");
-	if (!hold)
+	if (!hold) {
+		crownlte_shub_gate_exit();
 		return -EPERM;
+	}
 	status = kstrtol(buf, 0, &bbd.lk.timeout_sec);
 
 	if (bbd.lk.timeout_sec < 10)
 		bbd.lk.timeout_sec = 10; //base timeout 10sec
 	crownlte_shub_s2_trusted_close(hold);
+	crownlte_shub_gate_exit();
 	return status ? : len;
 }
 static ssize_t show_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
@@ -1448,12 +1487,17 @@ static ssize_t store_sysfs_lk_enable(struct kobject *kobj, struct kobj_attribute
 {
 	struct s2_session *hold;
 
+	if (!bbd_enter())	/* R17 */
+		return -ENODEV;
 	hold = crownlte_shub_s2_io_hold("/sys/bbd/lk_enable");
-	if (!hold)
+	if (!hold) {
+		crownlte_shub_gate_exit();
 		return -EPERM;
+	}
 	if (len)
 		bbd.lk.enabled = buf[0] == '0' ? false : true;
 	crownlte_shub_s2_trusted_close(hold);
+	crownlte_shub_gate_exit();
 
 	return len;
 }
@@ -1647,6 +1691,87 @@ static struct notifier_block bbd_notifier_block = {
 //--------------------------------------------------------------
 
 
+/*
+ * R17 (Sol R16-S1/S4): the BBD file operations inside the teardown gate
+ * (bbd_enter()); a release is always admitted (crownlte_shub_gate_hold()),
+ * a stale file's release touches nothing of a retired session.
+ */
+static int bbd_gated_open(struct inode *inode, struct file *filp)
+{
+	int ret;
+
+	if (!bbd_enter())
+		return -ENODEV;
+	ret = bbd_common_open(inode, filp);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+static int bbd_gated_release(struct inode *inode, struct file *filp)
+{
+	int ret;
+
+	crownlte_shub_gate_hold();
+	ret = bbd_common_release(inode, filp);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+static ssize_t bbd_gated_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
+{
+	ssize_t ret;
+
+	if (!bbd_enter())
+		return -ENODEV;
+	ret = bbd_common_read(filp, buf, size, ppos);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+static unsigned int bbd_gated_poll(struct file *filp, poll_table *wait)
+{
+	unsigned int mask;
+
+	if (!bbd_enter())
+		return POLLERR;
+	mask = bbd_common_poll(filp, wait);
+	crownlte_shub_gate_exit();
+	return mask;
+}
+
+static ssize_t bbd_gated_control_write(struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
+{
+	ssize_t ret;
+
+	if (!bbd_enter())
+		return -ENODEV;
+	ret = bbd_control_write(filp, buf, size, ppos);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+static ssize_t bbd_gated_patch_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
+{
+	ssize_t ret;
+
+	if (!bbd_enter())
+		return -ENODEV;
+	ret = bbd_patch_read(filp, buf, size, ppos);
+	crownlte_shub_gate_exit();
+	return ret;
+}
+
+static unsigned int bbd_gated_patch_poll(struct file *filp, poll_table *wait)
+{
+	unsigned int mask;
+
+	if (!bbd_enter())
+		return POLLERR;
+	mask = bbd_patch_poll(filp, wait);
+	crownlte_shub_gate_exit();
+	return mask;
+}
+
 static const struct file_operations bbd_fops[BBD_DEVICE_INDEX] = {
 	/* bbd shmd file operations */
 	{
@@ -1655,29 +1780,29 @@ static const struct file_operations bbd_fops[BBD_DEVICE_INDEX] = {
 	/* bbd sensor file operations */
 	{
 		.owner		=  THIS_MODULE,
-		.open		=  bbd_common_open,
-		.release	=  bbd_common_release,
-		.read		=  bbd_common_read,
+		.open		=  bbd_gated_open,
+		.release	=  bbd_gated_release,
+		.read		=  bbd_gated_read,
 		.write		=  NULL,
-		.poll		=  bbd_common_poll,
+		.poll		=  bbd_gated_poll,
 	},
 	/* bbd control file operations */
 	{
 		.owner		=  THIS_MODULE,
-		.open		=  bbd_common_open,
-		.release	=  bbd_common_release,
-		.read		=  bbd_common_read,
-		.write		=  bbd_control_write,
-		.poll		=  bbd_common_poll,
+		.open		=  bbd_gated_open,
+		.release	=  bbd_gated_release,
+		.read		=  bbd_gated_read,
+		.write		=  bbd_gated_control_write,
+		.poll		=  bbd_gated_poll,
 	},
 	/* bbd patch file operations */
 	{
 		.owner		=  THIS_MODULE,
-		.open		=  bbd_common_open,
-		.release	=  bbd_common_release,
-		.read		=  bbd_patch_read,
+		.open		=  bbd_gated_open,
+		.release	=  bbd_gated_release,
+		.read		=  bbd_gated_patch_read,
 		.write		=  NULL, /* /dev/bbd_patch is read-only */
-		.poll		=  bbd_patch_poll,	/* Sol R5 #5 */
+		.poll		=  bbd_gated_patch_poll,	/* Sol R5 #5 */
 	},
 };
 
@@ -1723,20 +1848,24 @@ static bool bbd_patch_check(void)
 /*
  * R16 (Sol R15-S1): bbd_init() ran (its state, works and timers exist from
  * then on). A second probe must not memset or re-initialise them.
+ * R17 (Sol R16-S3): cleared again when bbd_init() fails (bbd_init_unwind()):
+ * that probe may be retried. Set for good by a success.
  */
 static bool bbd_probed;
 
 /*
  * R16 (Sol R15-S1): terminal BBD/SSP teardown, on ttyBCM removal (after the
- * hub session was retired and the RX side stopped) and when bbd_init()
- * fails. Producers first: dead is set under bbd.lk.reset_mutex (no reset,
- * no retry scheduling) and before del_timer_sync() (no LHD-killer work
- * queueing after the drain); the PM
- * notifier (which re-arms the SSP debug timer) is removed. Then every BBD
- * and SSP timer and work is cancelled synchronously, the retry work outside
- * reset_mutex (it takes it), and the BBD workqueue is destroyed. A later
- * probe refuses to re-initialise (bbd_probed); the hub stays down until
- * reboot.
+ * hub session was retired and the RX side stopped). R17 (Sol R16): the
+ * caller holds the teardown gate exclusively, so no file operation or
+ * store is in progress (or will be admitted) any more. Producers first:
+ * dead is set under bbd.lk.reset_mutex (no reset, no retry scheduling) and
+ * before the timer shutdown (no LHD-killer work queueing after the drain;
+ * R17: timer_shutdown_sync(), so nothing can re-arm it); the PM notifier
+ * (which re-arms the SSP debug timer) is removed. Then every BBD and SSP
+ * timer and work is cancelled synchronously, the retry work outside
+ * reset_mutex (it takes it), the BBD workqueue is destroyed and (R17, Sol
+ * R16-S4) the BBD wakelocks are released. A later probe refuses to
+ * re-initialise (bbd_probed); the hub stays down until reboot.
  */
 void bbd_teardown(const char *why)
 {
@@ -1752,7 +1881,7 @@ void bbd_teardown(const char *why)
 		bbd.pm_registered = false;
 	}
 #ifdef CONFIG_LHD_KILLER
-	del_timer_sync(&bbd.lk.timer);
+	timer_shutdown_sync(&bbd.lk.timer);	/* R17: a later mod_timer() is a no-op */
 	bbd.lk.timer_enabled = false;
 	cancel_work_sync(&bbd.lk.work);
 	cancel_delayed_work_sync(&bbd.lk.retry_work);	/* outside reset_mutex */
@@ -1766,8 +1895,41 @@ void bbd_teardown(const char *why)
 #endif
 	if (bbd.ssp_priv)
 		ssp_bbd_teardown(bbd.ssp_priv);
-	pr_info("[SSPBBD] bbd: torn down (%s): BBD/SSP works and timers stopped, the hub stays down until reboot\n",
+	/*
+	 * R17 (Sol R16-S4): every control command that could take them has
+	 * returned (gate) and none can run again: release the BBD wakelocks
+	 * (patch_wake_lock: a download in progress; bbd_wake_lock: the resume
+	 * timeout). The SSP ones are released by the code that takes them or
+	 * time out (ssp_bbd_teardown()).
+	 */
+	wake_unlock(&bbd.patch_wake_lock);
+	wake_unlock(&bbd.bbd_wake_lock);
+	pr_info("[SSPBBD] bbd: torn down (%s): BBD/SSP works and timers stopped, wakelocks released, the hub stays down until reboot\n",
 		why);
+}
+
+/*
+ * R17 (Sol R16-S3): bbd_init() failed. It fails only before the PM notifier
+ * and the SSP exist, the LHD killer was never armed (control commands are
+ * refused until bbd_ready) and no node or store was ever admitted
+ * (bbd_ready is false; the char devices are cdev_alloc()ed, so a lookup
+ * still in flight holds its own cdev, not our state). Undo what is left
+ * and make the probe retryable.
+ */
+static void bbd_init_unwind(void)
+{
+#ifdef CONFIG_LHD_KILLER
+	if (bbd.lk.workq) {
+		destroy_workqueue(bbd.lk.workq);
+		bbd.lk.workq = NULL;
+	}
+#endif
+	wake_lock_destroy(&bbd.patch_wake_lock);
+	wake_lock_destroy(&bbd.bbd_wake_lock);
+	kvfree(bbd_blob);
+	bbd_blob = NULL;
+	bbd_blob_len = 0;
+	bbd_probed = false;
 }
 
 int bbd_init(struct device *dev)
@@ -1777,7 +1939,8 @@ int bbd_init(struct device *dev)
 
 	/*
 	 * R16 (Sol R15-S1): never memset or re-initialise state whose works or
-	 * timers may still be live; after a removal the hub stack needs a reboot
+	 * timers may still be live; after a removal the hub stack needs a reboot.
+	 * R17 (Sol R16-S3): after a failed (unwound) bbd_init() it may run again.
 	 */
 	if (bbd_probed) {
 		pr_err("[SSPBBD] bbd: second probe refused: BBD/SSP were already initialised (removal is terminal until reboot)\n");
@@ -1793,6 +1956,10 @@ int bbd_init(struct device *dev)
 #ifdef CONFIG_LHD_KILLER
 	/* before any char device exists: open() of bbd_sensor uses lk.lock */
 	bbd_init_lk();
+	if (!bbd.lk.workq) {	/* R17: the timer callback queues onto it */
+		pr_err("BBD:%s() no LHD-killer workqueue\n", __func__);
+		goto exit;
+	}
 #endif
 	bbd.patch_ok = bbd_patch_check();
 	if (bbd.patch_ok)
@@ -1823,7 +1990,7 @@ int bbd_init(struct device *dev)
 	/* Create BBD char devices */
 	for (minor = 0; minor < BBD_DEVICE_INDEX; minor++) {
 		dev_t devno = MKDEV(MAJOR(bbd.devt), minor);
-		struct cdev *cdev = &bbd.priv[minor].dev;
+		struct cdev *cdev;
 		const char *name = bbd_dev_name[minor];
 		struct device *cdevice;
 
@@ -1841,15 +2008,28 @@ int bbd_init(struct device *dev)
 		if (minor == BBD_MINOR_PATCH && !bbd.patch_ok)
 			continue;
 
-		/* Register cdev which relates above device number with this BBD device */
-		cdev_init(cdev, &bbd_fops[minor]);
+		/*
+		 * Register cdev which relates above device number with this BBD
+		 * device. R17 (Sol R16-S3): allocated, not embedded in bbd, so a
+		 * char device lookup still holding it after a failed init never
+		 * points into state a retry memsets (the file operations find
+		 * their state by minor).
+		 */
+		cdev = cdev_alloc();
+		if (!cdev) {
+			ret = -ENOMEM;
+			goto free_devs;
+		}
+		cdev->ops = &bbd_fops[minor];
 		cdev->owner = THIS_MODULE;
 		ret = cdev_add(cdev, devno, 1);
 		if (ret) {
 			pr_err("BBD:%s()) failed to cdev_add() \"%s\", ret=%d",
 							__func__, name, ret);
+			kobject_put(&cdev->kobj);
 			goto free_devs;
 		}
+		bbd.priv[minor].dev = cdev;
 
 		/* Let it show in FS */
 		cdevice = device_create(bbd.class, NULL, devno, NULL, "%s", name);
@@ -1857,6 +2037,7 @@ int bbd_init(struct device *dev)
 			ret = PTR_ERR(cdevice);
 			pr_err("BBD:%s() failed to device_create() \"%s\", ret=%d", __func__, name, ret);
 			cdev_del(cdev);
+			bbd.priv[minor].dev = NULL;
 			goto free_devs;
 		}
 
@@ -1897,24 +2078,27 @@ int bbd_init(struct device *dev)
 #ifdef DEBUG_1HZ_STAT
 	bbd_init_stat();
 #endif
+	/* R17 (Sol R16-S3): from now on the nodes and stores admit callers */
+	smp_store_release(&bbd_ready, true);
 	return 0;
 
 free_kobj:
-	kobject_put(bbd.kobj);
+	kobject_put(bbd.kobj);	/* waits for a store in progress (refused: !bbd_ready) */
 free_devs:
 	while (--minor > BBD_MINOR_SHMD) {
 		dev_t devno = MKDEV(MAJOR(bbd.devt), minor);
 
-		if (minor == BBD_MINOR_PATCH && !bbd.patch_ok)
+		if (!bbd.priv[minor].dev)
 			continue;
 		device_destroy(bbd.class, devno);
-		cdev_del(&bbd.priv[minor].dev);
+		cdev_del(bbd.priv[minor].dev);
+		bbd.priv[minor].dev = NULL;
 	}
 	unregister_chrdev_region(bbd.devt, BBD_DEVICE_INDEX);
 free_class:
 	class_destroy(bbd.class);
 exit:
-	bbd_teardown("bbd_init failed");	/* R16: the LHD-killer workqueue exists */
+	bbd_init_unwind();	/* R17 (Sol R16-S3): retryable, the error propagates */
 	return ret;
 }
 

@@ -67,6 +67,18 @@ struct s2_session *crownlte_shub_s2_trusted_open(const char *node);
 void crownlte_shub_s2_open_done(struct s2_session *s);
 /* R16 (Sol R15-S1): no new session, retire the current one (removal) */
 void crownlte_shub_s2_teardown(void);
+/*
+ * R17 (Sol R16): the hub-stack teardown gate (crownlte_shub_s2.c). Every
+ * externally entered producer runs inside it: enter() (false once the
+ * stack is torn down: refuse) ... exit(); a release uses hold() (always
+ * admitted, still drained). close() drains everything admitted, refuses
+ * everything after and returns with the gate held; close_done() drops it.
+ */
+bool crownlte_shub_gate_enter(void);
+void crownlte_shub_gate_hold(void);
+void crownlte_shub_gate_exit(void);
+void crownlte_shub_gate_close(void);
+void crownlte_shub_gate_close_done(void);
 /* release: live = close_begin(s); if (live) tear down; close_end(s) (Sol R4) */
 bool crownlte_shub_s2_close_begin(struct s2_session *s);
 void crownlte_shub_s2_close_end(struct s2_session *s);

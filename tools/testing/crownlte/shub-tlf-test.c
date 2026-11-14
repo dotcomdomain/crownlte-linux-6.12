@@ -88,6 +88,231 @@ skip0:
 }
 
 /*
+ * R17 (Sol R16): the teardown gate. Actors 0 and 1 are externally entered
+ * producers (or the debug timer), actor 2 the removal (or the probe). Each
+ * step is atomic; the DFS runs every interleaving and checks the terminal
+ * states. fixed = 1 is R17 (gate: enter = shared + dead check, close =
+ * exclusive + dead, held to the end; timer shutdown; wakelock release;
+ * retryable unwind with ready gating), fixed = 0 is 9869289c8 (unlocked
+ * flag checks only).
+ *  G17_WRITE: ttyBCM write (actor 0) and read restart (actor 1) vs removal:
+ *    check suspending, queue_work(serial_wq); removal: suspending, flush +
+ *    destroy serial_wq. Bad: a queue_work onto the destroyed workqueue.
+ *  G17_CTRL: two BBD:SSI_PATCH_BEGIN commands vs removal: check bbd.dead,
+ *    take patch_wake_lock. Bad: the wakelock still held at the end.
+ *  G17_EIRQ: the SSP enable_irq store (actor 0) and the debug timer
+ *    (actor 1, fires up to 3 times: queue work, re-arm) vs removal:
+ *    torn_down, stop the timer, cancel the work. Bad: armed or queued at
+ *    the end.
+ *  G17_PROBE: bbd_init() fails once (after its nodes were published) and is
+ *    retried; an opener (actor 0, 2 attempts) races it. Bad: the retry
+ *    refused (-EBUSY), a retry memset under an open file, a leaked wakeup
+ *    source, or no working hub at the end.
+ * Any terminal state with the removal not finished is a deadlock (bad).
+ */
+enum { G17_WRITE, G17_CTRL, G17_EIRQ, G17_PROBE };
+struct g17 {
+	signed char pc[3], pr[3], lat[3];
+	signed char rd, wr, gdead;		/* gate: readers, writer, dead */
+	signed char flag;			/* suspending / bbd.dead / torn_down */
+	signed char wq, queued, uaf;		/* serial_wq */
+	signed char wake;			/* patch_wake_lock */
+	signed char armed, work, shut, fires;	/* debug timer */
+	signed char probed, pub, ready, gen, opened, ws, ebusy, clobber;
+};
+struct g17_cfg { int scen, fixed; long paths, bad; };
+
+/* gate entry of actor a: 1 moved, 0 blocked; *in = admitted */
+static int g17_enter(const struct g17_cfg *c, struct g17 *s, int *in)
+{
+	*in = 1;
+	if (!c->fixed)
+		return 1;
+	if (s->wr)
+		return 0;
+	if (s->gdead)
+		*in = 0;
+	else
+		s->rd++;
+	return 1;
+}
+
+static int g17_step(const struct g17_cfg *c, struct g17 *s, int a)
+{
+	int in;
+
+	if (a == 2) {				/* the removal or the probe */
+		if (c->scen == G17_PROBE) {
+			switch (s->pc[2]) {
+			case 0:
+				if (s->probed) {
+					s->ebusy = 1;
+					s->pc[2] = 9;
+				} else {
+					s->probed = 1;
+					s->pc[2] = 1;
+				}
+				return 1;
+			case 1:			/* memset + wake_lock_init */
+				if (s->opened)
+					s->clobber = 1;
+				s->gen++;
+				s->ws++;
+				s->pc[2] = 2;
+				return 1;
+			case 2:			/* nodes and stores published */
+				s->pub = 1;
+				s->pc[2] = 3;
+				return 1;
+			case 3:
+				if (s->pr[2] == 0) {	/* the first attempt fails */
+					s->pub = 0;
+					s->pc[2] = 4;
+				} else {
+					s->ready = 1;
+					s->pc[2] = 9;
+				}
+				return 1;
+			case 4:			/* unwind */
+				if (c->fixed) {
+					s->ws--;
+					s->probed = 0;
+				}
+				s->pr[2] = 1;
+				s->pc[2] = 0;	/* the retry */
+				return 1;
+			}
+			return 0;
+		}
+		switch (s->pc[2]) {
+		case 0:				/* gate close */
+			if (c->fixed) {
+				if (s->rd)
+					return 0;
+				s->wr = 1;
+				s->gdead = 1;
+			}
+			s->pc[2] = 1;
+			return 1;
+		case 1:
+			s->flag = 1;
+			s->pc[2] = 2;
+			return 1;
+		case 2:
+			if (c->scen == G17_WRITE) {
+				s->queued = 0;
+				s->wq = 0;
+			} else if (c->scen == G17_CTRL) {
+				if (c->fixed)
+					s->wake = 0;
+			} else {		/* del_timer_sync / timer_shutdown_sync */
+				s->armed = 0;
+				if (c->fixed)
+					s->shut = 1;
+			}
+			s->pc[2] = 3;
+			return 1;
+		case 3:
+			if (c->scen == G17_EIRQ)
+				s->work = 0;	/* cancel_work_sync */
+			s->wr = 0;
+			s->pc[2] = 9;
+			return 1;
+		}
+		return 0;
+	}
+
+	if (c->scen == G17_PROBE) {
+		if (a != 0 || s->pc[0] == 9)
+			return 0;
+		if (s->pc[0] == 0) {		/* char device lookup */
+			if (!s->pub) {
+				if (++s->pr[0] >= 2)
+					s->pc[0] = 9;
+				return 1;
+			}
+			s->pc[0] = 1;
+			return 1;
+		}
+		/* bbd_enter(): R17 checks bbd_ready, 9869289c8 does not */
+		if (c->fixed && !s->ready) {
+			s->pc[0] = ++s->pr[0] >= 2 ? 9 : 0;
+			return 1;
+		}
+		s->opened = s->gen;
+		s->pc[0] = 9;
+		return 1;
+	}
+
+	if (c->scen == G17_EIRQ && a == 1) {	/* the debug timer callback */
+		if (!s->armed || s->fires >= 3)
+			return 0;
+		s->armed = 0;
+		s->fires++;
+		if (!(c->fixed && s->flag)) {
+			s->work = 1;
+			s->armed = 1;
+		}
+		return 1;
+	}
+
+	switch (s->pc[a]) {
+	case 0:
+		if (!g17_enter(c, s, &in))
+			return 0;
+		s->pc[a] = in ? 1 : 9;
+		return 1;
+	case 1:
+		/* G17_EIRQ: 9869289c8's enable_debug_timer() checks nothing */
+		s->lat[a] = c->scen == G17_EIRQ && !c->fixed ? 0 : s->flag;
+		s->pc[a] = 2;
+		return 1;
+	case 2:
+		if (!s->lat[a]) {
+			if (c->scen == G17_WRITE) {
+				if (!s->wq)
+					s->uaf = 1;
+				else
+					s->queued = 1;
+			} else if (c->scen == G17_CTRL) {
+				s->wake = 1;
+			} else if (!s->shut) {	/* mod_timer() after shutdown: no-op */
+				s->armed = 1;
+			}
+		}
+		if (c->fixed)
+			s->rd--;
+		s->pc[a] = 9;
+		return 1;
+	}
+	return 0;
+}
+
+static void g17_dfs(struct g17_cfg *c, const struct g17 *s)
+{
+	int a, moved = 0;
+
+	for (a = 0; a < 3; a++) {
+		struct g17 n = *s;
+
+		if (g17_step(c, &n, a)) {
+			moved = 1;
+			g17_dfs(c, &n);
+		}
+	}
+	if (moved)
+		return;
+	c->paths++;
+	if (s->pc[2] != 9)
+		c->bad++;		/* deadlock */
+	else if (c->scen == G17_WRITE ? s->uaf || s->queued :
+		 c->scen == G17_CTRL ? s->wake :
+		 c->scen == G17_EIRQ ? s->armed || s->work :
+		 s->ebusy || s->clobber || !s->ready || s->ws != 1)
+		c->bad++;
+}
+
+/*
  * Sol R14-S1..S3: model of a deferred hub reset (pending, retry work) vs a
  * drop (session change / hub restart), a recovery (ESW:READY drop, then MCU
  * init clears SSP "resetting") and a new refused reset request, all
@@ -1485,6 +1710,30 @@ int main(void)
 		printf("%s R16 teardown order (dead, then synchronous cancel): %ld interleavings, %ld left scheduled; cancel-then-dead %ld of %ld left scheduled (must be > 0)\n",
 		       ok ? "PASS" : "FAIL", good.paths, good.left, bad.left, bad.paths);
 		fails += !ok;
+	}
+	{
+		static const char * const nm[] = {
+			"ttyBCM write + read restart vs remove (queue_work on a destroyed serial_wq)",
+			"BBD:SSI_PATCH_BEGIN x2 vs remove (patch_wake_lock held at the end)",
+			"SSP enable_irq store + debug timer vs remove (timer armed or work queued at the end)",
+			"failed first bbd_init() then retry, opener racing (EBUSY, memset under an open file, wakeup-source leak, no hub)",
+		};
+		int sc, ok;
+
+		for (sc = G17_WRITE; sc <= G17_PROBE; sc++) {
+			struct g17_cfg r17 = { sc, 1 }, old = { sc, 0 };
+			struct g17 z;
+
+			memset(&z, 0, sizeof(z));
+			z.wq = 1;
+			z.armed = sc == G17_EIRQ;	/* the debug timer runs */
+			g17_dfs(&r17, &z);
+			g17_dfs(&old, &z);
+			ok = !r17.bad && old.bad;
+			printf("%s R17 teardown gate, %s: R17 %ld interleavings, %ld bad; 9869289c8 %ld of %ld bad (must be > 0)\n",
+			       ok ? "PASS" : "FAIL", nm[sc], r17.paths, r17.bad, old.bad, old.paths);
+			fails += !ok;
+		}
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;

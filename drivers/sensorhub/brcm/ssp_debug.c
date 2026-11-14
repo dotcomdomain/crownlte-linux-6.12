@@ -152,6 +152,11 @@ bool reset_mcu_gen(struct ssp_data *data, unsigned int gen)
 	func_dbg();
 
 	mutex_lock(&data->comm_mutex);
+	if (data->torn_down) {	/* R17: the hub stack was removed */
+		mutex_unlock(&data->comm_mutex);
+		pr_info("[SSP]: reset request after the hub stack was removed dropped\n");
+		return false;
+	}
 	if (gen != data->shub_gen) {
 		mutex_unlock(&data->comm_mutex);
 		pr_info("[SSP]: reset request of an ended hub session dropped (generation %u, now %u)\n",
@@ -493,6 +498,9 @@ static void debug_timer_func(struct timer_list *t)
 {
 	struct ssp_data *data = from_timer(data, t, debug_timer);
 
+	/* R17 (Sol R16-S2): no work and no re-arm once the hub stack is gone */
+	if (READ_ONCE(data->torn_down))
+		return;
 	queue_work(data->debug_wq, &data->work_debug);
 	mod_timer(&data->debug_timer,
 		round_jiffies_up(jiffies + SSP_DEBUG_TIMER_SEC));
@@ -500,6 +508,9 @@ static void debug_timer_func(struct timer_list *t)
 
 void enable_debug_timer(struct ssp_data *data)
 {
+	/* R17 (Sol R16-S2): the enable_irq store, a PM resume: not after teardown */
+	if (READ_ONCE(data->torn_down))
+		return;
 	mod_timer(&data->debug_timer,
 		round_jiffies_up(jiffies + SSP_DEBUG_TIMER_SEC));
 }
@@ -507,6 +518,17 @@ void enable_debug_timer(struct ssp_data *data)
 void disable_debug_timer(struct ssp_data *data)
 {
 	del_timer_sync(&data->debug_timer);
+	cancel_work_sync(&data->work_debug);
+}
+
+/*
+ * R17 (Sol R16-S2): terminal (ssp_bbd_teardown(), after torn_down): the
+ * timer is shut down, so an enable_debug_timer() that read torn_down just
+ * before it was set cannot arm it again (mod_timer() is then a no-op).
+ */
+void shutdown_debug_timer(struct ssp_data *data)
+{
+	timer_shutdown_sync(&data->debug_timer);
 	cancel_work_sync(&data->work_debug);
 }
 

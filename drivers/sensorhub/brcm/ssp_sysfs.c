@@ -17,6 +17,7 @@
 #include <linux/math64.h>
 #include <linux/string.h>
 #include "ssp_iio.h"
+#include "crownlte_shub_s2.h"	/* R17: the teardown gate */
 #define BATCH_IOCTL_MAGIC		0xFC
 
 struct batch_config {
@@ -292,6 +293,12 @@ static ssize_t set_enable_irq(struct device *dev,
 	if (kstrtou8(buf, 10, &dTemp) < 0)
 		return -1;
 
+	/*
+	 * R17 (Sol R16-S2): resets the hub and arms the debug timer: inside
+	 * the hub-stack teardown gate (crownlte_shub_s2.c), refused after it
+	 */
+	if (!crownlte_shub_gate_enter())
+		return -ENODEV;
 	pr_info("[SSP] %s - %d start\n", __func__, dTemp);
 	mutex_lock(&data->ssp_enable_mutex);
 	if (dTemp) {
@@ -303,6 +310,7 @@ static ssize_t set_enable_irq(struct device *dev,
 	} else
 		pr_err("[SSP] %s - invalid value\n", __func__);
 	mutex_unlock(&data->ssp_enable_mutex);
+	crownlte_shub_gate_exit();
 	pr_info("[SSP] %s - %d end\n", __func__, dTemp);
 	return size;
 }

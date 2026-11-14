@@ -35,6 +35,7 @@
 #include <linux/kstrtox.h>
 #include <linux/mfd/syscon.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pm_runtime.h>
@@ -138,11 +139,70 @@ int crownlte_shub_s2_deps_ready(struct device *dev)
 /* ---------------------------------------------------------------- power */
 
 /*
+ * R17 (Sol R16): the hub-stack teardown gate. One rw_semaphore, taken
+ * shared (down_read) at the outermost level of every externally entered
+ * producer, and nowhere else (never nested, never under another lock):
+ *  - /dev/ttyBCM open, release, read, write, poll (bcm_gps_spi.c);
+ *  - /dev/bbd_sensor, bbd_control, bbd_patch open, release, read, poll and
+ *    the control write; the /sys/bbd stores bbd, lk_timeout, lk_enable
+ *    (bbd.c);
+ *  - the SSP enable_irq store (reset + debug timer, ssp_sysfs.c);
+ *  - the mcu_power store (hub power, here).
+ * An entry checks dead under it: once set, it refuses (a release is still
+ * admitted, its stale session touches nothing). The ttyBCM removal and the
+ * shutdown take it exclusively and set dead, which waits for every
+ * admitted producer to return; only then do they retire the session,
+ * stop the IRQ hand-off, cancel and flush works and timers, destroy the
+ * workqueues and release the wakelocks, with the gate held to the end.
+ * The HOST_REQ IRQ does not take it: it checks the ttyBCM dead flag under
+ * irq_lock, which the teardown sets under irq_lock before it syncs the IRQ.
+ * Lock order: misc_mtx (misc_open() calls the ttyBCM open under it) and a
+ * sysfs active reference -> s2_gate -> s2_session_mutex, s2_power_lock,
+ * ssp_enable_mutex, comm_mutex, reset_mutex, xfer_lock and every other
+ * hub lock. The teardown takes misc_mtx (misc_deregister()) before the
+ * gate, never under it; removes no sysfs node; and nothing it waits for
+ * (works, timers, the PM notifier chain) takes the gate.
+ */
+static DECLARE_RWSEM(s2_gate);
+static bool s2_gate_dead;	/* s2_gate */
+
+bool crownlte_shub_gate_enter(void)
+{
+	down_read(&s2_gate);
+	if (!s2_gate_dead)
+		return true;
+	up_read(&s2_gate);
+	return false;
+}
+
+void crownlte_shub_gate_hold(void)
+{
+	down_read(&s2_gate);
+}
+
+void crownlte_shub_gate_exit(void)
+{
+	up_read(&s2_gate);
+}
+
+void crownlte_shub_gate_close(void)
+{
+	down_write(&s2_gate);
+	s2_gate_dead = true;
+}
+
+void crownlte_shub_gate_close_done(void)
+{
+	up_write(&s2_gate);
+}
+
+/*
  * Sol R11: s2_power_lock is the hub power-op mutex. It covers a whole power
  * operation (pre-read, rail write, verify, settle sleep and the RX link
  * reset), every session cleanup (retirement, final close) and the patch
  * download link reset, so no link reset can be deferred past another power
  * operation or a session change.
+ * R17: every lock below is inner to s2_gate (the teardown gate above).
  * Lock order: s2_session_mutex -> s2_power_lock -> xfer_lock -> ssp_pkt_lock
  * -> pending_mutex; s2_power_lock -> comm_mutex -> pending_mutex and
  * s2_power_lock -> bbd node locks (session cleanup). s2_trust_lock is never
@@ -269,7 +329,10 @@ static ssize_t mcu_power_store(struct device *dev, struct device_attribute *attr
 		return ret;
 	if (v > 1)
 		return -EINVAL;
+	if (!crownlte_shub_gate_enter())	/* R17: the hub stack was torn down */
+		return -ENODEV;
 	ret = crownlte_shub_s2_mcu_power_set(v);
+	crownlte_shub_gate_exit();
 	return ret ? ret : count;
 }
 /* 0664 as 4.9: the vendor rc chowns it root:system and lhd (gid system) writes */
@@ -1163,7 +1226,8 @@ void crownlte_shub_s2_schedule_report(void *ssp_data)
  * while the transport still exists; its files become stale, so their I/O,
  * poll and release touch nothing), then the session watchdog and the 150 s
  * report work are cancelled synchronously (outside the session mutex,
- * which the watchdog takes).
+ * which the watchdog takes). R17: called with the teardown gate held
+ * exclusively (no file operation or store in progress).
  */
 void crownlte_shub_s2_teardown(void)
 {
