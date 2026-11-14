@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte sleep-2 opt-ins (branch crownlte-sleep-2,
+ * Documentation/crownlte/sleep-2.md), included after the sleep-1 dtsi.
+ *
+ *  - decon_f: the 4.9 screen off/on for Android's blank and for system
+ *    suspend (dpu_power.c), at the domain level: panel display off + sleep
+ *    in, DECON stop, DSIM stop, MIPI PHY isolated (PMU 0x70c), pd-dpu off
+ *    through cal_pd_control (4.9 pd-dpu@14064020: cal_id 0xb1380004,
+ *    need_smc 0x16010204), and the full re-init at the screen on. Two more
+ *    register windows: the DSIM DPHY (4.9 dsim reg 2, 0x16160000) and
+ *    SYSREG_DPU (DISP_DPU_MIPI_PHY_CON). No PMIC write: the panel rails
+ *    (S2DOS05) stay on, the panel sleeps.
+ *  - touchscreen: sensing stops at the screen off, restarts at the screen
+ *    on (SENSE_OFF/SENSE_ON, no rail change).
+ * The sleep-1 deep-sleep display gate then sees the DPU domain off.
+ */
+
+&{/decon_f@16030000} {
+	reg = <0x0 0x16030000 0x10000>,
+	      <0x0 0x16071000 0x6000>,
+	      <0x0 0x16021000 0x6000>,
+	      <0x0 0x16070000 0x1000>,
+	      <0x0 0x16080000 0x100>,
+	      <0x0 0x16160000 0x4000>,
+	      <0x0 0x16010000 0x1000>;
+	reg-names = "decon", "dpp-dma", "dpp", "dma-common", "dsim", "dsim-phy",
+		    "sysreg";
+	samsung,display-power-control;
+	samsung,display-power-off-domain;
+	samsung,dpu-pd-cal-id = <0xb1380004>;
+	samsung,dpu-pd-need-smc = <0x16010204>;
+	samsung,dsim-phy-isolation = <0x70c>;
+	/* the sleep-1 retention trial's stop is replaced by the screen off */
+	/delete-property/ samsung,stop-on-deep-suspend;
+};
+
+&{/soc@0/usi@104b00c0/i2c@104b0000/touchscreen@48} {
+	samsung,touch-follow-display;
+};

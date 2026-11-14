@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM sleep-2 trial DTB (branch crownlte-sleep-2).
+ *
+ * The integration-10 trial DTB + the sleep-1 opt-ins (keys, deep sleep path
+ * with mem_sleep default s2idle, TMU AP_SUSPEND, UFS link off, watchdog
+ * through deep, arm,no-tick-in-suspend; NOT the display retention trial)
+ * + the sleep-2 opt-ins (4.9 screen off/on at the domain level, touch
+ * sensing follows the screen) + the display power trial at 200 s:
+ * screen dark 5 s and back, then dark ~10 s with this driver's system PM
+ * callbacks run in between, then back (PASS/FAIL lines). no_console_suspend
+ * as sleep-1. PMIC RTC wake alarm OFF; no PMIC write.
+ * See Documentation/crownlte/sleep-2.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int10.dts"
+#include "exynos9810-crownlte-sleep1.dtsi"
+#include "exynos9810-crownlte-sleep2.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a sleep-2 (int10 + sleep-1 + 4.9 screen off/on, trial)";
+};
+
+&{/decon_f@16030000} {
+	samsung,display-power-trial-ms = <200000>;
+};
+
+&{/chosen} {
+	bootargs = "panic=30 ro sched_verbose no_console_suspend";
+};
