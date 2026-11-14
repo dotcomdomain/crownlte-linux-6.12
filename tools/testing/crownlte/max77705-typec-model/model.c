@@ -1,0 +1,595 @@
+/*
+ * Host model of the crownlte hw4 USB-C role / VBUS / latch state machine:
+ * the real drivers/soc/samsung/exynos9810-max77705-muic.c compiled against
+ * kshim.h, driven by a simulated MAX77705 (MCU 0x25, top 0x66, charger
+ * 0x69), dwc3 role switch, cpufreq QoS and wakeup source.
+ */
+#include "kshim.h"
+#include <assert.h>
+
+unsigned long jiffies = 100000;
+int model_verbose;
+static struct workqueue_struct wq0;
+struct workqueue_struct *system_freezable_power_efficient_wq = &wq0;
+
+#include "../../../../drivers/soc/samsung/exynos9810-max77705-muic.c"
+
+/* ---------------- simulated hardware ---------------- */
+enum { A_USBC, A_TOP, A_CHG, A_N };
+static u8 reg[A_N][256];
+static u8 init_chg[256], init_top[256], init_usbc[256];
+static int fail_rd[A_N];		/* next N reads fail */
+static int dead_rd[A_N];		/* all reads fail */
+static int fail_wr[A_N][256];		/* next N writes to reg fail */
+static long wr_count[A_N];
+static int disc_seen[3];		/* per latch: observed disconnect since set */
+static int write_faults;		/* charger write failures injected (mismatch allowed) */
+
+static int aidx(u16 addr)
+{
+	return addr == 0x25 ? A_USBC : addr == 0x66 ? A_TOP : addr == 0x69 ? A_CHG : -1;
+}
+
+static void hw_reset(void)
+{
+	memset(reg, 0, sizeof(reg));
+	memset(fail_rd, 0, sizeof(fail_rd));
+	memset(dead_rd, 0, sizeof(dead_rd));
+	memset(fail_wr, 0, sizeof(fail_wr));
+	memset(wr_count, 0, sizeof(wr_count));
+	write_faults = 0;
+	reg[A_USBC][0x00] = 0x02; reg[A_USBC][0x01] = 0x24;
+	reg[A_USBC][0x0e] = 0xff; reg[A_USBC][0x0f] = 0xff; reg[A_USBC][0x10] = 0xff; reg[A_USBC][0x11] = 0xff;
+	reg[A_TOP][0x01] = 0x03; reg[A_TOP][0x23] = 0xff;
+	reg[A_CHG][0xb7] = 0x05;	/* charger + buck */
+	reg[A_CHG][0xb9] = 0x80;	/* OTG_ILIM 1200 mA: differs from the OTG value */
+	reg[A_CHG][0xbd] = 0x0c;	/* CHGPROT unlocked */
+	reg[A_CHG][0xbf] = 0x02;	/* FSW 1.5 MHz */
+	reg[A_CHG][0xc3] = 0x00;	/* auto skip */
+	memcpy(init_chg, reg[A_CHG], 256);
+	memcpy(init_top, reg[A_TOP], 256);
+	memcpy(init_usbc, reg[A_USBC], 256);
+	disc_seen[0] = disc_seen[1] = disc_seen[2] = 1;
+}
+
+static struct s9p_typec *T;
+static int polls;
+static void check(void);
+
+/* G-USBC-IRQ open: the MCU raises its line on a latched, unmasked event */
+static void hw_irq(void)
+{
+	if (T && T->irq_on && !T->stopping) {
+		tc_irq(50, T);
+		polls++;
+		check();
+	}
+}
+
+static void hw_cc(int cc, int dfp)
+{
+	if ((reg[A_USBC][0x0a] & 7) != cc)
+		reg[A_USBC][0x03] |= 1;		/* CCStatI */
+	reg[A_USBC][0x0a] = cc;
+	reg[A_USBC][0x0d] = dfp ? 0x80 : 0;
+	hw_irq();
+}
+
+static void hw_pdmsg(u8 m)
+{
+	reg[A_USBC][0x0c] = m;
+	reg[A_USBC][0x04] |= 0x80;
+	hw_irq();
+}
+
+int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char rw,
+		   u8 cmd, int size, union i2c_smbus_data *d)
+{
+	int i = aidx(addr);
+
+	assert(i >= 0 && size == I2C_SMBUS_BYTE_DATA);
+	if (rw == I2C_SMBUS_READ) {
+		if (dead_rd[i])
+			return -EIO;
+		if (fail_rd[i]) {
+			fail_rd[i]--;
+			return -EIO;
+		}
+		d->byte = reg[i][cmd];
+		if (i == A_USBC && cmd >= 0x02 && cmd <= 0x05)
+			reg[i][cmd] = 0;	/* clear on read */
+		if (i == A_USBC && cmd == 0x0a && (d->byte & 7) != 1 && (d->byte & 7) != 2)
+			disc_seen[0] = disc_seen[1] = disc_seen[2] = 1;
+		return 0;
+	}
+	if (fail_wr[i][cmd]) {
+		fail_wr[i][cmd]--;
+		return -EIO;
+	}
+	wr_count[i]++;
+	reg[i][cmd] = d->byte;
+	return 0;
+}
+
+int i2c_smbus_read_byte_data(const struct i2c_client *c, u8 r)
+{
+	union i2c_smbus_data d;
+	int ret = i2c_smbus_xfer(c->adapter, c->addr, 0, I2C_SMBUS_READ, r, I2C_SMBUS_BYTE_DATA, &d);
+
+	return ret ? ret : d.byte;
+}
+/* the int10 CONTROL1 opcode path: not counted as a gated write */
+int i2c_smbus_write_byte_data(const struct i2c_client *c, u8 r, u8 v) { return 0; }
+int i2c_smbus_write_i2c_block_data(const struct i2c_client *c, u8 r, u8 l, const u8 *v) { return 0; }
+int i2c_smbus_read_i2c_block_data(const struct i2c_client *c, u8 r, u8 l, u8 *v) { memset(v, 0, l); return l; }
+
+/* dwc3 role switch: the mode work runs 150 ms after a request */
+struct usb_role_switch { enum usb_role actual, desired; long apply_at; int fail_host, fail_device; };
+static struct usb_role_switch sw0;
+static int sw_avail;
+
+static void dwc3_tick(void)
+{
+	if (sw0.apply_at < 0 || (long)(jiffies - sw0.apply_at) < 0)
+		return;
+	sw0.apply_at = -1;
+	if (sw0.desired == sw0.actual)
+		return;
+	if (sw0.desired == USB_ROLE_HOST)
+		sw0.actual = sw0.fail_host ? (sw0.fail_device ? USB_ROLE_NONE : USB_ROLE_DEVICE) : USB_ROLE_HOST;
+	else
+		sw0.actual = sw0.fail_device ? USB_ROLE_NONE : USB_ROLE_DEVICE;
+}
+struct usb_role_switch *usb_role_switch_get(struct device *d) { return sw_avail ? &sw0 : ERR_PTR(-517); }
+void usb_role_switch_put(struct usb_role_switch *s) { }
+int usb_role_switch_set_role(struct usb_role_switch *s, enum usb_role r)
+{
+	s->desired = r;
+	s->apply_at = jiffies + 150;
+	return 0;
+}
+enum usb_role usb_role_switch_get_role(struct usb_role_switch *s) { return s->actual; }
+
+/* cpufreq QoS, wakeup source, irq */
+static struct cpufreq_policy pol0;
+static int pol_avail = 1, qos_fail, qos_active;
+struct cpufreq_policy *cpufreq_cpu_get(unsigned int cpu) { return pol_avail ? &pol0 : NULL; }
+int freq_qos_add_request(struct freq_constraints *c, struct freq_qos_request *r, enum freq_qos_req_type t, int v)
+{
+	if (qos_fail)
+		return -EINVAL;
+	assert(!r->active);
+	r->active = 1;
+	qos_active++;
+	return 1;
+}
+int freq_qos_remove_request(struct freq_qos_request *r)
+{
+	assert(r->active);
+	r->active = 0;
+	qos_active--;
+	return 0;
+}
+static struct wakeup_source ws0;
+struct wakeup_source *wakeup_source_register(struct device *d, const char *n) { memset(&ws0, 0, sizeof(ws0)); return &ws0; }
+void __pm_stay_awake(struct wakeup_source *w) { w->active = 1; }
+void __pm_relax(struct wakeup_source *w) { w->active = 0; }
+int request_threaded_irq(unsigned int irq, irq_handler_t h, irq_handler_t t, unsigned long f, const char *n, void *d) { return 0; }
+void free_irq(unsigned int irq, void *d) { }
+int enable_irq_wake(unsigned int irq) { return 0; }
+int disable_irq_wake(unsigned int irq) { return 0; }
+void disable_irq_nosync(unsigned int irq) { }
+
+static struct device_node np;
+bool of_property_read_bool(const struct device_node *n, const char *name)
+{
+	if (!strcmp(name, "samsung,typec-roles")) return n->typec;
+	if (!strcmp(name, "samsung,g-otg-armed")) return n->armed_otg;
+	if (!strcmp(name, "samsung,g-usbc-irq-armed")) return n->armed_irq;
+	return false;
+}
+int of_property_read_u32(const struct device_node *n, const char *name, u32 *v)
+{
+	if (!strcmp(name, "samsung,otg-cpu-max-khz")) { *v = n->cpu_max; return 0; }
+	return -EINVAL;
+}
+int of_irq_get(struct device_node *n, int i) { return 50; }
+
+void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
+void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
+void msleep(unsigned int ms) { jiffies += ms; }
+
+bool mod_delayed_work(struct workqueue_struct *q, struct delayed_work *w, unsigned long d) { w->due = jiffies + d; return true; }
+bool schedule_delayed_work(struct delayed_work *w, unsigned long d) { w->due = jiffies + d; return true; }
+bool cancel_delayed_work(struct delayed_work *w) { w->due = -1; return true; }
+bool cancel_delayed_work_sync(struct delayed_work *w) { w->due = -1; return true; }
+
+/* ---------------- harness ---------------- */
+static struct i2c_adapter adap0;
+static struct i2c_client cl;
+static struct s9p_muic *M;
+static int prev_latch[3];
+static const char *scen;
+
+#define CHECK(c) do { if (!(c)) { printf("FAIL [%s] poll %d t=%lu: %s (line %d)\n", scen, polls, jiffies, #c, __LINE__); exit(1); } } while (0)
+
+static long cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none;
+static void check(void)
+{
+	int lat[3] = { T->ovc, T->lost, T->fault }, i;
+	bool hw_on = (reg[A_CHG][0xb7] & 0x0a) == 0x0a;
+
+	if (!np.armed_otg)
+		CHECK(wr_count[A_CHG] == 0);
+	if (!np.armed_irq)
+		CHECK(wr_count[A_TOP] == 0 && wr_count[A_USBC] == 0);
+	if (!write_faults)
+		CHECK(hw_on == T->vbus_on);
+	if (T->vbus_on) {
+		CHECK(ws0.active);
+		if (np.cpu_max)
+			CHECK(qos_active == 1);
+	}
+	if (T->vbus_on && !write_faults)
+		CHECK(!T->ovc && !T->lost && !T->fault && T->hold == TC_HOLD_NONE &&
+		      T->pr_src && !T->comm_lost && T->attached);
+	if (!T->vbus_on && T->hold != TC_HOLD_TIMED)
+		CHECK(!ws0.active);
+	CHECK(qos_active == (T->qos_on ? 1 : 0));
+	cov_vbus += T->vbus_on; cov_ovc += T->ovc; cov_lost += T->lost; cov_fault += T->fault;
+	cov_comm += T->comm_lost; cov_hostfail += T->host_failed; cov_timed += T->hold == TC_HOLD_TIMED;
+	cov_edge += T->hold == TC_HOLD_EDGE; cov_pending += tc_otg_fields_pending(T); cov_none += sw0.actual == USB_ROLE_NONE;
+	for (i = 0; i < 3; i++) {
+		if (prev_latch[i] && !lat[i])
+			CHECK(disc_seen[i]);	/* S3: only an observed disconnect clears */
+		if (!prev_latch[i] && lat[i])
+			disc_seen[i] = 0;
+		prev_latch[i] = lat[i];
+	}
+}
+
+static void run(unsigned long ms)
+{
+	unsigned long end = jiffies + ms;
+
+	for (;;) {
+		struct delayed_work *w = NULL;
+
+		if (T->work.due >= 0)
+			w = &T->work;
+		if (T->idle.due >= 0 && (!w || T->idle.due < w->due))
+			w = &T->idle;
+		CHECK(w);	/* the poll is always scheduled */
+		if (w->due > (long)end)
+			break;
+		if ((long)w->due > (long)jiffies)
+			jiffies = w->due;
+		dwc3_tick();
+		w->due = -1;
+		w->work.fn(&w->work);
+		polls++;
+		check();
+	}
+	jiffies = end;
+	dwc3_tick();
+}
+
+static void start(const char *name, int otg, int irq, u32 cpu_max)
+{
+	scen = name;
+	hw_reset();
+	memset(&sw0, 0, sizeof(sw0));
+	sw0.actual = USB_ROLE_DEVICE;
+	sw0.desired = USB_ROLE_DEVICE;
+	sw0.apply_at = -1;
+	sw_avail = 1;
+	pol_avail = 1;
+	qos_fail = 0;
+	qos_active = 0;
+	memset(&np, 0, sizeof(np));
+	np.typec = 1;
+	np.armed_otg = otg;
+	np.armed_irq = irq;
+	np.cpu_max = cpu_max;
+	memset(&cl, 0, sizeof(cl));
+	cl.addr = 0x25;
+	cl.adapter = &adap0;
+	cl.dev.of_node = &np;
+	memset(prev_latch, 0, sizeof(prev_latch));
+	polls = 0;
+	CHECK(s9p_muic_probe(&cl) == 0);
+	M = i2c_get_clientdata(&cl);
+	T = M->tc;
+	CHECK(T);
+	if (irq)
+		CHECK(T->irq_on && reg[A_TOP][0x23] == 0xf7 && reg[A_USBC][0x0f] == 0xfe && reg[A_USBC][0x10] == 0x5f);
+	run(50);
+}
+
+static void heal(void)
+{
+	memset(fail_rd, 0, sizeof(fail_rd));
+	memset(dead_rd, 0, sizeof(dead_rd));
+	memset(fail_wr, 0, sizeof(fail_wr));
+	write_faults = 0;
+	sw0.fail_host = sw0.fail_device = 0;
+	pol_avail = 1;
+	qos_fail = 0;
+	reg[A_CHG][0xb5] = 0;
+}
+
+static void settled(const char *why)
+{
+	CHECK((reg[A_CHG][0xb7] & 0x0a) == 0);
+	CHECK(reg[A_CHG][0xb9] == init_chg[0xb9] && reg[A_CHG][0xbf] == init_chg[0xbf] &&
+	      reg[A_CHG][0xc3] == init_chg[0xc3]);
+	CHECK(sw0.actual == USB_ROLE_DEVICE);
+	CHECK(!T->vbus_on && !tc_otg_fields_pending(T) && !ws0.active && !qos_active);
+}
+
+static void teardown(void)
+{
+	s9p_muic_remove(&cl);
+	CHECK(!ws0.active && !qos_active);
+	free(T);
+	free(M);
+	T = NULL;
+}
+
+static int vbus_hw(void) { return (reg[A_CHG][0xb7] & 0x0a) == 0x0a; }
+
+/* ---------------- scenarios ---------------- */
+static void s_gate_closed(void)
+{
+	start("gate closed: host with a self-powered device", 0, 0, 1690000);
+	hw_cc(2, 1); run(3000);
+	CHECK(sw0.actual == USB_ROLE_HOST && !vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("detach");
+	hw_cc(1, 0); run(3000);
+	CHECK(sw0.actual == USB_ROLE_DEVICE);
+	hw_cc(0, 0); run(1000);
+	teardown();
+}
+
+static void s_basic(void)
+{
+	start("G-OTG: session on/off, fields restored", 1, 0, 1690000);
+	hw_cc(2, 1); run(3000);
+	CHECK(vbus_hw() && sw0.actual == USB_ROLE_HOST);
+	CHECK(reg[A_CHG][0xb9] == 0x40 && (reg[A_CHG][0xbf] & 3) == 0 && (reg[A_CHG][0xc3] & 1));
+	CHECK(qos_active == 1 && ws0.active);
+	hw_cc(0, 0); run(3000);
+	settled("detach");
+	teardown();
+}
+
+static void s_latches(void)
+{
+	start("S3: latches survive swaps, re-attach and comm loss", 1, 0, 1690000);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	reg[A_CHG][0xb5] = 1; run(300);		/* overcurrent */
+	CHECK(!vbus_hw() && T->ovc);
+	reg[A_CHG][0xb5] = 0;
+	hw_pdmsg(0x1b); run(300); hw_pdmsg(0x1d); run(500);	/* swap to sink and back */
+	CHECK(!vbus_hw() && T->ovc);
+	hw_cc(1, 1); hw_cc(2, 1); run(500);	/* change and back between polls */
+	CHECK(!vbus_hw() && T->ovc);
+	dead_rd[A_USBC] = 1; run(1000);		/* communication loss */
+	CHECK(T->comm_lost && sw0.actual == USB_ROLE_DEVICE && T->ovc);
+	dead_rd[A_USBC] = 0; run(1000);
+	CHECK(!vbus_hw() && T->ovc && !T->comm_lost);
+	hw_cc(0, 0); run(600);			/* observed disconnect */
+	CHECK(!T->ovc);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+}
+
+static void s_pd(void)
+{
+	start("S6: hard reset / response timeout / Get_Vbus_turn_off", 1, 0, 1690000);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	hw_pdmsg(0x16); run(150);
+	CHECK(!vbus_hw() && T->hold == TC_HOLD_TIMED && ws0.active);
+	run(800);
+	CHECK(vbus_hw() && T->hold == TC_HOLD_NONE);
+	hw_pdmsg(0x19); run(150);
+	CHECK(!vbus_hw());
+	hw_cc(0, 0); run(1000);			/* detach during the hold */
+	CHECK(!vbus_hw() && T->hold == TC_HOLD_NONE && !ws0.active);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	hw_pdmsg(0x06); run(150);
+	CHECK(!vbus_hw());
+	run(900);
+	CHECK(vbus_hw());
+	hw_pdmsg(0x18); run(2000);		/* Get_Vbus_turn_off */
+	CHECK(!vbus_hw() && T->hold == TC_HOLD_EDGE);
+	hw_cc(1, 1); run(300); hw_cc(2, 1); run(500);	/* next source edge */
+	CHECK(vbus_hw());
+	hw_pdmsg(0x16); run(150);
+	reg[A_CHG][0xb5] = 1; run(1000);	/* hold expires, overcurrent at return */
+	reg[A_CHG][0xb5] = 0;
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+}
+
+static void s_retry_off(void)
+{
+	start("S1: failed boost off retried on every disconnected poll", 1, 0, 1690000);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	write_faults = 1;
+	fail_wr[A_CHG][0xb7] = 3 * 20;	/* twenty tc_xupdate attempts fail */
+	hw_cc(0, 0); run(1000);
+	CHECK(vbus_hw() && T->vbus_on && ws0.active);
+	run(3000);
+	write_faults = 0;
+	settled("after retries");
+	teardown();
+}
+
+static void s_snapshot(void)
+{
+	start("S2: pending restore keeps the original snapshot", 1, 0, 1690000);
+	hw_cc(2, 1); run(1000);
+	write_faults = 1;
+	fail_wr[A_CHG][0xbf] = 3 * 4;		/* FSW restore fails 4 times */
+	hw_cc(0, 0); run(200);
+	CHECK(T->wr_fsw);
+	hw_cc(2, 1); run(200);			/* new session while pending */
+	run(3000);
+	write_faults = 0;
+	CHECK(vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+}
+
+static void s_dwc3(void)
+{
+	start("S4: dwc3 host init failure -> device, given up", 1, 0, 1690000);
+	sw0.fail_host = 1;
+	hw_cc(2, 1); run(12000);
+	CHECK(T->host_failed && sw0.actual == USB_ROLE_DEVICE && sw0.desired == USB_ROLE_DEVICE);
+	sw0.fail_host = 0;
+	reg[A_USBC][0x0d] = 0; run(600);	/* data role UFP: host may be tried again */
+	reg[A_USBC][0x0d] = 0x80; run(3000);
+	CHECK(sw0.actual == USB_ROLE_HOST);
+	sw0.fail_device = 1;
+	hw_cc(0, 0); run(5000);
+	CHECK(sw0.actual == USB_ROLE_NONE);	/* device keeps being re-requested */
+	sw0.fail_device = 0; run(5000);
+	settled("end");
+	teardown();
+}
+
+static void s_monitor(void)
+{
+	start("S7: unreadable charger monitor -> latched off", 1, 0, 1690000);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	write_faults = 1;	/* the off path cannot read either */
+	dead_rd[A_CHG] = 1; run(1000);
+	CHECK(T->fault && T->vbus_on);
+	dead_rd[A_CHG] = 0; run(1000);
+	write_faults = 0;
+	CHECK(!vbus_hw() && T->fault);
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+}
+
+static void s_qos(void)
+{
+	start("S9: no cpu cap -> boost deferred", 1, 0, 1690000);
+	pol_avail = 0;
+	hw_cc(2, 1); run(2000);
+	CHECK(!vbus_hw() && !T->fault);
+	pol_avail = 1; run(500);
+	CHECK(vbus_hw() && qos_active == 1);
+	hw_cc(0, 0); run(2000);
+	settled("end");
+	teardown();
+}
+
+static void s_teardown(void)
+{
+	start("S8: teardown restores masks and fields, bounded", 1, 1, 1690000);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	s9p_muic_remove(&cl);
+	CHECK(!vbus_hw() && reg[A_TOP][0x23] == init_top[0x23] &&
+	      reg[A_USBC][0x0f] == init_usbc[0x0f] && reg[A_USBC][0x10] == init_usbc[0x10]);
+	CHECK(reg[A_CHG][0xb9] == init_chg[0xb9] && !ws0.active && !qos_active);
+	free(T); free(M);
+
+	start("S8: teardown with a dead charger gives up after bounded tries", 1, 1, 1690000);
+	hw_cc(2, 1); run(1000);
+	write_faults = 1;
+	dead_rd[A_CHG] = 1;
+	fail_wr[A_TOP][0x23] = 1000;
+	{
+		unsigned long t0 = jiffies;
+
+		s9p_muic_remove(&cl);
+		CHECK(jiffies - t0 < 1000);
+	}
+	CHECK(!ws0.active && !qos_active && T->pend_intsrc && !T->pend_ccm);
+	free(T); free(M);
+}
+
+static unsigned int rnd_state = 1;
+static unsigned int rnd(unsigned int n)
+{
+	rnd_state = rnd_state * 1103515245u + 12345u;
+	return (rnd_state >> 16) % n;
+}
+
+static void s_storm(int seed)
+{
+	static char name[64];
+	int i;
+
+	rnd_state = seed;
+	snprintf(name, sizeof(name), "storm seed %d", seed);
+	start(name, rnd(4) != 0, rnd(2), rnd(3) ? 1690000 : 0);
+	scen = name;
+	for (i = 0; i < 400; i++) {
+		switch (rnd(16)) {
+		case 0: hw_cc(2, 1); break;
+		case 1: hw_cc(1, 0); break;
+		case 2: hw_cc(1, 1); break;
+		case 3: case 4: hw_cc(0, 0); break;
+		case 5: { static const u8 m[] = { 0x06, 0x16, 0x18, 0x19, 0x1a, 0x1b, 0x1d, 0x01 };
+			  hw_pdmsg(m[rnd(8)]); break; }
+		case 6: reg[A_CHG][0xb5] = rnd(2); break;
+		case 7: if (vbus_hw()) reg[A_CHG][0xb7] &= ~0x0a; break;	/* charger reset */
+		case 8: fail_rd[A_USBC] = rnd(12); break;
+		case 9: write_faults = 1; fail_rd[A_CHG] = rnd(9); break;
+		case 10: write_faults = 1; fail_wr[A_CHG][0xb7 + 2 * rnd(7)] = rnd(9); break;
+		case 11: sw0.fail_host = rnd(2); break;
+		case 12: pol_avail = rnd(4) != 0; break;
+		case 13: reg[A_USBC][0x0d] ^= 0x80; break;
+		default: break;
+		}
+		run(rnd(1500));
+	}
+	heal();
+	hw_cc(0, 0);
+	run(8000);
+	settled("after storm");
+	teardown();
+}
+
+int main(int argc, char **argv)
+{
+	int i, n = argc > 1 ? atoi(argv[1]) : 300;
+
+	model_verbose = getenv("MODEL_VERBOSE") != NULL;
+	s_gate_closed();
+	s_basic();
+	s_latches();
+	s_pd();
+	s_retry_off();
+	s_snapshot();
+	s_dwc3();
+	s_monitor();
+	s_qos();
+	s_teardown();
+	if (getenv("MODEL_SEED"))
+		s_storm(atoi(getenv("MODEL_SEED")));
+	else
+		for (i = 1; i <= n; i++)
+			s_storm(i);
+	printf("coverage (polls in state): vbus_on %ld ovc %ld lost %ld fault %ld comm_lost %ld host_failed %ld hold_timed %ld hold_edge %ld fields_pending %ld dwc3_none %ld\n",
+	       cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none);
+	printf("model: 10 scenarios + %d storms PASS (%d polls in the last run)\n", n, polls);
+	return 0;
+}
