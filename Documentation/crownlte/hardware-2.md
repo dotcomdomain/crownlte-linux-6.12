@@ -180,17 +180,44 @@ daily ac7ef6c2; hw1 93157c30 / c68265a1 byte-identical). Pack `rom-ram/pack-romr
 
 | Item | Fix | Where |
 |---|---|---|
-| R3-S1 blocker | **Key recovery.** When a command window finds level keys still possibly on after the bounded key-off retries, it queues the panel recovery work as a *key recovery*: a reset-pulse run outside the boot-once rule (`pr_done`) and without the ELVDD gate, at most 3 per 10 min with a backoff of 5 s doubling to 5 min (`dpu_panel_keys_recover()`). Commands are refused only while such a run is queued or running. After it: keys cleared -> normal; keys still on (reset refused or failed, or a level-1 DT without reset pulse) -> **degraded**: every command window proceeds with the keys possibly on (rate-limited warning) and key recoveries keep being tried at the rate limit, never permanently off. If no key recovery can run at all (recovery not configured, rate limit reached), the display goes degraded at once. Brightness is re-applied right after every key recovery, so a brightness change is never held back by more than one recovery attempt. mDNIe's first apply waits until the boot recovery run has ended | `decon_drv.c` `dpu_panel_keys_recover()` :3655 (limits :3643), degraded/refuse :3708-:3723, `pr_armed` :4106; `panel_recovery.c` key run :733, ELVDD bypass :650, end :838-:855; `panel_mdnie.c` :736; `dpu9810.h` :321 |
+| R3-S1 blocker | **Key recovery.** When a command window finds level keys still possibly on after the bounded key-off retries, it queues the panel recovery work as a *key recovery*: a reset-pulse run outside the boot-once rule (`pr_done`) and without the ELVDD gate, at most 3 per 10 min with a backoff of 5 s doubling to 5 min (`dpu_panel_keys_recover()`). Commands are refused only while such a run is queued or running. After it: keys cleared -> normal; keys still on (reset refused or failed, or a level-1 DT without reset pulse) -> **degraded**: every command window proceeds with the keys possibly on (rate-limited warning) and key recoveries keep being tried at the rate limit, never permanently off. If no key recovery can run at all (recovery not configured, rate limit reached), the display goes degraded at once. After every key recovery the panel state is replayed through `dpu_panel_reapply_state()` (r4; see 3e). mDNIe's first apply waits until the boot recovery run has ended | `decon_drv.c` `dpu_panel_keys_recover()` :3655 (limits :3643), degraded/refuse :3708-:3723, `pr_armed` :4106; `panel_recovery.c` key run :733, ELVDD bypass :650, end :838-:855; `panel_mdnie.c` :736; `dpu9810.h` :321 |
 | R3-S2 nit | queue overflow drops the queued entries only; the active command keeps its ownership until its own completion or result read releases it | `sec_ts_y771.c` :1473 |
 
-Screen off: in this adopt-mode display driver `FB_BLANK` has never powered the panel (int6 design:
-the blank is accepted and ignored, the panel stays on and dark at brightness 0). Screen off is
-therefore the brightness path, which in the degraded state proceeds; it never silently does
-nothing. A real panel power-off on blank is a separate display-track item.
+**Corrected in r4:** brightness control and panel power-off on screen off are **not** in this
+tree. The backlight device is read-only (`panel_ro.c`: every `update_status`, including 0,
+returns -EPERM; int6+ design), the only brightness ever sent is the one-shot boot sequence
+(`pb_target`, the 4.9 44700 row), and `FB_BLANK` is accepted and ignored (the panel is not
+powered off). Both are being added by the display track (`crownlte-sleep-2`). Degraded mode
+therefore keeps the existing command paths running but does not make screen-off work; its log
+line says so. The r3 post-recovery `pb_work` queue was ineffective (`pb_bright_once()` is
+once-only) and is replaced in r4 by `dpu_panel_reapply_state()`.
 
 r3 build: config unchanged; W=1 0/0 on `sec_ts_y771.c`, `panel_mdnie.c`, `decon_drv.c`,
 `panel_recovery.c`; Image 0 warnings, a6d262e0; guard pass; DTBs unchanged (hw2 trial 5e5cd3f4,
 daily ac7ef6c2; hw1 93157c30 / c68265a1 byte-identical). Pack `rom-ram/pack-romram-hw2-r3`.
+
+## 3e. r4 (Sol R4 on d34bd7745: three items)
+
+Verified level-key bytes (4.9 `drivers/video/fbdev/exynos/panel/s6e3ha8/s6e3ha8_crown_a3_s0_panel.h:648-653`;
+the same in this tree's `panel_recovery.c` tables and the 4.9 `crown_a3_s0_level{1,2,3}_key_{enable,disable}`
+packets, lines 944-949):
+
+| Key | Register | On (ENABLE) | Off (DISABLE) |
+|---|---|---|---|
+| KEY1 | 9F | `9F A5 A5` | `9F 5A 5A` |
+| KEY2 | F0 | `F0 5A 5A` | `F0 A5 A5` |
+| KEY3 | FC | `FC 5A 5A` | `FC A5 A5` |
+
+| Item | Fix | Where |
+|---|---|---|
+| R1-S7 should | Two packets had KEY1 inverted: the shared key-off table sent `9F A5 A5` (KEY1 **on**) as "off", and mDNIe's `md_key1_on` sent `9F 5A 5A` (KEY1 **off**) as "on", so an info read left KEY1 enabled while the software reported it off. Now one table in `dpu9810.h` (`DPU_KEYn_{ON,OFF}_VAL/_PKT`) with `static_assert`s against the 4.9 bytes and on != off; every keyed packet in `decon_drv.c`, `panel_mdnie.c`, `panel_recovery.c` and `panel_bright.c` (incl. the 8 step-table entries) uses it; no literal key packet is left in the display code. Pairing re-checked: mDNIe info read (key1/2/3 on -> `dpu_panel_keys_off()` by bit), mDNIe send (key2 on/off), every recovery `PR_KON`/`PR_KOFF` pair, brightness/ALPM steps | `dpu9810.h` :395-:416; `decon_drv.c` :3626; `panel_mdnie.c` :184; `panel_recovery.c` :116; `panel_bright.c` |
+| R3-S1 blocker | `dpu_panel_reapply_state()` (panel_lock held) is THE hook that replays panel state after a panel reset: today it re-sends the boot brightness sequence for real through the boot path (`pb_bright_send()`, no once-only gate) once the boot run has happened; the key recovery calls it under the same panel_lock. `crownlte-sleep-2` extends it with user brightness and power state. Section 3d corrected (above); degraded-mode log states that brightness control and screen-off power-off are not in this tree | `panel_bright.c` `pb_bright_send()` :693, `pb_bright_once()` :734, `dpu_panel_reapply_state()` :752; `panel_recovery.c` :857; `decon_drv.c` :3718 |
+| R3-S2 nit | `cmd_reserved` distinguishes an owner reserved by an exit for a queued command (not yet taken) from an executing / awaiting-result command; taking the command clears it; an overflow that discards the queue releases a reservation | `sec_ts_y771.c` :236, exit/take, :1487 |
+
+r4 build: config unchanged; W=1 0/0 on `sec_ts_y771.c`, `panel_mdnie.c`, `decon_drv.c`,
+`panel_recovery.c`, `panel_bright.c`; Image 0 warnings, 32b3e38a; guard pass; DTBs unchanged
+(hw2 trial 5e5cd3f4, daily ac7ef6c2; hw1 93157c30 / c68265a1 byte-identical). Pack
+`rom-ram/pack-romram-hw2-r4`.
 
 ## 4. Build
 
