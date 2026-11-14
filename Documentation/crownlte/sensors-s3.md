@@ -29,7 +29,7 @@ the teardown gate, the lock order. Section 5 lists the S3 additions to the lock 
 | 240a05221 `tools/testing: crownlte ssp_enable / SHUB_INT depth interleaving model` | `tools/testing/crownlte/shub-s3-model.sh` |
 | (this file) `Documentation: crownlte sensor hub S3` | |
 
-r0 Image: fc4b3258b. r1 Image: f708f1ff2 (Sol R1 fixes 9d037c9cc, 0ffee402c, c6f3f2f93, f708f1ff2; the doc commits add only this file).
+r0 Image: fc4b3258b. r1 Image: f708f1ff2 (Sol R1 fixes 9d037c9cc, 0ffee402c, c6f3f2f93, f708f1ff2). r2 Image: 0eeae5404 (Sol R2 fixes 646369268, 0eeae5404). The doc commits add only this file.
 
 ### Sol R1 (b90c5d24f: CHANGES) and r1
 
@@ -48,6 +48,13 @@ or never takes a write (save-read failure writes nothing; write, read-back and m
 restore; a failed restore stays owed, keeps the first saved value across the next install, and
 a retry clears it) and every arming refusal. The R1-S2 pattern (ownership only after a confirmed
 write) fails 4 of them. r1 is build-only like r0.
+
+### Sol R2 (9c2bb44b9: R1-S1, S2, S4, S5, S6 resolved) and r2
+
+| # | Finding | Fix |
+|---|---|---|
+| R2-S1 (R1-S3) | the AP time given to a bad-index VDIS sample can be later than the ring time of the next valid sample: `lastTimestamp` went backwards | `ssp_data.c get_timestamp()`: the sample is consumed (its 8 time bytes skipped) and dropped through the bypass path's `skipEventReport`; `lastTimestamp` untouched; counted (`ts_bad_index`) and logged ratelimited (`VDIS ts_index N out of range (K so far): sample dropped`). Chosen over clamping because a dropped gyro sample is an ordinary gap for the HAL (frames are lost the same way on any hub resync), while a clamp would give the next valid samples a time that is not theirs. VDIS is gyro only and gyro is never batched, so the batch path cannot reach it (646369268) |
+| R2-S2 (R1-S7) | the next permitted refresh was set before `mx_update()`, which may wait for `m->lock` longer than 1 s | `max77705-ro-battery.c mx_notify_work()`: the deadline (`notify_next = jiffies + 1 s`) is set under `mx_notify_lock` after `mx_update()` completes; every queued run rechecks it first and requeues itself for the rest; the work never runs concurrently with itself (0eeae5404) |
 
 ## 2. Items: what 4.9 does, what S3 ports, what stays out
 
@@ -74,8 +81,8 @@ S3:
   `ssp_reset_batching_resources()`.
 - Hardening: the ring index comes from the hub. 4.9 used it unchecked: an index >= 1000 read past
   the buffer and made the fill loop never end (interrupts off since S3 holds `ts_lock` there).
-  S3 checks it and falls back to the hub time, as 4.9 did for a bad format flag
-  (`VDIS ts_index N out of range (K so far): hub time used`, ratelimited).
+  S3 checks it; since R2-S1 such a sample is dropped without touching `lastTimestamp`
+  (`VDIS ts_index N out of range (K so far): sample dropped`, ratelimited).
 - Teardown (R16/R17 removal): `ssp_shub_int_release()` turns it off and frees it after SSP is off.
   Probe failure after the request frees it.
 - Not a wake source (4.9 neither). gpa4 has no bit in the PMU wake mask anyway (2.2).
@@ -335,19 +342,19 @@ S3:
 
 | Item | sha256 |
 |---|---|
-| Image r1 (f708f1ff2, `/mnt/ssd/shub3/out`) | 987f2dc703bf7867f7d2032cf3a37441d8816154014480b8d9d04768a2f5427f |
+| Image r2 (0eeae5404, `/mnt/ssd/shub3/out`) | f627311c7d698a406d6694c452569f14beecee9fc04fc75208f85fd6a1cc30fa |
 | config (= S2 r18 config, unchanged) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s3.dtb` | d2b24001326488a1734b9857bc2031a32ead0e2f426148b6c0240fbf4d3afe80 |
 | ramdisk build-36 (unchanged from S2) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
-| loader r1 (shim bbea959, rebuilt per pack) | 41ef8e4972f665cf74709dbc10c70e6a227ca524f035a0d30f10b017c762c0ff |
-| `rom-ram/pack-romram-shub-s3-r1/recovery.img` | f4297237060eaa78e1df4920e7837a5e1aa9ac34d63c9c192bea120b4217336c |
-| `pack-romram-shub-s3-r1/manifest.json` | ad544b67c9a1874b73b8518bde8873f5a14301a145144097a5c8e6fcad1bc76d |
+| loader r2 (shim bbea959, rebuilt per pack) | 27e9e439d97f7813a01fdf2a965416c1f64979a274a77ead04b7e7e80bb2a2b1 |
+| `rom-ram/pack-romram-shub-s3-r2/recovery.img` | 0a409ebf403d35eeaa0dcd0ebdcda6ce68ba8ea7285e455e3a0ab13f5a2041dd |
+| `pack-romram-shub-s3-r2/manifest.json` | ae60711173e3e67425be3ede90b7521eb3420268b9b0f4c7b859c7192688ba96 |
 
-Superseded (do not flash): `pack-romram-shub-s3` (r0, recovery e8880dd7..., Image 5c9587b2..., fc4b3258b; Sol R1).
+Superseded (do not flash): `pack-romram-shub-s3` (r0, recovery e8880dd7..., Image 5c9587b2..., fc4b3258b; Sol R1), `pack-romram-shub-s3-r1` (recovery f4297237..., Image 987f2dc7..., f708f1ff2; Sol R2).
 
-Pack: `/mnt/ssd/shub3/pack-s3-r1.sh` (r0: `pack-s3.sh`) (`KO=/mnt/ssd/shub3/out`, the S3 DTB, `SHIM=bbea9590b`, ramdisk
+Pack: `/mnt/ssd/shub3/pack-s3-r2.sh` (r0 `pack-s3.sh`, r1 `pack-s3-r1.sh`) (`KO=/mnt/ssd/shub3/out`, the S3 DTB, `SHIM=bbea9590b`, ramdisk
 build-36, parent a8198be0). Restore RECOVERY 8763860c after a trial. PC copy:
-`C:\Users\Patrick\tools\trial-romram-20261104\shub-s3-r1\`. **The ramdisk and recovery.img contain
+`C:\Users\Patrick\tools\trial-romram-20261104\shub-s3-r2\`. **The ramdisk and recovery.img contain
 device data (MACs, sensor calibration): mode 0600, never publish.**
 
 ### Build and test results
@@ -447,7 +454,7 @@ ROM-RAM has adb (root) but no app may be installed. What exists:
 | `irq number for eint-gpa4-N not found` | DT gpa4 `interrupts` missing | no SHUB_INT; VDIS uses hub time |
 | `[SSP_IRQ]: SHUB_INT request_irq(N) failed (E)` / `not used (no ssp-shub-int gpio or irq)` | DT/pinctrl | as above |
 | `irq 446: nobody cared` / an interrupt storm on 446/447 | SHUB_INT pin floating or toggling with SSP on | VDIS only; report the rate |
-| `[SSP_TIME] VDIS ts_index N out of range (K so far): hub time used` | hub sent a bad ring index | that sample uses hub time |
+| `[SSP_TIME] VDIS ts_index N out of range (K so far): sample dropped` | hub sent a bad ring index | that gyro sample is dropped (R2-S1); the stream stays monotonic |
 | `show_thermistor_channel N - fail E` + read error EIO | hub READ failed (SSP off or timeout) | retry later; a timeout schedules a hub reset (as 4.9) |
 | `[SSPBBD]: bcm_spi_suspend` followed at once by a resume, repeatedly | the hub keeps HOST_REQ high while the AP tries to sleep | expected while GNSS/sensor data flows; persistent with nothing running: report |
 | `max77705-ro-battery: overheat notify ...` | first hub thermistor event | expected once per boot when the thermistor sensor runs |
