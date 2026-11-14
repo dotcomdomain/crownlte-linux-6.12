@@ -680,6 +680,7 @@ struct ssp_data {
 	unsigned int mcu_ready_gen;
 	unsigned int reset_gen;		/* of the transfer that queued work_ssp_reset */
 	unsigned int ts_sync_gen;	/* of the hub message that queued the timestamp sync */
+	bool torn_down;			/* R16: the hub stack was removed (comm_mutex) */
 
 #if defined(CONFIG_SSP_MOTOR_CALLBACK)
 	struct workqueue_struct *ssp_motor_wq;

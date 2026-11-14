@@ -65,6 +65,8 @@ struct s2_session;
 struct s2_session *crownlte_shub_s2_trusted_open(const char *node);
 /* Sol R14-S4: call after a hub node open fully succeeded */
 void crownlte_shub_s2_open_done(struct s2_session *s);
+/* R16 (Sol R15-S1): no new session, retire the current one (removal) */
+void crownlte_shub_s2_teardown(void);
 /* release: live = close_begin(s); if (live) tear down; close_end(s) (Sol R4) */
 bool crownlte_shub_s2_close_begin(struct s2_session *s);
 void crownlte_shub_s2_close_end(struct s2_session *s);

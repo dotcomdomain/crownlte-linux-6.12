@@ -495,6 +495,7 @@ struct s2_session {
 
 static DEFINE_MUTEX(s2_session_mutex);
 static struct s2_session *s2_cur;
+static bool s2_dead;		/* R16: hub stack removed; no new session (session mutex) */
 static unsigned long long s2_session_seq;
 static void s2_watch_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(s2_watch, s2_watch_fn);
@@ -633,7 +634,9 @@ static struct s2_session *s2_trusted_open(const char *node, bool store)
 	mutex_lock(&s2_session_mutex);
 	mutex_lock(&s2_trust_lock);
 	inode = exe ? file_inode(exe) : NULL;
-	if (!s2_ptrace_locked())
+	if (s2_dead)
+		why = "hub stack removed (driver unbound); reboot to use the hub";
+	else if (!s2_ptrace_locked())
 		why = "kernel.yama.ptrace_scope < 2 (same-uid ptrace possible)";
 	else if (!s2_trust_set)
 		why = "no trusted lhd identity from the setup task";
@@ -1111,6 +1114,7 @@ void crownlte_shub_s2_report_iio(struct iio_dev *indio_dev,
 }
 
 static struct delayed_work s2_report_work;
+static bool s2_report_armed;
 static void *s2_report_data;
 
 static void s2_report_fn(struct work_struct *work)
@@ -1149,5 +1153,26 @@ void crownlte_shub_s2_schedule_report(void *ssp_data)
 
 	s2_report_data = ssp_data;
 	INIT_DELAYED_WORK(&s2_report_work, s2_report_fn);
+	s2_report_armed = true;
 	queue_delayed_work(system_long_wq, &s2_report_work, at > up ? at - up : 0);
+}
+
+/*
+ * R16 (Sol R15-S1): first step of the ttyBCM removal. No new session
+ * (s2_dead), the current one is retired (full transport/BBD/SSP cleanup
+ * while the transport still exists; its files become stale, so their I/O,
+ * poll and release touch nothing), then the session watchdog and the 150 s
+ * report work are cancelled synchronously (outside the session mutex,
+ * which the watchdog takes).
+ */
+void crownlte_shub_s2_teardown(void)
+{
+	mutex_lock(&s2_session_mutex);
+	s2_dead = true;
+	if (s2_cur)
+		s2_retire_locked("hub stack removed");
+	mutex_unlock(&s2_session_mutex);
+	cancel_delayed_work_sync(&s2_watch);
+	if (s2_report_armed)
+		cancel_delayed_work_sync(&s2_report_work);
 }

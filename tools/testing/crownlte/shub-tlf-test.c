@@ -47,6 +47,47 @@ struct bbd_tl_filter;
 #include "crownlte_shub_session.h"
 
 /*
+ * R16 (Sol R15-S1): teardown ordering. A producer (a reset that would
+ * schedule the retry work, or the LHD-killer timer callback queueing its
+ * work) reads dead and then schedules; the teardown sets dead and then
+ * cancels synchronously (the cancel waits for a producer in between, as
+ * del_timer_sync() / cancel_work_sync() / the reset mutex do). All
+ * interleavings of two producer attempts: nothing may be left scheduled
+ * after the teardown. dead_first = 0 is the wrong order (cancel, then dead).
+ */
+struct td { signed char p, pr, t, dead, sched, seen; };
+struct td_cfg { int dead_first; long paths, left; };
+
+static void td_dfs(struct td_cfg *c, struct td s)
+{
+	struct td n;
+	int moved = 0;
+
+	if (s.pr < 2 && s.p == 0) {		/* producer reads dead */
+		n = s; n.seen = n.dead; n.p = 1; td_dfs(c, n); moved = 1;
+	}
+	if (s.p == 1) {				/* ... and schedules */
+		n = s; if (!n.seen) n.sched = 1; n.p = 0; n.pr++; td_dfs(c, n); moved = 1;
+	}
+	if (s.t == 0) {
+		n = s;
+		if (c->dead_first) n.dead = 1; else if (s.p == 0) n.sched = 0; else goto skip0;
+		n.t = 1; td_dfs(c, n); moved = 1;
+	}
+skip0:
+	if (s.t == 1 && (c->dead_first ? s.p == 0 : 1)) {
+		n = s;
+		if (c->dead_first) n.sched = 0; else n.dead = 1;
+		n.t = 9; td_dfs(c, n); moved = 1;
+	}
+	if (!moved) {
+		c->paths++;
+		if (s.sched)
+			c->left++;
+	}
+}
+
+/*
  * Sol R14-S1..S3: model of a deferred hub reset (pending, retry work) vs a
  * drop (session change / hub restart), a recovery (ESW:READY drop, then MCU
  * init clears SSP "resetting") and a new refused reset request, all
@@ -1431,6 +1472,19 @@ int main(void)
 			       v[i].stale, "");
 			fails += !ok;
 		}
+	}
+	{
+		struct td_cfg good = { 1 }, bad = { 0 };
+		struct td z;
+		int ok;
+
+		memset(&z, 0, sizeof(z));
+		td_dfs(&good, z);
+		td_dfs(&bad, z);
+		ok = !good.left && bad.left;
+		printf("%s R16 teardown order (dead, then synchronous cancel): %ld interleavings, %ld left scheduled; cancel-then-dead %ld of %ld left scheduled (must be > 0)\n",
+		       ok ? "PASS" : "FAIL", good.paths, good.left, bad.left, bad.paths);
+		fails += !ok;
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;

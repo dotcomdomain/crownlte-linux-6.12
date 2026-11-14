@@ -177,6 +177,9 @@ void bcm_spi_hub_restarted(const char *why, void (*also_reset)(void *), void *ar
 void bcm_spi_rx_serialized(void (*fn)(void *), void *arg);
 void bbd_hub_restarted(const char *why);
 void ssp_bbd_link_restarted(void *ssp_data);
+/* R16 (Sol R15-S1): terminal teardown on removal / failed init */
+void bbd_teardown(const char *why);
+void ssp_bbd_teardown(void *ssp_data);
 
 /*
  * crownlte S2 (Sol R1 #3b): TX policy for /dev/ttyBCM (bbd_rpc_lh.c) and

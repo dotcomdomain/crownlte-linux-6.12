@@ -522,7 +522,7 @@ void bbd_mcu_ready_work_func(struct work_struct *work)
 	 * ssp_bbd_session_retired() (both under comm_mutex).
 	 */
 	mutex_lock(&data->comm_mutex);
-	if (gen != data->shub_gen) {
+	if (gen != data->shub_gen || data->torn_down) {
 		mutex_unlock(&data->comm_mutex);
 		pr_info("[SSPBBD] MCU-ready work of an ended hub session dropped\n");
 		return;
@@ -643,6 +643,39 @@ void ssp_bbd_session_retired(void *ssp_data)
 	clean_pending_list(data);
 	pr_info("[SSPBBD] SSP stopped for the hub session change (generation %u)\n",
 		data->shub_gen);
+}
+
+/*
+ * R16 (Sol R15-S1): the hub stack is being removed (bbd_teardown(), after
+ * the RX side stopped and the PM notifier is gone). SSP off and torn_down
+ * under comm_mutex (no MCU-ready work can enable it again), then every SSP
+ * timer and work synchronously: the debug timer and work, the MCU-ready
+ * work, the packet work, the reset and timestamp-sync works, and the big
+ * data tasks on debug_wq. The SSP workqueues stay (flushed, idle) for SSP
+ * sysfs/HAL paths, which now only meet a disabled SSP.
+ */
+void ssp_bbd_teardown(void *ssp_data)
+{
+	struct ssp_data *data = ssp_data;
+
+	clean_pending_list(data);
+	mutex_lock(&data->comm_mutex);
+	data->torn_down = true;
+	data->shub_gen++;
+	ssp_enable(data, false);
+	mutex_unlock(&data->comm_mutex);
+	disable_debug_timer(data);		/* del_timer_sync + cancel_work_sync */
+	cancel_work_sync(&data->work_bbd_mcu_ready);
+	cancel_work_sync(&data->work_bbd_on_packet);
+	cancel_delayed_work_sync(&data->work_ssp_reset);
+	cancel_delayed_work_sync(&data->work_ssp_tiemstamp_sync);
+	if (data->debug_wq)
+		flush_workqueue(data->debug_wq);	/* big-data tasks */
+#ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING
+	if (data->batch_wq)
+		flush_workqueue(data->batch_wq);
+#endif
+	clean_pending_list(data);
 }
 
 /*

@@ -1629,29 +1629,41 @@ static void bcm_spi_remove(struct spi_device *spi)
 
 	pr_notice("[SSPBBD]:  %s : called\n", __func__);
 
+	/*
+	 * R16 (Sol R15-S1): terminal removal. 1. no new hub session and the
+	 * current one retired while the transport still exists (its files turn
+	 * stale: their I/O is refused and their release touches nothing);
+	 * 2. no new ttyBCM open, RX/TX stopped; 3. every BBD/SSP timer and work
+	 * stopped (bbd_teardown()).
+	 */
+	crownlte_shub_s2_teardown();
+	misc_deregister(&priv->misc);
+
 	atomic_set(&priv->suspending, 1);
 
 	/* Disable irq */
 	spin_lock_irqsave(&priv->irq_lock, flags);
+	priv->busy = false;
 	if (atomic_xchg(&priv->irq_enabled, 0))
 		disable_irq_nosync(spi->irq);
 
 	spin_unlock_irqrestore(&priv->irq_lock, flags);
+	synchronize_irq(spi->irq);
 
 	/* Flush work */
 	flush_workqueue(priv->serial_wq);
 	destroy_workqueue(priv->serial_wq);
 
-	/* Free everything */
-	free_irq(spi->irq, priv);
-	kfree(priv->tx_buf);
-	kfree(priv->rx_buf);
-	bbd_tl_filter_free(priv->txf);
-	kfree(priv->wbounce);
-	kfree(priv->wout);
-	kfree(priv);
-
 	g_bcm_gps = NULL;
+	bbd_teardown("ttyBCM removed");
+
+	/*
+	 * R16: priv (and its buffers) is kept, not freed: a stale /dev/ttyBCM
+	 * file that is still open may poll its wait queue (bcm_spi_poll()
+	 * registers before it checks the session). A one-time leak on a
+	 * terminal removal; the hub needs a reboot anyway.
+	 */
+	free_irq(spi->irq, priv);
 }
 
 void bcm4773_debug_info(void)

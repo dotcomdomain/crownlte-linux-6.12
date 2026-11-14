@@ -112,6 +112,14 @@ struct bbd_device {
 
 	void *ssp_priv;				/* private data pointer */
 	bbd_callbacks *ssp_cb;			/* callbacks for SSP */
+	/*
+	 * R16 (Sol R15-S1): terminal teardown done (ttyBCM removal or a failed
+	 * bbd_init()). Set under bbd.lk.reset_mutex, before the timers and works
+	 * are drained; no control command, reset, retry or LHD-killer work runs
+	 * after it.
+	 */
+	bool dead;
+	bool pm_registered;
 
 	struct lhd_killer lk;
 };
@@ -315,7 +323,13 @@ static void bbd_lk_work(struct work_struct *work)
 
 static void bbd_lk_timer_func(struct timer_list *t)
 {
-	if (bbd.lk.workq)
+	/*
+	 * R16: the teardown sets dead before its del_timer_sync(), which waits
+	 * for a running callback, so a callback that sees !dead is drained and
+	 * its work cancelled; any later one (a re-arm racing the teardown)
+	 * sees dead and queues nothing.
+	 */
+	if (bbd.lk.workq && !READ_ONCE(bbd.dead))
 		queue_work(bbd.lk.workq, &bbd.lk.work);
 }
 
@@ -878,6 +892,8 @@ static int bbd_mcu_reset_locked(bool IsNoResp, bool retry, unsigned int epoch)
 	 * end. lhd has its own limit (lhd.conf LheMaxMcuResetTries) and the
 	 * ACPM LDO37 policy rate-limits "on" requests the same way.
 	 */
+	if (bbd.dead)		/* R16: the hub stack was removed */
+		return -ENODEV;
 	if (retry && epoch != bbd.lk.reset_epoch) {
 		pr_info("[SSPBBD] bbd: deferred hub reset dropped (hub restarted, recovered or session changed)\n");
 		return 0;
@@ -955,6 +971,11 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 	int i;
 
 	pr_info("%s : %s\n", __func__, buf);
+
+	if (READ_ONCE(bbd.dead)) {	/* R16: the hub stack was removed */
+		pr_err_ratelimited("[SSPBBD] bbd: control ignored: hub stack removed\n");
+		return -ENODEV;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(bbd_refused_ctrl); i++) {
 		if (strstr(buf, bbd_refused_ctrl[i])) {
@@ -1699,10 +1720,70 @@ static bool bbd_patch_check(void)
 	return true;
 }
 
+/*
+ * R16 (Sol R15-S1): bbd_init() ran (its state, works and timers exist from
+ * then on). A second probe must not memset or re-initialise them.
+ */
+static bool bbd_probed;
+
+/*
+ * R16 (Sol R15-S1): terminal BBD/SSP teardown, on ttyBCM removal (after the
+ * hub session was retired and the RX side stopped) and when bbd_init()
+ * fails. Producers first: dead is set under bbd.lk.reset_mutex (no reset,
+ * no retry scheduling) and before del_timer_sync() (no LHD-killer work
+ * queueing after the drain); the PM
+ * notifier (which re-arms the SSP debug timer) is removed. Then every BBD
+ * and SSP timer and work is cancelled synchronously, the retry work outside
+ * reset_mutex (it takes it), and the BBD workqueue is destroyed. A later
+ * probe refuses to re-initialise (bbd_probed); the hub stays down until
+ * reboot.
+ */
+void bbd_teardown(const char *why)
+{
+	if (!bbd_probed || bbd.dead)
+		return;
+	mutex_lock(&bbd.lk.reset_mutex);
+	WRITE_ONCE(bbd.dead, true);
+	bbd.lk.reset_pending = false;
+	mutex_unlock(&bbd.lk.reset_mutex);
+
+	if (bbd.pm_registered) {
+		unregister_pm_notifier(&bbd_notifier_block);
+		bbd.pm_registered = false;
+	}
+#ifdef CONFIG_LHD_KILLER
+	del_timer_sync(&bbd.lk.timer);
+	bbd.lk.timer_enabled = false;
+	cancel_work_sync(&bbd.lk.work);
+	cancel_delayed_work_sync(&bbd.lk.retry_work);	/* outside reset_mutex */
+	if (bbd.lk.workq) {
+		destroy_workqueue(bbd.lk.workq);
+		bbd.lk.workq = NULL;
+	}
+#endif
+#ifdef DEBUG_1HZ_STAT
+	bbd_exit_stat();
+#endif
+	if (bbd.ssp_priv)
+		ssp_bbd_teardown(bbd.ssp_priv);
+	pr_info("[SSPBBD] bbd: torn down (%s): BBD/SSP works and timers stopped, the hub stays down until reboot\n",
+		why);
+}
+
 int bbd_init(struct device *dev)
 {
 	int minor, ret = -ENOMEM;
 	ktime_t start = ktime_get_boottime();
+
+	/*
+	 * R16 (Sol R15-S1): never memset or re-initialise state whose works or
+	 * timers may still be live; after a removal the hub stack needs a reboot
+	 */
+	if (bbd_probed) {
+		pr_err("[SSPBBD] bbd: second probe refused: BBD/SSP were already initialised (removal is terminal until reboot)\n");
+		return -EBUSY;
+	}
+	bbd_probed = true;
 
 	/* Initialize BBD device */
 	memset(&bbd, 0, sizeof(bbd));
@@ -1803,6 +1884,8 @@ int bbd_init(struct device *dev)
 	ret = register_pm_notifier(&bbd_notifier_block);
 	if (ret)
 		pr_err("[SSPBBD] bbd: PM notifier not registered: %d\n", ret);
+	else
+		bbd.pm_registered = true;
 
 #ifdef CONFIG_SENSORS_SSP
 	/* Now, we can initialize SSP (direct call, no fake spi_device) */
@@ -1831,6 +1914,7 @@ free_devs:
 free_class:
 	class_destroy(bbd.class);
 exit:
+	bbd_teardown("bbd_init failed");	/* R16: the LHD-killer workqueue exists */
 	return ret;
 }
 
