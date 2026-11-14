@@ -36,14 +36,20 @@
  *  on, then per boot: ABOX GIC init, SYSREG MISC_CON, firmware copy,
  *  SYSPOWER_CTRL, PMU ABOX CPU power + enable, wait for "Calliope is ready
  *  to sing", ABOX_RESUME, run, ABOX_SUSPEND, wait for WFI, CPU enable and
- *  power off (the 4.9 order of the 8895 secure-boot path). The PMU
- *  registers are left as found. Once turned on, the ABOX SysMMU keeps
- *  translating with A2's domain until the next reset (never bypass), and
- *  system suspend is refused. A DSP that cannot be stopped ends the boot
- *  in a full-SoC reset: CL0 watchdog, else the diagnostic restart.
+ *  power off (the 4.9 order of the 8895 secure-boot path). Between two
+ *  boots pd-aud is power-cycled through CAL as 4.9 runtime PM does (A2c,
+ *  Documentation/crownlte/audio-a2c.md): only a fresh ABOX GIC lets the
+ *  firmware take interrupts again after ABOX_SUSPEND. The ABOX CPU is left
+ *  powered down (LOCAL_PWR_CFG 0, ENABLE_CPU 0), checked by a final PMU
+ *  read. Once turned on, the ABOX SysMMU keeps translating with A2's domain
+ *  until the next reset (never bypass; across the pd-aud cycle it is
+ *  programmed again before the DSP starts), and system suspend is
+ *  refused. A DSP that cannot be stopped ends the boot in a full-SoC
+ *  reset: CL0 watchdog, else the diagnostic restart.
  *
  * Not touched: codec, amps, PMIC, /efs, UAIF/DSIF pins and pad retention,
- * pd-aud power (no DTZPC SMC: pd-aud stays on as SBoot left it), AUD DVFS.
+ * AUD DVFS. pd-aud power only in the A2c cycle between boots (CAL
+ * sequence + DTZPC SMC of 4.9); pd-aud ends on, as SBoot left it.
  */
 
 #include <linux/bitfield.h>
@@ -73,6 +79,7 @@
 #include <linux/spinlock.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+#include <soc/samsung/cal-if.h>
 #include <soc/samsung/crownlte-wdt.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
 #include <soc/samsung/exynos9810-diagnostic-restart.h>
@@ -80,7 +87,24 @@
 
 #define A2 "audio selftest A2: "
 
-/* PMU (0x14060000, always on): 4.9 abox.c CONFIG_SOC_EXYNOS9810 block */
+/*
+ * PMU (0x14060000, always on): 4.9 abox.c CONFIG_SOC_EXYNOS9810 block.
+ * ABOX CPU power (A2c, Documentation/crownlte/audio-a2c.md):
+ *  - ABOX_CPU_CONFIGURATION bit 0 LOCAL_PWR_CFG: power request for the
+ *    ABOX CPU (4.9 abox_cpu_power()). Writing 1 with pd-aud on powers the
+ *    CPU up (A2b r2: 0 -> 1 turned STATUS 0x20000 into 0x1); 0 powers it
+ *    down.
+ *  - ABOX_CPU_STATUS bit 0: the CPU is powered (4.9 polls it in
+ *    abox_cpu_enable()). Bit 17 (0x20000) has read as set whenever bit 0
+ *    was 0; not used.
+ *  - ABOX_CPU_OPTION bit 28 ENABLE_CPU: lets the powered CPU run (4.9
+ *    abox_cpu_enable()).
+ *  - ABOX_CPU_STANDBY (0x3804) bit 28: STANDBYWFI of the ABOX CPU.
+ * 4.9 on 9810 leaves LOCAL_PWR_CFG and ENABLE_CPU at 1 after
+ * abox_disable() and lets runtime PM power pd-aud off: the CPU then has
+ * no power at all. A2 keeps pd-aud on, so the idle state it leaves is
+ * LOCAL_PWR_CFG 0 and ENABLE_CPU 0, STATUS bit 0 read back as 0.
+ */
 #define PMU_AUD_CONFIGURATION		0x4000
 #define PMU_AUD_STATUS			0x4004
 #define  PMU_AUD_STATUS_ON		0xf
@@ -94,6 +118,20 @@
 #define  ABOX_CPU_OPTION_ENABLE_CPU	BIT(28)
 #define PMU_ABOX_CPU_STANDBY		0x3804
 #define  ABOX_CPU_STANDBY_WFI		BIT(28)
+
+/*
+ * pd-aud through CAL (A2c): 4.9 DT pd-aud@14064000 cal_id and need_smc
+ * (DTZPC save/restore SMC 0x82000410 for SYSREG_AUD 0x17C10204). The
+ * unmodified 4.9 sequence: off = CMU_AUD save, DTZPC save, AUD_CONFIGURATION
+ * 0 + wait STATUS 0; on = AUD_CONFIGURATION 0xf + wait, DTZPC restore,
+ * CMU_AUD restore (flexpmu_cal_local_exynos9810.h aud_*).
+ */
+#define A2_PD_AUD_CAL_ID		0xb1380000
+#define A2_PD_AUD_NEED_SMC		0x17c10204
+#define A2_PD_AUD_OFF_MS		10
+
+/* ABOX GIC distributor words read for the state lines (IDs 0..159) */
+#define A2_GIC_WORDS			5
 
 /* ABOX SFR (4.9 abox.h) */
 #define ABOX_VERSION			0x0004
@@ -493,8 +531,11 @@ struct abox_a2 {
 	bool dsp_running;	/* ABOX CPU may run (enabled and not seen off) */
 	bool rpm_held;		/* SysMMU translating with our domain: kept until reset */
 	bool aborting;
-	u32 pmu_cfg0, pmu_opt0;	/* PMU state as found */
-	char result[192];
+	u32 pmu_cfg0, pmu_opt0;	/* PMU state as found (logged, not restored: A2c) */
+	unsigned int pd_cycles;	/* pd-aud power cycles done (A2c) */
+	bool cpu_touched;	/* A2 wrote the ABOX CPU power request */
+	bool pd_lost;		/* pd-aud not confirmed on: nothing inside it touched again */
+	char result[224];
 };
 
 static void a2_dump_gpr(struct abox_a2 *a, const char *why)
@@ -741,6 +782,27 @@ static void a2_gic_init(struct abox_a2 *a)
 	for (i = 0; i < 40; i++)
 		writel(0x10101010, a->gicd + GIC_DIST_PRI + i * 4);
 	writel(0x3, a->gicc + GIC_CPU_CTRL);
+}
+
+/*
+ * A2c: read-only view of the ABOX GIC distributor (IDs 0..159). Word 0
+ * (SGIs/PPIs) is the AP's own bank (CPU interface 2); the DSP's bank
+ * (interface 0), where ABOX_SUSPEND leaves SGI 1 active, is not visible
+ * from the AP. Words 1..4 (SPIs) are global; the DSP tick is SPI ID 34.
+ */
+static void a2_gic_state(struct abox_a2 *a, const char *when)
+{
+	u32 act[A2_GIC_WORDS], pend[A2_GIC_WORDS], en[A2_GIC_WORDS];
+	int i;
+
+	for (i = 0; i < A2_GIC_WORDS; i++) {
+		act[i] = readl(a->gicd + GIC_DIST_ACTIVE_SET + i * 4);
+		pend[i] = readl(a->gicd + GIC_DIST_PENDING_SET + i * 4);
+		en[i] = readl(a->gicd + GIC_DIST_ENABLE_SET + i * 4);
+	}
+	pr_info(A2 "gic (%s): CTLR=%#x active %08x %08x %08x %08x %08x pending %08x %08x %08x %08x %08x enabled %08x %08x %08x %08x %08x\n",
+		when, readl(a->gicd + GIC_DIST_CTRL), act[0], act[1], act[2], act[3], act[4],
+		pend[0], pend[1], pend[2], pend[3], pend[4], en[0], en[1], en[2], en[3], en[4]);
 }
 
 /* 4.9 __abox_process_ipc(), one try, no failsafe */
@@ -1071,6 +1133,7 @@ static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
 	writel(1, a->sfr + ABOX_SYSPOWER_CTRL);	/* 4.9 abox_request_dram_on(true) */
 	t0 = ktime_get();
 	WRITE_ONCE(a->dsp_running, true);
+	a->cpu_touched = true;
 	regmap_update_bits(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, ABOX_CPU_LOCAL_PWR_CFG,
 			   ABOX_CPU_LOCAL_PWR_CFG);
 	regmap_update_bits(gate.pmu, PMU_ABOX_CPU_OPTION, ABOX_CPU_OPTION_ENABLE_CPU,
@@ -1125,21 +1188,196 @@ static int a2_boot_once(struct abox_a2 *a, int n, unsigned int *boot_ms)
 	return ret ? -EPROTO : 0;
 }
 
+static bool a2_pd_aud_on(u32 *st)
+{
+	*st = 0;
+	return !regmap_read(gate.pmu, PMU_AUD_STATUS, st) &&
+	       (*st & PMU_AUD_STATUS_ON) == PMU_AUD_STATUS_ON &&
+	       cal_pd_status(A2_PD_AUD_CAL_ID) == 1;
+}
+
+static bool a2_pd_aud_off(u32 *st)
+{
+	*st = 0;
+	return !regmap_read(gate.pmu, PMU_AUD_STATUS, st) && !(*st & PMU_AUD_STATUS_ON) &&
+	       cal_pd_status(A2_PD_AUD_CAL_ID) == 0;
+}
+
+/*
+ * A2c: what 4.9 does between a DSP stop and the next start on 9810.
+ * abox_disable() leaves the ABOX CPU powered and enabled in the PMU (the
+ * PMU power clear of abox_enable() is only on the 8895 secure-GIC path)
+ * and runtime PM then powers pd-aud off (exynos_pd_power_down_ok_aud():
+ * as soon as abox_is_on() is false); abox_enable() starts again in a
+ * freshly reset ABOX. A2 boot 2 without it (A2b r2): the DSP took
+ * ABOX_SUSPEND inside its SGI 1 handler (calliope_sram.bin 0x3020, WFI at
+ * 0x313c, EOI only after the handler returns at 0x2dc4), so SGI 1 stayed
+ * active in the DSP's bank of the ABOX GIC, which the ABOX CPU power
+ * cycle does not reset. The next firmware sets every priority to 0x7f
+ * (0xe94/0xfc2) and never clears active state: neither its tick (SPI 34)
+ * nor any IPC could be taken, and it idled in WFI (PC 0x226a, after
+ * 0x2264) once its first sleep began. The AP cannot clear that bank
+ * (its GIC accesses are CPU interface 2).
+ *
+ * Runs only after a clean stop (SUSPEND acked, WFI, CPU off confirmed,
+ * DRAM request withdrawn) with no SysMMU fault state. The SysMMU is not
+ * released: its IRQ is masked and its registers are written again after
+ * the power-on (exynos_iommu_a2_pd_on_restore()), no bypass write in
+ * between; while pd-aud is off no ABOX master has power. 0 = pd-aud on
+ * again and the SysMMU translating; otherwise *why says what failed, and
+ * a->pd_lost if pd-aud is not confirmed on (then nothing inside pd-aud is
+ * touched again in this boot).
+ */
+static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
+{
+	u32 st, cst = 0, opt = 0, cfg = 0;
+	ktime_t t;
+	int ret, ret2;
+
+	if (a2_bus_suspect(a) || a2_irq_mask_level(a) != A2_IRQ_OPEN) {
+		*why = "pd-aud-cycle (sysmmu fault state)";
+		return -EIO;
+	}
+	if (READ_ONCE(a->dsp_running) ||
+	    regmap_read(gate.pmu, PMU_ABOX_CPU_STATUS, &cst) ||
+	    regmap_read(gate.pmu, PMU_ABOX_CPU_OPTION, &opt) ||
+	    regmap_read(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, &cfg) ||
+	    (cst & ABOX_CPU_STATUS_ON) || (opt & ABOX_CPU_OPTION_ENABLE_CPU) ||
+	    (cfg & ABOX_CPU_LOCAL_PWR_CFG)) {
+		pr_err(A2 "boot %d: pd-aud cycle refused: ABOX CPU not off (STATUS=%#x OPTION=%#x CONFIGURATION=%#x)\n",
+		       n, cst, opt, cfg);
+		*why = "pd-aud-cycle (abox cpu not off)";
+		return -EIO;
+	}
+	if (!a2_pd_aud_on(&st)) {
+		pr_err(A2 "boot %d: pd-aud cycle refused: pd-aud not on (AUD_STATUS=%#x, CAL %d)\n",
+		       n, st, cal_pd_status(A2_PD_AUD_CAL_ID));
+		*why = "pd-aud-cycle (pd-aud state)";
+		return -EIO;
+	}
+	a2_gic_state(a, "before the pd-aud cycle");
+
+	pr_info(A2 "boot %d: pd-aud cycle step 1: ABOX GIC interrupt off (Linux side), SysMMU IRQ masked\n",
+		n);
+	if (a->irq_enabled) {
+		disable_irq(a->irq);
+		a->irq_enabled = false;
+	}
+	ret = exynos_iommu_a2_pd_off_prepare(a->dev);
+	if (ret) {
+		pr_err(A2 "boot %d: SysMMU not ready for the pd-aud cycle (%d): pd-aud not touched\n",
+		       n, ret);
+		*why = "pd-aud-cycle (sysmmu)";
+		return ret;
+	}
+	ret = cal_pd_set_smc_id(A2_PD_AUD_CAL_ID, A2_PD_AUD_NEED_SMC);
+	if (ret) {
+		pr_err(A2 "boot %d: cal_pd_set_smc_id(%#x, %#x) failed (%d): pd-aud not touched\n",
+		       n, A2_PD_AUD_CAL_ID, A2_PD_AUD_NEED_SMC, ret);
+		ret2 = exynos_iommu_a2_pd_on_restore(a->dev);	/* never lost */
+		*why = ret2 ? "sysmmu-restore" : "pd-aud-cycle (cal smc id)";
+		return -EIO;
+	}
+
+	pr_info(A2 "boot %d: pd-aud cycle step 2: cal_pd_control(%#x, 0) (CMU_AUD save, DTZPC save SMC %#x, AUD_CONFIGURATION 0)\n",
+		n, A2_PD_AUD_CAL_ID, A2_PD_AUD_NEED_SMC);
+	t = ktime_get();
+	ret = cal_pd_control(A2_PD_AUD_CAL_ID, 0);
+	if (ret || !a2_pd_aud_off(&st)) {
+		pr_err(A2 "boot %d: pd-aud off failed (%d, AUD_STATUS=%#x after %lld us)\n",
+		       n, ret, st, ktime_us_delta(ktime_get(), t));
+		*why = "pd-aud-off";
+		if (a2_pd_aud_on(&st)) {
+			/* still on: nothing was lost, translate again */
+			if (exynos_iommu_a2_pd_on_restore(a->dev))
+				*why = "sysmmu-restore";
+			return -EIO;
+		}
+		/* off or in between: try the 4.9 power-on below */
+	} else {
+		pr_info(A2 "boot %d: pd-aud off (AUD_STATUS=%#x after %lld us); ABOX, its GIC and SysMMU unpowered\n",
+			n, st, ktime_us_delta(ktime_get(), t));
+		a->pd_cycles++;
+		msleep(A2_PD_AUD_OFF_MS);
+	}
+
+	pr_info(A2 "boot %d: pd-aud cycle step 3: cal_pd_control(%#x, 1) (AUD_CONFIGURATION 0xf, DTZPC restore SMC, CMU_AUD restore)\n",
+		n, A2_PD_AUD_CAL_ID);
+	t = ktime_get();
+	ret2 = cal_pd_control(A2_PD_AUD_CAL_ID, 1);
+	if (!a2_pd_aud_on(&st)) {
+		pr_emerg(A2 "boot %d: pd-aud NOT on again (%d, AUD_STATUS=%#x, CAL %d): nothing inside pd-aud is touched again in this boot\n",
+			 n, ret2, st, cal_pd_status(A2_PD_AUD_CAL_ID));
+		WRITE_ONCE(a->pd_lost, true);
+		*why = "pd-aud-lost";
+		return -EIO;
+	}
+	pr_info(A2 "boot %d: pd-aud on (%d, AUD_STATUS=%#x after %lld us)\n", n, ret2, st,
+		ktime_us_delta(ktime_get(), t));
+	if (ret || ret2) {
+		if (exynos_iommu_a2_pd_on_restore(a->dev))
+			*why = "sysmmu-restore";
+		else if (!ret)
+			*why = "pd-aud-on";
+		return -EIO;
+	}
+	a2_pmu_snapshot(a, "after the pd-aud cycle");
+	if (regmap_read(gate.pmu, PMU_ABOX_CPU_STATUS, &cst) || (cst & ABOX_CPU_STATUS_ON)) {
+		pr_err(A2 "boot %d: ABOX CPU reads on after the pd-aud cycle (STATUS=%#x)\n", n, cst);
+		if (exynos_iommu_a2_pd_on_restore(a->dev))
+			*why = "sysmmu-restore";
+		else
+			*why = "pd-aud-cycle (abox cpu on)";
+		return -EIO;
+	}
+
+	pr_info(A2 "boot %d: pd-aud cycle step 4: ABOX SysMMU programmed again with the A2 domain\n", n);
+	ret = exynos_iommu_a2_pd_on_restore(a->dev);
+	if (ret) {
+		pr_err(A2 "boot %d: SysMMU not translating after the pd-aud cycle (%d): no further boot\n",
+		       n, ret);
+		*why = "sysmmu-restore";
+		return ret;
+	}
+	a2_log_rates(a->dev, "after the pd-aud cycle");
+	a2_gic_state(a, "after the pd-aud cycle");
+	return 0;
+}
+
 static void a2_finish(struct abox_a2 *a, bool pass, const char *fails, int boots,
 		      unsigned int boot_ms_max)
 {
 	char v[4];
-	u32 ver = READ_ONCE(a->version);
+	u32 ver = READ_ONCE(a->version), st = 0, opt = 0;
+	const char *dsp;
+
+	/*
+	 * dsp= is a final PMU read (A2c), not the driver's own view: "off"
+	 * only if STATUS bit 0 and ENABLE_CPU both read 0 now. A2b r2 printed
+	 * dsp=off although its last PMU write had powered the CPU up again.
+	 */
+	if (regmap_read(gate.pmu, PMU_ABOX_CPU_STATUS, &st) ||
+	    regmap_read(gate.pmu, PMU_ABOX_CPU_OPTION, &opt))
+		dsp = "UNREAD";
+	else if (READ_ONCE(a->dsp_running))
+		dsp = "LEFT-RUNNING";
+	else if ((st & ABOX_CPU_STATUS_ON) || (opt & ABOX_CPU_OPTION_ENABLE_CPU))
+		dsp = "ON";
+	else
+		dsp = "off";
+	if (pass && strcmp(dsp, "off")) {
+		pass = false;
+		fails = "dsp-not-off-at-end";
+	}
 
 	memcpy(v, &ver, sizeof(v));
 	snprintf(a->result, sizeof(a->result),
-		 "%s boots=%d version=%c%c%c%c boot_ms_max=%u faults=%d sinks=%d fw_faults=%d ipc_rx=%d dsp=%s%s%s",
+		 "%s boots=%d version=%c%c%c%c boot_ms_max=%u faults=%d sinks=%d fw_faults=%d ipc_rx=%d pd_cycles=%u dsp=%s(STATUS=%#x OPTION=%#x)%s%s",
 		 pass ? "PASS" : "FAIL", boots,
 		 ver ? v[3] : '-', ver ? v[2] : '-', ver ? v[1] : '-', ver ? v[0] : '-',
 		 boot_ms_max, atomic_read(&a->faults_mmu), atomic_read(&a->sinks),
-		 atomic_read(&a->faults_fw),
-		 atomic_read(&a->ipc_rx), READ_ONCE(a->dsp_running) ? "LEFT-RUNNING" : "off",
-		 fails ? " fails: " : "", fails ? fails : "");
+		 atomic_read(&a->faults_fw), atomic_read(&a->ipc_rx), a->pd_cycles,
+		 dsp, st, opt, fails ? " fails: " : "", fails ? fails : "");
 	if (pass)
 		pr_info(A2 "%s\n", a->result);
 	else
@@ -1169,7 +1407,12 @@ static void a2_work_fn(struct work_struct *w)
 	 * (spinlock); request_firmware() (loader mutexes, user-helper wait
 	 * bounded by its timeout); runtime PM of the SysMMU (owner rpm_lock,
 	 * clock prepare/enable locks); enable_irq()/disable_irq(); the IPC
-	 * spinlock; sleeps, a bounded completion wait and bounded polls. A
+	 * spinlock; sleeps, a bounded completion wait and bounded polls.
+	 * A2c adds: CAL pd control (PMUCAL sequences with ~1 ms bounded
+	 * waits, no lock; the DTZPC SMC), the CAL clock rate reads, and the
+	 * SysMMU pd helpers (owner rpm_lock as above, instance spinlock,
+	 * disable_irq() of the SysMMU IRQ, whose handler cannot be stalled:
+	 * they refuse a held SysMMU). A
 	 * hotplug operation on gate.cpu meanwhile is delayed by at most the
 	 * test, never blocked by it.
 	 */
@@ -1262,6 +1505,9 @@ static void a2_work_fn(struct work_struct *w)
 			fails = "sysmmu-hold";
 			break;
 		}
+		/* A2c: a fresh ABOX for every boot after the first, as in 4.9 */
+		if (i > 1 && a2_pd_aud_cycle(a, i - 1, &fails))
+			break;
 		ret = a2_boot_once(a, i, &boot_ms);
 		boot_ms_max = max(boot_ms_max, boot_ms);
 		if (ret) {
@@ -1290,12 +1536,25 @@ static void a2_work_fn(struct work_struct *w)
 		a->irq_enabled = false;
 	}
 	left_running = READ_ONCE(a->dsp_running);
-	if (!left_running) {
-		/* leave the PMU as found (the boot state is CPU off) */
-		pr_info(A2 "end: PMU ABOX_CPU_CONFIGURATION LOCAL_PWR_CFG back to %u\n",
-			(unsigned int)(a->pmu_cfg0 & ABOX_CPU_LOCAL_PWR_CFG));
-		regmap_update_bits(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, ABOX_CPU_LOCAL_PWR_CFG,
-				   a->pmu_cfg0 & ABOX_CPU_LOCAL_PWR_CFG);
+	if (!left_running && !a->cpu_touched) {
+		pr_info(A2 "end: ABOX CPU never powered by A2: PMU not written\n");
+	} else if (!left_running) {
+		/*
+		 * A2c: the ABOX CPU stays powered down. The "as found" value
+		 * (LOCAL_PWR_CFG 1 with STATUS off, SBoot's state) is not
+		 * written back: with pd-aud on, LOCAL_PWR_CFG 1 is a power-on
+		 * request (A2b r2: STATUS 0x20000 -> 0x1, STANDBY WFI gone).
+		 * Every stopped boot already left 0/0; this only makes sure,
+		 * and a2_finish() reads the result back.
+		 */
+		pr_info(A2 "end: ABOX CPU left powered down (as found: CONFIGURATION=%#x OPTION=%#x, not written back): ENABLE_CPU=0, LOCAL_PWR_CFG=0\n",
+			a->pmu_cfg0, a->pmu_opt0);
+		regmap_update_bits(gate.pmu, PMU_ABOX_CPU_OPTION, ABOX_CPU_OPTION_ENABLE_CPU, 0);
+		regmap_update_bits(gate.pmu, PMU_ABOX_CPU_CONFIGURATION, ABOX_CPU_LOCAL_PWR_CFG, 0);
+		if (regmap_read_poll_timeout(gate.pmu, PMU_ABOX_CPU_STATUS, cst,
+					     !(cst & ABOX_CPU_STATUS_ON), 100, A2_CPU_OFF_TIMEOUT_US))
+			pr_err(A2 "end: ABOX CPU STATUS=%#x after %u ms\n", cst,
+			       A2_CPU_OFF_TIMEOUT_US / 1000);
 	} else if (!fails) {
 		fails = "stop-unconfirmed";	/* cannot happen: every unconfirmed stop fails */
 	}
@@ -1320,7 +1579,10 @@ static void a2_work_fn(struct work_struct *w)
 	 * a2_abox_suspend() refuses system suspend for the rest of the boot.
 	 */
 	dev_info(a->dev, "audio A2: SysMMU kept %s with the A2 domain until the next reset (runtime PM held, buffers kept, system suspend refused)\n",
-		 READ_ONCE(a->mmu_hold) ? "blocked" : "translating");
+		 READ_ONCE(a->mmu_hold) ? "blocked" :
+		 READ_ONCE(a->pd_lost) ? "attached but unpowered (pd-aud not on, IRQ masked)" :
+		 fails && !strcmp(fails, "sysmmu-restore") ?
+		 "attached, NOT confirmed translating (IRQ masked, no DSP start)" : "translating");
 	a2_pmu_snapshot(a, "after");
 
 	if (!fails && atomic_read(&a->faults_mmu))
