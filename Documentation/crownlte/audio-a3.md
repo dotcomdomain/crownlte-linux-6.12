@@ -3,7 +3,8 @@
 Design: gekko `roadmap/audio-design.md` section 5 "A3" (also 1.2, 2 item 6,
 3.3 R4, 4.1 PMIC, 4.3 PMIC rule, 4.4 G1, 6). Branch `crownlte-audio-a3`.
 Build only; not run on the phone. Sol R1 on 85356ab11: CHANGES (H1, M2),
-fixed in fix round 1 (section 14); fix round 1 not re-reviewed yet.
+fixed in fix round 1. Sol R2 on 911c73489: CHANGES (M1, M2), fixed in
+fix round 2 (section 14); fix round 2 not re-reviewed yet.
 
 Owner decision 2026-11-14 ("Yes to all"): **G1 approved**: one PMIC write
 class, S2MPS18 LDO34 (codec DCVDD 1.2 V) enable bits only, vsel checked,
@@ -60,6 +61,7 @@ FIFO, V2 level fields, clk_div 4, CMU clock).
 | ab4a040c3 | `arch/arm64/configs/crownlte-audio-a3.config` |
 | 85356ab11 | this file |
 | e09f92bf6, 47a2587ee, ca71159a4 | fix round 1 (section 14) |
+| 1106b87c1, 15c7fa188 | fix round 2 (section 14) |
 
 No mainline SPI or regulator-core code is changed. Mainline madera is
 changed in one place (fix round 1): `madera_runtime_suspend()` returns a
@@ -136,6 +138,16 @@ vsel/mode check fails, in which case nothing is sent), the transport logs
 **unconfirmed** for the boot: every later "on" is refused, off requests
 keep trying, and `exynos_acpm_mfd_codec_rail_unsafe()` returns true.
 
+**Off-to-on interval in the transport** (fix round 2). The recovery off
+after a failed "on" never passes through the regulator core, so the
+core's `off_on_delay` (20 ms, `rdev->last_off`) cannot see it. The
+transport therefore records the time of every confirmed off (any off
+request, the recovery off, and an off that found 0x6b already 0x28) and
+makes every "on" wait, under the codec-rail mutex and before its
+precheck, until `ACPM_MFD_CODEC_OFF_ON_US` = 20000 us have passed (4.9
+`madera_dcvdd_notify()`); it logs `codec rail: LDO34 on waits N us`. The
+regulator core's `off_on_delay` stays as a second guard.
+
 Everything else stays refused: any other register, value or mask,
 FUNC_WRITE/BULK_WRITE to TOP/PMIC. The firmware RMW with mask 0xc0 cannot
 change bits 5:0 (APM 0x5064, `g3d-power-domain.md`), and the vsel field is
@@ -170,8 +182,13 @@ resumes the codec) and its own review.
   within the watchdog timeout), else the diagnostic emergency restart
   from a work item (none of the regulator/madera locks held there, no
   device shutdown), else `orderly_reboot()`. Once per boot.
-- Shutdown: if 0x6b reads on, off (bounded, verified; an unconfirmed off
-  is only logged, the reboot is already under way). `suppress_bind_attrs`.
+- Shutdown (fix round 2): always the transport's bounded, verified off,
+  without a separate first read (the off sequence reads first, sends
+  nothing if 0x6b already reads 0x28, and retries read failures). Logs
+  `shutdown: codec DCVDD (LDO34) off confirmed` or `... off NOT confirmed
+  (<err>)` (plus the transport's `off NOT confirmed` line and latch); the
+  reboot is already under way. Skipped only if the regulator never
+  registered (then LDO34 was never switched). `suppress_bind_attrs`.
 - `madera_runtime_suspend()` (mainline, changed in fix round 1) now
   returns the `regulator_disable()` error: the regmaps go back live, the
   caches are not dirtied, and the device stays runtime-active with the
@@ -337,7 +354,8 @@ section 5, `audio-a2c.md`):
 | only after a sent but unconfirmed "on" | **PMIC 0x6b off sequence** (value 0x00 only) | same as an off; does not count as an "on" |
 | 115 s, self-test resume | gpg1-0 low; **LDO34 on #2**; gpg1-0 high; BOOT_DONE ack; cache sync = the patch + CLOCK_32K_1 again | as above; the self-test itself only reads |
 | ~115.1 s, runtime suspend | **LDO34 off** | as above |
-| shutdown | LDO34 off, only if it reads on | policy |
+| shutdown | LDO34 off sequence (no write if it reads off) | policy, 3 rounds, read failures retried, unconfirmed off logged |
+| any "on" | none extra: waits until 20 ms after the last confirmed off | transport off-to-on interval |
 
 Never written: any other PMIC register (LDO33, BUCKs, IRQ masks, ...),
 any codec output/input/clock/FLL/tone/micbias enable (read back as 0 in
@@ -404,6 +422,9 @@ IDLE; `C2 quarantine marker ... clear` from the probe-time read is fine).
 | `codec rail on failed ...: off recovery FAILED` or `codec rail: LDO34 off NOT confirmed (...)`, then `audio selftest A3: audio A3: codec DCVDD (LDO34) off not confirmed: ... ending this boot via the watchdog` | off could not be established (IPC/read failures in all 3 rounds, or 0x6b no longer vsel 0x28 / mode 00/11) | rail latched unconfirmed, every further LDO34 on refused; on a failed disable madera stays runtime-active (`Failed to disable DCVDD: <err>, staying active`); CL0 watchdog final stop -> SoC reset ~30 s later (else diagnostic emergency restart, else orderly reboot). Report the pstore tail and the logged 0x6b values |
 | `codec rail: LDO34 off confirmed (...) in round 2/3` | a transient IPC/read failure during an off | rail off, nothing latched; worth reporting |
 | `fails: rail-unconfirmed` | the self-test saw the latch (only if the watchdog has not reset the SoC yet) | as above |
+| `codec rail: LDO34 on waits N us (off-to-on 20000 us)` | an "on" came within 20 ms of a confirmed off (e.g. a retry right after a recovery off) | informational: the on is delayed, not refused |
+| `shutdown: codec DCVDD (LDO34) off NOT confirmed (<err>)` | off sequence failed at shutdown (PMIC reads or updates failing in all 3 rounds) | reboot continues; LDO34 may stay on until SBoot sets the rails; report the transport lines before it |
+| `shutdown: codec DCVDD (LDO34) off confirmed` | normal (no write if it was already off) | |
 | `madera spi2.0: Polling BOOT_DONE_STS timed out` / `Device failed initial boot` | no SPI answer: USI/SPI mode, pins, CS, clock rate, feedback delay, DCVDD not really up, reset polarity | reset low, LDO34 off (err path) |
 | `madera spi2.0: Unknown device ID: <x>` / `Failed to read ID register` | SPI reads garbage or fail (rate/CS/feedback) | as above, no codec write |
 | `spi ... clk_set_rate` errors / `13ac...` style clock errors for 10470000.spi | USI01 VCLK cannot give 100 MHz | transfers fail -> as above |
@@ -455,30 +476,32 @@ nothing. DTB: `KSRC=/mnt/ssd/a3/src KO=/mnt/ssd/a3/out
 rom-ram/src/build-dtb.sh <dts> <dtb>`; the same command on this tree
 rebuilds the int7 DTB 55c7e4ef byte for byte.
 
-**Current: fix round 1 (r1).**
+**Current: fix round 2 (r2).**
 
 | Item | sha256 |
 |---|---|
-| `/mnt/ssd/a3/ko-audio-a3-r1/arch/arm64/boot/Image` (ca71159a4) | f315b1ec32ff7a87e71c5a996b9e42837f8b771ad51c465d9bde5bd39ab0be12 |
+| `/mnt/ssd/a3/ko-audio-a3-r2/arch/arm64/boot/Image` (15c7fa188) | ee6d194cb3687c9ddc6c96687d8d433ffba48a4bc9b9f1a3805a0d74f5794dda |
 | `exynos9810-crownlte-romram-v23a-int7-audio-a3.dtb` (unchanged) | 2cde5160f13a18ac6eba0265d47a535da24d21c0556a20c106fd0b9205056d00 |
 | `arch/arm64/configs/crownlte-audio-a3.config` (= `.config`, unchanged) | 7a22a60cf7574093cb9c04ed1489515f526c328a5d05dc0e6a7a947ec20ac1e4 |
-| `rom-ram/pack-romram-audio-a3-r1/recovery.img` (68149248 bytes) | d1047720b57e9df19d4ae08dd08d6a9dc9137c5523fd5a2a7ee8979c99b217c3 |
+| `rom-ram/pack-romram-audio-a3-r2/recovery.img` (68149248 bytes) | 63a9949b5bc1784733cea31d5c43e83b0c051b907df543db36c665b4ba6017eb |
 
 Superseded, do not run: r0 Image 82c22e42 (ab4a040c3), pack
-`rom-ram/pack-romram-audio-a3` recovery b19faa28 (PC copy deleted).
+`rom-ram/pack-romram-audio-a3` recovery b19faa28; r1 Image f315b1ec
+(ca71159a4), pack `rom-ram/pack-romram-audio-a3-r1` recovery d1047720
+(PC copies of both recovery.img deleted).
 
-Pack: `rom-ram/src/pack-rom-ram.py rom-ram/pack-romram-audio-a3-r1 2cde5160...`
-with `KO=/mnt/ssd/a3/ko-audio-a3-r1`,
+Pack: `rom-ram/src/pack-rom-ram.py rom-ram/pack-romram-audio-a3-r2 2cde5160...`
+with `KO=/mnt/ssd/a3/ko-audio-a3-r2`,
 `DTB_NAME=exynos9810-crownlte-romram-v23a-int7-audio-a3.dtb`,
 `SHIM=bbea9590b`, `RAMDISK=rom-ram/build-32/diagnostic-initramfs.cpio.gz`
 (82771399), loader 737db964, parent RECOVERY a8198be0, restore RECOVERY
 8763860c: the env of `pack-romram-int7` and `pack-romram-audio-a2c-r2`
-(script `/mnt/ssd/a3/scripts/pack-a3-r1.sh`; r1 loader 63c31f38). The image holds the device MAC
+(script `/mnt/ssd/a3/scripts/pack-a3-r2.sh`; r2 loader 0d05551f). The image holds the device MAC
 addresses (ramdisk EFS_RO_DIR): mode 0600, never publish. No ABOX
 firmware inside (read from `/vendor/firmware` at run time). PC copy:
-`C:\Users\Patrick\tools\trial-romram-20261104\audio-a3-r1\` (recovery.img,
-manifest.json, PROVENANCE.txt). Fix round 1 build: incremental, 0 new
-warnings; W=1 clean for `acpm_mfd.c`, `madera-core.c`,
+`C:\Users\Patrick\tools\trial-romram-20261104\audio-a3-r2\` (recovery.img,
+manifest.json, PROVENANCE.txt). Fix round 1 and 2 builds: incremental, 0
+new warnings; W=1 clean for `acpm_mfd.c`, `madera-core.c`,
 `exynos9810-audio-a3.c`, `s2mps18-acpm.c`; config unchanged
 (`olddefconfig` output identical); a second `make Image` rebuilt nothing.
 
@@ -525,6 +548,8 @@ warnings; W=1 clean for `acpm_mfd.c`, `madera-core.c`,
 
 ### Fix round 1 (Sol R1 on 85356ab11: CHANGES)
 
+Line numbers as of ca71159a4.
+
 | # | Finding | Fix | Commit |
 |---|---|---|---|
 | 1 | HIGH `acpm_mfd.c`:586: a failed enable verification can leave LDO34 on. If the firmware applies 0xc0 but the reply or read-back fails, the error returns without undoing the enable; madera's probe skips the DCVDD disable on `regulator_enable()` failure (`err_enable`) and runtime resume returns at once, so the regulator records no enable while the hardware may be powered | `acpm_mfd.c` `acpm_mfd_codec_rail_off()` (:549): bounded (3 rounds), verified off through the exact-register policy (vsel/mode precheck, value 0x00 only, read-back 0x28; never counted against the 2-on limit). `exynos_acpm_update_reg()` runs it after any "on" that was sent but not confirmed (:657), and for every off request (:643). An unconfirmed off latches the rail for the boot: further "on" refused (:647), `exynos_acpm_mfd_codec_rail_unsafe()` (:459). `exynos9810-audio-a3.c` `a3_dcvdd_failed()` (:124) after a failed enable/disable: off confirmed -> just fail; unconfirmed -> `a3_fail_trial()` (:107): CL0 watchdog final stop, else diagnostic emergency restart from a work item (:98), else orderly reboot | e09f92bf6, ca71159a4 |
@@ -532,3 +557,15 @@ warnings; W=1 clean for `acpm_mfd.c`, `madera-core.c`,
 
 Pack r1: `rom-ram/pack-romram-audio-a3-r1` recovery d1047720 (Image
 f315b1ec, DTB 2cde5160 and config 7a22a60c unchanged).
+
+### Fix round 2 (Sol R2 on 911c73489: CHANGES; round 1 confirmed)
+
+Line numbers as of 15c7fa188.
+
+| # | Finding | Fix | Commit |
+|---|---|---|---|
+| 1 | MEDIUM `acpm_mfd.c`:657: the successful recovery off inside a failed enable bypasses `_regulator_do_disable()`, so `rdev->last_off` is not updated; a following enable (still allowed after "on" #1) could switch LDO34 on again within the required 20 ms | the transport keeps the interval itself: `acpm_mfd_codec_last_off` is set on every confirmed off in `acpm_mfd_codec_rail_off()` (:592, covers off requests, the recovery off and "already off"), and every "on" calls `acpm_mfd_codec_off_on_wait()` (:461) under the codec-rail mutex before its precheck (:670), sleeping out the rest of `ACPM_MFD_CODEC_OFF_ON_US` = 20000 us (`acpm_mfd.h`). The core's `off_on_delay` remains as a second guard | 1106b87c1 |
+| 2 | MEDIUM `exynos9810-audio-a3.c`:251-253: shutdown returned silently when its first PMIC read failed, skipping all three off rounds and the unconfirmed-off report | `a3_dcvdd_shutdown()` (:244) calls the transport's bounded, verified off directly (it reads first, sends nothing if 0x6b reads 0x28, retries read failures, latches and logs an unconfirmed off) and logs `off confirmed` / `off NOT confirmed (<err>)` | 15c7fa188 |
+
+Pack r2: `rom-ram/pack-romram-audio-a3-r2` recovery 63a9949b (Image
+ee6d194c, DTB 2cde5160 and config 7a22a60c unchanged).
