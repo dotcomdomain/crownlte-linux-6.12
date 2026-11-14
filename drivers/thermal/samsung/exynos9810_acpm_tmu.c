@@ -159,6 +159,11 @@ static struct acpm_tmu_core {
 	bool suspend_acked;		/* AP_SUSPEND acknowledged, no resume yet */
 	u32 suspend_reply[4];
 	unsigned int suspends, resumes;
+	/* AP_RESUME results (fix round 1, Sol finding 4) */
+	unsigned int resumes_acked;
+	bool resume_failed;		/* latched: an AP_RESUME was not acked */
+	int resume_ret;
+	u32 resume_reply[4];
 } acpm_tmu;
 
 /* acpm_tmu.dev/ready/sensors[]; IPC is serialized separately. */
@@ -973,11 +978,26 @@ static int acpm_tmu_pm_resume(struct device *dev)
 	acpm_tmu.resumes++;
 	WRITE_ONCE(acpm_tmu.suspend_acked, false);
 	if (!READ_ONCE(acpm_tmu.ready))
-		return 0;
-	ret = acpm_tmu_pm_xfer(TMU_IPC_AP_RESUME, msg);
-	dev_info(dev, "AP_RESUME #%u ret=%d reply=%08x %08x %08x %08x -> %s\n",
-		 acpm_tmu.resumes, ret, msg[0], msg[1], msg[2], msg[3],
-		 ret ? "NO ACK" : "ack");
+		ret = -ENODEV;
+	else
+		ret = acpm_tmu_pm_xfer(TMU_IPC_AP_RESUME, msg);
+	/*
+	 * Kept and latched (fix round 1, Sol finding 4): after a failed
+	 * AP_RESUME the plugin may still be in its AP-suspended mode, so no
+	 * later sleep may rely on it. The suspend driver refuses its real
+	 * sleep and fails S1c on it.
+	 */
+	memcpy(acpm_tmu.resume_reply, msg, sizeof(msg));
+	WRITE_ONCE(acpm_tmu.resume_ret, ret);
+	if (ret) {
+		WRITE_ONCE(acpm_tmu.resume_failed, true);
+		dev_err(dev, "AP_RESUME #%u ret=%d reply=%08x %08x %08x %08x -> NO ACK (latched: no further real sleep this boot)\n",
+			acpm_tmu.resumes, ret, msg[0], msg[1], msg[2], msg[3]);
+	} else {
+		WRITE_ONCE(acpm_tmu.resumes_acked, acpm_tmu.resumes_acked + 1);
+		dev_info(dev, "AP_RESUME #%u ret=0 reply=%08x %08x %08x %08x -> ack\n",
+			 acpm_tmu.resumes, msg[0], msg[1], msg[2], msg[3]);
+	}
 	return 0;
 }
 
@@ -991,7 +1011,20 @@ bool exynos9810_acpm_tmu_suspend_acked(u32 reply[4])
 
 	if (reply)
 		memcpy(reply, acpm_tmu.suspend_reply, sizeof(acpm_tmu.suspend_reply));
-	return acpm_tmu.suspend_ipc && acked;
+	/* No ack counts after a failed AP_RESUME (latched). */
+	return acpm_tmu.suspend_ipc && acked && !READ_ONCE(acpm_tmu.resume_failed);
+}
+
+bool exynos9810_acpm_tmu_resume_status(unsigned int *acked, int *last_ret,
+				       u32 reply[4])
+{
+	if (acked)
+		*acked = READ_ONCE(acpm_tmu.resumes_acked);
+	if (last_ret)
+		*last_ret = READ_ONCE(acpm_tmu.resume_ret);
+	if (reply)
+		memcpy(reply, acpm_tmu.resume_reply, sizeof(acpm_tmu.resume_reply));
+	return !READ_ONCE(acpm_tmu.resume_failed);
 }
 
 static const struct of_device_id acpm_tmu_core_match[] = {

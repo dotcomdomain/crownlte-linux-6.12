@@ -19,9 +19,27 @@
  * NULL) gets the 4 reply words of the last AP_SUSPEND.
  */
 bool exynos9810_acpm_tmu_suspend_acked(u32 reply[4]);
+/*
+ * AP_RESUME bookkeeping: false once any AP_RESUME of this boot was not
+ * acknowledged (latched; suspend_acked() then reports false too).
+ * @acked: number of acknowledged AP_RESUMEs; @last_ret, @reply: the last
+ * one. Each pointer may be NULL.
+ */
+bool exynos9810_acpm_tmu_resume_status(unsigned int *acked, int *last_ret,
+				       u32 reply[4]);
 #else
 static inline bool exynos9810_acpm_tmu_suspend_acked(u32 reply[4])
 {
+	return false;
+}
+
+static inline bool exynos9810_acpm_tmu_resume_status(unsigned int *acked,
+						     int *last_ret, u32 reply[4])
+{
+	if (acked)
+		*acked = 0;
+	if (last_ret)
+		*last_ret = -ENODEV;
 	return false;
 }
 #endif
