@@ -32,6 +32,8 @@
  * @bounce_buffer:		for devices that call iio_push_to_buffers_with_timestamp_unaligned()
  * @bounce_buffer_size:		size of currently allocate bounce buffer
  * @scan_index_timestamp:	cache of the index to the timestamp
+ * @ssp_legacy_layout:		4.9 Samsung SSP record layout (see
+ *				iio_device_set_ssp_legacy_layout())
  * @clock_id:			timestamping clock posix identifier
  * @chrdev:			associated character device
  * @flags:			file ops related flags including busy flag.
@@ -66,6 +68,9 @@ struct iio_dev_opaque {
 	size_t				bounce_buffer_size;
 
 	unsigned int			scan_index_timestamp;
+#ifdef CONFIG_IIO_SSP_LEGACY_LAYOUT
+	bool				ssp_legacy_layout;
+#endif
 	clockid_t			clock_id;
 	struct cdev			chrdev;
 	unsigned long			flags;
