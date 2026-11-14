@@ -2,7 +2,8 @@
 
 Design: gekko `roadmap/audio-design.md` section 5 "A3" (also 1.2, 2 item 6,
 3.3 R4, 4.1 PMIC, 4.3 PMIC rule, 4.4 G1, 6). Branch `crownlte-audio-a3`.
-Build only; not run on the phone, not Sol-reviewed.
+Build only; not run on the phone. Sol R1 on 85356ab11: CHANGES (H1, M2),
+fixed in fix round 1 (section 14); fix round 1 not re-reviewed yet.
 
 Owner decision 2026-11-14 ("Yes to all"): **G1 approved**: one PMIC write
 class, S2MPS18 LDO34 (codec DCVDD 1.2 V) enable bits only, vsel checked,
@@ -57,9 +58,12 @@ FIFO, V2 level fields, clk_div 4, CMU clock).
 | 6be466230 | `drivers/soc/samsung/exynos9810-audio-a3.c`, Kconfig `EXYNOS9810_AUDIO_A3`: the DCVDD regulator and the A3 self-test |
 | 73b87a34e | `exynos9810-crownlte-romram-audio-a2.dtsi`, `-audio-a3.dtsi`, `exynos9810-crownlte-romram-v23a-int7-audio-a3.dts` |
 | ab4a040c3 | `arch/arm64/configs/crownlte-audio-a3.config` |
-| (next) | this file |
+| 85356ab11 | this file |
+| e09f92bf6, 47a2587ee, ca71159a4 | fix round 1 (section 14) |
 
-No mainline madera, SPI or regulator-core code is changed.
+No mainline SPI or regulator-core code is changed. Mainline madera is
+changed in one place (fix round 1): `madera_runtime_suspend()` returns a
+failed DCVDD disable instead of ignoring it.
 
 ### 2.1 Why the mainline madera core, and only the core
 
@@ -116,7 +120,21 @@ Then, and only then, `exynos_acpm_update_reg()` passes exactly:
 | Request | Precondition (PMIC reads under the codec-rail mutex) | Postcondition |
 |---|---|---|
 | FUNC_UPDATE type 1, reg 0x6b, val **0xc0**, mask 0xc0 (LDO34 on) | 0x6b vsel (bits 5:0) == 0x28 and mode 00 or 11; **0x6a == 0xec** (LDO33 up first, as 4.9 enables AVDD/DBVDD1 before DCVDD); fewer than **2** earlier "on" requests in this boot | read 0x6b back == 0xe8, else -EIO |
-| FUNC_UPDATE type 1, reg 0x6b, val **0x00**, mask 0xc0 (LDO34 off) | 0x6b vsel == 0x28 and mode 00 or 11 | read 0x6b back == 0x28, else -EIO |
+| FUNC_UPDATE type 1, reg 0x6b, val **0x00**, mask 0xc0 (LDO34 off) | 0x6b vsel == 0x28 and mode 00 or 11 (no LDO33 check, no count) | read 0x6b back == 0x28; the whole off is retried (below) |
+
+**Off is established, not just requested** (fix round 1). The "off
+sequence" is up to `ACPM_MFD_CODEC_OFF_TRIES` = 3 rounds (1-2 ms apart),
+each: read 0x6a/0x6b with the vsel/mode check; done if 0x6b already reads
+0x28; else update(0x6b, 0x00, 0xc0) and read back 0x28. It runs for every
+off request, and also after an "on" whose request was sent (so the
+firmware may have applied it) but whose reply or read-back failed; that
+"on" still returns its error. Off rounds never count against the 2-on
+limit and only ever send value 0x00, so recovery is neither blocked by
+the limit nor a way around it. If no round confirms 0x28 (or the
+vsel/mode check fails, in which case nothing is sent), the transport logs
+`codec rail: LDO34 off NOT confirmed (...)` and latches the rail
+**unconfirmed** for the boot: every later "on" is refused, off requests
+keep trying, and `exynos_acpm_mfd_codec_rail_unsafe()` returns true.
 
 Everything else stays refused: any other register, value or mask,
 FUNC_WRITE/BULK_WRITE to TOP/PMIC. The firmware RMW with mask 0xc0 cannot
@@ -144,7 +162,21 @@ resumes the codec) and its own review.
   0x00, 0xc0), `is_enabled` = read 0x6b. Fixed 1.2 V (`n_voltages` 1, no
   set_voltage). `enable_time` 5 ms (DT `regulator-enable-ramp-delay`,
   4.9), `off_on_delay` 20 ms (4.9 notifier).
-- Shutdown: if 0x6b reads on, off. `suppress_bind_attrs`.
+- After a failed enable or disable: if the transport confirmed LDO34 off,
+  the op just fails (madera probe fails / resume fails / the codec stays
+  active, regulator accounting matches the hardware). If off is **not**
+  confirmed, `a3_fail_trial()` ends the boot through the guarded path of
+  A2 (`a2_end_left_running()`): CL0 watchdog final stop (the SoC resets
+  within the watchdog timeout), else the diagnostic emergency restart
+  from a work item (none of the regulator/madera locks held there, no
+  device shutdown), else `orderly_reboot()`. Once per boot.
+- Shutdown: if 0x6b reads on, off (bounded, verified; an unconfirmed off
+  is only logged, the reboot is already under way). `suppress_bind_attrs`.
+- `madera_runtime_suspend()` (mainline, changed in fix round 1) now
+  returns the `regulator_disable()` error: the regmaps go back live, the
+  caches are not dirtied, and the device stays runtime-active with the
+  error recorded by the PM core, instead of claiming "suspended" while
+  DCVDD may be on.
 - Without it the madera probe defers on `DCVDD-supply` and the codec
   stays in reset (gpg1-0 low).
 
@@ -170,7 +202,8 @@ nothing itself; every write in it is the madera runtime resume/suspend.
    logged (expected 0x0041, the probe write).
 6. `pm_runtime_put_autosuspend()`, wait up to 2 s for runtime suspend,
    0x6b must read 0x28 -> else `dcvdd-not-off-after`.
-7. Exactly 2 "on" requests in the boot -> else `ldo34-on-count`.
+7. Rail not latched unconfirmed -> else `rail-unconfirmed`; exactly 2
+   "on" requests in the boot -> else `ldo34-on-count`.
 
 Result in the log and in `/sys/devices/platform/audio-a3/a3_result`.
 
@@ -300,7 +333,8 @@ section 5, `audio-a2c.md`):
 | boot, madera probe | codec IRQ1_STATUS_1 = BOOT_DONE_EINT1 (W1C ack) | after a matching ID (also written after a boot timeout, as mainline/4.9) |
 | boot, madera probe | CS47L92/93 register patch: 38 16-bit + 28 32-bit writes (`cs47l92-tables.c`, = 4.9) | after a matching ID |
 | boot, madera probe | CLOCK_32K_1: CLK_32K_ENA, source MCLK2 (= 4.9) | |
-| boot +100 ms, runtime suspend | **PMIC 0x6b 0xe8 -> 0x28 (LDO34 off)** | policy: vsel + mode, readback 0x28 |
+| boot +100 ms, runtime suspend | **PMIC 0x6b 0xe8 -> 0x28 (LDO34 off)** | policy: vsel + mode, readback 0x28, up to 3 rounds; unconfirmed -> rail latched, madera stays active, trial ends via the watchdog |
+| only after a sent but unconfirmed "on" | **PMIC 0x6b off sequence** (value 0x00 only) | same as an off; does not count as an "on" |
 | 115 s, self-test resume | gpg1-0 low; **LDO34 on #2**; gpg1-0 high; BOOT_DONE ack; cache sync = the patch + CLOCK_32K_1 again | as above; the self-test itself only reads |
 | ~115.1 s, runtime suspend | **LDO34 off** | as above |
 | shutdown | LDO34 off, only if it reads on | policy |
@@ -350,7 +384,7 @@ audio selftest A3: R0x0020 TONE_GEN_1    = 0x.... (enable bits 0x0003: clear)
 ... (16 registers, all "clear")
 audio selftest A3: R0x0100 CLOCK_32K_1   = 0x0041 (probe write: CLK_32K_ENA | MCLK2)
 ACPM-MFD: codec rail update reg=0x6b val=0x00 ... 0x6b 0xe8 -> 0x28 ...: 0
-audio selftest A3: PASS dcvdd=on->off l33=0xec l34=0x28/0xe8/0x28 id=0x6371 rev=<n> outputs=off ldo34_on=2 resumed=1 suspended_after=1
+audio selftest A3: PASS dcvdd=on->off l33=0xec l34=0x28/0xe8/0x28 id=0x6371 rev=<n> outputs=off ldo34_on=2 rail_unconfirmed=0 resumed=1 suspended_after=1
 ```
 
 Also absent: any `ACPM-MFD: refused ...`, `codec rail ... refused`,
@@ -366,7 +400,10 @@ IDLE; `C2 quarantine marker ... clear` from the probe-time read is fine).
 | `ACPM policy refuses LDO34` | DT flag missing | as above |
 | `codec rails not in the 4.9 state` | L33 != 0xec or L34 vsel != 0x28 at probe | no regulator, codec in reset, no PMIC write |
 | `codec rail val 0xc0 refused: ...` | precondition failed at the request (reason in the line) | no write; madera probe fails, reset low |
-| `codec rail val ...: read-back 0x6b=..., expected ...` | the PMIC did not take the update | regulator op returns -EIO; madera probe fails (if on) or the regulator stays "on" in the core (if off: report the 0x6b value) |
+| `codec rail val 0xc0: read-back ...` / `acpm_ipc_send_data fail` on an "on", then `codec rail on failed (<err>): off recovery confirmed` | the on was sent but not confirmed; the off sequence put LDO34 back to 0x28 | enable fails; madera probe fails (reset low) or the resume fails; rail off, nothing latched; the self-test reports `codec-not-bound` or `resume` |
+| `codec rail on failed ...: off recovery FAILED` or `codec rail: LDO34 off NOT confirmed (...)`, then `audio selftest A3: audio A3: codec DCVDD (LDO34) off not confirmed: ... ending this boot via the watchdog` | off could not be established (IPC/read failures in all 3 rounds, or 0x6b no longer vsel 0x28 / mode 00/11) | rail latched unconfirmed, every further LDO34 on refused; on a failed disable madera stays runtime-active (`Failed to disable DCVDD: <err>, staying active`); CL0 watchdog final stop -> SoC reset ~30 s later (else diagnostic emergency restart, else orderly reboot). Report the pstore tail and the logged 0x6b values |
+| `codec rail: LDO34 off confirmed (...) in round 2/3` | a transient IPC/read failure during an off | rail off, nothing latched; worth reporting |
+| `fails: rail-unconfirmed` | the self-test saw the latch (only if the watchdog has not reset the SoC yet) | as above |
 | `madera spi2.0: Polling BOOT_DONE_STS timed out` / `Device failed initial boot` | no SPI answer: USI/SPI mode, pins, CS, clock rate, feedback delay, DCVDD not really up, reset polarity | reset low, LDO34 off (err path) |
 | `madera spi2.0: Unknown device ID: <x>` / `Failed to read ID register` | SPI reads garbage or fail (rate/CS/feedback) | as above, no codec write |
 | `spi ... clk_set_rate` errors / `13ac...` style clock errors for 10470000.spi | USI01 VCLK cannot give 100 MHz | transfers fail -> as above |
@@ -386,7 +423,10 @@ As every ROM-RAM trial (`audio-a2.md` section 10): the ramdisk reboots at
 600 s; the A2 gate's deadline stops watchdog petting at 700 s; a panic
 ends in a reset; if the phone does not come back, owner force restart
 (Power + Vol Down ~7-10 s), the shim bounces to Lineage, restore bright
-RECOVERY `8763860c`. A3 leaves no persistent state: LDO34 is volatile
+RECOVERY `8763860c`. An LDO34 off that cannot be confirmed ends the boot
+by itself (section 4.1: watchdog final stop, so expect a reset ~30 s after
+the `off not confirmed` line, then the shim bounce to Lineage). A3 leaves
+no persistent state: LDO34 is volatile
 PMIC state (SBoot sets the rails at the next boot; 4.9 madera owns LDO34
 again), the codec loses everything without DCVDD/reset, and nothing is
 written to storage. C2 is not armed, so the C2 record stays as the last
@@ -415,24 +455,32 @@ nothing. DTB: `KSRC=/mnt/ssd/a3/src KO=/mnt/ssd/a3/out
 rom-ram/src/build-dtb.sh <dts> <dtb>`; the same command on this tree
 rebuilds the int7 DTB 55c7e4ef byte for byte.
 
+**Current: fix round 1 (r1).**
+
 | Item | sha256 |
 |---|---|
-| `/mnt/ssd/a3/ko-audio-a3/arch/arm64/boot/Image` (ab4a040c3) | 82c22e425d25440d036d963fc1da85c01acbb3726ba25e9ac920198035f87312 |
-| `exynos9810-crownlte-romram-v23a-int7-audio-a3.dtb` | 2cde5160f13a18ac6eba0265d47a535da24d21c0556a20c106fd0b9205056d00 |
-| `arch/arm64/configs/crownlte-audio-a3.config` (= `.config`) | 7a22a60cf7574093cb9c04ed1489515f526c328a5d05dc0e6a7a947ec20ac1e4 |
-| `rom-ram/pack-romram-audio-a3/recovery.img` (68149248 bytes) | b19faa28dedd21106c9aff9ee9169bb0ba5bb3dbe8349bbadbab742437b91904 |
+| `/mnt/ssd/a3/ko-audio-a3-r1/arch/arm64/boot/Image` (ca71159a4) | f315b1ec32ff7a87e71c5a996b9e42837f8b771ad51c465d9bde5bd39ab0be12 |
+| `exynos9810-crownlte-romram-v23a-int7-audio-a3.dtb` (unchanged) | 2cde5160f13a18ac6eba0265d47a535da24d21c0556a20c106fd0b9205056d00 |
+| `arch/arm64/configs/crownlte-audio-a3.config` (= `.config`, unchanged) | 7a22a60cf7574093cb9c04ed1489515f526c328a5d05dc0e6a7a947ec20ac1e4 |
+| `rom-ram/pack-romram-audio-a3-r1/recovery.img` (68149248 bytes) | d1047720b57e9df19d4ae08dd08d6a9dc9137c5523fd5a2a7ee8979c99b217c3 |
 
-Pack: `rom-ram/src/pack-rom-ram.py rom-ram/pack-romram-audio-a3 2cde5160...`
-with `KO=/mnt/ssd/a3/ko-audio-a3`,
+Superseded, do not run: r0 Image 82c22e42 (ab4a040c3), pack
+`rom-ram/pack-romram-audio-a3` recovery b19faa28 (PC copy deleted).
+
+Pack: `rom-ram/src/pack-rom-ram.py rom-ram/pack-romram-audio-a3-r1 2cde5160...`
+with `KO=/mnt/ssd/a3/ko-audio-a3-r1`,
 `DTB_NAME=exynos9810-crownlte-romram-v23a-int7-audio-a3.dtb`,
 `SHIM=bbea9590b`, `RAMDISK=rom-ram/build-32/diagnostic-initramfs.cpio.gz`
 (82771399), loader 737db964, parent RECOVERY a8198be0, restore RECOVERY
 8763860c: the env of `pack-romram-int7` and `pack-romram-audio-a2c-r2`
-(script `/mnt/ssd/a3/scripts/pack-a3.sh`). The image holds the device MAC
+(script `/mnt/ssd/a3/scripts/pack-a3-r1.sh`; r1 loader 63c31f38). The image holds the device MAC
 addresses (ramdisk EFS_RO_DIR): mode 0600, never publish. No ABOX
 firmware inside (read from `/vendor/firmware` at run time). PC copy:
-`C:\Users\Patrick\tools\trial-romram-20261104\audio-a3\` (recovery.img,
-manifest.json, PROVENANCE.txt).
+`C:\Users\Patrick\tools\trial-romram-20261104\audio-a3-r1\` (recovery.img,
+manifest.json, PROVENANCE.txt). Fix round 1 build: incremental, 0 new
+warnings; W=1 clean for `acpm_mfd.c`, `madera-core.c`,
+`exynos9810-audio-a3.c`, `s2mps18-acpm.c`; config unchanged
+(`olddefconfig` output identical); a second `make Image` rebuilt nothing.
 
 ## 13. Risks
 
@@ -467,3 +515,20 @@ manifest.json, PROVENANCE.txt).
 - R8: everything in `audio-a2.md`/`-a2b.md`/`-a2c.md` risks applies to the
   A2 part unchanged; A2 and A3 never touch the same hardware (pd-aud vs
   PERIC0/PMIC/codec).
+- R9 (fix round 1): if a DCVDD disable in a madera error path (probe
+  `err_reset`, resume `err`) cannot be confirmed, madera ignores the error
+  and the probe path's `regulator_put()` warns (`WARN_ON(enable_count)`).
+  That WARN can only follow an `off NOT confirmed` line, after which the
+  trial is already ending through the watchdog final stop.
+
+## 14. Fix log
+
+### Fix round 1 (Sol R1 on 85356ab11: CHANGES)
+
+| # | Finding | Fix | Commit |
+|---|---|---|---|
+| 1 | HIGH `acpm_mfd.c`:586: a failed enable verification can leave LDO34 on. If the firmware applies 0xc0 but the reply or read-back fails, the error returns without undoing the enable; madera's probe skips the DCVDD disable on `regulator_enable()` failure (`err_enable`) and runtime resume returns at once, so the regulator records no enable while the hardware may be powered | `acpm_mfd.c` `acpm_mfd_codec_rail_off()` (:549): bounded (3 rounds), verified off through the exact-register policy (vsel/mode precheck, value 0x00 only, read-back 0x28; never counted against the 2-on limit). `exynos_acpm_update_reg()` runs it after any "on" that was sent but not confirmed (:657), and for every off request (:643). An unconfirmed off latches the rail for the boot: further "on" refused (:647), `exynos_acpm_mfd_codec_rail_unsafe()` (:459). `exynos9810-audio-a3.c` `a3_dcvdd_failed()` (:124) after a failed enable/disable: off confirmed -> just fail; unconfirmed -> `a3_fail_trial()` (:107): CL0 watchdog final stop, else diagnostic emergency restart from a work item (:98), else orderly reboot | e09f92bf6, ca71159a4 |
+| 2 | MEDIUM `exynos9810-audio-a3.c`:89 with `madera-core.c`:362: autosuspend reports success despite a disable failure; the self-test only notices later | `madera-core.c` `madera_runtime_suspend()` (:351): the `regulator_disable()` result is returned (:368); on failure the regmaps go live again and the caches are not dirtied, so the device stays runtime-active with the error recorded and the regulator keeps its enable count. The disable itself is the bounded verified off of item 1, and an unconfirmed off ends the trial (`a3_dcvdd_disable()` :144 -> `a3_fail_trial()`). The self-test also fails with `rail-unconfirmed` | 47a2587ee, e09f92bf6, ca71159a4 |
+
+Pack r1: `rom-ram/pack-romram-audio-a3-r1` recovery d1047720 (Image
+f315b1ec, DTB 2cde5160 and config 7a22a60c unchanged).
