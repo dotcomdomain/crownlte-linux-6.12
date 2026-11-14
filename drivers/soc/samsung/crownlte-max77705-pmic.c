@@ -114,6 +114,12 @@ struct mx_haptic {
 	bool off_owed;			/* EN-off not confirmed yet */
 	unsigned int retry_ms;
 	bool dead;			/* removing/suspended: no new runs */
+	/*
+	 * Probe failed after this object took ownership of the motor state:
+	 * never registered, never runs; it only keeps retrying MOTOR_EN off
+	 * (off_owed) and refusing suspend until that is confirmed.
+	 */
+	bool quarantined;
 };
 
 struct mx_led {
@@ -268,10 +274,30 @@ static int mx_haptic_init_regs(struct mx_haptic *h, bool clear_en)
 }
 
 /*
+ * PWM running at exactly period/2: the zero point of the 4.9 drive model
+ * (sec_haptic_set_intensity(): duty = period/2 + (max_duty - period/2) *
+ * intensity / 10000, intensity -10000..10000, so the external-PWM drive is
+ * bidirectional around 50 %). A stopped PWM leaves TOUT1 at a static level,
+ * i.e. 0 % or 100 % duty = full drive in one direction by the same model.
+ * See hardware-survey.md 2.3 for why this is the best available fail-safe
+ * and what it does not prove.
+ */
+static int mx_haptic_pwm_neutral(struct mx_haptic *h)
+{
+	struct pwm_state st;
+
+	pwm_init_state(h->pwm, &st);
+	st.period = h->period;
+	st.duty_cycle = h->period / 2;
+	st.polarity = PWM_POLARITY_NORMAL;
+	st.enabled = true;
+	return pwm_apply_might_sleep(h->pwm, &st);
+}
+
+/*
  * Stop, 4.9 order: MOTOR_EN off, then duty period/2 (PWM off). If the EN
- * clear cannot be confirmed, the PWM keeps running at exactly period/2 (no
- * net drive into the LRA) and a retry is scheduled until it is confirmed.
- * Called with h->lock held.
+ * clear cannot be confirmed, the PWM keeps running at exactly period/2 and
+ * a retry is scheduled until it is confirmed. Called with h->lock held.
  */
 static void mx_haptic_stop_locked(struct mx_haptic *h)
 {
@@ -280,13 +306,7 @@ static void mx_haptic_stop_locked(struct mx_haptic *h)
 	setSensorCallback(false, 0);
 	ret = mx_update(h->mx, MX_HAPTIC, MX_REG_MCONFIG, MX_MOTOR_EN, 0);
 	if (ret) {
-		struct pwm_state st;
-
-		pwm_init_state(h->pwm, &st);
-		st.period = h->period;
-		st.duty_cycle = h->period / 2;
-		st.enabled = true;
-		if (pwm_apply_might_sleep(h->pwm, &st))
+		if (mx_haptic_pwm_neutral(h))
 			dev_err(&h->mx->client->dev,
 				"haptic: MOTOR_EN off and neutral PWM both failed\n");
 		h->off_owed = true;
@@ -302,6 +322,9 @@ static void mx_haptic_stop_locked(struct mx_haptic *h)
 	}
 	if (mx_haptic_pwm(h, h->period / 2))
 		dev_err(&h->mx->client->dev, "haptic: PWM off failed\n");
+	if (h->off_owed && h->quarantined)
+		dev_err(&h->mx->client->dev,
+			"haptic: MOTOR_EN off confirmed; vibrator stays unregistered this boot\n");
 	h->off_owed = false;
 	h->retry_ms = 0;
 	h->on = false;
@@ -346,7 +369,7 @@ static int mx_haptic_run(struct mx_haptic *h, u32 ms)
 
 	mutex_lock(&h->lock);
 	hrtimer_cancel(&h->timer);
-	if (h->dead) {
+	if (h->dead || h->quarantined) {
 		mutex_unlock(&h->lock);
 		return -ESHUTDOWN;
 	}
@@ -358,7 +381,16 @@ static int mx_haptic_run(struct mx_haptic *h, u32 ms)
 	}
 
 	h->timeout = ms;
-	ret = mx_haptic_pwm(h, mx_haptic_duty(h, h->intensity));
+	/*
+	 * Intensity 0: 4.9 set MOTOR_EN with the PWM stopped (a static TOUT1
+	 * level). Run the neutral 50 % PWM instead, the zero point of the 4.9
+	 * drive model; this is also the owner's on-hardware check that the
+	 * stop fail-safe really is no drive (hardware-survey.md 2.3).
+	 */
+	if (!h->intensity)
+		ret = mx_haptic_pwm_neutral(h);
+	else
+		ret = mx_haptic_pwm(h, mx_haptic_duty(h, h->intensity));
 	if (!ret)
 		ret = mx_update(h->mx, MX_HAPTIC, MX_REG_MCONFIG, MX_MOTOR_EN,
 				MX_MOTOR_EN);
@@ -506,20 +538,49 @@ static int mx_haptic_probe(struct mx_pmic *mx, struct device_node *np)
 	if (IS_ERR(ps))
 		return dev_err_probe(dev, PTR_ERR(ps), "haptic: no \"haptic\" pin state\n");
 
-	/* neutral PWM first, then the pins, then the registers (4.9 probe order) */
-	ret = mx_haptic_pwm(h, h->period / 2);
+	/*
+	 * Everything above only looked things up (and may defer). From here on
+	 * this object owns the motor state: it is published before the first
+	 * hardware change and stays (quarantined, gate kept open for the EN
+	 * clear only) until MOTOR_EN off is confirmed, whatever fails.
+	 */
+	h->quarantined = true;
+	mx->haptic = h;
+
+	mutex_lock(&h->lock);
+	/* 1. neutral PWM running, 2. pins: the chip input sees exactly 50 % */
+	ret = mx_haptic_pwm_neutral(h);
 	if (ret)
-		return dev_err_probe(dev, ret, "haptic: PWM setup\n");
-	ret = pinctrl_select_state(h->pinctrl, ps);
+		dev_err(dev, "haptic: neutral PWM failed: %d\n", ret);
+	else {
+		ret = pinctrl_select_state(h->pinctrl, ps);
+		if (ret)
+			dev_err(dev, "haptic: pin state failed: %d\n", ret);
+	}
+	/* 3. MOTOR_EN off first, whatever happened above (4.9 cleared it at probe) */
+	h->on = true;			/* make the stop path run fully */
+	mx_haptic_stop_locked(h);	/* on failure: off_owed, neutral PWM, retry */
+	if (h->off_owed) {
+		mutex_unlock(&h->lock);
+		dev_err(dev, "haptic: MOTOR_EN off unconfirmed at probe: quarantined, retrying, suspend refused\n");
+		return ret ? ret : -EIO;
+	}
+	/* MOTOR_EN is confirmed off and the PWM is stopped from here on */
+	if (!ret) {
+		/* 4. BIASEN, MOTOR_LRA, DIVIDER_128 (4.9 init_reg) */
+		ret = mx_haptic_init_regs(h, false);
+		if (ret)
+			dev_err(dev, "haptic: register init failed: %d\n", ret);
+	}
+	mutex_unlock(&h->lock);
 	if (ret)
-		return dev_err_probe(dev, ret, "haptic: pin state\n");
-	ret = mx_haptic_init_regs(h, true);
-	if (ret)
-		return dev_err_probe(dev, ret, "haptic: register init\n");
+		goto release;
 
 	ret = class_register(&mx_timed_output_class);
-	if (ret)
-		return dev_err_probe(dev, ret, "haptic: timed_output class\n");
+	if (ret) {
+		dev_err(dev, "haptic: timed_output class: %d\n", ret);
+		goto release;
+	}
 	/*
 	 * No parent, as 4.9: the vendor SELinux policy labels
 	 * /sys/devices/virtual/timed_output/vibrator/<attr> (sysfs_vibrator).
@@ -529,11 +590,24 @@ static int mx_haptic_probe(struct mx_pmic *mx, struct device_node *np)
 					      "vibrator");
 	if (IS_ERR(h->to_dev)) {
 		ret = PTR_ERR(h->to_dev);
+		h->to_dev = NULL;
 		class_unregister(&mx_timed_output_class);
-		return dev_err_probe(dev, ret, "haptic: timed_output device\n");
+		dev_err(dev, "haptic: timed_output device: %d\n", ret);
+		goto release;
 	}
-	mx->haptic = h;
+	mutex_lock(&h->lock);
+	h->quarantined = false;
+	mutex_unlock(&h->lock);
 	return 0;
+
+release:
+	/*
+	 * MOTOR_EN is confirmed off and the PWM stopped: nothing is owed, the
+	 * object can be dropped. The pins stay in the 4.9 boot state (TOUT1,
+	 * boost enable high), which 4.9 applied unconditionally.
+	 */
+	mx->haptic = NULL;
+	return ret;
 }
 
 static void mx_haptic_quiesce(struct mx_haptic *h, bool dead)
@@ -551,8 +625,11 @@ static void mx_haptic_quiesce(struct mx_haptic *h, bool dead)
 
 static void mx_haptic_remove(struct mx_haptic *h)
 {
-	device_unregister(h->to_dev);		/* no new stores */
-	class_unregister(&mx_timed_output_class);
+	if (h->to_dev) {			/* no new stores */
+		device_unregister(h->to_dev);
+		class_unregister(&mx_timed_output_class);
+		h->to_dev = NULL;
+	}
 	mx_haptic_quiesce(h, true);
 	/* the retry work may re-arm itself only while off is owed */
 	cancel_delayed_work_sync(&h->retry_work);
@@ -969,7 +1046,9 @@ static void mx_selftest(struct mx_pmic *mx, int hret, int lret)
 	dev_info(dev,
 		 "hw1 selftest: max77705-pmic %s id=0x%02x rev=0x%02x mainctrl1=0x%02x mconfig=0x%02x leden=0x%02x haptic=%s led=%s\n",
 		 (hret || lret) ? "FAIL" : "PASS", id, rev, mc1, mcfg, leden,
-		 !mx->gate[MX_HAPTIC] ? "gate-closed" : hret ? "error" : "armed",
+		 !mx->gate[MX_HAPTIC] ? (hret ? "error" : "gate-closed") :
+		 mx->haptic && mx->haptic->quarantined ? "quarantined-off-owed" :
+		 hret ? "error" : "armed",
 		 !mx->gate[MX_LED] ? "gate-closed" : lret ? "error" : "armed");
 }
 
@@ -1002,20 +1081,25 @@ static int mx_probe(struct i2c_client *client)
 
 	if (mx->gate[MX_HAPTIC]) {
 		hret = mx_haptic_probe(mx, hnp);
-		if (hret == -EPROBE_DEFER)
+		/* only lookups (PWM, pins) can defer; they come before any write */
+		if (hret == -EPROBE_DEFER && !mx->haptic)
 			goto defer;
 		if (hret) {
 			dev_err(dev, "haptic: not registered (%d)\n", hret);
-			/* nothing may stay half-armed */
-			mx->gate[MX_HAPTIC] = false;
+			/*
+			 * Nothing may stay half-armed: close the gate unless a
+			 * quarantined haptic still owes the MOTOR_EN off (its
+			 * retry needs the gate for that one write).
+			 */
+			if (!mx->haptic)
+				mx->gate[MX_HAPTIC] = false;
 		}
 	} else {
 		dev_info(dev, "haptic: gate G-HAPTIC closed, nothing registered or written\n");
 	}
 	if (mx->gate[MX_LED]) {
 		lret = mx_led_probe(mx, lnp);
-		if (lret == -EPROBE_DEFER)
-			goto defer;
+		/* never defer once the haptic may own hardware state */
 		if (lret) {
 			dev_err(dev, "led: not registered (%d)\n", lret);
 			mx->gate[MX_LED] = false;
@@ -1029,8 +1113,6 @@ static int mx_probe(struct i2c_client *client)
 	return 0;
 
 defer:
-	if (mx->haptic)
-		mx_haptic_remove(mx->haptic);
 	of_node_put(hnp);
 	of_node_put(lnp);
 	return -EPROBE_DEFER;
@@ -1070,7 +1152,7 @@ static int mx_suspend(struct device *dev)
 	if (h->off_owed) {
 		dev_err(dev, "haptic: refusing suspend, MOTOR_EN off unconfirmed\n");
 		mutex_lock(&h->lock);
-		h->dead = false;
+		h->dead = false;	/* quarantine still blocks runs */
 		mutex_unlock(&h->lock);
 		return -EBUSY;
 	}
@@ -1085,7 +1167,8 @@ static int mx_resume(struct device *dev)
 	if (!h)
 		return 0;
 	mutex_lock(&h->lock);
-	if (mx_haptic_init_regs(h, false))
+	/* a quarantined haptic is never configured, only kept off */
+	if (!h->quarantined && mx_haptic_init_regs(h, false))
 		dev_err(dev, "haptic: register re-init after resume failed\n");
 	h->dead = false;
 	mutex_unlock(&h->lock);
