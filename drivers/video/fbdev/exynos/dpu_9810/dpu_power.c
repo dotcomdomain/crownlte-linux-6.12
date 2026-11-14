@@ -610,6 +610,53 @@ static int dp_decon_start(struct dpu_pwr *p, u32 trig, const char **why)
  * SysMMUs programmed again: nothing touches a SysMMU before the domain is
  * back, also when the SysMMU driver's system resume runs first.
  */
+/* DPP/IDMA channels with OP_STATUS busy (4.9 dpp/dma_reg_get_op_status()) */
+static unsigned int dp_dma_busy(struct dpu_dev *d)
+{
+	unsigned int ch, busy = 0;
+
+	for (ch = 0; ch < DPU_NR_DPP; ch++)
+		if ((readl(d->dma_regs + 0x1000 * ch + IDMA_ENABLE) & IDMA_OP_STATUS) ||
+		    (readl(d->dpp_regs + 0x1000 * ch + DPP_ENABLE) & DPP_OP_STATUS))
+			busy |= BIT(ch);
+	return busy;
+}
+
+/*
+ * Sol R2-S1: before the SysMMU bypass, DECON stopped and every channel
+ * idle (4.9 dpp_reg_wait_idle_status(), 10 us polls). A channel still busy
+ * gets the 4.9 IDMA software reset (dma_reg_set_sw_reset(), translation
+ * still on) and one more wait. hw_lock held, domain on.
+ */
+#define DP_DMA_IDLE_US		20000
+
+static int dp_dma_idle(struct dpu_pwr *p)
+{
+	struct dpu_dev *d = p->d;
+	unsigned int busy = 0, ch, t, pass;
+	bool run = false;
+
+	for (pass = 0; pass < 2; pass++) {
+		for (t = 0; t <= DP_DMA_IDLE_US; t += 10) {
+			run = decon_rd(d, GLOBAL_CONTROL) & GLOBAL_CONTROL_RUN_STATUS;
+			busy = dp_dma_busy(d);
+			if (e9810_dp_dma_idle(run, busy))
+				return 0;
+			udelay(10);
+		}
+		if (run || pass)
+			break;		/* DECON itself still running: no reset */
+		for (ch = 0; ch < DPU_NR_DPP; ch++)
+			if (busy & BIT(ch))
+				writel(readl(d->dma_regs + 0x1000 * ch + IDMA_ENABLE) | IDMA_SRSET,
+				       d->dma_regs + 0x1000 * ch + IDMA_ENABLE);
+		dev_warn(d->dev, DP_PFX "DMA channels %#x still busy: IDMA software reset\n", busy);
+	}
+	dev_err(d->dev, DP_PFX "DMA not idle (DECON %s, channels %#x busy): translation kept, domain stays on\n",
+		run ? "running" : "stopped", busy);
+	return -EBUSY;
+}
+
 static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 {
 	struct dpu_dev *d = p->d;
@@ -617,6 +664,12 @@ static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 	int ret, r;
 
 	if (!on) {
+		/* Sol R2-S1: no bypass while a fetch may be outstanding */
+		ret = dp_dma_idle(p);
+		if (ret) {
+			*why = "DPU DMA not idle (translation kept, domain on)";
+			return ret;
+		}
 		if (d->iommu) {
 			ret = exynos_iommu_master_pd_off_prepare(d->dev);
 			if (ret) {
@@ -1059,6 +1112,9 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 		return -ENODEV;
 	}
 	p->want_on = on;
+	/* from FAILED, whatever is still up goes down first (as the retry) */
+	if (on && p->state == DP_FAILED)
+		dp_off(p, who);
 	ret = on ? dp_on(p, who) : dp_off(p, who);
 	if (ret)
 		dp_schedule_retry(p);	/* FAILED on, or a refused off */
@@ -1070,16 +1126,26 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 }
 
 /* the system PM screen off; the trial work is not cancelled (it calls this) */
-static void dp_suspend(struct dpu_pwr *p)
+/*
+ * -EBUSY: the screen off was refused (S5: no panel calibration yet), the
+ * screen is still lit; the retries keep running (we stay awake).
+ */
+static int dp_suspend(struct dpu_pwr *p)
 {
+	int ret = 0;
+
 	cancel_delayed_work_sync(&p->retry_work);
 	mutex_lock(&p->lock);
 	if (!p->stopped) {
 		p->suspended_on = p->want_on;
-		if (p->state != DP_OFF)
-			dp_off(p, "system suspend");
+		if (p->state != DP_OFF && dp_off(p, "system suspend") == -EAGAIN) {
+			p->suspended_on = false;	/* no resume callback follows */
+			dp_schedule_retry(p);
+			ret = -EBUSY;
+		}
 	}
 	mutex_unlock(&p->lock);
+	return ret;
 }
 
 /*
@@ -1093,7 +1159,14 @@ int dpu_power_suspend(struct dpu_dev *d)
 	if (!p)
 		return 0;
 	cancel_delayed_work_sync(&p->trial_work);
-	dp_suspend(p);
+	/*
+	 * Sol R2-S5: a refused screen off aborts the system suspend (the PM
+	 * core resumes what already suspended) instead of sleeping lit
+	 */
+	if (dp_suspend(p)) {
+		dev_err(d->dev, DP_PFX "system suspend ABORTED: the screen cannot go off yet (no panel calibration); retried while awake\n");
+		return -EBUSY;
+	}
 	return 0;
 }
 

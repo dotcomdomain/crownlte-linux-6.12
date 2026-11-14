@@ -44,9 +44,12 @@ static inline unsigned int e9810_dp_unwind(unsigned int done, int domain_level, 
 
 	if (!powered)
 		return 0;
-	u = E9810_UNDO_TRIG;
-	if (done & (E9810_DP_DECON | E9810_DP_LIT))
-		u |= E9810_UNDO_DECON;
+	/*
+	 * DECON stop always (a no-op on a stopped DECON): a screen on from
+	 * FAILED may find DECON still running after a timed-out stop (Sol R2,
+	 * found by the model)
+	 */
+	u = E9810_UNDO_TRIG | E9810_UNDO_DECON;
 	if (done & (E9810_DP_PANEL | E9810_DP_LIT))
 		u |= E9810_UNDO_PANEL;
 	if (!domain_level)
@@ -70,6 +73,20 @@ static inline unsigned int e9810_dp_unwind(unsigned int done, int domain_level, 
 static inline int e9810_dp_off_gate(int calib_known_good, int calib_read_ok)
 {
 	return calib_known_good || calib_read_ok ? 0 : -11;	/* -EAGAIN */
+}
+
+/* ---- bypass only with the DMA idle (Sol R2-S1) ------------------------ */
+
+/*
+ * The SysMMU disable before the domain off switches translation to bypass:
+ * only with DECON stopped and every DPP/IDMA channel idle (4.9
+ * dpp_reg_wait_idle_status()), else an outstanding fetch would use its
+ * IOVA as a physical address. Not idle: the domain off is refused with
+ * translation kept (screen off FAILED, retried).
+ */
+static inline int e9810_dp_dma_idle(int decon_running, unsigned int busy_channels)
+{
+	return !decon_running && !busy_channels;
 }
 
 /* ---- commits (Sol R1-S2) ---------------------------------------------- */
