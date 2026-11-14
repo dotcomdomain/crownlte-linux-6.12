@@ -5,6 +5,7 @@
  */
 
 #include <linux/module.h>
+#include "ssp.h"
 #include <linux/types.h>
 #include <linux/init.h>
 #include <linux/device.h>
@@ -22,14 +23,60 @@ static struct device *symlink_dev;
 /*
  * Create sysfs interface
  */
-static void set_sensor_attr(struct device *dev,
-	struct device_attribute *attributes[])
+/*
+ * crownlte S2 (owner decision 2026-11-14): no factory, self-test,
+ * register-write, dump or injection sysfs. Only these attributes of the
+ * Samsung sensors class are created; everything else the 4.9 sources
+ * register is dropped here, in one place, and counted in the log.
+ */
+static const struct {
+	const char *dev;	/* NULL: any device */
+	const char *attr;
+} sensors_s2_allow[] = {
+	{ NULL, "name" },
+	{ NULL, "vendor" },
+	/* SSP control used by the vendor HAL and lhd (no hub reset on read) */
+	{ "ssp_sensor", "enable" },
+	{ "ssp_sensor", "ssp_flush" },
+	{ "ssp_sensor", "ssp_control" },
+	{ "ssp_sensor", "mcu_rev" },
+	{ "ssp_sensor", "mcu_name" },
+	{ "ssp_sensor", "sensor_state" },
+	{ "ssp_sensor", "reset_info" },
+	{ "ssp_sensor", "bcm_minidump" },
+	/* HAL writes it at start: resend the light coefficients */
+	{ "hidden_hole", "hh_check_coef" },
+	{ "hidden_hole", "hh_ext_prox_th" },	/* read-only on S2 */
+};
+
+static bool sensors_s2_allowed(const char *dev, const char *attr)
 {
 	int i;
 
-	for (i = 0; attributes[i] != NULL; i++)
+	for (i = 0; i < ARRAY_SIZE(sensors_s2_allow); i++)
+		if ((!sensors_s2_allow[i].dev || !strcmp(sensors_s2_allow[i].dev, dev)) &&
+		    !strcmp(sensors_s2_allow[i].attr, attr))
+			return true;
+	return false;
+}
+
+static void set_sensor_attr(struct device *dev,
+	struct device_attribute *attributes[], const char *name)
+{
+	int i, kept = 0, dropped = 0;
+
+	for (i = 0; attributes[i] != NULL; i++) {
+		if (!sensors_s2_allowed(name, attributes[i]->attr.name)) {
+			dropped++;
+			continue;
+		}
 		if ((device_create_file(dev, attributes[i])) < 0)
 			pr_err("[SENSOR CORE] fail device_create_file(dev,attributes[%d])\n", i);
+		else
+			kept++;
+	}
+	pr_info("[SENSOR CORE] %s: %d attributes, %d factory/test attributes not created (S2 policy)\n",
+		name, kept, dropped);
 }
 
 int sensors_create_symlink(struct input_dev *inputdev)
@@ -73,7 +120,7 @@ int sensors_register(struct device *dev, void *drvdata,
 	int ret = 0;
 
 	if (!sensors_class) {
-		sensors_class = class_create(THIS_MODULE, "sensors");
+		sensors_class = class_create("sensors");
 		if (IS_ERR(sensors_class))
 			return PTR_ERR(sensors_class);
 	}
@@ -86,7 +133,7 @@ int sensors_register(struct device *dev, void *drvdata,
 		return ret;
 	}
 
-	set_sensor_attr(dev, attributes);
+	set_sensor_attr(dev, attributes, name);
 	atomic_inc(&sensor_count);
 
 	return 0;
@@ -98,6 +145,8 @@ void sensors_unregister(struct device * const dev,
 {
 	int i;
 
+	if (IS_ERR_OR_NULL(dev))
+		return;
 	for (i = 0; attributes[i] != NULL; i++)
 		device_remove_file(dev, attributes[i]);
 }
@@ -122,7 +171,7 @@ EXPORT_SYMBOL_GPL(destroy_sensor_class);
 static int __init sensors_class_init(void)
 {
 	pr_info("[SENSORS CORE] %s\n", __func__);
-	sensors_class = class_create(THIS_MODULE, "sensors");
+	sensors_class = class_create("sensors");
 	if (IS_ERR(sensors_class)) {
 		pr_err("%s, create sensors_class is failed.(err=%d)\n",
 			__func__, IS_ERR(sensors_class));
@@ -130,7 +179,7 @@ static int __init sensors_class_init(void)
 	}
 
 	/* For symbolic link */
-	sensors_event_class = class_create(THIS_MODULE, "sensor_event");
+	sensors_event_class = class_create("sensor_event");
 	if (IS_ERR(sensors_event_class)) {
 		pr_err("%s, create sensors_class is failed.(err=%d)\n",
 			__func__, IS_ERR(sensors_event_class));

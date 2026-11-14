@@ -14,6 +14,7 @@
  */
 
 #include "ssp.h"
+#include "crownlte_shub_s2.h"
 
 
 bool ssp_dbg;
@@ -62,7 +63,7 @@ struct ssp_packet_state {
 };
 struct ssp_packet_state ssp_pkt;
 
-/**
+/*
  * transfer ssp data to mcu thru bbd driver.
  *
  * @data:	ssp data pointer
@@ -152,13 +153,8 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 			pr_err("[SSPBBD] %s(): completion is timeout!\n",
 				__func__);
 
-			if (data->regulator_vdd_mcu_1p8 != NULL) {
-				pr_err("[SSPBBD] %s(): state of mcu power(%d)\n", __func__,
-						regulator_is_enabled(data->regulator_vdd_mcu_1p8));
-			} else if (data->shub_en >= 0) {
-				pr_err("[SSPBBD] %s: shub_en(%d), is enabled %d\n", __func__,
-						data->shub_en, gpio_get_value(data->shub_en));
-			}
+			pr_err("[SSPBBD] %s(): state of mcu power(%d)\n", __func__,
+					crownlte_shub_s2_mcu_power_get());
 
 			bcm4773_debug_info();
 
@@ -213,7 +209,7 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
  *
  ****************************************************************/
 
-/**
+/*
  * callback function:
  *	called this function by bbdpl when packet comes from MCU
  *
@@ -252,7 +248,7 @@ int callback_bbd_on_packet_alarm(void *ssh_data)
 	return 0;
 }
 
-/**
+/*
  * callback function
  *	called this function by bbdpl whenever mcu is(not) ready
  *
@@ -286,7 +282,7 @@ int callback_bbd_on_mcu_ready(void *ssh_data, bool ready)
 	return 0;
 }
 
-/**
+/*
  * callback function
  *	called this function by bbdpl when received control command from LHD
  *
@@ -295,7 +291,7 @@ int callback_bbd_on_mcu_ready(void *ssh_data, bool ready)
  *
  * @return:	0 = success, -1 = failure
  */
- void makeResetInfoString(char *src, char *dst)
+static void makeResetInfoString(char *src, char *dst)
 {
         int i, idx = 0, dstLen = (int)strlen(dst), totalLen = (int)strlen(src);
         
@@ -338,7 +334,7 @@ int callback_bbd_on_control(void *ssh_data, const char *str_ctrl)
 
 	return 0;
 }
-/**
+/*
  * callback function
  *	called this function by bbdpl when reset mcu from bbd
  *
@@ -367,7 +363,7 @@ int callback_bbd_on_mcu_reset(void *ssh_data, bool IsNoResp)
  *
  ****************************************************************/
 
-/**
+/*
  * Work queue function for MCU ready
  *	This is called by bbdpl when MCU is ready and then
  *	initialize MCU
@@ -395,6 +391,9 @@ void bbd_mcu_ready_work_func(struct work_struct *work)
 		msleep(1000); //this model doesn't vdd divided
 
 	dprint("MCU is ready.(work_queue)\n");
+
+	/* crownlte S2: the calibration import closes before the first init */
+	crownlte_shub_s2_cal_seal("first hub init");
 
 	clean_pending_list(data);
 	ssp_enable(data, true);
@@ -429,7 +428,7 @@ retries:
 	data->resetting = false;
 }
 
-/**
+/*
  * This work queue function starts from alarm callback function
  *
  * @work:	work structure
@@ -674,8 +673,7 @@ static inline void bbd_send_timestamp(void)
 {
 		struct ssp_msg msg;
 		unsigned char *bmsg = kzalloc(SSP_INSTRUCTION_PACKET + sizeof(s64), GFP_KERNEL);
-		struct timespec curr_ts = ktime_to_timespec(ktime_get_boottime());
-		s64 timestamp = timespec_to_ns(&curr_ts);
+		s64 timestamp = ktime_get_boottime_ns();
 
 		memset(&msg, 0, sizeof(struct ssp_msg));
 		msg.cmd = MSG2SSP_INST_CURRENT_TIMESTAMP; //you should modify this to proper command

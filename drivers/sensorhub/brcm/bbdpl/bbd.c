@@ -25,26 +25,18 @@
 #include <linux/delay.h>
 #include <linux/circ_buf.h>
 #include <linux/fs.h>
-#include <linux/wakelock.h>
 #include <linux/suspend.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/pid.h>
+#include <linux/sched/signal.h>
 #include <linux/string.h>
+#include <linux/ktime.h>
+#include <crypto/sha2.h>
 #include "bbd.h"
 
 #ifdef CONFIG_SENSORS_SSP
 #include <linux/spi/spi.h>	//Needs because SSP is tightly coupled with SPI
-//#include <linux/spidev.h>
-
-extern struct spi_driver *pssp_driver;
-extern bool ssp_dbg;
-extern bool ssp_pkt_dbg;
-
-static struct spi_device dummy_spi = {
-	.dev = {
-		.init_name = "dummy",
-	},
-};
 #endif
 
 #ifdef CONFIG_BCM_GPS_SPI_DRIVER
@@ -78,8 +70,9 @@ struct lhd_killer {
 	bool enabled;
 	long timeout_sec;
 
-	struct task_struct *lhd;
+	struct pid *lhd;		/* tgid of the lhd that opened bbd_sensor */
 	bool resetting;
+	unsigned int kernel_resets;	/* bounded by BBD_MAX_KERNEL_RESETS */
 
 	bool timer_enabled;
 	struct timer_list timer;
@@ -91,7 +84,9 @@ struct lhd_killer {
 
 struct bbd_device {
 	struct kobject *kobj;			/* for sysfs register */
-	struct class *class;			/* for device_create */
+	const struct class *class;		/* for device_create */
+	dev_t devt;				/* dynamic major, minors 0..3 */
+	bool patch_ok;				/* G2: bbd_patch[] matches the pin */
 
 	struct bbd_cdev_priv priv[BBD_DEVICE_INDEX];/* individual structures */
 	struct wake_lock bbd_wake_lock;
@@ -257,7 +252,7 @@ static void bbd_lk_work(struct work_struct *work)
 		bbd_mcu_reset(false);
 }
 
-static void bbd_lk_timer_func(unsigned long p)
+static void bbd_lk_timer_func(struct timer_list *t)
 {
 	if (bbd.lk.workq)
 		queue_work(bbd.lk.workq, &bbd.lk.work);
@@ -272,7 +267,7 @@ static void bbd_enable_lk(void)
 	}
 
 	INIT_WORK(&bbd.lk.work, bbd_lk_work);
-	setup_timer(&bbd.lk.timer, bbd_lk_timer_func, 0);
+	timer_setup(&bbd.lk.timer, bbd_lk_timer_func, 0);
 	mod_timer(&bbd.lk.timer, jiffies + HZ*bbd.lk.timeout_sec);
 	bbd.lk.timer_enabled = true;
 }
@@ -297,15 +292,6 @@ static void bbd_init_lk(void)
 	spin_lock_init(&bbd.lk.lock);
 }
 
-static void bbd_exit_lk(void)
-{
-	bbd_disable_lk();
-	if (bbd.lk.workq) {
-		flush_workqueue(bbd.lk.workq);
-		destroy_workqueue(bbd.lk.workq);
-		bbd.lk.workq = 0;
-	}
-}
 #endif
 //--------------------------------------------------------------
 //
@@ -313,7 +299,7 @@ static void bbd_exit_lk(void)
 //
 //--------------------------------------------------------------
 
-/**
+/*
  * bbd_register - Interface function called from SHMD to register itself to BBD
  *
  * @priv: SHMD's private data provided back to SHMD as callback argument
@@ -326,7 +312,7 @@ void bbd_register(void *priv, bbd_callbacks *cb)
 }
 EXPORT_SYMBOL(bbd_register);
 
-/**
+/*
  * bbd_send_packet - Interface function called from SHMD to send sensor packet.
  *
  *	 The sensor packet is pushed into /dev/bbd_sensor to be read by gpsd/lhd.
@@ -354,7 +340,7 @@ ssize_t bbd_send_packet(unsigned char *buf, size_t size)
 EXPORT_SYMBOL(bbd_send_packet);
 
 
-/**
+/*
  * bbd_pull_packet - Interface function called from SHMD to read sensor packet.
  *
  *	 Read packet consists of sensor packet from gpsd/lhd and from BBD.
@@ -404,7 +390,7 @@ ssize_t bbd_pull_packet(unsigned char *buf, size_t size, unsigned int timeout_ms
 }
 EXPORT_SYMBOL(bbd_pull_packet);
 
-/**
+/*
  * bbd_mcu_reset - Interface function called from SHMD to reset chip
  *
  *	  BBD pushes reset request into /dev/bbd_control and actual reset is done by gpsd/lhd when it reads the request
@@ -413,7 +399,28 @@ EXPORT_SYMBOL(bbd_pull_packet);
  */
 int bbd_mcu_reset(bool IsNoResp)
 {
-	pr_info("reset request from sensor hub\n");
+	unsigned int n;
+
+	/*
+	 * crownlte S2: the kernel never loops hub resets. At most
+	 * BBD_MAX_KERNEL_RESETS kernel-initiated resets (LHD kill or RESET_REQ)
+	 * per boot; after that the hub stays down until reboot. lhd has its
+	 * own limit (lhd.conf LheMaxMcuResetTries=3) and the ACPM LDO37 policy
+	 * refuses a fifth "on" per boot.
+	 */
+	spin_lock(&bbd.lk.lock);
+	n = bbd.lk.kernel_resets;
+	if (n < BBD_MAX_KERNEL_RESETS)
+		bbd.lk.kernel_resets++;
+	spin_unlock(&bbd.lk.lock);
+	if (n >= BBD_MAX_KERNEL_RESETS) {
+		pr_err("[SSPBBD] bbd: hub reset request refused: limit %d reached, hub stays down until reboot\n",
+		       BBD_MAX_KERNEL_RESETS);
+		return -EBUSY;
+	}
+	pr_info("[SSPBBD] bbd: reset request from sensor hub (%u of %d, %s)\n",
+		n + 1, BBD_MAX_KERNEL_RESETS, IsNoResp ? "no response" : "lhd timer");
+
 	if (bbd.ssp_cb && bbd.ssp_cb->on_mcu_reset)
 		bbd.ssp_cb->on_mcu_reset(bbd.ssp_priv, IsNoResp);
 
@@ -426,7 +433,7 @@ int bbd_mcu_reset(bool IsNoResp)
 			ret = -1;
 		} else {
 			bbd.lk.resetting = true;
-			ret = send_sig(SIGKILL, bbd.lk.lhd, 0);
+			ret = kill_pid(bbd.lk.lhd, SIGKILL, 1);
 		}
 		spin_unlock(&bbd.lk.lock);
 		return ret;
@@ -443,14 +450,34 @@ EXPORT_SYMBOL(bbd_mcu_reset);
 //
 //--------------------------------------------------------------
 
-/**
+/*
  * bbd_control - Handles command string from lhd
  *
  *
  */
-ssize_t bbd_control(const char *buf, ssize_t len)
+/*
+ * crownlte S2: lhd's debug switches. RNG/PZC debug make the kernel send
+ * extra debug-mode SSI register reads, SSI/SSP/BBD debug dump traffic to
+ * the log. None is needed by lhd; all ON requests are refused (logged).
+ */
+static const char * const bbd_refused_ctrl[] = {
+	"BBD:DEBUG=1", "SSP:DEBUG=1", "SSI:DEBUG=1", "PZC:DEBUG=1",
+	"RNG:DEBUG=1", "SSP:DEBUG_TIME=1",
+};
+
+static ssize_t bbd_control(const char *buf, ssize_t len)
 {
+	int i;
+
 	pr_info("%s : %s\n", __func__, buf);
+
+	for (i = 0; i < ARRAY_SIZE(bbd_refused_ctrl); i++) {
+		if (strstr(buf, bbd_refused_ctrl[i])) {
+			pr_warn("[SSPBBD] bbd: control \"%s\" refused (S2: no debug switches from userspace)\n",
+				bbd_refused_ctrl[i]);
+			return len;
+		}
+	}
 
 	if (strstr(buf, ESW_CTRL_READY)) {
 
@@ -486,25 +513,11 @@ ssize_t bbd_control(const char *buf, ssize_t len)
 #endif
 	} else if (strstr(buf, BBD_CTRL_DEBUG_OFF)) {
 		bbd.db = false;
-#ifdef CONFIG_SENSORS_SSP
-	} else if (strstr(buf, SSP_DEBUG_ON)) {
-		ssp_dbg = true;
-		ssp_pkt_dbg = true;
-	} else if (strstr(buf, SSP_DEBUG_OFF)) {
-		ssp_dbg = false;
-		ssp_pkt_dbg = false;
-#endif
 #ifdef CONFIG_BCM_GPS_SPI_DRIVER
-	} else if (strstr(buf, SSI_DEBUG_ON)) {
-		ssi_dbg = true;
 	} else if (strstr(buf, SSI_DEBUG_OFF)) {
 		ssi_dbg = false;
-	} else if (strstr(buf, PZC_DEBUG_ON)) {
-		ssi_dbg_pzc = true;
 	} else if (strstr(buf, PZC_DEBUG_OFF)) {
 		ssi_dbg_pzc = false;
-	} else if (strstr(buf, RNG_DEBUG_ON)) {
-		ssi_dbg_rng = true;
 	} else if (strstr(buf, RNG_DEBUG_OFF)) {
 		ssi_dbg_rng = false;
 #endif
@@ -532,11 +545,11 @@ ssize_t bbd_control(const char *buf, ssize_t len)
 //
 //--------------------------------------------------------------
 
-/**
+/*
  * bbd_common_open - Common open function for BBD devices
  *
  */
-int bbd_common_open(struct inode *inode, struct file *filp)
+static int bbd_common_open(struct inode *inode, struct file *filp)
 {
 	unsigned int minor = iminor(inode);
 	struct circ_buf *circ = &bbd.priv[minor].read_buf;
@@ -547,6 +560,14 @@ int bbd_common_open(struct inode *inode, struct file *filp)
 		return -ENODEV;
 
 	pr_info("%s", bbd.priv[minor].name);
+
+	/* G3: /dev/bbd_patch and /dev/bbd_sensor are read-only */
+	if ((minor == BBD_MINOR_PATCH || minor == BBD_MINOR_SENSOR) &&
+	    (filp->f_mode & FMODE_WRITE)) {
+		pr_err("[SSPBBD] bbd: %s opened for write: refused\n",
+		       bbd.priv[minor].name);
+		return -EPERM;
+	}
 
 	if (bbd.priv[minor].busy && minor != BBD_MINOR_CONTROL)
 		return -EBUSY;
@@ -560,15 +581,19 @@ int bbd_common_open(struct inode *inode, struct file *filp)
 
 	pr_info("%s--\n", __func__);
 	if (minor == BBD_MINOR_SENSOR) {
+		struct pid *pid = get_task_pid(current, PIDTYPE_TGID), *old;
+
 		spin_lock(&bbd.lk.lock);
-		bbd.lk.lhd = current;
+		old = bbd.lk.lhd;
+		bbd.lk.lhd = pid;
 		bbd.lk.resetting = false;
 		spin_unlock(&bbd.lk.lock);
+		put_pid(old);
 	}
 	return 0;
 }
 
-/**
+/*
  * bbd_common_release - Common release function for BBD devices
  */
 static int bbd_common_release(struct inode *inode, struct file *filp)
@@ -580,15 +605,19 @@ static int bbd_common_release(struct inode *inode, struct file *filp)
 	pr_info("%s[%s]++\n", __func__, bbd.priv[minor].name);
 	bbd.priv[minor].busy = false;
 	if (minor == BBD_MINOR_SENSOR) {
+		struct pid *old;
+
 		spin_lock(&bbd.lk.lock);
+		old = bbd.lk.lhd;
 		bbd.lk.lhd = NULL;
 		spin_unlock(&bbd.lk.lock);
+		put_pid(old);
 	}
 	pr_info("%s[%s]--\n", __func__, bbd.priv[minor].name);
 	return 0;
 }
 
-/**
+/*
  * bbd_common_read - Common read function for BBD devices
  *
  * lhd reads from BBD devices via this function
@@ -596,7 +625,7 @@ static int bbd_common_release(struct inode *inode, struct file *filp)
  */
 static ssize_t bbd_common_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
 {
-	unsigned int minor = iminor(filp->f_path.dentry->d_inode);
+	unsigned int minor = iminor(file_inode(filp));
 	//struct bbd_device *bbd = filp->private_data;
 	struct circ_buf *circ = &bbd.priv[minor].read_buf;
 	size_t rd_size = 0;
@@ -631,21 +660,23 @@ static ssize_t bbd_common_read(struct file *filp, char __user *buf, size_t size,
 	return rd_size;
 }
 
-/**
+/*
  * bbd_common_write - Common write function for BBD devices *
  * lhd writes to BBD devices via this function
  *
  */
 static ssize_t bbd_common_write(struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
 {
-	unsigned int minor = iminor(filp->f_path.dentry->d_inode);
+	unsigned int minor = iminor(file_inode(filp));
 	//struct bbd_device *bbd = filp->private_data;
 
 	//BUG_ON(size >= BBD_BUFF_SIZE);
 	if (size >= BBD_BUFF_SIZE)
 		return -EINVAL;
 
-	WARN_ON(copy_from_user(bbd.priv[minor].write_buf, buf, size));
+	if (copy_from_user(bbd.priv[minor].write_buf, buf, size))
+		return -EFAULT;
+	bbd.priv[minor].write_buf[size] = 0;	/* control strings are parsed */
 
 #ifdef DEBUG_1HZ_STAT
 	bbd_update_stat(STAT_TX_LHD, size);
@@ -653,13 +684,13 @@ static ssize_t bbd_common_write(struct file *filp, const char __user *buf, size_
 	return size;
 }
 
-/**
+/*
  * bbd_common_poll - Common poll function for BBD devices
  *
  */
 static unsigned int bbd_common_poll(struct file *filp, poll_table *wait)
 {
-	unsigned int minor = iminor(filp->f_path.dentry->d_inode);
+	unsigned int minor = iminor(file_inode(filp));
 	//struct bbd_device *bbd = filp->private_data;
 	struct circ_buf *circ = &bbd.priv[minor].read_buf;
 	unsigned int mask = 0;
@@ -683,7 +714,7 @@ static unsigned int bbd_common_poll(struct file *filp, poll_table *wait)
 //
 //--------------------------------------------------------------
 
-/**
+/*
  * bbd_sensor_write - BBD's RPC calls this function to send sensor packet
  *
  * @buf: contains sensor packet coming from gpsd/lhd
@@ -692,25 +723,22 @@ static unsigned int bbd_common_poll(struct file *filp, poll_table *wait)
 static unsigned long init_time = 0;
 static unsigned long clock_get_ms(void)
 {
-	struct timeval t;
-	unsigned long now;
+	unsigned long now = (unsigned long)ktime_to_ms(ktime_get_real());
 
-	do_gettimeofday(&t);
-	now = t.tv_usec / 1000 + t.tv_sec * 1000;
 	if (init_time == 0)
 		init_time = now;
 
 	return now - init_time;
 }
 
-static struct timespec bbd_sensor_time;
+static ktime_t bbd_sensor_time;
 ssize_t bbd_sensor_write(const char *buf, size_t size)
 {
 	unsigned long start_time = 0, end_time = 0, delta = 0;
 
 	start_time = clock_get_ms();
 
-	bbd_sensor_time = ktime_to_timespec(ktime_get_boottime());
+	bbd_sensor_time = ktime_get_boottime();
 	/* Copies into /dev/bbd_shmd. If SHMD was sleeping in poll_wait, bbd_on_read() wakes it up also */
 
 #ifdef DEBUG_1HZ_STAT
@@ -736,22 +764,19 @@ ssize_t bbd_sensor_write(const char *buf, size_t size)
 
 s64 get_sensor_time_delta_us(void)
 {
-	struct timespec curr_ts = ktime_to_timespec(ktime_get_boottime());
-	struct timespec delta = timespec_sub(curr_ts, bbd_sensor_time);
-
-	return timespec_to_ns(&delta)/NSEC_PER_USEC;
+	return ktime_us_delta(ktime_get_boottime(), bbd_sensor_time);
 }
 
 
-/**
+/*
  * bbd_control_write - Write function for BBD control (/dev/bbd_control)
  *
  *  Receives control string from lhd and handles it
  *
  */
-ssize_t bbd_control_write(struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
+static ssize_t bbd_control_write(struct file *filp, const char __user *buf, size_t size, loff_t *ppos)
 {
-	unsigned int minor = iminor(filp->f_path.dentry->d_inode);
+	unsigned int minor = iminor(file_inode(filp));
 	//struct bbd_device *bbd = filp->private_data;
 
 	/* get command string first */
@@ -764,10 +789,13 @@ ssize_t bbd_control_write(struct file *filp, const char __user *buf, size_t size
 	return bbd_control(bbd.priv[minor].write_buf, len);
 }
 
-ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
+static ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, loff_t *ppos)
 {
 	ssize_t rd_size = size;
 	size_t  offset = filp->f_pos;
+
+	if (!bbd.patch_ok)	/* G2: never reached, the node is not created */
+		return -EPERM;
 
 	if (offset >= sizeof(bbd_patch)) {	   /* signal EOF */
 		*ppos = 0;
@@ -789,13 +817,13 @@ ssize_t bbd_patch_read(struct file *filp, char __user *buf, size_t size, loff_t 
 //			   Sysfs
 //
 //--------------------------------------------------------------
-static ssize_t store_sysfs_bbd_control(struct device *dev, struct device_attribute *attr, const char *buf, size_t len)
+static ssize_t store_sysfs_bbd_control(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
-	bbd_control(buf, strlen(buf)+1);
+	bbd_control(buf, strnlen(buf, len) + 1);
 	return len;
 }
 
-static ssize_t show_sysfs_bbd_pl(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t show_sysfs_bbd_pl(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 #if 0
 		const struct stTransportLayerStats *p = 0;
@@ -831,7 +859,7 @@ static ssize_t show_sysfs_bbd_pl(struct device *dev, struct device_attribute *at
 	return 0;
 }
 
-static ssize_t store_sysfs_lk_timeout(struct device *dev, struct device_attribute *attr, const char *buf, size_t len)
+static ssize_t store_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
 	int status = kstrtol(buf, 0, &bbd.lk.timeout_sec);
 
@@ -839,32 +867,36 @@ static ssize_t store_sysfs_lk_timeout(struct device *dev, struct device_attribut
 		bbd.lk.timeout_sec = 10; //base timeout 10sec
 	return status ? : len;
 }
-static ssize_t show_sysfs_lk_timeout(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t show_sysfs_lk_timeout(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	return sprintf(buf, "timeout for lhd killer : %ld sec\n", bbd.lk.timeout_sec);
 }
-static ssize_t store_sysfs_lk_enable(struct device *dev, struct device_attribute *attr, const char *buf, size_t len)
+static ssize_t store_sysfs_lk_enable(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t len)
 {
 	if (len)
 		bbd.lk.enabled = buf[0] == '0' ? false : true;
 
 	return len;
 }
-static ssize_t show_sysfs_lk_enable(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t show_sysfs_lk_enable(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	return sprintf(buf, "lhd killer %s\n", bbd.lk.enabled ? "enabled" : "disabled");
 }
 
-static DEVICE_ATTR(bbd, 0220, NULL,				store_sysfs_bbd_control);
-static DEVICE_ATTR(pl, 0440, show_sysfs_bbd_pl,	   NULL);
-static DEVICE_ATTR(lk_timeout, 0660, show_sysfs_lk_timeout, store_sysfs_lk_timeout);
-static DEVICE_ATTR(lk_enable, 0660, show_sysfs_lk_enable, store_sysfs_lk_enable);
+static struct kobj_attribute bbd_attr_bbd =
+	__ATTR(bbd, 0220, NULL, store_sysfs_bbd_control);
+static struct kobj_attribute bbd_attr_pl =
+	__ATTR(pl, 0440, show_sysfs_bbd_pl, NULL);
+static struct kobj_attribute bbd_attr_lk_timeout =
+	__ATTR(lk_timeout, 0660, show_sysfs_lk_timeout, store_sysfs_lk_timeout);
+static struct kobj_attribute bbd_attr_lk_enable =
+	__ATTR(lk_enable, 0660, show_sysfs_lk_enable, store_sysfs_lk_enable);
 
 static struct attribute *bbd_attributes[] = {
-	&dev_attr_bbd.attr,
-	&dev_attr_pl.attr,
-	&dev_attr_lk_timeout.attr,
-	&dev_attr_lk_enable.attr,
+	&bbd_attr_bbd.attr,
+	&bbd_attr_pl.attr,
+	&bbd_attr_lk_timeout.attr,
+	&bbd_attr_lk_enable.attr,
 	NULL
 };
 
@@ -912,7 +944,7 @@ void bbd_log_hex(const char *pIntroduction,
 	}
 }
 
-/**
+/*
  *
  * bbd_on_read - Push data into read buffer of specified char device.
  *   if minor is bbd_sensor
@@ -983,8 +1015,8 @@ static int bbd_suspend(pm_message_t state)
 #endif
 #ifdef CONFIG_SENSORS_SSP
 	/* Call SSP suspend */
-	if (pssp_driver->driver.pm && pssp_driver->driver.pm->suspend)
-		pssp_driver->driver.pm->suspend(&dummy_spi.dev);
+	if (bbd.ssp_priv)
+		ssp_bbd_suspend(bbd.ssp_priv);
 #endif
 	mdelay(20);
 
@@ -996,8 +1028,8 @@ static int bbd_resume(void)
 {
 #ifdef CONFIG_SENSORS_SSP
 	/* Call SSP resume */
-	if (pssp_driver->driver.pm && pssp_driver->driver.pm->suspend)
-		pssp_driver->driver.pm->resume(&dummy_spi.dev);
+	if (bbd.ssp_priv)
+		ssp_bbd_resume(bbd.ssp_priv);
 #endif
 #ifdef DEBUG_1HZ_STAT
 	bbd_enable_stat();
@@ -1068,47 +1100,83 @@ static const struct file_operations bbd_fops[BBD_DEVICE_INDEX] = {
 		.write		=  NULL, /* /dev/bbd_patch is read-only */
 		.poll		=  NULL,
 	},
-	/*
-	 *bbd ssi spi debug operations
-	 *{
-	 *        .owner		  =  THIS_MODULE,
-	 *        .open		=  bbd_common_open,
-	 *        .release	=  bbd_common_release,
-	 *        .read		   =  NULL,
-	 *        .write		  =  bbd_ssi_spi_debug_write,
-	 *        .poll		   =  NULL,
-	 *}
-	 */
 };
 
+
+/*
+ * crownlte S2 hard guard G2: the compiled-in RAM patch must be exactly the
+ * one 4.9 serves (bbd_patch_file_crown.h; 851,283 bytes with the NUL,
+ * sha256 5568dff0...0537) and its header must name the BCM47752 ROM, the
+ * sensor hub application and the RAM patch address. Otherwise
+ * /dev/bbd_patch is not created and lhd has no patch (sensors stay off).
+ */
+static bool bbd_patch_check(void)
+{
+	static const char * const fields[] = {
+		"<AsicVersion=0x004775B0>", "<Name=bcm_sensorhub_a1>",
+		"<PatchAddress=0x00800161>", "<Type=Application>",
+	};
+	u8 digest[SHA256_DIGEST_SIZE];
+	char hex[2 * SHA256_DIGEST_SIZE + 1];
+	size_t hdr = min_t(size_t, sizeof(bbd_patch), 1024);
+	int i;
+
+	sha256(bbd_patch, sizeof(bbd_patch), digest);
+	bin2hex(hex, digest, sizeof(digest));
+	hex[sizeof(hex) - 1] = 0;
+	if (sizeof(bbd_patch) != BBD_PATCH_SIZE || strcmp(hex, BBD_PATCH_SHA256)) {
+		pr_err("[SSPBBD] bbd: patch hash mismatch (%zu bytes, sha256 %s), refusing: no /dev/bbd_patch\n",
+		       sizeof(bbd_patch), hex);
+		return false;
+	}
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		if (!strnstr((const char *)bbd_patch, fields[i], hdr)) {
+			pr_err("[SSPBBD] bbd: patch header lacks %s, refusing: no /dev/bbd_patch\n",
+			       fields[i]);
+			return false;
+		}
+	}
+	pr_info("[SSPBBD] bbd: patch sha256 ok (%s, %zu bytes; AsicVersion 0x004775B0, bcm_sensorhub_a1 at 0x00800161, RAM only)\n",
+		hex, sizeof(bbd_patch));
+	return true;
+}
 
 int bbd_init(struct device *dev)
 {
 	int minor, ret = -ENOMEM;
-	struct timespec ts1;
-	unsigned long start, elapsed;
-
-	ts1 = ktime_to_timespec(ktime_get_boottime());
-	start = ts1.tv_sec * 1000000000ULL + ts1.tv_nsec;
+	ktime_t start = ktime_get_boottime();
 
 	/* Initialize BBD device */
 	memset(&bbd, 0, sizeof(bbd));
 	wake_lock_init(&bbd.bbd_wake_lock, WAKE_LOCK_SUSPEND, "bbd_wake_lock");
 	wake_lock_init(&bbd.patch_wake_lock, WAKE_LOCK_SUSPEND, "patch_wake_lock");
 
+#ifdef CONFIG_LHD_KILLER
+	/* before any char device exists: open() of bbd_sensor uses lk.lock */
+	bbd_init_lk();
+#endif
+	bbd.patch_ok = bbd_patch_check();
+
 	/* Create class which is required for device_create() */
-	bbd.class = class_create(THIS_MODULE, "bbd");
+	bbd.class = class_create("bbd");
 	if (IS_ERR(bbd.class)) {
-		WARN("BBD:%s() failed to create class \"bbd\"", __func__);
+		ret = PTR_ERR(bbd.class);
+		pr_err("BBD:%s() failed to create class \"bbd\": %d\n", __func__, ret);
 		goto exit;
+	}
+
+	ret = alloc_chrdev_region(&bbd.devt, 0, BBD_DEVICE_INDEX, "bbd");
+	if (ret) {
+		pr_err("BBD:%s() alloc_chrdev_region failed %d\n", __func__, ret);
+		goto free_class;
 	}
 
 	/* Create BBD char devices */
 	for (minor = 0; minor < BBD_DEVICE_INDEX; minor++) {
-		dev_t devno = MKDEV(BBD_DEVICE_MAJOR, minor);
+		dev_t devno = MKDEV(MAJOR(bbd.devt), minor);
 		struct cdev *cdev = &bbd.priv[minor].dev;
 		const char *name = bbd_dev_name[minor];
-		struct device *dev;
+		struct device *cdevice;
 
 		/* Init buf, waitqueue, mutex, etc. */
 		bbd.priv[minor].name = bbd_dev_name[minor];
@@ -1120,43 +1188,41 @@ int bbd_init(struct device *dev)
 		/* Don't register /dev/bbd_shmd */
 		if (minor == BBD_MINOR_SHMD)
 			continue;
-		/* Reserve char device number (a.k.a, major, minor) for this BBD device */
-		ret = register_chrdev_region(devno, 1, name);
-		if (ret) {
-			pr_err("BBD:%s() failed to register_chrdev_region() \"%s\", ret=%d", __func__, name, ret);
-			goto free_class;
-		}
+		/* G2: no patch node unless the patch matches its pin */
+		if (minor == BBD_MINOR_PATCH && !bbd.patch_ok)
+			continue;
 
 		/* Register cdev which relates above device number with this BBD device */
 		cdev_init(cdev, &bbd_fops[minor]);
 		cdev->owner = THIS_MODULE;
-		cdev->ops = &bbd_fops[minor];
 		ret = cdev_add(cdev, devno, 1);
 		if (ret) {
 			pr_err("BBD:%s()) failed to cdev_add() \"%s\", ret=%d",
 							__func__, name, ret);
-			unregister_chrdev_region(devno, 1);
-			goto free_class;
+			goto free_devs;
 		}
 
 		/* Let it show in FS */
-		dev = device_create(bbd.class, NULL, devno, NULL, "%s", name);
-		if (IS_ERR_OR_NULL(dev)) {
+		cdevice = device_create(bbd.class, NULL, devno, NULL, "%s", name);
+		if (IS_ERR(cdevice)) {
+			ret = PTR_ERR(cdevice);
 			pr_err("BBD:%s() failed to device_create() \"%s\", ret=%d", __func__, name, ret);
-			unregister_chrdev_region(devno, 1);
-			cdev_del(&bbd.priv[minor].dev);
-			goto free_class;
+			cdev_del(cdev);
+			goto free_devs;
 		}
 
 		/* Done. Put success log and init BBD specific fields */
 		pr_info("BBD:%s(%d,%d) registered /dev/%s\n",
-				  __func__, BBD_DEVICE_MAJOR, minor, name);
+				  __func__, MAJOR(bbd.devt), minor, name);
 
 	}
 
 	/* Register sysfs entry */
 	bbd.kobj = kobject_create_and_add("bbd", NULL);
-	BUG_ON(!bbd.kobj);
+	if (!bbd.kobj) {
+		ret = -ENOMEM;
+		goto free_devs;
+	}
 	ret = sysfs_create_group(bbd.kobj, &bbd_group);
 	if (ret < 0) {
 		pr_err("%s failed to sysfs_create_group \"bbd\", ret = %d",
@@ -1167,94 +1233,39 @@ int bbd_init(struct device *dev)
 
 	/* Register PM */
 	ret = register_pm_notifier(&bbd_notifier_block);
-	BUG_ON(ret);
+	if (ret)
+		pr_err("[SSPBBD] bbd: PM notifier not registered: %d\n", ret);
 
 #ifdef CONFIG_SENSORS_SSP
-	/* Now, we can initialize SSP */
-	BUG_ON(device_register(&dummy_spi.dev));
-	{
-		struct spi_device *spi = to_spi_device(dev);
-		void *org_priv, *new_priv;
-
-		org_priv = spi_get_drvdata(spi);
-		pssp_driver->probe(spi);
-		new_priv = spi_get_drvdata(spi);
-		spi_set_drvdata(spi, org_priv);
-		spi_set_drvdata(&dummy_spi, new_priv);
-
-	}
+	/* Now, we can initialize SSP (direct call, no fake spi_device) */
+	ssp_bbd_probe(to_spi_device(dev));
 #endif
-	ts1 = ktime_to_timespec(ktime_get_boottime());
-	elapsed = (ts1.tv_sec * 1000000000ULL + ts1.tv_nsec) - start;
-	pr_info("BBD:%s %lu nsec elapsed\n", __func__, elapsed);
+	pr_info("BBD:%s %lld nsec elapsed\n", __func__,
+		ktime_to_ns(ktime_sub(ktime_get_boottime(), start)));
 
 #ifdef DEBUG_1HZ_STAT
 	bbd_init_stat();
-#endif
-
-#ifdef CONFIG_LHD_KILLER
-	bbd_init_lk();
 #endif
 	return 0;
 
 free_kobj:
 	kobject_put(bbd.kobj);
-free_class:
+free_devs:
 	while (--minor > BBD_MINOR_SHMD) {
-		dev_t devno = MKDEV(BBD_DEVICE_MAJOR, minor);
-		struct cdev *cdev = &bbd.priv[minor].dev;
+		dev_t devno = MKDEV(MAJOR(bbd.devt), minor);
 
+		if (minor == BBD_MINOR_PATCH && !bbd.patch_ok)
+			continue;
 		device_destroy(bbd.class, devno);
-		cdev_del(cdev);
-		unregister_chrdev_region(devno, 1);
+		cdev_del(&bbd.priv[minor].dev);
 	}
+	unregister_chrdev_region(bbd.devt, BBD_DEVICE_INDEX);
+free_class:
 	class_destroy(bbd.class);
 exit:
 	return ret;
 }
 
-static void __exit bbd_exit(void)
-{
-	int minor;
-
-	pr_info("%s ++\n", __func__);
-
-#ifdef CONFIG_SENSORS_SSP
-	/* Shutdown SSP first*/
-	pssp_driver->shutdown(&dummy_spi);
-#endif
-
-	/* Remove sysfs entry */
-	sysfs_remove_group(bbd.kobj, &bbd_group);
-
-	/* Remove BBD char devices */
-	for (minor = BBD_MINOR_SENSOR; minor < BBD_DEVICE_INDEX; minor++) {
-		dev_t devno = MKDEV(BBD_DEVICE_MAJOR, minor);
-		struct cdev *cdev = &bbd.priv[minor].dev;
-		const char *name = bbd_dev_name[minor];
-
-		device_destroy(bbd.class, devno);
-		cdev_del(cdev);
-		unregister_chrdev_region(devno, 1);
-
-		pr_info("%s(%d,%d) unregistered /dev/%s\n",
-				__func__, BBD_DEVICE_MAJOR, minor, name);
-	}
-
-#ifdef DEBUG_1HZ_STAT
-	bbd_exit_stat();
-#endif
-
-#ifdef CONFIG_LHD_KILLER
-	bbd_exit_lk();
-#endif
-	/* Remove class */
-	class_destroy(bbd.class);
-	/* Done. Put success log */
-	pr_info("%s --\n", __func__);
-}
-
 MODULE_AUTHOR("Broadcom");
 MODULE_LICENSE("Dual BSD/GPL");
-//subsys_initcall(bbd_init);
-//module_exit(bbd_exit);
+

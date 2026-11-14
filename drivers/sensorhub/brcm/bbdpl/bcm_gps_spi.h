@@ -152,9 +152,9 @@ struct bcm_spi_priv {
 	wait_queue_head_t poll_wait;		/* for poll */
 
 		/* GPIO pins */
-	int host_req;
-	int mcu_req;
-	int mcu_resp;
+	struct gpio_desc *host_req;
+	struct gpio_desc *mcu_req;
+	struct gpio_desc *mcu_resp;
 
 		/* IRQ and its control */
 	atomic_t irq_enabled;
@@ -191,21 +191,18 @@ struct bcm_spi_priv {
 
 	/* To make sure  that interface is detected on chip side !=0 */
 	unsigned long packet_received;
+
+	/* crownlte S2: SSI frames refused by the G4/G5 allowlist */
+	unsigned int frames_refused;
 };
 
 /*
  * bcm_gps_regs.cpp
  */
-int bcm477x_rpc_get_version(void *prv, char *id);
-int RegWrite( struct bcm_spi_priv *priv, char *id, unsigned char cmdRegOffset, unsigned char *cmdRegData,  unsigned char cmdByteNum  );
+int bcm_hsi_error_status_clear(struct bcm_spi_priv *priv);
 int RegRead( struct bcm_spi_priv *priv, char *id, unsigned char cmdRegOffset, unsigned char *cmdRegData,  unsigned char cmdByteNum  );
-int bcm_reg32Iwrite( struct bcm_spi_priv *priv, char *id, unsigned regaddr, unsigned regval );
 int bcm_reg32Iread( struct bcm_spi_priv *priv, char *id, unsigned regaddr, unsigned *regval, int n );
 
-/*
- * bcm_gps_mem.cpp
- */
-bool bcm477x_data_dump(void *);
 
 /*
  * bcm_gps_spi.cpp

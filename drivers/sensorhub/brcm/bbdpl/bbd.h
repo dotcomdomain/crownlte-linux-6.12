@@ -18,6 +18,9 @@
 #ifndef __BBD_H__
 #define __BBD_H__
 
+struct device;
+struct spi_device;
+
 #pragma pack(4)
 
 union long_union_t
@@ -34,7 +37,7 @@ union short_union_t
 #pragma pack()
 
 
-#define BBD_DEVICE_MAJOR	239
+/* 4.9 used the fixed major 239; 6.12 allocates one (userspace uses names) */
 enum {
 	BBD_MINOR_SHMD	    = 0,
 	BBD_MINOR_SENSOR    = 1,
@@ -144,4 +147,26 @@ extern ssize_t	bbd_send_packet(unsigned char *buf, size_t size);
 extern ssize_t	bbd_pull_packet(unsigned char *buf, size_t size, unsigned int timeout_ms);
 extern int	bbd_mcu_reset(bool IsNoResp);
 extern int	bbd_init(struct device *dev);
+
+/*
+ * crownlte S2: the SSP side, called directly instead of through the 4.9
+ * fake "dummy" spi_device (ssp_dev.c).
+ */
+void *ssp_bbd_probe(struct spi_device *spi);
+void ssp_bbd_suspend(void *ssp_data);
+void ssp_bbd_resume(void *ssp_data);
+
+/* shared between bbd.c, bbd_rpc_lh.c, bcm_gps_spi.c and ssp_bbd.c */
+ssize_t bbd_sensor_write(const char *buf, size_t size);
+s64 get_sensor_time_delta_us(void);
+ssize_t bbd_request_mcu(bool on);
+void bcm_on_packet_received(void *_priv, unsigned char *data, unsigned int size);
+void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
+		void (*to_gpsd)(unsigned char *packet, unsigned short len, void *priv), void *priv);
+
+/* crownlte S2 hard guard G2: the only RAM patch 6.12 serves */
+#define BBD_PATCH_SHA256	"5568dff066916b1092f4e5971bf400731eea0800abc08177d15410a808020537"
+#define BBD_PATCH_SIZE		851283
+/* kernel-initiated hub resets (LHD killer or RESET_REQ) per boot */
+#define BBD_MAX_KERNEL_RESETS	3
 #endif /* __BBD_H__ */

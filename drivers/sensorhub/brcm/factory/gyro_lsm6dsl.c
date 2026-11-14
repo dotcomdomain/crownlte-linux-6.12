@@ -14,6 +14,7 @@
  */
 #include <linux/kernel.h>
 #include "../ssp.h"
+#include "../crownlte_shub_s2.h"
 
 /*************************************************************************/
 /* factory Sysfs							 */
@@ -22,7 +23,6 @@
 #define VENDOR		"STM"
 #define CHIP_ID		"LSM6DSL"
 
-#define CALIBRATION_FILE_PATH	"/efs/FactoryApp/gyro_cal_data"
 #define VERBOSE_OUT 1
 #define CALIBRATION_DATA_AMOUNT	20
 #define DEF_GYRO_FULLSCALE	2000
@@ -71,87 +71,33 @@ static ssize_t selftest_revised_show(struct device *dev,
 
 int gyro_open_calibration(struct ssp_data *data)
 {
-	int iRet = 0;
-	mm_segment_t old_fs;
-	struct file *cal_filp = NULL;
+	int iRet;
 
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(CALIBRATION_FILE_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0660);
-	if (IS_ERR(cal_filp)) {
-		set_fs(old_fs);
-		iRet = PTR_ERR(cal_filp);
-
+	/*
+	 * crownlte S2: bytes 0..11 of the read-only RAM copy of
+	 * /efs/FactoryApp/gyro_cal_data (no kernel file read).
+	 */
+	iRet = crownlte_shub_s2_cal_read(SHUB_CAL_GYRO_MAG, 0, &data->gyrocal,
+					 sizeof(data->gyrocal));
+	if (iRet != sizeof(data->gyrocal)) {
 		data->gyrocal.x = 0;
 		data->gyrocal.y = 0;
 		data->gyrocal.z = 0;
-
-		pr_err("[SSP]: %s - Can't open calibration file(%d)\n", __func__, -iRet);
-		return iRet;
+		pr_err("[SSP]: %s - no imported gyro calibration (%d)\n", __func__, iRet);
+		return iRet < 0 ? iRet : -EIO;
 	}
-	
-	iRet = vfs_read(cal_filp, (char *)&data->gyrocal, 3 * sizeof(int), &cal_filp->f_pos);
-	if (iRet < 0) {
-		pr_err("[SSP]: %s - Can't read gyro cal to file\n", __func__);
-		iRet = -EIO;
-	}
-
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
-
-	ssp_dbg("[SSP]: open gyro calibration %d, %d, %d\n",
-		data->gyrocal.x, data->gyrocal.y, data->gyrocal.z);
 	return iRet;
 }
 
 int save_gyro_caldata(struct ssp_data *data, s32 *iCalData)
 {
-	int iRet = 0;
-	struct file *cal_filp = NULL;
-	mm_segment_t old_fs;
-	u8 gyro_mag_cal[25] = {0, };
-
 	data->gyrocal.x = iCalData[0];
 	data->gyrocal.y = iCalData[1];
 	data->gyrocal.z = iCalData[2];
 
-	ssp_dbg("[SSP]: do gyro calibrate %d, %d, %d\n",
-		data->gyrocal.x, data->gyrocal.y, data->gyrocal.z);
-
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(CALIBRATION_FILE_PATH, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0660);
-	if (IS_ERR(cal_filp)) {
-		pr_err("[SSP]: %s - Can't open calibration file\n", __func__);
-		set_fs(old_fs);
-		iRet = PTR_ERR(cal_filp);
-		return -EIO;
-	}
-	
-	iRet = vfs_write(cal_filp, (char *)&data->gyrocal, 3 * sizeof(int), &cal_filp->f_pos);
-	if (iRet < 0) {
-		pr_err("[SSP]: %s - Can't write gyro cal to file\n", __func__);
-		iRet = -EIO;
-	}
-
-	cal_filp->f_pos = 0;
-	iRet = vfs_read(cal_filp, (char *)gyro_mag_cal, 25, &cal_filp->f_pos);
-	pr_err("[SSP]: %s, gyro_cal= %d %d %d %d %d %d %d %d %d %d %d %d", __func__,
-			gyro_mag_cal[0], gyro_mag_cal[1], gyro_mag_cal[2], gyro_mag_cal[3],
-			gyro_mag_cal[4], gyro_mag_cal[5], gyro_mag_cal[6], gyro_mag_cal[7],
-			gyro_mag_cal[8], gyro_mag_cal[9], gyro_mag_cal[10], gyro_mag_cal[11]);
-	pr_err("[SSP]: %s, mag_cal= %d %d %d %d %d %d %d %d %d %d %d %d %d", __func__,
-			gyro_mag_cal[12], gyro_mag_cal[13], gyro_mag_cal[14], gyro_mag_cal[15],
-			gyro_mag_cal[16], gyro_mag_cal[17], gyro_mag_cal[18], gyro_mag_cal[19],
-			gyro_mag_cal[20], gyro_mag_cal[21], gyro_mag_cal[22], gyro_mag_cal[23], gyro_mag_cal[24]);
-
-
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
-
-	return iRet;
+	/* crownlte S2: RAM only, /efs/FactoryApp/gyro_cal_data is never written */
+	return crownlte_shub_s2_cal_update(SHUB_CAL_GYRO_MAG, 0, &data->gyrocal,
+					   sizeof(data->gyrocal));
 }
 
 int set_gyro_cal(struct ssp_data *data)
@@ -186,7 +132,9 @@ int set_gyro_cal(struct ssp_data *data)
 		iRet = ERROR;
 	}
 
-	pr_info("[SSP] Set gyro cal data %d, %d, %d\n", gyro_cal[0], gyro_cal[1], gyro_cal[2]);
+	/* crownlte S2: device calibration values are not logged */
+	pr_info("[SSP] Set gyro cal data (%s)\n",
+		gyro_cal[0] || gyro_cal[1] || gyro_cal[2] ? "imported" : "zero");
 	return iRet;
 }
 
@@ -206,7 +154,7 @@ static ssize_t gyro_power_on(struct device *dev,
 	return sprintf(buf, "%d\n", 1);
 }
 
-short lsm6dsl_gyro_get_temp(struct ssp_data *data)
+static short lsm6dsl_gyro_get_temp(struct ssp_data *data)
 {
 	char chTempBuf[2] = { 0};
 	unsigned char reg[2];

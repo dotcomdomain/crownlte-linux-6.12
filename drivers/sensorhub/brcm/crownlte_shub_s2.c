@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte BCM47752 sensor hub, stage S2: 6.12 glue for the 4.9 SSP/BBD
+ * driver (Documentation/crownlte/sensors-s2.md).
+ *
+ * 1. Bus check: the BBD transport touches spi20 only if the CHUB sysreg
+ *    SW_CONF reads SPI and USI_CHUB00 is out of reset (as the S1 test).
+ * 2. Power (owner decisions 2026-11-14): /sys/class/sec/sensorhub/mcu_power
+ *    switches S2MPS18 LDO37 only through the ACPM exact-rail policy
+ *    (L37CTRL 0x6e bits 7:6, vsel must read 0x2c, at most 4 "on" per boot,
+ *    read back). GPS_PWR_EN (nSTANDBY) is owned by this driver through the
+ *    crownlte_gps in-kernel claimant; lhd's writes to
+ *    /sys/class/sec/gps/GPS_PWR_EN/value pass through the claimant, and a
+ *    1 is refused while LDO37 is off. Power-off drops GPS_PWR_EN first.
+ *    No regulator, no raw PMIC access.
+ * 3. Calibration: a read-only RAM copy of the /efs/FactoryApp sensor files
+ *    is written once by the ROM-RAM PID1 into write-once sysfs files under
+ *    <spi20.0>/efs_cal/. The 4.9 loaders read these copies; calibration
+ *    the hub sends back is kept in RAM only. Nothing writes /efs; nothing
+ *    in the kernel opens a file. Contents are never logged (sizes only).
+ * 4. Passive report: IIO record sizes against the 4.9 table, the patch pin
+ *    and the reset/timeout counters, once, ~150 s after boot.
+ */
+
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/iio/buffer_impl.h>
+#include <linux/iio/iio.h>
+#include <linux/io.h>
+#include <linux/kstrtox.h>
+#include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/pm_runtime.h>
+#include <linux/regmap.h>
+#include <linux/spi/spi.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
+#include <linux/workqueue.h>
+#include <linux/crownlte_gps.h>
+#include <linux/crownlte_sec_class.h>
+#include <soc/samsung/acpm_mfd.h>
+
+#include "ssp.h"
+#include "crownlte_shub_s2.h"
+
+#define S2_TAG		"shub s2: "
+#define S2_OWNER	"shub-s2"
+
+/* exynos-usi.c: USI_CON offset from the wrapper base, SW_CONF SPI */
+#define S2_USI_CON		0x04
+#define S2_USI_CON_RESET	BIT(0)
+#define S2_SW_CONF_MASK		0x7
+#define S2_SW_CONF_SPI		BIT(1)
+
+/* ------------------------------------------------------------------ bus */
+
+int crownlte_shub_s2_bus_check(struct device *dev)
+{
+	struct spi_device *spi = to_spi_device(dev);
+	struct device *ctrl = spi->controller->dev.parent;
+	struct device_node *usi_np;
+	struct regmap *sysreg;
+	void __iomem *usi;
+	u32 off = 0, sw_conf = 0, con = ~0u;
+	int ret;
+
+	usi_np = of_parse_phandle(dev->of_node, "samsung,shub-usi", 0);
+	if (!usi_np) {
+		dev_err(dev, S2_TAG "samsung,shub-usi missing: no bus access\n");
+		return -ENODEV;
+	}
+	sysreg = syscon_regmap_lookup_by_phandle(usi_np, "samsung,sysreg");
+	ret = PTR_ERR_OR_ZERO(sysreg);
+	if (!ret)
+		ret = of_property_read_u32_index(usi_np, "samsung,sysreg", 1, &off);
+	if (!ret)
+		ret = regmap_read(sysreg, off, &sw_conf);
+	/* exynos-usi owns the wrapper; this only reads USI_CON */
+	usi = ret ? NULL : of_iomap(usi_np, 0);
+	of_node_put(usi_np);
+	if (!ret && !usi)
+		ret = -ENOMEM;
+	if (!ret) {
+		ret = pm_runtime_resume_and_get(ctrl);
+		if (!ret) {
+			con = readl(usi + S2_USI_CON);
+			pm_runtime_mark_last_busy(ctrl);
+			pm_runtime_put_autosuspend(ctrl);
+		}
+		iounmap(usi);
+	}
+	if (ret || (sw_conf & S2_SW_CONF_MASK) != S2_SW_CONF_SPI ||
+	    (con & S2_USI_CON_RESET)) {
+		dev_err(dev, S2_TAG "bus check failed (err %d sw_conf=%#x usi_con=%#x): no SPI access, no ttyBCM\n",
+			ret, sw_conf, con);
+		return -ENODEV;
+	}
+	dev_info(dev, S2_TAG "bus ok: sw_conf=%#x usi_con=%#x, spi mode %u, %u Hz\n",
+		 sw_conf, con, (unsigned int)(spi->mode & SPI_MODE_X_MASK),
+		 spi->max_speed_hz);
+	return 0;
+}
+
+/* -EPROBE_DEFER until GPS_PWR_EN and the ACPM write policy exist */
+int crownlte_shub_s2_deps_ready(struct device *dev)
+{
+	int gps = crownlte_gps_pwr_en_get();
+	int policy = exynos_acpm_mfd_shub_rail_policy();
+
+	if (gps == -ENODEV || policy == -EAGAIN)
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     S2_TAG "waiting for %s\n",
+				     gps == -ENODEV ? "GPS_PWR_EN" : "the ACPM write policy");
+	return 0;
+}
+
+/* ---------------------------------------------------------------- power */
+
+static DEFINE_MUTEX(s2_power_lock);
+static bool s2_power_dt;	/* DT samsung,acpm-shub-power */
+static bool s2_power_claimed;	/* GPS_PWR_EN claimant held */
+static int s2_power_state;	/* last successful mcu_power value */
+static struct device *s2_sec_dev;
+
+static int s2_l37_read(u8 *v)
+{
+	return exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SHUB_L37_REG, v);
+}
+
+/* The ACPM transport checks vsel/mode/on-count first and reads back after. */
+static int s2_l37_set(bool on)
+{
+	return exynos_acpm_update_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SHUB_L37_REG,
+				      on ? ACPM_MFD_SHUB_L37_ON : ACPM_MFD_SHUB_RAIL_OFF,
+				      ACPM_MFD_SHUB_RAIL_MASK);
+}
+
+int crownlte_shub_s2_mcu_power_set(bool on)
+{
+	u8 l37 = 0;
+	int ret, pwr;
+
+	mutex_lock(&s2_power_lock);
+	if (!s2_power_dt || exynos_acpm_mfd_shub_rail_policy() != 1 ||
+	    !s2_power_claimed) {
+		mutex_unlock(&s2_power_lock);
+		pr_err("[SSP] " S2_TAG "mcu_power %d refused: LDO37 policy or GPS_PWR_EN claim not available\n",
+		       on);
+		return -EPERM;
+	}
+	if (!on) {
+		/* nSTANDBY low before the rail goes (no back-powering) */
+		crownlte_gps_pwr_en_user_gate(S2_OWNER, false);
+		crownlte_gps_pwr_en_set(S2_OWNER, 0);
+	}
+	ret = s2_l37_set(on);
+	if (!ret && on)
+		crownlte_gps_pwr_en_user_gate(S2_OWNER, true);
+	if (!ret)
+		s2_power_state = on;
+	s2_l37_read(&l37);
+	pwr = crownlte_gps_pwr_en_get();
+	mutex_unlock(&s2_power_lock);
+
+	/* 4.9 set_mcu_power: msleep(20) after every switch */
+	msleep(20);
+	pr_info("[SSP] set_mcu_power: enable vdd_mcu_1p8(%d), is enabled %d (LDO37 via ACPM exact-rail: L37CTRL=%#04x, GPS_PWR_EN=%d, ret %d)\n",
+		on, s2_power_state, l37, pwr, ret);
+	return ret;
+}
+
+int crownlte_shub_s2_mcu_power_get(void)
+{
+	u8 l37 = 0;
+	int ret = s2_l37_read(&l37);
+
+	if (ret)
+		return ret;
+	return (l37 & ACPM_MFD_SHUB_RAIL_MASK) == ACPM_MFD_SHUB_L37_ON;
+}
+
+static ssize_t mcu_power_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	int v = crownlte_shub_s2_mcu_power_get();
+
+	return v < 0 ? v : sysfs_emit(buf, "%d\n", v);
+}
+
+static ssize_t mcu_power_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	unsigned int v;
+	int ret = kstrtouint(buf, 8, &v);	/* 4.9: kstrtoll(buf, 8) */
+
+	if (ret)
+		return ret;
+	if (v > 1)
+		return -EINVAL;
+	ret = crownlte_shub_s2_mcu_power_set(v);
+	return ret ? ret : count;
+}
+/* 0664 as 4.9: the vendor rc chowns it root:system and lhd (gid system) writes */
+static DEVICE_ATTR(mcu_power, 0664, mcu_power_show, mcu_power_store);
+
+static struct attribute *s2_sensorhub_attrs[] = {
+	&dev_attr_mcu_power.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(s2_sensorhub);
+
+int crownlte_shub_s2_power_init(struct device *dev)
+{
+	bool dt = of_property_read_bool(dev->of_node, "samsung,acpm-shub-power");
+	int policy = exynos_acpm_mfd_shub_rail_policy();
+	u8 l37 = 0;
+	int ret;
+
+	ret = crownlte_gps_pwr_en_claim(S2_OWNER);
+	if (ret) {
+		dev_err(dev, S2_TAG "GPS_PWR_EN claim failed %d: mcu_power refuses every write\n",
+			ret);
+		return ret;
+	}
+	mutex_lock(&s2_power_lock);
+	s2_power_claimed = true;
+	s2_power_dt = dt;
+	mutex_unlock(&s2_power_lock);
+	s2_l37_read(&l37);
+
+	s2_sec_dev = crownlte_sec_device_create(NULL, NULL, s2_sensorhub_groups,
+						"sensorhub");
+	if (IS_ERR(s2_sec_dev)) {
+		ret = PTR_ERR(s2_sec_dev);
+		s2_sec_dev = NULL;
+		dev_err(dev, S2_TAG "/sys/class/sec/sensorhub failed %d\n", ret);
+		return ret;
+	}
+	dev_info(dev, S2_TAG "mcu_power -> LDO37 via ACPM exact-rail policy (%s; L37CTRL=%#04x), GPS_PWR_EN claimed (lhd writes pass the claimant, 1 refused while LDO37 is off)\n",
+		 !dt ? "no samsung,acpm-shub-power" : policy == 1 ? "allowed" : "policy refuses",
+		 l37);
+	return 0;
+}
+
+/* ---------------------------------------------------------- calibration */
+
+struct s2_cal_slot {
+	const char *name;	/* /efs/FactoryApp file name */
+	unsigned int min, max;	/* accepted import size */
+	u8 *buf;
+	unsigned int len;
+	bool imported;
+};
+
+static struct s2_cal_slot s2_cal[SHUB_CAL_SLOTS] = {
+	[SHUB_CAL_GYRO_MAG]	= { "gyro_cal_data", 25, 25 },
+	[SHUB_CAL_ACCEL]	= { "calibration_data", 12, 64 },
+	[SHUB_CAL_BARO]		= { "baro_delta", 1, 10 },
+	[SHUB_CAL_MAG_HWOFFSET]	= { "hw_offset", 3, 3 },
+};
+static DEFINE_MUTEX(s2_cal_lock);
+static bool s2_cal_sealed;
+
+void crownlte_shub_s2_cal_seal(const char *why)
+{
+	int i, n = 0;
+
+	mutex_lock(&s2_cal_lock);
+	if (s2_cal_sealed) {
+		mutex_unlock(&s2_cal_lock);
+		return;
+	}
+	s2_cal_sealed = true;
+	for (i = 0; i < SHUB_CAL_SLOTS; i++)
+		n += s2_cal[i].imported;
+	mutex_unlock(&s2_cal_lock);
+	pr_info("[SSP] " S2_TAG "efs_cal sealed (%s): %d of %d calibration files imported, no further imports\n",
+		why, n, SHUB_CAL_SLOTS);
+}
+
+int crownlte_shub_s2_cal_read(enum shub_cal_slot slot, unsigned int off,
+			      void *buf, unsigned int len)
+{
+	struct s2_cal_slot *c = &s2_cal[slot];
+	int ret;
+
+	mutex_lock(&s2_cal_lock);
+	if (!c->imported || !c->buf) {
+		ret = -ENOENT;
+	} else if (off >= c->len) {
+		ret = -EINVAL;
+	} else {
+		ret = min(len, c->len - off);
+		memcpy(buf, c->buf + off, ret);
+	}
+	mutex_unlock(&s2_cal_lock);
+	return ret;
+}
+
+int crownlte_shub_s2_cal_update(enum shub_cal_slot slot, unsigned int off,
+				const void *buf, unsigned int len)
+{
+	struct s2_cal_slot *c = &s2_cal[slot];
+	int ret = 0;
+
+	mutex_lock(&s2_cal_lock);
+	if (off + len > c->max) {
+		ret = -EINVAL;
+	} else {
+		if (!c->buf)
+			c->buf = kzalloc(c->max, GFP_KERNEL);
+		if (!c->buf) {
+			ret = -ENOMEM;
+		} else {
+			memcpy(c->buf + off, buf, len);
+			c->len = max(c->len, off + len);
+			c->imported = true;
+		}
+	}
+	mutex_unlock(&s2_cal_lock);
+	pr_info("[SSP] " S2_TAG "%s: %u bytes from the hub kept in RAM only (/efs is not written): %d\n",
+		c->name, len, ret);
+	return ret;
+}
+
+static ssize_t s2_cal_store(enum shub_cal_slot slot, const char *buf,
+			    size_t count)
+{
+	struct s2_cal_slot *c = &s2_cal[slot];
+	const char *why = NULL;
+	u8 *copy;
+
+	if (count > c->max) {
+		pr_err("[SSP] " S2_TAG "efs_cal/%s import refused: size out of range (%zu bytes)\n",
+		       c->name, count);
+		return -EPERM;
+	}
+	/* slot-sized, so a later RAM update from the hub always fits */
+	copy = kzalloc(c->max, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	memcpy(copy, buf, count);
+	mutex_lock(&s2_cal_lock);
+	if (s2_cal_sealed)
+		why = "sealed";
+	else if (c->imported)
+		why = "already imported (write-once)";
+	else if (count < c->min)
+		why = "size out of range";
+	if (!why) {
+		c->buf = copy;
+		c->len = count;
+		c->imported = true;
+		copy = NULL;
+	}
+	mutex_unlock(&s2_cal_lock);
+	kfree(copy);
+	if (why) {
+		pr_err("[SSP] " S2_TAG "efs_cal/%s import refused: %s (%zu bytes)\n",
+		       c->name, why, count);
+		return -EPERM;
+	}
+	pr_info("[SSP] " S2_TAG "efs_cal/%s imported: %zu bytes (read-only RAM copy of /efs/FactoryApp/%s)\n",
+		c->name, count, c->name);
+	return count;
+}
+
+#define S2_CAL_ATTR(_slot, _file)						\
+static ssize_t _file##_store(struct device *dev,				\
+			     struct device_attribute *attr,			\
+			     const char *buf, size_t count)			\
+{										\
+	return s2_cal_store(_slot, buf, count);					\
+}										\
+static DEVICE_ATTR_WO(_file)
+
+S2_CAL_ATTR(SHUB_CAL_GYRO_MAG, gyro_cal_data);
+S2_CAL_ATTR(SHUB_CAL_ACCEL, calibration_data);
+S2_CAL_ATTR(SHUB_CAL_BARO, baro_delta);
+S2_CAL_ATTR(SHUB_CAL_MAG_HWOFFSET, hw_offset);
+
+static ssize_t seal_store(struct device *dev, struct device_attribute *attr,
+			  const char *buf, size_t count)
+{
+	crownlte_shub_s2_cal_seal("writer");
+	return count;
+}
+static DEVICE_ATTR_WO(seal);
+
+/* which slots were imported; never the contents */
+static ssize_t status_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	int i, n = 0;
+
+	mutex_lock(&s2_cal_lock);
+	for (i = 0; i < SHUB_CAL_SLOTS; i++)
+		n += sysfs_emit_at(buf, n, "%s %s %u\n", s2_cal[i].name,
+				   s2_cal[i].imported ? "imported" : "absent",
+				   s2_cal[i].imported ? s2_cal[i].len : 0);
+	n += sysfs_emit_at(buf, n, "sealed %d\n", s2_cal_sealed);
+	mutex_unlock(&s2_cal_lock);
+	return n;
+}
+static DEVICE_ATTR_RO(status);
+
+static struct attribute *s2_cal_attrs[] = {
+	&dev_attr_gyro_cal_data.attr,
+	&dev_attr_calibration_data.attr,
+	&dev_attr_baro_delta.attr,
+	&dev_attr_hw_offset.attr,
+	&dev_attr_seal.attr,
+	&dev_attr_status.attr,
+	NULL
+};
+
+static const struct attribute_group s2_cal_group = {
+	.name = "efs_cal",
+	.attrs = s2_cal_attrs,
+};
+
+int crownlte_shub_s2_cal_init(struct device *dev)
+{
+	int ret = devm_device_add_group(dev, &s2_cal_group);
+
+	if (ret)
+		dev_err(dev, S2_TAG "efs_cal sysfs failed %d: uncalibrated\n", ret);
+	else
+		dev_info(dev, S2_TAG "efs_cal: write-once import of the /efs/FactoryApp sensor calibration (RAM copy; the kernel opens no file)\n");
+	return ret;
+}
+
+/* ------------------------------------------------------- passive report */
+
+struct s2_iio_rec {
+	const char *name;
+	unsigned int expect;	/* 4.9 record = report_data_len + 8 */
+	unsigned int computed;	/* storage bytes of the timestamp channel */
+	struct iio_dev *indio_dev;
+};
+
+#define S2_MAX_IIO	32
+static struct s2_iio_rec s2_iio[S2_MAX_IIO];
+static unsigned int s2_iio_n, s2_iio_bad;
+
+void crownlte_shub_s2_report_iio(struct iio_dev *indio_dev,
+				 unsigned int report_data_len)
+{
+	const struct iio_chan_spec *ch = indio_dev->channels;
+	struct s2_iio_rec *r;
+
+	if (s2_iio_n >= S2_MAX_IIO || !ch)
+		return;
+	r = &s2_iio[s2_iio_n++];
+	r->name = indio_dev->name;
+	r->indio_dev = indio_dev;
+	r->expect = report_data_len + 8;
+	r->computed = ch->scan_type.storagebits / 8 *
+		      max_t(unsigned int, ch->scan_type.repeat, 1);
+	if (r->computed != r->expect)
+		s2_iio_bad++;
+	pr_info("[SSP] " S2_TAG "iio %-26s record %u bytes (4.9 table %u) %s\n",
+		r->name, r->computed, r->expect,
+		r->computed == r->expect ? "ok" : "MISMATCH");
+}
+
+static struct delayed_work s2_report_work;
+static void *s2_report_data;
+
+static void s2_report_fn(struct work_struct *work)
+{
+	struct ssp_data *data = s2_report_data;
+	unsigned int i, enabled = 0, bad = 0;
+
+	for (i = 0; i < s2_iio_n; i++) {
+		struct iio_buffer *b = s2_iio[i].indio_dev->buffer;
+		unsigned int bpd = b ? b->bytes_per_datum : 0;
+
+		if (bpd)
+			enabled++;
+		if (bpd && bpd != s2_iio[i].expect) {
+			bad++;
+			pr_err("[SSP] " S2_TAG "iio %s bytes_per_datum %u != %u\n",
+			       s2_iio[i].name, bpd, s2_iio[i].expect);
+		}
+	}
+	pr_info("[SSP] " S2_TAG "report: iio devices %u (static mismatch %u), buffers used %u (bytes_per_datum mismatch %u)\n",
+		s2_iio_n, s2_iio_bad, enabled, bad);
+	if (data)
+		pr_info("[SSP] " S2_TAG "report: hub state %s, fw %u, resets %u, timeouts %u, comm fail %u, crashed %u, no-resp %u, sensor_state %#llx, enabled %#llx\n",
+			data->bSspShutdown ? "down" : "up", data->uCurFirmRev,
+			data->uResetCnt, data->uTimeOutCnt, data->uComFailCnt,
+			data->mcuCrashedCnt, data->IsNoRespCnt,
+			(unsigned long long)data->uSensorState,
+			(unsigned long long)atomic64_read(&data->aSensorEnable));
+	pr_info("[SSP] " S2_TAG "report: mcu_power %d, GPS_PWR_EN %d\n",
+		crownlte_shub_s2_mcu_power_get(), crownlte_gps_pwr_en_get());
+}
+
+void crownlte_shub_s2_schedule_report(void *ssp_data)
+{
+	unsigned long at = msecs_to_jiffies(150000), up = jiffies - INITIAL_JIFFIES;
+
+	s2_report_data = ssp_data;
+	INIT_DELAYED_WORK(&s2_report_work, s2_report_fn);
+	queue_delayed_work(system_long_wq, &s2_report_work, at > up ? at - up : 0);
+}

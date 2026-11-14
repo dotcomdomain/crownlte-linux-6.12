@@ -13,11 +13,7 @@
  *
  */
 #include "ssp.h"
-#ifdef CONFIG_OF
-#include <linux/of_gpio.h>
-#endif
-#include <linux/sec_debug.h>
-#include <linux/sec_batt.h>
+#include "crownlte_shub_s2.h"
 
 #define DEBUG
 
@@ -28,27 +24,14 @@ static void ssp_late_resume(struct early_suspend *handler);
 #define NORMAL_SENSOR_STATE_K	0x3FEFF
 
 #if defined(CONFIG_MUIC_NOTIFIER)
-#include <linux/muic/muic.h>
-#include <linux/muic/muic_notifier.h>
 #endif
 
 #if defined(CONFIG_SSP_MOTOR_CALLBACK)
 #include <linux/ssp_motorcallback.h>
 #endif
 
-unsigned int bootmode;
-EXPORT_SYMBOL(bootmode);
-
-struct mutex shutdown_lock;
+DEFINE_MUTEX(shutdown_lock);
 bool ssp_debug_time_flag;
-
-static int __init bootmode_setup(char *str)
-{
-	get_option(&str, &bootmode);
-	pr_info("[SSP] %s  = %d\n", __func__,  bootmode);
-	return 1;
-}
-__setup("bootmode=", bootmode_setup);
 
 void ssp_enable(struct ssp_data *data, bool enable)
 {
@@ -59,10 +42,11 @@ void ssp_enable(struct ssp_data *data, bool enable)
 		__func__, enable, !data->bSspShutdown);
 
 #ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING
-	if (enable) {
-		enable_irq(data->irq_shub_int);
-	} else {
-		disable_irq(data->irq_shub_int);
+	if (data->irq_shub_int >= 0) {
+		if (enable)
+			enable_irq(data->irq_shub_int);
+		else
+			disable_irq(data->irq_shub_int);
 	}
 #endif
 
@@ -74,13 +58,7 @@ void ssp_enable(struct ssp_data *data, bool enable)
 
 u64 get_current_timestamp(void)
 {
-	u64 timestamp;
-	struct timespec ts;
-
-	ts = ktime_to_timespec(ktime_get_boottime());
-	timestamp = ts.tv_sec * 1000000000ULL + ts.tv_nsec;
-
-	return timestamp;
+	return ktime_get_boottime_ns();
 }
 
 /*************************************************************************/
@@ -343,63 +321,28 @@ static int ssp_parse_dt(struct device *dev, struct ssp_data *data)
 	u32 len, temp;
 	int i;
 
+	data->irq_shub_int = -1;
 	if (!np) {
 		pr_err("[SSP] NO dt node!!\n");
 		return errorno;
 	}
 
-	if (of_property_read_string(np, "ssp-vdd-mcu-1p8", &data->vdd_mcu_1p8_name)) {
-		data->regulator_vdd_mcu_1p8 = NULL;
-	} else {
-		data->regulator_vdd_mcu_1p8 = regulator_get(NULL, data->vdd_mcu_1p8_name);
-		if (IS_ERR(data->regulator_vdd_mcu_1p8)) {
-			pr_err("[SSP]: failed to get reulator %s ret: %ld\n",
-					data->vdd_mcu_1p8_name, PTR_ERR(data->regulator_vdd_mcu_1p8));
-		}
-	}
+	/*
+	 * crownlte S2: vdd_mcu_1p8 (S2MPS18 LDO37) has no regulator on 6.12;
+	 * mcu_power switches it through the ACPM exact-rail policy
+	 * (crownlte_shub_s2.c). The name only selects the 4.9 "wait for MCU
+	 * init done" path in bbd_mcu_ready_work_func(). No SHUB_EN on crown.
+	 */
+	data->vdd_mcu_1p8_name = "vdd_mcu_1p8";
 
-	data->shub_en = of_get_named_gpio(np, "ssp-pwr-en", 0);
-	pr_err("[SSPBBD] ssp-pwr-en=%d\n", data->shub_en);
-	if (data->shub_en < 0) {
-		pr_err("[SSPBBD]: GPIO value not correct\n");
-	} else {
-		/* Config GPIO */
-		errorno = gpio_request(data->shub_en, "SHUB EN");
-		if (errorno)
-			pr_err("[SSPBBD]: failed to request SHUB EN, ret:%d", errorno);
-
-		errorno = gpio_direction_output(data->shub_en, 0);
-		if (errorno)
-			pr_err("[SSPBBD]: failed set SHUB EN as output mode, ret:%d", errorno);
+	/* 4.9: AP_SLEEP (gpa0-5, DT name ssp-batch-wake-irq) output, init 1 */
+	data->ap_sleep = devm_gpiod_get_optional(dev, "ssp-batch-wake-irq",
+						 GPIOD_OUT_HIGH);
+	if (IS_ERR(data->ap_sleep)) {
+		pr_info("[SSPBBD] AP SLEEP gpio: %ld\n", PTR_ERR(data->ap_sleep));
+		data->ap_sleep = NULL;
 	}
-
-	data->pin_ap_sleep = of_get_named_gpio(np, "ssp-batch-wake-irq", 0);
-	pr_info("[SSPBBD] of_get_named_gpio ssp-batch-wake-irq=%d to AP SLEEP\n", data->pin_ap_sleep);
-	if (data->pin_ap_sleep < 0) {
-		pr_info("[SSPBBD] Failed to of_get_named_gpio 'ssp-batch-wake-irq'\n");
-	} else {
-		errorno = gpio_request(data->pin_ap_sleep, "AP SLEEP");
-		if (errorno) {
-			pr_info("[SSPBBD] failed to request AP SLEEP, ret:%d", errorno);
-		}
-		errorno = gpio_direction_output(data->pin_ap_sleep, 1);
-		if (errorno)
-			pr_err("[SSPBBD]: failed set AP SLEEP as output mode, ret:%d", errorno);
-	}
-
-	data->pin_shub_int = of_get_named_gpio(np, "ssp-shub-int", 0);
-	pr_info("[SSPBBD] of_get_named_gpio ssp-shub-int=%d to SHUB INT\n", data->pin_shub_int);
-	if (data->pin_shub_int < 0) {
-		pr_info("[SSPBBD] Failed to of_get_named_gpio 'ssp-shub-int'\n");
-	} else {
-		errorno = gpio_request(data->pin_shub_int, "SHUB INT");
-		if (errorno) {
-			pr_info("[SSPBBD] failed to request SHUB INT, ret:%d", errorno);
-		}
-		errorno = gpio_direction_input(data->pin_shub_int);
-		if (errorno)
-			pr_err("[SSPBBD]: failed set SHUB INT as output mode, ret:%d", errorno);
-	}
+	pr_info("[SSPBBD] AP SLEEP %s\n", data->ap_sleep ? "driven 1" : "absent");
 
 	if (of_property_read_u32(np, "ssp-acc-position", &data->accel_position))
 		data->accel_position = 0;
@@ -654,10 +597,15 @@ void ssp_reset_work_func(struct work_struct *work)
 	}
 }
 
-static int ssp_probe(struct spi_device *spi)
+/*
+ * crownlte S2: 4.9 bbd_init() called this through pssp_driver->probe() with
+ * the BCM4773 spi_device and then moved the drvdata to a fake "dummy"
+ * spi_device. On 6.12 bbd_init() calls ssp_bbd_probe() directly; the
+ * spi_device drvdata stays the BBD transport's, the SSP data is returned.
+ */
+static int ssp_probe(struct spi_device *spi, struct ssp_data **out)
 {
 	struct ssp_data *data;
-	struct ssp_platform_data *pdata;
 	int iRet = 0;
 
 	pr_info("[SSP] %s, is called\n", __func__);
@@ -671,39 +619,14 @@ static int ssp_probe(struct spi_device *spi)
 		goto exit;
 	}
 
-	if (spi->dev.of_node) {
-		iRet = ssp_parse_dt(&spi->dev, data);
-		if (iRet) {
-			pr_err("[SSP]: %s - Failed to parse DT\n", __func__);
-			goto err_setup;
-		}
-		/* data->ssp_changes = SSP_MCU_L5; *//* K330, MPU L5*/
-	} else {
-		pdata = spi->dev.platform_data;
-		if (pdata == NULL) {
-			pr_err("[SSP] %s, platform_data is null\n", __func__);
-			iRet = -ENOMEM;
-			goto err_setup;
-		}
-
-		/* AP system_rev */
-		if (pdata->check_ap_rev)
-			data->ap_rev = pdata->check_ap_rev();
-		else
-			data->ap_rev = 0;
-
-		/* Get sensor positions */
-		if (pdata->get_positions) {
-			pdata->get_positions(&data->accel_position,
-				&data->mag_position);
-		} else {
-			data->accel_position = 0;
-			data->mag_position = 0;
-		}
-		if (pdata->mag_matrix) {
-			data->mag_matrix_size = pdata->mag_matrix_size;
-			data->mag_matrix = pdata->mag_matrix;
-		}
+	if (!spi->dev.of_node) {
+		iRet = -ENODEV;
+		goto err_setup;
+	}
+	iRet = ssp_parse_dt(&spi->dev, data);
+	if (iRet) {
+		pr_err("[SSP]: %s - Failed to parse DT\n", __func__);
+		goto err_setup;
 	}
 
 	spi->mode = SPI_MODE_3;
@@ -715,7 +638,6 @@ static int ssp_probe(struct spi_device *spi)
 
 	data->bProbeIsDone = false;
 	data->spi = spi;
-	spi_set_drvdata(spi, data);
 
 #ifdef CONFIG_SENSORS_SSP_SHTC1
 	mutex_init(&data->cp_temp_adc_lock);
@@ -726,12 +648,6 @@ static int ssp_probe(struct spi_device *spi)
 	mutex_init(&data->pending_mutex);
 	mutex_init(&data->enable_mutex);
 	mutex_init(&data->ssp_enable_mutex);
-
-	if (spi->dev.of_node == NULL) {
-		pr_err("[SSP] %s, function callback is null\n", __func__);
-		iRet = -EIO;
-		goto err_reset_null;
-	}
 
 	pr_info("\n#####################################################\n");
 
@@ -790,18 +706,14 @@ static int ssp_probe(struct spi_device *spi)
 		goto err_create_batch_workqueue;
 	}
 
-	data->irq_shub_int = gpio_to_irq(data->pin_shub_int);
-	iRet = request_irq(data->irq_shub_int, ssp_shub_int_handler,
-			IRQF_TRIGGER_FALLING, "ssp-shub-int", data);
-
-	if (iRet < 0) {
-		pr_info("[SSP_IRQ]: request_irq(%d) failed for gpio %d (%d)\n",
-				data->irq_shub_int,
-				data->pin_shub_int,
-				iRet);
-		iRet = -ENODEV;
-	}
-	disable_irq(data->irq_shub_int);
+	/*
+	 * crownlte S2: no SHUB_INT (gpa4-0) IRQ. The gpa4 muxed alive EINT is
+	 * not described on 6.12, and S2 does not need it: HIFI batching
+	 * timestamps fall back to the AP time (4.9 also continued when the
+	 * request failed). Wiring it is stage S3.
+	 */
+	data->irq_shub_int = -1;
+	pr_info("[SSP_IRQ]: SHUB_INT irq not used in S2 (no HIFI timestamp IRQ)\n");
 	data->ts_stacked_cnt = 0;
 #endif
 	bbd_register(data, &ssp_bbd_callbacks);
@@ -830,7 +742,6 @@ static int ssp_probe(struct spi_device *spi)
 	enable_debug_timer(data);
 	data->bProbeIsDone = true;
 	iRet = 0;
-	mutex_init(&shutdown_lock);
 
 #ifdef CONFIG_SSP_MOTOR_CALLBACK
 	pr_info("[SSP]: %s motor callback set!", __func__);
@@ -853,6 +764,7 @@ static int ssp_probe(struct spi_device *spi)
 	INIT_DELAYED_WORK(&data->work_ssp_tiemstamp_sync, ssp_timestamp_sync_work_func);
 	INIT_DELAYED_WORK(&data->work_ssp_reset, ssp_reset_work_func);
 
+	*out = data;
 	goto exit;
 
 #ifdef CONFIG_SSP_MOTOR_CALLBACK
@@ -875,7 +787,6 @@ err_input_register_device:
 	wake_lock_destroy(&data->ssp_batch_wake_lock);
 	wake_lock_destroy(&data->ssp_comm_wake_lock);
 	wake_lock_destroy(&data->ssp_wake_lock);
-err_reset_null:
 	mutex_destroy(&data->comm_mutex);
 	mutex_destroy(&data->pending_mutex);
 	mutex_destroy(&data->enable_mutex);
@@ -893,160 +804,49 @@ exit:
 	return iRet;
 }
 
-static void ssp_shutdown(struct spi_device *spi)
+void *ssp_bbd_probe(struct spi_device *spi)
 {
-	struct ssp_data *data = spi_get_drvdata(spi);
+	struct ssp_data *data = NULL;
+	int ret;
 
-	pr_err("[SSP] lpm %d recovery\n", lpcharge);
-	func_dbg();
-	if (data->bProbeIsDone == false)
-		goto exit;
+	/* crownlte S2 glue first: lhd needs mcu_power, the HAL needs the cal */
+	ret = crownlte_shub_s2_power_init(&spi->dev);
+	if (ret)
+		pr_err("[SSP] %s: power glue %d: mcu_power refuses writes\n",
+		       __func__, ret);
+	crownlte_shub_s2_cal_init(&spi->dev);
 
-	disable_debug_timer(data);
-
-	/*
-	 *hoi
-	 *if (SUCCESS != ssp_send_cmd(data, MSG2SSP_AP_STATUS_SHUTDOWN, 0))
-	 *        pr_err("[SSP]: %s MSG2SSP_AP_STATUS_SHUTDOWN failed\n",
-	 *                __func__);
-	 */
-/*
- *#if defined (CONFIG_SENSORS_SSP_VLTE)
- *        // hall_ic unregister
- *        hall_ic_unregister_notify(&data->hall_ic_nb);
- *#endif
- */
-	mutex_lock(&data->ssp_enable_mutex);
-	ssp_enable(data, false);
-	clean_pending_list(data);
-	mutex_unlock(&data->ssp_enable_mutex);
-
-#ifdef CONFIG_HAS_EARLYSUSPEND
-	unregister_early_suspend(&data->early_suspend);
-#endif
-
-	bbd_register(NULL, NULL);
-
-	mutex_lock(&shutdown_lock);
-
-	cancel_work_sync(&data->work_bbd_on_packet); /* should be cancel before removing iio dev */
-	destroy_workqueue(data->bbd_on_packet_wq);
-	cancel_work_sync(&data->work_bbd_mcu_ready);
-	destroy_workqueue(data->bbd_mcu_ready_wq);
-#ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING
-	destroy_workqueue(data->batch_wq); /* HIFI */
-	mutex_destroy(&data->batch_events_lock);
-#endif
-	data->bbd_on_packet_wq = NULL;
-	data->bbd_mcu_ready_wq = NULL;
-
-#ifdef CONFIG_SSP_MOTOR_CALLBACK
-	cancel_work_sync(&data->work_ssp_motor);
-	destroy_workqueue(data->ssp_motor_wq);
-
-	data->ssp_motor_wq = NULL;
-#endif
-
-	mutex_unlock(&shutdown_lock);
-
-	remove_event_symlink(data);
-	remove_sysfs(data);
-	remove_input_dev(data);
-
-#ifdef CONFIG_SENSORS_SSP_SENSORHUB
-	ssp_sensorhub_remove(data);
-#endif
-
-	del_timer_sync(&data->debug_timer);
-	cancel_work_sync(&data->work_debug);
-	destroy_workqueue(data->debug_wq);
-	wake_lock_destroy(&data->ssp_comm_wake_lock);
-	wake_lock_destroy(&data->ssp_wake_lock);
-	wake_lock_destroy(&data->ssp_batch_wake_lock);
-#ifdef CONFIG_SENSORS_SSP_SHTC1
-	mutex_destroy(&data->bulk_temp_read_lock);
-	mutex_destroy(&data->cp_temp_adc_lock);
-#endif
-	mutex_destroy(&data->comm_mutex);
-	mutex_destroy(&data->pending_mutex);
-	mutex_destroy(&data->enable_mutex);
-	mutex_destroy(&data->ssp_enable_mutex);
-	pr_info("[SSP] %s done\n", __func__);
-exit:
-	kfree(data);
+	ret = ssp_probe(spi, &data);
+	if (ret || !data) {
+		pr_err("[SSP] %s: probe failed %d\n", __func__, ret);
+		return NULL;
+	}
+	crownlte_shub_s2_schedule_report(data);
+	return data;
 }
 
-#ifdef CONFIG_HAS_EARLYSUSPEND
-static void ssp_early_suspend(struct early_suspend *handler)
+/* the BBD PM notifier calls these (4.9: through the dummy spi_device) */
+void ssp_bbd_suspend(void *ssp_data)
 {
-	struct ssp_data *data;
-
-	data = container_of(handler, struct ssp_data, early_suspend);
-
-	func_dbg();
-	disable_debug_timer(data);
-
-#ifdef CONFIG_SENSORS_SSP_SENSORHUB
-	/* give notice to user that AP goes to sleep */
-	ssp_sensorhub_report_notice(data, MSG2SSP_AP_STATUS_SLEEP);
-	ssp_sleep_mode(data);
-	data->uLastAPState = MSG2SSP_AP_STATUS_SLEEP;
-#else
-	if (atomic64_read(&data->aSensorEnable) > 0)
-		ssp_sleep_mode(data);
-#endif
-}
-
-static void ssp_late_resume(struct early_suspend *handler)
-{
-	struct ssp_data *data;
-
-	data = container_of(handler, struct ssp_data, early_suspend);
-
-	func_dbg();
-	enable_debug_timer(data);
-
-#ifdef CONFIG_SENSORS_SSP_SENSORHUB
-	/* give notice to user that AP goes to sleep */
-	ssp_sensorhub_report_notice(data, MSG2SSP_AP_STATUS_WAKEUP);
-	ssp_resume_mode(data);
-	data->uLastAPState = MSG2SSP_AP_STATUS_WAKEUP;
-#else
-	if (atomic64_read(&data->aSensorEnable) > 0)
-		ssp_resume_mode(data);
-#endif
-}
-
-#else /* no early suspend */
-
-static int ssp_suspend(struct device *dev)
-{
-	struct spi_device *spi = to_spi_device(dev);
-	struct ssp_data *data = spi_get_drvdata(spi);
+	struct ssp_data *data = ssp_data;
 
 	func_dbg();
 
-	gpio_set_value(data->pin_ap_sleep, 0);
-	pr_err("[SSP]: status of suspend notifier: %d", gpio_get_value(data->pin_ap_sleep));
-	gpio_set_value(data->pin_ap_sleep, 1);
-/*
-	if (ssp_send_cmd(data, MSG2SSP_AP_STATUS_SUSPEND, 0) != SUCCESS)
-		pr_err("[SSP]: %s MSG2SSP_AP_STATUS_SUSPEND failed\n",
-			__func__);
-*/
+	if (data->ap_sleep) {
+		gpiod_set_value(data->ap_sleep, 0);
+		pr_err("[SSP]: status of suspend notifier: %d", gpiod_get_value(data->ap_sleep));
+		gpiod_set_value(data->ap_sleep, 1);
+	}
 	data->uLastResumeState = MSG2SSP_AP_STATUS_SUSPEND;
 	disable_debug_timer(data);
 
 	data->bTimeSyncing = false;
-        data->IsAPsuspend = true;
-
-	return 0;
+	data->IsAPsuspend = true;
 }
 
-static int ssp_resume(struct device *dev)
+void ssp_bbd_resume(void *ssp_data)
 {
-	struct spi_device *spi = to_spi_device(dev);
-	struct ssp_data *data = spi_get_drvdata(spi);
+	struct ssp_data *data = ssp_data;
 
 	func_dbg();
 	enable_debug_timer(data);
@@ -1054,46 +854,14 @@ static int ssp_resume(struct device *dev)
 	data->resumeTimestamp = get_current_timestamp();
 	data->bIsResumed = true;
 #endif
-	gpio_set_value(data->pin_ap_sleep, 1);
-	pr_err("[SSP]: status of resume notifier: %d", gpio_get_value(data->pin_ap_sleep));
+	if (data->ap_sleep) {
+		gpiod_set_value(data->ap_sleep, 1);
+		pr_err("[SSP]: status of resume notifier: %d", gpiod_get_value(data->ap_sleep));
+	}
 
 	if (ssp_send_cmd(data, MSG2SSP_AP_STATUS_RESUME, 0) != SUCCESS)
 		pr_err("[SSP]: %s MSG2SSP_AP_STATUS_RESUME failed\n",
 			__func__);
 	data->uLastResumeState = MSG2SSP_AP_STATUS_RESUME;
-        data->IsAPsuspend = false;
-
-	return 0;
+	data->IsAPsuspend = false;
 }
-
-static const struct dev_pm_ops ssp_pm_ops = {
-	.suspend = ssp_suspend,
-	.resume = ssp_resume
-};
-#endif /* CONFIG_HAS_EARLYSUSPEND */
-
-static const struct spi_device_id ssp_id[] = {
-	{"ssp-spi", 0},
-	{}
-};
-
-MODULE_DEVICE_TABLE(spi, ssp_id);
-
-static struct spi_driver ssp_driver = {
-	.probe = ssp_probe,
-	.shutdown = ssp_shutdown,
-	.id_table = ssp_id,
-	.driver = {
-#ifndef CONFIG_HAS_EARLYSUSPEND
-		   .pm = &ssp_pm_ops,
-#endif
-		   .owner = THIS_MODULE,
-		   .name = "ssp-spi",
-	},
-};
-
-struct spi_driver *pssp_driver = &ssp_driver;
-module_spi_driver(ssp_driver);
-MODULE_DESCRIPTION("ssp spi driver");
-MODULE_AUTHOR("Samsung Electronics");
-MODULE_LICENSE("GPL");

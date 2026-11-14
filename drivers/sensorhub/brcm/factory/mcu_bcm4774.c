@@ -53,7 +53,7 @@ ssize_t mcu_factorytest_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t size)
 {
 	struct ssp_data *data = dev_get_drvdata(dev);
-	int iRet = 0;
+	int iRet __maybe_unused = 0;
 	struct ssp_msg *msg;
 
 	if (sysfs_streq(buf, "1")) {
@@ -116,7 +116,7 @@ ssize_t mcu_sleep_factorytest_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t size)
 {
 	struct ssp_data *data = dev_get_drvdata(dev);
-	int iRet = 0;
+	int iRet __maybe_unused = 0;
 	struct ssp_msg *msg;
 
 	if (sysfs_streq(buf, "1")) {

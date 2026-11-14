@@ -20,25 +20,20 @@
 #include <linux/console.h>
 #include <linux/delay.h>
 #include <linux/spi/spi.h>
-#include <linux/spi/spidev.h>
 #include <linux/kthread.h>
 #include <linux/circ_buf.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/poll.h>
 #include <linux/uaccess.h>
-#include <linux/wakelock.h>
 #include <linux/suspend.h>
 #include <linux/kernel.h>
-#include <linux/ssp_platformdata.h>
-#include <linux/gpio.h>
-//#include <plat/gpio-cfg.h>
-#include <linux/of_gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/miscdevice.h>
-#include <linux/time.h>
+#include <linux/ktime.h>
+#include <linux/unaligned.h>
 #include <asm/io.h>
 #include <asm/irq.h>
-#include <linux/kernel_stat.h>
 
 #include "bbd.h"
 #include "bcm_gps_spi.h"
@@ -50,6 +45,8 @@ extern void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
 #endif
 
 void bcm4773_debug_info(void);
+int crownlte_shub_s2_bus_check(struct device *dev);
+int crownlte_shub_s2_deps_ready(struct device *dev);
 bool ssi_dbg = false;
 bool ssi_dbg_pzc = false;
 bool ssi_dbg_rng = false;
@@ -192,8 +189,7 @@ static unsigned long bcm_ssi_chk_pzc(struct bcm_spi_priv *priv, unsigned char st
 		if (likely(ssi_dbg_pzc) || (regval & HSI_ERROR_STATUS_STRM_FIFO_OVFL) )
 			p += snprintf(p,sizeof(acB) - (p - acB), ", (rx_strm_fifo_ovfl)");
 
-		regval = HSI_ERROR_STATUS_ALL_ERRORS;
-		RegWrite( priv, "HSI_ERROR_STATUS(W) ", HSI_ERROR_STATUS, &regval, 1 );
+		bcm_hsi_error_status_clear(priv);
 	}
 #endif // CONFIG_REG_IO
 
@@ -473,18 +469,15 @@ static const struct file_operations bcm_spi_fops = {
 static unsigned long init_time;
 unsigned long bcm_clock_get_ms(void)
 {
-	struct timeval t;
-	unsigned long now;
+	unsigned long now = (unsigned long)ktime_to_ms(ktime_get_real());
 
-	do_gettimeofday(&t);
-	now = t.tv_usec / 1000 + t.tv_sec * 1000;
 	if (init_time == 0)
 		init_time = now;
 
 	return now - init_time;
 }
 
-void wait1secDelay(unsigned int count)
+static void wait1secDelay(unsigned int count)
 {
 	if (count <= 100)
 		mdelay(1);
@@ -500,12 +493,11 @@ static bool bcm477x_hello(struct bcm_spi_priv *priv)
 	unsigned long start_time, delta;
 	start_time = bcm_clock_get_ms();
 
-	gpio_set_value(priv->mcu_req, 1);
-	while (!gpio_get_value(priv->mcu_resp)) {
+	gpiod_set_value(priv->mcu_req, 1);
+	while (!gpiod_get_value(priv->mcu_resp)) {
 		if (count++ > MAX_RESP_CHECK_COUNT) {
-			gpio_set_value(priv->mcu_req, 0);
-			pr_info("[SSPBBD] MCU_REQ_RESP timeout. MCU_RESP(gpio%d) not responding to MCU_REQ(gpio%d)\n",
-					priv->mcu_resp, priv->mcu_req);
+			gpiod_set_value(priv->mcu_req, 0);
+			pr_info("[SSPBBD] MCU_REQ_RESP timeout. MCU_RESP not responding to MCU_REQ\n");
 			// #ifdef CONFIG_REG_IO
 			//            bcm477x_data_dump(priv);
 			// #endif
@@ -515,13 +507,13 @@ static bool bcm477x_hello(struct bcm_spi_priv *priv)
 		wait1secDelay(count);
 
 		/*if awake, done */
-		if (gpio_get_value(priv->mcu_resp))
+		if (gpiod_get_value(priv->mcu_resp))
 			break;
 
 		if (count % 20 == 0) {
-			gpio_set_value(priv->mcu_req, 0);
+			gpiod_set_value(priv->mcu_req, 0);
 			mdelay(1);
-			gpio_set_value(priv->mcu_req, 1);
+			gpiod_set_value(priv->mcu_req, 1);
 			mdelay(1);
 		}
 	}
@@ -540,7 +532,7 @@ static bool bcm477x_hello(struct bcm_spi_priv *priv)
  */
 static void bcm477x_bye(struct bcm_spi_priv *priv)
 {
-	gpio_set_value(priv->mcu_req, 0);
+	gpiod_set_value(priv->mcu_req, 0);
 }
 
 static void pk_log(char *dir, unsigned char *data, int len)
@@ -622,11 +614,71 @@ static void bcm_ssi_clr_len(unsigned char ctrl_byte, unsigned char *data)
 }
 
 
+/*
+ * crownlte S2 hard guards G4/G5 (Documentation/crownlte/sensors-s2.md).
+ * Every SSI frame goes through bcm_spi_sync(). A stream-mode frame (bit 7
+ * of the control byte clear) is what lhd's /dev/ttyBCM bytes and the RX
+ * polls become; the kernel builds its control byte, so userspace never
+ * reaches debug mode. A debug-mode frame must be one of the shapes 4.9
+ * sends, with the addresses 4.9 reads:
+ *  - bcm_reg32Iread() of the HSI_CTRL / RNGDMA_RX / RNGDMA_TX / ADL_ABR
+ *    blocks (8-byte command "AHB read of <addr>", 12-byte read frame);
+ *  - RegRead() of HSI_ERROR_STATUS (3-byte command, 4-byte read frame);
+ *  - bcm_hsi_error_status_clear(): the HSI_ERROR_STATUS write-1-to-clear.
+ * Anything else is refused with a one-time WARN and never sent.
+ */
+static bool bcm_ssi_dbg_addr_ok(u32 addr)
+{
+	static const u32 bases[] = {
+		HSI_CTRL, HSI_RNGDMA_RX_BASE_ADDR,
+		HSI_RNGDMA_TX_BASE_ADDR, HSI_ADL_ABR_CONTROL,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(bases); i++)
+		if (addr >= bases[i] && addr < bases[i] + 16 && !(addr & 3))
+			return true;
+	return false;
+}
+
+static bool bcm_ssi_frame_ok(const u8 *tx, int len)
+{
+	if (len < 1 || len > MAX_SPI_FRAME_LEN)
+		return false;
+	if (!(tx[0] & SSI_MODE_DEBUG))
+		return true;	/* stream mode, control byte set by this driver */
+
+	switch (len) {
+	case 8:		/* bcm_reg32Iread() command: AHB read of addr */
+		return tx[0] == 0x80 && tx[1] == 0x24 && tx[2] == 5 &&
+		       bcm_ssi_dbg_addr_ok(get_unaligned_le32(&tx[3])) &&
+		       tx[7] == 0x02;
+	case 12:	/* bcm_reg32Iread() read frame */
+		return tx[0] == 0xa0 && !memchr_inv(&tx[1], 0, 11);
+	case 3:		/* RegRead(HSI_ERROR_STATUS) command */
+		return tx[0] == 0x80 && tx[1] == (0x80 | HSI_ERROR_STATUS) &&
+		       tx[2] == 1;
+	case 4:		/* RegRead() read frame, or the W1C */
+		if (tx[0] == 0xa0)
+			return !memchr_inv(&tx[1], 0, 3);
+		return tx[0] == 0x80 && tx[1] == HSI_ERROR_STATUS && tx[2] == 1 &&
+		       tx[3] == HSI_ERROR_STATUS_ALL_ERRORS;
+	}
+	return false;
+}
+
 int bcm_spi_sync(struct bcm_spi_priv *priv, void *tx_buf, void *rx_buf, int len, int bits_per_word)
 {
 	struct spi_message msg;
 	struct spi_transfer xfer;
 	int ret;
+
+	if (WARN_ON_ONCE(!bcm_ssi_frame_ok(tx_buf, len))) {
+		priv->frames_refused++;
+		pr_err("[SSPBBD]: SSI frame refused by the S2 allowlist (len %d, %*ph)\n",
+		       len, min(len, 16), tx_buf);
+		return -EPERM;
+	}
 
 	/* Init */
 	spi_message_init(&msg);
@@ -792,13 +844,6 @@ int bcm_ssi_rx(struct bcm_spi_priv *priv, size_t *length)
 
 	// pr_info("[SSPBBD]: %s ++\n", __func__);
 
-#ifdef CONFIG_REG_IO
-	if (likely(ssi_dbg_rng) &&  (priv->packet_received > CONFIG_PACKET_RECEIVED) ) {
-		unsigned regval[8];
-		bcm_reg32Iread( priv,"RNGDMA_TX" ,HSI_RNGDMA_TX_SW_ADDR_OFFSET, regval,3 );
-	}
-#endif
-
 	// TODO:: Check 1B or 2B mode
 	// memset(tx, 0, MAX_SPI_FRAME_LEN);
 
@@ -905,7 +950,7 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 		size_t avail = 0;
 
 		/* Read first */
-		ret = gpio_get_value(priv->host_req);
+		ret = gpiod_get_value(priv->host_req);
 
 		//pr_info("[SSPBBD] %s - host_req %d\n", __func__,ret);
 		if ( ret ) {
@@ -922,7 +967,7 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 			if (ret == 0) {
 #ifdef DEBUG_1HZ_STAT
 			bbd_update_stat(STAT_RX_SSI, avail);
-			if (ts_rx_start && !gpio_get_value(priv->host_req)) {
+			if (ts_rx_start && !gpiod_get_value(priv->host_req)) {
 				ts = ktime_to_timespec(ktime_get_boottime());
 				ts_rx_end = ts.tv_sec * 1000000000ULL
 					+ ts.tv_nsec;
@@ -987,7 +1032,7 @@ static void bcm_rxtx_work_func(struct work_struct *work)
 #endif
 		}
 
-	} while (gpio_get_value(priv->host_req) || CIRC_CNT(wr_circ->head, wr_circ->tail, BCM_SPI_WRITE_BUF_SIZE));
+	} while (gpiod_get_value(priv->host_req) || CIRC_CNT(wr_circ->head, wr_circ->tail, BCM_SPI_WRITE_BUF_SIZE));
 
 	bcm477x_bye(priv);
 
@@ -1033,7 +1078,7 @@ static irqreturn_t bcm_irq_handler(int irq, void *pdata)
 {
 	struct bcm_spi_priv *priv = (struct bcm_spi_priv *) pdata;
 
-	if (!gpio_get_value(priv->host_req))
+	if (!gpiod_get_value(priv->host_req))
 		return IRQ_HANDLED;
 #ifdef DEBUG_1HZ_STAT
 	{
@@ -1149,65 +1194,52 @@ static void bcm_spi_shutdown(struct spi_device *spi)
 
 static int bcm_spi_probe(struct spi_device *spi)
 {
-	int host_req, mcu_req, mcu_resp;
+	struct gpio_desc *host_req, *mcu_req, *mcu_resp;
 	struct bcm_spi_priv *priv;
 	int ret;
 
-	/* Check GPIO# */
-#ifndef CONFIG_OF
-	pr_err("[SSPBBD]: Check platform_data for bcm device\n");
-#endif
 	if (!spi->dev.of_node) {
 		pr_err("[SSPBBD]: Failed to find of_node\n");
-		goto err_exit;
+		return -ENODEV;
 	}
 
-	host_req = of_get_named_gpio(spi->dev.of_node, "ssp-host-req", 0);
-	mcu_req  = of_get_named_gpio(spi->dev.of_node, "ssp-mcu-req", 0);
-	mcu_resp = of_get_named_gpio(spi->dev.of_node, "ssp-mcu-resp", 0);
-	pr_info("[SSPBBD] ssp-host-req=%d, ssp-mcu_req=%d, ssp-mcu-resp=%d\n", host_req, mcu_req, mcu_resp);
-	if (host_req < 0 || mcu_req < 0 || mcu_resp < 0) {
-		pr_err("[SSPBBD]: GPIO value not correct\n");
-		goto err_exit;
+	/*
+	 * crownlte: the hub glue needs GPS_PWR_EN (gps driver) and the sealed
+	 * ACPM write policy (s2mps18-acpm); wait for both before touching the bus.
+	 */
+	ret = crownlte_shub_s2_deps_ready(&spi->dev);
+	if (ret)
+		return ret;
+
+	/* crownlte: SW_CONF = SPI and the USI out of reset, else no bus access */
+	ret = crownlte_shub_s2_bus_check(&spi->dev);
+	if (ret)
+		return ret;
+
+	/* 4.9: MCU_REQ output 0, MCU_RESP input, HOST_REQ (gpa1-7) level IRQ */
+	/* as is: the pin keeps its EINT function, request_irq() relies on it */
+	host_req = devm_gpiod_get(&spi->dev, "ssp-host-req", GPIOD_ASIS);
+	mcu_req = devm_gpiod_get(&spi->dev, "ssp-mcu-req", GPIOD_OUT_LOW);
+	mcu_resp = devm_gpiod_get(&spi->dev, "ssp-mcu-resp", GPIOD_IN);
+	if (IS_ERR(host_req) || IS_ERR(mcu_req) || IS_ERR(mcu_resp)) {
+		ret = IS_ERR(host_req) ? PTR_ERR(host_req) :
+		      IS_ERR(mcu_req) ? PTR_ERR(mcu_req) : PTR_ERR(mcu_resp);
+		return dev_err_probe(&spi->dev, ret, "[SSPBBD]: hub GPIOs\n");
 	}
 
 	/* Check IRQ# */
-	spi->irq = gpio_to_irq(host_req);
+	spi->irq = gpiod_to_irq(host_req);
 	if (spi->irq < 0) {
-		pr_err("[SSPBBD]: irq=%d for host_req=%d not correct\n", spi->irq, host_req);
-		goto err_exit;
-	}
-
-	/* Config GPIO */
-	ret = gpio_request(mcu_req, "MCU REQ");
-	if (ret) {
-		pr_err("[SSPBBD]: failed to request MCU REQ, ret:%d", ret);
-		goto err_exit;
-	}
-	ret = gpio_direction_output(mcu_req, 0);
-	if (ret) {
-		pr_err("[SSPBBD]: failed set MCU REQ as input mode, ret:%d", ret);
-		goto err_exit;
-	}
-	ret = gpio_request(mcu_resp, "MCU RESP");
-	if (ret) {
-		pr_err("[SSPBBD]: failed to request MCU RESP, ret:%d", ret);
-		goto err_exit;
-	}
-	ret = gpio_direction_input(mcu_resp);
-	if (ret) {
-		pr_err("[SSPBBD]: failed set MCU RESP as input mode, ret:%d", ret);
-		goto err_exit;
+		pr_err("[SSPBBD]: irq=%d for host_req not correct\n", spi->irq);
+		return spi->irq;
 	}
 
 	/* Alloc everything */
-	priv = (struct bcm_spi_priv*) kmalloc(sizeof(*priv), GFP_KERNEL);
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
 	if (!priv) {
 		pr_err("[SSPBBD]: Failed to allocate memory for the BCM SPI driver\n");
 		goto err_exit;
 	}
-
-	memset(priv, 0, sizeof(*priv));
 
 	priv->spi = spi;
 
@@ -1246,7 +1278,7 @@ static int bcm_spi_probe(struct spi_device *spi)
 
 	disable_irq(spi->irq);
 
-	pr_notice("[SSPBBD]: Probe OK. ssp-host-req=%d, irq=%d, priv=0x%pK\n", host_req, spi->irq, priv);
+	pr_notice("[SSPBBD]: Probe OK. irq=%d, priv=0x%pK\n", spi->irq, priv);
 
 	/* Register misc device */
 	priv->misc.minor = MISC_DYNAMIC_MINOR;
@@ -1292,7 +1324,10 @@ static int bcm_spi_probe(struct spi_device *spi)
 
 	g_bcm_gps = priv;
 	/* Init BBD & SSP */
-	bbd_init(&spi->dev);
+	ret = bbd_init(&spi->dev);
+	if (ret)
+		pr_err("[SSPBBD]: bbd_init failed %d: /dev/bbd_* and the SSP hub are not available\n",
+		       ret);
 
 	return 0;
 
@@ -1306,18 +1341,15 @@ free_wq:
 		destroy_workqueue(priv->serial_wq);
 	}
 free_mem:
-	if (priv->tx_buf)
-		kfree(priv->tx_buf);
-	if (priv->rx_buf)
-		kfree(priv->rx_buf);
-	if (priv)
-		kfree(priv);
+	kfree(priv->tx_buf);
+	kfree(priv->rx_buf);
+	kfree(priv);
 err_exit:
 	return -ENODEV;
 }
 
 
-static int bcm_spi_remove(struct spi_device *spi)
+static void bcm_spi_remove(struct spi_device *spi)
 {
 	struct bcm_spi_priv *priv = (struct bcm_spi_priv *)spi_get_drvdata(spi);
 	unsigned long int flags;
@@ -1344,27 +1376,24 @@ static int bcm_spi_remove(struct spi_device *spi)
 	kfree(priv);
 
 	g_bcm_gps = NULL;
-
-	return 0;
 }
 
 void bcm4773_debug_info(void)
 {
 	int pin_ttyBCM, pin_MCU_REQ, pin_MCU_RESP;
-	int irq_enabled, irq_count;
+	int irq_enabled;
 
 	if (g_bcm_gps) {
-		pin_ttyBCM = gpio_get_value(g_bcm_gps->host_req);
-		pin_MCU_REQ = gpio_get_value(g_bcm_gps->mcu_req);
-		pin_MCU_RESP = gpio_get_value(g_bcm_gps->mcu_resp);
+		pin_ttyBCM = gpiod_get_value(g_bcm_gps->host_req);
+		pin_MCU_REQ = gpiod_get_value(g_bcm_gps->mcu_req);
+		pin_MCU_RESP = gpiod_get_value(g_bcm_gps->mcu_resp);
 
 		irq_enabled = atomic_read(&g_bcm_gps->irq_enabled);
-		irq_count = kstat_irqs_cpu(g_bcm_gps->spi->irq, 0);
 
 		pr_info("[SSPBBD]: %s pin_ttyBCM:%d, pin_MCU_REQ:%d, pin_MCU_RESP:%d\n",
 				__func__, pin_ttyBCM, pin_MCU_REQ, pin_MCU_RESP);
-		pr_info("[SSPBBD]: %s irq_enabled:%d, irq_count:%d\n",
-				__func__, irq_enabled, irq_count);
+		pr_info("[SSPBBD]: %s irq_enabled:%d, frames_refused:%u\n",
+				__func__, irq_enabled, g_bcm_gps->frames_refused);
 	} else {
 		//printk("[SSPBBD]:[%s] WARN!! bcm_gps didn't yet init, or removed\n", buf);
 	}
@@ -1373,6 +1402,7 @@ void bcm4773_debug_info(void)
 
 static const struct spi_device_id bcm_spi_id[] = {
 	{"ssp-spi", 0},
+	{"BCM4773", 0},
 	{}
 };
 MODULE_DEVICE_TABLE(spi, bcm_spi_id);
@@ -1384,10 +1414,9 @@ static struct of_device_id const match_table[] = {
 };
 #endif
 
-const struct dev_pm_ops bcm_spi_pm_ops = {
+static const struct dev_pm_ops bcm_spi_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(bcm_spi_suspend, bcm_spi_resume)
 };
-EXPORT_SYMBOL_GPL(bcm_spi_pm_ops);
 
 
 static struct spi_driver bcm_spi_driver = {
@@ -1397,7 +1426,6 @@ static struct spi_driver bcm_spi_driver = {
 	.shutdown = bcm_spi_shutdown,
 	.driver = {
 		.name = "brcm gps spi",
-		.owner = THIS_MODULE,
 		.pm = &bcm_spi_pm_ops,
 		.suppress_bind_attrs = true,
 #ifdef CONFIG_OF

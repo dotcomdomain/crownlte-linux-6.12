@@ -13,6 +13,7 @@
  *
  */
 #include "../ssp.h"
+#include "../crownlte_shub_s2.h"
 
 /*************************************************************************/
 /* factory Sysfs                                                         */
@@ -46,8 +47,6 @@
 #define GM_SELFTEST_Z_SPEC_MAX	-200
 
 #define YAS_STATIC_ELLIPSOID_MATRIX	{10000, 0, 0, 0, 10000, 0, 0, 0, 10000}
-#define MAG_HW_OFFSET_FILE_PATH	"/efs/FactoryApp/hw_offset"
-#define MAG_CAL_PARAM_FILE_PATH	"/efs/FactoryApp/gyro_cal_data"
 
 
 static int check_data_spec(struct ssp_data *data, int sensortype)
@@ -322,7 +321,7 @@ static int set_pdc_matrix(struct ssp_data *data)
 	return ret;
 }
 
-int get_fuserom_data(struct ssp_data *data)
+static int get_fuserom_data(struct ssp_data *data)
 {
 	int ret = 0;
 	char buffer[3] = { 0, };
@@ -481,40 +480,17 @@ exit:
 
 int mag_open_hwoffset(struct ssp_data *data)
 {
-	int iRet = 0;
-	mm_segment_t old_fs;
-	struct file *cal_filp = NULL;
+	int iRet;
 
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(MAG_HW_OFFSET_FILE_PATH, O_RDONLY, 0);
-	if (IS_ERR(cal_filp)) {
-		pr_err("[SSP] %s: filp_open failed\n", __func__);
-		set_fs(old_fs);
-		iRet = PTR_ERR(cal_filp);
-
+	/* crownlte S2: RAM copy of /efs/FactoryApp/hw_offset (no file read) */
+	iRet = crownlte_shub_s2_cal_read(SHUB_CAL_MAG_HWOFFSET, 0,
+					 &data->magoffset, 3 * sizeof(char));
+	if (iRet != 3 * sizeof(char)) {
 		data->magoffset.x = 0;
 		data->magoffset.y = 0;
 		data->magoffset.z = 0;
-
-		return iRet;
+		return iRet < 0 ? iRet : -EIO;
 	}
-
-	iRet = cal_filp->f_op->read(cal_filp, (char *)&data->magoffset,
-		3 * sizeof(char), &cal_filp->f_pos);
-	if (iRet != 3 * sizeof(char)) {
-		pr_err("[SSP] %s: filp_open failed\n", __func__);
-		iRet = -EIO;
-	}
-
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
-
-	ssp_dbg("[SSP]: %s: %d, %d, %d\n", __func__,
-		(s8)data->magoffset.x,
-		(s8)data->magoffset.y,
-		(s8)data->magoffset.z);
 
 	if ((data->magoffset.x == 0) && (data->magoffset.y == 0)
 		&& (data->magoffset.z == 0))
@@ -525,37 +501,13 @@ int mag_open_hwoffset(struct ssp_data *data)
 
 int mag_store_hwoffset(struct ssp_data *data)
 {
-	int iRet = 0;
-	struct file *cal_filp = NULL;
-	mm_segment_t old_fs;
-
 	if (get_hw_offset(data) < 0) {
 		pr_err("[SSP]: %s - get_hw_offset failed\n", __func__);
 		return ERROR;
 	}
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(MAG_HW_OFFSET_FILE_PATH,
-		O_CREAT | O_TRUNC | O_WRONLY, 0660);
-	if (IS_ERR(cal_filp)) {
-		pr_err("[SSP]: %s - Can't open hw_offset file\n",
-			__func__);
-		set_fs(old_fs);
-		iRet = PTR_ERR(cal_filp);
-		return iRet;
-	}
-	iRet = cal_filp->f_op->write(cal_filp,
-		(char *)&data->magoffset,
-		3 * sizeof(char), &cal_filp->f_pos);
-	if (iRet != 3 * sizeof(char)) {
-		pr_err("[SSP]: %s - Can't write the hw_offset to file\n",
-			__func__);
-		iRet = -EIO;
-	}
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
-	return iRet;
+	/* crownlte S2: RAM only, /efs/FactoryApp/hw_offset is never written */
+	return crownlte_shub_s2_cal_update(SHUB_CAL_MAG_HWOFFSET, 0,
+					   &data->magoffset, 3 * sizeof(char));
 }
 
 int set_hw_offset(struct ssp_data *data)
@@ -592,7 +544,7 @@ int set_hw_offset(struct ssp_data *data)
 	return iRet;
 }
 
-int set_static_matrix(struct ssp_data *data)
+static int set_static_matrix(struct ssp_data *data)
 {
 	int iRet = SUCCESS;
 	struct ssp_msg *msg;
@@ -822,34 +774,22 @@ static ssize_t raw_data_show(struct device *dev,
 /* Get magnetic cal data from a file */
 int load_magnetic_cal_param_from_nvm(u8 *data, u8 length)
 {
-	int iRet = 0;
-	mm_segment_t old_fs;
-	struct file *cal_filp = NULL;
+	/*
+	 * crownlte S2: bytes 12.. of the read-only RAM copy of
+	 * /efs/FactoryApp/gyro_cal_data (gyro_cal: 12 bytes, then the mag
+	 * parameters), no kernel file read.
+	 */
+	int iRet = crownlte_shub_s2_cal_read(SHUB_CAL_GYRO_MAG, 3 * sizeof(int),
+					     data, length);
 
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(MAG_CAL_PARAM_FILE_PATH, O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0660);
-	if (IS_ERR(cal_filp)) {
-		pr_err("[SSP] %s: filp_open failed\n", __func__);
-		set_fs(old_fs);
-		iRet = PTR_ERR(cal_filp);
-
+	if (iRet < 0) {
+		pr_err("[SSP] %s: no imported mag cal param (%d)\n", __func__, iRet);
 		return iRet;
 	}
-
-	cal_filp->f_pos = 3 * sizeof(int); // gyro_cal : 12 bytes
-
-	iRet = vfs_read(cal_filp, (char *)data, length * sizeof(char), &cal_filp->f_pos);
-
 	if (iRet != length * sizeof(char)) {
-		pr_err("[SSP] %s: filp_open read failed, read size = %d", __func__, iRet);
+		pr_err("[SSP] %s: short mag cal param, read size = %d", __func__, iRet);
 		iRet = -EIO;
 	}
-
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
-
 	return iRet;
 }
 
@@ -859,7 +799,7 @@ int set_magnetic_cal_param_to_ssp(struct ssp_data *data)
 	int iRet = 0;
 	u8 mag_caldata_akm[MAC_CAL_PARAM_SIZE_AKM] = {0, };
 	u8 mag_caldata_yas[MAC_CAL_PARAM_SIZE_YAS] = {0, };
-	u16 size = 0;
+	u16 size __maybe_unused = 0;
 
 	struct ssp_msg *msg = kzalloc(sizeof(*msg), GFP_KERNEL);
 
@@ -878,10 +818,8 @@ int set_magnetic_cal_param_to_ssp(struct ssp_data *data)
 		msg->buffer = kzalloc(MAC_CAL_PARAM_SIZE_AKM, GFP_KERNEL);
 		msg->free_buffer = 1;
 		memcpy(msg->buffer, mag_caldata_akm, MAC_CAL_PARAM_SIZE_AKM);
-		pr_err("[SSP] %s, %d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", __func__,
-		mag_caldata_akm[0], mag_caldata_akm[1], mag_caldata_akm[2], mag_caldata_akm[3], mag_caldata_akm[4],
-		mag_caldata_akm[5], mag_caldata_akm[6], mag_caldata_akm[7], mag_caldata_akm[8], mag_caldata_akm[9],
-		mag_caldata_akm[10], mag_caldata_akm[11], mag_caldata_akm[12]);
+		/* crownlte S2: device calibration values are not logged */
+		pr_err("[SSP] %s, %d bytes\n", __func__, MAC_CAL_PARAM_SIZE_AKM);
 	} else {
 		size = MAC_CAL_PARAM_SIZE_YAS;
 		load_magnetic_cal_param_from_nvm(mag_caldata_yas, MAC_CAL_PARAM_SIZE_YAS);
@@ -907,13 +845,9 @@ int set_magnetic_cal_param_to_ssp(struct ssp_data *data)
 int save_magnetic_cal_param_to_nvm(struct ssp_data *data, char *pchRcvDataFrame, int *iDataIdx)
 {
 	int iRet = 0;
-	struct file *cal_filp = NULL;
-	mm_segment_t old_fs;
-	int i = 0;
 	int length = 0;
 	u8 mag_caldata_akm[MAC_CAL_PARAM_SIZE_AKM] = {0, }; //AKM uses 13 byte.
 	u8 mag_caldata_yas[MAC_CAL_PARAM_SIZE_YAS] = {0, }; // YAMAHA uses 7 byte.
-	u8 gyro_mag_cal[25] = {0,};
 
 	if (data->mag_type == MAG_TYPE_AKM) {
 		//AKM uses 13 byte. YAMAHA uses 7 byte.
@@ -925,51 +859,14 @@ int save_magnetic_cal_param_to_nvm(struct ssp_data *data, char *pchRcvDataFrame,
 		length = sizeof(mag_caldata_yas);
 	}
 
-	ssp_dbg("[SSP]: %s\n", __func__);
-	for (i = 0; i < length; i++) {
-		if (data->mag_type == MAG_TYPE_AKM)
-			ssp_dbg("[SSP] mag cal param[%d] %d\n", i, mag_caldata_akm[i]);
-		else
-			ssp_dbg("[SSP] mag cal param[%d] %d\n", i, mag_caldata_yas[i]);
-	}
-
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(MAG_CAL_PARAM_FILE_PATH, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0660);
-	if (IS_ERR(cal_filp)) {
-		set_fs(old_fs);
-		iRet = PTR_ERR(cal_filp);
-		pr_err("[SSP]: %s - Can't open mag cal file err(%d)\n", __func__, iRet);
-		return -EIO;
-	}
-
-	cal_filp->f_pos = 12; // gyro_cal : 12 bytes
-
-	if (data->mag_type == MAG_TYPE_AKM)
-		iRet = vfs_write(cal_filp, (char *)mag_caldata_akm, length * sizeof(char), &cal_filp->f_pos);
-	else
-		iRet = vfs_write(cal_filp, (char *)mag_caldata_yas, length * sizeof(char), &cal_filp->f_pos);
-
-	if (iRet != length * sizeof(char)) {
-		pr_err("[SSP]: %s - Can't write mag cal to file\n", __func__);
-		iRet = -EIO;
-	}
-
-	cal_filp->f_pos = 0;
-	iRet = vfs_read(cal_filp, (char *)gyro_mag_cal, 25, &cal_filp->f_pos);
-
-	pr_err("[SSP]: %s, gyro_cal= %d %d %d %d %d %d %d %d %d %d %d %d", __func__,
-			gyro_mag_cal[0], gyro_mag_cal[1], gyro_mag_cal[2], gyro_mag_cal[3],
-			gyro_mag_cal[4], gyro_mag_cal[5], gyro_mag_cal[6], gyro_mag_cal[7],
-			gyro_mag_cal[8], gyro_mag_cal[9], gyro_mag_cal[10], gyro_mag_cal[11]);
-	pr_err("[SSP]: %s, mag_cal= %d %d %d %d %d %d %d %d %d %d %d %d %d", __func__,
-			gyro_mag_cal[12], gyro_mag_cal[13], gyro_mag_cal[14], gyro_mag_cal[15],
-			gyro_mag_cal[16], gyro_mag_cal[17], gyro_mag_cal[18], gyro_mag_cal[19],
-			gyro_mag_cal[20], gyro_mag_cal[21], gyro_mag_cal[22], gyro_mag_cal[23], gyro_mag_cal[24]);
-
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
+	/*
+	 * crownlte S2: the hub-triggered save (4.9 wrote /efs from this
+	 * packet, design G7) keeps the parameters in RAM only.
+	 */
+	iRet = crownlte_shub_s2_cal_update(SHUB_CAL_GYRO_MAG, 3 * sizeof(int),
+					   data->mag_type == MAG_TYPE_AKM ?
+					   mag_caldata_akm : mag_caldata_yas,
+					   length);
 
 	*iDataIdx += length;
 

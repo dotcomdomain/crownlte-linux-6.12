@@ -13,6 +13,7 @@
  *
  */
 #include "../ssp.h"
+#include "../crownlte_shub_s2.h"
 
 #define	VENDOR		"STM"
 #if defined(CONFIG_SENSORS_SSP_LPS22H)
@@ -24,7 +25,6 @@
 #define	LPS25H_REV	6
 
 
-#define CALIBRATION_FILE_PATH		"/efs/FactoryApp/baro_delta"
 
 #define	PR_ABS_MAX	8388607		/* 24 bit 2'compl */
 #define	PR_ABS_MIN	-8388608
@@ -55,35 +55,19 @@ static ssize_t sea_level_pressure_store(struct device *dev,
 
 int pressure_open_calibration(struct ssp_data *data)
 {
-	char chBuf[10] = {0,};
+	char chBuf[11] = {0,};
 	int iErr = 0;
-	mm_segment_t old_fs;
-	struct file *cal_filp = NULL;
 
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(CALIBRATION_FILE_PATH, O_RDONLY, 0660);
-	if (IS_ERR(cal_filp)) {
-		iErr = PTR_ERR(cal_filp);
-		if (iErr != -ENOENT)
-			pr_err("[SSP]: %s - Can't open calibration file(%d)\n",
-				__func__, iErr);
-		set_fs(old_fs);
-		return iErr;
-	}
-
-	iErr = vfs_read(cal_filp, chBuf, 10 * sizeof(char), &cal_filp->f_pos);
+	/* crownlte S2: RAM copy of /efs/FactoryApp/baro_delta (no file read) */
+	iErr = crownlte_shub_s2_cal_read(SHUB_CAL_BARO, 0, chBuf, 10 * sizeof(char));
 	if (iErr < 0) {
-		pr_err("[SSP]: %s - Can't read the cal data from file (%d)\n", __func__, iErr);
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
+		if (iErr != -ENOENT)
+			pr_err("[SSP]: %s - no imported calibration (%d)\n",
+				__func__, iErr);
 		return iErr;
 	}
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
 
-	iErr = kstrtoint(chBuf, 10, &data->iPressureCal);
+	iErr = kstrtoint(strim(chBuf), 10, &data->iPressureCal);
 	if (iErr < 0) {
 		pr_err("[SSP]: %s - kstrtoint failed. %d\n", __func__, iErr);
 		return iErr;

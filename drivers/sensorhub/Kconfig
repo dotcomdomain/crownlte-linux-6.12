@@ -5,6 +5,7 @@ config SENSORS_SSP_BBD_S1
 	bool "BCM47752 sensor hub stage S1 self-test (no lhd, no RAM patch)"
 	depends on SPI_MASTER && OF && GPIOLIB && MFD_SYSCON
 	depends on EXYNOS_ACPM && CROWNLTE_GPS_BCM47531
+	depends on !SENSORS_SSP_BBD
 	help
 	  Galaxy Note9 (crownlte): binds the BCM47752 hub node on spi20 and,
 	  once, powers the hub (S2MPS18 LDO37 through the ACPM exact-rail
@@ -13,5 +14,25 @@ config SENSORS_SSP_BBD_S1
 	  handshake and powers it off again. No /dev/ttyBCM, no /dev/bbd_*,
 	  no patch, no lhd. A build-time guard refuses any firmware update
 	  symbol in drivers/sensorhub. See Documentation/crownlte/sensors-s1.md.
+
+config SENSORS_SSP_BBD
+	bool "BCM47752 sensor hub stage S2 (4.9 SSP/BBD for the vendor lhd and HAL)"
+	depends on SPI_MASTER && OF && GPIOLIB && MFD_SYSCON && INPUT
+	depends on EXYNOS_ACPM && CROWNLTE_GPS_BCM47531 && CROWNLTE_SEC_CLASS
+	depends on IIO
+	select IIO_BUFFER
+	select IIO_KFIFO_BUF
+	select IIO_SSP_LEGACY_LAYOUT
+	select CRYPTO_LIB_SHA256
+	help
+	  Galaxy Note9 (crownlte): the 4.9 Samsung SSP sensor hub driver and
+	  Broadcom BBD bridge, adapted to 6.12, so the vendor lhd can load the
+	  ESW RAM patch (compiled in, sha256-pinned, served read-only by
+	  /dev/bbd_patch) into the BCM47752 over /dev/ttyBCM and the vendor
+	  sensors HAL can use the IIO devices, /dev/ssp_sensorhub and
+	  /dev/batch_io. LDO37 is switched only through the ACPM exact-rail
+	  policy; GPS_PWR_EN only through the in-kernel claimant. No kernel
+	  file I/O, no factory or injection surface that writes the hub, no
+	  firmware update path. See Documentation/crownlte/sensors-s2.md.
 
 endmenu

@@ -14,125 +14,23 @@
  */
 #include "ssp.h"
 #include <linux/fs.h>
-#include <linux/sec_debug.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/buffer.h>
+#include <linux/iio/buffer_impl.h>
 
 #define SSP_DEBUG_TIMER_SEC		(5 * HZ)
 
 #define LIMIT_RESET_CNT			40
 #define LIMIT_TIMEOUT_CNT		3
 
-#define DUMP_FILE_PATH "/data/log/MCU_DUMP"
 
 void ssp_dump_task(struct work_struct *work)
 {
-#ifdef CONFIG_SENSORS_SSP_BBD
-	pr_err("[SSPBBD]:TODO:%s()\n", __func__);
-#else
+	struct ssp_big *big = container_of(work, struct ssp_big, work);
 
-	struct ssp_big *big;
-	struct file *dump_file;
-	struct ssp_msg *msg;
-	char *buffer;
-	char strFilePath[60];
-	struct timeval cur_time;
-	int iTimeTemp;
-	mm_segment_t fs;
-	int buf_len, packet_len, residue;
-	int index = 0, iRetTrans = 0, iRetWrite = 0;
-
-	big = container_of(work, struct ssp_big, work);
-	pr_err("[SSP]: %s - start ssp dumping (%d)(%d)\n",
-		__func__, big->data->bMcuDumpMode, big->data->uDumpCnt);
-	big->data->uDumpCnt++;
-	wake_lock(&big->data->ssp_wake_lock);
-
-	fs = get_fs();
-	set_fs(get_ds());
-
-	if (big->data->bMcuDumpMode == true) {
-		do_gettimeofday(&cur_time);
-		iTimeTemp = (int) cur_time.tv_sec;
-
-		sprintf(strFilePath, "%s%d.txt", DUMP_FILE_PATH, iTimeTemp);
-
-		dump_file = filp_open(strFilePath,
-				O_RDWR|O_CREAT|O_APPEND, 0660);
-		if (IS_ERR(dump_file)) {
-			pr_err("[SSP]: %s - Can't open dump file\n", __func__);
-			set_fs(fs);
-			iRet = PTR_ERR(dump_file);
-			wake_unlock(&big->data->ssp_wake_lock);
-			kfree(big);
-			return;
-		}
-	} else
-		dump_file = NULL;
-
-	buf_len = (big->length > DATA_PACKET_SIZE) ?
-			DATA_PACKET_SIZE : big->length;
-	buffer = kzalloc(buf_len, GFP_KERNEL);
-	residue = big->length;
-
-	while (residue > 0) {
-		packet_len = residue > DATA_PACKET_SIZE ?
-				DATA_PACKET_SIZE : residue;
-
-		msg = kzalloc(sizeof(*msg), GFP_KERNEL);
-		msg->cmd = MSG2SSP_AP_GET_BIG_DATA;
-		msg->length = packet_len;
-		msg->options = AP2HUB_READ | (index++ << SSP_INDEX);
-		msg->data = big->addr;
-		msg->buffer = buffer;
-		msg->free_buffer = 0;
-
-		iRetTrans = ssp_spi_sync(big->data, msg, 1000);
-		if (iRetTrans != SUCCESS) {
-			pr_err("[SSP]: %s - Fail to receive data %d (%d)\n",
-				__func__, iRetTrans, residue);
-			break;
-		}
-		if (big->data->bMcuDumpMode == true) {
-			iRetWrite = vfs_write(dump_file,
-					(char __user *) buffer,
-					packet_len,
-					&dump_file->f_pos);
-			if (iRetWrite < 0) {
-				pr_err("[SSP] %s Can't write dump to file\n",
-					__func__);
-				break;
-			}
-		}
-		residue -= packet_len;
-	}
-
-	if (big->data->bMcuDumpMode == true &&
-		(iRetTrans != SUCCESS || iRetWrite < 0)) {
-
-		char FAILSTRING[100];
-
-		sprintf(FAILSTRING, "FAIL OCCURRED(%d)(%d)(%d)",
-			iRetTrans,
-			iRetWrite,
-			big->length);
-		vfs_write(dump_file, (char __user *) FAILSTRING,
-			strlen(FAILSTRING),
-			&dump_file->f_pos);
-	}
-
-	big->data->bDumping = false;
-	if (big->data->bMcuDumpMode == true)
-		filp_close(dump_file, current->files);
-
-	set_fs(fs);
-
-	wake_unlock(&big->data->ssp_wake_lock);
-	kfree(buffer);
+	/* crownlte S2: no MCU dump to /data/log (no kernel file I/O) */
+	pr_err("[SSPBBD]: %s: MCU dump not stored (S2)\n", __func__);
 	kfree(big);
-
-	pr_err("[SSP]: %s done\n", __func__);
-#endif
 }
 
 void ssp_temp_task(struct work_struct *work)
@@ -467,6 +365,7 @@ static void print_sensordata(struct ssp_data *data, unsigned int uSensor)
 		ssp_dbg("[SSP] %u : %d (%ums)\n", uSensor,
 			data->buf[uSensor].wakeup_motion,
 			get_msdelay(data->adDelayBuf[uSensor]));
+		fallthrough;
 	case BULK_SENSOR:
 	case GPS_SENSOR:
 		break;
@@ -480,7 +379,7 @@ static void print_sensordata(struct ssp_data *data, unsigned int uSensor)
  *- return
  *        true : there is no accel or light sensor event over 5sec when sensor is registered
  */
-bool check_wait_event(struct ssp_data *data)
+static bool check_wait_event(struct ssp_data *data)
 {
 	u64 timestamp = get_current_timestamp();
 	int check_sensors[2] = {ACCELEROMETER_SENSOR, LIGHT_SENSOR};
@@ -528,7 +427,7 @@ static void debug_work_func(struct work_struct *work)
 			if (data->indio_dev[uSensorCnt] != NULL
 					&& list_empty(&data->indio_dev[uSensorCnt]->buffer->buffer_list)) {
 				pr_err("[SSP] %u : buffer_list of iio:device%d is empty!\n",
-						 uSensorCnt, data->indio_dev[uSensorCnt]->id);
+						 uSensorCnt, iio_device_id(data->indio_dev[uSensorCnt]));
 			}
 		}
 	}
@@ -555,9 +454,9 @@ exit:
 	data->uIrqCnt = 0;
 }
 
-static void debug_timer_func(unsigned long ptr)
+static void debug_timer_func(struct timer_list *t)
 {
-	struct ssp_data *data = (struct ssp_data *)ptr;
+	struct ssp_data *data = from_timer(data, t, debug_timer);
 
 	queue_work(data->debug_wq, &data->work_debug);
 	mod_timer(&data->debug_timer,
@@ -578,7 +477,7 @@ void disable_debug_timer(struct ssp_data *data)
 
 int initialize_debug_timer(struct ssp_data *data)
 {
-	setup_timer(&data->debug_timer, debug_timer_func, (unsigned long)data);
+	timer_setup(&data->debug_timer, debug_timer_func, 0);
 
 	data->debug_wq = create_singlethread_workqueue("ssp_debug_wq");
 	if (!data->debug_wq)

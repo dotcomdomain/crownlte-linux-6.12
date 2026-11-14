@@ -23,9 +23,7 @@
 #include <linux/bug.h>
 #include <linux/printk.h>
 #include "bbd.h"
-// function to inject sensor data into SHMD
-ssize_t bbd_sensor_write(const char *buf, unsigned int size);
-void bcm_on_packet_received(void *_priv, unsigned char *data, size_t size);
+// bbd_sensor_write(), bcm_on_packet_received(): bbd.h
 #else
 //self-test with built-in main()
 #include <stdio.h>
@@ -225,7 +223,7 @@ static bool m_bOngoingSync;
 //static unsigned int m_ulSyncTimestamp;
 //static unsigned int m_ulRetryCnt;
 
-/**
+/*
  * CRC table - from GlUtlCrc::ucCrcTable
  *
  */
@@ -247,7 +245,7 @@ static const unsigned char crc_table[] = {
 	0x5d, 0x10, 0xc7, 0x8a, 0x24, 0x69, 0xbe, 0xf3, 0xaf, 0xe2, 0x35, 0x78, 0xd6, 0x9b, 0x4c, 0x01,
 	0xf4, 0xb9, 0x6e, 0x23, 0x8d, 0xc0, 0x17, 0x5a, 0x06, 0x4b, 0x9c, 0xd1, 0x7f, 0x32, 0xe5, 0xa8
 };
-/**
+/*
  * crc_calc from GlUtlCrc::GlUtlCrcCalc
  *
  *
@@ -259,7 +257,7 @@ static inline unsigned char crc_calc(unsigned char *m_ucCrcState, unsigned char 
 	return *m_ucCrcState;
 }
 
-/**
+/*
  * crc_calc_many - from GlUtlCrc::GlUtlCrcCalc
  *
  */
@@ -325,7 +323,7 @@ static bool BbdBridge_CheckPacketSanity(unsigned char *pucData, unsigned short u
  */
 static int BbdBridge_OnPacketReceived(unsigned char *pucData, unsigned short usSize)
 {
-	int sensor = 0, gnss = 0;
+	int sensor = 0, gnss __maybe_unused = 0;
 
 	if (BbdBridge_CheckPacketSanity(pucData, usSize)) {
 		long lSize = (long)usSize;
@@ -399,14 +397,14 @@ static bool TransportLayer_PacketReceived(void *priv)
 		unsigned short usFlags = *pucData++;			/* usLen--; */
 		bool bReliablePacket = false;
 		unsigned char ucReliableSeqId = 0;
-		bool bReliableAckReceived = false;
-		unsigned char ucReliableAckSeqId = 0;
-		bool bReliableNackReceived = false;
-		unsigned char ucReliableNackSeqId = 0;
+		bool bReliableAckReceived __maybe_unused = false;
+		unsigned char ucReliableAckSeqId __maybe_unused = 0;
+		bool bReliableNackReceived __maybe_unused = false;
+		unsigned char ucReliableNackSeqId __maybe_unused = 0;
 		bool bAckReceived = false;
 		bool bInternalPacket = false;
 		bool bIgnoreSeqId = false;
-		unsigned short usAckFlags = 0;
+		unsigned short usAckFlags __maybe_unused = 0;
 		unsigned int i = 0;
 
 		usLen -= 3;

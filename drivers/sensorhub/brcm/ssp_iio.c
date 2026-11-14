@@ -21,11 +21,7 @@
 #include <linux/iio/buffer.h>
 #include <linux/iio/types.h>
 #include <linux/iio/kfifo_buf.h>
-#if defined(CONFIG_BATTERY_SAMSUNG_V2)
-#include "../../battery_v2/include/sec_charging_common.h"
-#else
-#include <linux/battery/sec_charging_common.h>
-#endif
+#include "crownlte_shub_s2.h"
 
 static struct sensor_info info_table[] = {
 	SENSOR_INFO_ACCELEROMETER,
@@ -67,10 +63,9 @@ static struct sensor_info sensors_info[SENSOR_MAX];
 static struct iio_chan_spec indio_channels[SENSOR_MAX];
 
 static const struct iio_info indio_info = {
-	.driver_module = THIS_MODULE,
 };
 
-int initialize_iio_buffer_and_device(struct iio_dev *indio_dev, struct ssp_data *data)
+static int initialize_iio_buffer_and_device(struct iio_dev *indio_dev, struct ssp_data *data)
 {
 	int iRet = 0;
 
@@ -88,7 +83,6 @@ int initialize_iio_buffer_and_device(struct iio_dev *indio_dev, struct ssp_data 
 
 err_register_device:
 	pr_err("[SSP]: failed to register %s device\n", indio_dev->name);
-	iio_device_unregister(indio_dev);
 err_config_ring_buffer:
 	pr_err("[SSP]: failed to configure %s buffer\n", indio_dev->name);
 	ssp_iio_unconfigure_ring(indio_dev);
@@ -96,15 +90,24 @@ err_config_ring_buffer:
 	return iRet;
 }
 
+/* largest record: scontext_iio, 64 + 8 bytes (sensor_list.h) */
+#define SSP_IIO_MAX_RECORD	128
+static DEFINE_MUTEX(ssp_iio_push_lock);	/* 4.9: indio_dev->mlock */
+
 static int ssp_push_iio_buffer(struct iio_dev *indio_dev, u64 timestamp, u8 *data, int data_len)
 {
-	u8 buf[data_len + sizeof(timestamp)];
+	static u8 buf[SSP_IIO_MAX_RECORD];
 	int iRet = 0, retry = 3;
 
+	if (!indio_dev || data_len < 0 ||
+	    data_len + sizeof(timestamp) > SSP_IIO_MAX_RECORD)
+		return -EINVAL;
+
+	mutex_lock(&ssp_iio_push_lock);
+
+	memset(buf, 0, sizeof(buf));
 	memcpy(buf, data, data_len);
 	memcpy(&buf[data_len], &timestamp, sizeof(timestamp));
-
-	mutex_lock(&indio_dev->mlock);
 
 	do {
 		if(retry != 3)
@@ -116,9 +119,9 @@ static int ssp_push_iio_buffer(struct iio_dev *indio_dev, u64 timestamp, u8 *dat
 	if(retry == 0 && iRet < 0)
 		pr_err("[SSP] %s - %s push fail erro %d", __func__, indio_dev->name, iRet);
 
-	mutex_unlock(&indio_dev->mlock);
+	mutex_unlock(&ssp_iio_push_lock);
 
-	return 0;
+	return iRet;
 }
 
 void report_meta_data(struct ssp_data *data, struct sensor_value *s)
@@ -175,7 +178,7 @@ void report_meta_data(struct ssp_data *data, struct sensor_value *s)
 	}
 }
 
-void report_iio_data(struct ssp_data *data, int type, struct sensor_value *sensor_data)
+static void report_iio_data(struct ssp_data *data, int type, struct sensor_value *sensor_data)
 {
 	memcpy(&data->buf[type], sensor_data, sensors_info[type].get_data_len);
 	ssp_push_iio_buffer(data->indio_dev[type], sensor_data->timestamp, (u8 *)(&data->buf[type]), sensors_info[type].report_data_len);
@@ -315,7 +318,7 @@ void report_light_flicker_data(struct ssp_data *data, struct sensor_value *light
 
 void report_prox_data(struct ssp_data *data, struct sensor_value *proxdata)
 {
-	u32 ts_high, ts_low;
+	u32 ts_high __maybe_unused, ts_low __maybe_unused;
 
         usleep_range(500, 1000);
 
@@ -424,9 +427,9 @@ void report_scontext_data(struct ssp_data *data,
 	memcpy(&start, printbuf+4, sizeof(short));
 	memcpy(&end, printbuf+6, sizeof(short));
 	ssp_sensorhub_log("ssp_AlgoPacket", printbuf + 8, end - start + 1);
-	mutex_lock(&data->indio_scontext_dev->mlock);
+	mutex_lock(&ssp_iio_push_lock);
 	iio_push_to_buffers(data->indio_scontext_dev, scontextbuf);
-	mutex_unlock(&data->indio_scontext_dev->mlock);
+	mutex_unlock(&ssp_iio_push_lock);
 
 	wake_lock_timeout(&data->ssp_wake_lock, 0.3*HZ);
 }
@@ -485,7 +488,6 @@ void report_thermistor_data(struct ssp_data *data,
 {
 	u8 reportData[3];
 	s16 temperature = thermistor_rawToTemperature(data, thermistor_data->thermistor_type, thermistor_data->thermistor_raw);
-	union power_supply_propval val = {0,};
 
 	reportData[0] = thermistor_data->thermistor_type;
 	memcpy(&reportData[1], &temperature, sizeof(temperature));
@@ -495,7 +497,10 @@ void report_thermistor_data(struct ssp_data *data,
 	data->buf[THERMISTOR_SENSOR].thermistor_type = thermistor_data->thermistor_type;
 	data->buf[THERMISTOR_SENSOR].thermistor_raw = thermistor_data->thermistor_raw;
 
-	psy_do_property("battery", set, POWER_SUPPLY_EXT_PROP_OVERHEAT_NOTIFY, val);
+	/*
+	 * crownlte S2: 4.9 sent POWER_SUPPLY_EXT_PROP_OVERHEAT_NOTIFY to the
+	 * Samsung battery driver here; 6.12 has no such property (S3).
+	 */
 }
 void report_temp_humidity_data(struct ssp_data *data,
 	struct sensor_value *temp_humi_data)
@@ -578,9 +583,12 @@ int initialize_input_dev(struct ssp_data *data)
 		if (index != -1 && info_table[i].report_data_len > 0) {
 			struct iio_dev *indio_dev = NULL;
 
-			indio_dev = iio_device_alloc(0);
+			indio_dev = iio_device_alloc(&data->spi->dev, 0);
+			if (!indio_dev) {
+				iRet = -ENOMEM;
+				continue;
+			}
 			indio_dev->name = info_table[i].name;
-			indio_dev->dev.parent = &data->spi->dev;
 			indio_dev->info = &indio_info;
 			if (index == META_SENSOR)
 				indio_dev->channels = indio_meta_channels;
@@ -590,9 +598,11 @@ int initialize_input_dev(struct ssp_data *data)
 				indio_dev->channels = &indio_channels[index];
 			indio_dev->num_channels = 1;
 			indio_dev->modes = INDIO_DIRECT_MODE;
-			indio_dev->currentmode = INDIO_DIRECT_MODE;
 
 			iRet = initialize_iio_buffer_and_device(indio_dev, data);
+			if (!iRet)
+				crownlte_shub_s2_report_iio(indio_dev,
+							    info_table[i].report_data_len);
 
 			if (index == META_SENSOR)
 				data->meta_indio_dev = indio_dev;

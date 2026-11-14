@@ -13,6 +13,7 @@
  *
  */
 #include "../ssp.h"
+#include "../crownlte_shub_s2.h"
 
 /*************************************************************************/
 /* factory Sysfs							 */
@@ -21,7 +22,6 @@
 #define VENDOR		"STM"
 #define CHIP_ID		"LSM6DSL"
 
-#define CALIBRATION_FILE_PATH	"/efs/FactoryApp/calibration_data"
 #define CALIBRATION_DATA_AMOUNT	20
 
 #if 0
@@ -56,34 +56,20 @@ static ssize_t accel_name_show(struct device *dev,
 
 int accel_open_calibration(struct ssp_data *data)
 {
-	int iRet = 0;
-	mm_segment_t old_fs;
-	struct file *cal_filp = NULL;
+	int iRet;
 
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(CALIBRATION_FILE_PATH, O_RDONLY, 0660);
-	if (IS_ERR(cal_filp)) {
-		set_fs(old_fs);
-		iRet = PTR_ERR(cal_filp);
-
+	/*
+	 * crownlte S2: read-only RAM copy of /efs/FactoryApp/calibration_data
+	 * (imported once at boot), never a kernel file read.
+	 */
+	iRet = crownlte_shub_s2_cal_read(SHUB_CAL_ACCEL, 0, &data->accelcal,
+					 sizeof(data->accelcal));
+	if (iRet != sizeof(data->accelcal)) {
 		data->accelcal.x = 0;
 		data->accelcal.y = 0;
 		data->accelcal.z = 0;
-
-		return iRet;
+		return iRet < 0 ? iRet : -EIO;
 	}
-
-	iRet = vfs_read(cal_filp, (char *)&data->accelcal, 3 * sizeof(int), &cal_filp->f_pos);
-	if (iRet < 0)
-		iRet = -EIO;
-
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
-
-	ssp_dbg("[SSP]: open accel calibration %d, %d, %d\n",
-		data->accelcal.x, data->accelcal.y, data->accelcal.z);
 
 	if ((data->accelcal.x == 0) && (data->accelcal.y == 0)
 		&& (data->accelcal.z == 0))
@@ -169,8 +155,6 @@ static int accel_do_calibrate(struct ssp_data *data, int iEnable)
 {
 	int iSum[3] = { 0, };
 	int iRet = 0, iCount;
-	struct file *cal_filp = NULL;
-	mm_segment_t old_fs;
 
 	if (iEnable) {
 		data->accelcal.x = 0;
@@ -202,30 +186,9 @@ static int accel_do_calibrate(struct ssp_data *data, int iEnable)
 		data->accelcal.z = 0;
 	}
 
-	ssp_dbg("[SSP]: do accel calibrate %d, %d, %d\n",
-		data->accelcal.x, data->accelcal.y, data->accelcal.z);
-
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	cal_filp = filp_open(CALIBRATION_FILE_PATH,
-			O_CREAT | O_TRUNC | O_WRONLY, 0660);
-	if (IS_ERR(cal_filp)) {
-		pr_err("[SSP]: %s - Can't open calibration file\n", __func__);
-		set_fs(old_fs);
-		iRet = PTR_ERR(cal_filp);
-		return iRet;
-	}
-
-	iRet = vfs_write(cal_filp, (char *)&data->accelcal, 3 * sizeof(int), &cal_filp->f_pos);
-	if (iRet < 0) {
-		pr_err("[SSP]: %s - Can't write the accelcal to file\n",
-			__func__);
-		iRet = -EIO;
-	}
-
-	filp_close(cal_filp, current->files);
-	set_fs(old_fs);
+	/* crownlte S2: RAM only, /efs is never written */
+	iRet = crownlte_shub_s2_cal_update(SHUB_CAL_ACCEL, 0, &data->accelcal,
+					   sizeof(data->accelcal));
 	set_accel_cal(data);
 	return iRet;
 }

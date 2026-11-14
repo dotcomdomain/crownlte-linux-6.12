@@ -33,7 +33,7 @@ int get_msdelay(int64_t dDelayRate)
 {
 	return div_s64(dDelayRate, 1000000);
 }
-s32 SettingVDIS_Support(struct ssp_data *data, int64_t *dNewDelay)
+static s32 SettingVDIS_Support(struct ssp_data *data, int64_t *dNewDelay)
 {
 	s32 dMsDelay = 0;
 	int64_t NewDelay = *dNewDelay;
@@ -410,7 +410,7 @@ static ssize_t set_flush(struct device *dev,
 	return size;
 }
 
-int get_index_by_name(struct iio_dev *indio_dev, struct ssp_data *data)
+static int get_index_by_name(struct iio_dev *indio_dev, struct ssp_data *data)
 {
 	int i = 0, index = -1;
 
@@ -458,50 +458,8 @@ static ssize_t set_sensor_delay(struct device *dev,
 	return 0;
 }
 
-// for data injection
-static ssize_t show_data_injection_enable(struct device *dev,
-	struct device_attribute *attr, char *buf)
-{
-	struct ssp_data *data  = dev_get_drvdata(dev);
 
-	return sprintf(buf, "%d\n", data->data_injection_enable);
-}
 
-static ssize_t set_data_injection_enable(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t size)
-{
-	struct ssp_data *data = dev_get_drvdata(dev);
-	struct ssp_msg *msg;
-	unsigned int iRet;
-	int64_t buffer;
-
-	if (kstrtoll(buf, 10, &buffer) < 0)
-		return -EINVAL;
-
-	if (buffer != 1 && buffer != 0)
-		return -EINVAL;
-
-	data->data_injection_enable = buffer;
-
-	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
-	msg->cmd = MSG2SSP_AP_DATA_INJECTION_MODE_ON_OFF;
-	msg->length = 1;
-	msg->options = AP2HUB_WRITE;
-	msg->buffer = kzalloc(1, GFP_KERNEL);
-
-	msg->free_buffer = 1;
-	msg->buffer[0] = data->data_injection_enable;
-	iRet = ssp_spi_async(data, msg);
-
-	if (iRet != SUCCESS) {
-		pr_err("[SSP]: %s - Data Injection Mode fail %d\n", __func__, iRet);
-		return iRet;
-	}
-
-	pr_info("[SSP] %s Data Injection Mode Success %d data_injection_enable %d\n",
-		__func__, iRet, data->data_injection_enable);
-	return size;
-}
 
 static ssize_t show_sensor_state(struct device *dev,
 	struct device_attribute *attr, char *buf)
@@ -511,70 +469,9 @@ static ssize_t show_sensor_state(struct device *dev,
 	return sprintf(buf, "%s\n", data->sensor_state);
 }
 
-//dev_attr_mcu_power
-static ssize_t show_mcu_power(struct device *dev,
-	struct device_attribute *attr, char *buf){
-	struct ssp_data *data = dev_get_drvdata(dev);
 
-	//pr_err("[SSP] %s++\n",__func__);
 
-	if (data->regulator_vdd_mcu_1p8 != NULL) {
-		pr_err("[SSP] %s: vdd_mcu_1p8, is enabled %d\n", __func__,
-				regulator_is_enabled(data->regulator_vdd_mcu_1p8));
-		return sprintf(buf, "%d\n", regulator_is_enabled(data->regulator_vdd_mcu_1p8));
-	} else if (data->shub_en >= 0) {
-		pr_err("[SSP] %s: shub_en(%d), is enabled %d\n", __func__,
-				data->shub_en, gpio_get_value(data->shub_en));
-		return sprintf(buf, "%d\n", gpio_get_value(data->shub_en));
-	}
-	return 0;
-}
 
-static ssize_t set_mcu_power(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t size)
-{
-	struct ssp_data *data = dev_get_drvdata(dev);
-	long long enable = 0;
-	int ret = 0;
-
-	//pr_err("[SSP] %s++\n",__func__);
-
-	if (kstrtoll(buf, 8, &enable) < 0)
-		return -1;
-
-	if (data->regulator_vdd_mcu_1p8 != NULL) {
-		switch (enable) {
-		case 0:
-			if (regulator_is_enabled(data->regulator_vdd_mcu_1p8))
-				ret = regulator_disable(data->regulator_vdd_mcu_1p8);
-			break;
-		case 1:
-			if (!regulator_is_enabled(data->regulator_vdd_mcu_1p8))
-				ret = regulator_enable(data->regulator_vdd_mcu_1p8);
-			if (ret)
-				pr_err("[SSP] %s:failed to enable vdd_mcu_1p8(%d)\n", __func__, ret);
-			break;
-		}
-		msleep(20);
-		pr_err("[SSP] %s: enable vdd_mcu_1p8(%lld), is enabled %d\n", __func__,
-				enable, regulator_is_enabled(data->regulator_vdd_mcu_1p8));
-	} else if (data->shub_en >= 0) {
-		switch (enable) {
-		case 0:
-			gpio_set_value(data->shub_en, 0);
-			break;
-		case 1:
-			gpio_set_value(data->shub_en, 1);
-			break;
-		}
-		msleep(20);
-		pr_err("[SSP] %s: enable shub_en(%d), is enabled %d\n", __func__,
-				data->shub_en, gpio_get_value(data->shub_en));
-	} else {
-		pr_err("[SSP] %s:no support to individual power source for sensorhub\n", __func__);
-	}
-	return size;
-}
 
 static ssize_t set_ssp_control(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t size)
@@ -923,9 +820,6 @@ static DEVICE_ATTR(enable_irq, 0664,
 static DEVICE_ATTR(ssp_flush, 0220,
 	NULL, set_flush);
 
-// for data injection
-static DEVICE_ATTR(data_injection_enable, 0664,
-	show_data_injection_enable, set_data_injection_enable);
 
 static DEVICE_ATTR(ssp_control, 0220, NULL, set_ssp_control);
 static DEVICE_ATTR(sensor_dump, 0664,
@@ -933,7 +827,6 @@ static DEVICE_ATTR(sensor_dump, 0664,
 static DEVICE_ATTR(bcm_minidump, 0440, bcm_minidump_show, NULL);
 static DEVICE_ATTR(reset_info, 0440, reset_info_show, NULL);
 static DEVICE_ATTR(sensor_state, 0444, show_sensor_state, NULL);
-static DEVICE_ATTR(mcu_power, 0664, show_mcu_power, set_mcu_power);
 
 static DEVICE_ATTR(thermistor_channel_0, 0444, show_thermistor_channel0, NULL);
 static DEVICE_ATTR(thermistor_channel_1, 0444, show_thermistor_channel1, NULL);
@@ -947,7 +840,6 @@ static struct device_attribute *mcu_attrs[] = {
 	&dev_attr_mcu_sleep_test,
 	&dev_attr_enable_irq,
 	&dev_attr_ssp_flush,
-	&dev_attr_data_injection_enable,
 	&dev_attr_sensor_state,
 	&dev_attr_ssp_control,
 	&dev_attr_sensor_dump,
@@ -1065,93 +957,10 @@ static struct file_operations const ssp_batch_fops = {
 	.unlocked_ioctl = ssp_batch_ioctl,
 };
 
-static ssize_t ssp_data_injection_write(struct file *file, const char __user *buf,
-				size_t count, loff_t *pos)
-{
-	struct ssp_data *data
-		= container_of(file->private_data,
-			struct ssp_data, ssp_data_injection_device);
-
-	struct ssp_msg *msg;
-	int ret = 0;
-	char *send_buffer;
-	unsigned int sensor_type = 0;
-	size_t x = 0;
-
-	if (unlikely(count < 4)) {
-		pr_err("[SSP] %s data length err(%d)\n", __func__, (u32)count);
-		return -EINVAL;
-	}
-
-	send_buffer = kcalloc(count, sizeof(char), GFP_KERNEL);
-	if (unlikely(!send_buffer)) {
-		pr_err("[SSP] %s allocate memory for kernel buffer err\n", __func__);
-		return -ENOMEM;
-	}
-
-	ret = copy_from_user(send_buffer, buf, count);
-	if (unlikely(ret)) {
-		pr_err("[SSP] %s memcpy for kernel buffer err\n", __func__);
-		ret = -EFAULT;
-		goto exit;
-	}
-
-	pr_info("[SSP] %s count %d endable %d\n", __func__, (u32)count, data->data_injection_enable);
-
-// sensorhub sensor type is enum, HAL layer sensor type is 1 << sensor_type. So it needs to change to enum format.
-	for (sensor_type = 0; sensor_type < SENSOR_MAX; sensor_type++) {
-		if (send_buffer[0] == (1 << sensor_type)) {
-			send_buffer[0] = sensor_type; // sensor type change to enum format.
-			pr_info("[SSP] %s sensor_type = %d %d\n", __func__, sensor_type, (1 << sensor_type));
-			break;
-		}
-		if (sensor_type == SENSOR_MAX - 1)
-			pr_info("[SSP] %s there in no sensor_type\n", __func__);
-	}
-
-	for (x = 0; x < count; x++)
-		pr_info("[SSP] %s Data Injection : %d 0x%x\n", __func__, send_buffer[x], send_buffer[x]);
 
 
-	// injection data send to sensorhub.
-	msg = kzalloc(sizeof(*msg), GFP_KERNEL);
-	msg->cmd = MSG2SSP_AP_DATA_INJECTION_SEND;
-	msg->length = count;
-	msg->options = AP2HUB_WRITE;
-	msg->buffer = kzalloc(count, GFP_KERNEL);
-	msg->free_buffer = 1;
 
-	memcpy(msg->buffer, send_buffer, count);
 
-	ret = ssp_spi_async(data, msg);
-
-	if (ret != SUCCESS) {
-		pr_err("[SSP]: %s - Data Injection fail %d\n", __func__, ret);
-		goto exit;
-		//return ret;
-	}
-
-	pr_info("[SSP] %s Data Injection Success %d\n", __func__, ret);
-
-exit:
-	kfree(send_buffer);
-	return ret >= 0 ? 0 : -1;
-}
-
-#if 0
-static ssize_t ssp_data_injection_read(struct file *file, char __user *buf,
-				size_t count, loff_t *pos)
-{
-
-	return 0;
-}
-#endif
-static struct file_operations const ssp_data_injection_fops = {
-	.owner = THIS_MODULE,
-	.open = nonseekable_open,
-	.write = ssp_data_injection_write,
-
-};
 
 /*
  *#if defined (CONFIG_SENSORS_SSP_VLTE)
@@ -1179,9 +988,8 @@ static void remove_mcu_factorytest(struct ssp_data *data)
 int initialize_sysfs(struct ssp_data *data)
 {
 	int i = 0;
-	struct device *sec_sensorhub_dev = sec_device_create(data, "sensorhub");
 
-	device_create_file(sec_sensorhub_dev, &dev_attr_mcu_power);
+	/* crownlte S2: /sys/class/sec/sensorhub/mcu_power is crownlte_shub_s2.c */
 
 	for (i = 0; i < SENSOR_MAX; i++) {
 		if (data->indio_dev[i] != NULL) {
@@ -1195,11 +1003,7 @@ int initialize_sysfs(struct ssp_data *data)
 	if (misc_register(&data->batch_io_device))
 		goto err_batch_io_dev;
 
-	data->ssp_data_injection_device.minor = MISC_DYNAMIC_MINOR;
-	data->ssp_data_injection_device.name = "ssp_data_injection";
-	data->ssp_data_injection_device.fops = &ssp_data_injection_fops;
-	if ((misc_register(&data->ssp_data_injection_device)) < 0)
-		goto err_ssp_data_injection_device;
+	/* crownlte S2: no sensor data injection device (owner decision) */
 
 	initialize_accel_factorytest(data);
 	initialize_gyro_factorytest(data);
@@ -1233,8 +1037,6 @@ int initialize_sysfs(struct ssp_data *data)
 
 	return SUCCESS;
 
-err_ssp_data_injection_device:
-	misc_deregister(&data->batch_io_device);
 err_batch_io_dev:
 	pr_err("[SSP] error init sysfs\n");
 	return ERROR;
@@ -1244,7 +1046,6 @@ void remove_sysfs(struct ssp_data *data)
 {
 	misc_deregister(&data->batch_io_device);
 
-	misc_deregister(&data->ssp_data_injection_device);
 
 	remove_accel_factorytest(data);
 	remove_gyro_factorytest(data);

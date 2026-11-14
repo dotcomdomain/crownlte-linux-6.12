@@ -28,19 +28,15 @@
 #ifdef CONFIG_HAS_EARLYSUSPEND
 #include <linux/earlysuspend.h>
 #endif
-#include <linux/wakelock.h>
 #include <linux/miscdevice.h>
 #include <linux/delay.h>
-#include <linux/firmware.h>
 #include <linux/timer.h>
 #include <linux/list.h>
 #include <linux/rtc.h>
 #include <linux/time.h>
-#include <linux/regulator/consumer.h>
-#include <linux/ssp_platformdata.h>
+#include <linux/gpio/consumer.h>
 #include <linux/spi/spi.h>
 #include "bbdpl/bbd.h"
-#include <linux/sec_sysfs.h>
 #include "sensor_list.h"
 
 #ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING
@@ -52,8 +48,6 @@
 #endif
 
 #if defined(CONFIG_MUIC_NOTIFIER)
-#include <linux/muic/muic.h>
-#include <linux/muic/muic_notifier.h>
 #endif
 
 //#if defined (CONFIG_SENSORS_SSP_VLTE)
@@ -61,6 +55,10 @@
 //#endif
 
 #include "ssp_dump.h"
+
+struct remove_af_noise;
+int remove_af_noise_register(struct remove_af_noise *af_cam);
+void remove_af_noise_unregister(struct remove_af_noise *af_cam);
 
 #ifdef CONFIG_HAS_EARLYSUSPEND
 #undef CONFIG_HAS_EARLYSUSPEND
@@ -895,13 +893,11 @@ struct ssp_data {
 	bool first_sensor_data[SENSOR_MAX];
 	u64 timestamp_factor;
 
-	struct regulator *regulator_vdd_mcu_1p8;
+	/* crownlte S2: LDO37 only via crownlte_shub_s2_mcu_power_set() */
 	const char *vdd_mcu_1p8_name;
 
-	int shub_en;
-	int pin_ap_sleep;
-	int pin_shub_int;
-	int irq_shub_int;
+	struct gpio_desc *ap_sleep;	/* gpa0-5, output, 4.9 init 1 */
+	int irq_shub_int;		/* < 0: no SHUB_INT IRQ (S2) */
 	bool intendedMcuReset;
 	char registerValue[5];
 	u8 dhrAccelScaleRange;

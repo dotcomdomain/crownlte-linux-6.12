@@ -15,7 +15,7 @@
 
 #include "ssp_dump.h"
 
-int get_size_dumpregister(int sensor_type)
+static int get_size_dumpregister(int sensor_type)
 {
 	int size = 0;
 
@@ -38,7 +38,7 @@ int get_size_dumpregister(int sensor_type)
 	return size;
 }
 
-int store_sensor_dump(struct ssp_data *data, int sensor_type, u16 length, u8 *buf)
+static int store_sensor_dump(struct ssp_data *data, int sensor_type, u16 length, u8 *buf)
 {
 #ifdef SENSOR_DUMP_FILE_STORE
 	mm_segment_t old_fs;
@@ -74,32 +74,6 @@ int store_sensor_dump(struct ssp_data *data, int sensor_type, u16 length, u8 *bu
 	memcpy(data->sensor_dump[sensor_type], contents, contents_length);
 	kfree(contents);
 
-#ifdef SENSOR_DUMP_FILE_STORE
-	old_fs = get_fs();
-	set_fs(KERNEL_DS);
-
-	/*make file name*/
-	sprintf(file_name, "%s%d.txt", SENSOR_DUMP_PATH, sensor_type);
-
-	dump_filp = filp_open(file_name,
-			O_CREAT | O_TRUNC | O_WRONLY | O_SYNC, 0640);
-
-	if (IS_ERR(dump_filp)) {
-		pr_err("[SSP] %s - Can't open dump file %d\n", __func__, sensor_type);
-		set_fs(old_fs);
-		ret = PTR_ERR(dump_filp);
-		return ret;
-	}
-
-	ret = vfs_write(dump_filp, data->sensor_dump[sensor_type], contents_length, &dump_filp->f_pos);
-	if (ret < 0) {
-		pr_err("[SSP] %s - Can't write the dump data to file\n", __func__);
-		ret = -EIO;
-	}
-
-	filp_close(dump_filp, current->files);
-	set_fs(old_fs);
-#endif
 
 	return ret;
 }

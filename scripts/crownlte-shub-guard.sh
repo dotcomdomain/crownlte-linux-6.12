@@ -9,6 +9,10 @@
 # Usage: crownlte-shub-guard.sh <s1|s2> <drivers/sensorhub dir>
 #   s1: additionally no character device at all (no ttyBCM, no bbd_*) and
 #       no RAM patch file in the tree.
+#   s2 (Documentation/crownlte/sensors-s2.md): additionally no kernel file
+#       I/O (G7), none of the 4.9 optional patch/debug/injection char
+#       devices (G3), and exactly one RAM patch file,
+#       brcm/bbdpl/q_os/bbd_patch_file_crown.h (G2 pins its bytes at boot).
 set -eu
 
 mode=$1
@@ -36,6 +40,21 @@ if [ "$mode" = s1 ]; then
 	hits=$(find "$dir" -name 'bbd_patch_file*' -print)
 	if [ -n "$hits" ]; then
 		echo "crownlte-shub-guard: S1 carries no RAM patch:" >&2
+		echo "$hits" >&2
+		fail=1
+	fi
+fi
+
+if [ "$mode" = s2 ]; then
+	hits=$(grep -rnwE 'filp_open|filp_close|vfs_read|vfs_write|kernel_read|kernel_write|kernel_read_file|kernel_read_file_from_path|set_fs|get_fs|KERNEL_DS|bbd_reliable|bbd_sio|bbd_ssi_spi_debug_write|ssp_data_injection' 		"$dir" --include='*.[ch]' || true)
+	if [ -n "$hits" ]; then
+		echo "crownlte-shub-guard: S2 has no kernel file I/O and no injection/debug char device:" >&2
+		echo "$hits" >&2
+		fail=1
+	fi
+	hits=$(find "$dir" -name 'bbd_patch_file*' ! -path '*/brcm/bbdpl/q_os/bbd_patch_file_crown.h' -print)
+	if [ -n "$hits" ]; then
+		echo "crownlte-shub-guard: S2 carries only bbdpl/q_os/bbd_patch_file_crown.h:" >&2
 		echo "$hits" >&2
 		fail=1
 	fi

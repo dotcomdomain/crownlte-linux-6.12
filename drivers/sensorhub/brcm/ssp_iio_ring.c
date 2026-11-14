@@ -13,7 +13,6 @@
  *
  */
 
-#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/module.h>
 #include <linux/init.h>
@@ -32,6 +31,8 @@
 #include "ssp.h"
 #include <linux/iio/iio.h>
 #include <linux/iio/kfifo_buf.h>
+#include <linux/iio/buffer.h>
+#include <linux/iio/buffer_impl.h>
 #include <linux/iio/trigger_consumer.h>
 #include <linux/iio/sysfs.h>
 /*
@@ -65,15 +66,27 @@ static const struct iio_buffer_setup_ops ssp_iio_ring_setup_ops = {
 int ssp_iio_configure_ring(struct iio_dev *indio_dev)
 {
 	struct iio_buffer *ring;
+	int ret;
 
 	ring = iio_kfifo_allocate();
 	if (!ring)
 		return -ENOMEM;
 
-	/* setup ring buffer */
-	ring->bytes_per_datum = 8;
+	/*
+	 * setup ring buffer: one IIO_TIMESTAMP channel that holds the whole
+	 * 4.9 record, scan_timestamp set, empty scan mask. 6.12 accepts that
+	 * and keeps the unpadded record only for devices flagged with the
+	 * SSP legacy layout (drivers/iio/industrialio-buffer.c).
+	 */
 	ring->scan_timestamp = true;
-	iio_device_attach_buffer(indio_dev, ring);
+	ret = iio_device_attach_buffer(indio_dev, ring);
+	if (ret) {
+		iio_kfifo_free(ring);
+		return ret;
+	}
+	ret = iio_device_set_ssp_legacy_layout(indio_dev);
+	if (ret)
+		return ret;
 
 	indio_dev->setup_ops = &ssp_iio_ring_setup_ops;
 	/*
