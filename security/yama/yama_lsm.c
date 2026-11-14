@@ -9,6 +9,7 @@
  */
 
 #include <linux/lsm_hooks.h>
+#include <linux/yama.h>
 #include <linux/sysctl.h>
 #include <linux/ptrace.h>
 #include <linux/prctl.h>
@@ -26,6 +27,12 @@
 #define YAMA_SCOPE_NO_ATTACH	3
 
 static int ptrace_scope = YAMA_SCOPE_RELATIONAL;
+
+/* include/linux/yama.h: the current scope, for in-kernel policy checks */
+int yama_ptrace_scope(void)
+{
+	return READ_ONCE(ptrace_scope);
+}
 
 /* describe a ptrace relationship for potential exception */
 struct ptrace_relation {
