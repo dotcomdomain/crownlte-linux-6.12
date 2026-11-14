@@ -213,14 +213,25 @@ The fix (r1):
 - The parking sample has already delivered everything up to its expiry to the governor,
   including the last burst, so no powered activity goes unsampled. 4.9 dropped its partial
   window.
-- The next power-on restarts the timer and moves `dvfs_last` past the time since the parking
-  sample (under `metrics.lock`, into a local diff). The GPU was off throughout that time, so
-  no busy time is dropped.
+- The next power-on moves `dvfs_last` past the time since the parking sample (under
+  `metrics.lock`, into a local diff). The GPU was off throughout that time, so no busy time is
+  dropped.
+- It then restarts the timer for a full period with the new kbase helper
+  `kbase_pm_metrics_restart()`: `hrtimer_cancel()` (waits for a running callback, drops a
+  queued final expiry), state OFF, then start (r2, Sol R2-S1).
+  - A plain start would keep a final expiry that was still queued. For example: parked at
+    60 ms, powered on at 89.9 ms, then an almost empty sample at 90 ms. That sample would count
+    toward a down step. 4.9's `gpex_dvfs_start()` likewise queues a fresh polling period.
+  - The restart runs in the kbase power-on callback: process context, `pm.lock` held, outside
+    `g->lock`, because a running callback may be waiting for `g->lock`.
+  - Power callbacks are serialised by `pm.lock` and `gpu_on` is already set, so no sample can
+    park the timer again meanwhile.
 - Bursts closer than 50 ms are sampled continuously, as on 4.9.
 - The r0 design stopped the timer at each logical power-off and dropped the gap at each
   power-on. With bursts shorter than one period, no sample was ever delivered (Sol R1-S1).
-- State `metrics_parked` and `off_jiffies` live under `g->lock`. Lock order is
-  `g->lock` → `metrics.lock`, and the timer callback releases `metrics.lock` before the event.
+- State `metrics_parked` and `off_jiffies` live under `g->lock`. Parking takes only `g->lock`
+  (plus kbase's atomic stop). Unparking takes `g->lock` to clear the flag, then works on
+  `metrics.lock` and the timer without it, so the two locks are never nested.
 - Skipped before `kbasep_pm_metrics_init()` and after `_term()` (`initialized`), and while the
   slow-down workaround owns start/stop.
 - `gpu_busy` (sysfs) reads 0 while parked. The idle frequency drop (`xg_idle_work_fn`,
