@@ -21,8 +21,15 @@ Commits:
 313f68a51 Merge crownlte-hw-1 (0227548c3) into crownlte-integration-11
 b4e121303 crownlte: one timed trial at a time (integration-11)
 2e361ea05 arm64: dts/configs: crownlte integration-11 daily, trial and -rtc DTBs, int11 config
-(this doc)
+506b85590 Documentation: crownlte integration-11
+1af72470e arm64: dts: crownlte int11 trial: the A2 no-deadline gate for the sleep tests   (r1, section 12)
+(this doc update)
 ```
+
+**r1** (Sol R1 on 506b85590: CHANGES, one blocker): the trial DTBs (trial and -rtc) use the A2
+no-deadline gate instead of the inherited 700 s A2 watchdog deadline, which refused every s2idle
+and would have run out during a deep sleep. Section 12 has the change and the audit of every
+watchdog, deadline and timer in the trial DTBs.
 
 ## 1. Conflicts and resolutions
 
@@ -86,7 +93,7 @@ spen/grip dtsi, one gpio-keys node), the daily `exynos9810-crownlte-int11.dts`, 
 | S Pen W9018, SX9320 grip | yes | yes | yes |
 | MAX77705 haptic/LED | gates closed (reads only) | closed | closed |
 | PMIC IRQ + RTC wake alarm (S-RTC) | no | no | **yes** (OWNER GATE S-RTC) |
-| audio/sensors | int10 daily (A2 boots 25 s + A3 check 20 s as card prerequisites, no A5 self-test, no-deadline gate) | int10 trial (every self-test, A2 deadline 700 s) | as trial |
+| audio/sensors | int10 daily (A2 boots 25 s + A3 check 20 s as card prerequisites, no A5 self-test, no-deadline gate) | int10 trial self-tests, **r1: no-deadline A2 gate** (no 700 s deadline; every pd-aud access bounded) | as trial |
 | self-tests / trials | none | int10's, audio PM 130 s, GPU PM 160 s, idle-stats 180-510 s | as trial |
 | bootargs | `panic=30 ro sched_verbose` | `+ no_console_suspend` | as trial |
 
@@ -95,7 +102,8 @@ Checked on the flattened DTBs with a phandle-aware diff (`/mnt/ssd/int11/i11chec
   properties of sleep-1's gpio-keys node and pin groups - the retention-trial property and
   bootargs: 284 properties, 0 other differences;
 - trial int11 - gpupm1 trial = (sleep1 trial - int10 trial) + (hw1 trial - int10 trial) - the
-  same 27: 286 properties, 0 other differences;
+  same 27, r1: - `/abox-a2/samsung,abox-a2-deadline-ms`: 287 properties, 0 other differences
+  (the -rtc DTB has no deadline property either);
 - int11-rtc - int11 trial = sleep1-rtc - sleep1 trial: 9 properties, 0 differences.
 - The daily DTB has no trial property: only `samsung,abox-a2-selftest-ms` (25 s, the A2 boots the
   A5 service needs) and `samsung,audio-a3-selftest-ms` (20 s, the card's codec check), as int10
@@ -124,7 +132,9 @@ builds from its own file.
 | 180-240, 270-330, 360-420, 450-510 s | **idle-stats windows** (menu, teo, menu, teo) | trial, token |
 | > 510 s | sleep tests T1/T2 (section 8) | owner |
 | 600 s awake | ROM-RAM PID1 restart (CLOCK_MONOTONIC: time in system sleep does not count) | |
-| 700 s | A2 deadline (trial gate) | |
+
+r1: no A2 deadline any more (the int10 trial's 700 s end-of-boot reset); the PID1 restart ends
+the trial boot.
 
 ## 4. Config: `arch/arm64/configs/crownlte-int11.config`
 
@@ -201,6 +211,12 @@ Vehicle as before: ROM-RAM RECOVERY (shim bbea959, ramdisk build-37), restore RE
 afterwards. Finish everything by ~570 s of awake time.
 
 **Boot (int10 + eff-1 + gpu-pm-1 + hw-1 + sleep-1 probe lines):**
+- r1, the A2 gate: `audio A2 gate open (no-deadline gate): no watchdog deadline; CL0 watchdog
+  running with reset; A2 boots for the A5 service at the bring-up time, bounded`, `audio A2
+  guard: no-deadline gate, ...`, `wdt (...): no deadline (no-deadline gate), running with reset
+  ...`; no `deadline ... armed` line; `audio selftest A2: PASS ...` as before (the same boots);
+  no `bounded pd-aud access ... not finished` line (the bounds now run; their trip is a
+  failure);
 - the int10 checklist (`integration-10.md` section 9, incl. the r1-r4 audio PM lines): A3 PASS
   ~20 s, A2 PASS, A5 card, `audio selftest A5: PASS`, `audio selftest PM: PASS ... client=1
   ...` at ~130 s;
@@ -311,3 +327,82 @@ New:
   bounded item; idle-stats: the window length).
 - R7: S-RTC as in sleep-1 (R7/R10): only the -rtc pack, only after the owner's go.
 - R8: the packs contain device data (calibration, MACs): 0600 on gekko, never published.
+- R9 (r1): the trial now runs every A2/A5 pd-aud bound (no deadline). They have run in no
+  trial so far (only in the daily DTBs, never booted); a false trip would end the boot through
+  the CL0 watchdog with a `bounded pd-aud access "..."` line naming the section.
+
+## 12. r1 (Sol R1): the A2 no-deadline gate in the sleep-test DTBs; deadline audit
+
+**R1-S1 [blocker].** The trial DTB inherited `samsung,abox-a2-deadline-ms = <700000>` from the
+int10/gpupm1 trial. With it the A2 gate installs the CL0 watchdog petting deadline
+(`s3c2410wdt_crownlte_set_deadline()`, `pet_deadline_ns`), and `s3c2410wdt_suspend()` refuses
+every suspend that would stop the watchdog while a deadline is installed
+(`s3c2410_wdt.c:1834`, `suspend refused: watchdog under a deadline`): every s2idle, T1
+included, and a deep request the arbiter demotes to s2idle (the deep-only keep-armed path
+applies only to `PM_SUSPEND_MEM`). The deadline is CLOCK_BOOTTIME (`ktime_get_boot_fast_ns()`),
+so a deep sleep (T2/T3, 3 min) would also eat its remaining time, while the PID1 deadline
+counts awake time.
+
+**Change (1af72470e).** `exynos9810-crownlte-romram-v23a-int11.dts` deletes the property (the
+-rtc DTB includes it): the A2 gate is the int8/int10 no-deadline gate, as in the daily DTB.
+What stays: the A2 boots at `samsung,abox-a2-selftest-ms` (25 s), which the A5 service needs;
+the guard's requirement that the CL0 watchdog runs, is petted and has the reset enabled; every
+bounded pd-aud section (bring-up 90 s, first reads 1 s, service calls 1 s, the stop 5 s, the PM
+steps 5 s, the resume boot 30 s), which are no-ops under a deadline and therefore run now; the
+final stops (CL0 watchdog stop, diagnostic restart). What goes: the 700 s end-of-boot reset of
+the trial gate (the PID1 restart at 600 s of awake time ends the trial boot) and the A2
+`too close to the watchdog deadline` refusal. Nothing else in the trial depended on the A2
+deadline: the A3 check and DCVDD, the A5 card and the audio PM trial use the guard and the
+bounds, which work in both modes (the daily DTB already runs exactly this). Kernel unchanged.
+
+**Audit: every watchdog, deadline and timer in the int11 trial DTBs** (both variants) that could
+refuse a suspend or expire across a sleep:
+
+| # | Item | Clock / mechanism | Across a sleep | Status |
+|---|---|---|---|---|
+| 1 | A2 gate deadline (`samsung,abox-a2-deadline-ms`) | wdt `pet_deadline_ns` (BOOTTIME) + an absolute BOOTTIME hrtimer that stops petting | refused every suspend; would expire during a deep sleep | **removed (r1)** |
+| 2 | audio A1 deadline (`exynos9810-audio-a1.c`, the only other `set_deadline` caller besides S0) | wdt deadline | would refuse suspend | inactive: no audio-a1 node in any int11 DTB |
+| 3 | suspend S0 deadline (`exynos9810-pm.c`) | wdt deadline | would refuse suspend | inactive: no `samsung,exynos9810-pm` node (S0 diagnostics are not in int11) |
+| 4 | CL0 watchdog itself (`timeout-sec` 30) | hardware counter, petted by the driver | s2idle: stopped by its suspend and restarted at resume (sleep-1 keeps that); deep: `samsung,keep-armed-in-deep-suspend` keeps it counting with the 60 s suspend timeout | as sleep-1 designed; T2 waits 3 min on purpose to learn whether it counts in SYS_SLEEP (`sleep-1.md` F5); the sleep driver refuses deep if an armed watchdog has no reset or petting stopped |
+| 5 | final stops (`s3c2410wdt_crownlte_stop_petting()`): A2 bounds/SysMMU hold/left running, A3 unconfirmed LDO34 off, C2-LOST, MCT fault | latch: no reload ever again | a latched stop refuses every later suspend (`... no longer petted`) | correct: fault states only, the boot is ending |
+| 6 | A2/A5 bounds (r1: active) | delayed work on another CPU (jiffies), per section | no section spans a sleep: the PM steps run inside the suspend/resume callbacks, the resume boot after the thaw; jiffies do not advance while asleep | fine |
+| 7 | C2: `samsung,c2-arm-delay-ms` 45 s | one-shot | before any sleep | fine |
+| 8 | C2-LOST detector (`cpuidle-exynos9810.c` `e9810_det_*`) | jiffies scan; a CPU in the firmware stage > `E9810_DET_FW_MIN_MS`, then a ping, 200 ms, a reschedule IPI, 200 ms | skips offline CPUs (deep takes the secondaries offline) and CPUs that left the sampled firmware entry; jiffies exclude the sleep; a ping that cannot be enqueued gives no verdict | fine by design; no `samsung,c2-lost-drill`, no `samsung,mct-local-timers` in the DTBs. Never exercised across a system sleep (risk R10) |
+| 9 | A2 resume boot / audio PM trial / GPU PM trial | freezable work, bounded | run after the thaw; a real suspend in the audio trial's cycle makes it INVALID (int10 r4) | fine |
+| 10 | idle-stats windows 180-510 s | `system_long_wq` delayed works (jiffies) | a sleep inside a window would stretch it in wall time | the sleep tests run after the windows (section 8) |
+| 11 | one-shot self-tests: A3 20 s, A2 25 s, BT 40 s, boot QoS 40 s, perf 60 s, booster 95 s, ADC/battery 104-107 s, A5 90 s, shub 150 s | one-shot works | all before the sleep tests | fine |
+| 12 | A4a tone times | - | - | node disabled |
+| 13 | ROM-RAM PID1 (build-37 `init.c`) | the 600 s deadline: CLOCK_MONOTONIC samples plus a tick bound of (600 + 30) s of 100 ms `nanosleep()` ticks (also CLOCK_MONOTONIC); the log loop's 2-50 ms `nanosleep()` | awake time only: a sleep neither uses the budget nor trips the tick bound; no BOOTTIME, `alarm()`, `timerfd` or itimer in PID1 | fine |
+| 14 | the PMIC RTC alarm (-rtc only) | RTC alarm 0 | the intended T3 wake | OWNER GATE S-RTC |
+
+**r1 build and tests (tree 1af72470e).** Kernel unchanged (Image 915ae403, config 1b89933b);
+W=1, guard and every host test rerun with the section 5 results: W=1 (forced) 0 warnings/0 errors on the
+same 20 C files (the mali platform files through the kbase Kbuild: 6 recompiled, 0); Image
+rebuild 0 warnings, a further `make Image` compiles nothing; guard rc 0; shub-tlf 84 PASS,
+e9810-eint 102/0, shub-s3-model PASS, loglimit PASS, rail-outcome 864/0, e9810-sleep-test
+102/0, audio-pm-model PASS (23178 states) with its 6 mutations caught, A5b r2 15497/0, r3
+34267/0. DTBs: 36 dtc warnings each; the composition check above (0 mismatches, deadline
+property absent in the trial and -rtc DTBs); the daily DTB is unchanged (c5eda8cf).
+
+**r1 artifacts.** `/mnt/ssd/int11/ko-r1`. The r1 Image (`c477837e0a6eaced87fab0e27a53ff81ab86d46850ceea6d1171051f8e44d154`)
+is the same kernel as r0 (915ae403): the W=1 rerun relinked it, and the two Images differ only
+in the banner's build number and timestamp (`#3 ... 21:49:56` vs `#5 ... 22:04:17`, two copies)
+and the GNU build ID derived from them (32 bytes in all).
+
+| File | sha256 |
+|---|---|
+| Image (tree 1af72470e) | c477837e0a6eaced87fab0e27a53ff81ab86d46850ceea6d1171051f8e44d154 |
+| `exynos9810-crownlte-romram-v23a-int11.dtb` (r1, packed) | e824959d4b3439e098c1d54e7ba104c525ef7fbf2ca0e7fd77328930a77d7b04 |
+| `exynos9810-crownlte-romram-v23a-int11-rtc.dtb` (r1, packed) | a756097c28f9cb7fdbe0abb960f64453723f9248990a381cf5675c3b42dce154 |
+| `exynos9810-crownlte-int11.dtb` (daily, unchanged, not packed) | c5eda8cf37d6e014f23c230f3bb98c478eb57639fd26f75d29a1321c0927cf5d |
+| config (unchanged) | 1b89933bd00e4f40046a634c6742797e63cc52b13c153d34c189bddbec0f63b6 |
+| `rom-ram/pack-romram-int11-r1/recovery.img` (68149248 bytes, 0600; loader 0a27305c) | eb15bd2060f78b13874be15edde2fffbb6f89c08ccb162f6ff9d2d11d63f06d6 |
+| `rom-ram/pack-romram-int11-r1/manifest.json` (0600) | 49f8bd2cb745546d763c07464e3d62b02e17b4066c096357d97c6fe07dca728f |
+| `rom-ram/pack-romram-int11-rtc-r1/recovery.img` (68149248 bytes, 0600; loader e6c3a5cf) | 8cf43af19db137088fac0f3e5a3b7bc39f2b2aead9e191d7134a9f32a288e69d |
+| `rom-ram/pack-romram-int11-rtc-r1/manifest.json` (0600) | 543687a0f4d8ba697c6f1f2580337010f437f429fec13ee97403e46ba60d517f |
+
+`/mnt/ssd/int11/pack-i11-r1.sh` (shim bbea959, ramdisk build-37, parent a8198be0, restore
+8763860c). Copied to `C:\Users\Patrick\tools\trial-romram-20261104\int11-r1\` and
+`...\int11-rtc-r1\` with PROVENANCE.txt (sha256 verified); the r0 `int11\recovery.img` and
+`int11-rtc\recovery.img` deleted after that. The r0 packs refuse every s2idle (R1-S1): do not
+use them for the sleep tests.
