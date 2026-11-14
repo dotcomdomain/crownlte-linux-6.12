@@ -176,6 +176,22 @@ before. r2 build: config unchanged; W=1 0/0 on `sec_ts_y771.c`, `panel_mdnie.c`,
 `panel_recovery.c`; Image 0 warnings, d21bcb1e; guard pass; DTBs unchanged (hw2 trial 5e5cd3f4,
 daily ac7ef6c2; hw1 93157c30 / c68265a1 byte-identical). Pack `rom-ram/pack-romram-hw2-r2`.
 
+## 3d. r3 (Sol R3 on 671d33754: R1-S4/S5 resolved; two items)
+
+| Item | Fix | Where |
+|---|---|---|
+| R3-S1 blocker | **Key recovery.** When a command window finds level keys still possibly on after the bounded key-off retries, it queues the panel recovery work as a *key recovery*: a reset-pulse run outside the boot-once rule (`pr_done`) and without the ELVDD gate, at most 3 per 10 min with a backoff of 5 s doubling to 5 min (`dpu_panel_keys_recover()`). Commands are refused only while such a run is queued or running. After it: keys cleared -> normal; keys still on (reset refused or failed, or a level-1 DT without reset pulse) -> **degraded**: every command window proceeds with the keys possibly on (rate-limited warning) and key recoveries keep being tried at the rate limit, never permanently off. If no key recovery can run at all (recovery not configured, rate limit reached), the display goes degraded at once. Brightness is re-applied right after every key recovery, so a brightness change is never held back by more than one recovery attempt. mDNIe's first apply waits until the boot recovery run has ended | `decon_drv.c` `dpu_panel_keys_recover()` :3655 (limits :3643), degraded/refuse :3708-:3723, `pr_armed` :4106; `panel_recovery.c` key run :733, ELVDD bypass :650, end :838-:855; `panel_mdnie.c` :736; `dpu9810.h` :321 |
+| R3-S2 nit | queue overflow drops the queued entries only; the active command keeps its ownership until its own completion or result read releases it | `sec_ts_y771.c` :1473 |
+
+Screen off: in this adopt-mode display driver `FB_BLANK` has never powered the panel (int6 design:
+the blank is accepted and ignored, the panel stays on and dark at brightness 0). Screen off is
+therefore the brightness path, which in the degraded state proceeds; it never silently does
+nothing. A real panel power-off on blank is a separate display-track item.
+
+r3 build: config unchanged; W=1 0/0 on `sec_ts_y771.c`, `panel_mdnie.c`, `decon_drv.c`,
+`panel_recovery.c`; Image 0 warnings, a6d262e0; guard pass; DTBs unchanged (hw2 trial 5e5cd3f4,
+daily ac7ef6c2; hw1 93157c30 / c68265a1 byte-identical). Pack `rom-ram/pack-romram-hw2-r3`.
+
 ## 4. Build
 
 Commits: see `git log 0227548c3..` (touch, thermal, display, DT/config, doc).
