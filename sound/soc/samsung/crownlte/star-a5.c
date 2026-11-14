@@ -107,6 +107,7 @@ struct star_a5 {
 	u32 selftest_ms;
 	bool registered;
 	atomic_t cap_clamped, out_cleared;
+	bool blocked;			/* cap not verifiable: codec cut, boot ends */
 	char result[256];
 };
 
@@ -151,16 +152,21 @@ static int a5_clkout(struct star_a5 *s, bool on)
 	return ret;
 }
 
-static void a5_enforce(struct star_a5 *s, const char *when);
+static int a5_enforce(struct star_a5 *s, const char *when);
 
 /* ---- codec clocks (4.9 star_set_bias_level / uaif0 ops) ----------------- */
 
+/*
+ * BIAS_STANDBY from OFF: MCLK1, SYSCLK = FLL1, FLL1 from MCLK1; the first
+ * error is returned and what was set up is undone (Sol R1 A5 S7). BIAS_OFF
+ * runs every step and returns the first error.
+ */
 static int a5_set_bias_level(struct snd_soc_card *card, struct snd_soc_dapm_context *dapm,
 			     enum snd_soc_bias_level level)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
 	struct snd_soc_component *c = s->codec;
-	int ret;
+	int ret, ret2;
 
 	if (!c || dapm != snd_soc_component_get_dapm(c))
 		return 0;
@@ -168,29 +174,62 @@ static int a5_set_bias_level(struct snd_soc_card *card, struct snd_soc_dapm_cont
 	case SND_SOC_BIAS_STANDBY:
 		if (dapm->bias_level != SND_SOC_BIAS_OFF)
 			break;
+		if (READ_ONCE(s->blocked))
+			return -EIO;
 		ret = a5_clkout(s, true);
 		if (ret)
 			return ret;
 		ret = snd_soc_component_set_sysclk(c, MADERA_CLK_SYSCLK_1, MADERA_CLK_SRC_FLL1,
 						   A5_SYSCLK_RATE, SND_SOC_CLOCK_IN);
-		if (ret)
+		if (ret) {
 			dev_err(s->dev, A5 "SYSCLK to FLL1: %d\n", ret);
+			goto undo_clkout;
+		}
 		ret = snd_soc_component_set_pll(c, MADERA_FLL1_REFCLK, MADERA_FLL_SRC_MCLK1,
 						A5_MCLK1_RATE, A5_SYSCLK_RATE);
-		if (ret)
+		if (ret) {
 			dev_err(s->dev, A5 "FLL1 from MCLK1: %d\n", ret);
+			goto undo_sysclk;
+		}
 		break;
+undo_sysclk:
+		if (snd_soc_component_set_sysclk(c, MADERA_CLK_SYSCLK_1, 0, 0, 0))
+			dev_err(s->dev, A5 "SYSCLK off (unwind) failed\n");
+		if (snd_soc_component_set_pll(c, MADERA_FLL1_REFCLK, 0, 0, 0))
+			dev_err(s->dev, A5 "FLL1 off (unwind) failed\n");
+undo_clkout:
+		a5_clkout(s, false);
+		return ret;
 	case SND_SOC_BIAS_OFF:
 		ret = snd_soc_component_set_sysclk(c, MADERA_CLK_SYSCLK_1, 0, 0, 0);
 		if (ret)
 			dev_err(s->dev, A5 "SYSCLK off: %d\n", ret);
-		ret = snd_soc_component_set_pll(c, MADERA_FLL1_REFCLK, 0, 0, 0);
-		if (ret)
-			dev_err(s->dev, A5 "FLL1 off: %d\n", ret);
-		a5_clkout(s, false);
-		break;
+		ret2 = snd_soc_component_set_pll(c, MADERA_FLL1_REFCLK, 0, 0, 0);
+		if (ret2)
+			dev_err(s->dev, A5 "FLL1 off: %d\n", ret2);
+		ret = ret ? ret : ret2;
+		ret2 = a5_clkout(s, false);
+		if (ret2)
+			dev_err(s->dev, A5 "CLKOUT0 restore: %d\n", ret2);
+		return ret ? ret : ret2;
 	default:
 		break;
+	}
+	return 0;
+}
+
+/*
+ * The codec links run stereo I2S only (Sol R1 A5 S8): madera frames I2S as
+ * two slots, the 4.9 HAL uses 2 channels on UAIF0/UAIF2, and FLL2's
+ * reference must equal the BCLK the UAIF drives (rate x channels x width).
+ */
+static int a5_codec_link_check(struct star_a5 *s, const char *link,
+			       struct snd_pcm_hw_params *params)
+{
+	if (params_channels(params) != 2) {
+		dev_err(s->dev, A5 "%s: %u channels refused (stereo I2S only)\n", link,
+			params_channels(params));
+		return -EINVAL;
 	}
 	return 0;
 }
@@ -200,8 +239,12 @@ static int a5_uaif0_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_pa
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
 	struct star_a5 *s = snd_soc_card_get_drvdata(rtd->card);
 	unsigned int rate = params_rate(params);
+	int ret = a5_codec_link_check(s, "UAIF0", params);
 
-	s->fll2_ref = rate * params_width(params) * 2;
+	if (ret)
+		return ret;
+	/* = the UAIF0 bit clock abox-a5.c programs: rate x channels x width */
+	s->fll2_ref = rate * params_channels(params) * params_width(params);
 	s->asyncclk = rate % 8000 ? A5_SYSCLK_RATE_44K : A5_SYSCLK_RATE;
 	dev_info(s->dev, A5 "UAIF0 %c: %u Hz %d bit %u ch, FLL2 ref (AIF1 BCLK) %u Hz\n",
 		 ss->stream ? 'C' : 'P', rate, params_width(params), params_channels(params),
@@ -216,17 +259,35 @@ static int a5_uaif0_prepare(struct snd_pcm_substream *ss)
 	struct snd_soc_component *c = snd_soc_rtd_to_codec(rtd, 0)->component;
 	int ret;
 
-	a5_enforce(s, "UAIF0 prepare");
+	/* the cap verified before the stream, else no stream (Sol R1 A5 S1) */
+	ret = a5_enforce(s, "UAIF0 prepare");
+	if (ret)
+		return ret;
 	/* the ABOX bit clock must run before FLL2 locks to it (4.9) */
-	crownlte_abox_a5_uaif_tristate(rtd, 0);
+	ret = crownlte_abox_a5_uaif_tristate(rtd, 0);
+	if (ret) {
+		dev_err(s->dev, A5 "UAIF0 bit clock on: %d\n", ret);
+		return ret;
+	}
 	ret = snd_soc_component_set_sysclk(c, MADERA_CLK_ASYNCCLK_1, MADERA_CLK_SRC_FLL2,
 					   s->asyncclk, SND_SOC_CLOCK_IN);
-	if (ret)
+	if (ret) {
 		dev_err(s->dev, A5 "ASYNCCLK to FLL2: %d\n", ret);
+		goto undo_tristate;
+	}
 	ret = snd_soc_component_set_pll(c, MADERA_FLL2_REFCLK, MADERA_FLL_SRC_AIF1BCLK,
 					s->fll2_ref, s->asyncclk);
-	if (ret)
+	if (ret) {
 		dev_err(s->dev, A5 "FLL2 from AIF1 BCLK: %d\n", ret);
+		goto undo_sysclk;
+	}
+	return 0;
+undo_sysclk:
+	if (snd_soc_component_set_sysclk(c, MADERA_CLK_ASYNCCLK_1, 0, 0, 0))
+		dev_err(s->dev, A5 "ASYNCCLK off (unwind) failed\n");
+undo_tristate:
+	if (crownlte_abox_a5_uaif_tristate(rtd, 1))
+		dev_err(s->dev, A5 "UAIF0 bit clock off (unwind) failed\n");
 	return ret;
 }
 
@@ -252,6 +313,17 @@ static const struct snd_soc_ops a5_uaif0_ops = {
 	.hw_params = a5_uaif0_hw_params,
 	.prepare = a5_uaif0_prepare,
 	.shutdown = a5_uaif0_shutdown,
+};
+
+static int a5_uaif2_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
+
+	return a5_codec_link_check(snd_soc_card_get_drvdata(rtd->card), "UAIF2", params);
+}
+
+static const struct snd_soc_ops a5_uaif2_ops = {
+	.hw_params = a5_uaif2_hw_params,
 };
 
 /* 4.9 star_uaif0_init(): codec clocks, AIF1 on ASYNCCLK */
@@ -491,87 +563,165 @@ static const unsigned int a5_gated_mix_base[] = {
 };
 
 /*
- * The registers behind the cap, read from the codec (cache = hardware: the
- * card keeps the codec resumed). @fix: write the cap / None back. Returns
- * the number of registers found above the cap or routed.
+ * One field of the cap: read (checked), and with @fix write the limit back
+ * (checked) and read it again (Sol R1 A5 S1). Reads come from the madera
+ * regmap cache, which equals the hardware for these non-volatile registers
+ * once a write returned 0 (the card keeps the codec resumed); a failed SPI
+ * write returns an error here. 0 = within the limit (now), -errno = I/O
+ * error or the value is still above the limit.
  */
-static int a5_check_codec(struct star_a5 *s, bool fix)
+static int a5_cap_field(struct regmap *rm, unsigned int reg, unsigned int mask,
+			unsigned int shift, unsigned int limit, bool fix, int *bad)
 {
-	struct snd_soc_component *c = s->codec;
-	unsigned int v, i, j, reg;
-	int bad = 0;
+	unsigned int v;
+	int ret;
 
-	if (!c)
+	ret = regmap_read(rm, reg, &v);
+	if (ret)
+		return ret;
+	if (((v & mask) >> shift) <= limit)
 		return 0;
-	for (reg = MADERA_DAC_DIGITAL_VOLUME_2L; reg <= MADERA_DAC_DIGITAL_VOLUME_2R; reg += 4) {
-		v = snd_soc_component_read(c, reg);
-		if ((v & MADERA_OUT_VOL_MASK) > A5_HPOUT2_VOL_CAP) {
-			bad++;
-			if (fix)
-				snd_soc_component_update_bits(c, reg, MADERA_OUT_VOL_MASK,
-							      A5_HPOUT2_VOL_CAP);
-		}
-	}
-	for (i = 0; i < ARRAY_SIZE(a5_mix_base); i++)
-		for (j = 0; j < 4; j++) {
-			reg = a5_mix_base[i] + 2 * j + 1;	/* INPUT_n_VOLUME */
-			v = snd_soc_component_read(c, reg);
-			if (((v & MADERA_MIXER_VOL_MASK) >> MADERA_MIXER_VOL_SHIFT) >
-			    A5_MIX_VOL_CAP) {
-				bad++;
-				if (fix)
-					snd_soc_component_update_bits(c, reg, MADERA_MIXER_VOL_MASK,
-						A5_MIX_VOL_CAP << MADERA_MIXER_VOL_SHIFT);
-			}
-		}
-	for (i = 0; i < ARRAY_SIZE(a5_gated_mix_base); i++)
-		for (j = 0; j < 4; j++) {
-			reg = a5_gated_mix_base[i] + 2 * j;	/* INPUT_n_SOURCE */
-			v = snd_soc_component_read(c, reg);
-			if (v & 0xff) {
-				bad++;
-				if (fix)
-					snd_soc_component_update_bits(c, reg, 0xff, 0);
-			}
-		}
-	return bad;
+	(*bad)++;
+	if (!fix)
+		return 0;
+	ret = regmap_update_bits(rm, reg, mask, limit << shift);
+	if (ret)
+		return ret;
+	ret = regmap_read(rm, reg, &v);
+	if (ret)
+		return ret;
+	return ((v & mask) >> shift) <= limit ? 0 : -EIO;
 }
 
 /*
- * Last check on the registers, independent of the write path: when the
- * HEADPHONE endpoint powers up (also for control-driven changes) and
- * before every UAIF0 stream (a5_uaif0_prepare()). Anything above the cap
- * is written back and counted; any output other than HPOUT2 that is
- * enabled is switched off and counted as a dropped speaker route.
+ * Every register behind the cap and the output gate: HPOUT2 DAC volumes,
+ * HPOUT2 mixer input volumes, the HPOUT1/HPOUT3/SPKDAT1 mixer sources and
+ * the non-HPOUT2 output enables. *bad = fields found above the limit (or
+ * routed / enabled). Returns 0, or the first error (I/O, or not brought
+ * within the limit with @fix).
  */
-static void a5_enforce(struct star_a5 *s, const char *when)
+static int a5_check_codec(struct star_a5 *s, bool fix, int *bad)
 {
-	unsigned int v;
-	int bad;
+	struct regmap *rm = s->codec ? s->codec->regmap : NULL;
+	unsigned int i, j, reg;
+	int ret;
 
-	if (!s->codec)
-		return;
-	bad = a5_check_codec(s, true);
-	if (bad) {
-		atomic_add(bad, &s->cap_clamped);
-		dev_err(s->dev, A5 "%s: %d codec register(s) above the HPOUT2 cap or routed to a gated output: written back\n",
-			when, bad);
+	*bad = 0;
+	if (!rm)
+		return -ENODEV;
+	for (reg = MADERA_DAC_DIGITAL_VOLUME_2L; reg <= MADERA_DAC_DIGITAL_VOLUME_2R; reg += 4) {
+		ret = a5_cap_field(rm, reg, MADERA_OUT_VOL_MASK, 0, A5_HPOUT2_VOL_CAP, fix, bad);
+		if (ret)
+			return ret;
 	}
-	v = snd_soc_component_read(s->codec, MADERA_OUTPUT_ENABLES_1);
-	if (v & A5_OTHER_OUT_ENA) {
-		snd_soc_component_update_bits(s->codec, MADERA_OUTPUT_ENABLES_1,
-					      A5_OTHER_OUT_ENA, 0);
-		atomic_inc(&s->out_cleared);
-		crownlte_a5_speaker_route_dropped(s->dev, "codec output other than HPOUT2 enabled");
-	}
+	for (i = 0; i < ARRAY_SIZE(a5_mix_base); i++)
+		for (j = 0; j < 4; j++) {
+			ret = a5_cap_field(rm, a5_mix_base[i] + 2 * j + 1,	/* INPUT_n_VOLUME */
+					   MADERA_MIXER_VOL_MASK, MADERA_MIXER_VOL_SHIFT,
+					   A5_MIX_VOL_CAP, fix, bad);
+			if (ret)
+				return ret;
+		}
+	for (i = 0; i < ARRAY_SIZE(a5_gated_mix_base); i++)
+		for (j = 0; j < 4; j++) {
+			ret = a5_cap_field(rm, a5_gated_mix_base[i] + 2 * j,	/* INPUT_n_SOURCE */
+					   0xff, 0, 0, fix, bad);
+			if (ret)
+				return ret;
+		}
+	return a5_cap_field(rm, MADERA_OUTPUT_ENABLES_1, A5_OTHER_OUT_ENA, 0, 0, fix, bad);
 }
 
+/*
+ * The cap or the output gate cannot be verified: fail closed. Best effort
+ * first (HPOUT2 muted, every codec output enable off), then the A3 codec
+ * power cut (LDO34 off for the rest of the boot) and the end of the boot,
+ * whatever the best effort achieved. Further streams are refused.
+ */
+static void a5_fail_closed(struct star_a5 *s, const char *why)
+{
+	struct regmap *rm = s->codec ? s->codec->regmap : NULL;
+	int ret;
+
+	if (xchg(&s->blocked, true))
+		return;
+	dev_emerg(s->dev, A5 "%s: HPOUT2 cap / output gate not verified: muting, codec power cut, ending the boot\n",
+		  why);
+	if (rm) {
+		regmap_update_bits(rm, MADERA_DAC_DIGITAL_VOLUME_2L, MADERA_OUT2L_MUTE,
+				   MADERA_OUT2L_MUTE);
+		regmap_update_bits(rm, MADERA_DAC_DIGITAL_VOLUME_2R, MADERA_OUT2L_MUTE,
+				   MADERA_OUT2L_MUTE);
+		regmap_update_bits(rm, MADERA_OUTPUT_ENABLES_1, A5_HP_ENA | A5_OTHER_OUT_ENA, 0);
+	}
+	ret = exynos9810_audio_a3_codec_force_off();
+	dev_emerg(s->dev, A5 "codec power cut: %s (%d)\n", ret ? "NOT confirmed" : "LDO34 off",
+		  ret);
+	exynos9810_audio_a3_end_trial("audio A5: HPOUT2 cap not verified");
+}
+
+/*
+ * Before every UAIF0 stream (prepare) and before each HPOUT2 output powers
+ * up (the guard supplies): anything above the cap is written back and
+ * counted; if that cannot be verified the codec is cut (a5_fail_closed())
+ * and the caller gets an error.
+ */
+static int a5_enforce(struct star_a5 *s, const char *when)
+{
+	int bad, ret;
+
+	if (READ_ONCE(s->blocked))
+		return -EIO;
+	ret = a5_check_codec(s, true, &bad);
+	if (bad) {
+		atomic_add(bad, &s->cap_clamped);
+		dev_err(s->dev, A5 "%s: %d codec field(s) above the HPOUT2 cap, routed to a gated output or enabled there: %s\n",
+			when, bad, ret ? "NOT brought back" : "written back and verified");
+	}
+	if (ret) {
+		dev_err(s->dev, A5 "%s: cap check failed: %d\n", when, ret);
+		a5_fail_closed(s, when);
+		return ret;
+	}
+	return 0;
+}
+
+/*
+ * HPOUT2 guards (Sol R1 A5 S2): card supplies of the codec's OUT2L/OUT2R
+ * PGAs. DAPM powers supplies before PGAs in every power-up sequence, also
+ * one driven by a control change, so the cap is verified before the codec
+ * writes the HPOUT2 enable bit. DAPM only logs an event error, so a failed
+ * verification cuts the codec (a5_enforce() -> a5_fail_closed()).
+ */
+static int a5_hpout2_guard_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *k,
+				 int event)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(w->dapm->card);
+
+	return a5_enforce(s, w->name);
+}
+
+/*
+ * Output gate supply of OUT1L/R, OUT3L/R, OUT5L/R: these outputs only power
+ * up if a route reached them past the mixer gate. Fail closed before their
+ * enable bit is written.
+ */
+static int a5_gate_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *k, int event)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(w->dapm->card);
+
+	crownlte_a5_speaker_route_dropped(s->dev, "codec output other than HPOUT2 powering up");
+	atomic_inc(&s->out_cleared);
+	a5_fail_closed(s, "a gated codec output (HPOUT1/HPOUT3/SPKDAT1) powering up");
+	return -EPERM;
+}
+
+/* after the headphone endpoint is on: a last look (also counts) */
 static int a5_hp_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *k, int event)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(w->dapm->card);
 
-	a5_enforce(s, event == SND_SOC_DAPM_PRE_PMU ? "headphone power-up" : "headphone on");
-	return 0;
+	return a5_enforce(s, event == SND_SOC_DAPM_POST_PMU ? "headphone on" : "headphone off");
 }
 
 /* ---- card ------------------------------------------------------------- */
@@ -589,6 +739,12 @@ static const struct snd_soc_dapm_widget a5_widgets[] = {
 	SND_SOC_DAPM_MIC("HEADSETMIC", NULL),
 	SND_SOC_DAPM_MIC("FM", NULL),
 	SND_SOC_DAPM_HP("HEADPHONE", a5_hp_event),
+	SND_SOC_DAPM_SUPPLY("A5 HPOUT2L Guard", SND_SOC_NOPM, 0, 0, a5_hpout2_guard_event,
+			    SND_SOC_DAPM_PRE_PMU),
+	SND_SOC_DAPM_SUPPLY("A5 HPOUT2R Guard", SND_SOC_NOPM, 0, 0, a5_hpout2_guard_event,
+			    SND_SOC_DAPM_PRE_PMU),
+	SND_SOC_DAPM_SUPPLY("A5 Output Gate", SND_SOC_NOPM, 0, 0, a5_gate_event,
+			    SND_SOC_DAPM_PRE_PMU),
 	SND_SOC_DAPM_MIC("BLUETOOTH MIC", NULL),
 	SND_SOC_DAPM_SPK("BLUETOOTH SPK", NULL),
 };
@@ -624,6 +780,15 @@ static const struct snd_soc_dapm_route a5_routes[] = {
 	{ "IN2BR", NULL, "FM" },
 	{ "HEADPHONE", NULL, "HPOUT2L" },
 	{ "HEADPHONE", NULL, "HPOUT2R" },
+	/* guards in front of the codec output PGAs (Sol R1 A5 S2) */
+	{ "OUT2L", NULL, "A5 HPOUT2L Guard" },
+	{ "OUT2R", NULL, "A5 HPOUT2R Guard" },
+	{ "OUT1L", NULL, "A5 Output Gate" },
+	{ "OUT1R", NULL, "A5 Output Gate" },
+	{ "OUT3L", NULL, "A5 Output Gate" },
+	{ "OUT3R", NULL, "A5 Output Gate" },
+	{ "OUT5L", NULL, "A5 Output Gate" },
+	{ "OUT5R", NULL, "A5 Output Gate" },
 	{ "BLUETOOTH SPK", NULL, "ABOX UAIF3 Playback" },
 	{ "ABOX UAIF3 Capture", NULL, "BLUETOOTH MIC" },
 	{ "VOUTPUT", NULL, "ABOX UAIF0 Playback" },
@@ -635,7 +800,7 @@ static const struct snd_soc_dapm_route a5_routes[] = {
 static int a5_late_probe(struct snd_soc_card *card)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
-	int ret;
+	int ret, bad;
 
 	if (!s->codec)
 		return -ENODEV;
@@ -659,9 +824,14 @@ static int a5_late_probe(struct snd_soc_card *card)
 	if (ret)
 		return ret;
 	/* the codec default is 0 dB: bring every register below the cap now */
-	ret = a5_check_codec(s, true);
-	dev_info(s->dev, A5 "HPOUT2 cap %#x (-40 dB) and mixer input cap 0 dB in place (%d register(s) brought down), HPOUT1/HPOUT3/SPKDAT1 gated\n",
-		 A5_HPOUT2_VOL_CAP, ret);
+	ret = a5_check_codec(s, true, &bad);
+	if (ret) {
+		dev_err(s->dev, A5 "HPOUT2 cap not verified at registration (%d): card refused\n",
+			ret);
+		return ret;
+	}
+	dev_info(s->dev, A5 "HPOUT2 cap %#x (-40 dB) and mixer input cap 0 dB in place and verified (%d field(s) brought down), HPOUT1/HPOUT3/SPKDAT1 gated\n",
+		 A5_HPOUT2_VOL_CAP, bad);
 	return 0;
 }
 
@@ -771,6 +941,7 @@ static int a5_build_links(struct star_a5 *s)
 	s->links[16].init = a5_uaif0_init;
 	s->links[16].ops = &a5_uaif0_ops;
 	s->links[18].init = a5_uaif2_init;
+	s->links[18].ops = &a5_uaif2_ops;
 	/* 24: CPU-DSP trace (codec compress, 4.9 pcm dump interface) */
 	l = &s->links[24];
 	l->name = "CPU-DSP trace";
@@ -890,7 +1061,7 @@ static void a5_selftest(struct work_struct *w)
 	bool seen[A5_NUM_LINKS] = { };
 	const char *why = NULL;
 	bool amp_unbound, pass;
-	int cap_bad;
+	int cap_bad, cap_err;
 
 	pr_info(A5T "start uptime=%lld ms\n", ktime_to_ms(ktime_get_boottime()));
 	if (!s->registered || !card->instantiated) {
@@ -975,7 +1146,7 @@ mismatch:
 	}
 	fwc = crownlte_abox_a5_fw_components(&fwctl);
 	amp_unbound = a5_amp_unbound();
-	cap_bad = a5_check_codec(s, false);
+	cap_err = a5_check_codec(s, false, &cap_bad);
 
 	if (pcm_bad)
 		why = "pcm-order";
@@ -985,7 +1156,9 @@ mismatch:
 		why = "missing-ctls";
 	else if (!amp_unbound)
 		why = "amp-bound";
-	else if (cap_bad || atomic_read(&s->out_cleared))
+	else if (cap_err)
+		why = "hpout2-cap (codec read failed)";
+	else if (cap_bad || atomic_read(&s->out_cleared) || READ_ONCE(s->blocked))
 		why = "hpout2-cap";
 	else if (exynos9810_abox_svc_state(s->abox_svc, NULL) != ABOX_SVC_RUNNING)
 		why = "abox-service";

@@ -284,8 +284,10 @@ struct a5 {
 	struct device *dev;
 	struct device *abox;		/* the A2 ABOX boot device */
 	struct regmap *regmap;
-	struct snd_soc_component *cmpnt;
+	struct snd_soc_component *cmpnt;	/* under comp_mutex */
 	struct abox_svc_client client;
+	bool dead;			/* the A2 service failed for good */
+	struct work_struct dead_work;
 	struct clk *clk_audif, *clk_bus, *clk_pll;
 	struct pinctrl *pinctrl;
 	struct mutex lock;		/* sif state, uaif state, audif */
@@ -302,8 +304,14 @@ struct a5 {
 	unsigned int audio_mode, sound_type;
 	long vol_factor3;
 
-	/* firmware component controls (4.9 abox_register_component()) */
-	spinlock_t comp_lock;		/* comp[].addr, ncomp (IRQ side) */
+	/*
+	 * firmware component controls (4.9 abox_register_component()).
+	 * comp_mutex guards comp[] beyond .addr, nctl_registered and cmpnt; it
+	 * is never held while controls are added (card controls_rwsem, Sol R1
+	 * A5 S4). comp_lock guards comp[].addr and ncomp against the IRQ.
+	 */
+	struct mutex comp_mutex;
+	spinlock_t comp_lock;
 	struct a5_fw_comp comp[A5_MAX_FW_COMPONENTS];
 	unsigned int ncomp, nctl_registered;
 	struct work_struct comp_work;
@@ -823,6 +831,9 @@ static int a5_if_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 
 	if (v < mc->min || v > mc->max)
 		return -EINVAL;
+	/* the codec links (UAIF0 AIF1, UAIF2 AIF3): stereo I2S only (Sol R1 A5 S8) */
+	if (mc->reg == IF_CHANNEL && (mc->shift == 0 || mc->shift == 2) && v != 2)
+		return -EINVAL;
 	mutex_lock(&a->lock);
 	if (mc->reg == IF_WIDTH)
 		f->width = v;
@@ -1248,12 +1259,40 @@ static int a5_fw_ctl_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 	return ret;
 }
 
-/* read one reported descriptor from firmware memory (worker context) */
+static void a5_fw_ctls_free(struct a5_fw_ctl *ctl, unsigned int n)
+{
+	unsigned int i;
+
+	if (!ctl)
+		return;
+	for (i = 0; i < n; i++)
+		kfree(ctl[i].cache);
+	kfree(ctl);
+}
+
+/* devm action for a published component: its controls live until unbind */
+static void a5_fw_comp_release(void *data)
+{
+	struct a5_fw_comp *fc = data;
+
+	a5_fw_ctls_free(fc->ctl, fc->nctl);
+	fc->ctl = NULL;
+	fc->nctl = 0;
+	fc->read = false;
+}
+
+/*
+ * Read one reported descriptor from firmware memory (worker context,
+ * comp_mutex held). Everything is built in local state and published into
+ * @fc only on success, so a failed read is retried from scratch (Sol R1 A5
+ * S5).
+ */
 static int a5_fw_comp_read(struct a5 *a, struct a5_fw_comp *fc)
 {
 	struct a5_fw_desc_head h;
-	struct a5_fw_control *raw;
-	unsigned int i;
+	struct a5_fw_control *raw = NULL;
+	struct a5_fw_ctl *ctl = NULL;
+	unsigned int i, n = 0;
 	int ret;
 
 	ret = exynos9810_abox_svc_fw_read(a->abox, fc->addr, &h, sizeof(h));
@@ -1266,54 +1305,63 @@ static int a5_fw_comp_read(struct a5 *a, struct a5_fw_comp *fc)
 		return -EINVAL;
 	}
 	raw = kcalloc(h.control_count, sizeof(*raw), GFP_KERNEL);
-	fc->ctl = devm_kcalloc(a->dev, h.control_count, sizeof(*fc->ctl), GFP_KERNEL);
-	if (!raw || !fc->ctl) {
-		kfree(raw);
-		return -ENOMEM;
+	ctl = kcalloc(h.control_count, sizeof(*ctl), GFP_KERNEL);
+	if (!raw || !ctl) {
+		ret = -ENOMEM;
+		goto fail;
 	}
 	ret = exynos9810_abox_svc_fw_read(a->abox, fc->addr + sizeof(h), raw,
 					  h.control_count * sizeof(*raw));
 	if (ret)
-		goto out;
-	fc->id = h.id;
-	strscpy(fc->name, h.name, sizeof(fc->name));
+		goto fail;
 	for (i = 0; i < h.control_count; i++) {
-		struct a5_fw_ctl *c = &fc->ctl[fc->nctl];
+		struct a5_fw_ctl *c = &ctl[n];
 
 		raw[i].name[15] = 0;
 		if (!raw[i].count || raw[i].count > A5_BUNDLE_WORDS - 3 ||
 		    raw[i].count > ARRAY_SIZE(((struct snd_ctl_elem_value *)0)->value.integer.value) ||
 		    raw[i].min > raw[i].max) {
 			dev_err(a->dev, A5 "firmware control %s %s: count %u range %d..%d, ignored\n",
-				fc->name, raw[i].name, raw[i].count, raw[i].min, raw[i].max);
+				h.name, raw[i].name, raw[i].count, raw[i].min, raw[i].max);
 			continue;
+		}
+		c->cache = kcalloc(raw[i].count, sizeof(int), GFP_KERNEL);
+		if (!c->cache) {
+			ret = -ENOMEM;
+			goto fail;
 		}
 		c->a = a;
 		c->desc_id = h.id;
 		c->ctl_id = raw[i].id;
-		strscpy(c->desc_name, fc->name, sizeof(c->desc_name));
+		strscpy(c->desc_name, h.name, sizeof(c->desc_name));
 		strscpy(c->ctl_name, raw[i].name, sizeof(c->ctl_name));
 		c->count = raw[i].count;
 		c->min = raw[i].min;
 		c->max = raw[i].max;
 		c->gated = a5_fw_ctl_gated(c->desc_name, c->ctl_name);
-		c->cache = devm_kcalloc(a->dev, c->count, sizeof(int), GFP_KERNEL);
-		if (!c->cache) {
-			ret = -ENOMEM;
-			goto out;
-		}
-		fc->nctl++;
+		n++;
 	}
+	kfree(raw);
+	/* publish (fc held nothing: a failed earlier attempt published nothing) */
+	fc->id = h.id;
+	strscpy(fc->name, h.name, sizeof(fc->name));
+	fc->ctl = ctl;
+	fc->nctl = n;
 	fc->read = true;
-out:
+	ret = devm_add_action_or_reset(a->dev, a5_fw_comp_release, fc);
+	return ret;	/* on error: released, fc reset, retried at the next report */
+fail:
+	a5_fw_ctls_free(ctl, n);	/* ctl[n].cache is NULL when n failed */
 	kfree(raw);
 	return ret;
 }
 
-static int a5_fw_comp_register(struct a5 *a, struct a5_fw_comp *fc)
+/* comp_mutex NOT held: snd_ctl_add() takes the card's controls_rwsem */
+static unsigned int a5_fw_comp_register(struct a5 *a, struct snd_soc_component *cmpnt,
+					struct a5_fw_comp *fc)
 {
-	unsigned int i;
-	int ret = 0;
+	unsigned int i, added = 0;
+	int ret;
 
 	for (i = 0; i < fc->nctl; i++) {
 		struct a5_fw_ctl *c = &fc->ctl[i];
@@ -1328,52 +1376,68 @@ static int a5_fw_comp_register(struct a5 *a, struct a5_fw_comp *fc)
 		char *name = devm_kasprintf(a->dev, GFP_KERNEL, "%s %s", c->desc_name,
 					    c->ctl_name);
 
-		if (!name)
-			return -ENOMEM;
+		if (!name) {
+			dev_err(a->dev, A5 "firmware control %s %s: no memory\n", c->desc_name,
+				c->ctl_name);
+			continue;
+		}
 		kc.name = name;
-		ret = snd_soc_add_component_controls(a->cmpnt, &kc, 1);
+		ret = snd_soc_add_component_controls(cmpnt, &kc, 1);
 		if (ret)
 			dev_err(a->dev, A5 "firmware control \"%s\" not added: %d\n", name, ret);
 		else
-			a->nctl_registered++;
+			added++;
 	}
-	fc->registered = true;
-	dev_info(a->dev, A5 "firmware component %u \"%s\": %u controls%s\n", fc->id, fc->name,
-		 fc->nctl, fc->nctl && fc->ctl[0].gated ? " (DSM gated)" : "");
-	return ret;
+	dev_info(a->dev, A5 "firmware component %u \"%s\": %u/%u controls%s\n", fc->id, fc->name,
+		 added, fc->nctl, fc->nctl && fc->ctl[0].gated ? " (DSM gated)" : "");
+	return added;
 }
 
-/* 4.9 abox_register_component_work_func() */
+/*
+ * 4.9 abox_register_component_work_func(). Phase 1 under comp_mutex: read
+ * and publish new descriptors, claim the ones to register. Phase 2 with no
+ * driver lock held: add their controls (Sol R1 A5 S4). The component cannot
+ * go away in between: a5_cmpnt_remove() cancels this work before it clears
+ * cmpnt, and a published descriptor is not changed again until unbind.
+ */
 static void a5_comp_work(struct work_struct *w)
 {
 	struct a5 *a = container_of(w, struct a5, comp_work);
-	unsigned int i, n;
+	struct a5_fw_comp *todo[A5_MAX_FW_COMPONENTS];
+	struct snd_soc_component *cmpnt;
+	unsigned int i, j, n, ntodo = 0, added = 0;
 	unsigned long flags;
 
-	mutex_lock(&a->lock);
+	mutex_lock(&a->comp_mutex);
 	spin_lock_irqsave(&a->comp_lock, flags);
 	n = a->ncomp;
 	spin_unlock_irqrestore(&a->comp_lock, flags);
+	cmpnt = a->cmpnt && a->cmpnt->card ? a->cmpnt : NULL;
 	for (i = 0; i < n; i++) {
 		struct a5_fw_comp *fc = &a->comp[i];
-		unsigned int j;
-		bool dup = false;
 
 		if (!fc->read) {
 			if (a5_fw_comp_read(a, fc))
 				continue;
 			for (j = 0; j < i; j++)
 				if (a->comp[j].read && !strcmp(a->comp[j].name, fc->name))
-					dup = true;
-			if (dup) {
-				fc->registered = true;	/* same component reported again */
-				continue;
-			}
+					fc->registered = true;	/* same component again */
 		}
-		if (fc->read && !fc->registered && a->cmpnt && a->cmpnt->card)
-			a5_fw_comp_register(a, fc);
+		if (fc->read && !fc->registered && cmpnt) {
+			fc->registered = true;
+			todo[ntodo++] = fc;
+		}
 	}
-	mutex_unlock(&a->lock);
+	mutex_unlock(&a->comp_mutex);
+
+	for (i = 0; i < ntodo; i++)
+		added += a5_fw_comp_register(a, cmpnt, todo[i]);
+
+	if (added) {
+		mutex_lock(&a->comp_mutex);
+		a->nctl_registered += added;
+		mutex_unlock(&a->comp_mutex);
+	}
 }
 
 unsigned int crownlte_abox_a5_fw_components(unsigned int *controls)
@@ -1385,13 +1449,13 @@ unsigned int crownlte_abox_a5_fw_components(unsigned int *controls)
 		*controls = 0;
 	if (!a)
 		return 0;
-	mutex_lock(&a->lock);
-	for (i = 0; i < a->ncomp; i++)
-		if (a->comp[i].registered && a->comp[i].nctl)
+	mutex_lock(&a->comp_mutex);
+	for (i = 0; i < ARRAY_SIZE(a->comp); i++)
+		if (a->comp[i].read && a->comp[i].registered && a->comp[i].nctl)
 			n++;
 	if (controls)
 		*controls = a->nctl_registered;
-	mutex_unlock(&a->lock);
+	mutex_unlock(&a->comp_mutex);
 	return n;
 }
 EXPORT_SYMBOL_GPL(crownlte_abox_a5_fw_components);
@@ -1468,6 +1532,60 @@ static void a5_rx(struct abox_svc_client *client, const void *msg)
 			     m->ipcid, m->msgtype);
 }
 
+/*
+ * The A2 service failed for good (firmware fault, SysMMU hold, failed boot,
+ * shutdown): called under the A2 service lock from any context (Sol R1 A5
+ * S3). The streams are stopped from process context.
+ */
+static void a5_svc_failed(struct abox_svc_client *client)
+{
+	struct a5 *a = container_of(client, struct a5, client);
+
+	WRITE_ONCE(a->dead, true);
+	schedule_work(&a->dead_work);
+}
+
+/*
+ * Every open stream ends DISCONNECTED (the service does not come back in
+ * this boot), as snd_pcm_dev_disconnect() does: a running stream through
+ * snd_pcm_stop() (its trigger then skips the IPC), any other by state;
+ * poll/read/write/drain waiters are woken. No ABOX access: every svc call
+ * refuses after the failure.
+ */
+static void a5_stop_dma(struct a5_dma *d)
+{
+	struct snd_pcm_substream *ss;
+
+	mutex_lock(&d->sub_mutex);
+	WRITE_ONCE(d->running, false);
+	ss = d->substream;
+	if (ss) {
+		snd_pcm_stream_lock_irq(ss);
+		if (ss->runtime) {
+			if (snd_pcm_running(ss))
+				snd_pcm_stop(ss, SNDRV_PCM_STATE_DISCONNECTED);
+			__snd_pcm_set_state(ss->runtime, SNDRV_PCM_STATE_DISCONNECTED);
+			wake_up(&ss->runtime->sleep);
+			wake_up(&ss->runtime->tsleep);
+		}
+		snd_pcm_stream_unlock_irq(ss);
+		dev_err(d->a->dev, A5 "%cDMA%d: ABOX service failed, stream disconnected\n",
+			d->capture ? 'W' : 'R', d->id);
+	}
+	mutex_unlock(&d->sub_mutex);
+}
+
+static void a5_dead_work(struct work_struct *w)
+{
+	struct a5 *a = container_of(w, struct a5, dead_work);
+	int i;
+
+	for (i = 0; i < A5_NUM_RDMA; i++)
+		a5_stop_dma(&a->rdma[i]);
+	for (i = 0; i < A5_NUM_WDMA; i++)
+		a5_stop_dma(&a->wdma[i]);
+}
+
 /* ---- PCM (4.9 abox_rdma.c / abox_wdma.c through IPC) ------------------- */
 
 static const struct snd_pcm_hardware a5_pcm_hw = {
@@ -1540,7 +1658,8 @@ static int a5_pcm_open(struct snd_soc_component *c, struct snd_pcm_substream *ss
 				     d->capture ? 'W' : 'R', d->id);
 		return -ENODEV;
 	}
-	if (exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
+	if (READ_ONCE(a->dead) ||
+	    exynos9810_abox_svc_state(a->abox, NULL) != ABOX_SVC_RUNNING)
 		return -ENODEV;
 	if (!d->mapped)
 		return -ENOMEM;
@@ -1646,6 +1765,12 @@ static int a5_pcm_prepare(struct snd_soc_component *c, struct snd_pcm_substream 
 	return a5_pcm_msg(d, PCM_PLTDAI_PREPARE, 0, 0, 0);
 }
 
+static bool a5_trigger_starts(int cmd)
+{
+	return cmd == SNDRV_PCM_TRIGGER_START || cmd == SNDRV_PCM_TRIGGER_RESUME ||
+	       cmd == SNDRV_PCM_TRIGGER_PAUSE_RELEASE;
+}
+
 static int a5_pcm_trigger(struct snd_soc_component *c, struct snd_pcm_substream *ss, int cmd)
 {
 	struct a5 *a = snd_soc_component_get_drvdata(c);
@@ -1655,6 +1780,10 @@ static int a5_pcm_trigger(struct snd_soc_component *c, struct snd_pcm_substream 
 
 	if (!d)
 		return 0;
+	if (READ_ONCE(a->dead)) {	/* no ABOX access after the service failed */
+		WRITE_ONCE(d->running, false);
+		return a5_trigger_starts(cmd) ? -ENODEV : 0;
+	}
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
@@ -2039,6 +2168,8 @@ static int a5_uaif_trigger(struct snd_pcm_substream *ss, int cmd, struct snd_soc
 	int n = dai->id - A5_UAIF0;
 	u32 bit = ss->stream == SNDRV_PCM_STREAM_CAPTURE ? UAIF_MIC_ENABLE : UAIF_SPK_ENABLE;
 
+	if (READ_ONCE(a->dead))	/* no ABOX access after the service failed */
+		return a5_trigger_starts(cmd) ? -ENODEV : 0;
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
@@ -2212,9 +2343,9 @@ static int a5_cmpnt_probe(struct snd_soc_component *c)
 	ret = snd_soc_add_component_controls(c, a5_if_controls, ARRAY_SIZE(a5_if_controls));
 	if (ret)
 		return ret;
-	mutex_lock(&a->lock);
+	mutex_lock(&a->comp_mutex);
 	a->cmpnt = c;
-	mutex_unlock(&a->lock);
+	mutex_unlock(&a->comp_mutex);
 	/* firmware components reported before the card bound */
 	schedule_work(&a->comp_work);
 	return 0;
@@ -2225,9 +2356,9 @@ static void a5_cmpnt_remove(struct snd_soc_component *c)
 	struct a5 *a = snd_soc_component_get_drvdata(c);
 
 	cancel_work_sync(&a->comp_work);
-	mutex_lock(&a->lock);
+	mutex_lock(&a->comp_mutex);
 	a->cmpnt = NULL;
-	mutex_unlock(&a->lock);
+	mutex_unlock(&a->comp_mutex);
 }
 
 static const struct snd_soc_component_driver a5_cmpnt = {
@@ -2355,7 +2486,9 @@ static int a5_probe(struct platform_device *pdev)
 	a->abox = &abox_pdev->dev;
 	mutex_init(&a->lock);
 	mutex_init(&a->ctl_mutex);
+	mutex_init(&a->comp_mutex);
 	spin_lock_init(&a->comp_lock);
+	INIT_WORK(&a->dead_work, a5_dead_work);
 	init_waitqueue_head(&a->ctl_wait);
 	INIT_WORK(&a->comp_work, a5_comp_work);
 	platform_set_drvdata(pdev, a);
@@ -2397,6 +2530,7 @@ static int a5_probe(struct platform_device *pdev)
 	}
 
 	a->client.rx = a5_rx;
+	a->client.failed = a5_svc_failed;
 	ret = exynos9810_abox_svc_attach(a->abox, &a->client);
 	if (ret)
 		return dev_err_probe(dev, ret, "ABOX service attach\n");
@@ -2420,6 +2554,7 @@ static void a5_remove(struct platform_device *pdev)
 	WRITE_ONCE(a5_global, NULL);
 	exynos9810_abox_svc_detach(a->abox, &a->client);
 	cancel_work_sync(&a->comp_work);
+	cancel_work_sync(&a->dead_work);
 	for (i = 0; i < A5_NUM_RDMA; i++)
 		cancel_work_sync(&a->rdma[i].period_work);
 	for (i = 0; i < A5_NUM_WDMA; i++)
