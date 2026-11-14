@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 8, daily-driver shaped (branch crownlte-integration-8).
+ *
+ * The trial DTB exynos9810-crownlte-romram-v23a-int8.dts with the same
+ * hardware enabled and the audio/sensor-hub trial diagnostics off:
+ *  - A2 gate without samsung,abox-a2-deadline-ms and
+ *    samsung,abox-a2-selftest-ms: the no-deadline gate. No CL0 watchdog
+ *    deadline (the boot is not ended at 700 s), no ABOX boot test; the
+ *    guard requires the CL0 watchdog running with the reset enabled, pd-aud
+ *    on and the AUD clocks held, as before. The ABOX SysMMU stays enabled
+ *    (guarded, runtime-suspended, no master).
+ *  - ABOX boot-test node disabled: it exists only for the A2 self-test
+ *    (its driver would also stay idle under the no-deadline gate).
+ *  - A3: codec DCVDD regulator, USI01 SPI and the CS47L93 (madera) as in
+ *    the trial; no samsung,audio-a3-selftest-ms, so the A3 self-test
+ *    driver stays idle.
+ *  - sensor hub S2 as in the trial, without the 150 s report
+ *    (samsung,shub-s2-report deleted).
+ *  - C2 not armed, 0xff607000 reserved, as the trial DTB.
+ * The int7 base keeps its own read-only self-tests (display, touch, PMIC,
+ * TMU, ADC, booster, BT no-power): see integration-8.md, section 7.
+ * Not hardware-tested: its first boot is itself a trial (integration-8.md).
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int8.dts"
+
+&{/} {
+	model = "Samsung Note9 integration 8 (int7 + audio A3 codec + sensor hub S2, no trial diagnostics, C2 off)";
+};
+
+&{/abox-a2} {
+	/delete-property/ samsung,abox-a2-deadline-ms;
+	/delete-property/ samsung,abox-a2-selftest-ms;
+};
+
+&{/soc@0/abox@17c50000} {
+	status = "disabled";
+};
+
+&{/audio-a3} {
+	/delete-property/ samsung,audio-a3-selftest-ms;
+};
+
+&{/spi@13ac0000/sensorhub@0} {
+	/delete-property/ samsung,shub-s2-report;
+};

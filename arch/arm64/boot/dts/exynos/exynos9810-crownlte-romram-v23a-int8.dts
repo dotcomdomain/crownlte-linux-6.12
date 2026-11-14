@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 8 (branch crownlte-integration-8). Trial DTB.
+ *
+ * Integration 7 (display, GPU, touch, Wi-Fi, BT, perf; see
+ * Documentation/crownlte/integration-7.md) with:
+ *  - audio A2 (exynos9810-crownlte-romram-audio-a2.dtsi): the A2 gate with
+ *    its 700 s CL0 watchdog deadline, the ABOX SysMMU and the ABOX boot
+ *    test at 60 s ("audio selftest A2:");
+ *  - audio A3 (exynos9810-crownlte-romram-audio-a3.dtsi): LDO34 exact-rail
+ *    policy (samsung,codec-rail-update), codec DCVDD regulator, USI01 SPI,
+ *    the CS47L93 on the mainline madera core, the A3 self-test at 115 s
+ *    ("audio selftest A3:");
+ *  - sensor hub S2 (exynos9810-crownlte-romram-shub-s2.dtsi): spi20 on the
+ *    CHUB USI00, the SSP/BBD hub node for lhd + sensors HAL, GPS_PWR_EN
+ *    claim, LDO37 exact-rail policy (samsung,shub-rail-update), the passive
+ *    report at 150 s (samsung,shub-s2-report);
+ *  - C2 NOT armed: no samsung,c2-boot-cpus, no trial token, no arm delay.
+ *    The quarantine page 0xff607000 stays reserved (memory-region kept),
+ *    so the record is read and kept, but no session is ever opened.
+ * The 700 s A2 deadline ends this trial boot (full-SoC reset).
+ * See Documentation/crownlte/integration-8.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory); kbuild does not build the flattened ROM-in-RAM DTBs.
+ */
+#include "exynos9810-crownlte-romram-v23a-int7.dts"
+#include "exynos9810-crownlte-romram-audio-a2.dtsi"
+#include "exynos9810-crownlte-romram-audio-a3.dtsi"
+#include "exynos9810-crownlte-romram-shub-s2.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 8 (int7 + audio A2/A3 + sensor hub S2, C2 off)";
+};
+
+&{/soc@0/cpuidle@14070000} {
+	/delete-property/ samsung,c2-boot-cpus;
+	/delete-property/ samsung,c2-arm-delay-ms;
+	/delete-property/ samsung,c2-quarantine-trial-token;
+};

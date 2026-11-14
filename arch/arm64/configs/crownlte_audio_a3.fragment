@@ -1,0 +1,24 @@
+# crownlte audio stages A2 + A3 (Documentation/crownlte/audio-a2.md,
+# audio-a3.md). Apply on top of crownlte-int7.config, then olddefconfig.
+# Written for integration-8 from the delta crownlte-audio-a3.config minus
+# crownlte-int7.config (the audio branches carried only the full config).
+
+# A2: ABOX DSP boot test and the A2 gate (guard of every pd-aud consumer)
+CONFIG_EXYNOS9810_ABOX_A2=y
+# A3: codec DCVDD (S2MPS18 LDO34) regulator and the codec self-test
+CONFIG_EXYNOS9810_AUDIO_A3=y
+# A1 is a separate read-only diagnostic DTB, not part of integration-8
+# CONFIG_EXYNOS9810_AUDIO_A1 is not set
+
+# CS47L93 on the mainline madera MFD core over SPI USI01
+CONFIG_REGULATOR=y
+CONFIG_REGULATOR_FIXED_VOLTAGE=y
+CONFIG_SPI=y
+CONFIG_SPI_MASTER=y
+CONFIG_SPI_S3C64XX=y
+# CONFIG_SPI_SPIDEV is not set
+CONFIG_MFD_MADERA=y
+CONFIG_MFD_MADERA_SPI=y
+CONFIG_MFD_CS47L92=y
+# no ASoC in A3
+# CONFIG_SOUND is not set
