@@ -556,3 +556,19 @@ Each PC folder has recovery.img, manifest.json, SHA256SUMS and PROVENANCE.txt.
 Host test: 102 checks, 0 failures (47 new: the display gate over every domain/GLOBAL_CONTROL/driver
 state/trial combination, late checks, the veto wiring); mutations caught: arbiter accepting an
 unbound driver (2 failures), late check trusting anything (2), scanning without EN_F (3).
+
+r1 commits: ba59a592f (R1-S1), c11908825 (R1-S2/S3), cb592641a (R1-S4/S6/S7), 87c19c972 (R1-S5),
+89500d41f (doc), then this artifacts update. Build: full Image 0 new warnings, re-make compiles
+nothing; W=1 (forced) 0 warnings on every r1-changed object. Image
+`b3ce8d6bd391defc11c1eb96269c84167b522260ef3d151b4145650ccd637fa8` (KO `/mnt/ssd/sleep/ko-r1`,
+config unchanged dcceff37). DTBs: sleep1 `6f3c000d51bbe5abb77c5cee74fc8dfa32d028d1bae6ab83b013d92aa1f750c1`,
+sleep1-rtc `f9c74d5c04ef189331fa0005b4a30cbf36e0ad128b169672ac7348e166668bdd` (delta vs r0: the sleep
+node's `decon` reg, `samsung,dpu-pmu-status`, `samsung,deep-display-retention-trial`).
+
+| Pack (built at 89500d41f, `/mnt/ssd/sleep/pack-sleep1-r1.sh`) | recovery.img | manifest.json | PC copy |
+|---|---|---|---|
+| gekko `rom-ram/pack-romram-sleep1-r1` | `ea9ea5ff0e09b9b09d4e3352bc8adb97c7b044585dd87b9a1e0b75a5a2c894fb` | `06727965...` | `C:\Users\Patrick\tools\trial-romram-20261104\sleep1-r1\` |
+| gekko `rom-ram/pack-romram-sleep1-rtc-r1` (**S-RTC**) | `c4de0126c0ac3414c8ba4522339fb7c801e889d9e0f22dea7e8c569ca4f4addd` | `eee55ac5...` | `...\sleep1-rtc-r1\` |
+
+The r0 images on the PC (`sleep1\recovery.img`, `sleep1-rtc\recovery.img`) were deleted after the
+r1 copies verified; their manifests, SHA256SUMS and PROVENANCE stay.
