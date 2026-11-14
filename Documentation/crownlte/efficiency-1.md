@@ -30,7 +30,7 @@ kernel without losing performance.
 
 | Source | Before | After |
 |---|---|---|
-| Mali DVFS metrics hrtimer | 30 ms, from probe, forever | runs only while the GPU is powered, as on 4.9 |
+| Mali DVFS metrics hrtimer | 30 ms, from probe, forever | parked after 50 ms of GPU off time, as 4.9's runtime-PM gating (r1) |
 | KFENCE | 100 ms (4.9 has no KFENCE) | 500 ms, deferrable |
 | Four TMU zones | four unaligned 1 s polls | whole-second rounded, so they can share a wakeup |
 | Sensor-hub session watch | 1 s, non-deferrable | deferrable |
@@ -121,7 +121,7 @@ This is the first thing to read in the eff1 trial's "top wake/hrtimer" list
 
 | Source | Period | Timer | Daily | 4.9 | eff1 |
 |---|---|---|---|---|---|
-| Mali `dvfs_callback` (kbase metrics) | 30 ms, from probe, forever | hrtimer | yes | 30 ms only while the GPU is powered (`gpex_dvfs_start/stop` in runtime PM) | **only while powered** (§5.1) |
+| Mali `dvfs_callback` (kbase metrics) | 30 ms, from probe, forever | hrtimer | yes | 30 ms, stopped at runtime-PM off, 50 ms after the GPU went idle (`gpex_dvfs_start/stop`) | **parked after 50 ms off** (§5.1) |
 | TMU zones BIG/LITTLE/G3D/ISP polling | 1 s each, unaligned | `thermal_wq` (per-CPU, global timer) | yes | BIG 1 s polling; LITTLE/G3D/ISP from TMU interrupts | **rounded to whole seconds** (§5.3) |
 | cpuidle C2-LOST detector | 2 s on CPU0, highpri; pings big CPUs that have been in C2 > 1 s | normal | yes | none (no S0 chain on 4.9) | kept: S0 safety chain; ≤ 0.5 wake/s per long-idle big core |
 | cpuidle `c2 stats` | 10 min | (inside detector) | yes | — | kept |
@@ -188,29 +188,46 @@ This is the first thing to read in the eff1 trial's "top wake/hrtimer" list
 
 All are build-only. None changes a voltage or frequency table, PMIC or ACPM traffic.
 
-### 5.1 Mali: metrics timer only while the GPU is powered
+### 5.1 Mali: metrics timer parked while the GPU stays off (r1: Sol R1-S1)
 
 `drivers/gpu/arm/exynos9810/mali_exynos9810_dvfs.c`.
 
 The problem: kbase starts the utilisation hrtimer (`pm.dvfs_period`, 30 ms from DT,
 `XG_DEFAULT_PERIOD_MS`) in `kbasep_pm_metrics_init()`. Only the GPU2017-1336 slow-down
-workaround ever stops it, and that workaround is not compiled in (`MALI_HW_ERRATA_1485982_NOT_AFFECTED=y`).
-So the timer fired 33 times a second for the whole boot, even with the GPU powered off.
+workaround ever stops it, and that workaround is not compiled in
+(`MALI_HW_ERRATA_1485982_NOT_AFFECTED=y`). So the timer fired 33 times a second for the whole
+boot, even with the GPU powered off.
 
-The fix: `xg_dvfs_power_on/off` (the kbase power callbacks, also reached from the G3D
-runtime power-domain path) now call `kbase_pm_metrics_start()/_stop()`. That is kbase's own
-atomic-safe state machine. A stop lets the next expiry end the timer, and a start before that
-expiry keeps it running.
-- On power-on, the powered-off gap is moved out of the next sample (`dvfs_last` catch-up
-  under `metrics.lock`, into a local diff), so the first sample after power-on covers powered
-  time only.
-- The call is skipped before `kbasep_pm_metrics_init()` and after `_term()` (`initialized`),
-  and while the slow-down workaround owns start/stop.
-- `gpu_busy` (sysfs) reads 0 while the GPU is off, as the old idle samples made it.
-- The idle frequency drop (`xg_idle_work_fn`, 100 ms after power-off) is unchanged.
+What 4.9 does: kbase's power-off callback only calls `pm_runtime_put_autosuspend()`
+(`gpex_pm_power_autosuspend()`, DT `gpu_runtime_pm_delay_time = 50` ms). The 30 ms DVFS work
+is cancelled by `gpex_dvfs_stop()` in the runtime-PM off callback, i.e. only after the GPU has
+been idle for 50 ms. The next power-on restarts it with `gpex_dvfs_start()`. GPU bursts closer
+than 50 ms therefore keep 4.9 sampling, and the gaps between them count as idle. The partial
+window at the stop is cancelled and lost.
 
-Expected: about −33 wakeups/s on one CPU whenever the GPU is idle (screen off, or a static
-screen once kbase powers the GPU down). This matches 4.9's behaviour (`gpex_pm.c:168/366`).
+The fix (r1):
+- The power callbacks never stop the timer.
+- A timer sample taken after the GPU has been logically off for `XG_METRICS_PARK_MS` (50 ms,
+  the 4.9 delay) parks it with `kbase_pm_metrics_stop()`. That is kbase's own atomic-safe state
+  machine: the next expiry ends the timer, and a start before then keeps it running.
+- The parking sample has already delivered everything up to its expiry to the governor,
+  including the last burst, so no powered activity goes unsampled. 4.9 dropped its partial
+  window.
+- The next power-on restarts the timer and moves `dvfs_last` past the time since the parking
+  sample (under `metrics.lock`, into a local diff). The GPU was off throughout that time, so
+  no busy time is dropped.
+- Bursts closer than 50 ms are sampled continuously, as on 4.9.
+- The r0 design stopped the timer at each logical power-off and dropped the gap at each
+  power-on. With bursts shorter than one period, no sample was ever delivered (Sol R1-S1).
+- State `metrics_parked` and `off_jiffies` live under `g->lock`. Lock order is
+  `g->lock` → `metrics.lock`, and the timer callback releases `metrics.lock` before the event.
+- Skipped before `kbasep_pm_metrics_init()` and after `_term()` (`initialized`), and while the
+  slow-down workaround owns start/stop.
+- `gpu_busy` (sysfs) reads 0 while parked. The idle frequency drop (`xg_idle_work_fn`,
+  100 ms after power-off) is unchanged.
+
+Expected: about −33 wakeups/s on one CPU whenever the GPU has been idle for more than 50-80 ms
+(screen off, or a static screen once kbase powers the GPU down).
 
 ### 5.2 Sensor hub: deferrable session watch
 
@@ -397,10 +414,10 @@ interrupt-rate level.
   int8-int10's audio (A2/A5 service, gate CPU, IPI-armed bounds), sensor hub S2/S3 or the
   audio PM trial. A loss triggers the S0 chain (detector, WDT stop-petting, reboot, quarantine
   record) as in int7. Watch for `C2-LOST`, `deep idle disabled` and RCU stalls in the trial.
-- **Mali timer gating.** A missed power-on start would leave DVFS frozen at the idle level
-  while the GPU renders. The start sits in `xg_dvfs_power_on`, which both power paths
-  (`xg_power_on`, `xg_pd_power_on`) call. Check `gpu_busy` and `gpu_clock` while
-  scrolling/animating in the trial.
+- **Mali timer gating.** A missed restart would leave DVFS frozen at the idle level while the
+  GPU renders. The restart sits in `xg_dvfs_power_on`, which both power paths (`xg_power_on`,
+  `xg_pd_power_on`) call. Parking happens only at a sample with the GPU off for at least 50 ms.
+  Check `gpu_busy` and `gpu_clock` while scrolling/animating in the trial.
 - **Governor A/B** uses the upstream switch path; cpuidle sysfs directories are removed and
   re-added during a switch, so a concurrent `snap` read can fail once.
 - **Rounded thermal polls** move a sample by up to about 0.25 s early or late. The passive
