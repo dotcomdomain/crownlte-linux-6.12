@@ -1,0 +1,315 @@
+# crownlte 6.12: audio stage A5b, jack detection, capture, earlier card
+
+Branch `crownlte-audio-a5b` from `crownlte-audio-a5` f4de96c89 (A4b/A5 r4,
+Sol R5 APPROVED). **Build only; not run on the phone.** Same owner rules as
+A5 (`audio-a5.md`): the MAX98512 amps stay unbound and untouched until A6;
+no speaker or earpiece path; nothing audible except the headset at the
+A4a level (HPOUT2 cap -40 dB); `/efs` never written; no PMIC write except
+the LDO34 enable bits through the A3 policy; PLL_AUD never written.
+
+| Item (owner's list) | Result |
+|---|---|
+| 1. Jack detection | **done**: 4.9 extcon-madera (extcon cables + input switch/key events), HP impedance step, mic detect, `/sys/class/audio/earjack`, inside the A5 quarantine and under the cap (sections 2, 3) |
+| 2. MICBIAS / capture | **done**: the 4.9 MICBIAS1/2 and MICVDD values, the 4.9 headset-mic mute handshake, capture paths listed by the self-test; amps/speaker still refused (section 4) |
+| 3. abox sysfs/debug for the HAL | **not done**, findings in section 9 (debug dumps only, nothing the HAL needs to run) |
+| 4. Earlier card | **done**: card at the A3 PASS (~21 s instead of ~116 s), ABOX register cache + config replay until the service runs (section 5) |
+| 5. Suspend while the firmware runs | **not done**, design and blockers in section 9 |
+| 6. Self-test and this document | **done** (sections 6, 8) |
+
+## 1. Commits
+
+See `git log f4de96c89..crownlte-audio-a5b` (listed with the artifacts in
+section 11).
+
+## 2. Jack detection: what 4.9 did and what the HAL consumes
+
+The running 4.9 kernel (`/root/crownlte-hid-kernel`, `.config`):
+`CONFIG_EXTCON_MADERA=y`, `CONFIG_EXTCON_MADERA_INPUT_EVENT=y`,
+`CONFIG_SWITCH_MADERA` not set. So 4.9 reported a jack through:
+
+- an **extcon device** with the cables `EXTCON_JACK_HEADPHONE`,
+  `EXTCON_JACK_MICROPHONE` (Android `WiredAccessoryManager` finds extcon
+  devices by cable name, `/sys/class/extcon/extconN/cable.M/name`);
+- an **input device** "madera-extcon" with `SW_HEADPHONE_INSERT`,
+  `SW_MICROPHONE_INSERT`, `SW_JACK_PHYSICAL_INSERT` (used when
+  `config_useDevInputEventForAudioJack` is set) and the button keys of
+  `cirrus,micd-ranges`: KEY_MEDIA, KEY_VOICECOMMAND, KEY_VOLUMEUP,
+  KEY_VOLUMEDOWN, KEY_SEARCH;
+- `/sys/class/audio/earjack/{state,key_state,mic_adc,select_jack}`
+  (`sec_audio_sysfs.c` + `jack_madera_sysfs_cb.c`). The vendor HAL
+  (`audio.primary.universal9810.so`, `libaudioproxy.so`, strings checked)
+  does not read it; Samsung framework services did.
+
+No `switch` class (h2w) existed in 4.9, so none is added.
+
+**Port** (`drivers/extcon/extcon-madera.c`, `include/linux/extcon/
+extcon-madera*.h`, `include/dt-bindings/extcon/extcon-madera.h`): the 4.9
+driver, adapted to 6.12 (wakeup source API, `devm_fwnode_gpiod_get`,
+fallthrough, void remove, local EDRE defines, inline notifier call) and to
+mainline madera:
+
+- **Clamp semantics.** Mainline `madera_hp_ev()`/`madera_core_init()` use
+  `out_clamp[n] = true` for "output allowed", indexed by output - 1; 4.9
+  used true = clamped, index 0. The port writes
+  `out_clamp[output - 1] = !clamp` and `out_shorted[output - 1]`, so the
+  DAPM output event keeps HPOUT2 off while the jack clamp is set.
+- **Probe only once the card is instantiated** (4.9 waited for
+  `dapm->card` only, which mainline sets at the codec component probe,
+  mid-bind). The device is the madera MFD cell created at boot (mainline
+  `cs47l92_devs[]`, MICVDD as parent supply); its probe defers until then,
+  and star-a5 calls `device_attach()` right after the card registered.
+- **Quarantine.** `madera_extcon_quarantine()` (called first in star-a5
+  `a5_quarantine_codec()` and at shutdown) sets `madera->accdet_off` (a
+  later probe returns -ENODEV) and `info->quarantined` (the HPDET, MICDET
+  and jack-detect IRQ handlers, which also run the moisture check, the
+  MICD work and the state timeout work return before any access), and cancels the two delayed works
+  without waiting (they take the DAPM lock the caller may hold; a work
+  already past its check only reaches the cache-only regmaps).
+- **HPOUT2 re-enable after the clamp.** extcon-madera restores the HPOUT2
+  enable bits from `madera->hp_ena` outside DAPM when a jack is measured.
+  It now first calls `madera->out_restore_check`, set by the card to
+  `a5_enforce()` (the same cap check as the guard supplies, under the DAPM
+  lock; a failure cuts the codec). It only restores HPOUT2: the mask is
+  OUT(output) and `cirrus,accdet/acc@2` has reg 2; a bigger output index
+  is refused at probe.
+- **Headset mic mute.** 4.9 `madera_in_ev()` does not unmute IN1L at
+  power-up while extcon holds the headset mic muted (button press);
+  mainline lacked this: added (`sound/soc/codecs/madera.c`).
+
+**HP impedance** (4.9 `star_madera.c`): the HPDET notifier stores the 4.9
+`imp_table` step (0-20 half-dB steps by impedance; the crownlte DT has no
+`imp_table`, so the built-in table); "HPOUT2L/R Impedance Volume" writes
+value + step as 4.9, but **never above the cap 0x30**: values above the cap
+are still refused (-EINVAL), value + step above it is held at 0x30 and
+counted (`imp_clamped` in the self-test). The step applies at the next
+write, as 4.9.
+
+**MICDET**: the notifier records the headset mic and its impedance
+(`/sys/class/audio/earjack/state` and `mic_adc`).
+
+**earjack sysfs** (`/sys/class/audio/earjack`): `state` = headphone or
+mic present (4.9 `get_jack_status`); `key_state` = 1 while the MICD level
+is the KEY_MEDIA range (4.9 `get_key_status`: one read of
+MIC_DETECT_1_CONTROL_3, skipped once the card is blocked); `mic_adc` = the
+last MICDET impedance in ohms (**differs from 4.9**, which started a manual
+mic measurement on every read: no codec write from a sysfs read here);
+`select_jack` = accepted and ignored (4.9: "To be developed"). Modes 0444 /
+0200 (4.9 had 0664 everywhere; 6.12 warns on writable attributes without a
+store).
+
+## 3. Accessory-detect DT (`exynos9810-crownlte-romram-audio-a5b.dtsi`)
+
+From the 4.9 DT (`exynos9810-crownlte_eur_open_26.dts` 7515, 7550-7612):
+`cirrus,gpsw = <3 0>`; `cirrus,accdet { acc@2 { reg = <2>; ... } }` with
+every 4.9 property (micd-bias-start-time 1, micd-rate 7, detect debounce
+300 ms, clamp mode 8, JD2, hs-mic IN1, init delay 30 ms, micd-dbtime 1,
+timeout 1000 ms, force-micbias, short-circuit 2 ohm, ext-res 3300, the
+button ranges, software compare, open-circuit declare, jd-wake-time 5 s,
+moisture pin 7 / 2000 ohm / debounce 100, micd-configs `<0 1 4 0 1>`,
+hpd-pins `<2 5 0 0>`). 4.9 named the node `acc@1` with reg 2; renamed to
+its reg (the driver reads reg only; dtc would warn otherwise). `micvdd`
+3.0 V.
+
+## 4. MICBIAS and capture (item 2)
+
+4.9 `madera_configure_micbias()` with the crownlte DT. Mainline madera has
+no micbias regulators (MICBIASx are DAPM supplies), so the card writes the
+4.9 values once at registration (`a5_micbias[]`, `a5_late_probe()`), after
+checking MICBIAS1/2 are not enabled, each read back:
+
+| Register | Mask | Value | Meaning (4.9 DT) |
+|---|---|---|---|
+| 0x218 MIC_BIAS_CTRL_1 | 0x81ea | 0x0060 | MICBIAS1 1.8 V (DMICs), no bypass, no ext cap, no soft start (default 0x00e6: 2.2 V, bypass) |
+| 0x219 MIC_BIAS_CTRL_2 | 0x81ea | 0x01a8 | MICBIAS2 2.8 V (headset mic), soft start (default 0x00e6) |
+| 0x21c MIC_BIAS_CTRL_5 | 0x0222 | 0x0222 | active discharge 1A/1B/1C (= reset default) |
+| 0x21e MIC_BIAS_CTRL_6 | 0x0002 | 0x0002 | active discharge 2A (= reset default) |
+
+"cirrus,ext-cap" is in the DT, but 4.9 read "wlf,ext-cap": ext cap 0 in
+4.9, kept. MICVDD (LDO2, register 0x213 VSEL) 3.0 V via the `micvdd`
+node (default 2.5 V); the regulator core sets it when the micsupp
+regulator registers at the madera probe. A failure is not a safety item:
+the self-test fails with `micbias`.
+
+Capture paths (4.9 card routes, unchanged from A5) are listed by the
+self-test, card source to the UAIF0 capture DAI: headset mic (HEADSETMIC
+- MICBIAS2A - IN1BLN - IN1L PGA - AIF1TX1), main mic DMIC1 (MICBIAS1A -
+IN3L), DMIC2 (MICBIAS1B - IN2ALN - IN2L PGA - AIF1TX2), DMIC3 (MICBIAS1C -
+IN3R), DMIC4 (MICBIAS1B - IN4L). Capture goes UAIF0 -> ABOX NSRC -> WDMA;
+nothing in it reaches UAIF1/amps (UAIF1 start still refused and counted).
+
+## 5. Earlier card (item 4) and the boot timeline
+
+Why audioserver crash-looped until ~116 s in A5: the card registered only
+after the A3 PASS (A3 self-test at 115 s) **and** with the A2 service
+running (~75 s). Both gates were set late on purpose for the first trials.
+
+A5b:
+- **A3 self-test 115 s -> 20 s** (the A3 minimum, `A3_START_MIN_MS`);
+  it needs only the A2 gate armed (probe), not the A2 self-test.
+- **A2 self-test 60 s -> 25 s** (after A3, so the two trials do not
+  overlap); the firmware request still waits for ueventd (user-helper
+  fallback, 60 s loading timeout: the files must be readable by ~85 s
+  instead of ~120 s).
+- **The card registers at the A3 PASS, with the service pending or
+  running** (`a5_register()`). The ABOX side does what 4.9 does around a
+  firmware boot: the regmap has the 4.9 cache (`abox_reg_defaults_9810`,
+  volatile/readable lists; writeable limited to what the driver writes);
+  until the service runs it is cache-only, config IPCs (SIF rates/formats,
+  ERAP, audio mode, sound type) and VOL_FACTOR3 are only recorded. The A2
+  service calls a new `started` client callback when it goes RUNNING;
+  `a5_start_work()` then syncs the cache (only values that differ from the
+  4.9 defaults, `regcache_mark_dirty()` + `regcache_sync()`, as 4.9
+  `abox_restore_register()`) and replays the config (4.9
+  `abox_restore_data()`; VI sense forced 0). PCM and UAIF opens are
+  refused (-ENODEV) until that succeeded; a failed sync keeps them refused
+  for the boot (self-test `abox-sync`).
+- **A5 self-test 150 s -> 90 s.**
+
+| Time (expected) | Event |
+|---|---|
+| ~2-5 s | madera probe (A3 policy), MICVDD 3.0 V, extcon-madera probe defers |
+| ~5-15 s | Android init, ueventd; audioserver may start and restart until the card exists |
+| 20 s | A3 codec self-test (~1 s) |
+| ~21 s | card "Star-Madera" registered: /dev/snd, 25 PCM devices, all driver controls (ABOX ones cached), MICBIAS config, extcon-madera bound (jack state reported) |
+| 25 s | A2 self-test (firmware boots), then the service boot |
+| ~40 s | service RUNNING: cache synced, config replayed, PCM opens allowed; the firmware reports its components: "ERAP info ...", "OEM ...", "Speech ...", "PCM ext ..." controls appear |
+| 90 s | `audio selftest A5` |
+
+**Caveat (the firmware component controls):** a HAL that opened the mixer
+before ~40 s does not see controls added later (tinyalsa enumerates at
+`mixer_open`). Of the 141 mixer_paths names, those are "ABOX ERAP info
+Bypass On/DSM On/FM Radio On/USB On", "ABOX OEM AP Call BW/AP Call
+type/Bargein type/NXP Mode", "ABOX PCM ext VPCMIN ON", "ABOX Speech
+Param/Update Flag": call, VoIP, FM, USB and amp items, none used by
+headset playback or recording; audio_route skips a missing control with a
+warning. PCM opens before ~40 s fail (-ENODEV) and the HAL retries on the
+next stream. To have every control in the HAL from its start, audioserver
+must start after the service (a ramdisk change, not made: build-37 kept;
+owner decision) or be restarted once.
+
+## 6. Every new hardware write, and its guard
+
+| When | Write | Guard |
+|---|---|---|
+| boot, madera probe | MICVDD LDO2 VSEL 0x213 -> 3.0 V (micsupp regulator registration; LDO still off) | codec register only; no output |
+| ~21 s, card registration | MIC_BIAS_CTRL_1/2 level/bypass/rate (table above); CTRL_5/6 discharge bits (no change from reset) | MICBIAS1/2 must be disabled; read back; after the cap is verified |
+| ~21 s, extcon-madera probe | MICD/HPDET/accessory-detect config (MIC_DETECT_1_CONTROL_0/1/2, MIC_DETECT_1_LEVEL_1-4, ACCESSORY_DETECT_MODE_1, HEADPHONE_DETECT_0/1, JACK_DETECT_ANALOGUE, MICD_CLAMP_CONTROL, INTERRUPT_DEBOUNCE_7, IRQ1_MASK_6/STATUS_6, GP_SWITCH_1, OUTPUT_PATH_CONFIG_2 HP2 ground select, the cs47l92 HP tuning patch 0x460-0x47e) | card instantiated and not blocked; refused after a quarantine; none of these is a volume or an enable other than below |
+| jack events | HPOUT2 clamp (HEADPHONE_DETECT_0 HPD_OVD), OUTPUT_ENABLES_1 OUT2L/R off at clamp, **OUT2L/R restored from hp_ena at unclamp**, MICBIAS2A/MICVDD via DAPM pins during detection, IN1L mute bit (button) | restore only after `a5_enforce()` passed (cap verified, else codec cut); only OUT2 bits; nothing when quarantined |
+| ~40 s, service RUNNING | ABOX SFRs that differ from the 4.9 reset defaults (ROUTE, SPUS/SPUM, SIFS CNT, UAIF0-4 CTRL0/1, DSIF, Q-channel), the recorded config IPCs, VOL_FACTOR3 | writeable list excludes SYSPOWER, remap, SYSTEM_CONFIG0, DYN_CLOCK_OFF; A2 SFR allow-list; UAIF1/UAIF4/DSM/VI gates act at control put time, before caching |
+| shutdown | extcon quarantine first, then the A5 shutdown | |
+
+Unchanged: amps unbound (no node, no driver); PLL_AUD never written;
+`/efs` never written; PMIC only LDO34 through A3. Not written by
+extcon-madera: DAC volumes 0x419/0x41D, mixer volumes, OUT1/OUT3/SPK.
+
+## 7. Files
+
+- `drivers/extcon/extcon-madera.c`, `drivers/extcon/Kconfig` (EXTCON_MADERA,
+  EXTCON_MADERA_INPUT_EVENT), `drivers/extcon/Makefile`,
+  `include/linux/extcon/extcon-madera.h`, `extcon-madera-pdata.h`,
+  `include/dt-bindings/extcon/extcon-madera.h`
+- `include/linux/mfd/madera/core.h`, `pdata.h`: the 4.9 fields extcon
+  uses (accdet pdata, hp_impedance_x100, extcon_info, hs_mic_muted,
+  moisture_detected) + `accdet_off`, `out_restore_check`
+- `sound/soc/codecs/madera.c`: hs_mic_muted in `madera_in_ev()`
+- `drivers/soc/samsung/exynos9810-abox-a2.c`, `include/soc/samsung/
+  exynos9810-abox-a2.h`: `abox_svc_client.started`
+- `sound/soc/samsung/crownlte/abox-a5.c`, `crownlte-a5.h`: register cache,
+  config replay, `crownlte_abox_a5_svc_up()`
+- `sound/soc/samsung/crownlte/star-a5.c`: registration at the A3 PASS,
+  notifier, impedance step, MICBIAS, earjack, extcon attach, quarantine,
+  self-test
+- DTS `exynos9810-crownlte-romram-audio-a5b.dtsi`,
+  `exynos9810-crownlte-romram-v23a-int7-audio-a5b.dts`; config
+  `arch/arm64/configs/crownlte-audio-a5b.config` (= A5 +
+  CONFIG_EXTCON, EXTCON_MADERA, EXTCON_MADERA_INPUT_EVENT; olddefconfig
+  also lists the new EXTCON-dependent symbols as not set, e.g.
+  CHARGER_BQ24190, SND_SOC_SAMSUNG_ARIES_WM8994)
+
+## 8. Self-test A5 additions and test plan
+
+New lines: `capture path <name>: <widgets>: ok|MISSING <widget>` (5
+paths), `jack: accessory detection running|not-bound|quarantined,
+headphone in|out (<ohms>, step <n>), headset mic present|absent (<ohms>),
+MICBIAS config <err>`. The result line adds `capture_paths=5/5
+accdet=running jack= mic= hp_ohms= imp_step= imp_clamped=`. New FAIL
+reasons: `abox-sync`, `capture-paths`, `micbias`, `accdet`. Jack state is
+read-only (last notifier values).
+
+**Without a headset (anyone):**
+1. `audio A5: card "Star-Madera" registered at ~21000 ms ... pending`,
+   later `ABOX service running: register cache synced, config replayed (0
+   IPC error(s))`; `audio selftest A5: PASS ... capture_paths=5/5
+   accdet=running jack=out mic=no`.
+2. `cat /sys/class/extcon/extcon*/name` lists madera-extcon (cables
+   HEADPHONE, MICROPHONE...), `getevent -lp` lists the madera-extcon input
+   device with SW_HEADPHONE_INSERT/SW_MICROPHONE_INSERT and the keys;
+   `cat /sys/class/audio/earjack/state` = 0.
+3. audioserver: restarts stop by ~21 s (`logcat -b all | grep -i
+   audioserver`); `dumpsys media.audio_flinger` lists the primary module.
+4. `tinymix "HPOUT2 Digital Volume"` <= 48; `speaker_routes_dropped` as A5.
+
+**With the owner and a wired headset** (held away from the ears):
+1. Insert: kernel `HPDET <ohms>`, `MICDET: headset mic present`;
+   `getevent` SW_HEADPHONE_INSERT 1 (and SW_MICROPHONE_INSERT 1 for a
+   4-pole); `earjack/state` 1; `dumpsys audio` shows
+   AUDIO_DEVICE_OUT_WIRED_HEADSET; no `cap check failed`.
+2. Play media from an app: audible at the capped level, never louder than
+   the A4a tone; `tinymix "HPOUT2L Impedance Volume"` <= 48.
+3. Buttons: play/pause (KEY_MEDIA), volume keys; `earjack/key_state` 1
+   while play/pause is held.
+4. Recorder app (headset mic) and with the headset out (main mic, DMIC1):
+   the recording has signal; `tinycap` on pcm 9 as A4c.
+5. Remove: SW_HEADPHONE_INSERT 0, route back to the (refused, silent)
+   speaker.
+6. A 3-pole headphone: no MICDET present; a short (<= 2 ohm) plug:
+   HPOUT2 stays off (out_shorted).
+
+## 9. Not done in A5b
+
+**Item 3 (abox sysfs/debug).** `libaudioproxy.so` names
+`/sys/devices/platform/17c50000.abox//0.abox_debug/` and
+`/sys/kernel/debug/abox/` with `calliope_sram`, `calliope_dram`,
+`calliope_iva`, `calliope_ramdump` (functions `proxy_fw_dump`,
+`__calliope_dump`, "Calliope snapshot"): it copies them to
+`/data/vendor/log/abox/` for a dump (dumpsys / crash), after an `access()`
+check that only logs on failure. `/dev/snd/hwC0D%d` (hwdep) is used for
+the MMAP-FD ioctl ("get MMAP FD IOCTL failed"), i.e. MMAP streams only.
+Nothing on the HAL's start or stream path needs them, so
+they were left for later: the dump files mean reading 4.9-sized DSP
+memory windows through the A2 svc `fw_read` (read-only) behind a
+debug-only device. audio.primary also names `/proc/device-tree/sound/
+mixer-paths`; this DT has no such property, as in A5 (not changed).
+
+**Item 5 (system suspend with the firmware running).** Not implemented:
+the A2 service keeps the DSP running for the boot and refuses suspend.
+4.9 did it as: on idle (no stream, `abox_runtime_suspend()`), send the
+system IPC ABOX_SUSPEND, wait for the firmware's idle, save the GIC and
+SFR cache (`abox_save_register()`), CPU off, pd-aud off; on resume pd-aud
+on, `abox_restore_register()`, firmware reload/restart and
+`abox_restore_data()`, components restored. A5b already has the
+restore half (register cache, config replay, `started` callback); what is
+missing is the stop half in A2 (a controlled DSP stop and pd-aud off
+outside the self-test, then a second service boot with the watchdog and
+fault guards), runtime-PM of the ASoC device around streams, and the
+codec rail (the card holds madera runtime PM for the boot). It cannot be
+tested before 6.12 has a working suspend path (s2idle/deep sleep track),
+and each service reboot is a new A2-class firmware boot that needs its own
+review; left as the next step.
+
+## 10. Risks
+
+| # | Risk | Handling |
+|---|---|---|
+| B1 | extcon unclamp re-enables HPOUT2 outside DAPM | cap verified first (`out_restore_check` = `a5_enforce()`), else codec cut |
+| B2 | the 4.9 clamp flag meaning is inverted in mainline | ported to mainline meaning; a wrong port would keep HPOUT2 off (silent), not louder |
+| B3 | ABOX register cache vs firmware-written SFRs | 4.9 used the same cache and defaults; status registers volatile |
+| B4 | firmware controls missing from a HAL started before ~40 s | section 5 caveat; call/FM/USB/amp items only |
+| B5 | A2 at 25 s before /vendor is readable | user-helper fallback waits 60 s; A2 FAILs cleanly (no audio this boot, card still registers, opens refused) |
+| B6 | MICBIAS1 1.8 V lower than the 2.2 V reset level | the 4.9 value for the DMICs |
+| B7 | impedance step raises the level | held at the cap 0x30, counted |
+| B8 | moisture detection / jd-wake-time wake source | wakeup source registered; suspend still refused by A2 |
+
+## 11. Build and artifacts
+
+(see the artifacts commit)
