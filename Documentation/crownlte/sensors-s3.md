@@ -25,11 +25,29 @@ the teardown gate, the lock order. Section 5 lists the S3 additions to the lock 
 | 2f0069199 `sensorhub: S3: SHUB_INT, HOST_REQ wake, thermistor sysfs, motor callback, overheat notify` | `drivers/sensorhub/brcm/*`, `include/linux/ssp_motorcallback.h` |
 | f3c7fdd41 `power: supply: max77705-ro-battery: sensor hub overheat notify` | `max77705-ro-battery.c`, `include/linux/power/max77705_ro_battery.h` |
 | fc4b3258b `arm64: dts: crownlte: ROM-RAM int7 + sensor hub S3 DTB` | `exynos9810-crownlte-romram-shub-s3.dtsi`, `...-int7-shub-s3.dts` |
-| f12b71adb `tools/testing: crownlte exynos9810 EINT wake/filter host test` | `tools/testing/crownlte/e9810-eint-test.sh`, 82 checks |
+| f12b71adb `tools/testing: crownlte exynos9810 EINT wake/filter host test` | `tools/testing/crownlte/e9810-eint-test.sh`, 82 checks (102 since R1) |
 | 240a05221 `tools/testing: crownlte ssp_enable / SHUB_INT depth interleaving model` | `tools/testing/crownlte/shub-s3-model.sh` |
 | (this file) `Documentation: crownlte sensor hub S3` | |
 
-The Image is built from fc4b3258b (the doc commit adds only this file).
+r0 Image: fc4b3258b. r1 Image: f708f1ff2 (Sol R1 fixes 9d037c9cc, 0ffee402c, c6f3f2f93, f708f1ff2; the doc commits add only this file).
+
+### Sol R1 (b90c5d24f: CHANGES) and r1
+
+| # | Finding | Fix |
+|---|---|---|
+| R1-S1 should | a hub thermistor refresh sent no uevent when only temperatures changed (`mx_update()`'s `changed` excludes them) | `max77705-ro-battery.c` `mx_update(m, kick=false)`: after a good sample "battery" always gets `power_supply_changed()`, "ac" when the charger NTC value or validity changed (c6f3f2f93) |
+| R1-S2 nit | a good PMU write with a failed read-back skipped the restore; the failing syscore callback gets no resume, so the sleep mask stayed; resume cleared `written` before the restore was confirmed | pure `e9810_wake_install()`/`e9810_wake_restore()` (`pinctrl-exynos.c`): ownership starts right after the save, every later failure restores, ownership ends only when the restore reads back; a failed restore keeps the first saved value (the next install does not re-save) and is retried at the next syscore resume and at the ALIVE resume_early (`exynos9810_eint_wake_restore_owed()`), which also runs after an aborted sleep (9d037c9cc) |
+| R1-S3 nit | an out-of-range VDIS index sample used its index + 0xffffffff marker as a 64-bit timestamp, poisoning `lastTimestamp` | `ssp_data.c get_timestamp()`: such a sample gets the current AP time (valid, monotonic, delivered in order; the 4.9 HAL takes kernel timestamps as given) (f708f1ff2) |
+| R1-S4 nit | the batching reset cleared only SENSOR_MAX of the 1000 ring entries | `ssp_dev.c ssp_reset_batching_resources()`: `sizeof(data->ts_index_buffer)` under `ts_lock` (f708f1ff2) |
+| R1-S5 nit | the syscore ops and the global pointer outlived the devm state if the pinctrl probe failed later | `exynos9810_eint_wake_arm()`: `devm_add_action_or_reset(exynos9810_eint_wake_release)` right after `register_syscore_ops()`; the action (run before the earlier devm allocation is freed) unregisters the ops and unpublishes the state (9d037c9cc) |
+| R1-S6 nit | EINT_MASK was written when only the property was present, before the offset, PMU and S1c checks | `exynos9810_eint_wake_prepare()` runs before the bank loop and decides through the pure `e9810_arm_refusal()` (property, exact 0x60c, S1c, second claim, PMU regmap); masking happens only for an accepted arming and still before the chained parents; a refusal writes no register (`not armed, nothing written: <reason>`) (9d037c9cc) |
+| R1-S7 nit | the 1 s limit measured scheduled deadlines; a late worker let a second refresh run at once | the worker claims its slot when it actually runs (`notify_next = now + 1 s` under `mx_notify_lock`); a worker due earlier requeues itself for the rest (c6f3f2f93) |
+
+Host test (0ffee402c): `e9810-eint-test.sh` now has 102 checks: a fake PMU fails each read/write
+or never takes a write (save-read failure writes nothing; write, read-back and mismatch failures
+restore; a failed restore stays owed, keeps the first saved value across the next install, and
+a retry clears it) and every arming refusal. The R1-S2 pattern (ownership only after a confirmed
+write) fails 4 of them. r1 is build-only like r0.
 
 ## 2. Items: what 4.9 does, what S3 ports, what stays out
 
@@ -282,8 +300,9 @@ writes is 0x60c, and only around a deep sleep.
 | # | Guard | Where | Log |
 |---|---|---|---|
 | W1 | 0x60c written only by the armed ALIVE controller: offset must be exactly 0x60c, PMU via `samsung,pmu-syscon`, refused when S1c is armed or a second controller claims it | `exynos9810_eint_wake_init()` | `exynos9810 EINT wake: armed; PMU 0x60c (boot 0x...) ...` or `... not armed` |
-| W2 | read-back of every 0x60c write; a failure refuses the sleep | syscore suspend | `exynos9810 EINT wake: PMU 0x60c write ... failed ...: sleep refused` |
-| W3 | 0x60c restored at resume | syscore resume | `exynos9810 EINT wake: PMU 0x60c back to ... (read back ...)` |
+| W2 | read-back of every 0x60c write; a failure restores the saved value (owned from the save on, R1-S2) and refuses the sleep | syscore suspend | `exynos9810 EINT wake: PMU 0x60c write ... failed ...: sleep refused; original value in place` (or `... NOT restored, still owed`) |
+| W3 | 0x60c restored at resume; ownership ends only on a confirmed read-back; an owed restore is retried at the next syscore resume and at resume_early (R1-S2) | syscore resume, ALIVE resume_early | `exynos9810 EINT wake: PMU 0x60c back to 0x... after the sleep` / `... at resume_early (retry)` / `...: did NOT read back, still owed` |
+| W6 | every arming prerequisite checked before any register write; a refusal writes nothing (R1-S6); syscore ops undone on a failed probe (R1-S5) | `exynos9810_eint_wake_prepare()`, `exynos9810_eint_wake_release()` | `exynos9810 EINT wake: not armed, nothing written: <reason>`; `... released (probe unwound)` |
 | W4 | gpa4 / CMGP wake requests never touch the 0x60c mask; no shift >= 32 | `exynos9810_wkup_irq_set_wake()`, `e9810_wake_bit()` | `wake refused for irq N (gpa4-x): no bit ...`; `... software only ...` |
 | W5 | unrequested EINTs masked before chained parents exist | `exynos9810_eint_mask_unrequested()` | `gpaN: EINT mask A -> B at probe` |
 | H1 | VDIS ring index from the hub checked | `ssp_data.c get_timestamp()` | `VDIS ts_index N out of range` |
@@ -316,17 +335,19 @@ S3:
 
 | Item | sha256 |
 |---|---|
-| Image (fc4b3258b, `/mnt/ssd/shub3/out`) | 5c9587b22185f99fbd8bf3820d435e00dddcb22e64eb78af8a58182f0ceec018 |
+| Image r1 (f708f1ff2, `/mnt/ssd/shub3/out`) | 987f2dc703bf7867f7d2032cf3a37441d8816154014480b8d9d04768a2f5427f |
 | config (= S2 r18 config, unchanged) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s3.dtb` | d2b24001326488a1734b9857bc2031a32ead0e2f426148b6c0240fbf4d3afe80 |
 | ramdisk build-36 (unchanged from S2) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
-| loader (shim bbea959, rebuilt per pack) | 0aec95a4d1a02e9169a118a8686a3301bc41da11c60bfbe42930e550c2ecdb19 |
-| `rom-ram/pack-romram-shub-s3/recovery.img` | e8880dd79038b6d550a9fa5347dfa2fdd30aa9880a3377aa903022e269e0b137 |
-| `pack-romram-shub-s3/manifest.json` | 1073ad2b0a581139007b0754cd3f432d64cb39f3b0b38ad5a83defddee595531 |
+| loader r1 (shim bbea959, rebuilt per pack) | 41ef8e4972f665cf74709dbc10c70e6a227ca524f035a0d30f10b017c762c0ff |
+| `rom-ram/pack-romram-shub-s3-r1/recovery.img` | f4297237060eaa78e1df4920e7837a5e1aa9ac34d63c9c192bea120b4217336c |
+| `pack-romram-shub-s3-r1/manifest.json` | ad544b67c9a1874b73b8518bde8873f5a14301a145144097a5c8e6fcad1bc76d |
 
-Pack: `/mnt/ssd/shub3/pack-s3.sh` (`KO=/mnt/ssd/shub3/out`, the S3 DTB, `SHIM=bbea9590b`, ramdisk
+Superseded (do not flash): `pack-romram-shub-s3` (r0, recovery e8880dd7..., Image 5c9587b2..., fc4b3258b; Sol R1).
+
+Pack: `/mnt/ssd/shub3/pack-s3-r1.sh` (r0: `pack-s3.sh`) (`KO=/mnt/ssd/shub3/out`, the S3 DTB, `SHIM=bbea9590b`, ramdisk
 build-36, parent a8198be0). Restore RECOVERY 8763860c after a trial. PC copy:
-`C:\Users\Patrick\tools\trial-romram-20261104\shub-s3\`. **The ramdisk and recovery.img contain
+`C:\Users\Patrick\tools\trial-romram-20261104\shub-s3-r1\`. **The ramdisk and recovery.img contain
 device data (MACs, sensor calibration): mode 0600, never publish.**
 
 ### Build and test results
@@ -336,7 +357,7 @@ device data (MACs, sensor calibration): mode 0600, never publish.**
   `drivers/power/supply/max77705-ro-battery.o`). Config unchanged (4cf3fb2a).
 - Guard `scripts/crownlte-shub-guard.sh s2 drivers/sensorhub`: PASS (also in the build).
 - `tools/testing/crownlte/shub-tlf-test.sh` (all S2 cases and models): PASS, 0 failures.
-- `tools/testing/crownlte/e9810-eint-test.sh`: 82 checks, 0 failed.
+- `tools/testing/crownlte/e9810-eint-test.sh`: 102 checks, 0 failed (r1; the R1-S2 mutation fails 4).
 - `tools/testing/crownlte/shub-s3-model.sh`: 4 scenarios PASS (S3 0 bad; 4.9/S2 18 of 20 bad
   for two concurrent enables).
 - DTB: no dtc warning beyond S2 (36 each); the S2 DTB still rebuilds byte for byte (9a2447f6);
