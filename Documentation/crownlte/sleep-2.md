@@ -46,13 +46,16 @@ sleeps and DECON stops ("panel level").
    - `dsim_reg_stop()` (HS clock off, OSC, lanes off, escape/word clocks off, PLL off, SW reset);
    - PHY isolation (PMU `0x70C` bit 0 = 0);
    - TE IRQ disabled;
-   - runtime-PM reference dropped, so the SysMMUs save and stop;
-   - lockless register readers gated (section 7);
+   - the SysMMUs disabled synchronously by their driver
+     (`exynos_iommu_master_pd_off_prepare()`), DECON keeping its runtime-PM reference (section 12,
+     S1);
+   - lockless register readers gated (section 7) and the CMU_DPU clocks fenced (S10);
    - `cal_pd_control(0xB1380004, 0)`.
 8. Then `DP_OFF`, or `DP_FAILED` on any error. `EXYNOS9810_DISPLAY_OFF` is notified.
 
 **On** (`dp_on()`), in the 4.9 order:
-1. Domain on, verified on PMU `DPU_STATUS` 0x4024; SysMMUs restored; TE IRQ on.
+1. Domain on, verified on PMU `DPU_STATUS` 0x4024; clock fence and register gate lifted; then the
+   SysMMUs programmed again (`exynos_iommu_master_pd_on_restore()`); TE IRQ on.
 2. SYSREG_DPU `MIPI_PHY_CON`/`TE_QACTIVE`; PHY isolation released.
 3. `_dsim_enable()` replay with the recorded values: OSC, DPHY reset, SW reset, escape prescaler,
    DPHY timing/BIAS/DTB/ACTRL/PLL PMS, PLLTMR, PLL lock, lanes, 400 µs, DPHY reset release, word
@@ -66,10 +69,11 @@ sleeps and DECON stops ("panel level").
 9. Display on; RDDPM must read normal display (`(pm & 0x7c) == 0x1c`).
 10. Trigger restored, brightness published, `EXYNOS9810_DISPLAY_ON` notified.
 
-**Failure** never hangs: every wait is bounded (4.9 limits). Any failed step leaves the display dark
-in `DP_FAILED`, logs `display power: screen on (...) FAILED at <step>: <err>`, and a retry worker
-repeats the whole off/on cycle at 1, 4, 16 and 64 s, then every 5 min, while the screen should be
-on.
+**Failure** never hangs: every wait is bounded (4.9 limits). A failed screen on is unwound at once
+to stopped / panel asleep / PHY isolated / domain off (S6). It logs
+`display power: screen on (...) FAILED at <step>: <err>` and enters `DP_FAILED`. A retry worker
+then repeats the whole off/on cycle at 1, 4, 16 and 64 s, then every 5 min, while the screen should
+be on. A failed or refused screen off is retried the same way while it should be off.
 
 **Entry points:**
 - `dpu_fb_blank()`: UNBLANK = on; POWERDOWN or NORMAL = off. It always returns 0 (display-only
@@ -242,8 +246,8 @@ the diagnostics, the idle/fb0 snapshot works, `EXYNOS_DPU_DUMP`, the self-test, 
 works and the sleep driver's DECON read. All of them now go through `regs_lock`/`regs_off`:
 - `regs_off` is set before `cal_pd_control(off)` and cleared after the domain is back.
 - The sleep driver reads GLOBAL_CONTROL through `exynos9810_dpu_decon_gc()`.
-- The runtime-PM reference handed back at the domain off is tracked. A failed SysMMU resume turns
-  the domain off again and retries, rather than scanning out untranslated.
+- A failed SysMMU restore turns the domain off again and retries, rather than scanning out
+  untranslated (section 12, S1).
 
 ## 8. Trial and test plan
 
@@ -322,9 +326,9 @@ power + volume down, or by a reboot from adb.
 1. **The DSIM/DPHY replay has never run.** The recorded SBoot values are the same registers 4.9
    computes, but the order and wait points are checked only against the 4.9 source. Signatures are
    in section 8.
-2. **Clock framework reads while the domain is off.** Clock reads of CMU_DPU while the domain is
-   off are not gated; nothing in 6.12 is known to read them, but a debugfs/clk_summary read could
-   fault.
+2. **Clock framework reads while the domain is off.** The CMU_DPU clocks are fenced (S10), and
+   only the 8 BLK_DPU CAL vclks are covered. Another clock provider reading CMU_DPU directly would
+   not be.
 3. **Panel rails stay on**, so the screen-off current is above 4.9's. That costs battery, not
    correctness.
 4. **Brightness is table mode, not flash mode.** The owner's running 4.9 uses the panel's dim flash
@@ -389,3 +393,47 @@ DTB differences against the bases (decompiled):
   brightness properties, and the sleep node without `deep-display-retention-trial`;
 - daily against int10 daily: the sleep-1 opt-ins plus the same sleep-2 nodes, with no trial and no
   `no_console_suspend`.
+
+## 12. Sol R1 (CHANGES on `9c087e990`) and r1
+
+Eleven items, all fixed on top of `9c087e990`. Line numbers are at `aec16c54b`.
+
+| # | Fix (file:line) |
+|---|---|
+| S1 blocker | DECON-F keeps its runtime-PM reference. A device-link put only queues the SysMMU suspend, and system suspend holds an extra reference. Before the domain off, `exynos_iommu_master_pd_off_prepare()` (`drivers/iommu/exynos-iommu.c:2161`) disables every DPU SysMMU synchronously under `rpm_lock`: the 4.9 `__sysmmu_disable()` writes, clocks off, IRQ masked, `mpd_off` set. While `mpd_off` is set, the runtime/system PM callbacks skip the registers (`:1279`, `:1304`), as do attach, and a detach just clears the flag. After the domain is on, `exynos_iommu_master_pd_on_restore()` (`:2201`) programs them with readback; a failed restore turns the domain off again. Order in `dp_domain()` (`dpu_power.c:613`): SysMMU prepare, register gate, clock fence, `cal_pd_control(off)`; then `cal_pd_control(on)`, fence/gate lifted, SysMMU restore. The SysMMU driver's own system resume, which runs before DECON's, no longer touches a powered-off SysMMU. |
+| S2 blocker | `dpu_process()` (`decon_drv.c:1694`) takes `hw_lock` and drops the frame when the screen is off or the domain is down (`e9810_dp_commit_ok()`), before `dpu_pending_resolve()` or any register access. As in 4.9 `decon_set_win_config()`, user fences signal without an error; kernel commits get `-EAGAIN` (`:1751`). Counter `nr_off_drops`. |
+| S3 | `commit_lock` (`dpu9810.h`) is held by `dpu_process()` (`decon_drv.c:1687`) from the off check and pending resolution to the publication of `d->active` and the release of the old commit. `dp_off()`/`dp_on()` take it first (`dpu_power.c:699`, `:903`), so `dp_windows()` restores exactly the commit last programmed and nothing frees it meanwhile. Lock order: `commit_lock`, `panel_lock`, `hw_lock`. |
+| S4 | `dp_dsim_init()` restores `CLK_CTRL` bits 25/24 (`NONCONT_CLOCK_LANE`/`CLKLANE_ONOFF`) from the record before the configuration words, as 4.9 `dsim_reg_set_config()` → `dsim_reg_enable_noncont_clock()`, then verifies them (`dpu_power.c:453`). `dp_dsim_start()` therefore decides the HS-ready wait on what the hardware has. |
+| S5 | The first screen off reads the calibration into a scratch copy. Without a known-good one (`e9810_dp_off_gate()`, `dpu_power.c:732`) the off is refused: trigger restored, the screen stays on, `-EAGAIN`, retried. A failed later read keeps the old calibration. System suspend with a refused off keeps the screen on (the deep gate sees the domain on: s2idle); resume reschedules the retry. |
+| S6 | `dp_unwind()` (`dpu_power.c:818`) runs after any failed screen on. `dp_on()` records each step before attempting it; `e9810_dp_unwind()` turns that into the undo list: trigger mask, DECON stop, panel display off + sleep in, DSIM stop, PHY isolation, TE off, SysMMU off + domain off. The end state is verified. The original error is kept; cleanup failures are logged (`cleanup FAILED at ...`) and counted (`unwind`/`unwind_failed` in sysfs). Failed or refused offs are retried as well (`dp_schedule_retry()`, `:1011`). |
+| S7 | Requests stay in `pb_req`. `pb_hw_level()` (`panel_bright.c:663`, `e9810_pb_hw_level()`) gives the boot level `pb_target` (44700) whenever the 4.9 table mode is unavailable or nothing was requested. `pb_send_bl()` (`:716`) sends that level (table or fixed sequence), so screen on and recovery never fail on a rejected level. `pb_level` records what was sent; the setter reports 44700 while the tables are refused. |
+| S8 | The worker checks the 20 ms interval under `panel_lock` against the end of the last sequence and reschedules itself when early (`panel_bright.c:1165`, `e9810_pb_wait()`, wrap-safe; counter `rate`). |
+| S9 | `sec_ts_screen_apply()` (`sec_ts_y771.c:1104`) keeps what is wanted (screen off / system suspend) apart from what the IC acknowledged (`e9810_ts_plan()`). A failed SENSE_ON leaves the IRQ off; a failed SENSE_OFF keeps it pending. Both are retried by `sec_ts_screen_work()` (`:1163`, freezable workqueue, 100 ms doubling to 5 s) while still wanted. Resume follows the notifier state. IRQ disable/enable are balanced by their own flag. |
+| S10 | `exynos9810_clk_pd_fence()` (`drivers/clk/samsung/clk-exynos9810-composite.c:1400`, header `<soc/samsung/exynos9810-clk-pd.h>`). The BLK_DPU CAL vclks are tagged at registration. Fencing records enable state and rate under a lock that also covers every CMU access of those clocks. While fenced, `is_enabled`/`recalc_rate` return the record (`:1543`), enable/disable are recorded and applied at the release, and `set_rate` returns -EBUSY. The vendor file's missing prototypes and the misused kernel-doc comment are fixed, so the touched clock files build W=1-clean. |
+| S11 | `exynos9810_display_register_notifier()` (`dpu_power.c:237`) serialises with notifications (`dp_nb_lock`) and calls the new subscriber with the current state before returning. The touch probe (`sec_ts_y771.c:1068`) therefore starts with sensing off if the screen is already off. |
+
+**hw-2 / int12 merge:**
+- The touch changes are confined to the sleep-2 functions: `sec_ts_screen_apply()`/`_work()`, the
+  notifier callback, the PM callbacks and the probe lines.
+- The display key bytes are unchanged and equal 4.9:
+  - KEY1 `9F A5 A5` on, `9F 5A 5A` off;
+  - KEY2 `F0 5A 5A` on, `F0 A5 A5` off;
+  - KEY3 `FC 5A 5A` on, `FC A5 A5` off.
+  They can move to hw-2's single key table.
+- `dpu_cmd_window_begin()` is untouched.
+
+**Host tests:**
+- New `tools/testing/crownlte/display-model-test.sh`: the shared decisions in
+  `<soc/samsung/exynos9810-display-model.h>` driven through random blank/unblank/system
+  suspend/commit/retry/brightness/touch sequences. Failures are injected at every step:
+  calibration, domain on/off, SysMMU restore, each screen-on step, I2C. Checked after every event:
+  - ON means the hardware is up;
+  - OFF and every clean unwind mean the hardware is stopped/isolated/off;
+  - no commit touches DECON while off;
+  - no SysMMU is on with the domain off;
+  - the scanned frame is `d->active`;
+  - sequences are at least 20 ms apart, and the level is 44700 without the tables;
+  - the touch IRQ is on only with the screen on and the IC sensing.
+  Liveness is checked once failures stop. Result: 2090539 checks, 0 failures; 40 runs per level
+  with about 63000 screen on/off, 11856 unwinds and 108 refused first offs.
+- `e9810-sleep-test.sh`: 125/0. `panel-brt-test.sh`: 198/0.
