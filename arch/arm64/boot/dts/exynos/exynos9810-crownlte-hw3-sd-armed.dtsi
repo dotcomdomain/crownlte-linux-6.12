@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OWNER GATE G-SD OPEN - compile check only, never packed in hw3. Lets the
+ * ACPM transport pass the microSD rail requests (acpm_mfd.h: LDO31 0x68
+ * enable 0xc0/0x00 with vsel 0x28; LDO2 0x4A enable 0xc0/0x00 and vsel
+ * 0x3c/0x00), each read-checked before and read back after.
+ */
+
+&{/s2mps18-pmic} {
+	samsung,sd-rail-update;
+};

@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
+/* COMPILE CHECK ONLY, never packed: the hw3 trial DTB with gate G-SD open. */
+#include "exynos9810-crownlte-romram-v23a-hw3.dts"
+#include "exynos9810-crownlte-hw3-sd-armed.dtsi"
