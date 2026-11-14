@@ -512,9 +512,9 @@ void bbd_session_retired(void)
  */
 void bbd_hub_restarted(const char *why)
 {
-	bcm_spi_hub_restarted(why);
-	if (bbd.ssp_priv)
-		ssp_bbd_link_restarted(bbd.ssp_priv);
+	/* Sol R9-S4: decoder and assembler reset in one xfer_lock section */
+	bcm_spi_hub_restarted(why, bbd.ssp_priv ? ssp_bbd_link_restarted : NULL,
+			      bbd.ssp_priv);
 }
 
 static void bbd_dlw_patch_opened(void)

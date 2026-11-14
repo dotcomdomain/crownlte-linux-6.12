@@ -426,16 +426,24 @@ void bcm_spi_session_retired(void)
  * crownlte S2 (Sol R8 S3): the hub was powered on or a patch download
  * starts, so its transport restarts: framing and link state of the RX
  * decoder back to boot values, serialised with the RX worker by xfer_lock.
+ * Sol R9-S4: also_reset (the SSP answer assembler) runs in the same
+ * xfer_lock section, so no RX pass lands between the two resets. Lock order
+ * xfer_lock -> ssp_pkt_lock -> pending_mutex, as in the RX worker.
  */
-void bcm_spi_hub_restarted(const char *why)
+void bcm_spi_hub_restarted(const char *why, void (*also_reset)(void *), void *arg)
 {
 	struct bcm_spi_priv *priv = g_bcm_gps;
 
-	if (!priv)
+	if (!priv) {
+		if (also_reset)
+			also_reset(arg);
 		return;
+	}
 	mutex_lock(&priv->xfer_lock);
 	bbd_parse_asic_reset_framing();
 	bbd_parse_asic_reset_link();
+	if (also_reset)
+		also_reset(arg);
 	mutex_unlock(&priv->xfer_lock);
 	pr_info("[SSPBBD]: hub restart (%s): RX link state reset, the next reliable packet sets the base\n", why);
 }

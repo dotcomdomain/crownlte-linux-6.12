@@ -60,8 +60,10 @@ struct ssp_packet_state {
 	u16 opts;
 	u16 required;
 	struct ssp_msg *msg;
+	bool discard;	/* crownlte S2 (Sol R9-S2): skip `required` bytes, keep nothing */
 };
 struct ssp_packet_state ssp_pkt;
+static unsigned int ssp_pkt_unmatched;	/* hub answers without a request (Sol R9-S2) */
 /*
  * crownlte S2 (Sol R8): serialises the assembler (RX worker) with its resets
  * (MCU ready, hub restart, session change). Lock order: xfer_lock ->
@@ -88,6 +90,7 @@ static void ssp_pkt_drop_locked(struct ssp_data *data, const char *why)
 	ssp_pkt.state = WAITFOR_PKT_HEADER;
 	ssp_pkt.type = 0;
 	ssp_pkt.opts = 0;
+	ssp_pkt.discard = false;
 }
 
 /* crownlte S2 (Sol R8 S3): the hub was powered on or starts a new patch */
@@ -806,6 +809,7 @@ do { \
 	ssp_pkt.rxlen = 0; \
 	ssp_pkt.required = 4; \
 	ssp_pkt.state = WAITFOR_PKT_HEADER; \
+	ssp_pkt.discard = false; \
 } while (0)
 
 static inline struct ssp_msg *bbd_find_ssp_msg(struct ssp_data *data)
@@ -840,14 +844,9 @@ static inline struct ssp_msg *bbd_find_ssp_msg(struct ssp_data *data)
 	if (found)
 		return found;
 
-	if (empty)
-		pr_err("[SSP] list empty error!\n");
-	else
-		pr_err("[SSP] %s %d - Not match error\n", __func__, ssp_pkt.opts);
-	pr_err("[SSPBBD] %s opts:%d, state:%d, type:%d\n", __func__,
-			ssp_pkt.opts, ssp_pkt.state, ssp_pkt.type);
-	print_hex_dump(KERN_INFO, "[SSPBBD]: ",
-			DUMP_PREFIX_NONE, 16, 1, ssp_pkt.buf, 4, true);
+	/* crownlte S2 (Sol R9-S2): rate-limited; the caller skips the answer */
+	pr_err_ratelimited("[SSP] %s: no request for hub answer opts %d (%s)\n",
+			   __func__, ssp_pkt.opts, empty ? "list empty" : "not matched");
 	reset_ssp_pkt();
 
 	return NULL;
@@ -917,14 +916,16 @@ static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size
 				remain : ssp_pkt.required;
 
 		//BUG_ON(ssp_pkt.rxlen + required >= MAX_SSP_DATA_SIZE);
-		if (ssp_pkt.rxlen + required >= MAX_SSP_DATA_SIZE) {
-			/* crownlte S2 (Sol R8): drop it, do not stay stuck or leak */
-			ssp_pkt_drop_locked(data, "oversize hub packet");
-			return -1;
-		}
+		if (!ssp_pkt.discard) {
+			if (ssp_pkt.rxlen + required >= MAX_SSP_DATA_SIZE) {
+				/* crownlte S2 (Sol R8): drop it, do not stay stuck or leak */
+				ssp_pkt_drop_locked(data, "oversize hub packet");
+				return -1;
+			}
 
-		memcpy(&ssp_pkt.buf[ssp_pkt.rxlen], buf + idx, required);
-		ssp_pkt.rxlen += required;
+			memcpy(&ssp_pkt.buf[ssp_pkt.rxlen], buf + idx, required);
+			ssp_pkt.rxlen += required;
+		}
 		ssp_pkt.required -= required;
 		idx += required;
 
@@ -942,8 +943,29 @@ static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size
 			switch (ssp_pkt.type) {
 			case AP2HUB_READ:
 				msg = bbd_find_ssp_msg(data);
-				if (!msg)
-					return -1;
+				if (!msg) {
+					/*
+					 * crownlte S2 (Sol R9-S2): an answer without a
+					 * request (e.g. its request timed out): skip its
+					 * payload (length in the header) and go on with the
+					 * next header; 4.9 threw away the rest of the chunk
+					 * and parsed the payload as headers
+					 */
+					u16 len;
+
+					memcpy(&len, &ssp_pkt.buf[2], 2);
+					ssp_pkt_unmatched++;
+					pr_err_ratelimited("[SSPBBD] unmatched hub answer skipped (opts %d, %u bytes; %u so far)\n",
+							   ssp_pkt.opts, len, ssp_pkt_unmatched);
+					if (len) {
+						ssp_pkt.state = WAITFOR_PKT_COMPLETE;
+						ssp_pkt.type = AP2HUB_READ;
+						ssp_pkt.msg = NULL;
+						ssp_pkt.discard = true;
+						ssp_pkt.required = len;
+					}
+					break;
+				}
 
 				ssp_pkt.state = WAITFOR_PKT_COMPLETE;
 				ssp_pkt.msg = msg;
@@ -957,8 +979,16 @@ static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size
 				break;
 			case AP2HUB_WRITE:
 				msg = bbd_find_ssp_msg(data);
-				if (!msg)
-					return -1;
+				if (!msg) {
+					/*
+					 * crownlte S2 (Sol R9-S2): no request to send: this
+					 * header has no payload, go on with the next header
+					 */
+					ssp_pkt_unmatched++;
+					pr_err_ratelimited("[SSPBBD] unmatched hub write request skipped (opts %d; %u so far)\n",
+							   ssp_pkt.opts, ssp_pkt_unmatched);
+					break;
+				}
 
 				reset_ssp_pkt();
 				/*
@@ -968,8 +998,16 @@ static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size
 				 */
 				mutex_lock(&data->pending_mutex);
 				/* its waiter left (dead): nothing valid to send */
+				/*
+				 * Sol R9-S1: bbd_send_packet() returns 0 when the
+				 * sensor ring is full; only the whole packet (payload +
+				 * 2-byte size) counts. Otherwise abort now: the waiter
+				 * fails at once (a RETURN request too, it is not
+				 * queued for an answer that cannot come).
+				 */
 				if (msg->dead || !msg->buffer ||
-				    bbd_send_packet(msg->buffer, msg->length) < 0) {
+				    bbd_send_packet(msg->buffer, msg->length) !=
+				    (ssize_t)msg->length + 2) {
 					pr_err("[SSP]: %s bbd_send_packet failed(AP2HUB_WRITE)\n", __func__);
 					ssp_msg_abort_locked(msg);
 				} else if (ssp_pkt.opts & AP2HUB_RETURN) {

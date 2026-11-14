@@ -158,8 +158,9 @@ static int s2_l37_set(bool on)
 
 int crownlte_shub_s2_mcu_power_set(bool on)
 {
-	u8 l37 = 0;
+	u8 l37 = 0, l37_before = 0;
 	int ret, pwr;
+	bool was_on, restarted;
 
 	mutex_lock(&s2_power_lock);
 	if (!s2_power_dt || exynos_acpm_mfd_shub_rail_policy() != 1 ||
@@ -169,6 +170,12 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 		       on);
 		return -EPERM;
 	}
+	/*
+	 * Sol R9-S3: was the hub powered before this write? Read back from the
+	 * PMIC; the last successful value if the read fails.
+	 */
+	was_on = s2_l37_read(&l37_before) ? s2_power_state == 1 :
+		 (l37_before & ACPM_MFD_SHUB_RAIL_MASK) == ACPM_MFD_SHUB_L37_ON;
 	if (!on) {
 		/* nSTANDBY low before the rail goes (no back-powering) */
 		crownlte_gps_pwr_en_user_gate(S2_OWNER, false);
@@ -181,15 +188,20 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 		s2_power_state = on;
 	s2_l37_read(&l37);
 	pwr = crownlte_gps_pwr_en_get();
+	restarted = !ret && on && !was_on;
 	mutex_unlock(&s2_power_lock);
 
 	/* 4.9 set_mcu_power: msleep(20) after every switch */
 	msleep(20);
 	pr_info("[SSP] set_mcu_power: enable vdd_mcu_1p8(%d), is enabled %d (LDO37 via ACPM exact-rail: L37CTRL=%#04x, GPS_PWR_EN=%d, ret %d)\n",
 		on, s2_power_state, l37, pwr, ret);
-	/* Sol R8 S3: a powered-on hub starts its transport from scratch */
-	if (!ret && on)
-		bbd_hub_restarted("LDO37 on");
+	/*
+	 * Sol R8 S3: a powered-on hub starts its transport from scratch. Sol
+	 * R9-S3: only on a real off -> on transition; an idempotent "1" while
+	 * the hub runs keeps its reliable history.
+	 */
+	if (restarted)
+		bbd_hub_restarted("LDO37 off -> on");
 	return ret;
 }
 
