@@ -18,6 +18,16 @@
 #define kfree free
 #define GFP_KERNEL 0
 #define EPERM 1
+#define ENOSPC 28
+#define min(a, b) ((a) < (b) ? (a) : (b))
+/* include/linux/circ_buf.h */
+struct circ_buf { char *buf; int head; int tail; };
+#define CIRC_CNT(head, tail, size) (((head) - (tail)) & ((size) - 1))
+#define CIRC_SPACE(head, tail, size) CIRC_CNT((tail), ((head) + 1), (size))
+#define CIRC_SPACE_TO_END(head, tail, size) \
+	({int end = (size) - 1 - (head); \
+	  int n = (end + (tail)) & ((size) - 1); \
+	  n <= end ? n : end + 1; })
 
 ssize_t bbd_sensor_write(const char *buf, size_t size) { return size; }
 void bcm_on_packet_received(void *p, unsigned char *d, unsigned int s) { }
@@ -83,55 +93,55 @@ int main(void)
 	unsigned char autob[32];
 
 	bbd_tl_filter_reset(f);
-	r = bbd_tl_filter_tx(f, getver, sizeof(getver), out, &o);
+	r = bbd_tl_filter_tx(f, getver, sizeof(getver), out, sizeof(out), &o);
 	check("4.9 GetVersion internal frame forwarded verbatim", r, o, 0, sizeof(getver));
 	if (memcmp(out, getver, sizeof(getver)))
 		printf("FAIL bytes differ\n"), fails++;
 
 	memcpy(in, getver, sizeof(getver)); in[9] ^= 0x02;	/* payload byte: crc no longer matches */
-	r = bbd_tl_filter_tx(f, in, sizeof(getver), out, &o);
+	r = bbd_tl_filter_tx(f, in, sizeof(getver), out, sizeof(out), &o);
 	check("bad crc refused", r, o, 1, 0);
 
 	memset(autob, 0x80, sizeof(autob));
-	r = bbd_tl_filter_tx(f, autob, sizeof(autob), out, &o);
+	r = bbd_tl_filter_tx(f, autob, sizeof(autob), out, sizeof(out), &o);
 	check("autobaud bytes pass", r, o, 0, 32);
 
 	in[0] = 0x55;
-	r = bbd_tl_filter_tx(f, in, 1, out, &o);
+	r = bbd_tl_filter_tx(f, in, 1, out, sizeof(out), &o);
 	check("garbage byte refused", r, o, 1, 0);
 
 	{
 		unsigned char pl[] = { 0x05, 0x04, 0xAA, 0xB0, 0x11, 0x13 };
 		n = frame(in, 1, 0, NULL, 0, pl, sizeof(pl), 0);
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("rpc id 5 with escaped bytes forwarded", r, o, 0, n);
 		/* split across two writes */
-		r = bbd_tl_filter_tx(f, in, 5, out, &o);
+		r = bbd_tl_filter_tx(f, in, 5, out, sizeof(out), &o);
 		check("split frame part 1 held", r, o, 0, 0);
 		if (bbd_tl_filter_pending(f) != 5) printf("FAIL pending %zu\n", bbd_tl_filter_pending(f)), fails++;
-		r = bbd_tl_filter_tx(f, in + 5, n - 5, out, &o);
+		r = bbd_tl_filter_tx(f, in + 5, n - 5, out, sizeof(out), &o);
 		check("split frame part 2 forwarded", r, o, 0, n);
 	}
 	{
 		unsigned char pl[] = { 0x21, 0x01, 0x00 };	/* id 33 SensorResponse */
 		n = frame(in, 2, 0, NULL, 0, pl, sizeof(pl), 0);
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("rpc id 33 (chip->host) refused", r, o, 1, 0);
 	}
 	{
 		unsigned char pl[] = { 0x80, 0x40, 0x01, 0x00 };	/* id 64 */
 		n = frame(in, 3, 0, NULL, 0, pl, sizeof(pl), 0);
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("rpc id 64 refused", r, o, 1, 0);
 	}
 	{
 		unsigned char pl[] = { 0x20, 0x03, 0x01, 0x00, 0x42 };	/* id 32 SensorRequest */
 		n = frame(in, 4, 0, NULL, 0, pl, sizeof(pl), 0);
 		match_ret = false;
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("sensor request not queued by the kernel refused", r, o, 1, 0);
 		match_ret = true;
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("sensor request queued by the kernel forwarded", r, o, 0, n);
 	}
 	{
@@ -139,28 +149,28 @@ int main(void)
 		memset(pl, 0x7e, sizeof(pl));
 		n = frame(in, 5, 0x80, det, 2, pl, sizeof(pl), 0);
 		dlw_ret = -EPERM;
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("20-byte internal packet outside the window refused", r, o, 1, 0);
 		dlw_ret = 0;
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("20-byte internal packet inside the window forwarded", r, o, 0, n);
 	}
 	{
 		unsigned char pl[] = { 0x01, 0x00 }, det[] = { 0x04, 0x00 };	/* extended bit 10: unknown */
 		n = frame(in, 6, 0x80, det, 2, pl, sizeof(pl), 0);
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("unknown transport flag refused", r, o, 1, 0);
 	}
 	{
 		unsigned char pl[] = { 0x05, 0x09, 0x01 };	/* rpc longer than packet */
 		n = frame(in, 7, 0, NULL, 0, pl, sizeof(pl), 0);
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("truncated rpc refused", r, o, 1, 0);
 	}
 	{
 		unsigned char ack[1] = { 0 };	/* pure ack: flag PACKET_ACK, no payload */
 		n = frame(in, 8, 0x01, ack, 1, NULL, 0, 0);
-		r = bbd_tl_filter_tx(f, in, n, out, &o);
+		r = bbd_tl_filter_tx(f, in, n, out, sizeof(out), &o);
 		check("pure ack frame forwarded", r, o, 0, n);
 	}
 	{
@@ -169,8 +179,114 @@ int main(void)
 		in[0] = 0xB0; in[1] = 0x00;
 		memcpy(in + 2, big, sizeof(big));
 		in[2 + sizeof(big)] = 0xB0; in[3 + sizeof(big)] = 0x01;
-		r = bbd_tl_filter_tx(f, in, 4 + sizeof(big), out, &o);
+		r = bbd_tl_filter_tx(f, in, 4 + sizeof(big), out, sizeof(out), &o);
 		check("oversized frame refused", r, o, 1, 0);
+	}
+	{
+		/*
+		 * Sol R2 #3: a lone opening ESC, then the rest of the 13-byte
+		 * GetVersion frame, into a 16-byte TX ring with exactly 12 bytes
+		 * free that wraps after 3 bytes. Before R2 the ESC was not counted
+		 * as pending and the 13-byte output spun the copy loop forever.
+		 */
+		char ring[16];
+		struct circ_buf c = { ring, 13, 10 };	/* CIRC_SPACE = 12 */
+		unsigned char scratch[64];
+		size_t q = 0, i;
+		int ok = 1;
+
+		bbd_tl_filter_reset(f);
+		memset(ring, 0, sizeof(ring));
+		r = bbd_tl_filter_tx_ring(f, getver, 1, &c, 16, scratch, sizeof(scratch), &q);
+		check("R2#3 lone ESC accepted, nothing queued", r, q, 0, 0);
+		if (bbd_tl_filter_pending(f) != 1)
+			printf("FAIL pending after lone ESC %zu != 1\n", bbd_tl_filter_pending(f)), fails++;
+		else
+			printf("PASS pending after lone ESC = 1\n");
+		if (bbd_tl_filter_room(f, CIRC_SPACE(c.head, c.tail, 16)) != 11)
+			printf("FAIL room != 11\n"), fails++;
+		else
+			printf("PASS room with 12 free and the ESC held = 11\n");
+		r = bbd_tl_filter_tx_ring(f, getver + 1, 12, &c, 16, scratch, sizeof(scratch), &q);
+		check("R2#3 the old 12-byte write is refused up front (-ENOSPC), state unchanged",
+		      r, q, -ENOSPC, 0);
+		if (c.head != 13 || bbd_tl_filter_pending(f) != 1)
+			printf("FAIL state changed by the refused write\n"), fails++;
+		r = bbd_tl_filter_tx_ring(f, getver + 1, 11, &c, 16, scratch, sizeof(scratch), &q);
+		check("R2#3 11 bytes fit the room, frame held", r, q, 0, 0);
+		if (bbd_tl_filter_room(f, CIRC_SPACE(c.head, c.tail, 16)) != 0)
+			printf("FAIL room after 11 bytes not 0\n"), fails++;
+		else
+			printf("PASS room 0: the writer stops and poll reports no POLLOUT\n");
+		c.tail = c.head;			/* the worker drained the ring */
+		r = bbd_tl_filter_tx_ring(f, getver + 12, 1, &c, 16, scratch, sizeof(scratch), &q);
+		check("R2#3 last byte after the drain: 13-byte frame queued across the wrap", r, q, 0, 13);
+		for (i = 0; i < 13; i++)
+			ok &= (unsigned char)ring[(13 + i) & 15] == getver[i];
+		printf("%s the ring holds the frame byte for byte\n", ok ? "PASS" : "FAIL");
+		fails += !ok;
+		bbd_tl_filter_reset(f);
+		r = bbd_tl_filter_tx(f, getver, sizeof(getver), out, 12, &o);
+		check("R2#3 frame larger than outcap is refused, never overrun", r, o, 1, 0);
+	}
+	{
+		/*
+		 * Sol R2 #3, exhaustive: two frames (GetVersion + an RPC frame with
+		 * escapes) written in two write() calls split at every byte, into a
+		 * 32-byte ring at every head position and every fill level, with the
+		 * bcm_spi_write() loop (feed min(room, left); when room is 0 the
+		 * "worker" drains). Every case must deliver exactly the input bytes,
+		 * never return -ENOSPC and never stall.
+		 */
+		unsigned char stream[64], got[256], scratch[128];
+		unsigned char pl[] = { 0x05, 0x04, 0xAA, 0xB0, 0x11, 0x13 };
+		size_t sl, split, head, fill, cases = 0, bad = 0;
+
+		memcpy(stream, getver, sizeof(getver));
+		sl = sizeof(getver) + frame(stream + sizeof(getver), 9, 0, NULL, 0, pl, sizeof(pl), 0);
+		for (split = 0; split <= sl; split++)
+			for (head = 0; head < 32; head++)
+				for (fill = 0; fill < 31; fill++) {
+					char ring[32];
+					struct circ_buf c = { ring, (int)head, (int)((head + 32 - fill) & 31) };
+					size_t gl = 0, part, done, guard = 0;
+
+					bbd_tl_filter_reset(f);
+					for (part = 0; part < 2; part++) {
+						const unsigned char *in = part ? stream + split : stream;
+						size_t n = part ? sl - split : split;
+
+						done = 0;
+						while (done < n && guard++ < 1000) {
+							size_t room = bbd_tl_filter_room(f, CIRC_SPACE(c.head, c.tail, 32));
+							size_t chunk = min(n - done, room), q;
+
+							if (!chunk) {	/* drain everything */
+								while (c.tail != c.head) {
+									got[gl++] = ring[c.tail];
+									c.tail = (c.tail + 1) & 31;
+								}
+								continue;
+							}
+							r = bbd_tl_filter_tx_ring(f, in + done, chunk, &c, 32,
+										  scratch, sizeof(scratch), &q);
+							if (r)
+								bad++;
+							done += chunk;
+						}
+					}
+					while (c.tail != c.head) {
+						got[gl++] = ring[c.tail];
+						c.tail = (c.tail + 1) & 31;
+					}
+					/* fill bytes were "old" data: compare the tail only */
+					if (guard >= 1000 || gl < sl || memcmp(got + gl - sl, stream, sl))
+						bad++;
+					cases++;
+				}
+		printf("%s R2#3 exhaustive split x head x fill: %zu cases, %zu bad\n",
+		       bad ? "FAIL" : "PASS", cases, bad);
+		fails += bad != 0;
 	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
