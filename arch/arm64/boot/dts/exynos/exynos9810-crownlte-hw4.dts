@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Hardware stage hw4, daily-driver shaped (branch crownlte-hw-4).
+ * = the hw3 daily DTB + hw4-usb (gates G-OTG, G-USBC-IRQ closed).
+ * Not hardware-tested.
+ */
+#include "exynos9810-crownlte-hw3.dts"
+#include "exynos9810-crownlte-hw4-usb.dtsi"
+
+&{/} {
+	model = "Samsung Note9 hw4 daily (hw3 + USB roles, G-OTG closed, C2 off)";
+};
