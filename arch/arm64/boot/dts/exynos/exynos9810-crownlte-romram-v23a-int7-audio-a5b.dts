@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 7 + audio stages A4b/A5/A5b (branch
+ * crownlte-audio-a5b). Build-only trial DTB.
+ *
+ * = exynos9810-crownlte-romram-v23a-int7-audio-a5.dts (int7, C2 NOT armed,
+ * the quarantine page 0xff607000 still reserved, A4a tone node disabled,
+ * the A5 ABOX service / ABOX ASoC / Star-Madera card) + the A5b accessory
+ * detection and MICVDD (exynos9810-crownlte-romram-audio-a5b.dtsi), with the
+ * gates moved earlier so the card is up before audioserver gives up:
+ *   A3 codec self-test 115 s -> 20 s (the A3 minimum), A2 ABOX self-test
+ *   60 s -> 25 s (+ service boot ~15 s), A5 self-test 150 s -> 90 s.
+ * The watchdog deadline (700 s) and every other A2/A3 bound are unchanged.
+ * See Documentation/crownlte/audio-a5b.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory); kbuild does not build the flattened ROM-in-RAM DTBs.
+ */
+#include "exynos9810-crownlte-romram-v23a-int7-audio-a5.dts"
+#include "exynos9810-crownlte-romram-audio-a5b.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 7 + audio A2/A3/A5/A5b (A4a off, C2 off)";
+};
+
+&{/audio-a3} {
+	samsung,audio-a3-selftest-ms = <20000>;
+};
+
+&{/abox-a2} {
+	samsung,abox-a2-selftest-ms = <25000>;
+};
+
+&{/sound} {
+	samsung,audio-a5-selftest-ms = <90000>;
+};

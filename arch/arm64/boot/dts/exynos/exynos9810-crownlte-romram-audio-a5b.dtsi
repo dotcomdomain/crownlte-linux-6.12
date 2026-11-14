@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM audio stage A5b (accessory detection, MICVDD, earlier card),
+ * path overlays on top of exynos9810-crownlte-romram-audio-a5.dtsi. Values
+ * from the 4.9 crownlte DT (exynos9810-crownlte_eur_open_26.dts, cs47l93@0,
+ * lines 7515 and 7550-7612). See Documentation/crownlte/audio-a5b.md.
+ *
+ *  - cirrus,accdet / acc@2: the 4.9 extcon-madera accessory detection on
+ *    HPOUT2 (4.9 node name acc@1 with reg <2>; renamed to its reg, the
+ *    driver only reads reg), JD2 jack detect, headset mic on IN1, the 4.9
+ *    button ranges (KEY_MEDIA, VOICECOMMAND, VOLUMEUP, VOLUMEDOWN, SEARCH),
+ *    HP impedance with a 3.3 kOhm external resistor, moisture detect.
+ *  - cirrus,gpsw = <3 0>: the 4.9 general purpose switch setting, read by
+ *    extcon-madera.
+ *  - micvdd: the MICVDD LDO (madera micsupp) at 3.0 V, as 4.9 (the codec
+ *    register default is 2.5 V; the regulator core sets it when the micsupp
+ *    regulator registers at the madera probe).
+ *  - MICBIAS1/2: mainline has no micbias regulators; the card writes the
+ *    4.9 values (star-a5.c a5_micbias[]).
+ */
+
+&codec {
+	cirrus,gpsw = <3 0>;
+
+	micvdd {
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+	};
+
+	cirrus,accdet {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		acc@2 {
+			reg = <2>;
+			cirrus,micd-bias-start-time = <1>;
+			cirrus,micd-rate = <7>;
+			cirrus,micd-detect-debounce-ms = <300>;
+			cirrus,micd-clamp-mode = <8>;
+			cirrus,jd-use-jd2;
+			cirrus,hs-mic = <1>;
+			cirrus,init-delay-ms = <30>;
+			cirrus,micd-dbtime = <1>;
+			cirrus,micd-timeout-ms = <1000>;
+			cirrus,micd-force-micbias;
+			cirrus,hpdet-short-circuit-imp = <2>;
+			cirrus,hpdet-ext-res = <3300>;
+			cirrus,micd-ranges = <116 226 173 582 321 115 752 114 1257 217>;
+			cirrus,micd-software-compare;
+			cirrus,micd-open-circuit-declare = <1>;
+			cirrus,jd-wake-time = <5000>;
+			cirrus,moisture-pin = <7>;
+			cirrus,moisture-imp = <2000>;
+			cirrus,moisture-debounce = <100>;
+			cirrus,micd-configs = <0 1 4 0 1>;
+			cirrus,hpd-pins = <2 5 0 0>;
+		};
+	};
+};
