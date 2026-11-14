@@ -126,10 +126,8 @@ enum { MDM_OFF, MDM_BYPASS, MDM_ACCESSIBILITY, MDM_LIGHT_NOTIFICATION, MDM_COLOR
 #define MD_INFO_TRIES		3	/* panel information read attempts */
 #define MD_KEYOFF_TRIES		3	/* key-off attempts per key, in one window */
 #define MD_KEYOFF_MAX		5	/* windows with a key still on: then failed */
-/* key bits of dpu_mdnie.keys_left / md_info.keys_left */
-#define MD_KEY1			BIT(0)	/* 9F */
-#define MD_KEY2			BIT(1)	/* F0 */
-#define MD_KEY3			BIT(2)	/* FC */
+/* key bits: the shared dpu_dev.panel_keys_left ones */
+#define MD_KEY2			DPU_KEY2
 
 struct md_props {
 	u32 scenario, mode, bypass, hbm, hmd, night, night_level;
@@ -161,11 +159,11 @@ struct dpu_mdnie {
 	size_t e2_len;
 	bool coord_valid, trans_restore, stopped, suspended, selftest_done;
 	/*
-	 * Sol R1-S7: keys whose off could not be confirmed (MD_KEY*). While
-	 * any is left nothing but key-off is sent; after MD_KEYOFF_MAX windows
-	 * mDNIe stops (failed) until a panel reset/sleep cycle clears the keys.
+	 * Sol R1-S7/R2-S4: keys whose off could not be confirmed go to the
+	 * shared d->panel_keys_left (every command window turns them off
+	 * first or is refused). After MD_KEYOFF_MAX windows with a key still
+	 * possibly on, mDNIe stops (failed) until the recovery clears them.
 	 */
-	u8 keys_left;
 	u32 keyoff_fail;
 	bool failed;
 	u32 req_seq, built_seq, done_seq;
@@ -183,9 +181,7 @@ static struct crownlte_loglimit md_ll_apply = CROWNLTE_LOGLIMIT_INIT("panel-mdni
 static struct crownlte_loglimit md_ll_store = CROWNLTE_LOGLIMIT_INIT("panel-mdnie sysfs stores", 40);
 
 static const u8 md_key1_on[3] = { 0x9F, 0x5A, 0x5A };
-static const u8 md_key1_off[3] = { 0x9F, 0xA5, 0xA5 };
 static const u8 md_key3_on[3] = { 0xFC, 0x5A, 0x5A };
-static const u8 md_key3_off[3] = { 0xFC, 0xA5, 0xA5 };
 
 /* ---- names (4.9 mdnie.c, for the "mdnie" dump) ------------------------ */
 
@@ -587,21 +583,7 @@ static int md_read(struct dpu_dev *d, u8 reg, u8 ofs, u8 *buf, size_t len)
  */
 static int md_keys_off(struct dpu_dev *d, u8 *mask)
 {
-	static const u8 * const off[3] = { md_key1_off, pb_key2_off, md_key3_off };
-	int i, t;
-
-	for (i = 2; i >= 0; i--) {
-		if (!(*mask & BIT(i)))
-			continue;
-		for (t = 0; t < MD_KEYOFF_TRIES; t++) {
-			if (!md_tx(d, off[i], 3)) {
-				*mask &= ~BIT(i);
-				break;
-			}
-			usleep_range(1000, 1500);
-		}
-	}
-	return *mask ? -EIO : 0;
+	return dpu_panel_keys_off(d, mask);
 }
 
 /*
@@ -710,6 +692,25 @@ static void md_selftest_line(struct dpu_mdnie *m, const char *stage, int err)
 			p->cur_wrgb[0], p->cur_wrgb[1], p->cur_wrgb[2]);
 }
 
+/* after each window: count windows with a key still possibly on */
+static void md_keys_account(struct dpu_mdnie *m, u8 keys)
+{
+	mutex_lock(&m->lock);
+	if (!keys) {
+		m->keyoff_fail = 0;
+	} else if (++m->keyoff_fail >= MD_KEYOFF_MAX && !m->failed) {
+		/*
+		 * Display-safe failure state: no more mDNIe commands; the other
+		 * command paths are refused by dpu_cmd_window_begin() until the
+		 * recovery's reset pulse clears the keys.
+		 */
+		m->failed = true;
+		pr_crit(DPU_MD_PFX "level key(s) %#x possibly still on after %u windows: mDNIe stopped until a panel reset clears them\n",
+			keys, m->keyoff_fail);
+	}
+	mutex_unlock(&m->lock);
+}
+
 static void md_work(struct work_struct *work)
 {
 	struct dpu_mdnie *m = container_of(to_delayed_work(work), struct dpu_mdnie, work);
@@ -728,20 +729,22 @@ static void md_work(struct work_struct *work)
 		return;
 	mutex_lock(&m->lock);
 	if (m->stopped || m->suspended || m->failed ||
-	    (m->done_seq == m->req_seq && !m->keys_left)) {
+	    (m->done_seq == m->req_seq && !READ_ONCE(d->panel_keys_left))) {
 		mutex_unlock(&m->lock);
 		return;
 	}
-	keys = m->keys_left;
+	keys = 0;
 	read_info = m->info.ret && m->info_tries < MD_INFO_TRIES;
 	read_id = m->info.ret_id != 0;		/* until it was read once */
 	mutex_unlock(&m->lock);
 
 	mutex_lock(&d->panel_lock);	/* not inside the recovery / ALPM cycle */
-	ret = dpu_cmd_window_begin(d, &trig);
+	ret = dpu_cmd_window_begin(d, &trig);	/* turns outstanding keys off first */
 	if (ret) {
+		keys = d->panel_keys_left;
 		mutex_unlock(&d->panel_lock);
-		stage = "window";
+		stage = keys ? "keyoff" : "window";
+		md_keys_account(m, keys);
 		goto fail;
 	}
 	t0 = ktime_get();
@@ -762,12 +765,6 @@ static void md_work(struct work_struct *work)
 		ret = -EIO;
 	if (ret) {
 		stage = "rddpm";
-		goto end;
-	}
-	/* Sol R1-S7: a key left on by an earlier window is turned off first */
-	if (keys && md_keys_off(d, &keys)) {
-		ret = -EIO;
-		stage = "keyoff";
 		goto end;
 	}
 	if (read_id)
@@ -825,24 +822,12 @@ static void md_work(struct work_struct *work)
 		stage = keys ? "keyoff" : "send";
 end:
 	us = ktime_us_delta(ktime_get(), t0);
+	/* published under panel_lock: every other command path sees them */
+	d->panel_keys_left |= keys;
+	keys = d->panel_keys_left;
 	dpu_cmd_window_end(d, trig);
 	mutex_unlock(&d->panel_lock);
-
-	mutex_lock(&m->lock);
-	m->keys_left = keys;
-	if (!keys) {
-		m->keyoff_fail = 0;
-	} else if (++m->keyoff_fail >= MD_KEYOFF_MAX) {
-		/*
-		 * Display-safe failure state: no more mDNIe commands. The next
-		 * panel reset / sleep cycle (recovery, suspend) clears the keys
-		 * and this state (dpu_panel_mdnie_event()).
-		 */
-		m->failed = true;
-		pr_crit(DPU_MD_PFX "level key(s) %#x possibly still on after %u windows: mDNIe stopped until the next panel reset\n",
-			keys, m->keyoff_fail);
-	}
-	mutex_unlock(&m->lock);
+	md_keys_account(m, keys);
 
 	if (read_id && in.ret_id)
 		pr_err(DPU_MD_PFX "panel id read failed: %d\n", in.ret_id);
@@ -884,10 +869,10 @@ fail:
 	m->last_apply = jiffies;
 	if (m->failed) {
 		md_selftest_line(m, stage, ret);
-	} else if (m->keys_left) {
+	} else if (READ_ONCE(d->panel_keys_left)) {
 		/* key-off pending: retried at the backoff, bounded by MD_KEYOFF_MAX */
 		pr_err(DPU_MD_PFX "key-off not confirmed (keys %#x, %u/%u), retry in %u ms\n",
-		       m->keys_left, m->keyoff_fail, MD_KEYOFF_MAX,
+		       READ_ONCE(d->panel_keys_left), m->keyoff_fail, MD_KEYOFF_MAX,
 		       MD_RETRY_MS << min(m->keyoff_fail, 4U));
 		md_kick_locked(m, msecs_to_jiffies(MD_RETRY_MS << min(m->keyoff_fail, 4U)));
 	} else if (m->retries < MD_RETRY_MAX) {
@@ -917,14 +902,16 @@ void dpu_panel_mdnie_event(struct dpu_dev *d, enum dpu_mdnie_event ev)
 	switch (ev) {
 	case DPU_MDNIE_EV_PANEL_RESET:
 		/*
-		 * The panel went through sleep in/out or reset: its level keys
-		 * are off again (Sol R1-S7 failure state ends here).
+		 * The failure state ends only when no level key is outstanding
+		 * any more (the recovery's reset pulse clears them; called with
+		 * panel_lock held by the recovery).
 		 */
-		if (m->keys_left || m->failed)
-			pr_info(DPU_MD_PFX "panel reset: level keys cleared, mDNIe resumes\n");
-		m->keys_left = 0;
-		m->keyoff_fail = 0;
-		m->failed = false;
+		if (!READ_ONCE(d->panel_keys_left)) {
+			if (m->failed)
+				pr_info(DPU_MD_PFX "panel reset: no level key outstanding, mDNIe resumes\n");
+			m->keyoff_fail = 0;
+			m->failed = false;
+		}
 		/* 4.9 mdnie_disable() + mdnie_enable() around a panel power cycle */
 		m->p.update_sensorRGB = false;
 		m->p.light_notification = 0;

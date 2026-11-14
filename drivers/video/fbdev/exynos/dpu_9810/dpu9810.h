@@ -303,6 +303,13 @@ struct dpu_dev {
 	bool pr_active;				/* sleep/display DCS, DSC/PPS allowed */
 	/* one panel command sequence at a time: bright, status, alpm, recovery, mdnie */
 	struct mutex panel_lock;
+	/*
+	 * Panel level keys possibly left on by a failed key-off (DPU_KEY*),
+	 * under panel_lock (Sol hw2 R2-S4). Every command window first turns
+	 * them off; while one stays possibly on, only the panel recovery may
+	 * send commands, and its reset pulse clears them.
+	 */
+	u8 panel_keys_left;
 	/* mDNIe + lcd/mdnie sysfs (panel_mdnie.c), opt-in via DT; NULL = off */
 	struct dpu_mdnie *md;
 };
@@ -353,6 +360,12 @@ bool dpu_fmt_is_yuv(u32 dpp_fmt);
 
 /* decon_drv.c: DECON-side guard around panel commands */
 int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig);
+/* level key bits of dpu_dev.panel_keys_left */
+#define DPU_KEY1	BIT(0)	/* 9F */
+#define DPU_KEY2	BIT(1)	/* F0 */
+#define DPU_KEY3	BIT(2)	/* FC */
+int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on);
+int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask);
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig);
 void dpu_cmd_window_pause(struct dpu_dev *d, u32 trig);	/* frames run, hw_lock kept */
 int dpu_cmd_window_resume(struct dpu_dev *d);

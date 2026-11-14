@@ -65,6 +65,7 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 
+#include <video/mipi_display.h>
 #include "dpu9810.h"
 
 #define DPU_SHADOW_PRE_US	50000
@@ -3561,7 +3562,7 @@ static int dpu_adopt(struct dpu_dev *d)
  * in flight on the DSI link. Returns 0 with hw_lock held (no window update
  * can start); dpu_cmd_window_end() restores the trigger bits.
  */
-int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
+static int __dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
 {
 	u32 fc0, fc1 = 0, gc;
 	int i, ret;
@@ -3609,6 +3610,69 @@ int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
 err:
 	mutex_unlock(&d->hw_lock);
 	return ret;
+}
+
+/*
+ * Window held. Send the level-key off packet (FC, F0, 9F order: the reverse
+ * of the 4.9 key-on order) for every key in *@mask, up to 3 times each. A
+ * bit is cleared only when its packet went out without a DSIM error (the
+ * DDI has no readable key state: the confirmation is the DSI transfer).
+ * -EIO while any key stays possibly on.
+ */
+int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask)
+{
+	static const u8 off[3][3] = {
+		{ 0x9F, 0xA5, 0xA5 }, { 0xF0, 0xA5, 0xA5 }, { 0xFC, 0xA5, 0xA5 },
+	};
+	int i, t;
+
+	for (i = 2; i >= 0; i--) {
+		if (!(*mask & BIT(i)))
+			continue;
+		for (t = 0; t < 3; t++) {
+			if (!dpu_dsim_tx(d, MIPI_DSI_DCS_LONG_WRITE, off[i], 3)) {
+				*mask &= ~BIT(i);
+				break;
+			}
+			usleep_range(1000, 1500);
+		}
+	}
+	return *mask ? -EIO : 0;
+}
+
+/*
+ * Every panel command path (brightness, status, ALPM, recovery, mDNIe)
+ * enters here with panel_lock held. Level keys an earlier sequence could not
+ * confirm off are turned off first; if one stays possibly on, the window is
+ * refused (-EIO) except for the panel recovery (@allow_keys_on), whose reset
+ * pulse is the way out (Sol hw2 R2-S4).
+ */
+int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on)
+{
+	int ret;
+
+	lockdep_assert_held(&d->panel_lock);
+	ret = __dpu_cmd_window_begin(d, trig);
+	if (ret || !d->panel_keys_left)
+		return ret;
+	if (!dpu_panel_keys_off(d, &d->panel_keys_left)) {
+		pr_info(DPU_PB_PFX "outstanding level keys turned off\n");
+		return 0;
+	}
+	if (allow_keys_on) {
+		pr_err(DPU_PB_PFX "level key(s) %#x possibly still on: recovery proceeds\n",
+		       d->panel_keys_left);
+		return 0;
+	}
+	pr_err_ratelimited(DPU_PB_PFX "level key(s) %#x possibly still on: panel command refused\n",
+			   d->panel_keys_left);
+	dpu_cmd_window_end(d, *trig);
+	return -EIO;
+}
+
+int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
+{
+	return dpu_cmd_window_begin_keys(d, trig, false);
 }
 
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig)

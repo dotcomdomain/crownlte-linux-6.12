@@ -739,7 +739,8 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		d->pr_only_elvdd ? " (only on ELVDD error)" : "", dpu_hw_frame_count(d),
 		atomic_read(&d->te_count));
 
-	ret = dpu_cmd_window_begin(d, &trig);
+	/* the recovery is the way out of a level key left on (Sol hw2 R2-S4) */
+	ret = dpu_cmd_window_begin_keys(d, &trig, true);
 	if (ret) {
 		pr_err(DPU_PR_PFX "RESULT REFUSED: no command window (%d), nothing sent\n", ret);
 		goto out;
@@ -814,6 +815,12 @@ void dpu_panel_recovery_work(struct work_struct *work)
 	 * went through sleep in/out (level 2: reset), so its mDNIe registers
 	 * are at their defaults. Queued: runs after panel_lock is released.
 	 */
+	/* a hardware reset pulse returns every level key to off */
+	if (!r.reset_skip && r.reset == 0 && d->panel_keys_left) {
+		pr_info(DPU_PR_PFX "reset pulse: outstanding level keys %#x cleared\n",
+			d->panel_keys_left);
+		d->panel_keys_left = 0;
+	}
 	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_PANEL_RESET);
 out:
 	pr_gpio_put(&g);
