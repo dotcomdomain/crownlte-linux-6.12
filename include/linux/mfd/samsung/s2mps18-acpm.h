@@ -87,6 +87,7 @@ struct s2mps18_acpm {
 	int irq;			/* gpa0-1 EINT, level low */
 	bool irq_wake_on;		/* enable_irq_wake() done for this suspend */
 	bool wake_lost;			/* the last enable_irq_wake() failed (Sol R1-S4) */
+	struct mutex wake_mutex;	/* irq_wake_on, wake_lost, irq wake depth (Sol R2-S1) */
 	unsigned int irq_fail_streak;	/* handler threads in a row with a failed read */
 	atomic_t irq_events, irq_alarms;
 	u8 boot_masks[8];		/* INTSRC_MASK, INT1M..INT7M as found at probe */
@@ -112,5 +113,11 @@ void s2mps18_acpm_set_alarm_handler(struct s2mps18_acpm *pmic,
 				    void (*cb)(void *data), void *data);
 /* true while alarm 0 can be delivered (wake alarm opted in, IRQ armed) */
 bool s2mps18_acpm_rtc_alarm_ok(struct s2mps18_acpm *pmic);
+/*
+ * Sol R2-S1: after a failed wake arm, try again now (balanced enable +
+ * disable of the IRQ wake) and clear wake_lost on success. True when the
+ * wake works (or was never lost). Sleeps.
+ */
+bool s2mps18_acpm_wake_recover(struct s2mps18_acpm *pmic);
 
 #endif /* __LINUX_MFD_S2MPS18_ACPM_H */

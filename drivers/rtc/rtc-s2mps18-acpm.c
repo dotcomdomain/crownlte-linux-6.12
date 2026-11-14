@@ -177,10 +177,16 @@ static int s2mps18_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 /*
  * Sol R1-S4: with wake alarms opted in, an enabled alarm is accepted only
  * while the PMIC interrupt can wake the system (armed, last wake arm OK).
+ * Sol R2-S1: after a failed arm, retry it here first (balanced, clears the
+ * latch on success), so a transient failure cannot keep refusing the alarm
+ * that alarmtimer_suspend() programs before the PMIC suspend could retry.
  */
 static bool s2mps18_rtc_wake_ok(struct s2mps18_rtc *info)
 {
-	if (!info->pmic->rtc_wake || s2mps18_acpm_rtc_alarm_ok(info->pmic))
+	if (!info->pmic->rtc_wake)
+		return true;
+	s2mps18_acpm_wake_recover(info->pmic);
+	if (s2mps18_acpm_rtc_alarm_ok(info->pmic))
 		return true;
 	dev_err_ratelimited(info->dev, "enabled alarm refused: the PMIC interrupt cannot wake the system (not armed, disabled after failures, or wake arm failed)\n");
 	return false;

@@ -479,40 +479,84 @@ off:
 	dev_err(dev, "PMIC IRQ not armed: %s; RTC wake alarms not delivered\n", why);
 }
 
+/*
+ * Sol R2-S1: a failed wake arm (wake_lost) must not block its own recovery:
+ * the RTC refuses enabled alarms while it is set, so alarmtimer_suspend()
+ * fails before this device's suspend could retry. The RTC's alarm path
+ * calls this first: one enable_irq_wake() as a probe, undone at once with
+ * disable_irq_wake() (the depth stays balanced; the real arm for a sleep is
+ * the suspend callback's), and wake_lost cleared on success. wake_mutex
+ * serializes it with the suspend/resume callbacks.
+ */
+bool s2mps18_acpm_wake_recover(struct s2mps18_acpm *pmic)
+{
+	bool ok;
+	int ret;
+
+	if (!READ_ONCE(pmic->wake_lost))
+		return true;
+	if (!pmic->rtc_wake || !READ_ONCE(pmic->irq_ok) || pmic->irq <= 0)
+		return false;
+	mutex_lock(&pmic->wake_mutex);
+	if (pmic->wake_lost && !pmic->irq_wake_on) {
+		ret = enable_irq_wake(pmic->irq);
+		if (!ret) {
+			disable_irq_wake(pmic->irq);
+			WRITE_ONCE(pmic->wake_lost, false);
+			dev_info(pmic->dev, "PMIC IRQ wake arm works again: RTC wake alarms accepted\n");
+		} else {
+			dev_err_ratelimited(pmic->dev, "PMIC IRQ wake arm still fails (%d): enabled alarms refused\n",
+					    ret);
+		}
+	}
+	ok = !pmic->wake_lost;
+	mutex_unlock(&pmic->wake_mutex);
+	return ok;
+}
+EXPORT_SYMBOL_GPL(s2mps18_acpm_wake_recover);
+
 static int s2mps18_acpm_suspend(struct device *dev)
 {
 	struct s2mps18_acpm *pmic = dev_get_drvdata(dev);
+	int ret = 0;
 
-	int ret;
-
-	if (pmic && READ_ONCE(pmic->irq_ok) && device_may_wakeup(dev) &&
+	if (!pmic)
+		return 0;
+	mutex_lock(&pmic->wake_mutex);
+	if (READ_ONCE(pmic->irq_ok) && device_may_wakeup(dev) &&
 	    !pmic->irq_wake_on) {
 		/*
 		 * Sol R1-S4: wake requested but not armed = an accepted alarm
 		 * might not wake the system: refuse the suspend, and refuse
-		 * enabled alarms (s2mps18_acpm_rtc_alarm_ok()) until it works.
+		 * enabled alarms (s2mps18_acpm_rtc_alarm_ok()) until a retry
+		 * (s2mps18_acpm_wake_recover() or the next suspend) works.
 		 */
 		ret = enable_irq_wake(pmic->irq);
 		if (ret) {
 			WRITE_ONCE(pmic->wake_lost, true);
 			dev_err(dev, "PMIC IRQ wake arm failed (%d): suspend refused; RTC wake alarms refused until it works\n",
 				ret);
-			return ret;
+		} else {
+			pmic->irq_wake_on = true;
+			WRITE_ONCE(pmic->wake_lost, false);
 		}
-		pmic->irq_wake_on = true;
-		WRITE_ONCE(pmic->wake_lost, false);
 	}
-	return 0;
+	mutex_unlock(&pmic->wake_mutex);
+	return ret;
 }
 
 static int s2mps18_acpm_resume(struct device *dev)
 {
 	struct s2mps18_acpm *pmic = dev_get_drvdata(dev);
 
-	if (pmic && pmic->irq_wake_on) {
+	if (!pmic)
+		return 0;
+	mutex_lock(&pmic->wake_mutex);
+	if (pmic->irq_wake_on) {
 		disable_irq_wake(pmic->irq);
 		pmic->irq_wake_on = false;
 	}
+	mutex_unlock(&pmic->wake_mutex);
 	return 0;
 }
 
@@ -724,6 +768,7 @@ static int s2mps18_acpm_probe(struct platform_device *pdev)
 	pmic->rtc_write = of_property_read_bool(np, "samsung,rtc-write-enable");
 	pmic->rtc_wake = of_property_read_bool(np, "samsung,rtc-wake-alarm");
 	spin_lock_init(&pmic->cb_lock);
+	mutex_init(&pmic->wake_mutex);
 	atomic_set(&pmic->irq_events, 0);
 	atomic_set(&pmic->irq_alarms, 0);
 	/* set_time/alarms need latched reads to verify them: write implies latch */
