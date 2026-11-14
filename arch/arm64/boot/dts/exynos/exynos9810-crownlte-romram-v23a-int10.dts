@@ -12,6 +12,8 @@
  *  - A5b: extcon-madera accessory detection, MICVDD 3.0 V;
  *  - A5b timings: A3 self-test 20 s, A2 ABOX boots 25 s (+ the service
  *    boot), A5 self-test 90 s.
+ *  - int10 r1: one audio suspend/resume cycle at 130 s (the A2 PM trial,
+ *    samsung,abox-a2-pm-test-ms): the same callbacks as a system suspend.
  * See Documentation/crownlte/integration-10.md.
  *
  * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
@@ -40,4 +42,9 @@
 
 &{/sound} {
 	samsung,audio-a5-selftest-ms = <90000>;
+};
+
+/* int10 r1: one audio suspend/resume cycle once the service runs (after the A5 self-test) */
+&{/soc@0/abox@17c50000} {
+	samsung,abox-a2-pm-test-ms = <130000>;
 };
