@@ -1,0 +1,1185 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte audio stage A5: the "Star-Madera" sound card (Documentation/
+ * crownlte/audio-a5.md), a port of the 4.9 machine driver
+ * sound/soc/samsung/star_madera.c (samsung,star-madera) to 6.12.
+ *
+ * The DAI links are the 4.9 star_dai[] table in the same order, so the PCM
+ * device numbers the Lineage HAL opens are the 4.9 ones:
+ *   0-7 RDMA0-7 (5 = compress, offload not ported), 8-12 WDMA0-4,
+ *   13 VTS-Trigger, 14 VTS-Record, 15 DP Audio (placeholders, refuse to
+ *   open), 16-19 UAIF0-3, 20 DSIF, 21-23 SIFS0-2 (back ends, no PCM),
+ *   24 CPU-DSP trace (codec compress).
+ * UAIF0 -> CS47L93 AIF1, UAIF2 -> CS47L93 AIF3, UAIF1 -> dummy codec
+ * where the MAX98512 amps were (unbound until A6), UAIF3 -> dummy (BT).
+ * Codec clocks as 4.9: SYSCLK = FLL1 from MCLK1 (AP CLKOUT0, TCXO 26 MHz,
+ * enabled while the codec is out of BIAS_OFF), ASYNCCLK = FLL2 from the
+ * AIF1 bit clock (ABOX UAIF0 is the clock master), AIF1 on ASYNCCLK.
+ *
+ * Safety (amps stay unbound; nothing audible except the headset at the
+ * A4a level):
+ *  - HPOUT2 volume cap: every HPOUT2 volume the HAL can set is limited at
+ *    the -40 dB A4a level (compile-time): "HPOUT2 Digital Volume" <= 0x30,
+ *    "HPOUT2L/R Input 1..4 Volume" <= 0 dB, "HPOUT2L/R Impedance Volume"
+ *    (the 4.9 machine control, step 0 without jack detection) <= 0x30.
+ *    Enforced on the write path (ASoC platform_max + a put wrapper that
+ *    refuses and counts) and checked against the codec registers before
+ *    every DAPM power-up (a PRE widget clamps and counts).
+ *  - Output gate: HPOUT1, HPOUT3 (4.9 "RECEIVER") and SPKDAT1 mixers
+ *    accept only "None"; refusals count as speaker_routes_dropped, and a
+ *    POST widget clears any non-HPOUT2 output enable it finds.
+ *  - The ABOX side gates UAIF1/UAIF4 and the DSM controls (abox-a5.c).
+ * The card registers only once the A3 self-test passed in this boot and
+ * the A2 ABOX service runs; it then keeps the codec runtime-resumed (one
+ * LDO34 on for the rest of the boot instead of one per stream).
+ */
+
+#include <linux/bitfield.h>
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/mfd/madera/core.h>
+#include <linux/mfd/madera/registers.h>
+#include <linux/mfd/syscon.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
+#include <linux/regmap.h>
+#include <linux/workqueue.h>
+#include <sound/control.h>
+#include <sound/pcm.h>
+#include <sound/pcm_params.h>
+#include <sound/soc.h>
+#include <sound/tlv.h>
+#include <soc/samsung/exynos9810-abox-a2.h>
+#include <soc/samsung/exynos9810-audio-a3.h>
+
+#include "../../codecs/madera.h"
+#include "crownlte-a5.h"
+
+#define A5T "audio selftest A5: "
+#define A5 "audio A5: "
+
+/* the A4a level, compile time: lifting it needs a rebuild (later stage) */
+#define A5_HPOUT2_VOL_CAP	0x30	/* DAC digital volume: (0x30 - 0x80) / 2 = -40 dB */
+#define A5_MIX_VOL_CAP		0x40	/* mixer input volume register field: 0 dB */
+static_assert(A5_HPOUT2_VOL_CAP <= 0x30, "HPOUT2 cap above the A4a -40 dB level");
+static_assert(A5_MIX_VOL_CAP <= 0x40, "HPOUT2 mixer input cap above 0 dB");
+
+#define MADERA_OUT_VOL_MASK	0x00ff
+#define A5_HP_ENA		(MADERA_OUT2L_ENA | MADERA_OUT2R_ENA)
+#define A5_OTHER_OUT_ENA	(MADERA_OUT1L_ENA | MADERA_OUT1R_ENA | MADERA_OUT3L_ENA | \
+				 MADERA_OUT3R_ENA | MADERA_OUT5L_ENA | MADERA_OUT5R_ENA)
+
+/* MCLK1 = AP CLKOUT0 (PMU 0x14060a00), the 4.9 xclkout (OSC_AUD), as A4a */
+#define PMU_CLKOUT0		0x0a00
+#define CLKOUT0_SEL		GENMASK(13, 8)
+#define CLKOUT0_SEL_TCXO	FIELD_PREP(CLKOUT0_SEL, 0x1)
+#define CLKOUT0_DISABLE		BIT(0)
+
+/* 4.9 DT sound node: cirrus,sysclk/asyncclk/dspclk/outclk/fll*-refclk */
+#define A5_SYSCLK_RATE		98304000
+#define A5_SYSCLK_RATE_44K	90316800
+#define A5_DSPCLK_RATE		147456000
+#define A5_MCLK1_RATE		26000000
+
+#define A5_NUM_LINKS		25
+#define A5_POLL_MS		500
+#define A5_GIVE_UP_MS		600000
+
+struct star_a5 {
+	struct device *dev;
+	struct snd_soc_card card;
+	struct snd_soc_dai_link links[A5_NUM_LINKS];
+	struct snd_soc_codec_conf conf;
+	struct device_node *abox_np;	/* the abox-a5 ASoC node */
+	struct device *abox_svc;	/* the A2 ABOX boot device */
+	struct regmap *pmu;
+	struct snd_soc_component *codec;
+	struct device *madera;		/* runtime PM held while the card is up */
+	bool madera_held;
+	u32 clkout_orig;
+	bool clkout_on;
+	unsigned int fll2_ref, asyncclk;
+	struct delayed_work reg_work, test_work;
+	ktime_t t0;
+	u32 selftest_ms;
+	bool registered;
+	atomic_t cap_clamped, out_cleared;
+	char result[256];
+};
+
+/* ---- MCLK1 ------------------------------------------------------------ */
+
+static int a5_clkout(struct star_a5 *s, bool on)
+{
+	u32 v = 0;
+	int ret;
+
+	if (on == s->clkout_on)
+		return 0;
+	if (on) {
+		ret = regmap_read(s->pmu, PMU_CLKOUT0, &s->clkout_orig);
+		if (ret)
+			return ret;
+		if (!(s->clkout_orig & CLKOUT0_DISABLE) &&
+		    (s->clkout_orig & CLKOUT0_SEL) != CLKOUT0_SEL_TCXO) {
+			dev_err(s->dev, A5 "CLKOUT0 in use with another source (%#x): MCLK1 not enabled\n",
+				s->clkout_orig);
+			return -EBUSY;
+		}
+		/* 4.9 ra_enable_clkout(): select, then clear the disable bit */
+		ret = regmap_update_bits(s->pmu, PMU_CLKOUT0, CLKOUT0_SEL, CLKOUT0_SEL_TCXO);
+		if (!ret)
+			ret = regmap_update_bits(s->pmu, PMU_CLKOUT0, CLKOUT0_DISABLE, 0);
+		if (!ret)
+			ret = regmap_read(s->pmu, PMU_CLKOUT0, &v);
+		if (ret || (v & (CLKOUT0_SEL | CLKOUT0_DISABLE)) != CLKOUT0_SEL_TCXO) {
+			dev_err(s->dev, A5 "CLKOUT0 %#x -> %#x: MCLK1 not confirmed (%d)\n",
+				s->clkout_orig, v, ret);
+			regmap_update_bits(s->pmu, PMU_CLKOUT0, CLKOUT0_SEL | CLKOUT0_DISABLE,
+					   s->clkout_orig);
+			return ret ? ret : -EIO;
+		}
+	} else {
+		ret = regmap_update_bits(s->pmu, PMU_CLKOUT0, CLKOUT0_SEL | CLKOUT0_DISABLE,
+					 s->clkout_orig);
+	}
+	s->clkout_on = on;
+	dev_dbg(s->dev, A5 "MCLK1 (CLKOUT0) %s\n", on ? "on" : "restored");
+	return ret;
+}
+
+static void a5_enforce(struct star_a5 *s, const char *when);
+
+/* ---- codec clocks (4.9 star_set_bias_level / uaif0 ops) ----------------- */
+
+static int a5_set_bias_level(struct snd_soc_card *card, struct snd_soc_dapm_context *dapm,
+			     enum snd_soc_bias_level level)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(card);
+	struct snd_soc_component *c = s->codec;
+	int ret;
+
+	if (!c || dapm != snd_soc_component_get_dapm(c))
+		return 0;
+	switch (level) {
+	case SND_SOC_BIAS_STANDBY:
+		if (dapm->bias_level != SND_SOC_BIAS_OFF)
+			break;
+		ret = a5_clkout(s, true);
+		if (ret)
+			return ret;
+		ret = snd_soc_component_set_sysclk(c, MADERA_CLK_SYSCLK_1, MADERA_CLK_SRC_FLL1,
+						   A5_SYSCLK_RATE, SND_SOC_CLOCK_IN);
+		if (ret)
+			dev_err(s->dev, A5 "SYSCLK to FLL1: %d\n", ret);
+		ret = snd_soc_component_set_pll(c, MADERA_FLL1_REFCLK, MADERA_FLL_SRC_MCLK1,
+						A5_MCLK1_RATE, A5_SYSCLK_RATE);
+		if (ret)
+			dev_err(s->dev, A5 "FLL1 from MCLK1: %d\n", ret);
+		break;
+	case SND_SOC_BIAS_OFF:
+		ret = snd_soc_component_set_sysclk(c, MADERA_CLK_SYSCLK_1, 0, 0, 0);
+		if (ret)
+			dev_err(s->dev, A5 "SYSCLK off: %d\n", ret);
+		ret = snd_soc_component_set_pll(c, MADERA_FLL1_REFCLK, 0, 0, 0);
+		if (ret)
+			dev_err(s->dev, A5 "FLL1 off: %d\n", ret);
+		a5_clkout(s, false);
+		break;
+	default:
+		break;
+	}
+	return 0;
+}
+
+static int a5_uaif0_hw_params(struct snd_pcm_substream *ss, struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
+	struct star_a5 *s = snd_soc_card_get_drvdata(rtd->card);
+	unsigned int rate = params_rate(params);
+
+	s->fll2_ref = rate * params_width(params) * 2;
+	s->asyncclk = rate % 8000 ? A5_SYSCLK_RATE_44K : A5_SYSCLK_RATE;
+	dev_info(s->dev, A5 "UAIF0 %c: %u Hz %d bit %u ch, FLL2 ref (AIF1 BCLK) %u Hz\n",
+		 ss->stream ? 'C' : 'P', rate, params_width(params), params_channels(params),
+		 s->fll2_ref);
+	return 0;
+}
+
+static int a5_uaif0_prepare(struct snd_pcm_substream *ss)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
+	struct star_a5 *s = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_component *c = snd_soc_rtd_to_codec(rtd, 0)->component;
+	int ret;
+
+	a5_enforce(s, "UAIF0 prepare");
+	/* the ABOX bit clock must run before FLL2 locks to it (4.9) */
+	crownlte_abox_a5_uaif_tristate(rtd, 0);
+	ret = snd_soc_component_set_sysclk(c, MADERA_CLK_ASYNCCLK_1, MADERA_CLK_SRC_FLL2,
+					   s->asyncclk, SND_SOC_CLOCK_IN);
+	if (ret)
+		dev_err(s->dev, A5 "ASYNCCLK to FLL2: %d\n", ret);
+	ret = snd_soc_component_set_pll(c, MADERA_FLL2_REFCLK, MADERA_FLL_SRC_AIF1BCLK,
+					s->fll2_ref, s->asyncclk);
+	if (ret)
+		dev_err(s->dev, A5 "FLL2 from AIF1 BCLK: %d\n", ret);
+	return ret;
+}
+
+static void a5_uaif0_shutdown(struct snd_pcm_substream *ss)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(ss);
+	struct star_a5 *s = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cd = snd_soc_rtd_to_codec(rtd, 0);
+	struct snd_soc_component *c = cd->component;
+
+	if (!snd_soc_dai_active(cd) && !snd_soc_component_active(c)) {
+		snd_soc_component_update_bits(c, MADERA_OUTPUT_ENABLES_1, A5_HP_ENA, 0);
+		usleep_range(1000, 1500);
+		if (snd_soc_component_set_sysclk(c, MADERA_CLK_ASYNCCLK_1, 0, 0, 0))
+			dev_err(s->dev, A5 "ASYNCCLK off failed\n");
+		if (snd_soc_component_set_pll(c, MADERA_FLL2_REFCLK, 0, 0, 0))
+			dev_err(s->dev, A5 "FLL2 off failed\n");
+	}
+	crownlte_abox_a5_uaif_tristate(rtd, 1);
+}
+
+static const struct snd_soc_ops a5_uaif0_ops = {
+	.hw_params = a5_uaif0_hw_params,
+	.prepare = a5_uaif0_prepare,
+	.shutdown = a5_uaif0_shutdown,
+};
+
+/* 4.9 star_uaif0_init(): codec clocks, AIF1 on ASYNCCLK */
+static int a5_uaif0_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cd = snd_soc_rtd_to_codec(rtd, 0);
+	struct snd_soc_component *c = cd->component;
+	int ret;
+
+	s->codec = c;
+	s->asyncclk = A5_SYSCLK_RATE;
+	ret = snd_soc_component_set_sysclk(c, MADERA_CLK_SYSCLK_1, MADERA_CLK_SRC_FLL1,
+					   A5_SYSCLK_RATE, SND_SOC_CLOCK_IN);
+	if (!ret)
+		ret = snd_soc_component_set_sysclk(c, MADERA_CLK_ASYNCCLK_1, MADERA_CLK_SRC_FLL2,
+						   A5_SYSCLK_RATE, SND_SOC_CLOCK_IN);
+	if (!ret)
+		ret = snd_soc_component_set_sysclk(c, MADERA_CLK_DSPCLK, MADERA_CLK_SRC_FLL1,
+						   A5_DSPCLK_RATE, SND_SOC_CLOCK_IN);
+	if (!ret)
+		ret = snd_soc_component_set_sysclk(c, MADERA_CLK_OUTCLK, MADERA_OUTCLK_ASYNCCLK,
+						   0, SND_SOC_CLOCK_IN);
+	if (!ret)
+		ret = snd_soc_dai_set_sysclk(cd, MADERA_CLK_ASYNCCLK_1, 0, 0);
+	if (ret)
+		dev_err(s->dev, A5 "codec clock setup: %d\n", ret);
+	return ret;
+}
+
+/* 4.9 star_uaif2_init(): AIF3 on SYSCLK */
+static int a5_uaif2_init(struct snd_soc_pcm_runtime *rtd)
+{
+	return snd_soc_dai_set_sysclk(snd_soc_rtd_to_codec(rtd, 0), MADERA_CLK_SYSCLK_1, 0, 0);
+}
+
+/* ---- HPOUT2 cap and output gate ---------------------------------------- */
+
+enum a5_rule { RULE_VOL, RULE_NONE_ONLY };
+
+struct a5_wrap {
+	const char *name;
+	enum a5_rule rule;
+	unsigned int max;	/* RULE_VOL: control units (value - min) */
+	struct snd_kcontrol *kctl;
+	snd_kcontrol_put_t *orig_put;
+};
+
+#define WRAP_VOL(n, m)	{ .name = n, .rule = RULE_VOL, .max = m }
+#define WRAP_NONE(n)	{ .name = n, .rule = RULE_NONE_ONLY }
+#define WRAP_MIX(o) \
+	WRAP_NONE(o " Input 1"), WRAP_NONE(o " Input 2"), \
+	WRAP_NONE(o " Input 3"), WRAP_NONE(o " Input 4")
+#define WRAP_MIXVOL(o) \
+	WRAP_VOL(o " Input 1 Volume", A5_MIX_VOL_CAP - 0x20), \
+	WRAP_VOL(o " Input 2 Volume", A5_MIX_VOL_CAP - 0x20), \
+	WRAP_VOL(o " Input 3 Volume", A5_MIX_VOL_CAP - 0x20), \
+	WRAP_VOL(o " Input 4 Volume", A5_MIX_VOL_CAP - 0x20)
+
+static struct a5_wrap a5_wraps[] = {
+	WRAP_VOL("HPOUT2 Digital Volume", A5_HPOUT2_VOL_CAP),
+	WRAP_MIXVOL("HPOUT2L"), WRAP_MIXVOL("HPOUT2R"),
+	WRAP_MIX("HPOUT1L"), WRAP_MIX("HPOUT1R"),
+	WRAP_MIX("HPOUT3L"), WRAP_MIX("HPOUT3R"),
+	WRAP_MIX("SPKDAT1L"), WRAP_MIX("SPKDAT1R"),
+};
+
+static struct star_a5 *a5_card_drv;	/* for the put wrapper and the PRE/POST events */
+
+static int a5_wrap_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	struct star_a5 *s = READ_ONCE(a5_card_drv);
+	unsigned int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(a5_wraps); i++) {
+		struct a5_wrap *w = &a5_wraps[i];
+
+		if (w->kctl != k)
+			continue;
+		if (w->rule == RULE_VOL) {
+			struct soc_mixer_control *mc = (void *)k->private_value;
+
+			for (j = 0; j < (snd_soc_volsw_is_stereo(mc) ? 2 : 1); j++)
+				if (u->value.integer.value[j] < 0 ||
+				    u->value.integer.value[j] > w->max) {
+					dev_warn_ratelimited(s->dev, A5 "%s %ld refused: above the A5 HPOUT2 cap\n",
+							     w->name, u->value.integer.value[j]);
+					return -EINVAL;
+				}
+		} else if (u->value.enumerated.item[0] != 0) {
+			crownlte_a5_speaker_route_dropped(s->dev, w->name);
+			return -EPERM;
+		}
+		return w->orig_put(k, u);
+	}
+	return -EINVAL;	/* not a wrapped control: cannot happen */
+}
+
+static int a5_wrap_controls(struct star_a5 *s)
+{
+	struct snd_soc_card *card = &s->card;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(a5_wraps); i++) {
+		struct a5_wrap *w = &a5_wraps[i];
+		struct snd_kcontrol *k = snd_soc_card_get_kcontrol(card, w->name);
+
+		if (!k) {
+			dev_err(s->dev, A5 "control \"%s\" not found: cap/gate missing\n", w->name);
+			return -ENOENT;
+		}
+		if (w->rule == RULE_VOL) {
+			/* ASoC's own limit (info + put), also clips the current value */
+			ret = snd_soc_limit_volume(card, w->name, w->max);
+			if (ret) {
+				dev_err(s->dev, A5 "%s: limit %u failed: %d\n", w->name, w->max,
+					ret);
+				return ret;
+			}
+		}
+		w->kctl = k;
+		w->orig_put = k->put;
+		k->put = a5_wrap_put;
+	}
+	return 0;
+}
+
+/* "HPOUT2L/R Impedance Volume" (4.9 machine control): capped, step 0 */
+static int a5_imp_vol_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(snd_kcontrol_chip(k));
+	unsigned int reg = k->private_value;
+
+	if (!s->codec)
+		return -ENODEV;
+	u->value.integer.value[0] = snd_soc_component_read(s->codec, reg) & MADERA_OUT_VOL_MASK;
+	return 0;
+}
+
+static int a5_imp_vol_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(snd_kcontrol_chip(k));
+	unsigned int reg = k->private_value;
+	long v = u->value.integer.value[0];	/* + impedance step 0 (no jack detection yet) */
+
+	if (!s->codec)
+		return -ENODEV;
+	if (v < 0 || v > A5_HPOUT2_VOL_CAP) {
+		dev_warn_ratelimited(s->dev, A5 "%s %ld refused: above the A5 HPOUT2 cap\n",
+				     k->id.name, v);
+		return -EINVAL;
+	}
+	return snd_soc_component_update_bits(s->codec, reg, MADERA_OUT_VOL_MASK, v);
+}
+
+static int a5_imp_vol_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = A5_HPOUT2_VOL_CAP;
+	return 0;
+}
+
+static const struct snd_kcontrol_new a5_imp_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "HPOUT2L Impedance Volume",
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+		.info = a5_imp_vol_info, .get = a5_imp_vol_get, .put = a5_imp_vol_put,
+		.tlv.p = madera_digital_tlv, .private_value = MADERA_DAC_DIGITAL_VOLUME_2L,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = "HPOUT2R Impedance Volume",
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+		.info = a5_imp_vol_info, .get = a5_imp_vol_get, .put = a5_imp_vol_put,
+		.tlv.p = madera_digital_tlv, .private_value = MADERA_DAC_DIGITAL_VOLUME_2R,
+	},
+};
+
+/*
+ * 4.9 cs47l92 controls the Lineage mixer_paths sets and mainline cs47l92
+ * does not have (definitions as 4.9 sound/soc/codecs/cs47l92.c/madera.c):
+ *  - "Output Rate 1" = "ASYNCCLK rate 1": the output path runs in the AIF1
+ *    (ASYNCCLK) rate domain; madera_rate_put() refuses while in use.
+ *  - "ASYNC Sample Rate 2" = 44.1kHz (the ASRC's second domain).
+ *  - "HPOUT2 DRE Switch" / "HPOUT2 EDRE Switch" (DRE_ENABLE 0x440 bits 3:2,
+ *    EDRE_ENABLE 0x448 bits 3:2; register defaults on): no gain, noise
+ *    floor only. DRE under the DAPM lock as 4.9 madera_dre_put().
+ */
+#define A5_OUT_RATE_SHIFT	11	/* 4.9 MADERA_OUT_RATE_SHIFT, mask 0xf800 */
+static const char * const a5_sample_rate_text[MADERA_SAMPLE_RATE_ENUM_SIZE] = {
+	"12kHz", "24kHz", "48kHz", "96kHz", "192kHz", "384kHz",
+	"11.025kHz", "22.05kHz", "44.1kHz", "88.2kHz", "176.4kHz", "352.8kHz",
+	"4kHz", "8kHz", "16kHz", "32kHz",
+};
+static const unsigned int a5_sample_rate_val[MADERA_SAMPLE_RATE_ENUM_SIZE] = {
+	0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+	0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+	0x10, 0x11, 0x12, 0x13,
+};
+static const struct soc_enum a5_async_rate2 =
+	SOC_VALUE_ENUM_SINGLE(MADERA_ASYNC_SAMPLE_RATE_2, MADERA_ASYNC_SAMPLE_RATE_2_SHIFT, 0x1f,
+			      MADERA_SAMPLE_RATE_ENUM_SIZE, a5_sample_rate_text,
+			      a5_sample_rate_val);
+static const struct soc_enum a5_output_rate =
+	SOC_VALUE_ENUM_SINGLE(MADERA_OUTPUT_RATE_1, A5_OUT_RATE_SHIFT, 0x1f,
+			      MADERA_RATE_ENUM_SIZE, madera_rate_text, madera_rate_val);
+
+static int a5_dre_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	struct snd_soc_component *c = snd_soc_kcontrol_component(k);
+	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(c);
+	int ret;
+
+	snd_soc_dapm_mutex_lock(dapm);
+	ret = snd_soc_put_volsw(k, u);
+	snd_soc_dapm_mutex_unlock(dapm);
+	return ret;
+}
+
+static const struct snd_kcontrol_new a5_codec_controls[] = {
+	SOC_ENUM("ASYNC Sample Rate 2", a5_async_rate2),
+	MADERA_RATE_ENUM("Output Rate 1", a5_output_rate),
+	SOC_DOUBLE_EXT("HPOUT2 DRE Switch", MADERA_DRE_ENABLE, 2, 3, 1, 0,
+		       snd_soc_get_volsw, a5_dre_put),
+	SOC_DOUBLE("HPOUT2 EDRE Switch", MADERA_EDRE_ENABLE, 3, 2, 1, 0),
+};
+
+static const unsigned int a5_mix_base[] = {
+	MADERA_OUT2LMIX_INPUT_1_SOURCE, MADERA_OUT2RMIX_INPUT_1_SOURCE,
+};
+static const unsigned int a5_gated_mix_base[] = {
+	MADERA_OUT1LMIX_INPUT_1_SOURCE, MADERA_OUT1RMIX_INPUT_1_SOURCE,
+	MADERA_OUT3LMIX_INPUT_1_SOURCE, MADERA_OUT3RMIX_INPUT_1_SOURCE,
+	MADERA_OUT5LMIX_INPUT_1_SOURCE, MADERA_OUT5RMIX_INPUT_1_SOURCE,
+};
+
+/*
+ * The registers behind the cap, read from the codec (cache = hardware: the
+ * card keeps the codec resumed). @fix: write the cap / None back. Returns
+ * the number of registers found above the cap or routed.
+ */
+static int a5_check_codec(struct star_a5 *s, bool fix)
+{
+	struct snd_soc_component *c = s->codec;
+	unsigned int v, i, j, reg;
+	int bad = 0;
+
+	if (!c)
+		return 0;
+	for (reg = MADERA_DAC_DIGITAL_VOLUME_2L; reg <= MADERA_DAC_DIGITAL_VOLUME_2R; reg += 4) {
+		v = snd_soc_component_read(c, reg);
+		if ((v & MADERA_OUT_VOL_MASK) > A5_HPOUT2_VOL_CAP) {
+			bad++;
+			if (fix)
+				snd_soc_component_update_bits(c, reg, MADERA_OUT_VOL_MASK,
+							      A5_HPOUT2_VOL_CAP);
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(a5_mix_base); i++)
+		for (j = 0; j < 4; j++) {
+			reg = a5_mix_base[i] + 2 * j + 1;	/* INPUT_n_VOLUME */
+			v = snd_soc_component_read(c, reg);
+			if (((v & MADERA_MIXER_VOL_MASK) >> MADERA_MIXER_VOL_SHIFT) >
+			    A5_MIX_VOL_CAP) {
+				bad++;
+				if (fix)
+					snd_soc_component_update_bits(c, reg, MADERA_MIXER_VOL_MASK,
+						A5_MIX_VOL_CAP << MADERA_MIXER_VOL_SHIFT);
+			}
+		}
+	for (i = 0; i < ARRAY_SIZE(a5_gated_mix_base); i++)
+		for (j = 0; j < 4; j++) {
+			reg = a5_gated_mix_base[i] + 2 * j;	/* INPUT_n_SOURCE */
+			v = snd_soc_component_read(c, reg);
+			if (v & 0xff) {
+				bad++;
+				if (fix)
+					snd_soc_component_update_bits(c, reg, 0xff, 0);
+			}
+		}
+	return bad;
+}
+
+/*
+ * Last check on the registers, independent of the write path: when the
+ * HEADPHONE endpoint powers up (also for control-driven changes) and
+ * before every UAIF0 stream (a5_uaif0_prepare()). Anything above the cap
+ * is written back and counted; any output other than HPOUT2 that is
+ * enabled is switched off and counted as a dropped speaker route.
+ */
+static void a5_enforce(struct star_a5 *s, const char *when)
+{
+	unsigned int v;
+	int bad;
+
+	if (!s->codec)
+		return;
+	bad = a5_check_codec(s, true);
+	if (bad) {
+		atomic_add(bad, &s->cap_clamped);
+		dev_err(s->dev, A5 "%s: %d codec register(s) above the HPOUT2 cap or routed to a gated output: written back\n",
+			when, bad);
+	}
+	v = snd_soc_component_read(s->codec, MADERA_OUTPUT_ENABLES_1);
+	if (v & A5_OTHER_OUT_ENA) {
+		snd_soc_component_update_bits(s->codec, MADERA_OUTPUT_ENABLES_1,
+					      A5_OTHER_OUT_ENA, 0);
+		atomic_inc(&s->out_cleared);
+		crownlte_a5_speaker_route_dropped(s->dev, "codec output other than HPOUT2 enabled");
+	}
+}
+
+static int a5_hp_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *k, int event)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(w->dapm->card);
+
+	a5_enforce(s, event == SND_SOC_DAPM_PRE_PMU ? "headphone power-up" : "headphone on");
+	return 0;
+}
+
+/* ---- card ------------------------------------------------------------- */
+
+static const struct snd_soc_dapm_widget a5_widgets[] = {
+	SND_SOC_DAPM_OUTPUT("VOUTPUT"),
+	SND_SOC_DAPM_INPUT("VINPUT1"),
+	SND_SOC_DAPM_INPUT("VINPUT2"),
+	SND_SOC_DAPM_OUTPUT("VOUTPUTCALL"),
+	SND_SOC_DAPM_INPUT("VINPUTCALL"),
+	SND_SOC_DAPM_MIC("DMIC1", NULL),
+	SND_SOC_DAPM_MIC("DMIC2", NULL),
+	SND_SOC_DAPM_MIC("DMIC3", NULL),
+	SND_SOC_DAPM_MIC("DMIC4", NULL),
+	SND_SOC_DAPM_MIC("HEADSETMIC", NULL),
+	SND_SOC_DAPM_MIC("FM", NULL),
+	SND_SOC_DAPM_HP("HEADPHONE", a5_hp_event),
+	SND_SOC_DAPM_MIC("BLUETOOTH MIC", NULL),
+	SND_SOC_DAPM_SPK("BLUETOOTH SPK", NULL),
+};
+
+static const struct snd_kcontrol_new a5_card_controls[] = {
+	SOC_DAPM_PIN_SWITCH("DMIC1"),
+	SOC_DAPM_PIN_SWITCH("DMIC2"),
+	SOC_DAPM_PIN_SWITCH("DMIC3"),
+	SOC_DAPM_PIN_SWITCH("DMIC4"),
+	SOC_DAPM_PIN_SWITCH("FM"),
+};
+
+/*
+ * The 4.9 samsung,routing list with the mainline CS47L93 pin names (IN1BL
+ * -> IN1BLN/IN1BLP, IN2AL -> IN2ALN/IN2ALP; IN3/IN4 are DMIC inputs, the
+ * route ends at their PGAs). Left out: RECEIVER <- HPOUT3L/R (never route
+ * HPOUT3), SPEAKER <- "HiFi Playback" (no amp codec), VTS (not ported).
+ */
+static const struct snd_soc_dapm_route a5_routes[] = {
+	{ "HEADSETMIC", NULL, "MICBIAS2A" },
+	{ "IN1BLN", NULL, "HEADSETMIC" },
+	{ "IN1BLP", NULL, "HEADSETMIC" },
+	{ "DMIC1", NULL, "MICBIAS1A" },
+	{ "IN3L", NULL, "DMIC1" },
+	{ "DMIC2", NULL, "MICBIAS1B" },
+	{ "IN2ALN", NULL, "DMIC2" },
+	{ "IN2ALP", NULL, "DMIC2" },
+	{ "DMIC3", NULL, "MICBIAS1C" },
+	{ "IN3R", NULL, "DMIC3" },
+	{ "DMIC4", NULL, "MICBIAS1B" },
+	{ "IN4L", NULL, "DMIC4" },
+	{ "IN2BL", NULL, "FM" },
+	{ "IN2BR", NULL, "FM" },
+	{ "HEADPHONE", NULL, "HPOUT2L" },
+	{ "HEADPHONE", NULL, "HPOUT2R" },
+	{ "BLUETOOTH SPK", NULL, "ABOX UAIF3 Playback" },
+	{ "ABOX UAIF3 Capture", NULL, "BLUETOOTH MIC" },
+	{ "VOUTPUT", NULL, "ABOX UAIF0 Playback" },
+	{ "ABOX UAIF1 Capture", NULL, "VINPUT1" },
+	{ "VOUTPUTCALL", NULL, "ABOX UAIF2 Playback" },
+	{ "ABOX UAIF2 Capture", NULL, "VINPUTCALL" },
+};
+
+static int a5_late_probe(struct snd_soc_card *card)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(card);
+	int ret;
+
+	if (!s->codec)
+		return -ENODEV;
+	/* one LDO34 on for the rest of the boot (A3 budget), not one per stream */
+	s->madera = s->codec->dev->parent;
+	ret = pm_runtime_resume_and_get(s->madera);
+	if (ret) {
+		dev_err(s->dev, A5 "codec runtime resume failed: %d\n", ret);
+		return ret;
+	}
+	s->madera_held = true;
+	ret = snd_soc_add_card_controls(card, a5_imp_controls, ARRAY_SIZE(a5_imp_controls));
+	if (ret)
+		return ret;
+	ret = snd_soc_add_component_controls(s->codec, a5_codec_controls,
+					     ARRAY_SIZE(a5_codec_controls));
+	if (ret)
+		return ret;
+	WRITE_ONCE(a5_card_drv, s);
+	ret = a5_wrap_controls(s);
+	if (ret)
+		return ret;
+	/* the codec default is 0 dB: bring every register below the cap now */
+	ret = a5_check_codec(s, true);
+	dev_info(s->dev, A5 "HPOUT2 cap %#x (-40 dB) and mixer input cap 0 dB in place (%d register(s) brought down), HPOUT1/HPOUT3/SPKDAT1 gated\n",
+		 A5_HPOUT2_VOL_CAP, ret);
+	return 0;
+}
+
+static int a5_card_remove(struct snd_soc_card *card)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(card);
+
+	if (s->madera_held) {
+		pm_runtime_put(s->madera);
+		s->madera_held = false;
+	}
+	return 0;
+}
+
+/* ---- the 4.9 star_dai[] table ------------------------------------------- */
+
+static struct snd_soc_dai_link_component *a5_dlc(struct star_a5 *s, struct device_node *np,
+						 const char *name, const char *dai)
+{
+	struct snd_soc_dai_link_component *c = devm_kzalloc(s->dev, sizeof(*c), GFP_KERNEL);
+
+	if (c) {
+		c->of_node = np;
+		c->name = name;
+		c->dai_name = dai;
+	}
+	return c;
+}
+
+static int a5_link(struct star_a5 *s, int i, const char *name, const char *cpu_dai,
+		   struct snd_soc_dai_link_component *codec)
+{
+	struct snd_soc_dai_link *l = &s->links[i];
+
+	l->name = name;
+	l->stream_name = name;
+	l->cpus = a5_dlc(s, s->abox_np, NULL, cpu_dai);
+	if (!l->cpus)
+		return -ENOMEM;
+	l->num_cpus = 1;
+	l->codecs = codec ? codec : &snd_soc_dummy_dlc;
+	l->num_codecs = 1;
+	l->ignore_suspend = 1;
+	l->nonatomic = 1;	/* ABOX IPC sleeps (process context, 4.9 queued it) */
+	return 0;
+}
+
+static int a5_build_links(struct star_a5 *s)
+{
+	static const char * const fe[] = {
+		"RDMA0", "RDMA1", "RDMA2", "RDMA3", "RDMA4", "RDMA5", "RDMA6", "RDMA7",
+		"WDMA0", "WDMA1", "WDMA2", "WDMA3", "WDMA4",
+	};
+	static const char * const be[] = {
+		"UAIF0", "UAIF1", "UAIF2", "UAIF3", "DSIF", "SIFS0", "SIFS1", "SIFS2",
+	};
+	struct snd_soc_dai_link *l;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(fe); i++) {
+		ret = a5_link(s, i, fe[i], fe[i], NULL);
+		if (ret)
+			return ret;
+		l = &s->links[i];
+		l->dynamic = 1;
+		if (i < 8) {
+			l->dpcm_playback = 1;
+			l->trigger[SNDRV_PCM_STREAM_PLAYBACK] = SND_SOC_DPCM_TRIGGER_POST;
+		} else {
+			l->dpcm_capture = 1;
+			l->trigger[SNDRV_PCM_STREAM_CAPTURE] = SND_SOC_DPCM_TRIGGER_PRE;
+		}
+	}
+	/* 13-15: placeholders that keep the 4.9 numbering (VTS, DP) */
+	ret = a5_link(s, 13, "VTS-Trigger", "vts-tri", NULL);
+	if (!ret)
+		ret = a5_link(s, 14, "VTS-Record", "vts-rec", NULL);
+	if (!ret)
+		ret = a5_link(s, 15, "DP Audio", "audio_cpu_dummy", NULL);
+	if (ret)
+		return ret;
+	for (i = 13; i <= 15; i++)
+		s->links[i].ignore_pmdown_time = 1;
+	/* 16-23: back ends */
+	for (i = 0; i < ARRAY_SIZE(be); i++) {
+		struct snd_soc_dai_link_component *codec = NULL;
+
+		if (i == 0)
+			codec = a5_dlc(s, NULL, "cs47l92-codec", "cs47l92-aif1");
+		else if (i == 2)
+			codec = a5_dlc(s, NULL, "cs47l92-codec", "cs47l92-aif3");
+		if ((i == 0 || i == 2) && !codec)
+			return -ENOMEM;
+		ret = a5_link(s, 16 + i, be[i], be[i], codec);
+		if (ret)
+			return ret;
+		l = &s->links[16 + i];
+		l->no_pcm = 1;
+		l->ignore_pmdown_time = 1;
+		l->be_hw_params_fixup = crownlte_abox_a5_be_fixup;
+		l->dpcm_playback = 1;
+		l->dpcm_capture = i != 4;	/* DSIF: playback only */
+		if (i <= 3)	/* UAIF0-3: ABOX is the I2S clock master (4.9) */
+			l->dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+				     SND_SOC_DAIFMT_CBC_CFC;
+	}
+	s->links[16].init = a5_uaif0_init;
+	s->links[16].ops = &a5_uaif0_ops;
+	s->links[18].init = a5_uaif2_init;
+	/* 24: CPU-DSP trace (codec compress, 4.9 pcm dump interface) */
+	l = &s->links[24];
+	l->name = "CPU-DSP trace";
+	l->stream_name = "CPU-DSP trace";
+	l->cpus = a5_dlc(s, NULL, "cs47l92-codec", "cs47l92-cpu-trace");
+	l->codecs = a5_dlc(s, NULL, "cs47l92-codec", "cs47l92-dsp-trace");
+	l->platforms = a5_dlc(s, NULL, "cs47l92-codec", NULL);
+	if (!l->cpus || !l->codecs || !l->platforms)
+		return -ENOMEM;
+	l->num_cpus = l->num_codecs = l->num_platforms = 1;
+	return 0;
+}
+
+/* ---- self-test A5 ------------------------------------------------------ */
+
+enum { K_PCM, K_COMPR, K_INTERNAL, K_COMPR_FE };
+
+static const struct {
+	const char *id;		/* /proc/asound/pcm id (4.9 soc_new_pcm() naming) */
+	u8 kind, play, cap;
+} a5_expect[A5_NUM_LINKS] = {
+	{ "RDMA0 (*)", K_PCM, 1, 0 }, { "RDMA1 (*)", K_PCM, 1, 0 },
+	{ "RDMA2 (*)", K_PCM, 1, 0 }, { "RDMA3 (*)", K_PCM, 1, 0 },
+	{ "RDMA4 (*)", K_PCM, 1, 0 }, { "RDMA5", K_COMPR_FE, 1, 0 },
+	{ "RDMA6 (*)", K_PCM, 1, 0 }, { "RDMA7 (*)", K_PCM, 1, 0 },
+	{ "WDMA0 (*)", K_PCM, 0, 1 }, { "WDMA1 (*)", K_PCM, 0, 1 },
+	{ "WDMA2 (*)", K_PCM, 0, 1 }, { "WDMA3 (*)", K_PCM, 0, 1 },
+	{ "WDMA4 (*)", K_PCM, 0, 1 },
+	{ "VTS-Trigger snd-soc-dummy-dai-13", K_PCM, 0, 1 },
+	{ "VTS-Record snd-soc-dummy-dai-14", K_PCM, 0, 1 },
+	{ "DP Audio snd-soc-dummy-dai-15", K_PCM, 1, 0 },
+	{ "UAIF0", K_INTERNAL }, { "UAIF1", K_INTERNAL }, { "UAIF2", K_INTERNAL },
+	{ "UAIF3", K_INTERNAL }, { "DSIF", K_INTERNAL }, { "SIFS0", K_INTERNAL },
+	{ "SIFS1", K_INTERNAL }, { "SIFS2", K_INTERNAL },
+	{ "CPU-DSP trace", K_COMPR },
+};
+
+/* VABI raw/mixer-ctls.txt: every control name the Lineage mixer_paths uses */
+static const char * const a5_hal_ctls[] = {
+	"ABOX Audio Mode", "ABOX ERAP info Bypass On", "ABOX ERAP info DSM On",
+	"ABOX ERAP info FM Radio On", "ABOX ERAP info USB On", "ABOX NSRC0", "ABOX NSRC1",
+	"ABOX NSRC2", "ABOX NSRC3", "ABOX OEM AP Call BW", "ABOX OEM AP Call type",
+	"ABOX OEM Bargein type", "ABOX OEM NXP Mode", "ABOX PCM ext VPCMIN ON",
+	"ABOX RECP PIFS0", "ABOX RECP PIFS1", "ABOX RSRC0",
+	"ABOX Sampling Rate Inmux0 Min", "ABOX Sampling Rate Inmux1 Min",
+	"ABOX Sampling Rate Inmux2 Min", "ABOX Sampling Rate Inmux3 Min",
+	"ABOX Sampling Rate Inmux4 Min", "ABOX Sampling Rate Mixer Min",
+	"ABOX Sampling Rate Out1 Min", "ABOX Sampling Rate Out2 Min",
+	"ABOX Sampling Rate Recp Min", "ABOX SIFM0", "ABOX SIFM1", "ABOX SIFM2",
+	"ABOX SIFM3", "ABOX SIFS1", "ABOX SIFS2", "ABOX Sound Type", "ABOX Speech Param",
+	"ABOX Speech Update Flag", "ABOX SPUM ASRC0", "ABOX SPUM ASRC1", "ABOX SPUM ASRC2",
+	"ABOX SPUM ASRC3", "ABOX SPUS ASRC0", "ABOX SPUS ASRC1", "ABOX SPUS ASRC2",
+	"ABOX SPUS ASRC3", "ABOX SPUS ASRC4", "ABOX SPUS ASRC5", "ABOX SPUS ASRC6",
+	"ABOX SPUS ASRC7", "ABOX SPUS OUT0", "ABOX SPUS OUT1", "ABOX SPUS OUT2",
+	"ABOX SPUS OUT3", "ABOX SPUS OUT4", "ABOX SPUS OUT5", "ABOX SPUS OUT6",
+	"ABOX SPUS OUT7", "ABOX UAIF0 channel", "ABOX UAIF0 rate", "ABOX UAIF0 SPK",
+	"ABOX UAIF0 width", "ABOX UAIF1 channel", "ABOX UAIF1 rate", "ABOX UAIF1 SPK",
+	"ABOX UAIF1 width", "ABOX UAIF2 channel", "ABOX UAIF2 rate", "ABOX UAIF2 SPK",
+	"ABOX UAIF2 width", "ABOX UAIF3 channel", "ABOX UAIF3 rate", "ABOX UAIF3 SPK",
+	"ABOX UAIF3 width", "ABOX UAIF4 SPK", "AIF1TX1 Input 1", "AIF1TX2 Input 1",
+	"AIF3TX1 Input 1", "AIF3TX2 Input 1", "ASRC1IN1L Input 1", "ASRC1IN1R Input 1",
+	"ASRC1 Rate 1", "ASRC1 Rate 2", "ASYNC Sample Rate 2", "DMIC1 Switch",
+	"DMIC2 Switch", "DMIC3 Switch", "DMIC4 Switch", "EQ1 B1 Volume", "EQ1 B2 Volume",
+	"EQ1 B3 Volume", "EQ1 B4 Volume", "EQ1 B5 Volume", "EQ1 Coefficients",
+	"EQ2 B1 Volume", "EQ2 B2 Volume", "EQ2 B3 Volume", "EQ2 B4 Volume", "EQ2 B5 Volume",
+	"EQ2 Coefficients", "EQ3 B1 Volume", "EQ3 B2 Volume", "EQ3 B3 Volume",
+	"EQ3 B4 Volume", "EQ3 B5 Volume", "EQ3 Coefficients", "EQ4 B1 Volume",
+	"EQ4 B2 Volume", "EQ4 B3 Volume", "EQ4 B4 Volume", "EQ4 B5 Volume",
+	"EQ4 Coefficients", "HPOUT2 Digital Switch", "HPOUT2 DRE Switch",
+	"HPOUT2 EDRE Switch", "HPOUT2L Impedance Volume", "HPOUT2L Input 1",
+	"HPOUT2L Input 1 Volume", "HPOUT2R Impedance Volume", "HPOUT2R Input 1",
+	"HPOUT2R Input 1 Volume", "IN1L Digital Volume", "IN1L Mux", "IN1L Volume",
+	"IN2L Mux", "IN2 OSR", "IN2R Mux", "IN3L Digital Volume", "IN3L HPF Switch",
+	"IN3 OSR", "IN4L Digital Volume", "IN4L HPF Switch", "IN4 OSR",
+	"IN HPF Cutoff Frequency", "Input Ramp Up", "LHPF1 Input 1", "LHPF2 Input 1",
+	"MICBias Bypass Mode", "One Stop Mode", "Output Ramp Up", "Output Rate 1",
+	"Rcv Digital Gain", "SPK Analog Left Gain", "SPK Analog Right Gain",
+};
+static_assert(ARRAY_SIZE(a5_hal_ctls) == 141);
+
+/* absent by design until A6 (MAX98512 driver), and one the 4.9 kernel never had */
+static const char * const a5_amp_ctls[] = {
+	"One Stop Mode", "Rcv Digital Gain", "SPK Analog Left Gain", "SPK Analog Right Gain",
+	"MICBias Bypass Mode",	/* not in the 4.9 kernel either (mixer_paths: commented out) */
+};
+
+static bool a5_is_amp_ctl(const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(a5_amp_ctls); i++)
+		if (!strcmp(name, a5_amp_ctls[i]))
+			return true;
+	return false;
+}
+
+/* amp=unbound: no available MAX98512 node anywhere in the DT */
+static bool a5_amp_unbound(void)
+{
+	struct device_node *np;
+
+	for_each_compatible_node(np, NULL, "maxim,max98512") {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return false;
+		}
+	}
+	return true;
+}
+
+static void a5_selftest(struct work_struct *w)
+{
+	struct star_a5 *s = container_of(to_delayed_work(w), struct star_a5, test_work);
+	struct snd_soc_card *card = &s->card;
+	struct snd_soc_pcm_runtime *rtd;
+	unsigned int links = 0, pcm_bad = 0, missing = 0, unexpected = 0, i, fwc, fwctl;
+	bool seen[A5_NUM_LINKS] = { };
+	const char *why = NULL;
+	bool amp_unbound, pass;
+	int cap_bad;
+
+	pr_info(A5T "start uptime=%lld ms\n", ktime_to_ms(ktime_get_boottime()));
+	if (!s->registered || !card->instantiated) {
+		snprintf(s->result, sizeof(s->result), "FAIL card=not-registered");
+		pr_err(A5T "%s\n", s->result);
+		return;
+	}
+
+	/* the /proc/asound/pcm table, compared with the 4.9 star_dai[] order */
+	for_each_card_rtds(card, rtd) {
+		int id = rtd->num;
+		const char *kind;
+		int play = 0, cap = 0;
+
+		links++;
+		if (id < 0 || id >= A5_NUM_LINKS) {
+			pr_err(A5T "pcm %d (%s): beyond the 4.9 table\n", id, rtd->dai_link->name);
+			pcm_bad++;
+			continue;
+		}
+		seen[id] = true;
+		if (rtd->compr) {
+			kind = rtd->pcm ? "compress (dpcm fe)" : "compress";
+		} else if (rtd->pcm && rtd->pcm->internal) {
+			kind = "internal (back end)";
+		} else if (rtd->pcm) {
+			kind = "pcm";
+			play = rtd->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream_count;
+			cap = rtd->pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream_count;
+			pr_info(A5T "%02d-00: %s :  : %s%s%s\n", id, rtd->pcm->id,
+				play ? "playback 1" : "", play && cap ? " : " : "",
+				cap ? "capture 1" : "");
+		} else {
+			kind = "none";
+		}
+		if (strcmp(rtd->dai_link->stream_name,
+			   a5_expect[id].kind == K_PCM ? rtd->dai_link->stream_name :
+			   a5_expect[id].id))
+			goto mismatch;
+		switch (a5_expect[id].kind) {
+		case K_PCM:
+			if (strcmp(kind, "pcm") || strcmp(rtd->pcm->id, a5_expect[id].id) ||
+			    !!play != a5_expect[id].play || !!cap != a5_expect[id].cap)
+				goto mismatch;
+			break;
+		case K_COMPR_FE:
+			if (!rtd->compr || !rtd->pcm)
+				goto mismatch;
+			break;
+		case K_COMPR:
+			if (!rtd->compr)
+				goto mismatch;
+			break;
+		case K_INTERNAL:
+			if (!rtd->pcm || !rtd->pcm->internal)
+				goto mismatch;
+			break;
+		}
+		continue;
+mismatch:
+		pcm_bad++;
+		pr_err(A5T "pcm %02d MISMATCH: link \"%s\" is %s (id \"%s\" p%d c%d), 4.9 has \"%s\" kind %u p%u c%u\n",
+		       id, rtd->dai_link->name, kind, rtd->pcm ? rtd->pcm->id : "-", play, cap,
+		       a5_expect[id].id, a5_expect[id].kind, a5_expect[id].play,
+		       a5_expect[id].cap);
+	}
+	for (i = 0; i < A5_NUM_LINKS; i++)
+		if (!seen[i]) {
+			pcm_bad++;
+			pr_err(A5T "pcm %02u (\"%s\") MISSING\n", i, a5_expect[i].id);
+		}
+
+	/* control names: VABI raw/mixer-ctls.txt */
+	for (i = 0; i < ARRAY_SIZE(a5_hal_ctls); i++) {
+		if (snd_soc_card_get_kcontrol(card, a5_hal_ctls[i]))
+			continue;
+		missing++;
+		if (!a5_is_amp_ctl(a5_hal_ctls[i]))
+			unexpected++;
+		pr_info(A5T "missing control \"%s\"%s\n", a5_hal_ctls[i],
+			a5_is_amp_ctl(a5_hal_ctls[i]) ? " (expected: amp until A6 / not in 4.9)" : "");
+	}
+	fwc = crownlte_abox_a5_fw_components(&fwctl);
+	amp_unbound = a5_amp_unbound();
+	cap_bad = a5_check_codec(s, false);
+
+	if (pcm_bad)
+		why = "pcm-order";
+	else if (links != A5_NUM_LINKS)
+		why = "links";
+	else if (unexpected)
+		why = "missing-ctls";
+	else if (!amp_unbound)
+		why = "amp-bound";
+	else if (cap_bad || atomic_read(&s->out_cleared))
+		why = "hpout2-cap";
+	else if (exynos9810_abox_svc_state(s->abox_svc, NULL) != ABOX_SVC_RUNNING)
+		why = "abox-service";
+	pass = !why;
+	snprintf(s->result, sizeof(s->result),
+		 "%s amp=%s links=%u missing_ctls=%u speaker_routes_dropped=%u pcm_mismatch=%u unexpected_missing=%u fw_components=%u fw_ctls=%u hpout2_cap=%#x over_cap=%d clamped=%d%s%s",
+		 pass ? "PASS" : "FAIL", amp_unbound ? "unbound" : "BOUND", links, missing,
+		 crownlte_a5_speaker_routes_dropped(), pcm_bad, unexpected, fwc, fwctl,
+		 A5_HPOUT2_VOL_CAP, cap_bad, atomic_read(&s->cap_clamped),
+		 why ? " fails: " : "", why ? why : "");
+	if (pass)
+		pr_info(A5T "%s\n", s->result);
+	else
+		pr_err(A5T "%s\n", s->result);
+}
+
+static ssize_t a5_result_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct star_a5 *s = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%s\n", s->result[0] ? s->result : "pending");
+}
+static DEVICE_ATTR_RO(a5_result);
+
+static ssize_t speaker_routes_dropped_show(struct device *dev, struct device_attribute *attr,
+					   char *buf)
+{
+	return sysfs_emit(buf, "%u\n", crownlte_a5_speaker_routes_dropped());
+}
+static DEVICE_ATTR_RO(speaker_routes_dropped);
+
+static struct attribute *a5_attrs[] = {
+	&dev_attr_a5_result.attr,
+	&dev_attr_speaker_routes_dropped.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(a5);
+
+/* ---- registration: after A3 passed and with the A2 service running ---- */
+
+static void a5_register(struct work_struct *w)
+{
+	struct star_a5 *s = container_of(to_delayed_work(w), struct star_a5, reg_work);
+	s64 waited = ktime_ms_delta(ktime_get(), s->t0), now, at;
+	const char *why = NULL;
+	int st, ret;
+
+	st = exynos9810_abox_svc_state(s->abox_svc, &why);
+	if (st == ABOX_SVC_FAILED || st == ABOX_SVC_OFF) {
+		snprintf(s->result, sizeof(s->result), "FAIL card=not-registered abox-service=%s",
+			 why ? why : "-");
+		pr_err(A5T "%s\n", s->result);
+		return;
+	}
+	if (st != ABOX_SVC_RUNNING || !exynos9810_audio_a3_passed()) {
+		if (waited > A5_GIVE_UP_MS) {
+			snprintf(s->result, sizeof(s->result),
+				 "FAIL card=not-registered (after %lld ms: abox service %s, A3 %s)",
+				 waited, st == ABOX_SVC_RUNNING ? "running" : "pending",
+				 exynos9810_audio_a3_passed() ? "passed" : "not passed");
+			pr_err(A5T "%s\n", s->result);
+			return;
+		}
+		queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
+		return;
+	}
+	ret = devm_snd_soc_register_card(s->dev, &s->card);
+	if (ret == -EPROBE_DEFER && waited <= A5_GIVE_UP_MS) {
+		queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
+		return;
+	}
+	if (ret) {
+		snprintf(s->result, sizeof(s->result), "FAIL card=not-registered (%d)", ret);
+		pr_err(A5T "%s\n", s->result);
+		return;
+	}
+	s->registered = true;
+	dev_info(s->dev, A5 "card \"%s\" registered (A3 passed, ABOX service running)\n",
+		 s->card.name);
+	/* self-test at samsung,audio-a5-selftest-ms, at least 20 s after the card */
+	now = ktime_to_ms(ktime_get_boottime());
+	at = max_t(s64, s->selftest_ms, now + 20000);
+	queue_delayed_work(system_long_wq, &s->test_work, msecs_to_jiffies(at - now));
+	pr_info(A5T "scheduled at ~%lld ms\n", at);
+}
+
+static void a5_put_node(void *np)
+{
+	of_node_put(np);
+}
+
+static void a5_put_dev(void *dev)
+{
+	put_device(dev);
+}
+
+static int star_a5_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np;
+	struct platform_device *svc;
+	struct star_a5 *s;
+	int ret;
+
+	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
+	if (!s)
+		return -ENOMEM;
+	s->dev = dev;
+	s->t0 = ktime_get();
+	platform_set_drvdata(pdev, s);
+	if (of_property_read_u32(dev->of_node, "samsung,audio-a5-selftest-ms", &s->selftest_ms) ||
+	    s->selftest_ms < 60000 || s->selftest_ms > 600000)
+		return dev_err_probe(dev, -EINVAL, "samsung,audio-a5-selftest-ms\n");
+	s->pmu = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,pmu-syscon");
+	if (IS_ERR(s->pmu))
+		return dev_err_probe(dev, PTR_ERR(s->pmu), "PMU\n");
+	s->abox_np = of_parse_phandle(dev->of_node, "samsung,abox-a5", 0);
+	if (!s->abox_np)
+		return dev_err_probe(dev, -EINVAL, "samsung,abox-a5\n");
+	ret = devm_add_action_or_reset(dev, a5_put_node, s->abox_np);
+	if (ret)
+		return ret;
+	np = of_parse_phandle(s->abox_np, "samsung,abox", 0);
+	svc = np ? of_find_device_by_node(np) : NULL;
+	of_node_put(np);
+	if (!svc)
+		return -EPROBE_DEFER;
+	s->abox_svc = &svc->dev;
+	ret = devm_add_action_or_reset(dev, a5_put_dev, &svc->dev);
+	if (ret)
+		return ret;
+	if (!a5_amp_unbound())
+		return dev_err_probe(dev, -EPERM, "a MAX98512 node is enabled: the A5 card refuses (amps stay unbound until A6)\n");
+
+	ret = a5_build_links(s);
+	if (ret)
+		return ret;
+	s->conf.dlc.of_node = s->abox_np;
+	s->conf.name_prefix = "ABOX";
+	s->card.name = "Star-Madera";
+	s->card.owner = THIS_MODULE;
+	s->card.dev = dev;
+	s->card.dai_link = s->links;
+	s->card.num_links = A5_NUM_LINKS;
+	s->card.codec_conf = &s->conf;
+	s->card.num_configs = 1;
+	s->card.dapm_widgets = a5_widgets;
+	s->card.num_dapm_widgets = ARRAY_SIZE(a5_widgets);
+	s->card.dapm_routes = a5_routes;
+	s->card.num_dapm_routes = ARRAY_SIZE(a5_routes);
+	s->card.controls = a5_card_controls;
+	s->card.num_controls = ARRAY_SIZE(a5_card_controls);
+	s->card.late_probe = a5_late_probe;
+	s->card.remove = a5_card_remove;
+	s->card.set_bias_level = a5_set_bias_level;
+	snd_soc_card_set_drvdata(&s->card, s);
+	INIT_DELAYED_WORK(&s->reg_work, a5_register);
+	INIT_DELAYED_WORK(&s->test_work, a5_selftest);
+	queue_delayed_work(system_long_wq, &s->reg_work, msecs_to_jiffies(A5_POLL_MS));
+	dev_info(dev, A5 "Star-Madera card waits for the A3 PASS and the ABOX service; self-test at >= %u ms\n",
+		 s->selftest_ms);
+	return 0;
+}
+
+static void star_a5_shutdown(struct platform_device *pdev)
+{
+	struct star_a5 *s = platform_get_drvdata(pdev);
+
+	cancel_delayed_work_sync(&s->reg_work);
+	cancel_delayed_work_sync(&s->test_work);
+	/* outputs off before the codec rail goes (the A3 shutdown runs after) */
+	if (s->codec)
+		snd_soc_component_update_bits(s->codec, MADERA_OUTPUT_ENABLES_1,
+					      A5_HP_ENA | A5_OTHER_OUT_ENA, 0);
+}
+
+static const struct of_device_id star_a5_match[] = {
+	{ .compatible = "samsung,exynos9810-star-madera-a5" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, star_a5_match);
+
+static struct platform_driver star_a5_driver = {
+	.driver = {
+		.name = "crownlte-star-madera-a5",
+		.of_match_table = star_a5_match,
+		.suppress_bind_attrs = true,
+		.dev_groups = a5_groups,
+		.pm = &snd_soc_pm_ops,
+	},
+	.probe = star_a5_probe,
+	.shutdown = star_a5_shutdown,
+};
+module_platform_driver(star_a5_driver);
+
+MODULE_DESCRIPTION("crownlte audio A5: Star-Madera card (4.9 star_madera port)");
+MODULE_LICENSE("GPL");

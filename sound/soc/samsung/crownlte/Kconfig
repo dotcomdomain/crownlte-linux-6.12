@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config SND_SOC_SAMSUNG_CROWNLTE_A5
+	bool "crownlte audio stage A5: ABOX ASoC and the Star-Madera card"
+	depends on SND_SOC_SAMSUNG=y && SND_SOC=y
+	depends on EXYNOS9810_ABOX_A2 && EXYNOS9810_AUDIO_A3
+	depends on MFD_CS47L92 && MFD_SYSCON && PINCTRL
+	select SND_SOC_CS47L92
+	select SND_SOC_COMPRESS
+	select SND_COMPRESS_OFFLOAD
+	help
+	  Exynos 9810 (crownlte) audio stage A5: the ABOX side of the Samsung
+	  4.9 ABOX driver (RDMA0-7, WDMA0-4, SIFS0-2, UAIF0-3, DSIF, the ABOX
+	  mixer controls and the controls the firmware reports) on top of the
+	  A2 ABOX service, and the 4.9 Star-Madera card with the exact 4.9
+	  DAI-link / PCM order (UAIF0/UAIF2 -> CS47L93, UAIF1 -> dummy where
+	  the MAX98512 amps were, UAIF3 -> dummy BT, VTS/DP placeholders).
+	  The amps stay unbound: routes to them are refused and counted.
+	  Every HPOUT2 volume is capped at -40 dB (compile time). DT opt-in
+	  (samsung,exynos9810-abox-a5 + samsung,exynos9810-star-madera-a5).
+	  See Documentation/crownlte/audio-a5.md.
