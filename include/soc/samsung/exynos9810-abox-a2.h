@@ -10,18 +10,115 @@
  * gate has not got that far yet; any other error: the gate refused, the
  * device must not come up in this boot. Without the A2 driver the stub
  * refuses, so a guarded device never comes up unguarded.
+ *
+ * Audio stage A5 (Documentation/crownlte/audio-a5.md): with
+ * samsung,abox-a2-service in the ABOX node, a passed A2 self-test is
+ * followed by one more firmware boot that is kept running (the "service").
+ * The ABOX ASoC driver (sound/soc/samsung/crownlte/) is its only client:
+ * it sends IPC, receives the firmware's non-system messages, reads and
+ * writes the ABOX SFR and maps its PCM buffers into A2's IOMMU domain, all
+ * through the calls below, which refuse whenever a DSP access may be
+ * stalled in the SysMMU or the service is not running.
  */
 #ifndef __SOC_SAMSUNG_EXYNOS9810_ABOX_A2_H
 #define __SOC_SAMSUNG_EXYNOS9810_ABOX_A2_H
 
 #include <linux/errno.h>
+#include <linux/types.h>
 
 struct device;
 
+/* one ABOX_IPC_MSG (4.9 include/sound/samsung/abox_ipc.h): tx_ack - tx */
+#define ABOX_SVC_MSG_SIZE	0x2fc
+
+enum abox_svc_state {
+	ABOX_SVC_OFF,		/* not requested in DT */
+	ABOX_SVC_PENDING,	/* A2 self-test or the service boot not done yet */
+	ABOX_SVC_RUNNING,	/* firmware booted, resumed and kept running */
+	ABOX_SVC_FAILED,	/* refused, failed, SysMMU fault state, or shut down */
+};
+
+struct abox_svc_client {
+	/*
+	 * Called from the ABOX GIC hard IRQ for every firmware message that
+	 * is not an A2 system message (IPC id != IPC_SYSTEM) and for the
+	 * system messages ABOX_REPORT_COMPONENT (0xc0) and
+	 * ABOX_REPORT_COMPONENT_CONTROL (0xc3). @msg is a CPU copy of the
+	 * whole ABOX_SVC_MSG_SIZE bytes. Must not sleep.
+	 */
+	void (*rx)(struct abox_svc_client *c, const void *msg);
+};
+
 #ifdef CONFIG_EXYNOS9810_ABOX_A2
 int exynos9810_abox_a2_guard(struct device *consumer);
+
+/* @abox: the "samsung,exynos9810-abox-boot" device; @why may be NULL */
+enum abox_svc_state exynos9810_abox_svc_state(struct device *abox, const char **why);
+int exynos9810_abox_svc_attach(struct device *abox, struct abox_svc_client *c);
+void exynos9810_abox_svc_detach(struct device *abox, struct abox_svc_client *c);
+/* sleeps; sends @len <= ABOX_SVC_MSG_SIZE bytes (zero padded), SGI = ipcid */
+int exynos9810_abox_svc_ipc(struct device *abox, const void *msg, size_t len);
+/* ABOX SFR (0x17c50000), offsets below 0x3000, 32-bit aligned */
+int exynos9810_abox_svc_sfr_read(struct device *abox, u32 off, u32 *val);
+int exynos9810_abox_svc_sfr_update(struct device *abox, u32 off, u32 mask, u32 val);
+/* PCM windows 0x91000000..0x92ffffff only, page aligned */
+int exynos9810_abox_svc_map(struct device *abox, unsigned long iova, phys_addr_t pa,
+			    size_t size);
+void exynos9810_abox_svc_unmap(struct device *abox, unsigned long iova, size_t size);
+/* copy from firmware memory as the DSP sees it: SRAM (< sram size) or DRAM window */
+int exynos9810_abox_svc_fw_read(struct device *abox, u32 addr, void *dst, size_t len);
 #else
 static inline int exynos9810_abox_a2_guard(struct device *consumer)
+{
+	return -ENODEV;
+}
+
+static inline enum abox_svc_state exynos9810_abox_svc_state(struct device *abox,
+							    const char **why)
+{
+	if (why)
+		*why = "A2 not built";
+	return ABOX_SVC_FAILED;
+}
+
+static inline int exynos9810_abox_svc_attach(struct device *abox, struct abox_svc_client *c)
+{
+	return -ENODEV;
+}
+
+static inline void exynos9810_abox_svc_detach(struct device *abox, struct abox_svc_client *c)
+{
+}
+
+static inline int exynos9810_abox_svc_ipc(struct device *abox, const void *msg, size_t len)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_abox_svc_sfr_read(struct device *abox, u32 off, u32 *val)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_abox_svc_sfr_update(struct device *abox, u32 off, u32 mask,
+						 u32 val)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_abox_svc_map(struct device *abox, unsigned long iova,
+					  phys_addr_t pa, size_t size)
+{
+	return -ENODEV;
+}
+
+static inline void exynos9810_abox_svc_unmap(struct device *abox, unsigned long iova,
+					     size_t size)
+{
+}
+
+static inline int exynos9810_abox_svc_fw_read(struct device *abox, u32 addr, void *dst,
+					      size_t len)
 {
 	return -ENODEV;
 }
