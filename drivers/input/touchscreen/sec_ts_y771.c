@@ -228,6 +228,12 @@ struct sec_ts {
 	 * the dispatch, then consumes and releases that command.
 	 */
 	bool cmd_running, cmd_executing, cmd_dead;
+	/*
+	 * Sol R4 (R3-S2): cmd_running was set by an exit for the next queued
+	 * command, which the work has not taken yet. Released if that queue
+	 * is discarded (overflow).
+	 */
+	bool cmd_reserved;
 	wait_queue_head_t cmd_wq;
 	int cmd_state;
 	char cmd_result[SEC_TS_CMD_RESULT_LEN];
@@ -1357,8 +1363,10 @@ static const char *const sec_ts_cmd_states[] = {
 static void sec_ts_cmd_exit_locked(struct sec_ts *ts)
 {
 	ts->cmd_running = false;
+	ts->cmd_reserved = false;
 	if (ts->q_len && !ts->cmd_dead) {
 		ts->cmd_running = true;
+		ts->cmd_reserved = true;	/* until the work takes the command */
 		ts->cmd_state = SEC_CMD_RUNNING;
 		queue_work(system_wq, &ts->cmd_work);
 	}
@@ -1371,6 +1379,7 @@ static void sec_ts_cmd_take_locked(struct sec_ts *ts, char *line, size_t len)
 	ts->q_head = (ts->q_head + 1) % SEC_TS_CMD_MAX_QUEUE;
 	ts->q_len--;
 	ts->cmd_executing = true;
+	ts->cmd_reserved = false;
 }
 
 /*
@@ -1474,6 +1483,11 @@ static ssize_t cmd_store(struct device *dev, struct device_attribute *attr,
 		 * or result read releases it (Sol R3-S2).
 		 */
 		ts->q_len = 0;
+		if (ts->cmd_reserved) {
+			/* the reservation was for a discarded command */
+			ts->cmd_reserved = false;
+			ts->cmd_running = false;
+		}
 		mutex_unlock(&ts->cmd_lock);
 		return -ENOSPC;
 	}
