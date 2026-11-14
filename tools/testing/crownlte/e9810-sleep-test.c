@@ -10,10 +10,11 @@
  * model with invariants over 200k steps), the EINT wake-mask rule, the
  * EINT wake-source decode (power key = gpa2-4 = 0x60c bit 20) and the
  * WAKEUP_STAT -> SPI table against the 4.9 DT (passed in by the script
- * from exynos9810-crownlte-sleep1.dtsi), and (Sol R1-S2/S3) the display
- * gate: every combination of DPU domain, DECON-F GLOBAL_CONTROL, DPU driver
- * state (bound+capable, bound without opt-in or faulted, unbound) and the
- * retention-trial property, before suspend and after it.
+ * from exynos9810-crownlte-sleep1.dtsi), and the display gate (sleep-1 Sol
+ * R1-S2/S3, sleep-2 item 3): every combination of DPU domain, DECON-F
+ * GLOBAL_CONTROL, DPU driver state (powers its domain off, stop opt-in,
+ * bound without opt-in or faulted, unbound) and the retention-trial
+ * property, before suspend and after it.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -257,8 +258,11 @@ static void test_display(void)
 	/* GLOBAL_CONTROL values: SBoot scanout, 4.9 per-frame stop, instant off */
 	static const unsigned int gc_scan[] = { 0x103, 0x113, 0x101, 0x110, 0x011 };
 	static const unsigned int gc_off[] = { 0x102, 0x100, 0x000, 0x122 };
-	/* drv: 1 bound + opt-in + no fault, 0 bound w/o opt-in or faulted, -ENODEV unbound */
-	static const int drv[] = { 1, 0, -ENODEV };
+	/*
+	 * drv: 2 powers its domain off (sleep-2), 1 stop opt-in (retention
+	 * trial), 0 bound w/o opt-in or faulted, -ENODEV unbound
+	 */
+	static const int drv[] = { 2, 1, 0, -ENODEV };
 	unsigned int i, j, k, t;
 
 	for (i = 0; i < sizeof(gc_scan) / sizeof(gc_scan[0]); i++)
@@ -266,30 +270,37 @@ static void test_display(void)
 	for (i = 0; i < sizeof(gc_off) / sizeof(gc_off[0]); i++)
 		CHECK(!e9810_decon_scanning(gc_off[i]), "gc %#x stopped", gc_off[i]);
 
-	for (j = 0; j < 3; j++) {
+	for (j = 0; j < 4; j++) {
 		for (t = 0; t < 2; t++) {
 			for (k = 0; k < 2; k++) {
 				/* domain off: always safe, whatever the driver */
 				CHECK(e9810_display_arbiter_ok(0, k, drv[j], t) == 1,
 				      "domain off safe (drv %d trial %u)", drv[j], t);
-				/* domain on, DECON stopped: safe */
-				CHECK(e9810_display_arbiter_ok(1, 0, drv[j], t) == 1,
-				      "stopped safe (drv %d trial %u)", drv[j], t);
+				CHECK(e9810_display_late_ok(0, k, t) == 1,
+				      "late: domain off safe (trial %u)", t);
 			}
-			/* scanning: only a bound capable driver in the trial (R1-S2: never unbound) */
+			/* domain on, stopped: only the trial, or a driver that powers off */
+			CHECK(e9810_display_arbiter_ok(1, 0, drv[j], t) ==
+			      (drv[j] == 2 || t == 1),
+			      "stopped: drv %d trial %u", drv[j], t);
+			/* scanning: a driver that powers off, or a bound stop opt-in in the trial */
 			CHECK(e9810_display_arbiter_ok(1, 1, drv[j], t) ==
-			      (drv[j] == 1 && t == 1),
+			      (drv[j] == 2 || (drv[j] == 1 && t == 1)),
 			      "scanning: drv %d trial %u", drv[j], t);
 		}
 	}
-	/* a daily DT (no trial): a running display is never deep (R1-S3) */
-	CHECK(!e9810_display_arbiter_ok(1, 1, 1, 0), "daily: running display vetoes");
-	/* late: the hardware alone decides (R1-S2) */
-	CHECK(e9810_display_late_ok(0, 1), "late: domain off");
-	CHECK(e9810_display_late_ok(1, 0), "late: stopped");
-	CHECK(!e9810_display_late_ok(1, 1), "late: still scanning refuses");
-	CHECK(!e9810_display_late_ok(1, e9810_decon_scanning(0x103)), "late: SBoot scanout refuses");
-	CHECK(e9810_display_late_ok(1, e9810_decon_scanning(0x102)), "late: after decon_reg_stop");
+	/* daily DT (no trial): only a domain that is or will be off (sleep-2) */
+	CHECK(!e9810_display_arbiter_ok(1, 1, 1, 0), "daily: stop opt-in alone vetoes");
+	CHECK(!e9810_display_arbiter_ok(1, 0, 0, 0), "daily: stopped but powered vetoes");
+	CHECK(e9810_display_arbiter_ok(1, 1, 2, 0), "daily: sleep-2 power control allows");
+	CHECK(!e9810_display_arbiter_ok(1, 1, -ENODEV, 1), "unbound never (R1-S2)");
+	/* late: the hardware alone decides */
+	CHECK(!e9810_display_late_ok(1, 0, 0), "late daily: powered + stopped refuses");
+	CHECK(!e9810_display_late_ok(1, 1, 0), "late daily: scanning refuses");
+	CHECK(e9810_display_late_ok(1, 0, 1), "late trial: stopped");
+	CHECK(!e9810_display_late_ok(1, 1, 1), "late trial: still scanning refuses");
+	CHECK(!e9810_display_late_ok(1, e9810_decon_scanning(0x103), 1), "late: SBoot scanout refuses");
+	CHECK(e9810_display_late_ok(1, e9810_decon_scanning(0x102), 1), "late trial: after decon_reg_stop");
 
 	/* the veto wiring: dpu_ok feeds E9810_VETO_DPU */
 	{
@@ -301,6 +312,8 @@ static void test_display(void)
 		      "unbound DPU with scanout -> veto even in the trial");
 		in.dpu_ok = e9810_display_arbiter_ok(0, 0, -ENODEV, 0);
 		CHECK(e9810_sleep_vetoes(&p, &in, 0) == 0, "display off -> deep");
+		in.dpu_ok = e9810_display_arbiter_ok(1, 1, 2, 0);
+		CHECK(e9810_sleep_vetoes(&p, &in, 0) == 0, "sleep-2 power control -> deep");
 	}
 }
 
