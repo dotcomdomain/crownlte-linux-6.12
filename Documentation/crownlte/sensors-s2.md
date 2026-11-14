@@ -7,7 +7,10 @@ status (2026-11-14):
   R13").
 - **r13 passed** (see "r13 hardware result and R14"). lhd ran once with no restarts; ESW:READY;
   MCU ID 85, firmware 19121600; all 25 hub sensors listed with live data.
-- **r14 is build-only.**
+- **r14 passed** (~07:27): one session per lhd start, `rpc id 5: 455 followed the pinned blob
+  (header 6, blob skip 7 per frame) ... the whole patch, in order`; ESW:READY, fw 19121600;
+  resets 0, timeouts 0; live accel; no WARN, BUG or lockdep splat.
+- **r15 is build-only.**
 
 Design: `roadmap/sensors-design.md`, sections 2, 3, 5 (S2)
 and 6.
@@ -72,7 +75,9 @@ Kernel (`crownlte-sensors-s2`):
 | 66d260245 `sensorhub: S2: vendor lhd compatibility after the r12 hardware trial (R13)` | F1-F5 below |
 | 251d98389 | `Documentation: crownlte sensor hub S2 after the r12 hardware trial` |
 | 76360674d `sensorhub: S2: deferred reset retry, persistent sysfs session, window snapshot, rpc-5 patch measure (Sol R13, r13 log)` | Sol R13 S1-S3 + the r13 log observations |
-| (this file, R14) | `Documentation: crownlte sensor hub S2 after Sol R13 and the r13 hardware run` |
+| 9ff63b014 | `Documentation: crownlte sensor hub S2 after Sol R13 and the r13 hardware run` |
+| 1996bf942 `sensorhub: S2: one reset mutex for deferred resets; pin hand-over after a successful open (Sol R14)` | Sol R14 S1-S4 + model |
+| (this file, R15) | `Documentation: crownlte sensor hub S2 after Sol R14 and the r14 hardware run` |
 
 Ramdisk (`rom-ram/src`, branch `romram-adb-shub` from `romram-adb` 750d9fb): ca375b9 `romram
 SHUB_S2: lhd/lhd.conf pins and the sensor hub calibration feed`; 4d006cc `romram SHUB_S2: hand
@@ -195,6 +200,36 @@ driven by an old stamp.
 The model has no time, so it does not need the refresh on success; the code keeps it, because
 stamps also age during a long download.
 
+### Sol R14 (r14 passed on hardware) and R15
+
+r14 passed on hardware (see the status at the top). Sol R14 on 9ff63b014 resolved R13-S3 and
+raised four rare-path items, all fixed in 1996bf942:
+
+| # | Problem | Fix |
+|---|---|---|
+| S1 | A drop advanced the epoch, unlocked, then cancelled the retry work non-synchronously. A new refused reset could set pending and schedule in between, and the cancel removed that work: the reset never ran | `bbd.c`: one sleepable `bbd.lk.reset_mutex` covers three things: every epoch bump / pending drop (session cleanup, hub restart, ESW:READY, PassThru=0); setting pending plus scheduling; and the whole reset execution. The retry work is never cancelled: a stale run finds no pending reset or a changed epoch, and does nothing |
+| S2 | A retry passed its epoch check, recovery and MCU init completed meanwhile, then `on_mcu_reset` set SSP "resetting" before the second check suppressed the kill, so debug recovery skipped forever | Under the mutex the epoch cannot change during an execution. There is one check, before any side effect |
+| S3 | The RESET_REQ fallback (LHD killer off) had no second check | The same mutex section covers RESET_REQ |
+| S4 | The sysfs pin moved at the first node-open attempt, so a failing open (e.g. the ttyBCM kzalloc) ended the session in its error-path close | `crownlte_shub_s2_open_done()` moves the pin only at the end of a successful `bbd_common_open()` / `bcm_spi_open()` |
+
+Lock order:
+- **Placement:** `s2_session_mutex` -> `s2_power_lock` -> `reset_mutex` (session cleanup, hub
+  restart); `comm_mutex` (`reset_mcu_gen()`) -> `reset_mutex`.
+- **Inside it:** `reset_mutex` -> bbd node lock (RESET_REQ), `bbd.lk.lock`.
+- **Never under it:** nothing holding `reset_mutex` takes the session, power, xfer, ssp_pkt, pending
+  or comm locks.
+- **xfer_lock:** the ttyBCM worker releases `xfer_lock` before it resets.
+- **Context:** all takers run in process context (works and lhd syscalls).
+
+Host model: a deferred reset against a drop, a recovery and a new request, all interleavings, with
+the LHD killer on and off.
+
+| Code | LHD killer | Interleavings | Lost | Stuck | Stale RESET_REQ |
+|---|---|---|---|---|---|
+| R15 | on / off | 90 | 0 | 0 | 0 |
+| 9ff63b014 | on | 12994 | 698 | 4253 | 0 |
+| 9ff63b014 | off | 12994 | 698 | 0 | 4253 |
+
 ### r13 hardware result and R14
 
 The owner ran r13 (66d260245) on hardware on 2026-11-14 as a diagnostic, and it **passed**:
@@ -211,10 +246,10 @@ R14 (76360674d) fixes Sol R13 and two observations from that log:
 
 | # | Problem | Fix |
 |---|---|---|
-| Sol R13-S1 | A reset refused by the rate limit was never retried. After 3 patch-timeout resets in 5 min, the 4th LHD-killer reset was refused and the hub stayed stuck: SSP stays "resetting" during the download, so its debug worker cannot recover it | `bbd.c`: a refused reset stays pending and is coalesced, and a delayed work retries it when the backoff ends. The pending reset carries a reset epoch; the epoch changes when the hub restarts (LDO37 on, patch download start), recovers (BBD:PassThru=0, ESW:READY) or the session changes. A stale pending reset is then dropped, and the epoch is checked again at the kill. Session cleanup cancels the retry synchronously |
+| Sol R13-S1 | A reset refused by the rate limit was never retried. After 3 patch-timeout resets in 5 min, the 4th LHD-killer reset was refused and the hub stayed stuck: SSP stays "resetting" during the download, so its debug worker cannot recover it | `bbd.c`: a refused reset stays pending and is coalesced, and a delayed work retries it when the backoff ends. The pending reset carries a reset epoch; the epoch changes when the hub restarts (LDO37 on, patch download start), recovers (BBD:PassThru=0, ESW:READY) or the session changes. A stale pending reset is then dropped. (R15 replaced R14's locking here: see "Sol R14") |
 | Sol R13-S2 | A session started by a `/sys/bbd` store was ended by the store's own release. Hardware showed this: `lk_enable` started session 1 and ended it at once, and session 2 started at the `bbd_control` open | `crownlte_shub_s2.c`: such a session holds one extra file count (`sysfs_pin`) until the same execution opens its first hub node. So a normal lhd start has exactly one session. The 1 s watchdog, armed at session start, still retires it if lhd dies or execs first |
 | Sol R13-S3 | The window close read its two sets of counters in two lock holds | One snapshot in one hold, printed outside it |
-| r13 log (b) | The patch goes as rpc id 5 (455 frames, 416013 data bytes), but the log said "0 followed the pinned blob" | The pinned blob is exactly 455 records of `[0xF1][len16 LE][data]` (453 x 916, 139 and 16 data bytes). Each rpc-5 frame is one record without its 0xF1 byte: 416468 - 455 = 416013. `bbd_blob_follow_rec()` (`bbd_rpc_lh.c`) also learns a blob-side skip per frame (here header 0, skip 1), and the per-id window measure uses it. Measure only: the 4.9-format compare and the enforce option are unchanged |
+| r13 log (b) | The patch goes as rpc id 5 (455 frames, 416013 data bytes), but the log said "0 followed the pinned blob" | The pinned blob is exactly 455 records of `[0xF1][len16 LE][data]` (453 x 916, 139 and 16 data bytes), one per rpc-5 frame, and 416468 - 455 = 416013. `bbd_blob_follow_rec()` (`bbd_rpc_lh.c`) also learns a blob-side skip per frame, and the per-id window measure uses it. Measure only: the 4.9-format compare and the enforce option are unchanged. **Hardware (r14):** header 6, blob skip 7 per frame; all 455 frames followed the pinned blob to its end, in order. So each frame is 6 bytes of lhd's own followed by the record from its 8th byte on. I had predicted header 0 / skip 1 (the record minus its 0xF1 byte); the r14 run showed that was wrong in detail, and the learned values are correct. r14 also logged `rpc id 0: 1 frames, 0 data bytes` in the window |
 | r13 log (a) | `set_light_coef - MSG2SSP_AP_SET_LIGHT_COEF CMD fail -1` before ESW:READY | Identical on 4.9: the HAL's `hh_check_coef` write comes before the hub is up (LOG49:583-592), and MCU init sets the coefficients after ready with the same values (LOG49:1602, r13). Nothing is lost; unchanged |
 
 Reset limiter callers audited for "refused once, never retried". All of them now get the deferred
@@ -229,8 +264,9 @@ sysfs (`enable_irq`) and the factory code (`mcu_reset`) are not created in S2.
 Host tests:
 - **Deferred reset:** reset requests every 10 s for 1 h, then silence. Every refused reset is
   executed within the backoff (longest wait 300 s), and nothing is left pending.
-- **Patch measure:** the real record format is followed to the blob end (header 0, skip 1), while
-  the old compare matches 0 of 3.
+- **Patch measure:** a synthetic version of the record format (frames of record minus the 0xF1
+  byte) is followed to the blob end, while the old compare matches 0 of 3. The real frames are
+  learned as header 6 / skip 7 (r14 hardware).
 
 ### r12 hardware trial and R13 (vendor lhd compatibility)
 
@@ -710,14 +746,14 @@ packet sizes and mismatch counts in the line are the starting point.
 | `bbd_patch_file_crown.h` | 27defc4f0f9b4b50525f523b33288fd10e26812b3ea9edcc3363ad926f6596c4 |
 | `/vendor/bin/hw/lhd` (318,024 bytes) | b31c108021a42b641dfd09bf3b0c94b593c5a4fd5092a54f1d6df378d3931032 |
 | `/vendor/etc/sensor/lhd.conf` (1,263 bytes) | 19a120f1b0076fa1491d8a254394879bc8fc9b767fdcd97fbb155f413d73eb0d |
-| Image (r14: 76360674d, `/mnt/ssd/shub/out`) | 998982a916f0e6dd10f646a91e1b6650565b4c2021100bb56c1595c859d86eaf |
+| Image (r15: 1996bf942, `/mnt/ssd/shub/out`) | 25a128df1d3469c7e0c14ae5189fbda81cc8e69fde56126ebd8923ce6285a38f |
 | config (`crownlte-shub-s2.config` = `out/.config`; R3: + `CONFIG_SECURITY_YAMA=y`, nothing else) | 4cf3fb2a4b61093aca2fc8dd440658303ba59f28e434ef4ee9db3b6e3948c90b |
 | DTB `exynos9810-crownlte-romram-v23a-int7-shub-s2.dtb` | 9a2447f6681a0268c411a310f605dcc7c0830ac2fa729141d92d225945757a6e |
 | ramdisk `rom-ram/build-36/diagnostic-initramfs.cpio.gz` (32396aa) | 4d68ab5e349575a7a1c10cbb4d426e4b68c425e42cda7677804e8e2c0631948b |
 | build-36 manifest.txt / efs-ro list / shub-pins (unchanged from build-33) | 31177ce4... / 1e6189e5... / 583e53a0... |
 | loader (shim bbea959, rebuilt per pack) | d53e8e8d16f0e682b1e62ac7a40332087db8eea05550eebf782e6bae0b7e910d |
-| `rom-ram/pack-romram-shub-s2-r14/recovery.img` | d3f5ac9701e710fafbfc92efffaf36e306d52fda950d5aaf6a7ba2361e78081e |
-| `pack-romram-shub-s2-r14/manifest.json` | c99f1adad8fb98d5ced44fa600330f1da0a8bf61fcca4f233af529a134804950 |
+| `rom-ram/pack-romram-shub-s2-r15/recovery.img` | 19b654dd1a50ebd5ff65b5cb1a5faa8f41605aa3a2fb303c4037e135ac041157 |
+| `pack-romram-shub-s2-r15/manifest.json` | 23a738d4c7db9b8108484e6a5884eafeeca9dda7997ae607f02b59c80328cdea |
 
 Superseded (do not flash): `pack-romram-shub-s2` (recovery c90e787d..., ramdisk build-33
 864823d3...), `pack-romram-shub-s2-r1` (recovery 4085d87b..., ramdisk build-34 0579522c...;
@@ -740,9 +776,10 @@ a session change, Sol R11) and `pack-romram-shub-s2-r12` (recovery 9e4a0b60...; 
 but FAILED on hardware: the vendor lhd crash-looped on the S2 restrictions, see "r12 hardware
 trial") and `pack-romram-shub-s2-r13` (recovery 338e63a9...; PASSED on hardware, superseded only
 by the Sol R13 fixes: refused resets never retried, sysfs session ended at once, window snapshot,
-patch measure). r14 uses the same ramdisk as r3-r13 (build-36).
+patch measure) and `pack-romram-shub-s2-r14` (recovery d3f5ac97...; PASSED on hardware,
+superseded only by the Sol R14 fixes). r15 uses the same ramdisk as r3-r14 (build-36).
 
-Pack: `/mnt/ssd/shub/pack-s2-r14.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
+Pack: `/mnt/ssd/shub/pack-s2-r15.sh` (`KO=/mnt/ssd/shub/out`, the S2 DTB, `SHIM=bbea9590b`,
 `RAMDISK=rom-ram/build-36/...`, parent a8198be0, restore RECOVERY 8763860c). Ramdisk:
 `rom-ram/build-36/BUILD-CMD.txt` (`ADB=1 ADB_ROOT=1 ADB_PUBKEY=... EFS_RO_DIR=/mnt/ssd/shub/efs-ro-s2
 SHUB_S2=1`). The EFS_RO dir (`/mnt/ssd/shub/efs-ro-s2`, mode 0700) holds the build-32 BT/Wi-Fi files
@@ -818,7 +855,7 @@ bbd_control : BBD:PassThru=1 / [SSPBBD] PatchTimer Start / [SSPBBD] bbd: patch d
 [SSP] shub s2: bbd_sensor open by pinned lhd pid <P> (...): ok        (O_RDWR, as on 4.9)
 bbd_control : BBD:PassThru=0 / [SSPBBD] Patch Done Timer Off
 [SSPBBD] bbd: patch download window closed (BBD:PassThru=0): <N> internal data packets, <B> bytes; ...; mode measure-only
-[SSPBBD] bbd: patch window rpc id 5: 455 frames, 416013 data bytes; 455 followed the pinned blob (header 0, blob skip 1 per frame), blob offset 416468 of 416468: the whole patch, in order   (R14 expectation; r13 had "0 followed")
+[SSPBBD] bbd: patch window rpc id 5: 455 frames, 416013 data bytes; 455 followed the pinned blob (header 6, blob skip 7 per frame), blob offset 416468 of 416468: the whole patch, in order   (seen on hardware in r14; r13 had "0 followed")
 bbd_control : ESW:READY
 [SSPBBD] Sensors of MCU are ready!
 [SSP] MCU device ID = 85, reading ID = 85
