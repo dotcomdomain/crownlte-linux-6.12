@@ -4,8 +4,9 @@ Design: gekko `roadmap/audio-design.md` sections 1.5, 3.2, 3.3 (R5, R6),
 4.3, 4.4, 5 "A4" (A4b, A4c) and "A5". Branch `crownlte-audio-a5` from
 `crownlte-audio-a4` c15267c62 (A4a r1, Sol-approved, not run: needs a
 headset). **Build only; not run on the phone.** Sol R1 on 6fbd208ca:
-CHANGES (8 items), fixed in fix round 1 (section 15), not re-reviewed yet.
-**Current pack: `rom-ram/pack-romram-audio-a5-r1`** (section 12).
+CHANGES (8 items), fixed in fix round 1; Sol R2 on 7a055f737: 6 resolved,
+4 left, fixed in fix round 2 (section 15), not re-reviewed yet.
+**Current pack: `rom-ram/pack-romram-audio-a5-r2`** (section 12).
 
 Owner decisions kept (G1-G5 "Yes to all", 2026-11-14, with the design's
 rule): the MAX98512 amps stay **unbound and untouched** until A6 (G3/G4
@@ -209,8 +210,15 @@ before every UAIF0 stream (prepare: an error refuses the stream) and after
 the HEADPHONE endpoint changes. Anything above the cap is written back and
 counted (`clamped=`). If a field cannot be read, written or verified, the
 card **fails closed**: HPOUT2 muted and every codec output enable cleared
-(best effort), then the A3 codec power cut (LDO34 off for the boot) and
-the end of the boot (A3 end-trial path); every later stream is refused.
+(best effort), then the A3 codec power cut (rail closed for the boot,
+bounded verified LDO34 off). If the off is confirmed the boot **goes on**
+with audio blocked (fix round 2, daily-driver policy): the codec regmap
+goes cache-only, and every open and prepare on the card (front ends, both
+codec links UAIF0/UAIF2, every other back end, the trace link) is refused
+with one log line ("audio blocked for this boot ...") and then only
+counted (`blocked_refusals=` in the self-test, `/sys/devices/platform/
+sound/audio_blocked`). Only if the LDO34 off cannot be confirmed (the A3
+unsafe latch) does the boot end (A3 end-trial path).
 The card registration itself refuses if the initial clip is not verified. With the cap the DAC output is at
 most -40 dBFS for a full-scale signal: the digital mixer and EQ paths
 saturate at full scale before the DAC volume, and no HPOUT2 analogue gain
@@ -289,7 +297,9 @@ input cap 0 dB in place (<n> register(s) brought down) ...`.
 | `pcm NN MISMATCH` / `pcm_mismatch=` | the 4.9 PCM order is broken (R5): the HAL would open the wrong device; do not run the HAL |
 | `missing control "..."` other than the five expected | a HAL route will fail to apply: firmware components not reported (`fw_components=0`: REPORT_COMPONENT not seen), or a codec name missing |
 | `hpout2-cap` / `over_cap>0` / `clamped>0` | a register above the cap was found (and written back): stop, investigate |
-| `HPOUT2 cap / output gate not verified: muting, codec power cut, ending the boot` | a cap/gate register could not be read, written or verified, or a gated output started to power up: the card failed closed (fix round 1) |
+| `HPOUT2 cap / output gate not verified: muting, codec power cut, audio blocked for this boot` + `codec power cut confirmed ...` | a cap/gate register could not be read, written or verified, or a gated output started to power up: the card failed closed, audio off for the boot (fix round 2) |
+| `codec power cut NOT confirmed (...): the LDO34 rail is unsafe, ending the boot` | the A3 verified off failed: the boot ends (A3 end-trial) |
+| `audio blocked for this boot (...): <link> open/prepare refused` | the first refusal after a fail-closed; later ones only counted |
 | `RDMAn: ABOX service failed, stream disconnected` | the service failed during a stream: the stream ended DISCONNECTED |
 | `UAIF0: N channels refused (stereo I2S only)` | a non-stereo UAIF0/UAIF2 configuration |
 | `abox-service` | the service stopped (firmware fault, SysMMU hold): all PCM opens fail with -ENODEV |
@@ -450,3 +460,12 @@ speaker calibration); do not publish.
 | S6 PCM window check underflow | `exynos9810-abox-a2.c` `a2_svc_pcm_window()`: `iova < END` before `END - iova` |
 | S7 clock setup errors swallowed | `star-a5.c` `a5_set_bias_level()`: first error returned, MCLK/SYSCLK/FLL1 unwound; BIAS_OFF returns the first error; `a5_uaif0_prepare()`: tristate result checked, ASYNCCLK/FLL2 errors returned with unwind |
 | S8 FLL2 slots vs UAIF0 channels | stereo only on the codec links (UAIF0, UAIF2): channel control and link hw_params refuse non-stereo; FLL2 ref = rate x channels x width (= the UAIF BCLK) |
+
+### Fix round 2 (Sol R2 on 7a055f737: S1, S2, S5, S6, S7, S8 resolved; 1 should + 3 nits left)
+
+| Item | Change |
+|---|---|
+| R2-S1 boot ended on a recoverable audio failure | `star-a5.c` `a5_fail_closed()`: mute/outputs-off attempts and the A3 verified LDO34 off kept; the boot ends only if the off is not confirmed (A3 unsafe latch); otherwise audio stays blocked (codec regmap cache-only) and `a5_blocked()` refuses every open/prepare on every link (default link ops `a5_link_ops`, UAIF0/UAIF2 ops included) with one log line, then a counter (`blocked_refusals`, sysfs `audio_blocked`) |
+| R2-S2 comp_work could capture a removed component | `abox-a5.c` `a5_cmpnt_remove()`: cmpnt cleared under comp_mutex first, then `cancel_work_sync()` |
+| R2-S3 probe error / remove left callback work queued | `abox-a5.c` `a5_quiesce()`: detach from the service, then cancel comp_work, dead_work and the period works; used by the probe error path and `a5_remove()` |
+| R2-S4 a failed control creation was never retried | `abox-a5.c`: per control `.added` and a name allocated once; a component is `complete` only when all its controls are on the card; incomplete ones are retried at every later report / component probe; duplicates tracked separately (`.dup`) |
