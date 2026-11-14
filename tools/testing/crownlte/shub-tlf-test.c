@@ -396,6 +396,76 @@ int main(void)
 		printf("%s R4 session lifecycle: %d steps, %d failed\n", bad ? "FAIL" : "PASS", step, bad);
 		fails += bad != 0;
 	}
+	{
+		/*
+		 * Sol R5 #2: session liveness (shub_sess_alive()). Inputs are the
+		 * threads of the owning thread group as the kernel sees them
+		 * (for_each_thread(): current mm, PF_EXITING). Old rule (R4):
+		 * dead = no task in the thread group || mm has no users.
+		 */
+		static char old_mm, new_mm, other_mm;
+		struct shub_thread_view one[1], two[2], three[3];
+		static char a, b;
+		struct shub_sess sa = { .id = 1, .owner = &a, .mm = &old_mm };
+		struct shub_sess *cur = &sa;
+		int bad = 0, step = 0;
+		bool dead;
+
+#define T(cond) do { step++; if (!(cond)) { printf("FAIL R5 liveness step %d: %s\n", step, #cond); bad++; } } while (0)
+#define R4_DEAD(n, mm_users) (!(n) || !(mm_users))
+		/* 1. lhd running: one thread on the recorded mm */
+		one[0] = (struct shub_thread_view){ &old_mm, false };
+		T(shub_sess_alive(&old_mm, one, 1));
+		/* 2. multi-threaded lhd, main thread exiting, a worker still runs */
+		three[0] = (struct shub_thread_view){ &old_mm, true };
+		three[1] = (struct shub_thread_view){ &old_mm, false };
+		three[2] = (struct shub_thread_view){ &old_mm, true };
+		T(shub_sess_alive(&old_mm, three, 3));
+		/* 3. every thread exiting */
+		three[1].exiting = true;
+		T(!shub_sess_alive(&old_mm, three, 3));
+		/* 4. thread group gone */
+		T(!shub_sess_alive(&old_mm, NULL, 0));
+		/*
+		 * 5. Sol R5 case: lhd made a CLONE_VM child (other thread group,
+		 * so not in the list), then exec'd: its one thread now runs a new
+		 * mm. The child keeps old_mm alive (mm_users 1) and the group is
+		 * still there, so the R4 rule kept the session alive.
+		 */
+		one[0] = (struct shub_thread_view){ &new_mm, false };
+		dead = !shub_sess_alive(&old_mm, one, 1);
+		T(dead);
+		T(!R4_DEAD(1, 1));	/* documents the R4 miss */
+		/* 6. exec from a non-leader thread: de_thread leaves one thread on the new mm */
+		T(!shub_sess_alive(&old_mm, one, 1));
+		/* 7. zombie leader (mm NULL) with a live worker thread on old_mm */
+		two[0] = (struct shub_thread_view){ NULL, true };
+		two[1] = (struct shub_thread_view){ &old_mm, false };
+		T(shub_sess_alive(&old_mm, two, 2));
+		/* 8. zombie leader only */
+		T(!shub_sess_alive(&old_mm, two, 1));
+		/* 9. a thread with no mm that is not exiting does not count either */
+		two[0] = (struct shub_thread_view){ NULL, false };
+		T(!shub_sess_alive(&old_mm, two, 1));
+		/* 10. lhd in vfork() waiting for its child: still on old_mm, alive */
+		one[0] = (struct shub_thread_view){ &old_mm, false };
+		T(shub_sess_alive(&old_mm, one, 1));
+		/* 11. an unrelated mm user (other group, other mm) never counts */
+		one[0] = (struct shub_thread_view){ &other_mm, false };
+		T(!shub_sess_alive(&old_mm, one, 1));
+		/* 12. exec'd lhd (case 5) is retired by the next legitimate lhd */
+		one[0] = (struct shub_thread_view){ &new_mm, false };
+		T(shub_sess_decide(cur, &b, &new_mm, !shub_sess_alive(cur->mm, one, 1)) == SHUB_SESS_RETIRE_NEW);
+		/* 13. ... and also by init's replacement in the SAME thread group (exec'd lhd re-exec of lhd) */
+		T(shub_sess_decide(cur, &a, &new_mm, !shub_sess_alive(cur->mm, one, 1)) == SHUB_SESS_RETIRE_NEW);
+		/* 14. while lhd lives, a second lhd is refused */
+		one[0] = (struct shub_thread_view){ &old_mm, false };
+		T(shub_sess_decide(cur, &b, &new_mm, !shub_sess_alive(cur->mm, one, 1)) == SHUB_SESS_BUSY_OTHER);
+#undef R4_DEAD
+#undef T
+		printf("%s R5 session liveness: %d steps, %d failed\n", bad ? "FAIL" : "PASS", step, bad);
+		fails += bad != 0;
+	}
 	printf("%s: %d failure(s)\n", fails ? "FAIL" : "PASS", fails);
 	return fails != 0;
 }
