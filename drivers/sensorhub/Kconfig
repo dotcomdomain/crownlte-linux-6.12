@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0
+menu "crownlte BCM47752 sensor hub"
+
+config SENSORS_SSP_BBD_S1
+	bool "BCM47752 sensor hub stage S1 self-test (no lhd, no RAM patch)"
+	depends on SPI_MASTER && OF && GPIOLIB && MFD_SYSCON
+	depends on EXYNOS_ACPM && CROWNLTE_GPS_BCM47531
+	help
+	  Galaxy Note9 (crownlte): binds the BCM47752 hub node on spi20 and,
+	  once, powers the hub (S2MPS18 LDO37 through the ACPM exact-rail
+	  policy, then nSTANDBY), reads the 16 HSI registers the 4.9 driver
+	  reads before the RAM patch download, runs the MCU_REQ/MCU_RESP
+	  handshake and powers it off again. No /dev/ttyBCM, no /dev/bbd_*,
+	  no patch, no lhd. A build-time guard refuses any firmware update
+	  symbol in drivers/sensorhub. See Documentation/crownlte/sensors-s1.md.
+
+endmenu
