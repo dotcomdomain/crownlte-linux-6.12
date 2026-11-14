@@ -245,6 +245,17 @@ static long ssp_sensorhub_ioctl(struct file *file, unsigned int cmd,
 			mutex_unlock(&hub_data->big_events_lock);
 			return 0;
 		}
+		/* crownlte S2 (Sol R8 S2): never data of an ended hub session */
+		if (hub_data->big_events_gen != READ_ONCE(hub_data->ssp_data->shub_gen)) {
+			sensorhub_info("big library data of an ended hub session discarded");
+			kfree(hub_data->big_events.library_data);
+			hub_data->big_events.library_data = NULL;
+			hub_data->big_events.library_length = 0;
+			hub_data->is_big_event = false;
+			complete(&hub_data->big_read_done);
+			mutex_unlock(&hub_data->big_events_lock);
+			return 0;
+		}
 
 		while (retries--) {
 			ret = copy_to_user(argp,
@@ -470,36 +481,55 @@ static int ssp_sensorhub_thread(void *arg)
 void ssp_read_big_library_task(struct work_struct *work)
 {
 	struct ssp_big *big = container_of(work, struct ssp_big, work);
-	struct ssp_sensorhub_data *hub_data = big->data->hub_data;
+	struct ssp_data *data = big->data;
+	struct ssp_sensorhub_data *hub_data = data->hub_data;
 	struct ssp_msg *msg;
-	int buf_len, residue, ret = 0, index = 0, pos = 0;
+	char *buf = NULL;
+	const char *why = NULL;
+	int buf_len, residue, ret, index = 0, pos = 0;
 
+	/*
+	 * crownlte S2 (Sol R8 S2): read into a private buffer and publish it
+	 * only when it is complete and its hub session is still the current
+	 * one; anything else is discarded (4.9 published a zeroed or partial
+	 * buffer as a full result after a failed read).
+	 */
 	mutex_lock(&hub_data->big_events_lock);
 
-	kfree(hub_data->big_events.library_data);
+	if (!big->length || big->length > INT_MAX) {
+		why = "invalid length";
+		goto out;
+	}
+	buf = kzalloc(big->length, GFP_KERNEL | __GFP_NOWARN);
+	if (!buf) {
+		why = "no memory";
+		goto out;
+	}
 
 	residue = big->length;
-	hub_data->big_events.library_length = big->length;
-	hub_data->big_events.library_data = kzalloc(big->length, GFP_ATOMIC);
-
 	while (residue > 0) {
 		buf_len = residue > DATA_PACKET_SIZE
 			? DATA_PACKET_SIZE : residue;
 
-		msg = kzalloc(sizeof(*msg), GFP_ATOMIC);
+		msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+		if (!msg) {
+			why = "no memory";
+			goto out;
+		}
 		msg->cmd = MSG2SSP_AP_GET_BIG_DATA;
 		msg->length = buf_len;
 		msg->options = AP2HUB_READ | (index++ << SSP_INDEX);
 		msg->data = big->addr;
-		msg->buffer = hub_data->big_events.library_data + pos;
+		msg->buffer = buf + pos;
 		msg->free_buffer = 0;
 		msg->gen_tagged = 1;	/* crownlte S2 (Sol R7 audit) */
 		msg->gen = big->gen;
 
-		ret = ssp_spi_sync(big->data, msg, 1000);
+		ret = ssp_spi_sync(data, msg, 1000);
 		if (ret != SUCCESS) {
 			sensorhub_err("read big data err(%d)", ret);
-			break;
+			why = "read failed or refused";
+			goto out;
 		}
 
 		pos += buf_len;
@@ -508,8 +538,21 @@ void ssp_read_big_library_task(struct work_struct *work)
 		sensorhub_info("read big data (%5d / %5d)", pos, big->length);
 	}
 
+	if (big->gen != READ_ONCE(data->shub_gen)) {
+		why = "hub session ended";
+		goto out;
+	}
+	kfree(hub_data->big_events.library_data);
+	hub_data->big_events.library_data = buf;
+	hub_data->big_events.library_length = big->length;
+	hub_data->big_events_gen = big->gen;
+	buf = NULL;
 	hub_data->is_big_event = true;
 	wake_up(&hub_data->sensorhub_wq);
+out:
+	if (why)
+		sensorhub_err("big library data (%u bytes) discarded: %s", big->length, why);
+	kfree(buf);
 	kfree(big);
 	mutex_unlock(&hub_data->big_events_lock);
 }
@@ -521,11 +564,24 @@ void ssp_send_big_library_task(struct work_struct *work)
 	struct ssp_msg *msg;
 	int buf_len, residue = big->length, ret = 0, index = 0, pos = 0;
 
+	/*
+	 * crownlte S2 (Sol R8): only what was staged, never past it (S2 stages
+	 * nothing, so 4.9 would have sent from a NULL pointer)
+	 */
+	if (!hub_data->big_send_events.library_data ||
+	    hub_data->big_send_events.library_length < 0 ||
+	    big->length > (u32)hub_data->big_send_events.library_length) {
+		sensorhub_err("send big data: nothing staged for %u bytes", big->length);
+		residue = 0;
+	}
+
 	while (residue > 0) {
 		buf_len = residue > DATA_PACKET_SIZE
 			? DATA_PACKET_SIZE : residue;
 
 		msg = kzalloc(sizeof(*msg), GFP_KERNEL);
+		if (!msg)
+			break;
 		msg->cmd = MSG2SSP_AP_SET_BIG_DATA;
 		msg->length = buf_len;
 		msg->options = AP2HUB_WRITE | (index++ << SSP_INDEX);

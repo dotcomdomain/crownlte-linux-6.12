@@ -608,6 +608,12 @@ struct ssp_msg {
 	 */
 	u8 gen_tagged;
 	u32 gen;
+	/*
+	 * crownlte S2 (Sol R8): set by bbd_do_transfer(); a request ended
+	 * without its answer (ssp_msg_abort_locked()) makes the transfer fail
+	 * instead of returning an unfilled buffer as success
+	 */
+	bool *abort_hook;
 } __attribute__((__packed__));
 
 enum {
@@ -973,6 +979,8 @@ void ssp_enable(struct ssp_data *data, bool enable);
 int ssp_spi_async(struct ssp_data *data, struct ssp_msg *msg);
 int ssp_spi_sync(struct ssp_data *data, struct ssp_msg *msg, int timeout);
 extern void clean_msg(struct ssp_msg *msg);
+/* crownlte S2 (Sol R8): end a request without an answer; pending_mutex held */
+void ssp_msg_abort_locked(struct ssp_msg *msg);
 extern void bcm4773_debug_info(void);
 void clean_pending_list(struct ssp_data *data);
 void toggle_mcu_reset(struct ssp_data *data);

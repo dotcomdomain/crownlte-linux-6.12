@@ -505,6 +505,18 @@ void bbd_session_retired(void)
 	pr_info("[SSPBBD] bbd: state reset for the next session (nodes free, rings empty, LHD killer idle)\n");
 }
 
+/*
+ * crownlte S2 (Sol R8 S3): the hub restarts within a session (powered on, or
+ * a patch download starts): RX decoder link state and the SSP answer
+ * assembler start again. No lock held by the caller.
+ */
+void bbd_hub_restarted(const char *why)
+{
+	bcm_spi_hub_restarted(why);
+	if (bbd.ssp_priv)
+		ssp_bbd_link_restarted(bbd.ssp_priv);
+}
+
 static void bbd_dlw_patch_opened(void)
 {
 	spin_lock(&bbd_dlw_lock);
@@ -820,6 +832,8 @@ static ssize_t bbd_control(const char *buf, ssize_t len)
 #ifdef CONFIG_LHD_KILLER
 	} else if (strstr(buf, BBD_CTRL_PASSTHRU_ON)) {
 		pr_info("[SSPBBD] PatchTimer Start\n");
+		/* Sol R8 S3: a new patch: the hub's transport starts again */
+		bbd_hub_restarted("patch download starts");
 		bbd_enable_lk();
 		bbd_dlw_open();
 	} else if (strstr(buf, BBD_CTRL_PASSTHRU_OFF)) {

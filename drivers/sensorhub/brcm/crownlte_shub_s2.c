@@ -187,6 +187,9 @@ int crownlte_shub_s2_mcu_power_set(bool on)
 	msleep(20);
 	pr_info("[SSP] set_mcu_power: enable vdd_mcu_1p8(%d), is enabled %d (LDO37 via ACPM exact-rail: L37CTRL=%#04x, GPS_PWR_EN=%d, ret %d)\n",
 		on, s2_power_state, l37, pwr, ret);
+	/* Sol R8 S3: a powered-on hub starts its transport from scratch */
+	if (!ret && on)
+		bbd_hub_restarted("LDO37 on");
 	return ret;
 }
 

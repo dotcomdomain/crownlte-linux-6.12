@@ -162,6 +162,24 @@ exit:
 	return SUCCESS;
 }
 
+/*
+ * crownlte S2 (Sol R8): a request that will get no answer (hub reset,
+ * session change, malformed answer): its waiter is woken and its transfer
+ * fails (abort_hook), the request is freed. pending_mutex held; the request
+ * must already be off pending_list.
+ */
+void ssp_msg_abort_locked(struct ssp_msg *msg)
+{
+	if (msg->abort_hook != NULL)
+		*(msg->abort_hook) = true;
+	if (msg->done != NULL && !completion_done(msg->done))
+		complete(msg->done);
+	if (msg->dead_hook != NULL)
+		*(msg->dead_hook) = true;
+
+	clean_msg(msg);
+}
+
 void clean_pending_list(struct ssp_data *data)
 {
 	struct ssp_msg *msg, *n;
@@ -169,12 +187,7 @@ void clean_pending_list(struct ssp_data *data)
 	mutex_lock(&data->pending_mutex);
 	list_for_each_entry_safe(msg, n, &data->pending_list, list)	{
 		list_del(&msg->list);
-		if (msg->done != NULL && !completion_done(msg->done))
-			complete(msg->done);
-		if (msg->dead_hook != NULL)
-			*(msg->dead_hook) = true;
-
-		clean_msg(msg);
+		ssp_msg_abort_locked(msg);
 	}
 	mutex_unlock(&data->pending_mutex);
 }

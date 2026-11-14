@@ -70,6 +70,7 @@ struct ssp_sensorhub_data {
 	struct sensorhub_event big_send_events;
 	struct kfifo fifo;
 	bool is_big_event;
+	unsigned int big_events_gen;	/* crownlte S2: hub session of big_events */
 	int event_number;
 	int pcm_cnt;
 	wait_queue_head_t sensorhub_wq;

@@ -208,6 +208,11 @@ static unsigned char m_ucReliableSeqId;
 static unsigned char m_ucReliableCrc;
 static unsigned short m_usReliableLen;
 static bool m_bOngoingSync;
+/*
+ * crownlte S2 (Sol R8 S3): false after a hub (re)start or at boot: the first
+ * reliable packet then sets the base, whatever its sequence number
+ */
+static bool m_bReliableSynced;
 //static unsigned char m_aucTxBuffer[(MAX_OUTGOING_PACKET_SIZE+MAX_HEADER_SIZE+2)*2];
 //static unsigned char m_ucTxSeqId;
 //static Crc8Bits m_otTxCrc; // tx CRC
@@ -518,7 +523,14 @@ static bool TransportLayer_PacketReceived(void *priv)
 					 * Reliable seqId is not enough, so we also use CRC and
 					 * Length to confirm this was the same message received!
 					 */
-					if (ucReliableSeqId == m_ucReliableSeqId
+					if (!m_bReliableSynced) {
+						/* crownlte S2 (Sol R8 S3): first reliable packet of this hub run */
+						m_bReliableSynced = true;
+						m_usReliableLen   = usLen;
+						m_ucReliableSeqId = ucReliableSeqId;
+						m_ucReliableCrc   = ucCrc;
+						m_otCurrentStats.ulReliablePacketReceived++;
+					} else if (ucReliableSeqId == m_ucReliableSeqId
 							&& ucCrc == m_ucReliableCrc
 							&& usLen == m_usReliableLen) {
 						/* already received that packet, remote TransportLayer
@@ -673,17 +685,29 @@ void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
 }
 
 /*
- * crownlte S2 (Sol R7 audit): a frame the previous hub session left half
- * decoded, or its TL sequence/ack state, must not shape how the next
- * session's first frames are read. Back to the boot state (all statics
- * zero), the state the first session after boot starts from.
+ * crownlte S2 (Sol R8 S3): two resets.
+ * Framing (every ttyBCM open): a frame half decoded when the transport was
+ * closed is dropped. The link state is kept, because the hub may keep
+ * running across a ttyBCM close/reopen (another hub node holds the session)
+ * and its reliable sequence continues.
  */
-void bbd_parse_asic_reset(void)
+void bbd_parse_asic_reset_framing(void)
 {
 	m_uiParserState = WAIT_FOR_ESC_SOP;
 	m_uiRxLen = 0;
 	m_uiEscLen = 0;
 	m_ulByteCntSinceLastValidPacket = 0;
+}
+
+/*
+ * Link (hub powered on, patch download starts, session retired or ended):
+ * the hub's transport starts again, so sequence/ack state and the reliable
+ * channel go back to their boot values, and the next reliable packet sets
+ * the base (4.9 kept the old values and could misroute the new hub's first
+ * reliable packets to lhd until the numbers met again).
+ */
+void bbd_parse_asic_reset_link(void)
+{
 	memset(&m_otCurrentStats, 0, sizeof(m_otCurrentStats));
 	m_ucDelayAckCount = 0;
 	m_ucLastRxSeqId = 0;
@@ -691,6 +715,7 @@ void bbd_parse_asic_reset(void)
 	m_ucReliableSeqId = 0;
 	m_ucReliableCrc = 0;
 	m_usReliableLen = 0;
+	m_bReliableSynced = false;
 	m_bOngoingSync = false;
 }
 

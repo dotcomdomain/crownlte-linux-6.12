@@ -62,6 +62,41 @@ struct ssp_packet_state {
 	struct ssp_msg *msg;
 };
 struct ssp_packet_state ssp_pkt;
+/*
+ * crownlte S2 (Sol R8): serialises the assembler (RX worker) with its resets
+ * (MCU ready, hub restart, session change). Lock order: xfer_lock ->
+ * ssp_pkt_lock -> pending_mutex.
+ */
+static DEFINE_MUTEX(ssp_pkt_lock);
+
+/*
+ * ssp_pkt_lock held. Back to "waiting for a header"; a request whose answer
+ * was half received (already off pending_list, so no cleanup pass sees it)
+ * is aborted: its waiter is woken with a failure and it is freed.
+ */
+static void ssp_pkt_drop_locked(struct ssp_data *data, const char *why)
+{
+	if (ssp_pkt.msg) {
+		mutex_lock(&data->pending_mutex);
+		ssp_msg_abort_locked(ssp_pkt.msg);
+		mutex_unlock(&data->pending_mutex);
+		pr_info("[SSPBBD] partially received hub answer dropped (%s)\n", why);
+	}
+	ssp_pkt.msg = NULL;
+	ssp_pkt.rxlen = 0;
+	ssp_pkt.required = 4;
+	ssp_pkt.state = WAITFOR_PKT_HEADER;
+	ssp_pkt.type = 0;
+	ssp_pkt.opts = 0;
+}
+
+/* crownlte S2 (Sol R8 S3): the hub was powered on or starts a new patch */
+void ssp_bbd_link_restarted(void *ssp_data)
+{
+	mutex_lock(&ssp_pkt_lock);
+	ssp_pkt_drop_locked(ssp_data, "hub restarted");
+	mutex_unlock(&ssp_pkt_lock);
+}
 
 /*
  * transfer ssp data to mcu thru bbd driver.
@@ -77,7 +112,7 @@ struct ssp_packet_state ssp_pkt;
 int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 		struct completion *done, int timeout) {
 	int status = 0;
-	bool msg_dead = false, ssp_down = false;
+	bool msg_dead = false, ssp_down = false, msg_aborted = false;
 	bool use_no_irq = false;
 	unsigned int gen;
 	int ssp_packet_size = 0;
@@ -117,6 +152,7 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 	}
 
 	msg->dead_hook = &msg_dead;
+	msg->abort_hook = &msg_aborted;	/* crownlte S2 (Sol R8) */
 	msg->dead = false;
 	msg->done = done;
 	use_no_irq = (msg->length == 0);
@@ -167,30 +203,45 @@ int bbd_do_transfer(struct ssp_data *data, struct ssp_msg *msg,
 			bcm4773_debug_info();
 
 			status = -2;
-                        
-			mutex_lock(&data->pending_mutex);
-			if (!use_no_irq && !msg_dead) {
-				if ((msg->list.next != NULL) &&
-					(msg->list.next != LIST_POISON1))
-					list_del(&msg->list);
-			}
-			mutex_unlock(&data->pending_mutex);
+			/* crownlte S2 (Sol R8): see the ownership rules below */
 		} else {
 			dprint("completion is cleared !\n");
 		}
 	}
 
+	/*
+	 * crownlte S2 (Sol R8): who owns the request after this waiter.
+	 * - answered or aborted (msg_dead): already freed;
+	 * - timed out while still on pending_list (no answer started): this
+	 *   waiter takes it off and frees it (4.9 dropped it and leaked it);
+	 * - timed out while the packet assembler holds it (answer in flight):
+	 *   the assembler frees it when the answer completes or is dropped; the
+	 *   caller's buffer is detached first, so nothing is written into it
+	 *   after this returns.
+	 */
 	mutex_lock(&data->pending_mutex);
 	if (msg != NULL && !msg_dead) {
+		bool own = status == -2 && !use_no_irq &&
+			   msg->list.next != NULL && msg->list.next != LIST_POISON1;
+
+		if (own)
+			list_del(&msg->list);
 		msg->done = NULL;
 		msg->dead_hook = NULL;
+		msg->abort_hook = NULL;
 
 		if (status != 1)
 			msg->dead = true;
+		if (status != 1 && !own && !msg->free_buffer)
+			msg->buffer = NULL;	/* the caller's; the answer is discarded */
 		if (status == -2)
 			data->uTimeOutCnt++;
+		if (own)
+			clean_msg(msg);
 	}
 	mutex_unlock(&data->pending_mutex);
+	if (msg_aborted && status == 1)
+		status = -1;	/* ended without its answer: not a success, not a timeout */
 
 	if (use_no_irq)
 		clean_msg(msg);
@@ -285,8 +336,10 @@ int callback_bbd_on_mcu_ready(void *ssh_data, bool ready)
 		data->bFirstRef == true ? data->bFirstRef = false : data->uResetCnt++;
 		if (data->IsGpsWorking)
 			data->resetCntGPSisOn++;
-		memset(&ssp_pkt, 0, sizeof(ssp_pkt));
-		ssp_pkt.required = 4;
+		/* crownlte S2 (Sol R8 S1): a half-received answer is reclaimed, not lost */
+		mutex_lock(&ssp_pkt_lock);
+		ssp_pkt_drop_locked(data, "hub ready");
+		mutex_unlock(&ssp_pkt_lock);
 		wake_lock_timeout(&data->ssp_wake_lock, HZ);
 		/* crownlte S2 (Sol R5 #3): the work serves this session generation */
 		WRITE_ONCE(data->mcu_ready_gen, READ_ONCE(data->shub_gen));
@@ -537,6 +590,13 @@ void ssp_bbd_session_retired(void *ssp_data)
 
 	/* wake a transfer waiting for an answer of the old hub (it holds comm_mutex) */
 	clean_pending_list(data);
+	/*
+	 * Sol R8 S1: also the request whose answer was half received (the RX
+	 * worker that assembles answers is drained already)
+	 */
+	mutex_lock(&ssp_pkt_lock);
+	ssp_pkt_drop_locked(data, "hub session change");
+	mutex_unlock(&ssp_pkt_lock);
 	mutex_lock(&data->comm_mutex);
 	data->shub_gen++;
 	ssp_enable(data, false);
@@ -558,10 +618,6 @@ void ssp_bbd_session_retired(void *ssp_data)
 	 */
 	data->pktErrCnt = 0;
 	ssp_bbd_fresh_wait_stamps(data);
-	ssp_pkt.rxlen = 0;			/* reset_ssp_pkt() */
-	ssp_pkt.required = 4;
-	ssp_pkt.state = WAITFOR_PKT_HEADER;
-	ssp_pkt.msg = NULL;			/* its waiter was woken or timed out */
 	if (data->hub_data)			/* an unconsumed old INIT_DONE */
 		reinit_completion(&data->hub_data->mcu_init_done);
 	mutex_unlock(&data->comm_mutex);
@@ -754,45 +810,40 @@ do { \
 
 static inline struct ssp_msg *bbd_find_ssp_msg(struct ssp_data *data)
 {
-	struct ssp_msg *msg, *n;
-	bool found = false;
+	struct ssp_msg *msg, *n, *found = NULL;
+	bool empty;
 
+	/*
+	 * crownlte S2 (Sol R8): take the request and prepare its buffer under
+	 * pending_mutex (its waiter's timeout path runs under it too). A request
+	 * that cannot take an answer is aborted, never left detached.
+	 */
 	mutex_lock(&data->pending_mutex);
-	if (list_empty(&data->pending_list)) {
-		pr_err("[SSP] list empty error!\n");
-	    mutex_unlock(&data->pending_mutex);
-		goto errexit;
-	}
-
+	empty = list_empty(&data->pending_list);
 	list_for_each_entry_safe(msg, n, &data->pending_list, list) {
 		if (msg->options == ssp_pkt.opts) {
 			list_del(&msg->list);
-			found = true;
+			found = msg;
 			break;
 		}
 	}
+	if (found && found->length == 0) {
+		pr_err("[SSPBBD]: %s() : request without a length\n", __func__);
+		ssp_msg_abort_locked(found);
+		found = NULL;
+	} else if (found && found->dead && !found->free_buffer) {
+		/* its waiter is gone: read into a buffer of our own (NULL: discard) */
+		found->buffer = kzalloc(found->length, GFP_KERNEL);
+		found->free_buffer = found->buffer != NULL;
+	}
 	mutex_unlock(&data->pending_mutex);
+	if (found)
+		return found;
 
-	if (!found) {
+	if (empty)
+		pr_err("[SSP] list empty error!\n");
+	else
 		pr_err("[SSP] %s %d - Not match error\n", __func__, ssp_pkt.opts);
-		goto errexit;
-	}
-
-	/* For dead msg, make a temporary buffer to read. */
-	if (msg->dead && !msg->free_buffer) {
-		msg->buffer = kzalloc(msg->length, GFP_KERNEL);
-		msg->free_buffer = 1;
-	}
-	if (msg->buffer == NULL) {
-		pr_err("[SSPBBD]: %s() : msg->buffer is NULL\n", __func__);
-		goto errexit;
-	} else if (msg->length <= 0) {
-		pr_err("[SSPBBD]: %s() : msg->length is less than 0\n", __func__);
-		goto errexit;
-	}
-	return msg;
-
-errexit:
 	pr_err("[SSPBBD] %s opts:%d, state:%d, type:%d\n", __func__,
 			ssp_pkt.opts, ssp_pkt.state, ssp_pkt.type);
 	print_hex_dump(KERN_INFO, "[SSPBBD]: ",
@@ -835,7 +886,7 @@ static inline void bbd_send_timestamp(void)
 
 static int count = 1;
 
-int callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size)
+static int __callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size)
 {
 	struct ssp_data *data = (struct ssp_data *)ssh_data;
 	/*
@@ -866,8 +917,11 @@ int callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size)
 				remain : ssp_pkt.required;
 
 		//BUG_ON(ssp_pkt.rxlen + required >= MAX_SSP_DATA_SIZE);
-		if (ssp_pkt.rxlen + required >= MAX_SSP_DATA_SIZE)
+		if (ssp_pkt.rxlen + required >= MAX_SSP_DATA_SIZE) {
+			/* crownlte S2 (Sol R8): drop it, do not stay stuck or leak */
+			ssp_pkt_drop_locked(data, "oversize hub packet");
 			return -1;
+		}
 
 		memcpy(&ssp_pkt.buf[ssp_pkt.rxlen], buf + idx, required);
 		ssp_pkt.rxlen += required;
@@ -907,22 +961,27 @@ int callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size)
 					return -1;
 
 				reset_ssp_pkt();
-				if (bbd_send_packet(msg->buffer, msg->length) < 0) {
+				/*
+				 * crownlte S2 (Sol R8): send under pending_mutex, so the
+				 * waiter cannot time out and free the buffer meanwhile; a
+				 * send failure aborts the request (4.9 leaked it)
+				 */
+				mutex_lock(&data->pending_mutex);
+				/* its waiter left (dead): nothing valid to send */
+				if (msg->dead || !msg->buffer ||
+				    bbd_send_packet(msg->buffer, msg->length) < 0) {
 					pr_err("[SSP]: %s bbd_send_packet failed(AP2HUB_WRITE)\n", __func__);
-                    break;
-				}
-				DEBUG_SHOW_HEX_SEND(msg->buffer, msg->length);
-                mutex_lock(&data->pending_mutex);
-				if (ssp_pkt.opts & AP2HUB_RETURN) {
+					ssp_msg_abort_locked(msg);
+				} else if (ssp_pkt.opts & AP2HUB_RETURN) {
+					DEBUG_SHOW_HEX_SEND(msg->buffer, msg->length);
 					msg->options = AP2HUB_READ | AP2HUB_RETURN;
 					msg->length = 1;
 					list_add_tail(&msg->list, &data->pending_list);
+				} else {
+					DEBUG_SHOW_HEX_SEND(msg->buffer, msg->length);
+					bbd_complete_ssp_msg(data, msg);
 				}
-                else
-                {
-				    bbd_complete_ssp_msg(data, msg);
-                }
-                mutex_unlock(&data->pending_mutex);
+				mutex_unlock(&data->pending_mutex);
 				break;
 			default:
 				pr_err("[SSP]No type error(%d)\n", ssp_pkt.type);
@@ -942,7 +1001,9 @@ int callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size)
 				if (ssp_pkt.msg != NULL) {
                     mutex_lock(&data->pending_mutex);
 
-					memcpy(ssp_pkt.msg->buffer, ssp_pkt.buf, ssp_pkt.rxlen);
+					/* crownlte S2 (Sol R8): NULL: its waiter left, discard */
+					if (ssp_pkt.msg->buffer)
+						memcpy(ssp_pkt.msg->buffer, ssp_pkt.buf, ssp_pkt.rxlen);
 					bbd_complete_ssp_msg(data, ssp_pkt.msg);
 
                     mutex_unlock(&data->pending_mutex);
@@ -963,4 +1024,14 @@ int callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size)
 		}
 	}
 	return 0;
+}
+
+int callback_bbd_on_packet(void *ssh_data, const char *buf, size_t size)
+{
+	int ret;
+
+	mutex_lock(&ssp_pkt_lock);
+	ret = __callback_bbd_on_packet(ssh_data, buf, size);
+	mutex_unlock(&ssp_pkt_lock);
+	return ret;
 }

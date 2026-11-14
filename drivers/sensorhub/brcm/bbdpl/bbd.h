@@ -164,11 +164,17 @@ void bcm_on_packet_received(void *_priv, unsigned char *data, unsigned int size)
 void bbd_parse_asic_data(unsigned char *pucData, unsigned short usLen,
 		void (*to_gpsd)(unsigned char *packet, unsigned short len, void *priv), void *priv);
 /*
- * crownlte S2 (Sol R7 audit): RX decoder (framing, escape buffer, TL
- * sequence/ack state) back to its boot state; the RX worker must be drained
- * or not yet running (ttyBCM open and retirement call it)
+ * crownlte S2 (Sol R7 audit, R8 S3): RX decoder resets, with the RX worker
+ * drained or under xfer_lock: framing only at every ttyBCM open; framing and
+ * link (sequence/ack, reliable channel) when the hub restarts or the
+ * session changes
  */
-void bbd_parse_asic_reset(void);
+void bbd_parse_asic_reset_framing(void);
+void bbd_parse_asic_reset_link(void);
+/* the hub was powered on or a patch download starts (takes xfer_lock) */
+void bcm_spi_hub_restarted(const char *why);
+void bbd_hub_restarted(const char *why);
+void ssp_bbd_link_restarted(void *ssp_data);
 
 /*
  * crownlte S2 (Sol R1 #3b): TX policy for /dev/ttyBCM (bbd_rpc_lh.c) and

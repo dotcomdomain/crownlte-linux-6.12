@@ -13,6 +13,7 @@
  *
  */
 #include "ssp.h"
+#include "ssp_big_desc.h"
 #include <linux/math64.h>
 #include <linux/sched.h>
 
@@ -651,33 +652,43 @@ static void ssp_batch_data_read_task(struct work_struct *work)
 	mutex_unlock(&data->batch_events_lock);
 }
 #endif
-static int handle_big_data(struct ssp_data *data, char *pchRcvDataFrame, int *pDataIdx)
+static int handle_big_data(struct ssp_data *data, char *pchRcvDataFrame,
+			   int iLength, int *pDataIdx)
 {
-	u8 bigType = 0;
-	struct ssp_big *big = kzalloc(sizeof(*big), GFP_KERNEL);
+	struct ssp_big_desc desc;
+	struct ssp_big *big;
 
-	if (!big)
+	/*
+	 * crownlte S2 (Sol R8 S4): consume the whole descriptor first, so no
+	 * outcome below leaves the cursor inside it; a truncated descriptor
+	 * ends the frame (ERROR).
+	 */
+	if (ssp_big_desc_take(pchRcvDataFrame, iLength, pDataIdx, &desc)) {
+		pr_err("[SSP]: big data descriptor truncated\n");
+		return ERROR;
+	}
+	/* no task for this type (e.g. HIFI batch not built): 4.9 queued NULL */
+	if (desc.type >= BIG_TYPE_MAX || !data->ssp_big_task[desc.type]) {
+		pr_err("[SSP]: big data type %u not handled\n", desc.type);
 		return FAIL;
+	}
+	big = kzalloc(sizeof(*big), GFP_KERNEL);
+	if (!big) {
+		pr_err("[SSP]: big data type %u dropped: no memory\n", desc.type);
+		return FAIL;
+	}
 	big->data = data;
+	big->length = desc.length;
+	big->addr = desc.addr;
 	/*
 	 * crownlte S2 (Sol R7 audit): parsed by the session's RX worker, which
 	 * is drained before any generation bump, so this is the asking session
 	 */
 	big->gen = READ_ONCE(data->shub_gen);
-	bigType = pchRcvDataFrame[(*pDataIdx)++];
-	memcpy(&big->length, pchRcvDataFrame + *pDataIdx, 4);
-	*pDataIdx += 4;
-	memcpy(&big->addr, pchRcvDataFrame + *pDataIdx, 4);
-	*pDataIdx += 4;
 
-	if (bigType >= BIG_TYPE_MAX) {
-		kfree(big);
-		return FAIL;
-	}
-
-	INIT_WORK(&big->work, data->ssp_big_task[bigType]);
+	INIT_WORK(&big->work, data->ssp_big_task[desc.type]);
 #ifdef CONFIG_SENSORS_SSP_HIFI_BATCHING // HIFI batch
-	if (bigType != BIG_TYPE_READ_HIFI_BATCH)
+	if (desc.type != BIG_TYPE_READ_HIFI_BATCH)
 		queue_work(data->debug_wq, &big->work);
 	else
 		queue_work(data->batch_wq, &big->work);
@@ -785,7 +796,9 @@ int parse_dataframe(struct ssp_data *data, char *pchRcvDataFrame, int iLength)
 			break;
 		*/
 		case MSG2AP_INST_BIG_DATA:
-			handle_big_data(data, pchRcvDataFrame, &iDataIdx);
+			/* crownlte S2 (Sol R8 S4): a truncated descriptor ends the frame */
+			if (handle_big_data(data, pchRcvDataFrame, iLength, &iDataIdx) == ERROR)
+				goto error_return;
 			break;
 		case MSG2AP_INST_META_DATA:
 			sensorsdata.meta_data.what = pchRcvDataFrame[iDataIdx++];

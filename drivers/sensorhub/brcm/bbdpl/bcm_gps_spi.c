@@ -272,7 +272,8 @@ static int bcm_spi_open(struct inode *inode, struct file *filp)
 	priv->write_buf.head = priv->write_buf.tail = 0;
 	bbd_tl_filter_reset(priv->txf);
 	atomic_set(&priv->rx_stalled, 0);
-	bbd_parse_asic_reset();		/* Sol R7 audit */
+	/* Sol R8 S3: framing only; a running hub keeps its reliable sequence */
+	bbd_parse_asic_reset_framing();
 
 	priv->packet_received = 0;
 
@@ -377,8 +378,19 @@ void bcm_spi_session_retired(void)
 	struct bcm_spi_priv *priv = g_bcm_gps;
 	unsigned long int flags;
 
-	if (!priv || !test_bit(0, &priv->open_bit))
+	if (!priv)
 		return;
+	if (!test_bit(0, &priv->open_bit)) {
+		/*
+		 * Sol R8 S3: closed transport (final close): no RX worker runs;
+		 * the next session's hub link starts from scratch all the same
+		 */
+		mutex_lock(&priv->xfer_lock);
+		bbd_parse_asic_reset_framing();
+		bbd_parse_asic_reset_link();
+		mutex_unlock(&priv->xfer_lock);
+		return;
+	}
 	spin_lock_irqsave(&priv->irq_lock, flags);
 	priv->busy = false;
 	if (atomic_xchg(&priv->irq_enabled, 0))
@@ -398,7 +410,8 @@ void bcm_spi_session_retired(void)
 	priv->write_buf.head = priv->write_buf.tail = 0;
 	bbd_tl_filter_reset(priv->txf);
 	atomic_set(&priv->rx_stalled, 0);
-	bbd_parse_asic_reset();		/* Sol R7 audit */
+	bbd_parse_asic_reset_framing();	/* Sol R7 audit */
+	bbd_parse_asic_reset_link();	/* Sol R8 S3: the next session's hub starts again */
 	gpiod_set_value(priv->mcu_req, 0);	/* bcm477x_bye() */
 	mutex_unlock(&priv->rlock);
 	mutex_unlock(&priv->wlock);
@@ -407,6 +420,24 @@ void bcm_spi_session_retired(void)
 	wake_up(&priv->poll_wait);
 	clear_bit(0, &priv->open_bit);
 	pr_info("[SSPBBD]: ttyBCM quiesced for the next session (HOST_REQ off, work drained, rings empty)\n");
+}
+
+/*
+ * crownlte S2 (Sol R8 S3): the hub was powered on or a patch download
+ * starts, so its transport restarts: framing and link state of the RX
+ * decoder back to boot values, serialised with the RX worker by xfer_lock.
+ */
+void bcm_spi_hub_restarted(const char *why)
+{
+	struct bcm_spi_priv *priv = g_bcm_gps;
+
+	if (!priv)
+		return;
+	mutex_lock(&priv->xfer_lock);
+	bbd_parse_asic_reset_framing();
+	bbd_parse_asic_reset_link();
+	mutex_unlock(&priv->xfer_lock);
+	pr_info("[SSPBBD]: hub restart (%s): RX link state reset, the next reliable packet sets the base\n", why);
 }
 
 static int bcm_spi_release(struct inode *inode, struct file *filp)
