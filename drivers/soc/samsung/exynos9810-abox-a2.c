@@ -1086,18 +1086,24 @@ static enum a2_stop_result a2_stop(struct abox_a2 *a, int n)
  */
 static void a2_end_left_running(struct abox_a2 *a)
 {
+	bool lost = READ_ONCE(a->pd_lost);
+	const char *why = lost ? "audio A2: pd-aud state not proven" :
+				 "audio A2: ABOX CPU not stopped";
 	int ret;
 
 	if (READ_ONCE(a->mmu_hold))
 		pr_emerg(A2 "SysMMU held blocked since the fault at IOVA %#x (%d): ABOX not touched since then\n",
 			 a->hold_iova, a->hold_err);
-	pr_emerg(A2 "ABOX CPU could not be stopped: DRAM request, AUD clocks, buffers and SysMMU translation kept, system suspend refused; ending this boot via the watchdog\n");
-	ret = s3c2410wdt_crownlte_stop_petting("audio A2: ABOX CPU not stopped");
+	if (lost)
+		pr_emerg(A2 "pd-aud power state not proven after the cycle: nothing inside pd-aud touched since, IRQs masked, system suspend refused; ending this boot via the watchdog\n");
+	else
+		pr_emerg(A2 "ABOX CPU could not be stopped: DRAM request, AUD clocks, buffers and SysMMU translation kept, system suspend refused; ending this boot via the watchdog\n");
+	ret = s3c2410wdt_crownlte_stop_petting(why);
 	if (ret >= 0)
 		return;
 	pr_emerg(A2 "CL0 watchdog final stop not possible (%d): diagnostic emergency restart (PMU SWRESET, no device shutdown)\n",
 		 ret);
-	ret = exynos9810_diagnostic_emergency_restart("audio A2: ABOX CPU not stopped");
+	ret = exynos9810_diagnostic_emergency_restart(why);
 	pr_emerg(A2 "diagnostic emergency restart refused (%d): orderly reboot, containment kept\n",
 		 ret);
 	orderly_reboot();
@@ -1287,13 +1293,13 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 		pr_err(A2 "boot %d: pd-aud off failed (%d, AUD_STATUS=%#x after %lld us)\n",
 		       n, ret, st, ktime_us_delta(ktime_get(), t));
 		*why = "pd-aud-off";
-		if (a2_pd_aud_on(&st)) {
-			/* still on: nothing was lost, translate again */
-			if (exynos_iommu_a2_pd_on_restore(a->dev))
-				*why = "sysmmu-restore";
-			return -EIO;
-		}
-		/* off or in between: try the 4.9 power-on below */
+		/*
+		 * CAL writes AUD_CONFIGURATION 0 before its STATUS wait, so
+		 * the power-off may still complete even if STATUS reads on
+		 * now. Nothing inside pd-aud is accessed until the full 4.9
+		 * power-on below (which cancels the request and restores DTZPC
+		 * and CMU_AUD) has completed (Sol R1 A2c H1).
+		 */
 	} else {
 		pr_info(A2 "boot %d: pd-aud off (AUD_STATUS=%#x after %lld us); ABOX, its GIC and SysMMU unpowered\n",
 			n, st, ktime_us_delta(ktime_get(), t));
@@ -1305,20 +1311,26 @@ static int a2_pd_aud_cycle(struct abox_a2 *a, int n, const char **why)
 		n, A2_PD_AUD_CAL_ID);
 	t = ktime_get();
 	ret2 = cal_pd_control(A2_PD_AUD_CAL_ID, 1);
-	if (!a2_pd_aud_on(&st)) {
-		pr_emerg(A2 "boot %d: pd-aud NOT on again (%d, AUD_STATUS=%#x, CAL %d): nothing inside pd-aud is touched again in this boot\n",
+	if (ret2 || !a2_pd_aud_on(&st)) {
+		/*
+		 * Power, DTZPC restore and CMU_AUD restore are only proven by
+		 * a power-on that completed without error. Otherwise the domain
+		 * counts as inaccessible: no further MMIO inside pd-aud (not
+		 * even the SysMMU), its IRQs stay masked, and the boot ends via
+		 * the reset fallback (Sol R1 A2c H2).
+		 */
+		pr_emerg(A2 "boot %d: pd-aud power-on not completed (%d, AUD_STATUS=%#x, CAL %d): DTZPC/CMU_AUD restore not proven, nothing inside pd-aud is touched again; the boot ends via the reset fallback\n",
 			 n, ret2, st, cal_pd_status(A2_PD_AUD_CAL_ID));
 		WRITE_ONCE(a->pd_lost, true);
 		*why = "pd-aud-lost";
 		return -EIO;
 	}
-	pr_info(A2 "boot %d: pd-aud on (%d, AUD_STATUS=%#x after %lld us)\n", n, ret2, st,
+	pr_info(A2 "boot %d: pd-aud on (AUD_STATUS=%#x after %lld us)\n", n, st,
 		ktime_us_delta(ktime_get(), t));
-	if (ret || ret2) {
+	if (ret) {
+		/* the power-off failed, but the full power-on completed: translate again */
 		if (exynos_iommu_a2_pd_on_restore(a->dev))
 			*why = "sysmmu-restore";
-		else if (!ret)
-			*why = "pd-aud-on";
 		return -EIO;
 	}
 	a2_pmu_snapshot(a, "after the pd-aud cycle");
@@ -1608,7 +1620,7 @@ out:
 	migrate_enable();
 	/* CPU-side copies, the DSP never sees them; NULL (never requested) is a no-op */
 	a2_release_firmware(a);
-	if (left_running)
+	if (left_running || READ_ONCE(a->pd_lost))
 		a2_end_left_running(a);
 }
 

@@ -234,8 +234,8 @@ the checks use only the masks named above.
 | Signature | Meaning | Next |
 |---|---|---|
 | `boot 2: no "ready to sing"` after a clean `pd-aud on` and SysMMU re-enable | the GIC was not the only stale state, or the reset did not reset it: compare the two `gic (...)` lines, firmware log tail, PC | report; A5 input |
-| `pd-aud off failed (-110, AUD_STATUS=...)`, `fails: pd-aud-off` | PMUCAL wait timed out (a Q-channel/LPI did not accept): 4.9 would force it, A2c does not | report; boot ends normally |
-| `pd-aud NOT on again ...`, `fails: pd-aud-lost` | power-on or DTZPC restore failed: pd-aud stays off for this boot, nothing in it is touched again, the DSP and its SysMMU have no power | report; do not read debugfs clk_summary or AUD pinctrl in that boot; normal restart |
+| `pd-aud off failed (-110, AUD_STATUS=...)`, `fails: pd-aud-off` | PMUCAL wait timed out (a Q-channel/LPI did not accept). 4.9 would not force it either: `exynos-pd.c` retries only -4 and its forced-off preparation is empty. A2c then runs the full 4.9 power-on (cancels the request, restores DTZPC and CMU_AUD) before touching anything inside pd-aud; the SysMMU is reprogrammed only if that power-on completed | report; boot ends normally if the power-on completed, else as `pd-aud-lost` |
+| `pd-aud power-on not completed ...`, `fails: pd-aud-lost` | the power-on returned an error or STATUS/CAL do not read on (DTZPC or CMU_AUD restore not proven): nothing inside pd-aud is touched again (not even the SysMMU), IRQs stay masked | the boot ends via the reset fallback (watchdog final stop, then diagnostic restart); report the last pstore line |
 | SError / `Asynchronous SError Interrupt` right after `pd-aud on` | DTZPC not restored for the non-secure side (SMC refused) or CMU_AUD not accessible | the boot resets (panic or watchdog); report the last pstore line |
 | `A2c: re-enable not confirmed by the readback`, `fails: sysmmu-restore` | SysMMU did not take the configuration: no DSP start, IRQ masked | report |
 | `A2c: not ready for a power cycle (held ..., INT_STATUS ...)` | a SysMMU fault was pending at the end of boot 1 | report (also visible as faults/sinks) |
