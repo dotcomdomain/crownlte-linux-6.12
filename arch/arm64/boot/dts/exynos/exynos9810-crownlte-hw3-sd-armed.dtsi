@@ -3,9 +3,17 @@
  * OWNER GATE G-SD OPEN - compile check only, never packed in hw3. Lets the
  * ACPM transport pass the microSD rail requests (acpm_mfd.h: LDO31 0x68
  * enable 0xc0/0x00 with vsel 0x28; LDO2 0x4A enable 0xc0/0x00 and vsel
- * 0x3c/0x00), each read-checked before and read back after.
+ * 0x3c/0x00), each read-checked before and read back after, and the 4.9
+ * UHS caps (SDR50/SDR104) on the card host.
  */
 
 &{/s2mps18-pmic} {
 	samsung,sd-rail-update;
+};
+
+/* UHS (1.8 V signalling through the vqmmc change) only with G-SD open */
+&hw3_sd {
+	/delete-property/ no-1-8-v;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
 };

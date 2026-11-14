@@ -16,7 +16,9 @@
  * ciu-div 3, sdr-timing <3 0 2 0> and ddr-timing <3 0 2 1> as
  * (div, fine-drive, drive, sample) = mainline <sample drive> <0 2> / <1 2>,
  * fifo-depth 64, card-detect gpa1-5 active low (delay 200 ms), 4-bit,
- * SDR50/SDR104, pins gpf1-0 CLK (drv 4), gpf1-1 CMD, gpf1-2..5 DATA (drv 3,
+ * SDR50/SDR104 (sdr50 <3 0 4 2>, sdr104 <3 0 3 0>; only with G-SD open,
+ * the closed tree has no-1-8-v), pins gpf1-0 CLK (drv 4), gpf1-1 CMD,
+ * gpf1-2..5 DATA (drv 3,
  * function 2, no pull), gpa1-5 EINT no pull.
  */
 
@@ -97,13 +99,22 @@
 		samsung,dw-mshc-ciu-div = <3>;
 		samsung,dw-mshc-sdr-timing = <0 2>;
 		samsung,dw-mshc-ddr-timing = <1 2>;
+		/* 4.9 sdr50 <3 0 4 2>, sdr104 <3 0 3 0> as <sample drive> */
+		samsung,dw-mshc-sdr50-timing = <2 4>;
+		samsung,dw-mshc-sdr104-timing = <0 3>;
 		fifo-depth = <64>;
 		card-detect-delay = <200>;
 		cd-gpios = <&{/soc@0/pinctrl@14050000/gpa1-gpio-bank} 5 GPIO_ACTIVE_LOW>;
 		bus-width = <4>;
 		cap-sd-highspeed;
-		sd-uhs-sdr50;
-		sd-uhs-sdr104;
+		/*
+		 * No UHS while G-SD is closed: 1.8 V signalling needs the
+		 * vqmmc (LDO2) voltage change, a PMIC write. Without no-1-8-v
+		 * a UHS card would switch to 1.8 V (CMD11) and the refused
+		 * vqmmc change would leave it unusable until power cycled.
+		 * The armed dtsi enables SDR50/SDR104 (4.9 caps).
+		 */
+		no-1-8-v;
 		disable-wp;
 		vmmc-supply = <&hw3_vmmc>;
 		vqmmc-supply = <&hw3_vqmmc>;
