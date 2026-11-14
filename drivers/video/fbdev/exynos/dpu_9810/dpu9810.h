@@ -301,8 +301,10 @@ struct dpu_dev {
 	bool pr_only_elvdd;			/* DT: only when keyed EE shows ELVDD */
 	bool pr_done;
 	bool pr_active;				/* sleep/display DCS, DSC/PPS allowed */
-	/* one panel command sequence at a time: bright, status, alpm, recovery */
+	/* one panel command sequence at a time: bright, status, alpm, recovery, mdnie */
 	struct mutex panel_lock;
+	/* mDNIe + lcd/mdnie sysfs (panel_mdnie.c), opt-in via DT; NULL = off */
+	struct dpu_mdnie *md;
 };
 
 /* decon_hw.c: register layer (ported from 4.9 decon_reg.c / dpp_reg.c) */
@@ -375,5 +377,21 @@ u32 dpu9810_panel_brightness(void);	/* also used by panel_ro.c */
 /* panel_recovery.c: one 4.9 screen off / on cycle (levels 1 and 2) */
 int dpu_panel_recovery_init(struct dpu_dev *d);
 void dpu_panel_recovery_work(struct work_struct *work);
+
+/* panel_mdnie.c: 4.9 mDNIe, class lcd "panel" and class mdnie */
+enum dpu_mdnie_event {
+	DPU_MDNIE_EV_REFRESH,		/* resend the current state */
+	DPU_MDNIE_EV_PANEL_RESET,	/* panel went through sleep in/out or reset */
+	DPU_MDNIE_EV_UNBLANK,		/* FB_BLANK_UNBLANK (4.9 fb notifier) */
+};
+#ifdef CONFIG_FB_EXYNOS9810_PANEL_MDNIE
+int dpu_panel_mdnie_init(struct dpu_dev *d);
+void dpu_panel_mdnie_stop(struct dpu_dev *d);
+void dpu_panel_mdnie_event(struct dpu_dev *d, enum dpu_mdnie_event ev);
+#else
+static inline int dpu_panel_mdnie_init(struct dpu_dev *d) { return -ENODEV; }
+static inline void dpu_panel_mdnie_stop(struct dpu_dev *d) { }
+static inline void dpu_panel_mdnie_event(struct dpu_dev *d, enum dpu_mdnie_event ev) { }
+#endif
 
 #endif /* __DPU9810_H__ */

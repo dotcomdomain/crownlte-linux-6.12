@@ -2240,6 +2240,9 @@ static int dpu_fb_blank(int mode, struct fb_info *info)
 
 	/* panel power is not ours yet: blanking is accepted and ignored */
 	dev_info(d->dev, "blank %d ignored (adopt mode, no panel driver)\n", mode);
+	/* the mDNIe part of 4.9's unblank (light notification off, resend) */
+	if (mode == FB_BLANK_UNBLANK)
+		dpu_panel_mdnie_event(d, DPU_MDNIE_EV_UNBLANK);
 	return 0;
 }
 
@@ -3986,6 +3989,10 @@ static int dpu_probe(struct platform_device *pdev)
 		} else if (ret != -ENODEV) {
 			dev_warn(dev, "panel-recovery disabled: %d\n", ret);
 		}
+		/* opt-in: 4.9 mDNIe + lcd/mdnie sysfs (panel_mdnie.c), needs the dsim window */
+		ret = dpu_panel_mdnie_init(d);
+		if (ret && ret != -ENODEV)
+			dev_warn(dev, "panel-mdnie disabled: %d\n", ret);
 	} else if (ret != -ENODEV) {
 		dev_warn(dev, "panel-bright disabled: %d\n", ret);
 	}
@@ -4026,6 +4033,7 @@ static void dpu_stop(struct dpu_dev *d)
 	cancel_delayed_work_sync(&d->pb_alpm_work);	/* exit + brightness even when stopping */
 	/* not started: cancelled; started: runs to its display on, then returns */
 	cancel_delayed_work_sync(&d->pr_work);
+	dpu_panel_mdnie_stop(d);	/* waits for a running apply */
 	cancel_delayed_work_sync(&d->st_work);
 	cancel_delayed_work_sync(&d->fb_snap_work);
 	if (d->mx_thread) {

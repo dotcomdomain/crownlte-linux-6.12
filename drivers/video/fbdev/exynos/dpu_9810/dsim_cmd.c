@@ -44,7 +44,12 @@
 #define DSIM_WR_TIMEOUT_US	50000	/* 4.9 MIPI_WR_TIMEOUT */
 #define DSIM_RD_TIMEOUT_US	100000	/* 4.9 MIPI_RD_TIMEOUT */
 #define DSIM_RX_FIFO_MAX_DEPTH	64	/* 4.9 dsim.h */
-#define DSIM_MAX_LONG		64
+/*
+ * The longest normal-path write of 4.9: the 188-byte mDNIe DE packet
+ * (panel_mdnie.c), which 4.9 dsim_long_data_wr() pushes into the same
+ * payload FIFO at every screen on.
+ */
+#define DSIM_MAX_LONG		188
 #define DSIM_PPS_LEN		128	/* DSC 1.1 picture parameter set */
 #define DSIM_MAX_READ		40	/* 4.9 panel.c MAX_READ_BYTES */
 

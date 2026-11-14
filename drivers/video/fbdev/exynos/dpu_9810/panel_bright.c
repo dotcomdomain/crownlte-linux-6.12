@@ -941,6 +941,8 @@ static void pb_alpm_cycle(struct dpu_dev *d)
 	pr_info(DPU_PB_PFX "alpm cycle RESULT %s: enter %d, exit %d, brightness %d, read-back %s\n",
 		!ret && !ret_exit && !ret_bl ? "PASS" : "FAIL", ret, ret_exit, ret_bl,
 		ret_bl ? "-" : d->pb_readback);
+	/* 4.9 runs mdnie_update() after fix_green()'s display on: resend (queued) */
+	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_REFRESH);
 }
 
 void dpu_panel_alpm_work(struct work_struct *work)

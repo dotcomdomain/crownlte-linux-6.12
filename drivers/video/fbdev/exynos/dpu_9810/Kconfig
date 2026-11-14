@@ -23,6 +23,21 @@ config FB_EXYNOS9810_DPU
 	  See Documentation/crownlte/display-port.md and
 	  Documentation/crownlte/panel-brightness.md.
 
+config FB_EXYNOS9810_PANEL_MDNIE
+	bool "S6E3HA8 mDNIe and Samsung lcd/mdnie sysfs for the Galaxy Note9"
+	depends on FB_EXYNOS9810_DPU
+	default y
+	select LCD_CLASS_DEVICE
+	help
+	  Port of the 4.9 S6E3HA8 "crown" mDNIe (colour modes, scenarios,
+	  accessibility, sunlight/HBM table, white point, night mode,
+	  colour lens, AFC) with the /sys/class/mdnie/mdnie and read-only
+	  /sys/class/lcd/panel nodes the vendor LiveDisplay HAL uses. Only
+	  volatile panel registers (DF/DE/DD/E2) are written, through the
+	  DECON command window. Enabled per device tree
+	  (samsung,mdnie-at-ms on the panel node).
+	  See Documentation/crownlte/hardware-2.md.
+
 config FB_EXYNOS9810_PANEL_RO
 	bool "Read-only \"panel\" backlight for the Galaxy Note9"
 	depends on OF && BACKLIGHT_CLASS_DEVICE=y

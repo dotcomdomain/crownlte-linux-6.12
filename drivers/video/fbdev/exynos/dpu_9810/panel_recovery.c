@@ -809,6 +809,12 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		r.ret_bl, r.reset_skip ? "SKIPPED" : r.reset > 0 ? "not run" : r.reset ? "FAILED" : "ok",
 		r.frames, r.frame_wait_ms, d->pb_readback, sa.ret ? 0 : sa.pm[0], eeb, eea, us,
 		d->dsim_ntx - ntx0, d->dsim_nerr - nerr0);
+	/*
+	 * 4.9 mdnie_enable() -> mdnie_update() after display on: the panel
+	 * went through sleep in/out (level 2: reset), so its mDNIe registers
+	 * are at their defaults. Queued: runs after panel_lock is released.
+	 */
+	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_PANEL_RESET);
 out:
 	pr_gpio_put(&g);
 	mutex_unlock(&d->panel_lock);
