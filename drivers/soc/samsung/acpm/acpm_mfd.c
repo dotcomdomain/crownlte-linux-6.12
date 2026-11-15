@@ -909,14 +909,13 @@ static int acpm_mfd_sd_rail_verify(u8 reg, u8 value, u8 mask, u8 before, u8 *aft
 static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask);
 
 /*
- * The NFC rail requests (gate G-NFC-PWR, acpm_mfd.h). Exact match: LDO38
- * L38CTRL 0x6f, mask 0xc0, value 0x80 (on, the 4.9 opmode) or 0x00 (off).
+ * The NFC rail request (gate G-NFC-PWR, acpm_mfd.h). Exact match: LDO38
+ * L38CTRL 0x6f, mask 0xc0, value 0x80 (on, the 4.9 opmode). No "off".
  */
 static bool acpm_mfd_nfc_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 {
 	return type == ACPM_MFD_TYPE_PMIC && reg == ACPM_MFD_NFC_L38_REG &&
-	       mask == ACPM_MFD_NFC_RAIL_MASK &&
-	       (value == ACPM_MFD_NFC_RAIL_ON || value == ACPM_MFD_NFC_RAIL_OFF);
+	       mask == ACPM_MFD_NFC_RAIL_MASK && value == ACPM_MFD_NFC_RAIL_ON;
 }
 
 static DEFINE_MUTEX(acpm_mfd_nfc_lock);
@@ -926,12 +925,12 @@ static struct crownlte_backoff acpm_mfd_nfc_on_rl =
 			      ACPM_MFD_NFC_ON_BACKOFF_MS, ACPM_MFD_NFC_ON_BACKOFF_MAX_MS);
 
 /*
- * Caller holds acpm_mfd_nfc_lock. vsel must be 1.8 V; "on" only from off,
- * "off" only from the 4.9 on mode (0b10): every other state is refused.
+ * Caller holds acpm_mfd_nfc_lock. vsel must be 1.8 V and the rail off
+ * (mode 0b00): every other state is refused.
  */
 static int acpm_mfd_nfc_rail_check(u8 value, u8 *cur, enum acpm_mfd_rail_check *kind)
 {
-	u8 mode, from;
+	u8 mode;
 	int ret;
 
 	*kind = ACPM_MFD_CHK_READ_FAILED;
@@ -942,14 +941,14 @@ static int acpm_mfd_nfc_rail_check(u8 value, u8 *cur, enum acpm_mfd_rail_check *
 		return ret;
 	}
 	mode = *cur & ACPM_MFD_NFC_RAIL_MASK;
-	from = value == ACPM_MFD_NFC_RAIL_ON ? ACPM_MFD_NFC_RAIL_OFF : ACPM_MFD_NFC_RAIL_ON;
-	if ((*cur & ACPM_MFD_NFC_VSEL_MASK) != ACPM_MFD_NFC_L38_VSEL || mode != from) {
+	if ((*cur & ACPM_MFD_NFC_VSEL_MASK) != ACPM_MFD_NFC_L38_VSEL ||
+	    mode != ACPM_MFD_NFC_RAIL_OFF) {
 		pr_err(ACPM_MFD_PREFIX "nfc rail val %#04x refused: unexpected state 0x6f=%#04x\n",
 		       value, *cur);
 		*kind = ACPM_MFD_CHK_DENIED;
 		return -EPERM;
 	}
-	if (value == ACPM_MFD_NFC_RAIL_ON) {
+	{
 		unsigned long long left;
 		bool engaged;
 

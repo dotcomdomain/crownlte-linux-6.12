@@ -282,10 +282,10 @@ struct acpm_mfd_write_policy {
  * regulator-initial-mode <2> = SEC_OPMODE_MIF, which s2m_set_mode() turned
  * into the enable value 0b10 << 6 (on while PWREN_MIF): L38CTRL 0x2c ->
  * 0xac. 4.9 never disabled it (the HRM sensor uses it as its I2C pull-up).
- * Exact requests, each read-checked and read back like the other rails:
- *   on  mask 0xc0 value 0x80, only from mode 0b00 with vsel 0x2c;
- *   off mask 0xc0 value 0x00, only from mode 0b10 with vsel 0x2c (the
- *       consumer uses it only to undo its own "on").
+ * One exact request, read-checked and read back like the other rails:
+ *   on  mask 0xc0 value 0x80, only from mode 0b00 with vsel 0x2c.
+ * There is no "off" request (hw5 r1 S6): the rail is shared (HRM I2C
+ * pull-up) and stays on once on, as in 4.9.
  * Allowed only with policy @nfc_rail (DT samsung,nfc-rail-update on the
  * S2MPS18 node = gate G-NFC-PWR, absent in hw5). "On" requests are rate
  * limited (burst, then backoff).
@@ -293,7 +293,7 @@ struct acpm_mfd_write_policy {
 #define ACPM_MFD_NFC_L38_REG		0x6f
 #define ACPM_MFD_NFC_RAIL_MASK		0xc0
 #define ACPM_MFD_NFC_RAIL_ON		0x80
-#define ACPM_MFD_NFC_RAIL_OFF		0x00
+#define ACPM_MFD_NFC_RAIL_OFF		0x00	/* the only mode "on" starts from */
 #define ACPM_MFD_NFC_VSEL_MASK		0x3f
 #define ACPM_MFD_NFC_L38_VSEL		0x2c	/* 1.8 V */
 #define ACPM_MFD_NFC_ON_BURST		4
