@@ -237,7 +237,8 @@ static void dp_schedule(struct dp *p)
 		p->retry_at = p->now + e9810_dp_retry_ms(p->retries);
 		p->retry_armed = 1;
 	}
-	if (p->calib_pending || p->dma_busy)
+	if (e9810_dp_hold_suspend(p->calib_pending, p->dma_busy,
+				  p->domain_level && p->state != ON && p->h.domain))
 		p->ws_until = p->retry_at + 200;
 }
 
@@ -338,7 +339,8 @@ static void run_display(int domain_level, unsigned int seed)
 			}
 			suspended_on = p.want_on;
 			s = p.state != OFF ? dp_off(&p) : 0;
-			if (e9810_dp_suspend_abort(s == -11, p.dma_busy && p.h.domain)) {
+			/* sleep-3 R3: any screen off that left the domain on aborts */
+			if (e9810_dp_suspend_abort(s == -11, p.domain_level && p.h.domain)) {
 				unsigned long at = p.retry_at;
 				int armed = p.retry_armed;
 
@@ -359,6 +361,8 @@ static void run_display(int domain_level, unsigned int seed)
 				break;
 			}
 			CHECK(p.state != ON, "system sleep with the screen lit");
+			/* sleep-3 R3: deep_capable == 2 promises the domain off before SYS_SLEEP */
+			CHECK(!(p.domain_level && p.h.domain), "system sleep with the DPU domain on");
 			/* resume: the SysMMU first (no register access with mpd_off), then DECON */
 			if (p.domain_level && p.h.domain && !p.h.mmu)
 				p.h.mmu = 1;
@@ -753,36 +757,84 @@ static void run_sleep3(void)
 }
 
 /*
- * ---- sleep-3 R1 (Sol R1-S2): a powered domain without a confirmed clock ----
+ * ---- sleep-3 R1-R3: readiness against the hardware, faults across retries ----
  *
- * Mirror of dpu_power.c dp_off() / dp_on() / dp_domain() / dp_domain_down_raw()
- * / dp_recover_clk() at the domain level, with the hardware faults that
- * lead there kept between calls: cal_pd_control(off) leaving the domain on,
- * the CMU_DPU user mux not reading back, a SysMMU restore failing. The
- * hardware (powered, user mux on, SysMMUs programmed) is tracked apart from
- * what the code has confirmed (ready). Checked at every access and after
- * every call: no BLK_DPU access (DECON/DSIM/DPP/SysMMU) without power and
- * the clock in hardware; the register gate (lockless readers) open only
- * then; the clock fence lifted only on a powered domain and never across a
- * readback (a fenced readback returns the recorded state); E9810_RDY_CLK
- * only with the clock in hardware and exactly one aclk reference. Mutants
- * 1 (the sleep-3 failed-domain-off path) and 2 (the sleep-3 dp_off() entry)
- * must be caught.
+ * Mirror of dpu_power.c dp_off() / dp_on() / dp_unwind() / dp_domain() /
+ * dp_domain_down_raw() / dp_recover_clk() / dp_phy_isolate() /
+ * dp_dsim_stop() at the domain level. The hardware (power, CMU_DPU user
+ * mux, SysMMUs, SYSREG DPHY reset select, PMU PHY isolation, DSIM link, HS
+ * clock, our aclk reference, the clock fence, the register gate) is tracked
+ * apart from what the code has confirmed (ready). Faults kept between
+ * calls: cal_pd_control(off) leaving the domain on, or failing yet powering
+ * it off; cal_pd_control(on) failing; the user mux, a SysMMU restore, the
+ * reset select or the isolation release not reading back; the link (PLL /
+ * LP-11) and the panel init failing late; the domain powered off behind
+ * the driver's back (found at the next screen off).
+ *
+ * Sol R3-S4: at every step and after every call, no readiness bit claims a
+ * state the hardware is not in (PD, CLK + one aclk reference, MMU, DPHY,
+ * ISO, LINK, HS); no BLK_DPU access without power and the clock; no DSIM
+ * access (link writes, DPHY_STATUS polls) without the reset select set and
+ * the isolation released; the register gate open only with power + clock;
+ * the fence lifted only on a powered domain and never across a readback.
+ * Mutants that must be caught: 1 the sleep-3 failed-domain-off path, 2 the
+ * sleep-3 dp_off() entry, 3 the R2 unwind (DSIM stop and isolation do not
+ * clear LINK/HS/ISO), 4 no settle after a failed but effective power-off,
+ * 5 the R2 dp_dsim_init() (DPHY/ISO confirmations of an earlier attempt kept
+ * when a retried screen on redoes the sequence; found by this model).
  */
+enum { R1_ON, R1_OFF, R1_FAILED };
+
 struct r1 {
-	int powered, clk_hw, mmu_hw;	/* hardware */
-	int fenced, gate_open, aclk_ref, screen_on;
+	/* hardware */
+	int powered, clk_hw, mmu_hw, rst_hw, iso_rel, link_hw, hs_hw;
+	int held, refs, fenced, gate_open;
+	/* driver */
+	int state;
 	unsigned int ready;
-	int pd_off_broken, pd_on_broken, clk_broken, mmu_broken;	/* faults */
+	/* faults */
+	int pd_off_broken, pd_off_lies, pd_on_broken, clk_broken, mmu_broken;
+	int rst_broken, iso_broken, link_broken, late_broken;
 	int mutant, bad;
-	unsigned int blk, recovers, raw_offs;
+	unsigned int blk, dsim, recovers, raw_offs;
 };
 
 static void r1_viol(struct r1 *s, const char *what)
 {
 	s->bad++;
 	if (!s->mutant)
-		CHECK(0, "R1-S2 model: %s", what);
+		CHECK(0, "R3-S4 model: %s (ready %#x)", what, s->ready);
+}
+
+static void r1_inv(struct r1 *s)
+{
+	if (s->gate_open && (!s->powered || !s->clk_hw))
+		r1_viol(s, "register gate open without power + clock");
+	if (!s->fenced && !s->powered)
+		r1_viol(s, "clock fence lifted on an unpowered domain");
+	if (s->refs != s->held || s->refs > 1)
+		r1_viol(s, "aclk references unbalanced");
+	if ((s->ready & E9810_RDY_PD) && !s->powered)
+		r1_viol(s, "PD claimed, domain off");
+	if ((s->ready & E9810_RDY_CLK) && (!s->held || !s->clk_hw || !s->powered))
+		r1_viol(s, "CLK claimed, clock not on / not held");
+	if ((s->ready & E9810_RDY_MMU) && !s->mmu_hw)
+		r1_viol(s, "MMU claimed, SysMMU not programmed");
+	if ((s->ready & E9810_RDY_DPHY) && (!s->rst_hw || !s->powered))
+		r1_viol(s, "DPHY claimed, reset select not set");
+	if ((s->ready & E9810_RDY_ISO) && !s->iso_rel)
+		r1_viol(s, "ISO claimed, PHY isolated");
+	if ((s->ready & E9810_RDY_LINK) && !s->link_hw)
+		r1_viol(s, "LINK claimed, link down");
+	if ((s->ready & E9810_RDY_HS) && !s->hs_hw)
+		r1_viol(s, "HS claimed, HS clock off");
+}
+
+/* dp_step(): the invariant at every step, then the readiness gate */
+static int r1_step(struct r1 *s, unsigned int st)
+{
+	r1_inv(s);
+	return e9810_dp_step_ok(st, s->ready) ? 0 : -1;
 }
 
 /* any BLK_DPU register access */
@@ -793,47 +845,47 @@ static void r1_blk(struct r1 *s, const char *what)
 		r1_viol(s, what);
 }
 
-static void r1_inv(struct r1 *s)
+/* any DSIM access: link writes, DPHY_STATUS polls, DSI commands */
+static void r1_dsim_access(struct r1 *s, const char *what)
 {
-	if (s->gate_open && (!s->powered || !s->clk_hw))
-		r1_viol(s, "register gate open without power + clock");
-	if (!s->fenced && !s->powered)
-		r1_viol(s, "clock fence lifted on an unpowered domain");
-	if ((s->ready & E9810_RDY_CLK) && (!s->clk_hw || !s->powered))
-		r1_viol(s, "clock confirmed but not on");
-	if (s->aclk_ref != !!(s->ready & E9810_RDY_CLK))
-		r1_viol(s, "aclk references unbalanced");
-	if ((s->ready & E9810_RDY_MMU) && !s->mmu_hw)
-		r1_viol(s, "SysMMU confirmed but not programmed");
-	if ((s->ready & E9810_RDY_PD) && !s->powered)
-		r1_viol(s, "domain confirmed but off");
+	s->dsim++;
+	r1_blk(s, what);
+	if (!s->rst_hw || !s->iso_rel)
+		r1_viol(s, "DSIM access with the DPHY in reset / the PHY isolated");
 }
 
-static int r1_step(struct r1 *s, unsigned int st)
+static void r1_hw_off(struct r1 *s)
 {
-	return e9810_dp_step_ok(st, s->ready) ? 0 : -1;
+	s->powered = s->clk_hw = s->mmu_hw = s->rst_hw = s->link_hw = s->hs_hw = 0;
+	/* the PMU isolation register is always-on: it keeps its value */
 }
 
-/* dp_clk_on(): aclk on, user-mux readback (CAL readback: fence lifted) */
+/* dp_clk_put() */
+static void r1_clk_put(struct r1 *s)
+{
+	if (s->held) {
+		s->held = 0;
+		s->refs--;
+		s->clk_hw = 0;		/* user mux -> OSC (recorded while fenced) */
+	}
+	s->ready &= ~E9810_RDY_CLK;
+}
+
+/* dp_clk_on(): our reference (reused if held), user-mux readback */
 static int r1_clk_on(struct r1 *s)
 {
 	if (s->fenced || !s->powered)
 		r1_viol(s, "aclk readback while fenced / unpowered");
-	s->aclk_ref++;
+	if (!s->held) {
+		s->held = 1;
+		s->refs++;
+	}
 	s->clk_hw = !s->clk_broken;
 	if (s->clk_broken) {
-		s->aclk_ref--;		/* clk_disable_unprepare(): user mux -> OSC */
-		s->clk_hw = 0;
+		r1_clk_put(s);
 		return -1;
 	}
 	return 0;
-}
-
-static void r1_clk_off(struct r1 *s)
-{
-	s->aclk_ref--;
-	s->clk_hw = 0;
-	s->ready &= ~E9810_RDY_CLK;
 }
 
 static int r1_recover(struct r1 *s)
@@ -854,27 +906,37 @@ static int r1_recover(struct r1 *s)
 	return 0;
 }
 
+/* dp_pd_off_settle() */
+static void r1_settle(struct r1 *s)
+{
+	if (s->mutant != 4 && !s->powered)
+		s->ready = 0;
+}
+
 static int r1_pd_off(struct r1 *s)
 {
 	if (r1_step(s, E9810_ST_PD_OFF))
 		return -1;
 	if (s->pd_off_broken)
-		return -1;
-	s->powered = 0;
-	s->clk_hw = 0;
-	s->mmu_hw = 0;
+		return -1;		/* still on */
+	r1_hw_off(s);
+	if (s->pd_off_lies)
+		return -1;		/* error, yet off */
 	s->ready = 0;
 	return 0;
 }
 
 static int r1_down_raw(struct r1 *s)
 {
+	int r;
+
 	s->raw_offs++;
-	if (s->ready & E9810_RDY_CLK)
-		r1_clk_off(s);
+	r1_clk_put(s);
 	s->gate_open = 0;
 	s->fenced = 1;
-	return r1_pd_off(s);
+	r = r1_pd_off(s);
+	r1_settle(s);
+	return r;
 }
 
 static void r1_mmu_restore(struct r1 *s)
@@ -894,23 +956,24 @@ static int r1_domain_off(struct r1 *s)
 	r1_blk(s, "SysMMU off");
 	s->mmu_hw = 0;
 	s->ready &= ~E9810_RDY_MMU;
-	r1_clk_off(s);
+	r1_clk_put(s);
 	s->gate_open = 0;
 	s->fenced = 1;
 	if (!r1_pd_off(s))
 		return 0;
-	if (!s->powered)
-		return -1;
-	if (s->mutant == 1) {		/* sleep-3: gate + SysMMU whatever the clock */
-		s->fenced = 0;
-		if (!r1_clk_on(s))
-			s->ready |= E9810_RDY_CLK;
-		s->gate_open = 1;
-		r1_mmu_restore(s);
-	} else if (!r1_recover(s)) {
-		if (!r1_step(s, E9810_ST_SYSMMU))
+	if (s->powered) {
+		if (s->mutant == 1) {		/* sleep-3: gate + SysMMU whatever the clock */
+			s->fenced = 0;
+			if (!r1_clk_on(s))
+				s->ready |= E9810_RDY_CLK;
+			s->gate_open = 1;
 			r1_mmu_restore(s);
+		} else if (!r1_recover(s)) {
+			if (!r1_step(s, E9810_ST_SYSMMU))
+				r1_mmu_restore(s);
+		}
 	}
+	r1_settle(s);
 	return -1;
 }
 
@@ -927,7 +990,8 @@ static int r1_domain_on(struct r1 *s)
 	}
 	s->ready |= E9810_RDY_CLK;
 	s->gate_open = 1;
-	r1_mmu_restore(s);
+	if (!r1_step(s, E9810_ST_SYSMMU))
+		r1_mmu_restore(s);
 	if (!(s->ready & E9810_RDY_MMU)) {
 		r1_domain_off(s);
 		return -1;
@@ -935,56 +999,183 @@ static int r1_domain_on(struct r1 *s)
 	return 0;
 }
 
+/* dp_phy_isolate() (@clear 0: the R2 unwind) */
+static void r1_isolate(struct r1 *s, int clear)
+{
+	r1_step(s, E9810_ST_OFF_ISO);
+	s->iso_rel = 0;
+	if (clear)
+		s->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+}
+
+/* dp_dsim_stop() (@clear 0: the R2 code) */
+static void r1_dsim_stop(struct r1 *s, int clear)
+{
+	if (clear)
+		s->ready &= ~(E9810_RDY_LINK | E9810_RDY_HS);
+	r1_dsim_access(s, "DSIM stop");
+	s->link_hw = s->hs_hw = 0;
+}
+
+/* dp_unwind() */
+static void r1_unwind(struct r1 *s, unsigned int done)
+{
+	unsigned int u = e9810_dp_unwind(done, 1, s->powered);
+	int clear = s->mutant != 3;
+
+	if (!e9810_dp_step_ok(E9810_ST_OFF_DECON, s->ready))
+		u &= ~(E9810_UNDO_TRIG | E9810_UNDO_DECON | E9810_UNDO_DSIM);
+	if (!e9810_dp_step_ok(E9810_ST_OFF_PANEL, s->ready))
+		u &= ~E9810_UNDO_PANEL;
+	if (!e9810_dp_step_ok(E9810_ST_OFF_DSIM, s->ready))
+		u &= ~E9810_UNDO_DSIM;
+	if (u & (E9810_UNDO_TRIG | E9810_UNDO_DECON))
+		r1_blk(s, "unwind DECON");
+	if (u & E9810_UNDO_PANEL)
+		r1_dsim_access(s, "unwind panel off");
+	if (u & E9810_UNDO_DSIM)
+		r1_dsim_stop(s, clear);
+	if (u & E9810_UNDO_PHY)
+		r1_isolate(s, clear);
+	if (u & E9810_UNDO_DOMAIN) {
+		if (s->ready & E9810_RDY_MMU)
+			r1_domain_off(s);
+		else
+			r1_down_raw(s);
+	}
+}
+
 static int r1_off(struct r1 *s)
 {
-	if (!s->powered) {
+	int r;
+
+	if (s->state == R1_OFF)
+		return 0;
+	if (!s->powered) {		/* found off: nothing ready, readers out */
+		s->gate_open = 0;
+		s->fenced = 1;		/* exynos9810_clk_pd_fence_lost() */
 		s->ready = 0;
-		s->screen_on = 0;
+		s->state = R1_OFF;
 		return 0;
 	}
-	s->ready = e9810_dp_off_ready(s->screen_on, 1, s->ready);
+	s->ready = e9810_dp_off_ready(s->state == R1_ON, 1, s->ready);
 	if (s->mutant != 2 && !(s->ready & E9810_RDY_CLK) && r1_recover(s)) {
-		s->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
-		s->screen_on = 0;
-		return r1_down_raw(s);
+		r1_isolate(s, 1);
+		r = r1_down_raw(s);
+		s->state = r ? R1_FAILED : R1_OFF;
+		return r;
 	}
 	r1_blk(s, "trigger mask");		/* dpu_hw_trigger(d, false) */
 	if (!r1_step(s, E9810_ST_OFF_DECON))
 		r1_blk(s, "DECON stop");
-	if (s->screen_on && !r1_step(s, E9810_ST_OFF_PANEL))
-		r1_blk(s, "panel off (DSIM)");
-	if (!r1_step(s, E9810_ST_OFF_DSIM))
-		r1_blk(s, "DSIM stop");
-	s->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
-	s->screen_on = 0;
-	return (s->ready & E9810_RDY_MMU) ? r1_domain_off(s) : r1_down_raw(s);
+	if (s->state == R1_ON && !r1_step(s, E9810_ST_OFF_PANEL))
+		r1_dsim_access(s, "panel off");
+	if (!r1_step(s, E9810_ST_OFF_DSIM))	/* the R2-S4 guard */
+		r1_dsim_stop(s, 1);
+	r1_isolate(s, 1);
+	r = (s->ready & E9810_RDY_MMU) ? r1_domain_off(s) : r1_down_raw(s);
+	s->state = r ? R1_FAILED : R1_OFF;
+	return r;
 }
 
 static int r1_on(struct r1 *s)
 {
+	unsigned int done = 0;
+
+	if (s->state == R1_ON)
+		return 0;
 	if (!s->powered) {
 		if (r1_domain_on(s))
-			return -1;
+			goto fail;
 	} else if (!(s->ready & E9810_RDY_MMU)) {
-		/* found on without confirmed blocks: the unwind's raw domain off */
-		r1_down_raw(s);
-		return -1;
+		goto fail;		/* found on without confirmed blocks */
 	}
-	r1_blk(s, "screen on (DSIM/DECON)");
-	s->ready = E9810_RDY_ALL;
-	s->screen_on = 1;
+	done |= E9810_DP_DOMAIN | E9810_DP_TE;
+	/* dp_dsim_init() */
+	if (r1_step(s, E9810_ST_DPHY_RST))
+		goto fail;
+	r1_blk(s, "reset select (SYSREG)");
+	/* R3: earlier confirmations void once the sequence is redone (mutant 5: kept) */
+	if (s->mutant != 5)
+		s->ready &= ~(E9810_RDY_DPHY | E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+	s->rst_hw = s->rst_broken ? (int)rnd(2) : 1;
+	if (s->rst_broken)
+		goto fail;
+	s->ready |= E9810_RDY_DPHY;
+	if (r1_step(s, E9810_ST_PHY_ISO))
+		goto fail;
+	s->iso_rel = s->iso_broken ? (int)rnd(2) : 1;	/* released, maybe */
+	if (s->iso_broken)
+		goto fail;
+	s->ready |= E9810_RDY_ISO;
+	if (r1_step(s, E9810_ST_DSIM_RST))
+		goto fail;
+	done |= E9810_DP_DSIM;
+	r1_dsim_access(s, "DSIM reset / DPHY / PLL / config");
+	if (s->link_broken)
+		goto fail;
+	s->link_hw = 1;
+	s->ready |= E9810_RDY_LINK;
+	if (r1_step(s, E9810_ST_DECON_INIT) || r1_step(s, E9810_ST_WINDOWS))
+		goto fail;
+	r1_blk(s, "DECON init / windows");
+	if (r1_step(s, E9810_ST_HS))
+		goto fail;
+	r1_dsim_access(s, "HS clock");
+	s->hs_hw = 1;
+	s->ready |= E9810_RDY_HS;
+	if (r1_step(s, E9810_ST_PANEL_INIT))
+		goto fail;
+	done |= E9810_DP_PANEL;
+	r1_dsim_access(s, "panel init");
+	if (s->late_broken)
+		goto fail;
+	if (r1_step(s, E9810_ST_DECON_START))
+		goto fail;
+	done |= E9810_DP_DECON;
+	r1_blk(s, "DECON start");
+	done |= E9810_DP_LIT;
+	r1_dsim_access(s, "display on");
+	s->state = R1_ON;
 	return 0;
+fail:
+	r1_unwind(s, done);
+	s->state = R1_FAILED;
+	return -1;
+}
+
+/* the domain powered off behind the driver's back, found at the next screen off */
+static void r1_ext_off(struct r1 *s)
+{
+	if (!s->powered || s->state == R1_OFF)
+		return;
+	r1_hw_off(s);
+	r1_off(s);
 }
 
 static void r1_init(struct r1 *s, int mutant)
 {
 	memset(s, 0, sizeof(*s));
-	s->powered = s->clk_hw = s->mmu_hw = 1;	/* SBoot: on, probe took aclk */
+	/* SBoot: on and scanning; probe took aclk */
+	s->powered = s->clk_hw = s->mmu_hw = s->rst_hw = s->iso_rel = s->link_hw = s->hs_hw = 1;
+	s->held = s->refs = 1;
 	s->gate_open = 1;
-	s->aclk_ref = 1;
-	s->screen_on = 1;
+	s->state = R1_ON;
 	s->ready = E9810_RDY_ALL;
 	s->mutant = mutant;
+}
+
+static void r1_faults(struct r1 *s, int on)
+{
+	s->pd_off_broken = on && rnd(100) < 20;
+	s->pd_off_lies = on && !s->pd_off_broken && rnd(100) < 8;
+	s->pd_on_broken = on && rnd(100) < 5;
+	s->clk_broken = on && rnd(100) < 20;
+	s->mmu_broken = on && rnd(100) < 8;
+	s->rst_broken = on && rnd(100) < 10;
+	s->iso_broken = on && rnd(100) < 10;
+	s->link_broken = on && rnd(100) < 8;
+	s->late_broken = on && rnd(100) < 10;
 }
 
 static int r1_random(int mutant, unsigned int runs)
@@ -996,33 +1187,66 @@ static int r1_random(int mutant, unsigned int runs)
 	for (k = 0; k < runs; k++) {
 		r1_init(&s, mutant);
 		for (i = 0; i < 60; i++) {
-			s.pd_off_broken = rnd(100) < 25;
-			s.pd_on_broken = rnd(100) < 5;
-			s.clk_broken = rnd(100) < 25;
-			s.mmu_broken = rnd(100) < 10;
-			if (rnd(2))
+			r1_faults(&s, 1);
+			switch (rnd(9)) {
+			case 0:
+				r1_ext_off(&s);
+				break;
+			case 1: case 2: case 3: case 4:
 				r1_off(&s);
-			else
+				break;
+			default:
 				r1_on(&s);
+				break;
+			}
 			r1_inv(&s);
 		}
-		/* faults gone: the retry cycle reaches a working screen */
-		s.pd_off_broken = s.pd_on_broken = s.clk_broken = s.mmu_broken = 0;
+		/* faults gone: the retry cycle (dp_retry_work: off, then on) works */
+		r1_faults(&s, 0);
 		r1_off(&s);
 		r1_inv(&s);
 		r1_on(&s);
 		r1_inv(&s);
 		if (!mutant)
-			CHECK(s.screen_on && s.powered && s.ready == E9810_RDY_ALL && s.aclk_ref == 1,
-			      "R1-S2 model: no working screen after the faults stopped");
+			CHECK(s.state == R1_ON && s.powered && s.ready == E9810_RDY_ALL &&
+			      s.refs == 1 && s.held,
+			      "R3 model: no working screen after the faults stopped (state %d ready %#x refs %d)",
+			      s.state, s.ready, s.refs);
 		bad += s.bad;
 	}
 	return bad;
 }
 
+/* Sol R3-S4: a late screen-on failure, a failed teardown, the retried off */
+static int r1_case_late(int mutant, unsigned int *retry_dsim)
+{
+	struct r1 s;
+
+	r1_init(&s, mutant);
+	r1_off(&s);			/* a domain-level screen off */
+	r1_inv(&s);
+	s.late_broken = 1;		/* panel init fails after HS */
+	s.pd_off_broken = 1;		/* and the teardown's domain off fails */
+	r1_on(&s);			/* unwind: DSIM stop, PHY isolated, domain off fails */
+	r1_inv(&s);
+	s.late_broken = 0;
+	s.dsim = 0;
+	r1_off(&s);			/* the retry, clock still there: domain off fails again */
+	r1_inv(&s);
+	s.pd_off_broken = 0;
+	r1_off(&s);			/* the next retry */
+	r1_inv(&s);
+	*retry_dsim = s.dsim;
+	if (!mutant)
+		CHECK(!s.powered && s.state == R1_OFF && !s.refs,
+		      "late failure: domain off after the retries, aclk balanced");
+	return s.bad;
+}
+
 static void run_sleep3_r1(void)
 {
 	struct r1 s;
+	unsigned int n;
 
 	CHECK(e9810_dp_step_needs(E9810_ST_RECOVER_CLK) == E9810_RDY_PD &&
 	      !e9810_dp_step_final(E9810_ST_RECOVER_CLK),
@@ -1038,7 +1262,7 @@ static void run_sleep3_r1(void)
 	s.pd_off_broken = s.clk_broken = 1;
 	CHECK(r1_off(&s) && s.powered &&
 	      (s.ready & (E9810_RDY_BLK | E9810_RDY_MMU)) == E9810_RDY_PD && !s.gate_open &&
-	      s.fenced && !s.mmu_hw && !s.aclk_ref, "A: failed domain off, clock failed");
+	      s.fenced && !s.mmu_hw && !s.refs, "A: failed domain off, clock failed");
 	r1_inv(&s);
 	/* the retry's screen off: still no clock, the domain goes down raw, no access */
 	s.pd_off_broken = 0;
@@ -1046,7 +1270,7 @@ static void run_sleep3_r1(void)
 	CHECK(!r1_off(&s) && !s.powered && !s.blk, "A: raw domain off without BLK_DPU access");
 	r1_inv(&s);
 	s.clk_broken = 0;
-	CHECK(!r1_on(&s) && s.screen_on, "A: screen on after the recovery");
+	CHECK(!r1_on(&s) && s.state == R1_ON, "A: screen on after the recovery");
 	r1_inv(&s);
 
 	/* B: the clock comes back at the retry: confirmed first, then the off */
@@ -1055,7 +1279,7 @@ static void run_sleep3_r1(void)
 	r1_off(&s);
 	s.pd_off_broken = s.clk_broken = 0;
 	s.recovers = 0;
-	CHECK(!r1_off(&s) && !s.powered && s.recovers == 1 && !s.aclk_ref,
+	CHECK(!r1_off(&s) && !s.powered && s.recovers == 1 && !s.refs,
 	      "B: clock recovered before the DECON access, domain off, aclk balanced");
 	r1_inv(&s);
 
@@ -1070,7 +1294,7 @@ static void run_sleep3_r1(void)
 	CHECK(!r1_off(&s) && !s.powered, "C: full domain off at the retry");
 	r1_inv(&s);
 
-	/* D: a failed domain on (clock) whose raw off fails: the retry stays fenced */
+	/* D: a failed domain on (clock) whose raw off fails: fenced, gated */
 	r1_init(&s, 0);
 	r1_off(&s);
 	s.clk_broken = s.pd_off_broken = 1;
@@ -1082,21 +1306,53 @@ static void run_sleep3_r1(void)
 	CHECK(!r1_off(&s) && !s.powered && !s.blk, "D: raw off, no access");
 	r1_inv(&s);
 
-	/* random faults; the sleep-3 code (mutants) must be caught */
-	CHECK(r1_random(0, 3000) == 0, "R1-S2 model: violations with random faults");
-	CHECK(r1_random(1, 3000) > 0, "mutant 1 (sleep-3 failed domain off path) not caught");
-	CHECK(r1_random(2, 3000) > 0, "mutant 2 (sleep-3 dp_off entry) not caught");
-	r1_init(&s, 1);
-	s.pd_off_broken = s.clk_broken = 1;
+	/* E (Sol R3-S4): late failure, failed teardown, retried off: no DSIM access */
+	CHECK(!r1_case_late(0, &n) && n == 0, "E: the retried off touched the DSIM (%u)", n);
+	CHECK(r1_case_late(3, &n) > 0 && n > 0, "mutant 3 (no clear after the unwind) not caught");
+
+	/* F: cal_pd_control fails yet powers off: nothing claimed */
+	r1_init(&s, 0);
+	s.pd_off_lies = 1;
+	CHECK(r1_off(&s) && !s.powered && s.ready == 0, "F: failed but effective power-off");
+	r1_inv(&s);
+	s.pd_off_lies = 0;
+	CHECK(!r1_off(&s) && !r1_on(&s) && s.state == R1_ON && s.refs == 1, "F: recovered");
+	r1_inv(&s);
+	r1_init(&s, 4);
+	s.pd_off_lies = 1;
 	r1_off(&s);
 	r1_inv(&s);
-	CHECK(s.bad > 0, "mutant 1: case A not caught");
-	r1_init(&s, 2);
-	s.pd_off_broken = s.clk_broken = 1;
-	r1_off(&s);
-	s.pd_off_broken = 0;
-	r1_off(&s);
-	CHECK(s.bad > 0, "mutant 2: case A retry not caught");
+	CHECK(s.bad > 0, "mutant 4 (no settle) not caught");
+
+	/* G: found off with aclk held: the reference is reused, never doubled */
+	r1_init(&s, 0);
+	r1_ext_off(&s);
+	CHECK(s.state == R1_OFF && !s.ready && !s.gate_open && s.held && s.refs == 1,
+	      "G: found off, reference kept");
+	r1_inv(&s);
+	CHECK(!r1_on(&s) && s.refs == 1 && s.ready == E9810_RDY_ALL, "G: reference reused");
+	r1_inv(&s);
+
+	/* H: reset select / isolation not read back: no DSIM access, isolated, off */
+	for (n = 0; n < 2; n++) {
+		r1_init(&s, 0);
+		r1_off(&s);
+		s.rst_broken = !n;
+		s.iso_broken = n;
+		s.dsim = 0;
+		CHECK(r1_on(&s) && !s.dsim && !s.iso_rel && !s.powered,
+		      "H: %s failure: no DSIM access, PHY isolated, domain off",
+		      n ? "isolation" : "reset select");
+		r1_inv(&s);
+	}
+
+	/* random faults; the earlier code (mutants) must be caught */
+	CHECK(r1_random(0, 4000) == 0, "R3 model: violations with random faults");
+	CHECK(r1_random(1, 3000) > 0, "mutant 1 (sleep-3 failed domain off path) not caught");
+	CHECK(r1_random(2, 3000) > 0, "mutant 2 (sleep-3 dp_off entry) not caught");
+	CHECK(r1_random(3, 3000) > 0, "mutant 3 (R2 unwind without the clears) not caught");
+	CHECK(r1_random(4, 3000) > 0, "mutant 4 (no settle after a power-off) not caught");
+	CHECK(r1_random(5, 3000) > 0, "mutant 5 (stale DPHY/ISO across a retried screen on) not caught");
 }
 
 int main(void)
@@ -1119,6 +1375,9 @@ int main(void)
 	      "retry needed");
 	CHECK(e9810_dp_suspend_abort(1, 0) && e9810_dp_suspend_abort(0, 1) &&
 	      !e9810_dp_suspend_abort(0, 0), "suspend abort");
+	CHECK(e9810_dp_hold_suspend(1, 0, 0) && e9810_dp_hold_suspend(0, 1, 0) &&
+	      e9810_dp_hold_suspend(0, 0, 1) && !e9810_dp_hold_suspend(0, 0, 0),
+	      "wakeup source hold");
 	CHECK(!e9810_dp_commit_ok(0, 1) && !e9810_dp_commit_ok(1, 0) && e9810_dp_commit_ok(1, 1),
 	      "commit gate");
 	CHECK(e9810_dp_retry_ms(0) == 1000 && e9810_dp_retry_ms(3) == 64000 &&

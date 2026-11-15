@@ -123,12 +123,27 @@ static inline int e9810_dp_retry_needed(int on, int failed, int want_on, int cal
 
 /*
  * Sol R3-S1/S5: the system suspend is aborted when the screen could not go
- * off for want of a calibration, or when the teardown could not establish
- * DMA idle (translation kept: the SysMMU must not be suspended into bypass)
+ * off for want of a calibration, or (domain level) when the screen off left
+ * the DPU domain powered: DMA not idle (translation kept: the SysMMU must
+ * not be suspended into bypass) or, sleep-3 R3, any other failed teardown.
+ * The sleep driver allows SYS_SLEEP because this driver powers the domain
+ * off in its suspend (exynos9810_dpu_deep_capable() == 2); a domain left
+ * on would be power-cycled by the sleep behind readiness that claims it.
  */
-static inline int e9810_dp_suspend_abort(int off_refused, int dma_busy)
+static inline int e9810_dp_suspend_abort(int off_refused, int domain_left_on)
 {
-	return off_refused || dma_busy;
+	return off_refused || domain_left_on;
+}
+
+/*
+ * The wakeup source holds further suspend attempts off until the retry
+ * while a reason to abort them persists: a pending calibration, DMA not
+ * idle, or (sleep-3 R3) a domain-level display that is not on with the
+ * domain still powered (a failed screen off).
+ */
+static inline int e9810_dp_hold_suspend(int calib_pending, int dma_busy, int off_domain_on)
+{
+	return calib_pending || dma_busy || off_domain_on;
 }
 
 static inline unsigned int e9810_dp_retry_ms(unsigned int retries)
