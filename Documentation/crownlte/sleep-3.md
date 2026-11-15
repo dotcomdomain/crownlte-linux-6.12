@@ -238,6 +238,18 @@ device data, so do not publish it.
 The breadcrumb page works at first use: `no record of a previous boot in the page (first use, or
 overwritten)`, then `64-step ring at 0xff606000 (boot id 1)`.
 
+**Second repro of the hang (i13fix-hw1: int13 + battery/NFC fixes, sleep-2 display code).**
+1. Android blanks at 91.3 s: `screen off (blank): domain level ... domain off`. The domain stays off.
+2. The trial starts at 250.9 s.
+3. At 255.97 s comes `power-domain restore #2` on all three SysMMUs (readback CTRL=0x5).
+4. The serial kmsg ends there.
+5. pmsg shows the hard-lockup NMI at 264.0 s and the panic at 274.0 s.
+
+So the hang hits the first screen on after any domain-level screen off (every power-key wake), on
+the first accesses after the SysMMU restore. That is the D-PHY window in the sleep-2 order. Only
+the r1 trial on hardware can confirm the D-PHY theory; the breadcrumbs and step lines name the
+last step reached.
+
 ### 9.1 Ledger
 
 | Item | Where (R1 tree) | Fix | Verified by |
@@ -277,3 +289,36 @@ overwritten)`, then `64-step ring at 0xff606000 (boot id 1)`.
 - **DTBs:** no DT change. int13 and sleep3, trial and daily, rebuild byte-identical (`6098aca9`,
   `fc257bdb`, `fc2943be`, `4d37e40c`).
 - **Host tests:** the int13 set plus `cal-clk-status-test.sh`; results in section 9.5.
+
+### 9.5 R1 commits, tests, artifacts (packed at `7a2b3d6c1`)
+
+| Commit | What |
+|---|---|
+| `13ec37fdb` | S1: CAL user-mux readback, host unit test of the real file |
+| `7ecb848b9` | S3: DSIM DPHY reset bit exactly as 4.9 |
+| `2dbbf74f1` | model: `recover-clk`, `dp_off()` entry readiness, R1 recovery model |
+| `ca6a3d9f3` | S2: no BLK_DPU access before a confirmed clock after a failure; probe keeps aclk |
+| `7a2b3d6c1` | section 9 (ledger) |
+
+Host tests (`/mnt/ssd/sleep3/tests-r1.sh`), every one rc 0:
+- cal-clk-status 200022/0; display-model 3341273/0; e9810-sleep 139/0; panel-brt 198/0;
+  sec-nfc-bl 52534941/0;
+- eint 102/0, shub-tlf, shub-s3, loglimit, rail-outcome;
+- audio-pm model with all 6 mutations caught, a5b r2/r3, typec model 20000 storms;
+- gen_mdnie: the same comment-only difference as int13.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep3/ko-r1`) | `4948ab10a428bb4d6443774f62454388b6e66bc6a74065f89f2ff7da96d6c48a` |
+| config (`crownlte-int13.config`, unchanged) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-sleep3` (unchanged) | `fc2943be00405614a79830cef849eb9ebc95a8a2d8242db49321efc86f665b16` |
+| DTB daily `exynos9810-crownlte-sleep3` (unchanged, not packed) | `4d37e40cffc0ee5003dae10b1e621eb3325e1c7d39960c4b35be4f29fac34456` |
+| gekko `rom-ram/pack-romram-sleep3-r1/recovery.img` (68149248 bytes) | `ab4bbb835a3b30097591f52f8b2f67ba2c92dd9a7dc9a16533ae2d9b228e113e` |
+| `manifest.json` | `2e51cbdb191445825b8fbf0d952e29a3940972da84e7b3cbaf0d29b16fa8a8c2` |
+
+The pack uses shim `bbea959`, ramdisk build-37 `8c6bdaee...`, loader `efbb81bb`, parent `a8198be0`
+and restore RECOVERY `8763860c`. Against the sleep3 manifest, only the Image, loader, recovery,
+source, purpose and build dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r1.sh`; this was the
+first pack of r1, its shim worktree is live, and the prune dry-run is empty. Copy with `SHA256SUMS`
+(verified) and `PROVENANCE.txt`: `C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r1\`. It
+contains device data, so do not publish it.
