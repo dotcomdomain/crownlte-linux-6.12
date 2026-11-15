@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM sleep-3 trial DTB (branch crownlte-sleep-3).
+ *
+ * = the int13 trial DTB (exynos9810-crownlte-romram-v23a-int13.dts: every
+ *   int10..int13 trial and self-test, the sleep-2 display power trial at
+ *   242 s, no_console_suspend; PMIC RTC alarm off; owner gates closed)
+ * + exynos9810-crownlte-sleep3.dtsi: the 4.9 disp_ss SYSREG window (the
+ *   DPHY reset select), aclk (GATE_DPU) and the display breadcrumb page.
+ * Documentation/crownlte/sleep-3.md. Build with rom-ram/src/build-dtb.sh.
+ */
+#include "exynos9810-crownlte-romram-v23a-int13.dts"
+#include "exynos9810-crownlte-sleep3.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a sleep-3 (int13 trial + DPHY reset select, aclk, display breadcrumbs)";
+};

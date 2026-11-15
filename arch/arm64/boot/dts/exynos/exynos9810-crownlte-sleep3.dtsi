@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte sleep-3 (branch crownlte-sleep-3, Documentation/crownlte/
+ * sleep-3.md): the screen-on hang of eff2-r2-hw1, included after the
+ * int13 DTS.
+ *
+ *  - decon_f "sysreg": 4.9's disp_ss register window, 0x16011000 (4.9
+ *    samsung,exynos9-disp_ss reg; MIPI_PHY_CON +0x8, TE_QACTIVE_PLL_EN
+ *    +0x10). sleep-2 mapped 0x16010000, the wrong SYSREG_DPU page, so the
+ *    DPHY reset select was never written after the pd-dpu power cycle and
+ *    the screen on programmed a DPHY held in reset.
+ *  - decon_f aclk: GATE_DPU (4.9 DECON/DSIM aclk; its parent is the
+ *    CMU_DPU user mux UMUX_CLKCMU_DPU_BUS), held while pd-dpu is on as 4.9
+ *    runtime PM does, read back before any DSIM/DECON access.
+ *  - the breadcrumb page: 4 KB no-map at 0xff606000, the page before the
+ *    C2 quarantine page, carved off the end of snapshot-after-pstore (the
+ *    last pages of the 4.9 exynos-snapshot carve-out, where 4.9 places no
+ *    item); the screen on/off writes each step there before its register
+ *    access, the next boot prints it.
+ * Node paths, not labels: the flat ROM-in-RAM DTS has no labels.
+ */
+
+&{/reserved-memory/snapshot-after-pstore@fed18000} {
+	reg = <0x0 0xfed18000 0x8ee000>;
+};
+
+&{/reserved-memory} {
+	dpu_breadcrumb: dpu-breadcrumb@ff606000 {
+		reg = <0x0 0xff606000 0x1000>;
+		no-map;
+	};
+};
+
+&{/decon_f@16030000} {
+	reg = <0x0 0x16030000 0x10000>,
+	      <0x0 0x16071000 0x6000>,
+	      <0x0 0x16021000 0x6000>,
+	      <0x0 0x16070000 0x1000>,
+	      <0x0 0x16080000 0x100>,
+	      <0x0 0x16160000 0x4000>,
+	      <0x0 0x16011000 0x100>;
+	reg-names = "decon", "dpp-dma", "dpp", "dma-common", "dsim", "dsim-phy",
+		    "sysreg";
+	clocks = <&{/clock-controller@15a80000} 850>;	/* GATE_DPU */
+	clock-names = "aclk";
+	samsung,dpu-breadcrumb = <&dpu_breadcrumb>;
+};
