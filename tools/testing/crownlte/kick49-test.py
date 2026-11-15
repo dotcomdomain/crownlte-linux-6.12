@@ -40,7 +40,12 @@ import tempfile
 DRV = "drivers/power/supply/max77705-ro-battery.c"
 FUNCS = ("conv_chg_cc_ma", "conv_float_mv", "chg_dtls_status", "t49_event", "t49_off",
          "t49_set_status", "t49_set_charge", "t49_cisd_check", "t49_input_health", "t49_safety_step", "t49_recharge_due",
-         "mx_kick_t49", "mx_kick_t49_limit")
+         "mx_kick_t49", "mx_kick_t49_limit",
+         # int14 r4: G-CHG-RESTART open is the live behaviour; the restart
+         # writes, the CHG-on retry and the wakeup source run here too
+         "mx_chg_restart_on", "mx_chg_restart_retry", "mx_chg_restart", "mx_kick_ws")
+RESTART_DEFS = ("MX_RESTART_CHG", "MX_ADDR_CHG", "CHG_REG_CNFG_00", "CHG_REG_CNFG_FIRST", "CHG_REG_DTLS_01")
+PROBE_CNFG00 = 0x15            # CHG (bit 0) and WDTEN set at probe in this harness
 
 
 def cut_func(text, name):
@@ -63,7 +68,8 @@ def build(src, tmp):
     text = open(os.path.join(src, DRV)).read()
     defs = []
     for l in text.splitlines():
-        if re.match(r"#define\s+(T49_\w+|DTLS01_CHG|DTLS00_\w+|IN_DTLS_\w+|CNFG00_\w+)\b", l):
+        if re.match(r"#define\s+(T49_\w+|DTLS01_CHG|DTLS00_\w+|IN_DTLS_\w+|CNFG00_\w+|%s)\b" %
+                    "|".join(RESTART_DEFS), l):
             defs.append(l)
     body = "".join(cut_func(text, n) for n in FUNCS)
     c = r"""
@@ -89,43 +95,95 @@ struct mx_ro {
 	u8 t49_chg_mode;
 	u64 t49_expired_ms, t49_prev_s, t49_poll_s;
 	bool restart_en;
+	/* G-CHG-RESTART, mx_chg_restart*(), mx_kick_ws() */
+	u8 chg_cfg0[16];
+	unsigned long writes, restarts, restart_fails;
+	bool restart_off, stopping, kicking, kick_dead, kick_policy_stop;
+	void *adap, *dev, *kick_ws;
 };
 struct mx_snap {
 	u64 t_ms; int cable, vcell_mv, avgvcell_mv, input_ma, iavg_ma, capacity, vmax_uv;
 	u8 cnfg00, cnfg02, cnfg04, dtls0, dtls1;
-	bool present;
+	bool present, valid;
+	const char *in_fault;
 };
-""" + "\n".join(defs) + "\n" + body + r"""
+""" + "\n".join(defs) + r"""
+/* the charger registers behind the stubs: CNFG_00 and CHG_DTLS */
+static u8 fake_cnfg00, cur_dtls1;
+static int fail_on, ws_held;
+static unsigned long nwr;
+#define dev_err(dev, ...) do { (void)(dev); } while (0)
+#define dev_info(dev, ...) do { (void)(dev); } while (0)
+static int mx_read_u8(struct mx_ro *m, u16 addr, u8 reg, u8 *v)
+{
+	(void)m; (void)addr;
+	*v = reg == CHG_REG_DTLS_01 ? cur_dtls1 : reg == CHG_REG_CNFG_00 ? fake_cnfg00 : 0;
+	return 0;
+}
+static int mx_chg_restart_write(void *adap, u8 cnfg00, bool on)
+{
+	(void)adap;
+	nwr++;
+	if (on && fail_on > 0) {	/* injected: the CHG-on write fails */
+		fail_on--;
+		return -5;
+	}
+	fake_cnfg00 = on ? cnfg00 | MX_RESTART_CHG : cnfg00 & ~MX_RESTART_CHG;
+	return 0;
+}
+static void __pm_stay_awake(void *ws) { (void)ws; ws_held = 1; }
+static void __pm_relax(void *ws) { (void)ws; ws_held = 0; }
+""" + body + r"""
 int main(void)
 {
 	struct mx_ro m = { 0 };
 	struct mx_snap s;
 	long long t;
-	int tb, tc, tu, cable, v, av, in, cc, cv, dtls, iavg, cap, lcd, vbus, present, gate;
+	int tb, tc, tu, cable, v, av, in, cc, cv, dtls, iavg, cap, lcd, vbus, present, gate, inj;
 
-	while (scanf("%lld %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", &t, &tb, &tc, &tu, &cable,
-		     &v, &av, &in, &cc, &cv, &dtls, &iavg, &cap, &lcd, &vbus, &present, &gate) == 17) {
+	while (scanf("%lld %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", &t, &tb, &tc, &tu, &cable,
+		     &v, &av, &in, &cc, &cv, &dtls, &iavg, &cap, &lcd, &vbus, &present, &gate, &inj) == 18) {
 		const char *w, *l;
-		int r;
+		unsigned long r0, f0, w0;
+		int r, kicked;
 
 		if (cable == 0) {	/* new sequence: driver probe state */
 			m = (struct mx_ro){ 0 };
 			m.t49_expired_ms = T49_EXPIRED_MS;
 			m.t49_disp = -1;
 			m.restart_en = gate;
+			m.chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST] = """ + str(PROBE_CNFG00) + r""";
+			m.kick_ws = &m;
+			fake_cnfg00 = """ + str(PROBE_CNFG00) + r""";
+			fail_on = 0;
+			ws_held = 0;
 			continue;
 		}
 		s.t_ms = (u64)t * 1000; s.cable = cable; s.vcell_mv = v; s.avgvcell_mv = av;
 		s.input_ma = in; s.iavg_ma = iavg; s.capacity = cap; s.vmax_uv = 5000000;
 		s.cnfg02 = (u8)(cc / 50); s.dtls1 = (u8)dtls; s.cnfg04 = 0;
 		s.cnfg00 = 0x15; s.dtls0 = (u8)((vbus << 5) | (vbus << 3)); s.present = present;
+		s.valid = true; s.in_fault = NULL;
 		for (r = 0; r < 256; r++)
 			if (conv_float_mv((u8)r) == cv) { s.cnfg04 = (u8)r; break; }
 		m.t49_disp = (s8)lcd;
+		cur_dtls1 = (u8)dtls;
+		if (inj > 0)
+			fail_on = inj;
+		r0 = m.restarts; f0 = m.restart_fails; w0 = nwr;
+		/* mx_kick_supervise(): the retry, then mx_kick_check() (policy, CNFG_00, limits) */
+		mx_chg_restart_retry(&m);
 		w = mx_kick_t49(&m, &s, tb, tc, tu);
 		l = mx_kick_t49_limit(&m, &s);
-		printf("%d %llu %s\n", !w && !l, (unsigned long long)m.t49_expired_ms,
-		       w ? w : l ? l : "-");
+		m.kick_policy_stop = w ? true : fake_cnfg00 != """ + str(PROBE_CNFG00) + r""" ? false : l != NULL;
+		kicked = cable != CABLE_NONE && !w && !l && fake_cnfg00 == """ + str(PROBE_CNFG00) + r""";
+		m.kicking = kicked;
+		if (kicked)
+			mx_chg_restart(&m);
+		mx_kick_ws(&m, &s);
+		printf("%d %d %lu %lu %lu %d %d %llu %s\n", !w && !l, kicked, m.restarts - r0,
+		       m.restart_fails - f0, nwr - w0, fake_cnfg00, ws_held,
+		       (unsigned long long)m.t49_expired_ms, w ? w : l ? l : "-");
 	}
 	return 0;
 }
@@ -233,6 +291,7 @@ class Sec49:
         self.polling_count = 1
 
     def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd, vbus=3, present=1):
+        self.rechg_event = False       # sec_bat_check_recharge() fired: 4.9 sets CHG again
         lcd = lcd != 0                 # lcd_status; unknown (-1): on
         if cable != self.cable_type:
             if cable == NONE:
@@ -323,6 +382,7 @@ class Sec49:
                     self.is_recharging = False
                 return False
         if self.check_recharge(v, dtls):
+            self.rechg_event = True
             self.charging_mode = "1ST"
             self.is_recharging = True
             if not self.swelling_mode:
@@ -512,31 +572,67 @@ class Sec49:
         return on, self.expired_time
 
 
-def run(exe, seqs):
+def run(exe, seqs, strict_restart=True):
+    """seqs: (gate, seq) or (gate, seq, {poll index: CHG-on failures to inject}).
+    Returns (bad, out, recs); recs: per poll (kicked, restarts, fails, writes,
+    cnfg00, ws_held, model rechg_event).
+
+    G-CHG-RESTART properties (int14 r4: open in every DTB), every poll:
+      closed: no restart write ever;
+      open (no injected failure): a kick restarts exactly when CHG_DTLS is
+        0x08/0x0B or a 4.9 recharge (sec_bat_check_recharge(): 4.9 sets CHG
+        again) is pending since the last restart and the last unplug; a
+        restart is 2 writes (CHG off, CHG on), CNFG_00 is its probe value
+        after every poll, no write without a kick: no restart write in
+        normal charging."""
     lines, want = [], []
-    for gate, seq in seqs:
-        lines.append(" ".join(["0"] * 16 + [str(int(gate))]))
+    for item in seqs:
+        gate, seq = item[0], item[1]
+        inj = item[2] if len(item) > 2 else {}
+        lines.append(" ".join(["0"] * 16 + [str(int(gate)), "0"]))
         b = Sec49(gate)
-        for p in seq:
+        for i, p in enumerate(seq):
             r = b.poll(*p)
-            lines.append(" ".join(str(int(x)) for x in p) + " %d" % gate)
-            want.append((p, r))
+            lines.append(" ".join(str(int(x)) for x in p) + " %d %d" % (gate, inj.get(i, 0)))
+            want.append((p, r, gate, b.rechg_event, bool(inj), i == 0))
     out = subprocess.run([exe], input="\n".join(lines) + "\n", capture_output=True,
                          text=True, check=True).stdout.splitlines()
     assert len(out) == len(want), (len(out), len(want))
-    bad = []
-    for (p, r), o in zip(want, out):
-        got, exp_ms, why = o.split(" ", 2)
+    bad, recs = [], []
+    pending = False
+    for (p, r, gate, ev, injected, first), o in zip(want, out):
+        got, kicked, rs, rf, nw, cnfg, ws, exp_ms, why = o.split(" ", 8)
+        kicked, rs, rf, nw, cnfg, ws = int(kicked), int(rs), int(rf), int(nw), int(cnfg), int(ws)
+        recs.append((kicked, rs, rf, nw, cnfg, ws, ev))
+        if first:
+            pending = False
+        dtls, cable = p[10], p[4]
         if r is None:
             if got != "1":
                 bad.append((p, "no input: driver stops (%s)" % why))
+        else:
+            on, model_ms = r
+            if bool(int(got)) != on or int(exp_ms) != model_ms:
+                bad.append((p, "4.9 %s (timer %d ms), driver %s (timer %s ms; %s)" %
+                            ("kick" if on else "no kick", model_ms,
+                             "kicks" if got == "1" else "stops", exp_ms, why)))
+        if not gate:
+            if rs or rf or nw:
+                bad.append((p, "G-CHG-RESTART closed: restart writes %d (restarts %d, fails %d)" % (nw, rs, rf)))
             continue
-        on, model_ms = r
-        if bool(int(got)) != on or int(exp_ms) != model_ms:
-            bad.append((p, "4.9 %s (timer %d ms), driver %s (timer %s ms; %s)" %
-                        ("kick" if on else "no kick", model_ms,
-                         "kicks" if got == "1" else "stops", exp_ms, why)))
-    return bad, out
+        if cable == NONE:
+            pending = False             # the detach clears the recharge edge
+        pending = pending or ev
+        if injected or not strict_restart:
+            continue
+        due = bool(kicked) and (dtls in (0x08, 0x0b) or pending)
+        if due:
+            pending = False
+        if rs != int(due) or rf or nw != 2 * int(due) or cnfg != PROBE_CNFG00:
+            bad.append((p, "G-CHG-RESTART open: restart %s expected (kicked %d, CHG_DTLS %x, 4.9 recharge "
+                        "pending %s), driver restarts %d fails %d writes %d CNFG_00 %02x" %
+                        ("one" if due else "none", kicked, dtls, ev or due, rs, rf, nw, cnfg)))
+    return bad, out, recs
 
 
 def P(t, tb, tc=None, tu=None, cable=USB, v=3940, av=None, inp=450, cc=450, cv=4350,
@@ -562,19 +658,32 @@ def main():
         exe = build(a.src, tmp)
         fails = 0
 
-        def check(name, gate, seq, exp_kicks):
+        def check(name, gate, seq, exp_kicks, inj=None, post=None):
+            """the 4.9 model against the driver with both G-CHG-RESTART
+            values (int14 r4: open is the live one); exp_kicks and post
+            (restart records -> error or None) for @gate"""
             nonlocal fails
             b = Sec49(gate)
             model = [b.poll(*p) for p in seq]
             model = [None if r is None else r[0] for r in model]
-            bad, out = run(exe, [(gate, seq)])
-            drv = [o.split(" ", 2)[2] for o in out]
-            ok = (exp_kicks is None or model == exp_kicks) and not bad
-            print("%s %s" % ("PASS" if ok else "FAIL", name))
-            if not ok:
+            errs = [] if exp_kicks is None or model == exp_kicks else \
+                ["expected %s\n  4.9 model %s" % (exp_kicks, model)]
+            for g in (gate, not gate):
+                bad, out, recs = run(exe, [(g, seq, inj or {})])
+                if bad:
+                    errs.append("gate %s: %s; driver %s" % ("open" if g else "closed", bad[:3],
+                                                            [o.split(" ", 8)[8] for o in out][:40]))
+                if g == gate and post:
+                    e = post(recs)
+                    if e:
+                        errs.append("gate %s: %s" % ("open" if g else "closed", e))
+            print("%s %s (gate %s; also run with the gate %s)" %
+                  ("FAIL" if errs else "PASS", name, "open" if gate else "closed",
+                   "closed" if gate else "open"))
+            if errs:
                 fails += 1
-                print("  expected %s\n  4.9 model %s\n  driver %s\n  %s" %
-                      (exp_kicks, model, drv, bad[:3]))
+                for e in errs:
+                    print("  " + e)
 
         N = 9
         check("i13fix trial: batt 35.0 C, charger NTC 44.8 C, USB 450 mA: kicks", False,
@@ -713,6 +822,101 @@ def main():
             fails += 1
             print("FAIL R4-S5: expiry at %s" % f)
 
+        # int14 r4: G-CHG-RESTART open is the live behaviour (owner 2026-11-15).
+        # The full stop / recharge path and every recovery, with the restart
+        # writes of the driver's own mx_chg_restart*() on stub registers.
+        def restarts_at(want_polls, writes=None):
+            def post(recs):
+                got = [i for i, r in enumerate(recs) if r[1]]
+                nw = sum(r[3] for r in recs)
+                if got != want_polls or (writes is not None and nw != writes):
+                    return "restarts at polls %s (want %s), %d writes (want %s)" % (
+                        got, want_polls, nw, writes if writes is not None else 2 * len(want_polls))
+                if any(r[4] != PROBE_CNFG00 for r in recs):
+                    return "CNFG_00 not at its probe value after a poll"
+                return None
+            return post
+
+        norm = seqt([dict(tb=300, dtls=1 + i % 3) for i in range(6000)] +
+                    [dict(tb=300, dtls=3, lcd=1)] * 600)
+        check("G-CHG-RESTART open: 6600 polls of normal charging (CHG_DTLS 1-3, screen off/on): "
+              "no restart write", True, norm, [True] * 6600, post=restarts_at([], 0))
+
+        def full_seq(rechg_dtls):
+            return seqt([dict(tb=300, v=4320, dtls=2, cap=97)] * 3          # charging
+                        + [dict(tb=300, v=4330, dtls=4, cap=100)] * 3       # 4.9's full: stop
+                        + [dict(tb=300, v=4300, dtls=0xb, cap=100)] * 12    # watchdog expired
+                        + [dict(tb=300, v=4270, dtls=rechg_dtls, cap=99)]   # VCELL <= 4280
+                        + [dict(tb=300, v=4280, dtls=1, cap=99)] * 8)       # charging again
+        fk = [True] * 3 + [False] * 15 + [True] * 9
+        check("G-CHG-RESTART open: full stop, watchdog expired, recharge at 4270 mV: one restart "
+              "at the recharge kick", True, full_seq(0xb), fk, post=restarts_at([18]))
+        check("G-CHG-RESTART open: the same with the charger still done (CHG_DTLS 4) at the "
+              "recharge: the 4.9 recharge alone restarts", True, full_seq(4), fk, post=restarts_at([18]))
+        check("G-CHG-RESTART closed: the same: kick goes on, no restart write", False, full_seq(0xb),
+              [True] * 27, post=restarts_at([], 0))
+        check("G-CHG-RESTART open: full stop, recharge due (4200 mV, cold tier) while the cold tier "
+              "refuses the kick (CC 1000 mA), unplug, replug charging: the unplug drops it, no restart",
+              True,
+              seqt([dict(tb=300, v=4330, dtls=4, cap=100, cc=1000)] * 3
+                   + [dict(tb=140, v=4290, dtls=4, cap=99, cc=1000)] * 3
+                   + [dict(tb=140, v=4190, dtls=4, cap=99, cc=1000)]
+                   + [dict(tb=300, cable=NONE, inp=0, v=4190, dtls=8, cap=99, cc=1000)]
+                   + [dict(tb=300, v=4190, dtls=1, cap=99, cc=1000)] * 6),
+              [False] * 7 + [None] + [True] * 6, post=restarts_at([], 0))
+
+        def stop_seq(stop, recover, n=12, stuck=1):
+            # the restart runs the charger again (CHG_DTLS 1) unless @stuck > 1
+            return seqt([dict(tb=300)] * 3 + [dict(stop, dtls=1)] * 8
+                        + [dict(stop, dtls=0xb)] * (n - 8)                  # ~80 s: expired
+                        + [dict(recover, dtls=0xb)] * stuck + [dict(recover, dtls=1)] * (9 - stuck))
+        check("G-CHG-RESTART open: overheat, recovery, the charger stays 0x0B for 3 polls: restarted "
+              "at every kick (4.9 does the same at every health poll), then charging", True,
+              stop_seq(dict(tb=510), dict(tb=300), stuck=3), [True] * 3 + [False] * 12 + [True] * 9,
+              post=restarts_at([15, 16, 17]))
+        for nm, stop, rec in (("overheat 51.0 C", dict(tb=510), dict(tb=300)),
+                              ("cold -1.0 C", dict(tb=-10), dict(tb=250)),
+                              ("high swelling 42.0 C", dict(tb=420, v=4100), dict(tb=390, v=4100)),
+                              ("USB connector 85.0 C", dict(tb=300, tu=850), dict(tb=300, tu=700))):
+            check("G-CHG-RESTART open: %s for 2 min (watchdog expired), recovery: one restart at the "
+                  "first kick" % nm, True, stop_seq(stop, rec), [True] * 3 + [False] * 12 + [True] * 9,
+                  post=restarts_at([15]))
+        check("G-CHG-RESTART open: CHG_DTLS 0x08 at a kick: restart (4.9's condition)", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=8)] + [dict(tb=300)] * 3),
+              [True] * 7, post=restarts_at([3]))
+        check("G-CHG-RESTART open: safety timer stop (19 h), replug after the watchdog expired: "
+              "one restart at the first kick", True,
+              seqt([dict(tb=300)] * 6850 + [dict(tb=300, dtls=0xb)] * 3
+                   + [dict(tb=300, cable=NONE, inp=0, dtls=8)]
+                   + [dict(tb=300, dtls=0xb)] + [dict(tb=300, dtls=1)] * 3),
+              None, post=restarts_at([6854]))
+
+        # the CHG-on write fails: retried every poll, no kick while CHG is
+        # cleared, the wakeup source held until CHG is set again (r4)
+        def failed_on(n_fail):
+            def post(recs):
+                r = recs[3]
+                if not (r[0] and r[1] == 0 and r[2] == 1 and r[4] == PROBE_CNFG00 & ~1 and r[5]):
+                    return "the failed restart: %s" % (r,)
+                for i in range(4, 4 + n_fail - 1):
+                    if recs[i][0] or recs[i][2] != 1 or recs[i][4] != PROBE_CNFG00 & ~1 or not recs[i][5]:
+                        return "retry %d: %s (want no kick, 1 failure, CHG cleared, awake)" % (i, recs[i])
+                ok = recs[3 + n_fail]
+                if not (ok[1] == 1 and ok[4] == PROBE_CNFG00 and ok[5]):
+                    return "the successful retry: %s" % (ok,)
+                if any(r[4] != PROBE_CNFG00 or r[3] for r in recs[4 + n_fail:]):
+                    return "after the retry: %s" % (recs[4 + n_fail:],)
+                return None
+            return post
+        for n_fail in (1, 3):
+            # poll 3 restarts and its CHG-on fails; polls 4.. retry (n_fail - 1 more
+            # failures); poll 3 + n_fail succeeds (the charger runs again: CHG_DTLS 1)
+            seq = seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] * n_fail
+                       + [dict(tb=300, dtls=1)] * 5)
+            check("G-CHG-RESTART open: CHG-on fails %d time(s): retried every poll, no kick and "
+                  "awake while CHG is cleared, then charging" % n_fail, True, seq, None,
+                  inj={3: n_fail}, post=failed_on(n_fail))
+
         # random walks
         rnd = random.Random(a.seed)
         seqs = []
@@ -779,8 +983,13 @@ def main():
                 seq.append((t, tb, tb + tc_off, tu, cable, v, av, inp if cable != NONE else 0,
                             cc, cv, dtls, iavg, cap, lcd, vbus, present))
             seqs.append((gate, seq))
-        bad, out = run(exe, seqs)
+        bad, out, recs = run(exe, seqs)
         polls = sum(len(s) for _, s in seqs)
+        nrestart = sum(r[1] for r in recs)
+        print("  random: %d G-CHG-RESTART restarts (gate open, each one checked against its cause)" % nrestart)
+        if nrestart == 0:
+            fails += 1
+            print("FAIL random walks never restarted with the gate open")
         reasons = {}
         for o in out:
             if o.startswith("0"):

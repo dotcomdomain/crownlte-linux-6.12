@@ -93,5 +93,25 @@ m s8-notchg-stops 'if (m->t49_status != T49_ST_NOTCHG) {
 		/* VBAT_OVP'
 m set-charge-keeps-count '	if (m->t49_block)
 		m->t49_cisd_cnt = 0;' ''
+# int14 r4: G-CHG-RESTART open is the live behaviour; its restart path
+m r4-full-gate-open-no-stop 'if (m->t49_mode_none && m->t49_block && m->restart_en)' 'if (0)'
+m r4-recharge-closed-rule 'if (m->restart_en ? s->vcell_mv > v : dtls > 0x2)' 'if (dtls > 0x2)'
+m r4-edge-ignored '	if (dtls != 0x0b && dtls != 0x08 && !m->t49_rechg_edge)' '	if (dtls != 0x0b && dtls != 0x08)'
+m r4-08-ignored '	if (dtls != 0x0b && dtls != 0x08 && !m->t49_rechg_edge)' '	if (dtls != 0x0b && !m->t49_rechg_edge)'
+m r4-0b-ignored '	if (dtls != 0x0b && dtls != 0x08 && !m->t49_rechg_edge)' '	if (dtls != 0x08 && !m->t49_rechg_edge)'
+m r4-edge-not-consumed '	m->t49_rechg_edge = false;
+	if (!(want & MX_RESTART_CHG)) {' '	if (!(want & MX_RESTART_CHG)) {'
+m r4-detach-keeps-edge '		m->t49_rechg_edge = false;
+		t49_event(m, 0, T49_EV_SW_MODE);' '		t49_event(m, 0, T49_EV_SW_MODE);'
+m r4-gate-ignored '	if (!m->restart_en)
+		return;
+	/* 4.9 reads CHG_DTLS after its kick */' '	/* 4.9 reads CHG_DTLS after its kick */'
+m r4-retry-never '	if (!m->restart_off)
+		return;
+	why = mx_chg_restart_on(m);' '	if (1)
+		return;
+	why = mx_chg_restart_on(m);'
+m r4-failed-on-not-retried '		m->restart_off = true;	/* from here on CHG must end up set */' '		m->restart_off = false;'
+m r4-awake-not-held 'bool restart_pending = m->restart_off && (input || !s || !s->valid);' 'bool restart_pending = false;'
 echo "mutants: $caught of $total caught"
 rm -rf $W
