@@ -221,6 +221,16 @@ struct sec_ts {
 	atomic_t ic_reset_off;		/* int12: IC reset seen while the screen was off */
 	bool state_stopping;		/* int12: shutdown: no screen apply any more (screen_lock) */
 	bool disp_hooked;		/* int12: notifier registered (unhook once) */
+	/*
+	 * int12 r1 (Sol S1): the runtime modes may not be what the IC holds
+	 * (a restore write failed, from the screen on or the IC-reset path):
+	 * retried by screen_work while sensing is on, independently of the
+	 * SENSE_OFF/ON state, at 100 ms doubling up to 5 s (never given up).
+	 * Set from the IRQ thread too, hence atomic.
+	 */
+	atomic_t modes_dirty;
+	unsigned int modes_retries, modes_errs;	/* screen_lock */
+	bool screen_dead;		/* int12 r1: unhooked: the IRQ thread queues no screen work */
 	unsigned long active;		/* bitmap of slots down */
 
 	/* hw2 (DT samsung,hw2-touch-cmd): runtime modes, under mode_lock */
@@ -512,13 +522,14 @@ static void sec_ts_coord_event(struct sec_ts *ts, const u8 *ev)
 	}
 }
 
-static void sec_ts_reapply_modes(struct sec_ts *ts);
+static int sec_ts_reapply_modes(struct sec_ts *ts, bool ic_reset);
 
 static void sec_ts_status_event(struct sec_ts *ts, const u8 *ev)
 {
 	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 10);
 	struct device *dev = &ts->client->dev;
 	unsigned int stype = (ev[0] >> 2) & 0xf;
+	int ret;
 
 	ts->status_events++;
 	if (stype && __ratelimit(&rs))
@@ -542,15 +553,20 @@ static void sec_ts_status_event(struct sec_ts *ts, const u8 *ev)
 		    (READ_ONCE(ts->want_off) || READ_ONCE(ts->pm_suspended))) {
 			dev_warn(dev, "IC reset reported with the screen off: touch functions restored, sensing stays off\n");
 			atomic_set(&ts->ic_reset_off, 1);
-			queue_delayed_work(system_freezable_wq, &ts->screen_work, 0);
+			if (!READ_ONCE(ts->screen_dead))
+				queue_delayed_work(system_freezable_wq, &ts->screen_work, 0);
 		} else {
 			dev_warn(dev, "IC reset reported, re-sending SENSE_ON and touch functions\n");
 			sec_ts_write(ts, SEC_TS_CMD_SENSE_ON, NULL, 0);
 		}
-		if (ts->hw2)
-			sec_ts_reapply_modes(ts);	/* incl. SET_TOUCHFUNCTION */
-		else
+		/* a confirmed IC reset: the IC is back in global pen scan (Sol S2) */
+		ret = ts->hw2 ? sec_ts_reapply_modes(ts, true) :	/* incl. SET_TOUCHFUNCTION */
 			sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
+		/* int12 r1 (Sol S1): a failed restore is retried by the screen work */
+		if (ret && ts->follow_display && !READ_ONCE(ts->screen_dead)) {
+			atomic_set(&ts->modes_dirty, 1);
+			queue_delayed_work(system_freezable_wq, &ts->screen_work, 0);
+		}
 		return;
 	}
 	if (stype == TYPE_STATUS_EVENT_ERR && ev[1] == SEC_TS_ERR_EVENT_QUEUE_FULL) {
@@ -1111,16 +1127,21 @@ static void sec_ts_display_unhook(void *data);
  * (when not global), brush, touchable area, charger mode (when not "no
  * charger"). Every value is volatile in the IC.
  */
-static void sec_ts_reapply_modes(struct sec_ts *ts)
+/*
+ * @ic_reset: the IC confirmed a reset (BOOT_COMPLETE): it is back in global
+ * pen scan. Otherwise (screen on, retry) the pen mode is written whatever
+ * it is (Sol S2). Returns 0 when every write went out, else an error: the
+ * caller retries (int12 r1, Sol S1).
+ */
+static int sec_ts_reapply_modes(struct sec_ts *ts, bool ic_reset)
 {
-	int ret = 0;
+	int ret = 0, r;
 
 	mutex_lock(&ts->mode_lock);
 	if (!ts->hw2_live) {
 		/* removal in progress: the base re-send only */
 		mutex_unlock(&ts->mode_lock);
-		sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
-		return;
+		return sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
 	}
 	if (ts->flip_enable) {
 		ret |= sec_ts_write(ts, SEC_TS_CMD_SET_COVERTYPE, &ts->cover_cmd, 1);
@@ -1135,10 +1156,19 @@ static void sec_ts_reapply_modes(struct sec_ts *ts)
 	ts->touch_func[0] |= SEC_TS_DEFAULT_SETFUNC;
 	ret |= sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
 	ts->spen_valid = false;
-	if (ts->spen_mode != CROWNLTE_SPEN_GLOBAL_SCAN)
-		ts->spen_valid = !sec_ts_write(ts, SEC_TS_CMD_SET_SPENMODE, &ts->spen_mode, 1);
-	else
+	if (ts->spen_mode != CROWNLTE_SPEN_GLOBAL_SCAN || !ic_reset) {
+		/*
+		 * int12 r1 (Sol S2): outside a confirmed IC reset the IC may
+		 * still hold an older scan mode (e.g. a failed switch to global
+		 * left spen_mode GLOBAL with spen_valid false): write it, and
+		 * mark it valid only when the write went out.
+		 */
+		r = sec_ts_write(ts, SEC_TS_CMD_SET_SPENMODE, &ts->spen_mode, 1);
+		ts->spen_valid = !r;
+		ret |= r;
+	} else {
 		ts->spen_valid = true;	/* the IC resets to global scan */
+	}
 	/* not in 4.9 sec_ts_reinit(): an IC reset would silently drop it */
 	if (ts->dead_zone_set)
 		ret |= sec_ts_write(ts, SEC_TS_CMD_EDGE_DEADZONE, &ts->dead_zone, 1);
@@ -1157,6 +1187,7 @@ static void sec_ts_reapply_modes(struct sec_ts *ts)
 	mutex_unlock(&ts->mode_lock);
 	if (ret)
 		dev_err(&ts->client->dev, "re-sending the runtime modes failed\n");
+	return ret ? -EIO : 0;
 }
 
 /* ---- S Pen hook (4.9 set_spen_mode()) ---- */
@@ -1868,11 +1899,37 @@ static int sec_ts_probe(struct i2c_client *client)
 #define SEC_TS_SCREEN_RETRY_MS		100
 #define SEC_TS_SCREEN_RETRY_MAX_MS	5000
 
+/*
+ * int12 r1 (Sol S1/S2), screen_lock held: re-send the runtime modes (hw2:
+ * cover, functions, S Pen written explicitly, dead zone, brush, touchable
+ * area, charger; else the touch functions). The dirty flag is cleared
+ * before the writes, so a reset reported meanwhile by the IRQ thread keeps
+ * it set; any failed write sets it again.
+ */
+static int sec_ts_screen_modes(struct sec_ts *ts)
+{
+	int r;
+
+	atomic_set(&ts->modes_dirty, 0);
+	r = ts->hw2 ? sec_ts_reapply_modes(ts, false) :
+		sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
+	if (r)
+		atomic_set(&ts->modes_dirty, 1);
+	return r;
+}
+
+/* screen_lock held: sensing is on and wanted (the modes matter now) */
+static bool sec_ts_sensing_on(struct sec_ts *ts)
+{
+	return !ts->sense_off && !ts->scr_irq_off && !ts->want_off && !ts->pm_suspended;
+}
+
 static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 {
 	struct e9810_ts_state st;
 	unsigned int a, ms;
 	const char *step;
+	bool modes_tried = false;
 	int ret;
 
 	lockdep_assert_held(&ts->screen_lock);
@@ -1918,13 +1975,12 @@ static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 		 * sensing, but an IC reset while the IRQ was off is never seen
 		 * (the drain below discards its event) and loses the volatile
 		 * modes: re-send them now (hw2: cover, functions, S Pen, dead
-		 * zone, brush, touchable area, charger; else the functions). A
-		 * failure is logged; the screen on goes on.
+		 * zone, brush, touchable area, charger; else the functions). r1
+		 * (Sol S1): a failure keeps the modes dirty and is retried below,
+		 * on its own; the screen on goes on.
 		 */
-		if (ts->hw2)
-			sec_ts_reapply_modes(ts);
-		else
-			sec_ts_write(ts, SEC_TS_CMD_SET_TOUCHFUNCTION, ts->touch_func, 2);
+		sec_ts_screen_modes(ts);
+		modes_tried = true;
 	}
 	if (a & E9810_TS_IRQ_ON) {
 		sec_ts_drain_pending(ts);
@@ -1938,6 +1994,31 @@ static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 				a & E9810_TS_SENSE_ON ? ": SENSE_ON ok" : "");
 	}
 	ts->screen_retries = 0;
+	/*
+	 * int12 r1 (Sol S1): modes not in the IC (a failed restore after a
+	 * SENSE_ON, or from the IC-reset path) are retried whatever sense_off
+	 * says (it is already false after a successful SENSE_ON), while
+	 * sensing is on; with the screen off the next SENSE_ON sends them.
+	 */
+	if (!atomic_read(&ts->modes_dirty)) {
+		ts->modes_retries = 0;
+		return;
+	}
+	if (!sec_ts_sensing_on(ts))
+		return;
+	if (!modes_tried && !sec_ts_screen_modes(ts)) {
+		dev_info(&ts->client->dev, "runtime modes restored (%s) after %u retries\n",
+			 why, ts->modes_retries);
+		ts->modes_retries = 0;
+		return;
+	}
+	ts->modes_errs++;
+	ms = min_t(unsigned int, SEC_TS_SCREEN_RETRY_MS << min(ts->modes_retries, 6U),
+		   SEC_TS_SCREEN_RETRY_MAX_MS);
+	ts->modes_retries++;
+	dev_err(&ts->client->dev, "runtime modes not restored (%s): retry %u in %u ms\n",
+		why, ts->modes_retries, ms);
+	queue_delayed_work(system_freezable_wq, &ts->screen_work, msecs_to_jiffies(ms));
 	return;
 
 retry:
@@ -2020,6 +2101,13 @@ static void sec_ts_display_unhook(void *data)
 		exynos9810_display_unregister_notifier(&ts->disp_nb);
 		ts->disp_hooked = false;
 	}
+	/*
+	 * int12 r1: the IRQ thread queues the screen work (IC reset); after
+	 * this flag and the IRQ sync no handler can, and the drain is final.
+	 */
+	WRITE_ONCE(ts->screen_dead, true);
+	if (ts->client->irq > 0)
+		synchronize_irq(ts->client->irq);
 	cancel_delayed_work_sync(&ts->screen_work);
 }
 
