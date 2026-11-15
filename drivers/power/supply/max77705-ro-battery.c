@@ -371,6 +371,11 @@ static const struct {
 #define T49_ST_CHARGING		0
 #define T49_ST_FULL		1
 #define T49_ST_NOTCHG		2
+#define T49_ST_DISCH		3	/* r5: DISCHARGING (no input) */
+/* r5: 4.9 charger_mode (sec_bat_set_charge()) */
+#define T49_CHG_CHARGING	0	/* SEC_BAT_CHG_MODE_CHARGING */
+#define T49_CHG_OFF		1	/* SEC_BAT_CHG_MODE_CHARGING_OFF */
+#define T49_CHG_BUCK_OFF	2	/* SEC_BAT_CHG_MODE_BUCK_OFF */
 /* r3: 4.9 safety timer and full/recharge (crownlte DT) */
 #define T49_EXPIRED_MS		10800000ULL	/* expired_time 10800 s */
 #define T49_RECHG_EXPIRED_MS	5400000ULL	/* recharging_expired_time 5400 s */
@@ -528,9 +533,16 @@ struct mx_ro {
 	s8 t49_disp;
 	bool t49_stop_timer;
 	u8 t49_dcnt;
-	/* r4: 4.9 CISD battery overvoltage (ab_vbat_check_count, CISD_STATE_OVER_VOLTAGE) */
+	/*
+	 * r4/r5: 4.9 CISD battery overvoltage, one field per 4.9 variable:
+	 * t49_cisd_cnt = cisd.ab_vbat_check_count, t49_cisd_ov = cisd.state &
+	 * CISD_STATE_OVER_VOLTAGE (detection), t49_vbatovlo = is_vbatovlo with
+	 * t49_health T49_VBAT_OVP (the charging stop); t49_chg_mode =
+	 * charger_mode (t49_block = charging_block)
+	 */
 	u8 t49_cisd_cnt;
-	bool t49_cisd_ov;
+	bool t49_cisd_ov, t49_vbatovlo;
+	u8 t49_chg_mode;
 	/* r4 (Sol R4-S6): the last stop was a recoverable 4.9 policy stop */
 	bool kick_policy_stop;
 	struct notifier_block disp_nb;
@@ -1229,11 +1241,59 @@ static const char *t49_off(const struct mx_ro *m)
  */
 static void t49_set_status(struct mx_ro *m, u8 st)
 {
-	if (st == T49_ST_NOTCHG) {
+	if (st == T49_ST_NOTCHG || st == T49_ST_DISCH) {
 		m->t49_expired_ms = T49_EXPIRED_MS;
 		m->t49_prev_s = 0;
 	}
 	m->t49_status = st;
+}
+
+/*
+ * r5: 4.9 sec_bat_set_charge() (sec_battery.c:943-1000): charger_mode;
+ * charging_block clear only for CHARGING; any other mode also zeroes
+ * cisd.ab_vbat_check_count (:993).
+ */
+static void t49_set_charge(struct mx_ro *m, u8 mode)
+{
+	m->t49_chg_mode = mode;
+	m->t49_block = mode != T49_CHG_CHARGING;
+	if (m->t49_block)
+		m->t49_cisd_cnt = 0;
+}
+
+/*
+ * r5 (Sol R5-S7/S8): 4.9 sec_bat_cisd_check() (sec_cisd.c:40-148), every
+ * monitor poll (from sec_bat_get_battery_info()), by status:
+ *  - CHARGING or FULL: ab_vbat_check_count = VCELL > 4400 mV ? +1 : 0; at
+ *    2 without CISD_STATE_OVER_VOLTAGE: POWER_SUPPLY_EXT_PROP_VBAT_OVP
+ *    (sec_battery.c:4360: is_vbatovlo, is_recharging false, charging_mode
+ *    NONE, health VBAT_OVP, NOT_CHARGING, CHARGING_OFF; the charging stop,
+ *    until unplug), then the state is set;
+ *  - NOT_CHARGING: the same count; at 2 only the state is set (no stop).
+ *    The set state suppresses a later stop from CHARGING until unplug;
+ *  - DISCHARGING: nothing.
+ * Reset: count and state at the detach (sec_battery.c:3974-3975); the
+ * count also in every sec_bat_set_charge() other than CHARGING (:993).
+ * (factory_mode, jig and skip_cisd skip it: not on 6.12.)
+ */
+static void t49_cisd_check(struct mx_ro *m, const struct mx_snap *s)
+{
+	if (m->t49_status != T49_ST_CHARGING && m->t49_status != T49_ST_FULL &&
+	    m->t49_status != T49_ST_NOTCHG)
+		return;
+	m->t49_cisd_cnt = s->vcell_mv > T49_CISD_VBAT_MV ? min(m->t49_cisd_cnt + 1, 255) : 0;
+	if (m->t49_cisd_cnt < T49_CISD_VBAT_CNT || m->t49_cisd_ov)
+		return;
+	if (m->t49_status != T49_ST_NOTCHG) {
+		/* VBAT_OVP (status is not DISCHARGING here) */
+		m->t49_vbatovlo = true;
+		m->t49_rechg = false;
+		m->t49_mode_none = true;
+		m->t49_health = T49_VBAT_OVP;
+		t49_set_status(m, T49_ST_NOTCHG);
+		t49_set_charge(m, T49_CHG_OFF);
+	}
+	m->t49_cisd_ov = true;
 }
 
 /*
@@ -1395,26 +1455,39 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	u8 pre;
 
 	if (s->cable == CABLE_NONE) {
-		m->t49_online = false;
-		m->t49_health = T49_GOOD;
+		if (m->t49_online) {
+			/* sec_bat_cable_work() detach (sec_battery.c:3960-4031) */
+			m->t49_online = false;
+			m->t49_mode_none = true;
+			m->t49_rechg = false;
+			m->t49_cisd_cnt = 0;
+			m->t49_cisd_ov = false;
+			t49_set_status(m, T49_ST_DISCH);
+			m->t49_wpc_limit = false;
+			m->t49_mix = false;
+			m->t49_health = T49_GOOD;
+			m->t49_vbatovlo = false;
+			t49_set_charge(m, T49_CHG_OFF);
+			m->t49_swell = false;	/* no-charge cable: swelling NONE */
+		}
+		/* every DISCHARGING poll: the swelling check resets swelling */
 		m->t49_swell = false;
-		m->t49_mix = false;
-		m->t49_wpc_limit = false;
-		m->t49_mode_none = false;
-		m->t49_rechg = false;
 		m->t49_rechg_edge = false;
-		m->t49_expired_ms = T49_EXPIRED_MS;
-		m->t49_prev_s = 0;
-		m->t49_cisd_ov = false;		/* CISD_STATE_OVER_VOLTAGE cleared */
 		t49_event(m, 0, T49_EV_SW_MODE);
 		return NULL;
 	}
 	if (!m->t49_online) {
-		/* 4.9 attach: CHARGING, charger on, polling_count 1 (full poll next) */
+		/* sec_bat_cable_work() attach (:4041-4076); polling_count 1 */
 		m->t49_online = true;
-		t49_set_status(m, T49_ST_CHARGING);
-		m->t49_mode_none = false;
-		m->t49_block = false;
+		if (!m->t49_vbatovlo && (!m->t49_block || !m->t49_swell)) {
+			m->t49_mode_none = false;
+			t49_set_status(m, m->t49_status == T49_ST_FULL ? T49_ST_FULL :
+					  T49_ST_CHARGING);
+		}
+		if (!m->t49_vbatovlo)
+			m->t49_health = T49_GOOD;
+		if (!m->t49_vbatovlo && (!m->t49_block || !m->t49_swell))
+			t49_set_charge(m, T49_CHG_CHARGING);
 		m->t49_poll_s = 0;
 	}
 
@@ -1423,26 +1496,16 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	if (full_poll)
 		m->t49_poll_s = now_s;
 
-	/* sec_bat_cisd_check() (every poll, from sec_bat_get_battery_info()) */
-	if (m->t49_status != T49_ST_NOTCHG) {
-		m->t49_cisd_cnt = s->vcell_mv > T49_CISD_VBAT_MV ? min(m->t49_cisd_cnt + 1, 255) : 0;
-		if (m->t49_cisd_cnt >= T49_CISD_VBAT_CNT && !m->t49_cisd_ov) {
-			m->t49_cisd_ov = true;
-			m->t49_rechg = false;
-			m->t49_mode_none = true;
-			m->t49_health = T49_VBAT_OVP;
-			t49_set_status(m, T49_ST_NOTCHG);
-			m->t49_block = true;
-		}
-	} else {
-		m->t49_cisd_cnt = s->vcell_mv > T49_CISD_VBAT_MV ? min(m->t49_cisd_cnt + 1, 255) : 0;
-	}
+	/* sec_bat_get_battery_info() -> sec_bat_cisd_check(), every poll */
+	t49_cisd_check(m, s);
 
-	/* sec_bat_battery_cable_check() (battery,check_count 0) */
+	/* 1. sec_bat_battery_cable_check() (battery,check_count 0) */
 	if (!s->present) {
 		m->t49_health = T49_MISSING;
-		t49_set_status(m, T49_ST_NOTCHG);
-		m->t49_block = true;
+		if (m->t49_status != T49_ST_DISCH) {
+			t49_set_status(m, T49_ST_NOTCHG);
+			t49_set_charge(m, T49_CHG_BUCK_OFF);
+		}
 		goto continue_monitor;
 	}
 	if (m->t49_health == T49_MISSING) {
@@ -1450,26 +1513,27 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 		if (m->t49_status == T49_ST_NOTCHG) {
 			t49_set_status(m, T49_ST_CHARGING);
 			if (!m->t49_swell)
-				m->t49_block = false;
+				t49_set_charge(m, T49_CHG_CHARGING);
 		}
 	}
 
-	/* sec_bat_voltage_check(): sec_bat_ovp_uvlo(), every poll */
+	/* 2. sec_bat_voltage_check(): sec_bat_ovp_uvlo(), every poll */
 	if (!(m->t49_status == T49_ST_FULL && m->t49_mode_none) &&
 	    (m->t49_health == T49_GOOD || m->t49_health == T49_OV ||
 	     m->t49_health == T49_UV)) {
 		u8 ch = t49_input_health(m, s, dtls);
 
 		if (ch != m->t49_health) {
+			/* sec_bat_ovp_uvlo_result() */
 			m->t49_health = ch;
 			if (ch == T49_GOOD) {
 				t49_set_status(m, T49_ST_CHARGING);
 				m->t49_mode_none = false;
 				if (!m->t49_swell)
-					m->t49_block = false;
+					t49_set_charge(m, T49_CHG_CHARGING);
 			} else {
 				t49_set_status(m, T49_ST_NOTCHG);
-				m->t49_block = true;
+				t49_set_charge(m, T49_CHG_OFF);
 				m->t49_mode_none = true;
 				m->t49_rechg = false;
 			}
@@ -1482,7 +1546,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 		m->t49_mode_none = false;
 		m->t49_rechg = true;
 		if (!m->t49_swell)
-			m->t49_block = false;
+			t49_set_charge(m, T49_CHG_CHARGING);
 		m->t49_rechg_edge = m->restart_en;
 		goto continue_monitor;
 	}
@@ -1490,18 +1554,18 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	if (!full_poll)
 		return t49_off(m);
 
-	/* sec_bat_time_management() */
+	/* 3. sec_bat_time_management() */
 	if (!m->t49_block && m->t49_expired_ms == 0 &&
-	    m->t49_status != T49_ST_NOTCHG) {
+	    (m->t49_status == T49_ST_CHARGING || m->t49_status == T49_ST_FULL)) {
 		m->t49_mode_none = true;
 		m->t49_health = T49_SAFETY;
 		t49_set_status(m, T49_ST_NOTCHG);
 		m->t49_rechg = false;
-		m->t49_block = true;
+		t49_set_charge(m, T49_CHG_OFF);
 		goto continue_monitor;
 	}
 
-	/* sec_bat_temperature_check(): only from these healths */
+	/* 4. sec_bat_temperature_check(): only from these healths */
 	if (m->t49_health != T49_GOOD && m->t49_health != T49_OVERHEAT &&
 	    m->t49_health != T49_COLD && m->t49_health != T49_OVERHEATLIMIT)
 		goto continue_monitor;
@@ -1517,12 +1581,17 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	else if (tb <= lo_block)
 		m->t49_health = T49_COLD;
 	if (m->t49_health != T49_GOOD) {
-		m->t49_block = true;
 		if (m->t49_health != pre) {
 			t49_set_status(m, T49_ST_NOTCHG);	/* R4-S4: timer restored */
+			t49_set_charge(m, m->t49_health == T49_COLD ? T49_CHG_OFF :
+					  T49_CHG_BUCK_OFF);
 			goto continue_monitor;	/* before the swelling check */
 		}
-		/* later polls: the swelling check sees NOT_CHARGING */
+		/* later polls: the buck back on below 4150 mV (overheat only) */
+		if (m->t49_health != T49_COLD && m->t49_chg_mode == T49_CHG_BUCK_OFF &&
+		    s->vcell_mv < T49_SWELL_CV_MV)
+			t49_set_charge(m, T49_CHG_OFF);
+		/* then the swelling check sees NOT_CHARGING */
 		m->t49_swell = false;
 		t49_event(m, 0, T49_EV_SW_MODE);
 		goto continue_monitor;
@@ -1532,13 +1601,14 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 		t49_set_status(m, s->capacity >= 100 ? T49_ST_FULL : T49_ST_CHARGING);
 		if (tb > T49_SWELL_HIGH_RECOV || tb < T49_SWELL_LOW_RECOV_2ND) {
 			m->t49_swell = true;
-			m->t49_block = true;
+			t49_set_charge(m, T49_CHG_BUCK_OFF);
 			if (tb > T49_SWELL_HIGH_RECOV)
 				t49_event(m, T49_EV_HIGH_SW, T49_EV_HIGH_SW);
 			else
 				t49_event(m, T49_EV_LOW_SW, T49_EV_LOW_SW);
 		} else {
-			m->t49_block = m->t49_status == T49_ST_FULL && m->t49_mode_none;
+			t49_set_charge(m, m->t49_status == T49_ST_FULL && m->t49_mode_none ?
+					  T49_CHG_OFF : T49_CHG_CHARGING);
 			if (tb <= T49_COOL_BLOCK || (tb < T49_COOL_RECOV && pre == T49_COLD))
 				t49_event(m, T49_EV_LOW_TEMP, T49_EV_SW_MODE);
 		}
@@ -1549,7 +1619,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	if (!m->t49_swell) {
 		if (tb >= T49_SWELL_HIGH_BLOCK || tb <= T49_SWELL_LOW_BLOCK_2ND) {
 			m->t49_swell = true;
-			m->t49_block = true;
+			t49_set_charge(m, T49_CHG_BUCK_OFF);
 			t49_event(m, tb >= T49_SWELL_HIGH_BLOCK ? T49_EV_HIGH_SW : T49_EV_LOW_SW,
 				  T49_EV_SW_MODE);
 			en_swelling = true;
@@ -1568,11 +1638,11 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 				t49_event(m, T49_EV_LOW_TEMP, T49_EV_SW_MODE);
 			else
 				t49_event(m, 0, T49_EV_SW_MODE);
-			m->t49_block = false;
+			t49_set_charge(m, T49_CHG_CHARGING);
 		} else if (s->vcell_mv < T49_SWELL_RECHG_MV && m->t49_block) {
-			m->t49_block = false;
 			m->t49_mode_none = false;	/* charging_mode 1ST */
 			en_rechg = true;
+			t49_set_charge(m, T49_CHG_CHARGING);
 			if (tb < T49_SWELL_LOW_RECOV_2ND)
 				t49_event(m, T49_EV_LOW_SW, T49_EV_SW_MODE);
 			else if (tb > T49_SWELL_HIGH_RECOV)
@@ -1589,7 +1659,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 		if (chg_dtls_status(dtls) == POWER_SUPPLY_STATUS_FULL) {
 			m->t49_mode_none = true;
 			m->t49_rechg = false;
-			m->t49_block = true;
+			t49_set_charge(m, T49_CHG_OFF);
 			m->t49_expired_ms = T49_EXPIRED_MS;
 			m->t49_prev_s = 0;
 		}
@@ -1599,7 +1669,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 		t49_set_status(m, T49_ST_FULL);
 		m->t49_mode_none = true;
 		m->t49_rechg = false;
-		m->t49_block = true;
+		t49_set_charge(m, T49_CHG_OFF);
 	}
 
 continue_monitor:

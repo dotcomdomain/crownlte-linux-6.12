@@ -39,7 +39,7 @@ import tempfile
 
 DRV = "drivers/power/supply/max77705-ro-battery.c"
 FUNCS = ("conv_chg_cc_ma", "conv_float_mv", "chg_dtls_status", "t49_event", "t49_off",
-         "t49_set_status", "t49_input_health", "t49_safety_step", "t49_recharge_due",
+         "t49_set_status", "t49_set_charge", "t49_cisd_check", "t49_input_health", "t49_safety_step", "t49_recharge_due",
          "mx_kick_t49", "mx_kick_t49_limit")
 
 
@@ -85,7 +85,8 @@ struct mx_ro {
 	bool t49_mode_none, t49_rechg, t49_rechg_edge, t49_stop_timer;
 	s8 t49_disp;
 	u8 t49_cisd_cnt;
-	bool t49_cisd_ov;
+	bool t49_cisd_ov, t49_vbatovlo;
+	u8 t49_chg_mode;
 	u64 t49_expired_ms, t49_prev_s, t49_poll_s;
 	bool restart_en;
 };
@@ -147,94 +148,160 @@ EXPIRED, RECHG_EXPIRED, STD_CURR, FLOAT = 10800 * 1000, 5400 * 1000, 2850, 4350
 
 
 class Sec49:
+    """4.9 sec_battery.c, one attribute per 4.9 variable (battery->X, cisd.X),
+    crownlte DT values; written from the 4.9 source, not from the driver"""
+
     def __init__(self, gate):
-        self.gate = gate               # G-CHG-RESTART (driver side difference only)
-        self.cable = NONE
+        self.gate = gate               # G-CHG-RESTART (driver-side difference only)
+        self.cable_type = NONE
         self.status = "DISCHARGING"
         self.health = "GOOD"
-        self.mode = "1ST"              # charging_mode
-        self.swelling = 0
-        self.block = False
-        self.ev = 0
-        self.mix = False
+        self.charging_mode = "NONE"
+        self.charger_mode = "CHARGING"
+        self.charging_block = False
+        self.swelling_mode = 0         # 0 NONE, 1 CHARGING, 2 FULL
+        self.current_event = 0
+        self.mix_limit = False
         self.chg_limit = False
         self.is_recharging = False
+        self.is_vbatovlo = False
         self.expired_time = EXPIRED
         self.prev_safety_time = 0
-        self.discharging_cnt = 0
+        self.discharging_cnt = 0       # static in sec_bat_calculate_safety_time()
         self.stop_timer = False
-        self.polling_count = 1         # 1: full poll
-        self.ab_vbat_check_count = 0   # sec_cisd.c
-        self.cisd_over_voltage = False
+        self.polling_count = 1
+        self.ab_vbat_check_count = 0   # cisd.ab_vbat_check_count
+        self.cisd_over_voltage = False  # cisd.state & CISD_STATE_OVER_VOLTAGE
 
-    def set_ev(self, val, mask):
-        self.ev = (self.ev & ~mask) | val
+    def set_ev(self, val, mask):       # sec_bat_set_current_event()
+        self.current_event = (self.current_event & ~mask) | val
 
-    def set_charging_status(self, st):
-        """sec_bat_set_charging_status() (sec_battery.c:1140)"""
+    def set_charging_status(self, st):  # sec_battery.c:1140
         if st in ("NOT_CHARGING", "DISCHARGING"):
             self.expired_time = EXPIRED
             self.prev_safety_time = 0
         self.status = st
 
-    def set_charge(self, mode):        # sec_bat_set_charge(): CHARGING clears charging_block
-        self.block = mode != "CHARGING"
+    def set_charge(self, mode):        # sec_battery.c:943-1000
+        self.charger_mode = mode
+        self.charging_block = mode != "CHARGING"
+        if mode != "CHARGING":
+            self.ab_vbat_check_count = 0          # :993
+
+    def vbat_ovp(self):                # POWER_SUPPLY_EXT_PROP_VBAT_OVP, :4360
+        if self.status != "DISCHARGING":
+            self.is_vbatovlo = True
+            self.is_recharging = False
+            self.charging_mode = "NONE"
+            self.health = "VBAT_OVP"
+            self.set_charging_status("NOT_CHARGING")
+            self.set_charge("CHARGING_OFF")
+
+    def cisd_check(self, v):           # sec_cisd.c:40-148
+        if self.status in ("CHARGING", "FULL"):
+            self.ab_vbat_check_count = self.ab_vbat_check_count + 1 if v > 4400 else 0
+            if self.ab_vbat_check_count >= 2 and not self.cisd_over_voltage:
+                self.vbat_ovp()
+                self.cisd_over_voltage = True
+        elif self.status == "NOT_CHARGING":
+            self.ab_vbat_check_count = self.ab_vbat_check_count + 1 if v > 4400 else 0
+            if self.ab_vbat_check_count >= 2 and not self.cisd_over_voltage:
+                self.cisd_over_voltage = True
+
+    def detach(self):                  # sec_bat_cable_work(), :3960-4031
+        self.charging_mode = "NONE"
+        self.is_recharging = False
+        self.ab_vbat_check_count = 0
+        self.cisd_over_voltage = False
+        self.set_charging_status("DISCHARGING")
+        self.chg_limit = False
+        self.mix_limit = False
+        self.health = "GOOD"
+        self.is_vbatovlo = False
+        self.set_charge("CHARGING_OFF")
+        self.swelling_mode = 0         # no-charge cable: swelling NONE (:3914)
+
+    def attach(self):                  # sec_bat_cable_work(), :4041-4076, :4146
+        ok = not self.is_vbatovlo and (not self.charging_block or not self.swelling_mode)
+        if ok:
+            self.charging_mode = "1ST"
+            self.set_charging_status("FULL" if self.status == "FULL" else "CHARGING")
+        if not self.is_vbatovlo:
+            self.health = "GOOD"
+        if ok:
+            self.set_charge("CHARGING")
+        self.polling_count = 1
 
     def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd, vbus=3, present=1):
         lcd = lcd != 0                 # lcd_status; unknown (-1): on
-        if cable != self.cable:
-            if cable == NONE:          # detach: DISCHARGING
-                self.set_charging_status("DISCHARGING")
-                self.health = "GOOD"
-                self.cisd_over_voltage = False
-                self.mix = self.chg_limit = False
-                self.swelling = 0
-                self.is_recharging = False
-                self.expired_time = EXPIRED
-                self.prev_safety_time = 0
-            elif self.cable == NONE:   # attach
-                self.set_charging_status("CHARGING")
-                self.mode = "1ST"
-                self.set_charge("CHARGING")
-                self.polling_count = 1
-            self.cable = cable
+        if cable != self.cable_type:
+            if cable == NONE:
+                self.detach()
+            elif self.cable_type == NONE:
+                self.attach()
+            self.cable_type = cable
         if cable == NONE:
-            self.swelling = 0          # swelling check while DISCHARGING
+            # monitor while DISCHARGING: cisd nothing; the swelling check resets
+            self.swelling_mode = 0
             self.set_ev(0, SW_MODE)
-            self.mode = "1ST"
             return None
         wl = cable == WL
         full_poll = self.polling_count == 1
         self.polling_count = 1 if self.polling_count >= 3 else self.polling_count + 1
-        # sec_bat_cisd_check() (sec_cisd.c:40)
-        if self.status in ("CHARGING", "FULL"):
-            self.ab_vbat_check_count = self.ab_vbat_check_count + 1 if v > 4400 else 0
-            if self.ab_vbat_check_count >= 2 and not self.cisd_over_voltage:
-                # POWER_SUPPLY_EXT_PROP_VBAT_OVP (sec_battery.c:4360)
-                self.is_recharging = False
-                self.mode = "NONE"
-                self.health = "VBAT_OVP"
-                self.set_charging_status("NOT_CHARGING")
-                self.set_charge("CHARGING_OFF")
-                self.cisd_over_voltage = True
-        elif self.status == "NOT_CHARGING":
-            self.ab_vbat_check_count = self.ab_vbat_check_count + 1 if v > 4400 else 0
-        # 1. sec_bat_battery_cable_check()
+        self.cisd_check(v)             # sec_bat_get_battery_info()
+        if not self.battery_cable_check(present):
+            return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
+        if not self.voltage_check(v, dtls, vbus, wl):
+            return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
+        if not full_poll:              # skip_current_monitor
+            return self.result(wl, cc, cv, inp)
+        if not self.time_management():
+            return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
+        if not self.temperature_check(tb, tu, wl, cap, v):
+            return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
+        self.swelling_check(tb, v)
+        if self.swelling_mode and not self.charging_block:
+            # sec_bat_swelling_fullcharged_check(): charger status FULL (0x3/0x4)
+            if dtls in (3, 4):
+                self.swelling_full_cnt_done(v)
+        else:
+            self.fullcharged_check(v, dtls, cap)
+        return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
+
+    def swelling_full_cnt_done(self, v):
+        self.charging_mode = "NONE"
+        self.is_recharging = False
+        self.swelling_mode = 2
+        self.set_charge("CHARGING_OFF")
+        self.expired_time = EXPIRED
+        self.prev_safety_time = 0
+
+    def fullcharged_check(self, v, dtls, cap):
+        if self.charging_mode == "NONE" or self.status == "NOT_CHARGING":
+            return
+        if dtls == 4 and v >= 4250 and cap >= 100:     # the 2nd full = the charger's done
+            self.set_charging_status("FULL")
+            self.charging_mode = "NONE"
+            self.is_recharging = False
+            self.set_charge("CHARGING_OFF")
+
+    def battery_cable_check(self, present):     # :1190
         if not present:
             self.health = "UNSPEC_FAILURE"
             if self.status != "DISCHARGING":
                 self.set_charging_status("NOT_CHARGING")
                 self.set_charge("BUCK_OFF")
-            self.continue_monitor(t, tb, tc, wl, inp, cc, iavg, lcd)
-            return self.result(wl, cc, cv, inp)
+            return False
         if self.health == "UNSPEC_FAILURE":
             self.health = "GOOD"
             if self.status == "NOT_CHARGING":
                 self.set_charging_status("CHARGING")
-                if not self.swelling:
+                if not self.swelling_mode:
                     self.set_charge("CHARGING")
-        # 2. sec_bat_voltage_check(): sec_bat_ovp_uvlo()
-        if not (self.status == "FULL" and self.mode == "NONE") and \
+        return True
+
+    def voltage_check(self, v, dtls, vbus, wl):  # :1460-1505
+        if not (self.status == "FULL" and self.charging_mode == "NONE") and \
                 self.health in ("GOOD", "OVERVOLTAGE", "UNDERVOLTAGE"):
             if vbus == 2:
                 h = "OVERVOLTAGE"
@@ -246,58 +313,30 @@ class Sec49:
                 self.health = h
                 if h == "GOOD":
                     self.set_charging_status("CHARGING")
-                    self.mode = "1ST"
-                    if not self.swelling:
+                    self.charging_mode = "1ST"
+                    if not self.swelling_mode:
                         self.set_charge("CHARGING")
                 else:
                     self.set_charging_status("NOT_CHARGING")
                     self.set_charge("CHARGING_OFF")
-                    self.mode = "NONE"
+                    self.charging_mode = "NONE"
                     self.is_recharging = False
-                self.continue_monitor(t, tb, tc, wl, inp, cc, iavg, lcd)
-                return self.result(wl, cc, cv, inp)
-        if self.check_recharge(v, dtls):           # sec_bat_voltage_check() -> false
-            self.mode = "1ST"
+                return False
+        if self.check_recharge(v, dtls):
+            self.charging_mode = "1ST"
             self.is_recharging = True
-            if not self.swelling:
+            if not self.swelling_mode:
                 self.set_charge("CHARGING")
-            self.continue_monitor(t, tb, tc, wl, inp, cc, iavg, lcd)
-            return self.result(wl, cc, cv, inp)
-        if not full_poll:                          # skip_current_monitor
-            return self.result(wl, cc, cv, inp)
-        if not self.time_management():
-            self.continue_monitor(t, tb, tc, wl, inp, cc, iavg, lcd)
-            return self.result(wl, cc, cv, inp)
-        if not self.temperature_check(tb, tu, wl, cap):
-            self.continue_monitor(t, tb, tc, wl, inp, cc, iavg, lcd)
-            return self.result(wl, cc, cv, inp)
-        self.swelling_check(tb, v)
-        if self.swelling and not self.block:   # sec_bat_swelling_fullcharged_check()
-            # sec_bat_swelling_fullcharged_check(): charger status FULL (0x3/0x4)
-            if dtls in (3, 4):
-                self.mode = "NONE"
-                self.is_recharging = False
-                self.swelling = 2
-                self.set_charge("CHARGING_OFF")
-                self.expired_time = EXPIRED
-                self.prev_safety_time = 0
-        elif (self.mode != "NONE" and self.status != "NOT_CHARGING" and dtls == 4
-              and v >= 4250 and cap >= 100):
-            # sec_bat_fullcharged_check(): the 2nd full (mapped to the charger's done)
-            self.set_charging_status("FULL")
-            self.mode = "NONE"
-            self.is_recharging = False
-            self.set_charge("CHARGING_OFF")
-        self.continue_monitor(t, tb, tc, wl, inp, cc, iavg, lcd)
-        return self.result(wl, cc, cv, inp)
+            return False
+        return True
 
     def check_recharge(self, v, dtls):
-        if self.swelling:
+        if self.swelling_mode:
             return False
-        if self.status == "CHARGING" and self.mode == "NONE":
+        if self.status == "CHARGING" and self.charging_mode == "NONE":
             return True                            # NOTIMEFULL
-        if self.status == "FULL" and self.mode == "NONE":
-            rv = FLOAT - 150 if self.ev & LOW_TEMP else 4280
+        if self.status == "FULL" and self.charging_mode == "NONE":
+            rv = FLOAT - 150 if self.current_event & LOW_TEMP else 4280
             due = v <= rv if self.gate else dtls <= 2
             if due:
                 self.expired_time = RECHG_EXPIRED
@@ -306,10 +345,10 @@ class Sec49:
         return False
 
     def time_management(self):
-        if self.block:                             # charging_start_time == 0
+        if self.charging_block:                    # charging_start_time == 0
             return True
         if self.status in ("CHARGING", "FULL") and self.expired_time == 0:
-            self.mode = "NONE"
+            self.charging_mode = "NONE"
             self.health = "SAFETY_TIMER_EXPIRE"
             self.set_charging_status("NOT_CHARGING")
             self.is_recharging = False
@@ -317,7 +356,7 @@ class Sec49:
             return False
         return True
 
-    def temperature_check(self, t, tu, wl, cap):
+    def temperature_check(self, t, tu, wl, cap, v):
         if self.health not in ("GOOD", "OVERHEAT", "COLD", "OVERHEATLIMIT"):
             return False
         hi, hrec, lo, lrec = (450, 400, 0, 50) if wl else (500, 450, 0, 50)
@@ -337,23 +376,25 @@ class Sec49:
             if self.health != "COLD":
                 self.health = "COLD"
         if self.health != "GOOD":
-            if self.health != pre:
+            if self.health != pre:                 # health_change
                 self.set_charging_status("NOT_CHARGING")
-                self.set_charge("BUCK_OFF")
+                self.set_charge("CHARGING_OFF" if self.health == "COLD" else "BUCK_OFF")
                 return False
-            self.set_charge("CHARGING_OFF")
+            if self.health in ("OVERHEAT", "OVERHEATLIMIT") and \
+                    self.charger_mode == "BUCK_OFF" and v < 4150:
+                self.set_charge("CHARGING_OFF")
             return True                            # swelling check with NOT_CHARGING
         if self.status == "NOT_CHARGING":          # recovered
             self.set_charging_status("FULL" if cap >= 100 else "CHARGING")
             if t > 390 or t < 100:
-                self.swelling = 1
+                self.swelling_mode = 1
                 self.set_charge("BUCK_OFF")
                 if t > 390:
                     self.set_ev(HIGH_SW, HIGH_SW)
                 elif t < 100:
                     self.set_ev(LOW_SW, LOW_SW)
             else:
-                if self.status == "FULL" and self.mode == "NONE":
+                if self.status == "FULL" and self.charging_mode == "NONE":
                     self.set_charge("CHARGING_OFF")
                 else:
                     self.set_charge("CHARGING")
@@ -364,34 +405,34 @@ class Sec49:
 
     def swelling_check(self, t, v):
         if self.status in ("DISCHARGING", "NOT_CHARGING"):
-            self.swelling = 0
+            self.swelling_mode = 0
             self.set_ev(0, SW_MODE)
             return
         en_swelling = en_rechg = False
-        if not self.swelling:
+        if not self.swelling_mode:
             if t >= 410 or t <= 50:
-                self.swelling = 1
+                self.swelling_mode = 1
                 self.set_charge("BUCK_OFF")
                 if t >= 410:
                     self.set_ev(HIGH_SW, SW_MODE)
                 elif t <= 50:
                     self.set_ev(LOW_SW, SW_MODE)
                 en_swelling = True
-            elif t <= 150 and not (self.ev & LOW_TEMP):
+            elif t <= 150 and not (self.current_event & LOW_TEMP):
                 self.set_ev(LOW_TEMP, LOW_TEMP)
-            elif t >= 200 and (self.ev & LOW_TEMP):
+            elif t >= 200 and (self.current_event & LOW_TEMP):
                 self.set_ev(0, LOW_TEMP)
-        if self.swelling:
+        if self.swelling_mode:
             if 100 <= t <= 390:
-                self.swelling = 0
-                self.mode = "1ST"
-                if t <= 150 or (t < 200 and (self.ev & LOW_SW)):
+                self.swelling_mode = 0
+                self.charging_mode = "1ST"
+                if t <= 150 or (t < 200 and (self.current_event & LOW_SW)):
                     self.set_ev(LOW_TEMP, SW_MODE)
                 else:
                     self.set_ev(0, SW_MODE)
                 self.set_charge("CHARGING")
-            elif v < 4000 and self.block:
-                self.mode = "1ST"
+            elif v < 4000 and self.charging_block:
+                self.charging_mode = "1ST"
                 en_rechg = True
                 self.set_charge("CHARGING")
                 if t < 100:
@@ -402,15 +443,18 @@ class Sec49:
             self.expired_time = EXPIRED
             self.prev_safety_time = 0
 
-    def continue_monitor(self, t, tb, tc, wl, inp, cc, iavg, lcd):
+    def cont(self, t, tb, tc, wl, inp, cc, cv, iavg, lcd):
+        """continue_monitor: sec_bat_set_charging_current(), the safety time"""
         if not wl:
-            self.mix = (not self.mix and tb >= 420 and tc >= 500) or (self.mix and tb > 390)
+            self.mix_limit = (not self.mix_limit and tb >= 420 and tc >= 500) or \
+                             (self.mix_limit and tb > 390)
             self.chg_limit = False
         else:
-            self.mix = False
+            self.mix_limit = False
             self.chg_limit = (not self.chg_limit and tb >= 380) or (self.chg_limit and tb > 360)
-        if not self.block:
+        if not self.charging_block:
             self.calculate_safety_time(t, inp, cc, iavg, lcd)
+        return self.result(wl, cc, cv, inp)
 
     def calculate_safety_time(self, t, inp, cc, iavg, lcd):
         expired = self.expired_time
@@ -447,20 +491,21 @@ class Sec49:
     def result(self, wl, cc, cv, inp):
         """(kick expected, expired_time)"""
         on = (self.health == "GOOD" and self.status != "NOT_CHARGING" and
-              (not self.block or (self.mode == "NONE" and not self.swelling and not self.gate)))
-        if self.swelling and not self.block and cv > 4150:
+              (not self.charging_block or
+               (self.charging_mode == "NONE" and not self.swelling_mode and not self.gate)))
+        if self.swelling_mode and not self.charging_block and cv > 4150:
             on = False                             # R3-S2: no swelling top-up without CV 4150
         if on:
             cap = None
-            if self.ev & LOW_SW:
+            if self.current_event & LOW_SW:
                 cap = 950
-            elif self.ev & HIGH_SW:
+            elif self.current_event & HIGH_SW:
                 cap = 950 if wl else 1400
-            elif self.ev & LOW_TEMP:
+            elif self.current_event & LOW_TEMP:
                 cap = 950
             if cap is not None and cc > cap:
                 on = False
-            if self.mix and inp > 425:
+            if self.mix_limit and inp > 425:
                 on = False
             if self.chg_limit and inp > 600:
                 on = False
@@ -623,6 +668,38 @@ def main():
               seqt([dict(tb=300)] * 3 + [dict(tb=300, v=4420)] * 2 + [dict(tb=300, v=4300)] * 6
                    + [dict(tb=300, cable=NONE, inp=0)] + [dict(tb=300, v=4300)] * 3),
               [True] * 4 + [False] * 7 + [None] + [True] * 3)
+        # R5-S7: one high sample before unplug, one after: no latch (4.9 resets at the detach)
+        check("R5-S7: VCELL > 4400 mV once, unplug, once again: no latch", False,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, v=4420)] + [dict(tb=300, cable=NONE, inp=0)]
+                   + [dict(tb=300, v=4420)] + [dict(tb=300, v=4300)] * 4),
+              [True] * 4 + [None] + [True] * 5)
+        # R5-S8: two high samples while NOT_CHARGING set the CISD state only; the
+        # recovery then never latches until unplug; after unplug it latches again
+        s8 = ([dict(tb=300)] * 3 + [dict(tb=500)] * 3              # overheat (BUCK_OFF)
+              + [dict(tb=500, v=4420)] * 3                         # 2 high samples: CISD state
+              + [dict(tb=300, v=4300)] * 3                         # recovery: charging
+              + [dict(tb=300, v=4420)] * 6                         # high again: no stop (4.9)
+              + [dict(tb=300, cable=NONE, inp=0)]                  # unplug clears the state
+              + [dict(tb=300, v=4420)] * 3)                        # latches again
+        check("R5-S8: CISD state set while NOT_CHARGING, recovery, high VCELL: charging goes on",
+              False, seqt(s8), [True] * 3 + [False] * 6 + [True] * 9 + [None] + [True, False, False])
+        # audit: the count restarts with every charging-off (sec_bat_set_charge(), :993)
+        check("R5 audit: high sample with the swelling stop (BUCK_OFF zeroes the count), one more: no latch",
+              False,
+              seqt([dict(tb=300)] * 3 + [dict(tb=420, v=4420)] * 2 + [dict(tb=420, v=4300)]
+                   + [dict(tb=380, v=4300)] * 3),
+              [True] * 3 + [False] * 3 + [True] * 3)
+        check("R5 audit: overheat below 4150 mV: 4.9's BUCK_OFF -> CHARGING_OFF, recovery",
+              False,
+              seqt([dict(tb=300)] * 3 + [dict(tb=510, v=4100)] * 6 + [dict(tb=300, v=4100)] * 3),
+              [True] * 3 + [False] * 6 + [True] * 3)
+        check("R5 audit: VBAT_OVP restores the safety timer and ends a recharge; unplug clears it",
+              True,
+              seqt([dict(tb=300, v=4330, dtls=4, cap=100)] * 3 + [dict(tb=300, v=4270, dtls=4, cap=99)] * 3
+                   + [dict(tb=300, v=4420)] * 3 + [dict(tb=300, cable=NONE, inp=0)]
+                   + [dict(tb=300, v=4100)] * 3),
+              [False] * 3 + [True] * 3 + [True, False, False] + [None] + [True] * 3)
+
         # R4-S5: the display state
         check("R4-S5: slow charge, screen on for 40 h: no expiry", False,
               seqt([dict(tb=300, cc=450, inp=450, iavg=50, lcd=1)] * 14400), [True] * 14400)
