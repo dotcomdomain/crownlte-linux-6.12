@@ -2612,7 +2612,9 @@ static void mx_selftest_work(struct work_struct *work)
 	dev_info(m->dev,
 		 "battery selftest: i2c reads=%lu read_errors=%lu writes=%lu (%s) fg_cfg_changed=%d chg_cnfg_changed=%d learned_changed=%d muic_opcode_writes=%d (at probe %d) sane=%d -> %s\n",
 		 m->reads, m->read_errors, m->writes,
-		 m->kick_en ? "CNFG_06 WDTCLR kicks only" : "no write enabled",
+		 !m->kick_en ? "no write enabled" : m->restart_en ?
+		 "CNFG_06 WDTCLR kicks and G-CHG-RESTART CNFG_00 CHG off/on only" :
+		 "CNFG_06 WDTCLR kicks only",
 		 fg_diff, chg_diff, learn_diff, muic_now, m->muic_writes_at_probe,
 		 sane, pass ? "PASS" : "FAIL");
 }
