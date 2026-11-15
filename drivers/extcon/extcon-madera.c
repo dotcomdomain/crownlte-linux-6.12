@@ -3410,19 +3410,24 @@ static int madera_extcon_probe(struct platform_device *pdev)
 	int jack_irq_fall, jack_irq_rise;
 	int ret, mode, i, hpdet_short_measured;
 
-	/* quick exit if Madera irqchip driver hasn't completed probe */
-	if (!madera->irq_dev) {
-		dev_dbg(&pdev->dev, "irqchip driver not ready\n");
-		return -EPROBE_DEFER;
-	}
-
-	/* crownlte A5b: only once the card is instantiated (no DAPM use mid-bind) */
-	if (!madera->dapm || !madera->dapm->card || !madera->dapm->card->instantiated)
-		return -EPROBE_DEFER;
-
-	/* crownlte A5b: the card quarantined the codec in this boot */
+	/* crownlte A5b/A6: the card quarantined the codec in this boot */
 	if (READ_ONCE(madera->accdet_off))
 		return -ENODEV;
+
+	/*
+	 * quick exit if Madera irqchip driver hasn't completed probe. A6: the
+	 * reasons are recorded (devices_deferred); no codec access before.
+	 */
+	if (!madera->irq_dev)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER, "waiting for the madera IRQ chip\n");
+
+	/*
+	 * crownlte A5b: only once the card is instantiated (no DAPM use
+	 * mid-bind); the card binds this device right after it registered.
+	 */
+	if (!madera->dapm || !madera->dapm->card || !madera->dapm->card->instantiated)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				     "waiting for the sound card (bound once it registers)\n");
 
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
 	if (!info)
