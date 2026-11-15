@@ -17,8 +17,14 @@
 #if IS_ENABLED(CONFIG_EXYNOS9810_LEGACY_CAL)
 /* number of clocks fenced / released */
 int exynos9810_clk_pd_fence(unsigned int pd, bool off);
+/* sleep-3 R3: fence a domain found already off (no CMU read; clocks recorded off) */
+int exynos9810_clk_pd_fence_lost(unsigned int pd);
 #else
 static inline int exynos9810_clk_pd_fence(unsigned int pd, bool off)
+{
+	return 0;
+}
+static inline int exynos9810_clk_pd_fence_lost(unsigned int pd)
 {
 	return 0;
 }
