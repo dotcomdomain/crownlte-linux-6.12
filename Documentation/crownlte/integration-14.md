@@ -475,6 +475,7 @@ round, the three packs are rebuilt with build-41 under new names (this section's
 | ramdisk | build-40 `db24f6259f3a714ddb4a3eac511d818bea451547821436e266d1dec163f09d8e` (PID1 `c416f1b5...`) instead of build-38 | packs |
 | host suite | `tests-i14.sh` gains `a6-names-check.py` and its `--mutations` | int14-tools |
 | doc | this section | this doc commit |
+| r3b packs (PID1 Sol R3 APPROVED `04d7074`) | the r3 kernel, config and DTBs unchanged; ramdisk build-41 `9c899d792103106853ad0ca181560c7e8755d4a0e4ca6ce88ca63a4574b27ad5` (PID1 `593d4e1b...`: newline only at an explicit stream gap) instead of build-40; the r3 packs stay | the r3b ledger doc commit |
 
 **r3 build and tests** (tree 5310b3628):
 - config `crownlte-int14.config` `de8e1bb6...` unchanged, stable through the build;
@@ -497,6 +498,19 @@ round, the three packs are rebuilt with build-41 under new names (this section's
 | `rom-ram/pack-romram-int14-nfcbl-r3` | `9083bf8a618cbe542ff1919b4e12cc55667c0b83ccbe9084c166ff32dab4bb56` | `6989d62dbf6dd69940cffac1bc534b613ac7e380b67e54fbe8b6928cc2da20f8` |
 
 PC: `trial-romram-20261104\int14-r3\`, `\int14-rtc-r3\`, `\int14-nfcbl-r3\` (`SHA256SUMS`,
-`PROVENANCE.txt`). The trial checklist (section 8) stands, item 4 (audio) included. Serial: with
+`PROVENANCE.txt`).
+
+**r3b artifacts** (the same Image `a648b720...`, config `de8e1bb6...` and int14 DTBs; ramdisk
+build-41 `9c899d79...`, PID1 Sol R3 APPROVED; shim bbea959; kernel source label 5310b3628):
+
+| Pack | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|
+| `rom-ram/pack-romram-int14-r3b` | `e5ac5fee5c22e80415f778d4f006eb8cd7a85fc01dafff21ea1098f4ed35ebfe` | `cb02daaa412c71dba072233bc921c250126390953533a0702b5c9890a3b099ac` |
+| `rom-ram/pack-romram-int14-rtc-r3b` | `50e9398026db5ad50d95cd371dd3518b86c64f4dd14afc03002261cece343756` | `d5553e5c0d81a295de487f38fc0903b6bd99ae7ef12a4bb5ea977b0a6ab3ec69` |
+| `rom-ram/pack-romram-int14-nfcbl-r3b` | `19592aebbd92f45576a24791b304245172db9d4f6ada3e658092f02da57d6620` | `010843130b7b783e7f4e28bb18afe6ea711692c8f472c95d1386581d47e9fdb0` |
+
+PC: `trial-romram-20261104\int14-r3b\`, `\int14-rtc-r3b\`, `\int14-nfcbl-r3b\` (`SHA256SUMS`,
+`PROVENANCE.txt`). The trial checklist (section 8) stands for r3 and r3b, item 4 (audio) included.
+Serial: with
 the stage disabled, the capture now gets the `CROWNLTE-UFS-DISABLED-1` line and the log instead
 of silence (RUN-SHEET.md in the rom-ram source).
