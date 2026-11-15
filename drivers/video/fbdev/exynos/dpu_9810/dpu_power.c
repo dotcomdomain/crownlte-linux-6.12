@@ -844,6 +844,40 @@ static int dp_clk_on(struct dpu_pwr *p)
 	return 0;
 }
 
+/*
+ * sleep-3 R1 (Sol R1-S2): the domain is powered (PMU read back) but its
+ * clock is not confirmed: a failed domain off (aclk already released) or a
+ * failed domain on/raw off. Nothing in BLK_DPU (DECON, DSIM, DPP/IDMA,
+ * SysMMU, the lockless register readers) may run before the clock is back:
+ * the clock fence is lifted only for the CMU_DPU access of aclk on + the
+ * user-mux readback, and the register gate opens only once it is
+ * confirmed. On a failure the fence goes back, the gate stays shut and
+ * E9810_RDY_CLK stays clear: the caller takes the domain down raw (pd only,
+ * no BLK_DPU access) or leaves it fenced for the next screen off.
+ */
+static int dp_recover_clk(struct dpu_pwr *p)
+{
+	struct dpu_dev *d = p->d;
+	int ret;
+
+	if (p->ready & E9810_RDY_CLK)
+		return 0;
+	if (dp_step(p, E9810_ST_RECOVER_CLK, p->ready))
+		return -EIO;
+	exynos9810_clk_pd_fence(EXYNOS9810_CLK_PD_DPU, false);
+	ret = dp_clk_on(p);
+	if (ret) {
+		exynos9810_clk_pd_fence(EXYNOS9810_CLK_PD_DPU, true);
+		dpu_regs_gate(d, true);
+		dev_err(d->dev, DP_PFX "CMU_DPU clock (aclk / user mux) not confirmed on a powered domain: %d, no BLK_DPU access\n",
+			ret);
+		return ret;
+	}
+	p->ready |= E9810_RDY_CLK;
+	dpu_regs_gate(d, false);
+	return 0;
+}
+
 static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 {
 	struct dpu_dev *d = p->d;
@@ -883,16 +917,21 @@ static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 			ret = -EIO;
 		if (ret) {
 			*why = "DPU domain off (cal_pd_control)";
-			if (dpu_hw_powered(d)) {
-				/* still powered: back to a working, translating DPU */
-				exynos9810_clk_pd_fence(EXYNOS9810_CLK_PD_DPU, false);
-				if (!dp_clk_on(p))
-					p->ready |= E9810_RDY_CLK;
-				dpu_regs_gate(d, false);
-				if (d->iommu && exynos_iommu_master_pd_on_restore(d->dev))
-					dev_err(d->dev, DP_PFX "SysMMU restore after the failed domain off failed too\n");
-				else
+			/*
+			 * still powered: back to a working, translating DPU, but
+			 * the clock first (Sol R1-S2). Without a confirmed clock
+			 * the registers stay gated, the clocks fenced and the
+			 * SysMMUs off; the retry's screen off recovers the clock
+			 * or takes the domain down raw.
+			 */
+			if (dpu_hw_powered(d) && !dp_recover_clk(p)) {
+				if (!d->iommu)
 					p->ready |= E9810_RDY_MMU;
+				else if (!dp_step(p, E9810_ST_SYSMMU, 1) &&
+					 !exynos_iommu_master_pd_on_restore(d->dev))
+					p->ready |= E9810_RDY_MMU;
+				else
+					dev_err(d->dev, DP_PFX "SysMMU restore after the failed domain off failed too\n");
 			}
 			return ret;
 		}
@@ -984,8 +1023,30 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 		p->ready = 0;
 		goto done;	/* domain level: already off */
 	}
-	if (p->state == DP_ON)
-		p->ready = E9810_RDY_ALL;	/* a screen that is on has every block up */
+	p->ready = e9810_dp_off_ready(p->state == DP_ON, p->domain, p->ready);
+	/*
+	 * Sol R1-S2: a domain found on without a confirmed clock (a failed
+	 * domain off/on): the clock before any BLK_DPU access (the trigger
+	 * mask below is a DECON write), else the domain goes down raw without
+	 * one. DECON is not running here: the clock is only lost after the
+	 * DECON stop and the DMA idle check, or before any DECON start.
+	 */
+	if (!(p->ready & E9810_RDY_CLK) && dp_recover_clk(p)) {
+		dp_step(p, E9810_ST_OFF_ISO, p->phy_iso);
+		regmap_update_bits(d->pmu, p->phy_iso, BIT(0), 0);	/* PMU, not BLK_DPU */
+		p->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+		if (d->te_irq > 0 && !p->te_off) {
+			disable_irq(d->te_irq);
+			p->te_off = true;
+		}
+		ret = dp_domain_down_raw(p, &why);
+		if (!ret) {
+			dp_set_dma_busy(p, false);	/* no DMA without power */
+			dev_warn(d->dev, DP_PFX "screen off (%s): clock not confirmed, domain taken off without BLK_DPU access\n",
+				 who);
+		}
+		goto done;
+	}
 	if (p->state == DP_ON) {
 		p->off_gc = decon_rd(d, GLOBAL_CONTROL);
 		p->off_trig = decon_rd(d, HW_SW_TRIG_CONTROL);
@@ -1721,8 +1782,17 @@ int dpu_power_init(struct dpu_dev *d)
 		p->aclk_mux = clk_get_parent(p->aclk);
 		if (!p->phy || !p->sysreg || !p->aclk_mux)
 			return dev_err_probe(d->dev, -EINVAL, DP_PFX "domain level needs the \"dsim-phy\" and \"sysreg\" register windows and the aclk parent\n");
-		/* the domain is on (SBoot): 4.9 runtime resume took aclk at probe */
-		ret = dp_clk_on(p);
+		/*
+		 * the domain is on (SBoot): 4.9 runtime resume took aclk at probe.
+		 * sleep-3 R1: unlike dp_clk_on(), the reference stays when the user
+		 * mux does not read back: releasing it would switch the CMU_DPU user
+		 * mux to OSC under the display SBoot left scanning out, unless another
+		 * consumer holds it (sleep-3 released it after the CAL readback, which
+		 * read 0 for every mux: R1-S1).
+		 */
+		ret = clk_prepare_enable(p->aclk);
+		if (!ret && !__clk_is_enabled(p->aclk_mux))
+			ret = -EIO;
 		if (ret)
 			return dev_err_probe(d->dev, ret, DP_PFX "aclk (GATE_DPU / user mux) not confirmed at probe\n");
 		ret = cal_pd_set_smc_id(p->cal_id, p->need_smc);
