@@ -478,8 +478,13 @@ static void dp_dphy_resetn(struct dpu_dev *d, u32 en)
 	ds_wr_mask(d, DS_SWRST, val, DS_SWRST_DPHY_RST);
 }
 
-/* up to LP-11 with the HS clock not requested yet (panel reset window) */
-static int dp_dsim_init(struct dpu_pwr *p, const char **why)
+/*
+ * up to LP-11 with the HS clock not requested yet (panel reset window).
+ * E9810_DP_DSIM goes into @done only at the DSIM reset, the first DSIM
+ * register access, after the reset select and the isolation release were
+ * read back (Sol R2-S4): a failure before it leaves the DSIM untouched.
+ */
+static int dp_dsim_init(struct dpu_pwr *p, unsigned int *done, const char **why)
 {
 	struct dpu_dev *d = p->d;
 	unsigned int i, n = 0;
@@ -517,6 +522,7 @@ static int dp_dsim_init(struct dpu_pwr *p, const char **why)
 		*why = "DSIM reset: not ready";
 		return -EIO;
 	}
+	*done |= E9810_DP_DSIM;		/* from here on the DSIM may be half set up */
 	ds_wr_mask(d, DS_CLK_CTRL, 0, DS_CLOCK_SEL);		/* OSC */
 	dp_dphy_resetn(d, 1);		/* 4.9 "DPHY reset start": bit 16 written 0 */
 	ds_wr_mask(d, DS_SWRST, DS_SWRST_RESET, DS_SWRST_RESET);	/* sw reset */
@@ -1118,12 +1124,20 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 	pb_publish(0);
 	if (!p->domain)
 		goto done;
-	r = dp_step(p, E9810_ST_OFF_DSIM, 0);
-	if (!r)
-		r = dp_dsim_stop(p);
-	if (r && !ret) {
-		why = "DSIM stop (clock lane / software reset)";
-		ret = r;
+	/*
+	 * Sol R2-S4: the DSIM stop (link writes, DPHY_STATUS polls) only with
+	 * the reset select and the isolation release confirmed. Without them
+	 * (a screen on that failed before them) the DSIM was not touched since
+	 * the domain came on: nothing to stop, the PHY is isolated below (PMU).
+	 */
+	if (e9810_dp_step_ok(E9810_ST_OFF_DSIM, p->ready)) {
+		r = dp_step(p, E9810_ST_OFF_DSIM, 0);
+		if (!r)
+			r = dp_dsim_stop(p);
+		if (r && !ret) {
+			why = "DSIM stop (clock lane / software reset)";
+			ret = r;
+		}
 	}
 	dp_step(p, E9810_ST_OFF_ISO, p->phy_iso);
 	regmap_update_bits(d->pmu, p->phy_iso, BIT(0), 0);	/* phy_power_off() */
@@ -1186,6 +1200,9 @@ static void dp_unwind(struct dpu_pwr *p, unsigned int done)
 		u &= ~(E9810_UNDO_TRIG | E9810_UNDO_DECON | E9810_UNDO_DSIM);
 	if (!e9810_dp_step_ok(E9810_ST_OFF_PANEL, p->ready))
 		u &= ~E9810_UNDO_PANEL;
+	/* Sol R2-S4: no DSIM access without the reset select + isolation release */
+	if (!e9810_dp_step_ok(E9810_ST_OFF_DSIM, p->ready))
+		u &= ~E9810_UNDO_DSIM;
 	if (u & E9810_UNDO_TRIG)
 		dpu_hw_trigger(d, false);
 	if (u & E9810_UNDO_DECON) {
@@ -1292,11 +1309,20 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 			enable_irq(d->te_irq);
 			p->te_off = false;
 		}
-		/* 4.9 _dsim_enable(): link up to LP-11, panel reset, HS clock */
-		done |= E9810_DP_DSIM;
-		ret = dp_dsim_init(p, &why);
+		/*
+		 * 4.9 _dsim_enable(): link up to LP-11, panel reset, HS clock.
+		 * E9810_DP_DSIM is set inside, at the first DSIM access (Sol R2-S4).
+		 */
+		ret = dp_dsim_init(p, &done, &why);
 		if (ret)
 			goto fail;
+		/*
+		 * DECON/windows set up here, before the panel reset and sleep out;
+		 * 4.9 runs decon_reg_init() after the panel sleepout and programs
+		 * the windows at the first update. DECON is not enabled until
+		 * decon-start, after the panel init, in both. Kept as is: this
+		 * order passed on hardware (sleep3-r1 trial, sleep-3.md section 10).
+		 */
 		ret = dp_decon_init(p);
 		if (!ret)
 			ret = dp_windows(p);
