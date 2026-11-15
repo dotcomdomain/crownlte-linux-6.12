@@ -470,8 +470,15 @@ static void sec_nfc_bl_refused(struct sec_nfc *nfc, enum sec_nfc_bl_verdict v,
  * adapter->retries times (3 on this HSI2C); with the bus locked the
  * retries are off for this one transfer, so 3 sends are at most 3
  * attempts. Every adapter user reads ->retries under the same lock.
+ *
+ * R4: the session deadline is checked again here, with read_mutex and the
+ * bus lock held, immediately before __i2c_transfer(): past it nothing is
+ * sent, *late is set and the caller refuses the write after releasing both
+ * locks. Between this check and the controller starting the transfer
+ * there is no lock wait or sleep (the HSI2C xfer only does clk_enable()),
+ * only preemption and interrupts.
  */
-static int sec_nfc_send_once(struct sec_nfc *nfc, size_t count)
+static int sec_nfc_send_once(struct sec_nfc *nfc, size_t count, bool *late)
 {
 	struct i2c_adapter *adap = nfc->client->adapter;
 	struct i2c_msg msg = {
@@ -483,6 +490,11 @@ static int sec_nfc_send_once(struct sec_nfc *nfc, size_t count)
 	int retries, ret;
 
 	i2c_lock_bus(adap, I2C_LOCK_SEGMENT);
+	*late = time_after_eq(jiffies, nfc->bl_deadline);
+	if (*late) {
+		i2c_unlock_bus(adap, I2C_LOCK_SEGMENT);
+		return -EPERM;
+	}
 	retries = adap->retries;
 	adap->retries = 0;
 	ret = __i2c_transfer(adap, &msg, 1);
@@ -562,7 +574,7 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 	struct sec_nfc *nfc = file_nfc(file);
 	enum sec_nfc_bl_verdict v = SEC_NFC_BL_FORWARD;
 	size_t asked = count;
-	bool bl_info;
+	bool bl_info, late = false;
 	int ret = 0;
 
 	mutex_lock(&nfc->mutex);
@@ -595,12 +607,19 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 		goto out;
 	mutex_lock(&nfc->read_mutex);
 	if (bl_info)
-		ret = sec_nfc_send_once(nfc, count);
+		ret = sec_nfc_send_once(nfc, count, &late);
 	else
 		ret = i2c_master_send(nfc->client, nfc->buf, count);
-	if (nfc->read_irq == SEC_NFC_SKIP)
+	if (!late && nfc->read_irq == SEC_NFC_SKIP)
 		nfc->read_irq = SEC_NFC_NONE;
 	mutex_unlock(&nfc->read_mutex);
+	if (late) {
+		/* R4: deadline passed while waiting for the locks; nothing was sent */
+		v = sec_nfc_bl_send_expired(&nfc->bl);
+		sec_nfc_bl_refused(nfc, v, asked, count);
+		ret = -EPERM;
+		goto out;
+	}
 	if (ret == -EREMOTEIO)
 		ret = -ERESTART;
 	else if (ret >= 0 && ret != (int)count)

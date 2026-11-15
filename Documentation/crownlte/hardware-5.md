@@ -279,6 +279,9 @@ rail off or unknown). No firmware/bootloader mode.
   warnings each. hw1-hw4 byte-identical. Host test 52534927 checks, 0 failures. Packs
   `rom-ram/pack-romram-hw5-r3` (trial DTB, G-NFC-BL closed) and `rom-ram/pack-romram-hw5-r3-nfcbl`
   (G-NFC-BL open); PC `trial-romram-20261104\hw5-r3\` and `\hw5-r3-nfcbl\` (replace hw5-r2).
+- r4 (Sol R4 nit): W=1 0/0, Image 0 warnings, sha256 10b0ad38, a second make compiles nothing;
+  guard pass; every DTB unchanged from r3. Host test 52534941 checks, 0 failures. Packs
+  `pack-romram-hw5-r4` / `pack-romram-hw5-r4-nfcbl`, PC `hw5-r4\` / `hw5-r4-nfcbl\` (replace r3).
 
 ## 9. Owner test plan
 
@@ -325,6 +328,12 @@ r3 (Sol R3 on f142f78c3; R2-S4 resolved):
 | R1-S1 | "no firmware-storage write" for G-NFC-BL unproven (command 1's internal effect unknown) | section 12 states the precise guarantee (4.9-equivalent exposure, every known update/erase/write command blocked, command 1 not proven); G-NFC-BL is an owner gate: closed in the trial and daily DTBs (both byte-identical to r1 again), open only in the new `-nfcbl` trial DTB (`exynos9810-crownlte-hw5-nfc-bl.dtsi`) |
 | R3-S1 | 3 tries counted sends, not bus attempts (adapter retries 3: up to 12) | command 1 is sent with the adapter retries off for that transfer (`sec_nfc_send_once()`): 3 sends = at most 3 attempts; doc: a failed attempt may still have delivered the packet |
 | R3-S2 | expiry best effort; a write stalled in its copy could forward command 1 after the deadline | the filter checks the deadline after the copy, right before the transfer (`SEC_NFC_BL_REFUSE_EXPIRED`); doc: the forced power cycle at the deadline is subject to scheduling and the mutex; host test cases added |
+
+r4 (Sol R4 APPROVED at 78bf2b82d, one nit): **R3-S2** the deadline check ran before `read_mutex`
+and the bus lock; a thread delayed there could still send command 1 after expiry. Now
+`sec_nfc_send_once()` rechecks it with both locks held, immediately before `__i2c_transfer()`;
+a late send releases both and is refused like an expired write (`sec_nfc_bl_send_expired()`,
+host test cases); the remaining preemption/interrupt window is stated in 12.3.
 
 ## 11. Can the chip firmware be compared with the vendor file byte for byte?
 
@@ -547,10 +556,16 @@ any other bytes.
   so the HAL's retries and the rest of a split packet never reach the NCI firmware either.
 - Session end: `SET_MODE` 0 or 1 (also NPT OFF, close, remove, shutdown), a refusal, or the
   deadline 3 s after entry. `SET_MODE` 2 inside a session continues it (no second command 1).
-- Deadline (r3, R3-S2): every write in a session is judged after its buffer was copied (the copy
-  may sleep on a user fault while holding the device mutex) and right before the transfer; past
-  the deadline it is refused (`session deadline passed`), latched, and the chip forced to normal
-  mode, so **no packet is forwarded after the deadline**. The forced normal mode at the deadline
+- Deadline (r3, R3-S2; r4): every write in a session is judged after its buffer was copied (the
+  copy may sleep on a user fault while holding the device mutex); past the deadline it is refused
+  (`session deadline passed`), latched, and the chip forced to normal mode. r4 (Sol R4): the
+  command 1 that passed that check is checked again in `sec_nfc_send_once()` with `read_mutex`
+  and the bus lock held, immediately before `__i2c_transfer()`; past the deadline nothing is
+  sent, both locks are released and the write is refused the same way (forced normal mode,
+  latch). The remaining limit, precisely: between that last check and the controller starting
+  the transfer the thread waits for no lock and does not sleep (the HSI2C xfer only calls
+  `clk_enable()`), but it can be preempted or interrupted, so a transfer can start after the
+  deadline by that preemption/interrupt delay, never after a lock wait or a user fault. The forced normal mode at the deadline
   itself runs from a delayed work item (`G-NFC-BL: bootloader session timed out after 3000 ms
   (command 1 done|not sent): forced to normal mode`, latched like a refusal); it is subject to
   scheduling and to acquiring the device mutex, so the power cycle can come later than 3 s (for
@@ -615,8 +630,8 @@ is not known, section 12 above).
 ### 12.5 Tests
 
 - Host test `tools/testing/crownlte/sec-nfc-bl-test.sh` (run from the kernel tree; gcc, ASan +
-  UBSan, `-Wall -Wextra -Werror`) compiles `crownlte-sec-nfc-bl.h` unchanged: **52534927 checks,
-  0 failures** (r2: 52334915). Covered: all 256 x 256 x 256 values of bytes 0-2 with byte 3 in
+  UBSan, `-Wall -Wextra -Werror`) compiles `crownlte-sec-nfc-bl.h` unchanged: **52534941 checks,
+  0 failures** (r3: 52534927, r2: 52334915). Covered: all 256 x 256 x 256 values of bytes 0-2 with byte 3 in
   {00, 01, ff};
   every non-zero value of every parameter byte; every length 0..600 except 11 with a NULL packet
   pointer (the filter never reads a packet of the wrong length); 2 million random packets against
@@ -632,9 +647,12 @@ is not known, section 12 above).
   command 2 and an unreadable write are refused with "deadline passed" and latch; latched plus
   expired stays latched; a mode request clears it and a new session forwards again; outside a
   session the deadline has no effect; 200000 random packets past the deadline, none forwarded.
+  r4: a command 1 judged in time whose deadline passes before the transfer (first, or a repeat
+  after a failed send) ends refused and latched, not counted as sent; a mode request clears it.
 - Mutation check: eight deliberate weakenings of the header (toggle mask, second-command check,
   latch on refusal, parameter check, length high byte, transfer limit, latch check, r3 deadline
-  check) each make the test fail (1 to 435767 failures).
+  check) each make the test fail (1 to 435767 failures); r4: dropping the latch of a send that
+  turned late fails 6 checks.
 - The driver glue (session start/end, refusal, forced normal mode, timeout work, the one-attempt
   send) is W=1 clean and is checked on the phone by 12.6.
 

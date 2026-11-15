@@ -23,7 +23,9 @@
  *     update of nfc.fw.downloadmode_force) is refused at command 2;
  *  F7 (R3-S2) past the session deadline nothing is forwarded, whatever the
  *     packet, and the refusal latches; outside a session the deadline has
- *     no effect.
+ *     no effect; (R4) a command 1 judged in time whose deadline passes
+ *     before the transfer (the recheck under the locks) ends the same way:
+ *     refused, latched, not counted as sent.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -329,6 +331,25 @@ static void sessions(void)
 			sec_nfc_bl_sent(&s, false);
 		CHECK(wx(&s, b, n) == SEC_NFC_BL_REFUSE_EXPIRED && s.latched,
 		      "random expired %d", i);
+	}
+
+	/* F7 (R4): the deadline passes between the judgement and the transfer */
+	for (t = 0; t < 2; t++) {
+		sec_nfc_bl_mode_request(&s);
+		sec_nfc_bl_start(&s);
+		if (t)
+			sec_nfc_bl_sent(&s, false);	/* a repeat after a failed send */
+		n = pkt(b, 0, t, 1, zero7, 7);
+		CHECK(w(&s, b, n) == SEC_NFC_BL_FORWARD, "R4 judged in time %d", t);
+		CHECK(sec_nfc_bl_send_expired(&s) == SEC_NFC_BL_REFUSE_EXPIRED &&
+		      !s.active && s.latched, "R4 late at the transfer %d", t);
+		CHECK(!s.info_done && s.info_tries == (unsigned int)t, "R4 late send not counted %d", t);
+		CHECK(w(&s, b, n) == SEC_NFC_BL_REFUSE_LATCHED, "R4 retry latched %d", t);
+		CHECK(wx(&s, b, n) == SEC_NFC_BL_REFUSE_LATCHED, "R4 retry latched, expired %d", t);
+		sec_nfc_bl_mode_request(&s);
+		CHECK(!sec_nfc_bl_filtering(&s), "R4 mode request clears %d", t);
+		sec_nfc_bl_start(&s);
+		CHECK(w(&s, b, n) == SEC_NFC_BL_FORWARD, "R4 new session %d", t);
 	}
 
 	/* every verdict has a reason text */

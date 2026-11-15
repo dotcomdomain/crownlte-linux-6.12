@@ -169,6 +169,19 @@ static inline enum sec_nfc_bl_verdict sec_nfc_bl_write(struct sec_nfc_bl *s,
 	return v;
 }
 
+/*
+ * R4: the driver rechecks the deadline with read_mutex and the bus lock held,
+ * right before the transfer; past it nothing is sent and the write ends as
+ * an expired one (refused, latched; the caller forces normal mode after
+ * releasing both locks).
+ */
+static inline enum sec_nfc_bl_verdict sec_nfc_bl_send_expired(struct sec_nfc_bl *s)
+{
+	s->active = false;
+	s->latched = true;
+	return SEC_NFC_BL_REFUSE_EXPIRED;
+}
+
 /* the outcome of a forwarded command 1: complete, or the I2C transfer failed */
 static inline void sec_nfc_bl_sent(struct sec_nfc_bl *s, bool complete)
 {
