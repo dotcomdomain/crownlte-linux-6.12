@@ -26,6 +26,7 @@
 #include <linux/ratelimit.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
 #include <soc/samsung/exynos9810-sysmmu-sink.h>
@@ -389,6 +390,12 @@ struct sysmmu_drvdata {
 	 * precedence.
 	 */
 	bool mpd_dma_busy;
+	/*
+	 * sleep-3 R4 (Sol R4-S6): with DMA not idle, an s2idle (every domain
+	 * stays powered) keeps the translation instead of refusing: no
+	 * register access at the suspend, none at the matching resume.
+	 */
+	bool kept_s2idle;
 };
 
 #define SYSMMU_REG(data, reg) ((data)->sfrbase + (data)->variant->reg)
@@ -1285,7 +1292,16 @@ static int __maybe_unused exynos_sysmmu_suspend(struct device *dev)
 
 		mutex_lock(&owner->rpm_lock);
 		/* sleep-2: nothing to save while the master's domain is off */
-		if (data->domain && !data->mpd_off && data->mpd_dma_busy) {
+		if (data->domain && !data->mpd_off && data->mpd_dma_busy &&
+		    pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+			/*
+			 * sleep-3 R4: s2idle keeps the domain powered: the SysMMU
+			 * goes on translating the outstanding fetch, untouched
+			 */
+			dev_warn(data->sysmmu, "s2idle: %s reports DMA not idle: translation kept, no bypass\n",
+				 dev_name(master));
+			data->kept_s2idle = true;
+		} else if (data->domain && !data->mpd_off && data->mpd_dma_busy) {
 			/* Sol R3-S1: keep translating for an outstanding fetch */
 			dev_err(data->sysmmu, "suspend refused: %s reports DMA not idle (translation kept)\n",
 				dev_name(master));
@@ -1315,7 +1331,9 @@ static int __maybe_unused exynos_sysmmu_resume(struct device *dev)
 		 * the master's resume in a system resume): the master programs
 		 * it after the domain is back (exynos_iommu_master_pd_on_restore)
 		 */
-		if (data->domain && !data->mpd_off) {
+		if (data->kept_s2idle) {
+			data->kept_s2idle = false;	/* never disabled: nothing to restore */
+		} else if (data->domain && !data->mpd_off) {
 			dev_dbg(data->sysmmu, "restoring state\n");
 			sysmmu_a2_bound_begin(data, "ABOX SysMMU runtime resume");
 			__sysmmu_enable(data);

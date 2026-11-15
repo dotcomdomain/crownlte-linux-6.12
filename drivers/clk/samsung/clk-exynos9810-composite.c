@@ -1451,6 +1451,41 @@ out:
 }
 EXPORT_SYMBOL_GPL(exynos9810_clk_pd_fence);
 
+/*
+ * crownlte sleep-3 R3 (Sol R3-S4): the domain is already off (found off,
+ * not switched off by its driver), so its CMU must not be read: fence with
+ * every clock of the block recorded as disabled, rate 0. Requests made
+ * while fenced are recorded and applied at the release as for
+ * exynos9810_clk_pd_fence(); after the release the hardware is read again.
+ */
+int exynos9810_clk_pd_fence_lost(unsigned int pd)
+{
+	unsigned long flags;
+	unsigned int i;
+	int n = 0;
+
+	if (!pd || pd >= BITS_PER_LONG)
+		return -EINVAL;
+	spin_lock_irqsave(&vclk_pd_lock, flags);
+	if (test_bit(pd, &vclk_pd_fenced))
+		goto out;
+	for (i = 0; i < vclk_pd_n; i++) {
+		struct exynos9810_legacy_vclk *v = vclk_pd_list[i];
+
+		if (v->pd != pd)
+			continue;
+		n++;
+		v->pd_en = false;
+		v->pd_rate = 0;
+		v->pd_dirty = false;
+	}
+	set_bit(pd, &vclk_pd_fenced);
+out:
+	spin_unlock_irqrestore(&vclk_pd_lock, flags);
+	return n;
+}
+EXPORT_SYMBOL_GPL(exynos9810_clk_pd_fence_lost);
+
 /* while fenced: record an enable/disable for the release, no CMU access */
 static bool vclk_pd_defer(struct exynos9810_legacy_vclk *vclk, bool en, unsigned long *flags)
 {

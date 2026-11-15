@@ -419,6 +419,9 @@ bool dpu_fmt_is_yuv(u32 dpp_fmt);
 /* decon_drv.c: DECON-side guard around panel commands */
 /* IDMA active (shadow) copy of the SFRs */
 #define IDMA_ACTIVE_OFS	0x800
+/* sleep-3: display power breadcrumbs (dpu_breadcrumb.c) */
+int dpu_bc_init(struct device *dev);
+void dpu_bc_mark(unsigned int step, u32 arg);
 bool dpu_regs_begin(struct dpu_dev *d, unsigned long *flags);
 u32 dpu_hw_decon_rd(struct dpu_dev *d, u32 off);
 u32 dpu_hw_dpp_rd(struct dpu_dev *d, int dpp, u32 off);
@@ -479,6 +482,8 @@ int dpu_power_suspend(struct dpu_dev *d);
 int dpu_power_resume(struct dpu_dev *d);
 int dpu_power_deep_capable(struct dpu_dev *d);
 bool dpu_power_off_now(struct dpu_dev *d);
+int dpu_power_fallback(struct dpu_dev *d);
+ssize_t dpu_power_fallback_show(struct dpu_dev *d, char *buf);
 ssize_t dpu_power_show(struct dpu_dev *d, char *buf);
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig);
 void dpu_cmd_window_pause(struct dpu_dev *d, u32 trig);	/* frames run, hw_lock kept */

@@ -48,6 +48,13 @@ enum e9810_veto {
 	 * "max77705-otg" wakeup source.
 	 */
 	E9810_VETO_OTG_HOST,
+	/*
+	 * sleep-3 R4 (Sol R4-S6): the display power control is in its suspend
+	 * fallback, pd-dpu stuck on after E9810_DP_STUCK_REFUSALS refused
+	 * suspends: s2idle (domain kept on) instead of a SYS_SLEEP that would
+	 * power-cycle it; the display then lets the s2idle go ahead.
+	 */
+	E9810_VETO_DISPLAY_DOMAIN,
 	E9810_NR_VETO
 };
 
@@ -121,6 +128,7 @@ struct e9810_inputs {
 	int eint_armed;		/* 1 pinctrl armed PMU 0x60c, 0 not */
 	int user_allowed;	/* sysfs deep_allowed */
 	int otg_host;		/* int13: 1 USB host role / VBUS source, 0 not, -ENODEV no USB-C part */
+	int dpu_fallback;	/* sleep-3 R4: exynos9810_dpu_domain_fallback() > 0 */
 };
 
 /*
@@ -226,6 +234,8 @@ static inline unsigned int e9810_sleep_vetoes(const struct e9810_policy *p,
 		v |= 1U << E9810_VETO_USER;
 	if (in->otg_host > 0)
 		v |= 1U << E9810_VETO_OTG_HOST;
+	if (in->dpu_fallback)
+		v |= 1U << E9810_VETO_DISPLAY_DOMAIN;
 	return v;
 }
 
@@ -412,6 +422,8 @@ int exynos9810_display_is_on(void);
  * when a stop or a restart failed (latched).
  */
 int exynos9810_dpu_deep_capable(void);
+/* sleep-3 R4: 1 display suspend fallback (deep vetoed), 0 not, -ENODEV no bound DPU */
+int exynos9810_dpu_domain_fallback(void);
 int exynos9810_dpu_deep_state(bool *fault);
 /* sleep-2: DECON-F GLOBAL_CONTROL under the DPU register gate (decon_drv.c) */
 int exynos9810_dpu_decon_gc(u32 *gc);
@@ -433,6 +445,11 @@ static inline int exynos9810_display_is_on(void)
 }
 
 static inline int exynos9810_dpu_deep_capable(void)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_dpu_domain_fallback(void)
 {
 	return -ENODEV;
 }

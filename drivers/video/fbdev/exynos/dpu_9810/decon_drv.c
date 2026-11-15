@@ -1998,10 +1998,19 @@ static ssize_t display_power_show(struct device *dev, struct device_attribute *a
 }
 static DEVICE_ATTR_RO(display_power);
 
+/* sleep-3 R4 (Sol R4-S6): the suspend fallback (pd-dpu stuck on) */
+static ssize_t display_power_fallback_show(struct device *dev,
+					   struct device_attribute *attr, char *buf)
+{
+	return dpu_power_fallback_show(dev_get_drvdata(dev), buf);
+}
+static DEVICE_ATTR_RO(display_power_fallback);
+
 static struct attribute *dpu_attrs[] = {
 	&dev_attr_vsync.attr,
 	&dev_attr_psr_info.attr,
 	&dev_attr_display_power.attr,
+	&dev_attr_display_power_fallback.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(dpu);
@@ -4190,6 +4199,22 @@ int exynos9810_dpu_deep_capable(void)
 	return d ? d->deep_optin && !READ_ONCE(d->deep_fault) : -ENODEV;
 }
 EXPORT_SYMBOL_GPL(exynos9810_dpu_deep_capable);
+
+/*
+ * sleep-3 R4 (Sol R4-S6): 1 while the display power control is in its
+ * suspend fallback (pd-dpu stuck on): the sleep driver vetoes deep
+ * (display-domain-on) and the s2idle goes ahead. 0 otherwise, -ENODEV
+ * without a bound DPU. Any context.
+ */
+int exynos9810_dpu_domain_fallback(void)
+{
+	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
+
+	if (!d)
+		return -ENODEV;
+	return d->pwr ? dpu_power_fallback(d) : 0;
+}
+EXPORT_SYMBOL_GPL(exynos9810_dpu_domain_fallback);
 
 /*
  * sleep-2: DECON-F GLOBAL_CONTROL for the sleep driver, read under the

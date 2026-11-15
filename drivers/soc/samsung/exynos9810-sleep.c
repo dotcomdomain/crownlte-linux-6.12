@@ -144,6 +144,7 @@ static const char * const veto_name[E9810_NR_VETO] = {
 	[E9810_VETO_BACKOFF] = "backoff",
 	[E9810_VETO_USER] = "user",
 	[E9810_VETO_OTG_HOST] = "otg-host",
+	[E9810_VETO_DISPLAY_DOMAIN] = "display-domain-on",
 };
 
 static const char * const ref_name[E9810_NR_REF] = {
@@ -579,6 +580,8 @@ static void e9s_gather(struct e9810_inputs *in)
 
 	in->bc_status = exynos9810_max77705_bc_status();
 	in->otg_host = exynos9810_max77705_otg_host();
+	/* sleep-3 R4 (Sol R4-S6): display suspend fallback, pd-dpu stuck on */
+	in->dpu_fallback = exynos9810_dpu_domain_fallback() > 0;
 	in->ufs_ok = e9s_ufs_ok();
 	/* Sol R1-S2/S3: hardware read; a running display needs the trial + a bound DPU */
 	e9s_display_hw(&dom, &scan, NULL);
