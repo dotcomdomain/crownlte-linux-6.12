@@ -13,7 +13,8 @@ the phone.
 
 **Most important finding:** the vendor HAL enters bootloader mode on every start (section 2.1), so
 with G-NFC-FW closed the vendor HAL cannot bring NFC up. The kernel side is complete; turning NFC
-on in Settings needs an owner decision on G-NFC-FW (section 2.4).
+on in Settings needs an owner decision on G-NFC-FW (section 2.4); section 2.5 shows how to read the
+chip firmware version on 4.9 first. r1 = Sol R1 S2-S7 (section 10).
 
 ## 1. PCAL6524 expander: one owner
 
@@ -33,8 +34,9 @@ allowlist:
   the level it drives; any failed read or difference latches the expander "unsafe" (no writes
   until reboot);
 - write transfer errors: one per 10 min tolerated, then every write held back 30 s doubling to
-  5 min (never a per-boot end); the pin of a failed transfer is "uncertain" (ignored by the
-  comparison) until a later validated read or write settles it;
+  5 min (never a per-boot end); the pin of a failed transfer is "uncertain": its latch is ignored
+  by the baseline comparison, but its physical level is still checked against the actual output
+  latch (r1 S2), and only a later validation (also of a no-change request) settles it;
 - at probe nothing is written; an allowlisted pin with inverted input polarity, an open-drain port,
   or (as an output) a level different from its output is refused (that pin only).
 
@@ -95,6 +97,13 @@ again to read the bootloader version and, when the image differs, update the chi
   wakeup source, SLEEP drives it low and releases it, both outside bootloader mode (4.9); every
   normal-mode VEN rise is preceded by FIRM low.
 - Suspend refused in bootloader mode (4.9). Remove/shutdown switch the chip off.
+- r1: one open at a time (an open reservation, independent of the power mode; 4.9 refused a
+  second open only while powered); `poll` is ready whenever the interrupt count reached
+  READ_TIMES (4.9: only when exactly equal); every pin request goes to the owner (a transient
+  write error is retried by the next request, only a pin refused by the owner or an unsafe
+  expander fails permanently); a VEN off that was not validated leaves the power state unknown
+  and every later SET_MODE OFF, NPT OFF (which now returns the error), open, close, remove or
+  shutdown retries it.
 - 4.9's `exynos_smc(0x83000032)` at probe (eSE SPI to the secure world) is not made (section 4).
 
 ### 2.3 Gate G-NFC-FW (DT `samsung,g-nfc-fw-armed` on the NFC node; absent)
@@ -118,6 +127,37 @@ checked by the self-test. Options:
    command set (the HAL uses 0x02, 0x04, 0x05; 4.9's test used type 0 command 1 = info); not
    implemented.
 
+### 2.5 Reading the chip firmware version on 4.9 (before deciding G-NFC-FW)
+
+Everything here runs on the phone booted into the **4.9** system (stock or the 4.9-kernel ROM);
+nothing enters bootloader mode under 6.12. On 4.9 the vendor HAL itself enters bootloader mode at
+every NFC start (section 2.1), so one NFC toggle there is what that system does daily anyway.
+
+1. Capture the HAL log of one NFC start:
+   `adb logcat -b all -c; adb logcat -b all -v time > nfc49.txt` (keep it running), then
+   Settings -> Connections -> NFC off and on once, then stop the capture.
+2. `grep -iE "FW version|Image Version|Bootloader: Version|F/W Update|Updating mode|RF Version" nfc49.txt`.
+   The HAL (`nfc_nci_sec.so`, format strings from the vendor image) prints:
+   - `FW version (...): x.y.z`: the firmware running in the chip;
+   - `Image Version: xx.xx.xx`: the version of `/vendor/firmware/nfc/sec_s3nrn82_firmware.bin`;
+   - `Bootloader: Version ..`: the chip bootloader;
+   - `Enter F/W Updating mode` / `F/W Update complete` only if it updated the chip right then
+     (the chip then carries that image).
+   A different HAL build may word these differently; then also `adb shell getprop | grep -i nfc`
+   (the HAL sets `nfc.fw.rfreg_ver`, `nfc.fw.swreg_ver` and the `*_display_ver` properties).
+3. Make sure the two systems ship the same image: `adb shell sha256sum
+   /vendor/firmware/nfc/sec_s3nrn82_firmware.bin` on 4.9 against the 6.12 vendor image
+   (`c62dae36bb5ea1db79d4e96ad3d0590aa2eba361784f0add03a14220fa2e0290`, header build date
+   2018-11-12 07:23).
+4. Decision aid: same image hash and the 4.9 log shows chip version = image version (or the 4.9
+   HAL just updated it) -> with G-NFC-FW open the 6.12 HAL finds nothing to update (it still
+   enters bootloader mode to read the versions). Different versions -> opening G-NFC-FW lets the
+   HAL rewrite the chip firmware.
+5. Optional, 4.9 kernel only: `adb shell cat /sys/class/nfc_test/test` prints `BL ver: ..`
+   (4.9 `FEATURE_SEC_NFC_TEST`; it enters bootloader mode under 4.9 to read the bootloader
+   version, the same step the 4.9 HAL performs). The 6.12 trial self-test (section 5) reads the
+   CORE_INIT manufacturer information in normal mode only, for comparison.
+
 ## 3. NFC rail: VDD_NFC_1P8 = S2MPS18 LDO38
 
 4.9 DT `LDO38 { regulator-name = "VDD_NFC_1P8"; 1800000 uV; regulator-initial-mode = <2>; }`
@@ -137,11 +177,10 @@ policy (`acpm_mfd.h`/`acpm_mfd.c`) then passes exactly:
 | Request | Register | Precondition (read first) | Value | Read-back |
 |---|---|---|---|---|
 | on | L38CTRL 0x6F, mask 0xc0 | vsel 0x2c and mode 0b00 | 0x80 (0x2c -> 0xac, the 4.9 value) | exact merge, else -EIO |
-| off | L38CTRL 0x6F, mask 0xc0 | vsel 0x2c and mode 0b10 | 0x00 (0xac -> 0x2c) | exact merge |
 
 "On" requests: at most 4 per 60 s, then a backoff 10 s doubling to 5 min. The driver switches the
-rail on only if it found it off, and switches it off again only on remove and only if it switched
-it on itself (4.9 never switched it off; not at shutdown).
+rail on only if it found it off. There is no "off" request (r1 S6): the rail is shared (HRM I2C
+pull-up) and, as in 4.9, stays on once on until the PMIC is reset; NFC never switches it off.
 
 ## 4. eSE / SIM (documented only)
 
@@ -174,7 +213,7 @@ rail off or unknown). No firmware/bootloader mode.
 | SoC PERIC1 SYSREG 0x1081102c | SW_CONF = I2C | USI08 probe | SoC (USI driver) |
 | SoC USI08 wrapper, HSI2C | controller setup | probe / transfers | SoC |
 | SoC PMU CLKOUT1 (OSC_NFC) | enable/disable | CLK_REQ while powered | SoC (legacy CMU) |
-| S2MPS18 L38CTRL 0x6F | 0b00 -> 0b10 / back | probe if off / remove if ours | **G-NFC-PWR** (closed) |
+| S2MPS18 L38CTRL 0x6F | 0b00 -> 0b10 only (never off) | probe if off | **G-NFC-PWR** (closed) |
 | NFC chip | NCI CORE_RESET (keep config), CORE_INIT | trial self-test | DT opt-in |
 | NFC chip | bootloader entry, NPT on | HAL request | **G-NFC-FW** (closed: refused) |
 
@@ -195,7 +234,8 @@ rail off or unknown). No firmware/bootloader mode.
   `s2mps18-acpm.c`.
 - Full build from a clean O= (e39d45008 with the hw4 config): 73 warnings, all in the vendor
   `bcmdhd_101_16` Wi-Fi driver (pre-existing, as hw4). hw5 Image (incremental on that tree)
-  0 warnings, sha256 f326a780; a second make compiles nothing. S2 guard pass.
+  0 warnings, sha256 f326a780 (r1: f326a780 -> 638aadbe); a second make compiles nothing.
+  S2 guard pass. r1 changes no DT: all DTB hashes below are unchanged.
   `crownlte-hw5.config` is stable under olddefconfig.
 - DTBs: trial `exynos9810-crownlte-romram-v23a-hw5` 588becb4, daily `exynos9810-crownlte-hw5`
   3a748676, gates-open check 0e191e4d (not packed): 33 dtc warnings each, as hw4. hw4
@@ -204,7 +244,8 @@ rail off or unknown). No firmware/bootloader mode.
   `samsung,crownlte-pcal6524` without `gpio-controller`, pins 7/9/11; `nfc@27` has ven 11 /
   firm 9; the trial DTB adds `samsung,nfc-selftest`; neither has `samsung,g-nfc-fw-armed` nor
   `samsung,nfc-rail-update` (only gates-open has both).
-- Pack `rom-ram/pack-romram-hw5` (ramdisk build-37 unchanged), PC `trial-romram-20261104\hw5\`.
+- Pack `rom-ram/pack-romram-hw5-r1` (ramdisk build-37 unchanged), PC
+  `trial-romram-20261104\hw5-r1\` (the hw5 image is withdrawn).
 
 ## 9. Owner test plan
 
@@ -223,3 +264,16 @@ rail off or unknown). No firmware/bootloader mode.
    not expected (eSE/TEE).
 6. If the rail line says off: decide G-NFC-PWR; after opening, dump 0x6F before/after (0x2c ->
    0xac).
+
+## 10. r1 (Sol R1 on 2497bbe53)
+
+S1 (the G-NFC-FW policy) is with the owner; nothing changed for it.
+
+| # | Finding | Change |
+|---|---|---|
+| S2 | uncertain pins skipped the input-vs-output check | `crownlte-pcal6524.c` `exp_validate()`: the physical level of every allowlisted output pin is checked against the actual output latch, uncertain or not; a no-change request clears "uncertain" only after that validation |
+| S3 | one probe write error disabled the pins for good | `crownlte-sec-nfc.c`: no cached "pins_ok"; every pin request goes to the owner (permanent: refused pin / unsafe; transient: retried, owner backoff) |
+| S4 | power off discarded VEN/FIRM errors | `sec_nfc_power_off_locked()` returns the error and leaves `ven_unknown`; SET_MODE OFF (also when already OFF), NPT OFF (now returns the error), open, close, remove, shutdown retry it; probe starts unknown |
+| S5 | poll ready only at READ_TIMES exactly | `>= SEC_NFC_READ_TIMES` |
+| S6 | NFC removal could cut the shared rail | no off request in the ACPM policy, no off path in the driver; LDO38 stays on once on (4.9) |
+| S7 | two opens possible while off | exclusive open reservation, released on close |
