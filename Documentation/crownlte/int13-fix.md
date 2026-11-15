@@ -67,10 +67,13 @@ New API `include/soc/samsung/crownlte-max77705-pmic.h`:
   - `-EPROBE_DEFER` only until the owner's first reads (in the trial the owner probed at 0.634 s,
     the battery at 0.886 s, so no deferral in practice);
   - r1 (Sol R1-S1): **the wait is bounded and the battery always registers.** The owner also
-    publishes an allocation failure. If the owner never publishes at all (it never probed),
+    publishes an allocation failure. While the owner has published nothing,
     `driver_deferred_probe_check_state()` ends the wait once the initcalls are done (no modules,
-    this config) or after `deferred_probe_timeout` (modules). The battery then registers without
-    the ID: `PMIC ID not available from the 0x66 owner (...): registering without it`;
+    this config) or after `deferred_probe_timeout` (modules). That condition is global, not about
+    the owner (r2, Sol R2-S1): a late owner may still publish. The battery then registers without
+    the ID (`owner ID unavailable at battery probe`; `PMIC ID not available from the 0x66 owner
+    (...): registering without it`), and its monitor takes the ID from the owner's cache as soon
+    as it is published: `MAX77705 PMIC id .. rev .. (owner, published after the battery probe)`;
   - an owner read error is a warning;
   - without an owner node (DTs before hw-1) the old reservation stays, and a busy address is a
     warning, not a failure.
@@ -300,8 +303,9 @@ It contains device data: do not publish. PC: `C:\Users\Patrick\tools\trial-romra
 
 - The battery probe waits for the owner's first reads when the owner node exists. The owner
   publishes them before anything that can defer, and its allocation and read errors are published
-  too. r1: if it never publishes, the wait ends with the initcalls (or `deferred_probe_timeout`
-  with modules) and the battery registers without the ID. If the owner driver is not built
+  too. r1: while it has published nothing, the wait ends with the initcalls (or
+  `deferred_probe_timeout` with modules) and the battery registers without the ID; r2: the
+  monitor takes the ID when a late owner publishes it. If the owner driver is not built
   (`CROWNLTE_MAX77705_PMIC=n`), `present()` is false and the old path runs.
 - hw-4's G-USBC-IRQ path changes accessor (owner instead of raw) but not semantics. Covered by the
   model, untested on hardware, and closed in every DTB.
@@ -340,3 +344,74 @@ It contains device data: do not publish. PC: `C:\Users\Patrick\tools\trial-romra
 
 PC: `trial-romram-20261104\i13fix-r1\` (`SHA256SUMS`, `PROVENANCE.txt`). The r0 `i13fix` pack is
 superseded. The trial checklist is section 7, unchanged.
+
+## 10. r2 (i13fix hardware result; Sol R2 approved c03158a65)
+
+i13fix r0 on hardware: B1 PASS (battery 69% Charging, adc and battery selftests PASS, thermal
+HAL up, `sys.boot_completed=1`, 26 sensors, Wi-Fi and BT on). B2 PASS for the bus
+(`/dev/sec-nfc`); the NFC selftest's `CORE_RESET -6` is a chip wake issue, now hw-7.
+
+### Ledger
+
+| # | Finding | Change | Commit |
+|---|---|---|---|
+| HW [daily driver] | `charger wdt kick on: NOT kicking, kicks=8 stops=1 ..., reason: charger NTC hot`: the int10 kick stopped at a charger NTC >= 44.0 C (trial: stopped at 82.9 s with chg 44.1 C, batt 35.0 C, USB 450 mA, CC 450 mA; the selftest later read 44.8 C), so the watchdog ended charging ~80 s later in normal use. 4.9 has no such stop. It kicks on every health poll, and its only charger-NTC rule (`sec_bat_check_afc_temp()`, 46.0 C / 44.0 C) limits HV (AFC/QC) and PD >= 14.5 W inputs to 1000/1700 mA or 1800/2100 mA, never a 5 V input. Its battery rules also differed from int10's (int10 stopped below 10.0 C, where 4.9 charges) | the kick policy is now 4.9's state machine, one poll at a time: `mx_kick_t49()` on 4.9's own variables with the crownlte DT values. It stops only where 4.9 has charging off, and where 4.9 limits current it requires the charger setting within the limit. Recovery as 4.9: the health, swelling, cold-tier, unplug and attach transitions, and the restart of an expired watchdog (CNFG_00 CHG off/on) behind the new closed owner gate G-CHG-RESTART. Thresholds and the one deviation: `power-gates.md`, "Temperature policy = 4.9" | 218760765 |
+| R2-S1 [nit] | `max77705-ro-battery.c`: "owner never probed" is not guaranteed; `driver_deferred_probe_check_state()` is global, so the battery can register before a late owner publishes, and the ID never refreshed | the source reads `owner ID unavailable at battery probe`; the monitor takes the ID from the owner's cache once published (`owner, published after the battery probe`, logged once); section 1 and section 8 reworded | 84195f4e8 |
+
+What 4.9 does at a charger temperature of 44.8 C on USB: nothing. With a 5 V input, the battery
+NTC alone decides. The r2 driver keeps kicking there, at any charger NTC reading inside its
+table. A charger NTC outside the table (open or short) still stops the kick.
+
+**Recovery and the closed gate.** The kick resumes on the first poll where 4.9 would charge
+again. A stop shorter than ~80 s therefore recovers as on 4.9. After a longer stop the watchdog
+has expired (CHG_DTLS 0x0B), and only 4.9's restart brings charging back:
+`samsung,charger-wdt-restart` (G-CHG-RESTART). It is **closed in every DTB**, as every new gate
+is, so until the owner opens it a long overheat, cold or swelling stop needs a replug, as in
+int10. To open it, add `samsung,charger-wdt-restart;` next to `samsung,charger-wdt-kick;` in
+`battery-monitor@36`.
+
+**Test.** `tools/testing/crownlte/kick49-test.py` (added to the host suite) compiles the
+driver's own `mx_kick_t49()`/`mx_kick_t49_limit()` and runs them against a model of 4.9's
+`sec_battery.c`:
+- 9 fixed scenarios, first the trial case (batt 35.0 C, charger 44.8 C, 450 mA: kicks), plus
+  charger NTC alone up to 70.0 C, the 41.0/39.0 C swelling, swelling recharge 4000 to
+  4150 mV, overheat recovery into swelling, cold recovery with a low-swelling recharge, the
+  cold tier with CC 1000 mA, unplug and replug in swelling, and wireless;
+- 1.2 million random polls (4000 sequences, plug/unplug, wired/wireless, CC 450-1500 mA,
+  input 425-650 mA): **0 mismatches**;
+- 8 mutations are all caught: swelling block 42.0 C, no NOT_CHARGING reset, mix input 435 mA,
+  no detach reset, the old charger NTC 44.0 C rule, cold recovery 21.0 C, wireless overheat
+  50.0 C, no 4150 mV full proxy.
+
+**r2 build and tests** (tree 84195f4e8):
+- W=1 **0/0** on `max77705-ro-battery.c` (the only source file changed);
+- Image (incremental) rc 0 with 0 warnings; a re-make compiles nothing; S2 guard rc 0; config
+  `00f766de...` unchanged;
+- DTBs rebuilt **byte-identical** to r1 (no DT change);
+- host suite all rc 0: kick49 PASS (above); dt-bus-check 7 DTBs / 0 findings; typec model
+  13 + 20000 storms PASS with the owner and raw; e9810-sleep 139/0; sec-nfc-bl 52,534,941/0;
+  display 3,078,589/0; panel-brt 198/0; e9810-eint 102/0; rail-outcome 864/0; loglimit,
+  shub-tlf 84 PASS, shub-s3; audio-pm-model PASS + 6 mutations caught; A5b r2 15497/0,
+  r3 34267/0. The gen_mdnie comparison differs only in one header comment line, as before.
+
+**r2 artifacts:**
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/i13fix-ko-r2`) | `3be71848a2c7f4d9e0c8567f8c6ca0b881d1fdb07a703da399e61eed58bb9726` |
+| config | `00f766de...` (unchanged) |
+| DTBs | unchanged: trial `649e5717...`, daily `d319d3ba...`, `-rtc` `a7de7290...`, `-nfcbl` `f032e10d...` |
+| `rom-ram/pack-romram-i13fix-r2` recovery.img (68149248 bytes) | `ff2e60fcf347d50774316aff7039a10f388bf0bf5a29b3580edb5aa4aff16f51` |
+| manifest.json | `467b4a6594ae3d0e89e418e6ce4735c3a6a043c00ebcc8d66a77746ada1e51ba` (loader `0cdb3761...`) |
+
+The ramdisk is build-37, unchanged. PC: `trial-romram-20261104\i13fix-r2\` (`SHA256SUMS`,
+`PROVENANCE.txt`). Supersedes i13fix-r1.
+
+**r2 trial checklist** (in addition to section 7):
+- `charger wdt kick enabled: ... while 4.9 would charge (off: batt >= 50.0 C until <= 45.0 C,
+  ...; no charger-NTC stop) ... charger restart (G-CHG-RESTART) closed`;
+- while charging over USB with a warm charger NTC (44-46 C, as in r0), no `charger wdt kick:
+  stopped`, and the selftest line reads `kicking ... restarts=0/0 (G-CHG-RESTART closed)`;
+- no `chg_dtls b` / `wdt-expired` while the battery stays between 10.0 and 39.0 C with an
+  input (4.9's swelling band ends there);
+- `MAX77705 PMIC id 05 rev 03 (owner)` as before (the late path should not appear).

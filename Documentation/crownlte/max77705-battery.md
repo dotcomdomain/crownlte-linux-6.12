@@ -181,6 +181,9 @@ the input limit itself).
 * Charger watchdog kick (CNFG_06 WDTCLR only, supervised, DT `samsung,charger-wdt-kick`,
   off by default): implemented, see `power-gates.md`. With it enabled the driver is no
   longer write-free; the self-test then counts the kicks as its only writes.
+  int13-fix r2: its temperature policy is exactly 4.9's (no charger-NTC stop), and 4.9's
+  restart of an expired watchdog (CNFG_00 CHG off/on) exists behind the closed owner gate
+  G-CHG-RESTART (`samsung,charger-wdt-restart`); see `power-gates.md`.
 
 * ADC thermistors (battery, USB, charger) → real `battery`/`ac` temperatures: done (soc-adc.md).
 * Charger RW only after register-by-register parity with 4.9 (ROADMAP risk 6),
