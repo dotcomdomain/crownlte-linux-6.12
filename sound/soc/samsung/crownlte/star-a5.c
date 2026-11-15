@@ -477,6 +477,33 @@ static int a5_wrap_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 	return -EINVAL;	/* not a wrapped control: cannot happen */
 }
 
+/*
+ * A6: read a capped volume control back after the limit (its own get, i.e.
+ * the codec registers through the regmap) and verify every channel is
+ * within [0, max]. 0, -EIO (above the cap) or the get's error.
+ */
+static int a5_limit_readback(struct star_a5 *s, struct snd_kcontrol *k, struct a5_wrap *w)
+{
+	struct soc_mixer_control *mc = (void *)k->private_value;
+	struct snd_ctl_elem_value *v;
+	unsigned int j, n = snd_soc_volsw_is_stereo(mc) ? 2 : 1;
+	int ret;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	ret = k->get(k, v);
+	for (j = 0; ret >= 0 && j < n; j++) {
+		if (v->value.integer.value[j] < 0 || v->value.integer.value[j] > w->max) {
+			dev_emerg(s->dev, A5 "%s: channel %u reads %ld after the limit, above the cap %u\n",
+				  w->name, j, v->value.integer.value[j], w->max);
+			ret = -EIO;
+		}
+	}
+	kfree(v);
+	return ret < 0 ? ret : 0;
+}
+
 static int a5_wrap_controls(struct star_a5 *s)
 {
 	struct snd_soc_card *card = &s->card;
@@ -492,11 +519,28 @@ static int a5_wrap_controls(struct star_a5 *s)
 			return -ENOENT;
 		}
 		if (w->rule == RULE_VOL) {
-			/* ASoC's own limit (info + put), also clips the current value */
+			/*
+			 * ASoC's own limit (info + put), also clips the current
+			 * value. A6: in 6.12 snd_soc_limit_volume() returns what
+			 * snd_soc_clip_to_platform_max() returns, i.e. the
+			 * control's put(): 1 when the clip changed the value (the
+			 * boot value was above the cap, as the CS47L93 reset
+			 * default 0x80 = 0 dB is). Only < 0 is a failure; the
+			 * value is then read back and must be within the cap.
+			 */
 			ret = snd_soc_limit_volume(card, w->name, w->max);
-			if (ret) {
+			if (ret < 0) {
 				dev_err(s->dev, A5 "%s: limit %u failed: %d\n", w->name, w->max,
 					ret);
+				return ret;
+			}
+			if (ret > 0)
+				dev_info(s->dev, A5 "%s: boot value above the cap, clipped to %u\n",
+					 w->name, w->max);
+			ret = a5_limit_readback(s, k, w);
+			if (ret) {
+				dev_err(s->dev, A5 "%s: not within the cap %u after the limit: %d\n",
+					w->name, w->max, ret);
 				return ret;
 			}
 		}
@@ -1143,14 +1187,25 @@ static int a5_late_probe(struct snd_soc_card *card)
 	if (ret)
 		return ret;
 	WRITE_ONCE(a5_card_drv, s);
+	/*
+	 * A6: the cap is limited and read back (a5_wrap_controls()), then
+	 * every capped register is checked, brought down and verified
+	 * (a5_check_codec()). A real failure (an I/O error, a value still
+	 * above the cap, a capped control missing) fails closed as during
+	 * use: codec quarantined, its rail cut, audio blocked for the boot,
+	 * and the card is not registered.
+	 */
 	ret = a5_wrap_controls(s);
-	if (ret)
-		return ret;
+	if (ret) {
+		a5_fail_closed(s, "card registration: volume limit");
+		return ret < 0 ? ret : -EIO;
+	}
 	/* the codec default is 0 dB: bring every register below the cap now */
 	ret = a5_check_codec(s, true, &bad);
 	if (ret) {
 		dev_err(s->dev, A5 "HPOUT2 cap not verified at registration (%d): card refused\n",
 			ret);
+		a5_fail_closed(s, "card registration: register check");
 		return ret;
 	}
 	dev_info(s->dev, A5 "HPOUT2 cap %#x (-40 dB) and mixer input cap 0 dB in place and verified (%d field(s) brought down), HPOUT1/HPOUT3/SPKDAT1 gated\n",
@@ -1173,14 +1228,24 @@ static int a5_late_probe(struct snd_soc_card *card)
 static int a5_card_remove(struct snd_soc_card *card)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
+	unsigned int i;
 
+	/* A6: the card frees its kcontrols: forget the wrapped ones */
+	for (i = 0; i < ARRAY_SIZE(a5_wraps); i++) {
+		a5_wraps[i].kctl = NULL;
+		a5_wraps[i].orig_put = NULL;
+	}
 	if (s->mfd)
 		s->mfd->out_restore_check = NULL;
 	if (s->nb_registered) {
 		blocking_notifier_chain_unregister(&s->mfd->notifier, &s->madera_nb);
 		s->nb_registered = false;
 	}
-	if (s->madera_held) {
+	/*
+	 * A6: after a fail-closed the codec is quarantined (cache-only, rail
+	 * cut): keep the runtime-PM hold, so no suspend callback runs on it.
+	 */
+	if (s->madera_held && !READ_ONCE(s->blocked)) {
 		pm_runtime_put(s->madera);
 		s->madera_held = false;
 	}
