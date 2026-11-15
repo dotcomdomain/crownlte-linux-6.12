@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0
+/* hw6 trial: the int13 trial + touch low-power mode / wake gestures (hardware-6.md). */
+#include "exynos9810-crownlte-romram-v23a-int13.dts"
+#include "exynos9810-crownlte-hw6-touch-lp.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw6 (int13 trial + touch low power / wake gestures; owner gates closed; PMIC RTC off)";
+};

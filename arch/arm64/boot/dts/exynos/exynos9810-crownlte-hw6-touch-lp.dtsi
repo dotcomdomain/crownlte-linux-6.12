@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw6: touch low-power mode and wake gestures (4.9 sec_ts y771
+ * LPM + sponge library), Documentation/crownlte/hardware-6.md section 1.
+ * Needs samsung,hw2-touch-cmd (the sec cmd interface) and
+ * samsung,touch-follow-display (sleep-2 screen notifier). Writes only IC
+ * RAM (sponge parameters, gesture mode, power mode); no PMIC access.
+ */
+
+&{/soc@0/usi@104b00c0/i2c@104b0000/touchscreen@48} {
+	samsung,hw6-touch-lp;
+	samsung,touch-model-name = "N960";		/* 4.9 sec,project_name[1] */
+	samsung,touch-max-coords = <4096 4096>;		/* 4.9 sec,max_coords */
+	/*
+	 * Not set: samsung,touch-lp-force-key (4.9 "pressure-sensor": the
+	 * pressure home key kept the IC in low power at every screen off via
+	 * the FORCE_KEY flag set at probe). hardware-6.md section 1.3.
+	 */
+};
