@@ -8,13 +8,16 @@ T=${SRC:-/mnt/ssd/i13fix}/tools/testing/crownlte/kick49-test.py
 caught=0; total=0
 m() {
 	total=$((total + 1))
-	python3 - "$F" "$W/drivers/power/supply/max77705-ro-battery.c" "$2" "$3" <<'EOF'
+	python3 - "$F" "$W/drivers/power/supply/max77705-ro-battery.c" "$2" "$3" "${4-}" "${5-}" <<'EOF'
 import sys
-src, dst, old, new = sys.argv[1:5]
+src, dst = sys.argv[1:3]
+pairs = [p for p in ((sys.argv[3], sys.argv[4]), (sys.argv[5], sys.argv[6])) if p[0]]
 s = open(src).read()
-if s.count(old) != 1:
-    sys.exit("mutation anchor count %d: %s" % (s.count(old), old))
-open(dst, "w").write(s.replace(old, new))
+for old, new in pairs:		# one or two replacements per mutant
+    if s.count(old) != 1:
+        sys.exit("mutation anchor count %d: %s" % (s.count(old), old))
+    s = s.replace(old, new)
+open(dst, "w").write(s)
 EOF
 	if [ $? -ne 0 ]; then echo "MUT $1: NOT APPLIED"; return; fi
 	if python3 -I $T --src $W --seqs 800 --long 30 > $W/log 2>&1; then
@@ -106,12 +109,43 @@ m r4-detach-keeps-edge '		m->t49_rechg_edge = false;
 m r4-gate-ignored '	if (!m->restart_en)
 		return;
 	/* 4.9 reads CHG_DTLS after its kick */' '	/* 4.9 reads CHG_DTLS after its kick */'
-m r4-retry-never '	if (!m->restart_off)
-		return;
-	why = mx_chg_restart_on(m);' '	if (1)
-		return;
-	why = mx_chg_restart_on(m);'
+m r4-owed-never '	if (!m->restart_off && !m->chg_reinit)
+		return NULL;
+	m->chg_reinit = false;' '	if (1)
+		return NULL;
+	m->chg_reinit = false;'
 m r4-failed-on-not-retried '		m->restart_off = true;	/* from here on CHG must end up set */' '		m->restart_off = false;'
-m r4-awake-not-held 'bool restart_pending = m->restart_off && (input || !s || !s->valid);' 'bool restart_pending = false;'
+m r4-awake-not-held '	bool restart_hold = m->restart_off && !m->kick_dead' '	bool restart_hold = false && m->restart_off && !m->kick_dead'
+# int14 r5 (Sol R4-S1/S2)
+m r5-s1-chg-on-before-policy '	if (!why)
+		why = mx_chg_on_owed(m, m->chg_reinit ? "attach" : "retry");' '	{
+		const char *o = mx_chg_on_owed(m, m->chg_reinit ? "attach" : "retry");
+
+		if (!why)
+			why = o;
+	}'
+m r5-cnfg-cleared-refused '	return cnfg00 == want ||
+	       ((m->restart_off || m->chg_reinit) && (want & MX_RESTART_CHG) &&
+		cnfg00 == (want & ~MX_RESTART_CHG));' '	return cnfg00 == want;'
+# Sol R4-S2's repro: the r4 hold (a failed sample takes it) with the unplug
+# not ending the pending restart. Each half alone is an equivalent mutant
+# (either one keeps the hold released after a confirmed unplug).
+m r5-s2-r4-hold-after-unplug 'm->in_state == MX_IN_PLUGGED &&
+			    m->t49_health' '(m->in_state == MX_IN_PLUGGED || !s) &&
+			    m->t49_health' '		if (!plugged && m->restart_off) {' '		if (0) {'
+m r5-s2-input-not-remembered '		m->in_state = plugged ? MX_IN_PLUGGED : MX_IN_UNPLUGGED;
+	}' '		m->in_state = plugged ? MX_IN_PLUGGED : MX_IN_UNPLUGGED;
+	} else {
+		m->in_state = MX_IN_UNKNOWN;
+	}'
+m r5-s2-hold-ignores-kick-dead '	bool restart_hold = m->restart_off && !m->kick_dead' '	bool restart_hold = m->restart_off'
+m r5-hold-in-safety-cisd-stop '			    m->t49_health != T49_SAFETY && m->t49_health != T49_VBAT_OVP &&
+			    m->t49_health != T49_OV' '			    m->t49_health != T49_OV'
+m r5-hold-in-input-fault '			    m->t49_health != T49_OV && m->t49_health != T49_UV &&
+			    !(m->t49_status' '			    !(m->t49_status'
+m r5-hold-at-full '			    !(m->t49_status == T49_ST_FULL && m->t49_mode_none);' '			    true;'
+m r5-unbind-ignores-policy '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (1)'
+m r5-unbind-ignores-kick-dead '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED)'
+m r5-unbind-unplugged-left-off '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (!m->kick_dead && m->chg_on_ok)'
 echo "mutants: $caught of $total caught"
 rm -rf $W

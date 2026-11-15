@@ -42,10 +42,18 @@ FUNCS = ("conv_chg_cc_ma", "conv_float_mv", "chg_dtls_status", "t49_event", "t49
          "t49_set_status", "t49_set_charge", "t49_cisd_check", "t49_input_health", "t49_safety_step", "t49_recharge_due",
          "mx_kick_t49", "mx_kick_t49_limit",
          # int14 r4: G-CHG-RESTART open is the live behaviour; the restart
-         # writes, the CHG-on retry and the wakeup source run here too
-         "mx_chg_restart_on", "mx_chg_restart_retry", "mx_chg_restart", "mx_kick_ws")
-RESTART_DEFS = ("MX_RESTART_CHG", "MX_ADDR_CHG", "CHG_REG_CNFG_00", "CHG_REG_CNFG_FIRST", "CHG_REG_DTLS_01")
+         # writes, the owed CHG-on and the wakeup source run here too (r5:
+         # the CHG-on only after the kick check, the unbind rule)
+         "mx_cnfg00_ok", "mx_chg_restart_on", "mx_chg_on_owed", "mx_chg_restart_gate",
+         "mx_chg_restart_unbind", "mx_chg_restart", "mx_kick_ws")
+RESTART_DEFS = ("MX_RESTART_CHG", "MX_ADDR_CHG", "CHG_REG_CNFG_00", "CHG_REG_CNFG_FIRST", "CHG_REG_DTLS_01",
+                "MX_IN_UNKNOWN", "MX_IN_UNPLUGGED", "MX_IN_PLUGGED")
 PROBE_CNFG00 = 0x15            # CHG (bit 0) and WDTEN set at probe in this harness
+# per-poll injections (run(): {poll index: value}): value % 1000 = CHG-on
+# writes that fail in this poll; + SAMPLE_FAIL: the sample fails (s NULL);
+# + UNBIND: unbind after the poll; + KICK_DEAD: a permanent kick fault from
+# this poll on (CNFG_06 changed)
+SAMPLE_FAIL, UNBIND, KICK_DEAD = 1000, 2000, 4000
 
 
 def cut_func(text, name):
@@ -99,6 +107,9 @@ struct mx_ro {
 	u8 chg_cfg0[16];
 	unsigned long writes, restarts, restart_fails;
 	bool restart_off, stopping, kicking, kick_dead, kick_policy_stop;
+	bool chg_reinit, chg_on_ok;
+	u8 in_state;
+	const char *kick_why;
 	void *adap, *dev, *kick_ws;
 };
 struct mx_snap {
@@ -111,9 +122,10 @@ struct mx_snap {
 /* the charger registers behind the stubs: CNFG_00 and CHG_DTLS */
 static u8 fake_cnfg00, cur_dtls1;
 static int fail_on, ws_held;
-static unsigned long nwr;
+static unsigned long nwr, n_on;
 #define dev_err(dev, ...) do { (void)(dev); } while (0)
 #define dev_info(dev, ...) do { (void)(dev); } while (0)
+#define dev_warn(dev, ...) do { (void)(dev); } while (0)
 static int mx_read_u8(struct mx_ro *m, u16 addr, u8 reg, u8 *v)
 {
 	(void)m; (void)addr;
@@ -124,6 +136,7 @@ static int mx_chg_restart_write(void *adap, u8 cnfg00, bool on)
 {
 	(void)adap;
 	nwr++;
+	n_on += on;
 	if (on && fail_on > 0) {	/* injected: the CHG-on write fails */
 		fail_on--;
 		return -5;
@@ -143,9 +156,10 @@ int main(void)
 
 	while (scanf("%lld %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", &t, &tb, &tc, &tu, &cable,
 		     &v, &av, &in, &cc, &cv, &dtls, &iavg, &cap, &lcd, &vbus, &present, &gate, &inj) == 18) {
-		const char *w, *l;
-		unsigned long r0, f0, w0;
-		int r, kicked;
+		const char *w = NULL, *l = NULL, *why;
+		unsigned long r0, f0, w0, o0;
+		int r, kicked, sfail, unbind;
+		bool cnfg_ok;
 
 		if (cable == 0) {	/* new sequence: driver probe state */
 			m = (struct mx_ro){ 0 };
@@ -168,21 +182,48 @@ int main(void)
 			if (conv_float_mv((u8)r) == cv) { s.cnfg04 = (u8)r; break; }
 		m.t49_disp = (s8)lcd;
 		cur_dtls1 = (u8)dtls;
-		if (inj > 0)
-			fail_on = inj;
-		r0 = m.restarts; f0 = m.restart_fails; w0 = nwr;
-		/* mx_kick_supervise(): the retry, then mx_kick_check() (policy, CNFG_00, limits) */
-		mx_chg_restart_retry(&m);
-		w = mx_kick_t49(&m, &s, tb, tc, tu);
-		l = mx_kick_t49_limit(&m, &s);
-		m.kick_policy_stop = w ? true : fake_cnfg00 != """ + str(PROBE_CNFG00) + r""" ? false : l != NULL;
-		kicked = cable != CABLE_NONE && !w && !l && fake_cnfg00 == """ + str(PROBE_CNFG00) + r""";
+		if (inj >= """ + str(KICK_DEAD) + r""") {
+			inj -= """ + str(KICK_DEAD) + r""";
+			m.kick_dead = true;
+			m.kick_why = "CNFG_06 bits 7:2 changed by the kick";
+		}
+		unbind = inj >= """ + str(UNBIND) + r""";
+		if (unbind)
+			inj -= """ + str(UNBIND) + r""";
+		sfail = inj >= """ + str(SAMPLE_FAIL) + r""";
+		if (sfail)
+			inj -= """ + str(SAMPLE_FAIL) + r""";
+		fail_on = inj;			/* CHG-on writes failing in this poll */
+		r0 = m.restarts; f0 = m.restart_fails; w0 = nwr; o0 = n_on;
+		/*
+		 * mx_kick_supervise(): mx_kick_check() (the 4.9 policy, then CNFG_00 and
+		 * the limits), mx_chg_restart_gate() (the owed CHG-on), the kick and
+		 * mx_chg_restart(), mx_kick_ws()
+		 */
+		m.kick_policy_stop = false;
+		if (m.kick_dead) {
+			why = m.kick_why;
+		} else if (sfail) {
+			why = "FG/charger read failed";
+		} else {
+			w = mx_kick_t49(&m, &s, tb, tc, tu);
+			l = mx_kick_t49_limit(&m, &s);
+			cnfg_ok = mx_cnfg00_ok(&m, fake_cnfg00);
+			why = w ? w : cable == CABLE_NONE ? "no input" : !cnfg_ok ? "CNFG_00/02/04 changed since probe" : l;
+			m.kick_policy_stop = w ? true : cable != CABLE_NONE && cnfg_ok && l != NULL;
+		}
+		why = mx_chg_restart_gate(&m, sfail ? NULL : &s, why);
+		kicked = !why;
 		m.kicking = kicked;
+		if (!kicked)
+			m.kick_why = why;
 		if (kicked)
 			mx_chg_restart(&m);
-		mx_kick_ws(&m, &s);
-		printf("%d %d %lu %lu %lu %d %d %llu %s\n", !w && !l, kicked, m.restarts - r0,
-		       m.restart_fails - f0, nwr - w0, fake_cnfg00, ws_held,
+		mx_kick_ws(&m, sfail ? NULL : &s);
+		if (unbind)
+			mx_chg_restart_unbind(&m);
+		printf("%d %d %lu %lu %lu %lu %d %d %llu %s\n", !w && !l, kicked, m.restarts - r0,
+		       m.restart_fails - f0, nwr - w0, n_on - o0, fake_cnfg00, ws_held,
 		       (unsigned long long)m.t49_expired_ms, w ? w : l ? l : "-");
 	}
 	return 0;
@@ -591,22 +632,40 @@ def run(exe, seqs, strict_restart=True):
         inj = item[2] if len(item) > 2 else {}
         lines.append(" ".join(["0"] * 16 + [str(int(gate)), "0"]))
         b = Sec49(gate)
+        # the driver skips its policy from a failed sample or a kick fault on
+        stop_cmp = min([i for i, v in inj.items() if v % UNBIND >= SAMPLE_FAIL or v >= KICK_DEAD]
+                       + [len(seq)])
+        dead = False
         for i, p in enumerate(seq):
             r = b.poll(*p)
-            lines.append(" ".join(str(int(x)) for x in p) + " %d %d" % (gate, inj.get(i, 0)))
-            want.append((p, r, gate, b.rechg_event, bool(inj), i == 0))
+            v = inj.get(i, 0)
+            dead = dead or v >= KICK_DEAD
+            lines.append(" ".join(str(int(x)) for x in p) + " %d %d" % (gate, v))
+            want.append((p, r, gate, b.rechg_event, bool(inj), i == 0, i >= stop_cmp,
+                         v % UNBIND >= SAMPLE_FAIL or dead, (v % KICK_DEAD) >= UNBIND))
     out = subprocess.run([exe], input="\n".join(lines) + "\n", capture_output=True,
                          text=True, check=True).stdout.splitlines()
     assert len(out) == len(want), (len(out), len(want))
     bad, recs = [], []
     pending = False
-    for (p, r, gate, ev, injected, first), o in zip(want, out):
-        got, kicked, rs, rf, nw, cnfg, ws, exp_ms, why = o.split(" ", 8)
-        kicked, rs, rf, nw, cnfg, ws = int(kicked), int(rs), int(rf), int(nw), int(cnfg), int(ws)
-        recs.append((kicked, rs, rf, nw, cnfg, ws, ev))
+    for (p, r, gate, ev, injected, first, nocmp, nopol, unbind), o in zip(want, out):
+        got, kicked, rs, rf, nw, non, cnfg, ws, exp_ms, why = o.split(" ", 9)
+        kicked, rs, rf, nw, non, cnfg, ws = (int(kicked), int(rs), int(rf), int(nw), int(non),
+                                              int(cnfg), int(ws))
+        recs.append((kicked, rs, rf, nw, cnfg, ws, ev, non))
         if first:
             pending = False
         dtls, cable = p[10], p[4]
+        # Sol R4-S1 invariant: no CHG-on write in a poll where 4.9 has charging
+        # off (no kick); at an unbind also with the input unplugged (inert)
+        charge_ok = r is not None and r[0] and not nopol
+        if non and not (charge_ok or (unbind and (r is None or r[0]) and not nopol)):
+            bad.append((p, "CHG-on write (%d) in a poll where 4.9 has charging off (%s)" %
+                        (non, "no input" if r is None else "kick %s" % r[0])))
+        if nocmp:
+            if not gate and (rs or rf or nw):
+                bad.append((p, "G-CHG-RESTART closed: restart writes %d" % nw))
+            continue
         if r is None:
             if got != "1":
                 bad.append((p, "no input: driver stops (%s)" % why))
@@ -915,10 +974,130 @@ def main():
                        + [dict(tb=300, dtls=1)] * 5)
             check("G-CHG-RESTART open: CHG-on fails %d time(s): retried every poll, no kick and "
                   "awake while CHG is cleared, then charging" % n_fail, True, seq, None,
-                  inj={3: n_fail}, post=failed_on(n_fail))
+                  inj={3 + i: 1 for i in range(n_fail)}, post=failed_on(n_fail))
+
+        # int14 r5 (Sol R4-S1): a CHG-on owed by a failed restart crosses into a
+        # 4.9 stop: no CHG-on while 4.9 has charging off (the invariant in
+        # run()); CHG stays cleared through the stop and is set again at the
+        # first poll 4.9 charges again (after the replug for the stops that last
+        # until unplug); the wakeup source is held through a stop that can end
+        # with the input kept, released in the safety-timer and CISD stops.
+        def crossed(hold):
+            def post(recs):
+                r = recs[3]
+                if not (r[0] == 1 and r[2] == 1 and r[4] == PROBE_CNFG00 & ~1):
+                    return "poll 3, the failed restart: %s" % (r,)
+                k = next((i for i in range(4, len(recs)) if recs[i][0]), None)
+                if k is None:
+                    return "charging never resumed: %s" % (recs[4:],)
+                # the owed CHG-on; at 4.9's recharge also the restart (off/on) after the kick
+                if not (recs[k][1] >= 1 and recs[k][4] == PROBE_CNFG00 and recs[k][7] >= 1):
+                    return "poll %d, the owed CHG-on with the first kick: %s" % (k, recs[k])
+                for i in range(4, k):
+                    if recs[i][1] or recs[i][4] != PROBE_CNFG00 & ~1:
+                        return "poll %d before charging resumed: CHG set (%s)" % (i, recs[i])
+                stop = [i for i in range(6, k) if recs[i][7] == 0 and not recs[i][0]]
+                if hold is not None and any(recs[i][5] != hold for i in stop if recs[i][3] == 0):
+                    return "wakeup source during the stop %s (want %d)" % (
+                        [recs[i][5] for i in stop], hold)
+                return None
+            return post
+
+        INJ = {3: 1, 4: 1, 5: 1}        # every CHG-on of polls 3-5 fails
+        for nm, stop, rec, hold in (
+                ("battery missing", dict(present=0), dict(), 1),
+                ("overheat 51.0 C", dict(tb=510), dict(), 1),
+                ("cold -1.0 C", dict(tb=-10), dict(tb=250), 1),
+                ("high swelling 42.0 C", dict(tb=420, v=4100), dict(tb=390, v=4100), 1),
+                ("USB connector 85.0 C", dict(tb=300, tu=850), dict(tb=300, tu=700), 1),
+                ("input overvoltage", dict(vbus=2), dict(), 0),
+                ("input undervoltage", dict(vbus=1, dtls=8), dict(), 0),
+                ("4.9's full (then the recharge at 4270 mV)", dict(v=4330, dtls=4, cap=100),
+                 dict(v=4270, cap=99), 0)):
+            stop = dict(dict(tb=300), **stop)
+            rec = dict(dict(tb=300), **rec)
+            check("R4-S1: CHG-on owed (failed restart) into a %s stop: CHG stays cleared, set again "
+                  "only when 4.9 charges again" % nm, True,
+                  seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [stop] * 8 + [rec] * 6),
+                  None, inj=INJ, post=crossed(hold))
+        check("R4-S1: CHG-on owed into the CISD stop (VCELL > 4400 mV twice, until unplug): CHG "
+              "cleared through it, not held awake, set again after the replug", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, v=4420)] * 2
+                   + [dict(tb=300, v=4300)] * 6 + [dict(tb=300, cable=NONE, inp=0)]
+                   + [dict(tb=300, v=4300)] * 4),
+              None, inj=INJ, post=crossed(0))
+        check("R4-S1: CHG-on owed into the safety-timer stop (19 h, until unplug): CHG cleared "
+              "through it, not held awake, set again after the replug", True,
+              seqt([dict(tb=300)] * 6830 + [dict(tb=300, dtls=0xb)] + [dict(tb=300)] * 30
+                   + [dict(tb=300, cable=NONE, inp=0)] + [dict(tb=300)] * 4),
+              None, inj={6830 + i: 1 for i in range(16)},
+              post=lambda recs: crossed(0)(recs[6827:]))
+
+        # int14 r5 (Sol R4-S2): the hold over failed samples and the unplug
+        def unplug_then_failures(recs):
+            if not (recs[3][2] == 1 and recs[4][2] == 1 and recs[4][5] == 1):
+                return "polls 3-4, the owed CHG-on failing while plugged (held): %s" % (recs[3:5],)
+            if recs[5][5] or recs[5][7]:
+                return "poll 5, the confirmed unplug: held %d, CHG-on %d" % (recs[5][5], recs[5][7])
+            if any(r[5] or r[7] or r[0] for r in recs[6:11]):
+                return "polls 6-10, failed samples after the unplug: %s (want no hold, no write)" % (
+                    recs[6:11],)
+            if not (recs[11][0] and recs[11][1] == 1 and recs[11][7] == 1 and recs[11][4] == PROBE_CNFG00):
+                return "poll 11, the attach: %s (want CHG set again, then the kick)" % (recs[11],)
+            return None
+        check("R4-S2: CHG-on owed, confirmed unplug, then failed samples: no hold on battery, no "
+              "write; the attach sets CHG again", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300)]
+                   + [dict(tb=300, cable=NONE, inp=0)] * 6 + [dict(tb=300)] * 4),
+              None, inj={3: 1, 4: 1, **{6 + i: SAMPLE_FAIL for i in range(5)}},
+              post=unplug_then_failures)
+
+        def plugged_failures(recs):
+            if any(not r[5] or r[7] or r[0] for r in recs[4:10]):
+                return "polls 4-9, failed samples while plugged: %s (want held, no write)" % (recs[4:10],)
+            if not (recs[10][0] and recs[10][1] == 1 and recs[10][4] == PROBE_CNFG00):
+                return "poll 10, the first valid sample: %s (want CHG set again, kick)" % (recs[10],)
+            return None
+        check("R4-S2: CHG-on owed, then failed samples while the last confirmed input is plugged: "
+              "held, no write; the next valid sample sets CHG again", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300)] * 10),
+              None, inj={3: 1, **{4 + i: SAMPLE_FAIL for i in range(6)}}, post=plugged_failures)
+
+        def dead(recs):
+            if any(r[5] or r[7] or r[0] or r[4] != PROBE_CNFG00 & ~1 for r in recs[4:]):
+                return "after the permanent kick fault: %s (want no hold, no write, CHG cleared)" % (
+                    recs[4:],)
+            return None
+        check("R4-S2: CHG-on owed, then a permanent kick fault (CNFG_06 changed): released, never "
+              "written again", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300)] * 6),
+              None, inj={3: 1, 4: KICK_DEAD}, post=dead)
+
+        # int14 r5: unbind/shutdown with a CHG-on owed
+        def unbind_post(want_cnfg, want_on):
+            def post(recs):
+                r = recs[-1]
+                if r[4] != want_cnfg or r[7] != want_on:
+                    return "at the unbind: CNFG_00 %02x, CHG-on writes %d (want %02x, %d)" % (
+                        r[4], r[7], want_cnfg, want_on)
+                return None
+            return post
+        check("r5 unbind: CHG-on owed, the last poll allowed charging (its CHG-on failed): set at the "
+              "unbind", True, seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300)]),
+              None, inj={3: 1, 4: 1 + UNBIND}, post=unbind_post(PROBE_CNFG00, 2))
+        check("r5 unbind: CHG-on owed during an overheat stop: left cleared (as 4.9)", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=510)] * 4),
+              None, inj={3: 1, 4: 1, 5: 1, 7: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
+        check("r5 unbind: CHG left cleared over an unplug: set at the unbind (no input: inert)", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0)] * 2),
+              None, inj={3: 1, 5: UNBIND}, post=unbind_post(PROBE_CNFG00, 1))
+        check("r5 unbind: with a permanent kick fault: left cleared", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0)] * 2),
+              None, inj={3: 1, 4: KICK_DEAD, 5: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
 
         # random walks
         rnd = random.Random(a.seed)
+        rinj = random.Random(a.seed + 5)
         seqs = []
         for k in range(a.seqs + a.long):
             longrun = k >= a.seqs
@@ -982,9 +1161,22 @@ def main():
                         cap = min(cap, 99)
                 seq.append((t, tb, tb + tc_off, tu, cable, v, av, inp if cable != NONE else 0,
                             cc, cv, dtls, iavg, cap, lcd, vbus, present))
-            seqs.append((gate, seq))
+            # r5 (Sol R4-S1): failing CHG-on writes in ~30 % of the gate-open
+            # walks (own RNG: the walks stay the same); the invariant in run()
+            # (no CHG-on while 4.9 has charging off) is checked on every poll
+            if gate and rinj.random() < 0.3:
+                seqs.append((gate, seq, {i: 1 for i in range(len(seq)) if rinj.random() < 0.05}))
+            else:
+                seqs.append((gate, seq))
         bad, out, recs = run(exe, seqs)
-        polls = sum(len(s) for _, s in seqs)
+        ninj = sum(1 for s in seqs if len(s) > 2)
+        nowed = sum(1 for r in recs if r[2])
+        print("  random: %d walks with failing CHG-on writes, %d failed CHG-on attempts (every poll "
+              "checked: no CHG-on while 4.9 has charging off)" % (ninj, nowed))
+        if not ninj or not nowed:
+            fails += 1
+            print("FAIL random walks never failed a CHG-on")
+        polls = sum(len(s[1]) for s in seqs)
         nrestart = sum(r[1] for r in recs)
         print("  random: %d G-CHG-RESTART restarts (gate open, each one checked against its cause)" % nrestart)
         if nrestart == 0:
