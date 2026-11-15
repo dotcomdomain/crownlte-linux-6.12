@@ -138,7 +138,9 @@ static inline int e9810_dp_retry_needed(int on, int failed, int want_on, int cal
  * sleep driver vetoes deep (display-domain-on), and an s2idle goes ahead
  * with the domain on (screen off as far as confirmed, nothing lost: s2idle
  * keeps every domain powered). A deep request with the domain on is still
- * refused. The count ends at the next successful screen off or on.
+ * refused. The count and the fallback end only when a screen off leaves
+ * the domain off (R6: no screen on, blank or resume ends them, so the
+ * count never restarts while the domain stays stuck).
  */
 #define E9810_DP_STUCK_REFUSALS	2
 

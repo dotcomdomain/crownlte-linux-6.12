@@ -855,7 +855,13 @@ static void dp_set_dma_busy(struct dpu_pwr *p, bool busy)
  * failed before the clock and the SysMMUs were confirmed (SysMMUs still
  * mpd_off, aclk not taken).
  */
-/* Sol R4-S6: a successful screen off or on ends the refusal count and the fallback */
+/*
+ * Sol R4-R6-S6: the refusal count and the fallback end only when a screen
+ * off leaves the domain off (the stuck condition is over). No screen on,
+ * blank request or resume ends them: the count only grows while the domain
+ * stays stuck, so at most E9810_DP_STUCK_REFUSALS refusals, then every
+ * suspend goes ahead (as s2idle).
+ */
 static void dp_fallback_clear(struct dpu_pwr *p, const char *what)
 {
 	if (p->fallback)
@@ -1250,7 +1256,7 @@ done:
 	p->nr_off++;
 	/* a display that did not go cleanly off is dark anyway: FAILED, retried */
 	p->state = ret ? DP_FAILED : DP_OFF;
-	if (!ret && (!p->domain || !dpu_hw_powered(d)))	/* R5: the domain is really off */
+	if (!ret && (!p->domain || !dpu_hw_powered(d)))	/* the only clear: the domain is off */
 		dp_fallback_clear(p, "a screen off");
 	dpu_bc_mark(ret ? E9810_ST_OFF_FAIL : E9810_ST_OFF_DONE, ret);
 	if (ret) {
@@ -1508,11 +1514,11 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	dpu_hw_trigger_restore(d, p->off_trig);
 	dpu_bc_mark(E9810_ST_ON_DONE, p->ready);
 	/*
-	 * Sol R5-S6: no fallback clear here. The retry's automatic screen on
-	 * after a refused suspend succeeds on the retained domain, and clearing
-	 * then restarted the count at every suspend: never the fallback. Only
-	 * an explicit screen on (dpu_power_set(), the resume of a suspend that
-	 * went ahead) or a screen off with the domain off clears it.
+	 * Sol R5/R6-S6: no fallback clear here. A screen on (the retry's, a
+	 * duplicate unblank, the resume's) succeeds on the retained domain and
+	 * proves nothing about the stuck domain off; clearing then restarted
+	 * the count at every suspend: never the fallback. Only a screen off
+	 * that leaves the domain off clears it (dp_off()).
 	 */
 	mutex_unlock(&d->hw_lock);
 	/* int12: a key recovery deferred while the screen was off runs now (panel level) */
@@ -1689,7 +1695,6 @@ static void dp_retry_work(struct work_struct *work)
 int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 {
 	struct dpu_pwr *p = d->pwr;
-	bool fresh_on;
 	int ret;
 
 	if (!p)
@@ -1700,8 +1705,6 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 		mutex_unlock(&p->lock);
 		return -ENODEV;
 	}
-	/* R5: an explicit screen on that turns the screen on, not a repeated unblank */
-	fresh_on = on && p->state != DP_ON;
 	p->want_on = on;
 	/* from FAILED, whatever is still up goes down first (as the retry) */
 	if (on && p->state == DP_FAILED)
@@ -1709,8 +1712,13 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
 	ret = on ? dp_on(p, who) : dp_off(p, who);
 	if (!ret)
 		p->retries = 0;
-	if (!ret && fresh_on)
-		dp_fallback_clear(p, "a requested screen on");
+	/*
+	 * Sol R6-S6: no fallback clear for any screen on. The R5 "fresh"
+	 * request (screen not on) was also every duplicate unblank after a
+	 * refused suspend (fb_blank() forwards them), which restarted the
+	 * count at every suspend. Only a screen off that leaves the domain
+	 * off ends it (dp_off()).
+	 */
 	dp_schedule_retry(p);	/* FAILED, refused off, pending calibration, or nothing */
 	mutex_unlock(&p->lock);
 	/* a display-only failure: the caller (blank, PM) goes on */
@@ -1815,12 +1823,10 @@ int dpu_power_resume(struct dpu_dev *d)
 	mutex_lock(&p->lock);
 	p->sys_suspended = false;	/* R4: retries and register access again */
 	if (p->suspended_on && !p->stopped) {
-		/* only after a suspend that went ahead (an abort clears suspended_on) */
 		p->suspended_on = false;
+		/* R6: the fallback outlives the resume while the domain stays stuck */
 		if (dp_on(p, "system resume"))
 			dp_schedule_retry(p);
-		else
-			dp_fallback_clear(p, "the screen on at resume");	/* R5 */
 	}
 	dp_schedule_retry(p);	/* refused/failed off, pending calibration, or nothing */
 	mutex_unlock(&p->lock);
