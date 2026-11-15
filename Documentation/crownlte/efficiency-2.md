@@ -206,4 +206,65 @@ Swept: every timer arming site in the files int13 changed since eff-1, plus the 
 
 ## 5. Build, tests, artifacts
 
-See section 6 (filled after the build) and `PROVENANCE.txt` of the pack.
+Code tree 32d2712a2 (this section is a later doc-only commit), `O=/mnt/ssd/eff2/out`, `make
+ARCH=arm64 LLVM=-18`. The config is `crownlte-int13.config`, unchanged (`00f766de...`). The
+kernel code changes are `cpuidle-exynos9810.c`, `exynos9810-max77705-muic.c` and
+`crownlte-sx9320.c`.
+
+**Build:**
+- Full Image from an empty output directory: rc 0, 73 warnings, all in the vendor Wi-Fi driver
+  `bcmdhd_101_16`, as int13.
+- The final Image after the commits: 0 warnings; a re-make compiles nothing.
+- W=1 (forced): 0 warnings, 0 errors on the three changed C files.
+- checkpatch: 0 errors, 0 warnings on the diff.
+- Sensor-hub guard `crownlte-shub-guard.sh s2 drivers/sensorhub`: rc 0.
+
+**Host tests** (`/mnt/ssd/eff2/tests-e2.sh` = int13's `tests-i13.sh` on this tree): all rc 0, the
+int13 numbers, plus the new typec model scenario.
+
+| Test | Result |
+|---|---|
+| shub-tlf | 84 PASS, 0 failures |
+| e9810-eint | 102 checks, 0 failed |
+| shub-s3-model | PASS |
+| loglimit | PASS, 0 failed |
+| rail-outcome | 864 cases, 0 failed |
+| e9810-sleep-test | 139 checks, 0 failures |
+| display-model-test | 3,078,589 checks, 0 failures |
+| panel-brt-test | 198 checks, 0 failures |
+| sec-nfc-bl-test | 52,534,941 checks, 0 failures |
+| audio-pm-model | PASS (23178 states) + 6 mutations caught |
+| A5b r2 / r3 models | 15497 / 34267, 0 stalled |
+| gen_mdnie | table data identical (one header comment line differs, as int12/int13) |
+| **max77705 typec model** | **13 scenarios (int13: 12, + `path_poll`) + 20,000 storms PASS** (ASan/UBSan); coverage identical to int13 (VBUS on 965,739 ... otg_host 10,305,595) |
+
+**DTBs** (`rom-ram/src/build-dtb.sh`):
+- 33 dtc warnings each, as int13.
+- The int13 trial and daily DTBs rebuild byte for byte from this tree (`6098aca9...`,
+  `fc257bdb...`).
+- Flattened diffs against them: exactly `model` and `samsung,s2idle` on
+  `/soc@0/cpuidle@14070000` (both DTBs keep big C2 armed: `c2-boot-cpus 0xf0`, 45 s).
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/eff2/ko`) | `96e06a02fb8663744fe605b3a4b3ceb5f5e43fd656861a0b476aa4a45a386c9d` |
+| config (`crownlte-int13.config`) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-eff2` | `6eb9f5c79c0e4cad2df7f46f3c16f190c6b237433559bd2d0fe020585f77ec09` |
+| DTB daily `exynos9810-crownlte-eff2` (not packed) | `b247ff67fa13c7ca69f28772ee5124e2ad0dc1efcd263fdbc2772ac00d35de7c` |
+| `rom-ram/pack-romram-eff2` recovery.img | `8b872ccca1f0a68bae32cc0ae6fd046b16981b459703d303b47fb3a29b5b9671` |
+| manifest.json | `a83864cae6aebd5aa1d9191842f1f7042552fbf05c017eb217fb0e143a4a1c03` |
+| loader | `399d0c0fd924e7f3bbe44051e4aa90fe424553fca2a07056cc7cc99dcc728967` |
+
+Pack details: `/mnt/ssd/eff2/pack-eff2.sh`, shim bbea959, ramdisk build-37 `8c6bdaee...`,
+parent a8198be0, restore RECOVERY 8763860c, mode 0600, 68149248 bytes. It contains device data:
+do not publish. PC copy with `SHA256SUMS` and `PROVENANCE.txt`:
+`C:\Users\Patrick\tools\trial-romram-20261104\eff2\`.
+
+**Trial plan:**
+1. Run the int13 checklist (integration-13 section 7).
+2. Run the sleep tests T1/T1b/T2/T3 (section 8), with the eff-2 notes there:
+   - after T1, read the s2idle usage counters (section 1 test plan);
+   - s2idle no longer counts toward PID1's 600 s.
+3. Check the USB replug: `BC_STATUS` lines and `CONTROL1 <=` within 2 s with the screen on and
+   ≤ 6 s with it off.
+4. Check that no line `CONTROL1 not applied after` appears.
