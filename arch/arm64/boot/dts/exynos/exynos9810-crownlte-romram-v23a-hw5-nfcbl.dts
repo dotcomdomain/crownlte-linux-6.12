@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0
+/* hw5 trial DTB with the owner gate G-NFC-BL open (hardware-5.md 12.6); G-NFC-FW/PWR closed. */
+#include "exynos9810-crownlte-romram-v23a-hw5.dts"
+#include "exynos9810-crownlte-hw5-nfc-bl.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw5-nfcbl (hw4 + NFC, OWNER GATE G-NFC-BL OPEN, G-NFC-FW/PWR closed)";
+};

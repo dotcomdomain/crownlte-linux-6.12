@@ -14,5 +14,5 @@
 };
 
 &{/} {
-	model = "Samsung Note9 ROM-in-RAM v23a hw5 (hw4 + NFC, G-NFC-BL on, G-NFC-FW/PWR closed)";
+	model = "Samsung Note9 ROM-in-RAM v23a hw5 (hw4 + NFC, G-NFC-FW/PWR closed)";
 };

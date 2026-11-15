@@ -81,12 +81,6 @@
 				samsung,nfc-expander = <&{/soc@0/usi@109300c0/i2c@10930000/gpio@22}>;
 				samsung,ven-pin = <11>;		/* P1_3 */
 				samsung,firm-pin = <9>;		/* P1_1 */
-				/*
-				 * G-NFC-BL: bootloader mode for the HAL's read-only
-				 * "get bootloader information" (command 1) only; every
-				 * other bootloader packet refused (hardware-5.md 12)
-				 */
-				samsung,g-nfc-bl-armed;
 				status = "okay";
 			};
 		};
