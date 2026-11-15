@@ -114,10 +114,20 @@ dead until the next replug.
   apply**: a normal timer at `poll_ms`, with the deferrable poll cancelled. No deferral while a
   VBUS change is pending.
 - **CONTROL1** is applied in the poll that sees VBUS return.
-  - It is retried on an I2C failure, `MUIC_SET_TRIES` (5) attempts at 2 s.
-  - Then it is given up with an unlimited error line until the next VBUS return.
+  - On an I2C failure it is retried `MUIC_SET_TRIES` (5) times at 2 s.
+  - r1 (Sol R1-S2): after that it **stays owed** with a backoff of 4, 8, 16, 32, then 60 s
+    (`MUIC_SET_BACKOFF_MAX_MS`). It is never given up while VBUS is present, and recovers
+    without a replug once I2C works again.
+  - One error line when the backoff starts, and one info line when a late apply succeeds.
+    The failed writes keep their own unlimited error line, at most one per 60 s.
   - VBUS dropping cancels an owed apply.
-- **Resume** polls at once, for a cable plugged during a sleep.
+- **Resume** polls at once, for a cable plugged during a sleep. r1 (Sol R1-S1): if VBUS is
+  present at that poll, an apply is owed, with the same retry rules. An unplug and replug
+  entirely inside a frozen s2idle can leave BC_STATUS at its old value while the MCU dropped
+  CONTROL1. If the BC_STATUS read fails, the check stays pending on a normal 2 s timer.
+  - Re-applying an already-set CONTROL1 is harmless.
+  - The routine `CONTROL1 <=` line is now limited (`muic_apply_ll`, 32 lines), because every
+    resume with a cable re-applies it.
 - **Teardown** sets `polls_stopped` under `poll_lock`, then cancels both works synchronously.
   Every poll checks the flag first, so neither work re-arms the other.
 - **Not folded into the USB-C machine:** that exists only with `samsung,typec-roles`, and adb
@@ -127,8 +137,9 @@ dead until the next replug.
 - within `poll_ms` (2 s) + ≤ 1 s rounding while the system runs (screen on, or any task on that
   CPU);
 - within `MUIC_BACKSTOP_MS` (5 s) + ≤ 1 s when the CPU is fully idle;
-- at once after a resume.
-The switch is re-applied in the same poll (+20 ms MCU answer).
+- at once after a resume, also after an unplug and replug inside the sleep (r1).
+The switch is re-applied in the same poll (+20 ms MCU answer). A failing MCU is retried for as
+long as VBUS is present, at most 60 s apart (r1).
 
 **Expected effect.** At most 0.2 wakeups/s instead of 0.5 on an idle CPU, and typically about 0
 extra, because the deferrable poll rides the existing 4 s per-CPU lockup-detector wake.
@@ -146,9 +157,24 @@ checks after every poll:
 - the edge window: normal timer, no deferral, then back to steady;
 - busy: the deferrable poll every 2 s;
 - two failed CONTROL1 writes: retried and applied;
-- a dead MCU: 5 attempts, then nothing until the next return;
+- r1 (Sol R1-S2):
+  - all five fast attempts fail, then the backoff runs at exactly 4, 8, 16, 32 and 60 s, and
+    the apply succeeds at the 60 s attempt with VBUS still present;
+  - a dead MCU over 300 polls: always owed, never more than 60 s apart, until VBUS goes away;
 - `poll_ms` 0 stops both polls, and resume restarts them;
 - remove: both cancelled, no re-arm.
+
+r1 adds the scenario `path_sleep` (Sol R1-S1). With VBUS present and CONTROL1 applied, the
+sleep sees an unplug, the MCU dropping the switch, and a replug, with no poll running and
+BC_STATUS back at its old value. Each case is then checked at the resume:
+
+| Case at the resume poll | Expected |
+|---|---|
+| plain | CONTROL1 re-applied |
+| BC_STATUS read fails | the check stays pending on a normal timer and applies at the next poll |
+| first two writes fail | applied at the third poll |
+| unplugged during the sleep and still out | nothing applied |
+| no cable before or after | nothing applied |
 
 ## 3. MCT local timers for the big cores: not done
 
@@ -205,6 +231,9 @@ Swept: every timer arming site in the files int13 changed since eff-1, plus the 
 | eff-1 items | Mali metrics (parked), KFENCE (deferrable 500 ms), S2 session watch (deferrable) | — | — | as eff-1 |
 
 ## 5. Build, tests, artifacts
+
+**r1 (Sol R1 on 167d78b1c).** Code: `exynos9810-max77705-muic.c` and the typec model; see section 6
+for the r1 build and artifacts. The r0 numbers below are kept for reference.
 
 Code tree 32d2712a2 (this section is a later doc-only commit), `O=/mnt/ssd/eff2/out`, `make
 ARCH=arm64 LLVM=-18`. The config is `crownlte-int13.config`, unchanged (`00f766de...`). The
