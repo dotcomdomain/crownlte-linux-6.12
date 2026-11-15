@@ -419,6 +419,9 @@ bool dpu_fmt_is_yuv(u32 dpp_fmt);
 /* decon_drv.c: DECON-side guard around panel commands */
 /* IDMA active (shadow) copy of the SFRs */
 #define IDMA_ACTIVE_OFS	0x800
+/* sleep-3: display power breadcrumbs (dpu_breadcrumb.c) */
+int dpu_bc_init(struct device *dev);
+void dpu_bc_mark(unsigned int step, u32 arg);
 bool dpu_regs_begin(struct dpu_dev *d, unsigned long *flags);
 u32 dpu_hw_decon_rd(struct dpu_dev *d, u32 off);
 u32 dpu_hw_dpp_rd(struct dpu_dev *d, int dpp, u32 off);
