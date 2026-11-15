@@ -1224,12 +1224,16 @@ static int a5_micbias_config(struct star_a5 *s)
  * ---- the 4.9 input mux controls (A6 r2) ----------------------------------
  * The HAL (4.9 mixer_paths) sets "IN1L Mux", "IN2L Mux", "IN2R Mux" (A/B).
  * Mainline cs47l92 has no such controls: each 4.9 mux is a DAPM mux "INnX
- * Analog Mux" (A/B) plus, for the left channel, the input mode mux "INnL
- * Mode" (Analog/Digital, IN_MODE). 4.9 madera_inmux_put() (CS47L92/93):
- * the left mux also set IN_MODE, digital on A when that side is a digital
- * mic (cirrus,inmode 2), analogue on B; the right mux only its source. These
- * card controls do the same through the two DAPM controls' own put(), so
- * DAPM's routing (and the micbias it powers) follows the hardware.
+ * Analog Mux" (A/B), and the input mode (Analog/Digital, the IN_MODE bit of
+ * the input pair) is the mode muxes "INnL Mode" and "INnR Mode". Both use
+ * the same template (&madera_inmode[n-1]), so ASoC shares one control named
+ * after the template: "IN1 Mode", "IN2 Mode" (A6 r3, Sol A6 R3-S1; 6.12
+ * dapm_create_or_share_kcontrol()). That matches the hardware and 4.9: one
+ * IN_MODE bit per input pair, and 4.9 madera_inmux_put() (CS47L92/93) wrote
+ * it from the left mux only (digital on A when that side is a digital mic,
+ * cirrus,inmode 2; analogue on B), the right mux only its source. These
+ * card controls do the same through the DAPM controls' own put(), so DAPM's
+ * routing (and the micbias it powers) follows the hardware.
  */
 struct a5_inmux_alias {
 	const char *name, *mux, *mode;	/* 4.9 name, mainline mux, mainline mode */
@@ -1238,9 +1242,9 @@ struct a5_inmux_alias {
 };
 
 static struct a5_inmux_alias a5_inmux_aliases[] = {
-	{ "IN1L Mux", "IN1L Analog Mux", "IN1L Mode", 0 },
+	{ "IN1L Mux", "IN1L Analog Mux", "IN1 Mode", 0 },
 	{ "IN1R Mux", "IN1R Analog Mux", NULL, 0 },
-	{ "IN2L Mux", "IN2L Analog Mux", "IN2L Mode", 1 },
+	{ "IN2L Mux", "IN2L Analog Mux", "IN2 Mode", 1 },
 	{ "IN2R Mux", "IN2R Analog Mux", NULL, 1 },
 };
 
@@ -1716,6 +1720,37 @@ static bool a5_widget(struct snd_soc_card *card, const char *name)
 	return false;
 }
 
+/*
+ * A6 r3 (Sol A6 R3-S2): the card's actual kcontrol names, so a hardware run
+ * gives the ground truth for tools/testing/crownlte/a6-names-check.py
+ * (--kcontrols <log>). Names only, " | "-separated, about 220 characters per
+ * line, then the total.
+ */
+static void a5_dump_kcontrols(struct snd_soc_card *card)
+{
+	struct snd_card *sc = card->snd_card;
+	struct snd_kcontrol *k;
+	char line[232];
+	int len = 0, n = 0;
+
+	down_read(&sc->controls_rwsem);
+	list_for_each_entry(k, &sc->controls, list) {
+		size_t l = strlen(k->id.name);
+
+		n++;
+		if (len && len + l + 3 >= sizeof(line)) {
+			pr_info(A5T "kcontrols: %s\n", line);
+			len = 0;
+		}
+		len += scnprintf(line + len, sizeof(line) - len, "%s%s", len ? " | " : "",
+				 k->id.name);
+	}
+	up_read(&sc->controls_rwsem);
+	if (len)
+		pr_info(A5T "kcontrols: %s\n", line);
+	pr_info(A5T "kcontrols: %d total\n", n);
+}
+
 static void a5_selftest(struct work_struct *w)
 {
 	struct star_a5 *s = container_of(to_delayed_work(w), struct star_a5, test_work);
@@ -1832,6 +1867,7 @@ mismatch:
 	/* A5b: jack state, read-only (last extcon-madera reports) */
 	s->accdet = !s->mfd ? "no-codec" : READ_ONCE(s->mfd->accdet_off) ? "quarantined" :
 		    s->mfd->extcon_info ? "running" : "not-bound";
+	a5_dump_kcontrols(card);
 	pr_info(A5T "jack: accessory detection %s, headphone %s (%d ohms, step %u), headset mic %s (%u ohms), MICBIAS config %d\n",
 		s->accdet, READ_ONCE(s->jack_det) ? "in" : "out", READ_ONCE(s->hp_imp_ohms),
 		READ_ONCE(s->imp_step), READ_ONCE(s->ear_mic) ? "present" : "absent",

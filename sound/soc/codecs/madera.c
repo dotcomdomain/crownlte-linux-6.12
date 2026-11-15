@@ -647,8 +647,9 @@ EXPORT_SYMBOL_GPL(madera_out1_demux_get);
 /*
  * crownlte A6: CS47L92/93 inputs IN1/IN2 whose A side is a digital mic
  * (cirrus,inmode 2), as 4.9: DMIC_SUP and IN_MODE digital at probe. A6 r2:
- * at run time IN_MODE belongs to mainline's DAPM mux "INnL Mode"; the 4.9
- * "INnX Mux" controls the HAL sets drive it (star-a5.c a5_inmux_put()).
+ * at run time IN_MODE belongs to mainline's mode muxes "INnL/R Mode" (one
+ * shared control "INn Mode", A6 r3); the 4.9 "INnX Mux" controls the HAL
+ * sets drive it (star-a5.c a5_inmux_put()).
  * Other codecs keep the mainline behaviour (DMIC inmode rejected).
  */
 static bool madera_dmic_inmode(struct madera *madera, int in)
@@ -1166,8 +1167,8 @@ static void madera_configure_input_mode(struct madera *madera)
 			 * crownlte A6 (4.9 madera_configure_input_mode()): a
 			 * digital mic on the A side of a CS47L92/93 input: the
 			 * input in digital mode (IN_MODE) at probe, before DAPM
-			 * reads the "INnL Mode" mux; at run time that mux
-			 * switches it (A6 r2).
+			 * reads the mode muxes; at run time their shared
+			 * control "INn Mode" switches it (A6 r2/r3).
 			 */
 			if (!madera_dmic_inmode(madera, i)) {
 				dev_warn(madera->dev,
