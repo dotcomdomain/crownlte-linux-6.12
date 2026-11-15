@@ -1716,6 +1716,12 @@ static int sx9320_probe(struct i2c_client *client)
 		goto fail;
 	}
 	sx9320_initialize_variable(d);
+	/*
+	 * hw6 r1 (Sol S7): the fail-safe policy before the input device and
+	 * the sysfs files exist, so an early enable already reports by it and
+	 * an early fail_safe write is not overwritten by the probe.
+	 */
+	d->fail_grip = of_property_read_bool(dev->of_node, "samsung,grip-fail-safe-grip");
 
 	d->nirq = devm_gpiod_get(dev, "sx9320,nirq", GPIOD_IN);
 	if (IS_ERR(d->nirq)) {
@@ -1824,9 +1830,6 @@ static int sx9320_probe(struct i2c_client *client)
 
 	mutex_lock(&d->lock);
 	sx9320_read(d, SX9320_STAT0_REG, &status);
-	mutex_unlock(&d->lock);
-	mutex_lock(&d->lock);
-	d->fail_grip = of_property_read_bool(dev->of_node, "samsung,grip-fail-safe-grip");
 	mutex_unlock(&d->lock);
 	dev_info(dev, "hw6: grip fail-safe %s (sysfs fail_safe)\n",
 		 d->fail_grip ? "on: grip reported while the chip cannot be read" :
