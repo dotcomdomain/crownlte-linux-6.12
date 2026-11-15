@@ -134,7 +134,7 @@ storms, with the owner and on the raw 0x66 path.
 ## 4. Config
 
 `crownlte-int14.config` = `crownlte-int13.config` plus audio-a6's two lines (the same file as
-`crownlte-audio-a6.config`). It is stable under olddefconfig, sha256
+`crownlte-audio-a6.config`); r2 adds `CONFIG_LOG_BUF_SHIFT=19` (section 12). It is stable under olddefconfig, sha256
 `29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad`. The other branches build with
 int13's config (hw-6's is identical to it).
 
@@ -341,3 +341,92 @@ PC: `trial-romram-20261104\int14-r1\`, `\int14-rtc-r1\`, `\int14-nfcbl-r1\` (`SH
 `PROVENANCE.txt`). They supersede the r0 packs. First hardware run (r0 `int14` pack, owner): inconclusive. The kernel
 ran clean to 600 s, but PID1 showed `ready=0 probe_req=0 start_req=0`: the PC's READY frame never
 reached the phone (the PC was failing), so Lineage never started. The owner reruns it. The trial checklist (section 8) is unchanged.
+
+## 12. r2: the kernel log ring and the ROM-RAM serial handshake
+
+### Hardware
+
+| Run | Result |
+|---|---|
+| int14 r0, twice | the kernel ran clean to 600 s, but the PC's `CROWNLTE-UFS-READY-1` got no answer: serial-ready.bin 0 bytes; PID1 heartbeat `ready=0 ... sent=0 cache_dropped=0 kmsg_lost=2` to the deadline; Lineage never started. COM7 (ACM, 1D6B:0104 MI_00) and NCM (MI_02) enumerated and opened |
+| `int14-r1-b37` (A/B ramdisk) | built, superseded by the next row |
+| `int14-r1-logbuf19` (int14 r1 + `LOG_BUF_SHIFT=19`, build-38) | **PASS**: READY, PROBE + START at 28.8 s, `kmsg_lost=0`; `sys.boot_completed=1`; battery 99 % charging, `battery/lcd` 1; NFC self-test PASS 45.00.51; 26 sensors, Wi-Fi and BT on; display trial `2 PASS 0 FAIL`, also the wake after Android's own blank at 91 s; hw-6 touch LP entered at the screen off, wake armed, 0x60c bit 8, 0 refusals. One failure: audio-a6's cap list names `HPOUT1L Input 1`, which does not exist, so the card fails closed (audio-a6 r2, int14 r3) |
+
+### Root cause
+
+- **PID1's gate.** ROM-RAM PID1 (`init.c`) keeps the whole kernel log for the host. It disables
+  its UFS/ROM stage when it loses kernel-log records before the probe: `ufs_fail("kernel-log-loss")`
+  on an `EPIPE` from `/dev/kmsg`. After that it ignores READY (only the DONE frame is matched) and
+  forwards nothing, because forwarding starts only once READY was accepted (`init.c:1191`). So
+  `ready=0 sent=0` with the gadget bound: both directions look dead, but the USB path was fine.
+  - `EPIPE` means the printk ring overwrote records the reader had not read yet.
+  - Both int14 r0 runs: `kmsg_lost=2`. Every passing run (eff2-r2, i13fix, hw7, sleep3-r4,
+    sleep3-r6): `kmsg_lost=0`.
+- **The edge.** The ring was 128 KiB (`LOG_BUF_SHIFT=17`).
+  - Every build logs about 150 KB of kernel log in the first 3 s. PID1's cache held 146-150 KB at
+    its start in every passing run, so the ring is already full when PID1 runs.
+  - PID1 announces its startup lines (cmdline, meminfo, payload id) into the same ring and opens
+    the `/dev/kmsg` reader at 2.19 s (`init.c:1117`).
+  - Its loop then binds the USB gadget (`gadget()`, the UDC write) **before** its first drain. The
+    oldest records are overwritten during that window while the kernel keeps logging.
+  - Every build sat at the edge; int14's slightly different early log tipped it over. The
+    largest bursts of the passing runs (15-26 KB per 100 ms) are not the issue, and PID1 drains
+    every 50 ms once its loop runs.
+- **Ruled out:** build-38 (PID1 binary `cc484884...`, init.c, romram.h and the templates are
+  identical to build-37; the usb.rc overlay runs only after READY); a fixed ttyGS0 device number
+  (PID1 opens `/dev/ttyGS0` by name on devtmpfs); USB, PHY, gadget, typec and tty code (no file
+  changed int13 -> int14).
+
+### Fix
+
+- **`CONFIG_LOG_BUF_SHIFT=19`** (512 KiB), the 4.9 value (`/root/crownlte-hid-kernel/arch/arm64/
+  configs/exynos9810-crownlte_defconfig`; `LOG_CPU_MAX_BUF_SHIFT` unset there, so the default 12
+  as here).
+  - That is about 384 KiB of headroom over the 3 s boot backlog: roughly 15 s of PID1 not
+    draining at the measured early average (20-27 KB/s), or 1.5 s at the peak burst rate (26 KB
+    per 100 ms).
+  - `crownlte-int14.config` is byte-identical to the logbuf19 trial config (`de8e1bb6`).
+- **One config for every DTB.** The daily DTB uses the same Image and config as the trials, so
+  the daily kernel has the same value. No bootargs set `log_buf_len`.
+- **Cost:** 384 KiB of kernel memory.
+
+### Proposed for the ROM-RAM PID1 (not built; the ramdisk is fine as is)
+
+1. **Drain before the gadget.** Read `/dev/kmsg` once right after opening it, before the first
+   `gadget()` call, and before every blocking setup step. That closes the window this run hit,
+   with any ring size.
+2. **Show the reason.** Put the stage's disable reason into every heartbeat (`stage=disabled:
+   kernel-log-loss`). The pmsg tail then shows it; this time only `kmsg_lost=2` pointed at it.
+3. **Tell the host.** When the stage is disabled, answer READY with a fixed one-line frame (for
+   example `CROWNLTE-UFS-DISABLED-1 <reason>`) instead of silence, so the PC capture names the
+   cause.
+4. **Do not relax the gate.** It protects the complete-log guarantee. Optionally treat an `EPIPE`
+   that happens before the reader's first successful drain as truncation of pre-PID1 history
+   (logged, counted, not a stage failure), since nothing PID1 could have read was lost.
+
+### r2 ledger
+
+| # | Change | Commit |
+|---|---|---|
+| serial handshake | `CONFIG_LOG_BUF_SHIFT=19` in `crownlte-int14.config` (4.9 value), as tested by `int14-r1-logbuf19` | 00a3c7a3a |
+| doc | this section; section 4 | this doc commit |
+| audio-a6 r2 | not in r2: merged as int14 r3 once Sol approves it | - |
+
+**r2 build and tests** (tree 00a3c7a3a):
+- config stable under olddefconfig;
+- W=1 0/0 on `kernel/printk/printk.c`, the C code the change affects (no source changed);
+- Image rc 0, 41 warnings, all vendor bcmdhd (recompiled for the config); a re-make compiles nothing; S2 guard rc 0;
+- the four DTBs rebuild **byte-identical** to r0/r1 (no DT change);
+- host suite: all 29 entries rc 0.
+
+**r2 artifacts** (Image `e86e80d1a8f15e253c88082bf471084be05a23ddf100b6c181c7670d9c6836c4`, config `de8e1bb6...`, the int14 DTBs, ramdisk build-38
+`0fcaaa6c...`, shim bbea959):
+
+| Pack | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|
+| `rom-ram/pack-romram-int14-r2` | `f53cd49aacdda120ebfdd56d09cdad610434bb38e68f151a4059a7bf7cd76474` | `20a898b8c3dba45db19d7ace29138565823053656451391e22791f101d25abad` |
+| `rom-ram/pack-romram-int14-rtc-r2` | `5e8e98f757f7dc8b7aef909b1a85d09733dd3a9c986bffd683576b1b1a1ae32b` | `23fa02e6adac4f9c2e2db42efc2f5e0e8a5b6abb5b4e5c86a30acc1e856b208e` |
+| `rom-ram/pack-romram-int14-nfcbl-r2` | `05cdf92b54fc771d03ef45a8a8687b9e13b2651e5db6e175504c20b1cccd2538` | `50f3d0751b873b2b6c9f13fa6ff2b3aacc8e576654f9d23526ff7b0e97748fc1` |
+
+PC: `trial-romram-20261104\int14-r2\`, `\int14-rtc-r2\`, `\int14-nfcbl-r2\` (`SHA256SUMS`,
+`PROVENANCE.txt`). The trial checklist (section 8) stands; item 4 (audio) waits for r3.
