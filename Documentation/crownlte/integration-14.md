@@ -436,3 +436,67 @@ the UFS stage depends on no longer holds (Sol R3-S2).
 
 PC: `trial-romram-20261104\int14-r2\`, `\int14-rtc-r2\`, `\int14-nfcbl-r2\` (`SHA256SUMS`,
 `PROVENANCE.txt`). The trial checklist (section 8) stands; item 4 (audio) waits for r3.
+
+## 13. r3: audio-a6 r3 and the ROM-RAM PID1 ramdisk
+
+### Merge
+
+`crownlte-audio-a6` `40eabf4af..1b5eed246` (Sol A6 R4 APPROVE) merged into int14 r2
+(`467704c55`) as `5310b3628`, no conflicts. The merged `sound/` tree and the two a6 tools are
+byte-identical to the a6 tip. No config or DT change.
+
+- **r2** (`a8cfaad8f`): the output gate is wrapped after the DAPM widgets exist. On hardware the
+  card already registers with r2: cap verified in cache and hardware, `capture_paths=5/5`,
+  accdet running (owner's run).
+- **r3** (`d44a1c728`): the shared mode controls are named `IN1 Mode` / `IN2 Mode`, as 6.12's
+  `dapm_create_or_share_kcontrol()` names a shared template; `a6-names-check.py` models that
+  sharing (`08000b645`).
+
+### Ramdisk
+
+The r3 packs carry ramdisk **build-40** (`romram-adb-audio-pid1` `f963c23`, build-38's options):
+section 12's PID1 items 1-3 (the drain until `EAGAIN` before the gadget bind and the serial open;
+`ufs_stage=ok|disabled:<reason> ufs_errno=<n>` in the heartbeat; READY answered with
+`CROWNLTE-UFS-DISABLED-1 reason=<r> errno=<e>` plus the cached log while the stage is disabled),
+the `remember()` drop accounting fix (`35619be`) and Sol R1's reopen newline (`f963c23`). The gates
+are unchanged. Compared with build-38, only `/init` differs; `manifest.txt` (`ed614685...`) and the
+file set are identical.
+
+Sol R2 on `f963c23` found that the reopen newline could also land inside an intact record after
+the cache compaction that follows the probe (log stream only; no gate or stage affected).
+**build-41** (`04d7074`, `9c899d79...`) fixes it with an explicit gap flag; when Sol passes that
+round, the three packs are rebuilt with build-41 under new names (this section's table gains them).
+
+### r3 ledger
+
+| # | Change | Commit |
+|---|---|---|
+| audio-a6 r3 | merge `40eabf4af..1b5eed246` | 5310b3628 |
+| ramdisk | build-40 `db24f6259f3a714ddb4a3eac511d818bea451547821436e266d1dec163f09d8e` (PID1 `c416f1b5...`) instead of build-38 | packs |
+| host suite | `tests-i14.sh` gains `a6-names-check.py` and its `--mutations` | int14-tools |
+| doc | this section | this doc commit |
+
+**r3 build and tests** (tree 5310b3628):
+- config `crownlte-int14.config` `de8e1bb6...` unchanged, stable through the build;
+- W=1 (forced: the objects removed first) on the four a6 C files `star-a5.c`, `abox-a5.c`,
+  `madera.c`, `extcon-madera.c`: 0 warnings, 0 errors; the four objects were then rebuilt with the
+  normal flags for the packed Image;
+- Image rc 0, 0 warnings (incremental: `madera.c`, `star-a5.c` and the version objects); a
+  re-make compiles nothing; S2 guard rc 0;
+- the four DTBs rebuild **byte-identical** to r0/r1/r2 (no DT change);
+- host suite: all 31 entries rc 0, among them `a6-names-check` PASS, `--mutations` 11 of 11,
+  `a6-cap-model` PASS, audio-pm-model with its 6 mutations, kick49 and its 30 mutants.
+
+**r3 artifacts** (Image `a648b720d6f7de21d466422c9d8f7a141d1fdc825600466e9eb6281a3ac163d8`, config
+`de8e1bb6...`, the int14 DTBs, ramdisk build-40 `db24f625...`, shim bbea959):
+
+| Pack | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|
+| `rom-ram/pack-romram-int14-r3` | `572e5090e4f0f646b27ae08bdb160c8236f7140599a1dd9a0ec7c4ead7cc186b` | `67278cfc1cba9e862b14ce84ce4c3ebf34386a7bdeebf7056aa0f795e0988161` |
+| `rom-ram/pack-romram-int14-rtc-r3` | `8ad313f8bd918f749451858457fc33267eb0e885103eff84ebbddce17b442db5` | `dfc537900c407c765e056b086e496f13374c58c3cb432fafd5f2a3f31d448daf` |
+| `rom-ram/pack-romram-int14-nfcbl-r3` | `9083bf8a618cbe542ff1919b4e12cc55667c0b83ccbe9084c166ff32dab4bb56` | `6989d62dbf6dd69940cffac1bc534b613ac7e380b67e54fbe8b6928cc2da20f8` |
+
+PC: `trial-romram-20261104\int14-r3\`, `\int14-rtc-r3\`, `\int14-nfcbl-r3\` (`SHA256SUMS`,
+`PROVENANCE.txt`). The trial checklist (section 8) stands, item 4 (audio) included. Serial: with
+the stage disabled, the capture now gets the `CROWNLTE-UFS-DISABLED-1` line and the log instead
+of silence (RUN-SHEET.md in the rom-ram source).
