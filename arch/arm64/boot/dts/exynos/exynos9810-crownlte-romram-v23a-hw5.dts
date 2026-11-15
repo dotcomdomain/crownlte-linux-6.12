@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM hardware stage hw5 (branch crownlte-hw-5). Trial DTB.
+ * = the hw4 trial DTB (exynos9810-crownlte-romram-v23a-hw4.dts, Sol-approved)
+ * + hw5-nfc: /dev/sec-nfc on USI08, the PCAL6524 expander owner (BT and NFC
+ * consumers), the NFC self-test; gates G-NFC-FW and G-NFC-PWR closed.
+ * Documentation/crownlte/hardware-5.md.
+ */
+#include "exynos9810-crownlte-romram-v23a-hw4.dts"
+#include "exynos9810-crownlte-hw5-nfc.dtsi"
+
+&hw5_nfc {
+	samsung,nfc-selftest;	/* NCI CORE_RESET/CORE_INIT in normal mode at probe */
+};
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw5 (hw4 + NFC, G-NFC-FW/PWR closed)";
+};
