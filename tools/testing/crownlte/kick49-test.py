@@ -39,7 +39,8 @@ import tempfile
 
 DRV = "drivers/power/supply/max77705-ro-battery.c"
 FUNCS = ("conv_chg_cc_ma", "conv_float_mv", "chg_dtls_status", "t49_event", "t49_off",
-         "t49_safety_step", "t49_recharge_due", "mx_kick_t49", "mx_kick_t49_limit")
+         "t49_set_status", "t49_input_health", "t49_safety_step", "t49_recharge_due",
+         "mx_kick_t49", "mx_kick_t49_limit")
 
 
 def cut_func(text, name):
@@ -62,14 +63,15 @@ def build(src, tmp):
     text = open(os.path.join(src, DRV)).read()
     defs = []
     for l in text.splitlines():
-        if re.match(r"#define\s+(T49_\w+|DTLS01_CHG)\b", l):
+        if re.match(r"#define\s+(T49_\w+|DTLS01_CHG|DTLS00_\w+|IN_DTLS_\w+|CNFG00_\w+)\b", l):
             defs.append(l)
     body = "".join(cut_func(text, n) for n in FUNCS)
     c = r"""
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
-typedef uint8_t u8; typedef uint16_t u16; typedef uint64_t u64; typedef int64_t s64;
+typedef uint8_t u8; typedef uint16_t u16; typedef uint64_t u64; typedef int64_t s64; typedef int8_t s8;
+#define BIT(n) (1U << (n))
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 static u64 div_u64(u64 a, unsigned int b) { return a / b; }
@@ -80,13 +82,17 @@ enum mx_cable { CABLE_NONE = 1, CABLE_USB = 4, CABLE_WIRELESS = 10 };
 struct mx_ro {
 	u8 t49_health, t49_status, t49_ev, t49_dcnt;
 	bool t49_online, t49_swell, t49_block, t49_mix, t49_wpc_limit;
-	bool t49_mode_none, t49_rechg, t49_rechg_edge, t49_lcd, t49_stop_timer;
+	bool t49_mode_none, t49_rechg, t49_rechg_edge, t49_stop_timer;
+	s8 t49_disp;
+	u8 t49_cisd_cnt;
+	bool t49_cisd_ov;
 	u64 t49_expired_ms, t49_prev_s, t49_poll_s;
 	bool restart_en;
 };
 struct mx_snap {
 	u64 t_ms; int cable, vcell_mv, avgvcell_mv, input_ma, iavg_ma, capacity, vmax_uv;
-	u8 cnfg02, cnfg04, dtls1;
+	u8 cnfg00, cnfg02, cnfg04, dtls0, dtls1;
+	bool present;
 };
 """ + "\n".join(defs) + "\n" + body + r"""
 int main(void)
@@ -94,25 +100,27 @@ int main(void)
 	struct mx_ro m = { 0 };
 	struct mx_snap s;
 	long long t;
-	int tb, tc, tu, cable, v, av, in, cc, cv, dtls, iavg, cap, lcd, gate;
+	int tb, tc, tu, cable, v, av, in, cc, cv, dtls, iavg, cap, lcd, vbus, present, gate;
 
-	while (scanf("%lld %d %d %d %d %d %d %d %d %d %d %d %d %d %d", &t, &tb, &tc, &tu, &cable,
-		     &v, &av, &in, &cc, &cv, &dtls, &iavg, &cap, &lcd, &gate) == 15) {
+	while (scanf("%lld %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d", &t, &tb, &tc, &tu, &cable,
+		     &v, &av, &in, &cc, &cv, &dtls, &iavg, &cap, &lcd, &vbus, &present, &gate) == 17) {
 		const char *w, *l;
 		int r;
 
 		if (cable == 0) {	/* new sequence: driver probe state */
 			m = (struct mx_ro){ 0 };
 			m.t49_expired_ms = T49_EXPIRED_MS;
+			m.t49_disp = -1;
 			m.restart_en = gate;
 			continue;
 		}
 		s.t_ms = (u64)t * 1000; s.cable = cable; s.vcell_mv = v; s.avgvcell_mv = av;
 		s.input_ma = in; s.iavg_ma = iavg; s.capacity = cap; s.vmax_uv = 5000000;
 		s.cnfg02 = (u8)(cc / 50); s.dtls1 = (u8)dtls; s.cnfg04 = 0;
+		s.cnfg00 = 0x15; s.dtls0 = (u8)((vbus << 5) | (vbus << 3)); s.present = present;
 		for (r = 0; r < 256; r++)
 			if (conv_float_mv((u8)r) == cv) { s.cnfg04 = (u8)r; break; }
-		m.t49_lcd = lcd;
+		m.t49_disp = (s8)lcd;
 		w = mx_kick_t49(&m, &s, tb, tc, tu);
 		l = mx_kick_t49_limit(&m, &s);
 		printf("%d %llu %s\n", !w && !l, (unsigned long long)m.t49_expired_ms,
@@ -156,25 +164,36 @@ class Sec49:
         self.discharging_cnt = 0
         self.stop_timer = False
         self.polling_count = 1         # 1: full poll
+        self.ab_vbat_check_count = 0   # sec_cisd.c
+        self.cisd_over_voltage = False
 
     def set_ev(self, val, mask):
         self.ev = (self.ev & ~mask) | val
 
+    def set_charging_status(self, st):
+        """sec_bat_set_charging_status() (sec_battery.c:1140)"""
+        if st in ("NOT_CHARGING", "DISCHARGING"):
+            self.expired_time = EXPIRED
+            self.prev_safety_time = 0
+        self.status = st
+
     def set_charge(self, mode):        # sec_bat_set_charge(): CHARGING clears charging_block
         self.block = mode != "CHARGING"
 
-    def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd):
+    def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd, vbus=3, present=1):
+        lcd = lcd != 0                 # lcd_status; unknown (-1): on
         if cable != self.cable:
             if cable == NONE:          # detach: DISCHARGING
-                self.status = "DISCHARGING"
+                self.set_charging_status("DISCHARGING")
                 self.health = "GOOD"
+                self.cisd_over_voltage = False
                 self.mix = self.chg_limit = False
                 self.swelling = 0
                 self.is_recharging = False
                 self.expired_time = EXPIRED
                 self.prev_safety_time = 0
             elif self.cable == NONE:   # attach
-                self.status = "CHARGING"
+                self.set_charging_status("CHARGING")
                 self.mode = "1ST"
                 self.set_charge("CHARGING")
                 self.polling_count = 1
@@ -187,6 +206,56 @@ class Sec49:
         wl = cable == WL
         full_poll = self.polling_count == 1
         self.polling_count = 1 if self.polling_count >= 3 else self.polling_count + 1
+        # sec_bat_cisd_check() (sec_cisd.c:40)
+        if self.status in ("CHARGING", "FULL"):
+            self.ab_vbat_check_count = self.ab_vbat_check_count + 1 if v > 4400 else 0
+            if self.ab_vbat_check_count >= 2 and not self.cisd_over_voltage:
+                # POWER_SUPPLY_EXT_PROP_VBAT_OVP (sec_battery.c:4360)
+                self.is_recharging = False
+                self.mode = "NONE"
+                self.health = "VBAT_OVP"
+                self.set_charging_status("NOT_CHARGING")
+                self.set_charge("CHARGING_OFF")
+                self.cisd_over_voltage = True
+        elif self.status == "NOT_CHARGING":
+            self.ab_vbat_check_count = self.ab_vbat_check_count + 1 if v > 4400 else 0
+        # 1. sec_bat_battery_cable_check()
+        if not present:
+            self.health = "UNSPEC_FAILURE"
+            if self.status != "DISCHARGING":
+                self.set_charging_status("NOT_CHARGING")
+                self.set_charge("BUCK_OFF")
+            self.continue_monitor(t, tb, tc, wl, inp, cc, iavg, lcd)
+            return self.result(wl, cc, cv, inp)
+        if self.health == "UNSPEC_FAILURE":
+            self.health = "GOOD"
+            if self.status == "NOT_CHARGING":
+                self.set_charging_status("CHARGING")
+                if not self.swelling:
+                    self.set_charge("CHARGING")
+        # 2. sec_bat_voltage_check(): sec_bat_ovp_uvlo()
+        if not (self.status == "FULL" and self.mode == "NONE") and \
+                self.health in ("GOOD", "OVERVOLTAGE", "UNDERVOLTAGE"):
+            if vbus == 2:
+                h = "OVERVOLTAGE"
+            elif not wl and vbus <= 1 and ((dtls & 8) or self.health == "UNDERVOLTAGE"):
+                h = "UNDERVOLTAGE"     # CNFG_00 buck and charger on in this model
+            else:
+                h = "GOOD"
+            if h != self.health:       # sec_bat_ovp_uvlo_result()
+                self.health = h
+                if h == "GOOD":
+                    self.set_charging_status("CHARGING")
+                    self.mode = "1ST"
+                    if not self.swelling:
+                        self.set_charge("CHARGING")
+                else:
+                    self.set_charging_status("NOT_CHARGING")
+                    self.set_charge("CHARGING_OFF")
+                    self.mode = "NONE"
+                    self.is_recharging = False
+                self.continue_monitor(t, tb, tc, wl, inp, cc, iavg, lcd)
+                return self.result(wl, cc, cv, inp)
         if self.check_recharge(v, dtls):           # sec_bat_voltage_check() -> false
             self.mode = "1ST"
             self.is_recharging = True
@@ -215,7 +284,7 @@ class Sec49:
         elif (self.mode != "NONE" and self.status != "NOT_CHARGING" and dtls == 4
               and v >= 4250 and cap >= 100):
             # sec_bat_fullcharged_check(): the 2nd full (mapped to the charger's done)
-            self.status = "FULL"
+            self.set_charging_status("FULL")
             self.mode = "NONE"
             self.is_recharging = False
             self.set_charge("CHARGING_OFF")
@@ -242,7 +311,7 @@ class Sec49:
         if self.status in ("CHARGING", "FULL") and self.expired_time == 0:
             self.mode = "NONE"
             self.health = "SAFETY_TIMER_EXPIRE"
-            self.status = "NOT_CHARGING"
+            self.set_charging_status("NOT_CHARGING")
             self.is_recharging = False
             self.set_charge("CHARGING_OFF")
             return False
@@ -269,13 +338,13 @@ class Sec49:
                 self.health = "COLD"
         if self.health != "GOOD":
             if self.health != pre:
-                self.status = "NOT_CHARGING"
+                self.set_charging_status("NOT_CHARGING")
                 self.set_charge("BUCK_OFF")
                 return False
             self.set_charge("CHARGING_OFF")
             return True                            # swelling check with NOT_CHARGING
         if self.status == "NOT_CHARGING":          # recovered
-            self.status = "FULL" if cap >= 100 else "CHARGING"
+            self.set_charging_status("FULL" if cap >= 100 else "CHARGING")
             if t > 390 or t < 100:
                 self.swelling = 1
                 self.set_charge("BUCK_OFF")
@@ -401,7 +470,7 @@ class Sec49:
 def run(exe, seqs):
     lines, want = [], []
     for gate, seq in seqs:
-        lines.append(" ".join(["0"] * 14 + [str(int(gate))]))
+        lines.append(" ".join(["0"] * 16 + [str(int(gate))]))
         b = Sec49(gate)
         for p in seq:
             r = b.poll(*p)
@@ -426,9 +495,9 @@ def run(exe, seqs):
 
 
 def P(t, tb, tc=None, tu=None, cable=USB, v=3940, av=None, inp=450, cc=450, cv=4350,
-      dtls=1, iavg=300, cap=60, lcd=0):
+      dtls=1, iavg=300, cap=60, lcd=0, vbus=3, present=1):
     return (t, tb, tb if tc is None else tc, tb if tu is None else tu, cable, v,
-            v if av is None else av, inp, cc, cv, dtls, iavg, cap, lcd)
+            v if av is None else av, inp, cc, cv, dtls, iavg, cap, lcd, vbus, present)
 
 
 def seqt(points, t0=1000):
@@ -520,6 +589,53 @@ def main():
               seqt([dict(tb=300, iavg=(-100 if (i % 3000) < 15 else 300)) for i in range(7000)]),
               [True] * 7000)
 
+        def first_off(seq, start=0):
+            b = Sec49(False)
+            r = [b.poll(*p) for p in seq]
+            ks = [x is not None and x[0] for x in r]
+            return next((i for i in range(start, len(ks)) if not ks[i]), None)
+
+        # R4-S4: a temperature stop restores the safety timer (sec_battery.c:1163)
+        used = [dict(tb=300)] * 5400                     # 15 h at 450 mA, screen off
+        hot = [dict(tb=500)] * 6                         # overheat stop
+        after = [dict(tb=300)] * 7200                    # 20 h more
+        seq = seqt(used + hot + after)
+        f = first_off(seq, 5400 + 6)
+        check("R4-S4: 15 h used, overheat stop, recovery: a fresh 19 h (expiry at poll %s)" % f,
+              False, seq, None)
+        if f is None or f < 5400 + 6 + 6800:
+            fails += 1
+            print("FAIL R4-S4: the timer expired %s polls after the recovery (4.9: ~6840)" %
+                  (None if f is None else f - 5406))
+        for name, stop in (("cold", dict(tb=-10)), ("swelling (no top-up)", dict(tb=420, v=4100)),
+                           ("input undervoltage", dict(tb=300, vbus=1, dtls=8)),
+                           ("input overvoltage", dict(tb=300, vbus=2)),
+                           ("battery missing", dict(tb=300, present=0))):
+            seq = seqt(used + [stop] * 6 + after)
+            f = first_off(seq, 5400 + 6)
+            ok = f is not None and f >= 5400 + 6 + 6700
+            check("R4-S4 audit: %s after 15 h restores the timer (expiry %s polls later)" %
+                  (name, None if f is None else f - 5406), False, seq, None)
+            if not ok:
+                fails += 1
+                print("FAIL R4-S4 audit: %s" % name)
+        check("R4-S4 audit: CISD VCELL > 4400 mV twice: off until unplug, then charges", False,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, v=4420)] * 2 + [dict(tb=300, v=4300)] * 6
+                   + [dict(tb=300, cable=NONE, inp=0)] + [dict(tb=300, v=4300)] * 3),
+              [True] * 4 + [False] * 7 + [None] + [True] * 3)
+        # R4-S5: the display state
+        check("R4-S5: slow charge, screen on for 40 h: no expiry", False,
+              seqt([dict(tb=300, cc=450, inp=450, iavg=50, lcd=1)] * 14400), [True] * 14400)
+        check("R4-S5: display state unknown for 40 h (no display power control): no expiry", False,
+              seqt([dict(tb=300, lcd=-1)] * 14400), [True] * 14400)
+        seq = seqt([dict(tb=300, lcd=1)] * 6000 + [dict(tb=300, lcd=0)] * 7000)
+        f = first_off(seq)
+        check("R4-S5: 17 h screen on, then off: expiry ~19 h after the screen off (poll %s)" % f,
+              False, seq, None)
+        if f is None or not (6000 + 6820 <= f <= 6000 + 6860):
+            fails += 1
+            print("FAIL R4-S5: expiry at %s" % f)
+
         # random walks
         rnd = random.Random(a.seed)
         seqs = []
@@ -536,6 +652,8 @@ def main():
             inp = rnd.choice([425, 430, 450, 500, 600, 650])
             cv = rnd.choice([4350, 4350, 4150])
             lcd = 0
+            vbus = 3
+            present = 1
             iavg = 300
             cap = rnd.randint(10, 100)
             dtls = 1
@@ -562,12 +680,16 @@ def main():
                 if rnd.random() < (0.00002 if longrun else 0.03):
                     cable = NONE if cable != NONE else rnd.choice([USB, USB, WL])
                 v += rnd.choice([-20, -5, 0, 0, 5, 10, 20])
-                v = max(3500, min(4400, v))
+                v = max(3500, min(4400 if longrun else 4410, v))
                 av = v + rnd.randint(-15, 15)
                 if rnd.random() < (0.002 if longrun else 0.05):
                     dtls = rnd.choice([0, 1, 2, 3, 4, 4, 8, 0xb])
                 if rnd.random() < (0.0003 if longrun else 0.01):
-                    lcd = 1 - lcd
+                    lcd = rnd.choice([-1, 0, 1]) if not longrun else rnd.choice([0, 0, 0, 1])
+                if not longrun and rnd.random() < 0.01:
+                    vbus = rnd.choice([3, 3, 3, 0, 1, 2])
+                if not longrun and rnd.random() < (0.001 if present else 0.05):
+                    present = 1 - present
                 if rnd.random() < (0.0003 if longrun else 0.02):
                     iavg = rnd.choice([-200, -50, 100, 300])
                 if rnd.random() < 0.01:
@@ -578,7 +700,7 @@ def main():
                     if k % 2:
                         cap = min(cap, 99)
                 seq.append((t, tb, tb + tc_off, tu, cable, v, av, inp if cable != NONE else 0,
-                            cc, cv, dtls, iavg, cap, lcd))
+                            cc, cv, dtls, iavg, cap, lcd, vbus, present))
             seqs.append((gate, seq))
         bad, out = run(exe, seqs)
         polls = sum(len(s) for _, s in seqs)

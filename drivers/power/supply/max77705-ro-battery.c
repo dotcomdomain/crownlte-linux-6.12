@@ -69,7 +69,9 @@
 #include <linux/device.h>
 #include <linux/i2c.h>
 #include <linux/iio/consumer.h>
+#include <linux/notifier.h>
 #include <soc/samsung/crownlte-max77705-pmic.h>
+#include <soc/samsung/exynos9810-sleep.h>	/* r4: display power notifier */
 #include <linux/iio/iio.h>		/* struct iio_chan_spec: channel number for logs */
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
@@ -352,6 +354,13 @@ static const struct {
 #define T49_COLD		2
 #define T49_OVERHEATLIMIT	3
 #define T49_SAFETY		4	/* POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE */
+/* r4 (Sol R4-S4): the other 4.9 health values that set NOT_CHARGING */
+#define T49_OV			5	/* sec_bat_ovp_uvlo_result(): OVERVOLTAGE (CHGIN/WCIN OVLO) */
+#define T49_UV			6	/* UNDERVOLTAGE (max77705_get_charging_health()) */
+#define T49_MISSING		7	/* sec_bat_battery_cable_check(): UNSPEC_FAILURE */
+#define T49_VBAT_OVP		8	/* sec_bat_cisd_check(): VBAT_OVP, until unplug */
+#define T49_CISD_VBAT_MV	4400	/* battery,cisd_max_voltage_thr */
+#define T49_CISD_VBAT_CNT	2	/* sec_cisd.c ab_vbat_max_count */
 /*
  * r3 (Sol R3-S1): crownlte 4.9 sets battery,usb_thermal_source = <2>, so the
  * high limit is on the USB connector NTC (ch1), not the battery NTC
@@ -510,9 +519,21 @@ struct mx_ro {
 	bool t49_online, t49_swell, t49_block, t49_mix, t49_wpc_limit;
 	/* r3: charging_mode NONE, is_recharging, the gated recharge edge */
 	bool t49_mode_none, t49_rechg, t49_rechg_edge;
-	/* r3: 4.9 safety timer (sec_bat_calculate_safety_time()) and battery/lcd */
-	bool t49_lcd, t49_stop_timer;
+	/*
+	 * r3/r4: 4.9 safety timer (sec_bat_calculate_safety_time()). r4 (Sol
+	 * R4-S5): 4.9's lcd_status is the display power state from the sleep-2
+	 * notifier: 1 on, 0 off, -1 unknown (no display power control, or no
+	 * state yet): treated as on, so the timer stands still
+	 */
+	s8 t49_disp;
+	bool t49_stop_timer;
 	u8 t49_dcnt;
+	/* r4: 4.9 CISD battery overvoltage (ab_vbat_check_count, CISD_STATE_OVER_VOLTAGE) */
+	u8 t49_cisd_cnt;
+	bool t49_cisd_ov;
+	/* r4 (Sol R4-S6): the last stop was a recoverable 4.9 policy stop */
+	bool kick_policy_stop;
+	struct notifier_block disp_nb;
 	u64 t49_expired_ms, t49_prev_s, t49_poll_s;
 	/* r3 (Sol R3-S3): no suspend while kicking (4.9 woke every 30 s to kick) */
 	struct wakeup_source *kick_ws;
@@ -1180,6 +1201,14 @@ static const char *t49_off(const struct mx_ro *m)
 		return "battery cold (4.9: <= 0.0 C; charging off until >= 5.0 C)";
 	case T49_SAFETY:
 		return "safety timer expired (4.9: charging off until the input is removed)";
+	case T49_OV:
+		return "input overvoltage (4.9: charging off until it clears)";
+	case T49_UV:
+		return "input undervoltage (4.9: charging off until it clears)";
+	case T49_MISSING:
+		return "battery missing (4.9: charging off)";
+	case T49_VBAT_OVP:
+		return "battery overvoltage: VCELL > 4400 mV twice (4.9 CISD: charging off until the input is removed)";
 	}
 	if (m->t49_swell && m->t49_block)
 		return (m->t49_ev & T49_EV_LOW_SW) ?
@@ -1189,6 +1218,41 @@ static const char *t49_off(const struct mx_ro *m)
 	if (m->t49_mode_none && m->t49_block && m->restart_en)
 		return "full (4.9: charging off until VCELL <= 4280 mV, then G-CHG-RESTART recharges)";
 	return NULL;
+}
+
+/*
+ * r4 (Sol R4-S4): 4.9 sec_bat_set_charging_status(). Every change to
+ * NOT_CHARGING (and DISCHARGING, the detach) restores expired_time and
+ * clears prev_safety_time: a temperature, input, battery or timer stop
+ * starts the next charge with a full safety timer. 4.9's CHARGING with
+ * siop_level != 100 also sets stop_timer; 6.12 has no SIOP (level 100).
+ */
+static void t49_set_status(struct mx_ro *m, u8 st)
+{
+	if (st == T49_ST_NOTCHG) {
+		m->t49_expired_ms = T49_EXPIRED_MS;
+		m->t49_prev_s = 0;
+	}
+	m->t49_status = st;
+}
+
+/*
+ * 4.9 max77705_get_charging_health() as sec_bat_ovp_uvlo() reads it: OVLO
+ * on the input; UVLO/UV on a wired input while charging was expected (CHG_DTLS
+ * bit 3, buck and charger on), or kept while the input stays low after one.
+ */
+static u8 t49_input_health(const struct mx_ro *m, const struct mx_snap *s, u8 dtls)
+{
+	bool wl = s->cable == CABLE_WIRELESS;
+	u8 vbus = wl ? DTLS00_WCIN(s->dtls0) : DTLS00_CHGIN(s->dtls0);
+
+	if (vbus == IN_DTLS_OV)
+		return T49_OV;
+	if (!wl && vbus <= IN_DTLS_UV &&
+	    (((dtls & 0x8) && (s->cnfg00 & CNFG00_BUCK) && (s->cnfg00 & CNFG00_CHG)) ||
+	     m->t49_health == T49_UV))
+		return T49_UV;
+	return T49_GOOD;
 }
 
 /*
@@ -1204,6 +1268,8 @@ static void t49_safety_step(struct mx_ro *m, const struct mx_snap *s, u64 now_s)
 	u64 e = m->t49_expired_ms, el;
 	s64 input_power = (s64)s->input_ma * (s->vmax_uv / 1000000) * 1000;
 	int cc = conv_chg_cc_ma(s->cnfg02), curr;
+	/* 4.9 lcd_status; unknown display state: on (the timer stands still) */
+	bool lcd = m->t49_disp != 0;
 
 	if (s->iavg_ma < 0)
 		m->t49_dcnt = min(m->t49_dcnt + 1, 255);
@@ -1214,7 +1280,7 @@ static void t49_safety_step(struct mx_ro *m, const struct mx_snap *s, u64 now_s)
 		m->t49_prev_s = 0;
 		m->t49_dcnt = 0;
 		return;
-	} else if (m->t49_lcd && m->t49_stop_timer) {
+	} else if (lcd && m->t49_stop_timer) {
 		m->t49_prev_s = 0;
 		return;
 	}
@@ -1224,9 +1290,9 @@ static void t49_safety_step(struct mx_ro *m, const struct mx_snap *s, u64 now_s)
 		curr = cc;
 	else
 		curr = (int)div_s64(input_power, T49_FLOAT_MV) * 9 / 10;
-	if (m->t49_lcd && !m->t49_stop_timer)
+	if (lcd && !m->t49_stop_timer)
 		m->t49_stop_timer = true;
-	else if (!m->t49_lcd && m->t49_stop_timer)
+	else if (!lcd && m->t49_stop_timer)
 		m->t49_stop_timer = false;
 	if (curr <= 0)
 		return;
@@ -1339,13 +1405,15 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 		m->t49_rechg_edge = false;
 		m->t49_expired_ms = T49_EXPIRED_MS;
 		m->t49_prev_s = 0;
+		m->t49_cisd_ov = false;		/* CISD_STATE_OVER_VOLTAGE cleared */
 		t49_event(m, 0, T49_EV_SW_MODE);
 		return NULL;
 	}
 	if (!m->t49_online) {
 		/* 4.9 attach: CHARGING, charger on, polling_count 1 (full poll next) */
 		m->t49_online = true;
-		m->t49_status = T49_ST_CHARGING;
+		t49_set_status(m, T49_ST_CHARGING);
+		m->t49_mode_none = false;
 		m->t49_block = false;
 		m->t49_poll_s = 0;
 	}
@@ -1355,7 +1423,61 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	if (full_poll)
 		m->t49_poll_s = now_s;
 
-	/* sec_bat_voltage_check(), every poll */
+	/* sec_bat_cisd_check() (every poll, from sec_bat_get_battery_info()) */
+	if (m->t49_status != T49_ST_NOTCHG) {
+		m->t49_cisd_cnt = s->vcell_mv > T49_CISD_VBAT_MV ? min(m->t49_cisd_cnt + 1, 255) : 0;
+		if (m->t49_cisd_cnt >= T49_CISD_VBAT_CNT && !m->t49_cisd_ov) {
+			m->t49_cisd_ov = true;
+			m->t49_rechg = false;
+			m->t49_mode_none = true;
+			m->t49_health = T49_VBAT_OVP;
+			t49_set_status(m, T49_ST_NOTCHG);
+			m->t49_block = true;
+		}
+	} else {
+		m->t49_cisd_cnt = s->vcell_mv > T49_CISD_VBAT_MV ? min(m->t49_cisd_cnt + 1, 255) : 0;
+	}
+
+	/* sec_bat_battery_cable_check() (battery,check_count 0) */
+	if (!s->present) {
+		m->t49_health = T49_MISSING;
+		t49_set_status(m, T49_ST_NOTCHG);
+		m->t49_block = true;
+		goto continue_monitor;
+	}
+	if (m->t49_health == T49_MISSING) {
+		m->t49_health = T49_GOOD;
+		if (m->t49_status == T49_ST_NOTCHG) {
+			t49_set_status(m, T49_ST_CHARGING);
+			if (!m->t49_swell)
+				m->t49_block = false;
+		}
+	}
+
+	/* sec_bat_voltage_check(): sec_bat_ovp_uvlo(), every poll */
+	if (!(m->t49_status == T49_ST_FULL && m->t49_mode_none) &&
+	    (m->t49_health == T49_GOOD || m->t49_health == T49_OV ||
+	     m->t49_health == T49_UV)) {
+		u8 ch = t49_input_health(m, s, dtls);
+
+		if (ch != m->t49_health) {
+			m->t49_health = ch;
+			if (ch == T49_GOOD) {
+				t49_set_status(m, T49_ST_CHARGING);
+				m->t49_mode_none = false;
+				if (!m->t49_swell)
+					m->t49_block = false;
+			} else {
+				t49_set_status(m, T49_ST_NOTCHG);
+				m->t49_block = true;
+				m->t49_mode_none = true;
+				m->t49_rechg = false;
+			}
+			goto continue_monitor;
+		}
+	}
+
+	/* sec_bat_voltage_check(): the recharge */
 	if (t49_recharge_due(m, s, dtls)) {
 		m->t49_mode_none = false;
 		m->t49_rechg = true;
@@ -1373,14 +1495,15 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	    m->t49_status != T49_ST_NOTCHG) {
 		m->t49_mode_none = true;
 		m->t49_health = T49_SAFETY;
-		m->t49_status = T49_ST_NOTCHG;
+		t49_set_status(m, T49_ST_NOTCHG);
 		m->t49_rechg = false;
 		m->t49_block = true;
 		goto continue_monitor;
 	}
 
-	/* sec_bat_temperature_check() */
-	if (m->t49_health == T49_SAFETY)
+	/* sec_bat_temperature_check(): only from these healths */
+	if (m->t49_health != T49_GOOD && m->t49_health != T49_OVERHEAT &&
+	    m->t49_health != T49_COLD && m->t49_health != T49_OVERHEATLIMIT)
 		goto continue_monitor;
 	pre = m->t49_health;
 	if (tu >= T49_HIGHLIMIT_BLOCK)
@@ -1396,7 +1519,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	if (m->t49_health != T49_GOOD) {
 		m->t49_block = true;
 		if (m->t49_health != pre) {
-			m->t49_status = T49_ST_NOTCHG;
+			t49_set_status(m, T49_ST_NOTCHG);	/* R4-S4: timer restored */
 			goto continue_monitor;	/* before the swelling check */
 		}
 		/* later polls: the swelling check sees NOT_CHARGING */
@@ -1406,7 +1529,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	}
 	if (m->t49_status == T49_ST_NOTCHG) {
 		/* "recovered from not charging"; no swelling check this poll */
-		m->t49_status = s->capacity >= 100 ? T49_ST_FULL : T49_ST_CHARGING;
+		t49_set_status(m, s->capacity >= 100 ? T49_ST_FULL : T49_ST_CHARGING);
 		if (tb > T49_SWELL_HIGH_RECOV || tb < T49_SWELL_LOW_RECOV_2ND) {
 			m->t49_swell = true;
 			m->t49_block = true;
@@ -1473,7 +1596,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	} else if (!m->t49_mode_none && dtls == 0x4 &&
 		   s->vcell_mv >= T49_FULL_VCELL_MV && s->capacity >= 100) {
 		/* sec_bat_fullcharged_check(): the 2nd full (4.9: only at 100 %) */
-		m->t49_status = T49_ST_FULL;
+		t49_set_status(m, T49_ST_FULL);
 		m->t49_mode_none = true;
 		m->t49_rechg = false;
 		m->t49_block = true;
@@ -1533,6 +1656,7 @@ static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 	const char *why;
 	int tb, tc;
 
+	m->kick_policy_stop = false;
 	if (!s || !s->valid)
 		return "FG/charger read failed";
 	if (!mx_sample_fresh(s, now))
@@ -1548,14 +1672,29 @@ static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 		return "USB NTC not wired";
 	if (mx_kick_therm_bad(s, THERM_USB))
 		return "USB NTC not usable";
-	if (!s->present)
-		return "battery not present";
 
+	/*
+	 * r4 (Sol R4-S5): no display state yet (no notifier event: the display
+	 * power control probed after us or is absent) -> ask it; -ENODEV keeps
+	 * "unknown" (the timer stands still). Under m->lock: a later event
+	 * (its state is set before the notification) wins.
+	 */
+	if (m->t49_disp < 0) {
+		int on = exynos9810_display_is_on();
+
+		if (on >= 0)
+			m->t49_disp = on;
+	}
 	tb = s->therm_dc[THERM_BATT];
 	tc = s->therm_dc[THERM_CHG];
+	/* the battery check is part of 4.9's sequence (r4): after it */
 	why = mx_kick_t49(m, s, tb, tc, s->therm_dc[THERM_USB]);
-	if (why)
+	if (why) {
+		m->kick_policy_stop = true;
 		return why;
+	}
+	if (!s->present)
+		return "battery not present";
 
 	if (s->vcell_mv > KICK_VCELL_MAX_MV || s->avgvcell_mv > KICK_VCELL_MAX_MV)
 		return "VCELL high";
@@ -1585,7 +1724,9 @@ static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 	if (conv_chg_cc_ma(s->cnfg02) > KICK_CC_MAX_MA)
 		return "CC above 1500 mA";
 	/* the current limits of 4.9's temperature states (set by mx_kick_t49()) */
-	return mx_kick_t49_limit(m, s);
+	why = mx_kick_t49_limit(m, s);
+	m->kick_policy_stop = why != NULL;
+	return why;
 }
 
 /*
@@ -1748,10 +1889,18 @@ static void mx_chg_restart(struct mx_ro *m)
 static void mx_kick_ws(struct mx_ro *m, const struct mx_snap *s)
 {
 	bool input = s && s->valid && s->cable != CABLE_NONE && !s->in_fault;
-	bool hold = !m->stopping && input &&
-		    (m->kicking || (m->restart_en && m->t49_online &&
-				    m->t49_health != T49_SAFETY &&
-				    !(m->t49_mode_none && m->t49_block)));
+	/*
+	 * r4 (Sol R4-S6): only a stop 4.9 recovers from by itself while the
+	 * input stays: a temperature or limit stop of the 4.9 policy. Not a
+	 * permanent kick fault (kick_dead), not a sensor/read/register fault,
+	 * not the safety timer or the CISD overvoltage (until unplug), not the
+	 * full (4.9 polls hourly there, without a kick).
+	 */
+	bool recoverable = m->restart_en && !m->kick_dead && m->kick_policy_stop &&
+			   m->t49_online && m->t49_health != T49_SAFETY &&
+			   m->t49_health != T49_VBAT_OVP && m->t49_health != T49_MISSING &&
+			   !(m->t49_mode_none && m->t49_block && !m->t49_swell);
+	bool hold = !m->stopping && input && (m->kicking || recoverable);
 
 	if (!m->kick_ws)
 		return;
@@ -2212,36 +2361,23 @@ MX_THERM_ATTR(usb_temp, THERM_USB, false);
 MX_THERM_ATTR(usb_temp_adc, THERM_USB, true);
 
 /*
- * r3: 4.9 battery/lcd (sec_battery_sysfs.c BATT_EVENT_LCD): the framework
- * writes 1/0 with the screen on/off; the 4.9 safety timer stands still
- * while it is 1. Default 0, as 4.9. Not a device write.
+ * r4 (Sol R4-S5): battery/lcd is a read-only diagnostic of what the 4.9
+ * safety timer uses (4.9's BATT_EVENT_LCD was written by the Samsung
+ * framework; nothing writes it on Lineage): the display power state from
+ * the sleep-2 notifier, "1", "0", or "1 unknown" (treated as on).
  */
 static ssize_t lcd_show(struct device *dev, struct device_attribute *attr,
 			char *buf)
 {
 	struct mx_ro *m = power_supply_get_drvdata(to_power_supply(dev));
-	bool v;
+	s8 v;
 
 	mutex_lock(&m->lock);
-	v = m->t49_lcd;
+	v = m->t49_disp;
 	mutex_unlock(&m->lock);
-	return sysfs_emit(buf, "%d\n", v);
+	return v < 0 ? sysfs_emit(buf, "1 unknown\n") : sysfs_emit(buf, "%d\n", v);
 }
-
-static ssize_t lcd_store(struct device *dev, struct device_attribute *attr,
-			 const char *buf, size_t count)
-{
-	struct mx_ro *m = power_supply_get_drvdata(to_power_supply(dev));
-	int x;
-
-	if (sscanf(buf, "%10d", &x) != 1)
-		return -EINVAL;
-	mutex_lock(&m->lock);
-	m->t49_lcd = x;
-	mutex_unlock(&m->lock);
-	return count;
-}
-static DEVICE_ATTR_RW(lcd);
+static DEVICE_ATTR_RO(lcd);
 
 static struct attribute *mx_bat_attrs[] = {
 	&dev_attr_lcd.attr,
@@ -2543,6 +2679,7 @@ static void mx_parse_dt(struct mx_ro *m)
 	/* int13-fix r2: owner gate G-CHG-RESTART, only together with the kick */
 	m->restart_en = m->kick_en && of_property_read_bool(np, "samsung,charger-wdt-restart");
 	m->t49_expired_ms = T49_EXPIRED_MS;	/* 4.9 parse: battery->expired_time */
+	m->t49_disp = -1;			/* r4: display state unknown */
 
 	if (!m->fg_resistor)
 		m->fg_resistor = 1;
@@ -2552,6 +2689,31 @@ static void mx_parse_dt(struct mx_ro *m)
 		m->cap_min = 0;
 	m->poll_ms = clamp(m->poll_ms, 1000U, 600000U);
 	m->poll_chg_ms = clamp(m->poll_chg_ms, 1000U, 600000U);
+}
+
+/*
+ * r4 (Sol R4-S5): the display power state (sleep-2 notifier, as the
+ * touchscreen and 4.9's FB blank / LCD event): the 4.9 safety timer stands
+ * still while the screen is on. The registration delivers the current
+ * state when the display power control exists.
+ */
+static int mx_disp_event(struct notifier_block *nb, unsigned long ev, void *data)
+{
+	struct mx_ro *m = container_of(nb, struct mx_ro, disp_nb);
+
+	if (ev != EXYNOS9810_DISPLAY_ON && ev != EXYNOS9810_DISPLAY_OFF)
+		return NOTIFY_DONE;
+	mutex_lock(&m->lock);
+	m->t49_disp = ev == EXYNOS9810_DISPLAY_ON;
+	mutex_unlock(&m->lock);
+	return NOTIFY_OK;
+}
+
+static void mx_disp_unhook(void *data)
+{
+	struct mx_ro *m = data;
+
+	exynos9810_display_unregister_notifier(&m->disp_nb);
 }
 
 static void mx_ws_unregister(void *data)
@@ -2775,6 +2937,13 @@ static int mx_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(m->psy_wl), "wireless psy\n");
 
 	if (m->kick_en) {
+		m->disp_nb.notifier_call = mx_disp_event;
+		ret = exynos9810_display_register_notifier(&m->disp_nb);
+		if (!ret)
+			ret = devm_add_action_or_reset(dev, mx_disp_unhook, m);
+		if (ret)
+			dev_warn(dev, "charger wdt kick: no display notifier (%d): the 4.9 safety timer counts only with a known screen-off state\n",
+				 ret);
 		m->kick_ws = wakeup_source_register(dev, "max77705-chg-wdt");
 		if (!m->kick_ws)
 			dev_err(dev, "charger wdt kick: no wakeup source: a suspend longer than ~80 s while charging ends the charge\n");
