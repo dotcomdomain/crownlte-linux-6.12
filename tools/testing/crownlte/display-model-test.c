@@ -600,29 +600,67 @@ static int s3_walk(const struct s3_step *seq, int n, unsigned int ready, int dro
 	return -1;
 }
 
-/* the dp_unwind() filter: every undo it runs is allowed by what is ready */
-static void s3_unwind_check(unsigned int done, unsigned int ready, int domain_level)
+/*
+ * The dp_unwind() filter: every undo it runs is allowed by what is ready.
+ * Returns the violations; @old = the sleep-3/R1 unwind (DSIM stop allowed
+ * with PD+CLK only), which must be caught (Sol R2-S4).
+ */
+static int s3_unwind_bad(unsigned int done, unsigned int ready, int domain_level, int old)
 {
 	unsigned int u = e9810_dp_unwind(done, domain_level, !!(ready & E9810_RDY_PD));
+	int bad = 0;
 
 	if (!e9810_dp_step_ok(E9810_ST_OFF_DECON, ready))
 		u &= ~(E9810_UNDO_TRIG | E9810_UNDO_DECON | E9810_UNDO_DSIM);
 	if (!e9810_dp_step_ok(E9810_ST_OFF_PANEL, ready))
 		u &= ~E9810_UNDO_PANEL;
-	CHECK(!(u & (E9810_UNDO_DECON | E9810_UNDO_TRIG)) ||
-	      e9810_dp_step_ok(E9810_ST_OFF_DECON, ready), "unwind DECON without its block");
-	CHECK(!(u & E9810_UNDO_DSIM) || e9810_dp_step_ok(E9810_ST_OFF_DSIM, ready),
-	      "unwind DSIM without its block");
-	CHECK(!(u & E9810_UNDO_PANEL) || e9810_dp_step_ok(E9810_ST_OFF_PANEL, ready),
-	      "unwind panel off without a link");
+	if (!old && !e9810_dp_step_ok(E9810_ST_OFF_DSIM, ready))
+		u &= ~E9810_UNDO_DSIM;
+	bad += (u & (E9810_UNDO_DECON | E9810_UNDO_TRIG)) &&
+	       !e9810_dp_step_ok(E9810_ST_OFF_DECON, ready);
+	/* a DSIM stop writes the link and polls DPHY_STATUS: reset select + isolation first */
+	bad += (u & E9810_UNDO_DSIM) &&
+	       (ready & E9810_RDY_PHY) != E9810_RDY_PHY;
+	bad += (u & E9810_UNDO_PANEL) && !e9810_dp_step_ok(E9810_ST_OFF_PANEL, ready);
+	/* domain level, powered: the PHY always isolated (PMU) */
+	bad += domain_level && (ready & E9810_RDY_PD) && !(u & E9810_UNDO_PHY);
 	if (u & E9810_UNDO_DOMAIN) {
 		if (ready & E9810_RDY_MMU)	/* full off: DMA idle, SysMMU, clock, pd */
-			CHECK(e9810_dp_step_ok(E9810_ST_OFF_DMA, ready) &&
-			      e9810_dp_step_ok(E9810_ST_OFF_SYSMMU, ready) &&
-			      e9810_dp_step_ok(E9810_ST_PD_OFF, ready), "full domain off not allowed");
+			bad += !(e9810_dp_step_ok(E9810_ST_OFF_DMA, ready) &&
+				 e9810_dp_step_ok(E9810_ST_OFF_SYSMMU, ready) &&
+				 e9810_dp_step_ok(E9810_ST_PD_OFF, ready));
 		else				/* raw off: pd only */
-			CHECK(e9810_dp_step_ok(E9810_ST_PD_OFF, ready), "raw domain off not allowed");
+			bad += !e9810_dp_step_ok(E9810_ST_PD_OFF, ready);
 	}
+	return bad;
+}
+
+static void s3_unwind_check(unsigned int done, unsigned int ready, int domain_level)
+{
+	CHECK(!s3_unwind_bad(done, ready, domain_level, 0),
+	      "unwind touches a block that is not ready (done %#x ready %#x)", done, ready);
+}
+
+/*
+ * A screen on that fails at step index @fail_at (its readback); @old: the
+ * sleep-3/R1 order (E9810_DP_DSIM set before dp_dsim_init(), i.e. at the
+ * reset select). Returns the unwind violations.
+ */
+static int s3_fail_at(int fail_at, int old)
+{
+	int i, n_on = sizeof(s3_on) / sizeof(s3_on[0]);
+	unsigned int ready = 0, done = 0;
+
+	for (i = 0; i < n_on; i++) {
+		if (s3_on[i].st == E9810_ST_SYSMMU)
+			done |= E9810_DP_DOMAIN | E9810_DP_TE;
+		if (s3_on[i].st == (old ? E9810_ST_DPHY_RST : E9810_ST_DSIM_RST))
+			done |= E9810_DP_DSIM;
+		if (i == fail_at)
+			break;
+		ready |= s3_on[i].gives;
+	}
+	return s3_unwind_bad(done, ready, 1, old);
 }
 
 static void run_sleep3(void)
@@ -659,7 +697,7 @@ static void run_sleep3(void)
 			      e9810_dp_step_name(s3_on[i].st));
 			if (s3_on[i].st == E9810_ST_SYSMMU)
 				done |= E9810_DP_DOMAIN | E9810_DP_TE;
-			if (s3_on[i].st == E9810_ST_DPHY_RST)
+			if (s3_on[i].st == E9810_ST_DSIM_RST)	/* R2: first DSIM access */
 				done |= E9810_DP_DSIM;
 			if (s3_on[i].st == E9810_ST_PANEL_INIT)
 				done |= E9810_DP_PANEL;
@@ -673,6 +711,44 @@ static void run_sleep3(void)
 		}
 		if (i < n_on)
 			s3_unwind_check(done, ready, 1);
+	}
+
+	/*
+	 * Sol R2-S4: the reset select or the isolation release not read back:
+	 * no DSIM stop, the PHY isolated (PMU), the domain off; and the old
+	 * order (DSIM bit before dp_dsim_init(), DSIM stop on PD+CLK) caught
+	 */
+	{
+		int i_rst = -1, i_iso = -1, any_old = 0, any_new = 0;
+		unsigned int u;
+
+		for (i = 0; i < n_on; i++) {
+			if (s3_on[i].st == E9810_ST_DPHY_RST)
+				i_rst = i;
+			if (s3_on[i].st == E9810_ST_PHY_ISO)
+				i_iso = i;
+		}
+		CHECK(i_rst >= 0 && i_iso > i_rst, "reset select / isolation steps");
+		CHECK(!s3_fail_at(i_rst, 0), "reset select failure: unwind outside the ready blocks");
+		CHECK(!s3_fail_at(i_iso, 0), "isolation failure: unwind outside the ready blocks");
+		CHECK(s3_fail_at(i_rst, 1) > 0, "mutant: old order at a reset select failure not caught");
+		CHECK(s3_fail_at(i_iso, 1) > 0, "mutant: old order at an isolation failure not caught");
+		/* what the new unwind does there: PHY isolated, domain off, no DSIM */
+		u = e9810_dp_unwind(E9810_DP_DOMAIN | E9810_DP_TE, 1, 1);
+		CHECK((u & E9810_UNDO_PHY) && (u & E9810_UNDO_DOMAIN) && !(u & E9810_UNDO_DSIM),
+		      "reset select failure: PMU isolation + domain off, no DSIM stop");
+		/* every failure point: the new order is clean, the old one is caught somewhere */
+		for (i = 0; i < n_on; i++) {
+			any_new += s3_fail_at(i, 0);
+			any_old += s3_fail_at(i, 1);
+		}
+		CHECK(any_new == 0, "new order: %d unwind violations over the failure points", any_new);
+		CHECK(any_old > 0, "mutant: old order clean over every failure point");
+		/* the screen off / retry teardown: DSIM stop only with the PHY confirmed */
+		CHECK(!e9810_dp_step_ok(E9810_ST_OFF_DSIM, E9810_RDY_BLK | E9810_RDY_MMU) &&
+		      !e9810_dp_step_ok(E9810_ST_OFF_DSIM, E9810_RDY_BLK | E9810_RDY_MMU | E9810_RDY_DPHY) &&
+		      e9810_dp_step_ok(E9810_ST_OFF_DSIM, E9810_RDY_PHY),
+		      "off-dsim needs the reset select and the isolation release");
 	}
 }
 

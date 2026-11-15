@@ -16,7 +16,12 @@
 enum {
 	E9810_DP_DOMAIN	= 1 << 0,	/* pd-dpu on (or found on), SysMMUs restored */
 	E9810_DP_TE	= 1 << 1,	/* TE IRQ enabled */
-	E9810_DP_DSIM	= 1 << 2,	/* PHY isolation released, DSIM link (re)initialised */
+	/*
+	 * DSIM link registers touched: set at the DSIM reset step, i.e. only
+	 * after the DPHY reset select and the PHY isolation release were read
+	 * back (sleep-3 R2, Sol R2-S4)
+	 */
+	E9810_DP_DSIM	= 1 << 2,
 	E9810_DP_PANEL	= 1 << 3,	/* panel init table (sleep out) sent */
 	E9810_DP_DECON	= 1 << 4,	/* DECON enabled */
 	E9810_DP_LIT	= 1 << 5,	/* display on sent: an image may be visible */
@@ -55,7 +60,14 @@ static inline unsigned int e9810_dp_unwind(unsigned int done, int domain_level, 
 	if (!domain_level)
 		return u;
 	if (done & E9810_DP_DSIM)
-		u |= E9810_UNDO_DSIM | E9810_UNDO_PHY;
+		u |= E9810_UNDO_DSIM;
+	/*
+	 * sleep-3 R2 (Sol R2-S4): the PHY is isolated whenever the domain is
+	 * on, through the always-on PMU (MIPI_PHY_CON 0x70c, no BLK_DPU
+	 * access): also after an isolation release that was attempted but not
+	 * read back, before the DSIM bit is set
+	 */
+	u |= E9810_UNDO_PHY;
 	if (done & E9810_DP_TE)
 		u |= E9810_UNDO_TE;
 	/* the domain goes off whenever it is on, also if it was found on */
@@ -278,7 +290,6 @@ static inline unsigned int e9810_dp_step_needs(unsigned int st)
 	case E9810_ST_DPHY_RST:		/* SYSREG_DPU */
 	case E9810_ST_DECON_INIT:
 	case E9810_ST_OFF_DECON:
-	case E9810_ST_OFF_DSIM:		/* DSIM link registers only */
 	case E9810_ST_OFF_DMA:		/* DPP/IDMA status reads */
 	case E9810_ST_OFF_SYSMMU:
 		return E9810_RDY_BLK;
@@ -289,6 +300,13 @@ static inline unsigned int e9810_dp_step_needs(unsigned int st)
 	case E9810_ST_PLL:
 	case E9810_ST_DSIM_CFG:
 	case E9810_ST_LP11:
+	/*
+	 * sleep-3 R2 (Sol R2-S4): dsim_reg_stop() writes the link and polls
+	 * DPHY_STATUS, so only after the reset select and the isolation
+	 * release were confirmed; without them the DSIM was not touched since
+	 * the domain came on and the PHY is isolated through the PMU instead
+	 */
+	case E9810_ST_OFF_DSIM:
 		return E9810_RDY_PHY;
 	case E9810_ST_WINDOWS:		/* translated DMA addresses */
 		return E9810_RDY_BLK | E9810_RDY_MMU;
