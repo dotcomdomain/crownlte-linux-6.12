@@ -1326,6 +1326,7 @@ static int __init exynos5_i2c_unbound_check(void)
 {
 	struct platform_device *pdev;
 	struct device_node *np;
+	bool bound;
 
 	for_each_matching_node(np, exynos5_i2c_match) {
 		if (!of_device_is_available(np))
@@ -1336,7 +1337,11 @@ static int __init exynos5_i2c_unbound_check(void)
 			       np);
 			continue;
 		}
-		if (!device_is_bound(&pdev->dev))
+		/* int13-fix r1 (Sol R1-S2): device_is_bound() needs the device lock */
+		device_lock(&pdev->dev);
+		bound = device_is_bound(&pdev->dev);
+		device_unlock(&pdev->dev);
+		if (!bound)
 			dev_err(&pdev->dev, "exynos5-hsi2c: not bound after the initcalls: probe failed or deferred (devices_deferred), or refused before probe (pinctrl/DMA setup, see the pinctrl lines above)\n");
 		put_device(&pdev->dev);
 	}
