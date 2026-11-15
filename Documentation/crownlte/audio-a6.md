@@ -273,6 +273,32 @@ DTBs rebuilt again, byte-identical; host model PASS (2160 cases).
 PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6-r1\`, all
 three verified there. `pack-romram-audio-a6` is superseded: do not run.
 
+### r2 (the audio-a6 r1 hardware run on int14)
+
+| Commit | Content |
+|---|---|
+| a8cfaad8f | star-a5: the output gate wrapped after the DAPM widgets; 4.9 input mux names; capture paths; madera: the raw IN_MODE write removed |
+| f08b51694 | `a6-names-check.py`, the model, this document (section 12, ledger round 2, appendix for r2) |
+| (next) | these r2 artifacts (documentation only) |
+
+Build: W=1 (forced) on `star-a5.c`, `abox-a5.c`, `madera.c`, `extcon-madera.c`: 0 warnings, 0
+errors; Image rc 0, 0 warnings, a second `make` compiles nothing; the 18 int13 DTBs rebuilt,
+byte-identical; `a6-names-check.py` PASS and `--mutations` 8/8; `a6-cap-model.py` PASS (11520
+cases).
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/a6/ko-r2`) | `3b2057b45e33d888cdbb52e9b7369ff3831035906262e05ea60637a53596bf4d` |
+| config (unchanged) | `29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad` |
+| DTB trial (= int13) | `6098aca9437fd9dacc69ac5eb97676d57495f1b692bbb1a97a0f3afffaba4af2` |
+| `rom-ram/pack-romram-audio-a6-r2/recovery.img` (loader `80fae904...`, 0600) | `0401d7620973b91de92918574328187229276b595f038548208a95536734546d` |
+| manifest.json | `a6698fc580774779bd1356d4edcb1d1fc43394ea08e67e709b19af208ec45dcd` |
+| PROVENANCE.txt | `a6a357e2d410f6cce0152956e4ea561bae1d8a11fe93cdefc60bd44ae9f2d4c8` |
+
+PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6-r2\`, all
+three verified there. `pack-romram-audio-a6-r1` and `pack-romram-audio-a6` are superseded: do not
+run.
+
 ## 10. Fix ledger
 
 ### Round 1 (Sol A6 R1 on ea5b28cf5: CHANGES, 1 blocker + 2 nits)
