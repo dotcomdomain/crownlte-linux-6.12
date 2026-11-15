@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Efficiency 2, daily-driver shaped (branch crownlte-eff-2).
+ *
+ * The integration-13 daily DTB plus samsung,s2idle on the cpuidle node
+ * (a real s2idle, see the trial DTB and Documentation/crownlte/
+ * efficiency-2.md). Not hardware-tested: run the eff2 trial first.
+ */
+#include "exynos9810-crownlte-int13.dts"
+
+&{/} {
+	model = "Samsung Note9 efficiency 2 (int13 daily + real s2idle)";
+};
+
+&{/soc@0/cpuidle@14070000} {
+	samsung,s2idle;
+};
