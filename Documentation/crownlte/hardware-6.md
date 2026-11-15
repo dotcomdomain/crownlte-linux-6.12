@@ -1,7 +1,7 @@
 # crownlte hardware stage hw6: touch low power / wake gestures, grip fail-safe
 
 Branch `crownlte-hw-6` from `crownlte-integration-13` d25685abe (int13 r1, Sol-approved). Build only;
-nothing here has run on the phone. r1 = Sol R1 S1-S7 (section 5).
+nothing here has run on the phone. r1 = Sol R1 S1-S7 (section 5); r2 = Sol R2-S1 (section 6).
 
 | # | Item | Result | Hardware writes | Gate |
 |---|---|---|---|---|
@@ -66,7 +66,10 @@ nothing here has run on the phone. r1 = Sol R1 S1-S7 (section 5).
     (+ KEY_HOMEPAGE with force key);
   - the six sec cmds above, listed in `cmd_list`; `scrub_pos` (0444); `lp_fallback` (0444, r1);
     r1 S1: they run under `screen_lock` (taken before `mode_lock`, the screen work's order), so
-    an entry never mixes old and new flags; a failed rect write stays dirty (r1 S4);
+    an entry never mixes old and new flags; a failed rect write stays dirty (r1 S4); r2: before a
+    command's immediate sponge flag write the applied flags are marked stale
+    (`e9810_tlp_flags_written()`), so the screen work always exits and re-enters with the wanted
+    settings, whatever that write returned and however many commands came first;
   - the plan in `sec_ts_screen_apply()`; LP entry/exit as 4.9; `lp_ic` is set before the entry and
     cleared only by a verified exit or an IC reset, so a failed entry is always exited before
     SENSE_OFF/SENSE_ON or a new entry; `lp_ok` is cleared at the start of every exit attempt (an
@@ -141,8 +144,9 @@ No PMIC, charger, firmware, NVM or flash access; G-TSP-FW stays closed.
 
 ### 1.6 Host test
 
-`tools/testing/crownlte/touch-lp-model-test.sh` (ASan/UBSan, -Werror): 5926248 checks, 0 failures
-(r0: 4328995). r1 extends the IC model with the gesture byte, 0x9B and rect it holds, the storm
+`tools/testing/crownlte/touch-lp-model-test.sh` (ASan/UBSan, -Werror): 6265012 checks, 0 failures
+(r1: 5926248, r0: 4328995). r2: the IC model holds the sponge flags too; commands write them at
+once (30 % failing) and up to three commands run before a screen work. r1 extends the IC model with the gesture byte, 0x9B and rect it holds, the storm
 mask, gesture commands with their immediate writes, power/wakeup toggles, storm trips/recoveries
 and suspend attempts against the decision (bounded refusals, fallback, a broken IC that fails every
 write sleeps at the 3rd attempt), and the held home key released by a reset or an LP exit.
@@ -229,13 +233,14 @@ client code (its own review), not a read-only switch, so it was left out of hw6.
 
 - W=1 0/0: `sec_ts_y771.c`, `crownlte-sx9320.c`, `exynos9810-sleep.c`. Image 251e4c95 (0 warnings;
   a second make compiles nothing); S2 guard pass; `crownlte-hw6.config` = int13's, stable.
-  r1: Image e3fa4754, same checks; DTBs unchanged (r1 changes no DT).
+  r1: Image e3fa4754, same checks; DTBs unchanged (r1 changes no DT). r2: Image d03df47f, same
+  checks, DTBs unchanged.
 - DTBs: trial `exynos9810-crownlte-romram-v23a-hw6` 2c70a084, daily `exynos9810-crownlte-hw6`
   d800a2b4 (= int13 + `exynos9810-crownlte-hw6-touch-lp.dtsi`); the int13 DTBs (trial, daily, -rtc,
   -nfcbl) rebuilt byte-identical.
 - Host tests: the int13 set, all pass, plus `touch-lp-model-test.sh` (1.6).
 - Pack `rom-ram/pack-romram-hw6`, PC `trial-romram-20261104\hw6\`. r1: `rom-ram/pack-romram-hw6-r1`,
-  PC `trial-romram-20261104\hw6-r1\`.
+  PC `trial-romram-20261104\hw6-r1\`. r2: `rom-ram/pack-romram-hw6-r2`, PC `trial-romram-20261104\hw6-r2\`.
 
 ## 5. r1 (Sol R1 on b8bec5972)
 
@@ -248,3 +253,9 @@ client code (its own review), not a read-only switch, so it was left out of hw6.
 | S5 | a held KEY_HOMEPAGE could stay pressed | `sec_ts_release_all()` releases it (`e9810_gesture_release()`) |
 | S6 | the storm mask was invisible to the LP state; wake stayed armed | the mask is in the state: wake disarmed at once, bounded recovery (`sec_ts_storm_work()`), the suspend counts it as not established |
 | S7 | grip DT policy set after sysfs/input existed | read right after the DT parse |
+
+## 6. r2 (Sol R2 on 67489fc5d; R1 S2-S7 resolved)
+
+| # | Finding | Fix |
+|---|---|---|
+| R2-S1 | a command's immediate sponge flag write (or its failure, or several commands before the screen work) could leave the IC's sponge flags different from the recorded `ic_flags` while both equal the wanted flags | before every command-side flag write the applied flags are marked stale (`E9810_LP_FLAGS_STALE`, `e9810_tlp_flags_written()` in `sec_ts_lp_flag()`): low power is no longer current, so the plan exits and re-enters (verified) with the wanted settings, and the suspend check waits for that. Chosen over deferring the writes in low power: the write stays immediate and the HALs see the same OK/NG as 4.9. Model: sponge flags held by the IC, commands writing them at once (failing at random), up to three commands per apply; mutation `R2-S1-write-not-stale` and the order check (driver line removed) both fail when reverted. |
