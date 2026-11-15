@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 13, daily-driver shaped (branch crownlte-integration-13).
+ *
+ * = the int12 daily DTB (exynos9810-crownlte-int12.dts: gpu-pm-1 daily,
+ *   sleep-1, sleep-2 screen off/on + brightness, hw-1, hw-2 touch cmd/
+ *   thermal/mDNIe, hw-3 microSD with G-SD closed; no trial, no self-test)
+ * + hw-4 (exynos9810-crownlte-hw4-usb.dtsi): dwc3 at the 4.9 path
+ *   10c00000.usb/10c00000.dwc3, dr_mode otg, USB role switch (device by
+ *   default), MAX77705 USB-C roles; gates G-OTG (VBUS boost) and
+ *   G-USBC-IRQ (MCU interrupt) CLOSED
+ * + hw-5 (exynos9810-crownlte-hw5-nfc.dtsi): the PCAL6524 owner (BT and
+ *   NFC consumers), /dev/sec-nfc on USI08; G-NFC-BL, G-NFC-FW and
+ *   G-NFC-PWR CLOSED; no NFC self-test.
+ * Not hardware-tested: run the int13 trial DTB first. See
+ * Documentation/crownlte/integration-13.md.
+ */
+#include "exynos9810-crownlte-int12.dts"
+#include "exynos9810-crownlte-hw4-usb.dtsi"
+#include "exynos9810-crownlte-hw5-nfc.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 13 (int12 daily + hw-4 USB OTG roles, hw-5 NFC; owner gates closed; no trials)";
+};
