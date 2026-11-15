@@ -11,6 +11,9 @@ unsigned long jiffies = 100000;
 int model_verbose;
 static struct workqueue_struct wq0;
 struct workqueue_struct *system_freezable_power_efficient_wq = &wq0;
+struct workqueue_struct *system_wq = &wq0;
+static int ctrl1_fail;		/* eff-2: next N CONTROL1 terminator writes fail */
+static long ctrl1_writes;	/* CONTROL1 opcode writes that succeeded */
 
 #include "../../../../drivers/soc/samsung/exynos9810-max77705-muic.c"
 
@@ -131,7 +134,17 @@ int i2c_smbus_read_byte_data(const struct i2c_client *c, u8 r)
 	return ret ? ret : d.byte;
 }
 /* the int10 CONTROL1 opcode path: not counted as a gated write */
-int i2c_smbus_write_byte_data(const struct i2c_client *c, u8 r, u8 v) { return 0; }
+int i2c_smbus_write_byte_data(const struct i2c_client *c, u8 r, u8 v)
+{
+	if (c->addr == 0x25 && r == 0x41) {	/* AP_DATAOUT32: ends the opcode */
+		if (ctrl1_fail > 0) {
+			ctrl1_fail--;
+			return -EIO;
+		}
+		ctrl1_writes++;
+	}
+	return 0;
+}
 int i2c_smbus_write_i2c_block_data(const struct i2c_client *c, u8 r, u8 l, const u8 *v) { return 0; }
 int i2c_smbus_read_i2c_block_data(const struct i2c_client *c, u8 r, u8 l, u8 *v) { memset(v, 0, l); return l; }
 
@@ -703,11 +716,158 @@ static void s_comm_hold(void)
 	teardown();
 }
 
+/* ---------------- eff-2: the path-switch poll ---------------- */
+static int path_polls;
+
+static void path_inv(void)
+{
+	if (M->polls_stopped || s9p_muic_poll_ms <= 0) {
+		CHECK(M->work.due < 0 && M->backstop.due < 0);
+		return;
+	}
+	CHECK(M->work.deferrable && !M->backstop.deferrable);
+	if (M->edge_polls || M->set_owed) {
+		/* a VBUS change being settled / an owed apply: no deferral */
+		CHECK(M->work.due < 0);
+		CHECK(M->backstop.due == (long)jiffies + s9p_muic_poll_ms);
+	} else {
+		CHECK(M->work.due == (long)jiffies + s9p_muic_poll_ms);
+		CHECK(M->backstop.due == (long)jiffies + max(s9p_muic_poll_ms, MUIC_BACKSTOP_MS));
+	}
+}
+
+/* a busy system: the earlier of the two polls runs */
+static void path_step(void)
+{
+	struct delayed_work *w = NULL;
+
+	if (M->work.due >= 0)
+		w = &M->work;
+	if (M->backstop.due >= 0 && (!w || M->backstop.due < w->due))
+		w = &M->backstop;
+	CHECK(w);
+	if (w->due > (long)jiffies)
+		jiffies = w->due;
+	w->due = -1;
+	w->work.fn(&w->work);
+	path_polls++;
+	path_inv();
+}
+
+/* an idle CPU: the deferrable poll never runs, only the backstop wakes it */
+static void path_idle_step(void)
+{
+	CHECK(M->backstop.due >= 0);
+	if (M->backstop.due > (long)jiffies)
+		jiffies = M->backstop.due;
+	M->backstop.due = -1;
+	M->backstop.work.fn(&M->backstop.work);
+	path_polls++;
+	path_inv();
+}
+
+static void s_path_poll(void)
+{
+	unsigned long t;
+	long w0;
+	int i;
+
+	ctrl1_fail = 0;
+	start("eff-2: path poll: deferrable, backstop, edge window, retries", 0, 0, 1690000);
+	reg[A_USBC][0x08] = 0;
+	M->last_bc = 0;
+	path_step();				/* steady state from here */
+	CHECK(!M->edge_polls && !M->set_owed);
+
+	/* idle, no cable: at most one wakeup per backstop period */
+	for (i = 0; i < 4; i++) {
+		t = jiffies;
+		path_idle_step();
+		CHECK(jiffies - t == MUIC_BACKSTOP_MS);
+	}
+
+	/* VBUS returns on an idle CPU: seen and applied by the backstop poll */
+	w0 = ctrl1_writes;
+	t = jiffies;
+	reg[A_USBC][0x08] = 0x80;
+	path_idle_step();
+	/* seen at the backstop poll; the apply itself sleeps 20 ms (muic_set_path) */
+	CHECK(jiffies - t <= MUIC_BACKSTOP_MS + 20 && ctrl1_writes == w0 + 1);
+	CHECK(!M->set_owed && M->edge_polls == MUIC_EDGE_POLLS - 1);
+	/* the change window: normal timer at poll_ms, then back to deferrable */
+	for (i = 0; i < MUIC_EDGE_POLLS - 1; i++) {
+		t = jiffies;
+		path_idle_step();
+		CHECK(jiffies - t == (unsigned long)s9p_muic_poll_ms);
+	}
+	CHECK(!M->edge_polls && M->work.due >= 0);
+	CHECK(ctrl1_writes == w0 + 1);		/* applied once per return */
+
+	/* busy system: the deferrable poll runs every poll_ms, the backstop never */
+	for (i = 0; i < 5; i++) {
+		t = jiffies;
+		path_step();
+		CHECK(jiffies - t == (unsigned long)s9p_muic_poll_ms);
+	}
+
+	/* VBUS gone, then back with two failed CONTROL1 writes: retried */
+	reg[A_USBC][0x08] = 0;
+	path_step();
+	CHECK(!M->set_owed);
+	while (M->edge_polls)
+		path_step();
+	w0 = ctrl1_writes;
+	ctrl1_fail = 2;
+	reg[A_USBC][0x08] = 0x80;
+	path_step();
+	CHECK(M->set_owed && M->set_tries == 1);
+	path_step();
+	CHECK(M->set_owed && M->set_tries == 2);
+	path_step();
+	CHECK(!M->set_owed && ctrl1_writes == w0 + 1);
+
+	/* a dead MCU: MUIC_SET_TRIES attempts, then given up until the next return */
+	reg[A_USBC][0x08] = 0;
+	path_step();
+	while (M->edge_polls)
+		path_step();
+	w0 = ctrl1_writes;
+	ctrl1_fail = 1000;
+	reg[A_USBC][0x08] = 0x80;
+	for (i = 0; i < MUIC_SET_TRIES; i++)
+		path_step();
+	CHECK(!M->set_owed && M->set_tries == MUIC_SET_TRIES && ctrl1_writes == w0);
+	CHECK(ctrl1_fail == 1000 - MUIC_SET_TRIES);
+	for (i = 0; i < 6; i++)
+		path_step();
+	CHECK(ctrl1_fail == 1000 - MUIC_SET_TRIES);	/* no attempt until a new return */
+	ctrl1_fail = 0;
+
+	/* poll_ms 0 stops both polls; the resume poll restarts them */
+	s9p_muic_poll_ms = 0;
+	path_step();
+	CHECK(M->work.due < 0 && M->backstop.due < 0);
+	s9p_muic_poll_ms = 2000;
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	CHECK(M->backstop.due == (long)jiffies);
+	path_step();
+
+	/* teardown: no poll after remove */
+	s9p_muic_remove(&cl);
+	CHECK(M->polls_stopped && M->work.due < 0 && M->backstop.due < 0);
+	CHECK(!ws0.active && !qos_active);
+	CHECK(path_polls > 30);
+	free(T);
+	free(M);
+	T = NULL;
+}
+
 static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
 	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
 	{ "dwc3", s_dwc3 }, { "monitor", s_monitor }, { "qos", s_qos },
 	{ "teardown", s_teardown }, { "nonusb", s_nonusb }, { "comm_hold", s_comm_hold },
+	{ "path_poll", s_path_poll },
 };
 
 int main(int argc, char **argv)
