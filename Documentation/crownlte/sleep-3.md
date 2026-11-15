@@ -351,3 +351,32 @@ contains device data, so do not publish it.
 | S4: isolate via the PMU, domain off with no DSIM access | `exynos9810-display-model.h:70` | At the domain level, the unwind always isolates the PHY through the always-on PMU (0x70c), not only when the DSIM bit is set. This covers an isolation release that was attempted but not read back. The domain then goes off (full or raw, by SysMMU readiness), with no DSIM access. | model |
 | S4 model | `display-model-test.c:608` (`s3_unwind_bad()`), `:649` (`s3_fail_at()`), `:717` | For each screen-on failure point, and specifically reset-select and isolation readback failures, the unwind is checked: no DSIM stop without `E9810_RDY_PHY`, PHY isolated, domain off allowed. 20000 random failure runs. **The old order is caught** (DSIM bit at the reset select, DSIM stop on PD+CLK): at the reset-select failure, at the isolation failure, and over the failure points. `off-dsim` refuses BLK+MMU(+DPHY) and accepts PHY. | `display-model-test: 3295438 checks, 0 failures` (fewer checks than R1 only because the unwind check is now one CHECK per call) |
 | DECON/windows order (Sol note) | `dpu_power.c:1320` (comment) | **Not changed.** R2 sets up DECON (`decon-init`: TE_QACTIVE, DECON/DSC/DMA common) and the windows after LP-11, before the panel reset and sleep out. 4.9 runs `decon_reg_init()` after the panel `sleepout` (`_decon_enable()`: `decon_set_out_sd_state()` first) and programs the windows at the first update. In both, DECON is enabled only at `decon-start`, after the panel init, so no frame is fetched or sent earlier. This order passed on hardware (10.1). Per the owner, it changes only for a concrete bug. | 4.9 source read; sleep3-r1 hardware |
+
+### 10.3 R2 commits, tests, artifacts (packed at `5f9a82316`)
+
+| Commit | What |
+|---|---|
+| `6d5f16b6e` | model: `off-dsim` needs a confirmed PHY, PMU isolation in every domain-level unwind, S4 fault cases and the old-order mutant |
+| `f22f2f4a7` | S4: DSIM bit at the first DSIM access, no DSIM cleanup without a confirmed PHY; DECON/windows order documented |
+| `5f9a82316` | section 10 (r1 hardware PASS, S4 ledger) |
+
+- **Build:** W=1 0 warnings on `drivers/video/fbdev/exynos/dpu_9810/` and `sec_ts_y771.o`. Full
+  Image EXIT 0 (vendor `bcmdhd_101_16` warnings only), and a re-make compiles nothing. DTBs
+  byte-identical (int13 and sleep3, trial and daily).
+- **Host tests** (`/mnt/ssd/sleep3/tests-r2.sh`): every test rc 0. display-model 3295438/0,
+  cal-clk-status 200022/0, the rest as in 9.5.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep3/ko-r2`) | `73f1ec962325ae4bfa423eddb75a9cc702518937b151e18e16e4acfee5d51a17` |
+| config (`crownlte-int13.config`, unchanged) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-sleep3` (unchanged) | `fc2943be00405614a79830cef849eb9ebc95a8a2d8242db49321efc86f665b16` |
+| gekko `rom-ram/pack-romram-sleep3-r2/recovery.img` (68149248 bytes) | `8efa331b314cb1ce0298736cf9872fc7fa451b1a1bcb7064d03266777dd707f4` |
+| `manifest.json` | `00784301357da2a322a46874fe460115881f46309935f3c9e4a4b7e6fe302a97` |
+
+The pack uses shim `bbea959`, ramdisk build-37, loader `7c106515`, parent `a8198be0` and restore
+RECOVERY `8763860c`. Against sleep3-r1, only the Image, loader, recovery, source, purpose and build
+dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r2.sh`; this was the first pack of r2, and the
+shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
+`C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r2\`. It contains device data, so do not
+publish it.
