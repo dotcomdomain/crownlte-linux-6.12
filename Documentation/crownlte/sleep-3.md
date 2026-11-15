@@ -162,6 +162,9 @@ only:
   or `on-FAIL` (arg = errno), with `unwind` (arg = undo mask) on failure.
 - Screen off: `off-start`, `off-decon`, `off-panel`, `off-dsim`, `off-isolation`, `off-dma-idle`,
   `off-sysmmu`, `off-clk`, `pd-off`, then `off-done` or `off-FAIL`.
+- R1: `recover-clk` (arg = readiness) appears only after a failed domain off or on, when the domain
+  is found powered without a confirmed clock (section 9). It is numbered after `off-FAIL`, so a
+  sleep-3 boot's ring still decodes.
 - A refused step logs `display power: step <name> REFUSED: needs 0x.., confirmed ready 0x..`.
   The readiness bits are PD 0x1, CLK 0x2, MMU 0x4, DPHY 0x8, ISO 0x10, LINK 0x20, HS 0x40.
 
@@ -226,3 +229,51 @@ The pack used shim `bbea959`, ramdisk build-37 `8c6bdaee...`, loader `5f9fb477`,
 and restore RECOVERY `8763860c`. Packer: `/mnt/ssd/sleep3/pack-sleep3.sh`. Copy with `SHA256SUMS`
 and `PROVENANCE.txt`: `C:\Users\Patrick\tools\trial-romram-20261104\sleep3\`. It contains
 device data, so do not publish it.
+
+## 9. R1 (Sol R1 = CHANGES on `a0c38f398`)
+
+**Hardware, sleep3 pack (confirms S1).** At 0.214 s:
+`error -5: display power: aclk (GATE_DPU / user mux) not confirmed at probe`, then
+`display power control disabled: -5`. That trial therefore never exercised display power control.
+The breadcrumb page works at first use: `no record of a previous boot in the page (first use, or
+overwritten)`, then `64-step ring at 0xff606000 (boot id 1)`.
+
+### 9.1 Ledger
+
+| Item | Where (R1 tree) | Fix | Verified by |
+|---|---|---|---|
+| **S1** [blocker] the aclk confirmation always failed | `drivers/soc/samsung/cal-if/cal-clk-status.c:38` (moved from `cal-if.c`, `Makefile`) | `cal_clk_is_enabled()` read back gates, QCHs and PLLs only, so every mux read 0 and `dp_clk_on()` (`dpu_power.c:833`) always returned -EIO. A user mux now reads enabled when its select field (PLL_CON0 MUX_SEL, CMU_DPU+0x100 bit 4) is 1 and its status field (BUSY, bit 7) is 0. These are the fields 4.9 `ra_set_div_mux()` writes and then waits on when a user mux is enabled. Other muxes still read 0, as before. | `tools/testing/crownlte/cal-clk-status-test.sh`: compiles the **real** file against the real CAL headers. Field positions come from the real SFR tables (what `ra_init()` puts into the node). The chain DT aclk 850 = GATE_DPU, parent UMUX_CLKCMU_DPU_BUS = CAL MUX_CLKCMU_DPU_BUS_USER is checked first. 200022 checks, 0 failures: 4.9 enable/disable writes, BUSY, 200000 random PLL_CON0 values, plus gate/QCH/PLL/gate-vclk paths. Mutants caught: the sleep-3 code (49696 failures), BUSY ignored, select ignored. |
+| S1 side effects (checked) | `clk-exynos9810-composite.c:1430,1873` | The user muxes now read 1. `clk_disable_unused()` cannot switch them to OSC, because every composite carries `CLK_IGNORE_UNUSED`. The pd fence now records the real UMUX state. `dpu_power.c` is the only `__clk_is_enabled()` user. | code read |
+| S1 follow-on: probe released aclk | `dpu_power.c:1793` | When the readback failed, probe called `clk_disable_unprepare()`. Unless another consumer held it, that switched the CMU_DPU user mux to OSC under the display SBoot left scanning out. Probe now keeps the reference whatever the readback says (4.9 runtime-active state) and still disables display power control on a failure. | code read; W=1 |
+| **S2** [blocker] failed domain off with a failed clock | `dpu_power.c:858` `dp_recover_clk()`, `:927` | New `dp_recover_clk()`: the fence is lifted only for aclk on plus the readback, and the register gate opens only after a confirmed clock. On a failure the fence goes back, the gate stays shut and `E9810_RDY_CLK` stays clear. The failed-domain-off path restores the SysMMUs only after a confirmed clock (a `sysmmu` step, needs BLK); otherwise they stay off. | model (below) |
+| **S2** retries entered `dp_off()` and wrote DECON first | `dpu_power.c:1026`; `exynos9810-display-model.h:341` `e9810_dp_off_ready()`, `:249` `E9810_ST_RECOVER_CLK` | `dp_off()` takes as ready only what readbacks confirmed (all at screen on or panel level, else plus PD). Without CLK it runs `recover-clk` before the trigger mask (the first DECON write). If that fails: PHY isolation (PMU only), TE IRQ off, then the raw domain off (pd only, no BLK_DPU access). DECON is not running there, because the clock is only lost after the DECON stop and DMA idle check, or before any DECON start. | `display-model-test.c:947` `run_sleep3_r1()`: a mirror of `dp_off/dp_on/dp_domain/dp_domain_down_raw/dp_recover_clk` with persistent faults (pd off, pd on, clock readback, SysMMU restore). Hardware is tracked apart from `ready`. Checked at every access and after every call: no BLK_DPU access without power and clock; gate open only then; fence lifted only on a powered domain and never across a readback; CLK only with one aclk reference; SysMMU confirmed only when programmed. Directed cases A-D, 3000 random runs, recovery to a working screen once the faults stop. Mutants **caught**: 1 = the sleep-3 failed-domain-off path, 2 = the sleep-3 `dp_off()` entry. |
+| **S3** [nit] `dphy_resetn` | `dpu_power.c:474`, `:521`, `:555` | `dp_dphy_resetn()` is 4.9 `dsim_reg_dphy_resetn()` literally (`dpu_9810/dsim_reg.c:350`): `val = en ? 1 : 0` under mask BIT(16), unshifted. So bit 16 is written **0** at both 4.9 `_dsim_enable()` calls (`dsim_drv.c:800` before the software reset, `:810` "Release DPHY reset"). `dsim_reg_dphy_reset()`, the only writer of a 1, has no caller. sleep-3 set bit 16 until after the PLL lock and the lanes. | 4.9 source read; W=1 |
+
+### 9.2 Open hardware checks
+
+- **SBoot use of 0xff606000.** The page sits in the 4.9 exynos-snapshot carve-out. Sol confirmed it
+  does not overlap any 4.9 snapshot item (log_kevents ends at 0xff518000). Whether SBoot or the
+  bootloader writes it before 6.12 starts is not known. A trial that hangs, followed by a
+  breadcrumb report at the next 6.12 boot, answers it. "No record of a previous boot" after a known
+  hang would mean the page was overwritten.
+- **Survival through a 4.9 boot** (shim bounce to Lineage, then back to 6.12): not proven. Section
+  4's caveat stands; the pstore console line is the channel proven to survive that path.
+
+### 9.3 What the r1 trial should show
+
+- At probe: no `aclk ... not confirmed` error. Display power control is enabled at the domain level
+  (the trial at 242 s runs).
+- The screen off/on step lines as in section 7. `recover-clk` appears only after a failed domain off
+  or on.
+- If the user mux really does not read back: `CMU_DPU clock ... not confirmed on a powered domain`,
+  and the domain goes off with no BLK_DPU access (dark screen, retried), not a hang.
+
+### 9.4 Build and tests
+
+- **W=1:** 0 warnings on `drivers/video/fbdev/exynos/dpu_9810/` (every includer of the model header
+  there), `sec_ts_y771.o` and the new `cal-clk-status.o`. `cal-if.c` has a pre-existing vendor W=1
+  error (`cal_dfs_set_rate_restore`, no prototype) that R1 does not touch; it builds without W=1.
+- **Full Image:** EXIT 0; the only warnings are the vendor `bcmdhd_101_16` ones.
+- **DTBs:** no DT change. int13 and sleep3, trial and daily, rebuild byte-identical (`6098aca9`,
+  `fc257bdb`, `fc2943be`, `4d37e40c`).
+- **Host tests:** the int13 set plus `cal-clk-status-test.sh`; results in section 9.5.
