@@ -280,6 +280,12 @@ S1 (the G-NFC-FW policy) is with the owner; nothing changed for it.
 | S6 | NFC removal could cut the shared rail | no off request in the ACPM policy, no off path in the driver; LDO38 stays on once on (4.9) |
 | S7 | two opens possible while off | exclusive open reservation, released on close |
 
+r2 (Sol R2, approved at 81fd94c2e with one nit): **R2-S4** `crownlte-sec-nfc.c`: FIRM writes are
+tracked like VEN (`firm_unknown`, set by any failed FIRM write, cleared by a validated one); the
+same-mode shortcut for OFF is bypassed while VEN off or FIRM low is unconfirmed
+(`sec_nfc_off_unconfirmed()`), so SET_MODE OFF, open, close, remove and shutdown retry an
+incomplete power off; probe starts with both unknown.
+
 ## 11. Can the chip firmware be compared with the vendor file byte for byte?
 
 Owner question before deciding G-NFC-FW. Answer: **no byte-for-byte or checksum readout is
