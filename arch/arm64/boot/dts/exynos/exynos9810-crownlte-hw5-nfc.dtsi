@@ -27,7 +27,15 @@
 	samsung,exp-pin-names = "BT_REG_ON", "NFC_FIRM", "NFC_VEN";
 };
 
-&{/soc@0/pinctrl@10430000} {
+/*
+ * int13-fix B2: gpp5 is a bank of pinctrl@10830000 (PERIC1, as hw-1's S Pen
+ * group gpp5-6/gpp5-7), not of pinctrl@10430000. Under the wrong controller
+ * the group could not be mapped ("does not have pin group gpp5-0"), the
+ * driver core's pinctrl_bind_pins() returned -EINVAL before the HSI2C
+ * probe, and that path prints nothing for the device: 108e0000.i2c stayed
+ * unbound, no adapter, no /dev/sec-nfc.
+ */
+&{/soc@0/pinctrl@10830000} {
 	hw5_hsi2c20_bus: hw5-hsi2c20-bus-pins {
 		samsung,pins = "gpp5-0", "gpp5-1";
 		samsung,pin-function = <2>;
