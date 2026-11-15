@@ -646,7 +646,9 @@ EXPORT_SYMBOL_GPL(madera_out1_demux_get);
 
 /*
  * crownlte A6: CS47L92/93 inputs IN1/IN2 whose A side is a digital mic
- * (cirrus,inmode 2), as 4.9: IN_MODE digital on mux A, analogue on mux B.
+ * (cirrus,inmode 2), as 4.9: DMIC_SUP and IN_MODE digital at probe. A6 r2:
+ * at run time IN_MODE belongs to mainline's DAPM mux "INnL Mode"; the 4.9
+ * "INnX Mux" controls the HAL sets drive it (star-a5.c a5_inmux_put()).
  * Other codecs keep the mainline behaviour (DMIC inmode rejected).
  */
 static bool madera_dmic_inmode(struct madera *madera, int in)
@@ -705,27 +707,6 @@ static int madera_inmux_put(struct snd_kcontrol *kcontrol,
 	ret = regmap_update_bits_check(regmap, e->reg, mask, val, &changed);
 	if (ret < 0)
 		return ret;
-
-	/*
-	 * crownlte A6 (4.9 madera_inmux_put(), CS47L92/93: the left mux sets
-	 * the input mode, no gang): A = the digital mic, B = analogue.
-	 */
-	if (e->reg == MADERA_ADC_DIGITAL_VOLUME_1L || e->reg == MADERA_ADC_DIGITAL_VOLUME_2L) {
-		int in = e->reg == MADERA_ADC_DIGITAL_VOLUME_1L ? 0 : 1;
-		bool mode_changed;
-
-		if (madera_dmic_inmode(madera, in)) {
-			ret = regmap_update_bits_check(regmap,
-						       in ? MADERA_IN2L_CONTROL :
-						       MADERA_IN1L_CONTROL,
-						       MADERA_IN1_MODE_MASK,
-						       mux ? 0 : 1 << MADERA_IN1_MODE_SHIFT,
-						       &mode_changed);
-			if (ret < 0)
-				return ret;
-			changed |= mode_changed;
-		}
-	}
 
 	if (changed)
 		return snd_soc_dapm_mux_update_power(dapm, kcontrol,
@@ -1184,8 +1165,9 @@ static void madera_configure_input_mode(struct madera *madera)
 			/*
 			 * crownlte A6 (4.9 madera_configure_input_mode()): a
 			 * digital mic on the A side of a CS47L92/93 input: the
-			 * input in digital mode (IN_MODE); B is switched to
-			 * analogue by madera_inmux_put().
+			 * input in digital mode (IN_MODE) at probe, before DAPM
+			 * reads the "INnL Mode" mux; at run time that mux
+			 * switches it (A6 r2).
 			 */
 			if (!madera_dmic_inmode(madera, i)) {
 				dev_warn(madera->dev,
