@@ -25,7 +25,8 @@
  *       S5 unsettled only with a retry due;
  *     a suspend sleeps with low power wanted only when it is established
  *     (wake as its policy), refuses at most E9810_TLP_SUSPEND_TRIES - 1
- *     times in a row, then falls back (r1 S2); liveness once the failures
+ *     times per screen-off interval (int14 r1: an accepted attempt does not
+ *     refill it), then falls back (r1 S2); liveness once the failures
  *     stop: settled within 3 applies in the wanted IC state (sleep-2's
  *     limit kept: a reset with sensing off and the IRQ off is not seen
  *     until the screen on);
@@ -96,6 +97,7 @@ struct sim {
 	int fail;
 	int retry_due;
 	unsigned int susp_fails, aborts_in_row, max_aborts, fallbacks, sleeps, entries, syncs;
+	unsigned int aborts_off;	/* int14 r1: refused suspends this screen off */
 };
 
 static int failing(struct sim *m, unsigned int pct)
@@ -345,6 +347,9 @@ static int suspend(struct sim *m)
 	if (d == E9810_TLP_SUSP_ABORT) {
 		m->s.pm_suspended = 0;	/* no .resume after a failed .suspend */
 		m->aborts_in_row++;
+		m->aborts_off++;
+		CHECK(m->aborts_off < E9810_TLP_SUSPEND_TRIES,
+		      "int14 r1: %u refused suspends in one screen-off interval", m->aborts_off);
 		if (m->aborts_in_row > m->max_aborts)
 			m->max_aborts = m->aborts_in_row;
 		return 0;
@@ -388,6 +393,7 @@ static void run_sim(unsigned int seed)
 			m.s.fallback = 0;	/* the screen on clears the fallback */
 			m.susp_fails = 0;
 			m.aborts_in_row = 0;
+			m.aborts_off = 0;
 			break;
 		case 2:
 			suspend(&m);

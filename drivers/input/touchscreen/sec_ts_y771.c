@@ -330,7 +330,7 @@ struct sec_ts {
 	int aod_ic;			/* r1 S1: 0x9B last written, -1 unknown */
 	bool rect_dirty;		/* r1 S4: the rect not confirmed in the IC */
 	bool lp_fallback;		/* r1 S2: low power given up until the screen on */
-	unsigned int susp_fails;	/* r1 S2: consecutive refused suspends */
+	unsigned int susp_fails;	/* r1 S2: refused suspends this screen off (int14 r1) */
 	unsigned int susp_refusals, fallbacks;
 	int wake_bit;			/* PMU 0x60c bit required by sleep-1, else < 0 */
 	bool lp_active;			/* lp_ok, for the IRQ thread and commands (READ_ONCE) */
@@ -2958,10 +2958,13 @@ static int sec_ts_display_event(struct notifier_block *nb, unsigned long ev, voi
  * (entry with the wanted settings, IRQ live, wake armed as its policy):
  * the screen work is frozen during the sleep, so a failure now would last
  * the whole sleep. -EBUSY aborts this suspend (no .resume follows: the
- * state is restored here) at most E9810_TLP_SUSPEND_TRIES - 1 times in a
- * row; then low power is given up until the next screen on (SENSE_OFF,
- * wake off; their failure does not block, as int13), logged and shown in
- * sysfs lp_fallback. A broken IC never blocks sleep for long.
+ * state is restored here) at most E9810_TLP_SUSPEND_TRIES - 1 times per
+ * screen-off interval (int14 r1: an accepted attempt does not refill it,
+ * since another device may still abort that suspend; only the screen on
+ * resets ts->susp_fails); then low power is given up until the next
+ * screen on (SENSE_OFF, wake off; their failure does not block, as
+ * int13), logged and shown in sysfs lp_fallback. A broken IC never blocks
+ * sleep for long.
  */
 static int sec_ts_pm_suspend(struct device *dev)
 {
@@ -2989,7 +2992,7 @@ static int sec_ts_pm_suspend(struct device *dev)
 		case E9810_TLP_SUSP_FALLBACK:
 			ts->lp_fallback = true;
 			ts->fallbacks++;
-			dev_err(&ts->client->dev, "LOW POWER GIVEN UP until the screen on: %u suspends refused in a row (entry %d, flags %#04x/%#04x, wake %d/%d); sensing off, no gesture wake (sysfs lp_fallback)\n",
+			dev_err(&ts->client->dev, "LOW POWER GIVEN UP until the screen on: %u suspend attempts without it this screen off (entry %d, flags %#04x/%#04x, wake %d/%d); sensing off, no gesture wake (sysfs lp_fallback)\n",
 				E9810_TLP_SUSPEND_TRIES, st.lp_ok, st.ic_flags, st.want_flags,
 				st.wake_on, st.may_wake);
 			sec_ts_screen_apply(ts, "low power fallback");

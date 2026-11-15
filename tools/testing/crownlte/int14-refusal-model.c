@@ -15,18 +15,18 @@
  * fault (none, broken: low power never established, flapping, random),
  * display fault (none, domain stuck on), forced s2idle (no / yes), and
  * 2000 random seeds for the random patterns, within one screen-off:
- *  - with a touch IC that is consistently broken or fine: at most 4 refused
- *    suspends in a row (2 + 2) and a suspend by the 5th attempt;
- *  - with a flapping IC (low power established on some attempts only): an
- *    attempt where touch is fine resets its count (hw-6) even if the display
- *    then aborts it, and the display aborts at most 2: at most 8 in a row
- *    (2 + 1 + 2 + 1 + 2) and a suspend by the 9th attempt;
- *  - display refuses at most 2 per screen-off (touch at most 2 between two
- *    attempts it accepts);
+ *  - at most 4 refused suspends in a row (2 + 2) and a suspend by the 5th
+ *    attempt, for every touch pattern, flapping included, with deep or s2idle
+ *    requested (int14 r1, Sol R1-S1: an attempt touch accepts no longer
+ *    refills its budget; r0 gave 8 with a flapping IC: 2 + 1 + 2 + 1 + 2);
+ *  - touch and display each refuse at most 2 per screen-off;
  *  - in the display fallback a deep attempt never happens (vetoed) and
  *    an s2idle goes ahead with the domain on.
  * Mutations (each must FAIL): touch never falls back; display never falls
- * back; the display fallback does not veto deep.
+ * back; the display fallback does not veto deep; r0's refill of the touch
+ * budget on an accepted attempt (int14 r1). int14-refusal-model.sh also
+ * builds this model and touch-lp-model-test against a header with that
+ * refill restored, and both must fail.
  *
  * Documentation/crownlte/integration-14.md section 3.
  */
@@ -36,11 +36,11 @@
 #include "exynos9810-display-model.h"
 #include "exynos9810-touch-lp-model.h"
 
-static int mut_touch_nofb, mut_disp_nofb, mut_noveto;
+static int mut_touch_nofb, mut_disp_nofb, mut_noveto, mut_old_reset;
 static unsigned long checks, fails;
 
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; \
-	if (fails < 20 && !mut_touch_nofb && !mut_disp_nofb && !mut_noveto) { \
+	if (fails < 20 && !mut_touch_nofb && !mut_disp_nofb && !mut_noveto && !mut_old_reset) { \
 	printf("FAIL %s:%d: ", __func__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } } while (0)
 
 enum { T_OK, T_BROKEN, T_FLAP, T_RANDOM };
@@ -74,6 +74,8 @@ static int touch_suspend(struct world *w, int established)
 		w->ts.fallback = 1;	/* ts->lp_fallback: SENSE_OFF, no wake */
 		return 0;
 	default:
+		if (mut_old_reset)
+			w->susp_fails = 0;	/* r0: an accepted attempt refilled the budget */
 		return 0;
 	}
 }
@@ -144,7 +146,7 @@ static int run(int order, int tfault, int dstuck, int forced_s2idle, unsigned in
 
 static int sweep(void)
 {
-	int order, tf, ds, fs, worst = 0, latest = 0;
+	int order, tf, ds, fs, worst = 0, latest = 0, worst_mode[2] = { 0, 0 };
 	unsigned int seed;
 
 	fails = 0;
@@ -157,18 +159,18 @@ static int sweep(void)
 						int mr, at = run(order, tf, ds, fs, seed, &mr, &w);
 
 						CHECK(at > 0, "order %d touch %d display %d s2idle %d: never suspends", order, tf, ds, fs);
-						/* a flapping IC: an established attempt resets the touch count even when the display then aborts it */
-						int flap = tf == T_FLAP || tf == T_RANDOM, lim = flap ? 8 : 4;
-
-						CHECK(mr <= lim, "order %d touch %d display %d s2idle %d seed %u: %d refusals in a row (bound %d)", order, tf, ds, fs, seed, mr, lim);
-						CHECK(at > 0 && at <= lim + 1, "order %d touch %d display %d: suspended at attempt %d", order, tf, ds, at);
-						CHECK(w.d_refusals <= 2 && w.t_refusals <= (flap ? 6u : 2u), "touch %u display %u refusals", w.t_refusals, w.d_refusals);
+						CHECK(mr <= 4, "order %d touch %d display %d %s seed %u: %d refusals in a row", order, tf, ds, fs ? "s2idle" : "deep", seed, mr);
+						CHECK(at > 0 && at <= 5, "order %d touch %d display %d %s: suspended at attempt %d", order, tf, ds, fs ? "s2idle" : "deep", at);
+						CHECK(w.d_refusals <= 2 && w.t_refusals <= 2, "touch %u display %u refusals", w.t_refusals, w.d_refusals);
+						if (mr > worst_mode[fs])
+							worst_mode[fs] = mr;
 						if (mr > worst)
 							worst = mr;
 						if (at > latest)
 							latest = at;
 					}
-	printf("  worst refusals in a row %d, latest suspending attempt %d\n", worst, latest);
+	printf("  worst refusals in a row %d (deep requested %d, s2idle %d), latest suspending attempt %d\n",
+	       worst, worst_mode[0], worst_mode[1], latest);
 	return fails == 0;
 }
 
@@ -191,6 +193,10 @@ int main(void)
 	printf("mutation fallback-without-deep-veto: %s\n", sweep() ? "NOT caught" : "caught");
 	bad |= fails == 0;
 	mut_noveto = 0;
+	mut_old_reset = 1;
+	printf("mutation r0-refill-on-accept: %s\n", sweep() ? "NOT caught" : "caught");
+	bad |= fails == 0;
+	mut_old_reset = 0;
 	printf("int14-refusal-model: %s\n", bad ? "FAIL" : "PASS");
 	return bad;
 }

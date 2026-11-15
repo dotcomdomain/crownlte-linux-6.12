@@ -124,12 +124,14 @@ The screen work is freezable: during a sleep a failed entry or wake arming would
 the whole sleep. So `sec_ts_pm_suspend()` runs the plan and then `e9810_tlp_suspend_decide()`: with
 low power wanted it must be established (entry with the wanted settings, AOD settings in sync, IRQ
 live, wake armed as its policy). If not, the suspend is refused (-EBUSY; no `.resume` follows, so
-the state is restored there), at most `E9810_TLP_SUSPEND_TRIES - 1` = 2 times in a row; at the 3rd
-the driver gives low power up until the next screen on: SENSE_OFF, wake off (their failure does not
-block, as int13), a `LOW POWER GIVEN UP` error line, and `/sys/class/sec/tsp/lp_fallback` shows
-`1 <consecutive refusals> <refusals> <fallbacks>`. The next screen on clears it. A persistently broken
-IC therefore costs at most two refused suspend attempts per screen-off; sleep always wins over the
-gesture.
+the state is restored there), at most `E9810_TLP_SUSPEND_TRIES - 1` = 2 times per screen-off
+interval; at the 3rd attempt without it the driver gives low power up until the next screen on:
+SENSE_OFF, wake off (their failure does not block, as int13), a `LOW POWER GIVEN UP` error line, and
+`/sys/class/sec/tsp/lp_fallback` shows `1 <refusals this screen off> <refusals> <fallbacks>`. The
+next screen on clears it. A broken or flapping IC therefore costs at most two refused suspend
+attempts per screen-off; sleep always wins over the gesture. (integration-14 r1, Sol R1-S1: an
+accepted attempt no longer resets the count, because another device such as the display may still
+abort that suspend; integration-14.md section 2.1.)
 
 ### 1.5 Every hardware write
 

@@ -225,9 +225,17 @@ static inline void e9810_tlp_flags_written(unsigned int *ic_flags)
 /*
  * A suspend while low power is wanted must not go on without it: the
  * screen work is frozen, so a failed entry or wake arming would stay so
- * for the whole sleep. Up to E9810_TLP_SUSPEND_TRIES consecutive refused
- * suspends, then low power is given up (fallback: SENSE_OFF, wake off)
- * until the next screen on: a broken IC never blocks sleep for long.
+ * for the whole sleep. At most E9810_TLP_SUSPEND_TRIES - 1 refused
+ * suspends per screen-off interval, then low power is given up (fallback:
+ * SENSE_OFF, wake off) until the next screen on: a broken IC never blocks
+ * sleep for long.
+ *
+ * int14 r1 (Sol R1-S1): an accepted attempt no longer refills the budget.
+ * Another device (the display) may still abort that same attempt, and
+ * neither .resume nor PM_POST_SUSPEND tells a sleep from an aborted
+ * suspend; with the refill, a flapping IC and a stuck display domain gave
+ * 2 + 1 + 2 + 1 + 2 = 8 refused suspends in a row. Only the screen on
+ * (sec_ts_display_event()) resets the count.
  */
 #define E9810_TLP_SUSPEND_TRIES	3
 
@@ -240,14 +248,15 @@ static inline int e9810_tlp_lp_established(const struct e9810_tlp_state *s)
 	       !s->irq_off && !s->storm && s->wake_on == s->may_wake;
 }
 
-/* after the suspend's apply; @fails = consecutive refused suspends, updated */
+/*
+ * after the suspend's apply; @fails = refused suspends in this screen-off
+ * interval (reset only by the screen on), updated
+ */
 static inline int e9810_tlp_suspend_decide(const struct e9810_tlp_state *s,
 					   unsigned int *fails)
 {
-	if (!e9810_tlp_lp_target(s) || e9810_tlp_lp_established(s)) {
-		*fails = 0;
-		return E9810_TLP_SUSP_OK;
-	}
+	if (!e9810_tlp_lp_target(s) || e9810_tlp_lp_established(s))
+		return E9810_TLP_SUSP_OK;	/* int14 r1: no refill */
 	if (++*fails >= E9810_TLP_SUSPEND_TRIES) {
 		*fails = 0;
 		return E9810_TLP_SUSP_FALLBACK;
