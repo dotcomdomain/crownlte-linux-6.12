@@ -310,9 +310,16 @@ write in between rewrites the unchanged CV). With the gate open
 the same right after an allowed kick (and, r3, for 4.9's recharge after its
 full, which 4.9 does by setting CHG again): CHG_DTLS read after the kick, CNFG_00 must
 equal its probe value (CHG set), CHG cleared and read back, CHG set and read back
-equal to the probe value. If setting CHG again fails it is retried on every poll,
-at unbind and at shutdown, so a restart never leaves charging off. Every attempt
-and failure is logged; the selftest line shows `restarts=<ok>/<failed>`.
+equal to the probe value. If setting CHG again fails, the CHG-on stays owed
+(int14 r5, Sol R4-S1): it is retried only in a poll whose kick check passed on a
+fresh valid sample, i.e. when 4.9 would charge (temperature, swelling, USB
+connector, CISD, safety timer, battery present, input, limits), never during a
+4.9 stop, where CHG stays cleared until the stop ends. A confirmed unplug moves
+the owed CHG-on to the next attach (4.9 re-initialises charging there). At unbind
+and shutdown it is set only when the last poll's check passed or the input is
+confirmed unplugged (inert), never with a permanent kick fault; during a stop CHG
+stays cleared, as 4.9 leaves it. Every attempt and failure is logged; the
+selftest line shows `restarts=<ok>/<failed>`.
 
 4.9 needs this restart itself: its own watchdog expires in its overheat, cold
 and safety-timer states and after the 2nd full, where it does not kick.
@@ -335,10 +342,14 @@ only after a real stop, at the first allowed kick:
 - CHG_DTLS 0x08 at a kick (4.9's own condition).
 In normal charging (kicks every 10 s, CHG_DTLS 0x0-0x4) there is no restart write.
 A charger that stays at 0x0B after a restart is restarted again at every kick, as
-4.9 does at every health poll. **int14 r4:** while a failed CHG-on is pending, the
-wakeup source is held (with an input, or when the sample failed) so the per-poll
-retry is not suspended; the kick check refuses meanwhile (CNFG_00 is not its probe
-value), so nothing kicks a charger with CHG cleared.
+4.9 does at every health poll. **int14 r4/r5:** while a failed CHG-on is owed, the
+wakeup source is held so the next poll that allows charging sets CHG again: only
+while the last confirmed input (valid samples; failed samples keep it) is plugged,
+not after a confirmed unplug (Sol R4-S2), not with a permanent kick fault, not in
+the safety-timer or CISD stop (until unplug), not with an input over/undervoltage
+and not at 4.9's full (as R4-S6). The kick check accepts CNFG_00 with CHG cleared
+only while this driver owes that CHG-on; the CHG-on runs before the kick of that
+poll, so nothing kicks a charger with CHG cleared.
 `tools/testing/crownlte/kick49-test.py` (r4) runs the driver's own restart code on
 stub registers, every scenario with both gate values; see integration-14.md
 section 14.
@@ -367,7 +378,7 @@ After a real stop, and only then:
 max77705-ro-battery ...-0036: G-CHG-RESTART: charger restarted after CHG_DTLS b (4.9 set_charger_state off/on), restarts=1
 ```
 
-`writes` = kicks + 2 per restart (+ 1 per CHG-on retry); never a
+`writes` = kicks + 2 per restart (+ 1 per owed CHG-on); never a
 `G-CHG-RESTART: ... failed` line.
 
 The self-test compares CNFG_06 with bits 1:0 masked while kicking (WDTCLR is a strobe).

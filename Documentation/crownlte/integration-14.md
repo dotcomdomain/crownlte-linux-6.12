@@ -629,3 +629,63 @@ lines only after a real stop (the list there).
 PC: `trial-romram-20261104\int14-r4\`, `\int14-rtc-r4\`, `\int14-nfcbl-r4\` (`SHA256SUMS`,
 `PROVENANCE.txt`). The trial checklist (section 8, item 2 with the G-CHG-RESTART addition)
 applies; S-RTC (`int14-rtc-r4`) only in the owner's attended T3 run.
+
+## 15. r5: the owed CHG-on (Sol R4 CHANGES on b00f57d98)
+
+### Findings and fixes
+
+| # | Finding (Sol R4, reproduced with the extracted driver code) | Change | Commit |
+|---|---|---|---|
+| S1 [blocker] | `max77705-ro-battery.c:2001`: a pending CHG-on retry ran at the start of every poll, before the kick check, so it set CHG during a 4.9 stop (missing battery: CNFG_00 0x14 -> 0x15 with the log saying "battery missing"; overheat the same); refusing the next kick left charging on until the watchdog expired | the owed CHG-on runs only in `mx_chg_restart_gate()`, right after `mx_kick_check()` passed on a fresh valid sample (4.9 would charge: temperature, swelling, USB connector, CISD, safety timer, battery present, input, limits); during a stop it stays owed and CHG stays cleared; `mx_cnfg00_ok()`: the check accepts CNFG_00 with CHG cleared only while the CHG-on is owed. Unbind/shutdown (`mx_chg_restart_unbind()`): only when the last poll's check passed or the input is confirmed unplugged (inert), never with a permanent kick fault; during a stop CHG stays cleared, as 4.9 leaves it | e0fa2a1ed |
+| S2 [should] | `:1981`: the r4 hold for a pending CHG-on came back on battery: a failed sample after a confirmed unplug took it again (`!s`), so persistent failures could block suspend; kick_dead was ignored | the last confirmed input (`in_state`) is kept across failed samples; a confirmed unplug ends the pending restart (the owed CHG-on moves to the next attach, `chg_reinit`: 4.9 re-initialises charging there) and releases the hold; the hold needs the input confirmed plugged, no permanent kick fault, and a stop that can end with the input kept (not the safety timer or CISD, not an input over/undervoltage, not 4.9's full) | e0fa2a1ed |
+| model | the S1 invariant and the S2 cases | `kick49-test.py`: `mx_kick_supervise()`'s r5 order with the driver's `mx_cnfg00_ok()`, `mx_chg_on_owed()`, `mx_chg_restart_gate()`, `mx_chg_restart_unbind()`; per-poll injections (failing CHG-on writes, failed samples, a permanent kick fault, an unbind); **on every poll of every sequence: no CHG-on write where 4.9 has charging off** | 975cc02c6 |
+
+### Model (`kick49-test.py`, r5)
+
+- A CHG-on owed by a failed restart crossing into a stop: missing battery, overheat, cold, high
+  swelling, USB connector, input overvoltage, input undervoltage, 4.9's full (then the recharge),
+  CISD (until unplug), safety timer (until unplug). Each: CHG cleared through the stop, set again
+  only at the first poll 4.9 charges again (after the replug for CISD and the safety timer); the
+  wakeup source held through the stops that can end with the input kept (missing battery,
+  temperature, swelling, USB connector), released in the others.
+- Sol R4-S2: CHG-on owed, confirmed unplug, then 5 failed samples: no hold, no write; the attach
+  sets CHG again. Failed samples while the last confirmed input is plugged: held, no write; the
+  next valid sample sets CHG again. A permanent kick fault while owed: released, never written.
+- Unbind with a CHG-on owed: set when the last poll's check passed; left cleared during an
+  overheat stop and with a permanent kick fault; set when unplugged (inert).
+- Random walks: failing CHG-on writes in 466 of the gate-open walks (837 failed CHG-on attempts),
+  every poll checked against the invariant; 50977 restarts, each checked against its cause; 0
+  mismatches against the 4.9 model.
+- Mutants: 52 of 52 caught (11 new: the CHG-on before the policy (S1), the check refusing the owed
+  CHG-on, the S2 hold after an unplug (both halves together; each alone is equivalent), the input
+  not remembered, the hold ignoring kick_dead, in the safety/CISD stop, with an input fault, at the
+  full, the unbind ignoring the policy, kick_dead or the unplugged case).
+
+### r5 ledger
+
+| # | Change | Commit |
+|---|---|---|
+| S1, S2 | the owed CHG-on only where 4.9 charges; the hold and the unplug | e0fa2a1ed |
+| model | kick49 r5 (invariant, 21 new scenarios, random failures, 52 mutants) | 975cc02c6 |
+| doc | power-gates.md (the owed CHG-on, the hold); this section | this doc commit |
+
+**r5 build and tests** (tree 975cc02c6):
+- config `de8e1bb6...` unchanged, stable through the build;
+- W=1 (forced) on `max77705-ro-battery.c`: 0 warnings, 0 errors; then rebuilt with the normal flags;
+- Image rc 0, 0 warnings; a re-make compiles nothing; S2 guard rc 0;
+- the four DTBs rebuild **byte-identical to r4** (daily `70ce536a`, trial `17650d5a`, `-rtc`
+  `13ac603f`, `-nfcbl` `fadfe76c`); dt-bus-check 0 findings; `i14check-r4.py` PASS;
+- host suite: all 31 entries rc 0 (kick49 PASS, kick49 mutants 52 of 52).
+
+**r5 artifacts** (Image `c58d97bed2a045dd290979d95b4ffdda6f2442deb6ffcaa9f04258d9e94db60a`, config `de8e1bb6...`, the r4 DTBs, ramdisk build-41
+`9c899d79...`, shim bbea959):
+
+| Pack | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|
+| `rom-ram/pack-romram-int14-r5` | `36922f781a499ee326b58adefd8e022d031903c88d9db485e3e5b15d71a88bd0` | `20efac7fc65042b3b7ed4128d523f4aaad78bea3d6a28b02a155ad58a18bb21f` |
+| `rom-ram/pack-romram-int14-rtc-r5` | `257975424315f9d892c24a20254452779471df03507ed5f7f13f53a3fc93f895` | `d3387196e061dd5c09037d94d6add699aa34324729b589dca615226f7b42d3d0` |
+| `rom-ram/pack-romram-int14-nfcbl-r5` | `df0ed4e6041a96d3751816a172d8c255c97acf320aa65efc33d532f12a954c4a` | `dc4132cf4ab2dd5d92493deb6e21dc47fc6815638b39b1c1affa0737d8396706` |
+
+PC: `trial-romram-20261104\int14-r5\`, `\int14-rtc-r5\`, `\int14-nfcbl-r5\` (`SHA256SUMS`,
+`PROVENANCE.txt`). They supersede the r4 packs. The trial checklist (section 8, item 2 with the
+G-CHG-RESTART addition) applies; S-RTC (`int14-rtc-r5`) only in the owner's attended T3 run.
