@@ -458,6 +458,11 @@ struct mx_snap {
 	int vmax_uv;
 };
 
+/* int14 r5: the last confirmed input state (valid samples only) */
+#define MX_IN_UNKNOWN		0
+#define MX_IN_UNPLUGGED		1
+#define MX_IN_PLUGGED		2
+
 struct mx_ro {
 	struct device *dev;
 	struct i2c_client *fg;
@@ -552,6 +557,10 @@ struct mx_ro {
 	/* owner gate G-CHG-RESTART (samsung,charger-wdt-restart) */
 	bool restart_en;
 	bool restart_off;		/* CHG cleared by a restart, not yet set again */
+	/* int14 r5 (Sol R4-S1/S2) */
+	bool chg_reinit;		/* CHG left cleared over an unplug: set at the attach */
+	bool chg_on_ok;			/* the last poll's kick check passed (4.9 charges) */
+	u8 in_state;			/* last confirmed input (valid sample): MX_IN_* */
 	unsigned long restarts, restart_fails;
 	bool kick_expired_logged;
 	const char *kick_why;		/* last stop reason */
@@ -1719,6 +1728,21 @@ static const char *mx_kick_t49_limit(const struct mx_ro *m, const struct mx_snap
 	return NULL;
 }
 
+/*
+ * int14 r5 (Sol R4-S1): CNFG_00 as the kick check accepts it: the probe value,
+ * or the probe value with CHG cleared while this driver owes the CHG-on (a
+ * restart whose CHG-on failed, or CHG left cleared over an unplug). The CHG-on
+ * itself runs only after the whole check passed (mx_chg_restart_gate()).
+ */
+static bool mx_cnfg00_ok(const struct mx_ro *m, u8 cnfg00)
+{
+	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
+
+	return cnfg00 == want ||
+	       ((m->restart_off || m->chg_reinit) && (want & MX_RESTART_CHG) &&
+		cnfg00 == (want & ~MX_RESTART_CHG));
+}
+
 /* NULL = kick allowed; else the reason. Caller holds m->lock. */
 static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 				 u64 now)
@@ -1785,7 +1809,7 @@ static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 
 	if (!(s->cnfg00 & CNFG00_WDTEN))
 		return "CNFG_00 WDTEN clear (nothing to kick)";
-	if (s->cnfg00 != m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST] ||
+	if (!mx_cnfg00_ok(m, s->cnfg00) ||
 	    s->cnfg02 != m->chg_cfg0[CHG_REG_CNFG_02 - CHG_REG_CNFG_FIRST] ||
 	    s->cnfg04 != m->chg_cfg0[CHG_REG_CNFG_04 - CHG_REG_CNFG_FIRST])
 		return "CNFG_00/02/04 changed since probe";
@@ -1838,8 +1862,9 @@ static const char *mx_kick_send(struct mx_ro *m, const struct mx_snap *s)
  * Owner gate G-CHG-RESTART: set CNFG_00 CHG again after a restart cleared
  * it. Only from exactly "probe value with CHG cleared" (this driver's own
  * write); returns NULL when CNFG_00 is the probe value afterwards. Any
- * failure leaves restart_off set: retried at every poll and at unbind or
- * shutdown, so a restart never leaves charging off. Caller holds m->lock.
+ * failure leaves restart_off set. r5 (Sol R4-S1): called only where 4.9 would
+ * charge: within a restart right after an allowed kick, and through
+ * mx_chg_on_owed(). Caller holds m->lock.
  */
 static const char *mx_chg_restart_on(struct mx_ro *m)
 {
@@ -1866,23 +1891,82 @@ static const char *mx_chg_restart_on(struct mx_ro *m)
 	return NULL;
 }
 
-/* restart_off pending: set CHG again (every poll, unbind, shutdown) */
-static void mx_chg_restart_retry(struct mx_ro *m)
+/*
+ * int14 r5 (Sol R4-S1): set CNFG_00 CHG again when this driver owes it: a
+ * restart whose CHG-on failed (restart_off), or CHG left cleared over an
+ * unplug (chg_reinit). Only from mx_chg_restart_gate() right after
+ * mx_kick_check() passed on a fresh valid sample, i.e. 4.9 would charge
+ * (temperature, swelling, USB connector, CISD, safety timer, battery present,
+ * input, limits), and from mx_chg_restart_unbind() under the same rule. Never
+ * during a 4.9 stop: the CHG-on stays owed until the stop ends. NULL when CHG
+ * is set (or nothing was owed); a failure stays owed (restart_off). Caller
+ * holds m->lock.
+ */
+static const char *mx_chg_on_owed(struct mx_ro *m, const char *when)
 {
 	const char *why;
 
-	if (!m->restart_off)
-		return;
+	if (!m->restart_off && !m->chg_reinit)
+		return NULL;
+	m->chg_reinit = false;
+	m->restart_off = true;		/* mx_chg_restart_on() clears it when done */
 	why = mx_chg_restart_on(m);
 	if (why) {
 		m->restart_fails++;
-		dev_err(m->dev, "G-CHG-RESTART: setting CHG again failed: %s%s\n", why,
-			m->restart_off ? " (retried every poll)" : "");
-	} else {
-		m->restarts++;
-		dev_info(m->dev, "G-CHG-RESTART: CHG set again (retry), restarts=%lu\n",
-			 m->restarts);
+		dev_err(m->dev, "G-CHG-RESTART: setting CHG again (%s) failed: %s%s\n", when, why,
+			m->restart_off ? " (again at the next poll that allows charging)" : "");
+		return "G-CHG-RESTART: CHG not set again";
 	}
+	m->restarts++;
+	dev_info(m->dev, "G-CHG-RESTART: CHG set again (%s), restarts=%lu\n", when, m->restarts);
+	return NULL;
+}
+
+/*
+ * int14 r5 (Sol R4-S1/S2), right after every kick check: @why NULL = the
+ * check passed (4.9 would charge, the kick is allowed); @s NULL = the sample
+ * failed. Keeps the last confirmed input across failed samples. A confirmed
+ * unplug ends a pending restart: 4.9 re-initialises charging at the next
+ * attach (sec_bat_cable_work() -> sec_bat_set_charge(CHARGING)), so the owed
+ * CHG-on moves there (chg_reinit) and nothing holds the system awake on
+ * battery. The owed CHG-on runs only when the check passed. Returns the
+ * reason not to kick, else NULL.
+ */
+static const char *mx_chg_restart_gate(struct mx_ro *m, const struct mx_snap *s,
+				       const char *why)
+{
+	if (s && s->valid) {
+		bool plugged = s->cable != CABLE_NONE;
+
+		if (!plugged && m->restart_off) {
+			m->restart_off = false;
+			m->chg_reinit = true;
+			dev_info(m->dev, "G-CHG-RESTART: unplugged while CHG was owed: the pending restart ends; CHG is set again at the next attach once 4.9 would charge\n");
+		}
+		m->in_state = plugged ? MX_IN_PLUGGED : MX_IN_UNPLUGGED;
+	}
+	m->chg_on_ok = !why;
+	if (!why)
+		why = mx_chg_on_owed(m, m->chg_reinit ? "attach" : "retry");
+	return why;
+}
+
+/*
+ * int14 r5: unbind and shutdown (no further poll). The owed CHG-on runs only
+ * when the last poll's kick check passed, or with the input confirmed
+ * unplugged (CHG then charges nothing and CNFG_00 is left at its probe
+ * value), never with a permanent kick fault. During a 4.9 stop CHG stays
+ * cleared, as 4.9 leaves it. Caller holds m->lock.
+ */
+static void mx_chg_restart_unbind(struct mx_ro *m)
+{
+	if (!m->restart_off && !m->chg_reinit)
+		return;
+	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))
+		mx_chg_on_owed(m, "unbind");
+	else
+		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: charging was off at the last poll (%s), as 4.9 leaves it\n",
+			 m->kick_why ?: "no poll");
 }
 
 /*
@@ -1940,7 +2024,7 @@ static void mx_chg_restart(struct mx_ro *m)
 		m->restart_fails++;
 		dev_err(m->dev, "G-CHG-RESTART: charger restart (CHG_DTLS %x) failed: %s%s%s (CNFG_00 read %02x, probe %02x)%s\n",
 			dtls, off_why ?: "", off_why && why ? "; " : "", why ?: "",
-			v, want, m->restart_off ? ", CHG retried every poll" :
+			v, want, m->restart_off ? ", CHG set again at the next poll that allows charging" :
 			", CNFG_00 back at its probe value");
 	} else {
 		m->restarts++;
@@ -1971,15 +2055,19 @@ static void mx_kick_ws(struct mx_ro *m, const struct mx_snap *s)
 			   m->t49_health != T49_VBAT_OVP && m->t49_health != T49_MISSING &&
 			   !(m->t49_mode_none && m->t49_block && !m->t49_swell);
 	/*
-	 * int14 r4: a G-CHG-RESTART left CNFG_00 CHG cleared (its CHG-on failed):
-	 * the retry runs every poll, but the kick check then refuses (CNFG_00 is
-	 * not its probe value), so neither of the above holds. Stay awake until
-	 * CHG is set again, with an input or when the sample failed (input
-	 * unknown); unplugged, the retry goes on at the next wake (the plug-in
-	 * wakes the system) before any kick.
+	 * int14 r4/r5 (Sol R4-S2): a restart's CHG-on failed and is owed. Stay
+	 * awake so the next poll that allows charging sets CHG again: while the
+	 * last confirmed input is plugged (a failed sample keeps it, a confirmed
+	 * unplug ends the pending restart), not with a permanent kick fault, not
+	 * in the safety-timer or CISD stop (charging off until unplug), not with
+	 * an input over/undervoltage (the input itself is not usable, as R4-S6),
+	 * not at 4.9's full (released there, as R4-S6).
 	 */
-	bool restart_pending = m->restart_off && (input || !s || !s->valid);
-	bool hold = !m->stopping && ((input && (m->kicking || recoverable)) || restart_pending);
+	bool restart_hold = m->restart_off && !m->kick_dead && m->in_state == MX_IN_PLUGGED &&
+			    m->t49_health != T49_SAFETY && m->t49_health != T49_VBAT_OVP &&
+			    m->t49_health != T49_OV && m->t49_health != T49_UV &&
+			    !(m->t49_status == T49_ST_FULL && m->t49_mode_none);
+	bool hold = !m->stopping && ((input && (m->kicking || recoverable)) || restart_hold);
 
 	if (!m->kick_ws)
 		return;
@@ -1997,9 +2085,9 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 
 	if (!m->kick_en || m->stopping)
 		return;
-	/* G-CHG-RESTART: an earlier restart's CHG-on failed; before the check (CNFG_00) */
-	mx_chg_restart_retry(m);
 	why = m->kick_dead ? m->kick_why : mx_kick_check(m, s, now);
+	/* G-CHG-RESTART: an owed CHG-on, only now that 4.9 would charge (r5) */
+	why = mx_chg_restart_gate(m, s, why);
 	if (!why)
 		why = mx_kick_send(m, s);
 
@@ -2816,7 +2904,7 @@ static void mx_cancel(void *data)
 	spin_unlock_irqrestore(&mx_notify_lock, flags);
 	mutex_lock(&m->lock);
 	m->stopping = true;
-	mx_chg_restart_retry(m);	/* never leave CHG cleared behind */
+	mx_chg_restart_unbind(m);	/* an owed CHG-on, only where 4.9 would charge (r5) */
 	if (m->kick_ws)
 		__pm_relax(m->kick_ws);
 	mutex_unlock(&m->lock);
@@ -2829,9 +2917,9 @@ static void mx_cancel(void *data)
 /*
  * Shutdown does not release devres, so mx_cancel() would not run: stop the
  * kicks and all works here. No charger register is written, except setting
- * CNFG_00 CHG again when a G-CHG-RESTART left it cleared (never leave
- * charging off behind); the charger watchdog then ends charging by itself
- * if the system stays up.
+ * CNFG_00 CHG again when a G-CHG-RESTART left it cleared and the last poll
+ * allowed charging or the input is unplugged (r5, mx_chg_restart_unbind());
+ * the charger watchdog then ends charging by itself if the system stays up.
  */
 static void mx_shutdown(struct i2c_client *client)
 {
