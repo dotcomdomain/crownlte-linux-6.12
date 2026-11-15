@@ -3,6 +3,9 @@
 Branch `crownlte-audio-a6` from integration-13 r1 d25685abe. **Build only; not run on the phone.**
 Input: the first hardware run of the A5/A5b card, trial eff2-r2 (int13 + eff2) on 2026-11-15,
 logs on gekko in `/mnt/ssd/trials/eff2-r2-hw1/` (private: device data, never publish).
+Second hardware run (audio-a6 r1 on int14, serial kmsg): the cap fix worked, then the card failed
+closed on `control "HPOUT1L Input 1" not found`: section 12, fixed in r2. Sol R3 on cafdc9ffe
+(the r2 mode-control names, the checker's naming model): section 13, fixed in r3.
 
 ## 1. What the hardware run showed
 
@@ -25,7 +28,9 @@ MICBIAS configuration, no jack notifier). Section 6 models both.
 ## 2. Bug 1: the HPOUT2 cap treated "changed" as a failure
 
 `a5_wrap_controls()` calls `snd_soc_limit_volume(card, name, max)` for every capped volume (HPOUT2
-Digital Volume and the 8 HPOUT2L/R Input 1-4 volumes: 9 controls). In this 6.12 that returns
+Digital Volume and the 8 HPOUT2L/R Input 1-4 volumes: 9 controls). The same `a5_wraps[]` list also
+holds the 24 output-gate entries (HPOUT1L/R, HPOUT3L/R, SPKDAT1L/R Input 1-4: mixer sources that
+accept only "None"); the first A6 report described only the 9 capped volumes (section 12). In this 6.12 that returns
 `snd_soc_clip_to_platform_max()`, which reads the control, clips each channel to `platform_max` and
 returns the control's `put()`. `snd_soc_put_volsw()` returns **1 when it changed a register**. The
 CS47L93 reset value of DAC_DIGITAL_VOLUME_2L/2R is 0x80 (0 dB), above the cap 0x30 (-40 dB), so the
@@ -121,15 +126,21 @@ IN_MODE digital for a DMIC A side at probe, and on CS47L92/93 switched it with t
 affected.
 
 **Fix** (`sound/soc/codecs/madera.c`, limited to CS47L92/CS47L93 by `madera_dmic_inmode()`; other
-codecs keep the mainline behaviour):
+codecs keep the mainline behaviour): `madera_configure_input_mode()` accepts DMIC on the A side and
+sets IN_MODE digital together with DMIC_SUP for IN1/IN2 at the codec probe. The warnings are gone
+for this DT.
 
-- `madera_configure_input_mode()`: DMIC accepted on the A side; IN_MODE set to digital together
-  with DMIC_SUP for IN1/IN2. The warnings are gone for this DT.
-- `madera_inmux_put()`: for "IN1L Mux" / "IN2L Mux", IN_MODE follows the mux (A digital, B
-  analogue), and a mode change counts as a change for the DAPM update.
+**r2 correction.** A6 also made `madera_inmux_put()` switch IN_MODE with the mux. That was wrong in
+mainline: cs47l92 has its own mode muxes "INnL/INnR Mode" (Analog/Digital; one shared control "INn
+Mode", section 13) on that bit, so a raw write left
+DAPM routing the input through the digital pins (IN1ALN) while the hardware was analogue: the
+headset mic's MICBIAS2A (HEADSETMIC -> IN1BLN) would never be powered. Removed. The probe-time
+IN_MODE stays: it is written before DAPM reads the mux state. At run time the 4.9 behaviour comes
+from the 4.9 input mux controls the HAL sets, which mainline does not have (section 12.4).
 
-New codec writes: IN1L_CONTROL / IN2L_CONTROL IN_MODE (bit 10) and DMIC_SUP, at the codec component
-probe (card registration) and on those mux writes. Inputs only; no output, volume or PMIC write.
+New codec writes: IN1L_CONTROL / IN2L_CONTROL IN_MODE (bit 10) and DMIC_SUP at the codec component
+probe (card registration); at run time only through the DAPM controls. Inputs only; no output,
+volume or PMIC write.
 
 ## 5. `madera-extcon` in devices_deferred with an empty reason: benign, now labelled
 
@@ -198,8 +209,17 @@ Vehicle: ROM-RAM `pack-romram-audio-a6` (int13 trial DTB), as eff2-r2.
    lists the madera extcon, and `getevent -lp` shows its input device.
 3. `audio selftest A5: PASS ... capture_paths=5/5 accdet=running` at ~90 s.
    `tinymix "HPOUT2 Digital Volume"` <= 48 / 48.
-4. Sub mic: `tinymix "IN2L Mux" A`, record on the HAL's main/sub mic route, signal present;
-   `tinymix "IN2L Mux" B` and back must not log errors.
+4. Sub mic: `tinymix "IN2L Mux" A` (r3: also sets `"IN2 Mode"` Digital, check with `tinymix "IN2
+   Mode"`), record on the HAL's main/sub mic route, signal present; `tinymix "IN2L Mux" B` ->
+   `"IN2 Mode"` Analog, and back, without errors. Headset mic: `"IN1L Mux"` B -> `"IN1 Mode"`
+   Analog and `"IN1L Analog Mux"` B; recording has signal. (There is no "IN1L Mode"/"IN2L Mode"
+   control: section 13.)
+4b. r3: the self-test prints the card's kcontrol names (`audio selftest A5: kcontrols: ...`, then
+   `... N total`); copy the serial log to gekko and run `tools/testing/crownlte/a6-names-check.py
+   <tree> --kcontrols <log>`: it lists names expected but absent and present but not expected.
+4a. r2: the registration lines `... in place and verified in cache and hardware ...` with no `not
+   found`; the self-test lines `capture path <name> (<bias>): ... : ok` for all five and
+   `capture_paths=5/5`; no `missing control` line other than the five amp/MICBias ones.
 5. Then the A5b test plan (`audio-a5b.md` section 8), with the owner and a headset held away from
    the ears.
 
@@ -259,6 +279,56 @@ DTBs rebuilt again, byte-identical; host model PASS (2160 cases).
 PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6-r1\`, all
 three verified there. `pack-romram-audio-a6` is superseded: do not run.
 
+### r2 (the audio-a6 r1 hardware run on int14)
+
+| Commit | Content |
+|---|---|
+| a8cfaad8f | star-a5: the output gate wrapped after the DAPM widgets; 4.9 input mux names; capture paths; madera: the raw IN_MODE write removed |
+| f08b51694 | `a6-names-check.py`, the model, this document (section 12, ledger round 2, appendix for r2) |
+| (next) | these r2 artifacts (documentation only) |
+
+Build: W=1 (forced) on `star-a5.c`, `abox-a5.c`, `madera.c`, `extcon-madera.c`: 0 warnings, 0
+errors; Image rc 0, 0 warnings, a second `make` compiles nothing; the 18 int13 DTBs rebuilt,
+byte-identical; `a6-names-check.py` PASS and `--mutations` 8/8; `a6-cap-model.py` PASS (11520
+cases).
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/a6/ko-r2`) | `3b2057b45e33d888cdbb52e9b7369ff3831035906262e05ea60637a53596bf4d` |
+| config (unchanged) | `29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad` |
+| DTB trial (= int13) | `6098aca9437fd9dacc69ac5eb97676d57495f1b692bbb1a97a0f3afffaba4af2` |
+| `rom-ram/pack-romram-audio-a6-r2/recovery.img` (loader `80fae904...`, 0600) | `0401d7620973b91de92918574328187229276b595f038548208a95536734546d` |
+| manifest.json | `a6698fc580774779bd1356d4edcb1d1fc43394ea08e67e709b19af208ec45dcd` |
+| PROVENANCE.txt | `a6a357e2d410f6cce0152956e4ea561bae1d8a11fe93cdefc60bd44ae9f2d4c8` |
+
+PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6-r2\`, all
+three verified there. `pack-romram-audio-a6-r1` and `pack-romram-audio-a6` are superseded: do not
+run.
+
+### r3 (Sol A6 R3)
+
+| Commit | Content |
+|---|---|
+| d44a1c728 | star-a5: aliases target the shared "IN1 Mode"/"IN2 Mode"; the self-test kcontrol dump |
+| 08000b645 | `a6-names-check.py` with the 6.12 sharing/naming rules; this document (section 13, ledger round 3, appendix for r3) |
+| (next) | these r3 artifacts (documentation only) |
+
+Build: W=1 (forced) on `star-a5.c`, `abox-a5.c`, `madera.c`, `extcon-madera.c`: 0 warnings, 0
+errors; Image rc 0, 0 warnings, a re-make compiles nothing; the 18 int13 DTBs rebuilt,
+byte-identical; `a6-names-check.py` PASS, `--mutations` 11/11; `a6-cap-model.py` PASS.
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/a6/ko-r3`) | `81c745abb4624ea98407e7067526b328c87dfa6754e4210f96b373e5e7add2c0` |
+| config (unchanged) | `29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad` |
+| DTB trial (= int13) | `6098aca9437fd9dacc69ac5eb97676d57495f1b692bbb1a97a0f3afffaba4af2` |
+| `rom-ram/pack-romram-audio-a6-r3/recovery.img` (loader `fcdaf092...`, 0600) | `2186e23d5c55d4db623d540590a4e526ede1902ec6bc5c3e4057ac0e7c6d0287` |
+| manifest.json | `e97f72a708cb4234a195358d008b137201c99da3254ad0a3c248948969bb4b4e` |
+| PROVENANCE.txt | `1b9b831b902e1507f382ab59ac29270ad807b6c82c677faedb81134e3002c07f` |
+
+PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6-r3\`, all
+three verified there. For the next run use r3 (r2, r1 and the first pack are superseded).
+
 ## 10. Fix ledger
 
 ### Round 1 (Sol A6 R1 on ea5b28cf5: CHANGES, 1 blocker + 2 nits)
@@ -269,15 +339,34 @@ three verified there. `pack-romram-audio-a6` is superseded: do not run.
 | S2 [nit] | the model and the doc said A5 refused the card for the positive late_probe return | model: the real `snd_soc_card_late_probe()` (only < 0) and `snd_card_register()` with static/dynamic minors; doc section 1 and 2 corrected | model: A5 + static minors refuses all 180 (also within cap), A5 + dynamic minors registers 153 above-cap boots with the cap stage skipped |
 | S3 [nit] | the audit said A2/A3/A4a had no such calls and left out extcon-madera | section 2 summary + section 11 appendix: every site (generated from the source), result use and reason | 115 sites listed |
 
+### Round 2 (audio-a6 r1 hardware run on int14: card failed closed, `"HPOUT1L Input 1" not found`)
+
+| Item | Finding | Change | Evidence |
+|---|---|---|---|
+| 1 | the 24 output-gate names exist (DAPM mux kcontrols) but only after `snd_soc_dapm_new_widgets()`, which ASoC runs after late_probe; the first A6 report described only the 9 capped volumes | `star-a5.c`: `.dapm` per wrap entry; late_probe: volumes and checks, `snd_soc_dapm_new_widgets()`, gate wrappers, checks again, before `snd_card_register()`; missing name still fails closed | model: A6r1 fails closed at the gate in 720/720 fault-free boots (the run), A6r2 0 failures in 11520 |
+| 1b | no check tied the names to the codec tables | `tools/testing/crownlte/a6-names-check.py`: every looked-up name generated from the driver sources, with its phase | PASS; 8/8 mutations caught |
+| 3 | self-test capture paths named "INnX PGA" (mainline "INnX") | real chains with micbias, every hop checked as a route | C: 45 widgets, 35 hops |
+| 3 | the HAL's "IN1L/IN2L/IN2R Mux" do not exist in mainline | `a5_inmux_aliases[]`: the 4.9 names drive "INnX Analog Mux" and the mode control through DAPM (r2 named it "INnL Mode": wrong, fixed in r3) | A: targets exist; H: 141 HAL names, only the 5 amp/MICBias unresolved |
+| 3 | A6's IN_MODE switch in `madera_inmux_put()` bypassed mainline's mode muxes ("INn Mode") | removed (probe-time mode kept) | section 4 |
+| 4 | model | gate control, lookup phase, missing-name fault | 2160/2160 missing-name cases fail closed |
+
+### Round 3 (Sol A6 R3 on cafdc9ffe: CHANGES, 1 blocker + 1 should)
+
+| Item | Finding | Change | Evidence |
+|---|---|---|---|
+| S1 [blocker] | IN1L/IN1R Mode share `&madera_inmode[0]` (IN2: `[1]`), so ASoC creates one control named after the template: "IN1 Mode", "IN2 Mode". r2's aliases targeted "IN1L Mode"/"IN2L Mode", which do not exist: both left-channel aliases would not be added, the HAL could not select the headset mic or switch the sub-mic mode | `star-a5.c` `a5_inmux_aliases[]`: "IN1 Mode", "IN2 Mode"; doc tinymix checks corrected; the sharing checked against 4.9 and the HAL paths (section 13.2) | names check: A ok; on the r2 tree the new checker fails exactly here |
+| S2 [should] | the checker named every mux kcontrol after its widget, ignoring shared templates, and passed r2 | `a6-names-check.py`: soc-dapm.h widget macros expanded, templates resolved by pointer identity (array, index) from madera.c/cs47l92.c/abox-a5.c, the 6.12 `dapm_create_or_share_kcontrol()` naming (shared -> template name; mux/demux -> widget; mixer/switch/pga/effect/out_drv -> widget + template; named_ctl; no_wname; prefix) | PASS; 11/11 mutations caught, incl. names invented from the widget (IN1L/IN2L Mode), un-sharing IN1 Mode in cs47l92.c, an unshared mux named after its template |
+| S2 (guard) | no ground truth from hardware | A5 self-test dumps the card's kcontrol names; checker `--kcontrols <log>` compares | next hardware run |
+
 ## 11. Appendix: every update-bits-style call site in the audio code
 
-Generated from the source (`/mnt/ssd/a6/audit_sites.py`, a6 r1 tree): every call of
+Generated from the source (`/mnt/ssd/a6/audit_sites.py`, a6 r3 tree): every call of
 `regmap_update_bits()`, `regmap_update_bits_check()`, `regmap_write_bits()`,
 `snd_soc_component_update_bits()`, `snd_soc_limit_volume()`, `snd_soc_put_volsw()`,
 `snd_soc_dapm_put_enum_double()`, a control's `->put()`/`orig_put()` in A2, A3, A4a,
 `extcon-madera.c`, `abox-a5.c`, `star-a5.c`, and the functions A6 touches in `madera.c`. A3 has
 none (its codec power goes through the ACPM rail calls). `regmap_*` return 0 or -errno (the
-"changed" flag is separate); only the `snd_soc_*`/put calls can return 1. 115 sites.
+"changed" flag is separate); only the `snd_soc_*`/put calls can return 1. 116 sites.
 
 | Site | Function | Call | Target | Result | Why |
 |---|---|---|---|---|---|
@@ -356,21 +445,23 @@ none (its codec power goes through the ACPM rail calls). `regmap_*` return 0 or 
 | `extcon-madera.c:3710` | `madera_extcon_probe()` | `regmap_update_bits` | `MADERA_JACK_DETECT_ANALOGUE` | ignored | ignored (4.9 code, kept on purpose): accessory-detection configuration; a failed write only mis-detects a jack/button (no volume, no output enable: those are the checked hp_clamp writes) |
 | `extcon-madera.c:3846` | `madera_extcon_remove()` | `regmap_update_bits` | `MADERA_MICD_CLAMP_CONTROL` | ignored | ignored (4.9 code, kept on purpose): accessory-detection configuration; a failed write only mis-detects a jack/button (no volume, no output enable: those are the checked hp_clamp writes) |
 | `extcon-madera.c:3865` | `madera_extcon_remove()` | `regmap_update_bits` | `MADERA_JACK_DETECT_ANALOGUE` | ignored | ignored (4.9 code, kept on purpose): accessory-detection configuration; a failed write only mis-detects a jack/button (no volume, no output enable: those are the checked hp_clamp writes) |
-| `star-a5.c:178` | `a5_clkout()` | `regmap_update_bits` | `PMU_CLKOUT0` | checked | on: checked and read back, a failure restores the original (that restore ignored on purpose: already failing); off: returned at the end |
-| `star-a5.c:180` | `a5_clkout()` | `regmap_update_bits` | `PMU_CLKOUT0` | checked | on: checked and read back, a failure restores the original (that restore ignored on purpose: already failing); off: returned at the end |
-| `star-a5.c:186` | `a5_clkout()` | `regmap_update_bits` | `PMU_CLKOUT0` | ignored | on: checked and read back, a failure restores the original (that restore ignored on purpose: already failing); off: returned at the end |
-| `star-a5.c:191` | `a5_clkout()` | `regmap_update_bits` | `PMU_CLKOUT0` | returned | on: checked and read back, a failure restores the original (that restore ignored on purpose: already failing); off: returned at the end |
-| `star-a5.c:351` | `a5_uaif0_shutdown()` | `snd_soc_component_update_bits` | `MADERA_OUTPUT_ENABLES_1` | ignored | ignored on purpose: best-effort HPOUT2 off at the end of the last UAIF0 stream (DAPM also powers it down) |
-| `star-a5.c:475` | `a5_wrap_put()` | `orig_put` | `u` | returned | returned to ALSA: a put returns 1 = changed (correct) |
-| `star-a5.c:532` | `a5_wrap_controls()` | `snd_soc_limit_volume` | `w->name` | checked (< 0) | **the A6 bug** (`if (ret)` treated 1 = changed as a failure), fixed: only < 0 fails, then read-back and the hardware check |
-| `star-a5.c:589` | `a5_imp_vol_put()` | `snd_soc_component_update_bits` | `reg` | returned | returned to ALSA as the put result (1 = changed, correct) |
-| `star-a5.c:705` | `a5_dre_put()` | `snd_soc_put_volsw` | `u` | returned | returned to ALSA after the DAPM unlock (put result, correct) |
-| `star-a5.c:787` | `a5_cap_field()` | `regmap_update_bits` | `reg` | checked | checked: the cap write-down, then cached and (A6 r1) hardware read-back |
-| `star-a5.c:909` | `a5_fail_closed()` | `regmap_update_bits` | `MADERA_DAC_DIGITAL_VOLUME_2L` | ignored | ignored on purpose: best-effort mute/outputs off before the quarantine and the verified LDO34 cut, which are the guarantee |
-| `star-a5.c:911` | `a5_fail_closed()` | `regmap_update_bits` | `MADERA_DAC_DIGITAL_VOLUME_2R` | ignored | ignored on purpose: best-effort mute/outputs off before the quarantine and the verified LDO34 cut, which are the guarantee |
-| `star-a5.c:913` | `a5_fail_closed()` | `regmap_update_bits` | `MADERA_OUTPUT_ENABLES_1` | ignored | ignored on purpose: best-effort mute/outputs off before the quarantine and the verified LDO34 cut, which are the guarantee |
-| `star-a5.c:1188` | `a5_micbias_config()` | `regmap_update_bits` | `a5_micbias[i].reg` | checked | checked, read back |
-| `star-a5.c:2058` | `star_a5_shutdown()` | `snd_soc_component_update_bits` | `MADERA_OUTPUT_ENABLES_1` | ignored | ignored on purpose: best-effort outputs off at shutdown; the A3 shutdown cuts the rail after |
+| `star-a5.c:179` | `a5_clkout()` | `regmap_update_bits` | `PMU_CLKOUT0` | checked | on: checked and read back, a failure restores the original (that restore ignored on purpose: already failing); off: returned at the end |
+| `star-a5.c:181` | `a5_clkout()` | `regmap_update_bits` | `PMU_CLKOUT0` | checked | on: checked and read back, a failure restores the original (that restore ignored on purpose: already failing); off: returned at the end |
+| `star-a5.c:187` | `a5_clkout()` | `regmap_update_bits` | `PMU_CLKOUT0` | ignored | on: checked and read back, a failure restores the original (that restore ignored on purpose: already failing); off: returned at the end |
+| `star-a5.c:192` | `a5_clkout()` | `regmap_update_bits` | `PMU_CLKOUT0` | returned | on: checked and read back, a failure restores the original (that restore ignored on purpose: already failing); off: returned at the end |
+| `star-a5.c:352` | `a5_uaif0_shutdown()` | `snd_soc_component_update_bits` | `MADERA_OUTPUT_ENABLES_1` | ignored | ignored on purpose: best-effort HPOUT2 off at the end of the last UAIF0 stream (DAPM also powers it down) |
+| `star-a5.c:484` | `a5_wrap_put()` | `orig_put` | `u` | returned | returned to ALSA: a put returns 1 = changed (correct) |
+| `star-a5.c:551` | `a5_wrap_controls()` | `snd_soc_limit_volume` | `w->name` | checked (< 0) | **the A6 bug** (`if (ret)` treated 1 = changed as a failure), fixed: only < 0 fails, then read-back and the hardware check |
+| `star-a5.c:608` | `a5_imp_vol_put()` | `snd_soc_component_update_bits` | `reg` | returned | returned to ALSA as the put result (1 = changed, correct) |
+| `star-a5.c:724` | `a5_dre_put()` | `snd_soc_put_volsw` | `u` | returned | returned to ALSA after the DAPM unlock (put result, correct) |
+| `star-a5.c:806` | `a5_cap_field()` | `regmap_update_bits` | `reg` | checked | checked: the cap write-down, then cached and (A6 r1) hardware read-back |
+| `star-a5.c:928` | `a5_fail_closed()` | `regmap_update_bits` | `MADERA_DAC_DIGITAL_VOLUME_2L` | ignored | ignored on purpose: best-effort mute/outputs off before the quarantine and the verified LDO34 cut, which are the guarantee |
+| `star-a5.c:930` | `a5_fail_closed()` | `regmap_update_bits` | `MADERA_DAC_DIGITAL_VOLUME_2R` | ignored | ignored on purpose: best-effort mute/outputs off before the quarantine and the verified LDO34 cut, which are the guarantee |
+| `star-a5.c:932` | `a5_fail_closed()` | `regmap_update_bits` | `MADERA_OUTPUT_ENABLES_1` | ignored | ignored on purpose: best-effort mute/outputs off before the quarantine and the verified LDO34 cut, which are the guarantee |
+| `star-a5.c:1207` | `a5_micbias_config()` | `regmap_update_bits` | `a5_micbias[i].reg` | checked | checked, read back |
+| `star-a5.c:1287` | `a5_inmux_put()` | `->put` | `v` | checked | checked `< 0`; a positive result (changed) is collected and returned to ALSA as the put result (correct) |
+| `star-a5.c:1294` | `a5_inmux_put()` | `->put` | `v` | checked | checked `< 0`; a positive result (changed) is collected and returned to ALSA as the put result (correct) |
+| `star-a5.c:2265` | `star_a5_shutdown()` | `snd_soc_component_update_bits` | `MADERA_OUTPUT_ENABLES_1` | ignored | ignored on purpose: best-effort outputs off at shutdown; the A3 shutdown cuts the rail after |
 | `abox-a5.c:665` | `a5_sif_format_ipc()` | `regmap_update_bits` | `ABOX_SPUS_CTRL1` | ignored | ignored on purpose: the SPUS/SPUM format field (cached ABOX regmap); the config IPC sent right after carries the same format and its error is returned |
 | `abox-a5.c:669` | `a5_sif_format_ipc()` | `regmap_update_bits` | `ABOX_SPUM_CTRL1` | ignored | ignored on purpose: the SPUS/SPUM format field (cached ABOX regmap); the config IPC sent right after carries the same format and its error is returned |
 | `abox-a5.c:1052` | `a5_uaif_spk_put()` | `snd_soc_dapm_put_enum_double` | `u` | returned | returned to ALSA (DAPM enum put, 1 = changed) |
@@ -389,10 +480,139 @@ none (its codec power goes through the ACPM rail calls). `regmap_*` return 0 or 
 | `abox-a5.c:3128` | `a5_uaif_trigger()` | `regmap_update_bits` | `ABOX_UAIF_CTRL0(n` | returned | returned to ASoC (regmap: 0/-errno) |
 | `abox-a5.c:3134` | `a5_uaif_trigger()` | `regmap_update_bits` | `ABOX_UAIF_CTRL0(n` | returned | returned to ASoC (regmap: 0/-errno) |
 | `abox-a5.c:3170` | `crownlte_abox_a5_uaif_tristate()` | `regmap_update_bits` | `ABOX_QCHANNEL_DISABLE` | returned | returned (regmap: 0/-errno) |
-| `madera.c:705` | `madera_inmux_put()` | `regmap_update_bits_check` | `e->reg` | checked | checked `< 0` (A6 IN_MODE switch and the mux field) |
-| `madera.c:718` | `madera_inmux_put()` | `regmap_update_bits_check` | `in ? MADERA_IN2L_CONTROL : MADERA_IN1L_CONTROL` | checked | checked `< 0` (A6 IN_MODE switch and the mux field) |
-| `madera.c:1233` | `madera_configure_input_mode()` | `regmap_update_bits` | `MADERA_IN1L_CONTROL + (i * 8` | ignored | ignored (mainline style, kept): probe-time input mode bits; a failure only leaves an input mode wrong, no output or volume |
-| `madera.c:1243` | `madera_configure_input_mode()` | `regmap_update_bits` | `MADERA_ADC_DIGITAL_VOLUME_1L + (i * 8` | ignored | ignored (mainline style, kept): probe-time input mode bits; a failure only leaves an input mode wrong, no output or volume |
-| `madera.c:1247` | `madera_configure_input_mode()` | `regmap_update_bits` | `MADERA_ADC_DIGITAL_VOLUME_1R + (i * 8` | ignored | ignored (mainline style, kept): probe-time input mode bits; a failure only leaves an input mode wrong, no output or volume |
-| `madera.c:2348` | `madera_in_ev()` | `snd_soc_component_update_bits` | `reg` | ignored | ignored (mainline style, kept): input mute bits in a DAPM event |
-| `madera.c:2358` | `madera_in_ev()` | `snd_soc_component_update_bits` | `reg` | ignored | ignored (mainline style, kept): input mute bits in a DAPM event |
+| `madera.c:708` | `madera_inmux_put()` | `regmap_update_bits_check` | `e->reg` | checked | checked `< 0` (the mainline mux field; A6 r2 removed the IN_MODE write) |
+| `madera.c:1216` | `madera_configure_input_mode()` | `regmap_update_bits` | `MADERA_IN1L_CONTROL + (i * 8` | ignored | ignored (mainline style, kept): probe-time input mode bits; a failure only leaves an input mode wrong, no output or volume |
+| `madera.c:1226` | `madera_configure_input_mode()` | `regmap_update_bits` | `MADERA_ADC_DIGITAL_VOLUME_1L + (i * 8` | ignored | ignored (mainline style, kept): probe-time input mode bits; a failure only leaves an input mode wrong, no output or volume |
+| `madera.c:1230` | `madera_configure_input_mode()` | `regmap_update_bits` | `MADERA_ADC_DIGITAL_VOLUME_1R + (i * 8` | ignored | ignored (mainline style, kept): probe-time input mode bits; a failure only leaves an input mode wrong, no output or volume |
+| `madera.c:2331` | `madera_in_ev()` | `snd_soc_component_update_bits` | `reg` | ignored | ignored (mainline style, kept): input mute bits in a DAPM event |
+| `madera.c:2341` | `madera_in_ev()` | `snd_soc_component_update_bits` | `reg` | ignored | ignored (mainline style, kept): input mute bits in a DAPM event |
+
+## 12. Hardware run 2: the output gate was looked up before it existed (r2)
+
+```
+22.021 audio A5: HPOUT2 Digital Volume: boot value above the cap, clipped to 48
+22.021 audio A5: control "HPOUT1L Input 1" not found: cap/gate missing
+22.021 audio A5: card registration: volume limit: fail closed: ...
+22.022 audio A5: codec power cut confirmed (LDO34 off, rail closed): ...
+22.022 ASoC: error at snd_soc_card_late_probe on Star-Madera: -2
+```
+
+### 12.1 Cause
+
+The name is right: cs47l92.c:391 `MADERA_MIXER_CONTROLS("HPOUT1L", ...)` and
+`MADERA_MIXER_WIDGETS(OUT1L, "HPOUT1L")` give "HPOUT1L Input 1..4 Volume" (component controls) and
+the DAPM mux widgets "HPOUT1L Input 1..4". A mux widget's kcontrol takes the widget's name (6.12
+`dapm_create_or_share_kcontrol()`), but it is only created by `snd_soc_dapm_new_widgets()`, which
+`snd_soc_bind_card()` calls **after** late_probe (soc-core.c: `snd_soc_card_late_probe()`, then
+`snd_soc_dapm_new_widgets()`). The 9 capped volumes are component controls and passed; the 24
+output-gate entries are DAPM kcontrols and could not exist yet. A5 never reached them (it stopped at
+the first limit), and the A5 self-test checks names at ~90 s, when they exist.
+
+HPOUT1 needs the gate: on crownlte nothing uses HPOUT1 (the 4.9 card has no route to it), so any
+source on its mixers is refused and counted, like HPOUT3 (the 4.9 receiver) and SPKDAT1.
+
+### 12.2 Fix
+
+`star-a5.c`: each `a5_wraps[]` entry says whether it is a DAPM kcontrol (`.dapm`, the gate entries).
+late_probe: (1) the capped volumes (component controls): limit, read-back, cache and hardware checks;
+(2) `snd_soc_dapm_new_widgets()` itself (ASoC's later call finds them created; its power pass runs
+with every cap verified, nothing streams); (3) the gate wrappers on the mux kcontrols; (4) the cache
+and hardware checks again. All before `snd_card_register()`. A missing name still fails closed.
+
+### 12.3 The names, generated from the source
+
+`tools/testing/crownlte/a6-names-check.py` reads the arrays the drivers register
+(`cs47l92_snd_controls[]`, `cs47l92_dapm_widgets[]`, `cs47l92_dai[]`, `cs47l92_dapm_routes[]`, and
+star-a5's / abox-a5's arrays), expands every madera/wm_adsp/local macro from its `#define`, and
+names controls the 6.12 way (mux kcontrol = widget name, mixer kcontrol = "<widget> <control>",
+`ABOX ` prefix for the ABOX component). It checks every name the card looks up, with the phase:
+
+| Check | What | Result (r2) |
+|---|---|---|
+| W1 | capped volumes are cs47l92 component controls, not marked .dapm | 9, ok |
+| W2 | gate entries are cs47l92 mux kcontrols, marked .dapm | 24, ok |
+| R | card routes (30) and ABOX routes (202): every widget exists | ok |
+| P | card pin switches name card widgets | 5, ok |
+| C | self-test capture paths: every widget exists, every hop is a route | 45 widgets, 35 hops, ok |
+| A | the 4.9 input mux aliases: targets are cs47l92 DAPM mux kcontrols | 4, ok |
+| E | extcon-madera's forced pins (MICBIAS1, MICBIAS2, MICVDD) | ok |
+| H | the 141 HAL control names: unresolved = exactly the 5 a5_amp_ctls | ok |
+
+Tables: cs47l92 391 controls, 475 widgets (247 DAPM kcontrols), 14 DAI streams; ABOX 63 controls,
+89 widgets (51 DAPM kcontrols), 31 streams; 22 firmware placeholders. `--mutations` applies 8
+known-bad edits (the gate without `.dapm` = this hardware failure, a wrong capped name, a wrong
+gate name, the old capture names, a capture hop that is no route, a wrong alias target, a wrong
+HAL name, a route to a missing widget): 8 of 8 caught.
+
+### 12.4 Two more bugs the check found
+
+- **Self-test capture paths** (A5b) named "IN1L PGA", "IN3L PGA", ... : mainline cs47l92 calls the
+  input PGAs "IN1L" ... "IN4L"; the self-test would have printed `capture_paths=0/5` and FAILed. Now
+  the real chains, source to sink, with the micbias: e.g. headset mic MICBIAS2A: HEADSETMIC ->
+  IN1BLN -> IN1L Analog Mux -> IN1L Mode -> IN1L -> AIF1TX1 Input 1 -> AIF1TX1 Mixer -> AIF1TX1 ->
+  AIF1 Capture -> ABOX UAIF0 Capture.
+- **The 4.9 input mux names the HAL sets** ("IN1L Mux", "IN2L Mux", "IN2R Mux" in mixer_paths)
+  do not exist in mainline (`madera_inmux[]` templates are named so, but a mux kcontrol takes its
+  widget's name: "IN1L Analog Mux"). The HAL's headset/sub-mic input selection would have failed.
+  r2 adds the four 4.9 names as card controls (`a5_inmux_aliases[]`, after the widgets exist): A/B
+  goes to "INnX Analog Mux", and for the left channel the mode control (r3: "INn Mode") becomes
+  Digital on A when that
+  side is a digital mic (cirrus,inmode 2), Analog otherwise (4.9 `madera_inmux_put()` on
+  CS47L92/93), both through the DAPM controls' own put(), so DAPM routing and the micbias it powers
+  follow.
+
+### 12.5 Model
+
+`a6-cap-model.py` (r2): a gate control (DAPM kcontrol, limit 0) besides the two volumes, the
+lookup phase (a DAPM kcontrol exists only after the widgets), and a "missing name" fault on every
+control. A6r2 + dynamic minors: 11520 cases, 0 failures; every missing name fails closed (2160 of
+2160). Evidence it keeps reproducing: A6r1 fails closed at the gate lookup in all 720 fault-free
+boots (this hardware run), A5 + static minors refuses all 720, A5 + dynamic minors registers 612
+above-cap boots with the cap stage skipped, A6r2 without the hardware check registers 1008
+ignored-write cases above the cap, A6r2 + static minors refuses all 720.
+
+## 13. Shared DAPM controls: the mode controls (r3, Sol A6 R3)
+
+### 13.1 How 6.12 names a DAPM widget's control
+
+`dapm_create_or_share_kcontrol()` (sound/soc/soc-dapm.c): a widget's i-th control template is
+`&w->kcontrol_news[i]`. `dapm_is_shared_kcontrol()` looks for another widget of the **same DAPM
+context** whose `kcontrol_news[j]` is the **same pointer**; if there is one, the control is shared,
+named after the template's `.name`, created once, and every widget using it is on its list. Unshared:
+a mux/demux control takes the widget name; a mixer, switch, PGA, effect or out_drv control is
+"<widget> <template name>"; a mixer_named_ctl takes the template name; `no_wname_in_kcontrol_name`
+drops the widget name. `snd_soc_cnew()` adds the component prefix.
+
+In cs47l92 the mode muxes "IN1L Mode"/"IN1R Mode" both use `&madera_inmode[0]` and "IN2L
+Mode"/"IN2R Mode" `&madera_inmode[1]` (madera.c: `SOC_DAPM_ENUM("IN1 Mode", ...)`, `("IN2 Mode",
+...)`): the controls are **"IN1 Mode"** and **"IN2 Mode"**. The checker now derives this from the
+source; the only other template-named DAPM controls in cs47l92 are "DRC1/DRC2 Activity Output
+Switch" (switch widgets: widget + template).
+
+### 13.2 One mode for the pair: matches the hardware, 4.9 and the HAL paths
+
+The mode is the IN_MODE bit of INnL_CONTROL: one bit for the input pair (L and R), so one shared
+control is what the hardware has. 4.9 `madera_inmux_put()` on CS47L92/93 wrote it from the left
+mux only ("IN1L Mux": dmode = inmode[0][0]; "IN1R Mux": dmode 0, no write; same for IN2), which
+the aliases reproduce: "IN1L/IN2L Mux" set the pair's mode, "IN1R/IN2R Mux" only their source.
+The crownlte DT `cirrus,inmode = <2 2 0 0 2 2 1 1>`: IN1A L/R and IN2A L/R digital, IN1B
+differential, IN2B single-ended.
+
+| HAL path (4.9 mixer_paths + card routes) | Input | Mode set | Effect on the other channel of the pair |
+|---|---|---|---|
+| headset mic | IN1L, mux B (IN1BLN/P) | "IN1 Mode" Analog | IN1R also analogue: no HAL path uses IN1R (no card route to IN1A/IN1R) |
+| main mic (DMIC1) | IN3L (a DMIC-only input, no mode mux) | none | none |
+| sub mic (DMIC2) | IN2L, mux A (IN2ALN) | "IN2 Mode" Digital | IN2R digital: the IN2A digital pair, as 4.9 |
+| DMIC3 / DMIC4 | IN3R / IN4L (DMIC-only) | none | none |
+| FM | IN2L/IN2R, mux B (IN2BL/BR) | "IN2 Mode" Analog (from "IN2L Mux") | both analogue, as 4.9; FM and the sub mic cannot run together on the IN2 pair, in 4.9 neither |
+
+Headset mic and sub mic are on different pairs (IN1 and IN2), so they do not disturb each other.
+Writing only "IN2R Mux" B while "IN2 Mode" is Digital leaves the mode Digital, exactly as 4.9.
+
+### 13.3 Ground truth from the next hardware run
+
+The A5 self-test now prints every kcontrol name the card has (`audio selftest A5: kcontrols: a |
+b | ...`, about 220 characters per line, then `N total`). `a6-names-check.py <tree> --kcontrols
+<log>` compares them with the names it computes (component, card, alias, DAPM, ABOX and firmware
+placeholder controls) and lists both differences (runtime-only controls such as wm_adsp firmware
+controls or firmware components outside the static table are expected extras).

@@ -47,6 +47,7 @@
 #include <linux/delay.h>
 #include <linux/extcon/extcon-madera.h>
 #include <linux/input.h>
+#include <dt-bindings/sound/madera.h>
 #include <linux/mfd/madera/core.h>
 #include <linux/mfd/madera/registers.h>
 #include <linux/mfd/syscon.h>
@@ -422,13 +423,21 @@ enum a5_rule { RULE_VOL, RULE_NONE_ONLY };
 struct a5_wrap {
 	const char *name;
 	enum a5_rule rule;
+	/*
+	 * A6 r2: a DAPM widget kcontrol (the codec's mixer source muxes,
+	 * MADERA_MIXER_WIDGETS() "<out> Input n"): it exists only once
+	 * snd_soc_dapm_new_widgets() ran, which ASoC does after late_probe;
+	 * a5_late_probe() creates the widgets itself before it wraps these.
+	 * The others are component controls (cs47l92_snd_controls[]).
+	 */
+	bool dapm;
 	unsigned int max;	/* RULE_VOL: control units (value - min) */
 	struct snd_kcontrol *kctl;
 	snd_kcontrol_put_t *orig_put;
 };
 
 #define WRAP_VOL(n, m)	{ .name = n, .rule = RULE_VOL, .max = m }
-#define WRAP_NONE(n)	{ .name = n, .rule = RULE_NONE_ONLY }
+#define WRAP_NONE(n)	{ .name = n, .rule = RULE_NONE_ONLY, .dapm = true }
 #define WRAP_MIX(o) \
 	WRAP_NONE(o " Input 1"), WRAP_NONE(o " Input 2"), \
 	WRAP_NONE(o " Input 3"), WRAP_NONE(o " Input 4")
@@ -505,7 +514,14 @@ static int a5_limit_readback(struct star_a5 *s, struct snd_kcontrol *k, struct a
 	return ret < 0 ? ret : 0;
 }
 
-static int a5_wrap_controls(struct star_a5 *s)
+/*
+ * Wrap (and for RULE_VOL limit and read back) the entries of one phase:
+ * @dapm false = the component controls, true = the DAPM mux kcontrols
+ * (after snd_soc_dapm_new_widgets()). A missing name fails (-ENOENT): the
+ * caller fails closed. tools/testing/crownlte/a6-names-check.py checks every
+ * name against the cs47l92 tables at build time, with its phase.
+ */
+static int a5_wrap_controls(struct star_a5 *s, bool dapm)
 {
 	struct snd_soc_card *card = &s->card;
 	unsigned int i;
@@ -513,8 +529,11 @@ static int a5_wrap_controls(struct star_a5 *s)
 
 	for (i = 0; i < ARRAY_SIZE(a5_wraps); i++) {
 		struct a5_wrap *w = &a5_wraps[i];
-		struct snd_kcontrol *k = snd_soc_card_get_kcontrol(card, w->name);
+		struct snd_kcontrol *k;
 
+		if (w->dapm != dapm)
+			continue;
+		k = snd_soc_card_get_kcontrol(card, w->name);
 		if (!k) {
 			dev_err(s->dev, A5 "control \"%s\" not found: cap/gate missing\n", w->name);
 			return -ENOENT;
@@ -1201,10 +1220,121 @@ static int a5_micbias_config(struct star_a5 *s)
 	return 0;
 }
 
+/*
+ * ---- the 4.9 input mux controls (A6 r2) ----------------------------------
+ * The HAL (4.9 mixer_paths) sets "IN1L Mux", "IN2L Mux", "IN2R Mux" (A/B).
+ * Mainline cs47l92 has no such controls: each 4.9 mux is a DAPM mux "INnX
+ * Analog Mux" (A/B), and the input mode (Analog/Digital, the IN_MODE bit of
+ * the input pair) is the mode muxes "INnL Mode" and "INnR Mode". Both use
+ * the same template (&madera_inmode[n-1]), so ASoC shares one control named
+ * after the template: "IN1 Mode", "IN2 Mode" (A6 r3, Sol A6 R3-S1; 6.12
+ * dapm_create_or_share_kcontrol()). That matches the hardware and 4.9: one
+ * IN_MODE bit per input pair, and 4.9 madera_inmux_put() (CS47L92/93) wrote
+ * it from the left mux only (digital on A when that side is a digital mic,
+ * cirrus,inmode 2; analogue on B), the right mux only its source. These
+ * card controls do the same through the DAPM controls' own put(), so DAPM's
+ * routing (and the micbias it powers) follows the hardware.
+ */
+struct a5_inmux_alias {
+	const char *name, *mux, *mode;	/* 4.9 name, mainline mux, mainline mode */
+	int in;				/* index into pdata.codec.inmode */
+	struct snd_kcontrol *kmux, *kmode;	/* set at registration */
+};
+
+static struct a5_inmux_alias a5_inmux_aliases[] = {
+	{ "IN1L Mux", "IN1L Analog Mux", "IN1 Mode", 0 },
+	{ "IN1R Mux", "IN1R Analog Mux", NULL, 0 },
+	{ "IN2L Mux", "IN2L Analog Mux", "IN2 Mode", 1 },
+	{ "IN2R Mux", "IN2R Analog Mux", NULL, 1 },
+};
+
+static const char * const a5_ab_texts[] = { "A", "B" };
+
+static int a5_inmux_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *uinfo)
+{
+	return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(a5_ab_texts), a5_ab_texts);
+}
+
+static int a5_inmux_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	struct a5_inmux_alias *al = &a5_inmux_aliases[k->private_value];
+
+	if (!al->kmux)
+		return -ENODEV;
+	return al->kmux->get(al->kmux, u);	/* same items: A, B */
+}
+
+static int a5_inmux_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
+{
+	struct star_a5 *s = snd_soc_card_get_drvdata(snd_kcontrol_chip(k));
+	struct a5_inmux_alias *al = &a5_inmux_aliases[k->private_value];
+	unsigned int mux = u->value.enumerated.item[0];
+	struct madera *m = s->madera ? dev_get_drvdata(s->madera) : NULL;
+	struct snd_ctl_elem_value *v;
+	int ret, changed = 0;
+
+	if (mux >= ARRAY_SIZE(a5_ab_texts))
+		return -EINVAL;
+	if (!al->kmux || !m)
+		return -ENODEV;
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	if (al->kmode) {
+		/* madera_dmode_texts: 0 Analog, 1 Digital */
+		v->value.enumerated.item[0] =
+			!mux && m->pdata.codec.inmode[al->in][0] == MADERA_INMODE_DMIC;
+		ret = al->kmode->put(al->kmode, v);
+		if (ret < 0)
+			goto out;
+		changed |= ret > 0;
+	}
+	memset(v, 0, sizeof(*v));
+	v->value.enumerated.item[0] = mux;
+	ret = al->kmux->put(al->kmux, v);
+	if (ret < 0)
+		goto out;
+	changed |= ret > 0;
+	ret = changed;
+out:
+	kfree(v);
+	return ret;
+}
+
+#define A5_INMUX(i) { .iface = SNDRV_CTL_ELEM_IFACE_MIXER, .name = NULL, \
+	.info = a5_inmux_info, .get = a5_inmux_get, .put = a5_inmux_put, .private_value = i }
+
+/* after snd_soc_dapm_new_widgets(): the mainline controls exist now */
+static void a5_add_inmux_aliases(struct star_a5 *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(a5_inmux_aliases); i++) {
+		struct a5_inmux_alias *al = &a5_inmux_aliases[i];
+		struct snd_kcontrol_new kc = A5_INMUX(i);
+		int ret;
+
+		al->kmux = snd_soc_card_get_kcontrol(&s->card, al->mux);
+		al->kmode = al->mode ? snd_soc_card_get_kcontrol(&s->card, al->mode) : NULL;
+		if (!al->kmux || (al->mode && !al->kmode)) {
+			dev_err(s->dev, A5 "\"%s\": \"%s\"/\"%s\" not found, not added\n", al->name,
+				al->mux, al->mode ? al->mode : "-");
+			al->kmux = al->kmode = NULL;
+			continue;
+		}
+		kc.name = al->name;
+		ret = snd_soc_add_card_controls(&s->card, &kc, 1);
+		if (ret) {
+			dev_err(s->dev, A5 "\"%s\" not added: %d\n", al->name, ret);
+			al->kmux = al->kmode = NULL;
+		}
+	}
+}
+
 static int a5_late_probe(struct snd_soc_card *card)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
-	int ret, bad, hwbad;
+	int ret, bad, bad2, hwbad;
 
 	if (!s->codec)
 		return -ENODEV;
@@ -1237,8 +1367,16 @@ static int a5_late_probe(struct snd_soc_card *card)
 	 * above the cap, a capped control missing) fails closed as during
 	 * use: codec quarantined, its rail cut, audio blocked for the boot,
 	 * and the card is not registered.
+	 *
+	 * A6 r2: in two phases. The capped volumes are component controls
+	 * and exist now; they are limited and verified (cache and hardware)
+	 * before any DAPM pass. The output gate wraps the codec's mixer
+	 * source muxes, DAPM kcontrols that ASoC only creates after
+	 * late_probe (snd_soc_bind_card(): late_probe, then
+	 * snd_soc_dapm_new_widgets()): they are created here, then wrapped,
+	 * then everything is checked again, all before snd_card_register().
 	 */
-	ret = a5_wrap_controls(s);
+	ret = a5_wrap_controls(s, false);
 	if (ret) {
 		a5_fail_closed(s, "card registration: volume limit");
 		return ret < 0 ? ret : -EIO;
@@ -1263,8 +1401,36 @@ static int a5_late_probe(struct snd_soc_card *card)
 		a5_fail_closed(s, "card registration: hardware check");
 		return ret;
 	}
+	/*
+	 * A6 r2: the DAPM widgets and their kcontrols now (ASoC's own call
+	 * after late_probe then finds them created: w->new). Its power pass
+	 * runs with every capped register verified; nothing is streaming.
+	 */
+	ret = snd_soc_dapm_new_widgets(card);
+	if (ret) {
+		dev_err(s->dev, A5 "DAPM widgets: %d\n", ret);
+		a5_fail_closed(s, "card registration: DAPM widgets");
+		return ret;
+	}
+	ret = a5_wrap_controls(s, true);
+	if (ret) {
+		a5_fail_closed(s, "card registration: output gate");
+		return ret < 0 ? ret : -EIO;
+	}
+	ret = a5_check_codec(s, A5_CHK_FIX, &bad2);
+	if (!ret)
+		ret = a5_check_codec(s, A5_HW_EXACT, &hwbad);
+	if (ret) {
+		dev_err(s->dev, A5 "cap / output gate not verified after the DAPM widgets (%d): card refused\n",
+			ret);
+		a5_fail_closed(s, "card registration: check after the DAPM widgets");
+		return ret;
+	}
+	bad += bad2;
 	dev_info(s->dev, A5 "HPOUT2 cap %#x (-40 dB) and mixer input cap 0 dB in place and verified in cache and hardware (%d field(s) brought down), HPOUT1/HPOUT3/SPKDAT1 gated\n",
 		 A5_HPOUT2_VOL_CAP, bad);
+	/* A6 r2: the 4.9 input mux names the HAL sets (not a safety item) */
+	a5_add_inmux_aliases(s);
 	/* not a safety item: a failure is reported by the self-test */
 	s->micbias_err = a5_micbias_config(s);
 	/* A5b: before extcon-madera can probe (it waits for card->instantiated) */
@@ -1290,6 +1456,8 @@ static int a5_card_remove(struct snd_soc_card *card)
 		a5_wraps[i].kctl = NULL;
 		a5_wraps[i].orig_put = NULL;
 	}
+	for (i = 0; i < ARRAY_SIZE(a5_inmux_aliases); i++)
+		a5_inmux_aliases[i].kmux = a5_inmux_aliases[i].kmode = NULL;
 	if (s->mfd)
 		s->mfd->out_restore_check = NULL;
 	if (s->nb_registered) {
@@ -1518,24 +1686,28 @@ static bool a5_amp_unbound(void)
 }
 
 /*
- * The 4.9 capture paths (mixer_paths + the card routes), widget by widget,
- * card source to the UAIF0 capture DAI (AIF1TX1/2 -> UAIF0, the 4.9 HAL
- * capture link; the "AIF1TX1/2 Input 1" muxes are HAL controls).
+ * The 4.9 capture paths (mixer_paths + the card routes) as mainline 6.12
+ * cs47l92 widgets (A6 r2: the A5b list named "INnX PGA" widgets, which are
+ * "INnX" in mainline), source to the UAIF0 capture DAI: card mic widget,
+ * codec input pin / mode mux / input PGA, the "AIF1TXn Input 1" source mux
+ * (a HAL control), the AIF1TXn mixer and channel, "AIF1 Capture", and over
+ * the UAIF0-AIF1 DAI link "ABOX UAIF0 Capture". @bias feeds w[0]. Every
+ * name and every hop is checked against the driver tables at build time
+ * (tools/testing/crownlte/a6-names-check.py).
  */
+#define A5_CAP_TAIL(tx) tx " Input 1", tx " Mixer", tx, "AIF1 Capture", "ABOX UAIF0 Capture"
 static const struct {
 	const char *name;
-	const char *w[6];
+	const char *bias;
+	const char *w[12];		/* NULL-terminated */
 } a5_capture[] = {
-	{ "headset mic", { "HEADSETMIC", "MICBIAS2A", "IN1BLN", "IN1L PGA", "AIF1TX1",
-			   "ABOX UAIF0 Capture" } },
-	{ "main mic (DMIC1)", { "DMIC1", "MICBIAS1A", "IN3L", "IN3L PGA", "AIF1TX1",
-				"ABOX UAIF0 Capture" } },
-	{ "sub mic (DMIC2)", { "DMIC2", "MICBIAS1B", "IN2ALN", "IN2L PGA", "AIF1TX2",
-			       "ABOX UAIF0 Capture" } },
-	{ "DMIC3", { "DMIC3", "MICBIAS1C", "IN3R", "IN3R PGA", "AIF1TX2",
-		     "ABOX UAIF0 Capture" } },
-	{ "DMIC4", { "DMIC4", "MICBIAS1B", "IN4L", "IN4L PGA", "AIF1TX2",
-		     "ABOX UAIF0 Capture" } },
+	{ "headset mic", "MICBIAS2A", { "HEADSETMIC", "IN1BLN", "IN1L Analog Mux", "IN1L Mode",
+					"IN1L", A5_CAP_TAIL("AIF1TX1") } },
+	{ "main mic (DMIC1)", "MICBIAS1A", { "DMIC1", "IN3L", A5_CAP_TAIL("AIF1TX1") } },
+	{ "sub mic (DMIC2)", "MICBIAS1B", { "DMIC2", "IN2ALN", "IN2L Mode", "IN2L",
+					    A5_CAP_TAIL("AIF1TX2") } },
+	{ "DMIC3", "MICBIAS1C", { "DMIC3", "IN3R", A5_CAP_TAIL("AIF1TX2") } },
+	{ "DMIC4", "MICBIAS1B", { "DMIC4", "IN4L", A5_CAP_TAIL("AIF1TX2") } },
 };
 
 static bool a5_widget(struct snd_soc_card *card, const char *name)
@@ -1546,6 +1718,37 @@ static bool a5_widget(struct snd_soc_card *card, const char *name)
 		if (w->name && !strcmp(w->name, name))
 			return true;
 	return false;
+}
+
+/*
+ * A6 r3 (Sol A6 R3-S2): the card's actual kcontrol names, so a hardware run
+ * gives the ground truth for tools/testing/crownlte/a6-names-check.py
+ * (--kcontrols <log>). Names only, " | "-separated, about 220 characters per
+ * line, then the total.
+ */
+static void a5_dump_kcontrols(struct snd_soc_card *card)
+{
+	struct snd_card *sc = card->snd_card;
+	struct snd_kcontrol *k;
+	char line[232];
+	int len = 0, n = 0;
+
+	down_read(&sc->controls_rwsem);
+	list_for_each_entry(k, &sc->controls, list) {
+		size_t l = strlen(k->id.name);
+
+		n++;
+		if (len && len + l + 3 >= sizeof(line)) {
+			pr_info(A5T "kcontrols: %s\n", line);
+			len = 0;
+		}
+		len += scnprintf(line + len, sizeof(line) - len, "%s%s", len ? " | " : "",
+				 k->id.name);
+	}
+	up_read(&sc->controls_rwsem);
+	if (len)
+		pr_info(A5T "kcontrols: %s\n", line);
+	pr_info(A5T "kcontrols: %d total\n", n);
 }
 
 static void a5_selftest(struct work_struct *w)
@@ -1646,21 +1849,25 @@ mismatch:
 
 	/* A5b: capture paths (widgets only, nothing powered) */
 	for (i = 0; i < ARRAY_SIZE(a5_capture); i++) {
-		const char *gone = NULL;
+		const char *gone = a5_widget(card, a5_capture[i].bias) ? NULL : a5_capture[i].bias;
+		char line[200];
+		int len = 0;
 
-		for (j = 0; j < ARRAY_SIZE(a5_capture[i].w) && !gone; j++)
-			if (!a5_widget(card, a5_capture[i].w[j]))
+		for (j = 0; j < ARRAY_SIZE(a5_capture[i].w) && a5_capture[i].w[j]; j++) {
+			if (!gone && !a5_widget(card, a5_capture[i].w[j]))
 				gone = a5_capture[i].w[j];
+			len += scnprintf(line + len, sizeof(line) - len, "%s%s", j ? " -> " : "",
+					 a5_capture[i].w[j]);
+		}
 		if (!gone)
 			cap_ok++;
-		pr_info(A5T "capture path %s: %s -> %s -> %s -> %s -> %s -> %s: %s%s\n",
-			a5_capture[i].name, a5_capture[i].w[0], a5_capture[i].w[1],
-			a5_capture[i].w[2], a5_capture[i].w[3], a5_capture[i].w[4],
-			a5_capture[i].w[5], gone ? "MISSING " : "ok", gone ? gone : "");
+		pr_info(A5T "capture path %s (%s): %s: %s%s\n", a5_capture[i].name,
+			a5_capture[i].bias, line, gone ? "MISSING " : "ok", gone ? gone : "");
 	}
 	/* A5b: jack state, read-only (last extcon-madera reports) */
 	s->accdet = !s->mfd ? "no-codec" : READ_ONCE(s->mfd->accdet_off) ? "quarantined" :
 		    s->mfd->extcon_info ? "running" : "not-bound";
+	a5_dump_kcontrols(card);
 	pr_info(A5T "jack: accessory detection %s, headphone %s (%d ohms, step %u), headset mic %s (%u ohms), MICBIAS config %d\n",
 		s->accdet, READ_ONCE(s->jack_det) ? "in" : "out", READ_ONCE(s->hp_imp_ohms),
 		READ_ONCE(s->imp_step), READ_ONCE(s->ear_mic) ? "present" : "absent",

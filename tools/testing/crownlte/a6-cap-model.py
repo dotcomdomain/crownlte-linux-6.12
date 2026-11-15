@@ -1,63 +1,69 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """
-crownlte audio A6 r1: host model of the HPOUT2 cap at card registration
-(sound/soc/samsung/crownlte/star-a5.c: a5_wrap_controls(), a5_limit_readback(),
-a5_check_codec(A5_CHK_FIX), a5_check_codec(A5_HW_EXACT), a5_late_probe()) with
-its real callers and helpers:
+crownlte audio A6 r2: host model of the HPOUT2 cap and the output gate at card
+registration (sound/soc/samsung/crownlte/star-a5.c: a5_wrap_controls(),
+a5_limit_readback(), a5_check_codec(A5_CHK_FIX / A5_HW_EXACT),
+a5_late_probe()) with its real callers and helpers:
 
-  snd_soc_limit_volume(card, name, max)
-    -> mc->platform_max = max; return snd_soc_clip_to_platform_max(kctl)
-  snd_soc_clip_to_platform_max(kctl)
-    -> ret = get(); if < 0 return; clip each channel; return put()
-  get() = snd_soc_get_volsw(): regmap_read(), i.e. the regmap CACHE
-  put() = snd_soc_put_volsw(): regmap_update_bits() per channel; returns 1
-       when a register changed, 0 if not, < 0 on an I/O error
-  regmap write: the cache is updated first, then the SPI write; an SPI
-       error returns -EIO (cache already updated); a codec that ignores the
-       write returns 0 with the hardware unchanged ("ignored write")
+  snd_soc_limit_volume() -> snd_soc_clip_to_platform_max(): get(), clip,
+       return put()
+  get() = snd_soc_get_volsw(): the regmap CACHE
+  put() = snd_soc_put_volsw(): regmap_update_bits() per channel; 1 when a
+       register changed, 0 if not, < 0 on an I/O error
+  regmap write: the cache first, then the SPI write; an SPI error returns
+       -EIO (cache already updated); a codec that ignores the write returns
+       0 with the hardware unchanged ("ignored write")
   regmap_read_bypassed(): the HARDWARE value
-  snd_soc_card_late_probe(): only a negative late_probe() return is an
-       error; a positive one is accepted and the bind goes on
+  snd_soc_card_get_kcontrol(): a component control exists from the
+       component probe on; a DAPM widget kcontrol (the output gate's mixer
+       source muxes) only after snd_soc_dapm_new_widgets(), which
+       snd_soc_bind_card() calls AFTER late_probe (A6 r2, the audio-a6 r1
+       hardware run: "control "HPOUT1L Input 1" not found")
+  snd_soc_card_late_probe(): only a negative late_probe() return is an error
   snd_card_register(): with static ALSA minors the 4.9 PCM table fails
-       (-EBUSY, capture device 9 on /dev/snd/timer's minor 33)
 
-Two controls in a5_wraps[] order: "HPOUT2 Digital Volume" (stereo, 0..0xbf,
-cap 0x30) and a mixer input volume (mono, 0..0x40, cap 0x20). Boot values
-(hardware = cache at boot): below, at, just above, 0x80 and the maximum.
-Faults, one at a time: get() error in the limit or in the read-back, a write
-error, a cached read error in the register check, a bypassed read error, and
-a channel whose writes the codec ignores.
+Controls, in a5_wraps[] order: "HPOUT2 Digital Volume" (stereo, cap 0x30,
+component), a mixer input volume (mono, cap 0x20, component), and an
+output-gate mixer source "HPOUT1L Input 1" (DAPM mux kcontrol, register
+limit 0 = None). Boot values (hardware = cache): below, at, above the limit,
+0x80 and the maximum. Faults, one at a time: get() error in the limit or the
+read-back, write error, cached / bypassed read error, an ignored write per
+channel, and a name that does not exist ("missing").
 
 Variants:
-  A5     int13 (the hardware run): `if (ret)` on the limit; late_probe returns
-         the positive value, ASoC accepts it (the rest of late_probe skipped)
-  A6     ea5b28cf5: only < 0 fails, read-back through get() (cache), register
-         check (cache), fail closed
-  A6r1   + the hardware check, cache bypassed (equal to the cache, within
-         the cap), fail closed
+  A5     int13: `if (ret)` on the limit, every lookup in late_probe
+  A6r1   audio-a6 r1 (40eabf4af): < 0 only, read-back, cache and hardware
+         checks, fail closed; every lookup in late_probe (the gate's DAPM
+         kcontrol does not exist yet)
+  A6r2   + the two phases: component controls, checks, the DAPM widgets
+         created, the gate wrapped, the checks again
+  A6r2-nohw   A6r2 without the hardware check (evidence for Sol A6 R1-S1)
 each with static or dynamic ALSA minors.
 
-Checks on A6r1 with dynamic minors (the fix):
-  C1 no fault: registered, hardware and cache within the cap everywhere
-  C2 a fault that leaves the hardware cap unproven (any I/O error; an
-     ignored write on a channel that booted above the cap): not registered,
-     failed closed
-  C3 never registered with a hardware value above the cap
-Reported, as evidence:
-  - A5 + static minors: every fault-free boot refused by snd_card_register()
-    (-EBUSY), also the ones with every value within the cap: the refusal in
-    the hardware run came from the minors, not from the cap;
-  - A5 + dynamic minors: fault-free boots above the cap register with the
-    later controls never limited and the register check skipped;
-  - A6 + dynamic minors: an ignored write on a channel booted above the cap
-    registers the card with the hardware above the cap (Sol A6 R1-S1);
-  - A6r1 + static minors: still refused (-EBUSY): the minors fix is needed.
+Checks on A6r2 with dynamic minors (the fix):
+  C1 no fault: registered, hardware and cache within the limits everywhere
+  C2 a fault that leaves the hardware limits unproven (any I/O error, an
+     ignored write on a channel that booted above its limit, a missing
+     name): not registered, failed closed
+  C3 never registered with a hardware value above its limit
+Evidence the model must keep reproducing (it fails otherwise):
+  E1 A6r1: every fault-free boot fails closed at the gate lookup (the r1
+     hardware run)
+  E2 A5 + static minors: every fault-free boot refused
+  E3 A5 + dynamic minors: above-cap boots register with the cap stage
+     skipped (late_probe returned 1 before any further lookup)
+  E4 A6r2-nohw: an ignored write on a channel booted above the cap
+     registers the card with the hardware above the cap
+  E5 A6r2 + static minors: every fault-free boot refused (-EBUSY)
 """
 import itertools
 import sys
 
-CONTROLS = [("HPOUT2 Digital Volume", 2, 0xbf, 0x30), ("HPOUT2L Input 1 Volume", 1, 0x40, 0x20)]
+# (name, channels, max, limit, kind, rule)
+CONTROLS = [("HPOUT2 Digital Volume", 2, 0xbf, 0x30, "component", "vol"),
+            ("HPOUT2L Input 1 Volume", 1, 0x40, 0x20, "component", "vol"),
+            ("HPOUT1L Input 1", 1, 0xff, 0x00, "dapm", "none")]
 
 
 class Codec:
@@ -65,9 +71,16 @@ class Codec:
         self.cache = [list(v) for v in boot]
         self.hw = [list(v) for v in boot]
         self.fault = fault
+        self.widgets = False
 
     def fail(self, *what):
         return self.fault is not None and self.fault[:len(what)] == what
+
+    def lookup(self, c):
+        """snd_soc_card_get_kcontrol()"""
+        if self.fail("missing", c):
+            return False
+        return CONTROLS[c][4] == "component" or self.widgets
 
     def get(self, c, phase):
         if self.fail("get_err", phase, c):
@@ -75,7 +88,6 @@ class Codec:
         return 0, list(self.cache[c])
 
     def write(self, c, ch, v):
-        """regmap_update_bits(): 0 or -EIO; cache first"""
         self.cache[c][ch] = v
         if self.fail("write_err", c):
             return -5
@@ -112,7 +124,7 @@ def limit_volume(cd, c):
 
 def check_fix(cd):
     try:
-        for c, (_, nch, _, cap) in enumerate(CONTROLS):
+        for c, (_, nch, _, cap, _, _) in enumerate(CONTROLS):
             for ch in range(nch):
                 if cd.read_cached(c, ch) <= cap:
                     continue
@@ -127,7 +139,7 @@ def check_fix(cd):
 
 def check_hw_exact(cd):
     try:
-        for c, (_, nch, _, cap) in enumerate(CONTROLS):
+        for c, (_, nch, _, cap, _, _) in enumerate(CONTROLS):
             for ch in range(nch):
                 v = cd.read_cached(c, ch)
                 hw = cd.read_hw(c, ch)
@@ -138,59 +150,80 @@ def check_hw_exact(cd):
     return 0
 
 
+def wrap(cd, c, a5):
+    """one a5_wraps[] entry: lookup, (vol) limit and read-back. ret, failed_closed"""
+    if not cd.lookup(c):
+        return -2, not a5                   # -ENOENT; A6+: fail closed
+    if CONTROLS[c][5] != "vol":
+        return 0, False
+    ret = limit_volume(cd, c)
+    if a5:
+        return ret, False                   # `if (ret)`: returned as is
+    if ret < 0:
+        return ret, True
+    r, v = cd.get(c, "readback")
+    if r < 0 or any(x > CONTROLS[c][3] for x in v):
+        return -5, True
+    return 0, False
+
+
 def late_probe(cd, variant):
-    """(ret, failed_closed, limited_controls, checked)"""
-    limited = 0
-    for c in range(len(CONTROLS)):
-        ret = limit_volume(cd, c)
-        if variant == "A5":
-            if ret:
-                return ret, False, limited, False     # returned as is
-        else:
-            if ret < 0:
-                return ret, True, limited, False
-            r, v = cd.get(c, "readback")
-            if r < 0 or any(x > CONTROLS[c][3] for x in v):
-                return -5, True, limited, False
-        limited += 1
+    """(ret, failed_closed, wrapped, checked)"""
+    a5 = variant == "A5"
+    phased = variant.startswith("A6r2")
+    hw = variant in ("A6r1", "A6r2")
+    order = [c for c in range(len(CONTROLS)) if not phased or CONTROLS[c][4] == "component"]
+    wrapped = 0
+    for c in order:
+        ret, fc = wrap(cd, c, a5)
+        if ret:
+            return ret, fc, wrapped, False
+        wrapped += 1
     if check_fix(cd):
-        return -5, variant != "A5", limited, False
-    if variant == "A6r1" and check_hw_exact(cd):
-        return -5, True, limited, True
-    return 0, False, limited, True
+        return -5, not a5, wrapped, False
+    if hw and check_hw_exact(cd):
+        return -5, True, wrapped, True
+    if phased:
+        cd.widgets = True                   # snd_soc_dapm_new_widgets()
+        for c in range(len(CONTROLS)):
+            if CONTROLS[c][4] != "dapm":
+                continue
+            ret, fc = wrap(cd, c, a5)
+            if ret:
+                return ret, fc, wrapped, False
+            wrapped += 1
+        if check_fix(cd) or (hw and check_hw_exact(cd)):
+            return -5, True, wrapped, True
+    return 0, False, wrapped, True
 
 
 def bind(cd, variant, dynamic):
-    """snd_soc_bind_card() around late_probe; returns an outcome dict"""
-    ret, fc, limited, checked = late_probe(cd, variant)
-    o = {"failed_closed": fc, "limited": limited, "checked": checked, "late_ret": ret}
-    if ret < 0:                     # snd_soc_card_late_probe(): only < 0 is an error
+    ret, fc, wrapped, checked = late_probe(cd, variant)
+    o = {"failed_closed": fc, "wrapped": wrapped, "checked": checked, "late_ret": ret}
+    if ret < 0:
         o["registered"] = False
         return o
-    if not dynamic:                 # snd_card_register(): the 4.9 PCM table, static minors
-        o["registered"] = False
-        o["ebusy"] = True
-        return o
-    o["registered"] = True
+    o["registered"] = dynamic               # static minors: snd_card_register() -EBUSY
     return o
 
 
 def boots():
     sets = []
-    for _, nch, vmax, cap in CONTROLS:
-        vals = sorted({0, cap - 1, cap, cap + 1, min(0x80, vmax), vmax})
+    for _, nch, vmax, cap, _, _ in CONTROLS:
+        vals = sorted({0, max(cap - 1, 0), cap, cap + 1, min(0x80, vmax), vmax})
         sets.append([list(t) for t in itertools.product(vals, repeat=nch)])
-    for a in sets[0]:
-        for b in sets[1]:
-            yield [a, b]
+    for combo in itertools.product(*sets):
+        yield [list(x) for x in combo]
 
 
 def faults():
     yield None
     for c in range(len(CONTROLS)):
-        yield ("get_err", "limit", c)
-        yield ("get_err", "readback", c)
-        yield ("write_err", c)
+        yield ("missing", c)
+        if CONTROLS[c][5] == "vol":
+            yield ("get_err", "limit", c)
+            yield ("get_err", "readback", c)
+            yield ("write_err", c)
         for ch in range(CONTROLS[c][1]):
             yield ("ignored", c, ch)
     yield ("check_read_err",)
@@ -203,7 +236,7 @@ def unproven(boot, fault):
     if fault[0] == "ignored":
         c, ch = fault[1], fault[2]
         return boot[c][ch] > CONTROLS[c][3]
-    return True     # every I/O error is a real failure
+    return True     # every I/O error and every missing name
 
 
 def above(cd):
@@ -211,19 +244,14 @@ def above(cd):
 
 
 def main():
-    fails = 0
-    n = 0
-    a5_static_refused = a5_static_total = 0
-    a5_dyn_skipped = 0
-    a6_ignored_above = 0
-    r1_static_refused = 0
+    fails = n = total = 0
+    e = {"E1": 0, "E2": 0, "E3": 0, "E4": 0, "E5": 0, "missing": 0}
     for boot in boots():
-        boot_above = any(x > CONTROLS[c][3] for c in range(len(CONTROLS)) for x in boot[c])
+        vol_above = any(x > CONTROLS[c][3] for c in range(2) for x in boot[c])
         for fault in faults():
             n += 1
-            # the fix: A6r1 with dynamic minors
             cd = Codec(boot, fault)
-            o = bind(cd, "A6r1", True)
+            o = bind(cd, "A6r2", True)
             if o["registered"] and above(cd):
                 fails += 1
                 print("C3 FAIL", boot, fault, cd.hw)
@@ -233,34 +261,35 @@ def main():
             if unproven(boot, fault) and (o["registered"] or not o["failed_closed"]):
                 fails += 1
                 print("C2 FAIL", boot, fault, o)
-            # evidence
+            if fault and fault[0] == "missing":
+                e["missing"] += not o["registered"] and o["failed_closed"]
             if fault is None:
-                a5_static_total += 1
-                if not bind(Codec(boot, None), "A5", False)["registered"]:
-                    a5_static_refused += 1
+                total += 1
+                r1 = bind(Codec(boot, None), "A6r1", True)
+                e["E1"] += not r1["registered"] and r1["failed_closed"] and r1["late_ret"] == -2
+                e["E2"] += not bind(Codec(boot, None), "A5", False)["registered"]
                 o5 = bind(Codec(boot, None), "A5", True)
-                if boot_above and o5["registered"] and \
-                        (o5["limited"] < len(CONTROLS) or not o5["checked"]):
-                    a5_dyn_skipped += 1
-                if not bind(Codec(boot, None), "A6r1", False)["registered"]:
-                    r1_static_refused += 1
-            if fault and fault[0] == "ignored" and unproven(boot, fault):
-                cd6 = Codec(boot, fault)
-                if bind(cd6, "A6", True)["registered"] and above(cd6):
-                    a6_ignored_above += 1
-    print("A5 + static minors: %d of %d fault-free boots refused by snd_card_register() (-EBUSY),"
-          " within-cap boots included" % (a5_static_refused, a5_static_total))
-    print("A5 + dynamic minors: %d fault-free above-cap boots registered with controls left"
-          " unlimited and the register check skipped" % a5_dyn_skipped)
-    print("A6 (ea5b28cf5) + dynamic minors: %d ignored-write cases registered with the hardware"
-          " above the cap" % a6_ignored_above)
-    print("A6r1 + static minors: %d of %d fault-free boots refused (-EBUSY)" %
-          (r1_static_refused, a5_static_total))
-    if a5_static_refused != a5_static_total or not a5_dyn_skipped or not a6_ignored_above or \
-            r1_static_refused != a5_static_total:
+                e["E3"] += vol_above and o5["registered"] and o5["wrapped"] < len(CONTROLS)
+                e["E5"] += not bind(Codec(boot, None), "A6r2", False)["registered"]
+            if fault and fault[0] == "ignored" and CONTROLS[fault[1]][5] == "vol" and \
+                    unproven(boot, fault):
+                cdn = Codec(boot, fault)
+                if bind(cdn, "A6r2-nohw", True)["registered"] and above(cdn):
+                    e["E4"] += 1
+    nmissing = sum(1 for f in faults() if f and f[0] == "missing") * (n // len(list(faults())))
+    print("E1 A6r1 (the hardware run): %d of %d fault-free boots fail closed at the gate lookup"
+          " (-ENOENT)" % (e["E1"], total))
+    print("E2 A5 + static minors: %d of %d fault-free boots refused" % (e["E2"], total))
+    print("E3 A5 + dynamic minors: %d above-cap boots register with the cap stage skipped" % e["E3"])
+    print("E4 A6r2 without the hardware check: %d ignored-write cases register above the cap" %
+          e["E4"])
+    print("E5 A6r2 + static minors: %d of %d fault-free boots refused (-EBUSY)" % (e["E5"], total))
+    print("missing name: %d of %d cases fail closed, card not registered" % (e["missing"], nmissing))
+    if e["E1"] != total or e["E2"] != total or not e["E3"] or not e["E4"] or \
+            e["E5"] != total or e["missing"] != nmissing:
         fails += 1
         print("evidence FAIL: the model no longer reproduces the known defects")
-    print("A6r1 + dynamic minors: %d cases, %d failures" % (n, fails))
+    print("A6r2 + dynamic minors: %d cases, %d failures" % (n, fails))
     print("PASS" if not fails else "FAIL")
     return 1 if fails else 0
 
