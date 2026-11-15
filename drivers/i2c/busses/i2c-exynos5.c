@@ -19,6 +19,7 @@
 #include <linux/slab.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/spinlock.h>
 #include <soc/samsung/exynos9810-audio-a1.h>
@@ -1076,12 +1077,12 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 		ret = exynos9810_audio_a1_bus(&pdev->dev, res->start,
 					      EXYNOS9810_A1_BUS_CHECK);
 		if (ret)
-			return ret;
+			return dev_err_probe(&pdev->dev, ret, "audio A1 bus check\n");
 	}
 
 	i2c = devm_kzalloc(&pdev->dev, sizeof(struct exynos5_i2c), GFP_KERNEL);
 	if (!i2c)
-		return -ENOMEM;
+		return dev_err_probe(&pdev->dev, -ENOMEM, "no memory\n");
 
 	/*
 	 * crownlte audio A1: before anything below touches clocks or the
@@ -1123,8 +1124,10 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 	i2c->dev = &pdev->dev;
 	i2c->clk = devm_clk_get(&pdev->dev, "hsi2c");
 	if (IS_ERR(i2c->clk)) {
-		dev_err(&pdev->dev, "cannot get clock\n");
-		return -ENOENT;
+		/* int13-fix B2: the cause, and a deferral stays a deferral */
+		ret = PTR_ERR(i2c->clk);
+		return dev_err_probe(&pdev->dev, ret == -EPROBE_DEFER ? ret : -ENOENT,
+				     "cannot get clock \"hsi2c\" (%d)\n", ret);
 	}
 
 	i2c->pclk = devm_clk_get_optional(&pdev->dev, "hsi2c_pclk");
@@ -1154,7 +1157,7 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 		ret = exynos9810_audio_a1_bus(&pdev->dev, i2c->a1_base,
 					      EXYNOS9810_A1_BUS_CLAIM);
 		if (ret)
-			return ret;
+			return dev_err_probe(&pdev->dev, ret, "audio A1 bus claim\n");
 	}
 	if (a1_pin_state) {
 		ret = pinctrl_select_state(a1_pins, a1_pin_state);
@@ -1165,15 +1168,18 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 
 	ret = clk_prepare_enable(i2c->pclk);
 	if (ret)
-		return ret;
+		return dev_err_probe(&pdev->dev, ret, "enabling \"hsi2c_pclk\"\n");
 
 	ret = clk_prepare_enable(i2c->clk);
-	if (ret)
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "enabling \"hsi2c\"\n");
 		goto err_pclk;
+	}
 
 	i2c->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(i2c->regs)) {
 		ret = PTR_ERR(i2c->regs);
+		dev_err_probe(&pdev->dev, ret, "mapping the registers\n");
 		goto err_clk;
 	}
 
@@ -1188,8 +1194,10 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 	init_completion(&i2c->msg_complete);
 
 	i2c->irq = ret = platform_get_irq(pdev, 0);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_err_probe(&pdev->dev, ret, "no interrupt\n");
 		goto err_clk;
+	}
 
 	ret = devm_request_irq(&pdev->dev, i2c->irq, exynos5_i2c_irq,
 			       IRQF_NO_SUSPEND, dev_name(&pdev->dev), i2c);
@@ -1201,14 +1209,18 @@ static int exynos5_i2c_probe(struct platform_device *pdev)
 	i2c->variant = of_device_get_match_data(&pdev->dev);
 
 	ret = exynos5_hsi2c_clock_setup(i2c);
-	if (ret)
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "bus clock setup\n");
 		goto err_clk;
+	}
 
 	exynos5_i2c_reset(i2c);
 
 	ret = i2c_add_adapter(&i2c->adap);
-	if (ret < 0)
+	if (ret < 0) {
+		dev_err_probe(&pdev->dev, ret, "adding the adapter\n");
 		goto err_clk;
+	}
 
 	platform_set_drvdata(pdev, i2c);
 	if (i2c->a1_mode)
@@ -1300,6 +1312,38 @@ static struct platform_driver exynos5_i2c_driver = {
 };
 
 module_platform_driver(exynos5_i2c_driver);
+
+#ifndef MODULE
+/*
+ * int13-fix B2: a controller can stay unbound without any line naming it:
+ * the driver core binds the device's pins before calling probe, and a
+ * pinctrl -EINVAL there (a pin group under the wrong controller) ends the
+ * attempt in really_probe()'s pinctrl_bind_failed path, which prints
+ * nothing for the device. After the initcalls (and the deferred-probe
+ * flush of late_initcall), report every available node still unbound.
+ */
+static int __init exynos5_i2c_unbound_check(void)
+{
+	struct platform_device *pdev;
+	struct device_node *np;
+
+	for_each_matching_node(np, exynos5_i2c_match) {
+		if (!of_device_is_available(np))
+			continue;
+		pdev = of_find_device_by_node(np);
+		if (!pdev) {
+			pr_err("exynos5-hsi2c: %pOF: no platform device (parent USI not populated?)\n",
+			       np);
+			continue;
+		}
+		if (!device_is_bound(&pdev->dev))
+			dev_err(&pdev->dev, "exynos5-hsi2c: not bound after the initcalls: probe failed or deferred (devices_deferred), or refused before probe (pinctrl/DMA setup, see the pinctrl lines above)\n");
+		put_device(&pdev->dev);
+	}
+	return 0;
+}
+late_initcall_sync(exynos5_i2c_unbound_check);
+#endif
 
 MODULE_DESCRIPTION("Exynos5 HS-I2C Bus driver");
 MODULE_AUTHOR("Naveen Krishna Chatradhi <ch.naveen@samsung.com>");
