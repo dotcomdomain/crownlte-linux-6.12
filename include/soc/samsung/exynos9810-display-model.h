@@ -194,4 +194,137 @@ static inline int e9810_ts_settled(const struct e9810_ts_state *s)
 	return !e9810_ts_plan(s);
 }
 
+/* ---- screen on/off steps and their prerequisites (sleep-3) -------------- */
+
+/*
+ * crownlte sleep-3 (Documentation/crownlte/sleep-3.md): every register step
+ * of the screen on/off, in 4.9's power-on order (pd on, CMU_DPU clocks,
+ * SysMMU, DPHY reset select + PHY isolation, DSIM link/DPHY/PLL, DECON, the
+ * panel). Each step is written as a breadcrumb before it runs and is only
+ * attempted when every block it touches is confirmed ready (readback), so
+ * no step can reach a block before its domain, clocks and resets.
+ */
+enum {
+	E9810_ST_NONE = 0,
+	E9810_ST_ON_START,	/* screen on begins */
+	E9810_ST_PD_ON,		/* cal_pd_control(on) + PMU DPU_STATUS */
+	E9810_ST_CLK,		/* aclk (GATE_DPU -> CMU_DPU user mux) on + readback */
+	E9810_ST_SYSMMU,	/* SysMMU restore (registers in BLK_DPU) */
+	E9810_ST_TE,		/* TE IRQ enabled (no register) */
+	E9810_ST_DPHY_RST,	/* SYSREG_DPU MIPI_PHY_CON: DPHY reset select */
+	E9810_ST_PHY_ISO,	/* PMU MIPI PHY isolation released */
+	E9810_ST_DSIM_RST,	/* DSIM link: OSC, DPHY reset, software reset */
+	E9810_ST_DPHY_CFG,	/* DPHY window: timing, analog, PLL PMS */
+	E9810_ST_PLL,		/* DPHY PLL enable + lock */
+	E9810_ST_DSIM_CFG,	/* lanes, clocks, configuration words */
+	E9810_ST_LP11,		/* lanes in LP-11 */
+	E9810_ST_DECON_INIT,	/* SYSREG TE_QACTIVE + DECON/DSC/DMA common */
+	E9810_ST_WINDOWS,	/* DPP/IDMA/windows (translated DMA) */
+	E9810_ST_PANEL_RESET,	/* panel reset pulse (GPIO, lanes in LP-11) */
+	E9810_ST_HS,		/* DSIM HS clock */
+	E9810_ST_PANEL_INIT,	/* panel init table (DSI commands) */
+	E9810_ST_DECON_START,	/* DECON enable + RUN_STATUS */
+	E9810_ST_FRAME,		/* first frame */
+	E9810_ST_DISPLAY_ON,	/* display on + RDDPM */
+	E9810_ST_ON_DONE,
+	E9810_ST_ON_FAIL,	/* arg: errno */
+	E9810_ST_UNWIND,	/* arg: undo mask */
+	E9810_ST_OFF_START,
+	E9810_ST_OFF_DECON,	/* DECON stop */
+	E9810_ST_OFF_PANEL,	/* display off + sleep in */
+	E9810_ST_OFF_DSIM,	/* dsim_reg_stop (link only) */
+	E9810_ST_OFF_ISO,	/* PMU MIPI PHY isolation set (no BLK_DPU register) */
+	E9810_ST_OFF_DMA,	/* DMA idle check (DPP/IDMA reads) */
+	E9810_ST_OFF_SYSMMU,	/* SysMMU disable */
+	E9810_ST_OFF_CLK,	/* aclk off (user mux -> OSC) */
+	E9810_ST_PD_OFF,	/* cal_pd_control(off) */
+	E9810_ST_OFF_DONE,
+	E9810_ST_OFF_FAIL,	/* arg: errno */
+	E9810_ST_MAX
+};
+
+/* readiness, each set only after a readback confirmed it */
+enum {
+	E9810_RDY_PD	= 1 << 0,	/* PMU DPU_STATUS 0xf */
+	E9810_RDY_CLK	= 1 << 1,	/* CMU_DPU user mux on (CAL readback) */
+	E9810_RDY_MMU	= 1 << 2,	/* SysMMUs translating (readback) */
+	E9810_RDY_DPHY	= 1 << 3,	/* SYSREG MIPI_PHY_CON reset select set */
+	E9810_RDY_ISO	= 1 << 4,	/* PMU MIPI PHY isolation released */
+	E9810_RDY_LINK	= 1 << 5,	/* DSIM lanes in LP-11 */
+	E9810_RDY_HS	= 1 << 6,	/* DSIM HS clock running */
+	E9810_RDY_ALL	= 0x7f,
+};
+
+#define E9810_RDY_BLK	(E9810_RDY_PD | E9810_RDY_CLK)
+#define E9810_RDY_PHY	(E9810_RDY_BLK | E9810_RDY_DPHY | E9810_RDY_ISO)
+
+/* what each step touches must be ready first */
+static inline unsigned int e9810_dp_step_needs(unsigned int st)
+{
+	switch (st) {
+	case E9810_ST_CLK:		/* CMU_DPU registers */
+	case E9810_ST_PD_OFF:
+	case E9810_ST_OFF_CLK:
+		return E9810_RDY_PD;
+	case E9810_ST_SYSMMU:
+	case E9810_ST_DPHY_RST:		/* SYSREG_DPU */
+	case E9810_ST_DECON_INIT:
+	case E9810_ST_OFF_DECON:
+	case E9810_ST_OFF_DSIM:		/* DSIM link registers only */
+	case E9810_ST_OFF_DMA:		/* DPP/IDMA status reads */
+	case E9810_ST_OFF_SYSMMU:
+		return E9810_RDY_BLK;
+	case E9810_ST_PHY_ISO:		/* 4.9: reset select before isolation */
+		return E9810_RDY_BLK | E9810_RDY_DPHY;
+	case E9810_ST_DSIM_RST:
+	case E9810_ST_DPHY_CFG:
+	case E9810_ST_PLL:
+	case E9810_ST_DSIM_CFG:
+	case E9810_ST_LP11:
+		return E9810_RDY_PHY;
+	case E9810_ST_WINDOWS:		/* translated DMA addresses */
+		return E9810_RDY_BLK | E9810_RDY_MMU;
+	case E9810_ST_PANEL_RESET:
+	case E9810_ST_HS:
+		return E9810_RDY_PHY | E9810_RDY_LINK;
+	case E9810_ST_PANEL_INIT:
+	case E9810_ST_OFF_PANEL:
+		return E9810_RDY_PHY | E9810_RDY_LINK | E9810_RDY_HS;
+	case E9810_ST_DECON_START:
+	case E9810_ST_FRAME:
+	case E9810_ST_DISPLAY_ON:
+		return E9810_RDY_ALL;
+	default:			/* markers, PD_ON, TE, OFF_ISO */
+		return 0;
+	}
+}
+
+static inline int e9810_dp_step_ok(unsigned int st, unsigned int ready)
+{
+	unsigned int n = e9810_dp_step_needs(st);
+
+	return (ready & n) == n;
+}
+
+static inline const char *e9810_dp_step_name(unsigned int st)
+{
+	static const char * const n[E9810_ST_MAX] = {
+		"none", "on-start", "pd-on", "clk", "sysmmu", "te", "dphy-reset-select",
+		"phy-isolation", "dsim-reset", "dphy-config", "dphy-pll", "dsim-config",
+		"lp11", "decon-init", "windows", "panel-reset", "hs-clock", "panel-init",
+		"decon-start", "first-frame", "display-on", "on-done", "on-FAIL", "unwind",
+		"off-start", "off-decon", "off-panel", "off-dsim", "off-isolation",
+		"off-dma-idle", "off-sysmmu", "off-clk", "pd-off", "off-done", "off-FAIL",
+	};
+
+	return st < E9810_ST_MAX && n[st] ? n[st] : "?";
+}
+
+/* a sequence ends cleanly at these markers; anything else is "inside" */
+static inline int e9810_dp_step_final(unsigned int st)
+{
+	return st == E9810_ST_ON_DONE || st == E9810_ST_OFF_DONE ||
+	       st == E9810_ST_ON_FAIL || st == E9810_ST_OFF_FAIL;
+}
+
 #endif /* __SOC_SAMSUNG_EXYNOS9810_DISPLAY_MODEL_H */

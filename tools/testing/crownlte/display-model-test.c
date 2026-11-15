@@ -552,6 +552,130 @@ static void run_touch(unsigned int seed)
 	      "touch not in the wanted state");
 }
 
+/* ---- sleep-3: the screen on/off step order against the prerequisites ---- */
+
+struct s3_step {
+	unsigned int st, gives;	/* readiness its readback confirms */
+};
+
+/* dpu_power.c dp_domain(on) + dp_dsim_init() + dp_on(), in that order */
+static const struct s3_step s3_on[] = {
+	{ E9810_ST_PD_ON, E9810_RDY_PD }, { E9810_ST_CLK, E9810_RDY_CLK },
+	{ E9810_ST_SYSMMU, E9810_RDY_MMU }, { E9810_ST_TE, 0 },
+	{ E9810_ST_DPHY_RST, E9810_RDY_DPHY }, { E9810_ST_PHY_ISO, E9810_RDY_ISO },
+	{ E9810_ST_DSIM_RST, 0 }, { E9810_ST_DPHY_CFG, 0 }, { E9810_ST_PLL, 0 },
+	{ E9810_ST_DSIM_CFG, 0 }, { E9810_ST_LP11, E9810_RDY_LINK },
+	{ E9810_ST_DECON_INIT, 0 }, { E9810_ST_WINDOWS, 0 }, { E9810_ST_PANEL_RESET, 0 },
+	{ E9810_ST_HS, E9810_RDY_HS }, { E9810_ST_PANEL_INIT, 0 },
+	{ E9810_ST_DECON_START, 0 }, { E9810_ST_FRAME, 0 }, { E9810_ST_DISPLAY_ON, 0 },
+};
+
+/* dp_off() + dp_domain(off) from a screen that is on */
+static const struct s3_step s3_off[] = {
+	{ E9810_ST_OFF_START, 0 }, { E9810_ST_OFF_DECON, 0 }, { E9810_ST_OFF_PANEL, 0 },
+	{ E9810_ST_OFF_DSIM, 0 }, { E9810_ST_OFF_ISO, 0 }, { E9810_ST_OFF_DMA, 0 },
+	{ E9810_ST_OFF_SYSMMU, 0 }, { E9810_ST_OFF_CLK, 0 }, { E9810_ST_PD_OFF, 0 },
+};
+
+/* returns the index of the first step whose needs are not met, or -1 */
+static int s3_walk(const struct s3_step *seq, int n, unsigned int ready, int drop_dphy)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		if (!e9810_dp_step_ok(seq[i].st, ready))
+			return i;
+		/* the sleep-2 replay wrote the reset select to the wrong page */
+		if (!(drop_dphy && seq[i].st == E9810_ST_DPHY_RST))
+			ready |= seq[i].gives;
+		if (seq[i].st == E9810_ST_OFF_ISO)
+			ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+		if (seq[i].st == E9810_ST_OFF_SYSMMU)
+			ready &= ~E9810_RDY_MMU;
+		if (seq[i].st == E9810_ST_OFF_CLK)
+			ready &= ~E9810_RDY_CLK;
+		if (seq[i].st == E9810_ST_PD_OFF)
+			ready = 0;
+	}
+	return -1;
+}
+
+/* the dp_unwind() filter: every undo it runs is allowed by what is ready */
+static void s3_unwind_check(unsigned int done, unsigned int ready, int domain_level)
+{
+	unsigned int u = e9810_dp_unwind(done, domain_level, !!(ready & E9810_RDY_PD));
+
+	if (!e9810_dp_step_ok(E9810_ST_OFF_DECON, ready))
+		u &= ~(E9810_UNDO_TRIG | E9810_UNDO_DECON | E9810_UNDO_DSIM);
+	if (!e9810_dp_step_ok(E9810_ST_OFF_PANEL, ready))
+		u &= ~E9810_UNDO_PANEL;
+	CHECK(!(u & (E9810_UNDO_DECON | E9810_UNDO_TRIG)) ||
+	      e9810_dp_step_ok(E9810_ST_OFF_DECON, ready), "unwind DECON without its block");
+	CHECK(!(u & E9810_UNDO_DSIM) || e9810_dp_step_ok(E9810_ST_OFF_DSIM, ready),
+	      "unwind DSIM without its block");
+	CHECK(!(u & E9810_UNDO_PANEL) || e9810_dp_step_ok(E9810_ST_OFF_PANEL, ready),
+	      "unwind panel off without a link");
+	if (u & E9810_UNDO_DOMAIN) {
+		if (ready & E9810_RDY_MMU)	/* full off: DMA idle, SysMMU, clock, pd */
+			CHECK(e9810_dp_step_ok(E9810_ST_OFF_DMA, ready) &&
+			      e9810_dp_step_ok(E9810_ST_OFF_SYSMMU, ready) &&
+			      e9810_dp_step_ok(E9810_ST_PD_OFF, ready), "full domain off not allowed");
+		else				/* raw off: pd only */
+			CHECK(e9810_dp_step_ok(E9810_ST_PD_OFF, ready), "raw domain off not allowed");
+	}
+}
+
+static void run_sleep3(void)
+{
+	int i, k, n_on = sizeof(s3_on) / sizeof(s3_on[0]);
+	unsigned int st;
+
+	/* the kernel order meets every prerequisite, on and off */
+	CHECK(s3_walk(s3_on, n_on, 0, 0) == -1, "sleep-3 screen-on order breaks a prerequisite at %d",
+	      s3_walk(s3_on, n_on, 0, 0));
+	CHECK(s3_walk(s3_off, sizeof(s3_off) / sizeof(s3_off[0]), E9810_RDY_ALL, 0) == -1,
+	      "sleep-3 screen-off order breaks a prerequisite");
+	/* the eff2-r2-hw1 hang: without the confirmed reset select, the DPHY step is refused */
+	i = s3_walk(s3_on, n_on, 0, 1);
+	CHECK(i >= 0, "sleep-2 order (no DPHY reset select) not caught");
+	CHECK(i >= 0 && (s3_on[i].st == E9810_ST_PHY_ISO || s3_on[i].st == E9810_ST_DSIM_RST ||
+			 s3_on[i].st == E9810_ST_DPHY_CFG),
+	      "sleep-2 order: refusal not at the first DPHY-dependent step");
+	/* a SysMMU or DECON step before the clock: refused */
+	CHECK(!e9810_dp_step_ok(E9810_ST_SYSMMU, E9810_RDY_PD) &&
+	      !e9810_dp_step_ok(E9810_ST_DECON_INIT, E9810_RDY_PD) &&
+	      !e9810_dp_step_ok(E9810_ST_DPHY_CFG, E9810_RDY_BLK | E9810_RDY_ISO) &&
+	      !e9810_dp_step_ok(E9810_ST_PANEL_INIT, E9810_RDY_PHY | E9810_RDY_LINK),
+	      "a step before its block");
+	for (st = 0; st < E9810_ST_MAX; st++)
+		CHECK(e9810_dp_step_name(st)[0] != '?', "step %u has no name", st);
+
+	/* random confirmation failures: the walk stops, the unwind stays inside */
+	for (k = 0; k < 20000; k++) {
+		unsigned int ready = 0, done = 0;
+
+		for (i = 0; i < n_on; i++) {
+			CHECK(e9810_dp_step_ok(s3_on[i].st, ready), "step %s run unready",
+			      e9810_dp_step_name(s3_on[i].st));
+			if (s3_on[i].st == E9810_ST_SYSMMU)
+				done |= E9810_DP_DOMAIN | E9810_DP_TE;
+			if (s3_on[i].st == E9810_ST_DPHY_RST)
+				done |= E9810_DP_DSIM;
+			if (s3_on[i].st == E9810_ST_PANEL_INIT)
+				done |= E9810_DP_PANEL;
+			if (s3_on[i].st == E9810_ST_DECON_START)
+				done |= E9810_DP_DECON;
+			if (s3_on[i].st == E9810_ST_DISPLAY_ON)
+				done |= E9810_DP_LIT;
+			if (rnd(100) < 8)
+				break;	/* this readback failed: fail + unwind */
+			ready |= s3_on[i].gives;
+		}
+		if (i < n_on)
+			s3_unwind_check(done, ready, 1);
+	}
+}
+
 int main(void)
 {
 	unsigned int seed, done;
@@ -583,6 +707,7 @@ int main(void)
 	CHECK(e9810_pb_wait(5, 0, 20) == 15 && e9810_pb_wait(25, 0, 20) == 0 &&
 	      e9810_pb_wait(3, (unsigned long)-10, 20) == 7, "rate wait (wrap)");
 
+	run_sleep3();	/* sleep-3: step order vs. prerequisites */
 	for (seed = 1; seed <= 40; seed++) {
 		run_display(1, seed);
 		run_display(0, seed);
