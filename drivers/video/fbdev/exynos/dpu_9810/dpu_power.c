@@ -221,6 +221,13 @@ struct dpu_pwr {
 	 * (E9810_RDY_*): no step runs before what it touches is ready.
 	 */
 	struct clk *aclk, *aclk_mux;
+	/*
+	 * sleep-3 R3: our aclk reference, apart from E9810_RDY_CLK (the
+	 * readback): a domain found off behind our back loses its readiness
+	 * but the reference cannot be dropped on an unpowered CMU_DPU; the
+	 * next dp_clk_on() reuses it instead of taking a second one.
+	 */
+	bool aclk_held;
 	unsigned int ready;
 	bool calib_ok;
 	struct pb_calib calib;
@@ -438,11 +445,30 @@ static void dp_record_frame(struct dpu_pwr *p)
 
 /* ---- DSIM: 4.9 dsim_reg_stop() / _dsim_enable() ----------------------- */
 
+/*
+ * Sol R3-S4: every readiness bit an action invalidates is cleared by that
+ * action. Stopping the link ends LP-11 and HS (also on a timeout below);
+ * isolating the PHY ends the isolation release and with it the link. The
+ * DPHY reset select (SYSREG) and the rest stay valid while the domain is on.
+ */
+static int dp_phy_isolate(struct dpu_pwr *p)
+{
+	struct dpu_dev *d = p->d;
+	int r;
+
+	dp_step(p, E9810_ST_OFF_ISO, p->phy_iso);
+	r = regmap_update_bits(d->pmu, p->phy_iso, BIT(0), 0);	/* phy_power_off(), PMU */
+	/* also when the write failed: the isolation state is then unknown */
+	p->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+	return r;
+}
+
 static int dp_dsim_stop(struct dpu_pwr *p)
 {
 	struct dpu_dev *d = p->d;
 	int err = 0;
 
+	p->ready &= ~(E9810_RDY_LINK | E9810_RDY_HS);	/* from the first write on */
 	ds_wr(d, DS_INTSRC, ~0U);
 	ds_wr(d, DS_INTMSK, ~0U);				/* dsim_reg_set_int(0) */
 	ds_wr_mask(d, DS_CLK_CTRL, 0, DS_TX_REQUEST_HSCLK);	/* HS clock off */
@@ -501,6 +527,13 @@ static int dp_dsim_init(struct dpu_pwr *p, unsigned int *done, const char **why)
 		*why = "DPHY reset select: SYSREG_DPU not ready";
 		return -EIO;
 	}
+	/*
+	 * Sol R3-S4: confirmations from an earlier attempt (a retried screen
+	 * on, domain kept on) are void once the sequence is redone: DPHY comes
+	 * back only with this readback, ISO, LINK and HS (which build on it)
+	 * only with theirs below.
+	 */
+	p->ready &= ~(E9810_RDY_DPHY | E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
 	writel(SEL_RESET_DPHY_MASK(0), p->sysreg + DISP_DPU_MIPI_PHY_CON);
 	v = readl(p->sysreg + DISP_DPU_MIPI_PHY_CON);
 	if (!(v & SEL_RESET_DPHY_MASK(0))) {
@@ -811,17 +844,39 @@ static void dp_set_dma_busy(struct dpu_pwr *p, bool busy)
  * failed before the clock and the SysMMUs were confirmed (SysMMUs still
  * mpd_off, aclk not taken).
  */
+/*
+ * sleep-3 R3: aclk released, only on a powered domain or under the clock
+ * fence (where the release is recorded, no CMU_DPU access)
+ */
+static void dp_clk_put(struct dpu_pwr *p)
+{
+	if (p->aclk_held) {
+		clk_disable_unprepare(p->aclk);
+		p->aclk_held = false;
+	}
+	p->ready &= ~E9810_RDY_CLK;
+}
+
+/*
+ * Sol R3-S4: after a domain power-off attempt, the readiness must not claim
+ * a domain that is gone: cal_pd_control() can fail and still leave the
+ * domain off (PMU DPU_STATUS not 0xf), and then nothing is ready any more.
+ */
+static void dp_pd_off_settle(struct dpu_pwr *p)
+{
+	if (!dpu_hw_powered(p->d))
+		p->ready = 0;
+}
+
 static int dp_domain_down_raw(struct dpu_pwr *p, const char **why)
 {
 	struct dpu_dev *d = p->d;
 	int ret;
 
-	/* a confirmed clock is released as on the full path (balanced aclk) */
-	if (p->ready & E9810_RDY_CLK) {
+	/* our clock reference is released as on the full path (balanced aclk) */
+	if (p->aclk_held)
 		dp_step(p, E9810_ST_OFF_CLK, 1);
-		clk_disable_unprepare(p->aclk);
-		p->ready &= ~E9810_RDY_CLK;
-	}
+	dp_clk_put(p);
 	dpu_regs_gate(d, true);
 	exynos9810_clk_pd_fence(EXYNOS9810_CLK_PD_DPU, true);
 	dp_step(p, E9810_ST_PD_OFF, 1);
@@ -832,19 +887,26 @@ static int dp_domain_down_raw(struct dpu_pwr *p, const char **why)
 		*why = "DPU domain off (cal_pd_control, raw)";
 	else
 		p->ready = 0;
+	dp_pd_off_settle(p);
 	return ret;
 }
 
-/* sleep-3: aclk on as 4.9 runtime resume; the CMU_DPU user mux read back */
+/*
+ * sleep-3: aclk on as 4.9 runtime resume; the CMU_DPU user mux read back.
+ * R3: a reference still held (domain found off behind our back) is reused.
+ */
 static int dp_clk_on(struct dpu_pwr *p)
 {
 	int ret;
 
-	ret = clk_prepare_enable(p->aclk);
-	if (ret)
-		return ret;
+	if (!p->aclk_held) {
+		ret = clk_prepare_enable(p->aclk);
+		if (ret)
+			return ret;
+		p->aclk_held = true;
+	}
 	if (!__clk_is_enabled(p->aclk_mux)) {
-		clk_disable_unprepare(p->aclk);
+		dp_clk_put(p);
 		return -EIO;
 	}
 	return 0;
@@ -913,8 +975,7 @@ static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 		}
 		/* 4.9 DECON/DSIM runtime suspend: aclk off (user mux -> OSC) */
 		dp_step(p, E9810_ST_OFF_CLK, 0);
-		clk_disable_unprepare(p->aclk);
-		p->ready &= ~E9810_RDY_CLK;
+		dp_clk_put(p);
 		dpu_regs_gate(d, true);
 		exynos9810_clk_pd_fence(EXYNOS9810_CLK_PD_DPU, true);
 		dp_step(p, E9810_ST_PD_OFF, 0);
@@ -939,6 +1000,7 @@ static int dp_domain(struct dpu_pwr *p, bool on, const char **why)
 				else
 					dev_err(d->dev, DP_PFX "SysMMU restore after the failed domain off failed too\n");
 			}
+			dp_pd_off_settle(p);	/* failed, yet off: nothing ready (Sol R3-S4) */
 			return ret;
 		}
 		p->ready = 0;
@@ -1026,6 +1088,17 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 			ret = -EIO;
 		}
 		dp_set_dma_busy(p, false);	/* no DMA without power */
+		/*
+		 * Sol R3-S4: off, nothing is ready; the lockless readers stay out.
+		 * Normally already so (our own domain off). Found off behind our
+		 * back with aclk held: the reference stays (no CMU_DPU access on an
+		 * unpowered domain) and the next screen on reuses it.
+		 */
+		dpu_regs_gate(d, true);
+		if (p->domain)	/* no CMU_DPU read: the domain is off */
+			exynos9810_clk_pd_fence_lost(EXYNOS9810_CLK_PD_DPU);
+		if (p->aclk_held && (p->ready & E9810_RDY_CLK))
+			dev_err(d->dev, DP_PFX "DPU domain found off with aclk held: reference kept for the next screen on\n");
 		p->ready = 0;
 		goto done;	/* domain level: already off */
 	}
@@ -1038,9 +1111,7 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 	 * DECON stop and the DMA idle check, or before any DECON start.
 	 */
 	if (!(p->ready & E9810_RDY_CLK) && dp_recover_clk(p)) {
-		dp_step(p, E9810_ST_OFF_ISO, p->phy_iso);
-		regmap_update_bits(d->pmu, p->phy_iso, BIT(0), 0);	/* PMU, not BLK_DPU */
-		p->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+		dp_phy_isolate(p);		/* PMU, not BLK_DPU */
 		if (d->te_irq > 0 && !p->te_off) {
 			disable_irq(d->te_irq);
 			p->te_off = true;
@@ -1139,9 +1210,7 @@ static int dp_off(struct dpu_pwr *p, const char *who)
 			ret = r;
 		}
 	}
-	dp_step(p, E9810_ST_OFF_ISO, p->phy_iso);
-	regmap_update_bits(d->pmu, p->phy_iso, BIT(0), 0);	/* phy_power_off() */
-	p->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+	dp_phy_isolate(p);
 	if (d->te_irq > 0 && !p->te_off) {
 		disable_irq(d->te_irq);
 		p->te_off = true;
@@ -1229,7 +1298,8 @@ static void dp_unwind(struct dpu_pwr *p, unsigned int done)
 		}
 	}
 	if (u & E9810_UNDO_PHY) {
-		r = regmap_update_bits(d->pmu, p->phy_iso, BIT(0), 0);
+		/* Sol R3-S4: ISO/LINK/HS cleared here too, as in dp_off() */
+		r = dp_phy_isolate(p);
 		if (r && !err) {
 			err = r;
 			fail = "MIPI PHY isolation";
@@ -1289,8 +1359,11 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	mutex_lock(&d->panel_lock);
 	mutex_lock(&d->hw_lock);
 	dp_step(p, E9810_ST_ON_START, p->state);
-	if (!p->domain)
+	if (!p->domain) {
 		p->ready = dpu_hw_powered(d) ? E9810_RDY_ALL : 0;	/* never cycled */
+		if (p->ready)
+			dpu_regs_gate(d, false);	/* R3: shut only if found off */
+	}
 	if (p->domain) {
 		if (!dpu_hw_powered(d)) {
 			ret = dp_domain(p, true, &why);
@@ -1513,7 +1586,8 @@ static void dp_schedule_retry(struct dpu_pwr *p)
 	}
 	delay = time_after(p->retry_at, now) ? p->retry_at - now : 0;
 	mod_delayed_work(system_wq, &p->retry_work, delay);
-	if (p->ws && (p->calib_pending || p->dma_busy))
+	if (p->ws && e9810_dp_hold_suspend(p->calib_pending, p->dma_busy,
+					   p->domain && p->state != DP_ON && dpu_hw_powered(p->d)))
 		pm_wakeup_ws_event(p->ws, jiffies_to_msecs(delay) + DP_WS_SLACK_MS, false);
 	else if (p->ws)
 		__pm_relax(p->ws);
@@ -1602,7 +1676,8 @@ static int dp_suspend(struct dpu_pwr *p)
 		p->suspended_on = p->want_on;
 		if (p->state != DP_OFF)
 			r = dp_off(p, "system suspend");
-		if (e9810_dp_suspend_abort(r == -EAGAIN, p->dma_busy && dpu_hw_powered(p->d))) {
+		/* sleep-3 R3: any screen off that left the domain on (not only DMA busy) */
+		if (e9810_dp_suspend_abort(r == -EAGAIN, p->domain && dpu_hw_powered(p->d))) {
 			p->suspended_on = false;	/* no resume callback follows */
 			ret = r == -EAGAIN ? -EAGAIN : -EBUSY;
 		}
@@ -1630,9 +1705,10 @@ int dpu_power_suspend(struct dpu_dev *d)
 	 */
 	ret = dp_suspend(p);
 	if (ret) {
-		dev_err(d->dev, DP_PFX "system suspend ABORTED: %s; retried while awake, suspend held off until then\n",
+		dev_err(d->dev, DP_PFX "system suspend ABORTED: %s (%s); retried while awake, suspend held off until then\n",
 			ret == -EAGAIN ? "the screen cannot go off yet (no panel calibration)" :
-			"DMA not idle at the screen off (translation kept, domain on)");
+			"the screen off left the DPU domain on",
+			READ_ONCE(p->last_err) ? READ_ONCE(p->last_err) : "-");
 		return -EBUSY;
 	}
 	return 0;
@@ -1817,6 +1893,7 @@ int dpu_power_init(struct dpu_dev *d)
 		 * read 0 for every mux: R1-S1).
 		 */
 		ret = clk_prepare_enable(p->aclk);
+		p->aclk_held = !ret;
 		if (!ret && !__clk_is_enabled(p->aclk_mux))
 			ret = -EIO;
 		if (ret)
