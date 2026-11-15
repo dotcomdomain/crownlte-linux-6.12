@@ -237,13 +237,18 @@ static struct crownlte_loglimit tc_ll =
 #define MUIC_SET_TRIES		5
 #define MUIC_SET_BACKOFF_MAX_MS	60000
 
-/* poll_lock held: the delay to the next poll while an apply is owed */
+/*
+ * poll_lock held: the delay to the next poll while an apply is owed. r2 (Sol
+ * R2-S1): a pending resume check (its BC_STATUS read failed) polls at
+ * poll_ms, not at a backoff left over from before the sleep; once resolved
+ * with VBUS present it restarts the fast retries anyway.
+ */
 static int muic_owed_ms(struct s9p_muic *m, int ms)
 {
 	unsigned int shift;
 	u64 d, cap = max(ms, MUIC_SET_BACKOFF_MAX_MS);
 
-	if (!m->set_owed || m->set_tries < MUIC_SET_TRIES)
+	if (!m->set_owed || m->set_tries < MUIC_SET_TRIES || m->resume_check)
 		return ms;
 	shift = min_t(unsigned int, m->set_tries - MUIC_SET_TRIES + 1, 16);
 	d = min_t(u64, (u64)ms << shift, cap);

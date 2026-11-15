@@ -732,7 +732,7 @@ static void path_inv(void)
 		/* a VBUS change being settled / an owed apply: no deferral */
 		long want = s9p_muic_poll_ms;
 
-		if (M->set_owed && M->set_tries >= MUIC_SET_TRIES) {
+		if (M->set_owed && M->set_tries >= MUIC_SET_TRIES && !M->resume_check) {
 			int sh = M->set_tries - MUIC_SET_TRIES + 1;
 
 			want = (long)s9p_muic_poll_ms << (sh > 16 ? 16 : sh);
@@ -919,7 +919,9 @@ static void s_path_poll(void)
  */
 static void s_path_sleep(void)
 {
+	unsigned long t;
 	long w0;
+	int i;
 
 	ctrl1_fail = 0;
 	start("eff-2 r1: path poll: unplug+replug during a sleep", 0, 0, 1690000);
@@ -966,6 +968,40 @@ static void s_path_sleep(void)
 	path_step();
 	CHECK(M->set_owed && !mcu_ctrl1);
 	path_step();
+	CHECK(!M->set_owed && mcu_ctrl1 && ctrl1_writes == w0 + 1);
+	while (M->edge_polls)
+		path_step();
+
+	/*
+	 * r2 (Sol R2-S1): the apply was in backoff before the sleep; at the
+	 * resume poll both the BC_STATUS read and the CONTROL1 write fail. The
+	 * pending check polls at poll_ms (not the 16-60 s backoff), resolves
+	 * with VBUS present, restarts the fast retries and applies.
+	 */
+	jiffies += 600000;
+	mcu_ctrl1 = 0;
+	w0 = ctrl1_writes;
+	ctrl1_fail = 1000;
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	for (i = 0; i < MUIC_SET_TRIES + 2; i++)
+		path_step();
+	CHECK(M->set_owed && M->set_tries == MUIC_SET_TRIES + 2 && !M->resume_check);
+	CHECK(M->backstop.due == (long)jiffies + 16000);	/* in backoff */
+	jiffies += 600000;				/* the sleep: no poll */
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	fail_rd[A_USBC] = 1;
+	path_step();					/* read fails, write fails */
+	CHECK(M->resume_check && M->set_owed && M->set_tries == MUIC_SET_TRIES + 3);
+	CHECK(M->backstop.due == (long)jiffies + s9p_muic_poll_ms);
+	t = jiffies;
+	path_step();					/* read ok: resolved, fast again */
+	CHECK(jiffies - t == (unsigned long)s9p_muic_poll_ms);
+	CHECK(!M->resume_check && M->set_owed && M->set_tries == 1 && !mcu_ctrl1);
+	CHECK(M->backstop.due == (long)jiffies + s9p_muic_poll_ms);
+	ctrl1_fail = 0;
+	t = jiffies;
+	path_step();
+	CHECK(jiffies - t == (unsigned long)s9p_muic_poll_ms + 20);	/* + the apply */
 	CHECK(!M->set_owed && mcu_ctrl1 && ctrl1_writes == w0 + 1);
 	while (M->edge_polls)
 		path_step();
