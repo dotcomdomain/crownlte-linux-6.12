@@ -662,3 +662,61 @@ dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r5.sh`; this was the first pack
 shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
 `C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r5\`. It contains device data, so do not
 publish it.
+
+## 14. R6 (Sol R6 = CHANGES on `f8a5b5300`): no screen on resets the bound
+
+**Sol R6-S6 [blocker].** The R5 "fresh" request (`dpu_power_set(on)` with the screen not on) also
+matched every duplicate unblank:
+1. A suspend is refused (state FAILED, `want_on` still true, count 1).
+2. After the thaw, another unblank cancels the pending retry.
+3. The screen is not on, so the request counts as fresh. Its screen on succeeds on the retained
+   domain and clears the count.
+4. Every suspend is refusal #1 again, and the fallback never comes.
+
+`fb_blank()` and `dpu_fb_blank()` forward duplicate unblanks unfiltered. The R5 model ran due
+retries before requests and accepted a request from FAILED as a reset.
+
+### 14.1 Fix: the simplest rule to prove
+
+The refusal count and the fallback end **only** when a screen off leaves the domain off
+(`dpu_power.c:1259`), which is the proof that the stuck condition is over. Nothing else clears them:
+no screen on of any kind (`:1517`), no unblank request, duplicate or not (`:1716`), no resume
+(`:1827`), and no blank.
+
+Under a persistent fault the count therefore only grows: at most `E9810_DP_STUCK_REFUSALS` (2)
+refusals, then every suspend goes ahead as s2idle. That holds whatever the requests, their
+duplicates or their order relative to the retries.
+
+Staying in the fallback while the domain stays stuck costs nothing: deep is impossible with the
+domain on anyway. The first screen off that leaves the domain off ends it, and deep is allowed again
+from the next request.
+
+### 14.2 Model
+
+`stuck_scenario()` (`display-model-test.c:463`), for both persistent faults:
+- **Patterns:**
+  - 0: screen wanted off;
+  - 1: wanted on throughout;
+  - 2: random unblanks (duplicates included) and blanks, each placed before or after a due retry
+    at random;
+  - 3: a duplicate unblank after every refused suspend, before its retry (Sol's case).
+- **Required for every pattern:** the first sleep within 3 attempts, never more than 2 refusals in
+  a row, four sleeps, and the fallback ended by the next good screen off.
+
+The random scheduler of `run_display()` also runs each due retry before or after the step's event
+(`:602`). That exposed two timing gaps in the model itself, now fixed to match the kernel:
+- the hold is relative to now (`pm_wakeup_ws_event()`), so an overdue retry still gets the slack
+  (`:303`);
+- an attempt that beats an overdue retry is the kernel's cancel-and-do-it-in-`dp_suspend()` case
+  (`:393`), one bounded extra refusal.
+
+**Mutants caught:** the R5 rule (fresh request and resume clear) under duplicate unblanks (`:575`),
+the R4 reset, no bound, and the R3 hold. Result: `display-model-test: 8375575 checks, 0 failures`.
+
+### 14.3 Ledger
+
+| Item | Fix | Verified by |
+|---|---|---|
+| **S6** [blocker] duplicate unblanks restarted the refusal count | the count and the fallback end only when a screen off leaves the domain off; no screen on, request or resume clears them | model pattern 3 (duplicate unblank after each refusal, before the retry) for both faults; R5-rule mutant caught |
+| S6: requests before / after due retries | random order in the scenario and in `run_display()` | model, all patterns |
+| Model fidelity: hold timing, overdue retry | relative hold, overdue-retry allowance as in the kernel | model |
