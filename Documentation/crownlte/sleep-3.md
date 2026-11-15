@@ -261,15 +261,14 @@ last step reached.
 | **S2** retries entered `dp_off()` and wrote DECON first | `dpu_power.c:1026`; `exynos9810-display-model.h:341` `e9810_dp_off_ready()`, `:249` `E9810_ST_RECOVER_CLK` | `dp_off()` takes as ready only what readbacks confirmed (all at screen on or panel level, else plus PD). Without CLK it runs `recover-clk` before the trigger mask (the first DECON write). If that fails: PHY isolation (PMU only), TE IRQ off, then the raw domain off (pd only, no BLK_DPU access). DECON is not running there, because the clock is only lost after the DECON stop and DMA idle check, or before any DECON start. | `display-model-test.c:947` `run_sleep3_r1()`: a mirror of `dp_off/dp_on/dp_domain/dp_domain_down_raw/dp_recover_clk` with persistent faults (pd off, pd on, clock readback, SysMMU restore). Hardware is tracked apart from `ready`. Checked at every access and after every call: no BLK_DPU access without power and clock; gate open only then; fence lifted only on a powered domain and never across a readback; CLK only with one aclk reference; SysMMU confirmed only when programmed. Directed cases A-D, 3000 random runs, recovery to a working screen once the faults stop. Mutants **caught**: 1 = the sleep-3 failed-domain-off path, 2 = the sleep-3 `dp_off()` entry. |
 | **S3** [nit] `dphy_resetn` | `dpu_power.c:474`, `:521`, `:555` | `dp_dphy_resetn()` is 4.9 `dsim_reg_dphy_resetn()` literally (`dpu_9810/dsim_reg.c:350`): `val = en ? 1 : 0` under mask BIT(16), unshifted. So bit 16 is written **0** at both 4.9 `_dsim_enable()` calls (`dsim_drv.c:800` before the software reset, `:810` "Release DPHY reset"). `dsim_reg_dphy_reset()`, the only writer of a 1, has no caller. sleep-3 set bit 16 until after the PLL lock and the lanes. | 4.9 source read; W=1 |
 
-### 9.2 Open hardware checks
+### 9.2 Open hardware checks (answered by the sleep3-r1 trial, section 10.1)
 
 - **SBoot use of 0xff606000.** The page sits in the 4.9 exynos-snapshot carve-out. Sol confirmed it
-  does not overlap any 4.9 snapshot item (log_kevents ends at 0xff518000). Whether SBoot or the
-  bootloader writes it before 6.12 starts is not known. A trial that hangs, followed by a
-  breadcrumb report at the next 6.12 boot, answers it. "No record of a previous boot" after a known
-  hang would mean the page was overwritten.
-- **Survival through a 4.9 boot** (shim bounce to Lineage, then back to 6.12): not proven. Section
-  4's caveat stands; the pstore console line is the channel proven to survive that path.
+  does not overlap any 4.9 snapshot item (log_kevents ends at 0xff518000). The sleep3 boot's header
+  (boot id 1) was still valid at the r1 boot, after the 4.9 boots and an i13fix boot in between.
+  So neither SBoot nor those boots overwrote the page on the paths seen.
+- **Survival through a 4.9 boot:** observed (same evidence). Section 4's caveat is answered for
+  these paths; the pstore console line stays the second channel.
 
 ### 9.3 What the r1 trial should show
 
@@ -322,3 +321,33 @@ source, purpose and build dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r1.sh
 first pack of r1, its shim worktree is live, and the prune dry-run is empty. Copy with `SHA256SUMS`
 (verified) and `PROVENANCE.txt`: `C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r1\`. It
 contains device data, so do not publish it.
+
+## 10. R2 (sleep3-r1 hardware PASS; Sol R2 = CHANGES on `c2426e0ef`)
+
+### 10.1 Hardware: sleep3-r1 passes
+
+- **Probe:** no `aclk ... not confirmed` line; display power control is enabled at the domain level
+  (R1-S1 works on hardware).
+- **Trial** (start 250.85 s):
+  - `trial 1 screen off/on: PASS (... off 156303 us, on 63739 us ...)` at 256.29 s;
+  - `trial 2 suspend/resume with the screen off: PASS (... on 63342 us ...)` at 266.78 s;
+  - `trial done: 2 PASS 0 FAIL`.
+- **After the trial:** RDDPM 0x9c, touch SENSE_ON. The boot ran clean to the 600 s PID1 deadline,
+  with no lockup and no WARN.
+- **D-PHY reset select: confirmed in practice.** The same screen on, the first after a domain-level
+  screen off, hung twice with the sleep-2 order (eff2-r2-hw1, i13fix-hw1, right after the SysMMU
+  restore). It now passes with the reset select written to 0x16011008 and read back before any
+  D-PHY access.
+- **Breadcrumbs:** `previous boot (id 1) wrote no step`, then the ring at 0xff606000 with boot id 2.
+  Id 1 was the sleep3 boot, where display power control was disabled (R1-S1), so it wrote no step.
+  Its header survived the 4.9 boots and an i13fix boot in between, which answers section 9.2.
+
+### 10.2 Ledger
+
+| Item | Where (R2 tree) | Fix | Verified by |
+|---|---|---|---|
+| **S4** [should] early screen-on failure touched DSIM | `dpu_power.c:525` (`dp_dsim_init()`), `:1314` (`dp_on()`) | Before R2, `done \|= E9810_DP_DSIM` came before `dp_dsim_init()`. If the reset select or isolation readback then failed, the unwind (gated on PD+CLK only) ran `dp_dsim_stop()`: DSIM writes and DPHY_STATUS polls with the D-PHY possibly in reset. R2 sets the DSIM bit inside `dp_dsim_init()`, at the DSIM reset step: the first DSIM access, after both readbacks. | model (below) |
+| S4: DSIM cleanup needs a confirmed PHY | `exynos9810-display-model.h:309` (`off-dsim` needs `E9810_RDY_PHY`); `dpu_power.c:1204` (unwind filter), `:1133` (`dp_off()`, also the retry teardown) | Every DSIM stop needs the reset select and the isolation release confirmed. Without them the DSIM has not been touched since the domain came on: `dp_off()` skips the stop (not an error) and the unwind drops it. | model; W=1 |
+| S4: isolate via the PMU, domain off with no DSIM access | `exynos9810-display-model.h:70` | At the domain level, the unwind always isolates the PHY through the always-on PMU (0x70c), not only when the DSIM bit is set. This covers an isolation release that was attempted but not read back. The domain then goes off (full or raw, by SysMMU readiness), with no DSIM access. | model |
+| S4 model | `display-model-test.c:608` (`s3_unwind_bad()`), `:649` (`s3_fail_at()`), `:717` | For each screen-on failure point, and specifically reset-select and isolation readback failures, the unwind is checked: no DSIM stop without `E9810_RDY_PHY`, PHY isolated, domain off allowed. 20000 random failure runs. **The old order is caught** (DSIM bit at the reset select, DSIM stop on PD+CLK): at the reset-select failure, at the isolation failure, and over the failure points. `off-dsim` refuses BLK+MMU(+DPHY) and accepts PHY. | `display-model-test: 3295438 checks, 0 failures` (fewer checks than R1 only because the unwind check is now one CHECK per call) |
+| DECON/windows order (Sol note) | `dpu_power.c:1320` (comment) | **Not changed.** R2 sets up DECON (`decon-init`: TE_QACTIVE, DECON/DSC/DMA common) and the windows after LP-11, before the panel reset and sleep out. 4.9 runs `decon_reg_init()` after the panel `sleepout` (`_decon_enable()`: `decon_set_out_sd_state()` first) and programs the windows at the first update. In both, DECON is enabled only at `decon-start`, after the panel init, so no frame is fetched or sent earlier. This order passed on hardware (10.1). Per the owner, it changes only for a concrete bug. | 4.9 source read; sleep3-r1 hardware |
