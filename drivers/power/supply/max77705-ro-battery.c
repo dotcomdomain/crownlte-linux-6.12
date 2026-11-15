@@ -104,6 +104,28 @@ static int mx_chg_wdt_kick_write(struct i2c_adapter *adap, u8 cnfg06)
 			      MX_KICK_REG, I2C_SMBUS_BYTE_DATA, &d);
 }
 
+/*
+ * int13-fix r2, owner gate G-CHG-RESTART (DT samsung,charger-wdt-restart,
+ * absent = closed): the 4.9 recovery of an expired charger watchdog or
+ * fast-charge timer, max77705_get_charging_health() (charger.c:343-349:
+ * CHG_DTLS 0x08 or 0x0B while charging -> max77705_set_charger_state()
+ * DISABLE then ENABLE, i.e. CNFG_00 0xb7 bit 0 CHG cleared, then set). Only
+ * that bit: @cnfg00 is the value just read, the result is @cnfg00 with CHG
+ * cleared (@on false) or set (@on true).
+ */
+#define MX_RESTART_REG		0xb7
+#define MX_RESTART_CHG		0x01
+
+static int mx_chg_restart_write(struct i2c_adapter *adap, u8 cnfg00, bool on)
+{
+	union i2c_smbus_data d = {
+		.byte = on ? cnfg00 | MX_RESTART_CHG : cnfg00 & ~MX_RESTART_CHG,
+	};
+
+	return i2c_smbus_xfer(adap, MX_KICK_ADDR, 0, I2C_SMBUS_WRITE,
+			      MX_RESTART_REG, I2C_SMBUS_BYTE_DATA, &d);
+}
+
 #pragma GCC poison i2c_smbus_write_byte i2c_smbus_write_byte_data
 #pragma GCC poison i2c_smbus_write_word_data i2c_smbus_write_block_data
 #pragma GCC poison i2c_smbus_write_i2c_block_data i2c_master_send
@@ -261,12 +283,15 @@ static const struct {
  *    01 (undervoltage) or 10 (overvoltage), and CHGIN_OK with CHGIN_DTLS
  *    11 or WCIN_OK with WCIN_DTLS 11. 4.9 sec_bat_ovp_uvlo_result() stops
  *    charging on input UV/OV;
- *  - battery NTC (ch4) in its table range and 10.0 <= T < 41.0 C (resume
- *    below 39.0 C; cold side: stop below 10.0 C, resume at 10.0 C). 4.9
- *    swelling drops CV to 4.15 V above 41 C and, below 10 C after its
- *    5 C block, only allows a restricted 4.15 V recharge; a kick cannot
- *    lower CV, so it stops instead;
- *  - charger NTC (ch3) in its table range and T < 44.0 C (resume < 42.0 C);
+ *  - battery NTC (ch4) and charger NTC (ch3) in their table ranges;
+ *  - temperatures: exactly 4.9's (int13-fix r2, mx_kick_t49() below). 4.9
+ *    kicks the watchdog on every health poll whatever the temperature and
+ *    controls temperature with charger writes; this driver writes only the
+ *    kick, so it stops kicking exactly where 4.9 turns charging off, and
+ *    where 4.9 only limits current it requires the charger's setting to be
+ *    within that limit already. The charger NTC alone never stops charging
+ *    in 4.9 on a 5 V input (its 46.0 C limit is for HV/high-power PD
+ *    inputs, which 6.12 never negotiates);
  *  - 3000 mV <= VCELL, AvgVCELL <= 4400 mV (CV 4350 mV + 50 mV);
  *  - CNFG_00 has WDTEN and CNFG_00/02/04 equal their probe values, with
  *    CV <= 4350 mV and CC <= 1500 mA (<= 950 mA below 20.0 C, 4.9's 1st
@@ -279,18 +304,58 @@ static const struct {
  */
 #define KICK_PERIOD_MS		10000	/* 4.9 battery,polling_time while charging */
 #define KICK_MAX_AGE_MS		20000
-#define KICK_BATT_MIN_DC	100	/* 4.9 swelling_low_temp_recov_2nd */
-#define KICK_BATT_COLD_RESUME_DC 100	/* no restricted-recharge band */
-#define KICK_BATT_MAX_DC	410	/* 4.9 swelling_high_temp_block */
-#define KICK_BATT_HOT_RESUME_DC	390	/* 4.9 swelling_high_temp_recov */
-#define KICK_CHG_MAX_DC		440
-#define KICK_CHG_HOT_RESUME_DC	420
+/*
+ * int13-fix r2: the 4.9 temperature rules (crownlte 4.9 DT battery node,
+ * sec_battery.c sec_bat_temperature_check(), sec_bat_swelling_check(),
+ * sec_bat_check_mix_temp(), sec_bat_check_afc_temp()), 0.1 C units.
+ */
+#define T49_HIGH_BLOCK		500	/* temp_high_threshold_normal (>=): OVERHEAT */
+#define T49_HIGH_RECOV		450	/* temp_high_recovery_normal (<=, and >= low recov) */
+#define T49_LOW_BLOCK		0	/* temp_low_threshold_normal (<=): COLD */
+#define T49_LOW_RECOV		50	/* temp_low_recovery_normal (>=, and <= high recov) */
+#define T49_SWELL_HIGH_BLOCK	410	/* swelling_high_temp_block (>=): charging off */
+#define T49_SWELL_HIGH_RECOV	390	/* swelling_high_temp_recov (<=) */
+#define T49_SWELL_LOW_BLOCK_2ND	50	/* swelling_low_temp_block_2nd (<=): charging off */
+#define T49_SWELL_LOW_RECOV_2ND	100	/* swelling_low_temp_recov_2nd (>=) */
+#define T49_SWELL_RECHG_MV	4000	/* swelling_high/low_rechg_voltage (<): recharge */
+#define T49_SWELL_CV_MV		4150	/* swelling_drop_float_voltage: full at this CV */
+#define T49_SWELL_HIGH_CC_MA	1400	/* swelling_high_temp_current */
+#define T49_SWELL_LOW_CC_MA	950	/* swelling_low_temp_current */
+#define T49_COOL_BLOCK		150	/* swelling_low_temp_block_1st (<=): CC 950 */
+#define T49_COOL_RECOV		200	/* swelling_low_temp_recov_1st (>=) */
+#define T49_MIX_BATT		420	/* mix_high_temp (>=, with the charger NTC) */
+#define T49_MIX_CHG		500	/* mix_high_chg_temp (>=) */
+#define T49_MIX_RECOV		390	/* mix_high_temp_recovery: kept while batt > it */
+/*
+ * 4.9 mix input: 435 mA (chg_float_voltage 4350 * (full_check_current_1st
+ * 400 + 50) / (5 V * 90%) / 10), written by max77705_set_input_current() as
+ * CNFG_09 435 / 25 - 1 = 0x10, i.e. 425 mA in the charger.
+ */
+#define T49_MIX_INPUT_MA	425
+/* wireless inputs (4.9 sec_bat_temperature(), sec_bat_check_wpc_temp()) */
+#define T49_WPC_HIGH_BLOCK	450	/* wpc_high_threshold_normal */
+#define T49_WPC_HIGH_RECOV	400	/* wpc_high_recovery_normal */
+#define T49_WPC_LOW_BLOCK	0	/* wpc_low_threshold_normal */
+#define T49_WPC_LOW_RECOV	50	/* wpc_low_recovery_normal */
+#define T49_SWELL_WC_CC_MA	950	/* swelling_wc_high/low_temp_current */
+#define T49_WPC_LIMIT_TEMP	380	/* wpc_high_temp (source 1: battery NTC) */
+#define T49_WPC_LIMIT_RECOV	360	/* wpc_high_temp_recovery: kept while > it */
+#define T49_WPC_INPUT_MA	600	/* wpc_charging_limit_current: CNFG_10 0x17 = 600 mA */
+/* 4.9 health and current_event bits */
+#define T49_GOOD		0
+#define T49_OVERHEAT		1
+#define T49_COLD		2
+#define T49_OVERHEATLIMIT	3
+#define T49_HIGHLIMIT_BLOCK	800	/* temp_highlimit_threshold_normal (wired and wireless) */
+#define T49_HIGHLIMIT_RECOV	750	/* temp_highlimit_recovery_normal: back to OVERHEAT */
+#define T49_EV_LOW_SW		0x10	/* SEC_BAT_CURRENT_EVENT_LOW_TEMP_SWELLING */
+#define T49_EV_HIGH_SW		0x20	/* SEC_BAT_CURRENT_EVENT_HIGH_TEMP_SWELLING */
+#define T49_EV_LOW_TEMP		0x80	/* SEC_BAT_CURRENT_EVENT_LOW_TEMP */
+#define T49_EV_SW_MODE		(T49_EV_LOW_SW | T49_EV_HIGH_SW | T49_EV_LOW_TEMP)
 #define KICK_VCELL_MIN_MV	3000
 #define KICK_VCELL_MAX_MV	4400
 #define KICK_CV_MAX_MV		4350
 #define KICK_CC_MAX_MA		1500
-#define KICK_COOL_DC		200	/* 4.9 swelling_low_temp_recov_1st */
-#define KICK_COOL_CC_MAX_MA	950	/* 4.9 swelling_low_temp_current */
 #define KICK_LOG_MAX		16	/* stop/start messages per boot */
 #define KICK_CHGPROT_MASK	0x0c	/* CNFG_06 bits 3:2, 11 = unlocked */
 
@@ -400,7 +465,7 @@ struct mx_ro {
 	u16 temp_first;
 	bool temp_changed;
 	unsigned long reads, read_errors;
-	unsigned long writes;		/* no write path exists; stays 0 */
+	unsigned long writes;		/* only the kick and G-CHG-RESTART (both opt-in) */
 	int muic_writes_at_probe;
 	u8 pmic_id, pmic_rev;
 	const char *pmic_src;		/* int13-fix B1: where the ID came from */
@@ -409,7 +474,18 @@ struct mx_ro {
 	bool kick_en;
 	bool kicking;			/* last decision was "kick" */
 	bool kick_dead;			/* CNFG_06 changed: never again */
-	bool kick_batt_hot, kick_batt_cold, kick_chg_hot;	/* hysteresis */
+	/*
+	 * int13-fix r2: 4.9's temperature state, as sec_battery.c keeps it
+	 * (see mx_kick_t49()): health, status NOT_CHARGING, swelling_mode,
+	 * charging_block, the swelling current events, mix_limit, chg_limit
+	 */
+	u8 t49_health;			/* T49_GOOD, T49_OVERHEAT, T49_COLD, T49_OVERHEATLIMIT */
+	u8 t49_ev;			/* T49_EV_* (4.9 current_event bits) */
+	bool t49_online, t49_notchg, t49_swell, t49_block, t49_mix, t49_wpc_limit;
+	/* owner gate G-CHG-RESTART (samsung,charger-wdt-restart) */
+	bool restart_en;
+	bool restart_off;		/* CHG cleared by a restart, not yet set again */
+	unsigned long restarts, restart_fails;
 	bool kick_expired_logged;
 	const char *kick_why;		/* last stop reason */
 	unsigned int kick_logs;
@@ -1052,10 +1128,215 @@ static const char *mx_kick_therm_bad(const struct mx_snap *s, int id)
 	return NULL;
 }
 
+/* 4.9 sec_bat_set_current_event() */
+static void t49_event(struct mx_ro *m, u8 ev, u8 mask)
+{
+	m->t49_ev = (m->t49_ev & ~mask) | ev;
+}
+
+/* 4.9 has charging off: the reason, else NULL */
+static const char *t49_off(const struct mx_ro *m)
+{
+	if (m->t49_health == T49_OVERHEATLIMIT)
+		return "battery overheat limit (4.9: >= 80.0 C; charging off until <= 45.0 C)";
+	if (m->t49_health == T49_OVERHEAT)
+		return "battery overheat (4.9: >= 50.0 C, wireless 45.0 C; charging off until <= 45.0 C, wireless 40.0 C)";
+	if (m->t49_health == T49_COLD)
+		return "battery cold (4.9: <= 0.0 C; charging off until >= 5.0 C)";
+	if (m->t49_swell && m->t49_block)
+		return (m->t49_ev & T49_EV_LOW_SW) ?
+		       "swelling (low, 4.9: charging off; recharge below 4000 mV to 4150 mV; ends at >= 10.0 C)" :
+		       "swelling (high, 4.9: charging off; recharge below 4000 mV to 4150 mV; ends at <= 39.0 C)";
+	return NULL;
+}
+
+/*
+ * int13-fix r2 (owner: match 4.9 exactly). One poll of 4.9's temperature
+ * handling (sec_bat_monitor_work(): temperature check, then swelling check
+ * and swelling full check; the input limits of sec_bat_check_mix_temp() and
+ * sec_bat_check_wpc_temp()), on 4.9's own state variables, with the
+ * crownlte 4.9 DT values (temp_check_count 1: every change at the first
+ * sample). @tb battery NTC, @tc charger NTC, 0.1 C. Returns the reason when
+ * 4.9 has charging off, else NULL; mx_kick_t49_limit() checks the current
+ * limits. 4.9:
+ *  - no input (DISCHARGING): the detach sets health GOOD and resets
+ *    swelling, mix and chg_limit; every discharging poll's swelling check
+ *    clears the swelling events and the 1st cold tier;
+ *  - health: OVERHEAT at >= 50.0 C (wireless 45.0 C; OVERHEATLIMIT at
+ *    >= 80.0 C, OVERHEAT again at <= 75.0 C), COLD at <= 0.0 C:
+ *    charging off (NOT_CHARGING); GOOD again only at <= 45.0 C (wireless
+ *    40.0 C) and >= 5.0 C. The poll that enters it skips the swelling
+ *    check; later ones run it with NOT_CHARGING, which resets swelling and
+ *    clears the swelling events. At the recovery poll 4.9 enters swelling
+ *    (charging off) when > 39.0 C or < 10.0 C, else turns charging on (the
+ *    1st cold tier set when <= 15.0 C, or < 20.0 C after COLD), and skips
+ *    the swelling check;
+ *  - swelling: enters at >= 41.0 C or <= 5.0 C (charging off, BUCK_OFF),
+ *    ends at <= 39.0 C and >= 10.0 C (charging on; 1st cold tier when
+ *    <= 15.0 C, or < 20.0 C after a low swelling); inside, a recharge starts
+ *    when VCELL < 4000 mV and runs at CV 4150 mV until the charger reports
+ *    full there, at 1400 mA (high) or 950 mA (low; wireless 950 mA both).
+ *    This driver cannot lower CV (4350 mV at probe): a recharge ends at
+ *    VCELL or average VCELL >= 4150 mV, where 4.9's charger is at CV and
+ *    tapering to full;
+ *  - 1st cold tier (outside swelling): <= 15.0 C CC 950 mA until >= 20.0 C;
+ *  - mix (wired): batt >= 42.0 C with charger >= 50.0 C limits the input
+ *    to 435 mA (425 mA in CNFG_09) until batt <= 39.0 C;
+ *  - wireless chg_limit (wpc_temp_control_source 1, the battery NTC):
+ *    >= 38.0 C limits the input to 600 mA until <= 36.0 C;
+ *  - the charger NTC alone (sec_bat_check_afc_temp(): 46.0 C / 44.0 C)
+ *    limits current only for HV (AFC/QC) inputs or PD at >= 14.5 W, and
+ *    then to 1000 mA input / 1700 mA charging (HV) or 1800 / 2100 mA (PD):
+ *    6.12 negotiates neither, and both limits are above what the probe-time
+ *    checks (CC <= 1500 mA) allow anyway: no charger-NTC rule.
+ */
+static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
+			       int tb, int tc)
+{
+	bool wl = s->cable == CABLE_WIRELESS;
+	int hi_block = wl ? T49_WPC_HIGH_BLOCK : T49_HIGH_BLOCK;
+	int hi_recov = wl ? T49_WPC_HIGH_RECOV : T49_HIGH_RECOV;
+	int lo_block = wl ? T49_WPC_LOW_BLOCK : T49_LOW_BLOCK;
+	int lo_recov = wl ? T49_WPC_LOW_RECOV : T49_LOW_RECOV;
+	u8 pre = m->t49_health;
+
+	if (s->cable == CABLE_NONE) {
+		m->t49_online = false;
+		m->t49_health = T49_GOOD;
+		m->t49_notchg = false;
+		m->t49_swell = false;
+		m->t49_mix = false;
+		m->t49_wpc_limit = false;
+		t49_event(m, 0, T49_EV_SW_MODE);
+		return NULL;
+	}
+	if (!m->t49_online) {
+		/* 4.9 attach: CHARGING, charger on */
+		m->t49_online = true;
+		m->t49_block = false;
+	}
+
+	/* input limits, every poll with an input */
+	m->t49_mix = !wl && ((!m->t49_mix && tb >= T49_MIX_BATT && tc >= T49_MIX_CHG) ||
+			     (m->t49_mix && tb > T49_MIX_RECOV));
+	m->t49_wpc_limit = wl && ((!m->t49_wpc_limit && tb >= T49_WPC_LIMIT_TEMP) ||
+				  (m->t49_wpc_limit && tb > T49_WPC_LIMIT_RECOV));
+
+	/* sec_bat_temperature_check() */
+	if (tb >= T49_HIGHLIMIT_BLOCK) {
+		m->t49_health = T49_OVERHEATLIMIT;
+	} else if (tb >= hi_block) {
+		if (m->t49_health != T49_OVERHEATLIMIT || tb <= T49_HIGHLIMIT_RECOV)
+			m->t49_health = T49_OVERHEAT;
+	} else if (tb <= hi_recov && tb >= lo_recov)
+		m->t49_health = T49_GOOD;
+	else if (tb <= lo_block)
+		m->t49_health = T49_COLD;
+	if (m->t49_health != T49_GOOD) {
+		m->t49_block = true;
+		if (m->t49_health != pre) {
+			m->t49_notchg = true;
+			return t49_off(m);	/* 4.9 returns before the swelling check */
+		}
+		/* later polls: the swelling check sees NOT_CHARGING */
+		m->t49_swell = false;
+		t49_event(m, 0, T49_EV_SW_MODE);
+		return t49_off(m);
+	}
+	if (m->t49_notchg) {
+		/* 4.9 "recovered from not charging"; no swelling check this poll */
+		m->t49_notchg = false;
+		if (tb > T49_SWELL_HIGH_RECOV || tb < T49_SWELL_LOW_RECOV_2ND) {
+			m->t49_swell = true;
+			m->t49_block = true;
+			if (tb > T49_SWELL_HIGH_RECOV)
+				t49_event(m, T49_EV_HIGH_SW, T49_EV_HIGH_SW);
+			else
+				t49_event(m, T49_EV_LOW_SW, T49_EV_LOW_SW);
+		} else {
+			m->t49_block = false;
+			if (tb <= T49_COOL_BLOCK || (tb < T49_COOL_RECOV && pre == T49_COLD))
+				t49_event(m, T49_EV_LOW_TEMP, T49_EV_SW_MODE);
+		}
+		return t49_off(m);
+	}
+
+	/* sec_bat_swelling_check() */
+	if (!m->t49_swell) {
+		if (tb >= T49_SWELL_HIGH_BLOCK || tb <= T49_SWELL_LOW_BLOCK_2ND) {
+			m->t49_swell = true;
+			m->t49_block = true;
+			t49_event(m, tb >= T49_SWELL_HIGH_BLOCK ? T49_EV_HIGH_SW : T49_EV_LOW_SW,
+				  T49_EV_SW_MODE);
+		} else if (tb <= T49_COOL_BLOCK && !(m->t49_ev & T49_EV_LOW_TEMP)) {
+			t49_event(m, T49_EV_LOW_TEMP, T49_EV_LOW_TEMP);
+		} else if (tb >= T49_COOL_RECOV && (m->t49_ev & T49_EV_LOW_TEMP)) {
+			t49_event(m, 0, T49_EV_LOW_TEMP);
+		}
+	}
+	if (m->t49_swell) {
+		if (tb <= T49_SWELL_HIGH_RECOV && tb >= T49_SWELL_LOW_RECOV_2ND) {
+			m->t49_swell = false;
+			if (tb <= T49_COOL_BLOCK ||
+			    (tb < T49_COOL_RECOV && (m->t49_ev & T49_EV_LOW_SW)))
+				t49_event(m, T49_EV_LOW_TEMP, T49_EV_SW_MODE);
+			else
+				t49_event(m, 0, T49_EV_SW_MODE);
+			m->t49_block = false;
+		} else if (s->vcell_mv < T49_SWELL_RECHG_MV && m->t49_block) {
+			m->t49_block = false;
+			if (tb < T49_SWELL_LOW_RECOV_2ND)
+				t49_event(m, T49_EV_LOW_SW, T49_EV_SW_MODE);
+			else if (tb > T49_SWELL_HIGH_RECOV)
+				t49_event(m, T49_EV_HIGH_SW, T49_EV_SW_MODE);
+		}
+	}
+	/* sec_bat_swelling_fullcharged_check(), see above for the full proxy */
+	if (m->t49_swell && !m->t49_block &&
+	    max(s->vcell_mv, s->avgvcell_mv) >= T49_SWELL_CV_MV)
+		m->t49_block = true;
+	return t49_off(m);
+}
+
+/*
+ * The current limits of the 4.9 state (sec_bat_set_charging_current(): the
+ * low swelling event, the high one, then the 1st cold tier; the mix and
+ * wireless input limits). The kick is allowed only when the charger's own
+ * setting is within them.
+ */
+static const char *mx_kick_t49_limit(const struct mx_ro *m, const struct mx_snap *s)
+{
+	bool wl = s->cable == CABLE_WIRELESS;
+	int cc = conv_chg_cc_ma(s->cnfg02), cap = 0;
+	const char *why = NULL;
+
+	if (s->cable == CABLE_NONE)
+		return NULL;
+	if (m->t49_ev & T49_EV_LOW_SW) {
+		cap = wl ? T49_SWELL_WC_CC_MA : T49_SWELL_LOW_CC_MA;
+		why = "low swelling: CC above 4.9's 950 mA";
+	} else if (m->t49_ev & T49_EV_HIGH_SW) {
+		cap = wl ? T49_SWELL_WC_CC_MA : T49_SWELL_HIGH_CC_MA;
+		why = wl ? "high swelling: CC above 4.9's wireless 950 mA" :
+			   "high swelling: CC above 4.9's 1400 mA";
+	} else if (m->t49_ev & T49_EV_LOW_TEMP) {
+		cap = wl ? T49_SWELL_WC_CC_MA : T49_SWELL_LOW_CC_MA;
+		why = "cold tier (<= 15.0 C until 20.0 C): CC above 4.9's 950 mA";
+	}
+	if (cap && cc > cap)
+		return why;
+	if (m->t49_mix && s->input_ma > T49_MIX_INPUT_MA)
+		return "mix limit (batt >= 42.0 C, chg >= 50.0 C until batt <= 39.0 C): input above 4.9's 425 mA";
+	if (m->t49_wpc_limit && s->input_ma > T49_WPC_INPUT_MA)
+		return "wireless limit (batt >= 38.0 C until <= 36.0 C): input above 4.9's 600 mA";
+	return NULL;
+}
+
 /* NULL = kick allowed; else the reason. Caller holds m->lock. */
 static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 				 u64 now)
 {
+	const char *why;
 	int tb, tc;
 
 	if (!s || !s->valid)
@@ -1073,24 +1354,9 @@ static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 
 	tb = s->therm_dc[THERM_BATT];
 	tc = s->therm_dc[THERM_CHG];
-	if (tb >= KICK_BATT_MAX_DC)
-		m->kick_batt_hot = true;
-	else if (tb < KICK_BATT_HOT_RESUME_DC)
-		m->kick_batt_hot = false;
-	if (tb < KICK_BATT_MIN_DC)
-		m->kick_batt_cold = true;
-	else if (tb >= KICK_BATT_COLD_RESUME_DC)
-		m->kick_batt_cold = false;
-	if (tc >= KICK_CHG_MAX_DC)
-		m->kick_chg_hot = true;
-	else if (tc < KICK_CHG_HOT_RESUME_DC)
-		m->kick_chg_hot = false;
-	if (m->kick_batt_hot)
-		return "battery hot";
-	if (m->kick_batt_cold)
-		return "battery cold";
-	if (m->kick_chg_hot)
-		return "charger NTC hot";
+	why = mx_kick_t49(m, s, tb, tc);
+	if (why)
+		return why;
 
 	if (s->vcell_mv > KICK_VCELL_MAX_MV || s->avgvcell_mv > KICK_VCELL_MAX_MV)
 		return "VCELL high";
@@ -1119,11 +1385,8 @@ static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 		return "CV above 4350 mV";
 	if (conv_chg_cc_ma(s->cnfg02) > KICK_CC_MAX_MA)
 		return "CC above 1500 mA";
-	/* 4.9 1st cold-swelling tier: 950 mA below 15 C until 20 C */
-	if (s->therm_dc[THERM_BATT] < KICK_COOL_DC &&
-	    conv_chg_cc_ma(s->cnfg02) > KICK_COOL_CC_MAX_MA)
-		return "CC above 950 mA below 20.0 C";
-	return NULL;
+	/* the current limits of 4.9's temperature states (set by mx_kick_t49()) */
+	return mx_kick_t49_limit(m, s);
 }
 
 /*
@@ -1161,6 +1424,116 @@ static const char *mx_kick_send(struct mx_ro *m, const struct mx_snap *s)
 	return NULL;
 }
 
+/*
+ * Owner gate G-CHG-RESTART: set CNFG_00 CHG again after a restart cleared
+ * it. Only from exactly "probe value with CHG cleared" (this driver's own
+ * write); returns NULL when CNFG_00 is the probe value afterwards. Any
+ * failure leaves restart_off set: retried at every poll and at unbind or
+ * shutdown, so a restart never leaves charging off. Caller holds m->lock.
+ */
+static const char *mx_chg_restart_on(struct mx_ro *m)
+{
+	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
+	u8 v;
+
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v))
+		return "CNFG_00 read failed before CHG on";
+	if (v != want) {
+		if (v != (want & ~MX_RESTART_CHG)) {
+			/* not our state: never write over it */
+			m->restart_off = false;
+			return "CNFG_00 neither the probe value nor it with CHG off: not touched";
+		}
+		m->writes++;
+		if (mx_chg_restart_write(m->adap, v, true) < 0)
+			return "CHG on write failed";
+		if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v))
+			return "CNFG_00 read-back failed after CHG on";
+		if (v != want)
+			return "CNFG_00 read-back after CHG on is not the probe value";
+	}
+	m->restart_off = false;
+	return NULL;
+}
+
+/* restart_off pending: set CHG again (every poll, unbind, shutdown) */
+static void mx_chg_restart_retry(struct mx_ro *m)
+{
+	const char *why;
+
+	if (!m->restart_off)
+		return;
+	why = mx_chg_restart_on(m);
+	if (why) {
+		m->restart_fails++;
+		dev_err(m->dev, "G-CHG-RESTART: setting CHG again failed: %s%s\n", why,
+			m->restart_off ? " (retried every poll)" : "");
+	} else {
+		m->restarts++;
+		dev_info(m->dev, "G-CHG-RESTART: CHG set again (retry), restarts=%lu\n",
+			 m->restarts);
+	}
+}
+
+/*
+ * Owner gate G-CHG-RESTART, right after a kick (4.9 order): 4.9's
+ * max77705_get_charging_health() kicks, reads CHG_DTLS and, when it is the
+ * fast-charge timer (0x08) or the watchdog (0x0B) while charging should go
+ * on (here: the supervisor just allowed the kick), clears CNFG_00 CHG and
+ * sets it again (its float-voltage write in between rewrites the unchanged
+ * CV: CNFG_04 is checked equal to its probe value before every kick). Every
+ * write is preceded by a read that must be the expected value and followed
+ * by a read-back. 4.9 retries at every health poll; so does this.
+ */
+static void mx_chg_restart(struct mx_ro *m)
+{
+	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
+	u8 d1, dtls, v = 0;
+	const char *why = NULL, *off_why = NULL;
+
+	if (!m->restart_en)
+		return;
+	/* 4.9 reads CHG_DTLS after its kick */
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_01, &d1)) {
+		m->restart_fails++;
+		dev_err(m->dev, "G-CHG-RESTART: CHG_DTLS read after the kick failed\n");
+		return;
+	}
+	dtls = DTLS01_CHG(d1);
+	if (dtls != 0x0b && dtls != 0x08)
+		return;
+	if (!(want & MX_RESTART_CHG)) {
+		why = "CNFG_00 at probe has CHG off: nothing to restart";
+	} else if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
+		why = "CNFG_00 read failed";
+	} else if (v != want) {
+		why = "CNFG_00 is not its probe value: not touched";
+	} else {
+		m->writes++;
+		m->restart_off = true;	/* from here on CHG must end up set */
+		if (mx_chg_restart_write(m->adap, v, false) < 0)
+			why = "CHG off write failed";
+		else if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v))
+			why = "CNFG_00 read-back failed after CHG off";
+		else if (v != (want & ~MX_RESTART_CHG))
+			why = "CNFG_00 read-back after CHG off is not the probe value with CHG off";
+		/* CHG on again in every case once the off write was tried */
+		off_why = why;
+		why = mx_chg_restart_on(m);
+	}
+	if (off_why || why) {
+		m->restart_fails++;
+		dev_err(m->dev, "G-CHG-RESTART: charger restart (CHG_DTLS %x) failed: %s%s%s (CNFG_00 read %02x, probe %02x)%s\n",
+			dtls, off_why ?: "", off_why && why ? "; " : "", why ?: "",
+			v, want, m->restart_off ? ", CHG retried every poll" :
+			", CNFG_00 back at its probe value");
+	} else {
+		m->restarts++;
+		dev_info(m->dev, "G-CHG-RESTART: charger restarted after CHG_DTLS %x (4.9 set_charger_state off/on), restarts=%lu\n",
+			 dtls, m->restarts);
+	}
+}
+
 /* After every sample attempt; @s is NULL when the sample failed. */
 static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 {
@@ -1169,6 +1542,8 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 
 	if (!m->kick_en || m->stopping)
 		return;
+	/* G-CHG-RESTART: an earlier restart's CHG-on failed; before the check (CNFG_00) */
+	mx_chg_restart_retry(m);
 	why = m->kick_dead ? m->kick_why : mx_kick_check(m, s, now);
 	if (!why)
 		why = mx_kick_send(m, s);
@@ -1187,11 +1562,12 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 				 DTLS01_CHG(s->dtls1), chg_dtls_name(DTLS01_CHG(s->dtls1)));
 		}
 		m->kicking = true;
-		if (DTLS01_CHG(s->dtls1) == 0xb && !m->kick_expired_logged) {
+		if (DTLS01_CHG(s->dtls1) == 0xb && !m->restart_en && !m->kick_expired_logged) {
 			m->kick_expired_logged = true;
 			dev_warn(m->dev,
-				 "charger wdt kick: watchdog had already expired (chg_dtls b); a kick does not restart charging\n");
+				 "charger wdt kick: watchdog had already expired (chg_dtls b); a kick does not restart charging (4.9 restarts it: owner gate G-CHG-RESTART, closed)\n");
 		}
+		mx_chg_restart(m);
 		return;
 	}
 
@@ -1709,9 +2085,10 @@ static void mx_selftest_work(struct work_struct *work)
 	mutex_lock(&m->lock);
 	if (m->kick_en)
 		dev_info(m->dev,
-			 "battery selftest: charger wdt kick on: %s, kicks=%lu stops=%lu last kick %lld ms ago%s%s\n",
+			 "battery selftest: charger wdt kick on: %s, kicks=%lu stops=%lu restarts=%lu/%lu (G-CHG-RESTART %s) last kick %lld ms ago%s%s\n",
 			 m->kicking ? "kicking" : "NOT kicking", m->kicks,
-			 m->kick_stops,
+			 m->kick_stops, m->restarts, m->restart_fails,
+			 m->restart_en ? "open" : "closed",
 			 m->kicks ? (s64)(ktime_to_ms(ktime_get_boottime()) -
 					  m->last_kick_ms) : -1LL,
 			 m->kick_why && !m->kicking ? ", reason: " : "",
@@ -1871,6 +2248,8 @@ static void mx_parse_dt(struct mx_ro *m)
 		m->t_low_rec = 50;
 	m->current_ma = of_property_read_bool(np, "samsung,legacy-current-ma");
 	m->kick_en = of_property_read_bool(np, "samsung,charger-wdt-kick");
+	/* int13-fix r2: owner gate G-CHG-RESTART, only together with the kick */
+	m->restart_en = m->kick_en && of_property_read_bool(np, "samsung,charger-wdt-restart");
 
 	if (!m->fg_resistor)
 		m->fg_resistor = 1;
@@ -1894,6 +2273,7 @@ static void mx_cancel(void *data)
 	spin_unlock_irqrestore(&mx_notify_lock, flags);
 	mutex_lock(&m->lock);
 	m->stopping = true;
+	mx_chg_restart_retry(m);	/* never leave CHG cleared behind */
 	mutex_unlock(&m->lock);
 	cancel_delayed_work_sync(&m->notify);
 	cancel_delayed_work_sync(&m->adc_selftest);
@@ -1903,8 +2283,10 @@ static void mx_cancel(void *data)
 
 /*
  * Shutdown does not release devres, so mx_cancel() would not run: stop the
- * kicks and all works here. No charger register is written; the charger
- * watchdog then ends charging by itself if the system stays up.
+ * kicks and all works here. No charger register is written, except setting
+ * CNFG_00 CHG again when a G-CHG-RESTART left it cleared (never leave
+ * charging off behind); the charger watchdog then ends charging by itself
+ * if the system stays up.
  */
 static void mx_shutdown(struct i2c_client *client)
 {
@@ -2093,13 +2475,11 @@ static int mx_probe(struct i2c_client *client)
 
 	if (m->kick_en)
 		dev_info(dev,
-			 "charger wdt kick enabled: CNFG_06 %02x at probe, every %d ms while batt %d.%d..%d.%d C, chg < %d.%d C, %d..%d mV, CV <= %d mV, CC <= %d mA\n",
+			 "charger wdt kick enabled: CNFG_06 %02x at probe, every %d ms while 4.9 would charge (off: batt >= 50.0 C until <= 45.0 C, <= 0.0 C until >= 5.0 C, swelling >= 41.0 C / <= 5.0 C outside its recharge below 4000 mV to 4150 mV; no charger-NTC stop), %d..%d mV, CV <= %d mV, CC <= %d mA; charger restart (G-CHG-RESTART) %s\n",
 			 m->chg_cfg0[CHG_REG_CNFG_06 - CHG_REG_CNFG_FIRST],
-			 KICK_PERIOD_MS, KICK_BATT_MIN_DC / 10, KICK_BATT_MIN_DC % 10,
-			 KICK_BATT_MAX_DC / 10, KICK_BATT_MAX_DC % 10,
-			 KICK_CHG_MAX_DC / 10, KICK_CHG_MAX_DC % 10,
-			 KICK_VCELL_MIN_MV, KICK_VCELL_MAX_MV, KICK_CV_MAX_MV,
-			 KICK_CC_MAX_MA);
+			 KICK_PERIOD_MS, KICK_VCELL_MIN_MV, KICK_VCELL_MAX_MV,
+			 KICK_CV_MAX_MV, KICK_CC_MAX_MA,
+			 m->restart_en ? "OPEN" : "closed");
 	/* with the kick, the first poll (and kick) runs right away */
 	queue_delayed_work(system_power_efficient_wq, &m->monitor,
 			   m->kick_en ? 0 : msecs_to_jiffies(m->poll_chg_ms));
