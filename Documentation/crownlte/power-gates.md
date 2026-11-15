@@ -178,7 +178,10 @@ checks; then continue_monitor (input limits, safety timer).
 | batt >= 42.0 C and charger >= 50.0 C until batt <= 39.0 C (wired) | input 435 mA (CNFG_09 0x10 = 425 mA) | kicks if input <= 425 mA |
 | wireless, batt >= 38.0 C until <= 36.0 C | input 600 mA | kicks if WCIN input <= 600 mA |
 | **charger NTC alone** (`sec_bat_check_afc_temp()`, 46.0 C / 44.0 C) | limits only HV (AFC/QC) inputs or PD at >= 14.5 W, to 1000/1700 mA (HV) or 1800/2100 mA (PD) | **no rule**: 6.12 negotiates neither, and those limits are above the CC <= 1500 mA check |
-| safety timer (`sec_bat_time_management()`, `sec_bat_calculate_safety_time()`) | 3 h at `standard_curr` 2850 mA, scaled by the charging current (19 h at 450 mA), 1.5 h after a recharge; stands still while `battery/lcd` is 1; restarted by 5 full polls with a negative average current, by swelling and at unplug; expired: SAFETY_TIMER_EXPIRE, CHG off until unplug | **r3: implemented** (no write): stops until unplug. 4.9's arithmetic and rounding |
+| safety timer (`sec_bat_time_management()`, `sec_bat_calculate_safety_time()`) | 3 h at `standard_curr` 2850 mA, scaled by the charging current (19 h at 450 mA), 1.5 h after a recharge; stands still while the screen is on (`lcd_status`); restarted by 5 full polls with a negative average current, by swelling, and by every change to NOT_CHARGING or DISCHARGING (r4, below); expired: SAFETY_TIMER_EXPIRE, CHG off until unplug | **r3/r4: implemented** (no write): stops until unplug. 4.9's arithmetic and rounding. Screen state from the display power notifier (r4) |
+| input OV/UV (`sec_bat_ovp_uvlo()`, every poll) | CHGIN/WCIN OVLO, or UV on a wired input while charging (kept while the input stays low): NOT_CHARGING, CHG off; GOOD again: charging on | r4: in the 4.9 state (timer reset); the kick also stops on the raw input check |
+| battery missing (`sec_bat_battery_cable_check()`) | UNSPEC_FAILURE, NOT_CHARGING, BUCK_OFF; back: charging on | r4: in the 4.9 state (timer reset); the kick stops |
+| CISD battery overvoltage (`sec_bat_cisd_check()`) | VCELL > 4400 mV on 2 polls in a row while charging: VBAT_OVP, NOT_CHARGING, CHG off until unplug | r4: implemented (no write): stops until unplug. The VCELL > 4400 mV check of the kick stays (immediate) |
 | 2nd full (charger FULL, VCELL >= 4250 mV, capacity 100 %) | CHG off (charging_mode NONE); recharge at VCELL <= 4280 mV (4200 mV with LOW_TEMP) by CHG on, timer 1.5 h | **r3**: the charger's done state (CHG_DTLS 0x4) with the same conditions. Gate open: stops there, recharges as 4.9 (the restart sets CHG again). Gate closed: keeps kicking; the charger's own termination and restart run, and that restart is the recharge for the timer |
 | unplug (DISCHARGING) | health GOOD; swelling, mix, chg_limit, recharge and safety timer reset; cold tier cleared | as 4.9 |
 
@@ -186,13 +189,59 @@ The r2 text here claimed a 4150 mV VCELL stop bounded a swelling top-up at CV
 4350 mV. That was wrong (the charge could continue towards 4350 mV until the
 watchdog expired); r3 removes that top-up instead (row above).
 
-`battery/lcd` (r3): 4.9's `BATT_EVENT_LCD` attribute, written 1/0 by the
-framework with the screen on/off; 0 by default as on 4.9. Not a device write.
+**Timer resets on status changes (r4, Sol R4-S4).** 4.9's
+`sec_bat_set_charging_status()` (`sec_battery.c:1140-1163`) restores
+`expired_time` and clears `prev_safety_time` on every change to NOT_CHARGING or
+DISCHARGING. Audit of its 28 callers, effect on the timer, and here:
+- temperature (OVERHEAT, COLD, OVERHEATLIMIT; `:2030`): reset; mirrored;
+- safety timer expiry (`:2278/2297/2311`): reset (charging stays off until
+  unplug); mirrored;
+- input OV/UV (`:1296`) and back to GOOD -> CHARGING (`:1282`): reset at the
+  fault; mirrored;
+- battery missing (`sec_bat_battery_cable_check()`, `:1203/1222`): reset;
+  mirrored;
+- CISD VBAT_OVP (`:4360`, from `sec_cisd.c`): reset, off until unplug;
+  mirrored; VSYS_OVP (`:4346`) comes from the charger's SYSOVLO interrupt,
+  which 6.12 does not take: not mirrored (no 6.12 signal; the input and VCELL
+  checks stop the kick on the related faults);
+- detach / OTG cable (`:3981`, `:4027`, `:4222`): DISCHARGING, reset; the
+  detach is mirrored (OTG: no charging anyway);
+- recovery to CHARGING/FULL, full (`:2076/2079`, `:2507`, `:4052/4055`,
+  `:1492`): no reset; mirrored (status only);
+- store mode (`:3688/3694`), test modes (`:2216-2239`), the charger's STATUS
+  set (`:4201`, FULL only on a CHGINT full type; crownlte uses CHGPSY), probe
+  (`:6090`): not reachable on 6.12 (no store mode, no test sysfs).
+So a stop for any of these and its recovery start the next charge with a full
+timer, as 4.9: a daytime session followed by an overheat no longer shortens
+an overnight charge.
+
+**Screen state (r4, Sol R4-S5).** 4.9's `lcd_status` came from the Samsung
+framework (`battery/lcd`, `BATT_EVENT_LCD`); nothing writes it on Lineage. The
+driver subscribes to the sleep-2 display power notifier
+(`exynos9810_display_register_notifier()`, the one the touchscreen uses; the
+registration delivers the current state): on = the timer stands still, off =
+it runs, as 4.9's LCD event. Without a state (the display power control
+absent, failed to probe, an old DT, or no event yet) it asks
+`exynos9810_display_is_on()` at each poll; while that is `-ENODEV` the state is
+**unknown and treated as on: the timer never runs out**. Conservative choice:
+it can never end a charge 4.9 would allow; what is lost is 4.9's never-ending
+charge protection in that configuration; the charger's own termination and
+CV 4350 mV still bound the charge. `battery/lcd` is now
+a read-only diagnostic of that state (`1`, `0`, or `1 unknown`).
+
+**Wakeup source clause (r4, Sol R4-S6).** With G-CHG-RESTART open, the source
+is also held after a stop only for a recoverable 4.9 policy stop (temperature
+or a 4.9 limit, with an input): not for a permanent kick fault (`kick_dead`,
+CNFG_06 changed or CHGPROT locked), a sensor/read/register fault, the safety
+timer or CISD overvoltage (until unplug), a missing battery, or the full.
 
 `tools/testing/crownlte/kick49-test.py` compiles the driver's own functions
 (`mx_kick_t49()`, `mx_kick_t49_limit()`, the timer and recharge helpers) and runs
 them poll by poll against a model of 4.9's `sec_battery.c`, comparing the kick
-and the safety timer value (ms) at every poll: 16 scenarios (the trial case, USB
+and the safety timer value (ms) at every poll: 16 scenarios (r3; r4 adds 9:
+a fresh timer after an overheat that followed 15 h of charging, the same after
+cold, swelling, input UV, input OV and a missing battery, the CISD latch until
+unplug, 40 h with the screen on, 40 h with no display state, 17 h on then off) (the trial case, USB
 85/76/74 C, USB with a 47 C battery, a battery at 85 C alone, the swelling CV with
 4350 and 4150 mV, swelling 41/39 C, the cold tier, unplug in swelling, full with
 the gate closed and open, the timer expiring after 19 h, standing still with the
@@ -202,7 +251,9 @@ sequences of 7500 polls that reach the timer expiry): 0 mismatches.
 hold, recovery at the USB NTC; S2: no CV rule, the old 4150 mV proxy; timer:
 screen ignored, no discharge restart, recharge 3 h, no current scaling;
 cadence every poll; full stop with the gate closed; recharge 4200 mV; and the r2
-set) are all caught.
+set) are all caught; r4: 25 of 25 (+ temperature stop keeps the timer, no
+status reset, unknown display counts, no CISD latch, UV not sticky, missing
+battery ignored).
 
 ### Further 4.9 parity (int13-fix r3)
 

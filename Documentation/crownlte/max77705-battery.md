@@ -185,8 +185,9 @@ the input limit itself).
   restart of an expired watchdog (CNFG_00 CHG off/on) exists behind the closed owner gate
   G-CHG-RESTART (`samsung,charger-wdt-restart`); see `power-gates.md`.
   int13-fix r3: also 4.9's USB-NTC high limit, safety timer and full/recharge; a wakeup
-  source `max77705-chg-wdt` while kicking; writable `battery/lcd` (4.9's, for the safety
-  timer).
+  source `max77705-chg-wdt` while kicking. r4: the safety timer follows the display power
+  notifier (screen on: it stands still; unknown: never runs out); `battery/lcd` is a
+  read-only diagnostic of that state.
 
 * ADC thermistors (battery, USB, charger) → real `battery`/`ac` temperatures: done (soc-adc.md).
 * Charger RW only after register-by-register parity with 4.9 (ROADMAP risk 6),

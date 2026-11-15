@@ -462,3 +462,43 @@ The ramdisk is build-37, unchanged. PC: `trial-romram-20261104\i13fix-r3\` (`SHA
   kick count keeps rising;
 - `/sys/class/power_supply/battery/lcd` exists (0, or what the framework writes);
 - `battery/usb_temp` sane; no `USB NTC not usable` stop.
+
+## 12. r4 ledger (Sol R4 on fe3ea1393: CHANGES; R3 S1-S3 resolved)
+
+Owner decision: the wakeup source while charging stays the default; S-RTC and G-CHG-RESTART go
+to the owner after int14.
+
+| # | Finding | Change | Commit |
+|---|---|---|---|
+| S4 [should] | temperature stops did not restore the safety timer; 4.9's `sec_bat_set_charging_status()` restores `expired_time` and clears `prev_safety_time` on NOT_CHARGING (`sec_battery.c:1163`), so a daytime session plus a temperature stop could end an overnight charge 4.9 allows | `t49_set_status()` resets on every change to NOT_CHARGING/DISCHARGING, as 4.9. Audit of all 28 callers (power-gates.md "Timer resets on status changes"): temperature, timer expiry, input OV/UV, battery missing, CISD VBAT_OVP and the detach now go through it in the driver and the model; VSYS_OVP (SYSOVLO interrupt), store mode, test modes and the CHGINT full status are not reachable on 6.12. New in the 4.9 state: `sec_bat_ovp_uvlo()` OV/UV (with 4.9's sticky UV), `sec_bat_battery_cable_check()`, the CISD overvoltage latch (VCELL > 4400 mV on 2 polls: off until unplug). Model: a fresh 19 h after 15 h of charging and an overheat, and the same after cold, swelling, input UV/OV and a missing battery | 52f80f94d |
+| S5 [should] | nothing on Lineage writes `battery/lcd`, so the timer never stood still | the timer's screen state comes from the sleep-2 display power notifier (`exynos9810_display_register_notifier()`, as the touchscreen), with `exynos9810_display_is_on()` while no event has come. No display power control (old DT, failed probe, `-ENODEV`): unknown = on, the timer never runs out, so it can never end a charge 4.9 allows (choice documented: that configuration loses only 4.9's never-ending-charge protection; the charger's termination and CV still bound the charge). `battery/lcd` is a read-only diagnostic (`1`, `0`, `1 unknown`). Model: 40 h with the screen on, 40 h unknown (no expiry), 17 h on then off (expiry 19 h after the screen off) | 52f80f94d |
+| S6 [nit] | with G-CHG-RESTART open, the wakeup source was kept after a permanent kick fault (`kick_dead`) | kept only after a recoverable 4.9 policy stop (`kick_policy_stop`: temperature or a 4.9 limit) with an input; never after `kick_dead`, sensor/read/register faults, the safety timer, CISD overvoltage, a missing battery or the full | 52f80f94d |
+
+**Model and tests:** `kick49-test.py` 25 scenarios and 1.65 million random polls (now with input
+OV/UV, battery removal, VCELL up to 4410 mV and the display state on/off/unknown; every stop reason
+reached, the safety timer expiry included): **0 mismatches**. `kick49-mutants.sh` **25 of 25**
+caught (new: the temperature stop keeps the timer, no status reset, unknown display counts, no CISD
+latch, UV not sticky, missing battery ignored). Not in the host test (reviewed in the source): the
+notifier and its `is_on()` fallback, and S6's clause in `mx_kick_ws()`.
+
+**r4 build and tests** (tree 52f80f94d): W=1 **0/0** on `max77705-ro-battery.c`; Image
+(incremental) rc 0, 0 warnings; a re-make compiles nothing; S2 guard rc 0; config `00f766de...`
+unchanged; DTBs byte-identical to r3; host suite all rc 0 (24 entries).
+
+**r4 artifacts:**
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/i13fix-ko-r4`) | `8b9cb2a05903cbb2d7389ba9a4d61fcb987a8dfbf3fdd4e9936fdbfa45948798` |
+| config | `00f766de...` (unchanged) |
+| DTBs | unchanged: trial `649e5717...`, daily `d319d3ba...`, `-rtc` `a7de7290...`, `-nfcbl` `f032e10d...` |
+| `rom-ram/pack-romram-i13fix-r4` recovery.img (68149248 bytes) | `486a92f8dc626bc771212475497aaf8d92513213b8e1f7c76158147e2a18518d` |
+| manifest.json | `1158547f316661dcb90f8a7584b506707a9e2a0ea5c730fcead8aad1e2995d68` (loader `aa73a482...`) |
+
+The ramdisk is build-37, unchanged. PC: `trial-romram-20261104\i13fix-r4\` (`SHA256SUMS`,
+`PROVENANCE.txt`). Supersedes i13fix-r3.
+
+**r4 trial checklist** (in addition to sections 7, 10 and 11): no `no display notifier` line;
+`cat /sys/class/power_supply/battery/lcd` follows the screen (1 on, 0 off; `1 unknown` only
+before the display power control reports); a temperature stop and its recovery are logged
+(`charger wdt kick: stopped: battery ...` / `resumed`).
