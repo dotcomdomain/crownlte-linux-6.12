@@ -8,15 +8,14 @@
  *    on the platform device "bluetooth" so that it appears as
  *    /sys/devices/platform/bluetooth/rfkill/rfkill0 (vendor rc + sepolicy);
  *  - BT_REG_ON is pin 7 (port 0 bit 7) of the PCAL6524 at 0x22 on
- *    hsi2c@10930000. That expander also drives NFC VEN, the wireless charging
- *    enable and the DP switch, so no GPIO driver is bound to it: this driver
- *    writes exactly two of its registers (output port 0, configuration
- *    port 0) and only ever changes bit 7, read-modify-write, with readback.
- *    Before and after every write it re-reads every non-volatile register
- *    and compares it with the probe baseline; any failed read or difference
- *    latches the expander "unsafe" and nothing is ever written again
- *    (write transfer errors whose read-only check passes only hold writes
- *    back for a while, see BT_XFER_ERR_*);
+ *    hsi2c@10930000. That expander also drives NFC VEN/FIRM, the wireless
+ *    charging enable and the DP switch. Since hw5 its one owner is
+ *    drivers/soc/samsung/crownlte-pcal6524.c (DT samsung,bt-reg-on-expander
+ *    points at it): this driver claims P0_7 and drives it only through the
+ *    owner, which keeps the B1 safety rules for every write (bit-only
+ *    read-modify-write of output/configuration port 0 with readback, full
+ *    re-read and compare with the probe baseline before and after, the
+ *    "unsafe" latch, the write transfer error backoff);
  *  - BT_REG_ON power state OFF / ON / ON (bootloader) / UNKNOWN. The
  *    bootloader leaves P0_7 an output driven high; probe records that as
  *    "ON (bootloader)" and writes nothing. The first rfkill block or
@@ -62,76 +61,14 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
-#include <soc/samsung/crownlte_backoff.h>
 #include <soc/samsung/crownlte_loglimit.h>
+#include <soc/samsung/crownlte_pcal6524.h>
 
-/* PCAL6524 registers (4.9 include/linux/i2c/pcal6524.h + NXP datasheet) */
-#define PCAL_IN0		0x00
-#define PCAL_OUT0		0x04
-#define PCAL_POL0		0x08
-#define PCAL_CFG0		0x0c	/* 1 = input */
-#define PCAL_OUT_CFG		0x5c	/* bit n: port n open-drain */
-#define BT_EXP_BIT		BIT(7)	/* P0_7 = BT_REG_ON, the only pin we touch */
+#define BT_EXP_PIN		7	/* P0_7 = BT_REG_ON, the only pin BT drives */
 
-/*
- * Expander write transfer errors (integration-8, replaces "a second one per
- * boot latches unsafe"): one per 10 min is tolerated; the next one holds
- * every expander write back for 30 s, doubling up to 5 min
- * (crownlte_backoff.h). Never a per-boot end: rfkill toggles run all day.
- * A failed or differing validation or readback still latches unsafe.
- */
 /* integration-8 r1: rfkill toggles all day; the first 16 power lines at info */
 static struct crownlte_loglimit bt_power_ll =
 	CROWNLTE_LOGLIMIT_INIT("bcm43xx BT power on/off", 16);
-
-#define BT_XFER_ERR_BURST	1
-#define BT_XFER_ERR_WINDOW_MS	600000
-#define BT_XFER_ERR_BACKOFF_MS	30000
-#define BT_XFER_ERR_BACKOFF_MAX_MS	300000
-
-struct pcal_dump_group {
-	const char *name;
-	u8 reg;
-	u8 n;
-	bool volatile_reg;	/* changes on its own: not compared */
-};
-
-/*
- * Every readable PCAL6524 register (interrupt clear 0x68-0x6a is write-only
- * and skipped). Reads have no side effects except that reading the input
- * ports clears a pending expander interrupt, which nothing uses on 6.12.
- * All of them answered on hardware (B1-read, 2026-11-07), including the
- * PCAL6524 extensions from 0x60 on that 4.9 never read. This board has a
- * PCAL6524, so every one of them is mandatory: a failed read is a transfer
- * error, never evidence that a register is absent.
- */
-static const struct pcal_dump_group pcal_groups[] = {
-	{ "in",		0x00, 3, true },
-	{ "out",	0x04, 3, false },
-	{ "pol",	0x08, 3, false },
-	{ "cfg",	0x0c, 3, false },
-	{ "drv",	0x40, 6, false },
-	{ "latch",	0x48, 3, false },
-	{ "pull_en",	0x4c, 3, false },
-	{ "pull_sel",	0x50, 3, false },
-	{ "int_mask",	0x54, 3, false },
-	{ "int_stat",	0x58, 3, true },
-	{ "out_cfg",	0x5c, 1, false },
-	{ "int_edge",	0x60, 6, false },
-	{ "in_stat",	0x6c, 3, true },
-	{ "out_indcfg",	0x70, 3, false },
-	{ "debounce",	0x74, 3, false },
-};
-
-#define PCAL_DUMP_BYTES		49	/* sum of pcal_groups[].n */
-#define PCAL_LAST_BASE_GROUP	3	/* first dump line ends with "cfg" */
-
-struct pcal_dump {
-	bool valid;
-	int err;
-	int err_reg;		/* register whose read failed, -1: none */
-	u8 v[PCAL_DUMP_BYTES];
-};
 
 /* read-only diagnostic addresses (Exynos9810, 4.9 DT; 4.9 reads them too) */
 #define GPG3_BASE		0x108300c0	/* PERIC1 gpg3: CON, DAT, PUD */
@@ -179,15 +116,10 @@ struct bcm43xx_bt {
 	struct gpio_desc *bt_wake;
 	struct gpio_desc *host_wake;
 	int host_wake_irq;
-	struct i2c_client *exp;		/* PCAL6524, no driver bound */
+	struct crownlte_exp *exp;	/* PCAL6524 owner (P0_7 claimed) */
 	struct device_node *uart_np;
 
 	enum bt_pwr pwr;
-	bool exp_unsafe;		/* latched: never write the expander again */
-	unsigned int write_errors;	/* I2C write transfer errors this boot */
-	struct crownlte_backoff xfer_rl;	/* transfer errors: rate limit + backoff */
-	struct pcal_dump baseline;	/* at probe */
-	u8 exp_out0, exp_cfg0;		/* expected output/config port 0 */
 	bool quiescing;			/* suspend/shutdown: no new transitions */
 
 	spinlock_t irq_lock;
@@ -210,316 +142,47 @@ struct bcm43xx_bt {
 };
 
 /* ---------------------------------------------------------------------- */
-/* PCAL6524: dump all registers, validate, pin-7-only read-modify-write     */
+/* BT_REG_ON through the expander owner                                     */
 
-static int pcal_read(struct bcm43xx_bt *bt, u8 reg, u8 *val)
+/* the expander owner refuses every write to P0_7 (unsafe or pin refused) */
+static bool bt_exp_unsafe(struct bcm43xx_bt *bt)
 {
-	int ret = i2c_smbus_read_byte_data(bt->exp, reg);
+	struct crownlte_exp_pin_info i;
 
-	if (ret < 0)
-		return ret;
-	*val = ret;
-	return 0;
+	crownlte_exp_pin_info(bt->exp, BT_EXP_PIN, &i);
+	return !i.usable;
 }
 
-static int pcal_dump_read(struct bcm43xx_bt *bt, struct pcal_dump *d)
+/* the owner calls this right before its first P0_7 register write */
+static void bt_reg_on_pre_write(void *ctx)
 {
-	unsigned int g, i, k = 0;
-	bool all_same = true;
-	int ret;
+	struct bcm43xx_bt *bt = ctx;
 
-	memset(d, 0, sizeof(*d));
-	d->err_reg = -1;
-	for (g = 0; g < ARRAY_SIZE(pcal_groups); g++) {
-		for (i = 0; i < pcal_groups[g].n; i++, k++) {
-			/* every register is mandatory (see pcal_groups) */
-			ret = pcal_read(bt, pcal_groups[g].reg + i, &d->v[k]);
-			if (ret) {
-				d->err = ret;
-				d->err_reg = pcal_groups[g].reg + i;
-				return ret;
-			}
-			if (k && d->v[k] != d->v[0])
-				all_same = false;
-		}
-	}
-	/* a stuck bus reads one constant; a live PCAL6524 never does
-	 * (polarity resets to 0x00, configuration to 0xff) */
-	if (all_same) {
-		d->err = -EIO;
-		return -EIO;
-	}
-	d->valid = true;
-	return 0;
-}
-
-static void pcal_dump_print(struct bcm43xx_bt *bt, const char *tag,
-			    const struct pcal_dump *d)
-{
-	char line[256];
-	unsigned int g, i, k = 0;
-	int n = 0;
-
-	if (!d->valid) {
-		if (!d->err)	/* never read, e.g. no baseline at probe */
-			dev_info(bt->dev, "%s exp dump not taken\n", tag);
-		else if (d->err_reg >= 0)
-			dev_info(bt->dev, "%s exp dump failed: reg 0x%02x read error %d\n",
-				 tag, d->err_reg, d->err);
-		else
-			dev_info(bt->dev, "%s exp dump failed: %d (all registers read one value)\n",
-				 tag, d->err);
-		return;
-	}
-	for (g = 0; g < ARRAY_SIZE(pcal_groups); g++) {
-		n += scnprintf(line + n, sizeof(line) - n, " %s=",
-			       pcal_groups[g].name);
-		for (i = 0; i < pcal_groups[g].n; i++, k++)
-			n += scnprintf(line + n, sizeof(line) - n,
-				       "%s%02x", i ? "," : "", d->v[k]);
-		/* two lines: input..config, then the rest */
-		if (g == PCAL_LAST_BASE_GROUP || g == ARRAY_SIZE(pcal_groups) - 1) {
-			dev_info(bt->dev, "%s exp%s\n", tag, line);
-			n = 0;
-		}
-	}
-}
-
-/* offset of register @reg inside a dump (all callers pass dumped registers) */
-static int pcal_dump_index(u8 reg)
-{
-	unsigned int g, k = 0;
-
-	for (g = 0; g < ARRAY_SIZE(pcal_groups); g++) {
-		if (reg >= pcal_groups[g].reg &&
-		    reg < pcal_groups[g].reg + pcal_groups[g].n)
-			return k + reg - pcal_groups[g].reg;
-		k += pcal_groups[g].n;
-	}
-	return 0;
-}
-
-static u8 pcal_dump_reg(const struct pcal_dump *d, u8 reg)
-{
-	return d->v[pcal_dump_index(reg)];
-}
-
-/* latch: from now on nothing writes the expander (until reboot) */
-static void pcal_set_unsafe(struct bcm43xx_bt *bt, const char *why, int err)
-{
-	if (!bt->exp_unsafe)
-		dev_err(bt->dev, "expander UNSAFE (%s, %d): no further expander writes, BT_REG_ON state %s\n",
-			why, err, bt_pwr_names[bt->pwr]);
-	bt->exp_unsafe = true;
+	bt->pwr = BT_PWR_UNKNOWN;
+	gpiod_set_value_cansleep(bt->bt_wake, 1);	/* power may be asserted */
 }
 
 /*
- * Compare a dump with what the expander must hold: the probe baseline for
- * every non-volatile register, the tracked expected value for output and
- * configuration port 0 (bit 7 ignored when @mask_bit7, i.e. after a write
- * that may or may not have taken effect). Prints each difference.
- */
-static int pcal_dump_compare(struct bcm43xx_bt *bt, const char *tag,
-			     const struct pcal_dump *d, bool mask_bit7)
-{
-	int out0 = pcal_dump_index(PCAL_OUT0), cfg0 = pcal_dump_index(PCAL_CFG0);
-	unsigned int g, i, k = 0;
-	int diffs = 0;
-
-	for (g = 0; g < ARRAY_SIZE(pcal_groups); g++) {
-		for (i = 0; i < pcal_groups[g].n; i++, k++) {
-			u8 ref = bt->baseline.v[k], mask = 0xff;
-
-			if (pcal_groups[g].volatile_reg)
-				continue;
-			if (k == out0)
-				ref = bt->exp_out0;
-			if (k == cfg0)
-				ref = bt->exp_cfg0;
-			if ((k == out0 || k == cfg0) && mask_bit7)
-				mask = (u8)~BT_EXP_BIT;
-			if ((d->v[k] ^ ref) & mask) {
-				dev_err(bt->dev, "%s exp CHANGED %s[%u] expected=%02x now=%02x%s\n",
-					tag, pcal_groups[g].name, i, ref, d->v[k],
-					mask != 0xff ? " (bit 7 ignored)" : "");
-				diffs++;
-			}
-		}
-	}
-	return diffs;
-}
-
-/*
- * Mandatory check before and after every expander write: no driver bound,
- * every register of pcal_groups readable (no exceptions), every
- * non-volatile register as expected, and P0_7, if it is an
- * output, at the level it is driven to. Any failure latches the expander
- * unsafe. @tag: print the dump (self-test); failures always print it.
- */
-static int pcal_validate(struct bcm43xx_bt *bt, const char *tag,
-			 struct pcal_dump *d, bool mask_bit7)
-{
-	const char *t = tag ?: "expander check:";
-	u8 out0, cfg0, in0;
-	int ret, diffs;
-
-	memset(d, 0, sizeof(*d));
-	if (bt->exp_unsafe) {
-		dev_err(bt->dev, "%s expander is latched unsafe, not touching it\n", t);
-		return -EIO;
-	}
-	if (!bt->baseline.valid) {
-		pcal_set_unsafe(bt, "no valid probe baseline", -ENODATA);
-		return -EIO;
-	}
-	if (bt->exp->dev.driver) {
-		dev_err(bt->dev, "%s expander bound to driver %s\n", t,
-			bt->exp->dev.driver->name);
-		pcal_set_unsafe(bt, "driver bound", -EBUSY);
-		return -EBUSY;
-	}
-	ret = pcal_dump_read(bt, d);
-	if (tag || ret)
-		pcal_dump_print(bt, t, d);
-	if (ret) {
-		pcal_set_unsafe(bt, "register read failed", ret);
-		return ret;
-	}
-	diffs = pcal_dump_compare(bt, t, d, mask_bit7);
-	out0 = pcal_dump_reg(d, PCAL_OUT0);
-	cfg0 = pcal_dump_reg(d, PCAL_CFG0);
-	in0 = pcal_dump_reg(d, PCAL_IN0);
-	if (!(cfg0 & BT_EXP_BIT) && ((in0 ^ out0) & BT_EXP_BIT)) {
-		dev_err(bt->dev, "%s P0_7 driven %d but reads %d\n", t,
-			!!(out0 & BT_EXP_BIT), !!(in0 & BT_EXP_BIT));
-		diffs++;
-	}
-	if (diffs) {
-		if (!tag)
-			pcal_dump_print(bt, t, d);
-		pcal_set_unsafe(bt, "registers differ from the baseline", -EIO);
-		return -EIO;
-	}
-	return 0;
-}
-
-/*
- * Write @reg = @val, which differs from @old only in bit 7, and read it
- * back. A readback that fails or differs latches unsafe. A failed write
- * transfer returns the I2C error with *@xfer set; the caller decides (it
- * re-validates read-only).
- */
-static int pcal_write_bit7(struct bcm43xx_bt *bt, u8 reg, u8 old, u8 val,
-			   bool *xfer)
-{
-	u8 rb;
-	int ret;
-
-	*xfer = false;
-	if ((old ^ val) & ~BT_EXP_BIT) {
-		pcal_set_unsafe(bt, "internal: write would change more than bit 7", -EINVAL);
-		return -EINVAL;
-	}
-	if (old == val)
-		return 0;
-	ret = i2c_smbus_write_byte_data(bt->exp, reg, val);
-	if (ret) {
-		dev_err(bt->dev, "expander: write reg 0x%02x %02x->%02x failed: %d\n",
-			reg, old, val, ret);
-		*xfer = true;
-		return ret;
-	}
-	ret = pcal_read(bt, reg, &rb);
-	if (ret) {
-		pcal_set_unsafe(bt, "readback failed", ret);
-		return ret;
-	}
-	if (rb != val) {
-		dev_err(bt->dev, "expander: reg 0x%02x wrote %02x, reads %02x\n",
-			reg, val, rb);
-		pcal_set_unsafe(bt, "readback differs", -EIO);
-		return -EIO;
-	}
-	return 0;
-}
-
-/*
- * Drive BT_REG_ON. Validate first (no write at all if that fails), record
- * UNKNOWN (and raise BT_WAKE: power may be asserted) before the first
- * write, write output port 0 then (power on) configuration port 0, as the
- * 4.9 pcal6524 driver did, then validate again. Only a validated result
- * sets OFF/ON. No rollback writes: a failure leaves UNKNOWN.
- * bt->lock held.
+ * Drive BT_REG_ON. The owner validates first (no write at all if that
+ * fails), calls bt_reg_on_pre_write() (UNKNOWN, BT_WAKE high) before the
+ * first write, writes output port 0 then (power on) configuration port 0,
+ * as the 4.9 pcal6524 driver did, and validates again. Only a validated
+ * result sets OFF/ON. No rollback writes: a failure after a write leaves
+ * UNKNOWN. bt->lock held.
  */
 static int bt_reg_on_set(struct bcm43xx_bt *bt, bool on)
 {
-	const char *pre = NULL, *post = NULL;
-	struct pcal_dump d;
-	u8 out0, cfg0, want_out, want_cfg;
-	unsigned long long left;
-	bool xfer = false, engaged;
+	const char *tag = bt->st_verbose ? "bt selftest:" : NULL;
 	int ret;
 
-	if (bt->st_verbose) {
-		pre = on ? "bt selftest: before power on" : "bt selftest: before power off";
-		post = on ? "bt selftest: after power on" : "bt selftest: after power off";
-	}
-	left = crownlte_backoff_left(&bt->xfer_rl, ktime_get_boottime_ns() / NSEC_PER_MSEC);
-	if (left) {
-		dev_err_ratelimited(bt->dev, "expander writes held back after write transfer errors: %llu s left (BT_REG_ON state %s)\n",
-				    (left + 999) / 1000, bt_pwr_names[bt->pwr]);
-		return -EBUSY;
-	}
-	ret = pcal_validate(bt, pre, &d, bt->pwr == BT_PWR_UNKNOWN);
+	ret = crownlte_exp_set(bt->exp, BT_EXP_PIN, on,
+			       on ? CROWNLTE_EXP_DIR_OUTPUT : CROWNLTE_EXP_DIR_KEEP,
+			       tag, bt_reg_on_pre_write, bt);	/* off: stays an output (4.9) */
+	if (ret == -EBUSY)
+		dev_err_ratelimited(bt->dev, "expander writes held back after write transfer errors (BT_REG_ON state %s)\n",
+				    bt_pwr_names[bt->pwr]);
 	if (ret)
 		return ret;
-	out0 = pcal_dump_reg(&d, PCAL_OUT0);
-	cfg0 = pcal_dump_reg(&d, PCAL_CFG0);
-	want_out = on ? out0 | BT_EXP_BIT : out0 & ~BT_EXP_BIT;
-	want_cfg = on ? cfg0 & ~BT_EXP_BIT : cfg0;	/* off: stays an output (4.9) */
-
-	if (want_out != out0 || want_cfg != cfg0) {
-		bt->pwr = BT_PWR_UNKNOWN;
-		gpiod_set_value_cansleep(bt->bt_wake, 1);
-		ret = pcal_write_bit7(bt, PCAL_OUT0, out0, want_out, &xfer);
-		if (!ret)
-			ret = pcal_write_bit7(bt, PCAL_CFG0, cfg0, want_cfg, &xfer);
-		if (ret) {
-			/*
-			 * A failed transfer may or may not have reached the
-			 * chip: check everything else read-only (bit 7
-			 * ignored); a failed check latches unsafe. Transfer
-			 * errors are rate-limited (integration-8): more than
-			 * BT_XFER_ERR_BURST per window holds every expander
-			 * write back for a backoff (never for the rest of the
-			 * boot), after which a validated power-off recovers.
-			 */
-			if (xfer) {
-				bt->write_errors++;
-				left = crownlte_backoff_take(&bt->xfer_rl,
-							     ktime_get_boottime_ns() / NSEC_PER_MSEC,
-							     &engaged);
-				if (engaged)
-					dev_err(bt->dev, "expander: %u write transfer errors this boot, more than %d in %d s: writes held back for %llu s\n",
-						bt->write_errors, BT_XFER_ERR_BURST,
-						BT_XFER_ERR_WINDOW_MS / 1000, left / 1000);
-			}
-			if (xfer && !bt->exp_unsafe)
-				pcal_validate(bt, "after failed write", &d, true);
-			return ret;
-		}
-		/* both readbacks matched: now check everything, bit 7 included */
-		bt->exp_out0 = want_out;
-		bt->exp_cfg0 = want_cfg;
-		ret = pcal_validate(bt, post, &d, false);
-		if (ret)
-			return ret;
-	} else if (!(cfg0 & BT_EXP_BIT) && pre) {
-		/* nothing to write: the check above is the readback */
-		dev_info(bt->dev, "bt selftest: P0_7 already %s\n", on ? "high" : "low");
-	}
-	bt->exp_out0 = want_out;
-	bt->exp_cfg0 = want_cfg;
 	bt->pwr = on ? BT_PWR_ON : BT_PWR_OFF;
 	return 0;
 }
@@ -589,7 +252,7 @@ static int bt_power_off(struct bcm43xx_bt *bt)
 	if (ret) {
 		dev_err(bt->dev, "power off from %s failed: %d, BT_REG_ON state %s%s, BT_WAKE=%d\n",
 			bt_pwr_names[from], ret, bt_pwr_names[bt->pwr],
-			bt->exp_unsafe ? ", expander unsafe" : "",
+			bt_exp_unsafe(bt) ? ", expander unsafe" : "",
 			gpiod_get_value_cansleep(bt->bt_wake));
 		/* still ON if nothing was written: count edges again */
 		if (bt->pwr == BT_PWR_ON)
@@ -640,7 +303,7 @@ static int bt_power_on(struct bcm43xx_bt *bt)
 			gpiod_set_value_cansleep(bt->bt_wake, 0);
 		dev_err(bt->dev, "power on failed: %d, BT_REG_ON state %s%s, BT_WAKE=%d\n",
 			ret, bt_pwr_names[bt->pwr],
-			bt->exp_unsafe ? ", expander unsafe" : "",
+			bt_exp_unsafe(bt) ? ", expander unsafe" : "",
 			gpiod_get_value_cansleep(bt->bt_wake));
 		return ret;
 	}
@@ -694,10 +357,10 @@ static u32 st_readl(phys_addr_t pa)
 
 static int st_bus(struct bcm43xx_bt *bt)
 {
+	struct crownlte_exp_pin_info i;
 	u32 con, dat, pud;
 	int reset_fn, reset_level, ret;
-	struct pcal_dump d;
-	u8 o, c, in;
+	bool level = false;
 
 	/* GPIO bank reads only (4.9 reads gpg3 through its pinctrl driver) */
 	con = st_readl(GPG3_BASE);
@@ -708,24 +371,19 @@ static int st_bus(struct bcm43xx_bt *bt)
 	st_info(bt, "bus exp_reset gpg3-6 fn=%d level=%d pud=%d (gpg3 con=%08x dat=%02x)\n",
 		reset_fn, reset_level, (pud >> (EXP_RESET_PIN * 4)) & 0xf, con,
 		dat & 0xff);
-	st_info(bt, "bus expander %s addr 0x%02x driver=%s probe_baseline=%s unsafe=%d\n",
-		dev_name(&bt->exp->dev), bt->exp->addr,
-		bt->exp->dev.driver ? bt->exp->dev.driver->name : "none",
-		bt->baseline.valid ? "ok" : "MISSING", bt->exp_unsafe);
-	pcal_dump_print(bt, "bt selftest: probe", &bt->baseline);
-	ret = pcal_validate(bt, "bt selftest: now", &d,
-			    bt->pwr == BT_PWR_UNKNOWN);
+	/* read-only: the owner prints its probe and current dumps */
+	ret = crownlte_exp_check(bt->exp, "bt selftest:");
 	if (!reset_level)
 		st_err(bt, "bus expander reset line gpg3-6 reads LOW (expander held in reset?)\n");
 	if (ret)
 		return ret;
-	o = pcal_dump_reg(&d, PCAL_OUT0);
-	c = pcal_dump_reg(&d, PCAL_CFG0);
-	in = pcal_dump_reg(&d, PCAL_IN0);
-	st_info(bt, "bus P0_7 (BT_REG_ON) now: %s, out=%d, level=%d, state %s\n",
-		(c & BT_EXP_BIT) ? "input" : "output", !!(o & BT_EXP_BIT),
-		!!(in & BT_EXP_BIT), bt_pwr_names[bt->pwr]);
-	return 0;
+	crownlte_exp_pin_info(bt->exp, BT_EXP_PIN, &i);
+	ret = crownlte_exp_read_level(bt->exp, BT_EXP_PIN, &level);
+	st_info(bt, "bus P0_7 (BT_REG_ON) now: %s, out=%d, level=%d%s, state %s%s\n",
+		i.output ? "output" : "input", i.out, level,
+		ret ? " (read failed)" : "", bt_pwr_names[bt->pwr],
+		i.usable ? "" : ", P0_7 unusable");
+	return ret;
 }
 
 /* baud error in 1/100 %, as samsung_tty programs it (UBRDIV + UFRACVAL) */
@@ -1127,10 +785,10 @@ static void st_result(struct bcm43xx_bt *bt, const char *stage,
 {
 	if (stage && !strcmp(stage, "quiesce"))
 		st_info(bt, "RESULT ABORT suspend/shutdown, state %s%s\n",
-			bt_pwr_names[bt->pwr], bt->exp_unsafe ? ", expander unsafe" : "");
+			bt_pwr_names[bt->pwr], bt_exp_unsafe(bt) ? ", expander unsafe" : "");
 	else if (stage)
 		st_err(bt, "RESULT FAIL stage=%s, state %s%s\n", stage,
-		       bt_pwr_names[bt->pwr], bt->exp_unsafe ? ", expander unsafe" : "");
+		       bt_pwr_names[bt->pwr], bt_exp_unsafe(bt) ? ", expander unsafe" : "");
 	else
 		st_info(bt, "RESULT %s, state %s\n", pass, bt_pwr_names[bt->pwr]);
 }
@@ -1190,12 +848,12 @@ static void bt_selftest_work(struct work_struct *work)
 	} else if (bt_power_on(bt)) {
 		stage = "power";
 	} else {
-		u8 in0 = 0;
+		bool level = false;
 
-		ret = pcal_read(bt, PCAL_IN0, &in0);
+		ret = crownlte_exp_read_level(bt->exp, BT_EXP_PIN, &level);
 		st_info(bt, "power on (bt_wake=%d reg_on_level=%d%s)\n",
 			gpiod_get_value_cansleep(bt->bt_wake),
-			!!(in0 & BT_EXP_BIT), ret ? " read failed" : "");
+			level, ret ? " read failed" : "");
 		ret = st_hci(bt, tty);
 		if (ret == -ESHUTDOWN)
 			stage = "quiesce";
@@ -1280,7 +938,7 @@ static ssize_t bt_reg_on_state_show(struct device *dev,
 
 	mutex_lock(&bt->lock);
 	n = sysfs_emit(buf, "%s%s\n", bt_pwr_names[bt->pwr],
-		       bt->exp_unsafe ? " unsafe" : "");
+		       bt_exp_unsafe(bt) ? " unsafe" : "");
 	mutex_unlock(&bt->lock);
 	return n;
 }
@@ -1292,71 +950,31 @@ static struct attribute *bcm43xx_bt_attrs[] = {
 };
 ATTRIBUTE_GROUPS(bcm43xx_bt);
 
-static void bt_put_i2c_client(void *data)
-{
-	put_device(&((struct i2c_client *)data)->dev);
-}
-
 static void bt_put_node(void *data)
 {
 	of_node_put(data);
 }
 
 /*
- * Read-only expander baseline and the BT_REG_ON state found at probe.
- * Nothing is written (unlike 4.9, which had just reset and reprogrammed
- * the whole expander and then drove BT_REG_ON low). If the expander is not
- * in a sane state the BT_REG_ON state stays UNKNOWN and, latched unsafe,
- * is never written (BT_WAKE stays low: this driver never asserted power).
+ * The BT_REG_ON state found at probe, from the expander owner's read-only
+ * baseline. Nothing is written (unlike 4.9, which had just reset and
+ * reprogrammed the whole expander and then drove BT_REG_ON low). If P0_7
+ * is unusable (expander unsafe, or the pin refused by the owner at probe:
+ * inverted polarity, open-drain port, driven level differing from the pin)
+ * the state stays UNKNOWN and is never written (BT_WAKE stays low).
  * bt->lock held.
  */
 static void bt_probe_expander(struct bcm43xx_bt *bt)
 {
 	struct device *dev = bt->dev;
-	u8 o, c, in, pol, ocfg;
+	struct crownlte_exp_pin_info i;
 
 	bt->pwr = BT_PWR_UNKNOWN;
-	if (bt->exp->dev.driver) {
-		dev_err(dev, "expander %s is bound to driver %s: BT power disabled\n",
-			dev_name(&bt->exp->dev), bt->exp->dev.driver->name);
-		pcal_set_unsafe(bt, "driver bound at probe", -EBUSY);
-		return;
-	}
-	/*
-	 * The baseline must be complete: every register, the PCAL6524
-	 * extensions included. Any read error (also a transient one) leaves
-	 * no baseline and latches unsafe, so nothing is ever written.
-	 */
-	if (pcal_dump_read(bt, &bt->baseline)) {
-		if (bt->baseline.err_reg >= 0)
-			dev_err(dev, "expander %s reg 0x%02x unreadable (%d): no complete baseline, BT power disabled\n",
-				dev_name(&bt->exp->dev), bt->baseline.err_reg,
-				bt->baseline.err);
-		else
-			dev_err(dev, "expander %s reads one constant value (%d): no baseline, BT power disabled\n",
-				dev_name(&bt->exp->dev), bt->baseline.err);
-		bt->baseline.valid = false;
-		pcal_set_unsafe(bt, "baseline incomplete at probe", bt->baseline.err);
-		return;
-	}
-	pcal_dump_print(bt, "probe", &bt->baseline);
-	o = pcal_dump_reg(&bt->baseline, PCAL_OUT0);
-	c = pcal_dump_reg(&bt->baseline, PCAL_CFG0);
-	in = pcal_dump_reg(&bt->baseline, PCAL_IN0);
-	pol = pcal_dump_reg(&bt->baseline, PCAL_POL0);
-	ocfg = pcal_dump_reg(&bt->baseline, PCAL_OUT_CFG);
-	bt->exp_out0 = o;
-	bt->exp_cfg0 = c;
-
-	if (pol & BT_EXP_BIT) {
-		pcal_set_unsafe(bt, "P0_7 input polarity inverted at probe", -EIO);
-	} else if (ocfg & BIT(0)) {
-		pcal_set_unsafe(bt, "port 0 open-drain at probe", -EIO);
-	} else if (!(c & BT_EXP_BIT) && ((o ^ in) & BT_EXP_BIT)) {
-		dev_err(dev, "BT_REG_ON (P0_7) driven %d but reads %d at probe\n",
-			!!(o & BT_EXP_BIT), !!(in & BT_EXP_BIT));
-		pcal_set_unsafe(bt, "P0_7 level differs from its output at probe", -EIO);
-	} else if (!(c & BT_EXP_BIT) && (o & BT_EXP_BIT)) {
+	crownlte_exp_pin_info(bt->exp, BT_EXP_PIN, &i);
+	if (!i.usable) {
+		dev_err(dev, "BT_REG_ON (P0_7) unusable (%s): BT power disabled\n",
+			i.unsafe ? "expander unsafe" : "pin refused by the expander owner");
+	} else if (i.output && i.out) {
 		/* B1-read 2026-11-07: out=90,.. cfg=6f,.. in=90,..: P0_7 high */
 		bt->pwr = BT_PWR_ON_BOOT;
 		dev_info(dev, "BT_REG_ON (P0_7) driven high by the bootloader: state %s, not written at probe\n",
@@ -1364,15 +982,13 @@ static void bt_probe_expander(struct bcm43xx_bt *bt)
 	} else {
 		bt->pwr = BT_PWR_OFF;
 		dev_info(dev, "BT_REG_ON (P0_7) %s at probe: state %s\n",
-			 (c & BT_EXP_BIT) ? "an input" : "driven low",
-			 bt_pwr_names[bt->pwr]);
+			 i.output ? "driven low" : "an input", bt_pwr_names[bt->pwr]);
 	}
 }
 
 static int bcm43xx_bt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct device_node *np;
 	struct bcm43xx_bt *bt;
 	int ret;
 
@@ -1380,25 +996,18 @@ static int bcm43xx_bt_probe(struct platform_device *pdev)
 	if (!bt)
 		return -ENOMEM;
 	bt->dev = dev;
-	bt->xfer_rl = (struct crownlte_backoff)
-		CROWNLTE_BACKOFF_INIT(BT_XFER_ERR_BURST, BT_XFER_ERR_WINDOW_MS,
-				      BT_XFER_ERR_BACKOFF_MS, BT_XFER_ERR_BACKOFF_MAX_MS);
 	mutex_init(&bt->lock);
 	spin_lock_init(&bt->irq_lock);
 	spin_lock_init(&bt->rx_lock);
 	init_waitqueue_head(&bt->rx_wait);
 	INIT_DELAYED_WORK(&bt->st_work, bt_selftest_work);
 
-	np = of_parse_phandle(dev->of_node, "samsung,bt-reg-on-expander", 0);
-	if (!np)
-		return dev_err_probe(dev, -EINVAL, "no samsung,bt-reg-on-expander\n");
-	bt->exp = of_find_i2c_device_by_node(np);
-	of_node_put(np);
-	if (!bt->exp)
-		return dev_err_probe(dev, -EPROBE_DEFER, "expander i2c client not yet registered\n");
-	ret = devm_add_action_or_reset(dev, bt_put_i2c_client, bt->exp);
+	bt->exp = devm_crownlte_exp_get(dev, "samsung,bt-reg-on-expander");
+	if (IS_ERR(bt->exp))
+		return dev_err_probe(dev, PTR_ERR(bt->exp), "expander owner\n");
+	ret = crownlte_exp_claim(bt->exp, BT_EXP_PIN, "BT_REG_ON (bcm43xx)");
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "claim P0_7\n");
 
 	bt->uart_np = of_parse_phandle(dev->of_node, "samsung,bt-uart", 0);
 	if (!bt->uart_np)
@@ -1446,8 +1055,8 @@ static int bcm43xx_bt_probe(struct platform_device *pdev)
 	}
 
 	dev_info(dev, "rfkill \"bcm43xx Bluetooth\" = rfkill%d (blocked), host-wake irq %d, expander %s P0_7 state %s%s\n",
-		 bt_rfkill_index(bt), bt->host_wake_irq, dev_name(&bt->exp->dev),
-		 bt_pwr_names[bt->pwr], bt->exp_unsafe ? " UNUSABLE (unsafe)" : "");
+		 bt_rfkill_index(bt), bt->host_wake_irq, crownlte_exp_name(bt->exp),
+		 bt_pwr_names[bt->pwr], bt_exp_unsafe(bt) ? " UNUSABLE (unsafe)" : "");
 
 	if (of_property_read_bool(dev->of_node, "samsung,bt-selftest")) {
 		s64 now = ktime_to_ms(ktime_get_boottime());
