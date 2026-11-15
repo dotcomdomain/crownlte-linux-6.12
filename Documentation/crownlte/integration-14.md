@@ -1,0 +1,300 @@
+# crownlte integration 14
+
+Branch `crownlte-integration-14` from integration-13 r1 `d25685abe`, worktree `/mnt/ssd/int14`.
+**Build only; not run on the phone.** Six Sol-approved branches merged; ramdisk build-38 (build-37
+plus the usb.rc overlay of int13-fix section 4).
+
+## 1. Merge table
+
+| # | Branch | Tip | Base | Brings | Merge commit | Conflicts |
+|---|---|---|---|---|---|---|
+| 1 | crownlte-int13-fix | f162cb5f5 | int13 | battery 0x66 owner, NFC bus pin group (DT), charger kick = 4.9 policy, dt-bus-check, kick49 model | 2e0c8e388 | none |
+| 2 | crownlte-hw-7 | e3d2e898b | int13-fix r1 c03158a65 | NFC self-test with the FIRM wake (`crownlte-sec-nfc.c`, `crownlte-sec-nfc-seq.h`) | 248095066 | none: its own changes touch nothing int13-fix changed after r1 |
+| 3 | crownlte-eff-2 | a4d93afb9 | int13 | real s2idle (`samsung,s2idle`), MUIC path-switch poll fixes, sx9320 debug work | 4ec72af34 | `max77705-typec-model/model.c` (below) |
+| 4 | crownlte-hw-6 | 22e89e758 | int13 | touch LP + wake gestures (`samsung,hw6-touch-lp`), grip fail-safe | fa259dd94 | none |
+| 5 | crownlte-sleep-3 | f7f5ff4bb | int13 | D-PHY reset select, readiness gate, breadcrumbs, bounded display fallback; `sleep3.dtsi` | bbf11f97e | none |
+| 6 | crownlte-audio-a6 | 40eabf4af | int13 | Star-Madera card fix; `SND_DYNAMIC_MINORS` | 3ba6117c8 | none |
+
+Integration commits: `b1a9d6ae2` the four int14 DTBs, `c08d2636c` `crownlte-int14.config`,
+`d50eb797d` the `cal_dfs_set_rate_restore()` declaration (W=1), `921c6d31f` the refusal model
+(section 2.1), and this document.
+
+**Shared files, merged by git:**
+- `exynos9810-max77705-muic.c`: eff-2's poll fixes with int13-fix/hw-7's 0x66 owner routing;
+- `crownlte-sx9320.c`: eff-2's debug work only while the grip is enabled, with hw-6's fail-safe;
+- `exynos9810-sleep.c` / `.h`: hw-6's runtime wake bit (`exynos9810_sleep_wake_require()`) with
+  sleep-3's display-domain veto;
+- `max77705-ro-battery.c`, `crownlte-max77705-pmic.c` / `.h`, `i2c-exynos5.c`, `hw5-nfc.dtsi`,
+  `dt-bus-check.py`: int13-fix and hw-7, one history.
+
+**The one conflict:** `tools/testing/crownlte/max77705-typec-model/model.c`. Both sides add new code at
+the same place: int13-fix the 0x66 owner shim and `owner_late`, eff-2 `path_poll` and `path_sleep`.
+Both are kept. The model compiles the merged MUIC driver and passes all 15 scenarios plus 20000
+storms, with the owner and on the raw 0x66 path.
+
+## 2. Integration points
+
+### 2.1 sleep-3 display and hw-6 touch: screen state and bounded refusals
+
+- **Screen state.** hw-6 follows sleep-2's display notifier. sleep-3 does not change the notifier
+  API (`exynos9810_display_register_notifier()` still delivers the current state).
+  - `dp_notify(OFF)` ends every screen off, including a failed one: the display is then FAILED,
+    dark.
+  - `dp_notify(ON)` follows only a successful screen on.
+- **Wake bits.** hw-6's runtime wake bit joins sleep-1's 0x60c required bits through
+  `exynos9810_sleep_wake_require()`. sleep-3 does not touch that path. `hw6-order-check` (lock
+  order, S2 refusal, S5, S7) passes on the merged sources.
+- **Refusals.** Each side refuses at most 2 system suspends, then falls back:
+  - touch (`sec_ts_pm_suspend()`): SENSE_OFF, no wake, until the screen on;
+  - display (`dp_suspend()`): the `display-domain-on` veto, and s2idle with the domain on.
+
+  Each suspend attempt is aborted by at most one of them; the device order decides which is asked
+  first.
+- **Model** (`tools/testing/crownlte/int14-refusal-model.{c,sh}`). It runs the real decisions of
+  both model headers and the drivers' bookkeeping, both device orders, touch faults (none, broken,
+  flapping, random × 2000 seeds), the display stuck or not, and s2idle forced or not:
+  - touch IC consistently broken or fine, display domain stuck: **at most 4 refused suspends in a
+    row (2 + 2)**, a suspend by the 5th attempt;
+  - **flapping touch IC** (low power established on some attempts only), touch first: an attempt
+    touch accepts resets its count (hw-6 design: established = fine), even when the display then
+    aborts that attempt. The display aborts at most 2, so **at most 8 in a row (2 + 1 + 2 + 1 + 2)**,
+    a suspend by the 9th attempt;
+  - deep is never attempted in the display fallback, and s2idle goes ahead with the domain on;
+  - mutations caught: touch never falls back, display never falls back, fallback without the deep
+    veto (all unbounded).
+
+  The combined bound is finite in every case: 4, or 8 with a flapping IC. Both branches are left
+  as approved. If the owner wants 4 in all cases, hw-6 would reset its count only when a sleep
+  actually happened, not on an accepted attempt.
+
+### 2.2 sleep-3 fallback and eff-2 real s2idle
+
+- **eff-2's s2idle** uses CPU states only: C2 on the armed big cores, WFI-S2I elsewhere, with the
+  tick frozen. It has no SoC power mode, so every power domain stays powered. That is what
+  sleep-3's fallback relies on: s2idle with pd-dpu on, readiness and the aclk reference intact, and
+  SysMMUs that keep translating when DMA is busy.
+- **Timers.** sleep-3 parks its retry work across s2idle and arms nothing. With eff-2, timers do
+  not run while frozen anyway.
+- **Trial history.** sleep-3 was developed and trialled on eff2-r2 (int13 + eff-2).
+- **Veto list.** It merged cleanly (append-only ABI): sleep-3 appends `E9810_VETO_DISPLAY_DOMAIN`,
+  and the refusal list is unchanged. `e9810-sleep-test`: 142 checks, 0 failures.
+
+### 2.3 int13-fix battery and the display notifier
+
+- **Subscription.** The battery safety timer subscribes to the same notifier. The API and the
+  events are unchanged by sleep-3 (2.1).
+- **Effect on the timer.** Screen on: the timer stands still. Screen off, or a FAILED (dark)
+  display: it runs. No display power control (`-ENODEV`): unknown, treated as on.
+- **Test.** kick49: 30 scenarios and 1.65 million random polls, 0 mismatches; mutants 30 of 30.
+
+### 2.4 audio-a6 and int10 audio suspend
+
+- **Scope.** audio-a6 changes `star-a5.c`, `madera.c`, `extcon-madera.c` and the Kconfig, plus
+  `SND_DYNAMIC_MINORS=y` and `SND_MAX_CARDS=32`. No other branch touches audio.
+- **Device nodes.** With dynamic minors the `/dev/snd/*` names are unchanged; only the minor
+  numbers move.
+- **Models.** int10's audio suspend model (`audio-pm-model`) passes with its 6 mutations;
+  `a6-cap-model` passes; A5b r2 and r3 pass.
+- **Hardware history.** In eff2-r2, int10's `audio selftest PM: PASS` already ran with the A5
+  card failing; A6 fixes the card registration (audio-a6.md).
+
+## 3. DTBs
+
+| DTB | Composition | sha256 |
+|---|---|---|
+| `exynos9810-crownlte-int14` (daily) | int13 daily + `samsung,s2idle` + `hw6-touch-lp.dtsi` + `sleep3.dtsi` | `6fa4750ef05befb505a57b294a4007fea72ed0680515a9f33a26f364c8348c0a` |
+| `exynos9810-crownlte-romram-v23a-int14` (trial) | int13 trial + the same three | `514105d5b847f9ec4eadc288e093d37e68e5eec5218e0c8ba1da2cfa10cb5856` |
+| `exynos9810-crownlte-romram-v23a-int14-rtc` | int14 trial + int13-rtc's delta (S-RTC) | `beee64ba1a1f96c4cc1fde969efe1716756852047e2e4f2af9669e04db43fe8a` |
+| `exynos9810-crownlte-romram-v23a-int14-nfcbl` | int14 trial + `hw5-nfc-bl.dtsi` (G-NFC-BL, owner-approved) | `d67a590293b724165da6c2adb7777aee0c984d4b9cf44301a681927d3c1f267c` |
+
+- **int13-fix's DT change is in.** int13's DTBs, rebuilt in this tree, are byte-identical to
+  int13-fix's: daily `d319d3ba`, trial `649e5717`, `-rtc` `a7de7290`, `-nfcbl` `f032e10d`. hw-7 and
+  audio-a6 have no DT change.
+- **Phandle-aware flattened check** (`/mnt/ssd/int14-tools/i14check.py`, int13's method; expected =
+  base + every part's delta):
+  - daily: 11 properties differ from int13, 11 expected from eff-2, hw-6 and sleep-3; **0
+    mismatches**, 0 part conflicts;
+  - trial: 11 and 11, **0**;
+  - `-rtc`: 9 and 9, **0**;
+  - `-nfcbl`: 1 and 1, **0**.
+- **dt-bus-check** on the four: **0 findings**.
+- **dtc warnings:** the same 34 as the int13 counterparts (thermal-zone phandle cells), nothing new.
+- **Switches** in all four: `s2idle`, `hw6-touch-lp`, `dpu-breadcrumb`, `charger-wdt-kick` (as
+  int13), `touch-follow-display`. `nfc-selftest` in the trials only.
+
+**Owner gates** (the DT property of every named gate, scanned):
+
+| Gate | daily | trial | -rtc | -nfcbl |
+|---|---|---|---|---|
+| S-RTC (`rtc-wake-alarm`) | closed | closed | **open** | closed |
+| G-NFC-BL (`g-nfc-bl-armed`) | closed | closed | closed | **open** |
+| G-NFC-FW, G-NFC-PWR, G-SD, G-OTG, G-USBC-IRQ, G-HAPTIC, G-LED, G-CHG-RESTART | closed | closed | closed | closed |
+| S2-PANEL-RAIL, S2-TOUCH-RAIL | not implemented (no property) | | | |
+
+## 4. Config
+
+`crownlte-int14.config` = `crownlte-int13.config` plus audio-a6's two lines (the same file as
+`crownlte-audio-a6.config`). It is stable under olddefconfig, sha256
+`29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad`. The other branches build with
+int13's config (hw-6's is identical to it).
+
+```
+3207c3207,3208
+< # CONFIG_SND_DYNAMIC_MINORS is not set
+---
+> CONFIG_SND_DYNAMIC_MINORS=y
+> CONFIG_SND_MAX_CARDS=32
+```
+
+## 5. Build and host tests
+
+- **W=1: 0 warnings, 0 errors** on all 19 C files the merge changed:
+  - `clk-exynos9810-composite.c`, `cpuidle-exynos9810.c`, `extcon-madera.c`, `i2c-exynos5.c`,
+    `crownlte-sx9320.c`, `sec_ts_y771.c`, `exynos-iommu.c`, `crownlte-sec-nfc.c`;
+  - `max77705-ro-battery.c`, `cal-clk-status.c`, `cal-if.c`, `crownlte-max77705-pmic.c`,
+    `exynos9810-max77705-muic.c`, `exynos9810-sleep.c`;
+  - `decon_drv.c`, `dpu_breadcrumb.c`, `dpu_power.c`, `madera.c`, `star-a5.c`.
+
+  `cal-if.c` had a pre-existing vendor `-Wmissing-prototypes` error, also present in int13 and noted
+  by sleep-3: `d50eb797d` adds the declaration (no caller, no behaviour change).
+- **Image:** the full build is rc 0 with 73 warnings, all in vendor bcmdhd (int13: the same 73).
+  The rebuild after `d50eb797d` has 0 warnings, and a re-make compiles nothing.
+- **Guard:** `crownlte-shub-guard s2` rc 0.
+- **Host suite** (`/mnt/ssd/int14-tools/tests-i14.sh`): every entry rc 0.
+
+| Test | Result |
+|---|---|
+| shub-tlf, e9810-eint, shub-s3, loglimit, rail-outcome | PASS (84 tlf lines; 102 eint; 864 rail cases) |
+| e9810-sleep-test (sleep-3, hw-6, eff-2 merged) | 142 checks, 0 failures |
+| display-model-test (sleep-3) | 8375575 checks, 0 failures |
+| panel-brt, gen_mdnie | 198/0; tables identical to the tree |
+| sec-nfc-bl (hw-5) / sec-nfc-seq (hw-7) | 52534941/0 / 3616527/0 |
+| touch-lp-model-test (hw-6, against sleep-3's display model header) | 6265012 checks, 0 failures |
+| hw6-order-check | 0 failures |
+| cal-clk-status-test (sleep-3) | 200022 checks, 0 failures (rerun after `d50eb797d`) |
+| int14-refusal-model (new, 2.1) | 72108 checks, 0 failures; 3 mutations caught |
+| audio-pm-model (int10) + 6 mutations / a6-cap-model / A5b r2, r3 | PASS / PASS / 15497/0, 34267/0 |
+| max77705 typec model (hw-4, int13-fix owner, eff-2 poll) | 15 scenarios + 20000 storms PASS, with the owner and raw |
+| kick49 (int13-fix) / kick49-mutants | 30 scenarios + 1650000 polls, 0 mismatches / 30 of 30 |
+| dt-bus-check | 4 DTBs, 0 findings |
+
+## 6. Ramdisk build-38 (the usb.rc overlay)
+
+int13-fix section 4 proposed it. It was cheap, so it is included:
+- **Branch:** `romram-adb-audio-usbrc` `4299c8c` in the rom-ram source, on build-37's
+  `romram-adb-audio` `38f4528`.
+- **Rule:** `gen_payload.py` comments out every `write /sys/kernel/config/usb_gadget/g1/UDC` in
+  `/vendor/etc/init/init.samsungexynos9810.usb.rc` (42 lines) and the 3 `android_usb` writes of the
+  `sys.usb.ffs.ready=1 && sys.usb.config=adb` action.
+  - The section headers stay, so no command moves to another trigger. `setprop sys.usb.state` and
+    the g1 ID writes stay.
+  - The generator stops if the file has no g1 UDC write left to disarm.
+- **Build options:** build-37's, from its log: `ADB=1 ADB_ROOT=1`, its adb key,
+  `EFS_RO_DIR=/mnt/ssd/a5/efs-ro-a5`, `SHUB_S2=1`, `AUDIO_A5=1`, deadline 600.
+- **Result:** host test PASS. 155 manifest entries, replacements 8 -> 9. Against build-37 only
+  three things differ:
+  - the manifest line of the original (still verified by its sha256 `412b667f...`, now
+    `replace:`);
+  - one `R` line for the sanitized copy (`efbb5513...`);
+  - the payload id and the report.
+
+  Every other payload file is byte-identical.
+- **Artifact:** `rom-ram/build-38/diagnostic-initramfs.cpio.gz` sha256
+  `0fcaaa6c2d126c2f0dc2975654a5a4825268ed3ea6cc6dee67700d2d0ed88764`.
+
+## 7. Packs
+
+- **Kernel:** KO `/mnt/ssd/int14-tools/ko`, Image
+  `19d7ce862081cdeaf1f94567fa548429f050b9cfa0c03f0427ef906078306717`, config `29ab86cf...`.
+- **Pack inputs:** shim `bbea9590ba9bf57c673cee723e4e6817c08cdea7`, ramdisk build-38, parent
+  `a8198be0`, restore RECOVERY `8763860c`. Each recovery.img is 68149248 bytes.
+
+| Pack | recovery.img sha256 | manifest.json sha256 | loader |
+|---|---|---|---|
+| `rom-ram/pack-romram-int14` | `12e1c02ef319b8c0570909e6558e9ee8a1535cdcc1ae6565ebab7451228954af` | `330f2b71d249b084e3b30ebab6de2b08fddd68f46cce609de777a01ec5683915` | `1360023e...` |
+| `rom-ram/pack-romram-int14-rtc` | `f415a68f772576423a25fd0e0c055486487b2b4021c2e53dbf8a1ca2cc15b4e0` | `0601b0e5bdc85adf8ff91879269d118b6239257df8c59f4815b9b211807b9175` | `74ae1f18...` |
+| `rom-ram/pack-romram-int14-nfcbl` | `05096920908a07f55bf87fd588551545ffc97544a01f07a9de5ee3e14292d232` | `12eb9807a38505545571c8549fe37f3cfe8c515eb9c1420c886556c59c358027` | `0915f5af...` |
+
+PC: `trial-romram-20261104\int14\`, `\int14-rtc\`, `\int14-nfcbl\`, each with `SHA256SUMS` and
+`PROVENANCE.txt`. The packs contain device data: do not publish.
+
+## 8. Combined trial checklist (`int14` pack, unless noted)
+
+1. **Display** (sleep-3): the display power trial at ~242 s.
+   - `display power: step ...` lines, `trial 1 screen off/on: PASS`,
+     `trial 2 suspend/resume with the screen off: PASS`, `trial done: 2 PASS 0 FAIL`;
+   - no `REFUSED` step, no `suspend FALLBACK`;
+   - `display_power_fallback` = `0 stuck_refusals 0 of 2 ...`.
+2. **Battery** (int13-fix):
+   - `MAX77705 PMIC id 05 rev 03 (owner)`; `/sys/class/power_supply` = ac battery usb wireless; no
+     WATCHDOG KILLING; `sys.boot_completed=1`;
+   - `charger wdt kick enabled: ... USB NTC >= 80.0 C ... safety timer ... G-CHG-RESTART closed`;
+   - kicking while charging, wakeup source `max77705-chg-wdt` active only while charging;
+   - `battery/lcd` follows the screen (`1`/`0`).
+3. **NFC** (hw-5/hw-7):
+   - `hw5 selftest: nfc PASS NCI version 0x10, CORE_RESET_RSP 40 00 03 00 10 00, CORE_INIT_RSP ...`
+     with the last bytes starting **`45 00 51`**;
+   - `/dev/sec-nfc` (nfc nfc 0660).
+4. **Audio** (a6):
+   - no `Illegal inmode` and no `ASoC: failed to register soundcard`;
+   - `ls /dev/snd`: pcmC0D0p..C0D7p, pcmC0D8c..C0D14c, pcmC0D15p, comprC0D5, comprC0D24, controlC0;
+   - `audio selftest A5: PASS ... capture_paths=5/5 accdet=running` at ~90 s;
+   - `audio selftest PM: PASS` (int10);
+   - `card "Star-Madera" registered at ~21000 ms` and the HPOUT2 cap lines;
+   - then audio-a6.md section 8 items 2-5.
+5. **Touch LP** (hw-6): hardware-6.md section 1.7.
+   - `hw6 selftest: touch LP PASS`;
+   - DT2W on, screen off: `low power on (screen off): flags 0x04`, a double tap wakes;
+   - 30 screen off/on cycles, then `suspends refused 0, fallbacks 0` and `lp_fallback` = `0 0 0 0`;
+   - nothing from the refusal paths of 2.1.
+6. **s2idle** (eff-2): T1 (`sleep 15; echo mem`, s2idle <= 15 s), then:
+   - `/sys/devices/system/cpu/cpu*/cpuidle/state*/s2idle/usage`: +1 per s2idle, WFI-S2I (state 2)
+     on cpu0-3, C2 (state 1) on cpu4-7 after 45 s;
+   - no C2-LOST, `PM: suspend exit`;
+   - `/sys/power/suspend_stats` counts it;
+   - s2idle no longer counts toward PID1's 600 s.
+7. **Deep T2** (int12 section 8, fresh boot):
+   - by 520 s: `echo deep`, `sleep 25; echo mem`, cable pulled, 3 min, power;
+   - `deep request: deep allowed` and the sleep-1 deep cycle lines, no refusal, checks within 30 s;
+   - the screen comes back on (sleep-3 screen on after the deep sleep).
+8. **USB/adb** (build-38):
+   - no `UDC core: g1: couldn't find an available UDC` lines and no `android_usb` EACCES lines;
+   - PID1's `USB stage=gadget-bound ... udc=10c00000.dwc3` as before;
+   - adb over NCM stays up past 170 s.
+9. **NFC with G-NFC-BL** (`int14-nfcbl` pack, owner-approved after the 4.9 and 6.12 version checks
+   passed, chip 45.00.51 = vendor). integration-13.md section 9 step 3:
+   - the probe line `/dev/sec-nfc: ... gate G-NFC-FW closed, G-NFC-BL on (bootloader mode: command 1
+     only), G-NFC-PWR ...`;
+   - capture `adb logcat -b all -v time` and `dmesg -w | grep -iE "nfc|G-NFC"`, then Settings -> NFC
+     on. Expected: no `refused` line, NFC stays on, an NDEF tag reads, and NFC off/on three times
+     gives a new session each time;
+   - `bootloader write of 8 bytes refused ... header 00 02 04 00`: the HAL wanted an update; stop and
+     report (G-NFC-FW is the owner's decision). `session timed out` / `deadline passed`: report with
+     the logcat;
+   - then step 4: Bluetooth again, and a screen off/on with NFC on.
+10. **S-RTC** (`int14-rtc`, only with the owner's go): int12 section 8 T3.
+
+## 9. Open owner gates
+
+- **Closed in every int14 DTB:** G-NFC-FW, S-RTC (except `-rtc`), G-SD, G-OTG, G-USBC-IRQ, G-HAPTIC,
+  G-LED, G-NFC-PWR, G-CHG-RESTART (not implemented: S2-PANEL-RAIL, S2-TOUCH-RAIL).
+- **Open:** G-NFC-BL in `-nfcbl` only (owner-approved for int14).
+- **Pending owner decisions after int14:**
+  - S-RTC (a wake-capable alarm; with one, the battery kick could follow 4.9's 30 s wake instead
+    of holding the wakeup source while charging, power-gates.md "When 4.9 kicks");
+  - G-CHG-RESTART;
+  - the later charger gates of power-gates.md (G-CHG-CURRENT, G-CHG-MODE, G-CHG-CV).
+
+## 10. Risks
+
+- **Combined refusal bound** (2.1): with a flapping touch IC, up to 8 refused suspends in a row
+  before a sleep (4 otherwise). It is bounded and modelled, not seen on hardware.
+- **No suspend while charging:** the battery's wakeup source (int13-fix r3) keeps the phone out of
+  suspend while it kicks. The owner kept it as the default until the S-RTC decision.
+- **First time together on hardware:** sleep-3 display + hw-6 touch LP + eff-2 s2idle. Each passed
+  alone (sleep-3 on eff2-r2), not all three in one boot. Checklist items 1, 5, 6 and 7 cover it.
+- **Ramdisk build-38** is new. Its only change is the usb.rc overlay, proven by the manifest diff.
+  If adb over USB regresses, build-37 is the fallback: same packs, ramdisk sha `8c6bdaee...`.
+- **NFC:** hw-7's CORE_RESET fix passed alone (hw7 pack). With `-nfcbl`, the first HAL session in
+  bootloader mode on 6.12 follows the owner's procedure, which stops at any refused update.
+- **audio-a6:** card registration is fixed by the host model and config only; not yet run.
