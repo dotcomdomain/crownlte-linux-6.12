@@ -469,6 +469,7 @@ struct mx_ro {
 	int muic_writes_at_probe;
 	u8 pmic_id, pmic_rev;
 	const char *pmic_src;		/* int13-fix B1: where the ID came from */
+	bool pmic_id_pending;		/* r2 (R2-S1): owner ID still to be taken */
 
 	/* charger watchdog kick, samsung,charger-wdt-kick (under lock) */
 	bool kick_en;
@@ -1594,6 +1595,35 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 }
 
 /*
+ * int13-fix r2 (Sol R2-S1): the battery registered before the 0x66 owner
+ * published its PMIC ID; take it once it does (the owner's published cache,
+ * no bus access). Caller holds m->lock.
+ */
+static void mx_pmic_id_refresh(struct mx_ro *m)
+{
+	u8 id, rev;
+	int ret;
+
+	if (!m->pmic_id_pending)
+		return;
+	ret = crownlte_max77705_pmic_id(&id, &rev);
+	if (ret == -EPROBE_DEFER)
+		return;
+	m->pmic_id_pending = false;
+	if (ret) {
+		m->pmic_src = "owner, ID read failed (after the battery probe)";
+		dev_warn(m->dev, "MAX77705 PMIC ID: the 0x%02x owner published its read error %d after the battery probe\n",
+			 MX_ADDR_PMIC, ret);
+		return;
+	}
+	m->pmic_id = id;
+	m->pmic_rev = rev;
+	m->pmic_src = "owner, published after the battery probe";
+	dev_info(m->dev, "MAX77705 PMIC id %02x rev %02x (owner, published after the battery probe)\n",
+		 id, rev);
+}
+
+/*
  * @kick: the regular monitor (charger watchdog kick supervised).
  * !@kick: the sensor hub's overheat refresh (R1-S1): "battery" always gets a
  * uevent after a good sample (the temperatures are not in @changed), "ac"
@@ -1606,6 +1636,7 @@ static void mx_update(struct mx_ro *m, bool kick)
 	int ret;
 
 	mutex_lock(&m->lock);
+	mx_pmic_id_refresh(m);
 	ret = mx_sample(m, &s);
 	if (kick)
 		mx_kick_supervise(m, ret ? NULL : &s);
@@ -2344,11 +2375,14 @@ static int mx_probe(struct i2c_client *client)
 		ret = crownlte_max77705_pmic_id(&m->pmic_id, &m->pmic_rev);
 		/*
 		 * int13-fix r1 (Sol R1-S1): the wait is bounded. The owner
-		 * publishes its early errors (allocation, ID read); if it
-		 * never gets that far (not probed at all), the driver core
-		 * stops the wait once the initcalls are done (no modules) or
-		 * after deferred_probe_timeout (modules): the battery then
-		 * registers without the informational PMIC ID.
+		 * publishes its early errors (allocation, ID read). While it
+		 * has published nothing, the driver core ends the wait once
+		 * the initcalls are done (no modules) or after
+		 * deferred_probe_timeout (modules). That condition is global,
+		 * not about the owner (r2, Sol R2-S1): the owner may still
+		 * publish later. The battery then registers without the
+		 * informational PMIC ID and the monitor takes it as soon as
+		 * the owner publishes it (mx_pmic_id_refresh()).
 		 */
 		if (ret == -EPROBE_DEFER) {
 			ret = driver_deferred_probe_check_state(dev);
@@ -2356,7 +2390,8 @@ static int mx_probe(struct i2c_client *client)
 				return dev_err_probe(dev, ret,
 						     "waiting for the MAX77705 PMIC owner (0x%02x)\n",
 						     MX_ADDR_PMIC);
-			m->pmic_src = "owner never probed, not read";
+			m->pmic_src = "owner ID unavailable at battery probe";
+			m->pmic_id_pending = true;
 		} else {
 			m->pmic_src = ret ? "owner, ID read failed" : "owner";
 		}
