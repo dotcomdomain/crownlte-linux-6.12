@@ -634,3 +634,31 @@ the R3 hold. Result: `display-model-test: 5978144 checks, 0 failures`.
 | **S6** (R5) the retry's screen on reset the refusal count (`want_on` true) | the count clears only on a screen off with the domain off, a fresh explicit screen on, or the resume of a suspend that went ahead | model, all want_on patterns × both faults; R4-reset mutant caught |
 | S6: a repeated unblank of a lit screen | not a fresh request: no clear | code read (`fresh_on`) |
 | S6: screen-off clear with the domain still on | not cleared (domain must read off) | model (clear requires the domain off) |
+
+### 13.4 R5 commits, tests, artifacts (packed at `41dc1290f`)
+
+| Commit | What |
+|---|---|
+| `c0d0834bf` | `dpu_power.c`: the refusal count survives the retry's screen on |
+| `b29d3af9f` | model: every want_on pattern, R4-reset mutant |
+| `41dc1290f` | section 13 (ledger) |
+
+- **Build:** W=1 0 warnings on `dpu_power.o`, the only changed kernel file. Full Image EXIT 0
+  (vendor `bcmdhd_101_16` warnings only), and a re-make compiles nothing. DTBs byte-identical.
+- **Host tests** (`/mnt/ssd/sleep3/tests-r5.sh`): every test rc 0. display-model 5978144/0, the
+  rest as in 12.4.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep3/ko-r5`) | `1b72522e8ae04442966c602864dfaba1fcc979ac85052e03f3e0ea8fa3f868f0` |
+| config (`crownlte-int13.config`, unchanged) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-sleep3` (unchanged) | `fc2943be00405614a79830cef849eb9ebc95a8a2d8242db49321efc86f665b16` |
+| gekko `rom-ram/pack-romram-sleep3-r5/recovery.img` (68149248 bytes) | `c0b15e83724636358f03883e9c4096f35e49ea19da4d734a3a8cd941919921c7` |
+| `manifest.json` | `dde9d36d4fdc9366bbda62c4e07048ace72f90ea5b6d2a26ee025fc6a202d2dd` |
+
+The pack uses shim `bbea959`, ramdisk build-37, loader `2d02c156`, parent `a8198be0` and restore
+RECOVERY `8763860c`. Against sleep3-r4, only the Image, loader, recovery, source, purpose and build
+dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r5.sh`; this was the first pack of r5, and the
+shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
+`C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r5\`. It contains device data, so do not
+publish it.
