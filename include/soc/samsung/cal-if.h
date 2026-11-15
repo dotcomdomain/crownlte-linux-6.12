@@ -55,6 +55,8 @@ extern int cal_dfs_set_rate(unsigned int id, unsigned long rate);
 extern int cal_dfs_extend_max_freq(unsigned int id, unsigned long rate,
 				   unsigned int *uv);
 extern int cal_dfs_set_rate_switch(unsigned int id, unsigned long switch_rate);
+/* int14: defined in cal-if.c, no caller; declared for W=1 (-Wmissing-prototypes) */
+extern int cal_dfs_set_rate_restore(unsigned int id, unsigned long switch_rate);
 extern unsigned long cal_dfs_cached_get_rate(unsigned int id);
 extern unsigned long cal_dfs_get_rate(unsigned int id);
 extern int cal_dfs_get_rate_table(unsigned int id, unsigned long *table);
