@@ -84,6 +84,15 @@ config EXYNOS9810_DIAGNOSTIC
 	  Optional explicit clock gate MMIO for early bring-up, activated only
 	  when the board supplies a s9p,clock-gates device tree node.
 
+config CROWNLTE_PCAL6524
+	bool "crownlte PCAL6524 GPIO expander owner (BT_REG_ON, NFC VEN/FIRM)"
+	depends on ARCH_EXYNOS && I2C && OF
+	help
+	  The one owner of the Note9 PCAL6524 expander at 0x22: consumers
+	  (Bluetooth, NFC) claim allowlisted pins and drive them only through
+	  it; every write is a validated single-bit read-modify-write. No
+	  gpiochip is registered.
+
 config EXYNOS9810_DIAGNOSTIC_MUIC
 	bool "Exynos9810 diagnostic MAX77705 USB path switch"
 	depends on ARCH_EXYNOS && I2C

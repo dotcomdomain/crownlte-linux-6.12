@@ -161,6 +161,41 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
 	trace_dwc3_set_prtcap(mode);
 }
 
+/* the device side of a mode transition; also the host-failure fallback */
+static int dwc3_mode_device_start(struct dwc3 *dwc)
+{
+	int ret;
+
+	dwc3_core_soft_reset(dwc);
+
+	dwc3_event_buffers_setup(dwc);
+
+	if (dwc->usb2_phy)
+		otg_set_vbus(dwc->usb2_phy->otg, false);
+	phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
+	phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
+
+	ret = dwc3_gadget_init(dwc);
+	if (ret)
+		dev_err(dwc->dev, "failed to initialize peripheral\n");
+	return ret;
+}
+
+/*
+ * A transition whose init failed leaves no role (current_dr_role 0): the
+ * role switch then reports USB_ROLE_NONE and the next request runs the
+ * whole transition again instead of being taken as already done.
+ */
+static void dwc3_mode_failed(struct dwc3 *dwc)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc->current_dr_role = 0;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+	dev_err(dwc->dev, "mode transition failed: no role until the next request\n");
+}
+
 static void __dwc3_set_mode(struct work_struct *work)
 {
 	struct dwc3 *dwc = work_to_dwc(work);
@@ -243,6 +278,21 @@ static void __dwc3_set_mode(struct work_struct *work)
 		ret = dwc3_host_init(dwc);
 		if (ret) {
 			dev_err(dwc->dev, "failed to initialize host\n");
+			/*
+			 * With a role switch whose default is the peripheral,
+			 * the peripheral is the recovery target: the role
+			 * switch then reports device, not the failed host.
+			 */
+			if (dwc->role_sw &&
+			    dwc->role_switch_default_mode != USB_DR_MODE_HOST) {
+				dev_err(dwc->dev, "falling back to peripheral\n");
+				spin_lock_irqsave(&dwc->lock, flags);
+				dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_DEVICE, false);
+				spin_unlock_irqrestore(&dwc->lock, flags);
+				ret = dwc3_mode_device_start(dwc);
+			}
+			if (ret)
+				dwc3_mode_failed(dwc);
 		} else {
 			if (dwc->usb2_phy)
 				otg_set_vbus(dwc->usb2_phy->otg, true);
@@ -260,18 +310,8 @@ static void __dwc3_set_mode(struct work_struct *work)
 		}
 		break;
 	case DWC3_GCTL_PRTCAP_DEVICE:
-		dwc3_core_soft_reset(dwc);
-
-		dwc3_event_buffers_setup(dwc);
-
-		if (dwc->usb2_phy)
-			otg_set_vbus(dwc->usb2_phy->otg, false);
-		phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
-		phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
-
-		ret = dwc3_gadget_init(dwc);
-		if (ret)
-			dev_err(dwc->dev, "failed to initialize peripheral\n");
+		if (dwc3_mode_device_start(dwc))
+			dwc3_mode_failed(dwc);
 		break;
 	case DWC3_GCTL_PRTCAP_OTG:
 		dwc3_otg_init(dwc);

@@ -83,8 +83,9 @@ int exynos_acpm_mfd_seal_write_policy(const struct acpm_mfd_write_policy *policy
 			policy->codec_rail, policy->shub_rail,
 			policy->irq_masks);
 	if (!ret)
-		pr_info(ACPM_MFD_PREFIX "microSD rail requests (gate G-SD) %s\n",
-			policy->sd_rails ? "ALLOWED" : "refused");
+		pr_info(ACPM_MFD_PREFIX "microSD rail requests (gate G-SD) %s, NFC rail requests (gate G-NFC-PWR) %s\n",
+			policy->sd_rails ? "ALLOWED" : "refused",
+			policy->nfc_rail ? "ALLOWED" : "refused");
 	return ret;
 }
 
@@ -120,6 +121,18 @@ int exynos_acpm_mfd_sd_rails_policy(void)
 
 	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
 	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.sd_rails;
+	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
+	return ret;
+}
+
+/* -EAGAIN until a policy is sealed, then 1 if the NFC rail (G-NFC-PWR) is allowed. */
+int exynos_acpm_mfd_nfc_rail_policy(void)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&acpm_mfd_policy_lock, flags);
+	ret = !acpm_mfd_policy_sealed ? -EAGAIN : acpm_mfd_policy.nfc_rail;
 	spin_unlock_irqrestore(&acpm_mfd_policy_lock, flags);
 	return ret;
 }
@@ -907,6 +920,99 @@ static int acpm_mfd_sd_rail_verify(u8 reg, u8 value, u8 mask, u8 before, u8 *aft
 
 static int acpm_mfd_send_update(u16 type, u8 reg, u8 value, u8 mask);
 
+/*
+ * The NFC rail request (gate G-NFC-PWR, acpm_mfd.h). Exact match: LDO38
+ * L38CTRL 0x6f, mask 0xc0, value 0x80 (on, the 4.9 opmode). No "off".
+ */
+static bool acpm_mfd_nfc_rail_request(u16 type, u8 reg, u8 value, u8 mask)
+{
+	return type == ACPM_MFD_TYPE_PMIC && reg == ACPM_MFD_NFC_L38_REG &&
+	       mask == ACPM_MFD_NFC_RAIL_MASK && value == ACPM_MFD_NFC_RAIL_ON;
+}
+
+static DEFINE_MUTEX(acpm_mfd_nfc_lock);
+static struct acpm_mfd_rail_stat acpm_mfd_nfc_stat;	/* under acpm_mfd_nfc_lock */
+static struct crownlte_backoff acpm_mfd_nfc_on_rl =
+	CROWNLTE_BACKOFF_INIT(ACPM_MFD_NFC_ON_BURST, ACPM_MFD_NFC_ON_WINDOW_MS,
+			      ACPM_MFD_NFC_ON_BACKOFF_MS, ACPM_MFD_NFC_ON_BACKOFF_MAX_MS);
+
+/*
+ * Caller holds acpm_mfd_nfc_lock. vsel must be 1.8 V and the rail off
+ * (mode 0b00): every other state is refused.
+ */
+static int acpm_mfd_nfc_rail_check(u8 value, u8 *cur, enum acpm_mfd_rail_check *kind)
+{
+	u8 mode;
+	int ret;
+
+	*kind = ACPM_MFD_CHK_READ_FAILED;
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_NFC_L38_REG, cur);
+	if (ret) {
+		pr_err(ACPM_MFD_PREFIX "nfc rail val %#04x refused: precheck read failed %d\n",
+		       value, ret);
+		return ret;
+	}
+	mode = *cur & ACPM_MFD_NFC_RAIL_MASK;
+	if ((*cur & ACPM_MFD_NFC_VSEL_MASK) != ACPM_MFD_NFC_L38_VSEL ||
+	    mode != ACPM_MFD_NFC_RAIL_OFF) {
+		pr_err(ACPM_MFD_PREFIX "nfc rail val %#04x refused: unexpected state 0x6f=%#04x\n",
+		       value, *cur);
+		*kind = ACPM_MFD_CHK_DENIED;
+		return -EPERM;
+	}
+	{
+		unsigned long long left;
+		bool engaged;
+
+		left = crownlte_backoff_take(&acpm_mfd_nfc_on_rl,
+					     ktime_get_boottime_ns() / NSEC_PER_MSEC,
+					     &engaged);
+		if (left) {
+			pr_err_ratelimited(ACPM_MFD_PREFIX "nfc rail on refused: backoff, %llu s left\n",
+					   (left + 999) / 1000);
+			*kind = ACPM_MFD_CHK_BACKOFF;
+			return -EBUSY;
+		}
+	}
+	*kind = ACPM_MFD_CHK_OK;
+	return 0;
+}
+
+static int acpm_mfd_nfc_rail_update(u16 type, u8 reg, u8 value, u8 mask,
+				    enum acpm_mfd_rail_outcome *out, void *caller)
+{
+	struct acpm_mfd_rail_step st = { .chk = ACPM_MFD_CHK_OK };
+	enum acpm_mfd_rail_outcome o;
+	u8 before = 0, after = 0, want;
+	int ret;
+
+	might_sleep();
+	mutex_lock(&acpm_mfd_nfc_lock);
+	ret = acpm_mfd_nfc_rail_check(value, &before, &st.chk);
+	if (!ret) {
+		st.sent = true;
+		ret = acpm_mfd_send_update(type, reg, value, mask);
+	}
+	if (!ret) {
+		want = (before & ~mask) | value;
+		ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, reg, &after);
+		if (!ret && after != want) {
+			pr_err(ACPM_MFD_PREFIX "nfc rail: read-back 0x6f=%#04x, expected %#04x\n",
+			       after, want);
+			ret = -EIO;
+		}
+	}
+	st.ret = ret;
+	o = acpm_mfd_rail_classify(&st);
+	acpm_mfd_rail_count(&acpm_mfd_nfc_stat, value == ACPM_MFD_NFC_RAIL_ON, o);
+	mutex_unlock(&acpm_mfd_nfc_lock);
+	pr_info(ACPM_MFD_PREFIX "nfc rail update reg=%#04x val=%#04x mask=%#04x %#04x -> %#04x from %pS: %d\n",
+		reg, value, mask, before, after, caller, ret);
+	if (out)
+		*out = o;
+	return ret;
+}
+
 static int acpm_mfd_sd_rail_update(u16 type, u8 reg, u8 value, u8 mask,
 				   enum acpm_mfd_rail_outcome *out, void *caller)
 {
@@ -1073,6 +1179,9 @@ static int acpm_mfd_update(u16 type, u8 reg, u8 value, u8 mask,
 	if (acpm_mfd_sd_rail_request(type, reg, value, mask) &&
 	    exynos_acpm_mfd_sd_rails_policy() == 1)
 		return acpm_mfd_sd_rail_update(type, reg, value, mask, out, caller);
+	if (acpm_mfd_nfc_rail_request(type, reg, value, mask) &&
+	    exynos_acpm_mfd_nfc_rail_policy() == 1)
+		return acpm_mfd_nfc_rail_update(type, reg, value, mask, out, caller);
 	if (acpm_mfd_shub_rail_request(type, reg, value, mask) &&
 	    exynos_acpm_mfd_shub_rail_policy() == 1) {
 		u8 before = 0, after = 0;

@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw5: NFC (Samsung S.LSI S3NRN82) and the PCAL6524 expander owner.
+ * Documentation/crownlte/hardware-5.md.
+ *
+ * 4.9 DT: sec-nfc@27 on hsi2c@108E0000 (USI08, i2c mode via PERIC1 SYSREG
+ * +0x102c, SPI 432, pins gpp5-0/gpp5-1 function 2, clocks USI08 276 /
+ * GATE_USI08 252, 400 kHz), irq gpa1-2, ven = expander pin 11 (P1_3),
+ * firm = expander pin 9 (P1_1), clk_req gpa2-6, clocks OSC_NFC (920) as
+ * "oscclk_nfc", nfc_pvdd "VDD_NFC_1P8" (S2MPS18 LDO38) with ldo_control.
+ *
+ * The expander at 0x22 gets its one owner (samsung,crownlte-pcal6524, no
+ * gpiochip): Bluetooth (P0_7) and NFC (P1_1, P1_3) are its consumers.
+ * Gates (both CLOSED here; exynos9810-crownlte-hw5-nfc-armed.dtsi, compile
+ * check only): G-NFC-FW (bootloader mode, NPT on) and G-NFC-PWR (LDO38).
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&{/soc@0/usi@109300c0/i2c@10930000/gpio@22} {
+	compatible = "samsung,crownlte-pcal6524";
+	/delete-property/ gpio-controller;
+	/delete-property/ #gpio-cells;
+	samsung,exp-pins = <7 9 11>;
+	samsung,exp-pin-names = "BT_REG_ON", "NFC_FIRM", "NFC_VEN";
+};
+
+&{/soc@0/pinctrl@10430000} {
+	hw5_hsi2c20_bus: hw5-hsi2c20-bus-pins {
+		samsung,pins = "gpp5-0", "gpp5-1";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+&{/soc@0} {
+	hw5_usi08_sysreg: syscon@1081102c {
+		compatible = "samsung,exynos9810-peric1-usi-sysreg", "syscon";
+		reg = <0x1081102c 0x4>;
+	};
+
+	usi@108e00c0 {
+		compatible = "samsung,exynos9810-usi";
+		reg = <0x108e00c0 0x20>;
+		clocks = <&{/clock-controller@15a80000} 252>,	/* GATE_USI08 */
+			 <&{/clock-controller@15a80000} 276>;	/* USI08 */
+		clock-names = "pclk", "ipclk";
+		samsung,sysreg = <&hw5_usi08_sysreg 0>;
+		samsung,mode = <3>;	/* I2C (4.9 usi@1081102C usi_v2_mode "i2c") */
+		samsung,clkreq-on;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		status = "okay";
+
+		i2c@108e0000 {
+			compatible = "samsung,exynos9810-hsi2c";
+			reg = <0x108e0000 0xc0>;
+			interrupts = <GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			clocks = <&{/clock-controller@15a80000} 276>,
+				 <&{/clock-controller@15a80000} 252>;
+			clock-names = "hsi2c", "hsi2c_pclk";
+			clock-frequency = <400000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&hw5_hsi2c20_bus>;
+			status = "okay";
+
+			hw5_nfc: nfc@27 {
+				compatible = "samsung,crownlte-sec-nfc";
+				reg = <0x27>;
+				interrupts-extended = <&{/soc@0/pinctrl@14050000/gpa1-gpio-bank} 2 IRQ_TYPE_EDGE_RISING>;
+				irq-gpios = <&{/soc@0/pinctrl@14050000/gpa1-gpio-bank} 2 GPIO_ACTIVE_HIGH>;
+				clk-req-gpios = <&{/soc@0/pinctrl@14050000/gpa2-gpio-bank} 6 GPIO_ACTIVE_HIGH>;
+				clocks = <&{/clock-controller@15a80000} 920>;	/* OSC_NFC */
+				clock-names = "oscclk_nfc";
+				samsung,nfc-expander = <&{/soc@0/usi@109300c0/i2c@10930000/gpio@22}>;
+				samsung,ven-pin = <11>;		/* P1_3 */
+				samsung,firm-pin = <9>;		/* P1_1 */
+				status = "okay";
+			};
+		};
+	};
+};

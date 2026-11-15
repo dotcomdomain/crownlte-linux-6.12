@@ -17,15 +17,27 @@
  * D+/D- however well the SoC PHY is configured. This driver does the one
  * thing that is needed: it routes D+/D- to the AP, and repeats that whenever
  * VBUS reappears.
+ *
+ * crownlte hw4 adds, only with DT samsung,typec-roles, the USB-C role
+ * handling (read-only role detection, the dwc3 role switch, the gated OTG
+ * VBUS boost and the gated MCU interrupt), see the second half of the file.
  */
 #include <linux/atomic.h>
+#include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/export.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_irq.h>
+#include <linux/pm_qos.h>
+#include <linux/pm_wakeup.h>
 #include <linux/soc/samsung/exynos9810-max77705-muic.h>
+#include <linux/usb/role.h>
 #include <linux/workqueue.h>
 #include <soc/samsung/exynos9810-sleep.h>
 
@@ -86,8 +98,11 @@ int exynos9810_max77705_muic_write_count(void)
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_muic_write_count);
 
+struct s9p_typec;
+
 struct s9p_muic {
 	struct i2c_client *client;
+	struct s9p_typec *tc;	/* hw4, NULL without samsung,typec-roles */
 	struct delayed_work work;
 	u8 last_bc;
 	bool applied;
@@ -204,9 +219,11 @@ static void muic_poll(struct work_struct *work)
 }
 
 /*
- * The bound instance, for exynos9810_max77705_bc_status(). Sol R1-S5: the
- * lookup and the whole read run under s9p_muic_global_lock, and remove
- * clears the pointer under it first, so a read never outlives the instance.
+ * The bound instance, for exynos9810_max77705_bc_status().
+ * sleep-1 Sol R1-S5: the lookup and the whole read run under
+ * s9p_muic_global_lock, and remove clears the pointer under it first, so a
+ * read never outlives the instance. integration-13: the USB-C poll, its
+ * interrupt thread and the teardown never take this lock.
  */
 static DEFINE_MUTEX(s9p_muic_global_lock);
 static struct s9p_muic *s9p_muic_global;
@@ -228,6 +245,993 @@ int exynos9810_max77705_bc_status(void)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_bc_status);
+
+/*
+ * ---------------------------------------------------------------------------
+ * crownlte hw4: USB-C roles, OTG VBUS and the MCU interrupt
+ * (Documentation/crownlte/hardware-4.md). Only with DT samsung,typec-roles on
+ * this node; without it the driver is exactly the path switch above.
+ *
+ * Role detection reads the MCU status (4.9 drivers/ccic/max77705_cc.c and
+ * max77705_pd.c), nothing is written to the MCU for it:
+ *   CC_STATUS0 (0x0a) CCStat[2:0]: 0 no connection, 1 SINK (we sink, Rd),
+ *     2 SOURCE (we source, Rp); 3..7 (audio/debug accessory, error,
+ *     disabled, RFU) are not a USB attach.
+ *   PD_STATUS1 (0x0d) bit 7 DataRole: 0 UFP, 1 DFP.
+ *   PD_STATUS0 (0x0c) PDMsg, read when PD_INT (0x04) PDMsgI is latched: the
+ *     source power transitions of 4.9 max77705_pd.c:440-553.
+ *   UIC/CC/PD/VDM_INT (0x02..0x05) are clear-on-read latches; read every
+ *     poll (after the status registers: race-free order) so a detach and
+ *     re-attach between two polls (CCStatI with an unchanged CCStat) is seen,
+ *     and so the interrupt line is released when G-USBC-IRQ is open.
+ *
+ * State rules (the host model in the hw4 doc checks them):
+ *  - dwc3 host only while attached with DataRole DFP and host not given up
+ *    for this connection; device otherwise. The requested role is confirmed
+ *    through usb_role_switch_get_role() (dwc3 reports USB_ROLE_NONE when a
+ *    transition failed and it has no role; host init failure falls back to
+ *    device in dwc3 itself); host is given up after 3 unconfirmed attempts,
+ *    device is re-requested until it is confirmed.
+ *  - VBUS only as source, without a hold and without a protection latch.
+ *  - Protection latches (overcurrent, lost boost, fault), PD holds and a
+ *    given-up host are cleared only by a successfully read CCStat 0 "no
+ *    connection" (tc_disconnect()): not by the other non-USB CC states
+ *    (accessory, error, disabled, RFU: device mode and VBUS off, state kept),
+ *    not by a PR_Swap, not by a change-and-back seen through CCStatI, not by
+ *    a communication loss or its recovery.
+ *  - PD holds end only at that disconnect, at their deadline (timed: in any
+ *    state, also unreadable or unattached) or at a source edge (edge hold: CC
+ *    SINK -> SOURCE, or PR_Swap to source).
+ *  - Three unreadable polls in a row: communication fallback = device mode
+ *    and VBUS off, retried every poll; latches, holds and the last CC state
+ *    kept, and the recovery compares against that state (no edge if
+ *    unchanged).
+ *  - Every poll reconciles what is still pending: the role request, a
+ *    failed boost off, the charger field restore.
+ */
+
+#define CCSTAT_MASK		0x07
+#define CCSTAT_NONE		0
+#define CCSTAT_SINK		1
+#define CCSTAT_SOURCE		2
+#define CCINT_CCSTATI		BIT(0)
+#define PDINT_PDMSGI		BIT(7)
+#define PDINT_DATAROLEI		BIT(5)
+#define PD1_DATAROLE_DFP	BIT(7)
+/* enum max77705_pdmsg (4.9 include/linux/ccic/max77705.h:387-413) */
+#define PDMSG_SRC_RESP_TIMEOUT	0x06	/* Source_PD_SenderResponseTimer_Timeout */
+#define PDMSG_HARDRESET_RX	0x16	/* HARDRESET_RECEIVED */
+#define PDMSG_VBUS_OFF		0x18	/* Get_Vbus_turn_off */
+#define PDMSG_HARDRESET_TX	0x19	/* HARDRESET_SENT */
+#define PDMSG_SRCTOSWAP		0x1a
+#define PDMSG_SWAPTOSNK		0x1b
+#define PDMSG_SWAPTOSRC		0x1d
+#define BC_CHGTYP_DCP		3
+
+#define TC_POLL_IDLE_MS		500	/* unattached or sink: deferrable */
+#define TC_POLL_RETRY_MS	500	/* something pending: normal timer */
+#define TC_POLL_SRC_MS		100	/* source: PD events, overcurrent */
+#define TC_POLL_IRQ_IDLE_MS	2000	/* with the interrupt: backup only */
+#define TC_FAIL_MAX		3	/* unreadable MCU polls -> fallback */
+#define TC_MON_FAIL_MAX		3	/* unreadable charger monitor -> off */
+#define TC_ROLE_SETTLE_MS	2000	/* dwc3 mode work incl. 100 ms reset */
+#define TC_ROLE_HOST_TRIES	3
+#define TC_HARDRESET_MS		760	/* 4.9 vbus_hard_reset_work */
+#define TC_RESP_TIMEOUT_MS	800	/* 4.9 SenderResponseTimer case */
+#define TC_STOP_TRIES		3
+
+/*
+ * MAX77705 charger (I2C 0x69), 4.9 include/linux/mfd/max77705-private.h and
+ * drivers/battery_v2/include/charger/max77705_charger.h.
+ */
+#define CHG_ADDR		0x69
+#define CHG_DTLS_00		0xb3
+#define  DTLS00_CHGIN(x)	(((x) >> 5) & 0x3)	/* MAX77705_CHGIN_DTLS 0x60 */
+#define  DTLS00_WCIN(x)		(((x) >> 3) & 0x3)	/* MAX77705_WCIN_DTLS 0x18 */
+#define  DTLS_INPUT_VALID	0x3
+#define CHG_DTLS_02		0xb5
+#define  DTLS02_BYP_OVC		BIT(0)	/* BYP_DTLS bit 0: bypass overcurrent */
+#define CHG_CNFG_00		0xb7
+#define  CNFG00_OTG_CTRL	0x0a	/* CHG_CNFG_00_OTG_CTRL = OTG[1] | BOOST[3] */
+#define CHG_CNFG_02		0xb9
+#define  CNFG02_OTG_ILIM_MASK	0xc0	/* CHG_CNFG_02_OTG_ILIM_MASK */
+#define  CNFG02_OTG_ILIM_900	0x40	/* MAX77705_OTG_ILIM_900 << 6 */
+#define CHG_CNFG_06		0xbd
+#define  CNFG06_CHGPROT_MASK	0x0c	/* 0b11 = unlocked */
+#define CHG_CNFG_08		0xbf
+#define  CNFG08_FSW_MASK	0x03	/* CHG_CNFG_08_REG_FSW_MASK */
+#define  CNFG08_FSW_3MHZ	0x00	/* MAX77705_CHG_FSW_3MHz */
+#define CHG_CNFG_12		0xc3
+#define  CNFG12_DISKIP		0x01	/* MAX77705_DISABLE_SKIP << 0 */
+
+/* MAX77705 top level (I2C 0x66), for G-USBC-IRQ only */
+#define TOP_ADDR		0x66
+#define TOP_PMICREV		0x01
+#define TOP_INTSRC		0x22
+#define TOP_INTSRC_MASK		0x23
+#define  INTSRC_CHG_TOP_FG	0x07
+#define  INTSRC_USBC		0x08
+
+#define XFER_TRIES		3
+
+enum tc_hold {
+	TC_HOLD_NONE,
+	TC_HOLD_TIMED,		/* hard reset / response timeout: back at hold_until */
+	TC_HOLD_EDGE,		/* Get_Vbus_turn_off: back at the next source edge */
+};
+
+struct s9p_typec {
+	struct s9p_muic *m;
+	struct device *dev;
+	struct i2c_adapter *adap;
+	struct mutex lock;
+	struct delayed_work work;	/* normal timer */
+	struct delayed_work idle;	/* deferrable */
+	bool stopping;
+
+	/* port, as last read successfully */
+	bool attached;
+	int cc;
+	bool pr_src;
+	bool dfp;
+	int fails;
+	bool comm_lost;			/* communication fallback active */
+
+	/* protection latches: cleared only by an observed "no connection" */
+	bool ovc, lost, fault;
+	int mon_fails;			/* charger reads failed in a row */
+
+	/* source power transitions */
+	enum tc_hold hold;
+	unsigned long hold_until;
+	bool refused_logged, qos_logged;
+
+	/* dwc3 role switch */
+	struct usb_role_switch *sw;
+	bool sw_logged;
+	enum usb_role role_req;
+	unsigned long role_req_t;
+	unsigned int role_tries;
+	bool host_failed;		/* given up for this connection */
+
+	/* VBUS boost, gate G-OTG */
+	bool otg_armed;
+	bool vbus_on;
+	u8 sv_ilim, sv_fsw, sv_skip;	/* snapshot, kept until restored */
+	bool wr_ilim, wr_fsw, wr_skip;	/* field may differ from its snapshot */
+	struct wakeup_source *ws;
+	bool ws_held;
+	u32 cpu, cpu_max_khz;
+	struct freq_qos_request qos;
+	bool qos_on;
+	unsigned long otg_on_count, ovc_count;
+
+	/* MCU interrupt, gate G-USBC-IRQ */
+	bool irq_armed;
+	int irq;
+	bool irq_req, irq_wake;
+	bool irq_on;			/* serving the port (not storm-disabled) */
+	u8 sv_intsrc_mask, sv_cc_int_m, sv_pd_int_m;
+	bool pend_intsrc, pend_ccm, pend_pdm;	/* mask may differ from saved */
+	unsigned long storm_start;
+	unsigned int storm_n;
+};
+
+static const char *const tc_role_name[] = {
+	[USB_ROLE_NONE] = "none", [USB_ROLE_HOST] = "host",
+	[USB_ROLE_DEVICE] = "device",
+};
+
+static int tc_xread(struct s9p_typec *t, u16 addr, u8 reg)
+{
+	union i2c_smbus_data d;
+	int i, ret = -EIO;
+
+	for (i = 0; i < XFER_TRIES; i++) {
+		ret = i2c_smbus_xfer(t->adap, addr, 0, I2C_SMBUS_READ, reg,
+				     I2C_SMBUS_BYTE_DATA, &d);
+		if (!ret)
+			return d.byte;
+	}
+	return ret;
+}
+
+/*
+ * The only MAX77705 write path of the hw4 code: one register, the masked
+ * field only, the register re-read right before and read back after (the
+ * field must read as written, else -EIO). Callers checked their gate.
+ */
+static int tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask, u8 val,
+		      const char *gate)
+{
+	union i2c_smbus_data d;
+	int i, old, rb, ret = -EIO;
+
+	old = tc_xread(t, addr, reg);
+	if (old < 0)
+		return old;
+	d.byte = (old & ~mask) | (val & mask);
+	if (d.byte == old)
+		return 0;
+	for (i = 0; i < XFER_TRIES; i++) {
+		atomic_inc(&s9p_muic_writes);
+		ret = i2c_smbus_xfer(t->adap, addr, 0, I2C_SMBUS_WRITE, reg,
+				     I2C_SMBUS_BYTE_DATA, &d);
+		if (!ret)
+			break;
+	}
+	if (ret) {
+		dev_err(t->dev, "%s: write %02x:%02x <= %02x failed: %d\n",
+			gate, addr, reg, d.byte, ret);
+		return ret;
+	}
+	rb = tc_xread(t, addr, reg);
+	if (rb < 0 || (rb & mask) != (val & mask)) {
+		dev_err(t->dev, "%s: %02x:%02x read back %02x, wanted %02x/%02x\n",
+			gate, addr, reg, rb < 0 ? 0xee : rb, val & mask, mask);
+		return rb < 0 ? rb : -EIO;
+	}
+	dev_info(t->dev, "%s: %02x:%02x %02x -> %02x\n", gate, addr, reg, old,
+		 rb);
+	return 0;
+}
+
+/* ---- VBUS boost (4.9 max77705_set_otg()), gate G-OTG ---- */
+
+/*
+ * The wakeup source is held while the boost is on (its overcurrent and
+ * lost-boost watch is a poll on a freezable workqueue, and the charger
+ * interrupt is not used) and while a timed VBUS return is pending.
+ */
+static void tc_ws_update(struct s9p_typec *t)
+{
+	bool want = t->vbus_on || t->hold == TC_HOLD_TIMED;
+
+	if (want == t->ws_held)
+		return;
+	if (want)
+		__pm_stay_awake(t->ws);
+	else
+		__pm_relax(t->ws);
+	t->ws_held = want;
+}
+
+/* 4.9 OTG_LIMIT step OTG_ON: big cluster cap; the boost waits for it */
+static int tc_otg_qos(struct s9p_typec *t, bool on)
+{
+	struct cpufreq_policy *pol;
+	int ret;
+
+	if (!on) {
+		if (t->qos_on)
+			freq_qos_remove_request(&t->qos);
+		t->qos_on = false;
+		return 0;
+	}
+	if (!t->cpu_max_khz || t->qos_on)
+		return 0;
+	pol = cpufreq_cpu_get(t->cpu);
+	if (!pol)
+		return -ENODEV;
+	ret = freq_qos_add_request(&pol->constraints, &t->qos, FREQ_QOS_MAX,
+				   t->cpu_max_khz);
+	cpufreq_cpu_put(pol);
+	if (ret < 0)
+		return ret;
+	t->qos_on = true;
+	return 0;
+}
+
+static bool tc_otg_fields_pending(struct s9p_typec *t)
+{
+	return t->wr_ilim || t->wr_fsw || t->wr_skip;
+}
+
+/* each field back to its snapshot; a field stays pending until it is */
+static int tc_otg_restore_fields(struct s9p_typec *t)
+{
+	int ret = 0, r;
+
+	if (t->wr_fsw) {
+		r = tc_xupdate(t, CHG_ADDR, CHG_CNFG_08, CNFG08_FSW_MASK,
+			       t->sv_fsw, "G-OTG");
+		if (!r)
+			t->wr_fsw = false;
+		ret = ret ?: r;
+	}
+	if (t->wr_skip) {
+		r = tc_xupdate(t, CHG_ADDR, CHG_CNFG_12, CNFG12_DISKIP,
+			       t->sv_skip, "G-OTG");
+		if (!r)
+			t->wr_skip = false;
+		ret = ret ?: r;
+	}
+	if (t->wr_ilim) {
+		r = tc_xupdate(t, CHG_ADDR, CHG_CNFG_02, CNFG02_OTG_ILIM_MASK,
+			       t->sv_ilim, "G-OTG");
+		if (!r)
+			t->wr_ilim = false;
+		ret = ret ?: r;
+	}
+	return ret;
+}
+
+/*
+ * Boost off and fields restored; lock held. Returns 0 only when the boost
+ * is off and no field is pending; what failed stays pending and is retried
+ * by the next poll (or the bounded teardown).
+ */
+static int tc_otg_off(struct s9p_typec *t, const char *why)
+{
+	int ret;
+
+	if (t->vbus_on) {
+		ret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_00, CNFG00_OTG_CTRL, 0,
+				 "G-OTG");
+		if (ret) {
+			dev_err(t->dev, "VBUS off (%s): CNFG_00 write failed: %d, retrying\n",
+				why, ret);
+			return ret;
+		}
+		msleep(50);	/* 4.9: 50 ms after the boost off */
+		t->vbus_on = false;
+		dev_info(t->dev, "VBUS off (%s)\n", why);
+	}
+	tc_otg_qos(t, false);
+	tc_ws_update(t);
+	ret = tc_otg_restore_fields(t);
+	if (ret)
+		dev_err(t->dev, "charger field restore pending (%d): retrying\n", ret);
+	return ret;
+}
+
+static int tc_otg_save(struct s9p_typec *t, u8 reg, u8 mask, u8 *sv)
+{
+	int v = tc_xread(t, CHG_ADDR, reg);
+
+	if (v < 0)
+		return v;
+	*sv = v & mask;
+	return 0;
+}
+
+/* a charger read failed: bounded, then the fault latch (until detach) */
+static void tc_otg_read_failed(struct s9p_typec *t, int err, const char *what)
+{
+	if (++t->mon_fails < TC_MON_FAIL_MAX)
+		return;
+	t->fault = true;
+	dev_err(t->dev, "charger unreadable (%s: %d, %d times): VBUS off, latched until detach\n",
+		what, err, t->mon_fails);
+	tc_otg_off(t, "charger unreadable");
+}
+
+static int tc_otg_on(struct s9p_typec *t)
+{
+	int c06, d00, bc, ret;
+
+	if (!t->otg_armed) {
+		if (!t->refused_logged) {
+			t->refused_logged = true;
+			dev_info(t->dev, "VBUS needed (we are source): gate G-OTG closed, not switched on; only a self-powered device or a powered hub works\n");
+		}
+		return -EPERM;
+	}
+	/* the previous session's snapshot is the baseline until restored */
+	if (tc_otg_fields_pending(t) && tc_otg_restore_fields(t))
+		return -EAGAIN;
+
+	/* 4.9 check_charger_unlock_state() would unlock CNFG_06: refused instead */
+	c06 = tc_xread(t, CHG_ADDR, CHG_CNFG_06);
+	d00 = tc_xread(t, CHG_ADDR, CHG_DTLS_00);
+	bc = muic_read(t->m, REG_BC_STATUS);
+	if (c06 < 0 || d00 < 0 || bc < 0) {
+		tc_otg_read_failed(t, c06 < 0 ? c06 : d00 < 0 ? d00 : bc, "checks");
+		return -EIO;
+	}
+	if ((c06 & CNFG06_CHGPROT_MASK) != CNFG06_CHGPROT_MASK) {
+		dev_err(t->dev, "VBUS refused: charger registers locked (CNFG_06 %02x)\n", c06);
+		goto latch;
+	}
+	if (DTLS00_CHGIN(d00) == DTLS_INPUT_VALID) {
+		dev_err(t->dev, "VBUS refused: external VBUS present (DTLS_00 %02x)\n", d00);
+		goto latch;
+	}
+	if (DTLS00_WCIN(d00) == DTLS_INPUT_VALID) {
+		dev_err(t->dev, "VBUS refused: wireless input present (DTLS_00 %02x; 4.9 first lowers the pad to 5 V)\n", d00);
+		goto latch;
+	}
+	if ((bc & BC_STATUS_CHGTYP_MASK) == BC_CHGTYP_DCP) {
+		dev_err(t->dev, "VBUS refused: a dedicated charger signature on a sink port (4.9 USB killer guard)\n");
+		goto latch;
+	}
+
+	ret = tc_otg_qos(t, true);
+	if (ret) {
+		if (!t->qos_logged) {
+			t->qos_logged = true;
+			dev_err(t->dev, "VBUS deferred: cpu%u cap %u kHz not installed (%d), retrying\n",
+				t->cpu, t->cpu_max_khz, ret);
+		}
+		return -EAGAIN;
+	}
+	t->qos_logged = false;
+
+	ret = tc_otg_save(t, CHG_CNFG_02, CNFG02_OTG_ILIM_MASK, &t->sv_ilim);
+	if (!ret)
+		ret = tc_otg_save(t, CHG_CNFG_08, CNFG08_FSW_MASK, &t->sv_fsw);
+	if (!ret)
+		ret = tc_otg_save(t, CHG_CNFG_12, CNFG12_DISKIP, &t->sv_skip);
+	if (ret) {
+		tc_otg_qos(t, false);
+		tc_otg_read_failed(t, ret, "snapshot");
+		return ret;
+	}
+
+	t->wr_ilim = true;
+	ret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_02, CNFG02_OTG_ILIM_MASK,
+			 CNFG02_OTG_ILIM_900, "G-OTG");
+	if (!ret) {
+		t->wr_fsw = true;
+		ret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_08, CNFG08_FSW_MASK,
+				 CNFG08_FSW_3MHZ, "G-OTG");
+	}
+	if (!ret) {
+		t->wr_skip = true;
+		ret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_12, CNFG12_DISKIP,
+				 CNFG12_DISKIP, "G-OTG");
+	}
+	if (!ret) {
+		t->vbus_on = true;	/* from here the off path clears CNFG_00 */
+		tc_ws_update(t);
+		ret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_00, CNFG00_OTG_CTRL,
+				 CNFG00_OTG_CTRL, "G-OTG");
+	}
+	if (ret) {
+		dev_err(t->dev, "VBUS on failed (%d): undoing, latched until detach\n", ret);
+		t->fault = true;
+		tc_otg_off(t, "on failed");
+		return ret;
+	}
+	t->mon_fails = 0;
+	t->otg_on_count++;
+	dev_info(t->dev, "VBUS on (boost, OTG_ILIM 900 mA, FSW 3 MHz, skip off)\n");
+	return 0;
+
+latch:
+	t->fault = true;	/* no retry until detach */
+	return -EPERM;
+}
+
+/* while the boost is on: 4.9 BYP_I overcurrent (polled) and a lost boost */
+static void tc_otg_monitor(struct s9p_typec *t)
+{
+	int d02, c00;
+
+	d02 = tc_xread(t, CHG_ADDR, CHG_DTLS_02);
+	c00 = tc_xread(t, CHG_ADDR, CHG_CNFG_00);
+	if (d02 < 0 || c00 < 0) {
+		tc_otg_read_failed(t, d02 < 0 ? d02 : c00, "monitor");
+		return;
+	}
+	t->mon_fails = 0;
+	if (d02 & DTLS02_BYP_OVC) {
+		t->ovc = true;
+		t->ovc_count++;
+		dev_err(t->dev, "VBUS overcurrent (DTLS_02 %02x): boost off, latched until detach\n", d02);
+		tc_otg_off(t, "overcurrent");
+		return;
+	}
+	if ((c00 & CNFG00_OTG_CTRL) != CNFG00_OTG_CTRL) {
+		t->lost = true;
+		dev_err(t->dev, "VBUS boost found off (CNFG_00 %02x): latched until detach\n", c00);
+		tc_otg_off(t, "lost");
+	}
+}
+
+/* ---- dwc3 role ---- */
+
+/*
+ * Request @want and confirm it. Returns true once dwc3 reports @want.
+ * usb_role_switch_set_role() only queues the dwc3 mode work, so the result
+ * is read back after TC_ROLE_SETTLE_MS: dwc3 reports the role it reached
+ * (host init failure falls back to device, a failed init reports none).
+ */
+static bool tc_role_reconcile(struct s9p_typec *t, enum usb_role want)
+{
+	enum usb_role actual;
+	int ret;
+
+	if (!t->sw) {
+		struct usb_role_switch *sw = usb_role_switch_get(t->dev);
+
+		if (IS_ERR_OR_NULL(sw)) {
+			if (!t->sw_logged) {
+				t->sw_logged = true;
+				dev_warn(t->dev, "dwc3 role switch %s: role %s pending\n",
+					 sw ? "not registered yet" : "not described",
+					 tc_role_name[want]);
+			}
+			/* dwc3 boots in device mode on its own */
+			return want == USB_ROLE_DEVICE;
+		}
+		t->sw = sw;
+		t->sw_logged = false;
+	}
+	actual = usb_role_switch_get_role(t->sw);
+	if (want != t->role_req) {
+		ret = usb_role_switch_set_role(t->sw, want);
+		if (ret) {
+			dev_err_ratelimited(t->dev, "dwc3 role %s request failed: %d (retrying)\n",
+					    tc_role_name[want], ret);
+			return false;
+		}
+		dev_info(t->dev, "dwc3 role %s requested (was %s)\n",
+			 tc_role_name[want], tc_role_name[actual]);
+		t->role_req = want;
+		t->role_req_t = jiffies;
+		t->role_tries = 0;
+		return false;
+	}
+	if (actual == want) {
+		t->role_tries = 0;
+		return true;
+	}
+	if (time_before(jiffies, t->role_req_t + msecs_to_jiffies(TC_ROLE_SETTLE_MS)))
+		return false;	/* the dwc3 mode work may still be running */
+
+	t->role_tries++;
+	dev_err_ratelimited(t->dev, "dwc3 role %s not reached (dwc3 reports %s), attempt %u\n",
+			    tc_role_name[want], tc_role_name[actual], t->role_tries);
+	if (want == USB_ROLE_HOST && t->role_tries >= TC_ROLE_HOST_TRIES) {
+		t->host_failed = true;
+		dev_err(t->dev, "host mode given up for this connection: device mode\n");
+		want = USB_ROLE_DEVICE;
+		t->role_tries = 0;
+	}
+	ret = usb_role_switch_set_role(t->sw, want);
+	t->role_req = ret ? USB_ROLE_NONE : want;	/* NONE: request again */
+	t->role_req_t = jiffies;
+	return false;
+}
+
+/* device mode, VBUS off, fields restored; every disconnected poll retries */
+static void tc_safe_state(struct s9p_typec *t, const char *why)
+{
+	tc_role_reconcile(t, USB_ROLE_DEVICE);	/* 4.9: host off first */
+	if (t->vbus_on || tc_otg_fields_pending(t))
+		tc_otg_off(t, why);
+}
+
+/*
+ * Not attached (for the role and VBUS) without an observed disconnect: the
+ * last USB CC state (t->cc, t->pr_src), the PD holds, a given-up host and the
+ * protection latches are kept, so a return to SOURCE is not a source edge.
+ */
+static void tc_port_forget(struct s9p_typec *t)
+{
+	t->attached = false;
+	t->dfp = false;
+	t->refused_logged = false;
+}
+
+/* CCStat 0 "no connection", read successfully: the only full reset */
+static void tc_disconnect(struct s9p_typec *t)
+{
+	if (t->ovc || t->lost || t->fault)
+		dev_info(t->dev, "protection latches cleared by the disconnect\n");
+	if (t->hold != TC_HOLD_NONE)
+		dev_info(t->dev, "PD hold cancelled by the disconnect\n");
+	tc_port_forget(t);
+	t->cc = CCSTAT_NONE;
+	t->pr_src = false;
+	t->hold = TC_HOLD_NONE;
+	t->host_failed = false;
+	t->ovc = t->lost = t->fault = false;
+	t->mon_fails = 0;
+}
+
+static void tc_pd_message(struct s9p_typec *t)
+{
+	int msg = muic_read(t->m, REG_PD_STATUS0);
+
+	switch (msg) {
+	case PDMSG_SRCTOSWAP:
+	case PDMSG_SWAPTOSNK:
+		dev_info(t->dev, "PR_Swap %02x: now sink\n", msg);
+		t->pr_src = false;
+		/* holds kept: a swap to sink is not a source edge */
+		break;
+	case PDMSG_SWAPTOSRC:
+		dev_info(t->dev, "PR_Swap %02x: now source\n", msg);
+		t->pr_src = true;		/* a source edge: holds end, latches kept */
+		t->hold = TC_HOLD_NONE;
+		break;
+	case PDMSG_HARDRESET_RX:
+	case PDMSG_HARDRESET_TX:
+	case PDMSG_SRC_RESP_TIMEOUT:
+		/* 4.9: only as source: VBUS off, back by vbus_hard_reset_work */
+		if (!t->pr_src)
+			break;
+		t->hold = TC_HOLD_TIMED;
+		t->hold_until = jiffies + msecs_to_jiffies(msg == PDMSG_SRC_RESP_TIMEOUT ?
+							   TC_RESP_TIMEOUT_MS : TC_HARDRESET_MS);
+		dev_info(t->dev, "PD %02x as source: VBUS off for %u ms\n", msg,
+			 msg == PDMSG_SRC_RESP_TIMEOUT ? TC_RESP_TIMEOUT_MS : TC_HARDRESET_MS);
+		break;
+	case PDMSG_VBUS_OFF:
+		/* 4.9 Get_Vbus_turn_off: off until the next source edge */
+		t->hold = TC_HOLD_EDGE;
+		dev_info(t->dev, "PD Get_Vbus_turn_off: VBUS off until the next source edge\n");
+		break;
+	default:
+		break;
+	}
+}
+
+static unsigned int tc_poll_locked(struct s9p_typec *t)
+{
+	int cc0, pd1, ccint, pdint, cc;
+	bool now, want_vbus, role_ok, was_sink;
+
+	/* a timed hold ends at its deadline in every state */
+	if (t->hold == TC_HOLD_TIMED && time_after_eq(jiffies, t->hold_until)) {
+		t->hold = TC_HOLD_NONE;
+		dev_info(t->dev, "VBUS hold over\n");
+	}
+
+	/* status first, then the latches: see the header */
+	cc0 = muic_read(t->m, REG_CC_STATUS0);
+	pd1 = muic_read(t->m, REG_PD_STATUS1);
+	muic_read(t->m, REG_UIC_INT);
+	ccint = muic_read(t->m, REG_CC_INT);
+	pdint = muic_read(t->m, REG_PD_INT);
+	muic_read(t->m, REG_VDM_INT);
+
+	if (cc0 < 0 || pd1 < 0 || ccint < 0 || pdint < 0) {
+		if (++t->fails >= TC_FAIL_MAX && !t->comm_lost) {
+			t->comm_lost = true;
+			dev_err(t->dev, "MCU status unreadable (%d polls): device mode, VBUS off; protection latches kept\n",
+				t->fails);
+		}
+		if (t->comm_lost)
+			tc_safe_state(t, "MCU unreadable");
+		else if (t->vbus_on)
+			tc_otg_monitor(t);	/* the charger watch does not wait for the MCU */
+		goto next;
+	}
+	t->fails = 0;
+	if (t->comm_lost) {
+		/*
+		 * Compared with the state before the loss: an unchanged CC
+		 * state is no edge; latches and holds kept.
+		 */
+		t->comm_lost = false;
+		dev_info(t->dev, "MCU status readable again\n");
+	}
+
+	cc = cc0 & CCSTAT_MASK;
+	now = cc == CCSTAT_SINK || cc == CCSTAT_SOURCE;
+	if (!now) {
+		if (cc == CCSTAT_NONE) {
+			if (t->attached)
+				dev_info(t->dev, "detach (CC_STATUS0 %02x)\n", cc0);
+			tc_disconnect(t);
+			tc_safe_state(t, "detach");
+		} else {
+			/* accessory, error, disabled, RFU: no USB, no reset */
+			if (t->attached)
+				dev_info(t->dev, "CC_STATUS0 %02x is not a USB attach: device mode, VBUS off; latches and holds kept\n",
+					 cc0);
+			tc_port_forget(t);
+			tc_safe_state(t, "not a USB attach");
+		}
+		goto next;
+	}
+	if (t->attached && (ccint & CCINT_CCSTATI) && cc == t->cc) {
+		/* a change and back between two polls: start over, latches kept */
+		dev_info(t->dev, "CC changed and back between polls: re-attach\n");
+		tc_port_forget(t);
+		tc_safe_state(t, "re-attach");
+	}
+	if (!t->attached || cc != t->cc) {
+		was_sink = t->cc == CCSTAT_SINK;	/* last USB state */
+		t->pr_src = cc == CCSTAT_SOURCE;
+		if (t->pr_src && was_sink && t->hold == TC_HOLD_EDGE) {
+			t->hold = TC_HOLD_NONE;		/* a source edge */
+			dev_info(t->dev, "source edge: Get_Vbus_turn_off hold over\n");
+		}
+		dev_info(t->dev, "%s: we are %s (CC_STATUS0 %02x), data role %s\n",
+			 t->attached ? "power role change" : "attach",
+			 t->pr_src ? "source" : "sink", cc0,
+			 pd1 & PD1_DATAROLE_DFP ? "DFP" : "UFP");
+		t->cc = cc;
+		t->attached = true;
+	}
+	if (pdint & PDINT_PDMSGI)
+		tc_pd_message(t);
+
+	/* VBUS first (4.9: the cc interrupt before the data-role one) */
+	want_vbus = t->pr_src && t->hold == TC_HOLD_NONE &&
+		    !t->ovc && !t->lost && !t->fault;
+	if (want_vbus && !t->vbus_on)
+		tc_otg_on(t);
+	else if (!want_vbus && (t->vbus_on || tc_otg_fields_pending(t)))
+		tc_otg_off(t, !t->pr_src ? "now sink" :
+			   t->hold != TC_HOLD_NONE ? "PD hold" : "latched");
+	if (t->vbus_on)
+		tc_otg_monitor(t);
+
+	t->dfp = !!(pd1 & PD1_DATAROLE_DFP);
+	if (!t->dfp)
+		t->host_failed = false;
+next:
+	tc_ws_update(t);	/* also after a detach or a fallback that ended a hold */
+	role_ok = tc_role_reconcile(t, !t->comm_lost && t->attached && t->dfp &&
+				    !t->host_failed ? USB_ROLE_HOST : USB_ROLE_DEVICE);
+	/* a timed hold is ended on time in every state (wakeup source held) */
+	if (t->hold == TC_HOLD_TIMED)
+		return time_before(jiffies, t->hold_until) ?
+		       clamp_t(unsigned int,
+			       jiffies_to_msecs(t->hold_until - jiffies),
+			       10, TC_POLL_SRC_MS) : 10;
+	if (t->vbus_on || (t->attached && t->pr_src && !t->comm_lost))
+		return TC_POLL_SRC_MS;
+	if (t->fails || t->comm_lost || !role_ok || tc_otg_fields_pending(t))
+		return TC_POLL_RETRY_MS;
+	return 0;	/* idle: deferrable */
+}
+
+static void tc_poll(struct s9p_typec *t)
+{
+	unsigned int ms;
+
+	mutex_lock(&t->lock);
+	if (t->stopping) {
+		mutex_unlock(&t->lock);
+		return;
+	}
+	ms = tc_poll_locked(t);
+	if (ms) {
+		cancel_delayed_work(&t->idle);
+		mod_delayed_work(system_freezable_power_efficient_wq, &t->work,
+				 msecs_to_jiffies(ms));
+	} else {
+		cancel_delayed_work(&t->work);
+		mod_delayed_work(system_freezable_power_efficient_wq, &t->idle,
+				 msecs_to_jiffies(t->irq_on ? TC_POLL_IRQ_IDLE_MS :
+						  TC_POLL_IDLE_MS));
+	}
+	mutex_unlock(&t->lock);
+}
+
+static void tc_work(struct work_struct *work)
+{
+	tc_poll(container_of(to_delayed_work(work), struct s9p_typec, work));
+}
+
+static void tc_idle_work(struct work_struct *work)
+{
+	tc_poll(container_of(to_delayed_work(work), struct s9p_typec, idle));
+}
+
+/* ---- MCU interrupt, gate G-USBC-IRQ ---- */
+
+static irqreturn_t tc_irq(int irq, void *data)
+{
+	struct s9p_typec *t = data;
+
+	/* threaded + oneshot: never concurrent with itself */
+	if (time_after(jiffies, t->storm_start + HZ)) {
+		t->storm_start = jiffies;
+		t->storm_n = 0;
+	}
+	if (++t->storm_n > 100) {
+		disable_irq_nosync(irq);
+		mutex_lock(&t->lock);
+		t->irq_on = false;
+		mutex_unlock(&t->lock);
+		dev_err(t->dev, "G-USBC-IRQ: interrupt storm (INTSRC %02x): disabled, polling\n",
+			tc_xread(t, TOP_ADDR, TOP_INTSRC));
+		mod_delayed_work(system_freezable_power_efficient_wq, &t->work, 0);
+		return IRQ_HANDLED;
+	}
+	tc_poll(t);	/* reads (and so clears) the four USB-C latches */
+	return IRQ_HANDLED;
+}
+
+/* exact saved values, each kept pending until its write succeeded */
+static int tc_irq_restore_masks(struct s9p_typec *t)
+{
+	u16 a = t->m->client->addr;
+	int ret = 0, r;
+
+	if (t->pend_intsrc) {	/* the top-level mask first */
+		r = tc_xupdate(t, TOP_ADDR, TOP_INTSRC_MASK, 0xff,
+			       t->sv_intsrc_mask, "G-USBC-IRQ");
+		if (!r)
+			t->pend_intsrc = false;
+		ret = ret ?: r;
+	}
+	if (t->pend_ccm) {
+		r = tc_xupdate(t, a, REG_CC_INT_M, 0xff, t->sv_cc_int_m, "G-USBC-IRQ");
+		if (!r)
+			t->pend_ccm = false;
+		ret = ret ?: r;
+	}
+	if (t->pend_pdm) {
+		r = tc_xupdate(t, a, REG_PD_INT_M, 0xff, t->sv_pd_int_m, "G-USBC-IRQ");
+		if (!r)
+			t->pend_pdm = false;
+		ret = ret ?: r;
+	}
+	return ret;
+}
+
+static int tc_irq_setup(struct s9p_typec *t)
+{
+	u16 a = t->m->client->addr;
+	int rev, im, cm, pm, ret;
+
+	rev = tc_xread(t, TOP_ADDR, TOP_PMICREV);
+	if (rev < 0)
+		return rev;
+	if ((rev & 0x7) < 2) {
+		/* PASS1 needs the 4.9 dummy-read interrupt clear, not ported */
+		dev_err(t->dev, "G-USBC-IRQ: PMIC revision %02x is PASS1: refused, polling\n", rev);
+		return -ENODEV;
+	}
+	im = tc_xread(t, TOP_ADDR, TOP_INTSRC_MASK);
+	cm = tc_xread(t, a, REG_CC_INT_M);
+	pm = tc_xread(t, a, REG_PD_INT_M);
+	if (im < 0 || cm < 0 || pm < 0)
+		return im < 0 ? im : cm < 0 ? cm : pm;
+	t->sv_intsrc_mask = im;
+	t->sv_cc_int_m = cm;
+	t->sv_pd_int_m = pm;
+	/* USB-C sources: CCStatI, PDMsgI and DataRoleI unmasked (1 = masked) */
+	t->pend_ccm = true;
+	ret = tc_xupdate(t, a, REG_CC_INT_M, CCINT_CCSTATI, 0, "G-USBC-IRQ");
+	if (!ret) {
+		t->pend_pdm = true;
+		ret = tc_xupdate(t, a, REG_PD_INT_M, PDINT_PDMSGI | PDINT_DATAROLEI,
+				 0, "G-USBC-IRQ");
+	}
+	/* top level: only USBC (charger, top and fuel gauge masked: nobody here serves them) */
+	if (!ret) {
+		t->pend_intsrc = true;
+		ret = tc_xupdate(t, TOP_ADDR, TOP_INTSRC_MASK,
+				 INTSRC_CHG_TOP_FG | INTSRC_USBC, INTSRC_CHG_TOP_FG,
+				 "G-USBC-IRQ");
+	}
+	if (ret)
+		goto restore;
+	ret = request_threaded_irq(t->irq, NULL, tc_irq,
+				   IRQF_TRIGGER_LOW | IRQF_ONESHOT,
+				   "max77705-usbc", t);
+	if (ret)
+		goto restore;
+	t->irq_req = true;
+	t->irq_on = true;
+	t->irq_wake = !enable_irq_wake(t->irq);
+	return 0;
+restore:
+	dev_err(t->dev, "G-USBC-IRQ: setup failed: %d: masks restored, polling\n", ret);
+	if (tc_irq_restore_masks(t))
+		dev_err(t->dev, "G-USBC-IRQ: mask restore failed: retried at teardown\n");
+	return ret;
+}
+
+/* ---- lifetime ---- */
+
+/*
+ * Teardown (remove, reboot/power off): device mode, boost off, charger
+ * fields and interrupt masks restored, each retried a bounded number of
+ * times; what still failed is reported and ownership is given up.
+ */
+static void tc_stop(struct s9p_typec *t, const char *why)
+{
+	int i, ret = 0;
+
+	if (!t)
+		return;
+	mutex_lock(&t->lock);
+	t->stopping = true;
+	mutex_unlock(&t->lock);
+	if (t->irq_req) {
+		if (t->irq_wake)
+			disable_irq_wake(t->irq);
+		free_irq(t->irq, t);
+		t->irq_req = t->irq_wake = false;
+		t->irq_on = false;
+	}
+	cancel_delayed_work_sync(&t->work);
+	cancel_delayed_work_sync(&t->idle);
+	mutex_lock(&t->lock);
+	if (t->sw && t->role_req != USB_ROLE_DEVICE &&
+	    !usb_role_switch_set_role(t->sw, USB_ROLE_DEVICE))
+		t->role_req = USB_ROLE_DEVICE;
+	for (i = 0; i < TC_STOP_TRIES; i++) {
+		ret = 0;
+		if (t->vbus_on || tc_otg_fields_pending(t))
+			ret = tc_otg_off(t, why);
+		if (t->pend_intsrc || t->pend_ccm || t->pend_pdm)
+			ret = tc_irq_restore_masks(t) ?: ret;
+		if (!ret)
+			break;
+		msleep(20);
+	}
+	if (ret)
+		dev_err(t->dev, "%s: teardown incomplete after %d tries (VBUS %s, fields %d%d%d, masks %d%d%d): ownership given up\n",
+			why, TC_STOP_TRIES, t->vbus_on ? "ON" : "off",
+			t->wr_ilim, t->wr_fsw, t->wr_skip,
+			t->pend_intsrc, t->pend_ccm, t->pend_pdm);
+	tc_otg_qos(t, false);
+	if (t->ws_held)
+		__pm_relax(t->ws);
+	t->ws_held = false;
+	mutex_unlock(&t->lock);
+	if (t->sw) {
+		usb_role_switch_put(t->sw);
+		t->sw = NULL;
+	}
+}
+
+static struct s9p_typec *tc_probe(struct s9p_muic *m)
+{
+	struct device *dev = &m->client->dev;
+	struct device_node *np = dev->of_node;
+	struct s9p_typec *t;
+	int cc0, pd1;
+
+	if (!of_property_read_bool(np, "samsung,typec-roles"))
+		return NULL;
+	t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return ERR_PTR(-ENOMEM);
+	t->m = m;
+	t->dev = dev;
+	t->adap = m->client->adapter;
+	/* dwc3 role-switch-default-mode: device, confirmed at the first poll */
+	t->role_req = USB_ROLE_DEVICE;
+	t->role_req_t = jiffies;
+	mutex_init(&t->lock);
+	INIT_DELAYED_WORK(&t->work, tc_work);
+	INIT_DEFERRABLE_WORK(&t->idle, tc_idle_work);
+	t->otg_armed = of_property_read_bool(np, "samsung,g-otg-armed");
+	t->irq_armed = of_property_read_bool(np, "samsung,g-usbc-irq-armed");
+	t->cpu = 4;
+	of_property_read_u32(np, "samsung,otg-cpu", &t->cpu);
+	of_property_read_u32(np, "samsung,otg-cpu-max-khz", &t->cpu_max_khz);
+	t->ws = wakeup_source_register(dev, "max77705-otg");
+	if (!t->ws)
+		return ERR_PTR(-ENOMEM);
+
+	if (t->irq_armed) {
+		t->irq = of_irq_get(np, 0);
+		if (t->irq > 0)
+			tc_irq_setup(t);
+		else
+			dev_err(dev, "G-USBC-IRQ: no interrupt in DT (%d): polling\n", t->irq);
+	}
+
+	cc0 = muic_read(m, REG_CC_STATUS0);
+	pd1 = muic_read(m, REG_PD_STATUS1);
+	if (cc0 < 0 || pd1 < 0)
+		dev_err(dev, "hw4 selftest: typec FAIL unavailable: CC_STATUS0 %d PD_STATUS1 %d, gates G-OTG %s G-USBC-IRQ %s\n",
+			cc0, pd1, t->otg_armed ? "OPEN" : "closed",
+			t->irq_on ? "OPEN" : "closed");
+	else
+		dev_info(dev, "hw4 selftest: typec PASS CC_STATUS0=%02x PD_STATUS1=%02x, G-OTG %s, G-USBC-IRQ %s (%s), cpu%u cap %u kHz while VBUS on\n",
+			 cc0, pd1, t->otg_armed ? "OPEN" : "closed (read only)",
+			 t->irq_on ? "OPEN" : "closed",
+			 t->irq_on ? "interrupt" : "polling 500/100 ms",
+			 t->cpu, t->cpu_max_khz);
+	mod_delayed_work(system_freezable_power_efficient_wq, &t->work, 0);
+	return t;
+}
+
+/* ---- the driver ---- */
 
 static int s9p_muic_probe(struct i2c_client *client)
 {
@@ -261,6 +1265,15 @@ static int s9p_muic_probe(struct i2c_client *client)
 
 	INIT_DELAYED_WORK(&m->work, muic_poll);
 	muic_poll_arm(m);
+
+	/* hw4: a failure here never takes the path switch (adb) down */
+	m->tc = tc_probe(m);
+	if (IS_ERR(m->tc)) {
+		dev_err(&client->dev, "hw4 selftest: typec FAIL setup: %ld (device mode only)\n",
+			PTR_ERR(m->tc));
+		m->tc = NULL;
+	}
+	/* sleep-1: published once complete */
 	mutex_lock(&s9p_muic_global_lock);
 	s9p_muic_global = m;
 	mutex_unlock(&s9p_muic_global_lock);
@@ -271,11 +1284,37 @@ static void s9p_muic_remove(struct i2c_client *client)
 {
 	struct s9p_muic *m = i2c_get_clientdata(client);
 
+	/* sleep-1 R1-S5: no arbiter read after this (before the teardown) */
 	mutex_lock(&s9p_muic_global_lock);
 	s9p_muic_global = NULL;
 	mutex_unlock(&s9p_muic_global_lock);
+	tc_stop(m->tc, "remove");
+	if (m->tc)
+		wakeup_source_unregister(m->tc->ws);
 	cancel_delayed_work_sync(&m->work);
 }
+
+/* reboot/power off: dwc3 back to device, the boost off, the masks restored */
+static void s9p_muic_shutdown(struct i2c_client *client)
+{
+	struct s9p_muic *m = i2c_get_clientdata(client);
+
+	tc_stop(m->tc, "shutdown");
+	cancel_delayed_work_sync(&m->work);
+}
+
+static int s9p_muic_resume(struct device *dev)
+{
+	struct s9p_muic *m = dev_get_drvdata(dev);
+
+	/* no interrupt while suspended with G-USBC-IRQ closed: look now */
+	if (m->tc)
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 &m->tc->work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s9p_muic_pm, NULL, s9p_muic_resume);
 
 static const struct of_device_id s9p_muic_of_match[] = {
 	{ .compatible = "samsung,exynos9810-max77705-muic" },
@@ -287,9 +1326,11 @@ static struct i2c_driver s9p_muic_driver = {
 	.driver = {
 		.name		= "exynos9810-max77705-muic",
 		.of_match_table	= s9p_muic_of_match,
+		.pm		= pm_sleep_ptr(&s9p_muic_pm),
 	},
 	.probe	= s9p_muic_probe,
 	.remove	= s9p_muic_remove,
+	.shutdown = s9p_muic_shutdown,
 };
 module_i2c_driver(s9p_muic_driver);
 

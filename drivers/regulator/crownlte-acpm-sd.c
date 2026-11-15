@@ -124,15 +124,32 @@ static int sd_enable(struct regulator_dev *rdev)
 	return sd_change(rdev, 0, ACPM_MFD_SD_RAIL_ON, ACPM_MFD_SD_RAIL_MASK);
 }
 
+/*
+ * Every failure of this op (state read failed, undecodable state, gate G-SD
+ * closed, ACPM update failed) happens inside ops->disable, before the
+ * regulator core touches the consumer reference (_regulator_disable()
+ * returns the ops error before use_count and the consumer count change).
+ * It is therefore reported as one distinct errno, -ECANCELED ("disable
+ * refused, nothing consumed"; the cause is logged here or by sd_state()/
+ * sd_change()); the regulator core itself never returns -ECANCELED and these
+ * rails have no supply and no coupling. dw_mmc keeps its vqmmc ownership
+ * exactly for this errno.
+ */
 static int sd_disable(struct regulator_dev *rdev)
 {
-	int on = sd_state(rdev);
+	struct sd_rails *s = rdev_get_drvdata(rdev);
+	int ret, on = sd_state(rdev);
 
-	if (on < 0)
-		return on;	/* read failed or unknown: never "already off" */
 	if (on == 0)
 		return 0;
-	return sd_change(rdev, 1, ACPM_MFD_SD_RAIL_OFF, ACPM_MFD_SD_RAIL_MASK);
+	if (on < 0) {
+		ret = on;	/* read failed or unknown: never "already off" */
+		dev_err_ratelimited(s->dev, "%s: disable: rail state unavailable: %d\n",
+				    rdev_get_name(rdev), ret);
+	} else {
+		ret = sd_change(rdev, 1, ACPM_MFD_SD_RAIL_OFF, ACPM_MFD_SD_RAIL_MASK);
+	}
+	return ret ? -ECANCELED : 0;
 }
 
 /* vqmmc selector 0 = 1.8 V (vsel 0x00), 1 = 3.3 V (vsel 0x3c); vmmc: one 2.8 V */

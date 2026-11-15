@@ -115,6 +115,17 @@
 #define S9P_HSP_TUNE_VAL	(HSP_TUNE_TXVREF(0xd) | HSP_TUNE_TXRISE(1) | \
 				 HSP_TUNE_TXRES(3) | HSP_TUNE_TXPREEMPA(3) | \
 				 HSP_TUNE_SQRX(4) | HSP_TUNE_COMPDIS(3))
+/*
+ * crownlte hw4: host-mode column of the crownlte 4.9 hs_tune node
+ * (exynos9810-crownlte_eur_open_26.dts hs_tune1..6, tune_value = <dev host>:
+ * tx_pre_emp <3 3>, tx_vref <13 7>, rx_sqrx <4 6>, compdis <3 7>,
+ * tx_res <3 1>, tx_rise <1 1>; hs_tune7 <1 1> is the same in both modes),
+ * which 4.9 exynos_usbdrd_utmi_tune() applies for phy_state >=
+ * OTG_STATE_A_IDLE.
+ */
+#define S9P_HSP_TUNE_HOST_VAL	(HSP_TUNE_TXVREF(0x7) | HSP_TUNE_TXRISE(1) | \
+				 HSP_TUNE_TXRES(1) | HSP_TUNE_TXPREEMPA(3) | \
+				 HSP_TUNE_SQRX(6) | HSP_TUNE_COMPDIS(7))
 
 static bool s9p_phy_tune = true;
 module_param_named(tune, s9p_phy_tune, bool, 0444);
@@ -131,6 +142,9 @@ struct s9p_usbphy {
 	struct clk_bulk_data clks[2];
 	int nclks;
 	struct phy *phy;
+	/* hw4; both under the phy core's phy->mutex (init/exit/set_mode) */
+	bool inited;		/* clocks on, registers accessible */
+	bool host;		/* last phy_set_mode(): USB host */
 };
 
 static inline void rmw(void __iomem *reg, u32 clear, u32 set)
@@ -219,6 +233,76 @@ static void s9p_usbphy_rewa_ready(struct s9p_usbphy *p)
 	rmw(p->regs + USBCON_HSREWA_INT1_MASK, 0, HSREWA_INT1_ALL);
 }
 
+/*
+ * crownlte hw4: UTMI+ settings for the role dwc3 is in.
+ *
+ * Host: 4.9 phy_exynos_usb_v3p1_config_host_mode() (phy-exynos-usb3p1.c:
+ * 616-634; the 4.9 dwc3 otg code calls it through SET_DPDM_PULLDOWN for
+ * is_not_vbus_pad boards when the host turns on, otg.c:320-327): D+/D-
+ * pull-downs on, forced BVALID/VBUSVALID off, HSP VBUSVLDEXTSEL/VBUSVLDEXT
+ * off; then the host tuning column (4.9 dwc3_otg_phy_enable() re-inits the
+ * PHY with the host tune before that).
+ * Device: exactly what s9p_usbphy_init() programs (pull-downs off, VBUS
+ * forced valid, device tuning): 4.9 turns the host off with a PHY exit and
+ * the next gadget start re-inits it, so the device state is the init state.
+ */
+static void s9p_usbphy_apply_mode(struct s9p_usbphy *p)
+{
+	void __iomem *r = p->regs;
+
+	if (p->host) {
+		rmw(r + USBCON_UTMI, UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID,
+		    UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN);
+		rmw(r + USBCON_HSP, HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT, 0);
+		if (s9p_phy_tune)
+			rmw(r + USBCON_HSP_TUNE, S9P_HSP_TUNE_MASK,
+			    S9P_HSP_TUNE_HOST_VAL);
+	} else {
+		rmw(r + USBCON_UTMI, UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN,
+		    UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID);
+		rmw(r + USBCON_HSP, 0, HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT);
+		if (s9p_phy_tune)
+			rmw(r + USBCON_HSP_TUNE, S9P_HSP_TUNE_MASK,
+			    S9P_HSP_TUNE_VAL);
+	}
+}
+
+static int s9p_usbphy_set_mode(struct phy *phy, enum phy_mode mode,
+			       int submode)
+{
+	struct s9p_usbphy *p = phy_get_drvdata(phy);
+	bool host;
+
+	switch (mode) {
+	case PHY_MODE_USB_HOST:
+	case PHY_MODE_USB_HOST_LS:
+	case PHY_MODE_USB_HOST_FS:
+	case PHY_MODE_USB_HOST_HS:
+	case PHY_MODE_USB_HOST_SS:
+		host = true;
+		break;
+	case PHY_MODE_USB_DEVICE:
+	case PHY_MODE_USB_DEVICE_LS:
+	case PHY_MODE_USB_DEVICE_FS:
+	case PHY_MODE_USB_DEVICE_HS:
+	case PHY_MODE_USB_DEVICE_SS:
+		host = false;
+		break;
+	case PHY_MODE_USB_OTG:
+		return 0;	/* dwc3 OTG-block mode: not used on this board */
+	default:
+		return -EINVAL;
+	}
+
+	if (host != p->host)
+		dev_info(p->dev, "UTMI+ %s mode\n", host ? "host" : "device");
+	p->host = host;
+	/* before init (clocks off): applied at the end of the next init */
+	if (p->inited)
+		s9p_usbphy_apply_mode(p);
+	return 0;
+}
+
 static int s9p_usbphy_init(struct phy *phy)
 {
 	struct s9p_usbphy *p = phy_get_drvdata(phy);
@@ -292,6 +376,11 @@ static int s9p_usbphy_init(struct phy *phy)
 	if (s9p_phy_tune)
 		rmw(r + USBCON_HSP_TUNE, S9P_HSP_TUNE_MASK, S9P_HSP_TUNE_VAL);
 
+	/* hw4: re-initialised while in host mode (resume): host settings */
+	if (p->host)
+		s9p_usbphy_apply_mode(p);
+	p->inited = true;
+
 	s9p_usbphy_dump(p, "after init");
 	return 0;
 disable_clocks:
@@ -304,6 +393,7 @@ static int s9p_usbphy_exit(struct phy *phy)
 	struct s9p_usbphy *p = phy_get_drvdata(phy);
 	void __iomem *r = p->regs;
 
+	p->inited = false;
 	/* phy_exynos_usb_v3p1_disable() */
 	rmw(r + USBCON_UTMI, 0, UTMI_FORCE_SUSPEND | UTMI_FORCE_SLEEP);
 	rmw(r + USBCON_HSP_TEST, 0, HSP_TEST_SIDDQ);
@@ -336,6 +426,7 @@ static const struct phy_ops s9p_usbphy_ops = {
 	.exit		= s9p_usbphy_exit,
 	.power_on	= s9p_usbphy_power_on,
 	.power_off	= s9p_usbphy_power_off,
+	.set_mode	= s9p_usbphy_set_mode,
 	.owner		= THIS_MODULE,
 };
 

@@ -1533,17 +1533,29 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 		if (!IS_ERR(mmc->supply.vqmmc) && slot->host->vqmmc_enabled) {
 			ret = regulator_disable(mmc->supply.vqmmc);
-			if (ret) {
+			if (ret == -ECANCELED) {
 				/*
-				 * Still enabled and still holding our reference:
-				 * keep vqmmc_enabled so the next power on does not
-				 * take a second one and the next power off retries;
+				 * -ECANCELED = "disable refused, nothing
+				 * consumed": crownlte-acpm-sd returns it for every
+				 * failure of its ops->disable, which the regulator
+				 * core passes up before it drops the consumer
+				 * reference (and the core never returns it
+				 * itself). The reference is still ours: keep
+				 * vqmmc_enabled, so the next power on takes no
+				 * second reference and the next power off retries;
 				 * the next power on still resets the controller.
+				 * Any other error keeps the upstream behaviour: the
+				 * core may have consumed the reference before a
+				 * voltage-balancing or supply error
+				 * (regulator/core.c _regulator_disable()).
 				 */
 				dev_warn(slot->host->dev,
-					 "failed to disable vqmmc: %d\n", ret);
+					 "vqmmc disable refused, reference kept\n");
 				slot->host->vqmmc_off_failed = true;
 			} else {
+				if (ret)
+					dev_warn(slot->host->dev,
+						 "failed to disable vqmmc: %d\n", ret);
 				slot->host->vqmmc_enabled = false;
 			}
 		} else {

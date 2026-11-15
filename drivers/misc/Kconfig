@@ -627,9 +627,20 @@ config PKVM_SMC_FILTER
 
 	  Say N here unless you know what you are doing.
 
+config CROWNLTE_SEC_NFC
+	bool "crownlte Samsung S.LSI NFC (/dev/sec-nfc, 4.9 ABI)"
+	depends on ARCH_EXYNOS && I2C && OF && GPIOLIB && COMMON_CLK
+	select CROWNLTE_PCAL6524
+	help
+	  The S3NRN82 NFC controller of the Note9 as /dev/sec-nfc with the
+	  4.9 sec_nfc ioctl ABI used by the vendor NFC HAL. VEN/FIRM are
+	  driven through the PCAL6524 expander owner. Bootloader (firmware
+	  update) mode is behind the DT gate samsung,g-nfc-fw-armed.
+
 config SAMSUNG_BCM43XX_BT
 	bool "Samsung BCM43xx Bluetooth power and rfkill (crownlte)"
-	depends on RFKILL=y && GPIOLIB && OF && I2C && TTY
+	depends on RFKILL=y && GPIOLIB && OF && I2C && TTY && ARCH_EXYNOS
+	select CROWNLTE_PCAL6524
 	help
 	  Power control and rfkill for the Bluetooth core of the BCM4361
 	  combo chip on the Samsung Galaxy Note9 (crownlte), port of the
