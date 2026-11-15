@@ -578,3 +578,59 @@ dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r4.sh`; this was the first pack
 shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
 `C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r4\`. It contains device data, so do not
 publish it.
+
+## 13. R5 (Sol R5 = CHANGES on `3a1a5c611`): the count survives the retry's screen on
+
+**Hardware.** The sleep3-r3 pack passed on the phone: 2 PASS 0 FAIL, clean to the 600 s deadline.
+
+**Sol R5-S6.** With `want_on` true at the suspend, a persistent domain-off failure still blocked
+sleep:
+1. The first refusal counted and cleared `suspended_on`.
+2. The retry then ran `dp_off()` (failed) and `dp_on()`.
+3. That screen on succeeded on the retained domain, and the R4 clear in `dp_on()` reset the count.
+4. Every later suspend was refusal #1 again, so the fallback was never reached.
+
+The R4 model covered only `want_on` false.
+
+### 13.1 Fix (`dpu_power.c`)
+
+- **`dp_on()` no longer clears** (`:1511`). The retry's automatic screen on keeps the count.
+- **The count clears only on:**
+  - a successful screen off with the domain actually off (`:1253`; a successful domain-level off
+    implies it, now checked);
+  - a fresh explicit screen on that succeeds: `dpu_power_set(on)` when the screen was not on
+    (`:1704`, `:1713`). A repeated unblank of a lit screen does not count;
+  - the screen on at the resume of a suspend that went ahead (`:1823`). An abort clears
+    `suspended_on`, so a refused suspend never gets there.
+- **Effect with `want_on` true and the domain stuck:** refusal, retry (screen on again, count kept),
+  refusal #2, fallback, s2idle sleep, resume (explicit screen on, count cleared), then the cycle
+  repeats. That is a sleep at least every 3 attempts, and at most 2 refusals in a row.
+
+### 13.2 Model
+
+`stuck_scenario()` (`display-model-test.c:447`) runs every want_on pattern for both persistent
+faults (domain off failing, DMA never idle):
+- **0:** screen wanted off (blanked first);
+- **1:** wanted on throughout (the retry's screen ons in between, Sol's case);
+- **2:** random explicit screen on/off requests between attempts.
+
+Checked:
+- never more than `E9810_DP_STUCK_REFUSALS` refused attempts in a row since the last sleep or
+  explicit fresh screen on;
+- the first sleep within 3 attempts (patterns 0 and 1);
+- four sleeps reached;
+- the fallback ends at the next good screen off.
+
+The model's screen ons are split like the kernel's: `dp_on_req()` (`:255`) for userspace,
+`dp_on_resume()` (`:269`), and the retry's plain `dp_on()`.
+
+**Mutants caught:** the R4 clear in every screen on (pattern 1 never sleeps; `:544`), no bound, and
+the R3 hold. Result: `display-model-test: 5978144 checks, 0 failures`.
+
+### 13.3 Ledger
+
+| Item | Fix | Verified by |
+|---|---|---|
+| **S6** (R5) the retry's screen on reset the refusal count (`want_on` true) | the count clears only on a screen off with the domain off, a fresh explicit screen on, or the resume of a suspend that went ahead | model, all want_on patterns × both faults; R4-reset mutant caught |
+| S6: a repeated unblank of a lit screen | not a fresh request: no clear | code read (`fresh_on`) |
+| S6: screen-off clear with the domain still on | not cleared (domain must read off) | model (clear requires the domain off) |
