@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 14 trial DTB-rtc with deep as the default mem_sleep:
+ * = exynos9810-crownlte-romram-v23a-int14-rtc.dts with only
+ * samsung,mem-sleep-default = "deep" (sleep1.dtsi: "s2idle"). For the attended
+ * session: the ROM-RAM adb shell has no root, so Android autosleep (the
+ * default mem_sleep) is the only way into deep. The deep request checks
+ * (sleep-1/int12) are unchanged.
+ */
+#include "exynos9810-crownlte-romram-v23a-int14-rtc.dts"
+
+&{/exynos9810-sleep} {
+	samsung,mem-sleep-default = "deep";
+};
