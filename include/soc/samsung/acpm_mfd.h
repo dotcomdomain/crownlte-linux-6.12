@@ -271,7 +271,35 @@ struct acpm_mfd_write_policy {
 	bool codec_rail;
 	bool shub_rail;
 	bool sd_rails;		/* gate G-SD, see above */
+	bool nfc_rail;		/* gate G-NFC-PWR, see below */
 };
+
+/*
+ * hw5 NFC rail (gate G-NFC-PWR): S2MPS18 LDO38 "VDD_NFC_1P8", L38CTRL 0x6F
+ * (4.9 s2mps18.c LDO_DESC _REG(_L38CTRL): vsel_reg = enable_reg, 0.7 V +
+ * 25 mV steps, 0x2c = 1.8 V; enable bits 7:6). 4.9 sec_nfc enabled it at
+ * probe (DT sec-nfc,ldo_control, "VDD_NFC_1P8") with the regulator's DT
+ * regulator-initial-mode <2> = SEC_OPMODE_MIF, which s2m_set_mode() turned
+ * into the enable value 0b10 << 6 (on while PWREN_MIF): L38CTRL 0x2c ->
+ * 0xac. 4.9 never disabled it (the HRM sensor uses it as its I2C pull-up).
+ * Exact requests, each read-checked and read back like the other rails:
+ *   on  mask 0xc0 value 0x80, only from mode 0b00 with vsel 0x2c;
+ *   off mask 0xc0 value 0x00, only from mode 0b10 with vsel 0x2c (the
+ *       consumer uses it only to undo its own "on").
+ * Allowed only with policy @nfc_rail (DT samsung,nfc-rail-update on the
+ * S2MPS18 node = gate G-NFC-PWR, absent in hw5). "On" requests are rate
+ * limited (burst, then backoff).
+ */
+#define ACPM_MFD_NFC_L38_REG		0x6f
+#define ACPM_MFD_NFC_RAIL_MASK		0xc0
+#define ACPM_MFD_NFC_RAIL_ON		0x80
+#define ACPM_MFD_NFC_RAIL_OFF		0x00
+#define ACPM_MFD_NFC_VSEL_MASK		0x3f
+#define ACPM_MFD_NFC_L38_VSEL		0x2c	/* 1.8 V */
+#define ACPM_MFD_NFC_ON_BURST		4
+#define ACPM_MFD_NFC_ON_WINDOW_MS	60000
+#define ACPM_MFD_NFC_ON_BACKOFF_MS	10000
+#define ACPM_MFD_NFC_ON_BACKOFF_MAX_MS	300000
 
 #include <soc/samsung/acpm_mfd_rail.h>
 
@@ -285,6 +313,7 @@ bool exynos_acpm_mfd_codec_rail_unsafe(void);
 void exynos_acpm_mfd_codec_rail_close(void);
 int exynos_acpm_mfd_shub_rail_policy(void);
 int exynos_acpm_mfd_sd_rails_policy(void);
+int exynos_acpm_mfd_nfc_rail_policy(void);
 ssize_t exynos_acpm_mfd_rail_stats(char *buf);
 /*
  * integration-8 r2 (Sol R1-S1): exynos_acpm_update_reg() plus what happened
@@ -326,6 +355,10 @@ static inline void exynos_acpm_mfd_codec_rail_close(void)
 {
 }
 static inline int exynos_acpm_mfd_sd_rails_policy(void)
+{
+	return -ENODEV;
+}
+static inline int exynos_acpm_mfd_nfc_rail_policy(void)
 {
 	return -ENODEV;
 }
