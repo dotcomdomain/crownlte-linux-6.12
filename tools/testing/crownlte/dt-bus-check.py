@@ -4,10 +4,15 @@
 crownlte DT bus check (Documentation/crownlte/int13-fix.md).
 
 For each flattened DTB given:
- 1. I2C: two enabled children of one I2C bus at the same address.
+ 1. I2C: two enabled children of one I2C bus at the same address (the
+    children of an "i2c-bus" container when the bus node has one, as
+    i2c-core-of.c registers them).
  2. I2C dummies: every driver in the source tree that creates an extra
     client at a fixed address (devm_i2c_new_dummy_device(),
-    i2c_new_dummy_device(), i2c_new_ancillary_device()) is matched to its DT
+    i2c_new_dummy_device(), i2c_new_ancillary_device(); the address a
+    number, a #define or a constant expression of them, e.g. MAX77693's
+    (0x4A >> 1); calls with a run-time address are listed as not checked)
+    is matched to its DT
     nodes through its of_device_id compatibles; the extra client collides
     when the same bus has an enabled DT child at that address (int13 B1:
     the battery monitor's 0x66 dummy vs hw-1's PMIC node: -EBUSY at every
@@ -93,8 +98,46 @@ def is_i2c_bus(n):
     return any("i2c" in c and "mux" not in c for c in n.compat()) or n.name.startswith("i2c@")
 
 
-def scan_dummies(src):
-    """(compatibles, address, only_without, file:line) per fixed-address extra client"""
+def resolve(tok, defs, depth=0):
+    """int13-fix r1 (Sol R1-S4): a constant expression of numbers, #defines
+    and the operators + - * << >> | & ( ), or None"""
+    if depth > 8:
+        return None
+    tok = tok.strip()
+
+    def sub(m):
+        name = m.group(0)
+        if name in defs:
+            v = resolve(defs[name], defs, depth + 1)
+            return "(%d)" % v if v is not None else name
+        return name
+
+    expr = re.sub(r"\b[A-Za-z_]\w*\b", sub, tok)
+    expr = re.sub(r"(0x[0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", expr)
+    if not re.fullmatch(r"[\s0-9a-fA-FxX()+\-*<>|&]*", expr) or not expr.strip():
+        return None
+    try:
+        v = eval(expr, {"__builtins__": {}}, {})
+    except Exception:
+        return None
+    return v if isinstance(v, int) and 0 <= v < 0x400 else None
+
+
+def file_defines(path, text=None):
+    if text is None:
+        try:
+            text = open(path, errors="replace").read()
+        except OSError:
+            return {}
+    defs = {}
+    for name, val in re.findall(r"^\s*#\s*define\s+(\w+)[ \t]+([^\n]+)", text, re.M):
+        defs[name] = re.sub(r"/\*.*?\*/|//.*", "", val).strip()
+    return defs
+
+
+def scan_dummies(src, unresolved):
+    """(compatibles, address, only_without, file:line) per fixed-address extra
+    client; calls whose address is not a constant go to @unresolved"""
     out = []
     call = re.compile(r"(devm_i2c_new_dummy_device|i2c_new_dummy_device|i2c_new_ancillary_device)\s*\(([^;]*)\)\s*;")
     for top in ("drivers", "sound"):
@@ -111,21 +154,39 @@ def scan_dummies(src):
                     continue
                 if p.endswith("drivers/i2c/i2c-core-base.c"):
                     continue
-                defs = dict(re.findall(r"#define\s+(\w+)\s+(0x[0-9a-fA-F]+|\d+)", text))
+                # this file's #defines and those of the headers it includes
+                # (same directory or include/, one level)
+                defs = {}
+                for inc in re.findall(r'^\s*#\s*include\s+[<"]([^>"]+)[>"]', text, re.M):
+                    for cand in (os.path.join(dirpath, inc), os.path.join(src, "include", inc)):
+                        if os.path.isfile(cand):
+                            defs.update(file_defines(cand))
+                            break
+                defs.update(file_defines(p, text))
                 comps = re.findall(r'\.compatible\s*=\s*"([^"]+)"', text)
                 lines = text.splitlines()
                 for m in call.finditer(text):
                     args = [a.strip() for a in m.group(2).split(",")]
-                    addr_tok = args[-1] if m.group(1) != "i2c_new_ancillary_device" else args[-1]
-                    tok = defs.get(addr_tok, addr_tok)
-                    if not re.fullmatch(r"0x[0-9a-fA-F]+|\d+", tok):
-                        continue	# not a fixed address
                     ln = text.count("\n", 0, m.start())
+                    addr = resolve(args[-1], defs)
+                    if addr is None:
+                        unresolved.append("%s:%d %s(... %s)" % (os.path.relpath(p, src), ln + 1,
+                                                               m.group(1), args[-1]))
+                        continue
                     prev = " ".join(lines[max(0, ln - 2):ln + 1])
                     ow = re.search(r"i2c-client-check:\s*only-without\s+(\S+)", prev)
-                    out.append((comps, int(tok, 0), ow.group(1).rstrip("*/").strip() if ow else None,
+                    out.append((comps, addr, ow.group(1).rstrip("*/").strip() if ow else None,
                                 "%s:%d" % (os.path.relpath(p, src), ln + 1)))
     return out
+
+
+def bus_children(bus):
+    """int13-fix r1 (Sol R1-S3): i2c-core-of.c registers the children of an
+    "i2c-bus" container when the adapter node has one, else its own"""
+    for c in bus.children:
+        if c.name == "i2c-bus":
+            return c.children
+    return bus.children
 
 
 def check(dtb, root, dummies):
@@ -140,11 +201,12 @@ def check(dtb, root, dummies):
         if not is_i2c_bus(bus) or not enabled_chain(bus):
             continue
         users = {}
-        for c in bus.children:
+        kids = bus_children(bus)
+        for c in kids:
             if "reg" in c.props and c.enabled():
                 a = cells(c.props["reg"])[0]
                 users.setdefault(a, []).append("DT " + c.name)
-        for c in bus.children:
+        for c in kids:
             if not c.enabled():
                 continue
             for comps, addr, only_without, where in dummies:
@@ -178,11 +240,16 @@ def main():
     ap.add_argument("--dtc", required=True)
     ap.add_argument("dtbs", nargs="+")
     a = ap.parse_args()
-    dummies = scan_dummies(a.src)
+    unresolved = []
+    dummies = scan_dummies(a.src, unresolved)
     print("dt-bus-check: %d fixed-address extra I2C clients in the source:" % len(dummies))
     for comps, addr, ow, where in dummies:
         print("  0x%02x by %s (%s)%s" % (addr, "/".join(comps) or "?", where,
                                         ", only without " + ow if ow else ""))
+    # int13-fix r1 (Sol R1-S4): what the scan cannot check, listed, not hidden
+    print("dt-bus-check: %d extra-client call(s) with a run-time address (not checked):" % len(unresolved))
+    for u in unresolved:
+        print("  " + u)
     bad = []
     for dtb in a.dtbs:
         found = check(os.path.basename(dtb), load(a.dtc, dtb), dummies)
