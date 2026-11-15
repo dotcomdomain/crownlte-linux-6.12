@@ -548,3 +548,33 @@ refusal, then a fallback.
 | S6: DMA-busy stuck domain (SysMMU refused every suspend) | SysMMU keeps translating across s2idle, untouched; deep still refused | model (DMA-stuck scenario, translation kept) |
 | S6: no register access across s2idle | `sys_suspended`: retry parked, nothing armed, resume re-arms | code read; model resume path |
 | S6: visibility | log on entry/end, rate-limited per sleep; `display_power_fallback`, `display_power`, sleep driver veto | W=1; sysfs code read |
+
+### 12.4 R4 commits, tests, artifacts (packed at `7e66881ed`)
+
+| Commit | What |
+|---|---|
+| `94a16993c` | iommu: keep translating across s2idle for a master with DMA not idle |
+| `9bc383b06` | display + sleep driver: bounded refusal, `display-domain-on`, s2idle fallback, wakeup hold, sysfs, model |
+| `7e66881ed` | section 12 (design, ledger) |
+
+- **Build:** W=1 0 warnings on `drivers/video/fbdev/exynos/dpu_9810/`, `sec_ts_y771.o`,
+  `exynos-iommu.o`, `exynos9810-sleep.o`, `pinctrl-exynos.o` and `exynos9810-max77705-muic.o`.
+  Full Image EXIT 0 (vendor `bcmdhd_101_16` warnings only), and a re-make compiles nothing. DTBs
+  byte-identical.
+- **Host tests** (`/mnt/ssd/sleep3/tests-r4.sh`): every test rc 0. display-model 3569587/0,
+  e9810-sleep 142/0, the rest as in 9.5.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep3/ko-r4`) | `42f8ad8e57b39200f7ce8270d423b1b87391c5f61b7406c41640ba8178b54a67` |
+| config (`crownlte-int13.config`, unchanged) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-sleep3` (unchanged) | `fc2943be00405614a79830cef849eb9ebc95a8a2d8242db49321efc86f665b16` |
+| gekko `rom-ram/pack-romram-sleep3-r4/recovery.img` (68149248 bytes) | `2661e69faf5909df4bb57c6d6778ee1a0c76f01ef7e0d0ae078d2d5917c22b6e` |
+| `manifest.json` | `52e28367427f3effff3ed584d7cd1aa5e9914fc3911a6e9465e14564d2d04ec5` |
+
+The pack uses shim `bbea959`, ramdisk build-37, loader `9164fb06`, parent `a8198be0` and restore
+RECOVERY `8763860c`. Against sleep3-r3, only the Image, loader, recovery, source, purpose and build
+dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r4.sh`; this was the first pack of r4, and the
+shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
+`C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r4\`. It contains device data, so do not
+publish it.
