@@ -11,7 +11,9 @@
  *     every rule broken one at a time are rejected with the right reason
  *     and event;
  *  T  every timing around the 10/20/20 ms limits (exhaustive 0..60 ms);
- *  V  the firmware version from CORE_INIT_RSP (4.9: ... 45 00 51 02).
+ *  V  the firmware version from CORE_INIT_RSP (4.9: ... 45 00 51 02), the
+ *     exact match and the HAL's comparison (middle byte masked, r1).
+ *     The phone's CORE_INIT_RSP (hw7 trial, = 4.9) is checked byte for byte.
  */
 #include <stdio.h>
 #include <string.h>
@@ -164,12 +166,58 @@ static void test_version(void)
 	CHECK(sec_nfc_init_fw_version(rsp, 0, v), "V: empty accepted");
 }
 
+/* r1 (Sol R1-S1): the exact match and the HAL's middle-byte-masked comparison */
+static void test_compare(void)
+{
+	/* the hw7 trial's CORE_INIT_RSP, byte-identical to 4.9 */
+	static const unsigned char phone[] = {
+		0x40, 0x01, 0x14, 0x00, 0x02, 0x0e, 0x02, 0x00, 0x03, 0x01, 0x02, 0x03, 0x02,
+		0x2e, 0x04, 0xff, 0x10, 0x00, 0x0e, 0x45, 0x00, 0x51, 0x02,
+	};
+	static const struct { unsigned char c[3]; int exact, hal; } t[] = {
+		{ { 0x45, 0x00, 0x51 }, 1, 1 },	/* equal */
+		{ { 0x45, 0x01, 0x51 }, 0, 1 },	/* middle byte only: the HAL does not update */
+		{ { 0x45, 0xff, 0x51 }, 0, 1 },
+		{ { 0x46, 0x00, 0x51 }, 0, 0 },	/* byte 0 */
+		{ { 0x44, 0x00, 0x51 }, 0, 0 },
+		{ { 0x45, 0x00, 0x52 }, 0, 0 },	/* byte 2 */
+		{ { 0x45, 0x00, 0x50 }, 0, 0 },
+		{ { 0x45, 0x01, 0x52 }, 0, 0 },	/* middle and byte 2 */
+		{ { 0x00, 0x00, 0x00 }, 0, 0 },
+	};
+	unsigned char v[3];
+	unsigned int i, a, b, c;
+
+	CHECK(!sec_nfc_init_fw_version(phone, sizeof(phone), v) &&
+	      sec_nfc_fw_exact(v, sec_nfc_image_version) &&
+	      sec_nfc_fw_hal_equal(v, sec_nfc_image_version), "C: the phone's CORE_INIT_RSP");
+	for (i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		CHECK(sec_nfc_fw_exact(t[i].c, sec_nfc_image_version) == t[i].exact,
+		      "C: exact %02x.%02x.%02x", t[i].c[0], t[i].c[1], t[i].c[2]);
+		CHECK(sec_nfc_fw_hal_equal(t[i].c, sec_nfc_image_version) == t[i].hal,
+		      "C: HAL %02x.%02x.%02x", t[i].c[0], t[i].c[1], t[i].c[2]);
+	}
+	/* every version against the image: exact implies HAL-equal; HAL-equal iff bytes 0, 2 */
+	for (a = 0; a < 256; a++)
+		for (b = 0; b < 256; b += 15)
+			for (c = 0; c < 256; c++) {
+				unsigned char x[3] = { (unsigned char)a, (unsigned char)b, (unsigned char)c };
+				int ex = sec_nfc_fw_exact(x, sec_nfc_image_version);
+				int ha = sec_nfc_fw_hal_equal(x, sec_nfc_image_version);
+
+				CHECK(!ex || ha, "C: exact but not HAL-equal");
+				CHECK(ha == (a == 0x45 && c == 0x51), "C: HAL rule %02x.%02x.%02x", a, b, c);
+				CHECK(ex == (a == 0x45 && b == 0x00 && c == 0x51), "C: exact rule");
+			}
+}
+
 int main(void)
 {
 	test_accept();
 	test_reject();
 	test_timing();
 	test_version();
+	test_compare();
 	printf("sec-nfc-seq-test: %d checks, %d failures\n", checks, fails);
 	return fails != 0;
 }

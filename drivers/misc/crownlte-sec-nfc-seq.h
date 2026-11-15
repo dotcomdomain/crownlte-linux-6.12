@@ -168,4 +168,22 @@ static inline int sec_nfc_init_fw_version(const u8 *rsp, int n, u8 v[3])
 /* the vendor image's version (sec_s3nrn82_firmware.bin header 0x10-0x12) */
 static const u8 sec_nfc_image_version[3] = { 0x45, 0x00, 0x51 };
 
+/* the owner's G-NFC-BL rule: all three bytes equal */
+static inline bool sec_nfc_fw_exact(const u8 chip[3], const u8 img[3])
+{
+	return chip[0] == img[0] && chip[1] == img[1] && chip[2] == img[2];
+}
+
+/*
+ * hw7 r1 (Sol R1-S1): the vendor HAL's check_update for the firmware image
+ * (nfc_nci_sec.so nfc_hal_get_update_image() 0x128a0-0x12974, image type 1,
+ * FW_UPDATE_MODE 0): byte 0 compared, byte 1 masked (the csel at 0x12930),
+ * bytes 2.. compared; any difference -> the HAL updates the chip.
+ * True = equal for the HAL: no update expected.
+ */
+static inline bool sec_nfc_fw_hal_equal(const u8 chip[3], const u8 img[3])
+{
+	return chip[0] == img[0] && chip[2] == img[2];
+}
+
 #endif /* CROWNLTE_SEC_NFC_SEQ_H */

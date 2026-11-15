@@ -943,13 +943,23 @@ static int st_xfer_wait(struct sec_nfc *nfc, const u8 *cmd, int len, u8 *rsp,
 static void sec_nfc_st_report(struct sec_nfc *nfc, const char *stage, int n1, const u8 *r1,
 			      int n2, const u8 *r2, int seq, int seq_at)
 {
+	const u8 *img = sec_nfc_image_version;
 	u8 v[3];
-	char ver[64];
+	char ver[192];
 
+	/*
+	 * hw7 r1 (Sol R1-S1): two verdicts. The exact match is the owner's
+	 * G-NFC-BL rule; the HAL comparison (middle byte masked, as the HAL's
+	 * check_update for a firmware image) predicts whether the HAL would
+	 * try to update the chip.
+	 */
 	if (!sec_nfc_init_fw_version(r2, n2, v))
-		snprintf(ver, sizeof(ver), "chip firmware %02x.%02x.%02x, %s the vendor image 45.00.51",
-			 v[0], v[1], v[2], memcmp(v, sec_nfc_image_version, 3) ? "DIFFERS FROM" :
-			 "equal to");
+		snprintf(ver, sizeof(ver),
+			 "chip firmware %02x.%02x.%02x; vendor image %02x.%02x.%02x: exact match %s; HAL comparison (middle byte masked) %s",
+			 v[0], v[1], v[2], img[0], img[1], img[2],
+			 sec_nfc_fw_exact(v, img) ? "yes" : "NO",
+			 sec_nfc_fw_hal_equal(v, img) ? "equal -> no update expected" :
+			 "DIFFERS -> the HAL would update the chip");
 	else
 		snprintf(ver, sizeof(ver), "chip firmware version not read");
 	if (!stage)
