@@ -1,7 +1,7 @@
 # crownlte hardware stage hw7: NFC normal-mode wake (self-test FAIL CORE_RESET -6)
 
-Branch `crownlte-hw-7` from `crownlte-int13-fix` 1e51ff37f (int13 + the NFC pin-bank fix: gpp5 on
-pinctrl@10830000, so the USI08 bus probes). NFC files only: `drivers/misc/crownlte-sec-nfc.c`, the new
+Branch `crownlte-hw-7` from `crownlte-int13-fix` c03158a65 (int13-fix r1, Sol-approved: int13 + the NFC
+pin-bank fix, gpp5 on pinctrl@10830000, so the USI08 bus probes). NFC files only: `drivers/misc/crownlte-sec-nfc.c`, the new
 `drivers/misc/crownlte-sec-nfc-seq.h`, `tools/testing/crownlte/sec-nfc-seq-test.{c,sh}`, this doc.
 Build only; nothing here has run on the phone. No DT change; no new pin, rail, PMIC or clock write.
 
@@ -114,7 +114,7 @@ the test): no NCI-asleep rule, no 20 ms wake delay, no 10 ms boot wait, VEN rise
 
 ## 7. Build
 
-- W=1 0/0 `crownlte-sec-nfc.c`; Image 172f2b31 (0 warnings outside the vendor bcmdhd driver; a second
+- W=1 0/0 `crownlte-sec-nfc.c`; Image 19f6162e (0 warnings outside the vendor bcmdhd driver; a second
   make compiles nothing); guard pass; config = `crownlte-int13.config`, stable.
 - DTBs: the int13-fix DTBs rebuilt byte-identical (trial 649e5717 packed); no DT change.
 - Host tests: `sec-nfc-seq-test.sh`, `sec-nfc-bl-test.sh` and the int13 set.
