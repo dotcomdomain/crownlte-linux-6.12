@@ -1,0 +1,203 @@
+# crownlte 6.12: sleep-3, the screen-on hang of the first hardware trial
+
+Branch `crownlte-sleep-3` from int13 `d25685abe`. Build-only.
+
+## 1. What happened
+
+The trial was eff2-r2: int13 plus eff2 (real s2idle). Its trial DTB includes the int12 display power
+trial. The kernel froze inside the trial's first screen on, which was also sleep-2's first run on
+hardware. Logs are in `/mnt/ssd/trials/eff2-r2-hw1/`; private device logs, never publish.
+
+| Time (s) | Line | Meaning |
+|---|---|---|
+| 250.847 | `display power: trial start: ...` | trial work starts |
+| 250.882 | `SBoot configuration recorded: ... DPHY PMS 0x0 0x0 0x12 0x29 0x40, MIPI_PHY_CON 0x0` | first screen off records SBoot's state; `MIPI_PHY_CON 0x0` is not the register (section 2) |
+| 250.882–251.003 | panel display off 3/3, exit 12/12 | panel asleep |
+| 251.003 | `3 SysMMU(s) disabled (bypass, clocks off, IRQ masked) for the power-domain off`, `screen off (trial): domain level, 155985 us, domain off` | pd-dpu off, clean |
+| 253.919 | `diag idle #1: registers n/a (DPU domain off)` | lockless diagnostics correctly gated |
+| 254.175 | `diag idle #1: in 256 ms FRAME_COUNT 0 -> 0 (+0), TE ...` | from `dpu_hw_frame_count()`, which returns 0 without a read while gated: **no register read** |
+| 256.2235–256.2236 | `exynos-sysmmu 160a0000/160b0000/160c0000: power-domain restore #2 ... CTRL 0x4 -> ... readback CTRL=0x5` | screen on: pd-dpu is on, CMU_DPU restored, the BLK_DPU bus answers (SysMMU registers read back) |
+| — | (no further display line) | |
+| 256.628 | `servicemanager: ...` | last kernel line; other CPUs still ran for ≥ 0.4 s |
+| 276.027 | `watchdog: Watchdog detected hard LOCKUP on cpu 7`, `Sending NMI from CPU 6 to CPUs 7` | the buddy detector; no backtrace (no pseudo-NMI), panic, SWRESET, shim bounce |
+
+C2 was quarantined at this boot and c2-big shows off in idle-stats, so C2 is not involved.
+
+eff2 is not involved either:
+- It changes cpuidle (s2idle), the MUIC, sx9320 and DTs, nothing on the display path.
+- No system suspend was in progress: there are no `PM:` lines between 240 and 257 s, and the phone
+  was awake (servicemanager every 0.5 s).
+
+## 2. Root cause
+
+**The D-PHY was programmed while held in reset.**
+
+1. After a pd-dpu power cycle, CAL restores only CMU_DPU: the `dpu_save` list in
+   `flexpmu_cal_local_exynos9810.h` covers the BUSP divider, `PLL_CON0_MUX_CLKCMU_DPU_BUS_USER` and
+   the QCH controls. **SYSREG_DPU comes back at reset values.**
+2. On 4.9 the D-PHY leaves reset only when `_dsim_enable()` calls `dpu_sysreg_set_dphy()`. That
+   writes `SEL_RESET_DPHY_MASK(0)` (bit 4) to `DISP_DPU_MIPI_PHY_CON`, offset 0x8 of the
+   `samsung,exynos9-disp_ss` window. It does this **before** `phy_power_on()` and any D-PHY access.
+3. The 4.9 `disp_ss` node is named `@0x16010000`, but its `reg` is **0x16011000**
+   (`reg = <0 369168384 16>`, mapped by `dpu_get_sysreg_addr()`). sleep-2's DT mapped `sysreg` at
+   0x16010000. So sleep-2 recorded and replayed `0x16010008`/`0x16010010`, registers of another
+   SYSREG page; `MIPI_PHY_CON 0x0` at 250.882 is that wrong register. The real reset select at
+   0x16011008 was never written after the power cycle.
+4. Right after the SysMMU restore, `dp_dsim_init()` released the PHY isolation, reset the DSIM link,
+   and then wrote the D-PHY window (0x16160000: timing, analog, PLL PMS) with the D-PHY still in
+   reset. A slave held in reset does not complete the transaction. The CPU stalls on the next
+   access that must wait for it, with interrupts unable to be taken, and the buddy detector reports
+   a hard lockup about 20 s later. The CPU never returns, so the bounded waits after it (PLL lock,
+   LP-11) never get to time out and log. Other CPUs keep printing until they block behind its locks
+   (`hw_lock`, `panel_lock`, `commit_lock`) or the stalled interconnect.
+
+**Confidence.** No breadcrumb existed at the time, so the exact stalled access cannot be proven from
+these logs. The candidates, ranked:
+
+| # | Candidate | Assessment |
+|---|---|---|
+| 1 | **D-PHY window access with the D-PHY in reset** (SYSREG_DPU reset select never written) | the first access after the restore to a block whose reset was not released; 4.9 releases it first; the SBoot record proves the real register was never read |
+| 2 | Pre-off values written back into `0x16010008`/`0x16010010` (first SYSREG_DPU page, not 4.9 registers) | registers that were readable, rewritten with what they held; unlikely to hang, but not 4.9: removed |
+| 3 | CMU_DPU user mux / GATE_DPU not held by any 6.12 driver (4.9 DECON and DSIM hold `aclk` = GATE_DPU) | CAL restores the mux, and the SysMMU readback shows the BLK_DPU bus clocked: unlikely; now held anyway |
+
+Ruled out (concurrent accessors checked):
+
+| Accessor | Why it can't touch DPU registers here |
+|---|---|
+| diag idle snapshots | gated (lines at 253.9 / 254.2 show "n/a" and the gated 0) |
+| TE IRQ | no register access in its handler |
+| HWC commit | rejected under `hw_lock`, which the screen on holds (Sol R1-S2/S3 gate and `commit_lock`) |
+| mDNIe / brightness / panel recovery | need `panel_lock` and a command window; the screen on holds the lock and the window is refused while off |
+| idle-stats | cpuidle accounting only |
+| clock fence | lifted at the domain on; there were no clock readers |
+| sleep driver | reads DECON through the gate |
+
+## 3. The fix (`drivers/video/fbdev/exynos/dpu_9810/dpu_power.c`, commit `089cc28ad`)
+
+**Screen on, in 4.9 order.** Each block is confirmed by readback before the next step touches it.
+
+| Step | What happens | Readiness set |
+|---|---|---|
+| `pd-on` | `cal_pd_control(on)`, PMU DPU_STATUS 0xf | PD |
+| `clk` | clock fence lifted; `aclk` (GATE_DPU, parent = CMU_DPU user mux, as 4.9 DECON/DSIM runtime resume) enabled; the user mux read back through CAL; only then the register gate opens | CLK |
+| `sysmmu` | restore, readback | MMU |
+| `te` | TE IRQ enabled | — |
+| `dphy-reset-select` | `SEL_RESET_DPHY_MASK(0)` written to `0x16011008` (4.9 `dpu_sysreg_set_dphy()`, exactly that value) and read back | DPHY |
+| `phy-isolation` | PMU 0x70c bit 0 released and read back | ISO |
+| `dsim-reset`, `dphy-config`, `dphy-pll`, `dsim-config`, `lp11` | the DSIM link and the D-PHY, only now | LINK at LP-11 |
+| `decon-init` | as 4.9 `decon_reg_init()`, including `dpu_reg_set_qactive_pll(true)` (TE_QACTIVE_PLL_EN at `0x16011010`); the wrong-page replay is gone | — |
+| `windows` | | — |
+| `panel-reset` | | — |
+| `hs-clock` | | HS |
+| `panel-init`, `decon-start`, `first-frame`, `display-on` | | — |
+
+**Refusal instead of a hang.** Each step checks `e9810_dp_step_ok()` from the shared table in
+`include/soc/samsung/exynos9810-display-model.h`. A step whose blocks are not confirmed ready is
+refused with -EIO and the screen on unwinds. The unwind only touches confirmed blocks: DECON/DSIM
+stop needs the domain and clock, the panel off needs the link and HS. If the SysMMUs or the clock
+were never confirmed, the domain goes down "raw" (`dp_domain_down_raw()`, which releases a held
+clock) without touching them.
+
+**Screen off.** `aclk` is released after the SysMMUs and before the fence and pd off, as 4.9 runtime
+suspend does, and readiness is cleared step by step.
+
+**Old DT.** With a `sysreg` window that is not 0x16011000, or no `aclk`, domain level is refused and
+the driver keeps the domain on (panel level). That is safe, and the D-PHY is never reset by us.
+
+**DT change** (`exynos9810-crownlte-sleep3.dtsi`, commit `c63fd3e8e`). This is needed because the
+register window and the clock come from DT:
+- decon_f `sysreg` = `<0x0 0x16011000 0x100>`;
+- `clocks = <&clock-controller@15a80000 850>` (GATE_DPU), `clock-names = "aclk"`;
+- `samsung,dpu-breadcrumb` pointing to the new page.
+
+The int13 DTS files are untouched: new trial and daily DTS include them plus the dtsi, and the int13
+DTBs rebuild **byte-identical** (`6098aca9...`, `fc257bdb...`). Decompiled diffs against int13 show
+only:
+- the model string;
+- `snapshot-after-pstore` 0x8ef000 → 0x8ee000;
+- the new `dpu-breadcrumb@ff606000` node;
+- the decon_f `reg`/`clocks`/`clock-names`/`samsung,dpu-breadcrumb`;
+- phandle renumbering caused by the new node.
+
+## 4. Breadcrumbs: format and how to read them
+
+**Two channels**, both written **before** each step's first register access:
+
+1. **Reserved-RAM ring** (`dpu_breadcrumb.c`, commit `c5d542163`). This is a 4 KB no-map page at
+   **0xff606000**, the page before the C2 quarantine page. It is carved off the end of
+   `snapshot-after-pstore`, the last pages of the 4.9 exynos-snapshot carve-out where 4.9 places
+   nothing. It is mapped write-combining, and every record is followed by a store barrier (dsb st),
+   so it is in DRAM before the access and survives a bus hang, the watchdog panic and the SWRESET.
+
+   ```
+   page: u32 magic 0x44504243 ("DPBC"), version 1, boot id, head (records this boot),
+         check = magic^version^boot^64, pad[3], then 64 records:
+   record (24 B): u32 magic, u32 boot, u16 step, u8 cpu, u8 seq (record number & 0xff),
+                  u32 arg, u64 ns (local_clock(), the printk timestamp base)
+   ```
+
+   At the next boot of this kernel, `dpu_power_init()` prints the previous boot's ring, then starts a
+   new one with boot id + 1:
+   ```
+   display breadcrumbs: previous boot (id N): H steps (K kept), the last <step> (arg 0x..) at T s on cpu C: <verdict>
+   display breadcrumb #i: T s cpu C <step> arg 0x..        (the last 16, oldest first)
+   ```
+   The verdict is `the sequence had ended` when the last record is `on-done`, `off-done`, `on-FAIL`
+   or `off-FAIL`. Otherwise it is **`the boot ENDED INSIDE THIS STEP (hang or reset during its
+   register access)`**, which names the step whose access hung.
+
+2. **Console line** before each step, rate-limited to 60 per 10 s (one screen on is about 20
+   steps):
+   ```
+   display power: step <name> (ready 0x.., arg 0x..)
+   ```
+   pstore's console ramoops keeps it across the reset. This is the `pmsg-early.txt` channel, read
+   from 4.9 after the shim bounce (`/sys/fs/pstore/console-ramoops-0`). The last
+   `display power: step` line is the step reached.
+
+**Step names, in order:**
+- Screen on: `on-start`, `pd-on`, `clk`, `sysmmu`, `te`, `dphy-reset-select`, `phy-isolation`,
+  `dsim-reset`, `dphy-config`, `dphy-pll`, `dsim-config`, `lp11`, `decon-init`, `windows`,
+  `panel-reset`, `hs-clock`, `panel-init`, `decon-start`, `first-frame`, `display-on`, then `on-done`
+  or `on-FAIL` (arg = errno), with `unwind` (arg = undo mask) on failure.
+- Screen off: `off-start`, `off-decon`, `off-panel`, `off-dsim`, `off-isolation`, `off-dma-idle`,
+  `off-sysmmu`, `off-clk`, `pd-off`, then `off-done` or `off-FAIL`.
+- A refused step logs `display power: step <name> REFUSED: needs 0x.., confirmed ready 0x..`.
+  The readiness bits are PD 0x1, CLK 0x2, MMU 0x4, DPHY 0x8, ISO 0x10, LINK 0x20, HS 0x40.
+
+**Caveat.** The RAM page survives a reset straight back into 6.12. Whether it survives a 4.9 session
+in between (the shim bounces to Lineage) is not proven: the C2 page next to it reported "no valid
+record" at this very boot. The pstore console line is the channel proven to survive that path.
+
+## 5. Model (`tools/testing/crownlte/display-model-test.c`, commit `65b8981cf`)
+
+`run_sleep3()` checks:
+- the kernel's screen-on and screen-off step order meets every prerequisite in the shared table;
+- **the sleep-2 order** (D-PHY programmed with no confirmed reset select) **is refused at the first
+  D-PHY-dependent step**;
+- a SysMMU, DECON, D-PHY or panel step before its block is refused;
+- with random readback failures (20000 runs), no step and no unwind action touches a block that is
+  not ready.
+
+Result: `display-model-test: 3338257 checks, 0 failures`.
+
+## 6. Build, tests, artifacts
+
+- **W=1:** clean on `drivers/video/fbdev/exynos/dpu_9810/` (including the new `dpu_breadcrumb.c`),
+  `sec_ts_y771.o` and `exynos9810-sleep.o`, which covers every includer of the changed model header.
+- **Full Image:** EXIT 0; the only warnings are the pre-existing vendor `bcmdhd_101_16` ones.
+- **int13 host test set:** every test rc 0. e9810-sleep 139/0, display-model 3338257/0, panel-brt
+  198/0, sec-nfc-bl, audio model with all mutations caught, typec model. gen_mdnie shows the same
+  comment-only difference as int13.
+
+Artifacts are listed in the next section (filled in by the artifacts commit).
+
+## 7. What the owner sees in the trial
+
+Same as the int13 trial, including the display power trial at 242 s.
+- **If the screen on works now:** `display power: step ...` lines for every step, then
+  `screen on (trial)` and the trial PASS lines.
+- **If a step's prerequisite cannot be confirmed:** that step's `REFUSED` line, an unwind, and a
+  dark screen with retries. No hang.
+- **If it still hangs:** the last `display power: step` line in pstore, and at the next 6.12 boot the
+  breadcrumb report, name the access.
