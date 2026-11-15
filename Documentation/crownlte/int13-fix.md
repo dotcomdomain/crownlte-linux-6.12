@@ -1,0 +1,297 @@
+# crownlte int13-fix: no battery (B1), NFC bus never probes (B2)
+
+Branch `crownlte-int13-fix` from `crownlte-integration-13` d25685abe (int13 r1, Sol-approved).
+Evidence: the first hardware trial of int13 (eff2-r2 = int13 + eff-2, int13 trial DTB +
+`samsung,s2idle`), logs in gekko `/mnt/ssd/trials/eff2-r2-hw1/` (private). Build-only: no phone.
+The display hang at 256 s is the sleep track's.
+
+| Commit | What |
+|---|---|
+| 43d13396b | B1: one owner of MAX77705 0x66; the battery monitor and hw-4's G-USBC-IRQ path go through it |
+| a70877d15 | B1 follow-up: the new header's comment contained `/*` (clang `-Wcomment`, caught by the full build) |
+| 7b8872bed | B2: the NFC bus pins on the right pin controller; every exynos5-hsi2c probe failure logs |
+| a6e815760 | `tools/testing/crownlte/dt-bus-check.py`: duplicate I2C clients/dummies and pin groups vs banks |
+| (this doc) | `Documentation/crownlte/int13-fix.md` |
+
+## 1. B1 (critical): no battery at all
+
+### Evidence
+
+- `kmsg-serial.txt` (µs):
+  - 634554-636374: `crownlte-max77705-pmic 1-0066: ... hw1 selftest: max77705-pmic PASS id=0x05
+    rev=0x03 ...`;
+  - 886407: `i2c i2c-1: Failed to register i2c client dummy at 0x66 (-16)`;
+  - 886425: `max77705-ro-battery 1-0036: error -16: pmic 0x66 busy`;
+  - 886515: `probe with driver max77705-ro-battery failed with error -16`.
+- No `/sys/class/power_supply` entry.
+- `logcat-serial.txt`:
+  - `pixel-thermal: Could not find battery in sysfs` / `Failed to initialize sensor map` every 5 s
+    (49 times): the thermal HAL exits and IThermal is never registered;
+  - `libbinder.ServiceManagerCppClient: Waited one second for android.hardware.thermal.IThermal/default`;
+  - `Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS: Blocked in handler on main thread (main) for
+    66s`, with the stack `HardwarePropertiesManagerService.nativeInit` <- `<init>`;
+  - system_server is killed every ~66 s and boot never completes.
+
+### Root cause
+
+`max77705-ro-battery` (int10) creates **dummy I2C clients** at 0x69 and 0x66 (`devm_i2c_new_dummy_device()`)
+only to reserve the addresses: all its accesses are raw SMBus reads on the adapter. hw-1 added the
+DT node `pmic@66` (`samsung,crownlte-max77705-pmic`, haptic/LED behind G-HAPTIC/G-LED) on the same
+bus. A DT child's client is created when the adapter registers, before any driver probes, so the
+dummy at 0x66 returns -EBUSY on **every** boot, whatever the probe order. The battery probe treated
+that as fatal.
+
+The checker of section 3 finds the same collision in the hw-3, int11, int12 and int13 DTBs (every
+DTB with hw-1's node): broken since int11 merged hw-1. Never seen on hardware before this trial.
+
+### Fix (one owner of 0x66)
+
+`drivers/soc/samsung/crownlte-max77705-pmic.c` is the one owner of 0x66 (its client exists anyway).
+New API `include/soc/samsung/crownlte-max77705-pmic.h`:
+
+| Call | What |
+|---|---|
+| `crownlte_max77705_pmic_present()` | the DT has an available owner node (no bus access) |
+| `crownlte_max77705_pmic_id(&id, &rev)` | PMICID1/PMICREV, read and **published at the very start of the owner's probe**, before anything that can defer or fail: 0, `-EPROBE_DEFER` until then, or the owner's read error. The cache is independent of the owner object, so a later deferral of the owner (haptic PWM/pins, only with G-HAPTIC open) never keeps a consumer waiting |
+| `crownlte_max77705_pmic_read(reg, &val)` | one read through the owner's client under its `io_lock` (`-EPROBE_DEFER` while unbound) |
+| `crownlte_max77705_pmic_usbc_irq_mask(mask, val, &before, &after)` | hw-4's G-USBC-IRQ top-level mask INTSRC_MASK 0x23, through the owner's `mx_update()`: gate, allow-list, read, write if changed, read back, as every owner write |
+
+- **Owner:** a new function id `MX_USBC_IRQ` with the allow-list entry (0x23, 0xff) and the gate name
+  "G-USBC-IRQ". Its gate is `samsung,g-usbc-irq-armed` on the MAX77705 USB-C node (hw-4's gate
+  property, closed in every DTB), read at probe. G-HAPTIC and G-LED are unchanged; the raw write
+  calls stay poisoned after `mx_update()`. Lock order: `mx_owner_lock` -> `mx->io_lock`. Remove
+  unpublishes the owner first. New probe line: `0x66 owner: PMIC id 0x.. rev 0x.. shared
+  read-only with the battery monitor; G-USBC-IRQ top-level mask closed`.
+- **Battery monitor:**
+  - with an owner node it never touches 0x66: the ID/REV come from the owner's cache;
+  - `-EPROBE_DEFER` only until the owner's first reads (in the trial the owner probed at 0.634 s,
+    the battery at 0.886 s, so no deferral in practice);
+  - an owner read error is a warning;
+  - without an owner node (DTs before hw-1) the old reservation stays, and a busy address is a
+    warning, not a failure.
+
+  The PMIC ID is informational: no outcome of it fails the probe. The fuel gauge reads that follow
+  still prove the chip answers. The probe line now says where the ID came from: `MAX77705 PMIC id
+  05 rev 03 (owner); FG DesignCap ...`. 0x69 keeps its reservation: no DT node there in any DTB
+  (checked).
+- **hw-4 USB-C driver:** its four 0x66 accesses (PMICREV, INTSRC, INTSRC_MASK read and update,
+  all only with G-USBC-IRQ open, closed everywhere) now go through the owner when present
+  (`tc_top_read()`, `tc_top_update()`). The MAX77705 write counter still counts the mask writes. An
+  interrupt setup that finds the owner not yet probed is retried by the USB-C poll (`irq_pending`)
+  instead of failing for the boot. Without an owner node it is the raw hw-4 path.
+- **Typec host model:**
+  - the shim gains the owner API on the simulated 0x66 bus (gate, read, 3-try write, read back);
+  - new scenario `owner_late`: the owner probes after the USB-C driver, the setup waits polling
+    with no 0x66 write, then arms with the exact masks and restores them at teardown;
+  - 13 scenarios + 20000 storms PASS with the owner (`MODEL_OWNER=1`, default) and on the raw path
+    (`MODEL_OWNER=0`); coverage is identical to int13's.
+
+Every write gate is unchanged: G-HAPTIC, G-LED, G-OTG, G-USBC-IRQ, the charger WDT kick opt-in.
+
+## 2. B2: the NFC bus never probes
+
+### Evidence
+
+- `kmsg-serial.txt` 215146: `exynos-usi 108e00c0.usi: USIv2 configured: sw_conf=00000004` (USI08
+  set up for I2C).
+- 750106-750213:
+  - `samsung-pinctrl 10430000.pinctrl: does not have pin group gpp5-0`;
+  - `invalid group gpp5-0 in map table`;
+  - `could not map group config for "gpp5-0"` (and the same for gpp5-1).
+- No `exynos5-hsi2c 108e0000.i2c` line at all; five other buses print `9810 timing: ...`.
+- The device is unbound, not in `devices_deferred`, and has no i2c-N: no `/dev/sec-nfc`, no `hw5
+  selftest: nfc`.
+
+### Root cause
+
+hw-5's DT fragment put the bus pin group `hw5-hsi2c20-bus-pins` (gpp5-0, gpp5-1, function 2) under
+`pinctrl@10430000`, whose banks are gpg0-2 and gpp0-3. gpp5 is a bank of `pinctrl@10830000` (PERIC1),
+where 4.9 has it (`hsi2c20_bus = "/pinctrl@10830000/hsi2c20-bus"`, crownlte_eur_open_26.dts:2870)
+and where hw-1's S Pen group gpp5-6/7 already lives.
+
+The driver core binds a device's default pins before calling probe:
+- `really_probe()` -> `pinctrl_bind_pins()`;
+- the map fails with -EINVAL, which `pinctrl_bind_pins()` returns as a "serious error"
+  (`drivers/base/pinctrl.c:99`);
+- `really_probe()` jumps to `pinctrl_bind_failed` (`drivers/base/dd.c:637/721`). That label skips
+  the "probe with driver ... failed" message, and the pinctrl core's lines do not name the device.
+
+So `exynos5_i2c_probe()` never ran. The clock IDs were checked too and are not the cause: the HSI2C
+uses `<0xc 0x114>` = USI08 (CLK_PERIC1_BASE + 26) and `<0xc 0xfc>` = GATE_USI08 (+ 2), both in the
+6.12 legacy CMU table (`clk-exynos9810-legacy.c:346/453`). The match table already has
+`samsung,exynos9810-hsi2c` (five buses use it).
+
+### Fix
+
+- `exynos9810-crownlte-hw5-nfc.dtsi`: the group moves to `&{/soc@0/pinctrl@10830000}`. Values are
+  unchanged and equal to 4.9 (function 2, pud 0, drv 0).
+- `i2c-exynos5.c`:
+  - **every probe failure now logs a line** (`dev_err_probe()`: the audio A1 check/claim, memory,
+    the "hsi2c" clock with its errno, a deferral kept as a deferral, enabling `hsi2c_pclk` and
+    `hsi2c`, register mapping, interrupt, bus clock setup, adding the adapter);
+  - a `late_initcall_sync` check reports every available HSI2C node still unbound after the
+    initcalls, including the deferred-probe flush. This covers the class of failure that never
+    reaches the probe: `exynos5-hsi2c: not bound after the initcalls: probe failed or deferred
+    (devices_deferred), or refused before probe (pinctrl/DMA setup, see the pinctrl lines above)`.
+
+### DT change (int13 DTBs not byte-identical; explained)
+
+Phandle-aware diff (`/mnt/ssd/i13fix-dtb/dtbdiff.py`), int13 vs int13-fix, for the daily, trial,
+`-rtc` and `-nfcbl` DTBs alike: 9 differences, exactly the move:
+- `/soc@0/pinctrl@10430000/hw5-hsi2c20-bus-pins/{samsung,pins, pin-function, pin-pud, pin-drv}` ->
+  absent;
+- the same four under `/soc@0/pinctrl@10830000/hw5-hsi2c20-bus-pins` with the same values;
+- `/soc@0/usi@108e00c0/i2c@108e0000/pinctrl-0` follows the group.
+
+The byte images differ by the moved node and the phandle numbering. DTBs without hw-5 (int12
+daily/trial) rebuild byte-identical. dtc warnings: 33, as int13.
+
+## 3. Duplicate-client and pin-group check: `tools/testing/crownlte/dt-bus-check.py`
+
+`dt-bus-check.py --src <tree> --dtc <dtc> <dtb>...`, exit 1 on any finding:
+1. two enabled children of one I2C bus at one address;
+2. every fixed-address extra client in the source (`devm_i2c_new_dummy_device()`,
+   `i2c_new_dummy_device()`, `i2c_new_ancillary_device()`; 25 in the tree, one in this config's
+   drivers: the battery monitor), matched to its DT nodes by compatible. It must not collide with a
+   DT child or another dummy on that bus. A call marked `i2c-client-check: only-without
+   <compatible>` is skipped when that compatible is present (the battery's no-owner branch);
+3. every `samsung,pins` entry names a `<bank>-gpio-bank` of its own pin controller.
+
+| Tree / DTBs | Result |
+|---|---|
+| int13 d25685abe source, int13 daily/trial/-rtc/-nfcbl | **FAIL**: 0x66 collision (DT pmic@66 vs the battery's dummy) and gpp5-0/1 not on pinctrl@10430000, in each; int12 daily and hw3 daily: the 0x66 collision |
+| int13-fix source and DTBs (int13 x4, int12, hw5 daily/trial) | **0 findings** |
+
+**Tree audit** (B1's "any other collision"):
+- In this config only the battery monitor creates extra clients.
+- Raw adapter transfers to another driver's address exist only in two drivers:
+  - the battery monitor: reads of 0x25 BC_STATUS (MUIC; not clear-on-read), of 0x69 and of 0x36,
+    plus the opt-in WDT kick;
+  - the hw-4 USB-C driver: 0x69 OTG reads, and writes behind G-OTG to CNFG_00/02/08/12. The
+    battery's kick touches only CNFG_06, so there is no shared read-modify-write register, and
+    both are gated.
+- Touch, S2DOS05 and NFC transfer only to their own client address.
+- Every other I2C client in the int13 DTBs (S2DOS05, PCAL6524, touch, S Pen, grip, sensors, NFC)
+  is unique on its bus.
+
+## 4. ROM-RAM note (ramdisk): Android's g1 gadget vs PID1's
+
+**Finding:** the vendor `init.samsungexynos9810.usb.rc:63-69` action (`sys.usb.config=adb &&
+sys.usb.ffs.ready=1`) runs about once a second from 11.3 s on, not only after the system_server
+restarts:
+- line 68 `write /sys/kernel/config/usb_gadget/g1/UDC ${sys.usb.controller}` failed 234 times
+  (`UDC core: g1: couldn't find an available UDC or it's busy`, EBUSY);
+- the `android_usb` writes fail with EACCES.
+
+**It cannot take the UDC away while PID1's gadget is bound.**
+- A UDC binds one configfs gadget at a time, and g1's write fails exactly because
+  `crownlte_diag` holds `10c00000.dwc3`.
+- PID1 reports `USB stage=gadget-bound errno=0 udc=10c00000.dwc3` at 16, 61, 106, 151, 196 and
+  241 s.
+
+There is a window, though. If the UDC is ever re-created (a dwc3 mode change: hw-4's role switch
+host -> device, or a dwc3 error recovery), the first gadget that writes its UDC name wins. g1 retries
+every second, so it can then grab `10c00000.dwc3` before PID1 rebinds.
+
+**adb loss after ~170 s:** the log does not show a UDC change. It shows netd crashing:
+- `crash_dump64` on netd at 135.3 s and 186.8 s;
+- `init: Sending SIGKILL to service 'netd'` at 193.3 s, restarted at 193.5 s.
+
+This happens inside the B1 system_server restart chain. adb over NCM depends on netd's
+`local_network` table 97 routes, which `adb.sh` re-adds every 10 s; its own `P;` lines were not in
+these captures. Most likely the adb loss is a B1 consequence; recheck after B1.
+
+**Proposed overlay (not built):**
+- add `/vendor/etc/init/init.samsungexynos9810.usb.rc` to the namespace child's sanitized,
+  bind-mounted rc set;
+- the copy drops lines 63-69 (the `sys.usb.config=adb && sys.usb.ffs.ready=1` action: android_usb
+  plus the g1 UDC write) and any other `g1/UDC` write;
+- the rest stays byte-identical. The sha256 of the original and the sanitized copy go into the
+  manifest, as for the other sanitized files.
+
+That removes the once-a-second action and the race above. PID1 already owns the gadget (`adb.sh`:
+"PID1 owns the USB gadget"). Needs a new ramdisk build: **not built, waiting for your go.**
+
+## 5. Build and tests
+
+Tree a70877d15, `O=/mnt/ssd/i13fix-out` (new, from `crownlte-int13.config`, unchanged and stable
+under olddefconfig), `make ARCH=arm64 LLVM=-18`.
+
+- Full Image rc 0; its 73 warnings are all in the vendor `bcmdhd_101_16` Wi-Fi driver (as int13).
+  A rebuild after W=1 gives 0 warnings; a re-make compiles nothing.
+- W=1 **0/0**: `crownlte-max77705-pmic.c`, `max77705-ro-battery.c`, `exynos9810-max77705-muic.c`
+  (all includers of the new header), and `i2c-exynos5.c`.
+- Sensor-hub guard `s2`: rc 0.
+- DTBs: 8 rebuilt from this tree. int13 daily/trial/-rtc/-nfcbl: 33 dtc warnings, the 9-property
+  move of section 2. int12 daily/trial: byte-identical to int13's build. hw5 daily/trial: the same
+  move.
+- Host tests, all rc 0:
+
+| Test | Result |
+|---|---|
+| **dt-bus-check** (new) | int13 r0: 14 findings (B1 + B2, also int12/hw3 B1); int13-fix: **0 findings** on 7 DTBs |
+| **max77705 typec model** | **13 scenarios + 20000 storms PASS** with the 0x66 owner (incl. new `owner_late`) and **on the raw path** (`MODEL_OWNER=0`); coverage identical to int13 |
+| e9810-sleep-test | 139/0 |
+| sec-nfc-bl-test | 52,534,941/0 |
+| display-model-test / panel-brt-test | 3,078,589/0 / 198/0 |
+| shub-tlf, e9810-eint, shub-s3, loglimit, rail-outcome | 84 PASS, 102/0, PASS, PASS, 864/0 |
+| audio-pm-model + 6 mutations, A5b r2/r3 | PASS, 15497/0, 34267/0 |
+| gen_mdnie | data identical (one header comment line, as before) |
+
+## 6. Artifacts
+
+Kernel build dir `/mnt/ssd/i13fix-ko` (`SHA256SUMS`):
+
+| File | sha256 |
+|---|---|
+| Image | `3fb50ae8311fbd2bd4ec42931f924acf42c823dfc4f442b3887c7efe35034ce8` |
+| config (`crownlte-int13.config`, unchanged) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-int13` (fixed, packed) | `649e571799975a1f3fa4055773eca88c0c9862de40ae3f21e5927b9eb05951e2` |
+| DTB daily `exynos9810-crownlte-int13` (fixed) | `d319d3ba508e206e08936a78e06a7197fd5a6ccdbeecf74550c2bd7b41af12b4` |
+| DTB `-int13-rtc` (fixed) | `a7de729071db317395c649b5ee0015b13563f3eb87e3c4fdfee49209249d2a39` |
+| DTB `-int13-nfcbl` (fixed) | `f032e10d8b0e1fcbbe4eef798b687e48a6c388bbc8d5315005cfac11f0f7e1d2` |
+
+Pack `rom-ram/pack-romram-i13fix` (shim bbea959, ramdisk build-37 `8c6bdaee...`, parent a8198be0,
+restore RECOVERY 8763860c, mode 0600):
+- recovery.img `b83c86aec4bb876906b6de7774e8d4b99141a3b412a674d004b67eb98105b6d7` (68149248 bytes);
+- manifest.json `b5150466dc549debc19663314abdcb1e5d2e541aefe56e1159f7925c0c5c5e9b`;
+- loader `cf0a8f7f...`.
+
+It contains device data: do not publish. PC: `C:\Users\Patrick\tools\trial-romram-20261104\i13fix\`
+(`SHA256SUMS`, `PROVENANCE.txt`).
+
+## 7. Trial checklist (`i13fix` pack, int13-fix trial DTB)
+
+- B1:
+  - `crownlte-max77705-pmic 1-0066: 0x66 owner: PMIC id 0x05 rev 0x03 ... G-USBC-IRQ top-level
+    mask closed`;
+  - `max77705-ro-battery 1-0036: MAX77705 PMIC id 05 rev 03 (owner); FG DesignCap ...` and
+    `first sample: soc N% ...`;
+  - no `Failed to register i2c client dummy at 0x66`;
+  - `ls /sys/class/power_supply` = `ac battery usb wireless`;
+  - logcat: no `Could not find battery in sysfs`, the thermal HAL (pixel-thermal) stays up,
+    `IThermal` registered, no `WATCHDOG KILLING SYSTEM PROCESS`, `sys.boot_completed=1`.
+- B2:
+  - no `does not have pin group gpp5-*`;
+  - `exynos5-hsi2c 108e0000.i2c: 9810 timing: clock=... bus=400000 ...`, a new `i2c-6`;
+  - `hw5 selftest: nfc PASS NCI version 0x10, CORE_INIT_RSP ...` (last bytes `45 00 51`, step 2 of
+    integration-13.md section 9);
+  - `/dev/sec-nfc: ... gate G-NFC-FW closed, G-NFC-BL closed, G-NFC-PWR ...`;
+  - no `exynos5-hsi2c: not bound after the initcalls` line for any bus.
+- Unchanged: the int13 checklist otherwise (integration-13.md section 7); NFC on still expected to
+  be refused with G-NFC-BL closed.
+- ROM-RAM: note whether adb over NCM survives past 170 s once system_server no longer restarts
+  (section 4).
+
+## 8. Risks
+
+- The battery probe now depends on the owner's first reads when the owner node exists. The owner
+  publishes them before anything that can defer, and its read error is published too, so the
+  battery waits at most for the owner's probe on the same bus. If the owner driver is not built
+  (`CROWNLTE_MAX77705_PMIC=n`), `present()` is false and the old path runs.
+- hw-4's G-USBC-IRQ path changes accessor (owner instead of raw) but not semantics. Covered by the
+  model, untested on hardware, and closed in every DTB.
+- The unbound-controller check runs once at `late_initcall_sync`. A bus that binds later, after a
+  long deferral, is reported as "not bound" once although it ends up fine; the message says so.
+- The DT move is verified against 4.9 and the bank tables. NFC itself (rail, chip, self-test) is
+  still hw-5's first hardware run.
