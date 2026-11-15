@@ -563,9 +563,10 @@ any other bytes.
   and the bus lock held, immediately before `__i2c_transfer()`; past the deadline nothing is
   sent, both locks are released and the write is refused the same way (forced normal mode,
   latch). The remaining limit, precisely: between that last check and the controller starting
-  the transfer the thread waits for no lock and does not sleep (the HSI2C xfer only calls
-  `clk_enable()`), but it can be preempted or interrupted, so a transfer can start after the
-  deadline by that preemption/interrupt delay, never after a lock wait or a user fault. The forced normal mode at the deadline
+  the transfer the thread does not sleep and takes no mutex, but the window still includes
+  spinlock contention (the clock enable lock in `clk_enable()`, the HSI2C driver lock before
+  MASTER_RUN), execution time, preemption and interrupts, so a transfer can start after the
+  deadline by that much, never after a mutex wait, a sleep or a user fault. The forced normal mode at the deadline
   itself runs from a delayed work item (`G-NFC-BL: bootloader session timed out after 3000 ms
   (command 1 done|not sent): forced to normal mode`, latched like a refusal); it is subject to
   scheduling and to acquiring the device mutex, so the power cycle can come later than 3 s (for

@@ -475,8 +475,10 @@ static void sec_nfc_bl_refused(struct sec_nfc *nfc, enum sec_nfc_bl_verdict v,
  * bus lock held, immediately before __i2c_transfer(): past it nothing is
  * sent, *late is set and the caller refuses the write after releasing both
  * locks. Between this check and the controller starting the transfer
- * there is no lock wait or sleep (the HSI2C xfer only does clk_enable()),
- * only preemption and interrupts.
+ * the thread does not sleep and takes no mutex, but the window still
+ * includes spinlock contention (the clock enable lock in clk_enable(),
+ * the HSI2C driver lock before MASTER_RUN), execution time, preemption
+ * and interrupts.
  */
 static int sec_nfc_send_once(struct sec_nfc *nfc, size_t count, bool *late)
 {
