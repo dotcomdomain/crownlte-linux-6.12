@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-2.0
+/* hw6 daily: int13 daily + touch low-power mode / wake gestures (hardware-6.md). */
+#include "exynos9810-crownlte-int13.dts"
+#include "exynos9810-crownlte-hw6-touch-lp.dtsi"
+
+&{/} {
+	model = "Samsung Note9 hw6 daily (int13 + touch low power / wake gestures; owner gates closed)";
+};

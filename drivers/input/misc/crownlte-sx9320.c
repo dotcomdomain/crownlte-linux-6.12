@@ -26,6 +26,13 @@
  *
  * No regulator: 4.9 manages no supply for the chip (always-on rail). An
  * unpowered or absent chip fails the WHOAMI read and the probe fails.
+ *
+ * hw6 (Documentation/crownlte/hardware-6.md section 2): the state reported
+ * while the chip cannot be read (STAT0 unreadable at enable/onoff, IRQ
+ * reads failing or an nIRQ storm muting the line). Default as 4.9:
+ * release at enable, the last state otherwise. With the DT option
+ * samsung,grip-fail-safe-grip or sysfs fail_safe = 1: grip (the SAR
+ * back-off stays on); the next good STAT0 read resyncs.
  */
 
 #include <linux/bitops.h>
@@ -252,6 +259,10 @@ struct sx9320 {
 	u16 offset;
 	u16 freq;
 	int ch1_state, ch2_state;
+
+	/* hw6: report grip while the chip cannot be read (d->lock) */
+	bool fail_grip;
+	unsigned int fail_safe_reports;
 };
 
 /* ---- I2C ---- */
@@ -641,8 +652,14 @@ static void sx9320_check_status(struct sx9320 *d, int fallback, const char *why)
 	u8 status;
 
 	if (sx9320_read(d, SX9320_STAT0_REG, &status)) {
-		dev_err(d->dev, "%s: STAT0 unreadable, reporting %s\n", why,
-			fallback == ACTIVE ? "grip" : "release");
+		/* hw6: the fail-safe reports grip instead (4.9: @fallback) */
+		if (d->fail_grip) {
+			state = ACTIVE;
+			d->fail_safe_reports++;
+		}
+		dev_err(d->dev, "%s: STAT0 unreadable, reporting %s%s\n", why,
+			state == ACTIVE ? "grip" : "release",
+			d->fail_grip ? " (fail-safe)" : "");
 	} else {
 		state = sx9320_prox(d, status) ? ACTIVE : IDLE;
 		d->ch1_state = state == ACTIVE ? TOUCH_STATE : IDLE_STATE;
@@ -677,6 +694,24 @@ static void sx9320_touch_process(struct sx9320 *d, u8 status)
 		if (!sx9320_prox(d, status))
 			sx9320_send_event(d, IDLE);
 	}
+}
+
+/*
+ * hw6: the chip stopped reporting (reads failing, nIRQ storm): with the
+ * fail-safe on, report grip once so the SAR back-off stays on (4.9 keeps
+ * the last state). The unmute re-runs the IRQ work, whose STAT0 check
+ * resyncs the reported state.
+ */
+static void sx9320_fail_safe(struct sx9320 *d, const char *why)
+{
+	mutex_lock(&d->lock);
+	if (d->fail_grip && d->enabled && d->init_done && !d->stopping &&
+	    !d->suspended && d->state != ACTIVE) {
+		d->fail_safe_reports++;
+		dev_warn(d->dev, "%s: fail-safe, reporting grip\n", why);
+		sx9320_send_event(d, ACTIVE);
+	}
+	mutex_unlock(&d->lock);
 }
 
 /* ---- works ---- */
@@ -740,8 +775,10 @@ static void sx9320_irq_work_func(struct work_struct *work)
 	}
 	mutex_unlock(&d->irq_lock);
 
-	if (mute)
+	if (mute) {
+		sx9320_fail_safe(d, "IRQSTAT/STAT0 reads failing");
 		sx9320_irq_backoff(d, "IRQSTAT/STAT0 reads failing");
+	}
 	else if (retry_ms)
 		queue_delayed_work(system_freezable_wq, &d->irq_work, msecs_to_jiffies(retry_ms));
 	else if (again)	/* line re-asserted while we read: no new edge will come */
@@ -930,6 +967,7 @@ static irqreturn_t sx9320_irq_thread(int irq, void *ptr)
 	storm = ++d->storm_cnt > SX9320_STORM_IRQS;
 	mutex_unlock(&d->irq_lock);
 	if (storm) {
+		sx9320_fail_safe(d, "nIRQ storm");
 		sx9320_irq_backoff(d, "nIRQ storm");
 		return IRQ_HANDLED;
 	}
@@ -1507,6 +1545,44 @@ static DEVICE_ATTR_RO(phase);
 static DEVICE_ATTR_RO(hysteresis);
 static DEVICE_ATTR(irq_count, 0664, irq_count_show, irq_count_store);
 
+/*
+ * hw6: fail_safe (0644, root): 0 = 4.9 (release at enable, else the last
+ * state while the chip cannot be read), 1 = report grip then. Default from
+ * DT samsung,grip-fail-safe-grip.
+ */
+static ssize_t fail_safe_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct sx9320 *d = dev_get_drvdata(dev);
+	bool v;
+
+	mutex_lock(&d->lock);
+	v = d->fail_grip;
+	mutex_unlock(&d->lock);
+	return sysfs_emit(buf, "%d\n", v);
+}
+
+static ssize_t fail_safe_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct sx9320 *d = dev_get_drvdata(dev);
+	bool v, muted;
+	int ret = kstrtobool(buf, &v);
+
+	if (ret)
+		return ret;
+	mutex_lock(&d->lock);
+	d->fail_grip = v;
+	mutex_unlock(&d->lock);
+	dev_info(d->dev, "fail-safe %s\n", v ? "grip" : "off (4.9)");
+	mutex_lock(&d->irq_lock);
+	muted = d->irq_muted;
+	mutex_unlock(&d->irq_lock);
+	if (v && muted)
+		sx9320_fail_safe(d, "IRQ muted");
+	return count;
+}
+static DEVICE_ATTR(fail_safe, 0644, fail_safe_show, fail_safe_store);
+
 static struct attribute *sx9320_sensor_attrs[] = {
 	&dev_attr_menual_calibrate.attr,
 	&dev_attr_reset.attr,
@@ -1535,6 +1611,7 @@ static struct attribute *sx9320_sensor_attrs[] = {
 	&dev_attr_phase.attr,
 	&dev_attr_hysteresis.attr,
 	&dev_attr_irq_count.attr,
+	&dev_attr_fail_safe.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(sx9320_sensor);
@@ -1650,6 +1727,12 @@ static int sx9320_probe(struct i2c_client *client)
 		goto fail;
 	}
 	sx9320_initialize_variable(d);
+	/*
+	 * hw6 r1 (Sol S7): the fail-safe policy before the input device and
+	 * the sysfs files exist, so an early enable already reports by it and
+	 * an early fail_safe write is not overwritten by the probe.
+	 */
+	d->fail_grip = of_property_read_bool(dev->of_node, "samsung,grip-fail-safe-grip");
 
 	d->nirq = devm_gpiod_get(dev, "sx9320,nirq", GPIOD_IN);
 	if (IS_ERR(d->nirq)) {
@@ -1759,6 +1842,9 @@ static int sx9320_probe(struct i2c_client *client)
 	mutex_lock(&d->lock);
 	sx9320_read(d, SX9320_STAT0_REG, &status);
 	mutex_unlock(&d->lock);
+	dev_info(dev, "hw6: grip fail-safe %s (sysfs fail_safe)\n",
+		 d->fail_grip ? "on: grip reported while the chip cannot be read" :
+				"off: as 4.9 (release at enable, else the last state)");
 	dev_info(dev, "hw1 selftest: grip PASS whoami=0x%02x irq=%d nirq=%d phen=%u thd=%u verify=%d/%zu stat0=0x%02x psy=%d lid=%d\n",
 		 whoami, d->irq, sx9320_nirq(d), d->phen, d->normal_th,
 		 (int)SX9320_NREGS - mismatch, SX9320_NREGS, status, d->psy_online,
