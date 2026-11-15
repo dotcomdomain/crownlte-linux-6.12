@@ -25,6 +25,15 @@
  * Gate G-NFC-FW (DT samsung,g-nfc-fw-armed, absent): SET_MODE bootloader
  * (FIRM high at the VEN rise) and SET_NPT_MODE ON are refused with -EPERM
  * and logged; with them the HAL could rewrite the chip firmware.
+ *
+ * Gate G-NFC-BL (DT samsung,g-nfc-bl-armed, on in the hw5 DTBs): a
+ * read-only bootloader session. SET_MODE bootloader is allowed; in that
+ * session one write is forwarded, the HAL's "get bootloader information"
+ * (command 1, crownlte-sec-nfc-bl.h), and every other write is refused
+ * before it reaches the chip, which is then forced back to normal mode
+ * (VEN off, FIRM low, VEN on). The session ends on SET_MODE normal/off,
+ * on a refusal or after SEC_NFC_BL_SESSION_MS. With G-NFC-FW open the
+ * filter does not apply (4.9 behaviour).
  */
 
 #include <linux/clk.h>
@@ -43,15 +52,20 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <soc/samsung/acpm_ipc_ctrl.h>
 #include <soc/samsung/acpm_mfd.h>
 #include <soc/samsung/crownlte_pcal6524.h>
 
+#include "crownlte-sec-nfc-bl.h"
+
 #define SEC_NFC_DRIVER_NAME	"sec-nfc"
 #define SEC_NFC_MAX_BUFFER_SIZE	512
 #define SEC_NFC_MSG_MAX_SIZE	(256 + 4)
 #define SEC_NFC_VEN_WAIT_TIME	20	/* 4.9, CONFIG_SEC_NFC_MARGINTIME off */
+/* G-NFC-BL: the HAL's command-1 exchange takes milliseconds */
+#define SEC_NFC_BL_SESSION_MS	3000
 
 /* ioctl ABI: 4.9 drivers/nfc/sec_nfc.h */
 #define SEC_NFC_MAGIC		'S'
@@ -123,6 +137,10 @@ struct sec_nfc {
 	bool irq_wake;
 
 	bool fw_armed;			/* gate G-NFC-FW */
+	bool bl_armed;			/* gate G-NFC-BL */
+	struct sec_nfc_bl bl;		/* G-NFC-BL session, nfc->mutex */
+	unsigned long bl_deadline;	/* jiffies */
+	struct delayed_work bl_work;	/* session timeout */
 	enum nfc_rail rail;
 	u8 l38;
 };
@@ -275,6 +293,19 @@ static irqreturn_t sec_nfc_irq_thread_fn(int irq, void *dev_id)
 /* ---- power modes (4.9 sec_nfc_set_mode), nfc->mutex held ---- */
 
 /*
+ * G-NFC-BL: the chip leaves bootloader mode, the session ends. The timeout
+ * work takes nfc->mutex, so it is only cancelled here (not synced); a run
+ * that already started finds the session over and does nothing.
+ */
+static void sec_nfc_bl_stop(struct sec_nfc *nfc)
+{
+	if (!nfc->bl.active)
+		return;
+	sec_nfc_bl_end(&nfc->bl);
+	cancel_delayed_work(&nfc->bl_work);
+}
+
+/*
  * Off: VEN off, FIRM low, clock control and IRQ wake off. Mode OFF is
  * recorded either way, but a VEN off that was not validated leaves
  * ven_unknown set (the chip may still be powered), and a FIRM low that was
@@ -292,6 +323,7 @@ static int sec_nfc_power_off_locked(struct sec_nfc *nfc)
 	rf = nfc_firm(nfc, FIRM_LOW);
 	sec_nfc_clk_ctl_disable(nfc);
 	sec_nfc_irq_wake(nfc, false);
+	sec_nfc_bl_stop(nfc);
 	nfc->mode = SEC_NFC_MODE_OFF;
 	if (ret)
 		dev_err(nfc->dev, "power off: VEN off not confirmed (%d): power state unknown, retried by the next power off\n",
@@ -306,8 +338,8 @@ static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
 	if (nfc->mode == mode &&
 	    !(mode == SEC_NFC_MODE_OFF && sec_nfc_off_unconfirmed(nfc)))
 		return 0;
-	if (mode == SEC_NFC_MODE_BOOTLOADER && !nfc->fw_armed) {
-		dev_err_ratelimited(nfc->dev, "SET_MODE bootloader refused: gate G-NFC-FW closed (firmware mode entry); chip stays %s\n",
+	if (mode == SEC_NFC_MODE_BOOTLOADER && !nfc->fw_armed && !nfc->bl_armed) {
+		dev_err_ratelimited(nfc->dev, "SET_MODE bootloader refused: gates G-NFC-FW and G-NFC-BL closed; chip stays %s\n",
 				    nfc->mode == SEC_NFC_MODE_OFF ? "off" : "in normal mode");
 		return -EPERM;
 	}
@@ -315,6 +347,9 @@ static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
 		dev_err_ratelimited(nfc->dev, "power on refused: VDD_NFC_1P8 (LDO38) is off\n");
 		return -ENODEV;
 	}
+
+	/* the mode changes: a G-NFC-BL session ends before the first pin moves */
+	sec_nfc_bl_stop(nfc);
 
 	mutex_lock(&nfc->read_mutex);
 	nfc->read_irq = SEC_NFC_SKIP;
@@ -352,8 +387,75 @@ static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
 	}
 	sec_nfc_ws(nfc, false);		/* 4.9: wake_unlock */
 	nfc->mode = mode;
+	if (mode == SEC_NFC_MODE_BOOTLOADER && !nfc->fw_armed) {
+		/* G-NFC-BL: a read-only session, bounded in time */
+		sec_nfc_bl_start(&nfc->bl);
+		nfc->bl_deadline = jiffies + msecs_to_jiffies(SEC_NFC_BL_SESSION_MS);
+		mod_delayed_work(system_wq, &nfc->bl_work,
+				 msecs_to_jiffies(SEC_NFC_BL_SESSION_MS));
+		dev_info(nfc->dev, "NFC mode is : %d (G-NFC-BL: read-only session, command 1 only, %u ms)\n",
+			 mode, SEC_NFC_BL_SESSION_MS);
+		return 0;
+	}
 	dev_info(nfc->dev, "NFC mode is : %d\n", mode);
 	return 0;
+}
+
+/*
+ * G-NFC-BL: a refused write or an expired session. Nothing of the refused
+ * write reached the chip; the chip is forced back to normal mode (VEN off,
+ * FIRM low, VEN on: the bootloader never sees another packet, nothing is
+ * left half-done) and writes stay refused until the next SET_MODE.
+ */
+static void sec_nfc_bl_force_normal(struct sec_nfc *nfc)
+{
+	int ret = sec_nfc_set_mode(nfc, SEC_NFC_MODE_FIRMWARE);
+
+	/* a refusal before any pin moved would stay in bootloader mode: off then */
+	if (ret && nfc->mode != SEC_NFC_MODE_OFF)
+		sec_nfc_power_off_locked(nfc);
+	if (ret)
+		dev_err(nfc->dev, "G-NFC-BL: normal mode after the bootloader session failed (%d): chip switched off%s\n",
+			ret, sec_nfc_off_unconfirmed(nfc) ? " (not confirmed, retried by the next power off)" : "");
+}
+
+static void sec_nfc_bl_timeout(struct work_struct *work)
+{
+	struct sec_nfc *nfc = container_of(to_delayed_work(work), struct sec_nfc, bl_work);
+	long left;
+
+	mutex_lock(&nfc->mutex);
+	if (nfc->bl.active && nfc->mode == SEC_NFC_MODE_BOOTLOADER) {
+		left = (long)(nfc->bl_deadline - jiffies);
+		if (left > 0) {
+			mod_delayed_work(system_wq, &nfc->bl_work, left);
+		} else {
+			dev_err(nfc->dev, "G-NFC-BL: bootloader session timed out after %u ms (command 1 %s): forced to normal mode\n",
+				SEC_NFC_BL_SESSION_MS, nfc->bl.info_done ? "done" : "not sent");
+			sec_nfc_bl_expire(&nfc->bl);
+			sec_nfc_bl_force_normal(nfc);
+		}
+	}
+	mutex_unlock(&nfc->mutex);
+}
+
+/*
+ * G-NFC-BL: a write refused by sec_nfc_bl_write(); n is the number of bytes
+ * read from the caller (0: none), of which the header is logged.
+ */
+static void sec_nfc_bl_refused(struct sec_nfc *nfc, enum sec_nfc_bl_verdict v,
+			       size_t asked, size_t n)
+{
+	if (v == SEC_NFC_BL_REFUSE_LATCHED) {
+		/* the HAL's write retries: the chip was already forced to normal mode */
+		dev_err_ratelimited(nfc->dev, "G-NFC-BL: write of %zu bytes refused: bootloader session refused or timed out, cleared by the next SET_MODE\n",
+				    asked);
+		return;
+	}
+	dev_err(nfc->dev, "G-NFC-BL: bootloader write of %zu bytes refused (%s), header %*ph: not sent to the chip; forcing normal mode (G-NFC-FW closed)\n",
+		asked, sec_nfc_bl_why(v), (int)min_t(size_t, n, SEC_NFC_BL_HDR_LEN), nfc->buf);
+	cancel_delayed_work(&nfc->bl_work);
+	sec_nfc_bl_force_normal(nfc);
 }
 
 /* ---- file operations (4.9 semantics) ---- */
@@ -423,6 +525,9 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 			     size_t count, loff_t *ppos)
 {
 	struct sec_nfc *nfc = file_nfc(file);
+	enum sec_nfc_bl_verdict v = SEC_NFC_BL_FORWARD;
+	size_t asked = count;
+	bool bl_info;
 	int ret = 0;
 
 	mutex_lock(&nfc->mutex);
@@ -432,14 +537,22 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 	}
 	if (count > SEC_NFC_MAX_BUFFER_SIZE)
 		count = SEC_NFC_MAX_BUFFER_SIZE;
-	if (count > SEC_NFC_MSG_MAX_SIZE) {
+	if (count > SEC_NFC_MSG_MAX_SIZE)
 		ret = -EINVAL;
-		goto out;
-	}
-	if (copy_from_user(nfc->buf, buf, count)) {
+	else if (copy_from_user(nfc->buf, buf, count))
 		ret = -EFAULT;
-		goto out;
+	bl_info = nfc->bl.active;
+	if (sec_nfc_bl_filtering(&nfc->bl)) {
+		/* G-NFC-BL: every write is judged, an oversized or unreadable one too */
+		v = sec_nfc_bl_write(&nfc->bl, nfc->buf, ret ? 0 : count);
+		if (v != SEC_NFC_BL_FORWARD) {
+			sec_nfc_bl_refused(nfc, v, asked, ret ? 0 : count);
+			ret = -EPERM;
+			goto out;
+		}
 	}
+	if (ret)
+		goto out;
 	mutex_lock(&nfc->read_mutex);
 	ret = i2c_master_send(nfc->client, nfc->buf, count);
 	if (nfc->read_irq == SEC_NFC_SKIP)
@@ -449,6 +562,11 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 		ret = -ERESTART;
 	else if (ret >= 0 && ret != (int)count)
 		ret = -EREMOTEIO;
+	if (bl_info) {
+		/* the one command 1 of this session; a failed transfer may be retried */
+		sec_nfc_bl_sent(&nfc->bl, ret == (int)count);
+		dev_info(nfc->dev, "G-NFC-BL: command 1 (get bootloader information) forwarded: %d\n", ret);
+	}
 	if (ret < 0)
 		dev_err(nfc->dev, "write failed: %d count: %zu\n", ret, count);
 out:
@@ -483,12 +601,13 @@ static void sec_nfc_state_print(struct sec_nfc *nfc)
 
 	crownlte_exp_pin_info(nfc->exp, nfc->pin_ven, &v);
 	crownlte_exp_pin_info(nfc->exp, nfc->pin_firm, &f);
-	dev_info(nfc->dev, "state: mode %d, VEN out=%d%s, FIRM out=%d%s, irq %d, clk_req %d, clk_state %d, rail %d (0x6f=%#04x)\n",
+	dev_info(nfc->dev, "state: mode %d, VEN out=%d%s, FIRM out=%d%s, irq %d, clk_req %d, clk_state %d, rail %d (0x6f=%#04x), G-NFC-BL session %d latched %d info %d/%u\n",
 		 nfc->mode, v.out, v.usable ? "" : " (unusable)", f.out,
 		 f.usable ? "" : " (unusable)",
 		 gpiod_get_value_cansleep(nfc->irq_gpio),
 		 nfc->clk_req ? gpiod_get_value_cansleep(nfc->clk_req) : -1,
-		 nfc->clk_state, nfc->rail, nfc->l38);
+		 nfc->clk_state, nfc->rail, nfc->l38, nfc->bl.active,
+		 nfc->bl.latched, nfc->bl.info_done, nfc->bl.info_tries);
 }
 
 static long sec_nfc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -507,7 +626,12 @@ static long sec_nfc_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			ret = -EFAULT;	/* 4.9 */
 			break;
 		}
-		/* same mode: no-op, except OFF retries an unconfirmed VEN off */
+		/* G-NFC-BL: a mode request ends a refused session's latch */
+		sec_nfc_bl_mode_request(&nfc->bl);
+		/*
+		 * same mode: no-op, except OFF retries an unconfirmed VEN off;
+		 * bootloader while in a session continues that session
+		 */
 		ret = sec_nfc_set_mode(nfc, new);
 		break;
 	case SEC_NFC_SLEEP:
@@ -572,6 +696,7 @@ static int sec_nfc_open(struct inode *inode, struct file *file)
 		ret = -EBUSY;
 	} else {
 		nfc->opened = true;
+		sec_nfc_bl_mode_request(&nfc->bl);
 		/* 4.9 open: set_mode(OFF); here it also retries an unconfirmed VEN off */
 		sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF);
 	}
@@ -586,6 +711,7 @@ static int sec_nfc_close(struct inode *inode, struct file *file)
 	mutex_lock(&nfc->mutex);
 	/* a failure stays in ven_unknown/firm_unknown, retried by the next power off */
 	sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF);
+	sec_nfc_bl_mode_request(&nfc->bl);
 	sec_nfc_ws(nfc, false);
 	nfc->opened = false;
 	mutex_unlock(&nfc->mutex);
@@ -768,6 +894,8 @@ static int sec_nfc_probe(struct i2c_client *client)
 	if (!nfc->buf)
 		return -ENOMEM;
 	nfc->fw_armed = of_property_read_bool(dev->of_node, "samsung,g-nfc-fw-armed");
+	nfc->bl_armed = of_property_read_bool(dev->of_node, "samsung,g-nfc-bl-armed");
+	INIT_DELAYED_WORK(&nfc->bl_work, sec_nfc_bl_timeout);
 
 	if (exynos_acpm_mfd_nfc_rail_policy() == -EAGAIN)
 		return -EPROBE_DEFER;	/* the S2MPS18 node seals the policy */
@@ -844,13 +972,15 @@ static int sec_nfc_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "misc_register\n");
 	nfc->registered = true;
-	dev_info(dev, "/dev/sec-nfc: VEN P%u_%u, FIRM P%u_%u (%s%s), rail %s, gate G-NFC-FW %s, G-NFC-PWR %s\n",
+	dev_info(dev, "/dev/sec-nfc: VEN P%u_%u, FIRM P%u_%u (%s%s), rail %s, gate G-NFC-FW %s, G-NFC-BL %s, G-NFC-PWR %s\n",
 		 nfc->pin_ven / 8, nfc->pin_ven % 8, nfc->pin_firm / 8, nfc->pin_firm % 8,
 		 sec_nfc_pins_usable(nfc) ? "ok" : "UNUSABLE",
 		 sec_nfc_off_unconfirmed(nfc) ? ", power state unknown" : "",
 		 nfc->rail == RAIL_ON ? "on (no write)" : nfc->rail == RAIL_ON_OURS ?
 		 "switched on (G-NFC-PWR)" : nfc->rail == RAIL_OFF ? "OFF" : "unknown",
-		 nfc->fw_armed ? "OPEN" : "closed (bootloader mode refused)",
+		 nfc->fw_armed ? "OPEN (firmware update possible)" : "closed",
+		 nfc->fw_armed ? "superseded by G-NFC-FW" : nfc->bl_armed ?
+		 "on (bootloader mode: command 1 only)" : "closed (bootloader mode refused)",
 		 exynos_acpm_mfd_nfc_rail_policy() == 1 ? "OPEN" : "closed");
 	return 0;
 }
@@ -869,6 +999,8 @@ static void sec_nfc_remove(struct i2c_client *client)
 	 * sensor's I2C pull-up); NFC never switches LDO38 off.
 	 */
 	mutex_unlock(&nfc->mutex);
+	/* the session ended above: a timeout run finds nothing to do */
+	cancel_delayed_work_sync(&nfc->bl_work);
 }
 
 static void sec_nfc_shutdown(struct i2c_client *client)
@@ -878,6 +1010,7 @@ static void sec_nfc_shutdown(struct i2c_client *client)
 	mutex_lock(&nfc->mutex);
 	sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF);
 	mutex_unlock(&nfc->mutex);
+	cancel_delayed_work_sync(&nfc->bl_work);
 }
 
 static int sec_nfc_suspend(struct device *dev)
