@@ -17,8 +17,9 @@
  *          from verified sensing with the IRQ off;
  *       S2 the IRQ (both masks off) only screen-on-and-sensing or in
  *          verified low power;
- *       S3 settled in low power: the IC holds the wanted gesture byte, 0x9B
- *          and (with AOD) rect (r1 S1, S4);
+ *       S3 settled in low power: the IC holds the wanted sponge flags,
+ *          gesture byte, 0x9B and (with AOD) rect (r1 S1, S4; r2: also after
+ *          several commands with immediate, failing sponge flag writes);
  *       S4 the wake armed exactly as its policy says (r1 S3), never while
  *          the storm guard masks the IRQ (r1 S6);
  *       S5 unsettled only with a retry due;
@@ -90,6 +91,7 @@ struct sim {
 	int rect[4];
 	/* the IC */
 	int hw, hw_gesture, hw_aod, hw_rect_ok;
+	unsigned int hw_sponge;		/* r2: the sponge flags the IC holds */
 	int reset_pending;
 	int fail;
 	int retry_due;
@@ -195,6 +197,7 @@ static void apply(struct sim *m)
 				m->retry_due = 1;
 				return;
 			}
+			m->hw_sponge = m->s.want_flags;	/* the entry writes the flags first */
 			m->hw_gesture = (int)e9810_lp_gesture_byte(m->s.want_flags);
 			m->hw_aod = m->s.aod_want;
 			m->hw = HW_LP;
@@ -258,8 +261,11 @@ static void run_work(struct sim *m)
 static void command(struct sim *m)
 {
 	switch (rnd(3)) {
-	case 0:	/* spay/aod/singletap_enable: only the flags (0x91 flags write ignored) */
+	case 0:	/* spay/aod/singletap_enable: the flags, written at once (r2) */
 		m->s.want_flags = flag_sets[rnd(sizeof(flag_sets) / sizeof(flag_sets[0]))];
+		e9810_tlp_flags_written(&m->s.ic_flags);
+		if (!failing(m, 30))
+			m->hw_sponge = m->s.want_flags;
 		if ((m->s.want_flags & E9810_LP_AOD) && rnd(2)) {
 			/* aod_enable,1: the default rect, written at once */
 			m->rect[0] = 4095;
@@ -316,6 +322,8 @@ static void check_state(struct sim *m)
 		CHECK(m->hw == HW_LP && m->hw_gesture == (int)e9810_lp_gesture_byte(s->want_flags),
 		      "S3: settled with the IC gesture byte %#x, wanted flags %#x (hw %d)",
 		      m->hw_gesture, s->want_flags, m->hw);
+		CHECK(m->hw_sponge == s->want_flags, "S3: settled with sponge flags %#x, wanted %#x",
+		      m->hw_sponge, s->want_flags);
 		CHECK(m->hw_aod == s->aod_want, "S3: settled with 0x9B %d, wanted %d",
 		      m->hw_aod, s->aod_want);
 		CHECK(!(s->want_flags & E9810_LP_AOD) || m->hw_rect_ok, "S3: settled with AOD and no rect");
@@ -387,7 +395,9 @@ static void run_sim(unsigned int seed)
 			continue;
 		case 3:
 		case 4:
-			command(&m);
+			/* r2: up to three commands before the screen work runs */
+			for (n = (int)rnd(3); n >= 0; n--)
+				command(&m);
 			break;
 		case 5:
 			if (rnd(4))

@@ -204,6 +204,22 @@ static inline void e9810_tlp_ic_reset(struct e9810_tlp_state *s)
 	s->rect_dirty = 1;
 }
 
+/* r2 (Sol R2-S1): no flag set a verified entry can record has this value (flags <= 0x4e) */
+#define E9810_LP_FLAGS_STALE	0x100u
+
+/*
+ * r2 (Sol R2-S1): a command writes the sponge flags at once (4.9
+ * sec_ts_set_custom_library()); from then on the IC may hold flags that no
+ * verified entry recorded, whatever that write's result and however many
+ * commands come before the screen work. Called before every such write:
+ * the low power is no longer current, so the plan re-enters it through a
+ * verified exit with the wanted settings.
+ */
+static inline void e9810_tlp_flags_written(unsigned int *ic_flags)
+{
+	*ic_flags = E9810_LP_FLAGS_STALE;
+}
+
 /* ---- 2. system suspend (r1 S2) ---------------------------------------- */
 
 /*

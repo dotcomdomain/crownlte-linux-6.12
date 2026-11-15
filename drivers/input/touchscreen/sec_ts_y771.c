@@ -326,7 +326,7 @@ struct sec_ts {
 	u16 coord_max_x, coord_max_y;	/* 4.9 sec,max_coords - 1 (default AOD rect) */
 	/* screen_lock: the e9810_tlp_state of the IC */
 	bool lp_ic, lp_ok, wake_on;
-	u8 ic_flags;			/* r1 S1: the flags of the verified entry */
+	unsigned int ic_flags;		/* r1 S1: the flags of the verified entry (r2: or STALE) */
 	int aod_ic;			/* r1 S1: 0x9B last written, -1 unknown */
 	bool rect_dirty;		/* r1 S4: the rect not confirmed in the IC */
 	bool lp_fallback;		/* r1 S2: low power given up until the screen on */
@@ -2035,6 +2035,15 @@ static int sec_ts_lp_flag(struct sec_ts *ts, const int *p, int np, u8 flag,
 	if (ts->use_sponge) {
 		mode = p[0] ? ts->lp_mode | flag : ts->lp_mode & ~flag;
 		WRITE_ONCE(ts->lp_mode, mode);
+		/*
+		 * r2 (Sol R2-S1): the write below may change (or half-change)
+		 * the sponge flags of the current low power: the applied flags
+		 * are stale before it, so the screen work exits and re-enters
+		 * with the wanted settings, whatever this write returns and
+		 * however many commands come first. The write itself stays
+		 * immediate, as 4.9 (the HALs see the same OK/NG).
+		 */
+		e9810_tlp_flags_written(&ts->ic_flags);
 		sec_ts_sponge_mode(ts, mode);
 		sec_ts_lp_kick(ts);
 	}
