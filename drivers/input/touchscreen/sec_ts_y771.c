@@ -135,6 +135,8 @@
 #define SEC_TS_PMODE_TRIES		5	/* 4.9 retry_pmode */
 #define SEC_TS_PMODE_WAIT_MS		50	/* 4.9 sec_ts_delay(50) */
 #define SEC_TS_LP_WAKE_MS		500	/* 4.9 wake_lock_timeout */
+#define SEC_TS_STORM_BACKOFF_MS		1000	/* r1 S6: storm guard recovery */
+#define SEC_TS_STORM_BACKOFF_MAX_MS	300000
 /* 4.9 include/uapi/linux/input-event-codes.h:527 (free in 6.12) */
 #define SEC_TS_KEY_BLACK_UI_GESTURE	0x1c7
 #define SEC_TS_BIT_SETFUNC_COVER	BIT(2)
@@ -314,17 +316,32 @@ struct sec_ts {
 	 */
 	bool hw6, hw6_lp, use_sponge, force_key;
 	u8 sponge_info[SEC_TS_SPONGE_INFO_LEN];
-	u8 lp_mode;			/* 4.9 lowpower_mode, written under mode_lock */
-	int rect[4];			/* AOD rect w, h, x, y (mode_lock) */
+	/*
+	 * r1 S1: the wanted configuration, written by the commands and read
+	 * by the screen work, both under screen_lock (the commands take it
+	 * before mode_lock), so an entry never mixes old and new settings.
+	 */
+	u8 lp_mode;			/* 4.9 lowpower_mode (READ_ONCE elsewhere) */
+	int rect[4];			/* AOD rect w, h, x, y */
 	u16 coord_max_x, coord_max_y;	/* 4.9 sec,max_coords - 1 (default AOD rect) */
 	/* screen_lock: the e9810_tlp_state of the IC */
-	bool lp_ic, lp_ok, wake_on, wake_irq, lp_after_reset;
+	bool lp_ic, lp_ok, wake_on;
+	u8 ic_flags;			/* r1 S1: the flags of the verified entry */
+	int aod_ic;			/* r1 S1: 0x9B last written, -1 unknown */
+	bool rect_dirty;		/* r1 S4: the rect not confirmed in the IC */
+	bool lp_fallback;		/* r1 S2: low power given up until the screen on */
+	unsigned int susp_fails;	/* r1 S2: consecutive refused suspends */
+	unsigned int susp_refusals, fallbacks;
 	int wake_bit;			/* PMU 0x60c bit required by sleep-1, else < 0 */
 	bool lp_active;			/* lp_ok, for the IRQ thread and commands (READ_ONCE) */
 	bool lp_drop_coords;		/* an IC reset in low power: until the IRQ goes off */
 	struct e9810_dt2w dt2w;		/* event_lock */
 	unsigned int scrub_id, scrub_x, scrub_y;	/* event_lock (4.9 scrub_pos) */
-	unsigned int lp_entries, lp_exits, lp_errs, wake_errs, writes_lp;
+	int home_down;			/* r1 S5: KEY_HOMEPAGE held (event_lock) */
+	/* r1 S6: the storm guard's mask (irq_disabled, event_lock) and its recovery */
+	struct delayed_work storm_work;
+	unsigned int storm_backoff_ms, storm_trips, storm_recoveries;
+	unsigned int lp_entries, lp_exits, lp_errs, lp_syncs, wake_errs, writes_lp;
 	unsigned int g_spay, g_aod, g_single, g_power, g_force;
 };
 
@@ -557,6 +574,12 @@ static int sec_ts_read_versions(struct sec_ts *ts)
 	return ret;
 }
 
+/*
+ * Every finger up (event_lock held). r1 S5: a gesture-held key too (4.9
+ * sec_ts_locked_release_all_finger() releases KEY_HOMEPAGE): an IC reset,
+ * a queue overflow, the IRQ going off or a low-power entry/exit would
+ * otherwise discard its release.
+ */
 static void sec_ts_release_all(struct sec_ts *ts)
 {
 	int i;
@@ -570,6 +593,8 @@ static void sec_ts_release_all(struct sec_ts *ts)
 		input_mt_report_slot_inactive(ts->input);
 	}
 	input_mt_sync_frame(ts->input);
+	if (ts->hw6 && e9810_gesture_release(&ts->home_down))
+		input_report_key(ts->input, KEY_HOMEPAGE, 0);
 	input_sync(ts->input);
 }
 
@@ -707,6 +732,7 @@ static void sec_ts_gesture_event(struct sec_ts *ts, const u8 *ev)
 		.stype = (ev[0] >> 2) & 0xf, .id = ev[1],
 		.d1 = ev[2], .d2 = ev[3], .d3 = ev[4],
 		.lp = READ_ONCE(ts->lp_active), .scrub_id = ts->scrub_id,
+		.home_down = ts->home_down,
 	};
 	unsigned int k;
 
@@ -720,6 +746,7 @@ static void sec_ts_gesture_event(struct sec_ts *ts, const u8 *ev)
 					(g.d1 << 4) | (g.d3 >> 4), (g.d2 << 4) | (g.d3 & 0x0f));
 	k = e9810_gesture_decode(&g);
 	ts->scrub_id = g.scrub_id;
+	ts->home_down = ts->force_key && g.home_down;	/* the key exists only with force key */
 	if (k & E9810_GK_XY) {
 		ts->scrub_x = g.x;
 		ts->scrub_y = g.y;
@@ -827,19 +854,64 @@ static irqreturn_t sec_ts_irq_thread(int irq, void *data)
 	n = sec_ts_read_events(ts);
 	if (n > 0) {
 		ts->idle_run = 0;
+		/* r1 S6: real events after a recovery: the next trip starts at 1 s */
+		if (ts->storm_backoff_ms > SEC_TS_STORM_BACKOFF_MS)
+			ts->storm_backoff_ms = SEC_TS_STORM_BACKOFF_MS;
 	} else {
 		ts->idle_irqs++;
 		if (++ts->idle_run >= SEC_TS_IDLE_IRQ_LIMIT && !ts->irq_disabled) {
 			ts->irq_disabled = true;
 			disable_irq_nosync(irq);
+			ts->storm_trips++;
 			dev_err(&ts->client->dev,
-				"%u consecutive interrupts without events (last %d), IRQ disabled\n",
-				ts->idle_run, n);
+				"%u consecutive interrupts without events (last %d), IRQ disabled%s\n",
+				ts->idle_run, n, READ_ONCE(ts->hw6_lp) ?
+				" (hw6: wake disarmed, recovery scheduled)" : "");
+			/*
+			 * r1 S6 (hw6): the mask is part of the low-power state: the
+			 * screen work disarms the wake at once (an asserted line must
+			 * not keep waking or aborting a sleep), and the IRQ comes
+			 * back after a bounded back-off. Without hw6: int13 (masked
+			 * for the boot).
+			 */
+			if (READ_ONCE(ts->hw6_lp) && !READ_ONCE(ts->screen_dead)) {
+				mod_delayed_work(system_freezable_wq, &ts->screen_work, 0);
+				mod_delayed_work(system_freezable_wq, &ts->storm_work,
+						 msecs_to_jiffies(ts->storm_backoff_ms));
+			}
 		}
 	}
 	mutex_unlock(&ts->event_lock);
 
 	return IRQ_HANDLED;
+}
+
+/*
+ * r1 S6 (hw6): the storm guard's bounded recovery: the IRQ comes back after
+ * 1 s, doubling per trip up to 5 min (back to 1 s once real events come),
+ * then the screen work re-arms the wake. Freezable: never during a sleep.
+ */
+static void sec_ts_storm_work(struct work_struct *work)
+{
+	struct sec_ts *ts = container_of(to_delayed_work(work), struct sec_ts, storm_work);
+	bool back = false;
+
+	mutex_lock(&ts->event_lock);
+	if (ts->irq_disabled && !READ_ONCE(ts->screen_dead)) {
+		ts->irq_disabled = false;
+		ts->idle_run = 0;
+		ts->storm_recoveries++;
+		ts->storm_backoff_ms = min_t(unsigned int, ts->storm_backoff_ms * 2,
+					     SEC_TS_STORM_BACKOFF_MAX_MS);
+		enable_irq(ts->client->irq);
+		back = true;
+	}
+	mutex_unlock(&ts->event_lock);
+	if (back) {
+		dev_warn(&ts->client->dev, "storm guard: IRQ back (recovery %u, next back-off %u ms)\n",
+			 ts->storm_recoveries, ts->storm_backoff_ms);
+		mod_delayed_work(system_freezable_wq, &ts->screen_work, 0);
+	}
 }
 
 /* 4.9 sec_ts_wait_for_ready(): consume pending status events at probe. */
@@ -1297,12 +1369,13 @@ static void sec_ts_selftest_work(struct work_struct *work)
 	pr_info("touch selftest: IC writes: SENSE_ON(0x10)=%u SET_TOUCHFUNCTION(0x30)=%u, refused=%u; no firmware/flash/NVM/calibration code built\n",
 		ts->writes_sense_on, ts->writes_touchfunc, ts->refused);
 	if (ts->hw6)
-		pr_info("touch selftest: hw6 low power %s: sponge %s, flags %#04x, %s; entries %u exits %u errors %u, wake %s (0x60c bit %d, errors %u); gestures spay %u aod-tap %u single-tap %u KEY_POWER %u force %u; LP/sponge writes %u\n",
+		pr_info("touch selftest: hw6 low power %s: sponge %s, flags %#04x, %s; entries %u exits %u syncs %u errors %u, wake %s (0x60c bit %d, errors %u); suspends refused %u, fallbacks %u; storm trips %u recoveries %u; gestures spay %u aod-tap %u single-tap %u KEY_POWER %u force %u; LP/sponge writes %u\n",
 			READ_ONCE(ts->hw6_lp) ? "available" : "NOT available (no screen notifier)",
 			ts->use_sponge ? "yes" : "no", READ_ONCE(ts->lp_mode),
 			READ_ONCE(ts->lp_active) ? "IC in low power now" : "IC not in low power",
-			ts->lp_entries, ts->lp_exits, ts->lp_errs,
+			ts->lp_entries, ts->lp_exits, ts->lp_syncs, ts->lp_errs,
 			ts->wake_on ? "armed" : "off", ts->wake_bit, ts->wake_errs,
+			ts->susp_refusals, ts->fallbacks, ts->storm_trips, ts->storm_recoveries,
 			ts->g_spay, ts->g_aod, ts->g_single, ts->g_power, ts->g_force,
 			ts->writes_lp);
 
@@ -1441,33 +1514,53 @@ static int sec_ts_power_mode(struct sec_ts *ts, u8 mode)
 	return ret;
 }
 
-/* a gesture is enabled and the library is there: low power at the screen off */
-static bool sec_ts_lp_wanted(struct sec_ts *ts)
+/*
+ * screen_lock held: the wanted state of the model (r1 S1-S4, S6). The
+ * wanted flags are 0 without a usable library (no low power then).
+ */
+static void sec_ts_tlp_state(struct sec_ts *ts, struct e9810_tlp_state *st)
 {
-	return READ_ONCE(ts->hw6_lp) && ts->use_sponge && (READ_ONCE(ts->lp_mode) & E9810_LP_FLAGS);
+	lockdep_assert_held(&ts->screen_lock);
+	memset(st, 0, sizeof(*st));
+	st->want_off = ts->want_off;
+	st->pm_suspended = ts->pm_suspended;
+	st->want_flags = READ_ONCE(ts->hw6_lp) && ts->use_sponge ?
+			 ts->lp_mode & E9810_LP_FLAGS : 0;
+	st->fallback = ts->lp_fallback;
+	st->ic_off = ts->sense_off;
+	st->irq_off = ts->scr_irq_off;
+	st->storm = READ_ONCE(ts->irq_disabled) && READ_ONCE(ts->hw6_lp);
+	st->ic_lp = ts->lp_ic;
+	st->lp_ok = ts->lp_ok;
+	st->ic_flags = ts->ic_flags;
+	st->aod_want = e9810_lp_aod_want(st->want_flags, ts->rect);
+	st->aod_ic = ts->aod_ic;
+	st->rect_dirty = ts->rect_dirty;
+	st->may_wake = device_may_wakeup(&ts->client->dev);
+	st->wake_on = ts->wake_on;
 }
 
 /*
  * The 4.9 low-power entry (sec_ts_input_close() + sec_ts_set_lowpowermode
- * (TO_LOWPOWER_MODE)), screen_lock held, IRQ off, IC sensing: UTC, the
- * sponge flags, WAKEUP_GESTURE_MODE, LPM_AOD_OFF_ON, SET_POWER_MODE 1 read
- * back, CLEAR_EVENT_STACK (older events, a stale reset event too, are
- * gone), every finger released. After an IC reset the AOD rect is written
- * again (4.9 sec_ts_reinit()). lp_ic is set first: from here on the IC may
+ * (TO_LOWPOWER_MODE)), screen_lock held, IRQ off, IC sensing (a low power
+ * is always left first): UTC, the sponge flags, WAKEUP_GESTURE_MODE,
+ * LPM_AOD_OFF_ON (the wanted 0x9B), SET_POWER_MODE 1 read back,
+ * CLEAR_EVENT_STACK (older events, a stale reset event too, are gone), the
+ * AOD rect with AOD wanted (r1 S4: part of every entry, also after an IC
+ * reset nobody saw while sensing was off; its failure fails the entry),
+ * every finger released. The commands change the configuration only under
+ * screen_lock too (r1 S1), so it is one consistent snapshot; ic_flags /
+ * aod_ic record what the IC got. lp_ic is set first: from here on the IC may
  * be in low power until a verified exit.
  */
-static int sec_ts_lp_enter(struct sec_ts *ts)
+static int sec_ts_lp_enter(struct sec_ts *ts, const struct e9810_tlp_state *st)
 {
-	int rect[4], ret;
-	u8 mode, b;
-
-	mutex_lock(&ts->mode_lock);
-	mode = ts->lp_mode;
-	memcpy(rect, ts->rect, sizeof(rect));
-	mutex_unlock(&ts->mode_lock);
+	u8 mode = st->want_flags, b;
+	int ret;
 
 	ts->lp_ic = true;
 	ts->lp_ok = false;
+	ts->aod_ic = -1;
 	WRITE_ONCE(ts->lp_active, false);
 	if (sec_ts_sponge_utc(ts))
 		dev_warn(&ts->client->dev, "low power: UTC to the sponge library failed\n");
@@ -1478,7 +1571,7 @@ static int sec_ts_lp_enter(struct sec_ts *ts)
 	ret = sec_ts_write(ts, SEC_TS_CMD_WAKEUP_GESTURE_MODE, &b, 1);
 	if (ret)
 		return ret;
-	b = e9810_lp_aod_entry(mode);
+	b = st->aod_want;
 	ret = sec_ts_write(ts, SEC_TS_CMD_LPM_AOD_OFF_ON, &b, 1);
 	if (ret)
 		return ret;
@@ -1488,12 +1581,19 @@ static int sec_ts_lp_enter(struct sec_ts *ts)
 	ret = sec_ts_write(ts, SEC_TS_CMD_CLEAR_EVENT_STACK, NULL, 0);
 	if (ret)
 		return ret;
-	if (ts->lp_after_reset && (mode & E9810_LP_AOD) && sec_ts_sponge_rect(ts, rect))
-		dev_warn(&ts->client->dev, "low power: AOD rect after the IC reset not written\n");
-	ts->lp_after_reset = false;
+	if (mode & E9810_LP_AOD) {
+		ret = sec_ts_sponge_rect(ts, ts->rect);
+		if (ret) {
+			dev_warn(&ts->client->dev, "low power: AOD rect not written (%d): entry retried\n", ret);
+			return ret;
+		}
+		ts->rect_dirty = false;
+	}
 	mutex_lock(&ts->event_lock);
 	sec_ts_release_all(ts);
 	mutex_unlock(&ts->event_lock);
+	ts->ic_flags = mode;
+	ts->aod_ic = st->aod_want;
 	ts->lp_ok = true;
 	WRITE_ONCE(ts->lp_active, true);
 	WRITE_ONCE(ts->lp_drop_coords, false);
@@ -1501,19 +1601,51 @@ static int sec_ts_lp_enter(struct sec_ts *ts)
 	return 0;
 }
 
-/* 4.9 sec_ts_set_lowpowermode(TO_TOUCH_MODE): SET_POWER_MODE 0 read back */
+/*
+ * r1 S1/S4, screen_lock held, in a current low power: the AOD rect (dirty,
+ * with AOD wanted) and 0x9B made equal to the wanted ones (4.9 set_aod_rect
+ * in LPM). A failure is retried by the screen work.
+ */
+static int sec_ts_lp_sync(struct sec_ts *ts, const struct e9810_tlp_state *st)
+{
+	u8 b;
+	int ret;
+
+	if (ts->rect_dirty && (st->want_flags & E9810_LP_AOD)) {
+		ret = sec_ts_sponge_rect(ts, ts->rect);
+		if (ret)
+			return ret;
+		ts->rect_dirty = false;
+	}
+	if (ts->aod_ic != st->aod_want) {
+		b = st->aod_want;
+		ret = sec_ts_write(ts, SEC_TS_CMD_LPM_AOD_OFF_ON, &b, 1);
+		ts->aod_ic = ret ? -1 : st->aod_want;
+		if (ret)
+			return ret;
+	}
+	ts->lp_syncs++;
+	return 0;
+}
+
+/*
+ * 4.9 sec_ts_set_lowpowermode(TO_TOUCH_MODE): SET_POWER_MODE 0 read back.
+ * lp_ok is cleared first (touch-lp model): from the first write the IC may
+ * have left the entry's settings even if the read back fails.
+ */
 static int sec_ts_lp_exit(struct sec_ts *ts)
 {
-	int ret = sec_ts_power_mode(ts, 0);
+	int ret;
 
+	ts->lp_ok = false;
+	WRITE_ONCE(ts->lp_active, false);
+	ret = sec_ts_power_mode(ts, 0);
 	if (ret)
 		return ret;
 	mutex_lock(&ts->event_lock);
 	sec_ts_release_all(ts);
 	mutex_unlock(&ts->event_lock);
 	ts->lp_ic = false;
-	ts->lp_ok = false;
-	WRITE_ONCE(ts->lp_active, false);
 	ts->lp_exits++;
 	return 0;
 }
@@ -1521,39 +1653,37 @@ static int sec_ts_lp_exit(struct sec_ts *ts)
 /*
  * The touch IRQ as a wake source in low power (4.9: enable_irq_wake() when
  * device_may_wakeup()), and its PMU 0x60c bit required by sleep-1's deep
- * sleep check while armed. screen_lock held.
+ * sleep check while armed. screen_lock held. r1 S3: wake_on means armed;
+ * the policy (device_may_wakeup(), storm mask) is evaluated by the plan at
+ * every apply (every suspend too), which arms or disarms to match.
  */
 static int sec_ts_wake(struct sec_ts *ts, bool on)
 {
 	struct device *dev = &ts->client->dev;
-	int ret;
+	int ret, bit;
 
 	if (!on) {
 		if (!ts->wake_on)
 			return 0;
 		if (ts->wake_bit >= 0)
 			exynos9810_sleep_wake_require(ts->client->irq, false);
-		if (ts->wake_irq)
-			disable_irq_wake(ts->client->irq);
+		disable_irq_wake(ts->client->irq);
 		ts->wake_bit = -1;
-		ts->wake_irq = false;
 		ts->wake_on = false;
 		return 0;
 	}
-	if (device_may_wakeup(dev)) {
-		ret = enable_irq_wake(ts->client->irq);
-		if (ret) {
-			ts->wake_errs++;
-			return ret;
-		}
-		ts->wake_irq = true;
-		ts->wake_bit = exynos9810_sleep_wake_require(ts->client->irq, true);
-		if (ts->wake_bit < 0 && ts->wake_bit != -ENODEV)
-			dev_warn_once(dev, "low power: no PMU 0x60c bit for IRQ %d (%d): deep sleep does not require it\n",
-				      ts->client->irq, ts->wake_bit);
-	} else {
-		dev_info_once(dev, "low power: wakeup disabled (power/wakeup): gestures only while awake\n");
+	if (ts->wake_on)
+		return 0;
+	ret = enable_irq_wake(ts->client->irq);
+	if (ret) {
+		ts->wake_errs++;
+		return ret;
 	}
+	bit = exynos9810_sleep_wake_require(ts->client->irq, true);
+	if (bit < 0 && bit != -ENODEV)
+		dev_warn_once(dev, "low power: no PMU 0x60c bit for IRQ %d (%d): deep sleep does not require it\n",
+			      ts->client->irq, bit);
+	ts->wake_bit = bit;
 	ts->wake_on = true;
 	return 0;
 }
@@ -1579,6 +1709,8 @@ static void sec_ts_hw6_probe(struct sec_ts *ts)
 	int ret;
 
 	ts->wake_bit = -1;
+	ts->aod_ic = -1;
+	ts->rect_dirty = true;		/* the IC's rect is not known: written at the first AOD entry */
 	ts->force_key = device_property_read_bool(dev, "samsung,touch-lp-force-key");
 	device_property_read_string(dev, "samsung,touch-model-name", &model);
 	device_property_read_u32_array(dev, "samsung,touch-max-coords", mc, 2);
@@ -1883,17 +2015,20 @@ static int sec_ts_c_touchable(struct sec_ts *ts, const int *p, int np, char *out
 }
 
 /*
- * hw6: 4.9 spay_enable / aod_enable / singletap_enable. The flag changes
- * and the sponge library is told at once (4.9 sec_ts_set_custom_library(),
- * its result ignored as 4.9); the screen work then enters or leaves the
- * low-power mode. Without the library 4.9 answers OK and changes nothing,
- * except singletap_enable (NG). mode_lock held.
+ * hw6: 4.9 spay_enable / aod_enable / singletap_enable. screen_lock and
+ * mode_lock held (r1 S1: serialised with the low-power entry). The wanted
+ * flags change and the sponge library is told at once (4.9
+ * sec_ts_set_custom_library(), its result ignored as 4.9); the screen work
+ * then enters, leaves or re-enters the low-power mode until the IC runs
+ * exactly these flags (0x91, 0x39, 0x9B). Without the library 4.9 answers
+ * OK and changes nothing, except singletap_enable (NG).
  */
 static int sec_ts_lp_flag(struct sec_ts *ts, const int *p, int np, u8 flag,
 			  bool ng_without_sponge, char *out, size_t len)
 {
 	u8 mode;
 
+	lockdep_assert_held(&ts->screen_lock);
 	if (np < 1 || p[0] < 0 || p[0] > 1 || !sec_ts_ready(ts) ||
 	    (ng_without_sponge && !ts->use_sponge))
 		return sec_ts_cmd_ok(out, len, -EINVAL);
@@ -1930,19 +2065,24 @@ static int sec_ts_c_aod(struct sec_ts *ts, const int *p, int np, char *out, size
 	ts->rect[3] = 0;
 	if (!ts->use_sponge)
 		return st;
-	return sec_ts_cmd_ok(out, len, sec_ts_sponge_rect(ts, ts->rect));
+	/* r1 S4: a failed write stays dirty: the next entry / sync writes it */
+	ts->rect_dirty = !!sec_ts_sponge_rect(ts, ts->rect);
+	sec_ts_lp_kick(ts);
+	return sec_ts_cmd_ok(out, len, ts->rect_dirty ? -EIO : 0);
 }
 
 /*
  * 4.9 set_aod_rect,w,h,x,y: kept, written to the library, and in low
- * power LPM_AOD_OFF_ON (all zero: on->off, else on). A low-power entry
- * racing it writes 0x9B from the AOD flag, as 4.9 at its close.
+ * power LPM_AOD_OFF_ON (all zero: on->off, else on). screen_lock held (r1
+ * S1): no entry runs meanwhile; what failed stays dirty (rect, 0x9B) and the
+ * screen work writes it (r1 S4).
  */
 static int sec_ts_c_aod_rect(struct sec_ts *ts, const int *p, int np, char *out, size_t len)
 {
 	int i, ret;
 	u8 b;
 
+	lockdep_assert_held(&ts->screen_lock);
 	if (!sec_ts_ready(ts))
 		return sec_ts_cmd_ok(out, len, -ENODEV);
 	for (i = 0; i < 4; i++)
@@ -1952,10 +2092,13 @@ static int sec_ts_c_aod_rect(struct sec_ts *ts, const int *p, int np, char *out,
 	if (!ts->use_sponge)
 		return sec_ts_cmd_ok(out, len, 0);
 	ret = sec_ts_sponge_rect(ts, ts->rect);
-	if (!ret && READ_ONCE(ts->lp_active)) {
-		b = e9810_lp_aod_rect(ts->rect);
+	ts->rect_dirty = ret != 0;
+	if (!ret && ts->lp_ok) {
+		b = e9810_lp_aod_want(ts->lp_mode, ts->rect);
 		ret = sec_ts_write(ts, SEC_TS_CMD_LPM_AOD_OFF_ON, &b, 1);
+		ts->aod_ic = ret ? -1 : b;
 	}
+	sec_ts_lp_kick(ts);
 	return sec_ts_cmd_ok(out, len, ret);
 }
 
@@ -2099,9 +2242,18 @@ static void sec_ts_cmd_execute(struct sec_ts *ts, char *line)
 	} else if (!c) {
 		state = sec_ts_c_na(ts, param, np, res, sizeof(res));
 	} else {
+		/*
+		 * r1 S1: the hw6 commands change the low-power configuration
+		 * under screen_lock, taken before mode_lock as the screen work
+		 * does (screen_lock -> mode_lock); they take no event_lock.
+		 */
+		if (c->hw6)
+			mutex_lock(&ts->screen_lock);
 		mutex_lock(&ts->mode_lock);
 		state = c->fn(ts, param, np, res, sizeof(res));
 		mutex_unlock(&ts->mode_lock);
+		if (c->hw6)
+			mutex_unlock(&ts->screen_lock);
 		exit_now = c->exit;
 		if (c->fn == sec_ts_c_refused)
 			dev_warn(dev, "%s refused (gate G-TSP-FW: no IC flash/NVM writes)\n", line);
@@ -2261,6 +2413,25 @@ static ssize_t scrub_pos_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(scrub_pos);
 
+/*
+ * r1 S2: lp_fallback (0444): "<0|1> <consecutive refused suspends>
+ * <refused suspends> <fallbacks>". 1 = low power given up until the next
+ * screen on, after E9810_TLP_SUSPEND_TRIES suspends in a row refused
+ * because the wanted low-power state or its wake source could not be set.
+ */
+static ssize_t lp_fallback_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct sec_ts *ts = dev_get_drvdata(dev);
+	ssize_t n;
+
+	mutex_lock(&ts->screen_lock);
+	n = sysfs_emit(buf, "%d %u %u %u\n", ts->lp_fallback, ts->susp_fails,
+		       ts->susp_refusals, ts->fallbacks);
+	mutex_unlock(&ts->screen_lock);
+	return n;
+}
+static DEVICE_ATTR_RO(lp_fallback);
+
 static struct attribute *sec_ts_cmd_attrs[] = {
 	&dev_attr_cmd.attr,
 	&dev_attr_cmd_status.attr,
@@ -2276,6 +2447,7 @@ static struct attribute *sec_ts_hw6_attrs[] = {
 	&dev_attr_cmd_result.attr,
 	&dev_attr_cmd_list.attr,
 	&dev_attr_scrub_pos.attr,
+	&dev_attr_lp_fallback.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(sec_ts_hw6);
@@ -2382,6 +2554,8 @@ static int sec_ts_probe(struct i2c_client *client)
 	init_waitqueue_head(&ts->cmd_wq);
 	INIT_WORK(&ts->spen_work, sec_ts_spen_work);
 	INIT_WORK(&ts->cmd_work, sec_ts_cmd_work);
+	INIT_DELAYED_WORK(&ts->storm_work, sec_ts_storm_work);
+	ts->storm_backoff_ms = SEC_TS_STORM_BACKOFF_MS;
 	ts->hw2 = device_property_read_bool(dev, "samsung,hw2-touch-cmd");
 	/* hw6 needs the hw2 command interface */
 	ts->hw6 = ts->hw2 && device_property_read_bool(dev, "samsung,hw6-touch-lp");
@@ -2576,22 +2750,19 @@ static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 	/* int12: an IC reset may have undone the SENSE_OFF: send it again */
 	if (atomic_xchg(&ts->ic_reset_off, 0)) {
 		ts->sense_off = false;
-		/* hw6: and it left the low-power mode and the sponge parameters */
-		if (ts->lp_ic) {
+		/*
+		 * hw6: and it left the low-power mode and lost every sponge
+		 * parameter (e9810_tlp_ic_reset(): r1 S4, the rect is dirty).
+		 */
+		if (ts->hw6) {
 			ts->lp_ic = false;
 			ts->lp_ok = false;
+			ts->aod_ic = -1;
+			ts->rect_dirty = true;
 			WRITE_ONCE(ts->lp_active, false);
-			ts->lp_after_reset = true;
 		}
 	}
-	st.want_off = ts->want_off;
-	st.pm_suspended = ts->pm_suspended;
-	st.lp_want = sec_ts_lp_wanted(ts);
-	st.ic_off = ts->sense_off;
-	st.irq_off = ts->scr_irq_off;
-	st.ic_lp = ts->lp_ic;
-	st.lp_ok = ts->lp_ok;
-	st.wake_on = ts->wake_on;
+	sec_ts_tlp_state(ts, &st);
 	/* without a gesture (and no low-power state) this is sleep-2's e9810_ts_plan() */
 	a = e9810_tlp_plan(&st);
 	lp_target = e9810_tlp_lp_target(&st);
@@ -2661,14 +2832,22 @@ static void sec_ts_screen_apply(struct sec_ts *ts, const char *why)
 			break;
 		case E9810_TLP_LP_ENTER:
 			step = "low-power entry";
-			ret = sec_ts_lp_enter(ts);
+			ret = sec_ts_lp_enter(ts, &st);
 			if (ret) {
 				ts->lp_errs++;
 				goto retry;		/* the IRQ stays off */
 			}
 			if (crownlte_loglimit(&sec_ts_screen_ll))
-				dev_info(&ts->client->dev, "low power on (%s): flags %#04x\n", why,
-					 READ_ONCE(ts->lp_mode));
+				dev_info(&ts->client->dev, "low power on (%s): flags %#04x, 0x9B %d\n", why,
+					 ts->ic_flags, ts->aod_ic);
+			break;
+		case E9810_TLP_LP_SYNC:
+			step = "low-power AOD settings";
+			ret = sec_ts_lp_sync(ts, &st);
+			if (ret) {
+				ts->lp_errs++;
+				goto retry;
+			}
 			break;
 		case E9810_TLP_IRQ_ON:
 			/* low power: no drain, the entry cleared the queue and gestures count */
@@ -2752,23 +2931,66 @@ static int sec_ts_display_event(struct notifier_block *nb, unsigned long ev, voi
 		return NOTIFY_DONE;
 	mutex_lock(&ts->screen_lock);
 	ts->want_off = ev == EXYNOS9810_DISPLAY_OFF;
+	/* r1 S2: a screen on ends a low-power fallback; the next screen off tries again */
+	if (!ts->want_off && (ts->lp_fallback || ts->susp_fails)) {
+		if (ts->lp_fallback)
+			dev_info(&ts->client->dev, "low power fallback cleared (screen on)\n");
+		ts->lp_fallback = false;
+		ts->susp_fails = 0;
+	}
 	sec_ts_screen_apply(ts, ts->want_off ? "screen off" : "screen on");
 	mutex_unlock(&ts->screen_lock);
 	return NOTIFY_OK;
 }
 
-/* a system sleep with the screen still on: sensing off first (4.9 too) */
+/*
+ * A system sleep with the screen still on: sensing off first (4.9 too).
+ * r1 S2: with low power wanted, the sleep waits until it is established
+ * (entry with the wanted settings, IRQ live, wake armed as its policy):
+ * the screen work is frozen during the sleep, so a failure now would last
+ * the whole sleep. -EBUSY aborts this suspend (no .resume follows: the
+ * state is restored here) at most E9810_TLP_SUSPEND_TRIES - 1 times in a
+ * row; then low power is given up until the next screen on (SENSE_OFF,
+ * wake off; their failure does not block, as int13), logged and shown in
+ * sysfs lp_fallback. A broken IC never blocks sleep for long.
+ */
 static int sec_ts_pm_suspend(struct device *dev)
 {
 	struct sec_ts *ts = dev_get_drvdata(dev);
+	struct e9810_tlp_state st;
+	int ret = 0;
 
 	if (!ts || !ts->follow_display)
 		return 0;
 	mutex_lock(&ts->screen_lock);
 	ts->pm_suspended = true;
 	sec_ts_screen_apply(ts, "system suspend");
+	if (READ_ONCE(ts->hw6_lp) && ts->state == SEC_TS_RUNNING && !ts->state_stopping) {
+		sec_ts_tlp_state(ts, &st);
+		switch (e9810_tlp_suspend_decide(&st, &ts->susp_fails)) {
+		case E9810_TLP_SUSP_ABORT:
+			ts->susp_refusals++;
+			ts->pm_suspended = false;
+			dev_warn(&ts->client->dev, "suspend refused: low power not established (entry %d, flags %#04x/%#04x, irq %s, wake %d/%d), try %u of %u\n",
+				 st.lp_ok, st.ic_flags, st.want_flags,
+				 st.irq_off ? "off" : st.storm ? "storm-masked" : "on",
+				 st.wake_on, st.may_wake, ts->susp_fails, E9810_TLP_SUSPEND_TRIES);
+			ret = -EBUSY;
+			break;
+		case E9810_TLP_SUSP_FALLBACK:
+			ts->lp_fallback = true;
+			ts->fallbacks++;
+			dev_err(&ts->client->dev, "LOW POWER GIVEN UP until the screen on: %u suspends refused in a row (entry %d, flags %#04x/%#04x, wake %d/%d); sensing off, no gesture wake (sysfs lp_fallback)\n",
+				E9810_TLP_SUSPEND_TRIES, st.lp_ok, st.ic_flags, st.want_flags,
+				st.wake_on, st.may_wake);
+			sec_ts_screen_apply(ts, "low power fallback");
+			break;
+		default:
+			break;
+		}
+	}
 	mutex_unlock(&ts->screen_lock);
-	return 0;
+	return ret;
 }
 
 static int sec_ts_pm_resume(struct device *dev)
@@ -2808,6 +3030,7 @@ static void sec_ts_display_unhook(void *data)
 	WRITE_ONCE(ts->screen_dead, true);
 	if (ts->client->irq > 0)
 		synchronize_irq(ts->client->irq);
+	cancel_delayed_work_sync(&ts->storm_work);	/* r1 S6; queued only while !screen_dead */
 	cancel_delayed_work_sync(&ts->screen_work);
 }
 
