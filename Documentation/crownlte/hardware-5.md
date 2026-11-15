@@ -490,7 +490,7 @@ seven zero bytes (it is a .bss buffer the HAL never writes), once per session (s
 
 DT `samsung,g-nfc-bl-armed` on `nfc@27`, added by `exynos9810-crownlte-hw5-nfc-bl.dtsi`. r3 (Sol
 R3 R1-S1): an **owner gate, closed** in the hw5 trial and daily DTBs; open only in the separate
-trial DTB `exynos9810-crownlte-romram-v23a-hw5-nfcbl` (pack hw5-r3-nfcbl), for when the owner
+trial DTB `exynos9810-crownlte-romram-v23a-hw5-nfcbl` (pack hw5-r4-nfcbl), for when the owner
 opens it. G-NFC-FW is a separate gate and stays closed; with G-NFC-FW open G-NFC-BL has no effect
 (4.9 behaviour: no filter, no timeout).
 
@@ -659,15 +659,15 @@ is not known, section 12 above).
 ### 12.6 Owner test procedure
 
 Only after the owner decides to open G-NFC-BL (12, what it does not prove). Steps 1-3 need no
-gate; step 4 needs the `hw5-r3-nfcbl` pack.
+gate; step 4 needs the `hw5-r4-nfcbl` pack.
 
 1. On 4.9 (section 11.6 step 1): `getprop nfc.fw.downloadmode_force` empty or 0; the firmware and
    HAL sha256 values of 11.4 match 11.3 (a).
 2. On 4.9 (11.6 step 2): the logcat of one NFC start shows chip version = image version (45.0.51)
    and no update lines (after an update on 4.9: a second start with equal versions and none).
-3. On 6.12, hw5-r3 trial (G-NFC-BL closed): `hw5 selftest: nfc PASS NCI version 0x10,
+3. On 6.12, hw5-r4 trial (G-NFC-BL closed): `hw5 selftest: nfc PASS NCI version 0x10,
    CORE_INIT_RSP ...` whose last 4 bytes start `45 00 51` (11.6 step 3).
-4. NFC on with G-NFC-BL: boot the hw5-r3-nfcbl trial; the probe line reads `/dev/sec-nfc: ...
+4. NFC on with G-NFC-BL: boot the hw5-r4-nfcbl trial; the probe line reads `/dev/sec-nfc: ...
    gate G-NFC-FW closed, G-NFC-BL on (bootloader mode: command 1 only), G-NFC-PWR ...`. Then
    `adb logcat -b all -c; adb logcat -b all -v time > nfc612.txt` and, in a second shell, `adb shell su -c 'dmesg -w' | grep -iE "nfc|G-NFC"`; Settings -> Connections ->
    NFC on.
