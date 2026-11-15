@@ -765,7 +765,7 @@ static void sx9320_unmute_work_func(struct work_struct *work)
 static void sx9320_debug_work_func(struct work_struct *work)
 {
 	struct sx9320 *d = container_of(to_delayed_work(work), struct sx9320, debug_work);
-	bool resync = false;
+	bool resync = false, rearm;
 	u8 status;
 
 	mutex_lock(&d->lock);
@@ -773,6 +773,13 @@ static void sx9320_debug_work_func(struct work_struct *work)
 		mutex_unlock(&d->lock);
 		return;
 	}
+	/*
+	 * eff-2: every step below needs the grip enabled, so a disabled grip
+	 * (no RIL client, e.g. no modem) no longer wakes a CPU every 2 s for
+	 * nothing; sx9320_set_enable() re-arms the work. 4.9 ran it every
+	 * 2 s regardless (sx9320.c:1335, pinned to CPU1).
+	 */
+	rearm = d->enabled;
 	if (d->enabled && d->init_done) {
 		if (!d->irq_en_ok && !sx9320_write(d, SX9320_IRQ_ENABLE_REG, SX9320_IRQ_ENABLE_VAL)) {
 			d->irq_en_ok = true;
@@ -801,8 +808,9 @@ static void sx9320_debug_work_func(struct work_struct *work)
 		sx_routine(&sx9320_ll_resync, d->dev, "state resync (nIRQ low or STAT0 differs)\n");
 		queue_delayed_work(system_freezable_wq, &d->irq_work, 0);
 	}
-	queue_delayed_work(system_freezable_power_efficient_wq, &d->debug_work,
-			   msecs_to_jiffies(2000));
+	if (rearm)
+		queue_delayed_work(system_freezable_power_efficient_wq, &d->debug_work,
+				   msecs_to_jiffies(2000));
 }
 
 static void sx9320_comp_work_func(struct work_struct *work)
@@ -967,6 +975,9 @@ static void sx9320_set_enable(struct sx9320 *d, bool on)
 		sx9320_irq_sync(d);
 		/* catch an assertion between the IRQSTAT read and enable_irq */
 		queue_delayed_work(system_freezable_wq, &d->irq_work, msecs_to_jiffies(100));
+		/* eff-2: the 2 s work runs only while enabled (a no-op if pending) */
+		queue_delayed_work(system_freezable_power_efficient_wq, &d->debug_work,
+				   msecs_to_jiffies(2000));
 	} else {
 		d->enabled = false;
 		if (sx9320_write(d, SX9320_IRQ_ENABLE_REG, 0x00))
