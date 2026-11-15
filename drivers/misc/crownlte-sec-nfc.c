@@ -67,6 +67,7 @@
 #include <soc/samsung/crownlte-trial.h>
 
 #include "crownlte-sec-nfc-bl.h"
+#include "crownlte-sec-nfc-seq.h"
 
 /*
  * integration-13 (owner loglimit rule): the routine lines of every NFC
@@ -160,6 +161,15 @@ struct sec_nfc {
 	struct delayed_work bl_work;	/* session timeout */
 	enum nfc_rail rail;
 	u8 l38;
+
+	/*
+	 * hw7: the self-test's pin/NCI timeline (only while it runs, under
+	 * nfc->mutex), checked by sec_nfc_seq_check() against 4.9 + HAL.
+	 */
+	struct sec_nfc_seq_ev *seq;
+	int seq_n;
+	bool seq_overflow;
+	ktime_t seq_t0;
 };
 
 /* ---- pins (through the expander owner) ---- */
@@ -170,6 +180,20 @@ struct sec_nfc {
  * a transient transfer error is retried by the next request (after the
  * owner's backoff, -EBUSY meanwhile).
  */
+/* hw7: one self-test timeline event, at the end of the write (the pin then validated) */
+static void sec_nfc_seq_rec(struct sec_nfc *nfc, u8 op)
+{
+	if (!nfc->seq)
+		return;
+	if (nfc->seq_n >= SEC_NFC_SEQ_MAX) {
+		nfc->seq_overflow = true;
+		return;
+	}
+	nfc->seq[nfc->seq_n].op = op;
+	nfc->seq[nfc->seq_n].ms = (u32)ktime_ms_delta(ktime_get(), nfc->seq_t0);
+	nfc->seq_n++;
+}
+
 static int nfc_pin(struct sec_nfc *nfc, u32 pin, int level, const char *name)
 {
 	int ret;
@@ -178,6 +202,10 @@ static int nfc_pin(struct sec_nfc *nfc, u32 pin, int level, const char *name)
 			       NULL, NULL, NULL);
 	if (ret)
 		dev_err_ratelimited(nfc->dev, "%s <- %d failed: %d\n", name, level, ret);
+	else if (pin == nfc->pin_ven)
+		sec_nfc_seq_rec(nfc, level == VEN_ON ? SEC_NFC_SEQ_VEN_ON : SEC_NFC_SEQ_VEN_OFF);
+	else
+		sec_nfc_seq_rec(nfc, level == FIRM_HIGH ? SEC_NFC_SEQ_FIRM_HIGH : SEC_NFC_SEQ_FIRM_LOW);
 	return ret;
 }
 
@@ -896,6 +924,7 @@ static int st_xfer_wait(struct sec_nfc *nfc, const u8 *cmd, int len, u8 *rsp,
 	mutex_lock(&nfc->read_mutex);
 	nfc->read_irq = SEC_NFC_NONE;
 	mutex_unlock(&nfc->read_mutex);
+	sec_nfc_seq_rec(nfc, SEC_NFC_SEQ_NCI);
 	ret = i2c_master_send(nfc->client, cmd, len);
 	if (ret != len)
 		return ret < 0 ? ret : -EIO;
@@ -905,12 +934,61 @@ static int st_xfer_wait(struct sec_nfc *nfc, const u8 *cmd, int len, u8 *rsp,
 	return ret;
 }
 
+/*
+ * hw7: the self-test result. Every line carries the CORE_RESET_RSP and
+ * CORE_INIT_RSP bytes read (the owner's G-NFC-BL decision needs the chip
+ * firmware version: the first 3 of the last 4 CORE_INIT_RSP payload bytes,
+ * 4.9: 45 00 51 02) and the timeline verdict.
+ */
+static void sec_nfc_st_report(struct sec_nfc *nfc, const char *stage, int n1, const u8 *r1,
+			      int n2, const u8 *r2, int seq, int seq_at)
+{
+	const u8 *img = sec_nfc_image_version;
+	u8 v[3];
+	char ver[192];
+
+	/*
+	 * hw7 r1 (Sol R1-S1): two verdicts. The exact match is the owner's
+	 * G-NFC-BL rule; the HAL comparison (middle byte masked, as the HAL's
+	 * check_update for a firmware image) predicts whether the HAL would
+	 * try to update the chip.
+	 */
+	if (!sec_nfc_init_fw_version(r2, n2, v))
+		snprintf(ver, sizeof(ver),
+			 "chip firmware %02x.%02x.%02x; vendor image %02x.%02x.%02x: exact match %s; HAL comparison (middle byte masked) %s",
+			 v[0], v[1], v[2], img[0], img[1], img[2],
+			 sec_nfc_fw_exact(v, img) ? "yes" : "NO",
+			 sec_nfc_fw_hal_equal(v, img) ? "equal -> no update expected" :
+			 "DIFFERS -> the HAL would update the chip");
+	else
+		snprintf(ver, sizeof(ver), "chip firmware version not read");
+	if (!stage)
+		dev_info(nfc->dev, "hw5 selftest: nfc PASS NCI version %#04x, CORE_RESET_RSP %*ph, CORE_INIT_RSP %*ph: %s; sequence %s\n",
+			 n1 >= 5 ? r1[4] : 0, n1, r1, n2, r2, ver, sec_nfc_seq_why(seq));
+	else
+		dev_err(nfc->dev, "hw5 selftest: nfc FAIL %s: CORE_RESET_RSP %d %*ph, CORE_INIT_RSP %d %*ph: %s; sequence %s (event %d)\n",
+			stage, n1, n1 > 0 ? n1 : 0, r1, n2, n2 > 0 ? n2 : 0, r2, ver,
+			sec_nfc_seq_why(seq), seq_at);
+}
+
+/*
+ * NCI CORE_RESET + CORE_INIT in normal mode, as 4.9 + the vendor HAL
+ * (crownlte-sec-nfc-seq.h): sec_nfc_set_mode(1) (VEN off, FIRM low, 20 ms,
+ * VEN on, 10 ms), then the HAL's device_wakeup(): FIRM (the wake pin) high
+ * and WAKEUP_DELAY 20 ms; only then the NCI writes (hw7: without the wake
+ * the sleeping chip NACKs its address, the hw5 FAIL "CORE_RESET: -6");
+ * then the HAL's device_sleep() (FIRM low) and set_mode(0). Never
+ * bootloader mode: FIRM is low at the VEN rise and goes high >= 10 ms after
+ * it, as 4.9. The timeline is recorded and checked.
+ */
 static void sec_nfc_selftest(struct sec_nfc *nfc)
 {
 	static const u8 core_reset[] = { 0x20, 0x00, 0x01, 0x00 };	/* keep config */
 	static const u8 core_init[] = { 0x20, 0x01, 0x00 };		/* NCI 1.0 */
-	u8 r1[64], r2[64];
-	int n1, n2 = 0;
+	struct sec_nfc_seq_ev ev[SEC_NFC_SEQ_MAX];
+	const char *stage = NULL;
+	u8 r1[64] = { 0 }, r2[64] = { 0 };
+	int n1 = 0, n2 = 0, seq, seq_at = 0;
 
 	if (!sec_nfc_pins_usable(nfc) || nfc->rail == RAIL_OFF || nfc->rail == RAIL_UNKNOWN) {
 		dev_err(nfc->dev, "hw5 selftest: nfc FAIL unavailable (pins %s, rail %d)\n",
@@ -918,31 +996,41 @@ static void sec_nfc_selftest(struct sec_nfc *nfc)
 		return;
 	}
 	mutex_lock(&nfc->mutex);
+	nfc->seq = ev;
+	nfc->seq_n = 0;
+	nfc->seq_overflow = false;
+	nfc->seq_t0 = ktime_get();
 	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_FIRMWARE)) {
-		mutex_unlock(&nfc->mutex);
-		dev_err(nfc->dev, "hw5 selftest: nfc FAIL power on (normal mode)\n");
-		return;
+		stage = "power on (normal mode)";
+		goto off;
 	}
+	/* HAL device_wakeup(): ioctl SEC_NFC_WAKEUP, OSI_delay(WAKEUP_DELAY) */
+	if (nfc_firm(nfc, FIRM_HIGH)) {
+		stage = "wake (FIRM high)";
+		goto off;
+	}
+	msleep(SEC_NFC_SEQ_WAKE_MS);
 	n1 = st_xfer_wait(nfc, core_reset, sizeof(core_reset), r1, sizeof(r1));
-	if (n1 >= 4 && r1[0] == 0x40 && r1[1] == 0x00 && r1[3] == 0x00)
-		n2 = st_xfer_wait(nfc, core_init, sizeof(core_init), r2, sizeof(r2));
-	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF))
-		dev_err(nfc->dev, "hw5 selftest: power off not confirmed (retried by the next power off)\n");
-	mutex_unlock(&nfc->mutex);
-
 	if (n1 < 4 || r1[0] != 0x40 || r1[1] != 0x00 || r1[3] != 0x00) {
-		dev_err(nfc->dev, "hw5 selftest: nfc FAIL CORE_RESET: %d %*ph\n",
-			n1, n1 > 0 ? n1 : 0, r1);
-		return;
+		stage = "CORE_RESET";
+		goto sleep;
 	}
-	if (n2 < 4 || r2[0] != 0x40 || r2[1] != 0x01 || r2[3] != 0x00) {
-		dev_err(nfc->dev, "hw5 selftest: nfc FAIL CORE_INIT: %d %*ph (CORE_RESET_RSP %*ph)\n",
-			n2, n2 > 0 ? n2 : 0, r2, n1, r1);
-		return;
-	}
-	/* CORE_RESET_RSP v1.0: status, NCI version, config status */
-	dev_info(nfc->dev, "hw5 selftest: nfc PASS NCI version %#04x, CORE_INIT_RSP %*ph (manufacturer id and info = the last 5 bytes)\n",
-		 n1 >= 5 ? r1[4] : 0, n2, r2);
+	n2 = st_xfer_wait(nfc, core_init, sizeof(core_init), r2, sizeof(r2));
+	if (n2 < 4 || r2[0] != 0x40 || r2[1] != 0x01 || r2[3] != 0x00)
+		stage = "CORE_INIT";
+sleep:
+	/* HAL device_sleep(): ioctl SEC_NFC_SLEEP */
+	nfc_firm(nfc, FIRM_LOW);
+off:
+	/* every path: VEN off, FIRM low, validated (else retried by the next power off) */
+	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF) && !stage)
+		stage = "power off not confirmed";
+	seq = nfc->seq_overflow ? SEC_NFC_SEQ_E_ORDER : sec_nfc_seq_check(ev, nfc->seq_n, &seq_at);
+	if (!stage && seq)
+		stage = "sequence";
+	nfc->seq = NULL;
+	mutex_unlock(&nfc->mutex);
+	sec_nfc_st_report(nfc, stage, n1, r1, n2, r2, seq, seq_at);
 }
 
 /* ---- probe ---- */
