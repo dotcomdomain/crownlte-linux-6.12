@@ -77,7 +77,8 @@ touch selftest: power control on, power-on result 0, rails on, now 0x6c=0xac 0x7
 SBoot leaves fast charge on with CNFG_00 = 0x15 (WDTEN=1). Without a kick the
 charger stops at ~80 s (CHG_DTLS 0xB, seen in q34/q48). The watchdog is never
 disabled; this only kicks it, like 4.9 `max77705_chg_set_wdtmr_kick()`
-(`max77705_charger.c:227-235`, from every health poll, `:300`).
+(`max77705_charger.c:227-235`), called from `max77705_get_charging_health()`
+(`:300`), i.e. whenever the charger's HEALTH is read (see "When 4.9 kicks").
 
 DT opt-in: `samsung,charger-wdt-kick` on `battery-monitor@36`
 (`samsung,exynos9810-max77705-battery-ro`).
@@ -100,10 +101,10 @@ A kick is sent only if all of these hold; otherwise no kick, and the first stop
 | check | limit |
 |---|---|
 | FG + charger reads, both SoC ADC NTCs | all read in this poll, no ADC "previous value" fallback; the sample's first read < 20 s ago, checked again right before the write |
-| battery NTC (ch4), charger NTC (ch3) | ADC code inside its 4.9 table (not clamped) |
+| battery NTC (ch4), charger NTC (ch3), USB connector NTC (ch1, r3) | ADC code inside its 4.9 table (not clamped), wired, read in this poll |
 | battery present | FG STATUS.BST = 0 and charger INT_OK.BATP_OK or !DTLS_00.BATP_DTLS (4.9 `max77705_check_battery()`) |
-| temperatures (int13-fix r2) | **exactly 4.9**: `mx_kick_t49()` runs one poll of 4.9's `sec_battery.c` temperature handling on 4.9's own state, with the crownlte 4.9 DT values (table below). No kick only where 4.9 has charging off. The charger NTC alone never stops it (see below) |
-| 4.9 current limits | where 4.9 only limits current, the charger's probe-time setting must be within the limit: low swelling and the 1st cold tier CC <= 950 mA, high swelling CC <= 1400 mA (wireless 950), mix input <= 425 mA, wireless chg_limit input <= 600 mA |
+| 4.9 policy (int13-fix r2/r3) | `mx_kick_t49()` runs one poll of 4.9's `sec_bat_monitor_work()` on 4.9's own state with the crownlte 4.9 DT values: temperatures (battery, charger and USB NTC), safety timer, full and recharge (tables below). No kick where 4.9 has charging off. The charger NTC alone never stops it |
+| 4.9 limits | where 4.9 only limits, the charger's probe-time setting must be within the limit: low swelling and the 1st cold tier CC <= 950 mA, high swelling CC <= 1400 mA (wireless 950), mix input <= 425 mA, wireless chg_limit input <= 600 mA; swelling top-up only with CV <= 4150 mV (r3) |
 | VCELL and AvgVCELL | 3000..4400 mV (CV 4350 + 50) |
 | health | GOOD only: input under- or overvoltage, dead, overheat or cold stop the kick (4.9 `sec_bat_ovp_uvlo_result()` turns charging off on UV/OV) |
 | charger state | CHG_DTLS a known code; no charging state (0x0-0x3) without CHGIN/WCIN |
@@ -116,39 +117,103 @@ Shutdown (`.shutdown`) and unbind stop the kicks and all three works
 synchronously; no charger register is written then, except setting CNFG_00 CHG
 again if a G-CHG-RESTART left it cleared.
 
-### Temperature policy = 4.9 (int13-fix r2)
+### When 4.9 kicks (int13-fix r3, Sol R3-S3)
+
+r2 said "4.9 kicks on every poll". It does not. 4.9 kicks only inside
+`max77705_get_charging_health()` (`max77705_charger.c:290-300`), i.e. when the
+charger's HEALTH is read. In crownlte's 4.9 that is:
+- `sec_bat_monitor_work()` -> `sec_bat_voltage_check()` -> `sec_bat_ovp_uvlo()`
+  -> `sec_bat_ovp_uvlo_by_psy()` (`ovp_uvlo_check_type = <3>`, CHGPOLLING), on
+  every monitor poll. Early exits without a kick: status DISCHARGING (no input,
+  `sec_bat_voltage_check()` returns first); status FULL with charging_mode
+  NONE (after the 2nd full); battery health other than GOOD/OV/UV (OVERHEAT,
+  COLD, OVERHEATLIMIT, SAFETY_TIMER_EXPIRE, battery missing); `wdt_kick_disable`
+  (test sysfs); battery check failed (`sec_bat_battery_cable_check()` first);
+- the probe (once).
+
+The monitor runs every 10 s while charging and awake (`polling_time = <10 30 30
+30 3600>`: basic 10 s, every 3rd poll a full one), and **every 30 s in suspend**:
+its alarm wakes the system while charging (`polling_in_sleep`, polling_time
+CHARGING). In FULL with charging_mode NONE it wakes hourly, without a kick.
+
+So 4.9's own watchdog does expire in its overheat/cold/safety-timer states and
+after the 2nd full, and 4.9 recovers with its restart (CHG_DTLS 0x0B ->
+CNFG_00 CHG off/on) at the first kick after charging resumes. This driver:
+- kicks every 10 s (`KICK_PERIOD_MS`), never slower than 4.9's 10 s/30 s;
+- stops kicking only where 4.9 has charging off (where 4.9 still kicks but
+  holds the charger off with BUCK_OFF, i.e. swelling, the watchdog expiring is
+  the same "off");
+- **holds the wakeup source `max77705-chg-wdt` while it kicks** (with an input).
+  The battery monitor is a plain delayed work: it does not run in suspend, and
+  the int13 stack does suspend on a wall charger (deep or s2idle), so without
+  it a suspend longer than ~80 s while charging ended the charge where 4.9's
+  30 s alarm kicked. Cost: no system suspend while charging; the AP still uses
+  its idle states, and the phone is on external power. With G-CHG-RESTART open
+  it is also held while a 4.9 temperature stop waits for its recovery (4.9
+  re-checks every 30 s asleep). Released without an input, after a stop, and
+  at unbind/shutdown. 6.12 has no wake-capable alarm on this stack (PMIC RTC off
+  in the trial DTBs), so 4.9's 30 s wake is not reproduced as such.
+
+### The 4.9 policy (int13-fix r2/r3)
 
 The int10 policy stopped at a charger NTC of 44.0 C and outside 10.0..41.0 C of
 the battery NTC. The i13fix trial hit the charger rule at 44.1 C (batt 35.0 C,
-USB 450 mA): the watchdog then ended charging in normal use. 4.9 kicks on every
-health poll whatever the temperature and controls temperature with charger
-writes; this driver only kicks, so it stops exactly where 4.9 turns charging off.
+USB 450 mA) and the watchdog ended charging in normal use. `mx_kick_t49()` now
+runs 4.9's monitor sequence on 4.9's own variables (health, status,
+charging_mode, swelling_mode, charging_block, the current events, mix_limit,
+chg_limit, is_recharging, expired_time): every poll the voltage check's recharge;
+every full poll (30 s) the safety timer expiry, temperature, swelling and full
+checks; then continue_monitor (input limits, safety timer).
 
 | 4.9 rule (`sec_battery.c`, crownlte DT) | 4.9 does | kick |
 |---|---|---|
-| battery >= 50.0 C (wireless 45.0 C; >= 80.0 C OVERHEATLIMIT) | OVERHEAT: charging off | stops |
+| **USB connector NTC (ch1) >= 80.0 C** (`usb_thermal_source = <2>`), kept while USB > 75.0 C (r3, Sol R3-S1) | OVERHEATLIMIT: charging off (BUCK_OFF, AFC 0 V) | stops; also stops on an unusable USB NTC reading |
+| battery >= 50.0 C (wireless 45.0 C) | OVERHEAT: charging off | stops |
 | battery <= 0.0 C | COLD: charging off | stops |
-| recovery: <= 45.0 C (wireless 40.0 C) and >= 5.0 C | GOOD; > 39.0 C or < 10.0 C enters swelling (off), else charging on | as 4.9 |
-| battery >= 41.0 C or <= 5.0 C | swelling: charging off (BUCK_OFF) | stops |
-| in swelling, VCELL < 4000 mV | recharge at CV 4150 mV, 1400 mA (high) / 950 mA (low, wireless) | kicks while VCELL and AvgVCELL < 4150 mV and CC within the limit |
+| recovery: USB <= 75.0 C (from the limit) and battery <= 45.0 C (wireless 40.0 C) and >= 5.0 C | GOOD; > 39.0 C or < 10.0 C enters swelling (off); full at 100 % stays off; else charging on | as 4.9 |
+| battery >= 41.0 C or <= 5.0 C | swelling: charging off (BUCK_OFF), safety timer restarted | stops |
+| in swelling, VCELL < 4000 mV | top-up: **CV written to 4150 mV first**, then 1400 mA (high) / 950 mA (low, wireless) until the charger reports full | **r3 (Sol R3-S2): no top-up unless the charger's CV already reads <= 4150 mV**. CV is 4350 mV here, so in the swelling zone charging resumes only when the temperature recovers. Stricter than 4.9, no write |
 | swelling ends at <= 39.0 C and >= 10.0 C | charging on | resumes |
 | battery <= 15.0 C until >= 20.0 C (not in swelling) | CC 950 mA | kicks if CC <= 950 mA |
 | batt >= 42.0 C and charger >= 50.0 C until batt <= 39.0 C (wired) | input 435 mA (CNFG_09 0x10 = 425 mA) | kicks if input <= 425 mA |
 | wireless, batt >= 38.0 C until <= 36.0 C | input 600 mA | kicks if WCIN input <= 600 mA |
 | **charger NTC alone** (`sec_bat_check_afc_temp()`, 46.0 C / 44.0 C) | limits only HV (AFC/QC) inputs or PD at >= 14.5 W, to 1000/1700 mA (HV) or 1800/2100 mA (PD) | **no rule**: 6.12 negotiates neither, and those limits are above the CC <= 1500 mA check |
-| unplug (DISCHARGING) | health GOOD, swelling, mix and chg_limit reset, the cold tier cleared | as 4.9 |
+| safety timer (`sec_bat_time_management()`, `sec_bat_calculate_safety_time()`) | 3 h at `standard_curr` 2850 mA, scaled by the charging current (19 h at 450 mA), 1.5 h after a recharge; stands still while `battery/lcd` is 1; restarted by 5 full polls with a negative average current, by swelling and at unplug; expired: SAFETY_TIMER_EXPIRE, CHG off until unplug | **r3: implemented** (no write): stops until unplug. 4.9's arithmetic and rounding |
+| 2nd full (charger FULL, VCELL >= 4250 mV, capacity 100 %) | CHG off (charging_mode NONE); recharge at VCELL <= 4280 mV (4200 mV with LOW_TEMP) by CHG on, timer 1.5 h | **r3**: the charger's done state (CHG_DTLS 0x4) with the same conditions. Gate open: stops there, recharges as 4.9 (the restart sets CHG again). Gate closed: keeps kicking; the charger's own termination and restart run, and that restart is the recharge for the timer |
+| unplug (DISCHARGING) | health GOOD; swelling, mix, chg_limit, recharge and safety timer reset; cold tier cleared | as 4.9 |
 
-The single deviation: 4.9 ends a swelling recharge when the charger reports full
-at CV 4150 mV; CV stays 4350 mV here, so the kick stops at VCELL or AvgVCELL
->= 4150 mV. The watchdog then ends charging within ~80 s, i.e. at most ~31 mAh
-more at <= 1400 mA, with the cell below 4.15 V open-circuit.
+The r2 text here claimed a 4150 mV VCELL stop bounded a swelling top-up at CV
+4350 mV. That was wrong (the charge could continue towards 4350 mV until the
+watchdog expired); r3 removes that top-up instead (row above).
 
-`tools/testing/crownlte/kick49-test.py` compiles the driver's own functions and
-runs them against a model of 4.9's `sec_battery.c` (9 scenarios, the trial case
-first, and 1.2 million random polls with plug/unplug, wired/wireless and every
-CC/input setting): 0 mismatches. Eight mutations (thresholds, the NOT_CHARGING
-reset, the detach reset, the mix input, the full proxy, the old 44.0 C charger
-rule) are all caught.
+`battery/lcd` (r3): 4.9's `BATT_EVENT_LCD` attribute, written 1/0 by the
+framework with the screen on/off; 0 by default as on 4.9. Not a device write.
+
+`tools/testing/crownlte/kick49-test.py` compiles the driver's own functions
+(`mx_kick_t49()`, `mx_kick_t49_limit()`, the timer and recharge helpers) and runs
+them poll by poll against a model of 4.9's `sec_battery.c`, comparing the kick
+and the safety timer value (ms) at every poll: 16 scenarios (the trial case, USB
+85/76/74 C, USB with a 47 C battery, a battery at 85 C alone, the swelling CV with
+4350 and 4150 mV, swelling 41/39 C, the cold tier, unplug in swelling, full with
+the gate closed and open, the timer expiring after 19 h, standing still with the
+screen on, restarted by discharging) and 1.65 million random polls (60 long
+sequences of 7500 polls that reach the timer expiry): 0 mismatches.
+`kick49-mutants.sh`: 19 mutations (S1: high limit on the battery NTC, no USB
+hold, recovery at the USB NTC; S2: no CV rule, the old 4150 mV proxy; timer:
+screen ignored, no discharge restart, recharge 3 h, no current scaling;
+cadence every poll; full stop with the gate closed; recharge 4200 mV; and the r2
+set) are all caught.
+
+### Further 4.9 parity (int13-fix r3)
+
+| 4.9 feature | 4.9 does | 6.12 now | harm without it | plan |
+|---|---|---|---|---|
+| safety timer | above | implemented (no write) | none now | done |
+| end of charge | 1st full (topoff 400 mA), CHG toggled with the 2nd topoff 200 mA, 2nd full at 100 %: CHG off; recharge at 4280 mV | charger hardware termination at its probe-time topoff current and timer (CNFG_03) and its own restart (CNFG_01); kick stop at 4.9's full with G-CHG-RESTART open | no overcharge: CV 4350 mV bounds the cell, the charger terminates and restarts by itself; the restart threshold may differ from 4.9's 4280 mV | 4.9's topoff currents need G-CHG-CURRENT (CNFG_03) |
+| SIOP (`siop_level` from the framework) | below 100: wired CC <= 1800 mA, input <= 1200 mA (`siop_input_limit_current`), level 0 the DT minimum; wireless 1000/500/0 mA | none (no `siop_level` attribute; behaves as level 100) | none on 6.12's inputs: CC <= 1500 mA (kick check) is under 1800 mA, and USB input is 450 mA; an input above 1200 mA at a low SIOP level would charge harder than 4.9 (heat, not overcharge) | current writes: future gate **G-CHG-CURRENT** (CNFG_02/09/10), with a `siop_level` attribute. A no-write "stop" would turn 4.9's limit into charging off: not done |
+| store mode (`store_mode` sysfs, retail demo) | charge between 60 and 70 % (or 70/80): CHG off / BUCK_OFF above, CHG on below | none (no attribute; never in store mode) | none (normal charging) | the CHG-off half is a kick stop, the resume needs G-CHG-RESTART, BUCK_OFF needs **G-CHG-MODE** (CNFG_00 mode): later, with an attribute |
+| slate mode (`batt_slate_mode`, factory/test) | BUCK_OFF (no input power) | none | none | **G-CHG-MODE** |
+| swelling CV 4150 mV | CV written before a swelling top-up | no top-up in the swelling zone (stricter) | none (less charge at >= 41 C or <= 5 C until the temperature recovers) | future gate **G-CHG-CV** (CNFG_04): CV 4150 mV in swelling, back to 4350 mV after |
 
 ### Recovery after the watchdog expired: owner gate G-CHG-RESTART
 
@@ -158,22 +223,27 @@ restart charging. 4.9 does, in `max77705_get_charging_health()`
 `max77705_set_charger_state()` off, then on (CNFG_00 bit 0 CHG; its float-voltage
 write in between rewrites the unchanged CV). With the gate open
 (`samsung,charger-wdt-restart` next to `samsung,charger-wdt-kick`), the driver does
-the same right after an allowed kick: CHG_DTLS read after the kick, CNFG_00 must
+the same right after an allowed kick (and, r3, for 4.9's recharge after its
+full, which 4.9 does by setting CHG again): CHG_DTLS read after the kick, CNFG_00 must
 equal its probe value (CHG set), CHG cleared and read back, CHG set and read back
 equal to the probe value. If setting CHG again fails it is retried on every poll,
 at unbind and at shutdown, so a restart never leaves charging off. Every attempt
 and failure is logged; the selftest line shows `restarts=<ok>/<failed>`.
 
+4.9 needs this restart itself: its own watchdog expires in its overheat, cold
+and safety-timer states and after the 2nd full, where it does not kick.
+
 **The gate is closed in every DTB.** With it closed, the temperature recovery
 matches 4.9 only for stops shorter than ~80 s; after a longer one (an overheat,
-cold or swelling period) charging needs a replug, and the driver says so once:
+cold or swelling period) charging needs a replug (as after 4.9's safety timer
+anyway), the end of charge is the charger's own, and the driver says so once:
 `watchdog had already expired (chg_dtls b); a kick does not restart charging
 (4.9 restarts it: owner gate G-CHG-RESTART, closed)`.
 
 ### Expected log
 
 ```
-max77705-ro-battery ...-0036: charger wdt kick enabled: CNFG_06 xx at probe, every 10000 ms while 4.9 would charge (off: batt >= 50.0 C until <= 45.0 C, <= 0.0 C until >= 5.0 C, swelling >= 41.0 C / <= 5.0 C outside its recharge below 4000 mV to 4150 mV; no charger-NTC stop), 3000..4400 mV, CV <= 4350 mV, CC <= 1500 mA; charger restart (G-CHG-RESTART) closed
+max77705-ro-battery ...-0036: charger wdt kick enabled: CNFG_06 xx at probe, every 10000 ms while 4.9 would charge (off: batt >= 50.0 C until <= 45.0 C, <= 0.0 C until >= 5.0 C, USB NTC >= 80.0 C until <= 75.0 C, swelling >= 41.0 C / <= 5.0 C until 39.0..10.0 C, safety timer; no charger-NTC stop), 3000..4400 mV, CV <= 4350 mV, CC <= 1500 mA; awake while kicking; charger restart (G-CHG-RESTART) closed
 max77705-ro-battery ...-0036: charger wdt kick: started (batt 30.1C chg 31.0C vcell 3950mV cv 4350mV cc 450mA chg_dtls 1 cc)
 battery selftest: charger wdt kick on: kicking, kicks=11 stops=0 restarts=0/0 (G-CHG-RESTART closed) last kick 3000 ms ago
 battery selftest: ... writes=11 (CNFG_06 WDTCLR kicks only) ... chg_cnfg_changed=0 ... -> PASS

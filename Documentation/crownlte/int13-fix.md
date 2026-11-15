@@ -415,3 +415,50 @@ The ramdisk is build-37, unchanged. PC: `trial-romram-20261104\i13fix-r2\` (`SHA
 - no `chg_dtls b` / `wdt-expired` while the battery stays between 10.0 and 39.0 C with an
   input (4.9's swelling band ends there);
 - `MAX77705 PMIC id 05 rev 03 (owner)` as before (the late path should not appear).
+
+## 11. r3 ledger (Sol R3 on 37d4505b7: CHANGES; R2-S1 resolved, the refresh race-free)
+
+| # | Finding | Change | Commit |
+|---|---|---|---|
+| S1 [blocker] | the 80/75 C high limit read the battery NTC; crownlte 4.9 has `battery,usb_thermal_source = <2>`, so `sec_bat_temperature_check()` takes OVERHEATLIMIT from the USB connector NTC and holds it while USB > 75 C (battery 35 C with USB 85 C kept kicking) | OVERHEATLIMIT on the USB NTC (ch1) in 4.9's order: USB >= 80.0 C sets it; kept while USB > 75.0 C; then the battery rules (>= 50.0 C OVERHEAT; recovery only at 5.0..45.0 C). The kick needs a wired, fresh, in-table USB NTC reading, as for the battery and charger NTCs. Model and test: independent USB temperature (scenarios USB 85/76/74 C, USB 81 C with a 47 C battery, a battery at 85 C alone; random USB walks and jumps) | 65a7a4f4d |
+| S2 [blocker] | stopping kicks at 4150 mV did not enforce 4.9's swelling voltage: 4.9 writes CV 4150 mV first, here the charge could go on towards 4350 mV until the watchdog expired | a swelling top-up is allowed only with the charger's CV already <= 4150 mV. CV is 4350 mV here, so in the swelling zone (>= 41.0 C or <= 5.0 C, until 39.0..10.0 C) charging resumes only when the temperature recovers: stricter than 4.9, no write. The swelling full is the charger's FULL, as 4.9; the 4150 mV VCELL proxy is gone, from the driver, the model and the doc (the power-gates.md claim is removed). A CV write is listed as a possible later gate, G-CHG-CV | 65a7a4f4d |
+| S3 [doc] | "4.9 kicks every poll" is wrong | power-gates.md "When 4.9 kicks": 4.9 kicks only when the charger's HEALTH is read, from `sec_bat_voltage_check()` on each monitor poll (10 s awake, 30 s asleep by its alarm), not without an input, after the 2nd full, or in a bad battery health. The driver follows 4.9's monitor sequence (every poll the recharge; every 30 s full poll the safety timer, temperature, swelling and full checks) and kicks every 10 s. **Found on the way: this monitor does not run in suspend, and the int13 stack suspends on a wall charger, so a suspend longer than ~80 s while charging ended the charge where 4.9's 30 s alarm kicked.** Fixed: a wakeup source (`max77705-chg-wdt`) is held while the kick goes on (and with G-CHG-RESTART open while a 4.9 temperature stop waits). Cost: no system suspend while charging | 65a7a4f4d |
+| parity | safety timer, end of charge, SIOP, slate/store mode | power-gates.md "Further 4.9 parity" (what 4.9 does, what 6.12 does, harm, plan). Implemented without writes: **4.9's safety timer** (3 h at 2850 mA scaled by the charging current, i.e. 19 h at 450 mA; 1.5 h after a recharge; stands still with the new `battery/lcd` = 1, 4.9's `BATT_EVENT_LCD`; restarted by 5 full polls of discharge, by swelling and at unplug; expired: charging off until unplug, as 4.9) and **4.9's full** (the charger's done with VCELL >= 4250 mV at 100 %): with G-CHG-RESTART open the kick stops there and 4.9's recharge at <= 4280 mV sets CHG again through the restart; closed, the charger's own termination and restart run (stopping there without the restart would leave the battery unrecharged). Gated, not implemented: SIOP current limits and 4.9's topoff currents (G-CHG-CURRENT), slate and store-mode BUCK_OFF (G-CHG-MODE), swelling CV (G-CHG-CV). None of the missing pieces can overcharge (CV 4350 mV, the charger terminates by itself) or charge forever (the safety timer is now there) | 65a7a4f4d |
+
+**Model** (`kick49-test.py`): the USB NTC, 4.9's poll cadence (10 s / 30 s full polls), the safety
+timer compared to the millisecond at every poll, full and recharge with the gate open and closed,
+`battery/lcd`, no 4150 mV full proxy. 16 scenarios and 1.65 million random polls (60 long
+sequences of 7500 polls reach the timer expiry): **0 mismatches**. `kick49-mutants.sh`: **19 of 19
+mutations caught**, new: S1 high limit on the battery NTC, no USB hold, recovery at the USB NTC;
+S2 no CV rule, the old 4150 mV proxy; timer without the screen, without the discharge restart,
+recharge 3 h, no current scaling; checks every poll; full stop with the gate closed; recharge at
+4200 mV. Not in the host test: the USB-NTC usability check and the wakeup source (both in
+`mx_kick_check()`/`mx_kick_supervise()`, reviewed in the source).
+
+**r3 build and tests** (tree 65a7a4f4d):
+- W=1 **0/0** on `max77705-ro-battery.c`;
+- Image (incremental) rc 0, 0 warnings; a re-make compiles nothing; S2 guard rc 0; config
+  `00f766de...` unchanged; DTBs rebuilt byte-identical to r1/r2 (no DT change);
+- host suite all rc 0 (section 10's set, plus kick49 and kick49-mutants above).
+
+**r3 artifacts:**
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/i13fix-ko-r3`) | `5fc5fb2dbe553dafc689d65bc5267deeb1424ab8642e0d1d76e9c596f51d8414` |
+| config | `00f766de...` (unchanged) |
+| DTBs | unchanged: trial `649e5717...`, daily `d319d3ba...`, `-rtc` `a7de7290...`, `-nfcbl` `f032e10d...` |
+| `rom-ram/pack-romram-i13fix-r3` recovery.img (68149248 bytes) | `6f70986d0ab8b90ca25bf9a9f7a7c3a66e388e4e96cd42bf948fe1d9ffdd043f` |
+| manifest.json | `c6977cf2f3e79b55e9f6dd87d131d3d730da81907d3d28f94355ae556459c00b` (loader `940e574c...`) |
+
+The ramdisk is build-37, unchanged. PC: `trial-romram-20261104\i13fix-r3\` (`SHA256SUMS`,
+`PROVENANCE.txt`). Supersedes i13fix-r2.
+
+**r3 trial checklist** (in addition to sections 7 and 10):
+- probe: `charger wdt kick enabled: ... USB NTC >= 80.0 C until <= 75.0 C, ... safety timer; no
+  charger-NTC stop ... awake while kicking; charger restart (G-CHG-RESTART) closed`;
+- `/sys/kernel/debug/wakeup_sources` (or `/sys/class/wakeup/`): `max77705-chg-wdt` active while
+  charging, inactive unplugged; screen off on a wall charger for > 2 min: no `chg_dtls b`, and the
+  kick count keeps rising;
+- `/sys/class/power_supply/battery/lcd` exists (0, or what the framework writes);
+- `battery/usb_temp` sane; no `USB NTC not usable` stop.

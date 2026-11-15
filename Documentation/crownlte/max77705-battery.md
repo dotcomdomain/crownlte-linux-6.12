@@ -184,6 +184,9 @@ the input limit itself).
   int13-fix r2: its temperature policy is exactly 4.9's (no charger-NTC stop), and 4.9's
   restart of an expired watchdog (CNFG_00 CHG off/on) exists behind the closed owner gate
   G-CHG-RESTART (`samsung,charger-wdt-restart`); see `power-gates.md`.
+  int13-fix r3: also 4.9's USB-NTC high limit, safety timer and full/recharge; a wakeup
+  source `max77705-chg-wdt` while kicking; writable `battery/lcd` (4.9's, for the safety
+  timer).
 
 * ADC thermistors (battery, USB, charger) → real `battery`/`ac` temperatures: done (soc-adc.md).
 * Charger RW only after register-by-register parity with 4.9 (ROADMAP risk 6),
