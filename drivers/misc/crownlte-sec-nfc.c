@@ -98,6 +98,8 @@ struct sec_nfc {
 	struct miscdevice misc;
 	struct mutex mutex;		/* 4.9 info->mutex: mode, ioctl, I/O */
 	enum sec_nfc_mode mode;
+	bool ven_unknown;		/* the last VEN off was not validated: may be powered */
+	bool opened;			/* exclusive open reservation (r1 S7) */
 	bool registered;
 
 	struct mutex read_mutex;	/* 4.9 i2c_info.read_mutex */
@@ -107,7 +109,6 @@ struct sec_nfc {
 
 	struct crownlte_exp *exp;
 	u32 pin_ven, pin_firm;
-	bool pins_ok;
 
 	struct gpio_desc *irq_gpio;
 	struct gpio_desc *clk_req;
@@ -127,12 +128,16 @@ struct sec_nfc {
 
 /* ---- pins (through the expander owner) ---- */
 
+/*
+ * Every pin operation goes to the owner, which decides (r1 S3): a pin it
+ * refused at probe or an unsafe expander fails permanently (-EPERM/-EIO),
+ * a transient transfer error is retried by the next request (after the
+ * owner's backoff, -EBUSY meanwhile).
+ */
 static int nfc_pin(struct sec_nfc *nfc, u32 pin, int level, const char *name)
 {
 	int ret;
 
-	if (!nfc->pins_ok)
-		return -ENODEV;
 	ret = crownlte_exp_set(nfc->exp, pin, level, CROWNLTE_EXP_DIR_OUTPUT,
 			       NULL, NULL, NULL);
 	if (ret)
@@ -142,6 +147,16 @@ static int nfc_pin(struct sec_nfc *nfc, u32 pin, int level, const char *name)
 
 #define nfc_ven(n, l)	nfc_pin(n, (n)->pin_ven, l, "VEN")
 #define nfc_firm(n, l)	nfc_pin(n, (n)->pin_firm, l, "FIRM")
+
+/* both pins usable now (not refused by the owner, expander not unsafe) */
+static bool sec_nfc_pins_usable(struct sec_nfc *nfc)
+{
+	struct crownlte_exp_pin_info v, f;
+
+	crownlte_exp_pin_info(nfc->exp, nfc->pin_ven, &v);
+	crownlte_exp_pin_info(nfc->exp, nfc->pin_firm, &f);
+	return v.usable && f.usable;
+}
 
 /* ---- OSC_NFC on CLK_REQ (4.9 sec_nfc_clk_irq_thread) ---- */
 
@@ -239,20 +254,34 @@ static irqreturn_t sec_nfc_irq_thread_fn(int irq, void *dev_id)
 
 /* ---- power modes (4.9 sec_nfc_set_mode), nfc->mutex held ---- */
 
-static void sec_nfc_power_off_locked(struct sec_nfc *nfc)
+/*
+ * Off: VEN off, FIRM low, clock control and IRQ wake off. Mode OFF is
+ * recorded either way, but a VEN off that was not validated leaves
+ * ven_unknown set (the chip may still be powered): every later SET_MODE
+ * OFF, NPT OFF, close, remove or shutdown retries it (r1 S4). Returns the
+ * VEN error, else the FIRM error.
+ */
+static int sec_nfc_power_off_locked(struct sec_nfc *nfc)
 {
-	nfc_ven(nfc, VEN_OFF);
-	nfc_firm(nfc, FIRM_LOW);
+	int ret, rf;
+
+	ret = nfc_ven(nfc, VEN_OFF);
+	nfc->ven_unknown = ret != 0;
+	rf = nfc_firm(nfc, FIRM_LOW);
 	sec_nfc_clk_ctl_disable(nfc);
 	sec_nfc_irq_wake(nfc, false);
 	nfc->mode = SEC_NFC_MODE_OFF;
+	if (ret)
+		dev_err(nfc->dev, "power off: VEN off not confirmed (%d): power state unknown, retried by the next power off\n",
+			ret);
+	return ret ?: rf;
 }
 
 static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
 {
 	int ret;
 
-	if (nfc->mode == mode)
+	if (nfc->mode == mode && !(mode == SEC_NFC_MODE_OFF && nfc->ven_unknown))
 		return 0;
 	if (mode == SEC_NFC_MODE_BOOTLOADER && !nfc->fw_armed) {
 		dev_err_ratelimited(nfc->dev, "SET_MODE bootloader refused: gate G-NFC-FW closed (firmware mode entry); chip stays %s\n",
@@ -270,8 +299,10 @@ static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
 
 	/* VEN off, FIRM low first: every VEN rise samples a known FIRM */
 	ret = nfc_ven(nfc, VEN_OFF);
-	if (!ret)
+	if (!ret) {
+		nfc->ven_unknown = false;
 		ret = nfc_firm(nfc, FIRM_LOW);
+	}
 	if (!ret && mode == SEC_NFC_MODE_BOOTLOADER)
 		ret = nfc_firm(nfc, FIRM_HIGH);
 	if (ret) {
@@ -284,6 +315,7 @@ static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
 		msleep(SEC_NFC_VEN_WAIT_TIME);
 		ret = nfc_ven(nfc, VEN_ON);
 		if (ret) {
+			/* the VEN write may have landed: off again, validated */
 			sec_nfc_power_off_locked(nfc);
 			sec_nfc_ws(nfc, false);
 			return ret;
@@ -413,7 +445,8 @@ static __poll_t sec_nfc_poll(struct file *file, poll_table *wait)
 	}
 	poll_wait(file, &nfc->read_wait, wait);
 	mutex_lock(&nfc->read_mutex);
-	if (nfc->read_irq == SEC_NFC_READ_TIMES)
+	/* r1 S5: data pending whenever the count reached READ_TIMES (or more) */
+	if (nfc->read_irq >= SEC_NFC_READ_TIMES)
 		ret = EPOLLIN | EPOLLRDNORM;
 	mutex_unlock(&nfc->read_mutex);
 out:
@@ -447,12 +480,11 @@ static long sec_nfc_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		sec_nfc_state_print(nfc);
 		break;
 	case SEC_NFC_SET_MODE:
-		if (nfc->mode == new)
-			break;
 		if (new >= SEC_NFC_MODE_COUNT) {
 			ret = -EFAULT;	/* 4.9 */
 			break;
 		}
+		/* same mode: no-op, except OFF retries an unconfirmed VEN off */
 		ret = sec_nfc_set_mode(nfc, new);
 		break;
 	case SEC_NFC_SLEEP:
@@ -490,7 +522,7 @@ static long sec_nfc_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			else
 				sec_nfc_irq_wake(nfc, true);
 		} else if (new == SEC_NFC_NPT_CMD_OFF) {
-			sec_nfc_power_off_locked(nfc);
+			ret = sec_nfc_power_off_locked(nfc);
 		}
 		break;
 	default:
@@ -506,10 +538,19 @@ static int sec_nfc_open(struct inode *inode, struct file *file)
 	struct sec_nfc *nfc = file_nfc(file);
 	int ret = 0;
 
+	/*
+	 * r1 S7: one open at a time, independent of the power mode (4.9
+	 * refused only while powered, so two opens while off both succeeded
+	 * and either close powered down the other's session).
+	 */
 	mutex_lock(&nfc->mutex);
-	if (nfc->mode != SEC_NFC_MODE_OFF) {
+	if (nfc->opened) {
 		dev_err(nfc->dev, "open() nfc is busy\n");
 		ret = -EBUSY;
+	} else {
+		nfc->opened = true;
+		/* 4.9 open: set_mode(OFF); here it also retries an unconfirmed VEN off */
+		sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF);
 	}
 	mutex_unlock(&nfc->mutex);
 	return ret;
@@ -520,10 +561,10 @@ static int sec_nfc_close(struct inode *inode, struct file *file)
 	struct sec_nfc *nfc = file_nfc(file);
 
 	mutex_lock(&nfc->mutex);
-	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF)) {
-		sec_nfc_power_off_locked(nfc);
-		sec_nfc_ws(nfc, false);
-	}
+	/* a failure stays in ven_unknown and is retried by the next power off */
+	sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF);
+	sec_nfc_ws(nfc, false);
+	nfc->opened = false;
 	mutex_unlock(&nfc->mutex);
 	return 0;
 }
@@ -644,9 +685,9 @@ static void sec_nfc_selftest(struct sec_nfc *nfc)
 	u8 r1[64], r2[64];
 	int n1, n2 = 0;
 
-	if (!nfc->pins_ok || nfc->rail == RAIL_OFF || nfc->rail == RAIL_UNKNOWN) {
+	if (!sec_nfc_pins_usable(nfc) || nfc->rail == RAIL_OFF || nfc->rail == RAIL_UNKNOWN) {
 		dev_err(nfc->dev, "hw5 selftest: nfc FAIL unavailable (pins %s, rail %d)\n",
-			nfc->pins_ok ? "ok" : "unusable", nfc->rail);
+			sec_nfc_pins_usable(nfc) ? "ok" : "unusable", nfc->rail);
 		return;
 	}
 	mutex_lock(&nfc->mutex);
@@ -659,7 +700,7 @@ static void sec_nfc_selftest(struct sec_nfc *nfc)
 	if (n1 >= 4 && r1[0] == 0x40 && r1[1] == 0x00 && r1[3] == 0x00)
 		n2 = st_xfer_wait(nfc, core_init, sizeof(core_init), r2, sizeof(r2));
 	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF))
-		sec_nfc_power_off_locked(nfc);
+		dev_err(nfc->dev, "hw5 selftest: power off not confirmed (retried by the next power off)\n");
 	mutex_unlock(&nfc->mutex);
 
 	if (n1 < 4 || r1[0] != 0x40 || r1[1] != 0x00 || r1[3] != 0x00) {
@@ -687,7 +728,6 @@ static void sec_nfc_ws_unregister(void *ws)
 static int sec_nfc_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	struct crownlte_exp_pin_info v, f;
 	struct sec_nfc *nfc;
 	int ret;
 
@@ -720,9 +760,6 @@ static int sec_nfc_probe(struct i2c_client *client)
 		ret = crownlte_exp_claim(nfc->exp, nfc->pin_firm, "NFC_FIRM (sec-nfc)");
 	if (ret)
 		return dev_err_probe(dev, ret, "claim VEN/FIRM\n");
-	crownlte_exp_pin_info(nfc->exp, nfc->pin_ven, &v);
-	crownlte_exp_pin_info(nfc->exp, nfc->pin_firm, &f);
-	nfc->pins_ok = v.usable && f.usable;
 
 	nfc->irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
 	if (IS_ERR(nfc->irq_gpio))
@@ -761,10 +798,15 @@ static int sec_nfc_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	/* 4.9 probe: VEN output off, FIRM output low */
+	/*
+	 * 4.9 probe: VEN output off, FIRM output low. The power state at
+	 * boot is unknown until a VEN off is validated; a failure here is
+	 * not permanent (r1 S3): the next power off or power on retries.
+	 */
 	mutex_lock(&nfc->mutex);
-	if (nfc->pins_ok && (nfc_ven(nfc, VEN_OFF) || nfc_firm(nfc, FIRM_LOW)))
-		nfc->pins_ok = false;
+	nfc->ven_unknown = true;
+	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF))
+		dev_err(dev, "VEN off / FIRM low at probe not confirmed: retried by the next request\n");
 	mutex_unlock(&nfc->mutex);
 
 	if (of_property_read_bool(dev->of_node, "samsung,nfc-selftest"))
@@ -778,9 +820,10 @@ static int sec_nfc_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "misc_register\n");
 	nfc->registered = true;
-	dev_info(dev, "/dev/sec-nfc: VEN P%u_%u, FIRM P%u_%u (%s), rail %s, gate G-NFC-FW %s, G-NFC-PWR %s\n",
+	dev_info(dev, "/dev/sec-nfc: VEN P%u_%u, FIRM P%u_%u (%s%s), rail %s, gate G-NFC-FW %s, G-NFC-PWR %s\n",
 		 nfc->pin_ven / 8, nfc->pin_ven % 8, nfc->pin_firm / 8, nfc->pin_firm % 8,
-		 nfc->pins_ok ? "ok" : "UNUSABLE",
+		 sec_nfc_pins_usable(nfc) ? "ok" : "UNUSABLE",
+		 nfc->ven_unknown ? ", power state unknown" : "",
 		 nfc->rail == RAIL_ON ? "on (no write)" : nfc->rail == RAIL_ON_OURS ?
 		 "switched on (G-NFC-PWR)" : nfc->rail == RAIL_OFF ? "OFF" : "unknown",
 		 nfc->fw_armed ? "OPEN" : "closed (bootloader mode refused)",
@@ -795,14 +838,12 @@ static void sec_nfc_remove(struct i2c_client *client)
 	if (nfc->registered)
 		misc_deregister(&nfc->misc);
 	mutex_lock(&nfc->mutex);
-	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF))
-		sec_nfc_power_off_locked(nfc);
+	sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF);	/* retries an unconfirmed VEN off */
 	sec_nfc_ws(nfc, false);
-	/* undo only our own rail switch-on (4.9 never switched it off) */
-	if (nfc->rail == RAIL_ON_OURS &&
-	    !exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, ACPM_MFD_NFC_L38_REG,
-					 ACPM_MFD_NFC_RAIL_OFF, ACPM_MFD_NFC_RAIL_MASK, NULL))
-		nfc->rail = RAIL_OFF;
+	/*
+	 * r1 S6: the rail stays on once on, as 4.9 (it is shared: the HRM
+	 * sensor's I2C pull-up); NFC never switches LDO38 off.
+	 */
 	mutex_unlock(&nfc->mutex);
 }
 
@@ -811,8 +852,7 @@ static void sec_nfc_shutdown(struct i2c_client *client)
 	struct sec_nfc *nfc = i2c_get_clientdata(client);
 
 	mutex_lock(&nfc->mutex);
-	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF))
-		sec_nfc_power_off_locked(nfc);
+	sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF);
 	mutex_unlock(&nfc->mutex);
 }
 
