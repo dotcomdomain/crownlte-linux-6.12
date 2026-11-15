@@ -134,9 +134,10 @@ storms, with the owner and on the raw 0x66 path.
 ## 4. Config
 
 `crownlte-int14.config` = `crownlte-int13.config` plus audio-a6's two lines (the same file as
-`crownlte-audio-a6.config`); r2 adds `CONFIG_LOG_BUF_SHIFT=19` (section 12). It is stable under olddefconfig, sha256
-`29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad`. The other branches build with
-int13's config (hw-6's is identical to it).
+`crownlte-audio-a6.config`); r2 adds `CONFIG_LOG_BUF_SHIFT=19` (section 12). It is stable under
+olddefconfig, sha256 `de8e1bb66c77bb1d0d43b79cac2576e7700ad255216a35a361bebd3e16cca3a4` (r0/r1:
+`29ab86cf...`, without the log buffer line). The other branches build with int13's config (hw-6's
+is identical to it).
 
 ```
 3207c3207,3208
@@ -388,21 +389,25 @@ reached the phone (the PC was failing), so Lineage never started. The owner reru
   - `crownlte-int14.config` is byte-identical to the logbuf19 trial config (`de8e1bb6`).
 - **One config for every DTB.** The daily DTB uses the same Image and config as the trials, so
   the daily kernel has the same value. No bootargs set `log_buf_len`.
-- **Cost:** 384 KiB of kernel memory.
+- **Cost:** +1,728 KiB of kernel memory on arm64. +384 KiB is text storage; the rest is the
+  printk descriptor ring and the per-record metadata, which grow with it (16384 instead of 4096
+  records of 24 + 88 bytes, +1,344 KiB).
 
-### Proposed for the ROM-RAM PID1 (not built; the ramdisk is fine as is)
+### ROM-RAM PID1 robustness (ramdisk build-39, ships with int14 r3)
 
-1. **Drain before the gadget.** Read `/dev/kmsg` once right after opening it, before the first
-   `gadget()` call, and before every blocking setup step. That closes the window this run hit,
-   with any ring size.
+1. **Drain before the gadget.** Drain `/dev/kmsg` until `EAGAIN` right after opening it, and
+   before every blocking setup step (the gadget bind, the serial open). This reduces the exposure
+   this run hit; a blocking step that takes long enough can still overflow the ring, so the
+   512 KiB buffer stays.
 2. **Show the reason.** Put the stage's disable reason into every heartbeat (`stage=disabled:
    kernel-log-loss`). The pmsg tail then shows it; this time only `kmsg_lost=2` pointed at it.
 3. **Tell the host.** When the stage is disabled, answer READY with a fixed one-line frame (for
    example `CROWNLTE-UFS-DISABLED-1 <reason>`) instead of silence, so the PC capture names the
    cause.
-4. **Do not relax the gate.** It protects the complete-log guarantee. Optionally treat an `EPIPE`
-   that happens before the reader's first successful drain as truncation of pre-PID1 history
-   (logged, counted, not a stage failure), since nothing PID1 could have read was lost.
+
+The `kernel-log-loss` gate stays as it is: an `EPIPE`, even on the first read, means records that
+were available when the reader opened were overwritten afterwards, so the complete-log guarantee
+the UFS stage depends on no longer holds (Sol R3-S2).
 
 ### r2 ledger
 
@@ -411,6 +416,7 @@ reached the phone (the PC was failing), so Lineage never started. The owner reru
 | serial handshake | `CONFIG_LOG_BUF_SHIFT=19` in `crownlte-int14.config` (4.9 value), as tested by `int14-r1-logbuf19` | 00a3c7a3a |
 | doc | this section; section 4 | this doc commit |
 | audio-a6 r2 | not in r2: merged as int14 r3 once Sol approves it | - |
+| Sol R3 doc nits (r2 approved) | S1 memory cost +1,728 KiB (+384 KiB text); S2 the EPIPE proposal dropped, the gate stays; S3 the drain runs until `EAGAIN` and reduces exposure (the 512 KiB buffer stays); S4 section 4 config hash `de8e1bb6...` | this doc commit |
 
 **r2 build and tests** (tree 00a3c7a3a):
 - config stable under olddefconfig;
