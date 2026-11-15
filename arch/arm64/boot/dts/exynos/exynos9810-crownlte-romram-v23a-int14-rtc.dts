@@ -13,7 +13,8 @@
  * = exynos9810-crownlte-romram-v23a-int13.dts plus exactly what
  * exynos9810-crownlte-romram-v23a-sleep1-rtc.dts adds to the sleep-1 trial
  * DTB (as int11-rtc/int12-rtc; checked on the flattened DTBs,
- * integration-13.md section 3). G-NFC-BL stays closed here.
+ * integration-13.md section 3). G-NFC-BL stays closed here; G-CHG-RESTART
+ * is open, as in the int14 trial DTB (r4).
  */
 #include "exynos9810-crownlte-romram-v23a-int14.dts"
 
