@@ -297,3 +297,35 @@ do not publish. PC copy with `SHA256SUMS` and `PROVENANCE.txt`:
 3. Check the USB replug: `BC_STATUS` lines and `CONTROL1 <=` within 2 s with the screen on and
    ≤ 6 s with it off.
 4. Check that no line `CONTROL1 not applied after` appears.
+
+## 6. r1 build, tests, artifacts (Sol R1 on 167d78b1c)
+
+Code tree eb94f566f: commit 2bb20b781 (driver and typec model) plus a doc-only commit. Config
+and DTBs are unchanged: the trial and daily DTBs rebuild byte-identical to r0 (`6eb9f5c7...`,
+`b247ff67...`), with the same flattened diff against int13.
+
+**Build:**
+- W=1 (forced): 0/0 on `exynos9810-max77705-muic.c`.
+- checkpatch: 0/0.
+- Image (incremental): 0 warnings; a re-make compiles nothing.
+- Sensor-hub guard: rc 0.
+
+**Host tests** (`/mnt/ssd/eff2/tests-e2-r1.sh`): all rc 0 with the numbers of section 5.
+- typec model: **14 scenarios** (+ `path_sleep`) + 20,000 storms PASS. Coverage is unchanged.
+- `path_poll` now covers the recovery after all five fast attempts failed (exact backoff gaps)
+  and a dead MCU over 300 polls.
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/eff2/ko-r1`) | `8ac946ec825accdc9d4b6a8c18100ad6629ade9926645064367ed1f26a3d950d` |
+| config | `00f766de...` (unchanged) |
+| DTBs | unchanged: trial `6eb9f5c7...`, daily `b247ff67...` |
+| `rom-ram/pack-romram-eff2-r1` recovery.img | `2e166d573ef06b1bf2301fb9e7c583f4945d416ec914f430d7ea18df38559242` |
+| manifest.json | `26b78b94b6df86764322a2167fea9cd39ce34eee703f9f77d5f78d39a6e393b6` |
+| loader | `efc8b0ebf60dbe1db47fb42b93e6a69459fe43c11f8fea52e1bcfdf98b6a1909` |
+
+PC: `trial-romram-20261104\eff2-r1\` (replaces `eff2\`, whose recovery.img is deleted).
+
+**r1 test plan addition:** the T1 s2idle test with the USB cable in; while the phone sleeps,
+unplug and replug the cable. After the wake, a `CONTROL1 <=` line follows the resume and adb
+comes back (it previously could stay away).
