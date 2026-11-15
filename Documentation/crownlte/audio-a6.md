@@ -235,6 +235,30 @@ Pack `rom-ram/pack-romram-audio-a6` (`/mnt/ssd/a6/pack-a6.sh`; shim bbea959, ram
 PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6\`, all
 three verified there.
 
+### r1 (Sol A6 R1)
+
+| Commit | Content |
+|---|---|
+| 5ae34a53e | star-a5: the cap verified in the codec hardware (cache-bypassed reads), fail closed |
+| 2c70d1cea | model (cache/hardware, real callers), doc corrections, audit appendix, ledger |
+| (next) | these r1 artifacts (documentation only) |
+
+Build: W=1 (forced) on `star-a5.c`, `abox-a5.c`, `madera.c`, `extcon-madera.c`: 0 warnings, 0
+errors; Image rc 0 with 0 warnings (incremental), a second `make` compiles nothing; the 18 int13
+DTBs rebuilt again, byte-identical; host model PASS (2160 cases).
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/a6/ko-r1`) | `0eae1003e48b354bd808bfdea434b51b2f7914396ab0306e7e468614e0892d68` |
+| config (unchanged) | `29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad` |
+| DTB trial (= int13) | `6098aca9437fd9dacc69ac5eb97676d57495f1b692bbb1a97a0f3afffaba4af2` |
+| `rom-ram/pack-romram-audio-a6-r1/recovery.img` (loader `22e32808...`, 0600) | `e1477b5172aed21c49037b2689c572b1f75ef31b01cb45512afc961fb31a0929` |
+| manifest.json | `fad4c7e2444b37adc68bf1a656e57a998ae6d75835814d37e71bed4f2be71848` |
+| PROVENANCE.txt | `93aa6a11b7c8f9536f2d4d11f745a7da8bbf578ad1269701091732c00a6f51bd` |
+
+PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6-r1\`, all
+three verified there. `pack-romram-audio-a6` is superseded: do not run.
+
 ## 10. Fix ledger
 
 ### Round 1 (Sol A6 R1 on ea5b28cf5: CHANGES, 1 blocker + 2 nits)
