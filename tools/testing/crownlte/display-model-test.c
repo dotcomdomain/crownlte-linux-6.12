@@ -54,6 +54,7 @@ struct dp {
 	unsigned int refusals;
 	int fallback, pd_stuck, dma_stuck, nobound, stuck_hold;
 	int oldhold;		/* mutant: the R3 hold, renewed by every failed retry */
+	int oldreset;		/* mutant: the R4 clear in every successful screen on */
 	int sleeps, sleeps_domain_on, mmu_kept;
 };
 
@@ -154,7 +155,7 @@ static int dp_off(struct dp *p)
 	}
 done:
 	p->state = err ? FAILED : OFF;
-	if (!err) {			/* R4: dp_fallback_clear() */
+	if (!err && (!p->domain_level || !h->domain)) {	/* dp_fallback_clear(), domain off */
 		p->refusals = 0;
 		p->fallback = 0;
 		p->stuck_hold = 0;
@@ -200,9 +201,11 @@ static int dp_on(struct dp *p)
 		goto fail;
 	p->programmed = p->active;	/* windows of d->active (commit_lock held) */
 	p->state = ON;
-	p->refusals = 0;		/* R4: dp_fallback_clear() */
-	p->fallback = 0;
-	p->stuck_hold = 0;
+	if (p->oldreset) {		/* mutant: the R4 clear in every screen on */
+		p->refusals = 0;
+		p->fallback = 0;
+		p->stuck_hold = 0;
+	}
 	p->retries = 0;
 	p->ons++;
 	hw_on_ok(h);
@@ -238,6 +241,38 @@ fail:
 fail_unlocked:
 	p->state = FAILED;
 	return -1;
+}
+
+/* Sol R5-S6: the explicit screen ons clear the refusal count; the retry's does not */
+static void dp_fallback_clear(struct dp *p)
+{
+	p->refusals = 0;
+	p->fallback = 0;
+	p->stuck_hold = 0;
+}
+
+/* dpu_power_set(on): a fresh request (the screen was not on) that succeeds */
+static int dp_on_req(struct dp *p)
+{
+	int fresh = p->state != ON, r;
+
+	p->want_on = 1;
+	if (p->state == FAILED)
+		dp_off(p);		/* down first, as dpu_power_set() */
+	r = dp_on(p);
+	if (!r && fresh)
+		dp_fallback_clear(p);
+	return r;
+}
+
+/* dpu_power_resume(): the screen on after a suspend that went ahead */
+static int dp_on_resume(struct dp *p)
+{
+	int r = dp_on(p);
+
+	if (!r)
+		dp_fallback_clear(p);
+	return r;
 }
 
 /* dp_schedule_retry(): one deadline per backoff step; the wakeup source */
@@ -393,103 +428,120 @@ static int sys_suspend_attempt(struct dp *p)
 	if (p->domain_level && p->h.domain && !p->h.mmu)
 		p->h.mmu = 1;
 	if (suspended_on)
-		dp_on(p);
+		dp_on_resume(p);
 	dp_schedule(p);
 	return 1;
 }
 
 /*
- * Sol R4-S6: a persistent fault keeps the domain on (@dma: DMA never idle,
- * else cal_pd_control(off) failing); repeated suspend attempts with the
- * screen wanted off must reach a sleep within E9810_DP_STUCK_REFUSALS + 1
- * attempts (refusals held off by the wakeup source do not count). Returns
- * the attempts until the sleep, or -1 if none in a long time.
+ * Sol R4/R5-S6: a persistent fault keeps the domain on (@dma: DMA never
+ * idle, else cal_pd_control(off) failing) while suspend attempts keep
+ * coming, for every want_on pattern: 0 the screen wanted off (blanked
+ * first), 1 wanted on throughout (the retry's automatic screen ons in
+ * between: R5), 2 random explicit screen on/off requests between attempts.
+ * Refusals held off by the wakeup source are no attempts. Checked: never
+ * more than E9810_DP_STUCK_REFUSALS refused attempts in a row since the
+ * last sleep or explicit fresh screen on (*@max_run), and the sleeps keep
+ * coming. Returns the attempts until the first sleep, or -1 if none.
  */
-static int stuck_scenario(struct dp *p, int dma)
+static int stuck_scenario(struct dp *p, int dma, int pattern, int *max_run)
 {
-	int j, r, attempts = 0;
+	int j, r, attempts = 0, first = -1, run = 0, sleeps = 0;
 
+	*max_run = 0;
 	p->inject = 0;
-	p->want_on = 1;
 	if (p->state != ON)
-		dp_on(p);
+		dp_on_req(p);
 	for (j = 0; j < 5 && p->state != ON; j++)
 		dp_retry(p);
 	CHECK(p->state == ON, "stuck scenario: no screen on to start from");
 	p->dma_stuck = dma;
 	p->pd_stuck = !dma;
-	p->want_on = 0;
-	dp_off(p);
+	if (pattern != 1) {
+		p->want_on = 0;	/* blank: the screen off fails, domain on */
+		dp_off(p);
+	}
 	dp_schedule(p);
-	for (j = 0; j < 3000; j++) {
+	for (j = 0; j < 6000 && sleeps < 4; j++) {
 		p->now += 1000;
 		if (p->retry_armed && p->now >= p->retry_at)
 			dp_retry(p);
+		if (pattern == 2 && chance(15, 1)) {
+			/* userspace: a fresh explicit screen on, or a blank */
+			if (rnd(2)) {
+				if (p->state != ON && !dp_on_req(p))
+					run = 0;	/* the count restarts, by design */
+			} else {
+				p->want_on = 0;
+				dp_off(p);
+			}
+			dp_schedule(p);
+			continue;
+		}
 		r = sys_suspend_attempt(p);
-		if (r >= 0)
-			attempts++;
-		if (r == 1)
-			return attempts;
+		if (r < 0)
+			continue;
+		attempts++;
+		if (r == 1) {
+			sleeps++;
+			if (first < 0)
+				first = attempts;
+			run = 0;
+		} else if (++run > *max_run) {
+			*max_run = run;
+		}
 	}
-	return -1;
+	return sleeps >= 4 ? first : -1;
+}
+
+static void fb_init(struct dp *p, unsigned int seed)
+{
+	memset(p, 0, sizeof(*p));
+	rng = seed;
+	p->domain_level = 1;
+	p->h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1, 0 };
+	p->state = ON;
+	p->want_on = 1;
+	p->calib = p->golden = 1;
 }
 
 static void run_fallback(unsigned int seed)
 {
+	static const char * const pat[] = { "want off", "want on", "toggling" };
 	struct dp p;
-	int dma, n;
+	int dma, pattern, n, run;
 
 	for (dma = 0; dma < 2; dma++) {
-		memset(&p, 0, sizeof(p));
-		rng = seed;
-		p.domain_level = 1;
-		p.h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1, 0 };
-		p.state = ON;
-		p.calib = p.golden = 1;
-		n = stuck_scenario(&p, dma);
-		CHECK(n > 0 && n <= E9810_DP_STUCK_REFUSALS + 1,
-		      "R4 (%s stuck): no sleep within the bound (%d attempts)", dma ? "DMA" : "domain off", n);
-		CHECK(p.sleeps_domain_on == 1 && (!dma || p.mmu_kept),
-		      "R4: the fallback sleep with the domain on (translation kept for DMA)");
-		/* still stuck after the resume: background retries, no hold, sleeps again */
-		n = 0;
-		for (int k = 0; k < 3000 && p.sleeps < 4; k++) {
-			p.now += 1000;
-			if (p.retry_armed && p.now >= p.retry_at)
-				dp_retry(&p);
-			if (sys_suspend_attempt(&p) == 0)
-				n++;
+		for (pattern = 0; pattern < 3; pattern++) {
+			fb_init(&p, seed);
+			n = stuck_scenario(&p, dma, pattern, &run);
+			CHECK(n > 0 && run <= E9810_DP_STUCK_REFUSALS &&
+			      (pattern == 2 || n <= E9810_DP_STUCK_REFUSALS + 1),
+			      "R5 (%s stuck, %s): no sleep within the bound (first %d, longest refusal run %d)",
+			      dma ? "DMA" : "domain off", pat[pattern], n, run);
+			CHECK(p.sleeps_domain_on >= 1 && (!dma || p.mmu_kept),
+			      "R4: the fallback sleeps with the domain on (translation kept for DMA)");
+			/* the fault clears: the next successful screen off ends the fallback */
+			p.pd_stuck = p.dma_stuck = 0;
+			if (p.state == OFF)
+				dp_on_req(&p);
+			p.want_on = 0;
+			dp_off(&p);
+			CHECK(p.state == OFF && !p.fallback && !p.refusals && !p.h.domain,
+			      "R4: fallback not ended by the successful screen off");
 		}
-		CHECK(p.sleeps >= 4 && n == 0 && p.fallback,
-		      "R4: in the fallback every attempt sleeps (aborts %d, sleeps %d)", n, p.sleeps);
-		/* the fault clears: the next successful screen off ends the fallback */
-		p.pd_stuck = p.dma_stuck = 0;
-		p.want_on = 0;
-		if (p.state == OFF)	/* resumed into OFF? then on and off once */
-			dp_on(&p);
-		dp_off(&p);
-		CHECK(p.state == OFF && !p.fallback && !p.refusals && !p.h.domain,
-		      "R4: fallback not ended by the successful screen off");
-
-		/* mutant: no bound (refusals ignored): never sleeps */
-		memset(&p, 0, sizeof(p));
-		rng = seed;
-		p.domain_level = 1;
-		p.h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1, 0 };
-		p.state = ON;
-		p.calib = p.golden = 1;
+		/* mutants: no bound / the R3 hold / the R4 clear in the retry's screen on */
+		fb_init(&p, seed);
 		p.nobound = 1;
-		CHECK(stuck_scenario(&p, dma) < 0, "mutant (no bound) slept with a stuck domain");
-
-		/* mutant: the R3 hold, renewed by every failed retry: never sleeps either */
-		memset(&p, 0, sizeof(p));
-		rng = seed;
-		p.domain_level = 1;
-		p.h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1, 0 };
-		p.state = ON;
-		p.calib = p.golden = 1;
+		CHECK(stuck_scenario(&p, dma, 0, &run) < 0, "mutant (no bound) slept with a stuck domain");
+		fb_init(&p, seed);
 		p.oldhold = 1;
-		CHECK(stuck_scenario(&p, dma) < 0, "mutant (R3 hold renewed by every retry) slept");
+		CHECK(stuck_scenario(&p, dma, 0, &run) < 0, "mutant (R3 hold renewed by every retry) slept");
+		fb_init(&p, seed);
+		p.oldreset = 1;
+		n = stuck_scenario(&p, dma, 1, &run);
+		CHECK(n < 0 || run > E9810_DP_STUCK_REFUSALS,
+		      "mutant (R4 reset in the retry's screen on) not caught (first %d, run %d)", n, run);
 	}
 }
 
@@ -518,10 +570,7 @@ static void run_display(int domain_level, unsigned int seed)
 			dp_schedule(&p);
 			break;
 		case 1:
-			p.want_on = 1;
-			if (p.state == FAILED)
-				dp_off(&p);	/* dpu_power_set(): down first */
-			dp_on(&p);
+			dp_on_req(&p);	/* dpu_power_set(on): down first from FAILED */
 			dp_schedule(&p);
 			break;
 		case 2:
@@ -561,7 +610,7 @@ static void run_display(int domain_level, unsigned int seed)
 		CHECK(!p.calib_pending, "R3-S5: calibration not recovered with the screen on");
 	}
 	if (p.state != ON)
-		dp_on(&p);
+		dp_on_req(&p);
 	for (i = 0; i < 5 && p.state != ON; i++)
 		dp_retry(&p);
 	CHECK(p.state == ON, "no screen on after the failures stopped (state %d)", p.state);
@@ -571,8 +620,7 @@ static void run_display(int domain_level, unsigned int seed)
 	/* a failed off while the screen should stay off is retried to a clean off */
 	p.inject = 1;
 	for (i = 0; i < 200; i++) {
-		p.want_on = 1;
-		dp_on(&p);
+		dp_on_req(&p);
 		p.want_on = 0;
 		dp_off(&p);
 		if (p.state != OFF) {
