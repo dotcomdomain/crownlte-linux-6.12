@@ -181,7 +181,7 @@ checks; then continue_monitor (input limits, safety timer).
 | safety timer (`sec_bat_time_management()`, `sec_bat_calculate_safety_time()`) | 3 h at `standard_curr` 2850 mA, scaled by the charging current (19 h at 450 mA), 1.5 h after a recharge; stands still while the screen is on (`lcd_status`); restarted by 5 full polls with a negative average current, by swelling, and by every change to NOT_CHARGING or DISCHARGING (r4, below); expired: SAFETY_TIMER_EXPIRE, CHG off until unplug | **r3/r4: implemented** (no write): stops until unplug. 4.9's arithmetic and rounding. Screen state from the display power notifier (r4) |
 | input OV/UV (`sec_bat_ovp_uvlo()`, every poll) | CHGIN/WCIN OVLO, or UV on a wired input while charging (kept while the input stays low): NOT_CHARGING, CHG off; GOOD again: charging on | r4: in the 4.9 state (timer reset); the kick also stops on the raw input check |
 | battery missing (`sec_bat_battery_cable_check()`) | UNSPEC_FAILURE, NOT_CHARGING, BUCK_OFF; back: charging on | r4: in the 4.9 state (timer reset); the kick stops |
-| CISD battery overvoltage (`sec_bat_cisd_check()`) | VCELL > 4400 mV on 2 polls in a row while charging: VBAT_OVP, NOT_CHARGING, CHG off until unplug | r4: implemented (no write): stops until unplug. The VCELL > 4400 mV check of the kick stays (immediate) |
+| CISD battery overvoltage (`sec_bat_cisd_check()`) | VCELL > 4400 mV on 2 polls in a row while charging: VBAT_OVP, NOT_CHARGING, CHG off until unplug; while NOT_CHARGING only the detection state, which then suppresses the stop until unplug | r4/r5: implemented as 4.9's state machine (no write), audit below. The VCELL > 4400 mV check of the kick stays (immediate) |
 | 2nd full (charger FULL, VCELL >= 4250 mV, capacity 100 %) | CHG off (charging_mode NONE); recharge at VCELL <= 4280 mV (4200 mV with LOW_TEMP) by CHG on, timer 1.5 h | **r3**: the charger's done state (CHG_DTLS 0x4) with the same conditions. Gate open: stops there, recharges as 4.9 (the restart sets CHG again). Gate closed: keeps kicking; the charger's own termination and restart run, and that restart is the recharge for the timer |
 | unplug (DISCHARGING) | health GOOD; swelling, mix, chg_limit, recharge and safety timer reset; cold tier cleared | as 4.9 |
 
@@ -214,6 +214,37 @@ DISCHARGING. Audit of its 28 callers, effect on the timer, and here:
 So a stop for any of these and its recovery start the next charge with a full
 timer, as 4.9: a daytime session followed by an overheat no longer shortens
 an overnight charge.
+
+**CISD battery overvoltage, audit against 4.9 (r5, Sol R5-S7/S8).** 4.9's
+variables, each a driver field: `cisd.ab_vbat_check_count` (`t49_cisd_cnt`),
+`cisd.state & CISD_STATE_OVER_VOLTAGE` (`t49_cisd_ov`, the detection state),
+`is_vbatovlo` with health VBAT_OVP (`t49_vbatovlo`, `T49_VBAT_OVP`, the charging
+stop), `charger_mode`/`charging_block` (`t49_chg_mode`/`t49_block`).
+- **By status** (`sec_cisd.c:40-148`, every monitor poll from
+  `sec_bat_get_battery_info()`): CHARGING or FULL: count VCELL > 4400 mV polls
+  (0 otherwise); at 2 without the state, `POWER_SUPPLY_EXT_PROP_VBAT_OVP`
+  (`sec_battery.c:4360`: is_vbatovlo, is_recharging false, charging_mode NONE,
+  health VBAT_OVP, NOT_CHARGING, CHARGING_OFF), then the state. NOT_CHARGING:
+  the same count; at 2 only the state, no stop; with the state set, a later
+  CHARGING never stops until unplug (S8). DISCHARGING: nothing. Skipped in
+  4.9 for factory mode, jig and `skip_cisd` (not on 6.12).
+- **Reset sites**: the detach zeroes the count and clears the state, is_vbatovlo
+  and the health (`sec_battery.c:3960-4031`; S7); every `sec_bat_set_charge()`
+  other than CHARGING zeroes the count (`:993`): temperature stops (BUCK_OFF for
+  overheat, CHARGING_OFF for cold), the overheat's BUCK_OFF -> CHARGING_OFF below
+  4150 mV, swelling entry and the recovery into swelling (BUCK_OFF), the 2nd full,
+  the swelling full and the full-at-recovery (CHARGING_OFF), timer expiry, input
+  OV/UV, a missing battery (BUCK_OFF, every poll) and VBAT_OVP itself; the probe
+  starts at 0. All go through `t49_set_charge()`. Two of these cannot change a
+  result: the detach's explicit reset (its CHARGING_OFF zeroes the count too, in
+  4.9 as here) and the overheat's buck transition (only below 4150 mV, where the
+  count is 0 already).
+- **Safety timer and recharge**: VBAT_OVP goes through NOT_CHARGING (timer
+  restored), ends a recharge (is_recharging false, charging_mode NONE; no
+  recharge check while NOT_CHARGING), and its health stops the temperature
+  checks and 4.9's kicks until unplug; the attach after the unplug charges again.
+  4.9 also queues one extra monitor run at VBAT_OVP; with the stop latched it
+  changes no state (documented, not modelled).
 
 **Screen state (r4, Sol R4-S5).** 4.9's `lcd_status` came from the Samsung
 framework (`battery/lcd`, `BATT_EVENT_LCD`); nothing writes it on Lineage. The
@@ -253,7 +284,9 @@ screen ignored, no discharge restart, recharge 3 h, no current scaling;
 cadence every poll; full stop with the gate closed; recharge 4200 mV; and the r2
 set) are all caught; r4: 25 of 25 (+ temperature stop keeps the timer, no
 status reset, unknown display counts, no CISD latch, UV not sticky, missing
-battery ignored).
+battery ignored); r5: 30 of 30 (+ the detach keeps
+the count, the detach keeps the state, NOT_CHARGING sets no state, NOT_CHARGING
+stops, sec_bat_set_charge() keeps the count).
 
 ### Further 4.9 parity (int13-fix r3)
 

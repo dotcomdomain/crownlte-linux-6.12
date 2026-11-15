@@ -502,3 +502,42 @@ The ramdisk is build-37, unchanged. PC: `trial-romram-20261104\i13fix-r4\` (`SHA
 `cat /sys/class/power_supply/battery/lcd` follows the screen (1 on, 0 off; `1 unknown` only
 before the display power control reports); a temperature stop and its recovery are logged
 (`charger wdt kick: stopped: battery ...` / `resumed`).
+
+## 13. r5 ledger (Sol R5 on 939e8d959: CHANGES; R4 S4-S6 resolved)
+
+| # | Finding | Change | Commit |
+|---|---|---|---|
+| S7 [should] | the detach cleared the CISD state but kept `ab_vbat_check_count`: one sample above 4400 mV before an unplug and one after latched charging off | 4.9 zeroes the count at the detach (`sec_battery.c:3974`) and in every `sec_bat_set_charge()` other than CHARGING (`:993`); `t49_set_charge()` mirrors the latter and the detach does both, as 4.9. Regression: one high sample, unplug, one high sample: charging goes on | dc187ed35 |
+| S8 [should] | the NOT_CHARGING branch counted but never set the CISD state; 4.9 sets it there without a stop, and it then suppresses the stop from CHARGING until unplug | `t49_cisd_check()` follows `sec_bat_cisd_check()` branch by branch; the detection state (`cisd.state`) and the stop (`is_vbatovlo`, health VBAT_OVP) are separate fields. Regression: an overheat with two high samples, recovery, high samples again: charging goes on; after an unplug it latches again | dc187ed35 |
+| audit | the whole CISD/ab_vbat path | power-gates.md "CISD battery overvoltage, audit against 4.9": every reset site (the detach; every non-CHARGING `sec_bat_set_charge()`, now with 4.9's mode on every charging-off path, including the overheat's BUCK_OFF -> CHARGING_OFF below 4150 mV), every branch by status, and the interaction with the safety timer and recharge (VBAT_OVP restores the timer and ends a recharge). Model: one attribute per 4.9 variable (`charging_mode`, `charger_mode`, `charging_block`, `swelling_mode`, `current_event`, `is_vbatovlo`, `cisd.ab_vbat_check_count`, `cisd.state`); detach and attach as `sec_bat_cable_work()` | dc187ed35 |
+
+**Model and tests:** `kick49-test.py` 30 scenarios (+5: S7, S8 with the re-latch after unplug, a
+high sample with the swelling stop, the overheat buck transition, VBAT_OVP during a recharge) and
+1.65 million random polls: **0 mismatches** (kick and safety timer value at every poll).
+`kick49-mutants.sh` **30 of 30** (+5: the detach keeps the count (r4's bug), the detach keeps the
+state, NOT_CHARGING sets no state, NOT_CHARGING stops, `sec_bat_set_charge()` keeps the count).
+Equivalent, so not mutants: the detach's explicit count reset alone (its CHARGING_OFF resets too, as
+in 4.9) and the overheat buck transition's reset (the count is 0 below 4150 mV).
+
+**r5 build and tests** (tree dc187ed35): W=1 **0/0** on `max77705-ro-battery.c`; Image
+(incremental) rc 0, 0 warnings; a re-make compiles nothing; S2 guard rc 0; config `00f766de...`
+unchanged; DTBs byte-identical to r4; host suite all rc 0 (24 entries).
+
+**r5 artifacts:**
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/i13fix-ko-r5`) | `08e603fc2e6f5baddb379501a0614d6dc071632fee583bc392d2cfcd4bff2aac` |
+| config | `00f766de...` (unchanged) |
+| DTBs | unchanged: trial `649e5717...`, daily `d319d3ba...`, `-rtc` `a7de7290...`, `-nfcbl` `f032e10d...` |
+| `rom-ram/pack-romram-i13fix-r5` recovery.img (68149248 bytes) | `a1b8efb125c95938e6e0a91989e21b353564307c34d176a3553d506c340a1ef5` |
+| manifest.json | `bbbcf2c366df35a196b499ae40fbc9035d0796268e3e314559983b3f1d6cb8b5` (loader `51fcac00...`) |
+
+The ramdisk is build-37, unchanged. PC: `trial-romram-20261104\i13fix-r5\` (`SHA256SUMS`,
+`PROVENANCE.txt`). Supersedes i13fix-r4. Trial checklist: sections 7 and 10-12, unchanged (a
+VBAT_OVP needs VCELL > 4400 mV, which a healthy charge at CV 4350 mV does not reach).
+
+**Branch for int14:** crownlte-int13-fix, from c03158a65 (Sol R2 approved) on: r2 218760765,
+84195f4e8, 37d4505b7; r3 65a7a4f4d, fe3ea1393; r4 52f80f94d, 939e8d959; r5 dc187ed35 + the
+r5 doc commit. Code commits touch only `max77705-ro-battery.c` and `tools/testing/crownlte/kick49-*`;
+the others are Documentation only. No DT change since r1.
