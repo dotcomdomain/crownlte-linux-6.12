@@ -325,6 +325,12 @@ pulled. Additional, optional (same boot as T1, by 570 s): with a self-powered OT
 `echo deep > /sys/power/mem_sleep; sleep 5; echo mem` -> `vetoes otg-host`, s2idle <= 5 s, power;
 after the wake the device is still enumerated.
 
+**eff-2 note** (the eff2 DTBs, `samsung,s2idle`, `efficiency-2.md` section 1): s2idle then suspends
+timekeeping, so an s2idle no longer counts toward PID1's 600 s (it did in int11-int13, int11
+section 12 row 13); the T1 budget only needs the awake time. Check
+`/sys/devices/system/cpu/cpu*/cpuidle/state*/s2idle/usage` after T1: WFI-S2I (state 2) on cpu0-3,
+C2 (state 1) on cpu4-7.
+
 ## 9. NFC: the owner's procedure (G-NFC-BL)
 
 In this order; each step only after the previous one passed (hardware-5.md 2.5, 11.6, 12.6):

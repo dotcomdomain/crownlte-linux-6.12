@@ -1,0 +1,209 @@
+# Efficiency 2: real s2idle, the MUIC path poll, MCT local timers, periodic wakeups
+
+Branch `crownlte-eff-2` from `crownlte-integration-13` d25685abe (Sol-approved). It follows
+`efficiency-1.md` section 8 ("what is left"), `integration-11.md` R10/R11 and `integration-13.md`
+section 12. Build-only: nothing here ran on the phone.
+
+| # | Item | Result |
+|---|---|---|
+| 1 | s2idle was ordinary idle (`enter_s2idle = NULL`) | **real s2idle**, DT opt-in `samsung,s2idle` on the cpuidle node, in both eff2 DTBs |
+| 2 | MUIC path-switch poll: a 2 s normal timer | **deferrable 2 s poll + 5 s normal backstop**; normal 2 s while a VBUS change settles; CONTROL1 retried on failure |
+| 3 | MCT local timers for the big cores | **not done**: not clearly safe with the C2 record and fault paths (section 3) |
+| 4 | other periodic wakeups on the daily path | **grip debug work** stops while the grip is disabled; the rest are kept, with reasons (section 4) |
+
+## 1. Real s2idle (`drivers/cpuidle/cpuidle-exynos9810.c`)
+
+**4.9.** 4.9 never used s2idle. Android autosleep (`PM_AUTOSLEEP=y`) always suspended to `mem` =
+SYS_SLEEP (`exynos-pm.c` `suspend_valid_only_mem`), and its cpuidle driver
+(`cpuidle-exynos64.c`) had no `enter_freeze`. On 6.12, s2idle is what the sleep-1 arbiter runs
+whenever it vetoes deep: USB host or OTG attached, UFS/display/TMU gates, faults, backoff. A
+phone charging from a PC therefore spends its whole sleep in s2idle.
+
+**Before (int13, R11).** The C2 state had `enter_s2idle = NULL`, so `cpuidle_enter_s2idle()`
+found no state. Every CPU ran the ordinary idle path in the s2idle loop. The tick was not frozen,
+timekeeping never stopped, and every timer and non-freezable work kept running:
+- the C2-LOST scan every 2 s, which pinged the big cores in C2;
+- the MUIC poll, the thermal polls and the battery monitor;
+- the LITTLE cluster only had WFI.
+
+**Change.** With `samsung,s2idle` on the cpuidle node:
+- **C2 gets `enter_s2idle = e9810_enter_c2`**, the same gated entry as run-time idle: arm mask,
+  quarantine, LITTLE limit, WFI fallback. s2idle uses C2 exactly where run-time idle may: the
+  big cores once armed (45 s). LITTLE C2 stays parked: it keeps the driver bit and
+  `find_deepest_state()` skips it.
+- **Each cluster gets one more state, `WFI-S2I`.** It is plain WFI with `->enter_s2idle`, exit
+  latency 1 µs (`find_deepest_state()` skips 0) and target residency 0x7fffffff µs, so no
+  governor ever picks it. It is the deepest safe state for a CPU whose C2 is not armed: CPU0,
+  LITTLE, and the big cores before arming or after a quarantine.
+  - It is held off through the driver bit (`e9810_take_gate()`).
+  - A PM notifier opens it at `PM_SUSPEND_PREPARE` and closes it at `PM_POST_SUSPEND`
+    (`e9810_s2i_gate()`). Only the driver bit changes, so `stateN/disable` from sysfs cannot
+    enable it.
+- Upstream `enter_s2idle_proper()` then runs on every CPU. It freezes the CPU's tick
+  (`tick_freeze()`), and the last CPU to freeze calls `sched_clock_suspend()` and
+  `timekeeping_suspend()`. That suspends timekeeping and shuts down the MCT G0 broadcast device
+  (`tick_suspend_broadcast()`). The first CPU to wake resumes both (`tick_unfreeze()`).
+  - The core does not call `tick_broadcast_enter()` for s2idle: the local tick is frozen
+    instead, so a big core in C2 needs no broadcast.
+  - `e9810_enter_c2()` reads `jiffies` (frozen, only a value) but no ktime, so it is safe with
+    timekeeping suspended.
+- Without the property, nothing changes (int13 behaviour).
+- If a cluster did not register, or the PM notifier failed, s2idle falls back to int13
+  behaviour: `tick_freeze()` needs every online CPU, so the CPUs that do freeze stay
+  consistent.
+
+**Consequences.**
+
+| Area | Effect |
+|---|---|
+| Wakeups in s2idle | **none from timers**. Only wake IRQs (power key, PMIC RTC alarm, the other armed wake sources) end s2idle, as on 4.9 in SYS_SLEEP. The C2-LOST scan, MUIC/thermal/battery polls, the ACPM log and lockup-detector hrtimers do not run while frozen. LITTLE sits in WFI with no tick, big in C2. |
+| Timekeeping | CLOCK_MONOTONIC stops during the frozen part, as in deep. BOOTTIME/REALTIME get the sleep time from rtc0 at resume (`rtc_resume()`), 1 s resolution: the arch counter is not suspend-nonstop (`arm,no-tick-in-suspend`, sleep-1 G13), so `timekeeping_resume()` leaves the injection to the RTC. Before, s2idle injected about 0 because monotonic ran. |
+| C2-LOST detector (int11 R10) | no scan and no pings while frozen (jiffies stop). The stage timestamps (`e9810_fw_jiffies`) do not age across the freeze, so a core that slept in C2 is not suspected. `s2idle_enter()` kicks every CPU at the wake, the big cores leave C2, and a core that does not come back is caught by the next scan (≥ 1 s + ping), as at run time. R10's per-scan pings of the big cores in s2idle are gone with the opt-in. |
+| ROM-RAM PID1 600 s deadline (int11 section 12 row 13, int13 section 8) | **s2idle no longer counts** (CLOCK_MONOTONIC stops; before, it counted). Trial timelines: an s2idle test (T1) no longer eats PID1's budget, so the boot does not restart right after a long s2idle; plan its wall-clock length freely, as for deep. |
+| sleep-1 arbiter | unchanged: it decides deep vs s2idle before anything is suspended, and records cycles with `boot_ms()` (BOOTTIME, corrected by rtc0 at resume). Its `.end` runs after the device resume. |
+| CL0 watchdog | unchanged: stopped by its suspend in s2idle (sleep-1), so frozen timekeeping cannot starve its petting. |
+| idle-stats windows (eff-1) | jiffies-based. A window that contains an s2idle stretches in wall time, as with deep (int11 section 12 row 10). The trial runs no sleep inside the windows. |
+| MUIC VBUS during s2idle | not seen while frozen (no MUIC interrupt, G-USBC-IRQ). The resume polls at once (section 2). |
+
+**Expected effect.** In s2idle the timer-driven wakeups go to zero:
+- the big cores' 0.5 pings/s each from the C2 scan;
+- CPU0's MUIC, thermal (about 1/s), ACPM log (2/s) and battery polls;
+- every CPU's 4 s lockup-detector hrtimer;
+- every tick on LITTLE.
+
+Only interrupts remain. This is the largest win for USB-attached sleep: 4.9 slept in SYS_SLEEP
+there, but 6.12 vetoes deep with a host attached.
+
+**Risks.**
+- Never run on hardware:
+  - the first `timekeeping_suspend()` from the s2idle path on this port (deep already used it
+    through syscore in sleep-1, also unrun on hardware);
+  - the MCT broadcast shutdown/resume through the tick core;
+  - a big core in C2 for the whole s2idle, woken only by `s2idle_enter()`'s kick or a wake IRQ.
+- BOOTTIME accuracy across s2idle drops to rtc0's 1 s, as in deep.
+- A wakeup that relied on a kernel timer firing during s2idle no longer happens. That is the
+  upstream s2idle contract: an alarm must be an RTC alarm, and the alarmtimer driver programs
+  rtc0.
+
+**Test plan.** Run the int13 T1 s2idle test on the eff2 trial pack, then:
+1. Read `/sys/devices/system/cpu/cpu*/cpuidle/state*/s2idle/{usage,time}`. Expect WFI-S2I
+   (state 2) on cpu0-3, C2 (state 1) on cpu4-7 after 45 s, usage +1 per s2idle.
+2. Wake with the power key, then check `dmesg`: no C2-LOST, `PM: suspend exit`.
+3. Check that `cat /proc/uptime` vs RTC shows monotonic did not advance during the sleep.
+4. Check that `/sys/power/suspend_stats` counts the success.
+
+## 2. MUIC path-switch poll (`drivers/soc/samsung/exynos9810-max77705-muic.c`)
+
+**4.9.** The MUIC interrupt (UIC_INT/CC_INT) re-applied CONTROL1 on attach. Here that interrupt
+is gated (G-USBC-IRQ, owner gate). This poll is the only way a VBUS return is seen, and adb must
+never depend on the USB-C part (hw-4 design).
+
+**Before.** A whole-second normal 2 s timer (eff-1): 0.5 wakeups/s of an idle CPU, with or
+without a cable. A failed CONTROL1 write was logged but the VBUS edge was consumed, so adb stayed
+dead until the next replug.
+
+**Change.**
+- **Steady state.** A **deferrable** poll every `poll_ms` (2 s), plus a **normal backstop** poll
+  `MUIC_BACKSTOP_MS` (5 s) out that every poll pushes back.
+  - The deferrable poll runs at the next tick of a busy CPU and never wakes an idle one.
+  - While the system runs, it keeps the backstop from firing.
+  - On a fully idle CPU the backstop bounds the wait.
+  - With the 4 s per-CPU lockup-detector work, the deferrable poll usually runs every ≤ 4 s even
+    at idle, so the backstop rarely fires.
+- **A VBUS change being settled** (a BC_STATUS change, `MUIC_EDGE_POLLS` = 3 polls) or **an owed
+  apply**: a normal timer at `poll_ms`, with the deferrable poll cancelled. No deferral while a
+  VBUS change is pending.
+- **CONTROL1** is applied in the poll that sees VBUS return.
+  - It is retried on an I2C failure, `MUIC_SET_TRIES` (5) attempts at 2 s.
+  - Then it is given up with an unlimited error line until the next VBUS return.
+  - VBUS dropping cancels an owed apply.
+- **Resume** polls at once, for a cable plugged during a sleep.
+- **Teardown** sets `polls_stopped` under `poll_lock`, then cancels both works synchronously.
+  Every poll checks the flag first, so neither work re-arms the other.
+- **Not folded into the USB-C machine:** that exists only with `samsung,typec-roles`, and adb
+  must not depend on it.
+
+**How promptly a VBUS return is seen:**
+- within `poll_ms` (2 s) + ≤ 1 s rounding while the system runs (screen on, or any task on that
+  CPU);
+- within `MUIC_BACKSTOP_MS` (5 s) + ≤ 1 s when the CPU is fully idle;
+- at once after a resume.
+The switch is re-applied in the same poll (+20 ms MCU answer).
+
+**Expected effect.** At most 0.2 wakeups/s instead of 0.5 on an idle CPU, and typically about 0
+extra, because the deferrable poll rides the existing 4 s per-CPU lockup-detector wake.
+
+**Risks.**
+- The worst case for a replug seen while idle goes from 2-3 s to 5-6 s.
+- Two works share one poll body, serialised by `poll_lock`. A backstop and a deferrable poll
+  that both expire run one after the other: the second sees no change.
+
+**Test.** The hw-4 typec model (it compiles the real driver) has a new scenario `path_poll`. It
+checks after every poll:
+- steady arming: deferrable at `poll_ms`, normal backstop at 5 s;
+- idle: only backstop polls, 5 s apart;
+- a VBUS return while idle: seen and applied within the backstop;
+- the edge window: normal timer, no deferral, then back to steady;
+- busy: the deferrable poll every 2 s;
+- two failed CONTROL1 writes: retried and applied;
+- a dead MCU: 5 attempts, then nothing until the next return;
+- `poll_ms` 0 stops both polls, and resume restarts them;
+- remove: both cancelled, no re-arm.
+
+## 3. MCT local timers for the big cores: not done
+
+**4.9.** Every CPU ticked on its own MCT local timer (L0-L7, SPI 470-477), so there was no
+broadcast.
+
+**6.12 today.** A big core in C2 wakes for a timer through CPU0: the MCT-G0 SPI on CPU0, then
+`IPI_TIMER`.
+
+**Why not now.** It is not clearly safe with the existing C2 record and detector:
+- The local-timer machinery (`samsung,mct-local-timers`, `exynos9810_mct_local_takeover()`) is
+  built around LITTLE C2:
+  - the takeover is requested only for the LITTLE CPUs cpuidle arms, and `exynos9810-mct-bc.c`
+    explicitly drops CPU0 and the big cores from the request;
+  - it is persisted as a local-timer session (`LT_ARMED`) in the C2 record page;
+  - a local-timer fault turns **LITTLE** C2 off and quarantines **LITTLE** (`E9810_QF_LTIMER`).
+- Using it for the big cores needs:
+  - a big-core takeover request at the big arming;
+  - the record's session and fault semantics for big (a fault must turn big C2 off and
+    quarantine big, a new flag);
+  - the detector's local-timer gating for big;
+  - a hardware trial on the Mongoose cores, which have never run on an MCT local timer.
+  That changes the S0 safety chain (record format and quarantine), not a DT switch.
+- **Gain:** CPU0 is never in C2, so the broadcast costs CPU0 WFI exits plus IPI latency, not a
+  C2 exit.
+
+**Next step.** Measure first: in the eff-1 idle-stats windows, look at `IPI Timer broadcast
+interrupts` per big core and the `mct` G0 interrupt rate on CPU0. If they are significant, design
+the big-core session and fault semantics as their own Sol-reviewed change.
+
+## 4. Other periodic wakeups on the int13 daily path
+
+Swept: every timer arming site in the files int13 changed since eff-1, plus the eff-1 table.
+"Normal" = wakes an idle CPU.
+
+| Source | File:line | Period, type | 4.9 | Decision |
+|---|---|---|---|---|
+| grip sensor debug work (SX9320: IRQ_ENABLE restore, resync of a stuck edge IRQ, factory sampling) | `drivers/input/misc/crownlte-sx9320.c:765-814` | 2 s, normal, **also while the grip is disabled** (every step needs it enabled) | 2 s unconditionally, pinned to CPU1 (`sx9320.c:1335`) | **changed**: re-armed only while enabled; `sx9320_set_enable(on)` re-arms it; probe (20 s) and resume (1 s) run it once. Saves 0.5 wakeups/s while the grip is off (no RIL client, e.g. no modem). Enabled: 4.9 cadence. |
+| MUIC path-switch poll | `exynos9810-max77705-muic.c` | 2 s normal | IRQ | **changed** (section 2) |
+| C2-LOST detector | `cpuidle-exynos9810.c` `e9810_detect` | 2 s on CPU0, highpri, pings big cores in C2 > 1 s | — | **kept**: S0 safety chain, CPU0 never in C2. With eff-2's s2idle it no longer runs in s2idle. |
+| TMU zone polling ×4 | thermal core | 1 s, rounded (eff-1) | BIG polled, the rest IRQ | **kept**: no TMU interrupt here, thermal safety |
+| ACPM log poll + timestamp | `acpm_ipc.c` | 500 ms, freezable wq | the same | **kept** (parity; the APM log times need < 0.68 s spacing) |
+| SSP debug timer | `ssp_debug.c` | 5 s, stopped across suspend | the same | **kept** (parity) |
+| MAX77705 battery monitor | `max77705-ro-battery.c` | 30 s (10 s on cable) | sec_battery polling | **kept** |
+| USB-C idle poll | `exynos9810-max77705-muic.c:1130-1132` | 500 ms **deferrable** | IRQ | already deferrable (hw-4) |
+| USB-C source poll | `:1093` | 100 ms normal, only as source (G-OTG closed: never) | IRQ | bounded by the session |
+| S Pen full-scan / PDCT works | `crownlte_w9018.c:501,946` | event-driven one-shots; PDCT backoff 1-32 s only on an IRQ storm | the same | kept (not periodic) |
+| touch screen work | `sec_ts_y771.c:2021,2031` | retries with backoff only after a failure | — | kept |
+| haptics hrtimer | `crownlte-max77705-pmic.c:412` | one per vibration | — | kept |
+| NFC bootloader work | `crownlte-sec-nfc.c:411` | G-NFC-BL self-test only | — | kept (owner gate) |
+| UFS RTC update | `ufshcd.c:8580` | one-shot: `rtc_update_period = 0` (`:8610`) | — | not periodic |
+| SD card detect | `exynos9810-crownlte-hw3-sd.dtsi:107` `cd-gpios` (gpa1-5, EINT) | GPIO interrupt, no MMC poll | IRQ | not periodic |
+| DPU rate measurement, panel status | `decon_drv.c:1313`, `panel_bright.c:426` | diagnostic one-shots | — | not periodic |
+| eff-1 items | Mali metrics (parked), KFENCE (deferrable 500 ms), S2 session watch (deferrable) | — | — | as eff-1 |
+
+## 5. Build, tests, artifacts
+
+See section 6 (filled after the build) and `PROVENANCE.txt` of the pack.
