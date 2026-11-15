@@ -482,6 +482,8 @@ int dpu_power_suspend(struct dpu_dev *d);
 int dpu_power_resume(struct dpu_dev *d);
 int dpu_power_deep_capable(struct dpu_dev *d);
 bool dpu_power_off_now(struct dpu_dev *d);
+int dpu_power_fallback(struct dpu_dev *d);
+ssize_t dpu_power_fallback_show(struct dpu_dev *d, char *buf);
 ssize_t dpu_power_show(struct dpu_dev *d, char *buf);
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig);
 void dpu_cmd_window_pause(struct dpu_dev *d, u32 trig);	/* frames run, hw_lock kept */

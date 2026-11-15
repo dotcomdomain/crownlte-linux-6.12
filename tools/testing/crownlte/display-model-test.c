@@ -46,6 +46,15 @@ struct dp {
 	int dma_busy, calib_pending, retry_armed, aborts_since_retry;
 	unsigned long now, retry_at, ws_until;
 	int suspends_blocked, supplier_bypass_busy, calibrations;
+	/*
+	 * sleep-3 R4 (Sol R4-S6): refused suspends in a row with the domain
+	 * stuck on, the fallback, persistent faults (domain off failing, DMA
+	 * never idle), the mutant without the bound, what slept how
+	 */
+	unsigned int refusals;
+	int fallback, pd_stuck, dma_stuck, nobound, stuck_hold;
+	int oldhold;		/* mutant: the R3 hold, renewed by every failed retry */
+	int sleeps, sleeps_domain_on, mmu_kept;
 };
 
 static void hw_on_ok(struct hw *h)
@@ -80,7 +89,7 @@ static int dp_domain_off(struct dp *p)
 	if (h->dma || h->decon)
 		p->bypass_with_dma++;
 	h->mmu = 0;
-	if (chance(3, p->inject)) {
+	if (chance(3, p->inject) || p->pd_stuck) {
 		h->mmu = 1;		/* still powered: restored */
 		return -1;
 	}
@@ -131,7 +140,7 @@ static int dp_off(struct dp *p)
 	}
 	/* DECON stop may time out; an idle DECON may leave a channel busy (IDMA reset) */
 	h->decon = chance(3, p->inject);
-	h->dma = h->decon || (chance(3, p->inject) && chance(50, 1));
+	h->dma = h->decon || (chance(3, p->inject) && chance(50, 1)) || p->dma_stuck;
 	if (h->decon)
 		err = -1;		/* "DECON stop" error: FAILED */
 	h->lit = 0;
@@ -145,6 +154,11 @@ static int dp_off(struct dp *p)
 	}
 done:
 	p->state = err ? FAILED : OFF;
+	if (!err) {			/* R4: dp_fallback_clear() */
+		p->refusals = 0;
+		p->fallback = 0;
+		p->stuck_hold = 0;
+	}
 	p->offs++;
 	return err;
 }
@@ -186,6 +200,9 @@ static int dp_on(struct dp *p)
 		goto fail;
 	p->programmed = p->active;	/* windows of d->active (commit_lock held) */
 	p->state = ON;
+	p->refusals = 0;		/* R4: dp_fallback_clear() */
+	p->fallback = 0;
+	p->stuck_hold = 0;
 	p->retries = 0;
 	p->ons++;
 	hw_on_ok(h);
@@ -237,9 +254,14 @@ static void dp_schedule(struct dp *p)
 		p->retry_at = p->now + e9810_dp_retry_ms(p->retries);
 		p->retry_armed = 1;
 	}
-	if (e9810_dp_hold_suspend(p->calib_pending, p->dma_busy,
-				  p->domain_level && p->state != ON && p->h.domain))
+	if (p->oldhold ? (p->calib_pending || p->dma_busy ||
+			  (p->domain_level && p->state != ON && p->h.domain)) :
+	    e9810_dp_hold_suspend(p->calib_pending,
+				  p->stuck_hold && (p->dma_busy ||
+				  (p->domain_level && p->state != ON && p->h.domain)), p->fallback))
 		p->ws_until = p->retry_at + 200;
+	else
+		p->ws_until = 0;	/* __pm_relax() */
 }
 
 /* dp_calibrate(): the calibration alone, the screen staying on */
@@ -257,6 +279,7 @@ static void dp_retry(struct dp *p)
 {
 	p->retry_armed = 0;
 	p->aborts_since_retry = 0;
+	p->stuck_hold = 0;		/* R4: the refusal is answered */
 	if (p->state == FAILED && p->want_on) {
 		p->retries++;
 		dp_off(p);
@@ -274,10 +297,14 @@ static void dp_retry(struct dp *p)
 }
 
 /* the SysMMU (supplier) system suspend after DECON's (R3-S1) */
-static int sysmmu_sys_suspend(struct dp *p)
+static int sysmmu_sys_suspend(struct dp *p, int s2idle)
 {
 	if (!p->domain_level || !p->h.domain || !p->h.mmu)
 		return 0;		/* domain off: mpd_off, registers skipped */
+	if (p->dma_busy && s2idle) {
+		p->mmu_kept++;		/* R4: kept_s2idle, translation untouched */
+		return 0;
+	}
 	if (p->dma_busy)
 		return -16;		/* exynos_sysmmu_suspend(): -EBUSY, no bypass */
 	if (p->h.dma || p->h.decon)
@@ -300,10 +327,176 @@ static void dp_commit(struct dp *p, unsigned int id)
 		p->hw_touched_off++;
 }
 
+/*
+ * One system suspend attempt: the sleep driver's arbiter (deep unless a
+ * veto: display-domain-on in the display fallback, another veto at
+ * random), then DECON's suspend (dp_suspend()), the SysMMU's, the sleep and
+ * the resume. -1 held off by the wakeup source, 0 aborted, 1 slept.
+ * The checks are skipped for the nobound mutant, which must fail the
+ * bounded-sleep check instead.
+ */
+static int sys_suspend_attempt(struct dp *p)
+{
+	int s, s2idle, left_on, suspended_on;
+	int checks_on = !p->nobound && !p->oldhold;
+
+	if (p->now < p->ws_until) {
+		p->suspends_blocked++;	/* R3-S5: wakeup source held */
+		return -1;
+	}
+	s2idle = p->fallback || chance(30, 1);	/* arbiter, before anything suspends */
+	suspended_on = p->want_on;
+	s = p->state != OFF ? dp_off(p) : 0;
+	left_on = p->domain_level && p->h.domain;
+	if (e9810_dp_suspend_abort(s == -11, left_on, p->nobound ? 0 : p->refusals, s2idle)) {
+		unsigned long at = p->retry_at;
+		int armed = p->retry_armed;
+
+		if (s != -11 && left_on && !p->fallback) {
+			p->refusals++;
+			p->stuck_hold = 1;
+			p->fallback = e9810_dp_fallback(p->refusals);
+		}
+		p->suspend_aborts++;
+		p->aborts_since_retry++;
+		dp_schedule(p);
+		if (checks_on) {
+			/* R3-S5: the backoff deadline survives the attempt */
+			CHECK(!armed || p->retry_at == at, "suspend attempt moved the retry deadline");
+			CHECK(p->aborts_since_retry <= 1,
+			      "suspend spinning before the retry (state %d want %d calib_pending %d dma_busy %d domain %d armed %d at %lu now %lu ws %lu s %d)",
+			      p->state, p->want_on, p->calib_pending, p->dma_busy, p->h.domain,
+			      p->retry_armed, p->retry_at, p->now, p->ws_until, s);
+			/* R4: the abort that enters the fallback releases the hold */
+			CHECK(p->now < p->ws_until || p->fallback, "aborted suspend without a wakeup source");
+			CHECK(!left_on || s == -11 || p->refusals <= E9810_DP_STUCK_REFUSALS,
+			      "R4: more stuck refusals than the bound");
+		}
+		return 0;
+	}
+	if (sysmmu_sys_suspend(p, s2idle)) {
+		if (checks_on)
+			CHECK(0, "R3-S1: supplier refused after DECON accepted");
+		return 0;
+	}
+	if (checks_on) {
+		CHECK(p->state != ON, "system sleep with the screen lit");
+		/* R3/R4: never SYS_SLEEP with the domain on; s2idle only in the fallback */
+		CHECK(!left_on || s2idle, "deep sleep with the DPU domain on");
+		CHECK(!left_on || p->fallback, "s2idle with the domain on before the bound");
+		CHECK(!p->h.dma || !left_on || p->h.mmu, "R4: DMA outstanding without translation in s2idle");
+	}
+	p->sleeps++;
+	if (left_on)
+		p->sleeps_domain_on++;
+	/* resume: the SysMMU first (no register access with mpd_off), then DECON */
+	if (p->domain_level && p->h.domain && !p->h.mmu)
+		p->h.mmu = 1;
+	if (suspended_on)
+		dp_on(p);
+	dp_schedule(p);
+	return 1;
+}
+
+/*
+ * Sol R4-S6: a persistent fault keeps the domain on (@dma: DMA never idle,
+ * else cal_pd_control(off) failing); repeated suspend attempts with the
+ * screen wanted off must reach a sleep within E9810_DP_STUCK_REFUSALS + 1
+ * attempts (refusals held off by the wakeup source do not count). Returns
+ * the attempts until the sleep, or -1 if none in a long time.
+ */
+static int stuck_scenario(struct dp *p, int dma)
+{
+	int j, r, attempts = 0;
+
+	p->inject = 0;
+	p->want_on = 1;
+	if (p->state != ON)
+		dp_on(p);
+	for (j = 0; j < 5 && p->state != ON; j++)
+		dp_retry(p);
+	CHECK(p->state == ON, "stuck scenario: no screen on to start from");
+	p->dma_stuck = dma;
+	p->pd_stuck = !dma;
+	p->want_on = 0;
+	dp_off(p);
+	dp_schedule(p);
+	for (j = 0; j < 3000; j++) {
+		p->now += 1000;
+		if (p->retry_armed && p->now >= p->retry_at)
+			dp_retry(p);
+		r = sys_suspend_attempt(p);
+		if (r >= 0)
+			attempts++;
+		if (r == 1)
+			return attempts;
+	}
+	return -1;
+}
+
+static void run_fallback(unsigned int seed)
+{
+	struct dp p;
+	int dma, n;
+
+	for (dma = 0; dma < 2; dma++) {
+		memset(&p, 0, sizeof(p));
+		rng = seed;
+		p.domain_level = 1;
+		p.h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1, 0 };
+		p.state = ON;
+		p.calib = p.golden = 1;
+		n = stuck_scenario(&p, dma);
+		CHECK(n > 0 && n <= E9810_DP_STUCK_REFUSALS + 1,
+		      "R4 (%s stuck): no sleep within the bound (%d attempts)", dma ? "DMA" : "domain off", n);
+		CHECK(p.sleeps_domain_on == 1 && (!dma || p.mmu_kept),
+		      "R4: the fallback sleep with the domain on (translation kept for DMA)");
+		/* still stuck after the resume: background retries, no hold, sleeps again */
+		n = 0;
+		for (int k = 0; k < 3000 && p.sleeps < 4; k++) {
+			p.now += 1000;
+			if (p.retry_armed && p.now >= p.retry_at)
+				dp_retry(&p);
+			if (sys_suspend_attempt(&p) == 0)
+				n++;
+		}
+		CHECK(p.sleeps >= 4 && n == 0 && p.fallback,
+		      "R4: in the fallback every attempt sleeps (aborts %d, sleeps %d)", n, p.sleeps);
+		/* the fault clears: the next successful screen off ends the fallback */
+		p.pd_stuck = p.dma_stuck = 0;
+		p.want_on = 0;
+		if (p.state == OFF)	/* resumed into OFF? then on and off once */
+			dp_on(&p);
+		dp_off(&p);
+		CHECK(p.state == OFF && !p.fallback && !p.refusals && !p.h.domain,
+		      "R4: fallback not ended by the successful screen off");
+
+		/* mutant: no bound (refusals ignored): never sleeps */
+		memset(&p, 0, sizeof(p));
+		rng = seed;
+		p.domain_level = 1;
+		p.h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1, 0 };
+		p.state = ON;
+		p.calib = p.golden = 1;
+		p.nobound = 1;
+		CHECK(stuck_scenario(&p, dma) < 0, "mutant (no bound) slept with a stuck domain");
+
+		/* mutant: the R3 hold, renewed by every failed retry: never sleeps either */
+		memset(&p, 0, sizeof(p));
+		rng = seed;
+		p.domain_level = 1;
+		p.h = (struct hw){ 1, 0, 1, 1, 1, 1, 1, 1, 0 };
+		p.state = ON;
+		p.calib = p.golden = 1;
+		p.oldhold = 1;
+		CHECK(stuck_scenario(&p, dma) < 0, "mutant (R3 hold renewed by every retry) slept");
+	}
+}
+
 static void run_display(int domain_level, unsigned int seed)
 {
 	struct dp p;
-	int i, s, suspended_on;
+	int i;
 	unsigned int id = 0;
 
 	memset(&p, 0, sizeof(p));
@@ -333,42 +526,7 @@ static void run_display(int domain_level, unsigned int seed)
 			break;
 		case 2:
 		case 5:		/* system suspend attempts (Android / autosleep) */
-			if (p.now < p.ws_until) {
-				p.suspends_blocked++;	/* R3-S5: wakeup source held */
-				break;
-			}
-			suspended_on = p.want_on;
-			s = p.state != OFF ? dp_off(&p) : 0;
-			/* sleep-3 R3: any screen off that left the domain on aborts */
-			if (e9810_dp_suspend_abort(s == -11, p.domain_level && p.h.domain)) {
-				unsigned long at = p.retry_at;
-				int armed = p.retry_armed;
-
-				p.suspend_aborts++;
-				p.aborts_since_retry++;
-				dp_schedule(&p);
-				/* R3-S5: the backoff deadline survives the attempt */
-				CHECK(!armed || p.retry_at == at, "suspend attempt moved the retry deadline");
-				CHECK(p.aborts_since_retry <= 1,
-				      "suspend spinning before the retry (state %d want %d calib_pending %d dma_busy %d domain %d armed %d at %lu now %lu ws %lu s %d)",
-				      p.state, p.want_on, p.calib_pending, p.dma_busy, p.h.domain,
-				      p.retry_armed, p.retry_at, p.now, p.ws_until, s);
-				CHECK(p.now < p.ws_until, "aborted suspend without a wakeup source");
-				break;
-			}
-			if (sysmmu_sys_suspend(&p)) {
-				CHECK(0, "R3-S1: supplier refused after DECON accepted");
-				break;
-			}
-			CHECK(p.state != ON, "system sleep with the screen lit");
-			/* sleep-3 R3: deep_capable == 2 promises the domain off before SYS_SLEEP */
-			CHECK(!(p.domain_level && p.h.domain), "system sleep with the DPU domain on");
-			/* resume: the SysMMU first (no register access with mpd_off), then DECON */
-			if (p.domain_level && p.h.domain && !p.h.mmu)
-				p.h.mmu = 1;
-			if (suspended_on)
-				dp_on(&p);
-			dp_schedule(&p);
+			sys_suspend_attempt(&p);
 			break;
 		case 3:
 			dp_commit(&p, ++id);
@@ -1373,11 +1531,17 @@ int main(void)
 	CHECK(e9810_dp_retry_needed(1, 0, 1, 1) && !e9810_dp_retry_needed(1, 0, 1, 0) &&
 	      e9810_dp_retry_needed(0, 1, 1, 0) && e9810_dp_retry_needed(1, 0, 0, 0),
 	      "retry needed");
-	CHECK(e9810_dp_suspend_abort(1, 0) && e9810_dp_suspend_abort(0, 1) &&
-	      !e9810_dp_suspend_abort(0, 0), "suspend abort");
+	CHECK(e9810_dp_suspend_abort(1, 0, 0, 1) && e9810_dp_suspend_abort(1, 1, 9, 1) &&
+	      e9810_dp_suspend_abort(0, 1, 0, 1) && e9810_dp_suspend_abort(0, 1, 1, 1) &&
+	      !e9810_dp_suspend_abort(0, 1, E9810_DP_STUCK_REFUSALS, 1) &&
+	      e9810_dp_suspend_abort(0, 1, E9810_DP_STUCK_REFUSALS, 0) &&
+	      !e9810_dp_suspend_abort(0, 0, 0, 0), "suspend abort (R4 bound: s2idle only)");
+	CHECK(E9810_DP_STUCK_REFUSALS == 2 && !e9810_dp_fallback(1) && e9810_dp_fallback(2),
+	      "R4 bound");
 	CHECK(e9810_dp_hold_suspend(1, 0, 0) && e9810_dp_hold_suspend(0, 1, 0) &&
-	      e9810_dp_hold_suspend(0, 0, 1) && !e9810_dp_hold_suspend(0, 0, 0),
-	      "wakeup source hold");
+	      !e9810_dp_hold_suspend(0, 0, 0) && !e9810_dp_hold_suspend(0, 1, 1) &&
+	      e9810_dp_hold_suspend(1, 1, 1),
+	      "wakeup source hold (R4: released in the fallback, not for a calibration)");
 	CHECK(!e9810_dp_commit_ok(0, 1) && !e9810_dp_commit_ok(1, 0) && e9810_dp_commit_ok(1, 1),
 	      "commit gate");
 	CHECK(e9810_dp_retry_ms(0) == 1000 && e9810_dp_retry_ms(3) == 64000 &&
@@ -1394,6 +1558,7 @@ int main(void)
 	for (seed = 1; seed <= 40; seed++) {
 		run_display(1, seed);
 		run_display(0, seed);
+		run_fallback(seed);	/* sleep-3 R4: bounded refusal, then s2idle */
 		run_brightness(seed);
 		run_touch(seed);
 	}

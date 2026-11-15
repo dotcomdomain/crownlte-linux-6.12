@@ -104,6 +104,12 @@ static void test_vetoes(void)
 	/* int13: the OTG host veto (appended: the old bit numbers stay) */
 	p = (struct e9810_policy){ 0 };
 	CHECK(E9810_VETO_OTG_HOST == E9810_VETO_USER + 1, "otg-host appended");
+	/* sleep-3 R4: display-domain-on appended, alone when only the display falls back */
+	CHECK(E9810_VETO_DISPLAY_DOMAIN == E9810_VETO_OTG_HOST + 1, "display-domain-on appended");
+	in = ok_inputs(); in.dpu_fallback = 1;
+	CHECK(e9810_sleep_vetoes(&p, &in, 0) == B(E9810_VETO_DISPLAY_DOMAIN), "display fallback vetoes deep");
+	in = ok_inputs(); in.dpu_fallback = 0;
+	CHECK(e9810_sleep_vetoes(&p, &in, 0) == 0, "no display fallback, no veto");
 	in = ok_inputs(); in.otg_host = 1;
 	CHECK(e9810_sleep_vetoes(&p, &in, 0) == B(E9810_VETO_OTG_HOST), "otg host");
 	in = ok_inputs(); in.otg_host = -ENODEV;

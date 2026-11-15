@@ -129,21 +129,49 @@ static inline int e9810_dp_retry_needed(int on, int failed, int want_on, int cal
  * The sleep driver allows SYS_SLEEP because this driver powers the domain
  * off in its suspend (exynos9810_dpu_deep_capable() == 2); a domain left
  * on would be power-cycled by the sleep behind readiness that claims it.
+ * R4 bounds the domain case (below).
  */
-static inline int e9810_dp_suspend_abort(int off_refused, int domain_left_on)
+/*
+ * sleep-3 R4 (Sol R4-S6, owner policy as hw6 touch: sleep wins over one
+ * failing subsystem): a domain stuck on refuses at most
+ * E9810_DP_STUCK_REFUSALS system suspends in a row. Then the fallback: the
+ * sleep driver vetoes deep (display-domain-on), and an s2idle goes ahead
+ * with the domain on (screen off as far as confirmed, nothing lost: s2idle
+ * keeps every domain powered). A deep request with the domain on is still
+ * refused. The count ends at the next successful screen off or on.
+ */
+#define E9810_DP_STUCK_REFUSALS	2
+
+static inline int e9810_dp_fallback(unsigned int stuck_refusals)
 {
-	return off_refused || domain_left_on;
+	return stuck_refusals >= E9810_DP_STUCK_REFUSALS;
+}
+
+/* 1: this system suspend is refused (aborted) by the display */
+static inline int e9810_dp_suspend_abort(int off_refused, int domain_left_on,
+					 unsigned int stuck_refusals, int s2idle)
+{
+	if (off_refused)		/* the screen is still lit */
+		return 1;
+	if (!domain_left_on)
+		return 0;
+	return !e9810_dp_fallback(stuck_refusals) || !s2idle;
 }
 
 /*
  * The wakeup source holds further suspend attempts off until the retry
- * while a reason to abort them persists: a pending calibration, DMA not
- * idle, or (sleep-3 R3) a domain-level display that is not on with the
- * domain still powered (a failed screen off).
+ * while a reason to abort them persists: a pending calibration, or (R4) a
+ * stuck domain (DMA not idle, or a domain-level display not on with the
+ * domain still powered) whose last suspend refusal has not been answered
+ * by a retry yet (@stuck_refused). A failed retry does not renew it, so the
+ * next attempt comes, is refused and counted: at most one refusal per
+ * retry interval (no spinning), E9810_DP_STUCK_REFUSALS in all, then the
+ * fallback releases it. (R3 held it from every failure, retries included:
+ * the attempts never reached the display and the phone never slept.)
  */
-static inline int e9810_dp_hold_suspend(int calib_pending, int dma_busy, int off_domain_on)
+static inline int e9810_dp_hold_suspend(int calib_pending, int stuck_refused, int fallback)
 {
-	return calib_pending || dma_busy || off_domain_on;
+	return calib_pending || (!fallback && stuck_refused);
 }
 
 static inline unsigned int e9810_dp_retry_ms(unsigned int retries)

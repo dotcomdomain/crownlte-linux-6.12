@@ -207,6 +207,17 @@ struct dpu_pwr {
 	 * across suspend attempts) and the wakeup source held until it.
 	 */
 	bool dma_busy, calib_pending, retry_armed;
+	/*
+	 * sleep-3 R4 (Sol R4-S6): system suspends refused in a row with the
+	 * domain stuck on, the fallback after E9810_DP_STUCK_REFUSALS of them
+	 * (deep vetoed, s2idle with the domain on), and the window between an
+	 * accepted system suspend and its resume (no retry, no register access)
+	 */
+	unsigned int stuck_refusals;
+	bool fallback, sys_suspended;
+	bool stuck_hold;	/* a stuck refusal not yet answered by a retry */
+	u32 nr_fallback, nr_fallback_sleeps;
+	u64 fallback_since_ms;
 	unsigned long retry_at;
 	struct wakeup_source *ws;
 	unsigned int retries;
@@ -844,6 +855,17 @@ static void dp_set_dma_busy(struct dpu_pwr *p, bool busy)
  * failed before the clock and the SysMMUs were confirmed (SysMMUs still
  * mpd_off, aclk not taken).
  */
+/* Sol R4-S6: a successful screen off or on ends the refusal count and the fallback */
+static void dp_fallback_clear(struct dpu_pwr *p, const char *what)
+{
+	if (p->fallback)
+		dev_warn(p->d->dev, DP_PFX "suspend fallback ENDED after %llu ms: %s succeeded, deep sleep allowed again\n",
+			 ktime_to_ms(ktime_get_boottime()) - p->fallback_since_ms, what);
+	p->stuck_refusals = 0;
+	p->stuck_hold = false;
+	WRITE_ONCE(p->fallback, false);
+}
+
 /*
  * sleep-3 R3: aclk released, only on a powered domain or under the clock
  * fence (where the release is recorded, no CMU_DPU access)
@@ -1228,6 +1250,8 @@ done:
 	p->nr_off++;
 	/* a display that did not go cleanly off is dark anyway: FAILED, retried */
 	p->state = ret ? DP_FAILED : DP_OFF;
+	if (!ret)
+		dp_fallback_clear(p, "a screen off");
 	dpu_bc_mark(ret ? E9810_ST_OFF_FAIL : E9810_ST_OFF_DONE, ret);
 	if (ret) {
 		p->nr_fail++;
@@ -1483,6 +1507,7 @@ static int dp_on(struct dpu_pwr *p, const char *who)
 	}
 	dpu_hw_trigger_restore(d, p->off_trig);
 	dpu_bc_mark(E9810_ST_ON_DONE, p->ready);
+	dp_fallback_clear(p, "a screen on");
 	mutex_unlock(&d->hw_lock);
 	/* int12: a key recovery deferred while the screen was off runs now (panel level) */
 	keyrec = d->pr_cause_keys;
@@ -1573,6 +1598,17 @@ static void dp_schedule_retry(struct dpu_pwr *p)
 {
 	unsigned long now = jiffies, delay;
 
+	/*
+	 * Sol R4-S6: between an accepted system suspend and its resume nothing
+	 * is armed (timers run during s2idle, and the domain may be on in the
+	 * fallback): dpu_power_resume() re-arms with the kept deadline. No
+	 * wakeup source either: it would abort the suspend it was accepted for.
+	 */
+	if (p->sys_suspended) {
+		if (p->ws)
+			__pm_relax(p->ws);
+		return;
+	}
 	if (p->stopped || !e9810_dp_retry_needed(p->state == DP_ON, p->state == DP_FAILED,
 						 p->want_on, p->calib_pending)) {
 		p->retry_armed = false;
@@ -1586,8 +1622,15 @@ static void dp_schedule_retry(struct dpu_pwr *p)
 	}
 	delay = time_after(p->retry_at, now) ? p->retry_at - now : 0;
 	mod_delayed_work(system_wq, &p->retry_work, delay);
-	if (p->ws && e9810_dp_hold_suspend(p->calib_pending, p->dma_busy,
-					   p->domain && p->state != DP_ON && dpu_hw_powered(p->d)))
+	/*
+	 * R4: a stuck domain holds only from a refusal to its retry (a failed
+	 * retry does not renew it), released in the fallback (sleep wins); the
+	 * retry still runs on its backoff
+	 */
+	if (p->ws && e9810_dp_hold_suspend(p->calib_pending,
+					   p->stuck_hold && (p->dma_busy ||
+					   (p->domain && p->state != DP_ON && dpu_hw_powered(p->d))),
+					   p->fallback))
 		pm_wakeup_ws_event(p->ws, jiffies_to_msecs(delay) + DP_WS_SLACK_MS, false);
 	else if (p->ws)
 		__pm_relax(p->ws);
@@ -1600,7 +1643,13 @@ static void dp_retry_work(struct work_struct *work)
 					 retry_work);
 
 	mutex_lock(&p->lock);
+	if (p->sys_suspended) {
+		/* R4: never across a system suspend; the resume re-arms it */
+		mutex_unlock(&p->lock);
+		return;
+	}
 	p->retry_armed = false;		/* this deadline is consumed */
+	p->stuck_hold = false;		/* R4: the refusal it held for is answered */
 	if (p->state == DP_FAILED && p->want_on && !p->suspended_on && !p->stopped) {
 		p->retries++;
 		p->nr_retry++;
@@ -1665,10 +1714,22 @@ int dpu_power_set(struct dpu_dev *d, bool on, const char *who)
  * refuse their suspend too). Either way the system suspend is aborted, the
  * retry keeps its deadline and runs while awake, and a wakeup source holds
  * off further suspend attempts until it (R3-S5).
+ *
+ * Sol R4-S6 (owner policy: sleep wins over one failing subsystem): a domain
+ * stuck on refuses at most E9810_DP_STUCK_REFUSALS suspends in a row. Then
+ * the fallback: the sleep driver vetoes deep (display-domain-on, it asks
+ * dpu_power_fallback() before anything suspends) and the s2idle it picks
+ * goes ahead with the domain on. s2idle keeps every domain powered, so the
+ * readiness and the aclk reference stay true; the screen off got as far as
+ * its confirmed steps (panel asleep, DECON stopped, DSIM stopped, PHY
+ * isolated); the SysMMUs bypass on an idle DMA or keep translating across
+ * s2idle when it is not idle. A deep request with the domain on is still
+ * refused. No retry and no register access until the resume.
  */
 static int dp_suspend(struct dpu_pwr *p)
 {
 	int ret = 0, r = 0;
+	bool left_on, s2idle = pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
 
 	cancel_delayed_work_sync(&p->retry_work);	/* retry_at is kept */
 	mutex_lock(&p->lock);
@@ -1677,10 +1738,29 @@ static int dp_suspend(struct dpu_pwr *p)
 		if (p->state != DP_OFF)
 			r = dp_off(p, "system suspend");
 		/* sleep-3 R3: any screen off that left the domain on (not only DMA busy) */
-		if (e9810_dp_suspend_abort(r == -EAGAIN, p->domain && dpu_hw_powered(p->d))) {
+		left_on = p->domain && dpu_hw_powered(p->d);
+		if (e9810_dp_suspend_abort(r == -EAGAIN, left_on, p->stuck_refusals, s2idle)) {
 			p->suspended_on = false;	/* no resume callback follows */
 			ret = r == -EAGAIN ? -EAGAIN : -EBUSY;
+			if (r != -EAGAIN && left_on && !p->fallback) {
+				p->stuck_refusals++;
+				p->stuck_hold = true;	/* attempts wait for the retry */
+				if (e9810_dp_fallback(p->stuck_refusals)) {
+					WRITE_ONCE(p->fallback, true);
+					p->nr_fallback++;
+					p->fallback_since_ms = ktime_to_ms(ktime_get_boottime());
+					dev_err(p->d->dev, DP_PFX "suspend FALLBACK: pd-dpu stuck on after %u refused system suspends (%s): deep sleep vetoed (display-domain-on), the next suspends go ahead as s2idle with the domain on; the domain off keeps retrying (backoff), the wakeup hold is released\n",
+						p->stuck_refusals,
+						p->last_err ? p->last_err : "-");
+				}
+			}
+		} else if (left_on) {
+			p->nr_fallback_sleeps++;
+			dev_warn_ratelimited(p->d->dev, DP_PFX "system suspend with pd-dpu ON (fallback #%u, s2idle): screen off as far as confirmed (ready %#x), retried after the resume\n",
+					     p->nr_fallback_sleeps, p->ready);
 		}
+		if (!ret)
+			p->sys_suspended = true;	/* until dpu_power_resume() */
 		dp_schedule_retry(p);
 	}
 	mutex_unlock(&p->lock);
@@ -1705,10 +1785,11 @@ int dpu_power_suspend(struct dpu_dev *d)
 	 */
 	ret = dp_suspend(p);
 	if (ret) {
-		dev_err(d->dev, DP_PFX "system suspend ABORTED: %s (%s); retried while awake, suspend held off until then\n",
+		dev_err(d->dev, DP_PFX "system suspend ABORTED: %s (%s; stuck refusals %u of %u, then s2idle fallback); retried while awake\n",
 			ret == -EAGAIN ? "the screen cannot go off yet (no panel calibration)" :
 			"the screen off left the DPU domain on",
-			READ_ONCE(p->last_err) ? READ_ONCE(p->last_err) : "-");
+			READ_ONCE(p->last_err) ? READ_ONCE(p->last_err) : "-",
+			READ_ONCE(p->stuck_refusals), E9810_DP_STUCK_REFUSALS);
 		return -EBUSY;
 	}
 	return 0;
@@ -1721,6 +1802,7 @@ int dpu_power_resume(struct dpu_dev *d)
 	if (!p)
 		return 0;
 	mutex_lock(&p->lock);
+	p->sys_suspended = false;	/* R4: retries and register access again */
 	if (p->suspended_on && !p->stopped) {
 		p->suspended_on = false;
 		if (dp_on(p, "system resume"))
@@ -1744,6 +1826,34 @@ bool dpu_power_off_now(struct dpu_dev *d)
 	struct dpu_pwr *p = d->pwr;
 
 	return p && READ_ONCE(p->state) != DP_ON;
+}
+
+/*
+ * Sol R4-S6: 1 while the suspend fallback is on (pd-dpu stuck on, deep
+ * vetoed by the sleep driver as display-domain-on), 0 otherwise. Any
+ * context (the sleep driver's arbiter, before anything suspends).
+ */
+int dpu_power_fallback(struct dpu_dev *d)
+{
+	struct dpu_pwr *p = d->pwr;
+
+	return p && READ_ONCE(p->fallback);
+}
+
+/* sysfs display_power_fallback */
+ssize_t dpu_power_fallback_show(struct dpu_dev *d, char *buf)
+{
+	struct dpu_pwr *p = d->pwr;
+	bool on;
+
+	if (!p)
+		return sysfs_emit(buf, "0 (no samsung,display-power-control)\n");
+	on = READ_ONCE(p->fallback);
+	return sysfs_emit(buf, "%d stuck_refusals %u of %u since_ms %llu entered %u fallback_sleeps %u domain %s\n",
+			  on, READ_ONCE(p->stuck_refusals), E9810_DP_STUCK_REFUSALS,
+			  on ? ktime_to_ms(ktime_get_boottime()) - READ_ONCE(p->fallback_since_ms) : 0ULL,
+			  READ_ONCE(p->nr_fallback), READ_ONCE(p->nr_fallback_sleeps),
+			  dpu_hw_powered(d) ? "on" : "off");
 }
 
 /* ---- trial (samsung,display-power-trial-ms) ---------------------------- */
@@ -1812,7 +1922,7 @@ ssize_t dpu_power_show(struct dpu_dev *d, char *buf)
 
 	if (!p)
 		return sysfs_emit(buf, "off (no samsung,display-power-control)\n");
-	return sysfs_emit(buf, "state %s want_on %d level %s domain %s off %u on %u failed %u retries %u domain_off %u domain_on %u last_off_us %u last_on_us %u last_error %s trial_pass %u trial_fail %u brightness %u request %u floor %u sent %u failed %u deferred %u same %u rate %u off_refused %u unwind %u unwind_failed %u\n",
+	return sysfs_emit(buf, "state %s want_on %d level %s domain %s off %u on %u failed %u retries %u domain_off %u domain_on %u last_off_us %u last_on_us %u last_error %s trial_pass %u trial_fail %u brightness %u request %u floor %u sent %u failed %u deferred %u same %u rate %u off_refused %u unwind %u unwind_failed %u fallback %d stuck_refusals %u fallback_entered %u fallback_sleeps %u\n",
 			  dp_state_name[READ_ONCE(p->state)], p->want_on,
 			  p->domain ? "domain" : "panel",
 			  dpu_hw_powered(d) ? "on" : "off", p->nr_off, p->nr_on,
@@ -1821,7 +1931,9 @@ ssize_t dpu_power_show(struct dpu_dev *d, char *buf)
 			  p->last_err ? p->last_err : "-", p->trial_pass, p->trial_fail,
 			  d->pb_level, READ_ONCE(d->pb_req), d->pb_floor, d->pb_nset,
 			  d->pb_nset_fail, d->pb_nset_deferred, d->pb_nset_same,
-			  d->pb_nset_rate, p->nr_off_refused, p->nr_unwind, p->nr_unwind_fail);
+			  d->pb_nset_rate, p->nr_off_refused, p->nr_unwind, p->nr_unwind_fail,
+			  READ_ONCE(p->fallback), READ_ONCE(p->stuck_refusals), p->nr_fallback,
+			  p->nr_fallback_sleeps);
 }
 
 int dpu_power_init(struct dpu_dev *d)
