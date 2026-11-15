@@ -6,19 +6,23 @@ the phone.
 | # | Item | Result | Hardware writes | Gate |
 |---|---|---|---|---|
 | 1 | PCAL6524 expander: one owner, BT and NFC consumers | done | expander OUT/CFG bits of claimed pins only | - |
-| 2 | NFC `/dev/sec-nfc` (4.9 ABI) on USI08 | done | expander VEN/FIRM; SoC USI08/HSI2C, CLKOUT1 | **G-NFC-BL** on (bootloader: command 1 only, r2); **G-NFC-FW** closed |
+| 2 | NFC `/dev/sec-nfc` (4.9 ABI) on USI08 | done | expander VEN/FIRM; SoC USI08/HSI2C, CLKOUT1 | **G-NFC-BL** owner gate, closed (open only in the `-nfcbl` trial DTB); **G-NFC-FW** closed |
 | 3 | NFC rail VDD_NFC_1P8 (S2MPS18 LDO38) | read; switch-on gated | none while closed | **G-NFC-PWR** closed |
 | 4 | eSE / SIM | documented only | none | TEE track |
 | 5 | self-test (DT opt-in, trial DTB) | done | NCI CORE_RESET/CORE_INIT in normal mode | - |
 
 **Most important finding:** the vendor HAL enters bootloader mode on every start (section 2.1), so
-with G-NFC-FW closed alone the vendor HAL cannot bring NFC up. r2 adds the read-only gate
-**G-NFC-BL** (section 12, on in the hw5 DTBs): bootloader mode is allowed, but only the HAL's
-"get bootloader information" packet reaches the chip. When the chip firmware equals the vendor
-image NFC then works with G-NFC-FW closed; when they differ the HAL's update is refused before
-anything is written and NFC stays off on 6.12 (section 12.4). G-NFC-FW (a firmware rewrite) stays
-an owner decision (section 2.4); section 2.5 shows how to read the chip firmware version on 4.9
-first. r1 = Sol R1 S2-S7 (section 10).
+with G-NFC-FW closed the vendor HAL cannot bring NFC up. r2 adds the gate **G-NFC-BL** (section
+12), since r3 an **owner gate, closed** in the hw5 trial and daily DTBs (NFC then cannot be
+switched on, as before) and open only in the separate `-nfcbl` trial DTB. Open, it allows
+bootloader mode but forwards only the exact packet the same HAL sends at every NFC start on 4.9
+(command 1, "get bootloader information"): 4.9-equivalent exposure. It blocks every update,
+erase and write command the HAL knows (commands 2/4/5, data packets). It does not prove what
+command 1 does inside the bootloader (its 7-byte parameter is undocumented). With it open and
+the chip firmware equal to the vendor image NFC works with G-NFC-FW closed; when they differ the
+HAL's update packets are refused and NFC stays off on 6.12 (section 12.4). G-NFC-FW (a firmware
+rewrite) stays an owner decision (section 2.4); section 2.5 shows how to read the chip firmware
+version on 4.9 first. r1 = Sol R1 S2-S7 (section 10).
 
 ## 1. PCAL6524 expander: one owner
 
@@ -115,8 +119,9 @@ again to read the bootloader version and, when the image differs, update the chi
 Closed: `SET_MODE` 2 (bootloader: FIRM high at the VEN rise) and `SET_NPT_MODE` ON (VEN on, FIRM
 high 20 ms later; not verified to be after the boot strap sample) return -EPERM and log "refused:
 gate G-NFC-FW closed"; the chip state is unchanged. NPT OFF is allowed. Open: 4.9 behaviour.
-r2: with G-NFC-BL on (section 12) `SET_MODE` 2 is allowed as a read-only session; `SET_NPT_MODE`
-ON still needs G-NFC-FW. With G-NFC-FW open G-NFC-BL has no effect (no filter, no timeout).
+r2/r3: with G-NFC-BL open (section 12; an owner gate, closed in the hw5 trial and daily DTBs)
+`SET_MODE` 2 is allowed as a command-1-only session; `SET_NPT_MODE` ON still needs
+G-NFC-FW. With G-NFC-FW open G-NFC-BL has no effect (no filter, no timeout).
 
 ### 2.4 Consequence and options (owner decision)
 
@@ -128,9 +133,10 @@ checked by the self-test. Options:
 1. Open G-NFC-FW: full 4.9 behaviour; the HAL reads the bootloader version and **updates the chip
    firmware if its image differs** (irreversible on the chip). Compare first: the self-test's
    CORE_INIT_RSP manufacturer info (chip firmware version) against the vendor image version.
-2. A read-only bootloader gate: allow bootloader mode but forward only bootloader commands known
-   to be read-only (version/info) and refuse erase/write commands. **Implemented in r2 as
-   G-NFC-BL (section 12), on in the hw5 DTBs.**
+2. A command-1-only bootloader gate: allow bootloader mode but forward only the version/info
+   packet the HAL sends at every start and refuse every update/erase/write command. **Implemented
+   as the owner gate G-NFC-BL (section 12): closed in the hw5 trial and daily DTBs, open in the
+   `-nfcbl` trial DTB.**
 
 ### 2.5 Reading the chip firmware version on 4.9 (before deciding G-NFC-FW)
 
@@ -215,20 +221,22 @@ rail off or unknown). No firmware/bootloader mode.
 | Target | Write | When | Gate |
 |---|---|---|---|
 | PCAL6524 OUT1 0x05 / CFG1 0x0d bit 3 (VEN) | level, output | probe (off), SET_MODE, NPT off, release/remove/shutdown | none (4.9 parity), owner-validated |
-| PCAL6524 OUT1 / CFG1 bit 1 (FIRM) | level, output | probe (low), SET_MODE, SLEEP/WAKEUP, NPT off | none (4.9 parity), owner-validated; high-before-VEN-rise only via G-NFC-BL (on) or G-NFC-FW |
+| PCAL6524 OUT1 / CFG1 bit 1 (FIRM) | level, output | probe (low), SET_MODE, SLEEP/WAKEUP, NPT off | none (4.9 parity), owner-validated; high-before-VEN-rise only via G-NFC-BL or G-NFC-FW (both closed) |
 | PCAL6524 OUT0 / CFG0 bit 7 (BT_REG_ON) | as hw4 | rfkill, BT self-test | unchanged |
 | SoC PERIC1 SYSREG 0x1081102c | SW_CONF = I2C | USI08 probe | SoC (USI driver) |
 | SoC USI08 wrapper, HSI2C | controller setup | probe / transfers | SoC |
 | SoC PMU CLKOUT1 (OSC_NFC) | enable/disable | CLK_REQ while powered | SoC (legacy CMU) |
 | S2MPS18 L38CTRL 0x6F | 0b00 -> 0b10 only (never off) | probe if off | **G-NFC-PWR** (closed) |
 | NFC chip | NCI CORE_RESET (keep config), CORE_INIT | trial self-test | DT opt-in |
-| NFC chip | bootloader entry + one command 1 (get bootloader information, read-only) per session | HAL request (every NFC start) | **G-NFC-BL** (on) |
+| NFC chip | bootloader entry + one command 1 (get bootloader information; the packet the HAL sends at every 4.9 NFC start; its effect inside the bootloader is not known) per session | HAL request (every NFC start) | **G-NFC-BL** (owner gate: closed; open in the `-nfcbl` trial DTB) |
 | NFC chip | any other bootloader packet (commands 2/4/5: update, sector write, complete; data), NPT on | HAL request | **G-NFC-FW** (closed: refused before the chip, chip forced to normal mode) |
 
 ## 7. DT and config
 
 - `exynos9810-crownlte-hw5-nfc.dtsi`: the owner on `gpio@22`, the USI08 sysreg/wrapper/HSI2C,
-  `nfc@27` with `samsung,g-nfc-bl-armed` (r2, so in the trial, daily and gates-open DTBs).
+  `nfc@27` (r3: without `samsung,g-nfc-bl-armed`). `exynos9810-crownlte-hw5-nfc-bl.dtsi` adds
+  it (G-NFC-BL open); only `exynos9810-crownlte-romram-v23a-hw5-nfcbl.dts` (trial + the gate) and
+  the gates-open check include it.
   Trial `exynos9810-crownlte-romram-v23a-hw5.dts` = hw4 trial + hw5-nfc + the self-test;
   daily `exynos9810-crownlte-hw5.dts` = hw4 daily + hw5-nfc (no self-test);
   `exynos9810-crownlte-romram-v23a-hw5-gates-open.dts` = trial + every hw3-hw5 gate (compile check
@@ -255,13 +263,22 @@ rail off or unknown). No firmware/bootloader mode.
   `samsung,nfc-rail-update` (only gates-open has both).
 - Pack `rom-ram/pack-romram-hw5-r1` (ramdisk build-37 unchanged), PC
   `trial-romram-20261104\hw5-r1\` (the hw5 image is withdrawn).
-- r2 (R2-S4 + G-NFC-BL): W=1 0/0 on the five files above; Image 0 warnings, sha256 09200aea, a
+- r2 (R2-S4 + G-NFC-BL on in trial and daily; superseded by r3): W=1 0/0 on the five files
+  above; Image 0 warnings, sha256 09200aea, a
   second make compiles nothing; S2 guard pass; `crownlte-hw5.config` unchanged and stable. DTBs:
   trial 834d4988, daily 8519683b, gates-open check 8b2261d4 (33 dtc warnings each); the only
   differences to r1 are `samsung,g-nfc-bl-armed` on `nfc@27` and the model strings. hw1-hw4
   DTBs byte-identical (hashes above). Host test `tools/testing/crownlte/sec-nfc-bl-test.sh`:
   52334915 checks, 0 failures (section 12.5). Pack `rom-ram/pack-romram-hw5-r2`, PC
   `trial-romram-20261104\hw5-r2\` (replaces hw5-r1).
+- r3 (Sol R3): W=1 0/0 on the five files; Image 0 warnings, sha256 091b1ea5, a second make compiles
+  nothing; S2 guard pass; config unchanged. DTBs: trial 588becb4 and daily 3a748676, both
+  byte-identical to r1 (588becb4 / 3a748676: G-NFC-BL closed, r1 model strings); `-nfcbl` trial
+  b1684698 (= trial + `samsung,g-nfc-bl-armed` + its model string); gates-open check
+  8da83fb5; 33 dtc
+  warnings each. hw1-hw4 byte-identical. Host test 52534927 checks, 0 failures. Packs
+  `rom-ram/pack-romram-hw5-r3` (trial DTB, G-NFC-BL closed) and `rom-ram/pack-romram-hw5-r3-nfcbl`
+  (G-NFC-BL open); PC `trial-romram-20261104\hw5-r3\` and `\hw5-r3-nfcbl\` (replace hw5-r2).
 
 ## 9. Owner test plan
 
@@ -272,8 +289,9 @@ rail off or unknown). No firmware/bootloader mode.
 2. Bluetooth regression: toggle BT in Settings several times, pair/connect a device; the owner
    logs a validated P0_7 write each time; no "UNSAFE".
 3. `ls -l /dev/sec-nfc` (nfc nfc, 0660).
-4. Settings -> NFC on (r2, G-NFC-BL on): section 12.6. (r1 and earlier, without G-NFC-BL: expected
-   to fail with "SET_MODE bootloader refused".)
+4. Settings -> NFC on with the trial or daily DTB (G-NFC-BL closed): expected to fail, dmesg
+   "SET_MODE bootloader refused: gates G-NFC-FW and G-NFC-BL closed"; nothing else changes. With
+   the `-nfcbl` trial DTB (only after the owner opens G-NFC-BL): section 12.6.
 5. Owner decision for G-NFC-FW (section 2.4): compare the chip firmware version (self-test
    manufacturer info) with the vendor image first. With it open (owner-built trial DTB): NFC on in
    Settings, read an NDEF tag (e.g. a phone-written NTAG), Android Beam/HCE optional; payment is
@@ -299,6 +317,14 @@ tracked like VEN (`firm_unknown`, set by any failed FIRM write, cleared by a val
 same-mode shortcut for OFF is bypassed while VEN off or FIRM low is unconfirmed
 (`sec_nfc_off_unconfirmed()`), so SET_MODE OFF, open, close, remove and shutdown retry an
 incomplete power off; probe starts with both unknown.
+
+r3 (Sol R3 on f142f78c3; R2-S4 resolved):
+
+| # | Finding | Change |
+|---|---|---|
+| R1-S1 | "no firmware-storage write" for G-NFC-BL unproven (command 1's internal effect unknown) | section 12 states the precise guarantee (4.9-equivalent exposure, every known update/erase/write command blocked, command 1 not proven); G-NFC-BL is an owner gate: closed in the trial and daily DTBs (both byte-identical to r1 again), open only in the new `-nfcbl` trial DTB (`exynos9810-crownlte-hw5-nfc-bl.dtsi`) |
+| R3-S1 | 3 tries counted sends, not bus attempts (adapter retries 3: up to 12) | command 1 is sent with the adapter retries off for that transfer (`sec_nfc_send_once()`): 3 sends = at most 3 attempts; doc: a failed attempt may still have delivered the packet |
+| R3-S2 | expiry best effort; a write stalled in its copy could forward command 1 after the deadline | the filter checks the deadline after the copy, right before the transfer (`SEC_NFC_BL_REFUSE_EXPIRED`); doc: the forced power cycle at the deadline is subject to scheduling and the mutex; host test cases added |
 
 ## 11. Can the chip firmware be compared with the vendor file byte for byte?
 
@@ -422,7 +448,7 @@ The logcat buffer starts at boot, so it shows whether an update runs now, not wh
 does run on 4.9 during the capture, toggle NFC once more: the second start must show equal
 versions and no update lines.
 
-### 11.5 Option: a read-only bootloader gate (design; implemented in r2, section 12)
+### 11.5 Option: a command-1-only bootloader gate (design; implemented as owner gate G-NFC-BL, section 12)
 
 The vendor HAL needs bootloader mode at every open only for command 1. A gate G-NFC-BL (separate
 from G-NFC-FW) could allow bootloader mode while the kernel forwards, in that mode, only writes
@@ -445,18 +471,32 @@ seven zero bytes (it is a .bss buffer the HAL never writes), once per session (s
    update lines (or, after one update on 4.9, a second start with equal versions and none).
 3. On 6.12 (hw5-r1 trial DTB, gates closed, no bootloader mode): `hw5 selftest: nfc PASS NCI
    version 0x10, CORE_INIT_RSP ...` whose last 4 bytes start `45 00 51`.
-4. G-NFC-BL is implemented in r2 (section 12): test NFC on 6.12 with G-NFC-FW still closed
-   (section 12.6: Settings -> NFC on, tag read); any refused bootloader write in dmesg means the
-   HAL wanted to update and nothing was written.
+4. G-NFC-BL (section 12) is an owner gate. If the owner opens it (the `-nfcbl` trial), test NFC
+   on 6.12 with G-NFC-FW still closed (section 12.6: Settings -> NFC on, tag read); a refused
+   bootloader write in dmesg means the HAL wanted to update and its update packets were not sent.
 5. Open G-NFC-FW only if a firmware update is actually wanted (versions differ and the owner
    accepts rewriting the chip with the 4.9 vendor image).
 
-## 12. Gate G-NFC-BL: read-only bootloader session (r2)
+## 12. Owner gate G-NFC-BL: command-1-only bootloader session (r2, r3)
 
-DT `samsung,g-nfc-bl-armed` on `nfc@27` (`exynos9810-crownlte-hw5-nfc.dtsi`), **on** in the hw5
-trial and daily DTBs. It allows what the vendor HAL does at every NFC start on 4.9 and nothing
-more; no write to the chip's firmware storage can pass it. G-NFC-FW is a separate gate and stays
-closed; with G-NFC-FW open G-NFC-BL has no effect (4.9 behaviour: no filter, no timeout).
+DT `samsung,g-nfc-bl-armed` on `nfc@27`, added by `exynos9810-crownlte-hw5-nfc-bl.dtsi`. r3 (Sol
+R3 R1-S1): an **owner gate, closed** in the hw5 trial and daily DTBs; open only in the separate
+trial DTB `exynos9810-crownlte-romram-v23a-hw5-nfcbl` (pack hw5-r3-nfcbl), for when the owner
+opens it. G-NFC-FW is a separate gate and stays closed; with G-NFC-FW open G-NFC-BL has no effect
+(4.9 behaviour: no filter, no timeout).
+
+What it guarantees, and what not:
+
+- Open, it forwards to the bootloader only the exact packet the same vendor HAL sends at every
+  NFC start on 4.9 (command 1 with seven zero bytes): the exposure is 4.9-equivalent, not more.
+- It blocks, before the chip, every update, erase and write command the HAL knows (commands 2,
+  4, 5 and all data packets) and every other packet.
+- It does **not** prove what command 1 does inside the bootloader. The HAL disassembly gives the
+  packet's bytes and the reply it expects, not the bootloader's side effects; the parameter
+  (`get_bootparam_for_coldreset()`, possibly a cold-reset boot parameter) is undocumented
+  (11.5), so "no firmware-storage change" and "no erase in progress" are not proven for command
+  1 itself. This is an assurance gap, not evidence that command 1 changes anything; it is the
+  reason the gate is the owner's.
 Code: `drivers/misc/crownlte-sec-nfc-bl.h` (the filter, pure code shared with the host test) and
 `crownlte-sec-nfc.c` (session, refusal, timeout).
 
@@ -464,8 +504,8 @@ Code: `drivers/misc/crownlte-sec-nfc-bl.h` (the filter, pure code shared with th
 
 - `SET_MODE` 2: VEN off, FIRM low, FIRM high, 20 ms, VEN on (the 4.9 bootloader entry). This
   starts a session.
-- In a session: exactly **one** write is forwarded, the HAL's command 1 "get bootloader
-  information", and reads (its response; reads never write to the chip).
+- In a session: exactly **one** command 1 "get bootloader information" is forwarded (repeated
+  only after a failed send, 12.2), and reads (its response; a read sends nothing to the chip).
 
 ### 12.2 Packet grammar
 
@@ -484,9 +524,16 @@ Refused before the I2C transfer, with the reason logged: every other length (a s
 fragmented command 1, two packets in one write, command 2's 8-byte packet, 256-byte data frames,
 oversized writes, an unreadable buffer), a type other than command (data `0x01`/`0x81` and every
 other byte-0 value), commands 0, 2-0xff, a length field other than 7, a non-zero parameter, and a
-second command 1. A command 1 whose I2C transfer failed (bus error, nothing acknowledged in full)
-may be sent again, at most 3 transfers per session (the same read-only packet; the HAL's
-`device_write()` makes up to 3 attempts when its retry flag is set, 12.3).
+second command 1, and anything after the session deadline (12.3). A command 1 whose send failed
+may be sent again: at most 3 sends per session (the HAL's `device_write()` makes up to 3 attempts
+when its retry flag is set, 12.3). r3 (R3-S1): each send is exactly one bus transfer attempt. The
+I2C core repeats a transfer that lost arbitration (-EAGAIN) up to `adapter->retries` times (3 on
+this HSI2C, so r2 allowed up to 12 attempts); for command 1 the driver locks the bus, sets the
+adapter's retries to 0 for that one `__i2c_transfer()` and restores them before unlocking
+(`sec_nfc_send_once()`; every adapter user reads `retries` under that lock). A failed attempt
+does not prove that nothing reached the chip: it may have delivered part or all of the packet,
+so the bootloader may see up to 3 copies of the identical command-1 packet per session, never
+any other bytes.
 
 ### 12.3 Refusal, latch, session end, errno
 
@@ -498,10 +545,17 @@ may be sent again, at most 3 transfers per session (the same read-only packet; t
 - Latch: after a refusal every write returns -EPERM (`write of N bytes refused: bootloader session
   refused or timed out`, ratelimited, no chip action) until the next `SET_MODE`, open or close,
   so the HAL's retries and the rest of a split packet never reach the NCI firmware either.
-- Session end: `SET_MODE` 0 or 1 (also NPT OFF, close, remove, shutdown), a refusal, or 3 s after
-  entry (`G-NFC-BL: bootloader session timed out after 3000 ms (command 1 done|not sent): forced
-  to normal mode`, then latched like a refusal). `SET_MODE` 2 inside a session continues it (no
-  second command 1). Suspend is refused in bootloader mode (4.9), so for at most 3 s.
+- Session end: `SET_MODE` 0 or 1 (also NPT OFF, close, remove, shutdown), a refusal, or the
+  deadline 3 s after entry. `SET_MODE` 2 inside a session continues it (no second command 1).
+- Deadline (r3, R3-S2): every write in a session is judged after its buffer was copied (the copy
+  may sleep on a user fault while holding the device mutex) and right before the transfer; past
+  the deadline it is refused (`session deadline passed`), latched, and the chip forced to normal
+  mode, so **no packet is forwarded after the deadline**. The forced normal mode at the deadline
+  itself runs from a delayed work item (`G-NFC-BL: bootloader session timed out after 3000 ms
+  (command 1 done|not sent): forced to normal mode`, latched like a refusal); it is subject to
+  scheduling and to acquiring the device mutex, so the power cycle can come later than 3 s (for
+  example while a write is stalled in its copy), but that write is then refused by the check.
+  Suspend is refused in bootloader mode (4.9), so for about that long.
 - errno: **-EPERM**. The HAL does not branch on errno: `device_write()` (0xd850) logs `write
   error ret = -1, errno = 1, retry = 1` and returns the failure at once, or, only when a HAL
   config flag (hal+0x299 bit 6) is set, retries up to 3 writes (5 ms apart, a SLEEP/WAKEUP ioctl
@@ -524,7 +578,7 @@ From the disassembly of `nfc_nci_sec.so` (sha256 14c19ad4..., identical in the 4
    starts a fresh one, so command 1 still goes through.
 2. SET_MODE 1 (the session ends), NCI start; post-init reads the chip version from CORE_INIT_RSP
    and `check_update` finds no difference: no update. NFC turns on and works.
-3. dmesg per NFC start: `NFC mode is : 2 (G-NFC-BL: read-only session, command 1 only, 3000 ms)`,
+3. dmesg per NFC start: `NFC mode is : 2 (G-NFC-BL: command 1 only, 3000 ms)`,
    `G-NFC-BL: command 1 (get bootloader information) forwarded: 11`, `NFC mode is : 1`; no
    "refused" line.
 
@@ -536,7 +590,8 @@ From the disassembly of `nfc_nci_sec.so` (sha256 14c19ad4..., identical in the 4
 2. `nfc_hal_fw_sm` sends command 2 "enter update" (4-byte parameter, an 8-byte packet `00|80 02
    04 00 ...`, 0x142e4): refused (length), never reaches the chip; the chip is forced to normal
    mode and keeps its old firmware, unchanged. A forced update is refused the same way: its first
-   packet other than command 1 is command 2 as well, so the property cannot cause a write either.
+   packet other than command 1 is command 2 as well, so the property cannot get an update packet
+   to the chip either.
 3. The HAL ignores that send's result (0x142e8 moves to the next state) and waits for a
    bootloader reply that never comes; its 5 s timer (`nfc_hal_fw_timeout`, 0x14b20) logs `FW
    Update fail!!`, sets the update state to 3 (failed) and reports status 0x03. Neither the
@@ -550,16 +605,19 @@ From the disassembly of `nfc_nci_sec.so` (sha256 14c19ad4..., identical in the 4
    `G-NFC-BL: bootloader write of 8 bytes refused (length not 11 (fragment, data or other
    command)), header 00 02 04 00` (or `80 02 04 00`); logcat (SecHAL) `NFC need to update!!`,
    `write error ret = -1, errno = 1`, `Failed to send header`, `FW Update fail!!`,
-   `nfc_hal_fw_send_fw_status, status: 0x03`. Nothing was written to the chip.
+   `nfc_hal_fw_send_fw_status, status: 0x03`. None of the HAL's update, erase or write packets
+   reached the chip.
 
-The disassembly shows no other route to a write: every bootloader packet goes through
-`__send_to_bootloader()`, and the only one G-NFC-BL forwards is command 1.
+The disassembly shows no other route to the bootloader: every bootloader packet goes through
+`__send_to_bootloader()`, and the only one G-NFC-BL forwards is command 1 (whose internal effect
+is not known, section 12 above).
 
 ### 12.5 Tests
 
 - Host test `tools/testing/crownlte/sec-nfc-bl-test.sh` (run from the kernel tree; gcc, ASan +
-  UBSan, `-Wall -Wextra -Werror`) compiles `crownlte-sec-nfc-bl.h` unchanged: **52334915 checks,
-  0 failures**. Covered: all 256 x 256 x 256 values of bytes 0-2 with byte 3 in {00, 01, ff};
+  UBSan, `-Wall -Wextra -Werror`) compiles `crownlte-sec-nfc-bl.h` unchanged: **52534927 checks,
+  0 failures** (r2: 52334915). Covered: all 256 x 256 x 256 values of bytes 0-2 with byte 3 in
+  {00, 01, ff};
   every non-zero value of every parameter byte; every length 0..600 except 11 with a NULL packet
   pointer (the filter never reads a packet of the wrong length); 2 million random packets against
   an independent oracle; all 256 byte-0 values (only 0x00 and 0x80 pass: toggle-bit variants of
@@ -570,30 +628,37 @@ The disassembly shows no other route to a write: every bootloader packet goes th
   value; command 1 split at every point 1..10 (first fragment refused, second latched) and
   shifted; command 1 + command 2 in one write; an oversized/unreadable write; a second command 1;
   three failed transfers then a fourth refused; timeout latch and its clearing by a mode request.
-- Mutation check: seven deliberate weakenings of the header (toggle mask, second-command check,
-  latch on refusal, parameter check, length high byte, transfer limit, latch check) each make the
-  test fail (1 to 435767 failures).
-- The driver glue (session start/end, refusal, forced normal mode, timeout work) is W=1 clean and
-  is checked on the phone by 12.6.
+  r3 (R3-S2): past the deadline command 1 (first, repeated after a failed send, or second),
+  command 2 and an unreadable write are refused with "deadline passed" and latch; latched plus
+  expired stays latched; a mode request clears it and a new session forwards again; outside a
+  session the deadline has no effect; 200000 random packets past the deadline, none forwarded.
+- Mutation check: eight deliberate weakenings of the header (toggle mask, second-command check,
+  latch on refusal, parameter check, length high byte, transfer limit, latch check, r3 deadline
+  check) each make the test fail (1 to 435767 failures).
+- The driver glue (session start/end, refusal, forced normal mode, timeout work, the one-attempt
+  send) is W=1 clean and is checked on the phone by 12.6.
 
 ### 12.6 Owner test procedure
+
+Only after the owner decides to open G-NFC-BL (12, what it does not prove). Steps 1-3 need no
+gate; step 4 needs the `hw5-r3-nfcbl` pack.
 
 1. On 4.9 (section 11.6 step 1): `getprop nfc.fw.downloadmode_force` empty or 0; the firmware and
    HAL sha256 values of 11.4 match 11.3 (a).
 2. On 4.9 (11.6 step 2): the logcat of one NFC start shows chip version = image version (45.0.51)
    and no update lines (after an update on 4.9: a second start with equal versions and none).
-3. On 6.12, hw5-r2 trial: `hw5 selftest: nfc PASS NCI version 0x10, CORE_INIT_RSP ...` whose last
-   4 bytes start `45 00 51` (11.6 step 3), and the probe line `/dev/sec-nfc: ... gate G-NFC-FW
-   closed, G-NFC-BL on (bootloader mode: command 1 only), G-NFC-PWR ...`.
-4. NFC on with G-NFC-BL: `adb logcat -b all -c; adb logcat -b all -v time > nfc612.txt` and, in a
-   second shell, `adb shell su -c 'dmesg -w' | grep -iE "nfc|G-NFC"`; Settings -> Connections ->
+3. On 6.12, hw5-r3 trial (G-NFC-BL closed): `hw5 selftest: nfc PASS NCI version 0x10,
+   CORE_INIT_RSP ...` whose last 4 bytes start `45 00 51` (11.6 step 3).
+4. NFC on with G-NFC-BL: boot the hw5-r3-nfcbl trial; the probe line reads `/dev/sec-nfc: ...
+   gate G-NFC-FW closed, G-NFC-BL on (bootloader mode: command 1 only), G-NFC-PWR ...`. Then
+   `adb logcat -b all -c; adb logcat -b all -v time > nfc612.txt` and, in a second shell, `adb shell su -c 'dmesg -w' | grep -iE "nfc|G-NFC"`; Settings -> Connections ->
    NFC on.
    - Expected with steps 1-3 passed: the three dmesg lines of 12.4 (versions equal), no
      "refused" line; NFC stays on; read an NDEF tag (e.g. a phone-written NTAG). Toggle NFC off
      and on three times: the same each time, a new session each time.
    - `bootloader write of 8 bytes refused ... header 00 02 04 00` (or `80 02 04 00`): the HAL
-     wanted to update the chip; nothing was written; NFC stays off on 6.12. Stop and report
-     (dmesg + nfc612.txt); the G-NFC-FW decision is then the owner's (2.4, 11.6 step 5).
-   - `session timed out`: the HAL did not complete its command 1 exchange in 3 s; report with
-     the logcat.
+     wanted to update the chip; its update packets were not sent; NFC stays off on 6.12. Stop
+     and report (dmesg + nfc612.txt); the G-NFC-FW decision is then the owner's (2.4, 11.6 step 5).
+   - `session timed out` or `session deadline passed`: the HAL did not complete its command 1
+     exchange in 3 s; report with the logcat.
 5. Bluetooth regression (shared expander), as section 9 step 2; screen off/on with NFC on.
