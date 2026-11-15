@@ -8,5 +8,5 @@
 #include "exynos9810-crownlte-hw5-nfc.dtsi"
 
 &{/} {
-	model = "Samsung Note9 hw5 daily (hw4 + NFC, G-NFC-FW/PWR closed, C2 off)";
+	model = "Samsung Note9 hw5 daily (hw4 + NFC, G-NFC-BL on, G-NFC-FW/PWR closed, C2 off)";
 };

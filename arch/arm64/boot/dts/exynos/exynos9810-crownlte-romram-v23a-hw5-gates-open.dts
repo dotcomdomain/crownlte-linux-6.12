@@ -4,3 +4,7 @@
 #include "exynos9810-crownlte-hw3-sd-armed.dtsi"
 #include "exynos9810-crownlte-hw4-usb-armed.dtsi"
 #include "exynos9810-crownlte-hw5-nfc-armed.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw5 GATES OPEN (compile check only, never packed)";
+};
