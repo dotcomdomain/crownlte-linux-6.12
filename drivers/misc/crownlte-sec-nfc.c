@@ -26,14 +26,20 @@
  * (FIRM high at the VEN rise) and SET_NPT_MODE ON are refused with -EPERM
  * and logged; with them the HAL could rewrite the chip firmware.
  *
- * Gate G-NFC-BL (DT samsung,g-nfc-bl-armed, on in the hw5 DTBs): a
- * read-only bootloader session. SET_MODE bootloader is allowed; in that
- * session one write is forwarded, the HAL's "get bootloader information"
- * (command 1, crownlte-sec-nfc-bl.h), and every other write is refused
- * before it reaches the chip, which is then forced back to normal mode
- * (VEN off, FIRM low, VEN on). The session ends on SET_MODE normal/off,
- * on a refusal or after SEC_NFC_BL_SESSION_MS. With G-NFC-FW open the
- * filter does not apply (4.9 behaviour).
+ * Owner gate G-NFC-BL (DT samsung,g-nfc-bl-armed; closed in the hw5 trial
+ * and daily DTBs, open only in the -nfcbl trial DTB): a command-1-only
+ * bootloader session. SET_MODE bootloader is allowed; in that session one
+ * write is forwarded, the HAL's "get bootloader information" (command 1,
+ * crownlte-sec-nfc-bl.h), the exact packet the same HAL sends at every NFC
+ * start on 4.9, and every other write (all update, erase and write
+ * commands the HAL knows) is refused before it reaches the chip, which is
+ * then forced back to normal mode (VEN off, FIRM low, VEN on). What command
+ * 1 does inside the bootloader is not known. The session ends on SET_MODE
+ * normal/off, on a refusal, or at SEC_NFC_BL_SESSION_MS: nothing is
+ * forwarded after that deadline (checked right before each transfer); the
+ * forced normal mode at the deadline runs from a work item and so waits for
+ * scheduling and nfc->mutex. With G-NFC-FW open the filter does not apply
+ * (4.9 behaviour).
  */
 
 #include <linux/clk.h>
@@ -388,12 +394,12 @@ static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
 	sec_nfc_ws(nfc, false);		/* 4.9: wake_unlock */
 	nfc->mode = mode;
 	if (mode == SEC_NFC_MODE_BOOTLOADER && !nfc->fw_armed) {
-		/* G-NFC-BL: a read-only session, bounded in time */
+		/* G-NFC-BL: a command-1-only session, bounded in time */
 		sec_nfc_bl_start(&nfc->bl);
 		nfc->bl_deadline = jiffies + msecs_to_jiffies(SEC_NFC_BL_SESSION_MS);
 		mod_delayed_work(system_wq, &nfc->bl_work,
 				 msecs_to_jiffies(SEC_NFC_BL_SESSION_MS));
-		dev_info(nfc->dev, "NFC mode is : %d (G-NFC-BL: read-only session, command 1 only, %u ms)\n",
+		dev_info(nfc->dev, "NFC mode is : %d (G-NFC-BL: command 1 only, %u ms)\n",
 			 mode, SEC_NFC_BL_SESSION_MS);
 		return 0;
 	}
@@ -456,6 +462,35 @@ static void sec_nfc_bl_refused(struct sec_nfc *nfc, enum sec_nfc_bl_verdict v,
 		asked, sec_nfc_bl_why(v), (int)min_t(size_t, n, SEC_NFC_BL_HDR_LEN), nfc->buf);
 	cancel_delayed_work(&nfc->bl_work);
 	sec_nfc_bl_force_normal(nfc);
+}
+
+/*
+ * G-NFC-BL command 1: exactly one bus transfer attempt per send (R3-S1).
+ * The core repeats a transfer that lost arbitration (-EAGAIN) up to
+ * adapter->retries times (3 on this HSI2C); with the bus locked the
+ * retries are off for this one transfer, so 3 sends are at most 3
+ * attempts. Every adapter user reads ->retries under the same lock.
+ */
+static int sec_nfc_send_once(struct sec_nfc *nfc, size_t count)
+{
+	struct i2c_adapter *adap = nfc->client->adapter;
+	struct i2c_msg msg = {
+		.addr = nfc->client->addr,
+		.flags = nfc->client->flags & I2C_M_TEN,
+		.len = count,
+		.buf = nfc->buf,
+	};
+	int retries, ret;
+
+	i2c_lock_bus(adap, I2C_LOCK_SEGMENT);
+	retries = adap->retries;
+	adap->retries = 0;
+	ret = __i2c_transfer(adap, &msg, 1);
+	adap->retries = retries;
+	i2c_unlock_bus(adap, I2C_LOCK_SEGMENT);
+	if (ret == 1)
+		return count;
+	return ret < 0 ? ret : -EIO;
 }
 
 /* ---- file operations (4.9 semantics) ---- */
@@ -543,8 +578,13 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 		ret = -EFAULT;
 	bl_info = nfc->bl.active;
 	if (sec_nfc_bl_filtering(&nfc->bl)) {
-		/* G-NFC-BL: every write is judged, an oversized or unreadable one too */
-		v = sec_nfc_bl_write(&nfc->bl, nfc->buf, ret ? 0 : count);
+		/*
+		 * G-NFC-BL: every write is judged, an oversized or unreadable
+		 * one too; after the copy (which may sleep) and right before
+		 * the transfer, so nothing is forwarded past the deadline (R3-S2)
+		 */
+		v = sec_nfc_bl_write(&nfc->bl, nfc->buf, ret ? 0 : count,
+				     time_after_eq(jiffies, nfc->bl_deadline));
 		if (v != SEC_NFC_BL_FORWARD) {
 			sec_nfc_bl_refused(nfc, v, asked, ret ? 0 : count);
 			ret = -EPERM;
@@ -554,7 +594,10 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 	if (ret)
 		goto out;
 	mutex_lock(&nfc->read_mutex);
-	ret = i2c_master_send(nfc->client, nfc->buf, count);
+	if (bl_info)
+		ret = sec_nfc_send_once(nfc, count);
+	else
+		ret = i2c_master_send(nfc->client, nfc->buf, count);
 	if (nfc->read_irq == SEC_NFC_SKIP)
 		nfc->read_irq = SEC_NFC_NONE;
 	mutex_unlock(&nfc->read_mutex);
@@ -563,7 +606,7 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 	else if (ret >= 0 && ret != (int)count)
 		ret = -EREMOTEIO;
 	if (bl_info) {
-		/* the one command 1 of this session; a failed transfer may be retried */
+		/* the command 1 of this session; a failed send may be repeated, 3 sends at most */
 		sec_nfc_bl_sent(&nfc->bl, ret == (int)count);
 		dev_info(nfc->dev, "G-NFC-BL: command 1 (get bootloader information) forwarded: %d\n", ret);
 	}

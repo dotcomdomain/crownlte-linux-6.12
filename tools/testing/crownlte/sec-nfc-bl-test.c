@@ -20,7 +20,10 @@
  *  F5 outside a session and without a latch nothing is filtered (normal
  *     mode, or G-NFC-FW open);
  *  F6 the HAL's streams: equal versions pass, an update (and the forced
- *     update of nfc.fw.downloadmode_force) is refused at command 2.
+ *     update of nfc.fw.downloadmode_force) is refused at command 2;
+ *  F7 (R3-S2) past the session deadline nothing is forwarded, whatever the
+ *     packet, and the refusal latches; outside a session the deadline has
+ *     no effect.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,7 +68,13 @@ static bool oracle(const u8 *p, size_t n)
 static enum sec_nfc_bl_verdict w(struct sec_nfc_bl *s, const u8 *p, size_t n)
 {
 	/* F4: the filter never reads a packet whose length is not 11 */
-	return sec_nfc_bl_write(s, n == SEC_NFC_BL_INFO_LEN ? p : NULL, n);
+	return sec_nfc_bl_write(s, n == SEC_NFC_BL_INFO_LEN ? p : NULL, n, false);
+}
+
+/* the same write, judged after the session deadline */
+static enum sec_nfc_bl_verdict wx(struct sec_nfc_bl *s, const u8 *p, size_t n)
+{
+	return sec_nfc_bl_write(s, n == SEC_NFC_BL_INFO_LEN ? p : NULL, n, true);
 }
 
 static void grammar(void)
@@ -149,7 +158,9 @@ static void sessions(void)
 	memset(&s, 0, sizeof(s));
 	CHECK(!sec_nfc_bl_filtering(&s), "idle filtering");
 	n = pkt(b, 0, 0, 2, cmd2p, 4);
-	CHECK(sec_nfc_bl_write(&s, b, n) == SEC_NFC_BL_FORWARD, "idle forwards");
+	CHECK(sec_nfc_bl_write(&s, b, n, false) == SEC_NFC_BL_FORWARD, "idle forwards");
+	CHECK(sec_nfc_bl_write(&s, b, n, true) == SEC_NFC_BL_FORWARD && !s.latched,
+	      "F7: the deadline does not apply outside a session");
 
 	/* F6 equal versions: one command 1 per session, either toggle */
 	for (t = 0; t < 2; t++) {
@@ -282,8 +293,46 @@ static void sessions(void)
 	sec_nfc_bl_start(&s);
 	CHECK(w(&s, b, n) == SEC_NFC_BL_FORWARD, "new session after timeout");
 
+	/* F7: the deadline (R3-S2) */
+	sec_nfc_bl_start(&s);
+	n = pkt(b, 0, 0, 1, zero7, 7);
+	CHECK(wx(&s, b, n) == SEC_NFC_BL_REFUSE_EXPIRED && !s.active && s.latched,
+	      "cmd1 after the deadline");
+	CHECK(w(&s, b, n) == SEC_NFC_BL_REFUSE_LATCHED, "latched after expiry");
+	CHECK(wx(&s, b, n) == SEC_NFC_BL_REFUSE_LATCHED, "latched and expired");
+	sec_nfc_bl_mode_request(&s);
+	CHECK(!sec_nfc_bl_filtering(&s), "mode request clears the expiry latch");
+	sec_nfc_bl_start(&s);
+	CHECK(w(&s, b, n) == SEC_NFC_BL_FORWARD, "new session after expiry");
+	sec_nfc_bl_sent(&s, false);
+	CHECK(wx(&s, b, n) == SEC_NFC_BL_REFUSE_EXPIRED, "repeat after a failed send, expired");
+	sec_nfc_bl_start(&s);
+	CHECK(w(&s, b, n) == SEC_NFC_BL_FORWARD, "cmd1 in time");
+	sec_nfc_bl_sent(&s, true);
+	CHECK(wx(&s, b, n) == SEC_NFC_BL_REFUSE_EXPIRED, "second cmd1 expired");
+	sec_nfc_bl_start(&s);
+	n = pkt(b, 0, 1, 2, cmd2p, 4);
+	CHECK(wx(&s, b, n) == SEC_NFC_BL_REFUSE_EXPIRED, "cmd2 expired");
+	sec_nfc_bl_start(&s);
+	CHECK(wx(&s, NULL, 0) == SEC_NFC_BL_REFUSE_EXPIRED, "unreadable expired");
+	srand(7);
+	for (i = 0; i < 200000; i++) {
+		size_t k;
+
+		n = (i & 1) ? 11 : (size_t)(rand() % 300);
+		for (k = 0; k < n; k++)
+			b[k] = (u8)rand();
+		if (i & 2)
+			pkt(b, 0, i & 4, 1, zero7, 7), n = 11;
+		sec_nfc_bl_start(&s);
+		if (i & 8)
+			sec_nfc_bl_sent(&s, false);
+		CHECK(wx(&s, b, n) == SEC_NFC_BL_REFUSE_EXPIRED && s.latched,
+		      "random expired %d", i);
+	}
+
 	/* every verdict has a reason text */
-	for (i = SEC_NFC_BL_FORWARD; i <= SEC_NFC_BL_REFUSE_AGAIN; i++)
+	for (i = SEC_NFC_BL_FORWARD; i <= SEC_NFC_BL_REFUSE_EXPIRED; i++)
 		CHECK(strcmp(sec_nfc_bl_why((enum sec_nfc_bl_verdict)i), "?"), "why %d", i);
 }
 

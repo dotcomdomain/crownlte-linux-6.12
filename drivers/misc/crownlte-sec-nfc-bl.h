@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * crownlte hw5 gate G-NFC-BL: the read-only bootloader session filter of
- * crownlte-sec-nfc.c (Documentation/crownlte/hardware-5.md section 12).
+ * crownlte hw5 owner gate G-NFC-BL: the command-1-only bootloader session
+ * filter of crownlte-sec-nfc.c (Documentation/crownlte/hardware-5.md
+ * section 12). It forwards only the exact packet the same vendor HAL sends
+ * at every NFC start on 4.9 and blocks every update, erase and write
+ * command the HAL knows; what command 1 does inside the bootloader is not
+ * known (its 7-byte parameter is undocumented).
  *
  * Pure code without kernel API: the host test
  * tools/testing/crownlte/sec-nfc-bl-test.c compiles this same file.
@@ -17,7 +21,8 @@
  * With G-NFC-BL alone, one packet is forwarded per bootloader session:
  * command 1 with its 7-byte parameter, the HAL's cold-reset boot parameter
  * (a .bss buffer the HAL never writes: seven zero bytes), toggle bit either
- * way. Every other write refuses and latches until the next SET_MODE.
+ * way, and only before the session deadline. Every other write refuses and
+ * latches until the next SET_MODE.
  */
 #ifndef CROWNLTE_SEC_NFC_BL_H
 #define CROWNLTE_SEC_NFC_BL_H
@@ -37,7 +42,12 @@ typedef uint8_t u8;
 #define SEC_NFC_BL_CMD_INFO	0x01
 #define SEC_NFC_BL_INFO_PARAM	7
 #define SEC_NFC_BL_INFO_LEN	(SEC_NFC_BL_HDR_LEN + SEC_NFC_BL_INFO_PARAM)
-/* a command 1 whose I2C transfer failed may be sent again, 3 transfers at most */
+/*
+ * a command 1 whose I2C transfer failed may be sent again: at most 3 sends
+ * per session, each one bus transfer attempt (the driver turns the
+ * adapter's arbitration-loss retries off for it). A failed attempt may
+ * still have delivered part or all of the packet.
+ */
 #define SEC_NFC_BL_INFO_TRIES	3
 
 enum sec_nfc_bl_verdict {
@@ -49,6 +59,7 @@ enum sec_nfc_bl_verdict {
 	SEC_NFC_BL_REFUSE_PLEN,		/* parameter length field not 7 */
 	SEC_NFC_BL_REFUSE_PARAM,	/* parameter not the HAL's seven zero bytes */
 	SEC_NFC_BL_REFUSE_AGAIN,	/* command 1 already delivered in this session */
+	SEC_NFC_BL_REFUSE_EXPIRED,	/* the session deadline passed (R3-S2) */
 };
 
 struct sec_nfc_bl {
@@ -69,6 +80,7 @@ static inline const char *sec_nfc_bl_why(enum sec_nfc_bl_verdict v)
 	case SEC_NFC_BL_REFUSE_PLEN:	return "parameter length not 7";
 	case SEC_NFC_BL_REFUSE_PARAM:	return "parameter not zero";
 	case SEC_NFC_BL_REFUSE_AGAIN:	return "second command 1";
+	case SEC_NFC_BL_REFUSE_EXPIRED:	return "session deadline passed";
 	}
 	return "?";
 }
@@ -127,13 +139,16 @@ static inline bool sec_nfc_bl_filtering(const struct sec_nfc_bl *s)
 }
 
 /*
- * One write() while filtering. count is the size the caller asked for; pass
- * count 0 for a buffer that could not be read. A refusal ends the session
- * and latches; the caller then forces the chip to normal mode (unless the
- * verdict is REFUSE_LATCHED: that was done by the first refusal).
+ * One write() while filtering, judged after the buffer was copied (the copy
+ * may sleep). count is the size the caller asked for; pass count 0 for a
+ * buffer that could not be read. expired: the session deadline has passed
+ * now; nothing is forwarded after it, whatever the packet. A refusal ends
+ * the session and latches; the caller then forces the chip to normal mode
+ * (unless the verdict is REFUSE_LATCHED: that was done by the first one).
  */
 static inline enum sec_nfc_bl_verdict sec_nfc_bl_write(struct sec_nfc_bl *s,
-							 const u8 *p, size_t count)
+							 const u8 *p, size_t count,
+							 bool expired)
 {
 	enum sec_nfc_bl_verdict v;
 
@@ -141,7 +156,10 @@ static inline enum sec_nfc_bl_verdict sec_nfc_bl_write(struct sec_nfc_bl *s,
 		return SEC_NFC_BL_REFUSE_LATCHED;
 	if (!s->active)
 		return SEC_NFC_BL_FORWARD;
-	v = sec_nfc_bl_shape(p, count);
+	if (expired)
+		v = SEC_NFC_BL_REFUSE_EXPIRED;
+	else
+		v = sec_nfc_bl_shape(p, count);
 	if (v == SEC_NFC_BL_FORWARD && s->info_done)
 		v = SEC_NFC_BL_REFUSE_AGAIN;
 	if (v != SEC_NFC_BL_FORWARD) {
