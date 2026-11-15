@@ -54,7 +54,8 @@
  *
  * One exception, off unless the DT has samsung,charger-wdt-kick: the charger
  * watchdog kick of 4.9 max77705_chg_set_wdtmr_kick() (charger.c:227-235,
- * called from every health poll, :300). SBoot leaves fast charge on with
+ * called from max77705_get_charging_health(), :300, i.e. when the charger's
+ * HEALTH is read). SBoot leaves fast charge on with
  * CNFG_00.WDTEN=1, and without a kick the charger stops charging after
  * ~80 s (CHG_DTLS 0xb). The kick is a read-modify-write of CNFG_06 (0x69
  * reg 0xbd): bits 1:0 WDTCLR = 01, bits 7:2 as just read. It is sent every
@@ -283,19 +284,23 @@ static const struct {
  *    01 (undervoltage) or 10 (overvoltage), and CHGIN_OK with CHGIN_DTLS
  *    11 or WCIN_OK with WCIN_DTLS 11. 4.9 sec_bat_ovp_uvlo_result() stops
  *    charging on input UV/OV;
- *  - battery NTC (ch4) and charger NTC (ch3) in their table ranges;
- *  - temperatures: exactly 4.9's (int13-fix r2, mx_kick_t49() below). 4.9
- *    kicks the watchdog on every health poll whatever the temperature and
- *    controls temperature with charger writes; this driver writes only the
- *    kick, so it stops kicking exactly where 4.9 turns charging off, and
- *    where 4.9 only limits current it requires the charger's setting to be
- *    within that limit already. The charger NTC alone never stops charging
- *    in 4.9 on a 5 V input (its 46.0 C limit is for HV/high-power PD
- *    inputs, which 6.12 never negotiates);
+ *  - battery NTC (ch4), charger NTC (ch3) and USB connector NTC (ch1, r3)
+ *    wired, read in this poll and in their table ranges;
+ *  - 4.9's policy (int13-fix r2/r3, mx_kick_t49() below): 4.9 kicks when
+ *    the charger's HEALTH is read, i.e. from sec_bat_voltage_check() on each
+ *    monitor poll (10 s awake, 30 s asleep by its alarm), except without an
+ *    input, after the 2nd full and in a bad battery health; it controls
+ *    temperature, the safety timer and the end of charge with charger
+ *    writes. This driver writes only the kick (and G-CHG-RESTART), so it
+ *    stops kicking exactly where 4.9 has charging off, and where 4.9 only
+ *    limits it requires the charger's setting to be within that limit
+ *    already. The charger NTC alone never stops charging in 4.9 on a 5 V
+ *    input (its 46.0 C limit is for HV/high-power PD inputs, which 6.12
+ *    never negotiates). While it kicks it holds a wakeup source: this
+ *    monitor does not run in suspend (Sol R3-S3);
  *  - 3000 mV <= VCELL, AvgVCELL <= 4400 mV (CV 4350 mV + 50 mV);
  *  - CNFG_00 has WDTEN and CNFG_00/02/04 equal their probe values, with
- *    CV <= 4350 mV and CC <= 1500 mA (<= 950 mA below 20.0 C, 4.9's 1st
- *    cold-swelling tier with its recovery);
+ *    CV <= 4350 mV and CC <= 1500 mA;
  *  - CNFG_06 bits 7:2 equal their probe value, before and after the kick,
  *    and CHGPROT (bits 3:2) reads 11 = unlocked, as 4.9 init leaves it
  *    (max77705_charger.c:1008-1012). Locked: no kick, no unlock write.
@@ -318,7 +323,7 @@ static const struct {
 #define T49_SWELL_LOW_BLOCK_2ND	50	/* swelling_low_temp_block_2nd (<=): charging off */
 #define T49_SWELL_LOW_RECOV_2ND	100	/* swelling_low_temp_recov_2nd (>=) */
 #define T49_SWELL_RECHG_MV	4000	/* swelling_high/low_rechg_voltage (<): recharge */
-#define T49_SWELL_CV_MV		4150	/* swelling_drop_float_voltage: full at this CV */
+#define T49_SWELL_CV_MV		4150	/* swelling_drop_float_voltage: a swelling top-up needs CV <= it */
 #define T49_SWELL_HIGH_CC_MA	1400	/* swelling_high_temp_current */
 #define T49_SWELL_LOW_CC_MA	950	/* swelling_low_temp_current */
 #define T49_COOL_BLOCK		150	/* swelling_low_temp_block_1st (<=): CC 950 */
@@ -346,8 +351,27 @@ static const struct {
 #define T49_OVERHEAT		1
 #define T49_COLD		2
 #define T49_OVERHEATLIMIT	3
-#define T49_HIGHLIMIT_BLOCK	800	/* temp_highlimit_threshold_normal (wired and wireless) */
-#define T49_HIGHLIMIT_RECOV	750	/* temp_highlimit_recovery_normal: back to OVERHEAT */
+#define T49_SAFETY		4	/* POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE */
+/*
+ * r3 (Sol R3-S1): crownlte 4.9 sets battery,usb_thermal_source = <2>, so the
+ * high limit is on the USB connector NTC (ch1), not the battery NTC
+ */
+#define T49_HIGHLIMIT_BLOCK	800	/* temp_highlimit_threshold_normal (>=, USB NTC) */
+#define T49_HIGHLIMIT_RECOV	750	/* temp_highlimit_recovery_normal: kept while USB > it */
+/* 4.9 status (DISCHARGING = no input, t49_online false) */
+#define T49_ST_CHARGING		0
+#define T49_ST_FULL		1
+#define T49_ST_NOTCHG		2
+/* r3: 4.9 safety timer and full/recharge (crownlte DT) */
+#define T49_EXPIRED_MS		10800000ULL	/* expired_time 10800 s */
+#define T49_RECHG_EXPIRED_MS	5400000ULL	/* recharging_expired_time 5400 s */
+#define T49_STANDARD_CURR	2850		/* standard_curr */
+#define T49_FLOAT_MV		4350		/* chg_float_voltage */
+#define T49_FULL_POLL_S		30		/* polling_time CHARGING: the full monitor poll */
+#define T49_DCNT		5		/* full polls with avg current < 0: timer reset */
+#define T49_FULL_VCELL_MV	4250		/* full_condition_vcell (full_condition_type 9) */
+#define T49_RECHG_MV		4280		/* recharge_condition_vcell (type 4: VCELL) */
+#define T49_RECHG_LOWTEMP_MV	(T49_FLOAT_MV - 150)	/* with the LOW_TEMP event */
 #define T49_EV_LOW_SW		0x10	/* SEC_BAT_CURRENT_EVENT_LOW_TEMP_SWELLING */
 #define T49_EV_HIGH_SW		0x20	/* SEC_BAT_CURRENT_EVENT_HIGH_TEMP_SWELLING */
 #define T49_EV_LOW_TEMP		0x80	/* SEC_BAT_CURRENT_EVENT_LOW_TEMP */
@@ -480,9 +504,18 @@ struct mx_ro {
 	 * (see mx_kick_t49()): health, status NOT_CHARGING, swelling_mode,
 	 * charging_block, the swelling current events, mix_limit, chg_limit
 	 */
-	u8 t49_health;			/* T49_GOOD, T49_OVERHEAT, T49_COLD, T49_OVERHEATLIMIT */
+	u8 t49_health;			/* T49_GOOD .. T49_SAFETY */
+	u8 t49_status;			/* T49_ST_* (with an input) */
 	u8 t49_ev;			/* T49_EV_* (4.9 current_event bits) */
-	bool t49_online, t49_notchg, t49_swell, t49_block, t49_mix, t49_wpc_limit;
+	bool t49_online, t49_swell, t49_block, t49_mix, t49_wpc_limit;
+	/* r3: charging_mode NONE, is_recharging, the gated recharge edge */
+	bool t49_mode_none, t49_rechg, t49_rechg_edge;
+	/* r3: 4.9 safety timer (sec_bat_calculate_safety_time()) and battery/lcd */
+	bool t49_lcd, t49_stop_timer;
+	u8 t49_dcnt;
+	u64 t49_expired_ms, t49_prev_s, t49_poll_s;
+	/* r3 (Sol R3-S3): no suspend while kicking (4.9 woke every 30 s to kick) */
+	struct wakeup_source *kick_ws;
 	/* owner gate G-CHG-RESTART (samsung,charger-wdt-restart) */
 	bool restart_en;
 	bool restart_off;		/* CHG cleared by a restart, not yet set again */
@@ -1138,48 +1171,139 @@ static void t49_event(struct mx_ro *m, u8 ev, u8 mask)
 /* 4.9 has charging off: the reason, else NULL */
 static const char *t49_off(const struct mx_ro *m)
 {
-	if (m->t49_health == T49_OVERHEATLIMIT)
-		return "battery overheat limit (4.9: >= 80.0 C; charging off until <= 45.0 C)";
-	if (m->t49_health == T49_OVERHEAT)
+	switch (m->t49_health) {
+	case T49_OVERHEATLIMIT:
+		return "USB connector overheat limit (4.9: USB NTC >= 80.0 C; charging off until USB <= 75.0 C and battery 5.0..45.0 C)";
+	case T49_OVERHEAT:
 		return "battery overheat (4.9: >= 50.0 C, wireless 45.0 C; charging off until <= 45.0 C, wireless 40.0 C)";
-	if (m->t49_health == T49_COLD)
+	case T49_COLD:
 		return "battery cold (4.9: <= 0.0 C; charging off until >= 5.0 C)";
+	case T49_SAFETY:
+		return "safety timer expired (4.9: charging off until the input is removed)";
+	}
 	if (m->t49_swell && m->t49_block)
 		return (m->t49_ev & T49_EV_LOW_SW) ?
-		       "swelling (low, 4.9: charging off; recharge below 4000 mV to 4150 mV; ends at >= 10.0 C)" :
-		       "swelling (high, 4.9: charging off; recharge below 4000 mV to 4150 mV; ends at <= 39.0 C)";
+		       "swelling (low, 4.9: charging off; ends at >= 10.0 C)" :
+		       "swelling (high, 4.9: charging off; ends at <= 39.0 C)";
+	/* gate closed: the charger's own termination and recharge run */
+	if (m->t49_mode_none && m->t49_block && m->restart_en)
+		return "full (4.9: charging off until VCELL <= 4280 mV, then G-CHG-RESTART recharges)";
 	return NULL;
 }
 
 /*
- * int13-fix r2 (owner: match 4.9 exactly). One poll of 4.9's temperature
- * handling (sec_bat_monitor_work(): temperature check, then swelling check
- * and swelling full check; the input limits of sec_bat_check_mix_temp() and
- * sec_bat_check_wpc_temp()), on 4.9's own state variables, with the
- * crownlte 4.9 DT values (temp_check_count 1: every change at the first
- * sample). @tb battery NTC, @tc charger NTC, 0.1 C. Returns the reason when
- * 4.9 has charging off, else NULL; mx_kick_t49_limit() checks the current
- * limits. 4.9:
- *  - no input (DISCHARGING): the detach sets health GOOD and resets
- *    swelling, mix and chg_limit; every discharging poll's swelling check
+ * 4.9 sec_bat_calculate_safety_time(): at continue_monitor (every full poll,
+ * and the polls that end early) while charging_block is clear. The 3 h
+ * (1.5 h after a recharge) are at standard_curr 2850 mA and stretch with
+ * a lower current; 5 full polls with a negative average current restart
+ * them; with battery/lcd 1 the timer stands still. 4.9's arithmetic and
+ * rounding, unchanged.
+ */
+static void t49_safety_step(struct mx_ro *m, const struct mx_snap *s, u64 now_s)
+{
+	u64 e = m->t49_expired_ms, el;
+	s64 input_power = (s64)s->input_ma * (s->vmax_uv / 1000000) * 1000;
+	int cc = conv_chg_cc_ma(s->cnfg02), curr;
+
+	if (s->iavg_ma < 0)
+		m->t49_dcnt = min(m->t49_dcnt + 1, 255);
+	else
+		m->t49_dcnt = 0;
+	if (m->t49_dcnt >= T49_DCNT) {
+		m->t49_expired_ms = T49_EXPIRED_MS;
+		m->t49_prev_s = 0;
+		m->t49_dcnt = 0;
+		return;
+	} else if (m->t49_lcd && m->t49_stop_timer) {
+		m->t49_prev_s = 0;
+		return;
+	}
+	if (!m->t49_prev_s)
+		m->t49_prev_s = now_s;
+	if (input_power > (s64)cc * T49_FLOAT_MV)
+		curr = cc;
+	else
+		curr = (int)div_s64(input_power, T49_FLOAT_MV) * 9 / 10;
+	if (m->t49_lcd && !m->t49_stop_timer)
+		m->t49_stop_timer = true;
+	else if (!m->t49_lcd && m->t49_stop_timer)
+		m->t49_stop_timer = false;
+	if (curr <= 0)
+		return;
+	el = (now_s - m->t49_prev_s) * 1000;
+	e = div_u64(e * T49_STANDARD_CURR, curr);
+	e = e <= el ? 0 : e - el;
+	m->t49_expired_ms = div_u64(e * curr, T49_STANDARD_CURR);
+	m->t49_prev_s = now_s;
+}
+
+/*
+ * 4.9 sec_bat_check_recharge(), every poll (from sec_bat_voltage_check()):
+ * after the full (status FULL, charging_mode NONE), outside swelling. 4.9
+ * recharges at VCELL <= 4280 mV (4200 mV with LOW_TEMP) by setting CNFG_00
+ * CHG again. With G-CHG-RESTART closed the kick never stopped at the full
+ * (the charger's termination ended the charge and its own recharge starts
+ * it again): that start, CHG_DTLS back at 0x0-0x2, is the recharge here.
+ */
+static bool t49_recharge_due(struct mx_ro *m, const struct mx_snap *s, u8 dtls)
+{
+	int v = (m->t49_ev & T49_EV_LOW_TEMP) ? T49_RECHG_LOWTEMP_MV : T49_RECHG_MV;
+
+	if (m->t49_swell || !m->t49_mode_none)
+		return false;
+	if (m->t49_status == T49_ST_CHARGING)
+		return true;			/* "Re-charging by NOTIMEFULL" */
+	if (m->t49_status != T49_ST_FULL)
+		return false;
+	if (m->restart_en ? s->vcell_mv > v : dtls > 0x2)
+		return false;
+	m->t49_expired_ms = T49_RECHG_EXPIRED_MS;
+	m->t49_prev_s = 0;
+	return true;
+}
+
+/*
+ * int13-fix r2/r3 (owner: match 4.9 exactly). One poll of 4.9's
+ * sec_bat_monitor_work() on 4.9's own state, with the crownlte 4.9 DT values
+ * (temp_check_count 1, full_check_count 1): every poll (10 s) the voltage
+ * check's recharge; every full poll (30 s, polling_time) the safety timer
+ * expiry, the temperature check, the swelling check and the full check;
+ * then continue_monitor (input limits, safety timer). @tb battery NTC,
+ * @tc charger NTC, @tu USB connector NTC, 0.1 C. Returns the reason when
+ * 4.9 has charging off, else NULL; mx_kick_t49_limit() checks the limits.
+ * 4.9:
+ *  - no input (DISCHARGING): the detach sets health GOOD, resets swelling,
+ *    mix, chg_limit, recharge and the safety timer; every discharging poll
  *    clears the swelling events and the 1st cold tier;
- *  - health: OVERHEAT at >= 50.0 C (wireless 45.0 C; OVERHEATLIMIT at
- *    >= 80.0 C, OVERHEAT again at <= 75.0 C), COLD at <= 0.0 C:
- *    charging off (NOT_CHARGING); GOOD again only at <= 45.0 C (wireless
- *    40.0 C) and >= 5.0 C. The poll that enters it skips the swelling
- *    check; later ones run it with NOT_CHARGING, which resets swelling and
- *    clears the swelling events. At the recovery poll 4.9 enters swelling
- *    (charging off) when > 39.0 C or < 10.0 C, else turns charging on (the
- *    1st cold tier set when <= 15.0 C, or < 20.0 C after COLD), and skips
- *    the swelling check;
- *  - swelling: enters at >= 41.0 C or <= 5.0 C (charging off, BUCK_OFF),
- *    ends at <= 39.0 C and >= 10.0 C (charging on; 1st cold tier when
- *    <= 15.0 C, or < 20.0 C after a low swelling); inside, a recharge starts
- *    when VCELL < 4000 mV and runs at CV 4150 mV until the charger reports
- *    full there, at 1400 mA (high) or 950 mA (low; wireless 950 mA both).
- *    This driver cannot lower CV (4350 mV at probe): a recharge ends at
- *    VCELL or average VCELL >= 4150 mV, where 4.9's charger is at CV and
- *    tapering to full;
+ *  - safety timer: 3 h of charging at 2850 mA (1.5 h after a recharge),
+ *    longer at a lower current, standing still with battery/lcd 1, restarted
+ *    by 5 full polls with a negative average current; expired: health
+ *    SAFETY_TIMER_EXPIRE, charging off until the input is removed;
+ *  - health: OVERHEATLIMIT at a USB NTC >= 80.0 C, kept while USB > 75.0 C
+ *    (r3, Sol R3-S1: usb_thermal_source); OVERHEAT at a battery >= 50.0 C
+ *    (wireless 45.0 C), COLD at <= 0.0 C: charging off (NOT_CHARGING);
+ *    GOOD again only at a battery <= 45.0 C (wireless 40.0 C) and
+ *    >= 5.0 C. The poll that enters it skips the swelling check; later ones
+ *    run it with NOT_CHARGING, which resets swelling and clears the
+ *    swelling events. At the recovery poll 4.9 enters swelling (charging
+ *    off) when > 39.0 C or < 10.0 C, else turns charging on (off again if
+ *    full and capacity 100 %; the 1st cold tier set when <= 15.0 C, or
+ *    < 20.0 C after COLD), and skips the swelling check;
+ *  - swelling: enters at >= 41.0 C or <= 5.0 C (charging off, BUCK_OFF,
+ *    safety timer restarted), ends at <= 39.0 C and >= 10.0 C (charging on;
+ *    1st cold tier when <= 15.0 C, or < 20.0 C after a low swelling);
+ *    inside, 4.9 recharges below 4000 mV at CV 4150 mV, 1400 mA (high) or
+ *    950 mA (low; wireless 950 mA both) until the charger reports full.
+ *    r3 (Sol R3-S2): 4.9 writes CV 4150 mV first; this driver cannot, so
+ *    mx_kick_t49_limit() allows that top-up only with the charger's CV
+ *    already <= 4150 mV (4350 mV at probe: in the swelling zone charging
+ *    resumes only when the temperature recovers);
+ *  - full: 4.9's 2nd full (charger FULL with VCELL >= 4250 mV at a capacity
+ *    of 100 %) ends the charge with CHG off (charging_mode NONE). Here it
+ *    is the charger's own end of charge, CHG_DTLS 0x4 (done), with the same
+ *    VCELL and capacity conditions. The kick
+ *    stops there only with G-CHG-RESTART open (4.9's recharge needs CHG
+ *    set again); closed, the charger's termination and recharge run;
  *  - 1st cold tier (outside swelling): <= 15.0 C CC 950 mA until >= 20.0 C;
  *  - mix (wired): batt >= 42.0 C with charger >= 50.0 C limits the input
  *    to 435 mA (425 mA in CNFG_09) until batt <= 39.0 C;
@@ -1192,61 +1316,97 @@ static const char *t49_off(const struct mx_ro *m)
  *    checks (CC <= 1500 mA) allow anyway: no charger-NTC rule.
  */
 static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
-			       int tb, int tc)
+			       int tb, int tc, int tu)
 {
+	u64 now_s = div_u64(s->t_ms, 1000);
 	bool wl = s->cable == CABLE_WIRELESS;
 	int hi_block = wl ? T49_WPC_HIGH_BLOCK : T49_HIGH_BLOCK;
 	int hi_recov = wl ? T49_WPC_HIGH_RECOV : T49_HIGH_RECOV;
 	int lo_block = wl ? T49_WPC_LOW_BLOCK : T49_LOW_BLOCK;
 	int lo_recov = wl ? T49_WPC_LOW_RECOV : T49_LOW_RECOV;
-	u8 pre = m->t49_health;
+	u8 dtls = DTLS01_CHG(s->dtls1);
+	bool full_poll, en_swelling = false, en_rechg = false;
+	u8 pre;
 
 	if (s->cable == CABLE_NONE) {
 		m->t49_online = false;
 		m->t49_health = T49_GOOD;
-		m->t49_notchg = false;
 		m->t49_swell = false;
 		m->t49_mix = false;
 		m->t49_wpc_limit = false;
+		m->t49_mode_none = false;
+		m->t49_rechg = false;
+		m->t49_rechg_edge = false;
+		m->t49_expired_ms = T49_EXPIRED_MS;
+		m->t49_prev_s = 0;
 		t49_event(m, 0, T49_EV_SW_MODE);
 		return NULL;
 	}
 	if (!m->t49_online) {
-		/* 4.9 attach: CHARGING, charger on */
+		/* 4.9 attach: CHARGING, charger on, polling_count 1 (full poll next) */
 		m->t49_online = true;
+		m->t49_status = T49_ST_CHARGING;
 		m->t49_block = false;
+		m->t49_poll_s = 0;
 	}
 
-	/* input limits, every poll with an input */
-	m->t49_mix = !wl && ((!m->t49_mix && tb >= T49_MIX_BATT && tc >= T49_MIX_CHG) ||
-			     (m->t49_mix && tb > T49_MIX_RECOV));
-	m->t49_wpc_limit = wl && ((!m->t49_wpc_limit && tb >= T49_WPC_LIMIT_TEMP) ||
-				  (m->t49_wpc_limit && tb > T49_WPC_LIMIT_RECOV));
+	/* polling_count: every 3rd poll (30 s) is a full one, whatever ends it */
+	full_poll = !m->t49_poll_s || now_s - m->t49_poll_s >= T49_FULL_POLL_S;
+	if (full_poll)
+		m->t49_poll_s = now_s;
+
+	/* sec_bat_voltage_check(), every poll */
+	if (t49_recharge_due(m, s, dtls)) {
+		m->t49_mode_none = false;
+		m->t49_rechg = true;
+		if (!m->t49_swell)
+			m->t49_block = false;
+		m->t49_rechg_edge = m->restart_en;
+		goto continue_monitor;
+	}
+	/* the short polls end here (4.9 skip_current_monitor) */
+	if (!full_poll)
+		return t49_off(m);
+
+	/* sec_bat_time_management() */
+	if (!m->t49_block && m->t49_expired_ms == 0 &&
+	    m->t49_status != T49_ST_NOTCHG) {
+		m->t49_mode_none = true;
+		m->t49_health = T49_SAFETY;
+		m->t49_status = T49_ST_NOTCHG;
+		m->t49_rechg = false;
+		m->t49_block = true;
+		goto continue_monitor;
+	}
 
 	/* sec_bat_temperature_check() */
-	if (tb >= T49_HIGHLIMIT_BLOCK) {
+	if (m->t49_health == T49_SAFETY)
+		goto continue_monitor;
+	pre = m->t49_health;
+	if (tu >= T49_HIGHLIMIT_BLOCK)
 		m->t49_health = T49_OVERHEATLIMIT;
-	} else if (tb >= hi_block) {
-		if (m->t49_health != T49_OVERHEATLIMIT || tb <= T49_HIGHLIMIT_RECOV)
-			m->t49_health = T49_OVERHEAT;
-	} else if (tb <= hi_recov && tb >= lo_recov)
+	else if (tu > T49_HIGHLIMIT_RECOV && m->t49_health == T49_OVERHEATLIMIT)
+		;
+	else if (tb >= hi_block)
+		m->t49_health = T49_OVERHEAT;
+	else if (tb <= hi_recov && tb >= lo_recov)
 		m->t49_health = T49_GOOD;
 	else if (tb <= lo_block)
 		m->t49_health = T49_COLD;
 	if (m->t49_health != T49_GOOD) {
 		m->t49_block = true;
 		if (m->t49_health != pre) {
-			m->t49_notchg = true;
-			return t49_off(m);	/* 4.9 returns before the swelling check */
+			m->t49_status = T49_ST_NOTCHG;
+			goto continue_monitor;	/* before the swelling check */
 		}
 		/* later polls: the swelling check sees NOT_CHARGING */
 		m->t49_swell = false;
 		t49_event(m, 0, T49_EV_SW_MODE);
-		return t49_off(m);
+		goto continue_monitor;
 	}
-	if (m->t49_notchg) {
-		/* 4.9 "recovered from not charging"; no swelling check this poll */
-		m->t49_notchg = false;
+	if (m->t49_status == T49_ST_NOTCHG) {
+		/* "recovered from not charging"; no swelling check this poll */
+		m->t49_status = s->capacity >= 100 ? T49_ST_FULL : T49_ST_CHARGING;
 		if (tb > T49_SWELL_HIGH_RECOV || tb < T49_SWELL_LOW_RECOV_2ND) {
 			m->t49_swell = true;
 			m->t49_block = true;
@@ -1255,11 +1415,11 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 			else
 				t49_event(m, T49_EV_LOW_SW, T49_EV_LOW_SW);
 		} else {
-			m->t49_block = false;
+			m->t49_block = m->t49_status == T49_ST_FULL && m->t49_mode_none;
 			if (tb <= T49_COOL_BLOCK || (tb < T49_COOL_RECOV && pre == T49_COLD))
 				t49_event(m, T49_EV_LOW_TEMP, T49_EV_SW_MODE);
 		}
-		return t49_off(m);
+		goto continue_monitor;
 	}
 
 	/* sec_bat_swelling_check() */
@@ -1269,6 +1429,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 			m->t49_block = true;
 			t49_event(m, tb >= T49_SWELL_HIGH_BLOCK ? T49_EV_HIGH_SW : T49_EV_LOW_SW,
 				  T49_EV_SW_MODE);
+			en_swelling = true;
 		} else if (tb <= T49_COOL_BLOCK && !(m->t49_ev & T49_EV_LOW_TEMP)) {
 			t49_event(m, T49_EV_LOW_TEMP, T49_EV_LOW_TEMP);
 		} else if (tb >= T49_COOL_RECOV && (m->t49_ev & T49_EV_LOW_TEMP)) {
@@ -1278,6 +1439,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	if (m->t49_swell) {
 		if (tb <= T49_SWELL_HIGH_RECOV && tb >= T49_SWELL_LOW_RECOV_2ND) {
 			m->t49_swell = false;
+			m->t49_mode_none = false;	/* charging_mode 1ST */
 			if (tb <= T49_COOL_BLOCK ||
 			    (tb < T49_COOL_RECOV && (m->t49_ev & T49_EV_LOW_SW)))
 				t49_event(m, T49_EV_LOW_TEMP, T49_EV_SW_MODE);
@@ -1286,24 +1448,53 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 			m->t49_block = false;
 		} else if (s->vcell_mv < T49_SWELL_RECHG_MV && m->t49_block) {
 			m->t49_block = false;
+			m->t49_mode_none = false;	/* charging_mode 1ST */
+			en_rechg = true;
 			if (tb < T49_SWELL_LOW_RECOV_2ND)
 				t49_event(m, T49_EV_LOW_SW, T49_EV_SW_MODE);
 			else if (tb > T49_SWELL_HIGH_RECOV)
 				t49_event(m, T49_EV_HIGH_SW, T49_EV_SW_MODE);
 		}
 	}
-	/* sec_bat_swelling_fullcharged_check(), see above for the full proxy */
-	if (m->t49_swell && !m->t49_block &&
-	    max(s->vcell_mv, s->avgvcell_mv) >= T49_SWELL_CV_MV)
+	if (en_swelling && !en_rechg) {
+		/* "SAFETY TIME RESET (SWELLING MODE CHARING STOP!)" */
+		m->t49_expired_ms = T49_EXPIRED_MS;
+		m->t49_prev_s = 0;
+	}
+	if (m->t49_swell && !m->t49_block) {
+		/* sec_bat_swelling_fullcharged_check(): the charger reports FULL */
+		if (chg_dtls_status(dtls) == POWER_SUPPLY_STATUS_FULL) {
+			m->t49_mode_none = true;
+			m->t49_rechg = false;
+			m->t49_block = true;
+			m->t49_expired_ms = T49_EXPIRED_MS;
+			m->t49_prev_s = 0;
+		}
+	} else if (!m->t49_mode_none && dtls == 0x4 &&
+		   s->vcell_mv >= T49_FULL_VCELL_MV && s->capacity >= 100) {
+		/* sec_bat_fullcharged_check(): the 2nd full (4.9: only at 100 %) */
+		m->t49_status = T49_ST_FULL;
+		m->t49_mode_none = true;
+		m->t49_rechg = false;
 		m->t49_block = true;
+	}
+
+continue_monitor:
+	/* sec_bat_set_charging_current(): mix (wired), wpc chg_limit (wireless) */
+	m->t49_mix = !wl && ((!m->t49_mix && tb >= T49_MIX_BATT && tc >= T49_MIX_CHG) ||
+			     (m->t49_mix && tb > T49_MIX_RECOV));
+	m->t49_wpc_limit = wl && ((!m->t49_wpc_limit && tb >= T49_WPC_LIMIT_TEMP) ||
+				  (m->t49_wpc_limit && tb > T49_WPC_LIMIT_RECOV));
+	if (!m->t49_block)
+		t49_safety_step(m, s, now_s);
 	return t49_off(m);
 }
 
 /*
  * The current limits of the 4.9 state (sec_bat_set_charging_current(): the
  * low swelling event, the high one, then the 1st cold tier; the mix and
- * wireless input limits). The kick is allowed only when the charger's own
- * setting is within them.
+ * wireless input limits), and r3 (Sol R3-S2) the swelling CV. The kick is
+ * allowed only when the charger's own setting is within them.
  */
 static const char *mx_kick_t49_limit(const struct mx_ro *m, const struct mx_snap *s)
 {
@@ -1313,6 +1504,8 @@ static const char *mx_kick_t49_limit(const struct mx_ro *m, const struct mx_snap
 
 	if (s->cable == CABLE_NONE)
 		return NULL;
+	if (m->t49_swell && !m->t49_block && conv_float_mv(s->cnfg04) > T49_SWELL_CV_MV)
+		return "swelling zone: CV above 4.9's swelling 4150 mV (4.9 writes it before a top-up; G-CHG-CV not implemented): no top-up until the temperature recovers";
 	if (m->t49_ev & T49_EV_LOW_SW) {
 		cap = wl ? T49_SWELL_WC_CC_MA : T49_SWELL_LOW_CC_MA;
 		why = "low swelling: CC above 4.9's 950 mA";
@@ -1350,12 +1543,17 @@ static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 		return "battery NTC not usable";
 	if (mx_kick_therm_bad(s, THERM_CHG))
 		return "charger NTC not usable";
+	/* r3 (Sol R3-S1): 4.9's high limit is on the USB connector NTC */
+	if (!m->therm[THERM_USB].ch)
+		return "USB NTC not wired";
+	if (mx_kick_therm_bad(s, THERM_USB))
+		return "USB NTC not usable";
 	if (!s->present)
 		return "battery not present";
 
 	tb = s->therm_dc[THERM_BATT];
 	tc = s->therm_dc[THERM_CHG];
-	why = mx_kick_t49(m, s, tb, tc);
+	why = mx_kick_t49(m, s, tb, tc, s->therm_dc[THERM_USB]);
 	if (why)
 		return why;
 
@@ -1501,8 +1699,13 @@ static void mx_chg_restart(struct mx_ro *m)
 		return;
 	}
 	dtls = DTLS01_CHG(d1);
-	if (dtls != 0x0b && dtls != 0x08)
+	/*
+	 * r3: also 4.9's recharge after the full (CNFG_00 CHG set again), which
+	 * mx_kick_t49() flags with the gate open
+	 */
+	if (dtls != 0x0b && dtls != 0x08 && !m->t49_rechg_edge)
 		return;
+	m->t49_rechg_edge = false;
 	if (!(want & MX_RESTART_CHG)) {
 		why = "CNFG_00 at probe has CHG off: nothing to restart";
 	} else if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
@@ -1533,6 +1736,29 @@ static void mx_chg_restart(struct mx_ro *m)
 		dev_info(m->dev, "G-CHG-RESTART: charger restarted after CHG_DTLS %x (4.9 set_charger_state off/on), restarts=%lu\n",
 			 dtls, m->restarts);
 	}
+}
+
+/*
+ * r3 (Sol R3-S3): 4.9 kicks from its monitor, every 10 s awake and, while
+ * charging, every 30 s asleep (its alarm wakes the system). This monitor
+ * does not run in suspend, so the system stays awake while the kick goes on
+ * and, with G-CHG-RESTART open, while a 4.9 temperature stop waits for its
+ * recovery (4.9 re-checks it every 30 s asleep). Caller holds m->lock.
+ */
+static void mx_kick_ws(struct mx_ro *m, const struct mx_snap *s)
+{
+	bool input = s && s->valid && s->cable != CABLE_NONE && !s->in_fault;
+	bool hold = !m->stopping && input &&
+		    (m->kicking || (m->restart_en && m->t49_online &&
+				    m->t49_health != T49_SAFETY &&
+				    !(m->t49_mode_none && m->t49_block)));
+
+	if (!m->kick_ws)
+		return;
+	if (hold)
+		__pm_stay_awake(m->kick_ws);
+	else
+		__pm_relax(m->kick_ws);
 }
 
 /* After every sample attempt; @s is NULL when the sample failed. */
@@ -1569,6 +1795,7 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 				 "charger wdt kick: watchdog had already expired (chg_dtls b); a kick does not restart charging (4.9 restarts it: owner gate G-CHG-RESTART, closed)\n");
 		}
 		mx_chg_restart(m);
+		mx_kick_ws(m, s);
 		return;
 	}
 
@@ -1592,6 +1819,7 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 		m->kick_stops++;
 	m->kicking = false;
 	m->kick_why = why;
+	mx_kick_ws(m, s);
 }
 
 /*
@@ -1983,7 +2211,40 @@ MX_THERM_ATTR(chg_temp_adc, THERM_CHG, true);
 MX_THERM_ATTR(usb_temp, THERM_USB, false);
 MX_THERM_ATTR(usb_temp_adc, THERM_USB, true);
 
+/*
+ * r3: 4.9 battery/lcd (sec_battery_sysfs.c BATT_EVENT_LCD): the framework
+ * writes 1/0 with the screen on/off; the 4.9 safety timer stands still
+ * while it is 1. Default 0, as 4.9. Not a device write.
+ */
+static ssize_t lcd_show(struct device *dev, struct device_attribute *attr,
+			char *buf)
+{
+	struct mx_ro *m = power_supply_get_drvdata(to_power_supply(dev));
+	bool v;
+
+	mutex_lock(&m->lock);
+	v = m->t49_lcd;
+	mutex_unlock(&m->lock);
+	return sysfs_emit(buf, "%d\n", v);
+}
+
+static ssize_t lcd_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct mx_ro *m = power_supply_get_drvdata(to_power_supply(dev));
+	int x;
+
+	if (sscanf(buf, "%10d", &x) != 1)
+		return -EINVAL;
+	mutex_lock(&m->lock);
+	m->t49_lcd = x;
+	mutex_unlock(&m->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(lcd);
+
 static struct attribute *mx_bat_attrs[] = {
+	&dev_attr_lcd.attr,
 	&dev_attr_batt_temp.attr,
 	&dev_attr_batt_temp_adc.attr,
 	&dev_attr_chg_temp.attr,
@@ -2281,6 +2542,7 @@ static void mx_parse_dt(struct mx_ro *m)
 	m->kick_en = of_property_read_bool(np, "samsung,charger-wdt-kick");
 	/* int13-fix r2: owner gate G-CHG-RESTART, only together with the kick */
 	m->restart_en = m->kick_en && of_property_read_bool(np, "samsung,charger-wdt-restart");
+	m->t49_expired_ms = T49_EXPIRED_MS;	/* 4.9 parse: battery->expired_time */
 
 	if (!m->fg_resistor)
 		m->fg_resistor = 1;
@@ -2290,6 +2552,13 @@ static void mx_parse_dt(struct mx_ro *m)
 		m->cap_min = 0;
 	m->poll_ms = clamp(m->poll_ms, 1000U, 600000U);
 	m->poll_chg_ms = clamp(m->poll_chg_ms, 1000U, 600000U);
+}
+
+static void mx_ws_unregister(void *data)
+{
+	struct mx_ro *m = data;
+
+	wakeup_source_unregister(m->kick_ws);
 }
 
 static void mx_cancel(void *data)
@@ -2305,6 +2574,8 @@ static void mx_cancel(void *data)
 	mutex_lock(&m->lock);
 	m->stopping = true;
 	mx_chg_restart_retry(m);	/* never leave CHG cleared behind */
+	if (m->kick_ws)
+		__pm_relax(m->kick_ws);
 	mutex_unlock(&m->lock);
 	cancel_delayed_work_sync(&m->notify);
 	cancel_delayed_work_sync(&m->adc_selftest);
@@ -2503,6 +2774,17 @@ static int mx_probe(struct i2c_client *client)
 	if (IS_ERR(m->psy_wl))
 		return dev_err_probe(dev, PTR_ERR(m->psy_wl), "wireless psy\n");
 
+	if (m->kick_en) {
+		m->kick_ws = wakeup_source_register(dev, "max77705-chg-wdt");
+		if (!m->kick_ws)
+			dev_err(dev, "charger wdt kick: no wakeup source: a suspend longer than ~80 s while charging ends the charge\n");
+		else {
+			ret = devm_add_action_or_reset(dev, mx_ws_unregister, m);
+			if (ret)
+				return ret;
+		}
+	}
+
 	/* devm unwinds in reverse: stop the works before the supplies go */
 	ret = devm_add_action_or_reset(dev, mx_cancel, m);
 	if (ret)
@@ -2510,7 +2792,7 @@ static int mx_probe(struct i2c_client *client)
 
 	if (m->kick_en)
 		dev_info(dev,
-			 "charger wdt kick enabled: CNFG_06 %02x at probe, every %d ms while 4.9 would charge (off: batt >= 50.0 C until <= 45.0 C, <= 0.0 C until >= 5.0 C, swelling >= 41.0 C / <= 5.0 C outside its recharge below 4000 mV to 4150 mV; no charger-NTC stop), %d..%d mV, CV <= %d mV, CC <= %d mA; charger restart (G-CHG-RESTART) %s\n",
+			 "charger wdt kick enabled: CNFG_06 %02x at probe, every %d ms while 4.9 would charge (off: batt >= 50.0 C until <= 45.0 C, <= 0.0 C until >= 5.0 C, USB NTC >= 80.0 C until <= 75.0 C, swelling >= 41.0 C / <= 5.0 C until 39.0..10.0 C, safety timer; no charger-NTC stop), %d..%d mV, CV <= %d mV, CC <= %d mA; awake while kicking; charger restart (G-CHG-RESTART) %s\n",
 			 m->chg_cfg0[CHG_REG_CNFG_06 - CHG_REG_CNFG_FIRST],
 			 KICK_PERIOD_MS, KICK_VCELL_MIN_MV, KICK_VCELL_MAX_MV,
 			 KICK_CV_MAX_MV, KICK_CC_MAX_MA,
