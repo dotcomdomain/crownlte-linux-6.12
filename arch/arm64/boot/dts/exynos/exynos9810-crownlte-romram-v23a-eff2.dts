@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM efficiency 2 (branch crownlte-eff-2). Trial DTB.
+ *
+ * The integration-13 trial DTB plus samsung,s2idle on the cpuidle node: a
+ * real s2idle (enter_s2idle on C2 where armed, an s2idle-only WFI state
+ * elsewhere): in s2idle every CPU freezes its tick and the last one
+ * suspends timekeeping, so s2idle no longer counts toward PID1's 600 s
+ * (CLOCK_MONOTONIC stops, as in deep). LITTLE C2 stays parked.
+ * The MUIC path-switch poll and the grip debug work change in code only.
+ * See Documentation/crownlte/efficiency-2.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int13.dts"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a efficiency 2 (int13 + real s2idle)";
+};
+
+&{/soc@0/cpuidle@14070000} {
+	samsung,s2idle;
+};

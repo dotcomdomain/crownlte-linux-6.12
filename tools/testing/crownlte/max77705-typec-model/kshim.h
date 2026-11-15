@@ -86,6 +86,18 @@ struct work_struct { void (*fn)(struct work_struct *); };
 struct delayed_work { struct work_struct work; long due; int deferrable; };
 struct workqueue_struct { int x; };
 extern struct workqueue_struct *system_freezable_power_efficient_wq;
+extern struct workqueue_struct *system_wq;	/* eff-2: the path-switch poll */
+#define lockdep_assert_held(l) ((void)(l))
+#ifndef U8_MAX
+#define U8_MAX 255
+#endif
+typedef unsigned long long u64;
+#ifndef min_t
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#endif
+#ifndef max
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#endif
 #define INIT_DELAYED_WORK(w, f) do { (w)->work.fn = (f); (w)->due = -1; (w)->deferrable = 0; } while (0)
 #define INIT_DEFERRABLE_WORK(w, f) do { (w)->work.fn = (f); (w)->due = -1; (w)->deferrable = 1; } while (0)
 static inline struct delayed_work *to_delayed_work(struct work_struct *w) { return container_of(w, struct delayed_work, work); }

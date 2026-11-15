@@ -143,6 +143,8 @@
 
 #include "dt_idle_states.h"
 
+#include <linux/suspend.h>
+
 #define E9810_NR_CLUSTERS		2
 #define E9810_NR_PHYCPUS		8
 
@@ -222,6 +224,7 @@ struct e9810_cluster {
 	u32 psci_state[CPUIDLE_STATE_MAX];
 	unsigned int id;
 	int c2_idx;
+	int s2i_idx;		/* eff-2: the s2idle-only WFI state, or -1 */
 	bool verified;
 	bool registered;
 	const char *why;
@@ -385,6 +388,38 @@ static __cpuidle int e9810_enter_wfi(struct cpuidle_device *dev,
 {
 	cpu_do_idle();
 	return 0;
+}
+
+/*
+ * eff-2 (DT samsung,s2idle): s2idle states. Upstream s2idle
+ * (enter_s2idle_proper()) uses only a state above index 0 that has
+ * ->enter_s2idle; it freezes the CPU's tick around it, and the last CPU to
+ * freeze suspends timekeeping. Without such a state on every online CPU the
+ * s2idle loop runs ordinary idle: the tick keeps running and timekeeping
+ * never stops (integration-11 R11).
+ *  - C2 (index 1) gets ->enter_s2idle = e9810_enter_c2(): the same gated
+ *    entry (arm mask, quarantine, LITTLE limit, fallback to WFI), so s2idle
+ *    uses C2 exactly where run-time idle may (big cores once armed; LITTLE
+ *    stays parked: its C2 keeps the driver bit and is never chosen).
+ *  - Each cluster gets one more state, "WFI-S2I": plain WFI with
+ *    ->enter_s2idle, the deepest safe state for a CPU whose C2 is not armed
+ *    (CPU0, LITTLE, big before arming or after a quarantine). It is held
+ *    disabled through the driver bit except between PM_SUSPEND_PREPARE and
+ *    PM_POST_SUSPEND, so no governor ever picks it at run time; its huge
+ *    target residency keeps it out of a governor's choice inside that
+ *    window too (find_deepest_state() ignores residency). Inside s2idle
+ *    find_deepest_state() takes the enabled state with the largest exit
+ *    latency, so C2 (455/230 us) wins over WFI-S2I (1 us) where both are on.
+ */
+#define E9810_S2I_RESIDENCY_US	0x7fffffffU	/* ~36 min: never a governor pick */
+
+static bool e9810_s2idle;
+
+static __cpuidle int e9810_enter_s2i_wfi(struct cpuidle_device *dev,
+					 struct cpuidle_driver *drv, int idx)
+{
+	cpu_do_idle();
+	return idx;
 }
 
 /*
@@ -643,11 +678,29 @@ static void e9810_parse_states(struct e9810_cluster *cl)
 		}
 		cl->c2_idx = idx;
 		drv->states[idx].enter = e9810_enter_c2;
-		drv->states[idx].enter_s2idle = NULL;
+		/* eff-2: the same gated entry in s2idle (see e9810_enter_s2i_wfi()) */
+		drv->states[idx].enter_s2idle = e9810_s2idle ? e9810_enter_c2 : NULL;
 		drv->states[idx].flags |= CPUIDLE_FLAG_OFF;
 		cl->psci_state[idx++] = state;
 	}
 	of_node_put(cpu_node);
+
+	/* eff-2: the s2idle-only WFI state, held off by e9810_take_gate() */
+	cl->s2i_idx = -1;
+	if (e9810_s2idle && cl->c2_idx > 0 && idx < CPUIDLE_STATE_MAX) {
+		struct cpuidle_state *s = &drv->states[idx];
+
+		memset(s, 0, sizeof(*s));
+		strscpy(s->name, "WFI-S2I", CPUIDLE_NAME_LEN);
+		strscpy(s->desc, "s2idle only: WFI, tick frozen", CPUIDLE_DESC_LEN);
+		s->enter = e9810_enter_wfi;
+		s->enter_s2idle = e9810_enter_s2i_wfi;
+		/* > 0: find_deepest_state() skips an exit latency of 0 */
+		s->exit_latency = 1;
+		s->target_residency = E9810_S2I_RESIDENCY_US;
+		s->flags = CPUIDLE_FLAG_OFF;
+		cl->s2i_idx = idx++;
+	}
 	drv->state_count = idx;
 }
 
@@ -669,8 +722,62 @@ static void e9810_take_gate(struct e9810_cluster *cl)
 		d = &dev->states_usage[cl->c2_idx].disable;
 		WRITE_ONCE(*d, (*d | CPUIDLE_STATE_DISABLED_BY_DRIVER) &
 			       ~CPUIDLE_STATE_DISABLED_BY_USER);
+		/* eff-2: off except inside a system suspend (e9810_s2i_pm()) */
+		if (cl->s2i_idx > 0) {
+			d = &dev->states_usage[cl->s2i_idx].disable;
+			WRITE_ONCE(*d, (*d | CPUIDLE_STATE_DISABLED_BY_DRIVER) &
+				       ~CPUIDLE_STATE_DISABLED_BY_USER);
+		}
 	}
 }
+
+/*
+ * eff-2: open the WFI-S2I states for the length of a system suspend and
+ * close them after it. Only the driver bit changes (the user bit stays as
+ * the user left it). Outside the window no governor can select them; inside
+ * it a governor still never does (target residency), only s2idle.
+ */
+static void e9810_s2i_gate(bool open)
+{
+	unsigned int c, cpu;
+
+	for (c = 0; c < E9810_NR_CLUSTERS; c++) {
+		struct e9810_cluster *cl = &e9810_clusters[c];
+
+		if (!cl->registered || cl->s2i_idx <= 0)
+			continue;
+		for_each_cpu(cpu, &cl->cpus) {
+			struct cpuidle_device *dev = per_cpu(cpuidle_devices, cpu);
+			unsigned long long *d;
+
+			if (!dev)
+				continue;
+			d = &dev->states_usage[cl->s2i_idx].disable;
+			if (open)
+				WRITE_ONCE(*d, *d & ~CPUIDLE_STATE_DISABLED_BY_DRIVER);
+			else
+				WRITE_ONCE(*d, *d | CPUIDLE_STATE_DISABLED_BY_DRIVER);
+		}
+	}
+}
+
+static int e9810_s2i_pm(struct notifier_block *nb, unsigned long action,
+			void *data)
+{
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		e9810_s2i_gate(true);
+		break;
+	case PM_POST_SUSPEND:
+		e9810_s2i_gate(false);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block e9810_s2i_nb = {
+	.notifier_call = e9810_s2i_pm,
+};
 
 static int e9810_register_cluster(struct e9810_cluster *cl)
 {
@@ -3829,6 +3936,8 @@ static int e9810_cpuidle_probe(struct platform_device *pdev)
 	e9810_little_c2_cfg = e9810_little_c2;
 	e9810_little_ltimer = of_property_read_bool(np,
 					"samsung,c2-little-local-timer");
+	/* eff-2: before e9810_setup() parses the states */
+	e9810_s2idle = of_property_read_bool(np, "samsung,s2idle");
 	pr_info("LITTLE C2 %s, cluster-0 C2 limit %d%s%s\n",
 		e9810_little_c2 ? "enabled" : "disabled (WFI only)",
 		e9810_little_limit_cfg,
@@ -3838,6 +3947,14 @@ static int e9810_cpuidle_probe(struct platform_device *pdev)
 	/* The quarantine an earlier boot recorded applies to every arming. */
 	e9810_qm_init(&pdev->dev);
 	e9810_setup_why = e9810_setup(pdev);
+	if (e9810_s2idle) {
+		int ret2 = register_pm_notifier(&e9810_s2i_nb);
+
+		pr_info("s2idle: C2 where armed, else WFI-S2I (tick frozen, timekeeping suspended by the last CPU); cluster0 state %d, cluster1 state %d%s\n",
+			e9810_clusters[0].registered ? e9810_clusters[0].s2i_idx : -1,
+			e9810_clusters[1].registered ? e9810_clusters[1].s2i_idx : -1,
+			ret2 ? " (PM notifier FAILED: WFI-S2I stays off, s2idle as before)" : "");
+	}
 	if (e9810_setup_why)
 		pr_warn("deep idle not available, WFI only: %s\n",
 			e9810_setup_why);

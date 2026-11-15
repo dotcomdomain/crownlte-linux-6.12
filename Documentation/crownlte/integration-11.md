@@ -378,6 +378,11 @@ New:
   real `enter_s2idle` on the deepest safe cpuidle state (big C2; what LITTLE and CPU0 may use),
   which freezes the tick and timekeeping in s2idle, and what the C2 detector and the MCT
   broadcast need for it.
+- **eff-2 note** (`crownlte-eff-2`, `efficiency-2.md` section 1): with DT `samsung,s2idle` on the
+  cpuidle node (the eff2 DTBs) s2idle is real: C2 where armed, an s2idle-only WFI state elsewhere,
+  the tick frozen on every CPU and timekeeping suspended by the last one. R10's pings stop (no
+  scan while frozen), R11 is addressed, and **s2idle no longer counts toward PID1's 600 s**
+  (section 12 row 13: CLOCK_MONOTONIC stops, as in deep). Without the property: as written here.
 
 ## 12. r1 (Sol R1): the A2 no-deadline gate in the sleep-test DTBs; deadline audit
 

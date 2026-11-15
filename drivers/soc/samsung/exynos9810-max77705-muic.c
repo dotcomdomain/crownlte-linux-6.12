@@ -105,7 +105,14 @@ struct s9p_typec;
 struct s9p_muic {
 	struct i2c_client *client;
 	struct s9p_typec *tc;	/* hw4, NULL without samsung,typec-roles */
-	struct delayed_work work;
+	struct delayed_work work;	/* eff-2: deferrable poll */
+	struct delayed_work backstop;	/* eff-2: normal-timer poll */
+	struct mutex poll_lock;		/* the poll state below, both works */
+	bool polls_stopped;		/* remove/shutdown: never re-armed */
+	u8 edge_polls;			/* normal-timer polls left after a change */
+	u8 set_tries;			/* CONTROL1 attempts for the owed apply */
+	bool set_owed;			/* VBUS came back, CONTROL1 not applied */
+	bool resume_check;		/* eff-2 r1: re-apply if VBUS is present after a sleep */
 	u8 last_bc;
 	bool applied;
 };
@@ -164,6 +171,10 @@ static int muic_opcode_result(struct s9p_muic *m, u8 *out, int len)
 					     out);
 }
 
+/* eff-2 r1: every resume with a cable re-applies CONTROL1 (routine line) */
+static struct crownlte_loglimit muic_apply_ll =
+	CROWNLTE_LOGLIMIT_INIT("max77705 CONTROL1 applies", 32);
+
 static int muic_set_path(struct s9p_muic *m, u8 val)
 {
 	u8 res[4] = {};
@@ -176,9 +187,10 @@ static int muic_set_path(struct s9p_muic *m, u8 val)
 	}
 	msleep(20);
 	muic_opcode_result(m, res, sizeof(res));
-	dev_info(&m->client->dev,
-		 "CONTROL1 <= %02x, MCU answered %02x %02x %02x %02x\n",
-		 val, res[0], res[1], res[2], res[3]);
+	if (crownlte_loglimit(&muic_apply_ll))
+		dev_info(&m->client->dev,
+			 "CONTROL1 <= %02x, MCU answered %02x %02x %02x %02x\n",
+			 val, res[0], res[1], res[2], res[3]);
 	m->applied = true;
 	return 0;
 }
@@ -194,41 +206,162 @@ static struct crownlte_loglimit tc_ll =
 	CROWNLTE_LOGLIMIT_INIT("max77705 USB-C attach/role/PD lines", 64);
 
 /*
- * eff-1: whole-second polls (round_jiffies_relative()) share their wakeup
- * with the other 1 s/2 s pollers queued from the same CPU. The poll stays a
- * normal timer: re-applying the USB switch after VBUS returns must not wait
- * for unrelated CPU activity.
+ * eff-2: the path-switch poll (4.9 re-applied CONTROL1 from the MUIC
+ * interrupt; here that interrupt is gated, G-USBC-IRQ, and this poll is the
+ * only way a VBUS return is seen; it must never depend on the USB-C part).
+ *
+ * eff-1 made it a whole-second normal timer: 0.5 wakeups/s of an idle CPU,
+ * cable or not. Now:
+ *  - steady state: a DEFERRABLE poll every poll_ms (2 s), which runs at the
+ *    next tick of a busy CPU and never wakes an idle one, plus a NORMAL
+ *    backstop poll MUIC_BACKSTOP_MS (5 s) out that every poll pushes back.
+ *    While the CPU runs (screen on, or the 4 s per-CPU lockup-detector
+ *    work) the deferrable poll keeps the backstop from firing; on a fully
+ *    idle CPU the backstop bounds the wait: 0.2 wakeups/s at most.
+ *  - a BC_STATUS change, or a CONTROL1 apply that is still owed: normal
+ *    timer at poll_ms for MUIC_EDGE_POLLS polls (no deferral while a VBUS
+ *    change is being settled).
+ * So a VBUS return is seen within poll_ms (+ <= 1 s rounding) while the
+ * system runs and within MUIC_BACKSTOP_MS (+ <= 1 s) when it is idle; the
+ * switch is re-applied in the same poll (eff-1 consumed the edge even when
+ * the write failed). A failed apply stays owed while VBUS is present:
+ * MUIC_SET_TRIES attempts at poll_ms, then a backoff doubling from 2 *
+ * poll_ms to MUIC_SET_BACKOFF_MAX_MS (r1, Sol R1-S2: never given up while
+ * VBUS is present; VBUS going away cancels it).
+ * In s2idle (eff-2: timekeeping suspended) and deep no poll runs. A resume
+ * polls at once and, if VBUS is present then, owes an apply (r1, Sol
+ * R1-S1): an unplug and replug entirely inside the sleep can leave
+ * BC_STATUS at its old value while the MCU dropped CONTROL1.
  */
-static void muic_poll_arm(struct s9p_muic *m)
+#define MUIC_BACKSTOP_MS	5000
+#define MUIC_EDGE_POLLS		3
+#define MUIC_SET_TRIES		5
+#define MUIC_SET_BACKOFF_MAX_MS	60000
+
+/*
+ * poll_lock held: the delay to the next poll while an apply is owed. r2 (Sol
+ * R2-S1): a pending resume check (its BC_STATUS read failed) polls at
+ * poll_ms, not at a backoff left over from before the sleep; once resolved
+ * with VBUS present it restarts the fast retries anyway.
+ */
+static int muic_owed_ms(struct s9p_muic *m, int ms)
+{
+	unsigned int shift;
+	u64 d, cap = max(ms, MUIC_SET_BACKOFF_MAX_MS);
+
+	if (!m->set_owed || m->set_tries < MUIC_SET_TRIES || m->resume_check)
+		return ms;
+	shift = min_t(unsigned int, m->set_tries - MUIC_SET_TRIES + 1, 16);
+	d = min_t(u64, (u64)ms << shift, cap);
+	return (int)d;
+}
+
+static unsigned long muic_delay(int ms)
+{
+	unsigned long d = msecs_to_jiffies(ms);
+
+	return ms >= MSEC_PER_SEC ? round_jiffies_relative(d) : d;
+}
+
+/* poll_lock held */
+static void muic_poll_arm_locked(struct s9p_muic *m)
 {
 	/* poll_ms is writable at runtime: one read decides */
 	int ms = READ_ONCE(s9p_muic_poll_ms);
-	unsigned long delay;
 
-	if (ms <= 0)
+	lockdep_assert_held(&m->poll_lock);
+	if (m->polls_stopped || ms <= 0) {
+		cancel_delayed_work(&m->work);
+		cancel_delayed_work(&m->backstop);
 		return;
-	delay = msecs_to_jiffies(ms);
-	if (ms >= MSEC_PER_SEC)
-		delay = round_jiffies_relative(delay);
-	schedule_delayed_work(&m->work, delay);
+	}
+	if (m->edge_polls || m->set_owed || m->resume_check) {
+		cancel_delayed_work(&m->work);
+		mod_delayed_work(system_wq, &m->backstop,
+				 muic_delay(muic_owed_ms(m, ms)));
+		return;
+	}
+	mod_delayed_work(system_wq, &m->work, muic_delay(ms));
+	mod_delayed_work(system_wq, &m->backstop,
+			 muic_delay(max(ms, MUIC_BACKSTOP_MS)));
 }
 
-static void muic_poll(struct work_struct *work)
+static void muic_poll_run(struct s9p_muic *m)
 {
-	struct s9p_muic *m = container_of(work, struct s9p_muic, work.work);
-	int bc = muic_read(m, REG_BC_STATUS);
+	int path = READ_ONCE(s9p_muic_path);
+	int bc;
 
+	mutex_lock(&m->poll_lock);
+	if (m->polls_stopped) {
+		mutex_unlock(&m->poll_lock);
+		return;
+	}
+	bc = muic_read(m, REG_BC_STATUS);
 	if (bc >= 0 && (u8)bc != m->last_bc) {
 		if (crownlte_loglimit(&muic_bc_ll))
 			dev_info(&m->client->dev, "BC_STATUS %02x -> %02x\n",
 				 m->last_bc, bc);
 		/* VBUS came back: the MCU may have dropped the switch setting */
-		if ((bc & BC_STATUS_VBUSDET) && !(m->last_bc & BC_STATUS_VBUSDET)
-		    && s9p_muic_path >= 0)
-			muic_set_path(m, s9p_muic_path);
+		if ((bc & BC_STATUS_VBUSDET) && !(m->last_bc & BC_STATUS_VBUSDET)) {
+			m->set_owed = true;
+			m->set_tries = 0;
+		} else if (!(bc & BC_STATUS_VBUSDET)) {
+			m->set_owed = false;	/* VBUS gone: nothing to apply */
+		}
 		m->last_bc = bc;
+		m->edge_polls = MUIC_EDGE_POLLS;
 	}
-	muic_poll_arm(m);
+	/* r1 (Sol R1-S1): after a sleep, VBUS present = apply owed */
+	if (m->resume_check && bc >= 0) {
+		m->resume_check = false;
+		if (bc & BC_STATUS_VBUSDET) {
+			m->set_owed = true;
+			m->set_tries = 0;
+			m->edge_polls = MUIC_EDGE_POLLS;
+		}
+	}
+	if (m->set_owed && path >= 0) {
+		if (!muic_set_path(m, path)) {
+			if (m->set_tries >= MUIC_SET_TRIES)
+				dev_info(&m->client->dev, "CONTROL1 applied after %u failed attempts\n",
+					 m->set_tries);
+			m->set_owed = false;
+			m->set_tries = 0;
+		} else {
+			if (m->set_tries < U8_MAX)
+				m->set_tries++;
+			/* r1 (Sol R1-S2): kept owed, slower, while VBUS is present */
+			if (m->set_tries == MUIC_SET_TRIES)
+				dev_err(&m->client->dev, "CONTROL1 not applied after %u attempts: retrying with backoff up to %u s while VBUS is present\n",
+					m->set_tries, MUIC_SET_BACKOFF_MAX_MS / 1000);
+		}
+	} else if (path < 0) {
+		m->set_owed = false;
+	}
+	if (m->edge_polls)
+		m->edge_polls--;
+	muic_poll_arm_locked(m);
+	mutex_unlock(&m->poll_lock);
+}
+
+static void muic_poll(struct work_struct *work)
+{
+	muic_poll_run(container_of(work, struct s9p_muic, work.work));
+}
+
+static void muic_poll_backstop(struct work_struct *work)
+{
+	muic_poll_run(container_of(work, struct s9p_muic, backstop.work));
+}
+
+/* remove/shutdown: no poll after this returns */
+static void muic_poll_stop(struct s9p_muic *m)
+{
+	mutex_lock(&m->poll_lock);
+	m->polls_stopped = true;
+	mutex_unlock(&m->poll_lock);
+	cancel_delayed_work_sync(&m->work);
+	cancel_delayed_work_sync(&m->backstop);
 }
 
 /*
@@ -1401,8 +1534,12 @@ static int s9p_muic_probe(struct i2c_client *client)
 		muic_log_status(m, "after switch");
 	}
 
-	INIT_DELAYED_WORK(&m->work, muic_poll);
-	muic_poll_arm(m);
+	mutex_init(&m->poll_lock);
+	INIT_DEFERRABLE_WORK(&m->work, muic_poll);
+	INIT_DELAYED_WORK(&m->backstop, muic_poll_backstop);
+	mutex_lock(&m->poll_lock);
+	muic_poll_arm_locked(m);
+	mutex_unlock(&m->poll_lock);
 
 	/* hw4: a failure here never takes the path switch (adb) down */
 	m->tc = tc_probe(m);
@@ -1430,7 +1567,7 @@ static void s9p_muic_remove(struct i2c_client *client)
 	WRITE_ONCE(s9p_otg_host_cache, -ENODEV);	/* int13 r1: unbound */
 	if (m->tc)
 		wakeup_source_unregister(m->tc->ws);
-	cancel_delayed_work_sync(&m->work);
+	muic_poll_stop(m);
 }
 
 /* reboot/power off: dwc3 back to device, the boost off, the masks restored */
@@ -1439,7 +1576,7 @@ static void s9p_muic_shutdown(struct i2c_client *client)
 	struct s9p_muic *m = i2c_get_clientdata(client);
 
 	tc_stop(m->tc, "shutdown");
-	cancel_delayed_work_sync(&m->work);
+	muic_poll_stop(m);
 }
 
 static int s9p_muic_resume(struct device *dev)
@@ -1450,6 +1587,17 @@ static int s9p_muic_resume(struct device *dev)
 	if (m->tc)
 		mod_delayed_work(system_freezable_power_efficient_wq,
 				 &m->tc->work, 0);
+	/*
+	 * eff-2: a cable plugged during the sleep: the path poll at once.
+	 * r1: and an apply owed if VBUS is present then (the poll decides).
+	 */
+	mutex_lock(&m->poll_lock);
+	if (!m->polls_stopped) {
+		m->resume_check = true;
+		if (READ_ONCE(s9p_muic_poll_ms) > 0)
+			mod_delayed_work(system_wq, &m->backstop, 0);
+	}
+	mutex_unlock(&m->poll_lock);
 	return 0;
 }
 
