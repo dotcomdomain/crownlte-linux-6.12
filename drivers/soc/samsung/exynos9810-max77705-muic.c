@@ -39,6 +39,7 @@
 #include <linux/soc/samsung/exynos9810-max77705-muic.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
+#include <soc/samsung/crownlte-max77705-pmic.h>
 #include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-sleep.h>
 
@@ -425,6 +426,13 @@ struct s9p_typec {
 
 	/* MCU interrupt, gate G-USBC-IRQ */
 	bool irq_armed;
+	/*
+	 * int13-fix B1: 0x66 belongs to the PMIC block driver when its DT
+	 * node exists (top_owned): the top-level reads and the INTSRC_MASK
+	 * update go through it; an interrupt setup that found the owner not
+	 * probed yet is retried by the poll (irq_pending).
+	 */
+	bool top_owned, irq_pending;
 	int irq;
 	bool irq_req, irq_wake;
 	bool irq_on;			/* serving the port (not storm-disabled) */
@@ -491,6 +499,43 @@ static int tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask, u8 val,
 	dev_info(t->dev, "%s: %02x:%02x %02x -> %02x\n", gate, addr, reg, old,
 		 rb);
 	return 0;
+}
+
+/*
+ * int13-fix B1: the MAX77705 top level (0x66). Through its owner when the
+ * DT has one (-EPROBE_DEFER until it probed), else raw as hw-4 did.
+ */
+static int tc_top_read(struct s9p_typec *t, u8 reg)
+{
+	u8 v;
+	int ret;
+
+	if (!t->top_owned)
+		return tc_xread(t, TOP_ADDR, reg);
+	ret = crownlte_max77705_pmic_read(reg, &v);
+	return ret ? ret : v;
+}
+
+/* the INTSRC_MASK writes of G-USBC-IRQ (setup and the exact restore) */
+static int tc_top_update(struct s9p_typec *t, u8 reg, u8 mask, u8 val)
+{
+	u8 before = 0, after = 0;
+	int ret;
+
+	if (!t->top_owned)
+		return tc_xupdate(t, TOP_ADDR, reg, mask, val, "G-USBC-IRQ");
+	if (reg != TOP_INTSRC_MASK)
+		return -EPERM;
+	ret = crownlte_max77705_pmic_usbc_irq_mask(mask, val, &before, &after);
+	if (before != after)
+		atomic_inc(&s9p_muic_writes);	/* the MAX77705 write count */
+	if (ret)
+		dev_err(t->dev, "G-USBC-IRQ: %02x:%02x via the 0x66 owner: %02x -> %02x, wanted %02x/%02x: %d\n",
+			TOP_ADDR, reg, before, after, val & mask, mask, ret);
+	else if (before != after)
+		dev_info(t->dev, "G-USBC-IRQ: %02x:%02x %02x -> %02x (via the 0x66 owner)\n",
+			 TOP_ADDR, reg, before, after);
+	return ret;
 }
 
 /* ---- VBUS boost (4.9 max77705_set_otg()), gate G-OTG ---- */
@@ -1018,6 +1063,8 @@ next:
  */
 static int s9p_otg_host_cache = -ENODEV;
 
+static int tc_irq_setup(struct s9p_typec *t);
+
 static int tc_host_state(struct s9p_typec *t)
 {
 	return t->vbus_on || t->role_req == USB_ROLE_HOST ||
@@ -1032,6 +1079,16 @@ static void tc_poll(struct s9p_typec *t)
 	if (t->stopping) {
 		mutex_unlock(&t->lock);
 		return;
+	}
+	/* int13-fix B1: the interrupt setup waited for the 0x66 owner */
+	if (t->irq_pending) {
+		int r = tc_irq_setup(t);
+
+		if (r != -EPROBE_DEFER) {
+			t->irq_pending = false;
+			if (r)
+				dev_err(t->dev, "G-USBC-IRQ: setup after the 0x66 owner failed: %d: polling\n", r);
+		}
 	}
 	ms = tc_poll_locked(t);
 	WRITE_ONCE(s9p_otg_host_cache, tc_host_state(t));
@@ -1075,7 +1132,7 @@ static irqreturn_t tc_irq(int irq, void *data)
 		t->irq_on = false;
 		mutex_unlock(&t->lock);
 		dev_err(t->dev, "G-USBC-IRQ: interrupt storm (INTSRC %02x): disabled, polling\n",
-			tc_xread(t, TOP_ADDR, TOP_INTSRC));
+			tc_top_read(t, TOP_INTSRC));
 		mod_delayed_work(system_freezable_power_efficient_wq, &t->work, 0);
 		return IRQ_HANDLED;
 	}
@@ -1090,8 +1147,7 @@ static int tc_irq_restore_masks(struct s9p_typec *t)
 	int ret = 0, r;
 
 	if (t->pend_intsrc) {	/* the top-level mask first */
-		r = tc_xupdate(t, TOP_ADDR, TOP_INTSRC_MASK, 0xff,
-			       t->sv_intsrc_mask, "G-USBC-IRQ");
+		r = tc_top_update(t, TOP_INTSRC_MASK, 0xff, t->sv_intsrc_mask);
 		if (!r)
 			t->pend_intsrc = false;
 		ret = ret ?: r;
@@ -1116,15 +1172,15 @@ static int tc_irq_setup(struct s9p_typec *t)
 	u16 a = t->m->client->addr;
 	int rev, im, cm, pm, ret;
 
-	rev = tc_xread(t, TOP_ADDR, TOP_PMICREV);
+	rev = tc_top_read(t, TOP_PMICREV);
 	if (rev < 0)
-		return rev;
+		return rev;	/* -EPROBE_DEFER: the 0x66 owner later (retried by the poll) */
 	if ((rev & 0x7) < 2) {
 		/* PASS1 needs the 4.9 dummy-read interrupt clear, not ported */
 		dev_err(t->dev, "G-USBC-IRQ: PMIC revision %02x is PASS1: refused, polling\n", rev);
 		return -ENODEV;
 	}
-	im = tc_xread(t, TOP_ADDR, TOP_INTSRC_MASK);
+	im = tc_top_read(t, TOP_INTSRC_MASK);
 	cm = tc_xread(t, a, REG_CC_INT_M);
 	pm = tc_xread(t, a, REG_PD_INT_M);
 	if (im < 0 || cm < 0 || pm < 0)
@@ -1143,9 +1199,8 @@ static int tc_irq_setup(struct s9p_typec *t)
 	/* top level: only USBC (charger, top and fuel gauge masked: nobody here serves them) */
 	if (!ret) {
 		t->pend_intsrc = true;
-		ret = tc_xupdate(t, TOP_ADDR, TOP_INTSRC_MASK,
-				 INTSRC_CHG_TOP_FG | INTSRC_USBC, INTSRC_CHG_TOP_FG,
-				 "G-USBC-IRQ");
+		ret = tc_top_update(t, TOP_INTSRC_MASK,
+				    INTSRC_CHG_TOP_FG | INTSRC_USBC, INTSRC_CHG_TOP_FG);
 	}
 	if (ret)
 		goto restore;
@@ -1251,11 +1306,13 @@ static struct s9p_typec *tc_probe(struct s9p_muic *m)
 	if (!t->ws)
 		return ERR_PTR(-ENOMEM);
 
+	t->top_owned = crownlte_max77705_pmic_present();
 	if (t->irq_armed) {
 		t->irq = of_irq_get(np, 0);
-		if (t->irq > 0)
-			tc_irq_setup(t);
-		else
+		if (t->irq > 0 && tc_irq_setup(t) == -EPROBE_DEFER) {
+			t->irq_pending = true;
+			dev_info(dev, "G-USBC-IRQ: waiting for the 0x66 owner, polling until then\n");
+		} else if (t->irq <= 0)
 			dev_err(dev, "G-USBC-IRQ: no interrupt in DT (%d): polling\n", t->irq);
 	}
 

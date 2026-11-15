@@ -703,11 +703,111 @@ static void s_comm_hold(void)
 	teardown();
 }
 
+/*
+ * int13-fix B1: the 0x66 owner (crownlte-max77705-pmic.c) on the simulated
+ * bus. owner_mode 1: bound (int13 DT), 0: no owner node (the raw hw-4
+ * path), 2: in the DT but not probed yet (-EPROBE_DEFER). Its write is
+ * mx_update(): gate (G-USBC-IRQ seen on the USB-C node), read, write if
+ * changed (3 tries), read back.
+ */
+static int owner_mode = 1;
+
+bool crownlte_max77705_pmic_present(void)
+{
+	return owner_mode != 0;
+}
+
+int crownlte_max77705_pmic_id(u8 *id, u8 *rev)
+{
+	return owner_mode == 2 ? -EPROBE_DEFER : (*id = reg[A_TOP][0x00], *rev = reg[A_TOP][0x01], 0);
+}
+
+int crownlte_max77705_pmic_read(u8 r, u8 *val)
+{
+	union i2c_smbus_data d;
+	int ret;
+
+	if (owner_mode == 2)
+		return -EPROBE_DEFER;
+	ret = i2c_smbus_xfer(&adap0, 0x66, 0, I2C_SMBUS_READ, r, I2C_SMBUS_BYTE_DATA, &d);
+	if (!ret)
+		*val = d.byte;
+	return ret;
+}
+
+int crownlte_max77705_pmic_usbc_irq_mask(u8 mask, u8 val, u8 *before, u8 *after)
+{
+	union i2c_smbus_data d;
+	int ret, i;
+
+	if (owner_mode == 2)
+		return -EPROBE_DEFER;
+	ret = crownlte_max77705_pmic_read(0x23, before);
+	if (!ret && !np.armed_irq)
+		ret = -EPERM;			/* the owner's gate */
+	if (!ret && ((*before & ~mask) | (val & mask)) != *before) {
+		d.byte = (*before & ~mask) | (val & mask);
+		for (i = 0; i < 3; i++) {
+			ret = i2c_smbus_xfer(&adap0, 0x66, 0, I2C_SMBUS_WRITE, 0x23,
+					     I2C_SMBUS_BYTE_DATA, &d);
+			if (!ret)
+				break;
+		}
+	}
+	i = crownlte_max77705_pmic_read(0x23, after);
+	if (!ret && !i && (*after & mask) != (val & mask))
+		ret = -EIO;
+	return ret ?: i;
+}
+
+/* the owner probes after the USB-C driver: interrupt setup waits, then arms */
+static void s_owner_late(void)
+{
+	int saved = owner_mode;
+
+	owner_mode = 2;
+	scen = "owner_late";
+	hw_reset();
+	memset(&sw0, 0, sizeof(sw0));
+	sw0.actual = USB_ROLE_DEVICE;
+	sw0.desired = USB_ROLE_DEVICE;
+	sw0.apply_at = -1;
+	sw_avail = 1;
+	pol_avail = 1;
+	qos_fail = 0;
+	qos_active = 0;
+	memset(&np, 0, sizeof(np));
+	np.typec = 1;
+	np.armed_irq = 1;
+	memset(&cl, 0, sizeof(cl));
+	cl.addr = 0x25;
+	cl.adapter = &adap0;
+	cl.dev.of_node = &np;
+	polls = 0;
+	CHECK(s9p_muic_probe(&cl) == 0);
+	M = i2c_get_clientdata(&cl);
+	T = M->tc;
+	CHECK(T && T->irq_pending && !T->irq_on && !T->irq_req);
+	CHECK(wr_count[A_TOP] == 0 && reg[A_TOP][0x23] == 0xff);
+	run(2000);
+	CHECK(T->irq_pending && !T->irq_on);	/* still waiting, polling */
+	owner_mode = 1;
+	run(2000);
+	CHECK(!T->irq_pending && T->irq_on && reg[A_TOP][0x23] == 0xf7 &&
+	      reg[A_USBC][0x0f] == 0xfe && reg[A_USBC][0x10] == 0x5f);
+	s9p_muic_remove(&cl);
+	CHECK(reg[A_TOP][0x23] == 0xff && reg[A_USBC][0x0f] == init_usbc[0x0f]);
+	free(T);
+	free(M);
+	owner_mode = saved;
+}
+
 static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
 	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
 	{ "dwc3", s_dwc3 }, { "monitor", s_monitor }, { "qos", s_qos },
 	{ "teardown", s_teardown }, { "nonusb", s_nonusb }, { "comm_hold", s_comm_hold },
+	{ "owner_late", s_owner_late },
 };
 
 int main(int argc, char **argv)
@@ -716,6 +816,9 @@ int main(int argc, char **argv)
 	const char *only = getenv("MODEL_SCEN");
 
 	model_verbose = getenv("MODEL_VERBOSE") != NULL;
+	/* int13-fix B1: MODEL_OWNER=0 runs the raw 0x66 path of hw-4 */
+	if (getenv("MODEL_OWNER"))
+		owner_mode = atoi(getenv("MODEL_OWNER")) ? 1 : 0;
 	for (i = 0; i < (int)ARRAY_SIZE(scens); i++)
 		if (!only || !strcmp(only, scens[i].name))
 			scens[i].fn();

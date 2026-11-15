@@ -5,7 +5,17 @@
  * Stage 1 of the MAX77705 charger/fuel-gauge port. This driver never writes
  * to the MAX77705. It reads the fuel gauge (I2C 0x36), the charger block
  * (0x69), the PMIC ID (0x66) and one USB-C MCU status register (0x25, which
- * is bound to the exynos9810-max77705-muic driver). From these reads it
+ * is bound to the exynos9810-max77705-muic driver).
+ *
+ * int13-fix B1: 0x66 belongs to the PMIC block driver whenever the DT has
+ * its node (crownlte-max77705-pmic, hw-1): that client exists from the
+ * adapter registration on, so a dummy client here always failed with
+ * -EBUSY and the battery never probed. With an owner, the PMIC ID/REV come
+ * from the owner's probe-time cache (crownlte_max77705_pmic_id()), nothing
+ * here touches 0x66, and the probe defers only until the owner has read
+ * them. Without an owner node the old reservation stays. The PMIC ID is
+ * informational: no outcome of it fails the probe (the fuel gauge reads
+ * below prove the chip answers). From these reads it
  * builds the power_supply devices that the Lineage/Samsung health HAL scans:
  * "battery" (Battery), "ac" (Mains), "usb" (USB) and "wireless" (Wireless).
  * The power_supply core adds a tripless thermal zone named "battery" because
@@ -58,6 +68,7 @@
 #include <linux/device.h>
 #include <linux/i2c.h>
 #include <linux/iio/consumer.h>
+#include <soc/samsung/crownlte-max77705-pmic.h>
 #include <linux/iio/iio.h>		/* struct iio_chan_spec: channel number for logs */
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
@@ -392,6 +403,7 @@ struct mx_ro {
 	unsigned long writes;		/* no write path exists; stays 0 */
 	int muic_writes_at_probe;
 	u8 pmic_id, pmic_rev;
+	const char *pmic_src;		/* int13-fix B1: where the ID came from */
 
 	/* charger watchdog kick, samsung,charger-wdt-kick (under lock) */
 	bool kick_en;
@@ -1940,20 +1952,44 @@ static int mx_probe(struct i2c_client *client)
 	if (IS_ERR(m->chg))
 		return dev_err_probe(dev, PTR_ERR(m->chg), "charger 0x%02x busy\n",
 				     MX_ADDR_CHG);
-	m->pmic = devm_i2c_new_dummy_device(dev, m->adap, MX_ADDR_PMIC);
-	if (IS_ERR(m->pmic))
-		return dev_err_probe(dev, PTR_ERR(m->pmic), "pmic 0x%02x busy\n",
-				     MX_ADDR_PMIC);
+	/*
+	 * int13-fix B1: 0x66. With the owner in the DT, its cached ID/REV
+	 * (defer only until the owner's first reads; its later probe steps
+	 * do not matter here). Without it, the old reservation, so no other
+	 * driver gets the address; a busy address is not fatal either.
+	 */
+	if (crownlte_max77705_pmic_present()) {
+		ret = crownlte_max77705_pmic_id(&m->pmic_id, &m->pmic_rev);
+		if (ret == -EPROBE_DEFER)
+			return dev_err_probe(dev, ret,
+					     "waiting for the MAX77705 PMIC owner (0x%02x)\n",
+					     MX_ADDR_PMIC);
+		m->pmic_src = ret ? "owner, ID read failed" : "owner";
+		if (ret)
+			dev_warn(dev, "PMIC ID not available from the 0x%02x owner (%d): continuing\n",
+				 MX_ADDR_PMIC, ret);
+	} else {
+		/* i2c-client-check: only-without samsung,crownlte-max77705-pmic */
+		m->pmic = devm_i2c_new_dummy_device(dev, m->adap, MX_ADDR_PMIC);
+		if (IS_ERR(m->pmic)) {
+			dev_warn(dev, "PMIC 0x%02x has another user (%ld) and no owner node: ID not read, continuing\n",
+				 MX_ADDR_PMIC, PTR_ERR(m->pmic));
+			m->pmic = NULL;
+			m->pmic_src = "busy, not read";
+		} else {
+			ret = mx_read_u8(m, MX_ADDR_PMIC, PMIC_REG_PMICID1, &m->pmic_id) ?:
+			      mx_read_u8(m, MX_ADDR_PMIC, PMIC_REG_PMICREV, &m->pmic_rev);
+			m->pmic_src = ret ? "reserved, read failed" : "reserved";
+			if (ret)
+				dev_warn(dev, "PMIC 0x%02x ID read failed (%d): continuing\n",
+					 MX_ADDR_PMIC, ret);
+		}
+	}
 
 	/* SoC ADC thermistors (may defer until the ADC has probed) */
 	ret = mx_therm_init(m);
 	if (ret)
 		return ret;
-
-	ret = mx_read_u8(m, MX_ADDR_PMIC, PMIC_REG_PMICID1, &m->pmic_id) ?:
-	      mx_read_u8(m, MX_ADDR_PMIC, PMIC_REG_PMICREV, &m->pmic_rev);
-	if (ret)
-		return dev_err_probe(dev, ret, "MAX77705 PMIC does not answer\n");
 
 	ret = mx_fg_word(m, FG_DESIGNCAP, &designcap) ?:
 	      mx_fg_word(m, FG_TEMP, &m->temp_first);
@@ -1989,8 +2025,8 @@ static int mx_probe(struct i2c_client *client)
 		return dev_err_probe(dev, ret, "first sample failed\n");
 
 	dev_info(dev,
-		 "MAX77705 PMIC id %02x rev %02x; FG DesignCap %04x (DT %04x%s), CONFIG %04x (TEX=%d: temperature %s), fg_resistor %u, capacity max %d min %u type 0x%x; %s\n",
-		 m->pmic_id, m->pmic_rev, designcap, m->design_cap,
+		 "MAX77705 PMIC id %02x rev %02x (%s); FG DesignCap %04x (DT %04x%s), CONFIG %04x (TEX=%d: temperature %s), fg_resistor %u, capacity max %d min %u type 0x%x; %s\n",
+		 m->pmic_id, m->pmic_rev, m->pmic_src, designcap, m->design_cap,
 		 designcap == m->design_cap ? ", model present" : ", MISMATCH",
 		 m->snap.config, !!(m->snap.config & FG_CONFIG_TEX),
 		 (m->snap.config & FG_CONFIG_TEX) ? "is host-written (stale until a host writes it)" :

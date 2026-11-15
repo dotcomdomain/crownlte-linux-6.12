@@ -33,6 +33,14 @@
  * 0x32..0x34 (red, green, blue; LED0 = white is unused as in 4.9), LEDRMP
  * 0x36, LEDBLNK 0x38. Currents are clamped to 0xff (4.9 truncated larger
  * values to u8; see hardware-survey.md).
+ *
+ * int13-fix B1: this driver is the ONE owner of 0x66 (its DT client exists
+ * from the adapter registration on, so no other driver can create a client
+ * there). Others go through include/soc/samsung/crownlte-max77705-pmic.h:
+ * the PMIC ID/REV cached at the start of probe (the read-only battery
+ * monitor), single reads under io_lock, and, for hw-4's gate G-USBC-IRQ
+ * (samsung,g-usbc-irq-armed on the MAX77705 USB-C node), the top-level
+ * INTSRC_MASK 0x23 through mx_update() like every other write here.
  */
 
 #include <linux/delay.h>
@@ -48,6 +56,7 @@
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm.h>
 #include <linux/pwm.h>
+#include <soc/samsung/crownlte-max77705-pmic.h>
 #include <linux/slab.h>
 #include <linux/ssp_motorcallback.h>
 #include <linux/string.h>
@@ -73,9 +82,11 @@
 #define MX_MAX_INTENSITY	10000
 #define MX_IO_TRIES		3
 
-enum mx_func { MX_HAPTIC, MX_LED, MX_NFUNC };
+#define MX_REG_INTSRC_MASK	0x23	/* hw-4 G-USBC-IRQ: top-level mask */
 
-static const char *const mx_gate_name[MX_NFUNC] = { "G-HAPTIC", "G-LED" };
+enum mx_func { MX_HAPTIC, MX_LED, MX_USBC_IRQ, MX_NFUNC };
+
+static const char *const mx_gate_name[MX_NFUNC] = { "G-HAPTIC", "G-LED", "G-USBC-IRQ" };
 
 struct mx_allow {
 	enum mx_func func;
@@ -93,6 +104,8 @@ static const struct mx_allow mx_allow[] = {
 	{ MX_LED, MX_REG_LED0BRT + 3, 0xff },	/* blue */
 	{ MX_LED, MX_REG_LEDRMP, 0xff },
 	{ MX_LED, MX_REG_LEDBLNK, 0xff },
+	/* int13-fix B1: hw-4's interrupt mask setup/restore (exact saved values) */
+	{ MX_USBC_IRQ, MX_REG_INTSRC_MASK, 0xff },
 };
 
 struct mx_haptic {
@@ -229,6 +242,98 @@ out:
 #pragma GCC poison i2c_smbus_write_byte i2c_smbus_write_byte_data
 #pragma GCC poison i2c_smbus_write_word_data i2c_smbus_write_block_data
 #pragma GCC poison i2c_smbus_write_i2c_block_data i2c_master_send i2c_transfer
+
+/* ---- int13-fix B1: the 0x66 owner API (crownlte-max77705-pmic.h) ---- */
+
+/*
+ * mx_owner: the bound instance (NULL before its probe completed and after
+ * remove). The ID/REV cache lives outside it: it is published right after
+ * the first reads of probe and stays valid for the boot, so a later probe
+ * step that defers or fails never leaves a consumer waiting. Lock order:
+ * mx_owner_lock -> mx->io_lock.
+ */
+static DEFINE_MUTEX(mx_owner_lock);
+static struct mx_pmic *mx_owner;
+static int mx_id_ret = -EPROBE_DEFER;
+static u8 mx_id, mx_rev;
+
+bool crownlte_max77705_pmic_present(void)
+{
+	struct device_node *np;
+
+	for_each_compatible_node(np, NULL, "samsung,crownlte-max77705-pmic") {
+		if (of_device_is_available(np)) {
+			of_node_put(np);
+			return true;
+		}
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(crownlte_max77705_pmic_present);
+
+int crownlte_max77705_pmic_id(u8 *id, u8 *rev)
+{
+	int ret;
+
+	mutex_lock(&mx_owner_lock);
+	ret = mx_id_ret;
+	if (!ret) {
+		*id = mx_id;
+		*rev = mx_rev;
+	}
+	mutex_unlock(&mx_owner_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(crownlte_max77705_pmic_id);
+
+int crownlte_max77705_pmic_read(u8 reg, u8 *val)
+{
+	int ret = -EPROBE_DEFER;
+
+	mutex_lock(&mx_owner_lock);
+	if (mx_owner) {
+		mutex_lock(&mx_owner->io_lock);
+		ret = mx_read(mx_owner, reg, val);
+		mutex_unlock(&mx_owner->io_lock);
+	}
+	mutex_unlock(&mx_owner_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(crownlte_max77705_pmic_read);
+
+int crownlte_max77705_pmic_usbc_irq_mask(u8 mask, u8 val, u8 *before, u8 *after)
+{
+	int ret = -EPROBE_DEFER, r;
+
+	mutex_lock(&mx_owner_lock);
+	if (mx_owner) {
+		mutex_lock(&mx_owner->io_lock);
+		ret = mx_read(mx_owner, MX_REG_INTSRC_MASK, before);
+		mutex_unlock(&mx_owner->io_lock);
+		if (!ret)
+			ret = mx_update(mx_owner, MX_USBC_IRQ, MX_REG_INTSRC_MASK, mask, val);
+		mutex_lock(&mx_owner->io_lock);
+		r = mx_read(mx_owner, MX_REG_INTSRC_MASK, after);
+		mutex_unlock(&mx_owner->io_lock);
+		ret = ret ?: r;
+	}
+	mutex_unlock(&mx_owner_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(crownlte_max77705_pmic_usbc_irq_mask);
+
+/* hw-4's gate G-USBC-IRQ lives on the MAX77705 USB-C node */
+static bool mx_usbc_irq_gate(void)
+{
+	struct device_node *np;
+	bool armed = false;
+
+	for_each_compatible_node(np, NULL, "samsung,exynos9810-max77705-muic")
+		if (of_device_is_available(np) &&
+		    of_property_read_bool(np, "samsung,g-usbc-irq-armed"))
+			armed = true;
+	return armed;
+}
 
 /* ---- haptic ---- */
 
@@ -1058,7 +1163,7 @@ static int mx_probe(struct i2c_client *client)
 	struct device_node *hnp, *lnp;
 	struct mx_pmic *mx;
 	int hret = 0, lret = 0;
-	u8 id;
+	u8 id, rev = 0;
 	int ret;
 
 	mx = devm_kzalloc(dev, sizeof(*mx), GFP_KERNEL);
@@ -1069,8 +1174,21 @@ static int mx_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, mx);
 
 	ret = mx_read(mx, MX_REG_PMICID1, &id);
+	if (!ret)
+		ret = mx_read(mx, MX_REG_PMICREV, &rev);
+	/*
+	 * int13-fix B1: publish the ID/REV (or the error) for the other 0x66
+	 * users before anything that can defer or fail; a consumer never
+	 * waits on a later step of this probe.
+	 */
+	mutex_lock(&mx_owner_lock);
+	mx_id_ret = ret;
+	mx_id = id;
+	mx_rev = rev;
+	mutex_unlock(&mx_owner_lock);
 	if (ret)
 		return dev_err_probe(dev, ret, "hw1 selftest: max77705-pmic FAIL stage=id\n");
+	mx->gate[MX_USBC_IRQ] = mx_usbc_irq_gate();
 
 	hnp = of_get_child_by_name(dev->of_node, "haptic");
 	lnp = of_get_child_by_name(dev->of_node, "rgb");
@@ -1110,6 +1228,11 @@ static int mx_probe(struct i2c_client *client)
 	of_node_put(hnp);
 	of_node_put(lnp);
 	mx_selftest(mx, hret, lret);
+	mutex_lock(&mx_owner_lock);
+	mx_owner = mx;
+	mutex_unlock(&mx_owner_lock);
+	dev_info(dev, "0x66 owner: PMIC id 0x%02x rev 0x%02x shared read-only with the battery monitor; G-USBC-IRQ top-level mask %s\n",
+		 id, rev, mx->gate[MX_USBC_IRQ] ? "OPEN (INTSRC_MASK 0x23 only)" : "closed");
 	return 0;
 
 defer:
@@ -1121,6 +1244,11 @@ defer:
 static void mx_remove(struct i2c_client *client)
 {
 	struct mx_pmic *mx = i2c_get_clientdata(client);
+
+	/* no API call reaches this instance after this (the ID cache stays) */
+	mutex_lock(&mx_owner_lock);
+	mx_owner = NULL;
+	mutex_unlock(&mx_owner_lock);
 
 	if (mx->led) {
 		crownlte_sec_device_destroy(mx->led->sec_dev);
