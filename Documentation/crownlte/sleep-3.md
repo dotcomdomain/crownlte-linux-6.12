@@ -440,3 +440,35 @@ The sleep-2 model now checks that a system sleep never proceeds with the domain 
 | Audit: failed but effective power-off | `dp_pd_off_settle()` | model case F; mutant 4 caught |
 | Audit: system sleep with the domain left on | suspend aborted, wakeup source held | sleep-2 model (abort, hold, no sleep with the domain on) |
 | Audit: domain found off | `ready = 0`, gate shut, `exynos9810_clk_pd_fence_lost()`, aclk reference tracked and reused | model case G |
+
+### 11.4 R3 commits, tests, artifacts (packed at `d9d6eaca1`)
+
+| Commit | What |
+|---|---|
+| `9442a1616` | clk: `exynos9810_clk_pd_fence_lost()` |
+| `be69eeef9` | model: readiness versus hardware, suspend abort/hold helpers |
+| `770439ef9` | `dpu_power.c`: every action clears what it invalidates; found-off handling; suspend abort |
+| `d9d6eaca1` | section 11 (audit, ledger) |
+
+- **Build:** W=1 0 warnings on `drivers/video/fbdev/exynos/dpu_9810/`, `sec_ts_y771.o`,
+  `clk-exynos9810-composite.o` and `clk-exynos9810-legacy.o`. Full Image EXIT 0 (vendor
+  `bcmdhd_101_16` warnings only), and a re-make compiles nothing. DTBs byte-identical.
+- **Host tests** (`/mnt/ssd/sleep3/tests-r3.sh`): every test rc 0. display-model 3383196/0, the
+  rest as in 9.5.
+- **Success path:** the same register accesses as r1, which passed on hardware. R2 and R3 change
+  bookkeeping, failure handling and the suspend abort.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep3/ko-r3`) | `10557e6aca98c274b60a5c0547eda5c4059ec8ee05f26cb1848cd9ee3724808e` |
+| config (`crownlte-int13.config`, unchanged) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-sleep3` (unchanged) | `fc2943be00405614a79830cef849eb9ebc95a8a2d8242db49321efc86f665b16` |
+| gekko `rom-ram/pack-romram-sleep3-r3/recovery.img` (68149248 bytes) | `968cf9210e06ef148e1f895c3775323b9b891a458b0630226039564b896c2e63` |
+| `manifest.json` | `91928e6865e27e74dd29b752ec8f746935089f81b0a8770d70268792db959aac` |
+
+The pack uses shim `bbea959`, ramdisk build-37, loader `a4826a44`, parent `a8198be0` and restore
+RECOVERY `8763860c`. Against sleep3-r2, only the Image, loader, recovery, source, purpose and build
+dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r3.sh`; this was the first pack of r3, and the
+shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
+`C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r3\`. It contains device data, so do not
+publish it.
