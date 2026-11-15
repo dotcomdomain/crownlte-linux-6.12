@@ -2423,10 +2423,13 @@ static ssize_t scrub_pos_show(struct device *dev, struct device_attribute *attr,
 static DEVICE_ATTR_RO(scrub_pos);
 
 /*
- * r1 S2: lp_fallback (0444): "<0|1> <consecutive refused suspends>
+ * r1 S2: lp_fallback (0444): "<0|1> <refusals this screen off>
  * <refused suspends> <fallbacks>". 1 = low power given up until the next
- * screen on, after E9810_TLP_SUSPEND_TRIES suspends in a row refused
- * because the wanted low-power state or its wake source could not be set.
+ * screen on, at the E9810_TLP_SUSPEND_TRIES-th suspend attempt in one
+ * screen-off interval without the wanted low-power state or its wake source
+ * (int14 r1: accepted attempts do not reset the count). The second field is
+ * reset to 0 when the fallback is taken and at every screen on; the third
+ * and fourth are totals since boot.
  */
 static ssize_t lp_fallback_show(struct device *dev, struct device_attribute *attr, char *buf)
 {

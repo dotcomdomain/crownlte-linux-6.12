@@ -127,7 +127,9 @@ live, wake armed as its policy). If not, the suspend is refused (-EBUSY; no `.re
 the state is restored there), at most `E9810_TLP_SUSPEND_TRIES - 1` = 2 times per screen-off
 interval; at the 3rd attempt without it the driver gives low power up until the next screen on:
 SENSE_OFF, wake off (their failure does not block, as int13), a `LOW POWER GIVEN UP` error line, and
-`/sys/class/sec/tsp/lp_fallback` shows `1 <refusals this screen off> <refusals> <fallbacks>`. The
+`/sys/class/sec/tsp/lp_fallback` shows `1 <refusals this screen off> <refusals> <fallbacks>`
+(the second field counts refusals in the current screen-off interval and is reset to 0 when the
+fallback is taken and at every screen on; the third and fourth are totals since boot). The
 next screen on clears it. A broken or flapping IC therefore costs at most two refused suspend
 attempts per screen-off; sleep always wins over the gesture. (integration-14 r1, Sol R1-S1: an
 accepted attempt no longer resets the count, because another device such as the display may still
