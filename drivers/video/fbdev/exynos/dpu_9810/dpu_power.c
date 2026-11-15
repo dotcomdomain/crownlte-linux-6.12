@@ -461,6 +461,23 @@ static int dp_dsim_stop(struct dpu_pwr *p)
 	return err;
 }
 
+/*
+ * 4.9 dsim_reg_dphy_resetn() exactly (dpu_9810/dsim_reg.c): val = en ? 1 : 0
+ * written under the mask DSIM_DPHY_RST (BIT(16)) without a shift, so bit 16
+ * is written 0 for en = 1 as well as for en = 0. Both 4.9 _dsim_enable()
+ * calls ("DPHY reset start" before the software reset, "Release DPHY reset"
+ * after the lanes) therefore clear it, and 4.9 never sets it on this path
+ * (dsim_reg_dphy_reset(), the only writer of a 1, has no caller). sleep-3
+ * set it until after the PLL lock and the lanes; R1 (Sol R1-S3) does what
+ * 4.9 does, the known-good hardware sequence.
+ */
+static void dp_dphy_resetn(struct dpu_dev *d, u32 en)
+{
+	u32 val = en ? 1 : 0;
+
+	ds_wr_mask(d, DS_SWRST, val, DS_SWRST_DPHY_RST);
+}
+
 /* up to LP-11 with the HS clock not requested yet (panel reset window) */
 static int dp_dsim_init(struct dpu_pwr *p, const char **why)
 {
@@ -501,7 +518,7 @@ static int dp_dsim_init(struct dpu_pwr *p, const char **why)
 		return -EIO;
 	}
 	ds_wr_mask(d, DS_CLK_CTRL, 0, DS_CLOCK_SEL);		/* OSC */
-	ds_wr_mask(d, DS_SWRST, DS_SWRST_DPHY_RST, DS_SWRST_DPHY_RST);	/* dphy_resetn(1) */
+	dp_dphy_resetn(d, 1);		/* 4.9 "DPHY reset start": bit 16 written 0 */
 	ds_wr_mask(d, DS_SWRST, DS_SWRST_RESET, DS_SWRST_RESET);	/* sw reset */
 	if (!ds_wait(d, DS_SWRST, DS_SWRST_RESET, 0, DP_SWRST_US)) {
 		*why = "DSIM software reset";
@@ -535,7 +552,7 @@ static int dp_dsim_init(struct dpu_pwr *p, const char **why)
 	}
 	ds_wr_mask(d, DS_CONFIG, p->ds_config, DS_LANES_EN_MASK);
 	udelay(400);
-	ds_wr_mask(d, DS_SWRST, 0, DS_SWRST_DPHY_RST);
+	dp_dphy_resetn(d, 0);		/* 4.9 "Release DPHY reset" */
 	ds_wr_mask(d, DS_CLK_CTRL, DS_CLOCK_SEL, DS_CLOCK_SEL);
 	ds_wr_mask(d, DS_CLK_CTRL, p->ds_clk_ctrl, DS_LANE_ESCCLK_MASK);
 	ds_wr_mask(d, DS_CLK_CTRL, DS_WORDCLK_EN, DS_WORDCLK_EN);
