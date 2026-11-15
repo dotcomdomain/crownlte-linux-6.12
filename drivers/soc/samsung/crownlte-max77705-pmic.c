@@ -1167,8 +1167,13 @@ static int mx_probe(struct i2c_client *client)
 	int ret;
 
 	mx = devm_kzalloc(dev, sizeof(*mx), GFP_KERNEL);
-	if (!mx)
+	if (!mx) {
+		/* int13-fix r1 (Sol R1-S1): a consumer must not wait on this */
+		mutex_lock(&mx_owner_lock);
+		mx_id_ret = -ENOMEM;
+		mutex_unlock(&mx_owner_lock);
 		return -ENOMEM;
+	}
 	mx->client = client;
 	mutex_init(&mx->io_lock);
 	i2c_set_clientdata(client, mx);

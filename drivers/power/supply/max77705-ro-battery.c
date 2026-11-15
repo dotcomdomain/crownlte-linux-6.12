@@ -1960,13 +1960,26 @@ static int mx_probe(struct i2c_client *client)
 	 */
 	if (crownlte_max77705_pmic_present()) {
 		ret = crownlte_max77705_pmic_id(&m->pmic_id, &m->pmic_rev);
-		if (ret == -EPROBE_DEFER)
-			return dev_err_probe(dev, ret,
-					     "waiting for the MAX77705 PMIC owner (0x%02x)\n",
-					     MX_ADDR_PMIC);
-		m->pmic_src = ret ? "owner, ID read failed" : "owner";
+		/*
+		 * int13-fix r1 (Sol R1-S1): the wait is bounded. The owner
+		 * publishes its early errors (allocation, ID read); if it
+		 * never gets that far (not probed at all), the driver core
+		 * stops the wait once the initcalls are done (no modules) or
+		 * after deferred_probe_timeout (modules): the battery then
+		 * registers without the informational PMIC ID.
+		 */
+		if (ret == -EPROBE_DEFER) {
+			ret = driver_deferred_probe_check_state(dev);
+			if (ret == -EPROBE_DEFER)
+				return dev_err_probe(dev, ret,
+						     "waiting for the MAX77705 PMIC owner (0x%02x)\n",
+						     MX_ADDR_PMIC);
+			m->pmic_src = "owner never probed, not read";
+		} else {
+			m->pmic_src = ret ? "owner, ID read failed" : "owner";
+		}
 		if (ret)
-			dev_warn(dev, "PMIC ID not available from the 0x%02x owner (%d): continuing\n",
+			dev_warn(dev, "PMIC ID not available from the 0x%02x owner (%d): registering without it\n",
 				 MX_ADDR_PMIC, ret);
 	} else {
 		/* i2c-client-check: only-without samsung,crownlte-max77705-pmic */
