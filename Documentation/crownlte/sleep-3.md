@@ -720,3 +720,32 @@ the R4 reset, no bound, and the R3 hold. Result: `display-model-test: 8375575 ch
 | **S6** [blocker] duplicate unblanks restarted the refusal count | the count and the fallback end only when a screen off leaves the domain off; no screen on, request or resume clears them | model pattern 3 (duplicate unblank after each refusal, before the retry) for both faults; R5-rule mutant caught |
 | S6: requests before / after due retries | random order in the scenario and in `run_display()` | model, all patterns |
 | Model fidelity: hold timing, overdue retry | relative hold, overdue-retry allowance as in the kernel | model |
+
+### 14.4 R6 commits, tests, artifacts (packed at `390923e08`)
+
+| Commit | What |
+|---|---|
+| `2d5f201e2` | `dpu_power.c`: only a domain that went off ends the fallback |
+| `0f63e2ae3` | model: duplicate unblanks, request/retry order, R5-rule mutant |
+| `390923e08` | section 14 (ledger) |
+
+- **Build:** W=1 0 warnings on `drivers/video/fbdev/exynos/dpu_9810/` and `sec_ts_y771.o`. Full
+  Image EXIT 0 (vendor `bcmdhd_101_16` warnings only), and a re-make compiles nothing. The R5 clear
+  string is gone from vmlinux. DTBs byte-identical.
+- **Host tests** (`/mnt/ssd/sleep3/tests-r6.sh`): every test rc 0. display-model 8375575/0, the
+  rest as in 12.4.
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep3/ko-r6`) | `7555fbf7f1cff6110dfec748b2145355efed81d6dfa2c36da29444936fd454fd` |
+| config (`crownlte-int13.config`, unchanged) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-sleep3` (unchanged) | `fc2943be00405614a79830cef849eb9ebc95a8a2d8242db49321efc86f665b16` |
+| gekko `rom-ram/pack-romram-sleep3-r6/recovery.img` (68149248 bytes) | `63c29046eeb2c6398830badfd381aaff0191e3356612327d58cc344c4dd0152a` |
+| `manifest.json` | `440ba6c8b298e6daa62b79803624f8ab48e524c293737dcc3b8b744b069ac44e` |
+
+The pack uses shim `bbea959`, ramdisk build-37, loader `7168f337`, parent `a8198be0` and restore
+RECOVERY `8763860c`. Against sleep3-r5, only the Image, loader, recovery, source, purpose and build
+dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r6.sh`; this was the first pack of r6, and the
+shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
+`C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r6\`. It contains device data, so do not
+publish it.
