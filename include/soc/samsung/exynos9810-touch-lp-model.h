@@ -6,14 +6,17 @@
  * tools/testing/crownlte/touch-lp-model-test.sh.
  * Documentation/crownlte/hardware-6.md section 1.
  *
- * Three parts:
+ * Four parts:
  *  1. The screen state plan (sleep-2's e9810_ts_plan() extended): at the
  *     screen off the IC goes to its low-power mode instead of SENSE_OFF
- *     while a gesture is enabled; with no gesture enabled the plan is
+ *     while a gesture is enabled, with the IC's gesture settings kept equal
+ *     to the wanted ones (r1 S1, S4), the wake source following its policy
+ *     (S3) and the storm mute (S6); with no gesture enabled the plan is
  *     exactly e9810_ts_plan() (proven by the host test).
- *  2. The 4.9 gesture event decode (sec_ts.c:1380-1490): which keys a
- *     gesture event reports.
- *  3. The 4.9 LPM single-tap double-tap-to-wake match (sec_ts.c:926-956).
+ *  2. The system-suspend decision (r1 S2).
+ *  3. The 4.9 gesture event decode (sec_ts.c:1380-1490) and the keys a
+ *     gesture holds (r1 S5).
+ *  4. The 4.9 LPM single-tap double-tap-to-wake match (sec_ts.c:926-956).
  */
 #ifndef __SOC_SAMSUNG_EXYNOS9810_TOUCH_LP_MODEL_H
 #define __SOC_SAMSUNG_EXYNOS9810_TOUCH_LP_MODEL_H
@@ -35,21 +38,25 @@ static inline unsigned int e9810_lp_gesture_byte(unsigned int mode)
 }
 
 /* SEC_TS_CMD_LPM_AOD_OFF_ON (0x9B) values, 4.9 sec_ts.h:255-257 */
-#define E9810_LP_AOD_OFF	0x00	/* at the low-power entry, AOD off */
-#define E9810_LP_AOD_ON_OFF	0x01	/* set_aod_rect 0,0,0,0 while in LPM */
-#define E9810_LP_AOD_ON		0x02	/* at the entry with AOD, or a rect in LPM */
+#define E9810_LP_AOD_OFF	0x00	/* no AOD */
+#define E9810_LP_AOD_ON_OFF	0x01	/* AOD with an empty (all-zero) rect */
+#define E9810_LP_AOD_ON		0x02	/* AOD with a rect */
 
-/* 0x9B at the low-power entry (4.9 sec_ts_set_lowpowermode()) */
-static inline unsigned int e9810_lp_aod_entry(unsigned int mode)
+static inline int e9810_lp_rect_zero(const int rect[4])
 {
-	return mode & E9810_LP_AOD ? E9810_LP_AOD_ON : E9810_LP_AOD_OFF;
+	return !rect[0] && !rect[1] && !rect[2] && !rect[3];
 }
 
-/* 0x9B for set_aod_rect while in LPM (4.9 sec_ts_fn.c set_aod_rect()) */
-static inline unsigned int e9810_lp_aod_rect(const int rect[4])
+/*
+ * The 0x9B value wanted in low power: 4.9 wrote AOD ? 2 : 0 at the entry
+ * and 1 / 2 for set_aod_rect while in LPM (empty rect / a rect). r1: one
+ * rule for both, so the last request wins whatever the order.
+ */
+static inline unsigned int e9810_lp_aod_want(unsigned int mode, const int rect[4])
 {
-	return !rect[0] && !rect[1] && !rect[2] && !rect[3] ?
-	       E9810_LP_AOD_ON_OFF : E9810_LP_AOD_ON;
+	if (!(mode & E9810_LP_AOD))
+		return E9810_LP_AOD_OFF;
+	return e9810_lp_rect_zero(rect) ? E9810_LP_AOD_ON_OFF : E9810_LP_AOD_ON;
 }
 
 /* ---- 1. the screen state plan ---------------------------------------- */
@@ -57,11 +64,17 @@ static inline unsigned int e9810_lp_aod_rect(const int rect[4])
 struct e9810_tlp_state {
 	int want_off;		/* screen off (display notifier) */
 	int pm_suspended;	/* system suspend */
-	int lp_want;		/* a gesture is enabled and the sponge library is there */
+	unsigned int want_flags;	/* wanted sponge flags, 0 = no gesture (or no library) */
+	int fallback;		/* r1 S2: low power given up until the screen on */
 	int ic_off;		/* SENSE_OFF acknowledged */
-	int irq_off;		/* IRQ disabled for the screen */
+	int irq_off;		/* IRQ disabled for the screen (its own depth) */
+	int storm;		/* r1 S6: the storm guard masked the IRQ (its own depth) */
 	int ic_lp;		/* the IC may be in its low-power mode (entry tried, no verified exit) */
 	int lp_ok;		/* low-power entry verified (power mode read back 1) */
+	unsigned int ic_flags;	/* r1 S1: the flags of that entry (0x91 flags and 0x39) */
+	int aod_want, aod_ic;	/* r1 S1: 0x9B wanted / last written (-1 unknown) */
+	int rect_dirty;		/* r1 S4: the AOD rect is not confirmed in the IC */
+	int may_wake;		/* r1 S3: device_may_wakeup() */
 	int wake_on;		/* IRQ wake and the required EINT wake bit armed */
 };
 
@@ -73,25 +86,44 @@ enum {
 	E9810_TLP_IRQ_ON	= 1 << 3,	/* screen on: after a drain; LPM: no drain */
 	E9810_TLP_WAKE_OFF	= 1 << 4,	/* disable_irq_wake, required bit dropped */
 	E9810_TLP_LP_EXIT	= 1 << 5,	/* SET_POWER_MODE 0, read back 0 */
-	E9810_TLP_LP_ENTER	= 1 << 6,	/* the 4.9 entry, SET_POWER_MODE 1 read back 1 */
+	E9810_TLP_LP_ENTER	= 1 << 6,	/* the 4.9 entry with the wanted settings */
 	E9810_TLP_WAKE_ON	= 1 << 7,	/* enable_irq_wake, required bit added */
+	E9810_TLP_LP_SYNC	= 1 << 8,	/* r1: the AOD rect / 0x9B in low power */
 };
 
 /*
  * Execution order of a plan. A failed IC step (SENSE_*, LP_*) or a failed
  * WAKE_ON stops the sequence; the rest is retried later.
  */
-#define E9810_TLP_NSTEPS	8
+#define E9810_TLP_NSTEPS	9
 static const unsigned int e9810_tlp_order[E9810_TLP_NSTEPS] = {
 	E9810_TLP_WAKE_OFF, E9810_TLP_IRQ_OFF, E9810_TLP_LP_EXIT,
 	E9810_TLP_SENSE_OFF, E9810_TLP_SENSE_ON, E9810_TLP_LP_ENTER,
-	E9810_TLP_IRQ_ON, E9810_TLP_WAKE_ON,
+	E9810_TLP_LP_SYNC, E9810_TLP_IRQ_ON, E9810_TLP_WAKE_ON,
 };
 
-/* the low-power mode is wanted: screen off and a gesture enabled */
+/* the low-power mode is wanted: screen off, a gesture enabled, not given up */
 static inline int e9810_tlp_lp_target(const struct e9810_tlp_state *s)
 {
-	return s->want_off && s->lp_want;
+	return s->want_off && s->want_flags && !s->fallback;
+}
+
+/* r1 S1: the IC runs the wanted gesture settings (entry done with these flags) */
+static inline int e9810_tlp_lp_current(const struct e9810_tlp_state *s)
+{
+	return s->lp_ok && s->ic_flags == s->want_flags;
+}
+
+/* r1 S4: the AOD rect matters only with AOD wanted */
+static inline int e9810_tlp_sync_needed(const struct e9810_tlp_state *s)
+{
+	return (s->rect_dirty && (s->want_flags & E9810_LP_AOD)) || s->aod_ic != s->aod_want;
+}
+
+/* r1 S3/S6: the wake source wanted once the low power is current */
+static inline int e9810_tlp_wake_policy(const struct e9810_tlp_state *s)
+{
+	return s->may_wake && !s->storm;
 }
 
 static inline unsigned int e9810_tlp_plan(const struct e9810_tlp_state *s)
@@ -99,23 +131,35 @@ static inline unsigned int e9810_tlp_plan(const struct e9810_tlp_state *s)
 	unsigned int a = 0;
 
 	if (e9810_tlp_lp_target(s)) {
-		if (!s->lp_ok) {
-			/* 4.9 enters LPM from sensing: IRQ off, sensing on, entry */
+		if (!e9810_tlp_lp_current(s)) {
+			/*
+			 * (Re-)entry, always from verified sensing (4.9 enters LPM from
+			 * the normal mode): wake off, IRQ off, a low power left first
+			 * (also a failed entry or older flags), sensing on, the entry.
+			 */
 			if (s->wake_on)
 				a |= E9810_TLP_WAKE_OFF;
 			if (!s->irq_off)
 				a |= E9810_TLP_IRQ_OFF;
+			if (s->ic_lp)
+				a |= E9810_TLP_LP_EXIT;
 			if (s->ic_off)
 				a |= E9810_TLP_SENSE_ON;
-			a |= E9810_TLP_LP_ENTER | E9810_TLP_IRQ_ON | E9810_TLP_WAKE_ON;
+			a |= E9810_TLP_LP_ENTER | E9810_TLP_IRQ_ON;
+			if (e9810_tlp_wake_policy(s))
+				a |= E9810_TLP_WAKE_ON;
 		} else {
+			if (e9810_tlp_sync_needed(s))
+				a |= E9810_TLP_LP_SYNC;
 			if (s->irq_off)
 				a |= E9810_TLP_IRQ_ON;
-			if (!s->wake_on)
+			if (s->wake_on && !e9810_tlp_wake_policy(s))
+				a |= E9810_TLP_WAKE_OFF;
+			if (!s->wake_on && e9810_tlp_wake_policy(s))
 				a |= E9810_TLP_WAKE_ON;
 		}
 	} else if (s->want_off || s->pm_suspended) {
-		/* no gesture (or a system sleep with the screen on): sensing off */
+		/* no gesture (or a system sleep with the screen on, or given up): sensing off */
 		if (s->wake_on)
 			a |= E9810_TLP_WAKE_OFF;
 		if (!s->irq_off)
@@ -147,15 +191,55 @@ static inline int e9810_tlp_settled(const struct e9810_tlp_state *s)
 	return !e9810_tlp_plan(s);
 }
 
-/* the IC reported a reset (BOOT_COMPLETE): normal mode, sensing, no LPM */
+/*
+ * The IC reported a reset (BOOT_COMPLETE): normal mode, sensing, no LPM,
+ * every sponge parameter lost (r1 S4: the rect must be written again).
+ */
 static inline void e9810_tlp_ic_reset(struct e9810_tlp_state *s)
 {
 	s->ic_off = 0;
 	s->ic_lp = 0;
 	s->lp_ok = 0;
+	s->aod_ic = -1;
+	s->rect_dirty = 1;
 }
 
-/* ---- 2. gesture events (4.9 sec_ts.c:1380-1490) ----------------------- */
+/* ---- 2. system suspend (r1 S2) ---------------------------------------- */
+
+/*
+ * A suspend while low power is wanted must not go on without it: the
+ * screen work is frozen, so a failed entry or wake arming would stay so
+ * for the whole sleep. Up to E9810_TLP_SUSPEND_TRIES consecutive refused
+ * suspends, then low power is given up (fallback: SENSE_OFF, wake off)
+ * until the next screen on: a broken IC never blocks sleep for long.
+ */
+#define E9810_TLP_SUSPEND_TRIES	3
+
+enum { E9810_TLP_SUSP_OK, E9810_TLP_SUSP_ABORT, E9810_TLP_SUSP_FALLBACK };
+
+/* the wanted low-power state, with the wake source of its policy, is established */
+static inline int e9810_tlp_lp_established(const struct e9810_tlp_state *s)
+{
+	return e9810_tlp_lp_current(s) && !e9810_tlp_sync_needed(s) &&
+	       !s->irq_off && !s->storm && s->wake_on == s->may_wake;
+}
+
+/* after the suspend's apply; @fails = consecutive refused suspends, updated */
+static inline int e9810_tlp_suspend_decide(const struct e9810_tlp_state *s,
+					   unsigned int *fails)
+{
+	if (!e9810_tlp_lp_target(s) || e9810_tlp_lp_established(s)) {
+		*fails = 0;
+		return E9810_TLP_SUSP_OK;
+	}
+	if (++*fails >= E9810_TLP_SUSPEND_TRIES) {
+		*fails = 0;
+		return E9810_TLP_SUSP_FALLBACK;
+	}
+	return E9810_TLP_SUSP_ABORT;
+}
+
+/* ---- 3. gesture events (4.9 sec_ts.c:1380-1490) ----------------------- */
 
 /* SEC_TS_GESTURE_TYPE, 4.9 sec_ts.h:354-357 */
 #define E9810_GST_SPAY		0x00
@@ -190,9 +274,10 @@ enum {
 struct e9810_gesture {
 	unsigned int stype, id, d1, d2, d3;	/* event bytes 0 (bits 2-5), 1, 2, 3, 4 */
 	int lp;				/* 4.9 power_status == SEC_TS_STATE_LPM */
-	int dt2w;			/* LPM single tap: the second tap of a pair (part 3) */
+	int dt2w;			/* LPM single tap: the second tap of a pair (part 4) */
 	unsigned int scrub_id;		/* in: the last, out: the new */
 	unsigned int x, y;
+	int home_down;			/* r1 S5: KEY_HOMEPAGE held (in and out) */
 };
 
 /*
@@ -250,10 +335,28 @@ static inline unsigned int e9810_gesture_decode(struct e9810_gesture *g)
 		g->x = (g->d1 << 4) | (g->d3 >> 4);
 		g->y = (g->d2 << 4) | (g->d3 & 0x0f);
 	}
+	if (k & E9810_GK_HOME_UP)
+		g->home_down = 0;
+	if (k & E9810_GK_HOME_DOWN)
+		g->home_down = 1;
 	return k;
 }
 
-/* ---- 3. 4.9 LPM single tap -> double tap to wake (sec_ts.c:926-956) ---- */
+/*
+ * r1 S5: every finger released (IC reset, queue overflow, IRQ off, low
+ * power entry/exit): a held KEY_HOMEPAGE is released too (4.9
+ * sec_ts_locked_release_all_finger()). Returns E9810_GK_HOME_UP if a key
+ * must be reported up.
+ */
+static inline unsigned int e9810_gesture_release(int *home_down)
+{
+	if (!*home_down)
+		return 0;
+	*home_down = 0;
+	return E9810_GK_HOME_UP;
+}
+
+/* ---- 4. 4.9 LPM single tap -> double tap to wake (sec_ts.c:926-956) ---- */
 
 struct e9810_dt2w {
 	unsigned long last_ms;		/* 0: no tap pending */
