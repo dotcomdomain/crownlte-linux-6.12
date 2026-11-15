@@ -329,6 +329,38 @@ static void test_display(void)
 	}
 }
 
+/*
+ * int13 r1 (Sol R1-S1): host entry after the arbitration. The arbiter saw
+ * no host and allowed deep; a USB-C poll before the freeze then requested
+ * host mode for a self-powered device (G-OTG closed: no wakeup source).
+ * The late recheck refuses the cycle; the next request is vetoed while the
+ * host stays, and deep comes back after the unplug.
+ */
+static void test_otg_late(void)
+{
+	struct e9810_policy p = { 0 };
+	struct e9810_inputs in = ok_inputs();
+	unsigned long long t = 1000;
+
+	CHECK(E9810_REF_OTG_HOST == E9810_REF_SYSCORE + 1, "refusal appended");
+	CHECK(e9810_sleep_vetoes(&p, &in, t) == 0, "arbitration before the host entry: deep");
+	/* the host entry, then .prepare (after the freeze) and syscore */
+	CHECK(e9810_otg_late(1) == E9810_REF_OTG_HOST, "prepare: host entered after arbitration -> refused");
+	CHECK(e9810_otg_late(0) == E9810_REF_NONE, "prepare: no host -> no late refusal");
+	CHECK(e9810_otg_late(-ENODEV) == E9810_REF_NONE, "prepare: no USB-C part -> no late refusal");
+	e9810_sleep_record(&p, E9810_OUT_REFUSED, 0, t);
+	CHECK(p.refusals_in_row == 1 && !p.backoff_until_ms, "one late refusal, no backoff yet");
+	in.otg_host = 1;
+	CHECK(e9810_sleep_vetoes(&p, &in, t + 1) == B(E9810_VETO_OTG_HOST),
+	      "next request while host: otg-host veto (s2idle)");
+	e9810_sleep_record(&p, E9810_OUT_S2IDLE, 0, t + 1);
+	in.otg_host = 0;
+	CHECK(e9810_sleep_vetoes(&p, &in, t + 2) == 0, "after the unplug: deep again");
+	/* a second late host entry starts the usual backoff (no special case) */
+	e9810_sleep_record(&p, E9810_OUT_REFUSED, 0, t + 3);
+	CHECK(p.backoff_ms == 60000, "two late refusals: the 60 s backoff");
+}
+
 int main(int argc, char **argv)
 {
 	test_usb();
@@ -338,6 +370,7 @@ int main(int argc, char **argv)
 	test_wake();
 	test_stat(argc, argv);
 	test_display();
+	test_otg_late();
 	printf("e9810-sleep-test: %d checks, %d failures\n", checks, fails);
 	return fails ? 1 : 0;
 }

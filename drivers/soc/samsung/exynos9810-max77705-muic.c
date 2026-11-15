@@ -1010,6 +1010,20 @@ next:
 	return 0;	/* idle: deferrable */
 }
 
+/*
+ * int13: the phone is the USB host or about to be (dwc3 host requested,
+ * attached as DFP with host not given up) or sources VBUS; t->lock held.
+ * r1 (Sol R1-S1): published after every poll and at teardown in
+ * s9p_otg_host_cache (-ENODEV: no USB-C part), lock-free for syscore.
+ */
+static int s9p_otg_host_cache = -ENODEV;
+
+static int tc_host_state(struct s9p_typec *t)
+{
+	return t->vbus_on || t->role_req == USB_ROLE_HOST ||
+	       (!t->comm_lost && t->attached && t->dfp && !t->host_failed);
+}
+
 static void tc_poll(struct s9p_typec *t)
 {
 	unsigned int ms;
@@ -1020,6 +1034,7 @@ static void tc_poll(struct s9p_typec *t)
 		return;
 	}
 	ms = tc_poll_locked(t);
+	WRITE_ONCE(s9p_otg_host_cache, tc_host_state(t));
 	if (ms) {
 		cancel_delayed_work(&t->idle);
 		mod_delayed_work(system_freezable_power_efficient_wq, &t->work,
@@ -1198,6 +1213,7 @@ static void tc_stop(struct s9p_typec *t, const char *why)
 	if (t->ws_held)
 		__pm_relax(t->ws);
 	t->ws_held = false;
+	WRITE_ONCE(s9p_otg_host_cache, tc_host_state(t));	/* int13 r1 */
 	mutex_unlock(&t->lock);
 	if (t->sw) {
 		usb_role_switch_put(t->sw);
@@ -1255,6 +1271,7 @@ static struct s9p_typec *tc_probe(struct s9p_muic *m)
 			 t->irq_on ? "OPEN" : "closed",
 			 t->irq_on ? "interrupt" : "polling 500/100 ms",
 			 t->cpu, t->cpu_max_khz);
+	WRITE_ONCE(s9p_otg_host_cache, tc_host_state(t));	/* int13 r1: device at probe */
 	mod_delayed_work(system_freezable_power_efficient_wq, &t->work, 0);
 	return t;
 }
@@ -1279,8 +1296,7 @@ int exynos9810_max77705_otg_host(void)
 	if (t) {
 		mutex_lock(&t->lock);
 		/* dwc3 may still be host right after a detach: its role counts too */
-		ret = t->vbus_on || t->role_req == USB_ROLE_HOST ||
-		      (!t->comm_lost && t->attached && t->dfp && !t->host_failed) ||
+		ret = tc_host_state(t) ||
 		      (t->sw && usb_role_switch_get_role(t->sw) == USB_ROLE_HOST);
 		mutex_unlock(&t->lock);
 	}
@@ -1288,6 +1304,13 @@ int exynos9810_max77705_otg_host(void)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_otg_host);
+
+/* int13 r1 (Sol R1-S1): lock-free, for the sleep driver's syscore check */
+int exynos9810_max77705_otg_host_cached(void)
+{
+	return READ_ONCE(s9p_otg_host_cache);
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_otg_host_cached);
 
 /* ---- the driver ---- */
 
@@ -1347,6 +1370,7 @@ static void s9p_muic_remove(struct i2c_client *client)
 	s9p_muic_global = NULL;
 	mutex_unlock(&s9p_muic_global_lock);
 	tc_stop(m->tc, "remove");
+	WRITE_ONCE(s9p_otg_host_cache, -ENODEV);	/* int13 r1: unbound */
 	if (m->tc)
 		wakeup_source_unregister(m->tc->ws);
 	cancel_delayed_work_sync(&m->work);

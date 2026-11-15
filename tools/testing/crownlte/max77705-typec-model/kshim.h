@@ -44,6 +44,7 @@ static inline unsigned int jiffies_to_msecs(unsigned long j) { return j; }
 void msleep(unsigned int ms);
 #define MSEC_PER_SEC 1000
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 /* int13 (eff-1 alignment): the model keeps the exact delay */
 static inline unsigned long round_jiffies_relative(unsigned long j) { return j; }
 /* int13: the owner loglimit, never limiting in the model */

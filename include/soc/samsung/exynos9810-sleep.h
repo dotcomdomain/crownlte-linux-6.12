@@ -71,6 +71,12 @@ enum e9810_refusal {
 	E9810_REF_EINT_RB,	/* PMU 0x60c does not hold the armed mask at .enter */
 	E9810_REF_STATE,	/* internal: not CPU0 alone with interrupts off */
 	E9810_REF_SYSCORE,	/* a later syscore suspend failed (e.g. PMU 0x60c) */
+	/*
+	 * int13 r1 (Sol R1-S1): the phone became the USB host (or VBUS
+	 * source) after the arbitration, before the freeze; dwc3's host
+	 * suspend would isolate the PHY, so the PHY check cannot see it.
+	 */
+	E9810_REF_OTG_HOST,
 	E9810_NR_REF
 };
 
@@ -181,6 +187,15 @@ static inline int e9810_usb_host(int bc)
 		return 0;
 	typ = bc & E9810_BC_CHGTYP_MASK;
 	return typ != 3;
+}
+
+/*
+ * int13 r1 (Sol R1-S1): the late recheck of the host role (.prepare after
+ * the freeze, syscore): @otg_host as exynos9810_max77705_otg_host().
+ */
+static inline enum e9810_refusal e9810_otg_late(int otg_host)
+{
+	return otg_host > 0 ? E9810_REF_OTG_HOST : E9810_REF_NONE;
 }
 
 /* Veto bit mask (BIT(enum e9810_veto)); 0: deep may go ahead. */
@@ -333,6 +348,12 @@ int exynos9810_max77705_bc_status(void);
  * host (or VBUS source), 0 not, -ENODEV without them. Sleeps (mutex).
  */
 int exynos9810_max77705_otg_host(void);
+/*
+ * int13 r1: the same state as last published by the USB-C machine (after
+ * every poll and at teardown; without dwc3's own report), lock-free for
+ * syscore (interrupts off). 1 host, 0 not, -ENODEV no USB-C part.
+ */
+int exynos9810_max77705_otg_host_cached(void);
 #else
 static inline int exynos9810_max77705_bc_status(void)
 {
@@ -340,6 +361,11 @@ static inline int exynos9810_max77705_bc_status(void)
 }
 
 static inline int exynos9810_max77705_otg_host(void)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_max77705_otg_host_cached(void)
 {
 	return -ENODEV;
 }

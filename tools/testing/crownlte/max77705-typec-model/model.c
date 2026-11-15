@@ -261,6 +261,10 @@ static void check(void)
 		CHECK(oh == 0 || oh == 1);
 		if (T->vbus_on || T->role_req == USB_ROLE_HOST || sw0.actual == USB_ROLE_HOST)
 			CHECK(oh == 1);
+		/* r1 (Sol R1-S1): the syscore cache is the published state */
+		CHECK(exynos9810_max77705_otg_host_cached() == tc_host_state(T));
+		if (T->vbus_on || T->role_req == USB_ROLE_HOST)
+			CHECK(exynos9810_max77705_otg_host_cached() == 1);
 		cov_otg += oh;
 	}
 	cov_vbus += T->vbus_on; cov_ovc += T->ovc; cov_lost += T->lost; cov_fault += T->fault;

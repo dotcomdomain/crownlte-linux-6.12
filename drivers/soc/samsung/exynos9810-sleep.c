@@ -160,6 +160,7 @@ static const char * const ref_name[E9810_NR_REF] = {
 	[E9810_REF_EINT_RB] = "0x60c-not-armed-mask",
 	[E9810_REF_STATE] = "not-cpu0-alone",
 	[E9810_REF_SYSCORE] = "later-syscore-failed",
+	[E9810_REF_OTG_HOST] = "otg-host-after-arbitration",
 };
 
 static const char * const fault_name[E9810_NR_FAULT] = {
@@ -650,10 +651,24 @@ static int e9s_prepare(void)
 {
 	bool dpu_fault = false;
 	u32 bad = 0, reply[4] = { }, gc = 0;
-	int dom, scan;
+	int dom, scan, otg;
 
 	if (!e9s.cyc.deep)
 		return 0;
+	/*
+	 * int13 r1 (Sol R1-S1): the arbitration's host snapshot can be stale:
+	 * a USB-C poll before the freeze may have requested host mode for a
+	 * self-powered device (G-OTG closed: no wakeup source), and dwc3's
+	 * host suspend then isolates the PHY. The USB-C work is frozen now:
+	 * this read is final for the cycle (syscore re-reads the cache).
+	 */
+	otg = exynos9810_max77705_otg_host();
+	if (e9810_otg_late(otg) != E9810_REF_NONE) {
+		pr_err("deep refused: the phone became the USB host after the arbitration (OTG host %d)\n",
+		       otg);
+		e9s_refuse(E9810_REF_OTG_HOST);
+		return -EBUSY;
+	}
 	if (!e9s_phys_isolated(e9s.usb_phy_off, e9s.nr_usb_phy, &bad)) {
 		pr_err("deep refused: USB PHY PMU %#x reads %#x (not isolated after the USB suspend)\n",
 		       bad >> 16, bad & 0xffff);
@@ -843,6 +858,13 @@ static int e9s_syscore_suspend(void)
 		       bad >> 16, bad & 0xffff);
 		e9s_refuse(bad >> 16 == e9s.ufs_phy_off && e9s.has_ufs_phy ?
 			   E9810_REF_UFS_PHY : E9810_REF_USB_PHY);
+		return -EBUSY;
+	}
+	/* int13 r1: the host role once more, lock-free (interrupts off) */
+	ret = exynos9810_max77705_otg_host_cached();
+	if (e9810_otg_late(ret) != E9810_REF_NONE) {
+		pr_err("deep refused: the phone is the USB host at syscore\n");
+		e9s_refuse(E9810_REF_OTG_HOST);
 		return -EBUSY;
 	}
 
