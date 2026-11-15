@@ -66,6 +66,11 @@ New API `include/soc/samsung/crownlte-max77705-pmic.h`:
   - with an owner node it never touches 0x66: the ID/REV come from the owner's cache;
   - `-EPROBE_DEFER` only until the owner's first reads (in the trial the owner probed at 0.634 s,
     the battery at 0.886 s, so no deferral in practice);
+  - r1 (Sol R1-S1): **the wait is bounded and the battery always registers.** The owner also
+    publishes an allocation failure. If the owner never publishes at all (it never probed),
+    `driver_deferred_probe_check_state()` ends the wait once the initcalls are done (no modules,
+    this config) or after `deferred_probe_timeout` (modules). The battery then registers without
+    the ID: `PMIC ID not available from the 0x66 owner (...): registering without it`;
   - an owner read error is a warning;
   - without an owner node (DTs before hw-1) the old reservation stays, and a busy address is a
     warning, not a failure.
@@ -149,12 +154,20 @@ daily/trial) rebuild byte-identical. dtc warnings: 33, as int13.
 ## 3. Duplicate-client and pin-group check: `tools/testing/crownlte/dt-bus-check.py`
 
 `dt-bus-check.py --src <tree> --dtc <dtc> <dtb>...`, exit 1 on any finding:
-1. two enabled children of one I2C bus at one address;
-2. every fixed-address extra client in the source (`devm_i2c_new_dummy_device()`,
-   `i2c_new_dummy_device()`, `i2c_new_ancillary_device()`; 25 in the tree, one in this config's
-   drivers: the battery monitor), matched to its DT nodes by compatible. It must not collide with a
-   DT child or another dummy on that bus. A call marked `i2c-client-check: only-without
-   <compatible>` is skipped when that compatible is present (the battery's no-owner branch);
+1. two enabled children of one I2C bus at one address. r1 (Sol R1-S3): the children of an
+   `i2c-bus` container when the bus node has one, as `i2c-core-of.c` registers them;
+2. every extra client in the source (`devm_i2c_new_dummy_device()`, `i2c_new_dummy_device()`,
+   `i2c_new_ancillary_device()`) whose address is a number, a `#define` (also from the headers the
+   file includes, same directory or `include/`) or a constant expression of them (`+ - * << >> | &`,
+   parentheses: MAX77693's `(0x4A >> 1)` = 0x25). It is matched to its DT nodes by compatible and
+   must not collide with a DT child or another dummy on that bus. A call marked
+   `i2c-client-check: only-without <compatible>` is skipped when that compatible is present (the
+   battery's no-owner branch).
+
+   **Coverage (r1, Sol R1-S4, narrowed):** 49 calls in the tree are checked, one of them in this
+   config's drivers (the battery monitor). 45 calls compute their address at run time
+   (`client->addr + i`, arrays, variables); they are listed as "not checked" in the output, and
+   none of them is in a driver this config builds.
 3. every `samsung,pins` entry names a `<bank>-gpio-bank` of its own pin controller.
 
 | Tree / DTBs | Result |
@@ -285,9 +298,10 @@ It contains device data: do not publish. PC: `C:\Users\Patrick\tools\trial-romra
 
 ## 8. Risks
 
-- The battery probe now depends on the owner's first reads when the owner node exists. The owner
-  publishes them before anything that can defer, and its read error is published too, so the
-  battery waits at most for the owner's probe on the same bus. If the owner driver is not built
+- The battery probe waits for the owner's first reads when the owner node exists. The owner
+  publishes them before anything that can defer, and its allocation and read errors are published
+  too. r1: if it never publishes, the wait ends with the initcalls (or `deferred_probe_timeout`
+  with modules) and the battery registers without the ID. If the owner driver is not built
   (`CROWNLTE_MAX77705_PMIC=n`), `present()` is false and the old path runs.
 - hw-4's G-USBC-IRQ path changes accessor (owner instead of raw) but not semantics. Covered by the
   model, untested on hardware, and closed in every DTB.
@@ -295,3 +309,34 @@ It contains device data: do not publish. PC: `C:\Users\Patrick\tools\trial-romra
   long deferral, is reported as "not bound" once although it ends up fine; the message says so.
 - The DT move is verified against 4.9 and the bank tables. NFC itself (rail, chip, self-test) is
   still hw-5's first hardware run.
+
+## 9. r1 ledger (Sol R1 on 1e51ff37f)
+
+| # | Finding | Change | Commit |
+|---|---|---|---|
+| S1 [should] | `crownlte-max77705-pmic.c`: an allocation failure (or a failure before the owner's probe) left the ID cache at `-EPROBE_DEFER`, so the battery deferred forever: B1 again | the owner publishes `-ENOMEM` like its ID read error. The battery bounds the wait with `driver_deferred_probe_check_state()` (initcalls done without modules / `deferred_probe_timeout` with modules), then registers without the PMIC ID and logs it. The battery always registers | 60e89f811 |
+| S2 [nit] | `i2c-exynos5.c`: `device_is_bound()` called without the device lock | `device_lock()`/`device_unlock()` around it | 901da64f4 |
+| S3 [nit] | `dt-bus-check.py`: children of an `i2c-bus` container never checked, though `i2c-core-of.c` registers them | the container's children are taken when present. Synthetic DTB with two `@50` nodes inside `i2c-bus`: found | b4d894611 |
+| S4 [nit] | `dt-bus-check.py`: addresses given as constant expressions (`(0x4A >> 1)`) were skipped | `#define`s, also from included headers, and constant expressions are resolved; run-time addresses are listed as not checked; the coverage claim in section 3 is narrowed | b4d894611 |
+
+**r1 build and tests** (tree b4d894611; no DT change, all int13-fix DTBs unchanged since r0):
+- W=1 **0/0**: `crownlte-max77705-pmic.c`, `max77705-ro-battery.c`, `i2c-exynos5.c`.
+- Image (incremental) 0 warnings; a re-make compiles nothing; S2 guard rc 0; config unchanged.
+- Host tests all rc 0, as r0:
+  - dt-bus-check: 0 findings on the 7 fixed DTBs, 14 on int13 r0 (unchanged), 1 on the S3
+    synthetic DTB;
+  - typec model 13 scenarios + 20000 storms PASS, with the owner and on the raw path;
+  - e9810-sleep 139/0, sec-nfc-bl 52,534,941/0, display model 3,078,589/0, the rest as section 5.
+
+**r1 artifacts:**
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/i13fix-ko-r1`) | `c6d1dc301b28ec4ab197b201c8a7be972d94d7b840a4dcd27a198dae404de700` |
+| config | `00f766de...` (unchanged) |
+| DTBs | unchanged: trial `649e5717...`, daily `d319d3ba...`, `-rtc` `a7de7290...`, `-nfcbl` `f032e10d...` |
+| `rom-ram/pack-romram-i13fix-r1` recovery.img (68149248 bytes) | `83514e2bf8ed3b2e92ffaaad48c7b6f07b02dd15e1111d1853dc938db897d7a4` |
+| manifest.json | `68d67184466b2698f68551a96b12096a69a1d381d80bd5527b2f05743624e8c4` (loader `6011b2a7...`) |
+
+PC: `trial-romram-20261104\i13fix-r1\` (`SHA256SUMS`, `PROVENANCE.txt`). The r0 `i13fix` pack is
+superseded. The trial checklist is section 7, unchanged.
