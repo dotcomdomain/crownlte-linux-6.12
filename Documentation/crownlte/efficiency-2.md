@@ -329,3 +329,14 @@ PC: `trial-romram-20261104\eff2-r1\` (replaces `eff2\`, whose recovery.img is de
 **r1 test plan addition:** the T1 s2idle test with the USB cable in; while the phone sleeps,
 unplug and replug the cable. After the wake, a `CONTROL1 <=` line follows the resume and adb
 comes back (it previously could stay away).
+
+## 7. r2 (Sol R2 on 170e47bea: approved; one nit)
+
+R2-S1: if an apply was in backoff before the sleep and both the BC_STATUS read and the CONTROL1
+write fail at the resume poll, the pending resume check inherited the backoff delay (up to 60 s
+instead of 2 s). Fix: `muic_owed_ms()` returns `poll_ms` while `resume_check` is pending
+(`exynos9810-max77705-muic.c:251`). Once the check resolves with VBUS present, the fast retries
+restart.
+
+Test: the typec model's `path_sleep` adds the case. The pre-r2 driver fails it at the 2 s check;
+r2 passes. The model invariant uses the same rule.
