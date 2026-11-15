@@ -239,6 +239,41 @@ static struct e9s {
 	int dyn_dead_state;
 } e9s;
 
+/*
+ * hw6: runtime-required EINT wake bits (exynos9810_sleep_wake_require()),
+ * on top of the DT's e9s.required_wake. Any context.
+ */
+static atomic_t e9s_required_dyn = ATOMIC_INIT(0);
+
+static u32 e9s_required(void)
+{
+	return e9s.required_wake | (u32)atomic_read(&e9s_required_dyn);
+}
+
+int exynos9810_sleep_wake_require(int irq, bool on)
+{
+	unsigned int bit;
+	int v;
+
+	if (irq <= 0)
+		return -EINVAL;
+	for (bit = 0; bit < 32; bit++) {
+		v = exynos9810_eint_wake_virq(bit, NULL, NULL);
+		if (v == -ENODEV)
+			return -ENODEV;
+		if (v == irq)
+			break;
+	}
+	if (bit == 32)
+		return -ENOENT;
+	if (on)
+		atomic_or(BIT(bit), &e9s_required_dyn);
+	else
+		atomic_andnot(BIT(bit), &e9s_required_dyn);
+	return bit;
+}
+EXPORT_SYMBOL_GPL(exynos9810_sleep_wake_require);
+
 static DEFINE_PER_CPU(struct e9s_hp, e9s_hp);
 /* faults seen in any context, folded into e9s.pol under arb_lock */
 static atomic_t e9s_pending_faults = ATOMIC_INIT(0);
@@ -753,7 +788,7 @@ static int e9s_enter(suspend_state_t state)
 		c->early = true;
 		return -EBUSY;
 	}
-	if (!e9810_wake_mask_ok(c->wmask_60c, e9s.required_wake)) {
+	if (!e9810_wake_mask_ok(c->wmask_60c, e9s_required())) {
 		e9s_refuse(E9810_REF_WAKE);
 		c->early = true;
 		return -EBUSY;
@@ -774,7 +809,7 @@ static int e9s_enter(suspend_state_t state)
 	if (crownlte_loglimit(&e9s_ll))
 		pr_info("deep: CPU_SUSPEND fn=%#x state=%#x 0x60c=%#x (required %#x) 0x610=%#x INFORM=%#x GRP2 en=%#x wdt %s%us\n",
 			E9S_PSCI_FN_CPU_SUSPEND, e9s.psci_state, c->wmask_60c,
-			e9s.required_wake, c->m610, c->inform0, c->grp2_en,
+			e9s_required(), c->m610, c->inform0, c->grp2_en,
 			w.enabled ? "armed " : "stopped ", w.enabled ? w.timeout : 0);
 
 	c->cnt0 = __arch_counter_get_cntpct();

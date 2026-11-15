@@ -372,6 +372,24 @@ static inline int exynos9810_max77705_otg_host_cached(void)
 #endif
 
 /*
+ * hw6 (Documentation/crownlte/hardware-6.md section 1.4): a wake IRQ armed
+ * at runtime (the touchscreen's low-power gestures) joins the required
+ * EINT wake bits (DT samsung,required-eint-wake-bits): while it is added, a
+ * deep sleep whose PMU 0x60c holds its bit masked is refused
+ * (E9810_REF_WAKE), as for the power key. @irq must be an EINT of the armed
+ * ALIVE controller. Returns the 0x60c bit, -EINVAL bad IRQ, -ENOENT not an
+ * EINT with a bit, -ENODEV no armed controller. Any context.
+ */
+#if IS_REACHABLE(CONFIG_EXYNOS9810_SLEEP)
+int exynos9810_sleep_wake_require(int irq, bool on);
+#else
+static inline int exynos9810_sleep_wake_require(int irq, bool on)
+{
+	return -ENODEV;
+}
+#endif
+
+/*
  * sleep-2 display power: notifier events (after the screen went off / on;
  * 4.9 sent FB_EVENT_BLANK the same way), for the touchscreen.
  */
