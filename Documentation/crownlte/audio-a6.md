@@ -305,6 +305,30 @@ PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a
 three verified there. `pack-romram-audio-a6-r1` and `pack-romram-audio-a6` are superseded: do not
 run.
 
+### r3 (Sol A6 R3)
+
+| Commit | Content |
+|---|---|
+| d44a1c728 | star-a5: aliases target the shared "IN1 Mode"/"IN2 Mode"; the self-test kcontrol dump |
+| 08000b645 | `a6-names-check.py` with the 6.12 sharing/naming rules; this document (section 13, ledger round 3, appendix for r3) |
+| (next) | these r3 artifacts (documentation only) |
+
+Build: W=1 (forced) on `star-a5.c`, `abox-a5.c`, `madera.c`, `extcon-madera.c`: 0 warnings, 0
+errors; Image rc 0, 0 warnings, a re-make compiles nothing; the 18 int13 DTBs rebuilt,
+byte-identical; `a6-names-check.py` PASS, `--mutations` 11/11; `a6-cap-model.py` PASS.
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/a6/ko-r3`) | `81c745abb4624ea98407e7067526b328c87dfa6754e4210f96b373e5e7add2c0` |
+| config (unchanged) | `29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad` |
+| DTB trial (= int13) | `6098aca9437fd9dacc69ac5eb97676d57495f1b692bbb1a97a0f3afffaba4af2` |
+| `rom-ram/pack-romram-audio-a6-r3/recovery.img` (loader `fcdaf092...`, 0600) | `2186e23d5c55d4db623d540590a4e526ede1902ec6bc5c3e4057ac0e7c6d0287` |
+| manifest.json | `e97f72a708cb4234a195358d008b137201c99da3254ad0a3c248948969bb4b4e` |
+| PROVENANCE.txt | `1b9b831b902e1507f382ab59ac29270ad807b6c82c677faedb81134e3002c07f` |
+
+PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6-r3\`, all
+three verified there. For the next run use r3 (r2, r1 and the first pack are superseded).
+
 ## 10. Fix ledger
 
 ### Round 1 (Sol A6 R1 on ea5b28cf5: CHANGES, 1 blocker + 2 nits)
