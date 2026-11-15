@@ -380,3 +380,63 @@ dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r2.sh`; this was the first pack
 shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
 `C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r2\`. It contains device data, so do not
 publish it.
+
+## 11. R3 (Sol R3 = CHANGES on `b06e5f1e5`): readiness kept true across retries
+
+Sol found that the S4 guard (`off-dsim` needs `E9810_RDY_PHY`) could accept stale readiness. After
+a partial screen on, `dp_unwind()` stopped the DSIM and isolated the PHY but left ISO, LINK and HS
+set. If the domain teardown then failed and the clock stayed (or was recovered), the retried
+`dp_off()` passed the guard and wrote the DSIM and polled DPHY_STATUS with the PHY isolated.
+
+R3 applies one rule: **every action clears the readiness bits it invalidates, and the model checks
+after every step that no bit claims a state the hardware is not in.**
+
+### 11.1 Audit of every isolation, stop and power-off (R3 tree)
+
+| Site | Invalidates | R3 |
+|---|---|---|
+| `dp_phy_isolate()` `dpu_power.c:454`: the one PMU isolation, used by `dp_off()` (both paths) and by the unwind | ISO, LINK, HS | Cleared, also when the PMU write fails (state unknown). **The unwind used to clear nothing (Sol's case).** |
+| `dp_dsim_stop()` `:466`: screen off and unwind | LINK, HS | Cleared at the first DSIM write (`:471`), also on a timeout |
+| `dp_dsim_init()` `:536`: a retried screen on redoing the sequence on a domain that stayed on | DPHY, ISO, LINK, HS (earlier confirmations) | Cleared before the reset-select write; each bit returns only with its own readback. **Found by the new model:** a failed reset-select readback on a retried screen on kept DPHY from the earlier attempt (715 model failures before the fix). |
+| `dp_clk_put()` `:851`: every aclk release | CLK | Cleared; the reference is tracked in `aclk_held` (`:230`) apart from the CLK readback |
+| `dp_pd_off_settle()` `:865`: `dp_domain_down_raw()` and the failed `dp_domain(off)` (`:1003`) | everything | `cal_pd_control(off)` can fail and still power the domain off (PMU DPU_STATUS not 0xf): then `ready = 0` |
+| `dp_off()`, domain found off (`:1099`) | everything, plus the readers and the clock fence | `ready = 0`, register gate shut, and `exynos9810_clk_pd_fence_lost()` (`clk-exynos9810-composite.c:1461`), a fence that reads no CMU (the domain is unpowered) and records the block's clocks as off. A held aclk reference is kept, never dropped on an unpowered CMU, and the next `dp_clk_on()` reuses it (never a second one). This is reachable only if something other than this driver powers the domain off. |
+| System sleep with the domain left on | everything (SYS_SLEEP can power-cycle it) | `dp_suspend()` (`:1680`) now aborts the suspend whenever the screen off left the domain on, not only when DMA was busy. The sleep driver allows SYS_SLEEP because this driver promises to power the domain off (`deep_capable == 2`). The wakeup source holds further attempts off until the retry (`e9810_dp_hold_suspend()`, `:1589`; `exynos9810-display-model.h:133,144`). |
+| SysMMU off, domain on/off success, panel level | MMU / everything / - | Already correct (MMU cleared at the SysMMU off; `ready = 0` after a domain off; panel level never cycles the domain). The panel-level screen on reopens the register gate if a found-off domain is back. |
+
+### 11.2 Model
+
+`display-model-test.c:788` replaces the R1 recovery model with a readiness-versus-hardware model:
+- **Tracked apart from `ready`:** power, user mux, SysMMUs, SYSREG reset select, PMU isolation,
+  DSIM link, HS, aclk reference, fence, gate.
+- **Mirrored:** `dp_off/dp_on/dp_unwind/dp_domain/dp_domain_down_raw/dp_recover_clk/dp_phy_isolate/dp_dsim_stop`.
+- **Persistent faults:** domain off failing, or failing yet powering off; domain on failing; user
+  mux, SysMMU restore, reset-select and isolation readbacks; link and late panel-init failures; an
+  external power-off.
+- **Checked at every step and after every call:**
+  - no PD, CLK (with exactly one held reference), MMU, DPHY, ISO, LINK or HS bit without that
+    hardware state;
+  - no BLK_DPU access without power and clock;
+  - no DSIM access with the D-PHY in reset or the PHY isolated;
+  - the gate open and the fence lifted only on a powered domain with its clock.
+- **Cases** A-D (R1) plus:
+  - E (Sol's): late screen-on failure, failed teardown, retried off: no DSIM access;
+  - F: failed-but-effective power-off;
+  - G: found off with aclk held: reference reused;
+  - H: reset-select and isolation failures.
+- **Random runs:** 4000, with a working screen once the faults stop.
+- **Mutants caught:** 1 and 2 (sleep-3), 3 (the R2 unwind without the clears, Sol's), 4 (no settle),
+  5 (stale DPHY/ISO on a retried screen on).
+
+The sleep-2 model now checks that a system sleep never proceeds with the domain on
+(`:365`). Result: `display-model-test: 3383196 checks, 0 failures`.
+
+### 11.3 Ledger
+
+| Item | Fix | Verified by |
+|---|---|---|
+| **S4** (R3) stale PHY readiness after the unwind | `dp_phy_isolate()` / `dp_dsim_stop()` clear ISO/LINK/HS and LINK/HS, used by the unwind as by `dp_off()` | model case E; mutant 3 caught |
+| Audit: retried screen on kept DPHY/ISO | cleared before the sequence is redone | model (found it); mutant 5 caught |
+| Audit: failed but effective power-off | `dp_pd_off_settle()` | model case F; mutant 4 caught |
+| Audit: system sleep with the domain left on | suspend aborted, wakeup source held | sleep-2 model (abort, hold, no sleep with the domain on) |
+| Audit: domain found off | `ready = 0`, gate shut, `exynos9810_clk_pd_fence_lost()`, aclk reference tracked and reused | model case G |
