@@ -178,7 +178,8 @@ static inline bool sec_nfc_fw_exact(const u8 chip[3], const u8 img[3])
  * hw7 r1 (Sol R1-S1): the vendor HAL's check_update for the firmware image
  * (nfc_nci_sec.so nfc_hal_get_update_image() 0x128a0-0x12974, image type 1,
  * FW_UPDATE_MODE 0): byte 0 compared, byte 1 masked (the csel at 0x12930),
- * bytes 2.. compared; any difference -> the HAL updates the chip.
+ * byte 2 compared (only byte 2: the firmware-version length is three, so
+ * tail byte 3 is excluded); any difference -> the HAL updates the chip.
  * True = equal for the HAL: no update expected.
  */
 static inline bool sec_nfc_fw_hal_equal(const u8 chip[3], const u8 img[3])

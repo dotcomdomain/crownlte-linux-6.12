@@ -80,7 +80,7 @@ The version is the first 3 of the last 4 CORE_INIT_RSP payload bytes, as the HAL
 (0x13c88-0x13cd8). r1 (Sol R1-S1) prints two verdicts: the **exact match** (all three bytes; the
 owner's G-NFC-BL rule, hardware-5.md 11.6) and the **HAL comparison**: the HAL's `check_update` for
 the firmware image (`nfc_hal_get_update_image()` 0x128a0-0x12974, image type 1, FW_UPDATE_MODE 0)
-compares byte 0 and bytes 2.., masks byte 1 (the `csel` at 0x12930) and updates on any remaining
+compares byte 0 and byte 2 only (tail byte 3 is excluded: the firmware-version length is three), masks byte 1 (the `csel` at 0x12930) and updates on any remaining
 difference. So 45.01.51 is "exact match NO; HAL comparison equal -> no update expected", while a
 difference in byte 0 or 2 is "DIFFERS -> the HAL would update the chip".
 
