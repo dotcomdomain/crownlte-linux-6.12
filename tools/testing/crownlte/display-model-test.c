@@ -55,6 +55,7 @@ struct dp {
 	int fallback, pd_stuck, dma_stuck, nobound, stuck_hold;
 	int oldhold;		/* mutant: the R3 hold, renewed by every failed retry */
 	int oldreset;		/* mutant: the R4 clear in every successful screen on */
+	int f8a5;		/* mutant: the R5 clear (fresh request, resume) */
 	int sleeps, sleeps_domain_on, mmu_kept;
 };
 
@@ -243,7 +244,12 @@ fail_unlocked:
 	return -1;
 }
 
-/* Sol R5-S6: the explicit screen ons clear the refusal count; the retry's does not */
+/*
+ * Sol R6-S6: no screen on clears the refusal count (only dp_off() with the
+ * domain off). The f8a5 mutant keeps the R5 rule: a "fresh" request (screen
+ * not on) and the resume's screen on cleared it, and so did every duplicate
+ * unblank after a refused suspend.
+ */
 static void dp_fallback_clear(struct dp *p)
 {
 	p->refusals = 0;
@@ -251,7 +257,7 @@ static void dp_fallback_clear(struct dp *p)
 	p->stuck_hold = 0;
 }
 
-/* dpu_power_set(on): a fresh request (the screen was not on) that succeeds */
+/* dpu_power_set(on), also a duplicate unblank (fb_blank() forwards them) */
 static int dp_on_req(struct dp *p)
 {
 	int fresh = p->state != ON, r;
@@ -260,7 +266,7 @@ static int dp_on_req(struct dp *p)
 	if (p->state == FAILED)
 		dp_off(p);		/* down first, as dpu_power_set() */
 	r = dp_on(p);
-	if (!r && fresh)
+	if (p->f8a5 && !r && fresh)
 		dp_fallback_clear(p);
 	return r;
 }
@@ -270,7 +276,7 @@ static int dp_on_resume(struct dp *p)
 {
 	int r = dp_on(p);
 
-	if (!r)
+	if (p->f8a5 && !r)
 		dp_fallback_clear(p);
 	return r;
 }
@@ -294,7 +300,8 @@ static void dp_schedule(struct dp *p)
 	    e9810_dp_hold_suspend(p->calib_pending,
 				  p->stuck_hold && (p->dma_busy ||
 				  (p->domain_level && p->state != ON && p->h.domain)), p->fallback))
-		p->ws_until = p->retry_at + 200;
+		/* pm_wakeup_ws_event(delay + slack) is relative: an overdue retry still gets it */
+		p->ws_until = (p->retry_at > p->now ? p->retry_at : p->now) + 200;
 	else
 		p->ws_until = 0;	/* __pm_relax() */
 }
@@ -372,13 +379,18 @@ static void dp_commit(struct dp *p, unsigned int id)
  */
 static int sys_suspend_attempt(struct dp *p)
 {
-	int s, s2idle, left_on, suspended_on;
+	int s, s2idle, left_on, suspended_on, overdue;
 	int checks_on = !p->nobound && !p->oldhold;
 
 	if (p->now < p->ws_until) {
 		p->suspends_blocked++;	/* R3-S5: wakeup source held */
 		return -1;
 	}
+	/*
+	 * R6: the retry is due but has not run (it runs late): dp_suspend()
+	 * cancels it and does its screen off itself, then re-arms it at delay 0
+	 */
+	overdue = p->retry_armed && p->now >= p->retry_at;
 	s2idle = p->fallback || chance(30, 1);	/* arbiter, before anything suspends */
 	suspended_on = p->want_on;
 	s = p->state != OFF ? dp_off(p) : 0;
@@ -398,7 +410,8 @@ static int sys_suspend_attempt(struct dp *p)
 		if (checks_on) {
 			/* R3-S5: the backoff deadline survives the attempt */
 			CHECK(!armed || p->retry_at == at, "suspend attempt moved the retry deadline");
-			CHECK(p->aborts_since_retry <= 1,
+			/* stuck refusals are bounded by the count instead (next check) */
+			CHECK(p->aborts_since_retry <= 1 || overdue || (s != -11 && left_on),
 			      "suspend spinning before the retry (state %d want %d calib_pending %d dma_busy %d domain %d armed %d at %lu now %lu ws %lu s %d)",
 			      p->state, p->want_on, p->calib_pending, p->dma_busy, p->h.domain,
 			      p->retry_armed, p->retry_at, p->now, p->ws_until, s);
@@ -434,19 +447,22 @@ static int sys_suspend_attempt(struct dp *p)
 }
 
 /*
- * Sol R4/R5-S6: a persistent fault keeps the domain on (@dma: DMA never
+ * Sol R4-R6-S6: a persistent fault keeps the domain on (@dma: DMA never
  * idle, else cal_pd_control(off) failing) while suspend attempts keep
  * coming, for every want_on pattern: 0 the screen wanted off (blanked
  * first), 1 wanted on throughout (the retry's automatic screen ons in
- * between: R5), 2 random explicit screen on/off requests between attempts.
- * Refusals held off by the wakeup source are no attempts. Checked: never
- * more than E9810_DP_STUCK_REFUSALS refused attempts in a row since the
- * last sleep or explicit fresh screen on (*@max_run), and the sleeps keep
- * coming. Returns the attempts until the first sleep, or -1 if none.
+ * between: R5), 2 random explicit unblank/blank requests, interleaved
+ * before or after a due retry at random, 3 a duplicate unblank after every
+ * refused suspend, before its retry (R6: fb_blank() forwards them).
+ * Refusals held off by the wakeup source are no attempts. Checked: the
+ * first sleep within E9810_DP_STUCK_REFUSALS + 1 attempts and never more
+ * than E9810_DP_STUCK_REFUSALS refusals in a row (*@max_run) for every
+ * pattern (no request restarts the count), and the sleeps keep coming.
+ * Returns the attempts until the first sleep, or -1 if none.
  */
 static int stuck_scenario(struct dp *p, int dma, int pattern, int *max_run)
 {
-	int j, r, attempts = 0, first = -1, run = 0, sleeps = 0;
+	int j, r, attempts = 0, first = -1, run = 0, sleeps = 0, late;
 
 	*max_run = 0;
 	p->inject = 0;
@@ -457,27 +473,31 @@ static int stuck_scenario(struct dp *p, int dma, int pattern, int *max_run)
 	CHECK(p->state == ON, "stuck scenario: no screen on to start from");
 	p->dma_stuck = dma;
 	p->pd_stuck = !dma;
-	if (pattern != 1) {
+	if (pattern != 1 && pattern != 3) {
 		p->want_on = 0;	/* blank: the screen off fails, domain on */
 		dp_off(p);
 	}
 	dp_schedule(p);
 	for (j = 0; j < 6000 && sleeps < 4; j++) {
 		p->now += 1000;
-		if (p->retry_armed && p->now >= p->retry_at)
+		late = pattern == 2 && rnd(2);	/* a request before the due retry */
+		if (!late && p->retry_armed && p->now >= p->retry_at)
 			dp_retry(p);
 		if (pattern == 2 && chance(15, 1)) {
-			/* userspace: a fresh explicit screen on, or a blank */
+			/* userspace: an unblank (maybe a duplicate) or a blank */
 			if (rnd(2)) {
-				if (p->state != ON && !dp_on_req(p))
-					run = 0;	/* the count restarts, by design */
+				dp_on_req(p);
 			} else {
 				p->want_on = 0;
 				dp_off(p);
 			}
 			dp_schedule(p);
+			if (late && p->retry_armed && p->now >= p->retry_at)
+				dp_retry(p);
 			continue;
 		}
+		if (late && p->retry_armed && p->now >= p->retry_at)
+			dp_retry(p);
 		r = sys_suspend_attempt(p);
 		if (r < 0)
 			continue;
@@ -487,8 +507,14 @@ static int stuck_scenario(struct dp *p, int dma, int pattern, int *max_run)
 			if (first < 0)
 				first = attempts;
 			run = 0;
-		} else if (++run > *max_run) {
-			*max_run = run;
+		} else {
+			if (++run > *max_run)
+				*max_run = run;
+			if (pattern == 3) {
+				/* after thaw: a duplicate unblank cancels the pending retry */
+				dp_on_req(p);
+				dp_schedule(p);
+			}
 		}
 	}
 	return sleeps >= 4 ? first : -1;
@@ -507,17 +533,17 @@ static void fb_init(struct dp *p, unsigned int seed)
 
 static void run_fallback(unsigned int seed)
 {
-	static const char * const pat[] = { "want off", "want on", "toggling" };
+	static const char * const pat[] = { "want off", "want on", "toggling", "duplicate unblanks" };
 	struct dp p;
 	int dma, pattern, n, run;
 
 	for (dma = 0; dma < 2; dma++) {
-		for (pattern = 0; pattern < 3; pattern++) {
+		for (pattern = 0; pattern < 4; pattern++) {
 			fb_init(&p, seed);
 			n = stuck_scenario(&p, dma, pattern, &run);
-			CHECK(n > 0 && run <= E9810_DP_STUCK_REFUSALS &&
-			      (pattern == 2 || n <= E9810_DP_STUCK_REFUSALS + 1),
-			      "R5 (%s stuck, %s): no sleep within the bound (first %d, longest refusal run %d)",
+			CHECK(n > 0 && n <= E9810_DP_STUCK_REFUSALS + 1 &&
+			      run <= E9810_DP_STUCK_REFUSALS,
+			      "R6 (%s stuck, %s): no sleep within the bound (first %d, longest refusal run %d)",
 			      dma ? "DMA" : "domain off", pat[pattern], n, run);
 			CHECK(p.sleeps_domain_on >= 1 && (!dma || p.mmu_kept),
 			      "R4: the fallback sleeps with the domain on (translation kept for DMA)");
@@ -542,6 +568,12 @@ static void run_fallback(unsigned int seed)
 		n = stuck_scenario(&p, dma, 1, &run);
 		CHECK(n < 0 || run > E9810_DP_STUCK_REFUSALS,
 		      "mutant (R4 reset in the retry's screen on) not caught (first %d, run %d)", n, run);
+		fb_init(&p, seed);
+		p.f8a5 = 1;
+		n = stuck_scenario(&p, dma, 3, &run);
+		CHECK(n < 0 || n > E9810_DP_STUCK_REFUSALS + 1 || run > E9810_DP_STUCK_REFUSALS,
+		      "mutant (R5 fresh-request clear, duplicate unblanks) not caught (first %d, run %d)",
+		      n, run);
 	}
 }
 
@@ -559,9 +591,16 @@ static void run_display(int domain_level, unsigned int seed)
 	p.want_on = 1;
 	p.inject = 1;
 	for (i = 0; i < 4000; i++) {
+		int late;
+
 		p.now += rnd(800);
-		/* the retry work fires at its deadline */
-		if (p.retry_armed && p.now >= p.retry_at)
+		/*
+		 * the retry work fires at its deadline, before or (R6) after the
+		 * event of this step: a request may beat a due retry and the
+		 * reverse
+		 */
+		late = rnd(2);
+		if (!late && p.retry_armed && p.now >= p.retry_at)
 			dp_retry(&p);
 		switch (rnd(7)) {
 		case 0:
@@ -586,6 +625,8 @@ static void run_display(int domain_level, unsigned int seed)
 			dp_retry(&p);
 			break;
 		}
+		if (late && p.retry_armed && p.now >= p.retry_at)
+			dp_retry(&p);
 		/* invariants after every event */
 		if (p.state == ON)
 			hw_on_ok(&p.h);
