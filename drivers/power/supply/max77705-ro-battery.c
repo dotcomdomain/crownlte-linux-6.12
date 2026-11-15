@@ -1970,7 +1970,16 @@ static void mx_kick_ws(struct mx_ro *m, const struct mx_snap *s)
 			   m->t49_online && m->t49_health != T49_SAFETY &&
 			   m->t49_health != T49_VBAT_OVP && m->t49_health != T49_MISSING &&
 			   !(m->t49_mode_none && m->t49_block && !m->t49_swell);
-	bool hold = !m->stopping && input && (m->kicking || recoverable);
+	/*
+	 * int14 r4: a G-CHG-RESTART left CNFG_00 CHG cleared (its CHG-on failed):
+	 * the retry runs every poll, but the kick check then refuses (CNFG_00 is
+	 * not its probe value), so neither of the above holds. Stay awake until
+	 * CHG is set again, with an input or when the sample failed (input
+	 * unknown); unplugged, the retry goes on at the next wake (the plug-in
+	 * wakes the system) before any kick.
+	 */
+	bool restart_pending = m->restart_off && (input || !s || !s->valid);
+	bool hold = !m->stopping && ((input && (m->kicking || recoverable)) || restart_pending);
 
 	if (!m->kick_ws)
 		return;
