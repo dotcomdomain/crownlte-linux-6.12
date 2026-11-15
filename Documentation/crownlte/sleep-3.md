@@ -201,3 +201,28 @@ Same as the int13 trial, including the display power trial at 242 s.
   dark screen with retries. No hang.
 - **If it still hangs:** the last `display power: step` line in pstore, and at the next 6.12 boot the
   breadcrumb report, name the access.
+
+## 8. Commits and artifacts (packed at `985dac9ec`)
+
+| Commit | What |
+|---|---|
+| `65b8981cf` | model: steps, prerequisites, the ordering test |
+| `c5d542163` | reserved-RAM breadcrumbs |
+| `089cc28ad` | the fix (DPHY reset select, aclk, readiness gate, step lines) |
+| `c63fd3e8e` | sleep-3 dtsi, trial and daily DTS |
+| `985dac9ec` | this document |
+
+| Artifact | sha256 |
+|---|---|
+| Image (`/mnt/ssd/sleep3/ko`) | `795c741e39aa0cc69afdd3ec78bd54581f876fd9ab7121b88ebb271910731a98` |
+| config (`crownlte-int13.config`, unchanged) | `00f766de91941537471f1a693fab9605bfa29d127ab31663c3aa9d89b1cfed87` |
+| DTB trial `exynos9810-crownlte-romram-v23a-sleep3` | `fc2943be00405614a79830cef849eb9ebc95a8a2d8242db49321efc86f665b16` |
+| DTB daily `exynos9810-crownlte-sleep3` (not packed) | `4d37e40cffc0ee5003dae10b1e621eb3325e1c7d39960c4b35be4f29fac34456` |
+| int13 DTBs rebuilt here | byte-identical: trial `6098aca9...`, daily `fc257bdb...` |
+| gekko `rom-ram/pack-romram-sleep3/recovery.img` (68149248 bytes) | `040cdff9a6c248ef293f22e693ab5d3dd56776705d3f96c3fde250125d08c7f4` |
+| `manifest.json` | `d2b216596280332f557d6693c44f156c27bfa6a9084f191622fd0fbb1a6f2efd` |
+
+The pack used shim `bbea959`, ramdisk build-37 `8c6bdaee...`, loader `5f9fb477`, parent `a8198be0`
+and restore RECOVERY `8763860c`. Packer: `/mnt/ssd/sleep3/pack-sleep3.sh`. Copy with `SHA256SUMS`
+and `PROVENANCE.txt`: `C:\Users\Patrick\tools\trial-romram-20261104\sleep3\`. It contains
+device data, so do not publish it.
