@@ -152,7 +152,18 @@ model.
 
 ## 7. Build and tests
 
-(section 9)
+Tree `crownlte-audio-a6`, `O=/mnt/ssd/a6/out`, `make ARCH=arm64 LLVM=-18`, config
+`crownlte-audio-a6.config`.
+
+- **Full Image** from an empty output directory: rc 0. Its 73 warnings are all in the vendor Wi-Fi
+  driver `bcmdhd_101_16`, as int13; none elsewhere. A rebuild after the W=1 pass gives 0 warnings,
+  and a second `make` compiles nothing.
+- **W=1** (forced rebuild) of `star-a5.c`, `abox-a5.c`, `madera.c`, `extcon-madera.c` and
+  `sound/core/sound.c` (now built with dynamic minors): 0 warnings, 0 errors.
+- **DTBs:** all 18 int13 DTBs rebuilt from this tree (`rom-ram/src/build-dtb.sh`) are byte-identical
+  to `/mnt/ssd/int13/dtb` (no DTS change). Trial DTB `exynos9810-crownlte-romram-v23a-int13`
+  6098aca9...
+- **Host model** `tools/testing/crownlte/a6-cap-model.py`: PASS (section 6).
 
 ## 8. Test plan (owner, hardware; nothing was run)
 
@@ -174,6 +185,34 @@ Vehicle: ROM-RAM `pack-romram-audio-a6` (int13 trial DTB), as eff2-r2.
 5. Then the A5b test plan (`audio-a5b.md` section 8), with the owner and a headset held away from
    the ears.
 
-## 9. Commits, build, artifacts
+## 9. Commits and artifacts
 
-(filled below)
+| Commit | Content |
+|---|---|
+| a90db42cf | star-a5: the volume limit accepts 1, read back, fail closed (section 2) |
+| 007921201 | Kconfig selects SND_DYNAMIC_MINORS; `crownlte-audio-a6.config` (section 3) |
+| 10dbcfb6c | madera: CS47L92/93 DMIC on the A side of IN1/IN2 (section 4) |
+| 6a40234b4 | extcon-madera: deferral reasons, quarantine check first (section 5) |
+| ca5c984e4 | this document and the host model |
+| (next) | this artifacts section (documentation only) |
+
+Kernel build dir `/mnt/ssd/a6/ko` (`SHA256SUMS`):
+
+| File | sha256 |
+|---|---|
+| Image | `ef5fc074c272f52825e24b8b7c757f0edd88f4e44b1b87430285ab285b135c2a` |
+| config (`crownlte-audio-a6.config`) | `29ab86cf7924f8374309a87947d14f1de210f8ae1c467d8ef039163e020f0bad` |
+| DTB trial `exynos9810-crownlte-romram-v23a-int13` (= int13) | `6098aca9437fd9dacc69ac5eb97676d57495f1b692bbb1a97a0f3afffaba4af2` |
+
+Pack `rom-ram/pack-romram-audio-a6` (`/mnt/ssd/a6/pack-a6.sh`; shim bbea959, ramdisk build-37
+`8c6bdaee...`, parent a8198be0, restore RECOVERY 8763860c, loader `d75e4649...`, mode 0600,
+68149248 bytes). It contains device data: do not publish.
+
+| File | sha256 |
+|---|---|
+| recovery.img | `beeed4476a152d77f469b4ef146a0d14ab57ea790b15bd59e7f5693c238f81d9` |
+| manifest.json | `b19366dd138d474ce30873b33e61321db85290e88d37574f5752476d1e0e1037` |
+| PROVENANCE.txt | `93838795a8607c972fb8873aae6b6eec2e81b0015aeb554c119431cc97f19e8a` |
+
+PC copy with `SHA256SUMS`: `C:\Users\Patrick\tools\trial-romram-20261104\audio-a6\`, all
+three verified there.
