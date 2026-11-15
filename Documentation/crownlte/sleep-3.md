@@ -472,3 +472,79 @@ dir differ. Packer: `/mnt/ssd/sleep3/pack-sleep3-r3.sh`; this was the first pack
 shim prune dry-run is empty. Copy with `SHA256SUMS` (verified) and `PROVENANCE.txt`:
 `C:\Users\Patrick\tools\trial-romram-20261104\sleep3-r3\`. It contains device data, so do not
 publish it.
+
+## 12. R4 (Sol R4 = CHANGES on `2063883c1`): sleep wins over a stuck display domain
+
+**Sol R4-S6 (policy).** If the domain off kept failing, the phone never slept:
+- the retries are unlimited, and the backoff stops growing at 300 s;
+- every failure renewed the wakeup source;
+- s2idle did not help, because `dp_suspend()` refused it too while the domain was on.
+
+The owner's policy is the same as hw6 touch: sleep wins over a single failing subsystem, so bounded
+refusal, then a fallback.
+
+### 12.1 Design
+
+- **Bound:** `E9810_DP_STUCK_REFUSALS = 2` (`exynos9810-display-model.h:143`), the same as hw6.
+  A domain stuck on (domain off failing, or DMA not idle) refuses at most 2 system suspends in a row.
+- **Fallback:**
+  - The second refusal enters it (`dpu_power.c:1752`, logged once as `suspend FALLBACK: ...`).
+  - The sleep driver then vetoes deep with a new veto **`display-domain-on`**
+    (`exynos9810-sleep.h:57`, `exynos9810-sleep.c:147`). Its arbiter asks
+    `exynos9810_dpu_domain_fallback()` (`decon_drv.c:4209`) before anything suspends.
+  - The s2idle it picks then goes ahead with the domain on (`e9810_dp_suspend_abort()`, `:151`;
+    `dp_suspend()` checks `pm_suspend_target_state`).
+  - A deep request with the domain on is still refused, so SYS_SLEEP never power-cycles it behind
+    its readiness.
+- **Safety across s2idle:**
+  - s2idle keeps every domain powered, so the readiness bits and the aclk reference stay true.
+  - The screen off got as far as its confirmed steps (panel asleep, DECON stopped, DSIM stopped,
+    PHY isolated).
+  - SysMMUs: with DMA idle they bypass and are restored as before. With DMA not idle they now keep
+    translating across s2idle: no bypass and no register access, and the matching resume restores
+    nothing (`exynos-iommu.c:398,1303`). For a deep request the R3-S1 refusal stands.
+  - Nothing runs between an accepted suspend and its resume. `sys_suspended` (`dpu_power.c:1607,1646`)
+    parks the retry work and arms nothing, because timers fire during s2idle and the domain may be
+    on. The resume re-arms with the kept deadline.
+- **The wakeup hold** (found by the model while building this). R3 renewed it after every failed
+  retry, so the suspend attempts never even reached `dp_suspend()` and no refusal could be counted.
+  Now a stuck domain holds only from a refusal to the retry that answers it (`stuck_hold`, `:1747`,
+  cleared by the retry at `:1652`; `e9810_dp_hold_suspend()`, `:172`). That allows at most one
+  refusal per retry interval (no spinning). In the fallback there is no hold at all, while the
+  domain off keeps retrying on the normal backoff. The calibration hold (screen still lit) is
+  unchanged.
+- **End:** the next successful screen off or on clears the count and the fallback
+  (`dp_fallback_clear()`, `:859`, logged `suspend fallback ENDED`).
+- **Visibility:**
+  - `/sys/.../display_power_fallback` (`decon_drv.c:2007`, `dpu_power.c:1844`):
+    `<0|1> stuck_refusals n of 2 since_ms … entered … fallback_sleeps … domain on|off`;
+  - the same counters at the end of `display_power`;
+  - each fallback sleep is logged, rate-limited;
+  - the sleep driver's `vetoes_now` and `veto_counts` show `display-domain-on`.
+
+### 12.2 Model
+
+- **`sys_suspend_attempt()`** (`display-model-test.c:338`) mirrors one attempt: arbiter, then
+  `dp_suspend()`, the SysMMU, the sleep, the resume. It checks:
+  - no deep sleep with the domain on, and s2idle with the domain on only in the fallback;
+  - DMA outstanding only with translation;
+  - never more refusals than the bound;
+  - every abort before the fallback holds the wakeup source; no spinning.
+- **`stuck_scenario()` / `run_fallback()`** (`:408`, `:437`), for a persistent fault (domain off
+  failing, and DMA never idle):
+  - a sleep within 3 attempts;
+  - every later attempt sleeps;
+  - the next successful screen off ends the fallback.
+- **Mutants caught:** no bound (never sleeps); the R3 hold renewed by every retry (never sleeps).
+- **Result:** `display-model-test: 3569587 checks, 0 failures`; `e9810-sleep-test` 142/0 (the new
+  veto: appended, alone when only the display falls back).
+
+### 12.3 Ledger
+
+| Item | Fix | Verified by |
+|---|---|---|
+| **S6** [should] a stuck domain kept the phone awake forever | bounded refusal (2), then the `display-domain-on` veto and s2idle with the domain on; deep still refused | model `run_fallback()`, no-bound mutant caught |
+| S6: the wakeup hold renewed by every failed retry | held only from a refusal to its retry; released in the fallback | model (found it); R3-hold mutant caught |
+| S6: DMA-busy stuck domain (SysMMU refused every suspend) | SysMMU keeps translating across s2idle, untouched; deep still refused | model (DMA-stuck scenario, translation kept) |
+| S6: no register access across s2idle | `sys_suspended`: retry parked, nothing armed, resume re-arms | code read; model resume path |
+| S6: visibility | log on entry/end, rate-limited per sleep; `display_power_fallback`, `display_power`, sleep driver veto | W=1; sysfs code read |
