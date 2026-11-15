@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 14 trial DTB: the int13 trial (int13-fix NFC bus
+ * pin group, hw-5 NFC self-test) + eff-2 real s2idle + hw-6 touch low power
+ * + sleep-3 display (sleep3.dtsi). Owner gates closed; PMIC RTC off
+ * (Documentation/crownlte/integration-14.md).
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int13.dts"
+#include "exynos9810-crownlte-hw6-touch-lp.dtsi"
+#include "exynos9810-crownlte-sleep3.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 14 (int13 trial + eff-2 s2idle + hw-6 touch LP + sleep-3 display; owner gates closed; PMIC RTC off)";
+};
+
+/* eff-2 */
+&{/soc@0/cpuidle@14070000} {
+	samsung,s2idle;
+};

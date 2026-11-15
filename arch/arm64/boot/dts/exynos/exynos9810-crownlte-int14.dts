@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 14 daily DTB: int13 daily (with the int13-fix NFC bus pin
+ * group in hw5-nfc.dtsi) + eff-2 real s2idle (samsung,s2idle on the cpuidle
+ * node) + hw-6 touch low power / wake gestures (hw6-touch-lp.dtsi) +
+ * sleep-3 D-PHY reset select, readiness gate, aclk and display breadcrumbs
+ * (sleep3.dtsi). hw-7 and audio-a6 have no DT change. Owner gates closed;
+ * no trials (Documentation/crownlte/integration-14.md).
+ */
+
+#include "exynos9810-crownlte-int13.dts"
+#include "exynos9810-crownlte-hw6-touch-lp.dtsi"
+#include "exynos9810-crownlte-sleep3.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 14 (int13 daily + eff-2 s2idle + hw-6 touch LP + sleep-3 display; owner gates closed; no trials)";
+};
+
+/* eff-2 */
+&{/soc@0/cpuidle@14070000} {
+	samsung,s2idle;
+};
