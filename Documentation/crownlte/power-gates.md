@@ -317,21 +317,58 @@ and failure is logged; the selftest line shows `restarts=<ok>/<failed>`.
 4.9 needs this restart itself: its own watchdog expires in its overheat, cold
 and safety-timer states and after the 2nd full, where it does not kick.
 
-**The gate is closed in every DTB.** With it closed, the temperature recovery
-matches 4.9 only for stops shorter than ~80 s; after a longer one (an overheat,
-cold or swelling period) charging needs a replug (as after 4.9's safety timer
-anyway), the end of charge is the charger's own, and the driver says so once:
-`watchdog had already expired (chg_dtls b); a kick does not restart charging
-(4.9 restarts it: owner gate G-CHG-RESTART, closed)`.
+**The gate is OPEN from int14 r4, per the owner on 2026-11-15** ("Open it
+(Recommended)": behave like 4.9, charging restarts by itself once the temperature
+recovers, with read-back and retries so it never leaves charging off).
+`exynos9810-crownlte-g-chg-restart.dtsi` sets `samsung,charger-wdt-restart` on
+`battery-monitor@36` in the int14 daily and trial DTBs (and so in `-rtc` and
+`-nfcbl`); integration-14.md section 14. DTBs before int14 r4 keep it closed.
+
+With it open, a restart (2 CNFG_00 writes: CHG off, CHG on, each read back) happens
+only after a real stop, at the first allowed kick:
+- 4.9's full (the kick stops there), then 4.9's recharge at VCELL <= 4280 mV
+  (4200 mV in the cold tier);
+- a temperature, swelling or USB-connector stop longer than ~80 s (the watchdog
+  expired, CHG_DTLS 0x0B), at the recovery; the safety timer or CISD stop after
+  the replug; a watchdog that expired before the driver kicked (for example
+  between the bootloader and the first kick);
+- CHG_DTLS 0x08 at a kick (4.9's own condition).
+In normal charging (kicks every 10 s, CHG_DTLS 0x0-0x4) there is no restart write.
+A charger that stays at 0x0B after a restart is restarted again at every kick, as
+4.9 does at every health poll. **int14 r4:** while a failed CHG-on is pending, the
+wakeup source is held (with an input, or when the sample failed) so the per-poll
+retry is not suspended; the kick check refuses meanwhile (CNFG_00 is not its probe
+value), so nothing kicks a charger with CHG cleared.
+`tools/testing/crownlte/kick49-test.py` (r4) runs the driver's own restart code on
+stub registers, every scenario with both gate values; see integration-14.md
+section 14.
+
+With the gate closed (DTBs before int14 r4), the temperature recovery matches 4.9
+only for stops shorter than ~80 s; after a longer one (an overheat, cold or
+swelling period) charging needs a replug (as after 4.9's safety timer anyway), the
+end of charge is the charger's own, and the driver says so once: `watchdog had
+already expired (chg_dtls b); a kick does not restart charging (4.9 restarts it:
+owner gate G-CHG-RESTART, closed)`.
 
 ### Expected log
 
 ```
-max77705-ro-battery ...-0036: charger wdt kick enabled: CNFG_06 xx at probe, every 10000 ms while 4.9 would charge (off: batt >= 50.0 C until <= 45.0 C, <= 0.0 C until >= 5.0 C, USB NTC >= 80.0 C until <= 75.0 C, swelling >= 41.0 C / <= 5.0 C until 39.0..10.0 C, safety timer; no charger-NTC stop), 3000..4400 mV, CV <= 4350 mV, CC <= 1500 mA; awake while kicking; charger restart (G-CHG-RESTART) closed
+max77705-ro-battery ...-0036: charger wdt kick enabled: CNFG_06 xx at probe, every 10000 ms while 4.9 would charge (off: batt >= 50.0 C until <= 45.0 C, <= 0.0 C until >= 5.0 C, USB NTC >= 80.0 C until <= 75.0 C, swelling >= 41.0 C / <= 5.0 C until 39.0..10.0 C, safety timer; no charger-NTC stop), 3000..4400 mV, CV <= 4350 mV, CC <= 1500 mA; awake while kicking; charger restart (G-CHG-RESTART) OPEN
 max77705-ro-battery ...-0036: charger wdt kick: started (batt 30.1C chg 31.0C vcell 3950mV cv 4350mV cc 450mA chg_dtls 1 cc)
-battery selftest: charger wdt kick on: kicking, kicks=11 stops=0 restarts=0/0 (G-CHG-RESTART closed) last kick 3000 ms ago
-battery selftest: ... writes=11 (CNFG_06 WDTCLR kicks only) ... chg_cnfg_changed=0 ... -> PASS
+battery selftest: charger wdt kick on: kicking, kicks=11 stops=0 restarts=0/0 (G-CHG-RESTART open) last kick 3000 ms ago
+battery selftest: ... writes=11 (CNFG_06 WDTCLR kicks and G-CHG-RESTART CNFG_00 CHG off/on only) ... chg_cnfg_changed=0 ... -> PASS
 ```
+
+(int14 r4, the gate open. Before r4: `charger restart (G-CHG-RESTART) closed`,
+`restarts=0/0 (G-CHG-RESTART closed)`, `writes=11 (CNFG_06 WDTCLR kicks only)`.)
+After a real stop, and only then:
+
+```
+max77705-ro-battery ...-0036: G-CHG-RESTART: charger restarted after CHG_DTLS b (4.9 set_charger_state off/on), restarts=1
+```
+
+`writes` = kicks + 2 per restart (+ 1 per CHG-on retry); never a
+`G-CHG-RESTART: ... failed` line.
 
 The self-test compares CNFG_06 with bits 1:0 masked while kicking (WDTCLR is a strobe).
 
@@ -349,7 +386,8 @@ The self-test compares CNFG_06 with bits 1:0 masked while kicking (WDTCLR is a s
   drains (decision 3, "net charge").
 * With no valid input there is no kick. Whether the charger watchdog keeps
   running while unplugged is unknown; if it expires then, charging stays off
-  after a replug (the CNFG_00 restart is not implemented).
+  after a replug unless G-CHG-RESTART is open (int14 r4: the first kick after
+  the replug restarts it).
 * If SBoot leaves CHGPROT locked, there is no kick at all (and no charging past
   the watchdog); the first trial log shows CNFG_06 at probe.
 * LDO35 mode 0b10 is "on while PWREN_MIF" (4.9 parity); harmless while 6.12 has

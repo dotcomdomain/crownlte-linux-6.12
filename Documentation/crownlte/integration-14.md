@@ -128,7 +128,8 @@ storms, with the owner and on the raw 0x66 path.
 |---|---|---|---|---|
 | S-RTC (`rtc-wake-alarm`) | closed | closed | **open** | closed |
 | G-NFC-BL (`g-nfc-bl-armed`) | closed | closed | closed | **open** |
-| G-NFC-FW, G-NFC-PWR, G-SD, G-OTG, G-USBC-IRQ, G-HAPTIC, G-LED, G-CHG-RESTART | closed | closed | closed | closed |
+| G-CHG-RESTART (`charger-wdt-restart`) | **open** (r4) | **open** (r4) | **open** (r4) | **open** (r4) |
+| G-NFC-FW, G-NFC-PWR, G-SD, G-OTG, G-USBC-IRQ, G-HAPTIC, G-LED | closed | closed | closed | closed |
 | S2-PANEL-RAIL, S2-TOUCH-RAIL | not implemented (no property) | | | |
 
 ## 4. Config
@@ -242,7 +243,16 @@ PC: `trial-romram-20261104\int14\`, `\int14-rtc\`, `\int14-nfcbl\`, each with `S
 2. **Battery** (int13-fix):
    - `MAX77705 PMIC id 05 rev 03 (owner)`; `/sys/class/power_supply` = ac battery usb wireless; no
      WATCHDOG KILLING; `sys.boot_completed=1`;
-   - `charger wdt kick enabled: ... USB NTC >= 80.0 C ... safety timer ... G-CHG-RESTART closed`;
+   - `charger wdt kick enabled: ... USB NTC >= 80.0 C ... safety timer ... charger restart
+     (G-CHG-RESTART) OPEN` (r4; the r0-r3 packs: `closed`);
+   - **G-CHG-RESTART open (r4):** in normal charging there is no restart write: no
+     `G-CHG-RESTART:` line, the selftest shows `restarts=0/0 (G-CHG-RESTART open)` and
+     `writes=` equals `kicks=`. A `G-CHG-RESTART: charger restarted after CHG_DTLS b ...` line
+     (and `writes` = kicks + 2 per restart) appears only after a real stop: 4.9's full and the
+     recharge at VCELL <= 4280 mV, a temperature/swelling/USB-connector stop longer than ~80 s
+     at its recovery, the safety timer or CISD stop after the replug, or a watchdog that
+     expired before the first kick. Never a `G-CHG-RESTART: ... failed` line; after every
+     restart CNFG_00 is its probe value (`chg_cnfg_changed=0`) and charging goes on;
    - kicking while charging, wakeup source `max77705-chg-wdt` active only while charging;
    - `battery/lcd` follows the screen (`1`/`0`).
 3. **NFC** (hw-5/hw-7):
@@ -292,12 +302,15 @@ PC: `trial-romram-20261104\int14\`, `\int14-rtc\`, `\int14-nfcbl\`, each with `S
 ## 9. Open owner gates
 
 - **Closed in every int14 DTB:** G-NFC-FW, S-RTC (except `-rtc`), G-SD, G-OTG, G-USBC-IRQ, G-HAPTIC,
-  G-LED, G-NFC-PWR, G-CHG-RESTART (not implemented: S2-PANEL-RAIL, S2-TOUCH-RAIL).
-- **Open:** G-NFC-BL in `-nfcbl` only (owner-approved for int14).
+  G-LED, G-NFC-PWR (not implemented: S2-PANEL-RAIL, S2-TOUCH-RAIL).
+- **Open:** G-NFC-BL in `-nfcbl` only (owner-approved for int14); **G-CHG-RESTART in every int14
+  DTB from r4** (daily, trial, `-rtc`, `-nfcbl`; owner decision 2026-11-15, "Open it
+  (Recommended)", section 14).
 - **Pending owner decisions after int14:**
-  - S-RTC (a wake-capable alarm; with one, the battery kick could follow 4.9's 30 s wake instead
-    of holding the wakeup source while charging, power-gates.md "When 4.9 kicks");
-  - G-CHG-RESTART;
+  - S-RTC: "test it first" (owner, 2026-11-15): one attended T3 run with the `int14-rtc` pack,
+    the daily decision after it; closed in daily and trial until then. (A wake-capable alarm
+    would let the battery kick follow 4.9's 30 s wake instead of holding the wakeup source while
+    charging, power-gates.md "When 4.9 kicks".)
   - the later charger gates of power-gates.md (G-CHG-CURRENT, G-CHG-MODE, G-CHG-CV).
 
 ## 10. Risks
@@ -514,3 +527,105 @@ PC: `trial-romram-20261104\int14-r3b\`, `\int14-rtc-r3b\`, `\int14-nfcbl-r3b\` (
 Serial: with
 the stage disabled, the capture now gets the `CROWNLTE-UFS-DISABLED-1` line and the log instead
 of silence (RUN-SHEET.md in the rom-ram source).
+
+## 14. r4: G-CHG-RESTART open (owner decision 2026-11-15)
+
+### Hardware (int14-r3, build-40, owner's run)
+
+PASS on every automated check: `sys.boot_completed=1`; battery 99 % Charging, charger NTC
+42.6 C with the kicks going on (`writes=12`); adc and battery selftests PASS; `StarMadera` in
+`/proc/asound` (19 nodes), `audio selftest A5: PASS` (`unexpected_missing=0`,
+`capture_paths=5/5`, `hw_cap 0/0`); NFC PASS, exact match; 26 sensors, Wi-Fi and BT on; display
+trial `2 PASS 0 FAIL`; hw-6 touch LP armed (0x60c bit 8, 0 refusals); clean to 600 s.
+
+### Owner decisions
+
+- **G-CHG-RESTART: OPEN** ("Open it (Recommended)": behave like 4.9, charging restarts by itself
+  once the temperature recovers, with read-back and retries so it never leaves charging off).
+  `samsung,charger-wdt-restart` in the daily DTB and all trial DTBs (int14, `-rtc`, `-nfcbl`).
+- **S-RTC: "test it first".** One attended T3 run with `int14-rtc` later today; the daily decision
+  after it. Closed in daily and trial.
+
+### The full-charge stop / recharge path, re-checked
+
+Active only with the gate open, now the live behaviour (power-gates.md "Recovery after the
+watchdog expired"):
+- **Normal charging:** CHARGING with charging_mode 1ST, CHG_DTLS 0x0-0x3 (0x4 below 4.9's full
+  conditions): kicks every 10 s, no restart write (a restart needs CHG_DTLS 0x08/0x0B at a kick
+  or the recharge edge).
+- **Full:** 4.9's 2nd full (CHG_DTLS 0x4, VCELL >= 4250 mV, capacity 100 %, on a 30 s poll):
+  status FULL, charging_mode NONE, the kick stops ("full (4.9: charging off until VCELL <= 4280
+  mV, then G-CHG-RESTART recharges)"), the charger watchdog ends charging (0x0B) like 4.9's CHG
+  off; the wakeup source is released (4.9 polls hourly there).
+- **Recharge:** VCELL <= 4280 mV (4200 mV in the cold tier), outside swelling: the recharge
+  edge; the next allowed kick restarts the charger (CHG off, CHG on, read back), as 4.9 sets CHG
+  again. An unplug before that kick drops the edge (4.9's detach clears is_recharging).
+- **Recoveries:** a temperature, swelling or USB-connector stop over ~80 s: the first kick at the
+  recovery finds 0x0B and restarts; the wakeup source is held while such a recoverable stop waits
+  (Sol R4-S6), not after the full, the safety timer, CISD or a missing battery.
+- **Failure:** the CHG-on of a restart fails: CNFG_00 stays CHG-cleared, the retry runs every
+  poll (and at unbind and shutdown), no kick meanwhile (CNFG_00 is not its probe value).
+  **Finding, fixed (3b8aed4d2):** that state was neither "kicking" nor a recoverable policy stop,
+  so the wakeup source was released and the retry could wait for the next wake with charging off.
+  It is now held while a CHG-on is pending (with an input, or when the sample failed).
+- **Nit, fixed (r4):** the battery selftest labelled its write count "(CNFG_06 WDTCLR kicks only)"
+  also with the gate open; now "(CNFG_06 WDTCLR kicks and G-CHG-RESTART CNFG_00 CHG off/on only)".
+
+### Model (`kick49-test.py`, r4)
+
+The harness also compiles the driver's `mx_chg_restart()`, `mx_chg_restart_on()`,
+`mx_chg_restart_retry()` and `mx_kick_ws()` against stub CNFG_00/CHG_DTLS registers, in
+`mx_kick_supervise()`'s order, and checks every poll: closed, no restart write ever; open (no
+injected failure), a kick restarts exactly when CHG_DTLS is 0x08/0x0B or a 4.9 recharge is
+pending since the last restart and the last unplug, 2 writes each, CNFG_00 at its probe value
+after every poll, no write without a kick. Every named scenario runs with both gate values. New
+gate-open scenarios: 6600 polls of normal charging (no write); the full stop and recharge (with
+CHG_DTLS 0x0B, and still 0x4, at the recharge); the recharge dropped by an unplug; overheat,
+cold, swelling and USB-connector stops of 2 min and their recovery (one restart each); a
+charger that stays 0x0B (restarted at every kick, as 4.9); 0x08; the safety-timer stop and
+replug; a failing CHG-on (1 and 3 times: retried every poll, no kick and the wakeup source held
+while CHG is cleared). Random walks: 51027 restarts, each checked against its cause.
+Mutants: 41 of 41 caught (11 new: the full stop and the recharge rule with the gate open, the
+recharge edge ignored, not consumed or kept over an unplug, 0x08 and 0x0B ignored, the gate
+ignored, no retry, a failed CHG-on not retried, the wakeup source not held).
+
+### Trial checklist addition
+
+Section 8 item 2 (battery), with the gate open: no restart write in normal charging; restart
+lines only after a real stop (the list there).
+
+### r4 ledger
+
+| # | Change | Commit |
+|---|---|---|
+| finding | wakeup source held while a G-CHG-RESTART CHG-on is pending | 3b8aed4d2 |
+| model | `kick49-test.py` runs the restart path, both gate values everywhere; `kick49-mutants.sh` +11 | b874405dd |
+| G-CHG-RESTART open | `exynos9810-crownlte-g-chg-restart.dtsi` in the int14 daily and trial DTBs | bbc1984fe |
+| nit | selftest write label with the gate open | 27a985b94 |
+| doc | power-gates.md (the gate open, the restart conditions, expected log); this section; sections 3, 8, 9 | this doc commit |
+
+**r4 build and tests** (tree 27a985b94):
+- config `de8e1bb6...` unchanged, stable through the build;
+- W=1 (forced) on `max77705-ro-battery.c`: 0 warnings, 0 errors; then rebuilt with the normal flags;
+- Image rc 0, 0 warnings; a re-make compiles nothing; S2 guard rc 0;
+- DTBs: daily `70ce536a`, trial `17650d5a`, `-rtc` `13ac603f`, `-nfcbl` `fadfe76c`
+  (34 dtc warnings each, as r3);
+- **flattened composition check** (`int14-tools/i14check-r4.py`): i14check.py's r0-r3 composition
+  0 mismatches; r4 = r3 + exactly `samsung,charger-wdt-restart` on `battery-monitor@36` in all
+  four (0 mismatches); gates open: daily and trial {G-CHG-RESTART}, `-rtc` {G-CHG-RESTART, S-RTC},
+  `-nfcbl` {G-CHG-RESTART, G-NFC-BL}; the restart property next to the kick, node okay;
+- **dt-bus-check** on the four: 0 findings;
+- host suite: all 31 entries rc 0 (kick49 PASS, kick49 mutants 41 of 41).
+
+**r4 artifacts** (Image `391dcc1e0d5ce6520a10089ac3fab83eac0400cdcec13599a454965b0a299631`, config `de8e1bb6...`, the r4 DTBs, ramdisk build-41
+`9c899d79...`, shim bbea959):
+
+| Pack | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|
+| `rom-ram/pack-romram-int14-r4` | `7e32495d25997469e053e76fd854a694766d69a8265a68facedf1d6eefaf7d70` | `1db8f42ac3d49a2de20ec32fe195e98085080efeac9dc5b5d5bbf7c9ee1da895` |
+| `rom-ram/pack-romram-int14-rtc-r4` | `67d51d164b418d703d10aefc6d1885fdcd3b6e28f57054d5e10fd49e07a24f66` | `990fe3b9781a6cff8fcf575d9a3dc3120a4af7e2e1580c92de87740d45c00e10` |
+| `rom-ram/pack-romram-int14-nfcbl-r4` | `5c908b8d59ce79083083ccbd79a6484e6bcee58109c5ece5e344667105cbcc91` | `fb1b63e1c8f3781d1d1db4d0c2f7e88b9e4245b2edbc9fe939b8ca4df3a9f2d7` |
+
+PC: `trial-romram-20261104\int14-r4\`, `\int14-rtc-r4\`, `\int14-nfcbl-r4\` (`SHA256SUMS`,
+`PROVENANCE.txt`). The trial checklist (section 8, item 2 with the G-CHG-RESTART addition)
+applies; S-RTC (`int14-rtc-r4`) only in the owner's attended T3 run.
