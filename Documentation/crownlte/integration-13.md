@@ -11,6 +11,7 @@ already has hw-1..hw-3, so the merge base is hw-3 623d1b257 and the merge brings
 | e23129f39 | integration code: OTG host in the sleep arbiter, loglimits, NFC self-test token (section 2) |
 | 9e4e4b8ae | DTBs and `crownlte-int13.config` (sections 3, 4) |
 | (this doc) | `Documentation/crownlte/integration-13.md` |
+| fbe13a2b1 | r1 (Sol R1-S1): OTG host rechecked at `.prepare` and syscore (section 12) |
 
 Build-only: nothing here has run on the phone.
 
@@ -67,6 +68,18 @@ Merged without conflicts, checked:
   - or the port is attached as DFP with host mode not given up.
 - The deep request line prints `OTG host N`. s2idle stays allowed; xHCI and the device are
   suspended by the USB core.
+- **r1 (Sol R1-S1): the late recheck.** The arbitration's snapshot can go stale. A USB-C poll
+  between the arbitration and the freeze can request host mode for a self-powered device. With
+  G-OTG closed no wakeup source is held, and dwc3's host suspend isolates the PHY, so the PHY check
+  passes. Two rechecks close this:
+  - `.prepare` (after the freeze; the USB-C work is frozen, so the answer is final for the
+    cycle) calls `exynos9810_max77705_otg_host()` again;
+  - syscore (interrupts off) reads `exynos9810_max77705_otg_host_cached()`, a lock-free copy the
+    USB-C machine publishes after every poll, at probe and at teardown.
+
+  Host requested or active refuses deep with the appended refusal `E9810_REF_OTG_HOST`
+  (`otg-host-after-arbitration`): `-EBUSY`, the suspend is aborted, and the usual refusal
+  streak/backoff applies. The next request is vetoed by `otg-host` while the host stays.
 - Tests: `e9810-sleep-test` +5 checks (130):
   - the veto is appended;
   - host vetoes;
@@ -146,9 +159,16 @@ As int12 (integration-12.md section 3.1), plus probe-time reports:
 | > 510 s | one sleep test per boot | owner |
 | 600 s CLOCK_MONOTONIC | ROM-RAM PID1 restart: **s2idle counts**, deep does not | |
 
-The USB-C poll (500 ms deferrable idle, 100 ms only as a VBUS source) and the MUIC path-switch
-poll (2 s, aligned) run throughout. They are not trials and hold no token. With no cable they do
-not wake an idle CPU (deferrable timer).
+Two MAX77705 polls run throughout. They are not trials and hold no token. (r1, Sol R1-S2: the
+r0 text wrongly counted the second one as deferrable.)
+- **USB-C poll (hw-4):** 500 ms on a **deferrable** timer while unattached or sink with nothing
+  pending, so with no cable it does not wake an idle CPU. It uses a normal timer only while
+  something is pending (500 ms) or while the phone is a VBUS source (100 ms).
+- **MUIC path-switch poll (int10, eff-1 alignment):** 2 s on a **normal** delayed work, rounded to
+  whole seconds (`round_jiffies_relative()`), so it shares wakeups with the other 1 s/2 s pollers.
+  It still **wakes an idle CPU about every 2 s**, cable or not. That is eff-1's deliberate choice:
+  re-applying the D+/D- switch after VBUS returns must not wait for unrelated CPU activity. It is
+  on the efficiency follow-up list (section 12).
 
 ## 4. Config: `arch/arm64/configs/crownlte-int13.config`
 
@@ -334,6 +354,7 @@ In this order; each step only after the previous one passed (hardware-5.md 2.5, 
 | Seen | Meaning |
 |---|---|
 | `deep request: s2idle instead, vetoes otg-host` | the phone is the USB host (or sources VBUS): deep would cut the bus; s2idle instead (4.9 never slept in host mode) |
+| `deep refused: the phone became the USB host after the arbitration (OTG host 1)` / `... is the USB host at syscore` (r1) | host mode was requested between the arbitration and the freeze: this cycle is refused (-EBUSY); the next request gets the `otg-host` veto |
 | `hw5 selftest: nfc SKIPPED: the <x> trial holds the token` | another trial held the token at NFC probe (not expected); the report is skipped, NFC unaffected |
 | `typec FAIL setup` / `typec FAIL unavailable` | the USB-C part did not start / the MCU did not answer: the driver is the plain path switch (adb works) |
 | `dwc3 role host not reached ... attempt N`, `host mode given up for this connection` | dwc3 did not confirm host 3 times; device mode until the data role leaves DFP or a disconnect |
@@ -361,3 +382,48 @@ hw-4/hw-5 signatures: their docs (hardware-4.md 2.x, hardware-5.md 12.3).
 - R7: the typec model and the arbiter tests check the host read; nothing models dwc3 + xHCI
   through a real s2idle with a device attached.
 - Image hashes change on every relink; the packs record the Image they carry.
+
+## 12. r1 (Sol R1 on b566a91a4)
+
+| # | Finding | Change |
+|---|---|---|
+| S1 | the arbitration's OTG-host snapshot can go stale before the freeze: a USB-C poll can request host mode for a self-powered device (G-OTG closed, no wakeup source), dwc3's host suspend isolates the PHY, and the late PHY check passes | `.prepare` rechecks `exynos9810_max77705_otg_host()` after the freeze; syscore rechecks a lock-free cache (`exynos9810_max77705_otg_host_cached()`, published by the USB-C machine after every poll, at probe and teardown, `-ENODEV` after remove). Host requested or active -> refusal `E9810_REF_OTG_HOST` (appended). Pure helper `e9810_otg_late()`. `e9810-sleep-test` +9 checks (139), including the interleaving: arbitration without host -> deep allowed; host entry; prepare refuses; next request vetoed `otg-host`; deep again after the unplug; a second late refusal starts the 60 s backoff. Typec model: the cache equals the published state after every poll, and VBUS on or host requested => cache 1. |
+| S2 | section 3.1 counted the MUIC path-switch poll as deferrable | wording fixed: the USB-C idle poll is deferrable, the path-switch poll is a normal 2 s aligned timer that wakes an idle CPU; follow-up below |
+
+**Efficiency follow-ups (not in this build):**
+- The MUIC path-switch poll (2 s normal timer, ~0.5 wakeups/s of an idle CPU, cable or not).
+  - Options: make its idle state deferrable and switch to a normal timer only in the window
+    around a VBUS change. A deferrable timer only delays the CONTROL1 re-apply until the next
+    unrelated wakeup, which is what eff-1 avoided.
+  - Or fold it into the USB-C machine, which already reads the MCU every 500 ms (deferrable) and
+    sees attach/detach (BC_STATUS VBUSDET edge -> re-apply CONTROL1).
+  - Or, once G-USBC-IRQ opens (owner gate), drop both polls to the 2 s backup and re-apply the
+    switch from the interrupt (UIC_INT/CC_INT, as 4.9 did).
+  - Constraint for any of them: the path switch (adb) must never wait for the USB-C part (hw-4
+    design), and with the interrupt closed a VBUS return must still be seen promptly.
+- The USB-C poll as a VBUS source (100 ms normal timer) is bounded by the session (G-OTG closed in
+  int13: never).
+
+**r1 build and tests** (code fbe13a2b1; DTBs and config unchanged):
+
+- W=1 0/0: `exynos9810-sleep.c`, `exynos9810-max77705-muic.c`, and every built includer of
+  `exynos9810-sleep.h` (`decon_drv.c`, `dpu_power.c`, `exynos-iommu.c`, `sec_ts_y771.c`,
+  `pinctrl-exynos.c`).
+- Image (incremental) 0 warnings; a re-make compiles nothing; S2 guard rc 0; config =
+  `crownlte-int13.config`.
+- Host tests all rc 0, as r0 except `e9810-sleep-test` 139 checks (r0 130). The typec model passes
+  12 scenarios + 20 000 storms with the cache invariant; coverage is unchanged.
+
+| File | sha256 |
+|---|---|
+| Image (`/mnt/ssd/int13/ko-r1`) | `1398d54986cd04a3d4e2a03ae6cd588d8ae14132c24acff76e96031945bb2000` |
+| config | `00f766de...` (unchanged) |
+| DTBs | unchanged: trial `6098aca9...`, `-rtc` `f3d5db65...`, `-nfcbl` `e7ea1ab3...`, daily `fc257bdb...` |
+| `pack-romram-int13-r1` recovery.img / manifest | `0c9b95e8efd7e917d42d054ccc9ed541cb8b6c0c7ae022657ebb39107270b516` / `4d44391d02b06e9d023f97fe3869bb35c8e4d7172d52269c3eb162999cc83c81` (loader `fc8ccb44...`) |
+| `pack-romram-int13-rtc-r1` (OWNER GATE S-RTC) | `ec87f5ddbac1655d7b807dbb4f35407a4aa98436a91d7f6a1ba62c5ec24bd7b3` / `a1b1762727e6186acbd0e1259e1ebbfd8142ee2d8290caf3164e8cdd220ce270` (loader `0bdea0c0...`) |
+| `pack-romram-int13-nfcbl-r1` (OWNER GATE G-NFC-BL) | `0a486b6ebf39e5e1effaea89299c22266cb932db117bfeb9e3fec79d79509de9` / `08c301a75a81633bfc58a47113da56ccc037288d03c565607dd416f6261bcf44` (loader `b7fa119e...`) |
+
+PC: `trial-romram-20261104\int13-r1\`, `\int13-rtc-r1\`, `\int13-nfcbl-r1\` (with `SHA256SUMS`
+and `PROVENANCE.txt`). They replace the r0 images (deleted). The r1 test plan is section 7 plus:
+the deep request with an OTG device attached gets the `otg-host` veto (unchanged), and no `deep
+refused: ... USB host` line appears without one.
