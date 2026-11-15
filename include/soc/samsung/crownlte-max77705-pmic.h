@@ -34,7 +34,8 @@ int crownlte_max77705_pmic_read(u8 reg, u8 *val);
  * hw-4 gate G-USBC-IRQ: the top-level interrupt mask INTSRC_MASK (0x23),
  * read-modify-write of @mask with read-back, under the owner's I/O lock.
  * Refused unless the owner saw samsung,g-usbc-irq-armed on the MAX77705
- * USB-C node at probe. *@before/*@after: the register around the write.
+ * USB-C node at probe. @before and @after receive the register around
+ * the write.
  */
 int crownlte_max77705_pmic_usbc_irq_mask(u8 mask, u8 val, u8 *before, u8 *after);
 #else
