@@ -261,7 +261,8 @@ static int pcal_dump_compare(struct crownlte_exp *e, const char *tag,
 /*
  * The mandatory check before and after every write: our driver bound,
  * every register readable, every non-volatile register as expected, and
- * every allowlisted output pin (not uncertain) at the level it drives. Any
+ * every allowlisted output pin (uncertain ones too) at the level its output
+ * latch drives. Any
  * failure latches unsafe. @tag: print the dump; failures always print it.
  */
 static int exp_validate(struct crownlte_exp *e, const char *tag, struct pcal_dump *d)
@@ -293,8 +294,13 @@ static int exp_validate(struct crownlte_exp *e, const char *tag, struct pcal_dum
 		u8 out = pcal_dump_reg(d, PCAL_OUT0 + p);
 		u8 cfg = pcal_dump_reg(d, PCAL_CFG0 + p);
 
-		if (!(e->allowed[p] & b) || (e->refused[p] & b) ||
-		    (e->uncertain[p] & b) || (cfg & b))
+		/*
+		 * The physical level against the actual output latch of the
+		 * dump, uncertain pins included (hw5 r1 S2): a write that may
+		 * or may not have landed changes which level is expected, not
+		 * whether the pin follows its latch.
+		 */
+		if (!(e->allowed[p] & b) || (e->refused[p] & b) || (cfg & b))
 			continue;
 		if ((in ^ out) & b) {
 			dev_err(e->dev, "%s P%u_%u (%s) driven %d but reads %d\n",
@@ -431,7 +437,11 @@ int crownlte_exp_set(struct crownlte_exp *e, unsigned int pin, bool level,
 		if (ret)
 			goto out;
 	}
-	/* nothing written, or written and validated: the pin is settled */
+	/*
+	 * Nothing written (the pre-write validation above read the actual
+	 * latch and checked the pin level against it, uncertain or not), or
+	 * written and validated: the pin is settled.
+	 */
 	e->out[p] = want_out;
 	e->cfg[p] = want_cfg;
 	e->uncertain[p] &= ~b;
