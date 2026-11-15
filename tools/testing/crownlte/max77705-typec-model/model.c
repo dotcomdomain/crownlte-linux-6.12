@@ -14,6 +14,7 @@ struct workqueue_struct *system_freezable_power_efficient_wq = &wq0;
 struct workqueue_struct *system_wq = &wq0;
 static int ctrl1_fail;		/* eff-2: next N CONTROL1 terminator writes fail */
 static long ctrl1_writes;	/* CONTROL1 opcode writes that succeeded */
+static int mcu_ctrl1;		/* eff-2 r1: the MCU holds the D+/D- switch to the AP */
 
 #include "../../../../drivers/soc/samsung/exynos9810-max77705-muic.c"
 
@@ -142,6 +143,7 @@ int i2c_smbus_write_byte_data(const struct i2c_client *c, u8 r, u8 v)
 			return -EIO;
 		}
 		ctrl1_writes++;
+		mcu_ctrl1 = 1;
 	}
 	return 0;
 }
@@ -726,10 +728,20 @@ static void path_inv(void)
 		return;
 	}
 	CHECK(M->work.deferrable && !M->backstop.deferrable);
-	if (M->edge_polls || M->set_owed) {
+	if (M->edge_polls || M->set_owed || M->resume_check) {
 		/* a VBUS change being settled / an owed apply: no deferral */
+		long want = s9p_muic_poll_ms;
+
+		if (M->set_owed && M->set_tries >= MUIC_SET_TRIES) {
+			int sh = M->set_tries - MUIC_SET_TRIES + 1;
+
+			want = (long)s9p_muic_poll_ms << (sh > 16 ? 16 : sh);
+			if (want > MUIC_SET_BACKOFF_MAX_MS)
+				want = MUIC_SET_BACKOFF_MAX_MS;
+		}
 		CHECK(M->work.due < 0);
-		CHECK(M->backstop.due == (long)jiffies + s9p_muic_poll_ms);
+		CHECK(M->backstop.due == (long)jiffies + want);
+		/* VBUS present per the last read and an apply owed: never dropped */
 	} else {
 		CHECK(M->work.due == (long)jiffies + s9p_muic_poll_ms);
 		CHECK(M->backstop.due == (long)jiffies + max(s9p_muic_poll_ms, MUIC_BACKSTOP_MS));
@@ -826,21 +838,60 @@ static void s_path_poll(void)
 	path_step();
 	CHECK(!M->set_owed && ctrl1_writes == w0 + 1);
 
-	/* a dead MCU: MUIC_SET_TRIES attempts, then given up until the next return */
+	/*
+	 * r1 (Sol R1-S2): five fast attempts fail, the apply stays owed with a
+	 * backoff (4, 8, 16, 32, 60, 60 s) and succeeds once I2C recovers, VBUS
+	 * still present, no replug.
+	 */
 	reg[A_USBC][0x08] = 0;
 	path_step();
 	while (M->edge_polls)
 		path_step();
 	w0 = ctrl1_writes;
-	ctrl1_fail = 1000;
+	ctrl1_fail = MUIC_SET_TRIES + 4;
 	reg[A_USBC][0x08] = 0x80;
-	for (i = 0; i < MUIC_SET_TRIES; i++)
+	for (i = 0; i < MUIC_SET_TRIES; i++) {
+		t = jiffies;
 		path_step();
-	CHECK(!M->set_owed && M->set_tries == MUIC_SET_TRIES && ctrl1_writes == w0);
-	CHECK(ctrl1_fail == 1000 - MUIC_SET_TRIES);
-	for (i = 0; i < 6; i++)
+		if (i)
+			CHECK(jiffies - t == (unsigned long)s9p_muic_poll_ms);
+	}
+	CHECK(M->set_owed && M->set_tries == MUIC_SET_TRIES && ctrl1_writes == w0);
+	{
+		static const unsigned long gaps[] = { 4000, 8000, 16000, 32000, 60000 };
+
+		for (i = 0; i < 5; i++) {
+			t = jiffies;
+			path_step();
+			/* the last one succeeds: + the apply's own 20 ms (muic_set_path) */
+			CHECK(jiffies - t == gaps[i] + (i == 4 ? 20 : 0));
+		}
+	}
+	CHECK(!M->set_owed && M->set_tries == 0 && ctrl1_writes == w0 + 1 && ctrl1_fail == 0);
+	path_step();				/* back to the deferrable steady state */
+	while (M->edge_polls)
 		path_step();
-	CHECK(ctrl1_fail == 1000 - MUIC_SET_TRIES);	/* no attempt until a new return */
+	CHECK(M->work.due >= 0);
+
+	/* a dead MCU: never given up while VBUS is present, capped at 60 s */
+	w0 = ctrl1_writes;
+	ctrl1_fail = 1000;
+	reg[A_USBC][0x08] = 0;
+	path_step();
+	reg[A_USBC][0x08] = 0x80;
+	for (i = 0; i < 300; i++) {
+		t = jiffies;
+		path_step();
+		CHECK(M->set_owed && jiffies - t <= MUIC_SET_BACKOFF_MAX_MS);
+	}
+	CHECK(M->set_tries == U8_MAX && ctrl1_writes == w0);
+	/* VBUS gone: the owed apply is dropped, back to steady */
+	reg[A_USBC][0x08] = 0;
+	path_step();
+	CHECK(!M->set_owed);
+	while (M->edge_polls)
+		path_step();
+	CHECK(M->work.due >= 0);
 	ctrl1_fail = 0;
 
 	/* poll_ms 0 stops both polls; the resume poll restarts them */
@@ -862,12 +913,92 @@ static void s_path_poll(void)
 	T = NULL;
 }
 
+/*
+ * r1 (Sol R1-S1): an unplug and replug entirely inside a sleep (no poll
+ * runs), BC_STATUS back at its old value, the MCU dropped CONTROL1.
+ */
+static void s_path_sleep(void)
+{
+	long w0;
+
+	ctrl1_fail = 0;
+	start("eff-2 r1: path poll: unplug+replug during a sleep", 0, 0, 1690000);
+	M->last_bc = 0;
+	reg[A_USBC][0x08] = 0x80;
+	path_step();				/* plugged before the sleep: applied */
+	CHECK(mcu_ctrl1 && !M->set_owed);
+	while (M->edge_polls)
+		path_step();
+
+	/* the sleep: nothing runs; unplug (MCU drops CONTROL1), replug */
+	jiffies += 600000;
+	reg[A_USBC][0x08] = 0;
+	mcu_ctrl1 = 0;
+	reg[A_USBC][0x08] = 0x80;
+	w0 = ctrl1_writes;
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	CHECK(M->resume_check && M->backstop.due == (long)jiffies);
+	path_step();
+	CHECK(!M->resume_check && mcu_ctrl1 && ctrl1_writes == w0 + 1 && !M->set_owed);
+	while (M->edge_polls)
+		path_step();
+
+	/* the same with the BC_STATUS read failing at the resume poll */
+	jiffies += 600000;
+	mcu_ctrl1 = 0;
+	w0 = ctrl1_writes;
+	fail_rd[A_USBC] = 1;
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	path_step();
+	CHECK(M->resume_check && ctrl1_writes == w0);	/* pending, normal timer */
+	path_step();
+	CHECK(!M->resume_check && mcu_ctrl1 && ctrl1_writes == w0 + 1);
+	while (M->edge_polls)
+		path_step();
+
+	/* the same with the first two writes failing: the retry rules apply */
+	jiffies += 600000;
+	mcu_ctrl1 = 0;
+	w0 = ctrl1_writes;
+	ctrl1_fail = 2;
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	path_step();
+	path_step();
+	CHECK(M->set_owed && !mcu_ctrl1);
+	path_step();
+	CHECK(!M->set_owed && mcu_ctrl1 && ctrl1_writes == w0 + 1);
+	while (M->edge_polls)
+		path_step();
+
+	/* unplugged during the sleep and still out: nothing to apply */
+	jiffies += 600000;
+	reg[A_USBC][0x08] = 0;
+	w0 = ctrl1_writes;
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	path_step();
+	CHECK(!M->set_owed && !M->resume_check && ctrl1_writes == w0);
+	while (M->edge_polls)
+		path_step();
+
+	/* no cable before or after: nothing to apply */
+	jiffies += 600000;
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	path_step();
+	CHECK(!M->set_owed && ctrl1_writes == w0);
+
+	s9p_muic_remove(&cl);
+	CHECK(M->polls_stopped && M->work.due < 0 && M->backstop.due < 0);
+	free(T);
+	free(M);
+	T = NULL;
+}
+
 static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
 	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
 	{ "dwc3", s_dwc3 }, { "monitor", s_monitor }, { "qos", s_qos },
 	{ "teardown", s_teardown }, { "nonusb", s_nonusb }, { "comm_hold", s_comm_hold },
-	{ "path_poll", s_path_poll },
+	{ "path_poll", s_path_poll }, { "path_sleep", s_path_sleep },
 };
 
 int main(int argc, char **argv)
