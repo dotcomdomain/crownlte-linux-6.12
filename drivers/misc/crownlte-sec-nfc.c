@@ -1,0 +1,853 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw5: Samsung S.LSI NFC controller (S3NRN82) as /dev/sec-nfc,
+ * port of the 4.9 drivers/nfc/sec_nfc.c (Documentation/crownlte/hardware-5.md).
+ *
+ * ABI (4.9 sec_nfc.h, as the vendor HAL nfc_nci_sec.so uses it: open,
+ * read/write/poll of NCI frames over I2C, ioctls SET_MODE 0x40045301 with
+ * 0 off / 1 normal ("firmware") / 2 bootloader, SLEEP 0x40045302 and
+ * WAKEUP 0x40045303; SET_NPT_MODE 0x40045304 and DEBUG 0x5363 kept as 4.9).
+ *
+ * Hardware (4.9 DT sec-nfc@27 on hsi2c@108E0000 = USI08):
+ *  - I2C 0x27 on USI08; IRQ gpa1-2 rising (data ready);
+ *  - VEN = PCAL6524 P1_3, FIRM = P1_1, through the expander owner
+ *    (crownlte-pcal6524.c; Bluetooth is the other consumer). 4.9 levels:
+ *    VEN 0 = powered (SEC_NFC_PW_ON = 0), 1 = off; FIRM 1 = high;
+ *  - CLK_REQ gpa2-6 both edges: the chip requests OSC_NFC (CLKOUT1) and the
+ *    clock follows it while the chip is powered;
+ *  - VDD_NFC_1P8 = S2MPS18 LDO38 (see the rail section below).
+ *
+ * FIRM is also the wake line (4.9 pdata->wake = pdata->firm): WAKEUP drives
+ * it high, SLEEP low (outside bootloader mode), as 4.9. Every VEN rise is
+ * preceded by VEN off and FIRM low (FIRM high only for bootloader mode), so
+ * the chip samples FIRM low = normal boot whatever the last WAKEUP left.
+ *
+ * Gate G-NFC-FW (DT samsung,g-nfc-fw-armed, absent): SET_MODE bootloader
+ * (FIRM high at the VEN rise) and SET_NPT_MODE ON are refused with -EPERM
+ * and logged; with them the HAL could rewrite the chip firmware.
+ */
+
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/err.h>
+#include <linux/fs.h>
+#include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
+#include <linux/interrupt.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/pm_wakeup.h>
+#include <linux/poll.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
+
+#include <soc/samsung/acpm_ipc_ctrl.h>
+#include <soc/samsung/acpm_mfd.h>
+#include <soc/samsung/crownlte_pcal6524.h>
+
+#define SEC_NFC_DRIVER_NAME	"sec-nfc"
+#define SEC_NFC_MAX_BUFFER_SIZE	512
+#define SEC_NFC_MSG_MAX_SIZE	(256 + 4)
+#define SEC_NFC_VEN_WAIT_TIME	20	/* 4.9, CONFIG_SEC_NFC_MARGINTIME off */
+
+/* ioctl ABI: 4.9 drivers/nfc/sec_nfc.h */
+#define SEC_NFC_MAGIC		'S'
+#define SEC_NFC_GET_MODE	_IOW(SEC_NFC_MAGIC, 0, unsigned int)
+#define SEC_NFC_SET_MODE	_IOW(SEC_NFC_MAGIC, 1, unsigned int)
+#define SEC_NFC_SLEEP		_IOW(SEC_NFC_MAGIC, 2, unsigned int)
+#define SEC_NFC_WAKEUP		_IOW(SEC_NFC_MAGIC, 3, unsigned int)
+#define SEC_NFC_SET_NPT_MODE	_IOW(SEC_NFC_MAGIC, 4, unsigned int)
+#define SEC_NFC_DEBUG		_IO(SEC_NFC_MAGIC, 99)
+
+enum sec_nfc_mode {
+	SEC_NFC_MODE_OFF = 0,
+	SEC_NFC_MODE_FIRMWARE,
+	SEC_NFC_MODE_BOOTLOADER,
+	SEC_NFC_MODE_COUNT,
+};
+
+#define SEC_NFC_NPT_CMD_ON	0x7e
+#define SEC_NFC_NPT_CMD_OFF	0x7f
+
+/* 4.9 pin levels */
+#define VEN_ON		0	/* SEC_NFC_PW_ON */
+#define VEN_OFF		1	/* SEC_NFC_PW_OFF */
+#define FIRM_LOW	0	/* SEC_NFC_FW_OFF / SEC_NFC_WAKE_SLEEP */
+#define FIRM_HIGH	1	/* SEC_NFC_FW_ON / SEC_NFC_WAKE_UP */
+
+enum sec_nfc_irq {
+	SEC_NFC_SKIP = -1,
+	SEC_NFC_NONE,
+	SEC_NFC_INT,
+	SEC_NFC_READ_TIMES,
+};
+
+enum nfc_rail {
+	RAIL_UNKNOWN,
+	RAIL_ON,		/* found on (bootloader), or on with mode 0b11 */
+	RAIL_ON_OURS,		/* switched on by us through G-NFC-PWR */
+	RAIL_OFF,
+};
+
+struct sec_nfc {
+	struct device *dev;
+	struct i2c_client *client;
+	struct miscdevice misc;
+	struct mutex mutex;		/* 4.9 info->mutex: mode, ioctl, I/O */
+	enum sec_nfc_mode mode;
+	bool registered;
+
+	struct mutex read_mutex;	/* 4.9 i2c_info.read_mutex */
+	int read_irq;
+	wait_queue_head_t read_wait;
+	u8 *buf;
+
+	struct crownlte_exp *exp;
+	u32 pin_ven, pin_firm;
+	bool pins_ok;
+
+	struct gpio_desc *irq_gpio;
+	struct gpio_desc *clk_req;
+	int clk_irq;
+	struct clk *clk;
+	struct mutex clk_lock;		/* clk_state, against the CLK_REQ thread */
+	bool clk_ctl, clk_state;
+
+	struct wakeup_source *ws;	/* 4.9 nfc_wake_lock */
+	bool ws_held;
+	bool irq_wake;
+
+	bool fw_armed;			/* gate G-NFC-FW */
+	enum nfc_rail rail;
+	u8 l38;
+};
+
+/* ---- pins (through the expander owner) ---- */
+
+static int nfc_pin(struct sec_nfc *nfc, u32 pin, int level, const char *name)
+{
+	int ret;
+
+	if (!nfc->pins_ok)
+		return -ENODEV;
+	ret = crownlte_exp_set(nfc->exp, pin, level, CROWNLTE_EXP_DIR_OUTPUT,
+			       NULL, NULL, NULL);
+	if (ret)
+		dev_err_ratelimited(nfc->dev, "%s <- %d failed: %d\n", name, level, ret);
+	return ret;
+}
+
+#define nfc_ven(n, l)	nfc_pin(n, (n)->pin_ven, l, "VEN")
+#define nfc_firm(n, l)	nfc_pin(n, (n)->pin_firm, l, "FIRM")
+
+/* ---- OSC_NFC on CLK_REQ (4.9 sec_nfc_clk_irq_thread) ---- */
+
+/* follow CLK_REQ: the clock is on while the powered chip requests it */
+static void sec_nfc_clk_follow(struct sec_nfc *nfc)
+{
+	bool value;
+
+	mutex_lock(&nfc->clk_lock);
+	value = nfc->clk_ctl && gpiod_get_value_cansleep(nfc->clk_req) > 0;
+	if (value && !nfc->clk_state) {
+		if (clk_prepare_enable(nfc->clk))
+			dev_err_ratelimited(nfc->dev, "OSC_NFC enable failed\n");
+		else
+			nfc->clk_state = true;
+	} else if (!value && nfc->clk_state) {
+		clk_disable_unprepare(nfc->clk);
+		nfc->clk_state = false;
+	}
+	mutex_unlock(&nfc->clk_lock);
+}
+
+static irqreturn_t sec_nfc_clk_irq_thread(int irq, void *dev_id)
+{
+	sec_nfc_clk_follow(dev_id);
+	return IRQ_HANDLED;
+}
+
+static void sec_nfc_clk_ctl_enable(struct sec_nfc *nfc)
+{
+	if (nfc->clk_ctl)
+		return;
+	mutex_lock(&nfc->clk_lock);
+	nfc->clk_ctl = true;
+	mutex_unlock(&nfc->clk_lock);
+	enable_irq(nfc->clk_irq);
+	/* a request raised before the edge interrupt was enabled (4.9 missed it) */
+	sec_nfc_clk_follow(nfc);
+}
+
+static void sec_nfc_clk_ctl_disable(struct sec_nfc *nfc)
+{
+	if (!nfc->clk_ctl)
+		return;
+	disable_irq(nfc->clk_irq);	/* waits for a running thread: not under clk_lock */
+	mutex_lock(&nfc->clk_lock);
+	nfc->clk_ctl = false;
+	mutex_unlock(&nfc->clk_lock);
+	sec_nfc_clk_follow(nfc);	/* clock off */
+}
+
+static void sec_nfc_irq_wake(struct sec_nfc *nfc, bool on)
+{
+	if (on == nfc->irq_wake)
+		return;
+	if (on)
+		nfc->irq_wake = !enable_irq_wake(nfc->client->irq);
+	else {
+		disable_irq_wake(nfc->client->irq);
+		nfc->irq_wake = false;
+	}
+}
+
+static void sec_nfc_ws(struct sec_nfc *nfc, bool hold)
+{
+	if (hold == nfc->ws_held)
+		return;
+	if (hold)
+		__pm_stay_awake(nfc->ws);
+	else
+		__pm_relax(nfc->ws);
+	nfc->ws_held = hold;
+}
+
+/* ---- data-ready interrupt (4.9 sec_nfc_irq_thread_fn) ---- */
+
+static irqreturn_t sec_nfc_irq_thread_fn(int irq, void *dev_id)
+{
+	struct sec_nfc *nfc = dev_id;
+
+	if (gpiod_get_value_cansleep(nfc->irq_gpio) == 0)
+		return IRQ_HANDLED;
+	mutex_lock(&nfc->read_mutex);
+	/* skip interrupts during power switching, released by the first write */
+	if (nfc->read_irq == SEC_NFC_SKIP) {
+		mutex_unlock(&nfc->read_mutex);
+		return IRQ_HANDLED;
+	}
+	nfc->read_irq += SEC_NFC_READ_TIMES;
+	mutex_unlock(&nfc->read_mutex);
+	wake_up_interruptible(&nfc->read_wait);
+	pm_wakeup_ws_event(nfc->ws, 2000, false);	/* 4.9 wake_lock_timeout 2 s */
+	return IRQ_HANDLED;
+}
+
+/* ---- power modes (4.9 sec_nfc_set_mode), nfc->mutex held ---- */
+
+static void sec_nfc_power_off_locked(struct sec_nfc *nfc)
+{
+	nfc_ven(nfc, VEN_OFF);
+	nfc_firm(nfc, FIRM_LOW);
+	sec_nfc_clk_ctl_disable(nfc);
+	sec_nfc_irq_wake(nfc, false);
+	nfc->mode = SEC_NFC_MODE_OFF;
+}
+
+static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
+{
+	int ret;
+
+	if (nfc->mode == mode)
+		return 0;
+	if (mode == SEC_NFC_MODE_BOOTLOADER && !nfc->fw_armed) {
+		dev_err_ratelimited(nfc->dev, "SET_MODE bootloader refused: gate G-NFC-FW closed (firmware mode entry); chip stays %s\n",
+				    nfc->mode == SEC_NFC_MODE_OFF ? "off" : "in normal mode");
+		return -EPERM;
+	}
+	if (mode != SEC_NFC_MODE_OFF && nfc->rail == RAIL_OFF) {
+		dev_err_ratelimited(nfc->dev, "power on refused: VDD_NFC_1P8 (LDO38) is off\n");
+		return -ENODEV;
+	}
+
+	mutex_lock(&nfc->read_mutex);
+	nfc->read_irq = SEC_NFC_SKIP;
+	mutex_unlock(&nfc->read_mutex);
+
+	/* VEN off, FIRM low first: every VEN rise samples a known FIRM */
+	ret = nfc_ven(nfc, VEN_OFF);
+	if (!ret)
+		ret = nfc_firm(nfc, FIRM_LOW);
+	if (!ret && mode == SEC_NFC_MODE_BOOTLOADER)
+		ret = nfc_firm(nfc, FIRM_HIGH);
+	if (ret) {
+		/* never raise VEN with FIRM unknown */
+		sec_nfc_power_off_locked(nfc);
+		sec_nfc_ws(nfc, false);
+		return ret;
+	}
+	if (mode != SEC_NFC_MODE_OFF) {
+		msleep(SEC_NFC_VEN_WAIT_TIME);
+		ret = nfc_ven(nfc, VEN_ON);
+		if (ret) {
+			sec_nfc_power_off_locked(nfc);
+			sec_nfc_ws(nfc, false);
+			return ret;
+		}
+		sec_nfc_clk_ctl_enable(nfc);
+		sec_nfc_irq_wake(nfc, true);
+		msleep(SEC_NFC_VEN_WAIT_TIME / 2);
+	} else {
+		sec_nfc_clk_ctl_disable(nfc);
+		sec_nfc_irq_wake(nfc, false);
+	}
+	sec_nfc_ws(nfc, false);		/* 4.9: wake_unlock */
+	nfc->mode = mode;
+	dev_info(nfc->dev, "NFC mode is : %d\n", mode);
+	return 0;
+}
+
+/* ---- file operations (4.9 semantics) ---- */
+
+static struct sec_nfc *file_nfc(struct file *file)
+{
+	return container_of(file->private_data, struct sec_nfc, misc);
+}
+
+static ssize_t sec_nfc_read(struct file *file, char __user *buf, size_t count,
+			    loff_t *ppos)
+{
+	struct sec_nfc *nfc = file_nfc(file);
+	int irq, ret = 0;
+
+	mutex_lock(&nfc->mutex);
+	if (nfc->mode == SEC_NFC_MODE_OFF) {
+		ret = -ENODEV;
+		goto out;
+	}
+	mutex_lock(&nfc->read_mutex);
+	if (count == 0) {
+		if (nfc->read_irq >= SEC_NFC_INT)
+			nfc->read_irq--;
+		mutex_unlock(&nfc->read_mutex);
+		goto out;
+	}
+	irq = nfc->read_irq;
+	mutex_unlock(&nfc->read_mutex);
+	if (irq == SEC_NFC_NONE && (file->f_flags & O_NONBLOCK)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (count > SEC_NFC_MAX_BUFFER_SIZE)
+		count = SEC_NFC_MAX_BUFFER_SIZE;
+	if (count > SEC_NFC_MSG_MAX_SIZE) {
+		ret = -EINVAL;
+		goto out;
+	}
+	mutex_lock(&nfc->read_mutex);
+	memset(nfc->buf, 0, count);
+	ret = i2c_master_recv(nfc->client, nfc->buf, count);
+	if (ret == -EREMOTEIO) {
+		ret = -ERESTART;
+		goto read_error;
+	} else if (ret != (int)count) {
+		dev_err(nfc->dev, "read failed: return: %d count: %zu\n", ret, count);
+		goto read_error;
+	}
+	if (nfc->read_irq >= SEC_NFC_INT)
+		nfc->read_irq--;
+	if (nfc->read_irq == SEC_NFC_READ_TIMES)
+		wake_up_interruptible(&nfc->read_wait);
+	mutex_unlock(&nfc->read_mutex);
+	if (copy_to_user(buf, nfc->buf, ret))
+		ret = -EFAULT;
+	goto out;
+read_error:
+	nfc->read_irq = SEC_NFC_NONE;
+	mutex_unlock(&nfc->read_mutex);
+out:
+	mutex_unlock(&nfc->mutex);
+	return ret;
+}
+
+static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
+			     size_t count, loff_t *ppos)
+{
+	struct sec_nfc *nfc = file_nfc(file);
+	int ret = 0;
+
+	mutex_lock(&nfc->mutex);
+	if (nfc->mode == SEC_NFC_MODE_OFF) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (count > SEC_NFC_MAX_BUFFER_SIZE)
+		count = SEC_NFC_MAX_BUFFER_SIZE;
+	if (count > SEC_NFC_MSG_MAX_SIZE) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (copy_from_user(nfc->buf, buf, count)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	mutex_lock(&nfc->read_mutex);
+	ret = i2c_master_send(nfc->client, nfc->buf, count);
+	if (nfc->read_irq == SEC_NFC_SKIP)
+		nfc->read_irq = SEC_NFC_NONE;
+	mutex_unlock(&nfc->read_mutex);
+	if (ret == -EREMOTEIO)
+		ret = -ERESTART;
+	else if (ret >= 0 && ret != (int)count)
+		ret = -EREMOTEIO;
+	if (ret < 0)
+		dev_err(nfc->dev, "write failed: %d count: %zu\n", ret, count);
+out:
+	mutex_unlock(&nfc->mutex);
+	return ret;
+}
+
+static __poll_t sec_nfc_poll(struct file *file, poll_table *wait)
+{
+	struct sec_nfc *nfc = file_nfc(file);
+	__poll_t ret = 0;
+
+	mutex_lock(&nfc->mutex);
+	if (nfc->mode == SEC_NFC_MODE_OFF) {
+		ret = EPOLLERR;	/* 4.9 returned -ENODEV cast to a mask */
+		goto out;
+	}
+	poll_wait(file, &nfc->read_wait, wait);
+	mutex_lock(&nfc->read_mutex);
+	if (nfc->read_irq == SEC_NFC_READ_TIMES)
+		ret = EPOLLIN | EPOLLRDNORM;
+	mutex_unlock(&nfc->read_mutex);
+out:
+	mutex_unlock(&nfc->mutex);
+	return ret;
+}
+
+static void sec_nfc_state_print(struct sec_nfc *nfc)
+{
+	struct crownlte_exp_pin_info v, f;
+
+	crownlte_exp_pin_info(nfc->exp, nfc->pin_ven, &v);
+	crownlte_exp_pin_info(nfc->exp, nfc->pin_firm, &f);
+	dev_info(nfc->dev, "state: mode %d, VEN out=%d%s, FIRM out=%d%s, irq %d, clk_req %d, clk_state %d, rail %d (0x6f=%#04x)\n",
+		 nfc->mode, v.out, v.usable ? "" : " (unusable)", f.out,
+		 f.usable ? "" : " (unusable)",
+		 gpiod_get_value_cansleep(nfc->irq_gpio),
+		 nfc->clk_req ? gpiod_get_value_cansleep(nfc->clk_req) : -1,
+		 nfc->clk_state, nfc->rail, nfc->l38);
+}
+
+static long sec_nfc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct sec_nfc *nfc = file_nfc(file);
+	unsigned int new = (unsigned int)arg;
+	int ret = 0;
+
+	mutex_lock(&nfc->mutex);
+	switch (cmd) {
+	case SEC_NFC_DEBUG:
+		sec_nfc_state_print(nfc);
+		break;
+	case SEC_NFC_SET_MODE:
+		if (nfc->mode == new)
+			break;
+		if (new >= SEC_NFC_MODE_COUNT) {
+			ret = -EFAULT;	/* 4.9 */
+			break;
+		}
+		ret = sec_nfc_set_mode(nfc, new);
+		break;
+	case SEC_NFC_SLEEP:
+		if (nfc->mode != SEC_NFC_MODE_BOOTLOADER) {
+			sec_nfc_ws(nfc, false);
+			ret = nfc_firm(nfc, FIRM_LOW);
+		}
+		break;
+	case SEC_NFC_WAKEUP:
+		if (nfc->mode != SEC_NFC_MODE_BOOTLOADER) {
+			ret = nfc_firm(nfc, FIRM_HIGH);
+			sec_nfc_ws(nfc, true);
+		}
+		break;
+	case SEC_NFC_SET_NPT_MODE:
+		if (new == SEC_NFC_NPT_CMD_ON) {
+			if (!nfc->fw_armed) {
+				dev_err_ratelimited(nfc->dev, "SET_NPT_MODE ON refused: gate G-NFC-FW closed\n");
+				ret = -EPERM;
+				break;
+			}
+			/* 4.9 NPT on: VEN on, clock, FIRM high 20 ms later */
+			nfc->mode = SEC_NFC_MODE_FIRMWARE;
+			mutex_lock(&nfc->read_mutex);
+			nfc->read_irq = SEC_NFC_SKIP;
+			mutex_unlock(&nfc->read_mutex);
+			ret = nfc_ven(nfc, VEN_ON);
+			if (!ret) {
+				sec_nfc_clk_ctl_enable(nfc);
+				msleep(20);
+				ret = nfc_firm(nfc, FIRM_HIGH);
+			}
+			if (ret)
+				sec_nfc_power_off_locked(nfc);
+			else
+				sec_nfc_irq_wake(nfc, true);
+		} else if (new == SEC_NFC_NPT_CMD_OFF) {
+			sec_nfc_power_off_locked(nfc);
+		}
+		break;
+	default:
+		ret = -ENOIOCTLCMD;
+		break;
+	}
+	mutex_unlock(&nfc->mutex);
+	return ret;
+}
+
+static int sec_nfc_open(struct inode *inode, struct file *file)
+{
+	struct sec_nfc *nfc = file_nfc(file);
+	int ret = 0;
+
+	mutex_lock(&nfc->mutex);
+	if (nfc->mode != SEC_NFC_MODE_OFF) {
+		dev_err(nfc->dev, "open() nfc is busy\n");
+		ret = -EBUSY;
+	}
+	mutex_unlock(&nfc->mutex);
+	return ret;
+}
+
+static int sec_nfc_close(struct inode *inode, struct file *file)
+{
+	struct sec_nfc *nfc = file_nfc(file);
+
+	mutex_lock(&nfc->mutex);
+	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF)) {
+		sec_nfc_power_off_locked(nfc);
+		sec_nfc_ws(nfc, false);
+	}
+	mutex_unlock(&nfc->mutex);
+	return 0;
+}
+
+static const struct file_operations sec_nfc_fops = {
+	.owner		= THIS_MODULE,
+	.read		= sec_nfc_read,
+	.write		= sec_nfc_write,
+	.poll		= sec_nfc_poll,
+	.open		= sec_nfc_open,
+	.release	= sec_nfc_close,
+	.unlocked_ioctl	= sec_nfc_ioctl,
+	.llseek		= noop_llseek,
+};
+
+/* ---- the rail: S2MPS18 LDO38 VDD_NFC_1P8 (gate G-NFC-PWR) ---- */
+
+static int sec_nfc_rail(struct sec_nfc *nfc)
+{
+	int policy, ret;
+	u8 v;
+
+	policy = exynos_acpm_mfd_nfc_rail_policy();
+	if (policy == -EAGAIN)
+		return -EPROBE_DEFER;	/* the S2MPS18 node seals the policy */
+	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_NFC_L38_REG, &v);
+	if (ret) {
+		dev_err(nfc->dev, "VDD_NFC_1P8 (LDO38 0x6f) unreadable: %d\n", ret);
+		nfc->rail = RAIL_UNKNOWN;
+		return 0;
+	}
+	nfc->l38 = v;
+	if ((v & ACPM_MFD_NFC_VSEL_MASK) != ACPM_MFD_NFC_L38_VSEL) {
+		dev_err(nfc->dev, "VDD_NFC_1P8 (LDO38 0x6f=%#04x) not at 1.8 V: treated as unusable\n", v);
+		nfc->rail = RAIL_OFF;
+		return 0;
+	}
+	switch (v & ACPM_MFD_NFC_RAIL_MASK) {
+	case 0x80:
+	case 0xc0:
+		nfc->rail = RAIL_ON;
+		dev_info(nfc->dev, "VDD_NFC_1P8 (LDO38 0x6f=%#04x) already on: no PMIC write\n", v);
+		return 0;
+	case 0x00:
+		break;
+	default:
+		dev_err(nfc->dev, "VDD_NFC_1P8 (LDO38 0x6f=%#04x) in an unexpected mode: no write\n", v);
+		nfc->rail = RAIL_UNKNOWN;
+		return 0;
+	}
+	if (policy != 1) {
+		nfc->rail = RAIL_OFF;
+		dev_err(nfc->dev, "VDD_NFC_1P8 (LDO38 0x6f=%#04x) is off and gate G-NFC-PWR is closed: NFC unpowered\n", v);
+		return 0;
+	}
+	/* 4.9 sec_nfc_regulator_onoff(ON) at probe: opmode 0b10 */
+	ret = exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, ACPM_MFD_NFC_L38_REG,
+					  ACPM_MFD_NFC_RAIL_ON, ACPM_MFD_NFC_RAIL_MASK, NULL);
+	if (ret) {
+		dev_err(nfc->dev, "VDD_NFC_1P8 on failed: %d\n", ret);
+		nfc->rail = RAIL_UNKNOWN;
+		return 0;
+	}
+	usleep_range(1000, 1100);	/* 4.9 */
+	nfc->rail = RAIL_ON_OURS;
+	return 0;
+}
+
+/* ---- self-test (DT samsung,nfc-selftest): NCI in normal mode only ---- */
+
+/* one NCI packet: wait for data ready, then the header, then the payload */
+static int st_recv(struct sec_nfc *nfc, u8 *rsp, int rsp_max)
+{
+	int ret, n;
+
+	if (!wait_event_timeout(nfc->read_wait, READ_ONCE(nfc->read_irq) >= SEC_NFC_INT,
+				msecs_to_jiffies(500)))
+		return -ETIMEDOUT;
+	mutex_lock(&nfc->read_mutex);
+	nfc->read_irq = SEC_NFC_NONE;
+	mutex_unlock(&nfc->read_mutex);
+	ret = i2c_master_recv(nfc->client, rsp, 3);
+	if (ret != 3)
+		return ret < 0 ? ret : -EIO;
+	n = rsp[2];
+	if (n > rsp_max - 3)
+		return -EMSGSIZE;
+	if (n) {
+		ret = i2c_master_recv(nfc->client, rsp + 3, n);
+		if (ret != n)
+			return ret < 0 ? ret : -EIO;
+	}
+	return n + 3;
+}
+
+/* send a command and return its response, skipping notifications (0x6x) */
+static int st_xfer_wait(struct sec_nfc *nfc, const u8 *cmd, int len, u8 *rsp,
+			int rsp_max)
+{
+	int ret, tries = 4;
+
+	mutex_lock(&nfc->read_mutex);
+	nfc->read_irq = SEC_NFC_NONE;
+	mutex_unlock(&nfc->read_mutex);
+	ret = i2c_master_send(nfc->client, cmd, len);
+	if (ret != len)
+		return ret < 0 ? ret : -EIO;
+	do {
+		ret = st_recv(nfc, rsp, rsp_max);
+	} while (ret >= 3 && (rsp[0] & 0xe0) == 0x60 && --tries);
+	return ret;
+}
+
+static void sec_nfc_selftest(struct sec_nfc *nfc)
+{
+	static const u8 core_reset[] = { 0x20, 0x00, 0x01, 0x00 };	/* keep config */
+	static const u8 core_init[] = { 0x20, 0x01, 0x00 };		/* NCI 1.0 */
+	u8 r1[64], r2[64];
+	int n1, n2 = 0;
+
+	if (!nfc->pins_ok || nfc->rail == RAIL_OFF || nfc->rail == RAIL_UNKNOWN) {
+		dev_err(nfc->dev, "hw5 selftest: nfc FAIL unavailable (pins %s, rail %d)\n",
+			nfc->pins_ok ? "ok" : "unusable", nfc->rail);
+		return;
+	}
+	mutex_lock(&nfc->mutex);
+	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_FIRMWARE)) {
+		mutex_unlock(&nfc->mutex);
+		dev_err(nfc->dev, "hw5 selftest: nfc FAIL power on (normal mode)\n");
+		return;
+	}
+	n1 = st_xfer_wait(nfc, core_reset, sizeof(core_reset), r1, sizeof(r1));
+	if (n1 >= 4 && r1[0] == 0x40 && r1[1] == 0x00 && r1[3] == 0x00)
+		n2 = st_xfer_wait(nfc, core_init, sizeof(core_init), r2, sizeof(r2));
+	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF))
+		sec_nfc_power_off_locked(nfc);
+	mutex_unlock(&nfc->mutex);
+
+	if (n1 < 4 || r1[0] != 0x40 || r1[1] != 0x00 || r1[3] != 0x00) {
+		dev_err(nfc->dev, "hw5 selftest: nfc FAIL CORE_RESET: %d %*ph\n",
+			n1, n1 > 0 ? n1 : 0, r1);
+		return;
+	}
+	if (n2 < 4 || r2[0] != 0x40 || r2[1] != 0x01 || r2[3] != 0x00) {
+		dev_err(nfc->dev, "hw5 selftest: nfc FAIL CORE_INIT: %d %*ph (CORE_RESET_RSP %*ph)\n",
+			n2, n2 > 0 ? n2 : 0, r2, n1, r1);
+		return;
+	}
+	/* CORE_RESET_RSP v1.0: status, NCI version, config status */
+	dev_info(nfc->dev, "hw5 selftest: nfc PASS NCI version %#04x, CORE_INIT_RSP %*ph (manufacturer id and info = the last 5 bytes)\n",
+		 n1 >= 5 ? r1[4] : 0, n2, r2);
+}
+
+/* ---- probe ---- */
+
+static void sec_nfc_ws_unregister(void *ws)
+{
+	wakeup_source_unregister(ws);
+}
+
+static int sec_nfc_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct crownlte_exp_pin_info v, f;
+	struct sec_nfc *nfc;
+	int ret;
+
+	nfc = devm_kzalloc(dev, sizeof(*nfc), GFP_KERNEL);
+	if (!nfc)
+		return -ENOMEM;
+	nfc->dev = dev;
+	nfc->client = client;
+	nfc->mode = SEC_NFC_MODE_OFF;
+	mutex_init(&nfc->mutex);
+	mutex_init(&nfc->read_mutex);
+	mutex_init(&nfc->clk_lock);
+	init_waitqueue_head(&nfc->read_wait);
+	nfc->buf = devm_kzalloc(dev, SEC_NFC_MAX_BUFFER_SIZE, GFP_KERNEL);
+	if (!nfc->buf)
+		return -ENOMEM;
+	nfc->fw_armed = of_property_read_bool(dev->of_node, "samsung,g-nfc-fw-armed");
+
+	if (exynos_acpm_mfd_nfc_rail_policy() == -EAGAIN)
+		return -EPROBE_DEFER;	/* the S2MPS18 node seals the policy */
+
+	nfc->exp = devm_crownlte_exp_get(dev, "samsung,nfc-expander");
+	if (IS_ERR(nfc->exp))
+		return dev_err_probe(dev, PTR_ERR(nfc->exp), "expander owner\n");
+	if (of_property_read_u32(dev->of_node, "samsung,ven-pin", &nfc->pin_ven) ||
+	    of_property_read_u32(dev->of_node, "samsung,firm-pin", &nfc->pin_firm))
+		return dev_err_probe(dev, -EINVAL, "samsung,ven-pin / samsung,firm-pin\n");
+	ret = crownlte_exp_claim(nfc->exp, nfc->pin_ven, "NFC_VEN (sec-nfc)");
+	if (!ret)
+		ret = crownlte_exp_claim(nfc->exp, nfc->pin_firm, "NFC_FIRM (sec-nfc)");
+	if (ret)
+		return dev_err_probe(dev, ret, "claim VEN/FIRM\n");
+	crownlte_exp_pin_info(nfc->exp, nfc->pin_ven, &v);
+	crownlte_exp_pin_info(nfc->exp, nfc->pin_firm, &f);
+	nfc->pins_ok = v.usable && f.usable;
+
+	nfc->irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
+	if (IS_ERR(nfc->irq_gpio))
+		return dev_err_probe(dev, PTR_ERR(nfc->irq_gpio), "irq gpio\n");
+	nfc->clk = devm_clk_get(dev, "oscclk_nfc");
+	if (IS_ERR(nfc->clk))
+		return dev_err_probe(dev, PTR_ERR(nfc->clk), "OSC_NFC clock\n");
+	nfc->clk_req = devm_gpiod_get(dev, "clk-req", GPIOD_IN);
+	if (IS_ERR(nfc->clk_req))
+		return dev_err_probe(dev, PTR_ERR(nfc->clk_req), "CLK_REQ gpio\n");
+	nfc->clk_irq = gpiod_to_irq(nfc->clk_req);
+	if (nfc->clk_irq <= 0)
+		return dev_err_probe(dev, nfc->clk_irq ?: -ENXIO, "CLK_REQ irq\n");
+	ret = devm_request_threaded_irq(dev, nfc->clk_irq, NULL, sec_nfc_clk_irq_thread,
+					IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					"sec-nfc-clk-req", nfc);
+	if (ret)
+		return dev_err_probe(dev, ret, "CLK_REQ irq\n");
+
+	nfc->ws = wakeup_source_register(dev, "nfc_wake_lock");
+	if (!nfc->ws)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, sec_nfc_ws_unregister, nfc->ws);
+	if (ret)
+		return ret;
+	ret = devm_request_threaded_irq(dev, client->irq, NULL, sec_nfc_irq_thread_fn,
+					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+					SEC_NFC_DRIVER_NAME, nfc);
+	if (ret)
+		return dev_err_probe(dev, ret, "data irq %d\n", client->irq);
+	i2c_set_clientdata(client, nfc);
+
+	/* the rail last: nothing after this point defers the probe */
+	ret = sec_nfc_rail(nfc);
+	if (ret)
+		return ret;
+
+	/* 4.9 probe: VEN output off, FIRM output low */
+	mutex_lock(&nfc->mutex);
+	if (nfc->pins_ok && (nfc_ven(nfc, VEN_OFF) || nfc_firm(nfc, FIRM_LOW)))
+		nfc->pins_ok = false;
+	mutex_unlock(&nfc->mutex);
+
+	if (of_property_read_bool(dev->of_node, "samsung,nfc-selftest"))
+		sec_nfc_selftest(nfc);
+
+	nfc->misc.minor = MISC_DYNAMIC_MINOR;
+	nfc->misc.name = SEC_NFC_DRIVER_NAME;
+	nfc->misc.fops = &sec_nfc_fops;
+	nfc->misc.parent = dev;
+	ret = misc_register(&nfc->misc);
+	if (ret)
+		return dev_err_probe(dev, ret, "misc_register\n");
+	nfc->registered = true;
+	dev_info(dev, "/dev/sec-nfc: VEN P%u_%u, FIRM P%u_%u (%s), rail %s, gate G-NFC-FW %s, G-NFC-PWR %s\n",
+		 nfc->pin_ven / 8, nfc->pin_ven % 8, nfc->pin_firm / 8, nfc->pin_firm % 8,
+		 nfc->pins_ok ? "ok" : "UNUSABLE",
+		 nfc->rail == RAIL_ON ? "on (no write)" : nfc->rail == RAIL_ON_OURS ?
+		 "switched on (G-NFC-PWR)" : nfc->rail == RAIL_OFF ? "OFF" : "unknown",
+		 nfc->fw_armed ? "OPEN" : "closed (bootloader mode refused)",
+		 exynos_acpm_mfd_nfc_rail_policy() == 1 ? "OPEN" : "closed");
+	return 0;
+}
+
+static void sec_nfc_remove(struct i2c_client *client)
+{
+	struct sec_nfc *nfc = i2c_get_clientdata(client);
+
+	if (nfc->registered)
+		misc_deregister(&nfc->misc);
+	mutex_lock(&nfc->mutex);
+	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF))
+		sec_nfc_power_off_locked(nfc);
+	sec_nfc_ws(nfc, false);
+	/* undo only our own rail switch-on (4.9 never switched it off) */
+	if (nfc->rail == RAIL_ON_OURS &&
+	    !exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, ACPM_MFD_NFC_L38_REG,
+					 ACPM_MFD_NFC_RAIL_OFF, ACPM_MFD_NFC_RAIL_MASK, NULL))
+		nfc->rail = RAIL_OFF;
+	mutex_unlock(&nfc->mutex);
+}
+
+static void sec_nfc_shutdown(struct i2c_client *client)
+{
+	struct sec_nfc *nfc = i2c_get_clientdata(client);
+
+	mutex_lock(&nfc->mutex);
+	if (sec_nfc_set_mode(nfc, SEC_NFC_MODE_OFF))
+		sec_nfc_power_off_locked(nfc);
+	mutex_unlock(&nfc->mutex);
+}
+
+static int sec_nfc_suspend(struct device *dev)
+{
+	struct sec_nfc *nfc = dev_get_drvdata(dev);
+	int ret = 0;
+
+	mutex_lock(&nfc->mutex);
+	if (nfc->mode == SEC_NFC_MODE_BOOTLOADER)
+		ret = -EPERM;	/* 4.9: no suspend during a firmware update */
+	mutex_unlock(&nfc->mutex);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sec_nfc_pm_ops, sec_nfc_suspend, NULL);
+
+static const struct of_device_id sec_nfc_of_match[] = {
+	{ .compatible = "samsung,crownlte-sec-nfc" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, sec_nfc_of_match);
+
+static struct i2c_driver sec_nfc_driver = {
+	.driver = {
+		.name = SEC_NFC_DRIVER_NAME,
+		.of_match_table = sec_nfc_of_match,
+		.pm = pm_sleep_ptr(&sec_nfc_pm_ops),
+		.suppress_bind_attrs = true,
+	},
+	.probe = sec_nfc_probe,
+	.remove = sec_nfc_remove,
+	.shutdown = sec_nfc_shutdown,
+};
+module_i2c_driver(sec_nfc_driver);
+
+MODULE_DESCRIPTION("crownlte Samsung S.LSI NFC (/dev/sec-nfc, 4.9 ABI)");
+MODULE_LICENSE("GPL");
