@@ -240,6 +240,13 @@ enum {
 	E9810_ST_PD_OFF,	/* cal_pd_control(off) */
 	E9810_ST_OFF_DONE,
 	E9810_ST_OFF_FAIL,	/* arg: errno */
+	/*
+	 * sleep-3 R1 (Sol R1-S2), appended so a sleep-3 boot's breadcrumbs
+	 * still decode: a domain found powered without a confirmed clock (a
+	 * failed domain off/on) gets its clock confirmed (CMU_DPU) before any
+	 * BLK_DPU access; arg: the readiness at that point
+	 */
+	E9810_ST_RECOVER_CLK,
 	E9810_ST_MAX
 };
 
@@ -263,6 +270,7 @@ static inline unsigned int e9810_dp_step_needs(unsigned int st)
 {
 	switch (st) {
 	case E9810_ST_CLK:		/* CMU_DPU registers */
+	case E9810_ST_RECOVER_CLK:
 	case E9810_ST_PD_OFF:
 	case E9810_ST_OFF_CLK:
 		return E9810_RDY_PD;
@@ -315,9 +323,27 @@ static inline const char *e9810_dp_step_name(unsigned int st)
 		"decon-start", "first-frame", "display-on", "on-done", "on-FAIL", "unwind",
 		"off-start", "off-decon", "off-panel", "off-dsim", "off-isolation",
 		"off-dma-idle", "off-sysmmu", "off-clk", "pd-off", "off-done", "off-FAIL",
+		"recover-clk",
 	};
 
 	return st < E9810_ST_MAX && n[st] ? n[st] : "?";
+}
+
+/*
+ * sleep-3 R1 (Sol R1-S2): what dp_off() may take as ready on entry, with
+ * the domain powered (PMU DPU_STATUS just read back). A screen that is on
+ * has every block up, and the panel level never cycles the domain (as
+ * dp_on()). Otherwise (a failed screen on/off) only what earlier readbacks
+ * confirmed, plus the domain itself; without E9810_RDY_CLK the clock must
+ * be recovered (E9810_ST_RECOVER_CLK) before any BLK_DPU access, or the
+ * domain goes down raw.
+ */
+static inline unsigned int e9810_dp_off_ready(int screen_on, int domain_level,
+					      unsigned int ready)
+{
+	if (screen_on || !domain_level)
+		return E9810_RDY_ALL;
+	return ready | E9810_RDY_PD;
 }
 
 /* a sequence ends cleanly at these markers; anything else is "inside" */

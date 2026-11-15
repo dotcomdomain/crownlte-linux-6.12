@@ -676,6 +676,353 @@ static void run_sleep3(void)
 	}
 }
 
+/*
+ * ---- sleep-3 R1 (Sol R1-S2): a powered domain without a confirmed clock ----
+ *
+ * Mirror of dpu_power.c dp_off() / dp_on() / dp_domain() / dp_domain_down_raw()
+ * / dp_recover_clk() at the domain level, with the hardware faults that
+ * lead there kept between calls: cal_pd_control(off) leaving the domain on,
+ * the CMU_DPU user mux not reading back, a SysMMU restore failing. The
+ * hardware (powered, user mux on, SysMMUs programmed) is tracked apart from
+ * what the code has confirmed (ready). Checked at every access and after
+ * every call: no BLK_DPU access (DECON/DSIM/DPP/SysMMU) without power and
+ * the clock in hardware; the register gate (lockless readers) open only
+ * then; the clock fence lifted only on a powered domain and never across a
+ * readback (a fenced readback returns the recorded state); E9810_RDY_CLK
+ * only with the clock in hardware and exactly one aclk reference. Mutants
+ * 1 (the sleep-3 failed-domain-off path) and 2 (the sleep-3 dp_off() entry)
+ * must be caught.
+ */
+struct r1 {
+	int powered, clk_hw, mmu_hw;	/* hardware */
+	int fenced, gate_open, aclk_ref, screen_on;
+	unsigned int ready;
+	int pd_off_broken, pd_on_broken, clk_broken, mmu_broken;	/* faults */
+	int mutant, bad;
+	unsigned int blk, recovers, raw_offs;
+};
+
+static void r1_viol(struct r1 *s, const char *what)
+{
+	s->bad++;
+	if (!s->mutant)
+		CHECK(0, "R1-S2 model: %s", what);
+}
+
+/* any BLK_DPU register access */
+static void r1_blk(struct r1 *s, const char *what)
+{
+	s->blk++;
+	if (!s->powered || !s->clk_hw)
+		r1_viol(s, what);
+}
+
+static void r1_inv(struct r1 *s)
+{
+	if (s->gate_open && (!s->powered || !s->clk_hw))
+		r1_viol(s, "register gate open without power + clock");
+	if (!s->fenced && !s->powered)
+		r1_viol(s, "clock fence lifted on an unpowered domain");
+	if ((s->ready & E9810_RDY_CLK) && (!s->clk_hw || !s->powered))
+		r1_viol(s, "clock confirmed but not on");
+	if (s->aclk_ref != !!(s->ready & E9810_RDY_CLK))
+		r1_viol(s, "aclk references unbalanced");
+	if ((s->ready & E9810_RDY_MMU) && !s->mmu_hw)
+		r1_viol(s, "SysMMU confirmed but not programmed");
+	if ((s->ready & E9810_RDY_PD) && !s->powered)
+		r1_viol(s, "domain confirmed but off");
+}
+
+static int r1_step(struct r1 *s, unsigned int st)
+{
+	return e9810_dp_step_ok(st, s->ready) ? 0 : -1;
+}
+
+/* dp_clk_on(): aclk on, user-mux readback (CAL readback: fence lifted) */
+static int r1_clk_on(struct r1 *s)
+{
+	if (s->fenced || !s->powered)
+		r1_viol(s, "aclk readback while fenced / unpowered");
+	s->aclk_ref++;
+	s->clk_hw = !s->clk_broken;
+	if (s->clk_broken) {
+		s->aclk_ref--;		/* clk_disable_unprepare(): user mux -> OSC */
+		s->clk_hw = 0;
+		return -1;
+	}
+	return 0;
+}
+
+static void r1_clk_off(struct r1 *s)
+{
+	s->aclk_ref--;
+	s->clk_hw = 0;
+	s->ready &= ~E9810_RDY_CLK;
+}
+
+static int r1_recover(struct r1 *s)
+{
+	if (s->ready & E9810_RDY_CLK)
+		return 0;
+	if (r1_step(s, E9810_ST_RECOVER_CLK))
+		return -1;
+	s->recovers++;
+	s->fenced = 0;
+	if (r1_clk_on(s)) {
+		s->fenced = 1;
+		s->gate_open = 0;
+		return -1;
+	}
+	s->ready |= E9810_RDY_CLK;
+	s->gate_open = 1;
+	return 0;
+}
+
+static int r1_pd_off(struct r1 *s)
+{
+	if (r1_step(s, E9810_ST_PD_OFF))
+		return -1;
+	if (s->pd_off_broken)
+		return -1;
+	s->powered = 0;
+	s->clk_hw = 0;
+	s->mmu_hw = 0;
+	s->ready = 0;
+	return 0;
+}
+
+static int r1_down_raw(struct r1 *s)
+{
+	s->raw_offs++;
+	if (s->ready & E9810_RDY_CLK)
+		r1_clk_off(s);
+	s->gate_open = 0;
+	s->fenced = 1;
+	return r1_pd_off(s);
+}
+
+static void r1_mmu_restore(struct r1 *s)
+{
+	r1_blk(s, "SysMMU restore");
+	if (!s->mmu_broken) {
+		s->mmu_hw = 1;
+		s->ready |= E9810_RDY_MMU;
+	}
+}
+
+static int r1_domain_off(struct r1 *s)
+{
+	if (r1_step(s, E9810_ST_OFF_DMA))
+		return -1;
+	r1_blk(s, "DMA idle check");
+	r1_blk(s, "SysMMU off");
+	s->mmu_hw = 0;
+	s->ready &= ~E9810_RDY_MMU;
+	r1_clk_off(s);
+	s->gate_open = 0;
+	s->fenced = 1;
+	if (!r1_pd_off(s))
+		return 0;
+	if (!s->powered)
+		return -1;
+	if (s->mutant == 1) {		/* sleep-3: gate + SysMMU whatever the clock */
+		s->fenced = 0;
+		if (!r1_clk_on(s))
+			s->ready |= E9810_RDY_CLK;
+		s->gate_open = 1;
+		r1_mmu_restore(s);
+	} else if (!r1_recover(s)) {
+		if (!r1_step(s, E9810_ST_SYSMMU))
+			r1_mmu_restore(s);
+	}
+	return -1;
+}
+
+static int r1_domain_on(struct r1 *s)
+{
+	if (s->pd_on_broken)
+		return -1;			/* still off, fenced */
+	s->powered = 1;
+	s->ready = E9810_RDY_PD;
+	s->fenced = 0;
+	if (r1_clk_on(s)) {
+		r1_down_raw(s);
+		return -1;
+	}
+	s->ready |= E9810_RDY_CLK;
+	s->gate_open = 1;
+	r1_mmu_restore(s);
+	if (!(s->ready & E9810_RDY_MMU)) {
+		r1_domain_off(s);
+		return -1;
+	}
+	return 0;
+}
+
+static int r1_off(struct r1 *s)
+{
+	if (!s->powered) {
+		s->ready = 0;
+		s->screen_on = 0;
+		return 0;
+	}
+	s->ready = e9810_dp_off_ready(s->screen_on, 1, s->ready);
+	if (s->mutant != 2 && !(s->ready & E9810_RDY_CLK) && r1_recover(s)) {
+		s->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+		s->screen_on = 0;
+		return r1_down_raw(s);
+	}
+	r1_blk(s, "trigger mask");		/* dpu_hw_trigger(d, false) */
+	if (!r1_step(s, E9810_ST_OFF_DECON))
+		r1_blk(s, "DECON stop");
+	if (s->screen_on && !r1_step(s, E9810_ST_OFF_PANEL))
+		r1_blk(s, "panel off (DSIM)");
+	if (!r1_step(s, E9810_ST_OFF_DSIM))
+		r1_blk(s, "DSIM stop");
+	s->ready &= ~(E9810_RDY_ISO | E9810_RDY_LINK | E9810_RDY_HS);
+	s->screen_on = 0;
+	return (s->ready & E9810_RDY_MMU) ? r1_domain_off(s) : r1_down_raw(s);
+}
+
+static int r1_on(struct r1 *s)
+{
+	if (!s->powered) {
+		if (r1_domain_on(s))
+			return -1;
+	} else if (!(s->ready & E9810_RDY_MMU)) {
+		/* found on without confirmed blocks: the unwind's raw domain off */
+		r1_down_raw(s);
+		return -1;
+	}
+	r1_blk(s, "screen on (DSIM/DECON)");
+	s->ready = E9810_RDY_ALL;
+	s->screen_on = 1;
+	return 0;
+}
+
+static void r1_init(struct r1 *s, int mutant)
+{
+	memset(s, 0, sizeof(*s));
+	s->powered = s->clk_hw = s->mmu_hw = 1;	/* SBoot: on, probe took aclk */
+	s->gate_open = 1;
+	s->aclk_ref = 1;
+	s->screen_on = 1;
+	s->ready = E9810_RDY_ALL;
+	s->mutant = mutant;
+}
+
+static int r1_random(int mutant, unsigned int runs)
+{
+	struct r1 s;
+	unsigned int k, i;
+	int bad = 0;
+
+	for (k = 0; k < runs; k++) {
+		r1_init(&s, mutant);
+		for (i = 0; i < 60; i++) {
+			s.pd_off_broken = rnd(100) < 25;
+			s.pd_on_broken = rnd(100) < 5;
+			s.clk_broken = rnd(100) < 25;
+			s.mmu_broken = rnd(100) < 10;
+			if (rnd(2))
+				r1_off(&s);
+			else
+				r1_on(&s);
+			r1_inv(&s);
+		}
+		/* faults gone: the retry cycle reaches a working screen */
+		s.pd_off_broken = s.pd_on_broken = s.clk_broken = s.mmu_broken = 0;
+		r1_off(&s);
+		r1_inv(&s);
+		r1_on(&s);
+		r1_inv(&s);
+		if (!mutant)
+			CHECK(s.screen_on && s.powered && s.ready == E9810_RDY_ALL && s.aclk_ref == 1,
+			      "R1-S2 model: no working screen after the faults stopped");
+		bad += s.bad;
+	}
+	return bad;
+}
+
+static void run_sleep3_r1(void)
+{
+	struct r1 s;
+
+	CHECK(e9810_dp_step_needs(E9810_ST_RECOVER_CLK) == E9810_RDY_PD &&
+	      !e9810_dp_step_final(E9810_ST_RECOVER_CLK),
+	      "recover-clk needs the domain only, not a final marker");
+	CHECK(e9810_dp_off_ready(1, 1, 0) == E9810_RDY_ALL &&
+	      e9810_dp_off_ready(0, 0, 0) == E9810_RDY_ALL &&
+	      e9810_dp_off_ready(0, 1, 0) == E9810_RDY_PD &&
+	      e9810_dp_off_ready(0, 1, E9810_RDY_CLK) == E9810_RDY_BLK,
+	      "dp_off() entry readiness");
+
+	/* A: domain off fails and the clock is gone: fenced, gated, SysMMUs left off */
+	r1_init(&s, 0);
+	s.pd_off_broken = s.clk_broken = 1;
+	CHECK(r1_off(&s) && s.powered &&
+	      (s.ready & (E9810_RDY_BLK | E9810_RDY_MMU)) == E9810_RDY_PD && !s.gate_open &&
+	      s.fenced && !s.mmu_hw && !s.aclk_ref, "A: failed domain off, clock failed");
+	r1_inv(&s);
+	/* the retry's screen off: still no clock, the domain goes down raw, no access */
+	s.pd_off_broken = 0;
+	s.blk = 0;
+	CHECK(!r1_off(&s) && !s.powered && !s.blk, "A: raw domain off without BLK_DPU access");
+	r1_inv(&s);
+	s.clk_broken = 0;
+	CHECK(!r1_on(&s) && s.screen_on, "A: screen on after the recovery");
+	r1_inv(&s);
+
+	/* B: the clock comes back at the retry: confirmed first, then the off */
+	r1_init(&s, 0);
+	s.pd_off_broken = s.clk_broken = 1;
+	r1_off(&s);
+	s.pd_off_broken = s.clk_broken = 0;
+	s.recovers = 0;
+	CHECK(!r1_off(&s) && !s.powered && s.recovers == 1 && !s.aclk_ref,
+	      "B: clock recovered before the DECON access, domain off, aclk balanced");
+	r1_inv(&s);
+
+	/* C: domain off fails with the clock fine: back to a translating DPU */
+	r1_init(&s, 0);
+	s.pd_off_broken = 1;
+	CHECK(r1_off(&s) && (s.ready & E9810_RDY_BLK) == E9810_RDY_BLK &&
+	      (s.ready & E9810_RDY_MMU) && s.gate_open && s.mmu_hw,
+	      "C: failed domain off, clock and SysMMUs back");
+	r1_inv(&s);
+	s.pd_off_broken = 0;
+	CHECK(!r1_off(&s) && !s.powered, "C: full domain off at the retry");
+	r1_inv(&s);
+
+	/* D: a failed domain on (clock) whose raw off fails: the retry stays fenced */
+	r1_init(&s, 0);
+	r1_off(&s);
+	s.clk_broken = s.pd_off_broken = 1;
+	CHECK(r1_on(&s) && s.powered && !s.gate_open && s.fenced && !(s.ready & E9810_RDY_CLK),
+	      "D: failed domain on + raw off: fenced, gated");
+	r1_inv(&s);
+	s.blk = 0;
+	s.pd_off_broken = 0;
+	CHECK(!r1_off(&s) && !s.powered && !s.blk, "D: raw off, no access");
+	r1_inv(&s);
+
+	/* random faults; the sleep-3 code (mutants) must be caught */
+	CHECK(r1_random(0, 3000) == 0, "R1-S2 model: violations with random faults");
+	CHECK(r1_random(1, 3000) > 0, "mutant 1 (sleep-3 failed domain off path) not caught");
+	CHECK(r1_random(2, 3000) > 0, "mutant 2 (sleep-3 dp_off entry) not caught");
+	r1_init(&s, 1);
+	s.pd_off_broken = s.clk_broken = 1;
+	r1_off(&s);
+	r1_inv(&s);
+	CHECK(s.bad > 0, "mutant 1: case A not caught");
+	r1_init(&s, 2);
+	s.pd_off_broken = s.clk_broken = 1;
+	r1_off(&s);
+	s.pd_off_broken = 0;
+	r1_off(&s);
+	CHECK(s.bad > 0, "mutant 2: case A retry not caught");
+}
+
 int main(void)
 {
 	unsigned int seed, done;
@@ -708,6 +1055,7 @@ int main(void)
 	      e9810_pb_wait(3, (unsigned long)-10, 20) == 7, "rate wait (wrap)");
 
 	run_sleep3();	/* sleep-3: step order vs. prerequisites */
+	run_sleep3_r1();	/* sleep-3 R1: clock recovery on a powered domain */
 	for (seed = 1; seed <= 40; seed++) {
 		run_display(1, seed);
 		run_display(0, seed);
