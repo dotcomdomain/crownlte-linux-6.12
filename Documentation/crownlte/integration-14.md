@@ -63,9 +63,9 @@ storms, with the owner and on the raw 0x66 path.
   - mutations caught: touch never falls back, display never falls back, fallback without the deep
     veto (all unbounded).
 
-  The combined bound is finite in every case: 4, or 8 with a flapping IC. Both branches are left
-  as approved. If the owner wants 4 in all cases, hw-6 would reset its count only when a sleep
-  actually happened, not on an accepted attempt.
+  The combined bound was finite in every case: 4, or 8 with a flapping IC. **r1 (Sol R1-S1)
+  makes it 4 in every case:** touch has two refusals per screen-off interval, and an accepted
+  attempt no longer refills them (section 11).
 
 ### 2.2 sleep-3 fallback and eff-2 real s2idle
 
@@ -201,6 +201,19 @@ int13-fix section 4 proposed it. It was cheap, so it is included:
   Every other payload file is byte-identical.
 - **Artifact:** `rom-ram/build-38/diagnostic-initramfs.cpio.gz` sha256
   `0fcaaa6c2d126c2f0dc2975654a5a4825268ed3ea6cc6dee67700d2d0ed88764`.
+- **USB scope (r1, Sol R1-S2):**
+  - **Kept:** PID1's gadget `crownlte_diag` on `10c00000.dwc3`, with ACM (the serial log, interfaces
+    0/1) and NCM (interfaces 2/3), and adb over TCP on that NCM link (`ADB=1`).
+  - **Not given:** Android's own USB functions through its configfs gadget g1, that is MTP, PTP,
+    MIDI, USB tethering and adb over FunctionFS. g1 cannot bind while PID1 owns the only UDC; that
+    was already so with build-37, where every g1 write failed with EBUSY. The overlay only removes
+    those failing writes and the race for a re-created UDC; it does not add or take away a USB
+    function.
+  - **Charging control:** unaffected. Charging and the cable type go through the MAX77705 MUIC and
+    charger, not the gadget.
+  - **ROM-RAM only:** the overlay is part of the ROM-in-RAM ramdisk generator and is bind-mounted
+    over the vendor rc only in that boot. The installed vendor partition and a normal boot are
+    untouched.
 
 ## 7. Packs
 
@@ -257,7 +270,8 @@ PC: `trial-romram-20261104\int14\`, `\int14-rtc\`, `\int14-nfcbl\`, each with `S
    - by 520 s: `echo deep`, `sleep 25; echo mem`, cable pulled, 3 min, power;
    - `deep request: deep allowed` and the sleep-1 deep cycle lines, no refusal, checks within 30 s;
    - the screen comes back on (sleep-3 screen on after the deep sleep).
-8. **USB/adb** (build-38):
+8. **USB/adb** (build-38; scope in section 6: PID1's ACM/NCM gadget and adb over TCP, no Android
+   MTP):
    - no `UDC core: g1: couldn't find an available UDC` lines and no `android_usb` EACCES lines;
    - PID1's `USB stage=gadget-bound ... udc=10c00000.dwc3` as before;
    - adb over NCM stays up past 170 s.
@@ -287,8 +301,8 @@ PC: `trial-romram-20261104\int14\`, `\int14-rtc\`, `\int14-nfcbl\`, each with `S
 
 ## 10. Risks
 
-- **Combined refusal bound** (2.1): with a flapping touch IC, up to 8 refused suspends in a row
-  before a sleep (4 otherwise). It is bounded and modelled, not seen on hardware.
+- **Combined refusal bound** (2.1): r1 makes it 4 refused suspends in a row for every touch
+  pattern (r0: 8 with a flapping IC). Modelled, not seen on hardware.
 - **No suspend while charging:** the battery's wakeup source (int13-fix r3) keeps the phone out of
   suspend while it kicks. The owner kept it as the default until the S-RTC decision.
 - **First time together on hardware:** sleep-3 display + hw-6 touch LP + eff-2 s2idle. Each passed
@@ -298,3 +312,32 @@ PC: `trial-romram-20261104\int14\`, `\int14-rtc\`, `\int14-nfcbl\`, each with `S
 - **NFC:** hw-7's CORE_RESET fix passed alone (hw7 pack). With `-nfcbl`, the first HAL session in
   bootloader mode on 6.12 follows the owner's procedure, which stops at any refused update.
 - **audio-a6:** card registration is fixed by the host model and config only; not yet run.
+
+## 11. r1 ledger (Sol R1 APPROVED 1f712dca9, two nits)
+
+| # | Finding | Change | Commit |
+|---|---|---|---|
+| S1 [nit] | `exynos9810-touch-lp-model.h:248`: touch acceptance refilled its refusal budget before the display aborted, so the combined bound was 4 for a steady IC but 8 for a flapping one | `e9810_tlp_suspend_decide()` no longer resets the count on an accepted attempt: touch has two refusals per screen-off interval, reset only by the screen on (`sec_ts_display_event()`, unchanged); the fallback is unchanged. `.resume` and `PM_POST_SUSPEND` cannot tell a sleep from an aborted suspend, so this is the simple rule. `sec_ts_y771.c` comments and the `LOW POWER GIVEN UP` line follow; hardware-6.md section 1.4b too | 6509f5404 |
+| S1 tests | | `touch-lp-model-test`: at most 2 refusals per screen-off interval (6279514 checks, 0 failures). `int14-refusal-model`: at most **4** in a row for every touch pattern, flapping included, with deep and with s2idle requested (worst 4 and 4); mutation `r0-refill-on-accept` caught (8 again). Source mutant: the header with the refill restored fails both models (`int14-refusal-model.sh`) | 6509f5404 |
+| S2 [nit] | `integration-14.md:197`: build-38's USB scope unclear | section 6 "USB scope": PID1's ACM/NCM gadget and adb over TCP kept; no Android MTP or other g1 function (g1 cannot bind while PID1 owns the UDC, as with build-37); charging control unaffected; ROM-RAM only. Checklist item 8 and risks updated | this doc commit |
+
+**r1 build and tests** (tree 6509f5404):
+- W=1 **0/0** on `sec_ts_y771.c`, the only includer of the touch model header;
+- Image (incremental) rc 0, 0 warnings; a re-make compiles nothing; S2 guard rc 0; config
+  `29ab86cf...` unchanged;
+- the four DTBs rebuild **byte-identical** to r0 (no DT change);
+- host suite (`tests-i14.sh`): all 29 entries rc 0, among them touch-lp-model-test,
+  hw6-order-check (0 failures) and int14-refusal-model (with the source mutant).
+
+**r1 artifacts** (Image `377ddc42a66630f6984ae1fd0a74478ef185af65c52399a73be1ab74f8b00cc4`, the r0 DTBs, ramdisk build-38 `0fcaaa6c...`, shim bbea959):
+
+| Pack | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|
+| `rom-ram/pack-romram-int14-r1` | `c27482b8bfe9dbface6d845fd29652127fcb7cda4fb0946e770d04a1f1650757` | `053091495f91ffa10eee598c1cf606a760c307d3f07783f33cb1b3aef799c4da` |
+| `rom-ram/pack-romram-int14-rtc-r1` | `3b321dd22d986d37b9de6d201e1d0a8a089b2d5030441ce3158ee40e2a06459a` | `851742428e3d19751815cd1550494070bf65b9af7b3b64d38e1c10012cd0c3a2` |
+| `rom-ram/pack-romram-int14-nfcbl-r1` | `3ec4cad1b24e5aac3abf9aa3ea5833a4895c97a3db8375f3d57a6ac634100b4b` | `2dd44f65b3953f9c59bac6aacd3fdc81aac53c6e13a61f6e42d758f9a011d504` |
+
+PC: `trial-romram-20261104\int14-r1\`, `\int14-rtc-r1\`, `\int14-nfcbl-r1\` (`SHA256SUMS`,
+`PROVENANCE.txt`). They supersede the r0 packs. First hardware run (r0 `int14` pack, owner): inconclusive. The kernel
+ran clean to 600 s, but PID1 showed `ready=0 probe_req=0 start_req=0`: the PC's READY frame never
+reached the phone (the PC was failing), so Lineage never started. The owner reruns it. The trial checklist (section 8) is unchanged.
