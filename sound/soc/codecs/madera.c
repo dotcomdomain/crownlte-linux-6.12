@@ -644,6 +644,18 @@ int madera_out1_demux_get(struct snd_kcontrol *kcontrol,
 }
 EXPORT_SYMBOL_GPL(madera_out1_demux_get);
 
+/*
+ * crownlte A6: CS47L92/93 inputs IN1/IN2 whose A side is a digital mic
+ * (cirrus,inmode 2), as 4.9: IN_MODE digital on mux A, analogue on mux B.
+ * Other codecs keep the mainline behaviour (DMIC inmode rejected).
+ */
+static bool madera_dmic_inmode(struct madera *madera, int in)
+{
+	if (madera->type != CS47L92 && madera->type != CS47L93)
+		return false;
+	return in < 2 && madera->pdata.codec.inmode[in][0] == MADERA_INMODE_DMIC;
+}
+
 static int madera_inmux_put(struct snd_kcontrol *kcontrol,
 			    struct snd_ctl_elem_value *ucontrol)
 {
@@ -693,6 +705,27 @@ static int madera_inmux_put(struct snd_kcontrol *kcontrol,
 	ret = regmap_update_bits_check(regmap, e->reg, mask, val, &changed);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * crownlte A6 (4.9 madera_inmux_put(), CS47L92/93: the left mux sets
+	 * the input mode, no gang): A = the digital mic, B = analogue.
+	 */
+	if (e->reg == MADERA_ADC_DIGITAL_VOLUME_1L || e->reg == MADERA_ADC_DIGITAL_VOLUME_2L) {
+		int in = e->reg == MADERA_ADC_DIGITAL_VOLUME_1L ? 0 : 1;
+		bool mode_changed;
+
+		if (madera_dmic_inmode(madera, in)) {
+			ret = regmap_update_bits_check(regmap,
+						       in ? MADERA_IN2L_CONTROL :
+						       MADERA_IN1L_CONTROL,
+						       MADERA_IN1_MODE_MASK,
+						       mux ? 0 : 1 << MADERA_IN1_MODE_SHIFT,
+						       &mode_changed);
+			if (ret < 0)
+				return ret;
+			changed |= mode_changed;
+		}
+	}
 
 	if (changed)
 		return snd_soc_dapm_mux_update_power(dapm, kcontrol,
@@ -1147,6 +1180,22 @@ static void madera_configure_input_mode(struct madera *madera)
 		case MADERA_INMODE_SE:
 			ana_mode_l = 1 << MADERA_IN1L_SRC_SE_SHIFT;
 			break;
+		case MADERA_INMODE_DMIC:
+			/*
+			 * crownlte A6 (4.9 madera_configure_input_mode()): a
+			 * digital mic on the A side of a CS47L92/93 input: the
+			 * input in digital mode (IN_MODE); B is switched to
+			 * analogue by madera_inmux_put().
+			 */
+			if (!madera_dmic_inmode(madera, i)) {
+				dev_warn(madera->dev,
+					 "IN%dAL Illegal inmode %u ignored\n",
+					 i + 1, madera->pdata.codec.inmode[i][0]);
+				continue;
+			}
+			ana_mode_l = 0;
+			dig_mode |= 1 << MADERA_IN1_MODE_SHIFT;
+			break;
 		default:
 			dev_warn(madera->dev,
 				 "IN%dAL Illegal inmode %u ignored\n",
@@ -1156,6 +1205,15 @@ static void madera_configure_input_mode(struct madera *madera)
 
 		switch (madera->pdata.codec.inmode[i][1]) {
 		case MADERA_INMODE_DIFF:
+			ana_mode_r = 0;
+			break;
+		case MADERA_INMODE_DMIC:
+			if (!madera_dmic_inmode(madera, i)) {
+				dev_warn(madera->dev,
+					 "IN%dAR Illegal inmode %u ignored\n",
+					 i + 1, madera->pdata.codec.inmode[i][1]);
+				continue;
+			}
 			ana_mode_r = 0;
 			break;
 		case MADERA_INMODE_SE:
@@ -1174,7 +1232,10 @@ static void madera_configure_input_mode(struct madera *madera)
 
 		regmap_update_bits(madera->regmap,
 				   MADERA_IN1L_CONTROL + (i * 8),
-				   MADERA_IN1_DMIC_SUP_MASK, dig_mode);
+				   MADERA_IN1_DMIC_SUP_MASK |
+				   (madera_dmic_inmode(madera, i) && i < max_analogue_inputs ?
+				    MADERA_IN1_MODE_MASK : 0),
+				   dig_mode);
 
 		if (i >= max_analogue_inputs)
 			continue;

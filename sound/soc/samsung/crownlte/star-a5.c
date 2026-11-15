@@ -477,6 +477,34 @@ static int a5_wrap_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
 	return -EINVAL;	/* not a wrapped control: cannot happen */
 }
 
+/*
+ * A6: read a capped volume control back after the limit (its own get, i.e.
+ * the regmap cache) and verify every channel is within [0, max]. 0, -EIO
+ * (above the cap) or the get's error. The cache cannot show a write the
+ * codec ignored: the hardware is checked at registration (A5_HW_EXACT).
+ */
+static int a5_limit_readback(struct star_a5 *s, struct snd_kcontrol *k, struct a5_wrap *w)
+{
+	struct soc_mixer_control *mc = (void *)k->private_value;
+	struct snd_ctl_elem_value *v;
+	unsigned int j, n = snd_soc_volsw_is_stereo(mc) ? 2 : 1;
+	int ret;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	ret = k->get(k, v);
+	for (j = 0; ret >= 0 && j < n; j++) {
+		if (v->value.integer.value[j] < 0 || v->value.integer.value[j] > w->max) {
+			dev_emerg(s->dev, A5 "%s: channel %u reads %ld after the limit, above the cap %u\n",
+				  w->name, j, v->value.integer.value[j], w->max);
+			ret = -EIO;
+		}
+	}
+	kfree(v);
+	return ret < 0 ? ret : 0;
+}
+
 static int a5_wrap_controls(struct star_a5 *s)
 {
 	struct snd_soc_card *card = &s->card;
@@ -492,11 +520,28 @@ static int a5_wrap_controls(struct star_a5 *s)
 			return -ENOENT;
 		}
 		if (w->rule == RULE_VOL) {
-			/* ASoC's own limit (info + put), also clips the current value */
+			/*
+			 * ASoC's own limit (info + put), also clips the current
+			 * value. A6: in 6.12 snd_soc_limit_volume() returns what
+			 * snd_soc_clip_to_platform_max() returns, i.e. the
+			 * control's put(): 1 when the clip changed the value (the
+			 * boot value was above the cap, as the CS47L93 reset
+			 * default 0x80 = 0 dB is). Only < 0 is a failure; the
+			 * value is then read back and must be within the cap.
+			 */
 			ret = snd_soc_limit_volume(card, w->name, w->max);
-			if (ret) {
+			if (ret < 0) {
 				dev_err(s->dev, A5 "%s: limit %u failed: %d\n", w->name, w->max,
 					ret);
+				return ret;
+			}
+			if (ret > 0)
+				dev_info(s->dev, A5 "%s: boot value above the cap, clipped to %u\n",
+					 w->name, w->max);
+			ret = a5_limit_readback(s, k, w);
+			if (ret) {
+				dev_err(s->dev, A5 "%s: not within the cap %u after the limit: %d\n",
+					w->name, w->max, ret);
 				return ret;
 			}
 		}
@@ -680,26 +725,64 @@ static const unsigned int a5_gated_mix_base[] = {
 };
 
 /*
- * One field of the cap: read (checked), and with @fix write the limit back
- * (checked) and read it again (Sol R1 A5 S1). Reads come from the madera
- * regmap cache, which equals the hardware for these non-volatile registers
- * once a write returned 0 (the card keeps the codec resumed); a failed SPI
- * write returns an error here. 0 = within the limit (now), -errno = I/O
- * error or the value is still above the limit.
+ * How a capped field is checked (A6 r1, Sol A6 R1-S1). The madera regmap
+ * caches these registers and updates the cache before the SPI write, so a
+ * cached read (regmap_read(), a control's get()) cannot see a write the
+ * codec ignored: the hardware is read with the cache bypassed for that.
+ *  A5_CHK_CACHE  cached value within the limit (counted in *bad)
+ *  A5_CHK_FIX    as CACHE; a value above is written down and read back
+ *  A5_HW_EXACT   the hardware field (cache bypassed) equals the cached one
+ *                and is within the limit: only where nothing can write
+ *                concurrently (card registration, before snd_card_register()
+ *                creates any device node and before DAPM runs)
+ *  A5_HW_LIMIT   the hardware field is within the limit: safe next to
+ *                concurrent writers, which are all held to the limits
+ * regmap_read_bypassed() reads under the regmap lock, so it never races a
+ * cached write, and it does not touch the global bypass flag. It also lifts
+ * cache-only for that read, so the hardware modes run only while the card
+ * holds the codec powered and it is not quarantined (a5_check_codec()).
  */
-static int a5_cap_field(struct regmap *rm, unsigned int reg, unsigned int mask,
-			unsigned int shift, unsigned int limit, bool fix, int *bad)
+enum a5_chk { A5_CHK_CACHE, A5_CHK_FIX, A5_HW_EXACT, A5_HW_LIMIT };
+
+/*
+ * One field (mask/shift) of one register against @limit. 0 = within the
+ * limit (now), -errno = I/O error, a value still above the limit, or (HW
+ * modes) the hardware above the limit / not equal to the cache.
+ */
+static int a5_cap_field(struct star_a5 *s, struct regmap *rm, unsigned int reg,
+			unsigned int mask, unsigned int shift, unsigned int limit,
+			enum a5_chk mode, int *bad)
 {
-	unsigned int v;
+	unsigned int v, hw;
 	int ret;
 
 	ret = regmap_read(rm, reg, &v);
 	if (ret)
 		return ret;
+	if (mode == A5_HW_EXACT || mode == A5_HW_LIMIT) {
+		ret = regmap_read_bypassed(rm, reg, &hw);
+		if (ret) {
+			dev_emerg(s->dev, A5 "R%#x: hardware read (cache bypassed) failed: %d\n",
+				  reg, ret);
+			return ret;
+		}
+		if (((hw & mask) >> shift) > limit) {
+			(*bad)++;
+			dev_emerg(s->dev, A5 "R%#x: hardware %#x above the limit %#x (cache %#x)\n",
+				  reg, (hw & mask) >> shift, limit, (v & mask) >> shift);
+			return -EIO;
+		}
+		if (mode == A5_HW_EXACT && (hw & mask) != (v & mask)) {
+			dev_emerg(s->dev, A5 "R%#x: hardware %#x differs from the cache %#x (a write the codec did not take)\n",
+				  reg, (hw & mask) >> shift, (v & mask) >> shift);
+			return -EIO;
+		}
+		return 0;
+	}
 	if (((v & mask) >> shift) <= limit)
 		return 0;
 	(*bad)++;
-	if (!fix)
+	if (mode != A5_CHK_FIX)
 		return 0;
 	ret = regmap_update_bits(rm, reg, mask, limit << shift);
 	if (ret)
@@ -713,11 +796,11 @@ static int a5_cap_field(struct regmap *rm, unsigned int reg, unsigned int mask,
 /*
  * Every register behind the cap and the output gate: HPOUT2 DAC volumes,
  * HPOUT2 mixer input volumes, the HPOUT1/HPOUT3/SPKDAT1 mixer sources and
- * the non-HPOUT2 output enables. *bad = fields found above the limit (or
- * routed / enabled). Returns 0, or the first error (I/O, or not brought
- * within the limit with @fix).
+ * the non-HPOUT2 output enables, in @mode (above). *bad = fields found
+ * above the limit (or routed / enabled). Returns 0, or the first error.
+ * The hardware modes need the codec held and not quarantined (-EBUSY).
  */
-static int a5_check_codec(struct star_a5 *s, bool fix, int *bad)
+static int a5_check_codec(struct star_a5 *s, enum a5_chk mode, int *bad)
 {
 	struct regmap *rm = s->codec ? s->codec->regmap : NULL;
 	unsigned int i, j, reg;
@@ -726,27 +809,31 @@ static int a5_check_codec(struct star_a5 *s, bool fix, int *bad)
 	*bad = 0;
 	if (!rm)
 		return -ENODEV;
+	if ((mode == A5_HW_EXACT || mode == A5_HW_LIMIT) &&
+	    (!s->madera_held || READ_ONCE(s->blocked)))
+		return -EBUSY;
 	for (reg = MADERA_DAC_DIGITAL_VOLUME_2L; reg <= MADERA_DAC_DIGITAL_VOLUME_2R; reg += 4) {
-		ret = a5_cap_field(rm, reg, MADERA_OUT_VOL_MASK, 0, A5_HPOUT2_VOL_CAP, fix, bad);
+		ret = a5_cap_field(s, rm, reg, MADERA_OUT_VOL_MASK, 0, A5_HPOUT2_VOL_CAP, mode,
+				   bad);
 		if (ret)
 			return ret;
 	}
 	for (i = 0; i < ARRAY_SIZE(a5_mix_base); i++)
 		for (j = 0; j < 4; j++) {
-			ret = a5_cap_field(rm, a5_mix_base[i] + 2 * j + 1,	/* INPUT_n_VOLUME */
+			ret = a5_cap_field(s, rm, a5_mix_base[i] + 2 * j + 1,	/* INPUT_n_VOLUME */
 					   MADERA_MIXER_VOL_MASK, MADERA_MIXER_VOL_SHIFT,
-					   A5_MIX_VOL_CAP, fix, bad);
+					   A5_MIX_VOL_CAP, mode, bad);
 			if (ret)
 				return ret;
 		}
 	for (i = 0; i < ARRAY_SIZE(a5_gated_mix_base); i++)
 		for (j = 0; j < 4; j++) {
-			ret = a5_cap_field(rm, a5_gated_mix_base[i] + 2 * j,	/* INPUT_n_SOURCE */
-					   0xff, 0, 0, fix, bad);
+			ret = a5_cap_field(s, rm, a5_gated_mix_base[i] + 2 * j,	/* INPUT_n_SOURCE */
+					   0xff, 0, 0, mode, bad);
 			if (ret)
 				return ret;
 		}
-	return a5_cap_field(rm, MADERA_OUTPUT_ENABLES_1, A5_OTHER_OUT_ENA, 0, 0, fix, bad);
+	return a5_cap_field(s, rm, MADERA_OUTPUT_ENABLES_1, A5_OTHER_OUT_ENA, 0, 0, mode, bad);
 }
 
 /*
@@ -923,7 +1010,7 @@ static int a5_enforce(struct star_a5 *s, const char *when)
 
 	if (READ_ONCE(s->blocked))
 		return -EIO;
-	ret = a5_check_codec(s, true, &bad);
+	ret = a5_check_codec(s, A5_CHK_FIX, &bad);
 	if (bad) {
 		atomic_add(bad, &s->cap_clamped);
 		dev_err(s->dev, A5 "%s: %d codec field(s) above the HPOUT2 cap, routed to a gated output or enabled there: %s\n",
@@ -1117,7 +1204,7 @@ static int a5_micbias_config(struct star_a5 *s)
 static int a5_late_probe(struct snd_soc_card *card)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
-	int ret, bad;
+	int ret, bad, hwbad;
 
 	if (!s->codec)
 		return -ENODEV;
@@ -1143,17 +1230,40 @@ static int a5_late_probe(struct snd_soc_card *card)
 	if (ret)
 		return ret;
 	WRITE_ONCE(a5_card_drv, s);
+	/*
+	 * A6: the cap is limited and read back (a5_wrap_controls()), then
+	 * every capped register is checked, brought down and verified
+	 * (a5_check_codec()). A real failure (an I/O error, a value still
+	 * above the cap, a capped control missing) fails closed as during
+	 * use: codec quarantined, its rail cut, audio blocked for the boot,
+	 * and the card is not registered.
+	 */
 	ret = a5_wrap_controls(s);
-	if (ret)
-		return ret;
+	if (ret) {
+		a5_fail_closed(s, "card registration: volume limit");
+		return ret < 0 ? ret : -EIO;
+	}
 	/* the codec default is 0 dB: bring every register below the cap now */
-	ret = a5_check_codec(s, true, &bad);
+	ret = a5_check_codec(s, A5_CHK_FIX, &bad);
 	if (ret) {
 		dev_err(s->dev, A5 "HPOUT2 cap not verified at registration (%d): card refused\n",
 			ret);
+		a5_fail_closed(s, "card registration: register check");
 		return ret;
 	}
-	dev_info(s->dev, A5 "HPOUT2 cap %#x (-40 dB) and mixer input cap 0 dB in place and verified (%d field(s) brought down), HPOUT1/HPOUT3/SPKDAT1 gated\n",
+	/*
+	 * A6 r1 (Sol A6 R1-S1): the hardware itself, cache bypassed: every
+	 * capped field equals the cache and is within the limit. No device
+	 * node and no DAPM yet, so nothing writes these registers now.
+	 */
+	ret = a5_check_codec(s, A5_HW_EXACT, &hwbad);
+	if (ret) {
+		dev_err(s->dev, A5 "HPOUT2 cap not verified in the codec hardware at registration (%d): card refused\n",
+			ret);
+		a5_fail_closed(s, "card registration: hardware check");
+		return ret;
+	}
+	dev_info(s->dev, A5 "HPOUT2 cap %#x (-40 dB) and mixer input cap 0 dB in place and verified in cache and hardware (%d field(s) brought down), HPOUT1/HPOUT3/SPKDAT1 gated\n",
 		 A5_HPOUT2_VOL_CAP, bad);
 	/* not a safety item: a failure is reported by the self-test */
 	s->micbias_err = a5_micbias_config(s);
@@ -1173,14 +1283,24 @@ static int a5_late_probe(struct snd_soc_card *card)
 static int a5_card_remove(struct snd_soc_card *card)
 {
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
+	unsigned int i;
 
+	/* A6: the card frees its kcontrols: forget the wrapped ones */
+	for (i = 0; i < ARRAY_SIZE(a5_wraps); i++) {
+		a5_wraps[i].kctl = NULL;
+		a5_wraps[i].orig_put = NULL;
+	}
 	if (s->mfd)
 		s->mfd->out_restore_check = NULL;
 	if (s->nb_registered) {
 		blocking_notifier_chain_unregister(&s->mfd->notifier, &s->madera_nb);
 		s->nb_registered = false;
 	}
-	if (s->madera_held) {
+	/*
+	 * A6: after a fail-closed the codec is quarantined (cache-only, rail
+	 * cut): keep the runtime-PM hold, so no suspend callback runs on it.
+	 */
+	if (s->madera_held && !READ_ONCE(s->blocked)) {
 		pm_runtime_put(s->madera);
 		s->madera_held = false;
 	}
@@ -1437,7 +1557,7 @@ static void a5_selftest(struct work_struct *w)
 	bool seen[A5_NUM_LINKS] = { };
 	const char *why = NULL;
 	bool amp_unbound, pass;
-	int cap_bad, cap_err;
+	int cap_bad, cap_err, hw_bad, hw_err;
 	unsigned int cap_ok = 0, j;
 
 	pr_info(A5T "start uptime=%lld ms\n", ktime_to_ms(ktime_get_boottime()));
@@ -1545,7 +1665,13 @@ mismatch:
 		s->accdet, READ_ONCE(s->jack_det) ? "in" : "out", READ_ONCE(s->hp_imp_ohms),
 		READ_ONCE(s->imp_step), READ_ONCE(s->ear_mic) ? "present" : "absent",
 		READ_ONCE(s->mic_imp_ohms), s->micbias_err);
-	cap_err = a5_check_codec(s, false, &cap_bad);
+	cap_err = a5_check_codec(s, A5_CHK_CACHE, &cap_bad);
+	/*
+	 * A6 r1: the hardware too (concurrent writers are held to the
+	 * limits); not after a fail-closed (quarantined: "hpout2-cap" below)
+	 */
+	hw_bad = 0;
+	hw_err = READ_ONCE(s->blocked) ? 0 : a5_check_codec(s, A5_HW_LIMIT, &hw_bad);
 
 	if (pcm_bad)
 		why = "pcm-order";
@@ -1557,6 +1683,8 @@ mismatch:
 		why = "amp-bound";
 	else if (cap_err)
 		why = "hpout2-cap (codec read failed)";
+	else if (hw_err)
+		why = "hpout2-cap (hardware)";
 	else if (cap_bad || atomic_read(&s->out_cleared) || READ_ONCE(s->blocked))
 		why = "hpout2-cap";
 	else if (exynos9810_abox_svc_state(s->abox_svc, NULL) != ABOX_SVC_RUNNING)
@@ -1571,10 +1699,10 @@ mismatch:
 		why = "accdet";
 	pass = !why;
 	snprintf(s->result, sizeof(s->result),
-		 "%s amp=%s links=%u missing_ctls=%u speaker_routes_dropped=%u pcm_mismatch=%u unexpected_missing=%u fw_components=%u fw_ctls=%u hpout2_cap=%#x over_cap=%d clamped=%d audio_blocked=%d blocked_refusals=%d capture_paths=%u/%zu accdet=%s jack=%s mic=%s hp_ohms=%d imp_step=%u imp_clamped=%d%s%s",
+		 "%s amp=%s links=%u missing_ctls=%u speaker_routes_dropped=%u pcm_mismatch=%u unexpected_missing=%u fw_components=%u fw_ctls=%u hpout2_cap=%#x over_cap=%d hw_cap=%d/%d clamped=%d audio_blocked=%d blocked_refusals=%d capture_paths=%u/%zu accdet=%s jack=%s mic=%s hp_ohms=%d imp_step=%u imp_clamped=%d%s%s",
 		 pass ? "PASS" : "FAIL", amp_unbound ? "unbound" : "BOUND", links, missing,
 		 crownlte_a5_speaker_routes_dropped(), pcm_bad, unexpected, fwc, fwctl,
-		 A5_HPOUT2_VOL_CAP, cap_bad, atomic_read(&s->cap_clamped), READ_ONCE(s->blocked),
+		 A5_HPOUT2_VOL_CAP, cap_bad, hw_err, hw_bad, atomic_read(&s->cap_clamped), READ_ONCE(s->blocked),
 		 atomic_read(&s->blocked_refusals), cap_ok, ARRAY_SIZE(a5_capture), s->accdet,
 		 READ_ONCE(s->jack_det) ? "in" : "out", READ_ONCE(s->ear_mic) ? "yes" : "no",
 		 READ_ONCE(s->hp_imp_ohms), READ_ONCE(s->imp_step), atomic_read(&s->imp_clamped),

@@ -7,6 +7,10 @@ config SND_SOC_SAMSUNG_CROWNLTE_A5
 	select SND_SOC_CS47L92
 	select SND_SOC_COMPRESS
 	select SND_COMPRESS_OFFLOAD
+	# A6: the 4.9 PCM table has playback/capture devices 8-24 and compress
+	# devices 5 and 24; static ALSA minors allow 0-7 / 0-1 per card
+	# (snd_card_register() -EBUSY on the first hardware run). 4.9 had it.
+	select SND_DYNAMIC_MINORS
 	help
 	  Exynos 9810 (crownlte) audio stage A5: the ABOX side of the Samsung
 	  4.9 ABOX driver (RDMA0-7, WDMA0-4, SIFS0-2, UAIF0-3, DSIF, the ABOX
