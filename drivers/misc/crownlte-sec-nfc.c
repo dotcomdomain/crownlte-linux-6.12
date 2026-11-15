@@ -63,8 +63,19 @@
 #include <soc/samsung/acpm_ipc_ctrl.h>
 #include <soc/samsung/acpm_mfd.h>
 #include <soc/samsung/crownlte_pcal6524.h>
+#include <soc/samsung/crownlte_loglimit.h>
+#include <soc/samsung/crownlte-trial.h>
 
 #include "crownlte-sec-nfc-bl.h"
+
+/*
+ * integration-13 (owner loglimit rule): the routine lines of every NFC
+ * start/stop (the HAL switches modes at each NFC on/off); failures, the
+ * gate refusals and the self-test are never limited.
+ */
+static struct crownlte_loglimit sec_nfc_mode_ll =
+	CROWNLTE_LOGLIMIT_INIT("sec-nfc mode changes / G-NFC-BL command 1", 32);
+static const char sec_nfc_trial_who[] = "hw5 nfc self-test";
 
 #define SEC_NFC_DRIVER_NAME	"sec-nfc"
 #define SEC_NFC_MAX_BUFFER_SIZE	512
@@ -399,11 +410,13 @@ static int sec_nfc_set_mode(struct sec_nfc *nfc, enum sec_nfc_mode mode)
 		nfc->bl_deadline = jiffies + msecs_to_jiffies(SEC_NFC_BL_SESSION_MS);
 		mod_delayed_work(system_wq, &nfc->bl_work,
 				 msecs_to_jiffies(SEC_NFC_BL_SESSION_MS));
-		dev_info(nfc->dev, "NFC mode is : %d (G-NFC-BL: command 1 only, %u ms)\n",
-			 mode, SEC_NFC_BL_SESSION_MS);
+		if (crownlte_loglimit(&sec_nfc_mode_ll))
+			dev_info(nfc->dev, "NFC mode is : %d (G-NFC-BL: command 1 only, %u ms)\n",
+				 mode, SEC_NFC_BL_SESSION_MS);
 		return 0;
 	}
-	dev_info(nfc->dev, "NFC mode is : %d\n", mode);
+	if (crownlte_loglimit(&sec_nfc_mode_ll))
+		dev_info(nfc->dev, "NFC mode is : %d\n", mode);
 	return 0;
 }
 
@@ -629,7 +642,8 @@ static ssize_t sec_nfc_write(struct file *file, const char __user *buf,
 	if (bl_info) {
 		/* the command 1 of this session; a failed send may be repeated, 3 sends at most */
 		sec_nfc_bl_sent(&nfc->bl, ret == (int)count);
-		dev_info(nfc->dev, "G-NFC-BL: command 1 (get bootloader information) forwarded: %d\n", ret);
+		if (ret != (int)count || crownlte_loglimit(&sec_nfc_mode_ll))
+			dev_info(nfc->dev, "G-NFC-BL: command 1 (get bootloader information) forwarded: %d\n", ret);
 	}
 	if (ret < 0)
 		dev_err(nfc->dev, "write failed: %d count: %zu\n", ret, count);
@@ -1025,8 +1039,21 @@ static int sec_nfc_probe(struct i2c_client *client)
 		dev_err(dev, "VEN off / FIRM low at probe not confirmed: retried by the next request\n");
 	mutex_unlock(&nfc->mutex);
 
-	if (of_property_read_bool(dev->of_node, "samsung,nfc-selftest"))
-		sec_nfc_selftest(nfc);
+	/*
+	 * integration-13: the trial DTB's timed tests run one at a time
+	 * (crownlte-trial.h). This one runs here, at probe, before the device
+	 * node exists and long before the first token trial (90 s); if the
+	 * token is held anyway it is skipped (a report, no NFC function).
+	 */
+	if (of_property_read_bool(dev->of_node, "samsung,nfc-selftest")) {
+		if (crownlte_trial_claim(sec_nfc_trial_who)) {
+			sec_nfc_selftest(nfc);
+			crownlte_trial_release(sec_nfc_trial_who);
+		} else {
+			dev_err(dev, "hw5 selftest: nfc SKIPPED: the %s trial holds the token\n",
+				crownlte_trial_holder() ?: "other");
+		}
+	}
 
 	nfc->misc.minor = MISC_DYNAMIC_MINOR;
 	nfc->misc.name = SEC_NFC_DRIVER_NAME;

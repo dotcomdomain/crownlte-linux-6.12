@@ -39,6 +39,7 @@
 #include <linux/soc/samsung/exynos9810-max77705-muic.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
+#include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-sleep.h>
 
 #define REG_UIC_HW_REV		0x00
@@ -182,6 +183,16 @@ static int muic_set_path(struct s9p_muic *m, u8 val)
 }
 
 /*
+ * integration-13 (owner loglimit rule): the routine lines of a cable plug
+ * (BC_STATUS change, USB-C attach/detach/role, PD events); failures, gated
+ * writes and recoveries are never limited.
+ */
+static struct crownlte_loglimit muic_bc_ll =
+	CROWNLTE_LOGLIMIT_INIT("max77705 BC_STATUS changes", 32);
+static struct crownlte_loglimit tc_ll =
+	CROWNLTE_LOGLIMIT_INIT("max77705 USB-C attach/role/PD lines", 64);
+
+/*
  * eff-1: whole-second polls (round_jiffies_relative()) share their wakeup
  * with the other 1 s/2 s pollers queued from the same CPU. The poll stays a
  * normal timer: re-applying the USB switch after VBUS returns must not wait
@@ -207,8 +218,9 @@ static void muic_poll(struct work_struct *work)
 	int bc = muic_read(m, REG_BC_STATUS);
 
 	if (bc >= 0 && (u8)bc != m->last_bc) {
-		dev_info(&m->client->dev, "BC_STATUS %02x -> %02x\n",
-			 m->last_bc, bc);
+		if (crownlte_loglimit(&muic_bc_ll))
+			dev_info(&m->client->dev, "BC_STATUS %02x -> %02x\n",
+				 m->last_bc, bc);
 		/* VBUS came back: the MCU may have dropped the switch setting */
 		if ((bc & BC_STATUS_VBUSDET) && !(m->last_bc & BC_STATUS_VBUSDET)
 		    && s9p_muic_path >= 0)
@@ -219,11 +231,16 @@ static void muic_poll(struct work_struct *work)
 }
 
 /*
- * The bound instance, for exynos9810_max77705_bc_status().
+ * The bound instance, for the sleep arbiter's reads
+ * (exynos9810_max77705_bc_status(), exynos9810_max77705_otg_host()).
  * sleep-1 Sol R1-S5: the lookup and the whole read run under
  * s9p_muic_global_lock, and remove clears the pointer under it first, so a
- * read never outlives the instance. integration-13: the USB-C poll, its
- * interrupt thread and the teardown never take this lock.
+ * read never outlives the instance.
+ *
+ * integration-13, one instance, one lock order: s9p_muic_global_lock ->
+ * s9p_typec.lock. The USB-C poll, its interrupt thread and the teardown
+ * take only the typec lock and never this one; the arbiter takes this one
+ * and, for the host-role read, the typec lock inside it.
  */
 static DEFINE_MUTEX(s9p_muic_global_lock);
 static struct s9p_muic *s9p_muic_global;
@@ -613,7 +630,8 @@ static int tc_otg_on(struct s9p_typec *t)
 	if (!t->otg_armed) {
 		if (!t->refused_logged) {
 			t->refused_logged = true;
-			dev_info(t->dev, "VBUS needed (we are source): gate G-OTG closed, not switched on; only a self-powered device or a powered hub works\n");
+			if (crownlte_loglimit(&tc_ll))
+				dev_info(t->dev, "VBUS needed (we are source): gate G-OTG closed, not switched on; only a self-powered device or a powered hub works\n");
 		}
 		return -EPERM;
 	}
@@ -766,8 +784,9 @@ static bool tc_role_reconcile(struct s9p_typec *t, enum usb_role want)
 					    tc_role_name[want], ret);
 			return false;
 		}
-		dev_info(t->dev, "dwc3 role %s requested (was %s)\n",
-			 tc_role_name[want], tc_role_name[actual]);
+		if (crownlte_loglimit(&tc_ll))
+			dev_info(t->dev, "dwc3 role %s requested (was %s)\n",
+				 tc_role_name[want], tc_role_name[actual]);
 		t->role_req = want;
 		t->role_req_t = jiffies;
 		t->role_tries = 0;
@@ -838,12 +857,14 @@ static void tc_pd_message(struct s9p_typec *t)
 	switch (msg) {
 	case PDMSG_SRCTOSWAP:
 	case PDMSG_SWAPTOSNK:
-		dev_info(t->dev, "PR_Swap %02x: now sink\n", msg);
+		if (crownlte_loglimit(&tc_ll))
+			dev_info(t->dev, "PR_Swap %02x: now sink\n", msg);
 		t->pr_src = false;
 		/* holds kept: a swap to sink is not a source edge */
 		break;
 	case PDMSG_SWAPTOSRC:
-		dev_info(t->dev, "PR_Swap %02x: now source\n", msg);
+		if (crownlte_loglimit(&tc_ll))
+			dev_info(t->dev, "PR_Swap %02x: now source\n", msg);
 		t->pr_src = true;		/* a source edge: holds end, latches kept */
 		t->hold = TC_HOLD_NONE;
 		break;
@@ -856,13 +877,16 @@ static void tc_pd_message(struct s9p_typec *t)
 		t->hold = TC_HOLD_TIMED;
 		t->hold_until = jiffies + msecs_to_jiffies(msg == PDMSG_SRC_RESP_TIMEOUT ?
 							   TC_RESP_TIMEOUT_MS : TC_HARDRESET_MS);
-		dev_info(t->dev, "PD %02x as source: VBUS off for %u ms\n", msg,
-			 msg == PDMSG_SRC_RESP_TIMEOUT ? TC_RESP_TIMEOUT_MS : TC_HARDRESET_MS);
+		if (crownlte_loglimit(&tc_ll))
+			dev_info(t->dev, "PD %02x as source: VBUS off for %u ms\n", msg,
+				 msg == PDMSG_SRC_RESP_TIMEOUT ? TC_RESP_TIMEOUT_MS :
+				 TC_HARDRESET_MS);
 		break;
 	case PDMSG_VBUS_OFF:
 		/* 4.9 Get_Vbus_turn_off: off until the next source edge */
 		t->hold = TC_HOLD_EDGE;
-		dev_info(t->dev, "PD Get_Vbus_turn_off: VBUS off until the next source edge\n");
+		if (crownlte_loglimit(&tc_ll))
+			dev_info(t->dev, "PD Get_Vbus_turn_off: VBUS off until the next source edge\n");
 		break;
 	default:
 		break;
@@ -877,7 +901,8 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 	/* a timed hold ends at its deadline in every state */
 	if (t->hold == TC_HOLD_TIMED && time_after_eq(jiffies, t->hold_until)) {
 		t->hold = TC_HOLD_NONE;
-		dev_info(t->dev, "VBUS hold over\n");
+		if (crownlte_loglimit(&tc_ll))
+			dev_info(t->dev, "VBUS hold over\n");
 	}
 
 	/* status first, then the latches: see the header */
@@ -914,13 +939,13 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 	now = cc == CCSTAT_SINK || cc == CCSTAT_SOURCE;
 	if (!now) {
 		if (cc == CCSTAT_NONE) {
-			if (t->attached)
+			if (t->attached && crownlte_loglimit(&tc_ll))
 				dev_info(t->dev, "detach (CC_STATUS0 %02x)\n", cc0);
 			tc_disconnect(t);
 			tc_safe_state(t, "detach");
 		} else {
 			/* accessory, error, disabled, RFU: no USB, no reset */
-			if (t->attached)
+			if (t->attached && crownlte_loglimit(&tc_ll))
 				dev_info(t->dev, "CC_STATUS0 %02x is not a USB attach: device mode, VBUS off; latches and holds kept\n",
 					 cc0);
 			tc_port_forget(t);
@@ -930,7 +955,8 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 	}
 	if (t->attached && (ccint & CCINT_CCSTATI) && cc == t->cc) {
 		/* a change and back between two polls: start over, latches kept */
-		dev_info(t->dev, "CC changed and back between polls: re-attach\n");
+		if (crownlte_loglimit(&tc_ll))
+			dev_info(t->dev, "CC changed and back between polls: re-attach\n");
 		tc_port_forget(t);
 		tc_safe_state(t, "re-attach");
 	}
@@ -939,12 +965,14 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 		t->pr_src = cc == CCSTAT_SOURCE;
 		if (t->pr_src && was_sink && t->hold == TC_HOLD_EDGE) {
 			t->hold = TC_HOLD_NONE;		/* a source edge */
-			dev_info(t->dev, "source edge: Get_Vbus_turn_off hold over\n");
+			if (crownlte_loglimit(&tc_ll))
+				dev_info(t->dev, "source edge: Get_Vbus_turn_off hold over\n");
 		}
-		dev_info(t->dev, "%s: we are %s (CC_STATUS0 %02x), data role %s\n",
-			 t->attached ? "power role change" : "attach",
-			 t->pr_src ? "source" : "sink", cc0,
-			 pd1 & PD1_DATAROLE_DFP ? "DFP" : "UFP");
+		if (crownlte_loglimit(&tc_ll))
+			dev_info(t->dev, "%s: we are %s (CC_STATUS0 %02x), data role %s\n",
+				 t->attached ? "power role change" : "attach",
+				 t->pr_src ? "source" : "sink", cc0,
+				 pd1 & PD1_DATAROLE_DFP ? "DFP" : "UFP");
 		t->cc = cc;
 		t->attached = true;
 	}
@@ -1231,6 +1259,36 @@ static struct s9p_typec *tc_probe(struct s9p_muic *m)
 	return t;
 }
 
+/*
+ * integration-13, for the sleep arbiter (include/soc/samsung/
+ * exynos9810-sleep.h, veto "otg-host"): 1 while the phone is the USB host
+ * or about to be (dwc3 host requested, reported or still held, attached as
+ * DFP and host not given up) or sources VBUS; 0 not; -ENODEV without the USB-C part. With
+ * the boost on the wakeup source "max77705-otg" already keeps the system
+ * awake; this also covers host mode without it (self-powered device, G-OTG
+ * closed), which deep sleep must not cut. Lock order: see
+ * s9p_muic_global_lock. Process context.
+ */
+int exynos9810_max77705_otg_host(void)
+{
+	struct s9p_typec *t;
+	int ret = -ENODEV;
+
+	mutex_lock(&s9p_muic_global_lock);
+	t = s9p_muic_global ? s9p_muic_global->tc : NULL;
+	if (t) {
+		mutex_lock(&t->lock);
+		/* dwc3 may still be host right after a detach: its role counts too */
+		ret = t->vbus_on || t->role_req == USB_ROLE_HOST ||
+		      (!t->comm_lost && t->attached && t->dfp && !t->host_failed) ||
+		      (t->sw && usb_role_switch_get_role(t->sw) == USB_ROLE_HOST);
+		mutex_unlock(&t->lock);
+	}
+	mutex_unlock(&s9p_muic_global_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_otg_host);
+
 /* ---- the driver ---- */
 
 static int s9p_muic_probe(struct i2c_client *client)
@@ -1273,7 +1331,7 @@ static int s9p_muic_probe(struct i2c_client *client)
 			PTR_ERR(m->tc));
 		m->tc = NULL;
 	}
-	/* sleep-1: published once complete */
+	/* sleep-1: published once complete (int13: with m->tc for the host read) */
 	mutex_lock(&s9p_muic_global_lock);
 	s9p_muic_global = m;
 	mutex_unlock(&s9p_muic_global_lock);

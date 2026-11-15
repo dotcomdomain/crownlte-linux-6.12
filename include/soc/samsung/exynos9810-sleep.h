@@ -41,6 +41,13 @@ enum e9810_veto {
 	E9810_VETO_FAULT,	/* a latched fault (enum e9810_fault) ended deep sleep */
 	E9810_VETO_BACKOFF,	/* late refusals: waiting out the backoff */
 	E9810_VETO_USER,	/* deep_allowed = 0 (sysfs) */
+	/*
+	 * integration-13 (hw-4): the phone is (or is becoming) the USB host,
+	 * or sources VBUS (MAX77705 USB-C roles). 4.9 held the dwc3-otg
+	 * wakelock in host mode and never slept; the boost also holds the
+	 * "max77705-otg" wakeup source.
+	 */
+	E9810_VETO_OTG_HOST,
 	E9810_NR_VETO
 };
 
@@ -107,6 +114,7 @@ struct e9810_inputs {
 	int tmu_ok;		/* 1 AP_SUSPEND IPC configured, 0 not */
 	int eint_armed;		/* 1 pinctrl armed PMU 0x60c, 0 not */
 	int user_allowed;	/* sysfs deep_allowed */
+	int otg_host;		/* int13: 1 USB host role / VBUS source, 0 not, -ENODEV no USB-C part */
 };
 
 /*
@@ -201,6 +209,8 @@ static inline unsigned int e9810_sleep_vetoes(const struct e9810_policy *p,
 		v |= 1U << E9810_VETO_BACKOFF;
 	if (!in->user_allowed)
 		v |= 1U << E9810_VETO_USER;
+	if (in->otg_host > 0)
+		v |= 1U << E9810_VETO_OTG_HOST;
 	return v;
 }
 
@@ -318,8 +328,18 @@ static inline int exynos9810_eint_wake_virq(unsigned int bit, const char **bank,
  * or -errno; -ENODEV until the MUIC driver is bound. Sleeps (I2C).
  */
 int exynos9810_max77705_bc_status(void);
+/*
+ * integration-13: 1 while the MAX77705 USB-C roles make the phone the USB
+ * host (or VBUS source), 0 not, -ENODEV without them. Sleeps (mutex).
+ */
+int exynos9810_max77705_otg_host(void);
 #else
 static inline int exynos9810_max77705_bc_status(void)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_max77705_otg_host(void)
 {
 	return -ENODEV;
 }

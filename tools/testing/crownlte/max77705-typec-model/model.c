@@ -227,6 +227,7 @@ static const char *scen;
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL [%s] poll %d t=%lu: %s (line %d)\n", scen, polls, jiffies, #c, __LINE__); exit(1); } } while (0)
 
+static long cov_otg;
 static long cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none;
 static void check(void)
 {
@@ -250,6 +251,18 @@ static void check(void)
 	if (!T->vbus_on && T->hold != TC_HOLD_TIMED)
 		CHECK(!ws0.active);
 	CHECK(qos_active == (T->qos_on ? 1 : 0));
+	/*
+	 * int13: the sleep arbiter's read (veto "otg-host"): host whenever
+	 * VBUS is on, dwc3 host is requested or dwc3 reports host.
+	 */
+	{
+		int oh = exynos9810_max77705_otg_host();
+
+		CHECK(oh == 0 || oh == 1);
+		if (T->vbus_on || T->role_req == USB_ROLE_HOST || sw0.actual == USB_ROLE_HOST)
+			CHECK(oh == 1);
+		cov_otg += oh;
+	}
 	cov_vbus += T->vbus_on; cov_ovc += T->ovc; cov_lost += T->lost; cov_fault += T->fault;
 	cov_comm += T->comm_lost; cov_hostfail += T->host_failed; cov_timed += T->hold == TC_HOLD_TIMED;
 	cov_edge += T->hold == TC_HOLD_EDGE; cov_pending += tc_otg_fields_pending(T); cov_none += sw0.actual == USB_ROLE_NONE;
@@ -709,8 +722,8 @@ int main(int argc, char **argv)
 	else
 		for (i = 1; i <= n; i++)
 			s_storm(i);
-	printf("coverage (polls in state): vbus_on %ld ovc %ld lost %ld fault %ld comm_lost %ld host_failed %ld hold_timed %ld hold_edge %ld fields_pending %ld dwc3_none %ld\n",
-	       cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none);
+	printf("coverage (polls in state): vbus_on %ld ovc %ld lost %ld fault %ld comm_lost %ld host_failed %ld hold_timed %ld hold_edge %ld fields_pending %ld dwc3_none %ld otg_host %ld\n",
+	       cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none, cov_otg);
 	printf("model: %d scenarios + %d storms PASS (%d polls in the last run)\n",
 	       only ? 1 : (int)ARRAY_SIZE(scens), n, polls);
 	return 0;

@@ -143,6 +143,7 @@ static const char * const veto_name[E9810_NR_VETO] = {
 	[E9810_VETO_FAULT] = "fault",
 	[E9810_VETO_BACKOFF] = "backoff",
 	[E9810_VETO_USER] = "user",
+	[E9810_VETO_OTG_HOST] = "otg-host",
 };
 
 static const char * const ref_name[E9810_NR_REF] = {
@@ -541,6 +542,7 @@ static void e9s_gather(struct e9810_inputs *in)
 	u32 mask;
 
 	in->bc_status = exynos9810_max77705_bc_status();
+	in->otg_host = exynos9810_max77705_otg_host();
 	in->ufs_ok = e9s_ufs_ok();
 	/* Sol R1-S2/S3: hardware read; a running display needs the trial + a bound DPU */
 	e9s_display_hw(&dom, &scan, NULL);
@@ -595,9 +597,9 @@ static suspend_state_t e9s_arbiter(void)
 			if (v & BIT(i))
 				n += scnprintf(buf + n, sizeof(buf) - n, "%s%s",
 					       n ? "," : "", veto_name[i]);
-		pr_info("deep request: %s%s (BC_STATUS %d, backoff %u ms left)\n",
+		pr_info("deep request: %s%s (BC_STATUS %d, OTG host %d, backoff %u ms left)\n",
 			v ? "s2idle instead, vetoes " : "deep allowed",
-			buf, in.bc_status,
+			buf, in.bc_status, in.otg_host,
 			e9s.pol.backoff_until_ms > now ?
 			(unsigned int)(e9s.pol.backoff_until_ms - now) : 0);
 		e9s.last_vetoes = v;

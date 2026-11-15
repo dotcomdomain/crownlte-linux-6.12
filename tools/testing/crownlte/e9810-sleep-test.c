@@ -101,6 +101,18 @@ static void test_vetoes(void)
 	       B(E9810_VETO_TMU) | B(E9810_VETO_EINT) | B(E9810_VETO_FAULT) |
 	       B(E9810_VETO_BACKOFF) | B(E9810_VETO_USER)), "all vetoes");
 	CHECK(E9810_NR_VETO <= 32 && E9810_NR_FAULT <= 32, "bit masks fit");
+	/* int13: the OTG host veto (appended: the old bit numbers stay) */
+	p = (struct e9810_policy){ 0 };
+	CHECK(E9810_VETO_OTG_HOST == E9810_VETO_USER + 1, "otg-host appended");
+	in = ok_inputs(); in.otg_host = 1;
+	CHECK(e9810_sleep_vetoes(&p, &in, 0) == B(E9810_VETO_OTG_HOST), "otg host");
+	in = ok_inputs(); in.otg_host = -ENODEV;
+	CHECK(e9810_sleep_vetoes(&p, &in, 0) == 0, "no USB-C part: no otg veto");
+	in = ok_inputs(); in.otg_host = 0; in.bc_status = 0x81;
+	CHECK(e9810_sleep_vetoes(&p, &in, 0) == B(E9810_VETO_USB_HOST), "PC host, phone device");
+	in = ok_inputs(); in.otg_host = 1; in.bc_status = 0x81;
+	CHECK(e9810_sleep_vetoes(&p, &in, 0) ==
+	      (B(E9810_VETO_USB_HOST) | B(E9810_VETO_OTG_HOST)), "own VBUS seen as VBUS + otg host");
 }
 
 static void test_backoff_directed(void)
