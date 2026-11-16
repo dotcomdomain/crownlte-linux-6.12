@@ -100,7 +100,11 @@ int exynos9810_max77705_muic_write_count(void)
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_muic_write_count);
 
-/* int15: see include/linux/soc/samsung/exynos9810-max77705-muic.h */
+/*
+ * int15: the shared CHG_CNFG lock (CNFG_00, CNFG_02); see
+ * include/linux/soc/samsung/exynos9810-max77705-muic.h (the function names
+ * keep "cnfg00" from a41ef37b3).
+ */
 static DEFINE_MUTEX(s9p_chg_cnfg00_lock);
 
 void exynos9810_max77705_chg_cnfg00_lock(void)
