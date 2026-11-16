@@ -102,7 +102,11 @@ int exynos9810_max77705_muic_write_count(void)
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_muic_write_count);
 
-/* int15: see include/linux/soc/samsung/exynos9810-max77705-muic.h */
+/*
+ * int15: the shared CHG_CNFG lock (CNFG_00, CNFG_02); see
+ * include/linux/soc/samsung/exynos9810-max77705-muic.h (the function names
+ * keep "cnfg00" from a41ef37b3).
+ */
 static DEFINE_MUTEX(s9p_chg_cnfg00_lock);
 
 void exynos9810_max77705_chg_cnfg00_lock(void)
@@ -719,20 +723,30 @@ static int __tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask,
 }
 
 /*
- * int15: charger CNFG_00 is also read-modify-written by the battery
- * monitor (G-CHG-RESTART, CHG bit 0) through its own I2C transfers under its
+ * int15: the shared CHG_CNFG lock (CNFG_00, CNFG_02). Charger CNFG_00 is
+ * also read-modify-written by the battery monitor (G-CHG-RESTART, CHG bit
+ * 0), and CNFG_02 by the charger side (chg-49: CHG_CC bits 5:0; this driver
+ * owns OTG_ILIM bits 7:6 only), each through its own I2C transfers under its
  * own lock; the I2C adapter lock only serialises single transfers. Every
- * CNFG_00 RMW of this driver (read, write, read-back) runs under the shared
- * leaf lock exynos9810_max77705_chg_cnfg00_lock(), so that once the battery
- * monitor takes it too (int15-notes/requests-otg.md) neither RMW can write
- * back a stale copy of the other's bit.
+ * CNFG_00 and CNFG_02 RMW of this driver (read, write, read-back) runs under
+ * the shared leaf lock exynos9810_max77705_chg_cnfg00_lock(), and the byte
+ * written is computed from the read made under it (the field only, never a
+ * cached byte), so neither side can write back a stale copy of the other's
+ * bits. The other charger fields this driver writes (CNFG_08 FSW 1:0,
+ * CNFG_12 DISKIP 0) are not shared and are written the same way, field only.
+ * Lock order: t->lock -> the shared CHG_CNFG lock -> the I2C adapter.
  */
+static bool tc_chg_shared(u16 addr, u8 reg)
+{
+	return addr == CHG_ADDR && (reg == CHG_CNFG_00 || reg == CHG_CNFG_02);
+}
+
 static int tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask, u8 val,
 		      const char *gate)
 {
 	int ret;
 
-	if (addr != CHG_ADDR || reg != CHG_CNFG_00)
+	if (!tc_chg_shared(addr, reg))
 		return __tc_xupdate(t, addr, reg, mask, val, gate);
 	exynos9810_max77705_chg_cnfg00_lock();
 	ret = __tc_xupdate(t, addr, reg, mask, val, gate);
@@ -893,6 +907,12 @@ static int tc_otg_off(struct s9p_typec *t, const char *why)
 	return ret;
 }
 
+/*
+ * The snapshot keeps the field only (@mask): the restore writes that field
+ * back through tc_xupdate(), from a read made under the shared CHG_CNFG lock,
+ * and never the other bits of the byte (s1b: CNFG_02 5:0 belong to the charger
+ * side). So this read decides no write and needs no lock.
+ */
 static int tc_otg_save(struct s9p_typec *t, u8 reg, u8 mask, u8 *sv)
 {
 	int v = tc_xread(t, CHG_ADDR, reg);

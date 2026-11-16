@@ -99,7 +99,7 @@ static int write_faults;		/* charger write failures injected (mismatch allowed) 
  * driver RMW: after the driver's unlock). MODEL_BAT_NOLOCK=1 (mutant: the
  * battery driver as it is, without the lock) interposes it inside the RMW.
  */
-static int bat_pending, bat_nolock, bat_chg;
+static int bat_pending, bat_nolock, bat_chg, bat_deferred;
 static long bat_writes, bat_skipped;
 static long rd_cc1, rd_cc1_probe;	/* CC_STATUS1 reads (water) */
 static int glitch_ccm;			/* the MCU changes CC_INT_M after the setup */
@@ -147,10 +147,35 @@ static void mcu_cmd_done(u8 op, u8 b1)
 	cmds_issued++;
 }
 
+/*
+ * s1b (chg-49 R2-S7): the charger side's CNFG_02 RMW (CHG_CC bits 5:0) under
+ * the shared CHG_CNFG lock. cc_pending fires at the cc_at-th CNFG_02 read
+ * from now: right there if the lock is free (or MODEL_CC_NOLOCK=1: the
+ * charger side without the lock), else at the driver's unlock. cc_want is
+ * what the charger side last wrote: CNFG_02 5:0 must always read so.
+ */
+static int cc_pending, cc_at, cc_nolock;
+static u8 cc_val = 0x11, cc_want;
+static long cc_writes;
+static int s1b_cases;		/* interleavings run by s1b_cnfg02 */
+
+static void cc_rmw(void)
+{
+	u8 v = reg[A_CHG][0xb9];
+
+	cc_pending = 0;
+	cc_at = 0;
+	reg[A_CHG][0xb9] = (v & 0xc0) | (cc_val & 0x3f);
+	cc_want = cc_val & 0x3f;
+	cc_val = (cc_val + 0x0b) & 0x3f;
+	cc_writes++;
+}
+
 static void bat_rmw(void)
 {
 	u8 v = reg[A_CHG][0xb7];
 
+	bat_deferred = 0;
 	bat_pending = 0;
 	if (v & 0x0a) {			/* not its probe value: not touched */
 		bat_skipped++;
@@ -190,6 +215,9 @@ static void hw_reset(void)
 	disc_seen[0] = disc_seen[1] = disc_seen[2] = 1;
 	bat_pending = 0;
 	bat_chg = reg[A_CHG][0xb7] & 1;
+	bat_deferred = 0;
+	cc_pending = cc_at = 0;
+	cc_want = reg[A_CHG][0xb9] & 0x3f;
 	glitch_ccm = 0;
 }
 
@@ -292,9 +320,21 @@ int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char r
 		if (i == A_USBC && cmd == 0x0b)
 			rd_cc1++;
 		/* int15: the battery RMW lands here, or after the driver's unlock */
-		if (i == A_CHG && cmd == 0xb7 && bat_pending &&
-		    (bat_nolock || !s9p_chg_cnfg00_lock.locked))
-			bat_rmw();
+		if (i == A_CHG && cmd == 0xb7 && bat_pending) {
+			if (bat_nolock || !s9p_chg_cnfg00_lock.locked)
+				bat_rmw();
+			else
+				bat_deferred = 1;	/* waits for the lock */
+		}
+		/* s1b: the charger side's CNFG_02 RMW lands here, or after the unlock */
+		if (i == A_CHG && cmd == 0xb9 && cc_pending) {
+			if (cc_at > 1)
+				cc_at--;
+			else if (cc_nolock || !s9p_chg_cnfg00_lock.locked)
+				cc_rmw();
+			else
+				cc_at = 0;	/* waits for the lock */
+		}
 		return 0;
 	}
 	if (fail_wr[i][cmd]) {
@@ -457,8 +497,10 @@ void mutex_unlock(struct mutex *m)
 		inj_run(mode);
 	}
 #endif
-	if (m == &s9p_chg_cnfg00_lock && bat_pending)
+	if (m == &s9p_chg_cnfg00_lock && bat_pending && bat_deferred)
 		bat_rmw();	/* int15: the battery waited for the lock */
+	if (m == &s9p_chg_cnfg00_lock && cc_pending && cc_at == 0)
+		cc_rmw();	/* s1b: the charger side waited for the lock */
 }
 void msleep(unsigned int ms) { jiffies += ms; }
 
@@ -510,6 +552,12 @@ static void check(void)
 	 */
 	CHECK(!s9p_chg_cnfg00_lock.locked);
 	CHECK((reg[A_CHG][0xb7] & 1) == bat_chg);
+	/* s1b: CNFG_02 5:0 = the charger side's last write; 7:6 = what the OTG side wants */
+	CHECK((reg[A_CHG][0xb9] & 0x3f) == cc_want);
+	if (!T->wr_ilim)
+		CHECK((reg[A_CHG][0xb9] & 0xc0) == (init_chg[0xb9] & 0xc0));
+	if (T->vbus_on && !write_faults)
+		CHECK((reg[A_CHG][0xb9] & 0xc0) == 0x40);
 	if (T->st_pending || T->sleeping)
 		CHECK(!T->vbus_on && !hw_on);
 	if (T->water)
@@ -687,7 +735,8 @@ static void heal(void)
 static void settled(const char *why)
 {
 	CHECK((reg[A_CHG][0xb7] & 0x0a) == 0);
-	CHECK(reg[A_CHG][0xb9] == init_chg[0xb9] && reg[A_CHG][0xbf] == init_chg[0xbf] &&
+	CHECK((reg[A_CHG][0xb9] & 0xc0) == (init_chg[0xb9] & 0xc0) && (reg[A_CHG][0xb9] & 0x3f) == cc_want &&
+	      reg[A_CHG][0xbf] == init_chg[0xbf] &&
 	      reg[A_CHG][0xc3] == init_chg[0xc3]);
 	CHECK(sw0.actual == USB_ROLE_DEVICE);
 	CHECK(!T->vbus_on && !tc_otg_fields_pending(T) && !ws0.active && !qos_active);
@@ -873,7 +922,8 @@ static void s_teardown(void)
 	s9p_muic_remove(&cl);
 	CHECK(!vbus_hw() && reg[A_TOP][0x23] == init_top[0x23] &&
 	      reg[A_USBC][0x0f] == init_usbc[0x0f] && reg[A_USBC][0x10] == init_usbc[0x10]);
-	CHECK(reg[A_CHG][0xb9] == init_chg[0xb9] && !ws0.active && !qos_active);
+	CHECK((reg[A_CHG][0xb9] & 0xc0) == (init_chg[0xb9] & 0xc0) && (reg[A_CHG][0xb9] & 0x3f) == cc_want &&
+	      !ws0.active && !qos_active);
 	free(T); free(M);
 
 	start("S8: teardown with a dead charger gives up after bounded tries", 1, 1, 1690000);
@@ -1038,7 +1088,7 @@ static void s_storm_ex(int seed, int hook)
 	start(name, rnd(4) != 0, rnd(2), rnd(3) ? 1690000 : 0);
 	scen = name;
 	for (i = 0; i < 400; i++) {
-		switch (rnd(hook ? 23 : 16)) {
+		switch (rnd(hook ? 24 : 16)) {
 		case 0: hw_cc(2, 1); break;
 		case 1: hw_cc(1, 0); break;
 		case 2: hw_cc(1, 1); break;
@@ -1075,6 +1125,7 @@ static void s_storm_ex(int seed, int hook)
 				tc_irq(50, T);
 			break;
 		case 22: inj_mode = 1 + rnd(3); break;	/* s1: change at a poll's unlock */
+		case 23: cc_pending = 1; cc_at = 1 + rnd(3); break;	/* s1b: charger CNFG_02 5:0 */
 #endif
 		default: break;
 		}
@@ -2106,6 +2157,111 @@ static void s_s1_selftest_fail(void)
 }
 #endif
 
+/* ---------------- s1b: CNFG_02 shared with the charger side ---------------- */
+#ifndef MODEL_NO_HOOK
+enum { OP_ON, OP_OFF, OP_TEARDOWN, OP_UNDO, OP_RETRY, OP_N };
+static const char *const op_name[OP_N] = {
+	"OTG on", "OTG off/restore", "teardown", "error undo", "pending-restore retry",
+};
+
+/* 5:0 is the charger side's last write, 7:6 what the OTG side wants now */
+static void cc_chk(int on)
+{
+	CHECK((reg[A_CHG][0xb9] & 0x3f) == cc_want);
+	CHECK((reg[A_CHG][0xb9] & 0xc0) == (on ? 0x40 : (init_chg[0xb9] & 0xc0)));
+}
+
+/*
+ * One OTG step against one charger-side RMW of CNFG_02 5:0: before the step
+ * (pos -1), at the k-th CNFG_02 read of the step (pos k >= 1: inside an RMW
+ * the driver holds the lock, so it runs after the driver's unlock; the
+ * unlocked mutants interpose it), or after it (pos 0). Returns 0 when the
+ * step has fewer than k CNFG_02 reads (all positions done).
+ */
+static int cc_case(int op, int pos)
+{
+	static char name[96];
+	int on = op == OP_ON, used;
+
+	if (pos > 0)
+		snprintf(name, sizeof(name), "s1b CNFG_02: %s, charger RMW at read %d", op_name[op], pos);
+	else
+		snprintf(name, sizeof(name), "s1b CNFG_02: %s, charger RMW %s", op_name[op],
+			 pos < 0 ? "before" : "after");
+	start(name, 1, 0, 1690000);
+	scen = name;
+	if (op == OP_OFF || op == OP_TEARDOWN || op == OP_RETRY) {
+		hw_cc(2, 1); run(1000);
+		CHECK(vbus_hw());
+	}
+	if (pos < 0)
+		cc_rmw();
+	if (pos > 0) {
+		cc_pending = 1;
+		cc_at = pos;
+	}
+	switch (op) {
+	case OP_ON:
+		hw_cc(2, 1); run(1000);
+		break;
+	case OP_OFF:
+		hw_cc(0, 0); run(1000);
+		break;
+	case OP_TEARDOWN:
+		s9p_muic_remove(&cl);
+		break;
+	case OP_UNDO:			/* "on 4" (CNFG_00) fails: CNFG_02/08/12 undone */
+		fail_wr[A_CHG][0xb7] = 3;
+		hw_cc(2, 1); run(1000);
+		CHECK(T->fault && !T->vbus_on);
+		break;
+	case OP_RETRY:			/* the CNFG_02 restore fails once: retried */
+		fail_wr[A_CHG][0xb9] = 3;
+		hw_cc(0, 0); run(2000);
+		CHECK(!T->wr_ilim);
+		break;
+	}
+	used = !(pos > 0 && cc_pending);	/* the step had a k-th read */
+	cc_pending = 0;
+	if (used) {
+		cc_chk(on);
+		cc_rmw();			/* and a charger RMW after the step */
+		cc_chk(on);
+	}
+	if (op == OP_TEARDOWN) {
+		free(T); free(M); T = NULL;
+	} else {
+		hw_cc(0, 0); run(3000);
+		settled("end");
+		teardown();
+	}
+	return used;
+}
+
+static void s_s1b_cnfg02(void)
+{
+	int op, pos, cases = 0;
+	const char *only_pos = getenv("MODEL_S1B_POS");	/* one position: -1 before, 0 after, k read */
+
+	if (only_pos) {
+		for (op = 0; op < OP_N; op++)
+			cases += cc_case(op, atoi(only_pos));
+		printf("s1b CNFG_02: %d interleavings at position %s PASS\n", cases, only_pos);
+		return;
+	}
+
+	for (op = 0; op < OP_N; op++) {
+		cases += cc_case(op, -1);
+		cases += cc_case(op, 0);
+		for (pos = 1; cc_case(op, pos); pos++)
+			cases++;
+		CHECK(pos > 1);		/* every step reads CNFG_02 at least once */
+	}
+	s1b_cases = cases;
+	printf("s1b CNFG_02: %d interleavings PASS\n", cases);
+}
+#endif
+
 static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
 	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
@@ -2123,6 +2279,7 @@ static const struct { const char *name; void (*fn)(void); } hscens[] = {
 	{ "hook_poll", s_hook_poll }, { "hook_reentry", s_hook_reentry },
 	{ "hook_trace", s_hook_trace }, { "hook_irq", s_hook_irq },
 	{ "s1_hook_gen", s_s1_hook_gen }, { "s1_selftest_fail", s_s1_selftest_fail },
+	{ "s1b_cnfg02", s_s1b_cnfg02 },
 };
 #endif
 
@@ -2138,6 +2295,8 @@ int main(int argc, char **argv)
 		owner_mode = atoi(getenv("MODEL_OWNER")) ? 1 : 0;
 	/* int15 mutant: the battery CNFG_00 RMW without the shared lock (must FAIL) */
 	bat_nolock = getenv("MODEL_BAT_NOLOCK") && atoi(getenv("MODEL_BAT_NOLOCK"));
+	/* s1b mutant: the charger side's CNFG_02 RMW without the shared lock (must FAIL) */
+	cc_nolock = getenv("MODEL_CC_NOLOCK") && atoi(getenv("MODEL_CC_NOLOCK"));
 	/* int15 hook: MODEL_TRACE=1: no consumer, print the trace hash */
 	trace = getenv("MODEL_TRACE") && atoi(getenv("MODEL_TRACE"));
 	for (i = 0; i < (int)ARRAY_SIZE(scens); i++)
@@ -2174,8 +2333,8 @@ int main(int argc, char **argv)
 		printf("trace %016llx transfers %ld\n", trace_h, trace_xfers);
 	printf("coverage (polls in state): vbus_on %ld ovc %ld lost %ld fault %ld comm_lost %ld host_failed %ld hold_timed %ld hold_edge %ld fields_pending %ld dwc3_none %ld otg_host %ld\n",
 	       cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none, cov_otg);
-	printf("int15: battery CNFG_00 RMWs %ld written, %ld skipped (OTG|BOOST set)\n",
-	       bat_writes, bat_skipped);
+	printf("int15: battery CNFG_00 RMWs %ld written, %ld skipped (OTG|BOOST set), charger CNFG_02 RMWs %ld\n",
+	       bat_writes, bat_skipped, cc_writes);
 	printf("model: %d scenarios + %d storms PASS (%d polls in the last run)\n",
 	       only ? 1 : (int)ARRAY_SIZE(scens), n, polls);
 	return 0;

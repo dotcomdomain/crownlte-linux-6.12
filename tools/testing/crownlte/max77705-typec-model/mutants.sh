@@ -33,4 +33,8 @@ mut selftest-ignored s1_selftest_fail 's/^\t\t\ttc_selftest_failed(t);$/\t\t\t;/
 mut boost-not-refused s1_selftest_fail 's/^\tif (t->st_failed) {$/\tif (0) {/'
 # R1-S4: the interrupt left serving after a FAIL
 mut irq-left-on s1_selftest_fail '/^static void tc_selftest_failed/,/^}/s/^\t\tt->irq_on = false;$/\t\t;/'
+# s1b (chg-49 R2-S7): CNFG_02 RMW without the shared CHG_CNFG lock
+mut cnfg02-nolock s1b_cnfg02 's/(reg == CHG_CNFG_00 || reg == CHG_CNFG_02)/reg == CHG_CNFG_00/'
+# s1b: the restore writes the whole snapshot byte (5:0 included)
+mut restore-whole-byte s1b_cnfg02 's/^\t\*sv = v & mask;$/\t*sv = v;/; s/r = tc_xupdate(t, CHG_ADDR, CHG_CNFG_02, CNFG02_OTG_ILIM_MASK,/r = tc_xupdate(t, CHG_ADDR, CHG_CNFG_02, 0xff,/'
 exit $missed
