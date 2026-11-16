@@ -1408,6 +1408,10 @@ def main():
         simple("high swelling top-up: CV 4150, 1400 mA; recovery 4350, 2100",
                {0: dict(kind=K_DCP), 3: dict(tb=420, v=3950), 9: dict(tb=380)}, 13,
                post=at(8, (0x47, 0x1c, 0x01, 0x03)))
+        simple("chg_limit on a 15 W source (Rp 3.0 A): charger NTC 47.0 C -> 1800/2100, then 1000/1700 until <= 44.0 C",
+               {0: dict(kind=K_DCP_RP3, tc=300), 2: dict(tc=470), 7: dict(tc=450), 12: dict(tc=430)}, 17)
+        simple("chg_limit cleared by a type change (Rp 3.0 A DCP -> Rp 3.0 A SDP), set again from 4.9's state",
+               {0: dict(kind=K_DCP_RP3, tc=470), 6: dict(kind=K_SDP_RP3)}, 14)
         simple("AICL on a soft 1300 mA source: 1800 -> 1300 mA",
                {0: dict(kind=K_DCP, cap=1300)}, 8, post=at(5, (0x33, 0x2a, 0x01, 0x13)))
         simple("battery absent (FG STATUS.BST) and dead (BAT_DTLS 2): no raise, no kick",
