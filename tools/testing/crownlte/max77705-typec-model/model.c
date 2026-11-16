@@ -47,7 +47,7 @@ static void tr(unsigned long long x)
 }
 
 /* int15: every driver log line; the trial self-test result is captured */
-static int st_pass, st_fail;
+static int st_pass, st_fail, st_blocked;
 static char st_line[600];
 
 void model_log(const char *lvl, const char *fmt, ...)
@@ -66,10 +66,14 @@ void model_log(const char *lvl, const char *fmt, ...)
 	}
 	if (strstr(buf, "int15 selftest: otg PASS"))
 		st_pass++;
-	if (strstr(buf, "int15 selftest: otg FAIL"))
-		st_fail++;
-	if (strstr(buf, "int15 selftest: otg"))
-		snprintf(st_line, sizeof(st_line), "%s", buf);
+	if (strstr(buf, "blocked for this boot")) {
+		st_blocked++;
+	} else {
+		if (strstr(buf, "int15 selftest: otg FAIL"))
+			st_fail++;
+		if (strstr(buf, "int15 selftest: otg"))
+			snprintf(st_line, sizeof(st_line), "%s", buf);
+	}
 	if (model_verbose)
 		printf("  [%s] %s", lvl, buf);
 }
@@ -99,19 +103,35 @@ static int bat_pending, bat_nolock, bat_chg;
 static long bat_writes, bat_skipped;
 static long rd_cc1, rd_cc1_probe;	/* CC_STATUS1 reads (water) */
 static int glitch_ccm;			/* the MCU changes CC_INT_M after the setup */
+static int fail_wr_pending_ccm;		/* s1: CC_INT_M writes failing after the setup */
 static void (*pre_probe)(void);
 static int next_selftest, late_owner_start;
 /* int15 hook: the MCU command channel and the consumer bookkeeping */
 static long wr_reg[A_N][256];		/* writes per register */
 static int fail_blk;			/* next N AP_DATAIN block reads fail */
 static long cmds_issued;		/* MCU commands completed (APCmdResI latched) */
-static long hook_cmd_consumed, hook_pd_consumed; /* latched + read while a consumer is registered */
 static u8 consumed_win[2];		/* AP_DATAIN0/1 when APCmdResI was read */
 static int consumed_pd;			/* PD_STATUS0 when PDMsgI was read */
-#ifdef MODEL_NO_HOOK
+#if defined(MODEL_NO_HOOK)
 static int model_hook_on(void) { return 0; }
-#else
+#elif defined(MODEL_OLD_S1)
+/* s1: the dd8a5c3d4 driver (no generation, no self-test block) */
 static int model_hook_on(void) { return s9p_hook_on; }
+#define M_STALE_CMD(t)	0
+#define M_STALE_PD(t)	0
+#define M_ST_FAILED(t)	0
+#else
+static int model_hook_on(void) { return s9p_hook_gen & 1; }
+#define M_STALE_CMD(t)	((t)->hk_stale_cmd)
+#define M_STALE_PD(t)	((t)->hk_stale_pd)
+#define M_ST_FAILED(t)	((t)->st_failed)
+#endif
+/* s1: the model's own registration generation, and per result/PD code the
+ * generation it was read under (a later consumer must never get it) */
+static unsigned long model_gen, gen_of[65536], pd_gen_of[256];
+static int inj_mode;	/* s1: 1 replace, 2 second poll queued, 3 unregister: at the poll's unlock */
+#ifndef MODEL_NO_HOOK
+static void inj_run(int mode);
 #endif
 
 /* the MCU finished a command: result window, APCmdResI latched */
@@ -176,6 +196,7 @@ static void hw_reset(void)
 static struct s9p_typec *T;
 static int polls;
 static void check(void);
+static int vbus_hw(void);
 
 /* G-USBC-IRQ open: the MCU raises its line on a latched, unmasked event */
 static void hw_irq(void)
@@ -213,6 +234,16 @@ static void hw_cmd(u8 op, u8 b1)
 
 /* the consumer side (counters global: checked after every poll) */
 static long ev_delivered, ev_cmd_delivered, ev_pd_delivered;
+/* s1: per driver instance (its discard counters start at 0) */
+static long b_cmd_del, b_cmd_con, b_pd_del, b_pd_con;
+static long hook_cmd_consumed, hook_pd_consumed;
+static void inst_bases(void)
+{
+	b_cmd_del = ev_cmd_delivered;
+	b_cmd_con = hook_cmd_consumed;
+	b_pd_del = ev_pd_delivered;
+	b_pd_con = hook_pd_consumed;
+}
 static int ever_cmd_irq;
 
 int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char rw,
@@ -237,11 +268,13 @@ int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char r
 			hook_cmd_consumed++;
 			consumed_win[0] = reg[i][0x51];
 			consumed_win[1] = reg[i][0x52];
+			gen_of[(consumed_win[0] << 8) | consumed_win[1]] = model_gen;
 		}
 		if (i == A_USBC && cmd == 0x04 && (d->byte & 0x80) && model_hook_on() &&
 		    s9p_muic_global && s9p_muic_global->tc) {
 			hook_pd_consumed++;
 			consumed_pd = reg[i][0x0c];
+			pd_gen_of[consumed_pd & 0xff] = model_gen;
 		}
 		if (i == A_USBC && cmd >= 0x02 && cmd <= 0x05)
 			reg[i][cmd] = 0;	/* clear on read */
@@ -384,6 +417,10 @@ int request_threaded_irq(unsigned int irq, irq_handler_t h, irq_handler_t t, uns
 {
 	if (glitch_ccm)
 		reg[A_USBC][0x0f] ^= 0x02;	/* int15: a mask changed behind the driver */
+	if (fail_wr_pending_ccm) {
+		fail_wr[A_USBC][0x0f] = fail_wr_pending_ccm;
+		fail_wr_pending_ccm = 0;
+	}
 	return 0;
 }
 void free_irq(unsigned int irq, void *d) { }
@@ -412,6 +449,14 @@ void mutex_unlock(struct mutex *m)
 {
 	assert(m->locked);
 	m->locked = 0;
+#ifndef MODEL_NO_HOOK
+	if (inj_mode && T && m == &T->lock && T->hk_qn > 0) {
+		int mode = inj_mode;
+
+		inj_mode = 0;
+		inj_run(mode);
+	}
+#endif
 	if (m == &s9p_chg_cnfg00_lock && bat_pending)
 		bat_rmw();	/* int15: the battery waited for the lock */
 }
@@ -526,7 +571,15 @@ static void check(void)
 	 */
 	cov_uicm += T->uicm_on;
 	CHECK(!s9p_hook_lock.locked && !s9p_hook_task && !T->hk_qlock.locked && T->hk_qn == 0);
-	CHECK(ev_cmd_delivered == hook_cmd_consumed && ev_pd_delivered == hook_pd_consumed);
+	/* s1: delivered + discarded (registration changed) == read under a consumer */
+	CHECK(ev_cmd_delivered - b_cmd_del + (long)M_STALE_CMD(T) == hook_cmd_consumed - b_cmd_con &&
+	      ev_pd_delivered - b_pd_del + (long)M_STALE_PD(T) == hook_pd_consumed - b_pd_con);
+#ifndef MODEL_OLD_S1
+	CHECK(s9p_hook_gen == model_gen);
+	/* s1 (R1-S4): after a self-test FAIL no boost and no interrupt this boot */
+	if (T->st_failed)
+		CHECK(!T->vbus_on && (!vbus_hw() || write_faults) && !T->irq_on && !T->uicm_on && !T->irq_pending);
+#endif
 	if (!T->pend_uicm)
 		CHECK(reg[A_USBC][0x0e] == init_usbc[0x0e] && !T->uicm_on);
 	if (T->uicm_on)
@@ -588,6 +641,7 @@ static void start(const char *name, int otg, int irq, u32 cpu_max)
 	np.armed_irq = irq;
 	np.cpu_max = cpu_max;
 	np.selftest = next_selftest;
+	inj_mode = 0;
 	next_selftest = 0;
 	memset(&cl, 0, sizeof(cl));
 	cl.addr = 0x25;
@@ -599,7 +653,7 @@ static void start(const char *name, int otg, int irq, u32 cpu_max)
 	hold_cancel_ok = hold_sink_seen = 0;
 	last_usb_cc = 0;
 	polls = 0;
-	st_pass = st_fail = 0;
+	st_pass = st_fail = st_blocked = 0;
 	st_line[0] = 0;
 	if (pre_probe) {
 		pre_probe();
@@ -607,6 +661,7 @@ static void start(const char *name, int otg, int irq, u32 cpu_max)
 	}
 	CHECK(s9p_muic_probe(&cl) == 0);
 	rd_cc1_probe = rd_cc1;
+	inst_bases();
 	M = i2c_get_clientdata(&cl);
 	T = M->tc;
 	CHECK(T);
@@ -844,8 +899,46 @@ struct mcons {
 	int last_pd, last_len;
 	u8 last_res[2];
 	int action;	/* 1 unregister self, 2 unregister self + register C2, 3 register again (-EBUSY) */
+	unsigned long reg_gen;	/* s1: model_gen of its registration */
 };
 static struct mcons C1, C2;
+
+/* s1: register/unregister, tracking the registration generation */
+static int mreg(const struct exynos9810_max77705_usbc_consumer *c)
+{
+	int ret = exynos9810_max77705_usbc_register(c);
+
+	if (!ret) {
+		model_gen++;
+		((struct mcons *)c->data)->reg_gen = model_gen;
+	}
+	return ret;
+}
+
+static void munreg(const struct exynos9810_max77705_usbc_consumer *c)
+{
+	int was = c && s9p_hook == c;
+
+	exynos9810_max77705_usbc_unregister(c);
+	if (was)
+		model_gen++;
+}
+
+/* s1: what another thread does between a poll's unlock and its dispatch */
+static void inj_run(int mode)
+{
+	if (mode == 1) {		/* the registered one replaced by the other */
+		struct mcons *o = s9p_hook == &C2.c ? &C1 : &C2;
+
+		munreg(o == &C1 ? &C2.c : &C1.c);
+		CHECK(mreg(&o->c) == 0);
+	} else if (mode == 3) {	/* C1 unregistered */
+		munreg(&C1.c);
+	} else if (mode == 2) {	/* a second poll (IRQ thread) queues behind */
+		mcu_cmd_done(0x61, 0x02);
+		tc_poll(T);
+	}
+}
 
 static void mcb(const struct exynos9810_max77705_usbc_event *ev, void *data)
 {
@@ -866,9 +959,10 @@ static void mcb(const struct exynos9810_max77705_usbc_event *ev, void *data)
 			int i;
 
 			CHECK(ev->cmd_len == EXYNOS9810_MAX77705_CMD_RESULT_LEN);
-			CHECK(ev->cmd_result[0] == consumed_win[0] && ev->cmd_result[1] == consumed_win[1]);
+			/* s1: read under this very registration (never an earlier one) */
+			CHECK(gen_of[(ev->cmd_result[0] << 8) | ev->cmd_result[1]] == k->reg_gen);
 			for (i = 2; i < 32; i++)
-				CHECK(ev->cmd_result[i] == (u8)(consumed_win[0] ^ (u8)(i * 7)));
+				CHECK(ev->cmd_result[i] == (u8)(ev->cmd_result[0] ^ (u8)(i * 7)));
 			memcpy(k->last_res, ev->cmd_result, 2);
 		} else {
 			CHECK(ev->cmd_len < 0);
@@ -879,7 +973,8 @@ static void mcb(const struct exynos9810_max77705_usbc_event *ev, void *data)
 	if (ev->pd_int & EXYNOS9810_MAX77705_PD_PDMSGI) {
 		k->pd++;
 		ev_pd_delivered++;
-		CHECK(ev->pd_msg == consumed_pd || ((ev->failed & 0x10) && ev->pd_msg == -1));
+		CHECK((ev->failed & 0x10) ? ev->pd_msg == -1 :
+		      (ev->pd_msg >= 0 && pd_gen_of[ev->pd_msg & 0xff] == k->reg_gen));
 		k->last_pd = ev->pd_msg;
 	} else {
 		CHECK(ev->pd_msg == -1);
@@ -887,18 +982,18 @@ static void mcb(const struct exynos9810_max77705_usbc_event *ev, void *data)
 	switch (k->action) {
 	case 1:
 		k->action = 0;
-		exynos9810_max77705_usbc_unregister(&k->c);
-		CHECK(!s9p_hook && !s9p_hook_on);
+		munreg(&k->c);
+		CHECK(!s9p_hook && !model_hook_on());
 		break;
 	case 2:
 		k->action = 0;
-		exynos9810_max77705_usbc_unregister(&k->c);
-		CHECK(exynos9810_max77705_usbc_register(&C2.c) == 0 && s9p_hook == &C2.c);
+		munreg(&k->c);
+		CHECK(mreg(&C2.c) == 0 && s9p_hook == &C2.c);
 		break;
 	case 3:
 		k->action = 0;
-		CHECK(exynos9810_max77705_usbc_register(&k->c) == -EBUSY);
-		CHECK(exynos9810_max77705_usbc_register(&C2.c) == -EBUSY);
+		CHECK(mreg(&k->c) == -EBUSY);
+		CHECK(mreg(&C2.c) == -EBUSY);
 		break;
 	}
 }
@@ -917,9 +1012,9 @@ static void cons_init(int cmd_irq)
 
 static void hook_off(void)
 {
-	exynos9810_max77705_usbc_unregister(&C1.c);
-	exynos9810_max77705_usbc_unregister(&C2.c);
-	CHECK(!s9p_hook && !s9p_hook_on && !s9p_hook_cmd_irq);
+	munreg(&C1.c);
+	munreg(&C2.c);
+	CHECK(!s9p_hook && !model_hook_on() && !s9p_hook_cmd_irq);
 }
 #endif
 static unsigned int rnd_state = 1;
@@ -943,7 +1038,7 @@ static void s_storm_ex(int seed, int hook)
 	start(name, rnd(4) != 0, rnd(2), rnd(3) ? 1690000 : 0);
 	scen = name;
 	for (i = 0; i < 400; i++) {
-		switch (rnd(hook ? 22 : 16)) {
+		switch (rnd(hook ? 23 : 16)) {
 		case 0: hw_cc(2, 1); break;
 		case 1: hw_cc(1, 0); break;
 		case 2: hw_cc(1, 1); break;
@@ -966,11 +1061,11 @@ static void s_storm_ex(int seed, int hook)
 			if (!s9p_hook) {
 				C1.c.cmd_irq = rnd(2);
 				ever_cmd_irq |= C1.c.cmd_irq;
-				CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+				CHECK(mreg(&C1.c) == 0);
 			}
 			break;
 		case 17:
-			exynos9810_max77705_usbc_unregister(rnd(2) ? &C1.c : &C2.c);
+			munreg(rnd(2) ? &C1.c : &C2.c);
 			break;
 		case 18: hw_cmd(rnd(256), rnd(256)); break;
 		case 19: C1.action = rnd(4); C2.action = rnd(2); break;
@@ -979,6 +1074,7 @@ static void s_storm_ex(int seed, int hook)
 			for (int k = 0; k < 102 && T->irq_on; k++)
 				tc_irq(50, T);
 			break;
+		case 22: inj_mode = 1 + rnd(3); break;	/* s1: change at a poll's unlock */
 #endif
 		default: break;
 		}
@@ -1166,6 +1262,7 @@ static void s_owner_late(void)
 	polls = 0;
 	CHECK(s9p_muic_probe(&cl) == 0);
 	rd_cc1_probe = rd_cc1;
+	inst_bases();
 	M = i2c_get_clientdata(&cl);
 	T = M->tc;
 	CHECK(T && T->irq_pending && !T->irq_on && !T->irq_req);
@@ -1591,7 +1688,16 @@ static void s_selftest(void)
 			CHECK(st_fail == 1 && strstr(st_line, "0x66 owner not probed"));
 		else
 			CHECK(st_pass == 1 && T->irq_on);
-		CHECK(vbus_hw());	/* the session starts once it ran */
+		if (never) {
+			/* s1 (R1-S4): FAIL: no boost, the late owner never arms the interrupt */
+			CHECK(!vbus_hw() && wr_count[A_CHG] == 0);
+			CHECK(st_blocked == 1);
+			owner_mode = 1;
+			run(2000);
+			CHECK(!T->irq_on && !T->irq_req && wr_count[A_TOP] == 0 && wr_count[A_USBC] == 0);
+		} else {
+			CHECK(vbus_hw());	/* the session starts once it ran */
+		}
 		hw_cc(0, 0); run(3000);
 		settled("end");
 		owner_mode = 1;
@@ -1693,8 +1799,8 @@ static void s_hook_poll(void)
 	long c0, n0;
 
 	cons_init(0);
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);	/* before the probe */
-	CHECK(exynos9810_max77705_usbc_register(&C2.c) == -EBUSY);
+	CHECK(mreg(&C1.c) == 0);	/* before the probe */
+	CHECK(mreg(&C2.c) == -EBUSY);
 	start("hook: delivery by polling", 1, 0, 1690000);
 	CHECK(wr_reg[A_USBC][0x0e] == 0);
 	c0 = C1.cmd;
@@ -1731,7 +1837,7 @@ static void s_hook_reentry(void)
 {
 	cons_init(0);
 	start("hook: register/unregister from the callback", 1, 0, 1690000);
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+	CHECK(mreg(&C1.c) == 0);
 	run(50);
 	C1.action = 3;
 	hw_cmd(0x50, 1); run(600);
@@ -1741,13 +1847,13 @@ static void s_hook_reentry(void)
 	CHECK(C1.cmd == 2 && !s9p_hook);
 	hw_cmd(0x50, 3); run(600);			/* nobody: not read */
 	CHECK(C1.cmd == 2 && C2.cmd == 0);
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+	CHECK(mreg(&C1.c) == 0);
 	C1.action = 2;					/* hand over to C2 */
 	hw_cmd(0x50, 4); run(600);
 	CHECK(C1.cmd == 3 && s9p_hook == &C2.c);
 	hw_cmd(0x50, 5); run(600);
 	CHECK(C1.cmd == 3 && C2.cmd == 1 && C2.last_res[1] == 5);
-	CHECK(exynos9810_max77705_usbc_register(NULL) == -EINVAL);
+	CHECK(mreg(NULL) == -EINVAL);
 	teardown();
 	hook_off();
 }
@@ -1781,7 +1887,7 @@ static void s_hook_trace(void)
 	memcpy(j0, rec_j, sizeof(j0));
 	memcpy(x0, rec_x, sizeof(x0));
 	cons_init(0);
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+	CHECK(mreg(&C1.c) == 0);
 	rec_n = 0;
 	w0 = C1.cmd;
 	hook_script();					/* registered before the probe */
@@ -1806,21 +1912,21 @@ static void s_hook_irq(void)
 
 	cons_init(1);
 	start("hook: cmd_irq unmask and restore", 1, 1, 1690000);
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+	CHECK(mreg(&C1.c) == 0);
 	CHECK(T->work.due == (long)jiffies);		/* kicked */
 	run(10);
 	CHECK(T->uicm_on && reg[A_USBC][0x0e] == 0x7f && wr_reg[A_USBC][0x0e] == 1);
 	c0 = C1.cmd;
 	hw_cmd(0x54, 2);				/* the interrupt delivers at once */
 	CHECK(C1.cmd == c0 + 1);
-	exynos9810_max77705_usbc_unregister(&C1.c);
+	munreg(&C1.c);
 	run(10);
 	CHECK(!T->pend_uicm && reg[A_USBC][0x0e] == 0xff);
 	hw_cmd(0x54, 3);				/* masked again: no interrupt */
 	CHECK(C1.cmd == c0 + 1);
 	run(2500);
 	CHECK(C1.cmd == c0 + 1);			/* no consumer: the latch is just cleared */
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+	CHECK(mreg(&C1.c) == 0);
 	run(10);
 	CHECK(reg[A_USBC][0x0e] == 0x7f);
 	/* storm: the interrupt stops serving -> restored, results by polling */
@@ -1837,7 +1943,7 @@ static void s_hook_irq(void)
 
 	/* remove with the consumer still registered: restored */
 	cons_init(1);
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+	CHECK(mreg(&C1.c) == 0);
 	start("hook: cmd_irq restored at remove", 1, 1, 1690000);
 	run(10);
 	CHECK(reg[A_USBC][0x0e] == 0x7f);
@@ -1847,7 +1953,7 @@ static void s_hook_irq(void)
 
 	/* shutdown likewise; a restore write that keeps failing is reported, bounded */
 	cons_init(1);
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+	CHECK(mreg(&C1.c) == 0);
 	start("hook: cmd_irq restore failing at shutdown", 1, 1, 1690000);
 	run(10);
 	fail_wr[A_USBC][0x0e] = 1000;
@@ -1864,7 +1970,7 @@ static void s_hook_irq(void)
 
 	/* setup refused (PASS1) or gate closed: never a UIC_INT_M write */
 	cons_init(1);
-	CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+	CHECK(mreg(&C1.c) == 0);
 	pre_probe = pass1_pmic;
 	late_owner_start = 1;	/* start(): no interrupt expected */
 	start("hook: cmd_irq with the IRQ setup refused", 1, 1, 1690000);
@@ -1884,7 +1990,7 @@ static void s_hook_irq(void)
 		int saved = owner_mode;
 
 		cons_init(1);
-		CHECK(exynos9810_max77705_usbc_register(&C1.c) == 0);
+		CHECK(mreg(&C1.c) == 0);
 		owner_mode = 2;
 		late_owner_start = 1;
 		start("hook: cmd_irq with the 0x66 owner late", 1, 1, 1690000);
@@ -1898,6 +2004,105 @@ static void s_hook_irq(void)
 		hook_off();
 		owner_mode = saved;
 	}
+}
+#endif
+
+/* ---------------- s1 (Sol R1) regression scenarios ---------------- */
+#ifndef MODEL_NO_HOOK
+/*
+ * R1-S3: an event collected for one registration never reaches another:
+ * replaced or unregistered between a poll's collection and its dispatch
+ * (another thread, injected at the poll's unlock), and handed over inside a
+ * callback with a second poll's event queued behind it. FAILs on dd8a5c3d4.
+ */
+static void s_s1_hook_gen(void)
+{
+	long c2;
+
+	cons_init(0);
+	start("s1 R1-S3: consumer replaced between collection and dispatch", 1, 0, 1690000);
+	CHECK(mreg(&C1.c) == 0);
+	run(50);
+	inj_mode = 1;
+	hw_cmd(0x60, 1); run(600);
+	CHECK(!inj_mode && s9p_hook == &C2.c);
+	CHECK(C1.cmd == 0 && C2.cmd == 0);	/* collected for C1: discarded */
+	hw_cmd(0x60, 2); run(600);
+	CHECK(C2.cmd == 1 && C2.last_res[0] == 0x60 && C2.last_res[1] == 2);
+	munreg(&C2.c);
+
+	CHECK(mreg(&C1.c) == 0);		/* unregistered only */
+	inj_mode = 3;
+	hw_cmd(0x60, 3); run(600);
+	CHECK(!inj_mode && C1.cmd == 0 && !s9p_hook);
+
+	c2 = C2.cmd;
+	CHECK(mreg(&C1.c) == 0);		/* handover inside the callback ... */
+	C1.action = 2;
+	inj_mode = 2;				/* ... with a second event queued */
+	hw_cmd(0x60, 4); run(600);
+	CHECK(!inj_mode && s9p_hook == &C2.c);
+	CHECK(C1.cmd == 1 && C1.last_res[1] == 4);
+	CHECK(C2.cmd == c2);			/* 61/02 was collected for C1 */
+	hw_cmd(0x60, 5); run(600);
+	CHECK(C2.cmd == c2 + 1 && C2.last_res[1] == 5);
+	teardown();
+	hook_off();
+}
+
+/*
+ * R1-S4: after "int15 selftest: otg FAIL" no boost and no G-USBC-IRQ for
+ * the boot (the interrupt set up before the self-test is switched off and
+ * its masks restored); roles, the hook's polling, the path switch and the
+ * teardown keep working. FAILs on dd8a5c3d4.
+ */
+static void s_s1_selftest_fail(void)
+{
+	long w, c;
+
+	cons_init(1);				/* a cmd_irq consumer: no UIC_INT_M write either */
+	CHECK(mreg(&C1.c) == 0);
+	next_selftest = 1;
+	pre_probe = chg_dead;
+	start("s1 R1-S4: self-test FAIL, then a source attach and teardown", 1, 1, 1690000);
+	CHECK(st_fail == 1 && strstr(st_line, "charger register unreadable"));
+	CHECK(!T->irq_on);					/* the interrupt stopped */
+	CHECK(reg[A_TOP][0x23] == init_top[0x23] && reg[A_USBC][0x0f] == init_usbc[0x0f] &&
+	      reg[A_USBC][0x10] == init_usbc[0x10] && reg[A_USBC][0x0e] == init_usbc[0x0e]);
+	heal();
+	w = wr_count[A_USBC] + wr_count[A_TOP];
+	hw_cc(2, 1); run(3000);
+	CHECK(!vbus_hw() && wr_count[A_CHG] == 0);		/* no boost */
+	CHECK(sw0.actual == USB_ROLE_HOST);			/* roles as before */
+	CHECK(wr_count[A_USBC] + wr_count[A_TOP] == w);	/* no mask write */
+	CHECK(st_blocked == 1);				/* the s1 line */
+	hw_cmd(0x54, 1); run(600);				/* the hook by polling */
+	CHECK(C1.cmd == 1);
+	c = ctrl1_writes;					/* the path switch (adb) */
+	reg[A_USBC][0x08] = 0x80;
+	muic_poll_run(M);
+	CHECK(ctrl1_writes == c + 1);
+	hw_cc(0, 0); run(2000);
+	settled("detach");
+	teardown();
+	CHECK(reg[A_TOP][0x23] == init_top[0x23] && reg[A_USBC][0x0f] == init_usbc[0x0f] &&
+	      reg[A_USBC][0x10] == init_usbc[0x10] && reg[A_USBC][0x0e] == init_usbc[0x0e]);
+	hook_off();
+
+	/* the mask restore after the FAIL fails at first: retried by the next polls */
+	next_selftest = 1;
+	pre_probe = chg_dead;
+	fail_wr_pending_ccm = 9;		/* three tc_xupdate() attempts fail */
+	start("s1 R1-S4: FAIL with a mask restore failing first", 1, 1, 1690000);
+	CHECK(st_fail == 1 && !T->irq_on);
+	heal();
+	run(2000);
+	CHECK(reg[A_USBC][0x0f] == init_usbc[0x0f] && reg[A_USBC][0x10] == init_usbc[0x10] &&
+	      reg[A_TOP][0x23] == init_top[0x23]);
+	hw_cc(2, 1); run(2000);
+	CHECK(!vbus_hw() && wr_count[A_CHG] == 0);
+	hw_cc(0, 0); run(2000);
+	teardown();
 }
 #endif
 
@@ -1917,6 +2122,7 @@ static const struct { const char *name; void (*fn)(void); } scens[] = {
 static const struct { const char *name; void (*fn)(void); } hscens[] = {
 	{ "hook_poll", s_hook_poll }, { "hook_reentry", s_hook_reentry },
 	{ "hook_trace", s_hook_trace }, { "hook_irq", s_hook_irq },
+	{ "s1_hook_gen", s_s1_hook_gen }, { "s1_selftest_fail", s_s1_selftest_fail },
 };
 #endif
 
@@ -1935,8 +2141,11 @@ int main(int argc, char **argv)
 	/* int15 hook: MODEL_TRACE=1: no consumer, print the trace hash */
 	trace = getenv("MODEL_TRACE") && atoi(getenv("MODEL_TRACE"));
 	for (i = 0; i < (int)ARRAY_SIZE(scens); i++)
-		if (!only || !strcmp(only, scens[i].name))
+		if (!only || !strcmp(only, scens[i].name)) {
+			if (trace && !strcmp(scens[i].name, "selftest"))
+				continue;	/* s1: FAIL paths changed by design (R1-S4) */
 			scens[i].fn();
+		}
 	if (only)
 		n = 0;
 	if (getenv("MODEL_SEED"))
@@ -1956,8 +2165,9 @@ int main(int argc, char **argv)
 		else
 			for (i = 1; i <= n; i++)
 				s_storm_ex(i, 1);
-		printf("int15 hook: %d hook scenarios + %d hook storms PASS; events %ld (command results %ld, PD messages %ld), commands %ld, polls with APCmdResI unmasked %ld\n",
-		       nh, n, ev_delivered, ev_cmd_delivered, ev_pd_delivered, cmds_issued, cov_uicm);
+		printf("int15 hook: %d hook scenarios + %d hook storms PASS; events %ld (command results %ld, PD messages %ld), commands %ld, polls with APCmdResI unmasked %ld, discarded (registration changed) %ld command results, %ld PD messages\n",
+		       nh, n, ev_delivered, ev_cmd_delivered, ev_pd_delivered, cmds_issued, cov_uicm,
+		       hook_cmd_consumed - ev_cmd_delivered, hook_pd_consumed - ev_pd_delivered);
 	}
 #endif
 	if (trace)

@@ -617,6 +617,7 @@ struct s9p_typec {
 
 	/* int15 trial self-test, DT samsung,otg-selftest (never in the daily DTB) */
 	bool st_pending;
+	bool st_failed;			/* s1 (R1-S4): FAIL: no boost, no interrupt this boot */
 	unsigned long st_deadline;
 
 	/* MCU interrupt, gate G-USBC-IRQ */
@@ -643,10 +644,16 @@ struct s9p_typec {
 	 * UIC_INT_M APCmdResI unmask (saved before its first write).
 	 */
 	struct exynos9810_max77705_usbc_event hk_ev;
+	unsigned long hk_gen;		/* s1: the registration it is collected for */
 	bool hk_have, hk_pd_read;
 	spinlock_t hk_qlock;
-	struct exynos9810_max77705_usbc_event hk_q[TC_HOOK_QLEN];
+	struct tc_hk_qe {
+		struct exynos9810_max77705_usbc_event ev;
+		unsigned long gen;
+	} hk_q[TC_HOOK_QLEN];
 	unsigned int hk_qhead, hk_qn, hk_dropped;
+	/* s1: events discarded at dispatch (registration changed), diagnostics */
+	unsigned long hk_stale, hk_stale_cmd, hk_stale_pd;
 	u8 sv_uic_int_m;
 	bool pend_uicm, uicm_on;
 };
@@ -926,6 +933,14 @@ static int tc_otg_on(struct s9p_typec *t)
 	 */
 	if (t->sleeping || t->st_pending)
 		return -EAGAIN;
+	/* s1 (R1-S4): the trial self-test failed: no boost for this boot */
+	if (t->st_failed) {
+		if (!t->refused_logged) {
+			t->refused_logged = true;
+			dev_err(t->dev, "VBUS needed (we are source): refused, the int15 self-test failed this boot\n");
+		}
+		return -EPERM;
+	}
 	/* the previous session's snapshot is the baseline until restored */
 	if (tc_otg_fields_pending(t) && tc_otg_restore_fields(t))
 		return -EAGAIN;
@@ -1186,11 +1201,21 @@ static void tc_disconnect(struct s9p_typec *t)
  * after the unlock), so a callback can never wait for the poll that waits for
  * it. The UIC_INT_M change a consumer asks for is applied by the poll, which
  * register/unregister kick.
+ *
+ * s1 (Sol R1-S3): every register and every unregister advances the
+ * registration generation s9p_hook_gen (odd = a consumer is registered),
+ * written under s9p_hook_lock (or by the dispatching task). The poll reads
+ * it once, before its latch reads, and stamps the event with it; the
+ * dispatch hands an event only to the registration it was collected for
+ * and discards it otherwise (a consumer that unregistered, or was replaced,
+ * between collection and dispatch, also inside a callback with events
+ * queued behind it). One read gives both "registered" and "which one".
  */
 static DEFINE_MUTEX(s9p_hook_lock);
 static const struct exynos9810_max77705_usbc_consumer *s9p_hook;
 static struct task_struct *s9p_hook_task;	/* the task inside the callback */
-static bool s9p_hook_on, s9p_hook_cmd_irq;	/* hints for the poll (READ_ONCE) */
+static unsigned long s9p_hook_gen;		/* odd: registered (READ_ONCE) */
+static bool s9p_hook_cmd_irq;			/* hint for the poll (READ_ONCE) */
 
 /* register/unregister: let the poll apply the UIC_INT_M request now */
 static void tc_hook_kick(void)
@@ -1219,7 +1244,7 @@ int exynos9810_max77705_usbc_register(const struct exynos9810_max77705_usbc_cons
 	} else {
 		s9p_hook = c;
 		WRITE_ONCE(s9p_hook_cmd_irq, c->cmd_irq);
-		WRITE_ONCE(s9p_hook_on, true);
+		WRITE_ONCE(s9p_hook_gen, s9p_hook_gen + 1);	/* odd */
 	}
 	if (!inside)
 		mutex_unlock(&s9p_hook_lock);
@@ -1238,8 +1263,8 @@ void exynos9810_max77705_usbc_unregister(const struct exynos9810_max77705_usbc_c
 		mutex_lock(&s9p_hook_lock);	/* waits for a running callback */
 	if (c && s9p_hook == c) {
 		s9p_hook = NULL;
-		WRITE_ONCE(s9p_hook_on, false);
 		WRITE_ONCE(s9p_hook_cmd_irq, false);
+		WRITE_ONCE(s9p_hook_gen, s9p_hook_gen + 1);	/* even */
 		was = true;
 	}
 	if (!inside)
@@ -1305,7 +1330,8 @@ static void tc_hook_finish(struct s9p_typec *t)
 	ev->dropped = t->hk_dropped;
 	t->hk_dropped = 0;
 	tail = (t->hk_qhead + t->hk_qn) % TC_HOOK_QLEN;
-	t->hk_q[tail] = *ev;
+	t->hk_q[tail].ev = *ev;
+	t->hk_q[tail].gen = t->hk_gen;
 	t->hk_qn++;
 	spin_unlock(&t->hk_qlock);
 }
@@ -1313,7 +1339,7 @@ static void tc_hook_finish(struct s9p_typec *t)
 /* no lock held: hand the queued events to the consumer, in order */
 static void tc_hook_dispatch(struct s9p_typec *t)
 {
-	struct exynos9810_max77705_usbc_event ev;
+	struct tc_hk_qe qe;
 	const struct exynos9810_max77705_usbc_consumer *c;
 	bool got;
 
@@ -1323,16 +1349,25 @@ static void tc_hook_dispatch(struct s9p_typec *t)
 		spin_lock(&t->hk_qlock);
 		got = t->hk_qn > 0;
 		if (got) {
-			ev = t->hk_q[t->hk_qhead];
+			qe = t->hk_q[t->hk_qhead];
 			t->hk_qhead = (t->hk_qhead + 1) % TC_HOOK_QLEN;
 			t->hk_qn--;
 		}
 		spin_unlock(&t->hk_qlock);
 		if (!got)
 			break;
-		c = s9p_hook;		/* re-read: the callback may unregister */
-		if (c)
-			c->event(&ev, c->data);
+		/* re-read: the callback may unregister or hand over */
+		c = s9p_hook;
+		if (c && qe.gen == s9p_hook_gen) {
+			c->event(&qe.ev, c->data);
+		} else {
+			/* s1 (R1-S3): collected for an earlier registration */
+			t->hk_stale++;
+			if (qe.ev.uic_int & UICINT_APCMDRESI)
+				t->hk_stale_cmd++;
+			if (qe.ev.pd_int & PDINT_PDMSGI)
+				t->hk_stale_pd++;
+		}
 	}
 	s9p_hook_task = NULL;
 	mutex_unlock(&s9p_hook_lock);
@@ -1347,7 +1382,9 @@ static void tc_hook_dispatch(struct s9p_typec *t)
 static void tc_hook_mask(struct s9p_typec *t)
 {
 	u16 a = t->m->client->addr;
+	/* s1: never after a self-test FAIL (irq_on is false then anyway) */
 	bool want = READ_ONCE(s9p_hook_cmd_irq) && t->irq_armed && t->irq_on &&
+		    !t->st_failed &&
 		    !t->stopping;
 	int v;
 
@@ -1423,7 +1460,9 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 {
 	int cc0, pd1, uic, ccint, pdint, vdm, cc;
 	bool now, want_vbus, role_ok, was_sink, wet;
-	bool hook = READ_ONCE(s9p_hook_on);	/* int15: a consumer is registered */
+	/* int15: a consumer is registered (odd), s1: and which registration */
+	unsigned long gen = READ_ONCE(s9p_hook_gen);
+	bool hook = gen & 1;
 
 	/* a timed hold ends at its deadline in every state */
 	if (t->hold == TC_HOLD_TIMED && time_after_eq(jiffies, t->hold_until)) {
@@ -1448,6 +1487,7 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 	vdm = muic_read(t->m, REG_VDM_INT);
 	t->hk_have = false;
 	if (hook) {
+		t->hk_gen = gen;
 		tc_hook_collect(t, uic, ccint, pdint, vdm);
 		mutex_unlock(&t->m->cmd_lock);
 	}
@@ -1563,7 +1603,9 @@ next:
 static int s9p_otg_host_cache = -ENODEV;
 
 static int tc_irq_setup(struct s9p_typec *t);
-static void tc_selftest(struct s9p_typec *t);
+static bool tc_selftest(struct s9p_typec *t);
+static void tc_selftest_failed(struct s9p_typec *t);
+static int tc_irq_restore_masks(struct s9p_typec *t);
 
 static int tc_host_state(struct s9p_typec *t)
 {
@@ -1598,9 +1640,14 @@ static void tc_poll(struct s9p_typec *t)
 	 */
 	if (t->st_pending &&
 	    (!t->irq_pending || time_after_eq(jiffies, t->st_deadline))) {
-		tc_selftest(t);
+		if (!tc_selftest(t))
+			tc_selftest_failed(t);
 		t->st_pending = false;
 	}
+	/* s1 (R1-S4): after a FAIL the interrupt masks go back, retried every poll */
+	if (t->st_failed &&
+	    (t->pend_intsrc || t->pend_ccm || t->pend_pdm || t->pend_uicm))
+		tc_irq_restore_masks(t);
 	tc_hook_mask(t);	/* int15: nothing without a consumer */
 	ms = tc_poll_locked(t);
 	queued = t->hk_have;
@@ -1763,7 +1810,7 @@ restore:
  *  - the water state (CC_STATUS1 ConnStat), reported.
  * One line "int15 selftest: otg PASS|FAIL ...".
  */
-static void tc_selftest(struct s9p_typec *t)
+static bool tc_selftest(struct s9p_typec *t)
 {
 	static const u8 regs[4] = { CHG_CNFG_00, CHG_CNFG_02, CHG_CNFG_08,
 				    CHG_CNFG_12 };
@@ -1837,6 +1884,36 @@ static void tc_selftest(struct s9p_typec *t)
 			 t->otg_armed ? "OPEN" : "closed", irq,
 			 cc1 < 0 ? "water state unreadable" :
 			 cc1 & CC1_CONNSTAT_WATER ? "WATER" : "dry", t->hw4_writes);
+	return !why;
+}
+
+/*
+ * s1 (Sol R1-S4): a FAIL blocks this part's normal activation for the rest of
+ * the boot. Normal activation here = the two gated actions: the VBUS boost
+ * (G-OTG: CNFG_02/08/12/00 writes) and the MCU interrupt with its mask
+ * writes (G-USBC-IRQ: CC_INT_M, PD_INT_M, INTSRC_MASK and the hook's
+ * UIC_INT_M). The boost is refused from here on (tc_otg_on()); the interrupt
+ * is disabled if it serves, a setup still waiting for the 0x66 owner is
+ * dropped, the masks written so far go back to their saved values (retried
+ * by every poll and at teardown). What keeps working: the read-only role
+ * detection, the dwc3 role switch, the safe state, the boost off path and
+ * field restore, teardown, the hook's delivery by polling and the path
+ * switch (adb). t->lock held.
+ */
+static void tc_selftest_failed(struct s9p_typec *t)
+{
+	int ret = 0;
+
+	t->st_failed = true;
+	t->irq_pending = false;
+	if (t->irq_on) {
+		disable_irq_nosync(t->irq);	/* as the storm fallback; freed at teardown */
+		t->irq_on = false;
+	}
+	if (t->pend_intsrc || t->pend_ccm || t->pend_pdm || t->pend_uicm)
+		ret = tc_irq_restore_masks(t);
+	dev_err(t->dev, "int15 selftest: otg FAIL: VBUS boost and G-USBC-IRQ blocked for this boot (interrupt off, masks %s), USB roles and the path switch unaffected\n",
+		ret ? "restore pending, retried" : "as saved");
 }
 
 /* ---- lifetime ---- */

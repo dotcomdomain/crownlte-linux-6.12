@@ -48,7 +48,10 @@
  * from any other context waits until a running callback has returned; after
  * it returns @event is never called again for that consumer, so the
  * consumer may free it then (from inside its own callback: once the callback
- * has returned).
+ * has returned). Every event belongs to the registration that was active
+ * when its poll began: an event still queued when that consumer unregisters
+ * or is replaced (also from inside a callback) is discarded, never handed to
+ * the next consumer.
  */
 #define EXYNOS9810_MAX77705_UIC_APCMDRESI	0x80	/* UIC_INT bit 7 */
 #define EXYNOS9810_MAX77705_PD_PDMSGI		0x80	/* PD_INT bit 7 */
