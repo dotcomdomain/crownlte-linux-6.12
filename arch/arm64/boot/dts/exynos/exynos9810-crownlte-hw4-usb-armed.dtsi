@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * OWNER GATES G-OTG and G-USBC-IRQ OPEN - compile check only, never packed
- * in hw4 (Documentation/crownlte/hardware-4.md lists every write).
+ * OWNER GATES G-OTG and G-USBC-IRQ OPEN. hw4: compile check only. int15 (owner
+ * decision 2026-11-16): trial DTBs of the attended G-OTG/G-USBC-IRQ test only,
+ * never the daily DTB (Documentation/crownlte/hardware-4.md lists every write;
+ * int15-notes/otg-audit.md the 4.9 parity audit).
  */
 
 #include <dt-bindings/interrupt-controller/irq.h>
