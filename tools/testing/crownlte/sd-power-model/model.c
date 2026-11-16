@@ -50,7 +50,7 @@ static void model_fail(const char *fmt, ...)
 }
 
 /* ---------------- log ---------------- */
-static int log_st_pass, log_st_fail, log_closed, log_blocked;
+static int log_st_pass, log_st_fail, log_closed, log_blocked, log_off_ok, log_off_bad;
 
 void model_log(int level, const struct device *dev, const char *fmt, ...)
 {
@@ -72,6 +72,10 @@ void model_log(int level, const struct device *dev, const char *fmt, ...)
 		log_closed++;
 	if (strstr(line, "rails not registered this boot"))
 		log_blocked++;
+	if (strstr(line, "sd-rail FAIL: rails confirmed off"))
+		log_off_ok++;
+	if (strstr(line, "sd-rail FAIL: rails NOT confirmed off"))
+		log_off_bad++;
 	if (verbose)
 		printf("  [%d] %s%s", level, line, line[strlen(line) - 1] == '\n' ? "" : "\n");
 }
@@ -86,10 +90,24 @@ static struct {
 static u8 pmic[256];
 static int gate;			/* sealed policy: samsung,sd-rail-update */
 static int read_fail_reg = -1;
-struct upd_fault { int reg, val, mask; };
+struct upd_fault { int reg, val, mask, left; };	/* left: 0 = every time, else that many */
 static struct upd_fault upd_fail[4];
 static int n_upd_fail;
 static unsigned long pmic_writes;
+static struct upd_fault wlog[64];	/* successful writes, in order */
+static int n_wlog;
+static int attempts[256][2];		/* update requests sent: [reg][off request] */
+
+/* index in the write log of the first enable-field "off" write of @reg, or -1 */
+static int off_at(int reg)
+{
+	int i;
+
+	for (i = 0; i < n_wlog; i++)
+		if (wlog[i].reg == reg && wlog[i].mask == 0xc0 && wlog[i].val == 0)
+			return i;
+	return -1;
+}
 
 static bool l31_on(void) { return (pmic[0x68] & 0xc0) == 0xc0; }
 static bool l2_on(void) { return (pmic[0x4a] & 0xc0) == 0xc0; }
@@ -144,11 +162,18 @@ int exynos_acpm_mfd_rail_update(u16 type, u8 reg, u8 value, u8 mask,
 			ret = -EREMOTEIO;
 			for (i = 0; i < n_upd_fail; i++)
 				if (upd_fail[i].reg == reg && upd_fail[i].val == value &&
-				    upd_fail[i].mask == mask)
+				    upd_fail[i].mask == mask && upd_fail[i].left >= 0) {
+					attempts[reg][value == 0]++;
+					if (upd_fail[i].left && !--upd_fail[i].left)
+						upd_fail[i].left = -1;	/* used up */
 					goto out;
+				}
+			attempts[reg][value == 0]++;
 			before = pmic[reg];
 			pmic[reg] = acpm_mfd_sd_merge(before, value, mask);
 			pmic_writes++;
+			if (n_wlog < 64)
+				wlog[n_wlog++] = (struct upd_fault){ reg, value, mask, 0 };
 			card_rails_changed(reg, before);
 			o = ACPM_MFD_RAIL_OK;
 			ret = 0;
@@ -211,7 +236,7 @@ struct regulator_init_data *of_get_regulator_init_data(struct device *dev,
 }
 
 /* ---------------- regulator core (6.12 consumer semantics) ---------------- */
-static struct regulator_dev *rdevs[2];
+static struct regulator_dev *rdevs[2], *reg_order[2];
 static int registrations;
 
 struct regulator_dev *devm_regulator_register(struct device *dev,
@@ -232,8 +257,29 @@ struct regulator_dev *devm_regulator_register(struct device *dev,
 			return ERR_PTR(sel);
 	}
 	rdevs[desc->id] = r;
+	reg_order[registrations] = r;
 	registrations++;
 	return r;
+}
+
+/*
+ * 6.12 regulator_late_cleanup() (core.c:6355), 30 s after late init, in
+ * registration order: an unused rail that is on is switched off.
+ */
+static void late_cleanup(void)
+{
+	int i;
+
+	for (i = 0; i < registrations; i++) {
+		struct regulator_dev *r = reg_order[i];
+
+		if (r->constraints->always_on ||
+		    !(r->constraints->valid_ops_mask & REGULATOR_CHANGE_STATUS) || r->use_count)
+			continue;
+		if (r->desc->ops->is_enabled(r) <= 0)
+			continue;
+		r->desc->ops->disable(r);
+	}
 }
 
 int regulator_list_voltage_table(struct regulator_dev *rdev, unsigned int sel)
@@ -525,8 +571,10 @@ static void boot(int g, bool selftest, u8 l31, u8 l2)
 	gate = g;
 	np_rails.selftest = selftest;
 	registrations = attr_groups = 0;
-	log_st_pass = log_st_fail = log_closed = log_blocked = 0;
+	log_st_pass = log_st_fail = log_closed = log_blocked = log_off_ok = log_off_bad = 0;
 	pmic_writes = 0;
+	n_wlog = 0;
+	memset(attempts, 0, sizeof(attempts));
 	model_time_us = 1000000;
 	host_up = false;
 
@@ -702,6 +750,67 @@ int main(int argc, char **argv)
 	      "unknown LDO2 state used");
 
 	}
+	/* int15 s2 (Sol R2): rails found on + self-test FAIL, gate open: both off */
+	scenario("S6-found-on-fail-cleared");
+	upd_fail[n_upd_fail++] = (struct upd_fault){ 0x4a, 0x28, 0x3f };	/* exact vsel fails */
+	boot(1, true, 0xe8, 0xe8);
+	CHECK(log_st_fail >= 1 && registrations == 0 && !host_up, "FAIL blocks: fail %d registrations %d",
+	      log_st_fail, registrations);
+	CHECK(pmic[0x68] == 0x28 && pmic[0x4a] == 0x28 && log_off_ok == 1,
+	      "found-on rails not switched off: 0x68=%#04x 0x4a=%#04x (confirmed line %d)",
+	      pmic[0x68], pmic[0x4a], log_off_ok);
+	CHECK(off_at(0x4a) >= 0 && off_at(0x68) > off_at(0x4a), "order: vqmmc off at %d, vmmc off at %d",
+	      off_at(0x4a), off_at(0x68));
+	end_step("found-on cleanup");
+
+	scenario("S6-off-retried");
+	upd_fail[n_upd_fail++] = (struct upd_fault){ 0x4a, 0x28, 0x3f };
+	upd_fail[n_upd_fail++] = (struct upd_fault){ 0x68, 0x00, 0xc0, 2 };	/* vmmc off fails twice */
+	boot(1, true, 0xe8, 0xe8);
+	CHECK(pmic[0x68] == 0x28 && pmic[0x4a] == 0x28 && attempts[0x68][1] == 3 && log_off_ok == 1,
+	      "vmmc off not retried: 0x68=%#04x attempts %d", pmic[0x68], attempts[0x68][1]);
+	CHECK(registrations == 0, "registered after FAIL");
+
+	scenario("S6-off-fails-bounded");
+	upd_fail[n_upd_fail++] = (struct upd_fault){ 0x4a, 0x28, 0x3f };
+	upd_fail[n_upd_fail++] = (struct upd_fault){ 0x4a, 0x00, 0xc0 };	/* vqmmc off never works */
+	boot(1, true, 0xe8, 0xe8);
+	CHECK(attempts[0x4a][1] == 3 && attempts[0x68][1] == 0 && pmic[0x68] == 0xe8 && log_off_bad == 1,
+	      "bounded off: vqmmc tries %d, vmmc tries %d (want 3/0), 0x68=%#04x", attempts[0x4a][1],
+	      attempts[0x68][1], pmic[0x68]);
+	CHECK(registrations == 0, "registered after FAIL");
+	end_step("failed vqmmc off");
+
+	scenario("S6-gate-closed-no-write");
+	boot(0, true, 0xe8, 0xe8);
+	CHECK(pmic_writes == 0 && pmic[0x68] == 0xe8 && pmic[0x4a] == 0xe8 && registrations == 0,
+	      "closed + self-test: writes %lu", pmic_writes);
+	read_fail_reg = 0x4a;	/* closed + a FAIL: still nothing written */
+	boot(0, true, 0xe8, 0xe8);
+	CHECK(log_st_fail >= 1 && pmic_writes == 0 && registrations == 0,
+	      "closed + FAIL: fail %d writes %lu", log_st_fail, pmic_writes);
+
+	/* gate open + PASS, rails found on: no card -> the core's cleanup, I/O rail first */
+	scenario("L-late-cleanup-no-card");
+	boot(1, true, 0xe8, 0xe8);
+	if (need_host()) {
+		mmc_power_off(&mmc);	/* mmc_rescan() with the slot empty */
+		CHECK(pmic_writes == 3, "no-card rescan wrote: %lu (self-test 3)", pmic_writes);
+		late_cleanup();
+		CHECK(pmic[0x68] == 0x28 && pmic[0x4a] == 0x28, "late cleanup: 0x68=%#04x 0x4a=%#04x",
+		      pmic[0x68], pmic[0x4a]);
+		CHECK(off_at(0x4a) >= 0 && off_at(0x68) > off_at(0x4a),
+		      "late cleanup order: vqmmc off at %d, vmmc off at %d", off_at(0x4a), off_at(0x68));
+	}
+	scenario("L-late-cleanup-card");
+	boot(1, false, 0xe8, 0xe8);
+	if (need_host()) {
+		card.present = true;
+		mmc_power_up(&mmc, mmc.ocr_avail);
+		late_cleanup();
+		CHECK(pmic[0x68] == 0xe8 && pmic[0x4a] == 0xe8, "cleanup touched a card in use");
+	}
+
 	printf("%s sd-power-model: %lu checks, %lu failures%s%s\n", fails ? "FAIL" : "PASS",
 	       checks, fails, fails ? ", failed:" : "", failed_list);
 	return fails ? 1 : 0;

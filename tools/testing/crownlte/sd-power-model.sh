@@ -14,6 +14,9 @@
 #   M2 crownlte-acpm-sd.c: self-test result ignored       -> S4-selftest-*
 #   M3 dw_mmc.c: card I/O not blocked when unconfirmed     -> S1-failed-restore-after-uhs
 #   M4 dw_mmc.c: vqmmc enabled while vmmc is off           -> P6-vmmc-refused
+#   M5 crownlte-acpm-sd.c: found-on rails not cleared after a FAIL -> S6-found-on-fail-cleared
+#   M6 crownlte-acpm-sd.c: a failed off request not retried        -> S6-off-retried
+#   M7 crownlte-acpm-sd.c: vmmc registered first (cleanup order)   -> L-late-cleanup-no-card
 set -eu
 here=tools/testing/crownlte/sd-power-model
 t=$(mktemp -d)
@@ -22,7 +25,7 @@ FILES="drivers/mmc/core/core.c drivers/mmc/core/regulator.c drivers/mmc/host/dw_
 drivers/mmc/host/dw_mmc.h drivers/regulator/crownlte-acpm-sd.c
 include/soc/samsung/acpm_mfd.h include/soc/samsung/acpm_mfd_rail.h"
 
-for h in linux/err.h linux/ktime.h linux/module.h linux/of.h linux/platform_device.h \
+for h in linux/delay.h linux/err.h linux/ktime.h linux/module.h linux/of.h linux/platform_device.h \
 	linux/regulator/driver.h linux/regulator/machine.h linux/regulator/of_regulator.h \
 	linux/sysfs.h linux/types.h linux/errno.h linux/scatterlist.h linux/mmc/core.h \
 	linux/dmaengine.h linux/reset.h linux/fault-inject.h linux/hrtimer.h \
@@ -78,4 +81,7 @@ mutant M1 drivers/mmc/host/dw_mmc.c 's/host->state != STATE_WAITING_CMD11_DONE/0
 mutant M2 drivers/regulator/crownlte-acpm-sd.c 's/if \(selftest && sd_selftest\(dev, policy\)\)/if (selftest \&\& (sd_selftest(dev, policy), 0))/' S4-selftest
 mutant M3 drivers/mmc/host/dw_mmc.c 's/(WARN_ON\(slot->mrq\);\s+\/\*[^*]*\*\/\s+if \()dw_mci_vsig_unconfirmed\(slot\)/${1}0/' S1-failed-restore-after-uhs
 mutant M4 drivers/mmc/host/dw_mmc.c 's/!mmc->regulator_enabled\) \{/0) {/' P6-vmmc-refused
-echo "PASS sd-power-model.sh: working tree passes, 4/4 mutants killed"
+mutant M5 drivers/regulator/crownlte-acpm-sd.c 's/if \(st_failed && policy == 1\)(\s+sd_fail_off)/if (0)${1}/' S6-found-on-fail-cleared
+mutant M6 drivers/regulator/crownlte-acpm-sd.c 's/#define SD_OFF_TRIES\t3/#define SD_OFF_TRIES\t1/' S6-off-retried
+mutant M7 drivers/regulator/crownlte-acpm-sd.c 's/\{ SD_VQMMC, SD_VMMC \}/{ SD_VMMC, SD_VQMMC }/' L-late-cleanup-no-card
+echo "PASS sd-power-model.sh: working tree passes, 7/7 mutants killed"
