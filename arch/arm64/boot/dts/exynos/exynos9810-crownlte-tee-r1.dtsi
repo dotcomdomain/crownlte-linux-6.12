@@ -31,6 +31,12 @@
 	 * is still refused.
 	 */
 	samsung,tee-swd-log;
+	/*
+	 * Sol review R2-S3: sticky STOP latch (r1_stop.h). A relay refusal or
+	 * read failure, a UFS guard refusal of SECURITY PROTOCOL, MCP 32 or a
+	 * fatal SWd RPMB log line refuses every new TEE open until reboot.
+	 */
+	samsung,tee-r1-stop;
 	status = "okay";
 };
 

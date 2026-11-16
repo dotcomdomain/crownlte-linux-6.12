@@ -24,6 +24,8 @@
 #include "logging.h"
 #include "platform.h"
 #include "logging_reader.h"
+#include <linux/crownlte-tee-r1.h>
+#include "r1_stop.h"
 
 /* Default length of the log ring buffer 256KiB */
 #define LOG_BUF_ORDER			6
@@ -69,12 +71,21 @@ static struct logging_ctx {
 	bool	enabled;		/* Log can be disabled via debugfs */
 #endif
 	bool	dead;
+	bool	cut;			/* line ended by the line buffer, not the SWd */
+	struct mc_r1_scan r1scan;	/* TEE R1 STOP patterns (r1_stop.h) */
 } log_ctx;
 
 static inline void log_eol(u16 source, u32 cpuid)
 {
+	int r1_hit;
+
 	if (!log_ctx.line_len)
 		return;
+
+	/* crownlte TEE R1: fatal SWd RPMB lines latch the sticky STOP */
+	r1_hit = mc_r1_stop_scan(&log_ctx.r1scan, log_ctx.prev_source,
+				 log_ctx.line, log_ctx.cut);
+	log_ctx.cut = false;
 
 	if (log_ctx.prev_source)
 		/* TEE user-space */
@@ -94,6 +105,8 @@ static inline void log_eol(u16 source, u32 cpuid)
 #endif
 	log_ctx.line[0] = '\0';
 	log_ctx.line_len = 0;
+	if (r1_hit >= 0)
+		crownlte_tee_r1_stop("swd log", mc_r1_stop_patterns[r1_hit]);
 }
 
 /*
@@ -110,8 +123,11 @@ static inline void log_char(char ch, u16 source, u32 cpuid)
 		return;
 	}
 
-	if (log_ctx.line_len >= LOG_LINE_SIZE || source != log_ctx.prev_source)
+	if (log_ctx.line_len >= LOG_LINE_SIZE || source != log_ctx.prev_source) {
+		log_ctx.cut = log_ctx.line_len >= LOG_LINE_SIZE &&
+			      source == log_ctx.prev_source;
 		log_eol(source, cpuid);
+	}
 
 	log_ctx.line[log_ctx.line_len++] = ch;
 	log_ctx.line[log_ctx.line_len] = 0;

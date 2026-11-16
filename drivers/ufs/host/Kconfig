@@ -155,6 +155,8 @@ config SCSI_UFS_EXYNOS9810
 config SCSI_UFS_CROWNLTE_SRPMB_RO
 	bool "Crownlte read-only RPMB relay for the Trustonic secure world (TEE R1)"
 	depends on SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO && ARM64 && HAVE_ARM_SMCCC
+	# relay refusals and read failures latch the TEE R1 sticky STOP
+	depends on TRUSTONIC_TEE=y
 	help
 	  Serves the secure world's RPMB requests (4.9 ufs-srpmb: SMC
 	  0x82003811 shared buffer, SPI 460) for one request kind only:

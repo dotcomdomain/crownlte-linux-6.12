@@ -755,11 +755,91 @@ static void mc_guard_init(struct device_node *np)
 			mc_pin_tl_n, mc_pin_drv_n);
 }
 
+/*
+ * crownlte TEE R1 (Sol review R2-S3): sticky STOP latch, r1_stop.h. Armed by
+ * DT samsung,tee-r1-stop (R1 trial DTBs only); latched by the first trigger
+ * (crownlte_tee_r1_stop()); never cleared. Latched, every new open is refused
+ * here (guard entry points) and in mcp_cmd() (OPEN_SESSION, CHECK_LOAD_TA).
+ */
+#include <linux/crownlte-tee-r1.h>
+#include "r1_stop.h"
+static struct mc_r1_stop mc_r1;
+static DEFINE_SPINLOCK(mc_r1_lock);
+
+static int mc_r1_stop_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int n;
+
+	spin_lock_irqsave(&mc_r1_lock, flags);
+	n = scnprintf(buf, PAGE_SIZE, "armed=%d latched=%d triggers=%u refused=%u reason=%s\n",
+		      mc_r1.armed, mc_r1.latched, mc_r1.triggers, mc_r1.refused,
+		      mc_r1.latched ? mc_r1.reason : "none");
+	spin_unlock_irqrestore(&mc_r1_lock, flags);
+	return n;
+}
+
+static const struct kernel_param_ops mc_r1_stop_ops = {
+	.get = mc_r1_stop_get,
+};
+/* Read-only: /sys/module/mcDrvModule/parameters/r1_stop */
+module_param_cb(r1_stop, &mc_r1_stop_ops, NULL, 0444);
+
+static void mc_r1_stop_init(struct device_node *np)
+{
+	unsigned long flags;
+
+	if (!np || !of_property_read_bool(np, "samsung,tee-r1-stop"))
+		return;
+	spin_lock_irqsave(&mc_r1_lock, flags);
+	mc_r1.armed = true;
+	spin_unlock_irqrestore(&mc_r1_lock, flags);
+	pr_info("tee r1-stop: armed (samsung,tee-r1-stop): a relay refusal or read failure, a UFS guard refusal of SECURITY PROTOCOL, MCP 32 or a fatal SWd RPMB line stops every new TEE open until reboot\n");
+}
+
+void crownlte_tee_r1_stop(const char *what, const char *detail)
+{
+	unsigned long flags;
+	bool first, armed;
+
+	spin_lock_irqsave(&mc_r1_lock, flags);
+	armed = mc_r1.armed;
+	first = mc_r1_stop_latch(&mc_r1, what, detail);
+	spin_unlock_irqrestore(&mc_r1_lock, flags);
+	if (first)
+		pr_err("tee r1-stop: LATCHED by %s: %s; every new open-session, open-trustlet, LOAD_DRIVER and LOAD_CHECK is refused until reboot\n",
+		       what, detail);
+	else if (armed)
+		pr_warn_ratelimited("tee r1-stop: trigger %s: %s (already latched)\n",
+				    what, detail);
+}
+EXPORT_SYMBOL_GPL(crownlte_tee_r1_stop);
+
+int mc_r1_stop_check(const char *what)
+{
+	char reason[MC_R1_STOP_REASON];
+	unsigned long flags;
+	bool refuse;
+
+	spin_lock_irqsave(&mc_r1_lock, flags);
+	refuse = mc_r1_stop_refuses(&mc_r1);
+	if (refuse)
+		memcpy(reason, mc_r1.reason, sizeof(reason));
+	spin_unlock_irqrestore(&mc_r1_lock, flags);
+	if (!refuse)
+		return 0;
+	pr_warn("tee r1-stop: refused %s by %s[%d] (latched by %s)\n",
+		what, current->comm, task_pid_nr(current), reason);
+	return -EPERM;
+}
+
 int mc_session_guard(const struct mc_uuid_t *uuid, bool gp, const char *what)
 {
 	static const u8 none[16];
 	int i;
 
+	if (mc_r1_stop_check(what))
+		return -EPERM;
 	if (!mc_guard_on)
 		return 0;
 	for (i = 0; uuid && i < mc_guard_n; i++) {
@@ -780,6 +860,8 @@ int mc_session_guard(const struct mc_uuid_t *uuid, bool gp, const char *what)
  */
 int mc_blob_guard_precheck(bool driver, const char *what)
 {
+	if (mc_r1_stop_check(what))
+		return -EPERM;
 	if (!mc_guard_on || (driver ? mc_pin_drv_n : mc_pin_tl_n))
 		return 0;
 	return mc_session_guard(NULL, false, what);
@@ -794,6 +876,8 @@ int mc_blob_guard(const struct tee_object *obj, bool driver, const char *what)
 	const u8 *uuid;
 	u32 type;
 
+	if (mc_r1_stop_check(what))
+		return -EPERM;
 	if (!mc_guard_on)
 		return 0;
 	v = mc_blob_check(obj->data, obj->length, obj->header_length,
@@ -1031,6 +1115,7 @@ static int mobicore_probe(struct platform_device *pdev)
 	if (pdev)
 		g_ctx.mcd->of_node = pdev->dev.of_node;
 	mc_guard_init(pdev ? pdev->dev.of_node : NULL);
+	mc_r1_stop_init(pdev ? pdev->dev.of_node : NULL);
 
 #ifdef MOBICORE_COMPONENT_BUILD_TAG
 	mc_dev_info("MobiCore %s", MOBICORE_COMPONENT_BUILD_TAG);

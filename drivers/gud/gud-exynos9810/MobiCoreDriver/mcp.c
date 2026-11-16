@@ -46,6 +46,7 @@
 #include "fastcall.h"
 #include "logging.h"
 #include "mcp.h"
+#include <linux/crownlte-tee-r1.h>
 
 /* respond timeout for MCP notification, in secs */
 #define MCP_TIMEOUT		10
@@ -295,6 +296,15 @@ static int mcp_cmd(union mcp_message *cmd,
 	enum cmd_id cmd_id = cmd->cmd_header.cmd_id;
 	struct mcp_command_info *cmd_info;
 
+	/*
+	 * crownlte TEE R1: the MCP boundary of every new session/driver open.
+	 * Once the sticky STOP is latched nothing new reaches the SWd.
+	 */
+	if ((cmd_id == MC_MCP_CMD_OPEN_SESSION || cmd_id == MC_MCP_CMD_CHECK_LOAD_TA) &&
+	    mc_r1_stop_check(cmd_id == MC_MCP_CMD_OPEN_SESSION ? "mcp-open-session" :
+			     "mcp-check-load-ta"))
+		return -EPERM;
+
 	atomic_inc(&mcp_cmds_total);
 	if (cmd_id == MC_MCP_CMD_GET_MOBICORE_VERSION)
 		atomic_inc(&mcp_cmds_get_version);
@@ -389,6 +399,8 @@ static int mcp_cmd(union mcp_message *cmd,
 		break;
 	case MC_MCP_RET_ERR_DOWNGRADE_NOT_AUTHORIZED:
 		err = -EPERM;
+		/* crownlte TEE R1: MCP 32 stops every further open */
+		crownlte_tee_r1_stop("mcp", "result 32 DOWNGRADE_NOT_AUTHORIZED");
 		break;
 	/* ExySp */
 	case MC_MCP_RET_ERR_INVALID_PARAM:

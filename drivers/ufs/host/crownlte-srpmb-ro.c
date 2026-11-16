@@ -65,6 +65,7 @@
 #include <scsi/scsi_proto.h>
 #include <ufs/ufs.h>
 #include <ufs/ufshcd.h>
+#include <linux/crownlte-tee-r1.h>
 
 #include "crownlte-srpmb-ro-policy.h"
 
@@ -256,6 +257,7 @@ static void srpmb_ro_work(struct work_struct *work)
 		dev_warn(s->dev, "#%u suspended: wsm type %u frame 0x%04x addr 0x%04x not served\n",
 			 seq, type, fi.req, fi.addr);
 		srpmb_ro_set_status(s, SRPMB_RO_ST_FAIL_SUSPEND);
+		crownlte_tee_r1_stop("rpmb relay", "request during system suspend");
 		goto out;
 	}
 
@@ -268,6 +270,8 @@ static void srpmb_ro_work(struct work_struct *work)
 			 seq, srpmb_ro_decision_name(d), type, fi.req, fi.addr,
 			 fi.count, len, st);
 		srpmb_ro_set_status(s, st);
+		/* TEE R1 sticky STOP: nothing new opens after a refusal */
+		crownlte_tee_r1_stop("rpmb relay refused", srpmb_ro_decision_name(d));
 		goto out;
 	}
 
@@ -280,6 +284,8 @@ static void srpmb_ro_work(struct work_struct *work)
 		 seq, fi.addr, fi.count, len,
 		 st == SRPMB_RO_ST_PASSED ? "ok" : "FAILED", st);
 	srpmb_ro_set_status(s, st);
+	if (st != SRPMB_RO_ST_PASSED)
+		crownlte_tee_r1_stop("rpmb relay", "read failed");
 out:
 	__pm_relax(s->ws);
 }

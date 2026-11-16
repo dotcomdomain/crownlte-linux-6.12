@@ -37,6 +37,7 @@
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
 #include "ufshcd-readonly.h"
+#include <linux/crownlte-tee-r1.h>
 #include <linux/unaligned.h>
 
 #define CREATE_TRACE_POINTS
@@ -3095,8 +3096,11 @@ static bool ufshcd_crownlte_rpmb_ro(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 				      !!(cmd->flags & SCMD_CROWNLTE_RPMB_RO),
 				      frame_req);
 	/* per queue attempt: a requeue or retry is validated (and counted) again */
-	if (!ok)
+	if (!ok) {
 		atomic_inc(&hba->crownlte_rpmb_refused);
+		/* TEE R1 sticky STOP (a no-op unless the R1 DT armed it) */
+		crownlte_tee_r1_stop("ufs guard", "refused a SECURITY PROTOCOL command");
+	}
 	else if (c[0] == SECURITY_PROTOCOL_OUT)
 		atomic_inc(&hba->crownlte_rpmb_out_checked);
 	else
