@@ -51,7 +51,7 @@ static void model_fail(const char *fmt, ...)
 
 /* ---------------- log ---------------- */
 static int log_st_pass, log_st_fail, log_closed, log_blocked, log_off_ok, log_off_bad;
-static int log_found_on, log_vmmc_refused, log_vqmmc_refused;
+static int log_found_on, log_vmmc_refused, log_vqmmc_refused, log_clk_kept;
 
 void model_log(int level, const struct device *dev, const char *fmt, ...)
 {
@@ -82,6 +82,8 @@ void model_log(int level, const struct device *dev, const char *fmt, ...)
 		log_vmmc_refused++;
 	if (strstr(line, "vqmmc: on refused"))
 		log_vqmmc_refused++;
+	if (strstr(line, "card clock stop not confirmed: rails left on"))
+		log_clk_kept++;
 	if (strstr(line, "sd-rail FAIL: rails NOT confirmed off"))
 		log_off_bad++;
 	if (verbose)
@@ -102,6 +104,8 @@ struct upd_fault { int reg, val, mask, left; };	/* left: 0 = every time, else th
 static struct upd_fault upd_fail[4];
 static int n_upd_fail;
 static unsigned long pmic_writes;
+static bool ciu_clk_on, dat0_stuck;	/* controller: latched card clock, DAT0 held */
+static int cmd_timeout;			/* CIU command timeouts to inject */
 static struct upd_fault wlog[64];	/* successful writes, in order */
 static int n_wlog;
 static int attempts[256][2];		/* update requests sent: [reg][off request] */
@@ -123,6 +127,10 @@ static u8 l2_vsel(void) { return pmic[0x4a] & 0x3f; }
 
 static void card_rails_changed(u8 reg, u8 before)
 {
+	/* I6 (int15 s4, Sol R4 S11): a rail goes off only with the card clock stopped */
+	if (((reg == 0x4a && !l2_on()) || (reg == 0x68 && !l31_on())) && (before & 0xc0))
+		CHECK(!ciu_clk_on, "I6 %s off with the card clock not confirmed stopped",
+		      reg == 0x4a ? "vqmmc" : "vmmc");
 	/* I3 at every PMIC write (int15 s3, Sol R3 S10): never vqmmc on, vmmc off */
 	CHECK(!(l2_on() && !l31_on()), "I3 write %#04x: vqmmc on with vmmc off (0x68=%#04x 0x4a=%#04x)",
 	      reg, pmic[0x68], pmic[0x4a]);
@@ -268,7 +276,8 @@ struct regulator_dev *devm_regulator_register(struct device *dev,
 			return ERR_PTR(sel);
 	}
 	rdevs[desc->id] = r;
-	reg_order[registrations] = r;
+	if (registrations < 2)
+		reg_order[registrations] = r;
 	registrations++;
 	return r;
 }
@@ -462,6 +471,15 @@ static struct dw_mci_drv_data drv = {
 	.vswitch_49 = true,
 };
 
+/*
+ * The controller (int15 s4): the CIU takes a command written with CMD_START
+ * and clears CMD_START, unless the model times it out (cmd_timeout: > 0 that
+ * many commands, < 0 every command) or the command waits for the data path
+ * (PRV_DAT_WAIT without VOLT_SWITCH) while DAT0 is busy. A taken update-clock
+ * command latches CLKENA: the card clock runs while the latched CLKENA has a
+ * slot enable bit. A controller reset (CTRL bit 0) self-clears and drops a
+ * pending command; it does not stop the clock.
+ */
 u32 model_readl(const volatile void *addr)
 {
 	long off = (const volatile char *)addr - (volatile char *)sfr;
@@ -469,7 +487,7 @@ u32 model_readl(const volatile void *addr)
 	if (off == SDMMC_CTRL)
 		return sfr[0] & ~(u32)SDMMC_CTRL_ALL_RESET_FLAGS;	/* resets self-clear */
 	if (off == SDMMC_STATUS)
-		return card.busy ? SDMMC_STATUS_BUSY : 0;
+		return (card.busy || dat0_stuck) ? SDMMC_STATUS_BUSY : 0;
 	return sfr[off / 4];
 }
 
@@ -477,6 +495,31 @@ void model_writel(u32 v, volatile void *addr)
 {
 	long off = (volatile char *)addr - (volatile char *)sfr;
 
+	if (off == SDMMC_CTRL && (v & SDMMC_CTRL_RESET))
+		sfr[SDMMC_CMD / 4] &= ~SDMMC_CMD_START;
+	if (off == SDMMC_CMD && (v & SDMMC_CMD_START)) {
+		bool taken = true;
+
+		if (cmd_timeout) {
+			taken = false;
+			if (cmd_timeout > 0)
+				cmd_timeout--;
+		}
+		if ((v & SDMMC_CMD_PRV_DAT_WAIT) && !(v & SDMMC_CMD_VOLT_SWITCH) &&
+		    (card.busy || dat0_stuck))
+			taken = false;
+		if (!taken) {
+			sfr[off / 4] = v;		/* CMD_START stays set */
+			return;
+		}
+		v &= ~SDMMC_CMD_START;
+		if (v & SDMMC_CMD_UPD_CLK) {
+			ciu_clk_on = sfr[SDMMC_CLKENA / 4] & SDMMC_CLKEN_ENABLE;
+			/* the clock is back after a 1.8 V switch: the card releases DAT0 */
+			if (ciu_clk_on && card.v18)
+				card.busy = false;
+		}
+	}
 	sfr[off / 4] = v;
 }
 
@@ -489,13 +532,6 @@ static void dw_mci_queue_request(struct dw_mci *h, struct dw_mci_slot *s,
 				 struct mmc_request *mrq)
 {
 	queued = true;
-}
-
-static void dw_mci_setup_bus(struct dw_mci_slot *s, bool force)
-{
-	/* the clock is back after a 1.8 V switch: the card releases DAT0 */
-	if (s->clock && card.v18)
-		card.busy = false;
 }
 
 void mmc_request_done(struct mmc_host *h, struct mmc_request *mrq)
@@ -583,7 +619,12 @@ static void boot(int g, bool selftest, u8 l31, u8 l2)
 	np_rails.selftest = selftest;
 	registrations = attr_groups = 0;
 	log_st_pass = log_st_fail = log_closed = log_blocked = log_off_ok = log_off_bad = 0;
-	log_found_on = log_vmmc_refused = log_vqmmc_refused = 0;
+	log_found_on = log_vmmc_refused = log_vqmmc_refused = log_clk_kept = 0;
+	ciu_clk_on = dat0_stuck = false;
+	cmd_timeout = 0;
+#ifdef MODEL_RESET_ONCE
+	sd_found_on_warned = false;	/* a new boot */
+#endif
 	pmic_writes = 0;
 	n_wlog = 0;
 	memset(attempts, 0, sizeof(attempts));
@@ -609,6 +650,7 @@ static void boot(int g, bool selftest, u8 l31, u8 l2)
 	mmc.supply.vqmmc = &c_vqmmc;
 	mmc.ocr_avail = mmc_regulator_get_ocrmask(&c_vmmc);
 	mmc.f_init = 400000;
+	host.bus_hz = 200000000;
 	mmc.ios.power_delay_ms = 10;
 	mmc.ios.power_mode = MMC_POWER_UNDEFINED;
 	host_up = true;
@@ -913,6 +955,64 @@ int main(int argc, char **argv)
 	CHECK(log_found_on == 0 && pmic_writes == 0, "closed, rails off: warning %d", log_found_on);
 	boot(1, false, 0xe8, 0xe8);
 	CHECK(log_found_on == 0, "gate open: closed-gate warning printed");
+
+	/* int15 s4 (Sol R4 S11): the real dw_mci_setup_bus()/mci_send_cmd() */
+	scenario("S11-clock-stop-timeout");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		card.present = false;		/* removal; the clock stop times out */
+		cmd_timeout = -1;
+		mmc_power_off(&mmc);
+		end_step("power off, clock stop timing out");
+		CHECK(l2_on() && l31_on() && log_clk_kept == 1, "clock not stopped: 0x68=%#04x 0x4a=%#04x kept %d",
+		      pmic[0x68], pmic[0x4a], log_clk_kept);
+		CHECK(host.vqmmc_enabled && host.vqmmc_off_failed && mmc.regulator_enabled &&
+		      rdevs[0]->use_count == 1 && rdevs[1]->use_count == 1,
+		      "references after a kept power: vq %d/%d vmmc %d uses %d/%d", host.vqmmc_enabled,
+		      host.vqmmc_off_failed, mmc.regulator_enabled, rdevs[0]->use_count, rdevs[1]->use_count);
+		cmd_timeout = 0;
+		card.present = true;
+		mmc_power_up(&mmc, mmc.ocr_avail);
+		end_step("power up after a kept power");
+		mmc_power_off(&mmc);		/* the next power off */
+		end_step("next power off");
+		CHECK(!l2_on() && !l31_on() && rdevs[0]->use_count == 0 && rdevs[1]->use_count == 0,
+		      "next power off: 0x68=%#04x 0x4a=%#04x", pmic[0x68], pmic[0x4a]);
+	}
+
+	scenario("S11-clock-stop-busy");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		dat0_stuck = true;		/* busy wait and update-clock command time out */
+		mmc_power_off(&mmc);
+		end_step("power off, DAT0 busy");
+		CHECK(l2_on() && l31_on(), "DAT0 busy: 0x68=%#04x 0x4a=%#04x", pmic[0x68], pmic[0x4a]);
+		dat0_stuck = false;
+		mmc_power_up(&mmc, mmc.ocr_avail);
+		mmc_power_off(&mmc);
+		end_step("power off, DAT0 released");
+		CHECK(!l2_on() && !l31_on(), "DAT0 released: 0x68=%#04x 0x4a=%#04x", pmic[0x68], pmic[0x4a]);
+	}
+
+	scenario("S11-clock-stop-retry");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		cmd_timeout = 1;		/* the first clock stop times out once */
+		mmc_power_off(&mmc);
+		end_step("power off, one clock-stop timeout");
+		CHECK(!l2_on() && !l31_on() && log_clk_kept == 0 && !ciu_clk_on,
+		      "reset + retry: 0x68=%#04x 0x4a=%#04x kept %d", pmic[0x68], pmic[0x4a], log_clk_kept);
+	}
+
+	/* Sol R4 S13: strictly once per boot, also over a repeated probe */
+	scenario("S13-warning-once");
+	boot(0, false, 0xe8, 0xe8);
+	CHECK(sd_driver.probe(&pdev) == 0, "second probe");
+	CHECK(log_found_on == 1 && pmic_writes == 0, "closed-gate warning %d times over two probes",
+	      log_found_on);
 
 	printf("%s sd-power-model: %lu checks, %lu failures%s%s\n", fails ? "FAIL" : "PASS",
 	       checks, fails, fails ? ", failed:" : "", failed_list);

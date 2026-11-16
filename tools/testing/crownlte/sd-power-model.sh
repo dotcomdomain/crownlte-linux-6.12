@@ -22,6 +22,9 @@
 #   M10 crownlte-acpm-sd.c: no closed-gate found-powered warning    -> S10-closed-found-on
 #   M11 dw_mmc.c: power off vmmc first (4.9 order)                  -> S10-power-off-order
 #   M12 crownlte-acpm-sd.c: vqmmc on without the fresh vmmc-on read -> S10-vqmmc-enable-needs-vmmc
+#   M13 dw_mmc.c: rails off after a failed clock stop            -> S11-clock-stop-timeout
+#   M14 crownlte-acpm-sd.c: per-instance (per-probe) warning flag -> S13-warning-once
+#   M15 dw_mmc.c: no controller reset + clock-stop retry          -> S11-clock-stop-retry
 set -eu
 here=tools/testing/crownlte/sd-power-model
 t=$(mktemp -d)
@@ -50,8 +53,12 @@ tree() {	# $1 dir, $2 revision ("" = working tree)
 
 run() {		# $1 dir: build and run the model, model output in $1/out
 	python3 "$here/extract.py" "$1" "$1/gen.c"
+	# a provider with the once-per-boot flag: every model boot() is a new boot
+	once=
+	grep -q 'static bool sd_found_on_warned' "$1/drivers/regulator/crownlte-acpm-sd.c" &&
+		once=-DMODEL_RESET_ONCE
 	gcc -std=gnu11 -O1 -g -Wall -Werror -Wno-unused-function -Wno-unused-variable \
-		-Wno-unused-but-set-variable -fsanitize=address,undefined \
+		-Wno-unused-but-set-variable -fsanitize=address,undefined $once \
 		-DCONFIG_EXYNOS_ACPM -I"$t/shim" -I"$here" -I"$1/include" \
 		-I"$1/drivers/mmc/host" -DGEN_C="\"$1/gen.c\"" \
 		-DPROVIDER_C="\"$1/drivers/regulator/crownlte-acpm-sd.c\"" \
@@ -94,4 +101,7 @@ mutant M9 drivers/regulator/crownlte-acpm-sd.c 's/i < SD_NUM && policy == 1 && !
 mutant M10 drivers/regulator/crownlte-acpm-sd.c 's/if \(policy != 1 && !rr\[SD_VMMC\]/if (0 \&\& !rr[SD_VMMC]/' S10-closed-found-on
 mutant M11 drivers/mmc/host/dw_mmc.c 's/!\(drv_data && drv_data->vswitch_49\)\)(\s+mmc_regulator_set_ocr)/1)${1}/' S10-power-off-order
 mutant M12 drivers/regulator/crownlte-acpm-sd.c 's/if \(rdev_get_id\(rdev\) == SD_VQMMC && !sd_vmmc_fresh_on\(s->dev\)\)/if (0)/' S10-vqmmc-enable-needs-vmmc
-echo "PASS sd-power-model.sh: working tree passes, 12/12 mutants killed"
+mutant M13 drivers/mmc/host/dw_mmc.c 's/clk_off = dw_mci_setup_bus\(slot, false\);/clk_off = (dw_mci_setup_bus(slot, false), true);/' S11-clock-stop-timeout
+mutant M14 drivers/regulator/crownlte-acpm-sd.c 's/ &&\s+!sd_found_on_warned\) \{/) {/' S13-warning-once
+mutant M15 drivers/mmc/host/dw_mmc.c 's/clk_off = dw_mci_ctrl_reset\(slot->host, SDMMC_CTRL_RESET\) &&/clk_off = 0 \&\&/' S11-clock-stop-retry
+echo "PASS sd-power-model.sh: working tree passes, 15/15 mutants killed"

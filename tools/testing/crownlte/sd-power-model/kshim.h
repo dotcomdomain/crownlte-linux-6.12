@@ -44,6 +44,8 @@ typedef unsigned int gfp_t;
 #define USEC_PER_MSEC 1000L
 #define NSEC_PER_MSEC 1000000L
 #define likely(x) (x)
+#define wmb() do { } while (0)
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define unlikely(x) (x)
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -246,6 +248,7 @@ static inline int regulator_set_voltage_triplet(struct regulator *regulator,
 #define MMC_TIMING_MMC_DDR52 8
 #define MMC_TIMING_MMC_HS200 9
 #define MMC_TIMING_MMC_HS400 10
+#define MMC_CAP_NEEDS_POLL (1 << 5)
 #define MMC_CAP2_FULL_PWR_CYCLE (1 << 2)
 #define MMC_CAP2_HS400_ES (1 << 20)
 #define MMC_VDD_165_195 0x00000080
@@ -283,7 +286,7 @@ struct mmc_supply { struct regulator *vmmc, *vqmmc; };
 struct mmc_host {
 	struct device class_dev; struct device *parent;
 	const struct mmc_host_ops *ops; struct mmc_ios ios;
-	u32 caps, caps2, ocr_avail; unsigned int f_init, f_min, f_max;
+	u32 caps, caps2, ocr_avail; unsigned int f_init, f_min, f_max, actual_clock;
 	struct mmc_supply supply; bool regulator_enabled;
 	bool cqe_on; const struct mmc_cqe_ops *cqe_ops;
 	void *private;

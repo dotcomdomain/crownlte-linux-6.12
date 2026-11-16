@@ -24,7 +24,8 @@ FUNCS = [
         "mmc_regulator_set_ocr", "mmc_regulator_set_voltage_if_supported",
         "mmc_regulator_set_vqmmc"]),
     ("drivers/mmc/host/dw_mmc.c", [
-        "dw_mci_ctrl_reset", "?dw_mci_vsig_unconfirmed", "dw_mci_request",
+        "dw_mci_ctrl_reset", "dw_mci_wait_while_busy", "mci_send_cmd",
+        "dw_mci_setup_bus", "?dw_mci_vsig_unconfirmed", "dw_mci_request",
         "dw_mci_set_ios", "dw_mci_card_busy", "?dw_mci_vswitch_49_settle",
         "dw_mci_switch_voltage"]),
 ]
