@@ -519,7 +519,16 @@ static int sd_probe(struct platform_device *pdev)
 	rr[SD_VMMC] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SD_L31_REG, &v[SD_VMMC]);
 	rr[SD_VQMMC] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SD_L2_REG, &v[SD_VQMMC]);
 
-	for (i = 0; i < SD_NUM; i++) {
+	/*
+	 * int15: with G-SD closed the rails are not registered, so the card
+	 * host stays deferred and no SD stack comes up, exactly what int14 r6
+	 * did on hardware (there this probe failed at registration, -EINVAL:
+	 * no rail, no host). The daily DTB keeps G-SD closed and so keeps that
+	 * behaviour until the int15-sd attended test passes
+	 * (Documentation/crownlte/integration-15.md). With the gate open the
+	 * rails register as below.
+	 */
+	for (i = 0; i < SD_NUM && policy == 1; i++) {
 		struct regulator_config cfg = { .dev = dev, .driver_data = s };
 		struct regulator_dev *rdev;
 		struct device_node *np;
@@ -560,6 +569,8 @@ static int sd_probe(struct platform_device *pdev)
 			 v[SD_VQMMC], sd_state_name(SD_VQMMC, v[SD_VQMMC]),
 			 sd_volt_name(SD_VQMMC, v[SD_VQMMC]),
 			 policy == 1 ? "OPEN" : "closed (read only)");
+	if (policy != 1)
+		dev_info(dev, "G-SD closed: rails not registered, no SD host (int14 r6 behaviour until the int15-sd hardware test)\n");
 	return 0;
 }
 
