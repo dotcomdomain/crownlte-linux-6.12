@@ -1,6 +1,9 @@
 # TEE R1: read-only RPMB relay and SWd log (crownlte-tee-r1)
 
-Status: build-only, 2026-11-16. Nothing here has run on the phone. A Sol review is pending.
+Status: build-only, 2026-11-16. Nothing here has run on the phone. Sol review R1 = CHANGES
+(S1 blocker: SWd log reader double fetch; S2: guard counters per attempt; S3: R1-b started the
+gatekeeper after a failed keymaster client). All three are fixed below (section 10); re-review
+pending.
 Base: `crownlte-integration-14` f7647c1e7 (int14 r6, Sol-approved, hardware PASS).
 `crownlte-tee-3` 22a6b88cc (MobiCore driver, session, blob and registry guards) is already
 an ancestor of f7647c1e7, so nothing had to be merged.
@@ -33,8 +36,8 @@ Owner decisions (2026-11-07):
 | read-only relay | `drivers/ufs/host/crownlte-srpmb-ro.c`, policy `crownlte-srpmb-ro-policy.h`, Kconfig `SCSI_UFS_CROWNLTE_SRPMB_RO` | probes only on a `samsung,ufs-srpmb-ro` DT node |
 | UFS guard exception | `drivers/ufs/core/ufshcd-readonly.h` `ufshcd_rpmb_read_command()`, `ufshcd.c` `ufshcd_crownlte_rpmb_ro()` | effective only for commands carrying the relay tag |
 | relay tag | `include/scsi/scsi_cmnd.h` `SCMD_CROWNLTE_RPMB_RO`, cleared per request in `scsi_initialize_rq()` | none |
-| guard counters | `struct ufs_hba` `crownlte_rpmb_{out_ok,in_ok,refused}` | 0 |
-| SWd log forwarding | `MobiCoreDriver/main.c` DT `samsung,tee-swd-log` → `mc_logging_enable()`; bounded reader in `logging.c` | off (as 4.9) |
+| guard counters | `struct ufs_hba` `crownlte_rpmb_{out_checked,in_checked,refused,out_submitted,in_submitted}` | 0 |
+| SWd log forwarding | `MobiCoreDriver/main.c` DT `samsung,tee-swd-log` → `mc_logging_enable()`; reader `mc_log_drain()` in `logging_reader.h` (one header snapshot per run) | off (as 4.9) |
 | R1 trial DTBs | `exynos9810-crownlte-tee-r1.dtsi`, `romram-v23a-int14-tee-r1a.dts`, `-tee-r1b.dts` | only these two DTBs |
 | config | `arch/arm64/configs/crownlte-tee-r1.config` = `crownlte-int14.config` + `CONFIG_SCSI_UFS_CROWNLTE_SRPMB_RO=y` | |
 
@@ -179,21 +182,41 @@ sysfs `/sys/bus/platform/devices/ufs-srpmb/`:
 ```
 irqs= served= reads_ok= reads_failed= out_sent= in_sent= refused= wsm_counter= wsm_write= wsm_unknown=
 read_len= frame_key= frame_counter= frame_write= frame_result= frame_config= frame_other= suspended=
-guard_out_ok= guard_in_ok= guard_refused=
+guard_out_checked= guard_in_checked= guard_refused= guard_out_submitted= guard_in_submitted=
 ```
+
+The counters measure three different things (Sol R1-S2):
+
+| level | counters | counted when |
+|---|---|---|
+| logical command | `out_sent`, `in_sent` (relay) | once per `scsi_execute_cmd()` the relay makes; each served read is exactly one OUT and one IN |
+| validated attempt | `guard_out_checked`, `guard_in_checked`, `guard_refused` | every `ufshcd_queuecommand()` call that evaluates a SECURITY PROTOCOL command. A HOST_BUSY requeue, a UNIT ATTENTION retry or an error-handler retry is validated again, payload included, and counted again |
+| submission | `guard_out_submitted`, `guard_in_submitted` | a relay-tagged command handed to the controller (`ufshcd_send_command()`; the kind is taken before the send, because the command may complete and be reused right after it) |
+
+On a clean run, `submitted >= logical` (every successful command reached the device at least
+once) and `checked >= submitted` (every submission was validated in the same queue attempt).
+The differences are retries and requeues; they are reported and are not a failure.
 
 TEE driver: `SWd log forwarding on (samsung,tee-swd-log)`, then SWd lines as `mtk|...` (Kinibi
 kernel) and `<source>|...` (TAs and drivers).
 - The forwarded lines are SWd-controlled text. Treat trial logs as private, as with the other
   packs.
-- The reader stops (`Bad log header ...`) if the SWd's head or length leaves the shared
-  buffer, or if the length changes while the reader runs.
-- Each worker run reads at most one buffer's worth of messages.
+- The SWd owns the whole trace buffer, header included. `mc_log_drain()` (Sol R1-S1):
+  - fetches `version`, `length` and `head` exactly once per run (`READ_ONCE`) into a snapshot;
+  - validates the snapshot together with the normal-world tail: length within
+    8..(allocation − 12), head and tail message boundaries with `p + 8 <= length`;
+  - wraps with the snapshot length only, which keeps that invariant for every position read;
+  - copies each whole 8-byte message into a local struct before decoding it;
+  - emits at most one buffer's worth per run.
+- A bad version or snapshot stops forwarding (`Bad log data ...` / `Bad log header ...`) and
+  leaves the tail unchanged.
+- `mc_logging_run()` reads head once, as a scheduling hint only. The self-test view
+  (`mc_logging_get_selftest_info()`) only reports the header values.
 
 ## 4. Tests
 
 `tools/testing/crownlte/srpmb-ro-test.sh` (host, ASan/UBSan) uses both policy headers verbatim.
-**5,021,081 checks, 0 FAIL; mutants 29/29 caught.**
+**5,021,081 checks, 0 FAIL; mutants 29/29 caught** (unchanged by the S2 counter split).
 - every WSM type (0..10, 16, 0x100, 0x80000003, 0xffffffff) × every frame type
   0x0000..0xffff: exactly one served pair (3, 0x0004);
 - the relay model sends nothing for a refusal and exactly OUT+IN for a read;
@@ -217,8 +240,32 @@ Mutants weaken one rule each:
 - SECURITY PROTOCOL in the normal read-only list;
 - wrong CDB specific.
 
+`tools/testing/crownlte/swd-log-test.sh` (host, ASan/UBSan; Sol R1-S1) uses `logging_reader.h`
+verbatim on an exact-size allocation. A hostile secure world rewrites the header and messages
+after every fetch and every copy. **21,375,915 checks, 0 FAIL; mutants 13/13 caught.**
+- The review case: allocation 262144, length 262132, tail 262120, the length raised during the
+  wrap and restored before the next check. Result: one copy, tail 0, and a later raised length
+  is refused.
+- Functional order and wrap for lengths 8..262132.
+- 15 bad snapshots, an allocation smaller than the header, and 200000 random hostile drains over
+  four allocation sizes.
+- Checked every time: exactly 3 header fetches per drain, every copy inside the snapshot and
+  the allocation, no copy for a bad snapshot, a valid tail afterwards.
+- Mutants: the wrap or the loop re-fetches; each range, alignment, version or minimum check
+  dropped; wrap at length; the allocation as the maximum; tail moved on error.
+
+The ROM-RAM side has `t3-rpmb-fixture.c` (119 checks; Sol R1-S2/S3; built by `build.sh`). It
+runs the runner's own parser, gate and end verdict on stats lines in the kernel format:
+- a clean run, UNIT ATTENTION retries and HOST_BUSY requeues: PASS;
+- each refusal type, guard refusal, read failure, suspend, unavailable counter, refusal-sum
+  mismatch, logical mismatch, no read, an unsubmitted OUT/IN and an unvalidated submission:
+  FAIL;
+- parser edge cases.
+
+`t3-rpmb-mutants.sh`: 14/14 caught, including the old `checked == logical` equality.
+
 Build: W=1 on `crownlte-srpmb-ro.c`, `ufshcd.c`, `scsi_lib.c`, `logging.c`, `main.c`: 0
-warnings. Image rc 0, 0 warnings (incremental on the int14 tree), and a re-make compiles
+warnings (fix round: `logging.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` again 0). Image rc 0, 0 warnings (incremental on the int14 tree), and a re-make compiles
 nothing. Config stable under olddefconfig. checkpatch: 0 errors; the remaining warnings are
 long lines, the split format string of `stats` and `sizeof` loops in the host test.
 
@@ -228,13 +275,15 @@ rom-ram branch `tee-r1` (worktree `/mnt/ssd/tee-r1-romram`) starts at `romram-ad
 04d7074 (build-41, PID1 Sol R3 approved).
 - 3a15079 merges `tee-t3` 68655ca.
 - ce205a2 adds stages `r1a`/`r1b` (see `RUN-SHEET.md` "TEE R1").
+- 925deac makes the accounting retry-aware and adds the stop gates (Sol R1-S2/S3).
 
 Rebuilt from this branch, build-41's recipe gives a byte-identical ramdisk (9c899d79).
 
 | ramdisk | flags | sha256 |
 |---|---|---|
-| build-48 | `TEE_T2=1 TEE_T3=r1a ADB=1 ADB_ROOT=1 DEADLINE=600` | 6b09b8ec80cefe18c5e3e0e399e427ff5d6d1ac8a3c4502b64bc6fb199ca93bb |
-| build-49 | `TEE_T2=1 TEE_T3=r1b ADB=1 ADB_ROOT=1 DEADLINE=600` | 50f44c170ff1043ea0059ff282fa606a97e25eae7ce5bb5fd57262847a5f20d0 |
+| build-50 | `TEE_T2=1 TEE_T3=r1a ADB=1 ADB_ROOT=1 DEADLINE=600` | 3e54fa99a14ec0198090e1f42b6303ad5c45f7ae5c1ccbebec8a2c38e39cb958 |
+| build-51 | `TEE_T2=1 TEE_T3=r1b ADB=1 ADB_ROOT=1 DEADLINE=600` | d85486365c7cacc76a6e0b531f105722f656ece758f9109859300f16d3207213 |
+| build-48 / build-49 (superseded) | the same flags before the Sol R1 fixes | 6b09b8ec... / 50f44c17... |
 
 `EFS_RO_DIR` cannot be combined with `TEE_T2`; T2 mounts a read-only RAM copy of the whole
 EFS. The build-41 extras that need it (`SHUB_S2`, `AUDIO_A5`) are therefore not in the TEE
@@ -262,47 +311,68 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
    - `ready: WSM ... hwirq 492 registered`.
 4. Runner:
    - `T3 rpmb relay ready after ...`;
-   - `T3 rpmb pre-flight irqs=... refused=0 ... guard_refused=0`;
-   - `T3 PASS RPMB relay ready, read-only, no refusals so far`;
+   - `T3 rpmb gate irqs=... refused=0 ... guard_refused=0 ...`;
+   - `T3 PASS RPMB relay ready, read-only, nothing refused or failed so far`;
    - `T3 PASS pre-flight stage=r1a (..., read-only RPMB relay ready)`.
 5. Daemon: `tee session-guard: admin-load-driver ... allowed` ×3, and **no**
    `mcp_cmd: open session: res 32`.
    - The relay logs `#n read addr 0x.... ...: ok` during the loads; 4.9 did about 3 here.
-   - Then `T3 daemon ready=1 driver_loads_allowed=3 (want 3) blob_refusals=0`.
-6. Keymaster client: `tee session-guard: open-trustlet uuid=ffff..3e type=3 ... allowed`, more
+   - Then `T3 daemon ready=1 driver_loads_allowed=3 (want 3) blob_refusals=0` and
+     `T3 rpmb after-driver-loads ...`.
+6. Before the keymaster client: `T3 R1 gate before the keymaster client: fatal kmsg lines=0`, the
+   runner gate (step 4 lines again), then the client launch, which runs the gate once more.
+7. Keymaster client: `tee session-guard: open-trustlet uuid=ffff..3e type=3 ... allowed`, more
    relay reads (4.9: about 15), then `T3 PASS km stage=a0`.
-7. End, on the P; stream and in kmsg as `crownlte-romram: T3 rpmb ...`:
-   - `T3 rpmb end ...`;
-   - `T3 rpmb refusals by type: ... total=0`;
-   - `T3 rpmb no-write evidence: every one of N SECURITY PROTOCOL OUT was a classified 0x0004
-     read request (out_sent=served=guard_out_ok), relay refusals=0, guard refusals=0`;
+8. R1-b only: `T3 R1 gate before the gatekeeper client ...`, the gatekeeper open-trustlet
+   allowed, `T3 PASS gk stage=b0`.
+9. End, on the P; stream and in kmsg as `crownlte-romram: T3 rpmb ...`:
+   - `T3 rpmb end <stats>`;
+   - `T3 rpmb refusals by type: ... total=0 guard=0`;
+   - `T3 rpmb commands: logical out=N in=N; validated attempts out=A in=B; submitted out=C in=D
+     (retries/requeues out=C-N in=D-N)`;
+   - `T3 rpmb no-write evidence: ...`;
+   - `T3 R1 fatal kmsg lines=0`;
    - `T3 PASS rpmb stage=r1a reads_ok=N`;
    - `T3 RESULT stage=r1a PASS`.
 
 **PASS (R1-a):**
-- `T3 RESULT stage=r1a PASS`: daemon ready, 3 driver loads, keymaster opened, no blob
-  refusal, no EFS write, rpmb PASS;
-- no `res 32` in kmsg;
-- `reads_ok` ≥ 1 (4.9: 15-20 for this sequence) and `reads_failed` = 0;
-- all refusal counters 0 and `guard_refused` = 0;
-- `out_sent` = `served` = `guard_out_ok` and `in_sent` = `guard_in_ok`;
-- no `diagnostic rejects SCSI opcode b5` or `a2`.
+- `T3 RESULT stage=r1a PASS`. The runner requires: daemon ready, 3 driver loads, keymaster
+  opened, no blob refusal, no EFS write, rpmb end verdict clean, no fatal kmsg line;
+- the rpmb end verdict (`rpmb_end_problems()`, retry-aware):
+  - every refusal counter, `refused`, `guard_refused`, `reads_failed` and `suspended` are 0,
+    and no counter is unavailable;
+  - `reads_ok` = `served` ≥ 1 (4.9: 15-20 for this sequence);
+  - `out_sent` = `served` and `in_sent` = `out_sent`;
+  - `guard_out_submitted` ≥ `out_sent` and `guard_in_submitted` ≥ `in_sent`;
+  - `guard_out_checked` ≥ `guard_out_submitted` and `guard_in_checked` ≥ `guard_in_submitted`;
+- no fatal kmsg line: `mcp_cmd: open session: res 32`, `Initialized magic number`,
+  `check magic fail`, `partition ctx loading fail`, `RPMB work is out of retry_cnt`,
+  `read data error in LDFW`, `write error in LDFW`, `diagnostic rejects SCSI opcode a2|b5`.
 
 **PASS (R1-b):** the same, plus `T3 PASS gk stage=b0` and both open-trustlet lines allowed.
 
 **What proves no write was issued:**
 - `wsm_write` = `wsm_counter` = `frame_*` = 0: the SWd never asked for one.
-- `out_sent` = `served`: every OUT the relay issued was a read request it classified.
-- `guard_out_ok` = `out_sent` and `guard_refused` = 0: the guard saw only those OUTs, each with
-  a 0x0004 payload, and nothing else.
+- `out_sent` = `served`: every logical OUT was a read request the relay classified.
+- `guard_refused` = 0, and every submitted OUT (`guard_out_submitted`) went through
+  `ufshcd_rpmb_read_command()` in the same queue attempt (`checked` ≥ `submitted`). That
+  validation read the payload being DMAed as 0x0004, so every OUT that reached the device was
+  a read request.
 - The relay has no code that could send anything else (section 3).
 
-**STOP rules:**
-- Any refusal (relay or guard), `reads_failed` > 0, `res 32`, or a SWd line about RPMB magic or
-  partition init: stop, keep the logs, do not run R1-b and do not attempt writes. Report the
-  logged frame types and addresses.
-- `failed: smc` or no `ready` within 60 s: the daemon is not started (runner) and the stage
-  fails. Report.
+**STOP rules** (the runner enforces them; Sol R1-S3):
+- The gate (`rpmb-gate`; also part of the pre-flight and of every client launch) refuses to
+  start anything when any of these is non-zero: a refusal, `guard_refused`, `reads_failed`,
+  `suspended`, or an unavailable counter. `tee-t3.sh` additionally refuses on any fatal kmsg
+  line (list above).
+- R1-b starts the gatekeeper client only if the keymaster client exited 0 with its PASS line
+  and the gate is clean. Otherwise:
+  `T3 STOP: gatekeeper client NOT started ...; collecting evidence`, then the stage goes
+  straight to traces, daemon stop, rpmb end and `RESULT ... FAIL`.
+- The operator: on FAIL, keep the logs, do not run R1-b, do not attempt writes, and report
+  the logged frame types and addresses.
+- `failed: smc` or no `ready` within 60 s: the daemon is not started and the stage fails.
+  Report.
 - If R1-a still gets res 32 with reads served and nothing refused, the RPMB hypothesis is
   wrong or incomplete. Read the forwarded SWd lines before anything else.
 
@@ -310,15 +380,16 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | value |
 |---|---|
-| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs (+ this doc) |
-| Image | 6dbe31b805e901312707f30f07c4f43abdd0db9292014c0c4ef835dfbc2d7615 (KO `/mnt/ssd/tee-r1-tools/ko-r1`, build `/mnt/ssd/tee-r1-out`) |
+| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2) (+ this doc update) |
+| Image | 0f4b6f0cc353a034fa87b115236dae10fb6987ccfc9d645cf3f4996f5dc6cc24 (KO `/mnt/ssd/tee-r1-tools/ko-r1-fix1`, build `/mnt/ssd/tee-r1-out`); superseded 6dbe31b8 (`ko-r1`) |
 | config | `crownlte-tee-r1.config` 1a870711a6c9e1bf703f43d723470a6e4fa633064da2c59021ae920d77481be4 |
 | DTB tee-r1a | 2ff2c8849b779647ba34f943444dc5a9324329be3ebd35e82375974ced2b8a9b |
 | DTB tee-r1b | df832ce316194452828f9f73b32f480ae82f2593a0b8b6b8b95e08ea39d03808 |
 | daily DTB (unchanged) | 50db2a14882c156593b3996ea839f8d3f181c01f389acdefb78cfec47ed948a2 (= r6) |
 | int14 trial DTB (unchanged) | 17650d5aba5fb1748e853b79775c317fbbd8254c8828e14de8b1afbd2e61fde7 (= r6) |
-| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery 3161613c1475bb6c25d815983c2079a85a604a0e656776beeff53dfff52e11d2 |
-| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery 63eee4afe1ad5e92048c7850454a0b8d2d68838f233005fbf851a49b5940f12e |
+| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery a43e3143d81a16b7b87f551b95cedb4fcf00790870d43d79b16081c37972fd77 (Image 0f4b6f0c, build-50) |
+| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery eb8853f0c18930f873a02d21eaff73a76f3b2d1248193409c05238cab7039ee8 (Image 0f4b6f0c, build-51) |
+| superseded packs | `pack-romram-tee-r1-a-s1` 3161613c, `pack-romram-tee-r1-b-s1` 63eee4af (before the Sol R1 fixes; do not run) |
 | shim / restore | bbea9590, restore RECOVERY 8763860c |
 
 ## 8. Open points
@@ -346,8 +417,16 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | state |
 |---|---|
-| R1 kernel (relay, guard exception, tag, SWd log, DTBs) | built, host-tested; Sol review pending |
-| R1 ramdisks build-48/49, packs tee-r1-a/-b | built; Sol review pending; not run |
+| R1 kernel (relay, guard exception, tag, SWd log, DTBs) | built, host-tested; Sol R1 CHANGES (S1-S3) fixed; re-review pending |
+| R1 ramdisks build-50/51, packs tee-r1-a/-b | built; re-review pending; not run (build-48/49 and the -s1 packs are superseded) |
 | R1-a hardware run | not started (needs a phone slot) |
 | R1-b hardware run | after R1-a PASS |
 | writes (policy b) | not started, separate stage |
+
+## 10. Sol review R1 (CHANGES) and fixes
+
+| id | severity | finding | fix | tests |
+|---|---|---|---|---|
+| S1 | blocker | `logging.c`: the wrap re-read the SWd length after validation of a cached copy; validation checked only `tail < length`. The SWd could raise the length during the wrap and restore it, so a message read went 4 bytes past the 256 KiB allocation | 8e4a59307: `logging_reader.h` `mc_log_drain()`. One snapshot of version/length/head per run; snapshot validated with the tail (`p + 8 <= length <= allocation − header`); wrap with the snapshot only; whole message copied before decoding. The rest of the reader was reviewed: `log_msg()` decoded `ctrl` twice from shared memory and now decodes a copy; `mc_logging_run()` reads head once as a hint | `swd-log-test.sh`: 21,375,915 checks, mutants 13/13 |
+| S2 | should | guard counters counted queue attempts (requeues included) but were compared for equality with logical commands | 464dad793: three levels, logical / validated attempts / submissions (section 3). Validation still runs on every attempt. rom-ram 925deac: retry-aware end verdict | `t3-rpmb-fixture` 119 checks, mutants 14/14 |
+| S3 | should | R1-b launched the gatekeeper client after a failed keymaster client; the pre-flight did not check `reads_failed` | rom-ram 925deac: the gate (refusals, guard refusals, read failures, suspend, unavailable counters) at pre-flight, before and inside every client launch, plus a fatal kmsg scan; gatekeeper only after keymaster status 0 + PASS + clean gate; any fatal line fails the stage | `t3-rpmb-fixture` (gate cases), `tee-t3.sh` syntax check; no hardware |
