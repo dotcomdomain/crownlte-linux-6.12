@@ -152,6 +152,18 @@ config SCSI_UFS_EXYNOS9810
 	  Experimental host driver for diagnostic bring-up. Samsung FMP inline
 	  encryption is not implemented. Do not mount Android userdata with it.
 
+config SCSI_UFS_CROWNLTE_SRPMB_RO
+	bool "Crownlte read-only RPMB relay for the Trustonic secure world (TEE R1)"
+	depends on SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO && ARM64 && HAVE_ARM_SMCCC
+	help
+	  Serves the secure world's RPMB requests (4.9 ufs-srpmb: SMC
+	  0x82003811 shared buffer, SPI 460) for one request kind only:
+	  Authenticated Data Read (0x0004). Key programming, counter reads,
+	  authenticated writes and every other request are refused before any
+	  SCSI command; the driver has no write path. Probes only on a
+	  "samsung,ufs-srpmb-ro" DT node (TEE R1 trial DTBs). See
+	  Documentation/crownlte/tee-r1.md.
+
 config SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO
 	bool "Crownlte guarded delayed UFS diagnostic"
 	depends on SCSI_UFS_EXYNOS9810 && OF
