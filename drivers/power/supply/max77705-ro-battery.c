@@ -519,7 +519,6 @@ struct mx_ro {
 	bool kick_en;
 	bool kicking;			/* last decision was "kick" */
 	bool kick_dead;			/* CNFG_06 changed: never again */
-	bool otg_closed_warned;		/* int15: closed-gate boost logged (once per boot) */
 	/*
 	 * int13-fix r2: 4.9's temperature state, as sec_battery.c keeps it
 	 * (see mx_kick_t49()): health, status NOT_CHARGING, swelling_mode,
@@ -2189,13 +2188,20 @@ static void mx_pmic_id_refresh(struct mx_ro *m)
  * CNFG_00 = 0x04), so a boost left on by the boot firmware or a previous
  * kernel is reported for the owner.
  */
+/*
+ * int15 s4 (Sol R4-S13): once per boot, not per device instance: a rebind
+ * allocates a new struct mx_ro, so the flag lives outside it. Only read and
+ * set under the one instance's m->lock (one battery monitor per boot).
+ */
+static bool mx_otg_closed_warned;
+
 static void mx_otg_closed_check(struct mx_ro *m, u8 cnfg00)
 {
-	if (m->otg_closed_warned || !(cnfg00 & CNFG00_OTG_BOOST))
+	if (mx_otg_closed_warned || !(cnfg00 & CNFG00_OTG_BOOST))
 		return;
 	if (exynos9810_max77705_otg_gate_state() != 0)
 		return;
-	m->otg_closed_warned = true;
+	mx_otg_closed_warned = true;
 	dev_warn(m->dev, "G-OTG closed: VBUS boost found on (CNFG_00 %02x, OTG|BOOST %02x): left unchanged: gate closed\n",
 		 cnfg00, (u8)(cnfg00 & CNFG00_OTG_BOOST));
 }

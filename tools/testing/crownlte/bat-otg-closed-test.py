@@ -6,12 +6,12 @@ monitor's read-only closed-gate boost warning, mx_otg_closed_check() in
 drivers/power/supply/max77705-ro-battery.c, compiled from the real source.
 
 Checks: with G-OTG closed (gate state 0) and CNFG_00 OTG|BOOST set, exactly
-one warning per boot with the register value and "left unchanged: gate
+one warning per boot (also across a rebind, s4) with the register value and "left unchanged: gate
 closed"; nothing with the gate armed (1) or not decided (-EAGAIN), or with
 the boost bits clear; and NO charger write in any case (the write functions
 the driver has are stubbed and counted). Mutants (each must FAIL): the
-helper writes CNFG_00, the once-per-boot flag dropped, a warning while the
-gate is not decided.
+helper writes CNFG_00, the once-per-boot flag dropped, the flag kept per
+instance (s4), a warning while the gate is not decided.
 Usage: bat-otg-closed-test.py [--src TREE] [--mutants]
 """
 import argparse
@@ -48,13 +48,14 @@ HARNESS = r"""
 typedef unsigned char u8;
 #define BIT(n) (1u << (n))
 %(defs)s
-struct mx_ro { void *dev, *adap; bool otg_closed_warned; };
+struct mx_ro { void *dev, *adap; };
 static int gate, warns, writes;
 static char last[256];
 static int exynos9810_max77705_otg_gate_state(void) { return gate; }
 /* the driver's charger write paths, counted: the helper must call none */
 static int mx_chg_restart_write(void *adap, u8 v, bool on) { (void)adap; (void)v; (void)on; writes++; return 0; }
 #define dev_warn(dev, ...) do { (void)(dev); warns++; snprintf(last, sizeof(last), __VA_ARGS__); } while (0)
+%(once)s
 %(body)s
 static int fails;
 #define CHECK(c, what) do { if (!(c)) { fails++; printf("FAIL %%s\n", what); } } while (0)
@@ -74,6 +75,13 @@ int main(void)
 	for (i = 0; i < 100; i++)
 		mx_otg_closed_check(&m, 0x1f);
 	CHECK(warns == 1, "once per boot");
+	/* s4 (Sol R4-S13): a rebind allocates a new instance: still no second warning */
+	{
+		struct mx_ro rebound = { 0 };
+
+		mx_otg_closed_check(&rebound, 0x1f);
+		CHECK(warns == 1, "once per boot across a rebind (new instance)");
+	}
 	/* every gate state and CNFG_00 value on a fresh boot: warn only closed + a boost bit */
 	for (i = 0; i < 3; i++)
 		for (v = 0; v < 256; v++) {
@@ -81,6 +89,7 @@ int main(void)
 			int w0 = warns;
 
 			gate = gates[i];
+			mx_otg_closed_warned = false;	/* a fresh boot */
 			mx_otg_closed_check(&b, (u8)v);
 			if ((warns - w0) != (gate == 0 && (v & 0x0a) ? 1 : 0)) {
 				fails++;
@@ -94,16 +103,27 @@ int main(void)
 """
 
 MUTANTS = {
-    "writes-cnfg00": ("m->otg_closed_warned = true;",
-                      "m->otg_closed_warned = true;\n\tmx_chg_restart_write(m->adap, cnfg00 & ~CNFG00_OTG_BOOST, false);"),
-    "not-once": ("m->otg_closed_warned = true;", ";"),
+    "writes-cnfg00": ("mx_otg_closed_warned = true;",
+                      "mx_otg_closed_warned = true;\n\tmx_chg_restart_write(m->adap, cnfg00 & ~CNFG00_OTG_BOOST, false);"),
+    "not-once": ("mx_otg_closed_warned = true;", ";"),
+    "per-instance": ("if (mx_otg_closed_warned ||", "if (m->otg_once ||"),
     "warns-undecided": ("exynos9810_max77705_otg_gate_state() != 0", "exynos9810_max77705_otg_gate_state() > 0"),
 }
 
 
 def run(text, tmp, tag):
     defs = "\n".join(l for l in text.splitlines() if re.match(r"#define\s+CNFG00_\w+", l))
-    c = HARNESS % dict(defs=defs, body=cut_func(text, "mx_otg_closed_check"))
+    m = re.search(r"^static bool mx_otg_closed_warned;$", text, re.M)
+    if not m:
+        sys.exit("bat-otg-closed-test: the static once flag is missing")
+    body = cut_func(text, "mx_otg_closed_check")
+    if "m->otg_once" in body:
+        body = body.replace("mx_otg_closed_warned = true;", "m->otg_once = true;")
+        c = HARNESS.replace("struct mx_ro { void *dev, *adap; };",
+                            "struct mx_ro { void *dev, *adap; bool otg_once; };")
+    else:
+        c = HARNESS
+    c = c % dict(defs=defs, once="static bool mx_otg_closed_warned;", body=body)
     cf = os.path.join(tmp, "t-%s.c" % tag)
     open(cf, "w").write(c)
     exe = os.path.join(tmp, "t-%s" % tag)
