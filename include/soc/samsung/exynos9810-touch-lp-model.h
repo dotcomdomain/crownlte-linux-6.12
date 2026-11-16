@@ -309,7 +309,8 @@ struct e9810_gesture {
  * 4.9 sec_ts_read_event(), SEC_TS_GESTURE_EVENT. After the keys below 4.9
  * always does input_sync() and reports KEY_BLACK_UI_GESTURE 0 (the
  * driver does too). Haptics (4.9 haptic_homekey_press/release) are not
- * part of this (gate G-HAPTIC). Returns the E9810_GK_* set.
+ * part of this decode: the driver calls the MAX77705 owner after the mid
+ * sync (int15; nothing while G-HAPTIC is closed). Returns the E9810_GK_* set.
  */
 static inline unsigned int e9810_gesture_decode(struct e9810_gesture *g)
 {

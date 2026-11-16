@@ -94,6 +94,7 @@
 #include <soc/samsung/crownlte_loglimit.h>
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_mfd.h>
+#include <soc/samsung/crownlte-max77705-pmic.h>
 #include <soc/samsung/exynos9810-sleep.h>
 #include <soc/samsung/exynos9810-display-model.h>
 #include <soc/samsung/exynos9810-touch-lp-model.h>
@@ -721,8 +722,10 @@ static void sec_ts_status_event(struct sec_ts *ts, const u8 *ev)
  * hw6: a gesture event (4.9 sec_ts.c:1380-1490), decoded by
  * e9810_gesture_decode(); event_lock held. In low power a double tap and a
  * paired single tap report KEY_POWER; awake every gesture reports
- * KEY_BLACK_UI_GESTURE (0x1c7). The 4.9 home-key haptics are not called
- * (gate G-HAPTIC).
+ * KEY_BLACK_UI_GESTURE (0x1c7). int15: the 4.9 home-key haptics
+ * (haptic_homekey_press/release after the mid sync of a low-power force
+ * event) go through the MAX77705 owner, crownlte_max77705_haptic_homekey(),
+ * which does nothing (-ENODEV) while G-HAPTIC is closed.
  */
 static void sec_ts_gesture_event(struct sec_ts *ts, const u8 *ev)
 {
@@ -786,6 +789,9 @@ static void sec_ts_gesture_event(struct sec_ts *ts, const u8 *ev)
 		input_report_key(in, SEC_TS_KEY_BLACK_UI_GESTURE, 1);
 	if (k & E9810_GK_SYNC_MID)
 		input_sync(in);
+	/* 4.9 sec_ts.c:1463/1469: low-power force home key -> haptic_homekey_release/press */
+	if (g.stype == E9810_GST_FORCE && g.lp && (k & E9810_GK_SYNC_MID))
+		crownlte_max77705_haptic_homekey(!!(k & E9810_GK_HOME_DOWN));
 	/* 4.9: after every gesture event */
 	input_sync(in);
 	input_report_key(in, SEC_TS_KEY_BLACK_UI_GESTURE, 0);
