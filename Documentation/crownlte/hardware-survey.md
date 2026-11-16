@@ -180,8 +180,16 @@ MAINCTRL1, MCONFIG, LEDEN and prints
 The pins (TOUT1 function, gpg1-7 boost enable high) are a separate pinctrl state `haptic` selected
 only when the gate is open.
 
-Not ported (no consumer): 4.9 `multi_freq`, `haptic_engine` packets, `force_touch_intensity`,
-`/sys/class/sec/motor`, `haptic_homekey_press/release`, overdrive ratio.
+Not ported in hw1 (no consumer): 4.9 `multi_freq`, `haptic_engine` packets,
+`force_touch_intensity`, `/sys/class/sec/motor`, `haptic_homekey_press/release`, overdrive ratio.
+**int15 (integration-15.md): all ported** for 4.9 parity, the home key through
+`crownlte_max77705_haptic_homekey()` from the touch driver (AOD force home key); a run now sets
+MCONFIG LRA+EN in one write and a stop clears both (4.9 `max77705_haptic.c:73-85`); BIASEN, LRA
+and DIVIDER are three writes at init; the hub callback comes after the register write and an
+intensity-0 run reports "motor off" to the hub (4.9 `sec_haptic.c:73-85`). The armed DT is split:
+`exynos9810-crownlte-hw1-haptic-armed.dtsi` (G-HAPTIC, PWM node, `samsung,tcfg-init`, motor-boost
+pin power-down state) and `exynos9810-crownlte-hw1-led-armed.dtsi` (G-LED); the old combined
+file includes both. Trial self-test switch `samsung,haptic-selftest`.
 
 ### 2.4 Notification LED (MAX77705 RGB) - gate G-LED, closed in hw1
 
@@ -199,6 +207,13 @@ Not provided: `/sys/class/leds/led_{r,g,b}` class devices (init rc chowns them, 
 would need NEW_LEDS/LEDS_CLASS).
 
 Gate: `rgb { samsung,g-led-armed; }`.
+
+**int15 (integration-15.md):** 4.9 parity fixes: `led_r/g/b` apply the colour ratio before the
+0xff clamp; `led_lowpower` means low power only for 1; `led_device_type` read as u8;
+`led_pattern 0` no longer reloads the current; parse errors return the count as 4.9; `led_blink`
+reads signed times and its show checks each colour's enable bits and current; sysfs modes 4.9's
+0660/0220; shutdown always turns the LED off (4.9 `leds-max77705-rgb.c:1066-1084`). Trial
+self-test switch `samsung,led-selftest`.
 
 ### 2.5 S Pen (Wacom W9018)
 

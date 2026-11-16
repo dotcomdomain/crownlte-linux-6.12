@@ -49,11 +49,11 @@ in the DT: the 4.9 regulator core falls back to the regulator *name* (`regulator
 - `drivers/regulator/crownlte-acpm-sd.c` (`CONFIG_REGULATOR_CROWNLTE_ACPM_SD`): the two rails as
   regulators over ACPM. State is always read from the PMIC and decoded explicitly (r1,
   `sd_decode()`): on = mode 0b11, off = 0b00, both only at the expected vsel (LDO31 0x28; LDO2
-  0x3c/0x00); anything else is -EIO for every operation, rejected before either "already as
+  0x28/0x00; **int15:** LDO2 was 0x3c here, corrected to 4.9's 0x28, below); anything else is -EIO for every operation, rejected before either "already as
   wanted" success. A request for the state the rail is already in succeeds without a write; any
   change goes through the ACPM transport and is refused (-EPERM, logged once per kind) while G-SD
   is closed. Self-test line (r1): `hw3 selftest: sd-rails PASS L31CTRL(0x68)=.. (vmmc on|off)
-  L2CTRL1(0x4a)=.. (vqmmc on|off 3.3 V|1.8 V), gate G-SD closed (read only)` only when both
+  L2CTRL1(0x4a)=.. (vqmmc on|off 2.8 V|1.8 V), gate G-SD closed (read only)` only when both
   reads succeeded and both decode; otherwise `sd-rails FAIL unavailable: ... read <err>` or
   `sd-rails FAIL unknown state ...`.
 - `CONFIG_MMC`, `MMC_BLOCK`, `MMC_DW`, `MMC_DW_PLTFM`, `MMC_DW_EXYNOS` enabled
@@ -68,21 +68,35 @@ LDO_DESC: vsel_reg = enable_reg, vsel 1.8 V + 25 mV, enable bits 7:6 = 0b11):
 |---|---|---|---|
 | vmmc LDO31 2.8 V | L31CTRL 0x68 | mask 0xc0: on 0xc0 / off 0x00 | 0xe8 on, 0x28 off |
 | vqmmc LDO2 | L2CTRL1 0x4A | mask 0xc0: on 0xc0 / off 0x00 | vsel | 0xc0, vsel |
-| vqmmc LDO2 | L2CTRL1 0x4A | mask 0x3f: 3.3 V 0x3c / 1.8 V 0x00 | mode | 0x3c, mode | 0x00 |
+| vqmmc LDO2 | L2CTRL1 0x4A | mask 0x3f: 2.8 V 0x28 (4.9's 3.3 V signalling) / 1.8 V 0x00 | mode | 0x28, mode | 0x00 |
 
 Each request: the register is read first and the request refused unless vsel is the expected one
-(0x28; 0x3c or 0x00) and the mode 0b00 or 0b11; the firmware read-modify-write (FUNC_UPDATE) then
-the register is read back and must equal the merge, else -EIO. "On" requests: at most 20 per
-60 s, then a backoff 10 s doubling to 5 min (never a per-boot end). Every change is reversed by
+(0x28; 0x28 or 0x00) and the mode 0b00 or 0b11; the firmware read-modify-write (FUNC_UPDATE) then
+the register is read back and must equal the merge, else -EIO. "On" requests: at most 60 per
+60 s per rail (int15; hw3: 20 per 60 s shared by both rails, which could refuse a power-up on
+resume and lose the card), then a backoff 10 s doubling to 5 min (never a per-boot end). Every change is reversed by
 the opposite request. LDO2 CTRL2 (0x4B) is never written (4.9 did not either).
 
 **Behaviour with G-SD closed:** a card works only if the boot firmware left both rails on at the
-needed voltages (2.8 V / 3.3 V); otherwise the host logs the refused enable and no card appears.
+needed voltages (2.8 V / 2.8 V); otherwise the host logs the refused enable and no card appears.
+**int15:** that path never ran on hardware (the provider probe failed, "vqmmc: failed to get the
+current voltage: -22", in every logged boot), and with G-SD closed int15 does not register the
+rails at all, so the daily keeps int14 r6's behaviour (no SD host) until the int15-sd hardware
+test; see integration-15.md.
 No UHS negotiation (`no-1-8-v`, no UHS caps): the host never asks a card for 1.8 V (S18R), so a
-UHS card stays at 3.3 V in high speed (50 MHz) instead of being switched by CMD11 to a 1.8 V
+UHS card stays at 3.3 V signalling (vqmmc 2.8 V) in high speed (50 MHz) instead of being switched by CMD11 to a 1.8 V
 signalling the refused vqmmc change could not follow. A card removal powers the slot off: the
 refused rail disables are logged (`failed to disable vqmmc: -1`, `could not set regulator OCR`),
 the references stay balanced and the rails stay on.
+
+**int15 corrections (Documentation/crownlte/integration-15.md):** 4.9 never set vqmmc to 3.3 V:
+for 3.3 V signalling the mmc core asks for 2.7..3.1 V near vmmc first (4.9 `core.c:1626-1649`),
+which the S2MPS18 LDO2 table gives as vsel 0x28 (2.8 V); 0x00 (1.8 V) only for UHS. The policy now
+allows 0x28/0x00 on LDO2 (not 0x3c). The provider registers its rails without `apply_uV` (the
+hardware probe failure above) and only with G-SD open; the 4.9 ramp (12000 uV/us, rising only),
+the 10 ms settle and the controller reset + DAT0 wait before 1.8 V, no prescan power-up, the
+channel-2 host caps (CMD23 + MMC high speed, not the eMMC caps) and the card-detect wake are 4.9
+parity fixes. Trial self-test switch `samsung,sd-rail-selftest` (`exynos9810-crownlte-int15-sd-selftest.dtsi`).
 
 **Risks:** the ciu clock is the legacy VCLK `MMC_CARD`; if its rate cannot be set/read through
 the legacy CAL clock, the host computes a wrong bus clock (the log shows the actual rate). The
