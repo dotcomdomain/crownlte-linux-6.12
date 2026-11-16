@@ -305,6 +305,18 @@ battery selftest: chg-49: G-CHG-CURRENT armed (9 V sub-switch closed, no HV nego
 battery selftest: chg-49: read back CNFG_09 12 (475 mA) CNFG_02 0b (550 mA) CNFG_03 01 (200 mA) CNFG_04 13 (4350 mV); 4.9 state health 0 status 0 swelling 0 block 0 events 00 cv_drop 0 mix 0 chg_limit 0 siop 100 aicl 0 mA max_power 2375 mW; writes 3 fails 0 aicl_steps 0 -> PASS
 ```
 
+Every poll that changes a chg-49 register also logs one line (at most 64 per
+boot), so a run on a wall charger, without the serial link, leaves its record in
+the console tail (pmsg):
+
+```
+max77705-ro-battery ...-0036: chg-49: cable TA: now CNFG_09 47 (1800 mA) CNFG_02 2a (2100 mA) CNFG_03 01 (200 mA) CNFG_04 13 (4350 mV)
+max77705-ro-battery ...-0036: chg-49: cable none: now CNFG_09 13 (500 mA) CNFG_02 09 (450 mA) CNFG_03 02 (250 mA) CNFG_04 13 (4350 mV) (unplugged: the probe values)
+max77705-ro-battery ...-0036: chg-49: cable TA: now CNFG_09 47 (1800 mA) CNFG_02 1c (1400 mA) CNFG_03 01 (200 mA) CNFG_04 13 (4350 mV) (4.9 charging off: decreases only)
+```
+(The probe values shown are the int14 SDP trial's; the real ones are in the
+probe line.)
+
 PASS: no fallback, and while kicking every armed field holds the target (the
 probe values for PD, wireless, 9 V without the sub-switch). The selftest's
 `chg_cnfg_changed` compares CNFG_02/03/04/09 with the expected values, so the
