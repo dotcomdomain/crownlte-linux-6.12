@@ -46,6 +46,10 @@ touch the charging logic of `max77705-ro-battery.c` (section 4 lists the one loc
 | `57019d2f7`, `b270d7992`, `7f6a92689` | fix round 3: S10 (SD), closed-gate SD warning | regulator: crownlte-acpm-sd: never vqmmc on with vmmc off; closed-gate found-on warning; mmc: dw_mmc: crownlte 9810: power off the I/O rail first; sd-power-model: rail dependency on every path |
 | `a0b62b289` | fix round 3: closed-gate boost warning | power: supply: max77705-ro-battery: log a boost found on with G-OTG closed (int15 s3) |
 | (fix round 3 docs) | docs | integration-15.md sections 1, 3, 8, 13 |
+| `1082c83e7` | fix round 4: S13 (battery) | power: supply: max77705-ro-battery: closed-gate boost warning once per boot (int15 s4) |
+| `41a3be678`, `30b1a19c4`, `54ee03f36` | fix round 4: S11, S12 comments, S13 (SD) | mmc: dw_mmc: crownlte 9810: rails off only after a confirmed clock stop; regulator: crownlte-acpm-sd: closed-gate warning strictly once per boot; sd-power-model: real clock stop, once-per-boot warning |
+| `9f486c762`, `3518cc857` | fix round 4: owner S9 policy | soc: samsung: exynos9810-max77705-muic: int15 s4, backoff, summary line and otg_boost_state; document otg_boost_state |
+| (fix round 4 docs) | docs | integration-15.md sections 1, 2.3 (S10 row), 8, 9 (facts and assumptions, G-SD promotion criteria), 14 |
 
 How the work was done: three agents audited and fixed one area each in this tree (haptic + LED,
 SD, OTG + USB-C interrupt), with strict file ownership and a shared make/git lock; the
@@ -336,37 +340,37 @@ dtc warnings as int14 (33 each with this count).
 | rail-outcome-test | 864 cases, 0 failed |
 | i15check (DTBs) / dt-bus-check | PASS / 7 DTBs, 0 findings |
 
-## 8. Packs (fix round 3)
+## 8. Packs (fix round 4)
 
 - Kernel: KO `/mnt/ssd/int15-tools/ko`, Image
-  `aa40a2af97518ccb515ae41a2c99ab91cb6c6a4b364c55ee2dc95801281d55c8` (a0b62b289), config
-  de8e1bb6, the five trial DTBs of section 6 (unchanged by all three fix rounds).
+  `5e60ee12e58ebf0162b1c2132924862b919d8d7c1b7c40340d7491a0dc454375` (3518cc857), config
+  de8e1bb6, the five trial DTBs of section 6 (unchanged by all four fix rounds).
 - Inputs: ramdisk **build-41** `9c899d792103106853ad0ca181560c7e8755d4a0e4ca6ce88ca63a4574b27ad5`
   (`romram-adb-audio-pid1` 04d7074, 600 s), shim `bbea9590ba9bf57c673cee723e4e6817c08cdea7`,
   parent `a8198be0`, restore RECOVERY `8763860c`. Each recovery.img is 68149248 bytes.
 
 | Pack | recovery.img sha256 | manifest.json sha256 | loader |
 |---|---|---|---|
-| `rom-ram/pack-romram-int15-gates` | `0ea76c1cdecd8cf2d436b1154b5d081ad42a3d311c1ee096fe908ab957e49ab0` | `555c1374d93594f1a028cba0ee0e75e8e8e8090f7675c5090fcf27e3c74b9eb8` | `6d977799...` |
-| `rom-ram/pack-romram-int15-haptic` | `5f4d392c3b8f8b5322f63322aceabc1dafea4dbb68fcc9cf8dfbe6976a152407` | `a2037502d64fcbe41e7060f59a2690ad71ce33353b548441f129c199071f57be` | `70a4d67c...` |
-| `rom-ram/pack-romram-int15-led` | `6c1ee2ca9b6a8a2edc28ec49d3d3fe98e2b645122034574ae38cf4daf5f8ffe5` | `1a4f8c4cfe6b622c5b8c8975a5d832fd5bf6448c97d6f70a9d1e28597fbd4601` | `89a030b2...` |
-| `rom-ram/pack-romram-int15-sd` | `c756f1d642ce68aeb80a9baafcf0cca0f96df097c9775d71f232f7941b29d72f` | `d575233796b0e3d9a11d89074c1c37e078e61d7659bd76d8cca408bd17600447` | `d55e803c...` |
-| `rom-ram/pack-romram-int15-otg` | `57fcc31bd0f3d07b74a9a11f16366711744c36ae9d5c26d6cf3b448804df1109` | `8350f33a6148837d02195da1e21335b05b0556cf25b1172b47475a75a13b8ff1` | `68ccf82a...` |
+| `rom-ram/pack-romram-int15-gates` | `8920c74509ca9a97673c1e4f6f4cb8480f282c180d80e9a36db196165b963d50` | `3e670d44ae8d94e382ceeb90942476287f247587ba6de5d2274af7bc9cb27958` | `07c12d1c...` |
+| `rom-ram/pack-romram-int15-haptic` | `988501a2aace9ae5fc84d39e052b756f900c2fe3ae31a0b9e09666a46e50c256` | `b10338784c35f0d6116ce4fe210c0b80e11ecf5ff51642cbe7a9907f4d75b722` | `566ec492...` |
+| `rom-ram/pack-romram-int15-led` | `f965ce968f90e233eed2623a1b5c3c7c0fae9889def68b64d47827ab8fef67d7` | `e5309723972606e2a0e068ecc432bf2a2c83499d0c3bbcd46798ac7f5c065c92` | `1ecaff61...` |
+| `rom-ram/pack-romram-int15-sd` | `186759ebe571d656207f2b96ccd93b355be9f964e3067e843e9e4aa9c42b1bf6` | `3035b44add476daaba79e8683a357b34948c791b8d25e7bf4cb6e485069c7a93` | `d81362bf...` |
+| `rom-ram/pack-romram-int15-otg` | `46fecb3ad023efd3995efbc24095e5ef60778257e32da8e58c0992ebe813dae4` | `60b5b450bc05b17b6b8d487c36b10e1a8314ddee8984ed7618d269ac7857b91f` | `4fe1ef28...` |
 
 PC: `trial-romram-20261104\int15-gates\`, `\int15-haptic\`, `\int15-led\`, `\int15-sd\`,
 `\int15-otg\`, each with `PROVENANCE.txt` and `SHA256SUMS` (sha256 verified after the copy). The
 packs contain device data: do not publish.
 
-Superseded (kept, `SUPERSEDED.txt` in each, do not run):
-- `int15-*-s3` (gekko and PC): the fix-round-2 packs Sol R3 reviewed (203232a57, Image
-  `6d972361...`): gates `dccc8467...`, haptic `11680290...`, led `3f9bf468...`, sd `5094b233...`,
-  otg `00ce67bf...`.
-- `int15-*-s2` (gekko and PC): the fix-round-1 packs Sol R2 reviewed (d465f5e35, Image `024d0a11...`).
-- `int15-*-s1` (gekko and PC): the packs Sol R1 reviewed (d914656cf, Image `fcc327c7...`).
-- `int15-*-f1a` (PC only): an interim round-1 set (f9c344c04), never run. The gekko copies of
-  `-f1a` and of the pre-hook `-r0` set (70d8056f6) were deleted for disk space (owner permission,
-  2026-11-16) after checking each manifest's kernel commit and recovery.img sha against its pack
-  log.
+Superseded (`SUPERSEDED.txt` in each, do not run):
+- `int15-*-s4` (gekko and PC): the fix-round-3 packs Sol R4 reviewed (a0b62b289, Image
+  `aa40a2af...`): gates `0ea76c1c...`, haptic `5f4d392c...`, led `6c1ee2ca...`, sd `c756f1d6...`,
+  otg `57fcc31b...`.
+- `int15-*-s3` (gekko and PC): the fix-round-2 packs Sol R3 reviewed (203232a57, Image `6d972361...`).
+- `int15-*-s2`, `int15-*-s1` (PC only): the packs Sol R2 and Sol R1 reviewed; their gekko copies
+  were deleted for disk space (owner permission, 2026-11-16) after checking each manifest's kernel
+  commit (d465f5e35, d914656cf) and recovery.img sha against its pack log and provenance.
+- `int15-*-f1a` (PC only): an interim round-1 set (f9c344c04), never run; the gekko `-f1a` and `-r0`
+  sets were deleted likewise.
 
 ## 9. Test plan
 
@@ -376,6 +380,40 @@ G-HAPTIC closes again), **int15-led**, **int15-sd**, **int15-otg**, then **int15
 four passed. Each pack: read the `int15 selftest` line first (any FAIL: stop), then the gate's
 steps with read-only dumps; the abort criteria per pack are in the RUN-SHEET. A gate moves to the
 daily DTB only after its pack passed and Sol approved.
+
+### The SD power-off order: facts and assumptions (fix round 4, Sol R4-S12)
+
+**Verified** (DT49 and this tree's DT, read, not measured):
+- vmmc is the S2MPS18 LDO31 (L31CTRL 0x68) and vqmmc is LDO2 (L2CTRL1 0x4A);
+- the card host's CLK, CMD and DAT pins have their internal pulls disabled (`samsung,pin-pud = <0>`
+  in `exynos9810-crownlte-hw3-sd.dtsi`, as DT49);
+- card detect is a separate GPIO (gpa1-5, active low) with its internal pull disabled.
+
+**Not shown by any evidence we have** (no schematic, no measurement): the external pull-up
+supplies of the CMD/DAT lines, a level shifter and its wiring, any power-off isolation between
+the host I/O bank and the card, and whether any I/O pull is fed from vmmc.
+
+**So the int15 order is a design choice on an unverified assumption.** The 9810 host powers off
+with the clock stopped (confirmed, fix round 4 S11), then vqmmc off, then vmmc off, and the
+provider refuses vmmc off unless vqmmc reads off, on every path. It rests on the assumption that a
+powered host I/O rail into an unpowered card may back-power the card, while the card powered with
+its host I/O bank off and the bus idle is the harmless direction. Both are plausible from the
+verified facts above, but neither is proven for this board; 4.9 used the opposite order (vmmc
+first) without known field problems.
+
+**G-SD promotion criteria (to the daily DTB).** G-SD reaches the daily DTB only with hardware
+evidence from the attended `int15-sd` run (RUN-SHEET int15-sd, expendable card), all of it:
+1. the self-test PASS and the hw3 line at boot, without a card and with one;
+2. card insert and eject (idle) at least 5 times each, every power-off in the vqmmc-then-vmmc
+   order, `rail_regs` never vmmc off with vqmmc on;
+3. eject during a large write, then the card checked offline on a PC (`fsck`/`chkdsk`): only the
+   expected damage of the interrupted write, and after a reformat a clean check;
+4. suspend/resume with the card mounted at least 5 cycles, the card still mounted and readable;
+5. power-off/on cycles (full shutdown and boot) with the card in, at least 3, the card then
+   checked offline on a PC with **fsck clean**;
+6. no `refused`, `not confirmed`, `clock stop not confirmed` or I/O error line outside step 3,
+   and no kernel warning;
+then Sol approves the promotion. Until then G-SD stays closed in the daily DTB.
 
 ## 10. Open points and owner decisions
 
@@ -507,7 +545,7 @@ it, the CNFG_00 mask keeps CHG), and the SD found-on FAIL path is correct.
 | # | Finding | Fix | Commit |
 |---|---|---|---|
 | S9 [blocker] | an unreadable initial CNFG_00 left the found-on boost check pending without the suspend/session protections (Sol: `CNFG_00=0f pending=1 stray=0 vbus_on=0 wake=0 veto=0 prepare=0`) | a boost not yet ruled out counts as on (`tc_stray_owed()` = confirmed stray or pending check, G-OTG open): wakeup source held, no new session, `.prepare` -EBUSY ("not yet ruled out, CNFG_00 unreadable"), deep vetoed, until a read shows no boost or the found boost is confirmed off; teardown tries the check once more, then gives ownership up with a log line. Unknown-state audit of the driver: every unknown state now counts as the unsafe side (otg-audit.md section 15) | `a571f697f` |
-| S10 [blocker] | the SD late cleanup carried on to vmmc when the vqmmc disable failed or its status was unreadable (`L2=e8 L31=28`: vqmmc on with vmmc off, invariant I3); 4.9's host power-off switched vmmc off first | in the provider ops: vmmc off refused (-ECANCELED, "refused, nothing consumed") unless vqmmc freshly reads off, vqmmc on refused unless vmmc freshly reads on; the self-test FAIL cleanup checks the same; the late cleanup's one shot leaves vmmc on (safe) if vqmmc does not go off. The 9810 dw_mmc power-off now stops the clock, then vqmmc off, then vmmc off (if vqmmc is refused, vmmc keeps its reference and the next power-off retries both). **Deliberate deviation from 4.9** (vmmc first, `dw_mmc.c:1924-1933`): in the reverse window the card is powered with its host I/O bank off while the bus is idle (no clock, no command, DAT lines released, host pins without pull), which cannot back-power the card; 4.9's order left the host I/O powered into an unpowered card. Other dw_mmc hosts keep the upstream order | `57019d2f7`, `b270d7992`, `7f6a92689` |
+| S10 [blocker] | the SD late cleanup carried on to vmmc when the vqmmc disable failed or its status was unreadable (`L2=e8 L31=28`: vqmmc on with vmmc off, invariant I3); 4.9's host power-off switched vmmc off first | in the provider ops: vmmc off refused (-ECANCELED, "refused, nothing consumed") unless vqmmc freshly reads off, vqmmc on refused unless vmmc freshly reads on; the self-test FAIL cleanup checks the same; the late cleanup's one shot leaves vmmc on (safe) if vqmmc does not go off. The 9810 dw_mmc power-off now stops the clock, then vqmmc off, then vmmc off (if vqmmc is refused, vmmc keeps its reference and the next power-off retries both). **Deliberate deviation from 4.9** (vmmc first, `dw_mmc.c:1924-1933`), **hardware-unverified** (fix round 4, Sol R4-S12): see "The SD power-off order: facts and assumptions" in section 9. Other dw_mmc hosts keep the upstream order | `57019d2f7`, `b270d7992`, `7f6a92689` |
 | closed-gate leftovers | a boost or SD rails left on by the boot firmware with the gate closed went unreported | log-only, once-per-boot warnings in the read-only monitors (section 3): the battery monitor (`mx_otg_closed_check()`) using the new `exynos9810_max77705_otg_gate_state()` (1 armed, 0 closed, -EAGAIN undecided; set at the end of the USB-C probe, reset at remove), and the SD provider probe | `a0b62b289`, `a571f697f`, `57019d2f7` |
 
 **Regressions, each failing on the f2da6dae3 code** (suite entries "must FAIL"): typec
@@ -538,3 +576,39 @@ model 249 checks, 13/13 mutants; kick49 1650000 polls + 54/54; sd-rail-policy 16
 the daily; int15-otg: an unreadable CNFG_00 keeps the boost treated as on, abort at reboot;
 int15-sd: vqmmc off before vmmc off on every power-off, the refusal lines that must not appear,
 `rail_regs` never vmmc off with vqmmc on.
+
+## 14. Fix round 4 (Sol R4 = CHANGES: S11 should, S12 and S13 nits; R3 S9/S10, R2 S6, R1 S4 resolved)
+
+Sol R4 confirmed the closed-gate warnings add no hardware read or write.
+
+| # | Finding | Fix | Commit |
+|---|---|---|---|
+| S11 | the SD rail shutdown went ahead when stopping the card clock failed: `dw_mci_setup_bus()` -> `mci_send_cmd()` only logged a busy or update-clock timeout (void), so the idle-bus prerequisite of the power-off order was not guaranteed; the model stubbed `dw_mci_setup_bus()` | `mci_send_cmd()` and `dw_mci_setup_bus()` report whether every clock-update command was accepted (other callers ignore it: upstream behaviour kept); on the 9810 host only, a failed clock stop at power-off gets one controller reset and a second clock stop; if that fails both rails stay on with consistent references (vqmmc as a refused disable, vmmc keeps `regulator_enabled`, PWREN set), logged `card clock stop not confirmed: rails left on, next power off retries`, and the next power-off retries. 4.9 (`dw_mmc.c:1489-1513`) retried 50 times with a reset, logged "Timeout sending command" and switched both rails off anyway: deliberate deviation, 9810 host only. The SD model now runs the real `dw_mci_wait_while_busy()`, `mci_send_cmd()` and `dw_mci_setup_bus()` against a simulated controller that can time out the update-clock command and the busy wait | `41a3be678`, `54ee03f36` |
+| S12 | the docs presented the electrical rationale of the power-off order as fact | the facts DT49 shows are separated from the circuit assumptions it does not show; the order is recorded as a hardware-unverified design choice; explicit **G-SD promotion criteria** (section 9 and the RUN-SHEET): the attended int15-sd run with insert/eject, eject during a write, suspend/resume and power-off/on cycles with fsck clean, then Sol approval. The code comments (dw_mmc power-off, provider rail dependency) say the same | this file, `41a3be678`, `30b1a19c4`, romram-src `0c4f4cd` |
+| S13 | the closed-gate boost warning was once per device instance (a rebind resets it) | static once flags: battery monitor `mx_otg_closed_warned`, SD provider `sd_found_on_warned` | `1082c83e7`, `30b1a19c4` |
+| owner S9 policy | keep refusing suspend while the boost state is unknown; bound the retries, show the fault | every retry that keeps the boost protection (the unresolved first CNFG_00 check, the clear of a found boost, our own boost's off) backs off 500 ms doubling to a 60 s cap, reset on success, without slowing the USB-C poll (CC/PD/roles keep their period); the wakeup source, the sleep refusal and the deep veto stay until a confirmed boost-off or a read showing no boost; a summary line at the first failure and then at most once per minute (`VBUS boost state unresolved: ...`, `... resolved after ...`); a read-only `otg_boost_state` sysfs file, only with G-OTG armed: `state=<off\|session\|found-on\|unknown\|off-unconfirmed\|given-up> wakeup= sleep_refused= deep_veto= failures= since_s= next_retry_ms=`. The policy holds on every DTB where G-OTG is armed, the daily included once G-OTG is promoted; with G-OTG closed (today's daily) the USB-C driver has no boost state to resolve (it does not read CNFG_00), and the battery monitor's closed-gate warning reports a boost found on | `9f486c762`, `3518cc857` |
+
+**Regressions, each failing on the cce0f78d9 code** (suite entries "must FAIL"): `sd-power-model
+--rev cce0f78d9` 11 failures (`S11-clock-stop-timeout`: "I6 vqmmc off with the card clock not
+confirmed stopped", `S11-clock-stop-busy`, `S11-clock-stop-retry`, `S13-warning-once`: "closed-gate
+warning 2 times over two probes"); typec `s4_backoff` on the cce0f78d9 driver (retries every poll,
+no backoff); the battery once-per-boot case through the `per-instance` mutant (reproduces
+a0b62b289). New mutants: SD M13 rails off after a failed clock stop, M14 per-probe warning flag,
+M15 no reset and retry (15/15 killed); typec `no-backoff-cap`, `released-before-confirmed`,
+`log-every-retry` (12/12 caught); battery `per-instance` (4/4 caught).
+
+**Build (3518cc857):** W=1 0 warnings (`exynos9810-max77705-muic.o`, `crownlte-acpm-sd.o`,
+`dw_mmc.o`, `dw_mmc-exynos.o`, `dw_mmc-pltfm.o`, `max77705-ro-battery.o`); Image rc 0, 0 warnings,
+`5e60ee12...`; re-make compiles nothing; config unchanged; shub guard rc 0; DTBs unchanged.
+
+**Host suite (3518cc857):** 55 entries; every required-pass entry rc 0, all 17 "must FAIL" entries
+fail, each for its intended reason. typec 19 scenarios + 20000 storms and 11 hook scenarios + 20000
+hook storms on both paths; the G-OTG-closed trace (`MODEL_TRACE_CLOSED`) and the no-fault trace are
+identical to 70d8056f6's (the backoff changes only the retry timing of G-OTG-open instances with a
+failed CNFG_00 access, by design); sd-power-model 358 checks; pmic maths 2477692 + model 249;
+kick49 1650000 polls + 54/54; sd-rail-policy 16777748; touch-lp 6279514; i15check PASS.
+
+**RUN-SHEET** (romram-src `0c4f4cd`, `1564643`): the card-clock-stop line that must not appear;
+the power-off order marked hardware-unverified; the G-SD promotion criteria; the closed-gate
+warnings at most once per boot; int15-otg reads `otg_boost_state` at boot, in and after a session,
+and an unresolved state is an abort criterion with a 5-minute limit.
