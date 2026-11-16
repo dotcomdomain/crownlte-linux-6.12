@@ -105,6 +105,7 @@ struct mx_ro {
 	int siop;		/* chg-49: 4.9 siop_level (100 here; chg49-test varies it) */
 	bool t49_cv_drop;	/* chg-49: 4.9's swelling float voltage state */
 	bool t49_cont;		/* chg-49: the poll reached continue_monitor */
+	bool c49_unsafe;	/* chg-49 fix round 1: no safe state (mx_kick_ws, restart unbind) */
 	bool restart_en;
 	/* G-CHG-RESTART, mx_chg_restart*(), mx_kick_ws() */
 	u8 chg_cfg0[16];
