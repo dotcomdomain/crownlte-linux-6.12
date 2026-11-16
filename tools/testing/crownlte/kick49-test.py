@@ -102,6 +102,9 @@ struct mx_ro {
 	bool t49_cisd_ov, t49_vbatovlo;
 	u8 t49_chg_mode;
 	u64 t49_expired_ms, t49_prev_s, t49_poll_s;
+	int siop;		/* chg-49: 4.9 siop_level (100 here; chg49-test varies it) */
+	bool t49_cv_drop;	/* chg-49: 4.9's swelling float voltage state */
+	bool t49_cont;		/* chg-49: the poll reached continue_monitor */
 	bool restart_en;
 	/* G-CHG-RESTART, mx_chg_restart*(), mx_kick_ws() */
 	u8 chg_cfg0[16];
@@ -165,6 +168,7 @@ int main(void)
 			m = (struct mx_ro){ 0 };
 			m.t49_expired_ms = T49_EXPIRED_MS;
 			m.t49_disp = -1;
+			m.siop = 100;
 			m.restart_en = gate;
 			m.chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST] = """ + str(PROBE_CNFG00) + r""";
 			m.kick_ws = &m;
@@ -271,11 +275,17 @@ class Sec49:
         self.polling_count = 1
         self.ab_vbat_check_count = 0   # cisd.ab_vbat_check_count
         self.cisd_over_voltage = False  # cisd.state & CISD_STATE_OVER_VOLTAGE
+        # chg-49: battery->siop_level and the charger's float voltage as
+        # 4.9 writes it (VOLTAGE_MAX): 4350, the swelling 4150
+        self.siop = 100
+        self.float_voltage = FLOAT
 
     def set_ev(self, val, mask):       # sec_bat_set_current_event()
         self.current_event = (self.current_event & ~mask) | val
 
     def set_charging_status(self, st):  # sec_battery.c:1140
+        if st == "CHARGING" and self.siop != 100:
+            self.stop_timer = True                 # :1145-1147
         if st in ("NOT_CHARGING", "DISCHARGING"):
             self.expired_time = EXPIRED
             self.prev_safety_time = 0
@@ -319,6 +329,7 @@ class Sec49:
         self.is_vbatovlo = False
         self.set_charge("CHARGING_OFF")
         self.swelling_mode = 0         # no-charge cable: swelling NONE (:3914)
+        self.float_voltage = FLOAT     # :3914-3920 restore the float voltage
 
     def attach(self):                  # sec_bat_cable_work(), :4041-4076, :4146
         ok = not self.is_vbatovlo and (not self.charging_block or not self.swelling_mode)
@@ -333,6 +344,7 @@ class Sec49:
 
     def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd, vbus=3, present=1):
         self.rechg_event = False       # sec_bat_check_recharge() fired: 4.9 sets CHG again
+        self.cont_ran = False          # chg-49: continue_monitor -> sec_bat_set_charging_current()
         lcd = lcd != 0                 # lcd_status; unknown (-1): on
         if cable != self.cable_type:
             if cable == NONE:
@@ -495,6 +507,7 @@ class Sec49:
                 elif t < 100:
                     self.set_ev(LOW_SW, LOW_SW)
             else:
+                self.float_voltage = FLOAT         # :2096-2100 "restore 4.4V float voltage"
                 if self.status == "FULL" and self.charging_mode == "NONE":
                     self.set_charge("CHARGING_OFF")
                 else:
@@ -532,9 +545,11 @@ class Sec49:
                 else:
                     self.set_ev(0, SW_MODE)
                 self.set_charge("CHARGING")
+                self.float_voltage = FLOAT         # :1615-1618
             elif v < 4000 and self.charging_block:
                 self.charging_mode = "1ST"
                 en_rechg = True
+                self.float_voltage = 4150          # :1629-1632, before CHARGING
                 self.set_charge("CHARGING")
                 if t < 100:
                     self.set_ev(LOW_SW, SW_MODE)
@@ -546,9 +561,11 @@ class Sec49:
 
     def cont(self, t, tb, tc, wl, inp, cc, cv, iavg, lcd):
         """continue_monitor: sec_bat_set_charging_current(), the safety time"""
+        self.cont_ran = True
         if not wl:
-            self.mix_limit = (not self.mix_limit and tb >= 420 and tc >= 500) or \
-                             (self.mix_limit and tb > 390)
+            # sec_bat_check_mix_temp(): only at siop_level >= 100
+            self.mix_limit = self.siop >= 100 and \
+                ((not self.mix_limit and tb >= 420 and tc >= 500) or (self.mix_limit and tb > 390))
             self.chg_limit = False
         else:
             self.mix_limit = False
