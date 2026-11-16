@@ -8,7 +8,9 @@ one finding remains (S3: a late fatal line could still slip into the next client
 round 2 adds the kernel sticky STOP latch (section 3b) and a sticky gate inside every launch
 (section 11). Sol review R3 = CHANGES: the read-only property, the latch locking, the cleanup
 and the DTB isolation are confirmed, and three kernel enforcement windows remain. Fix round 3
-closes them (section 12). Re-review pending.
+closes them (section 12). Sol review R4 = CHANGES: R3 S3/S5 resolved, the SWd route audit
+confirmed; one finding (S6, the NQ lock wait) keeps R2-S3/R3-S4 open end to end. Fix round 4
+moves the final check to NQ admission, ordered with the latch (section 13). Re-review pending.
 Base: `crownlte-integration-14` f7647c1e7 (int14 r6, Sol-approved, hardware PASS).
 `crownlte-tee-3` 22a6b88cc (MobiCore driver, session, blob and registry guards) is already
 an ancestor of f7647c1e7, so nothing had to be merged.
@@ -251,8 +253,24 @@ held in the kernel, at the TEE-open boundary.
     - `mcp_cmd()` for OPEN_SESSION, CHECK_LOAD_TA and LOAD_TOKEN (classifier
       `mcp_cmd_r1_guarded()`), once on entry and once more after `queue_lock` is held, before
       the message is copied or the SWd notified;
-    - `iwp_cmd()` for SID_OPEN_TA (the GP TA open), immediately before `nq_session_notify()`;
+    - `iwp_cmd()` for SID_OPEN_TA (the GP TA open), before the notification;
       `iwp_open_session()` unwinds on the error;
+    - **finally at NQ admission** (Sol R4-S6), the last step before the SWd. Both callers mark
+      their notification as start/load (`nq_session_notify_r1(..., r1_start)`). With
+      `notifications_mutex` held, the STOP check and the admission (push to the NQ ring, or
+      add to the overflow list) run under the latch spinlock
+      (`mc_r1_stop_admit_begin/end()`), the same lock every trigger takes. So each
+      start/load notification is either refused (-EPERM, nothing published, the caller
+      unwinds) or admitted before the latch, with no window in between. Nothing sleeps under
+      that lock.
+    - **Admitted means in flight.** A start notification in the overflow list when STOP
+      latches is delivered by the next flush. It was admitted before the latch, and it is
+      counted (`inflight=`) and logged (`tee r1-stop: in-flight start notification 0x...
+      delivered after the latch (admitted before it)`). Dropping it would leave the
+      submitter waiting forever (the IWP wait is not interruptible).
+    - A refused MCP start command leaves its message in the MCP buffer, never notified. The
+      next MCP command (serialised by `queue_lock`) overwrites the buffer before its own
+      notification.
   - nothing un-latches it, and the first reason is kept. Existing sessions may still close.
 - **Paths into the SWd that stay allowed after STOP** (audit, Sol R3-S4): invoke, close and
   cancel on open GP sessions; `mcp_notify()` to an open legacy session; MCP CLOSE_SESSION,
@@ -261,7 +279,7 @@ held in the kernel, at the TEE-open boundary.
   SID_OPEN_SESSION and SID_REQ_TA are never sent by this driver. LOAD_TOKEN is guarded although
   a token is data, not code (conservative).
 - **State:** `/sys/module/mcDrvModule/parameters/r1_stop` (read-only):
-  `armed=1 latched=0 triggers=0 refused=0 reason=none`.
+  `armed=1 latched=0 triggers=0 refused=0 inflight=0 reason=none`.
 
 ## 4. Tests
 
@@ -305,28 +323,51 @@ after every fetch and every copy. **21,375,915 checks, 0 FAIL; mutants 13/13 cau
   dropped; wrap at length; the allocation as the maximum; tail moved on error.
 
 `tools/testing/crownlte/r1-stop-test.sh` (host, ASan/UBSan; Sol R2-S3) uses `r1_stop.h`
-verbatim. **1,514 checks, 0 FAIL; mutants 11/11 caught.**
+verbatim. **1,518 checks, 0 FAIL; mutants 12/12 caught.**
 - every pattern, the required SWd lines and near misses;
 - each pattern split at every position across a line-buffer cut (185 splits), with no join
   across a real line end or another source and no stale carry;
 - unarmed: no trigger latches, nothing is refused;
+- in-flight accounting: only after the latch, without touching the latch or the refusals;
 - each kernel trigger kind latches; every open kind is refused afterwards; later triggers keep
   the first reason; no un-latch after 10,000 refusals; the reason is bounded.
 - Mutants: re-latch overwrites, latch or refuse without the latch, one-shot un-latch, a
   dropped pattern, no or wrong carry, carry across sources or line ends, a short carry, the
   wrong reason. (Refuse-ignores-armed is equivalent and documented in the script.)
 
-`tools/testing/crownlte/r1-boundary-test.sh` (host, ASan/UBSan; Sol R3-S3/S4/S5) compiles the
-**real** `log_eol()`/`log_char()`, `iwp_cmd()`/`iwp_open_session()` and
-`mcp_cmd_to_string()`/`mcp_cmd_r1_guarded()`/`mcp_cmd()`, extracted from the kernel sources,
-against stubs (`MobiCoreDriver/tests/r1-boundary-fixture.c`). **466 checks, 0 FAIL; mutants
-11/11 caught.**
+`tools/testing/crownlte/r1-boundary-test.sh` (host, ASan/UBSan; Sol R3-S3/S4/S5, R4-S6)
+compiles the **real** functions, extracted from the kernel sources, against stubs
+(`MobiCoreDriver/tests/r1-boundary-fixture.c`):
+- `log_eol()`/`log_char()`;
+- the NQ submission path: `notif_queue_full/push()`, `nq_notifications_flush(_nolock)()`,
+  `nq_session_notify(_r1)()`, `nq_session_state_update()`;
+- `iwp_cmd()`/`iwp_open_session()`;
+- `mcp_cmd_to_string()`, `mcp_cmd_r1_guarded()`, `mcp_notify_r1()`, `mcp_cmd()`,
+  `mcp_notify()`.
+
+The last step before the SWd is therefore real code. **509 checks, 0 FAIL; mutants 17/17
+caught.**
 - S3: when the line completing a pattern is printed, STOP is already latched. This holds for a
   whole line and for a split at every position by the 256-byte buffer; benign lines do not
   latch.
 - S4: a GP open that passed its first guard and is then delayed while STOP latches returns
   -EPERM and never reaches `nq_session_notify()`. The session leaves the list, both IWS slots
   are put and `iws_lock` is released. Every other IWP command still notifies after STOP.
+- S6: STOP injected during the real `notifications_mutex` wait:
+  - a GP open and each MCP start command are refused at admission and unwound, with nothing
+    in the ring or the overflow list and the locks released;
+  - when the SWd is poked next, the MCP buffer holds the following CLOSE, not the refused
+    command;
+  - a start notification admitted to the overflow list before the latch is delivered by the
+    next flush and counted;
+  - after the latch no start notification enters the list or the ring;
+  - non-start notifications still flow;
+  - no sleeping lock is taken under the latch lock.
+
+  S6 mutants: no admission check, the check before the lock, a state update under the latch
+  lock, no in-flight count, the overflow flag dropped, IWP or MCP not marked as start. The
+  `iwp_cmd()`-level mutants are now equivalent (the NQ check refuses the same open), as the
+  script notes.
 - S5: STOP latching while `mcp_cmd()` waits for `queue_lock`:
   - OPEN_SESSION, CHECK_LOAD_TA and LOAD_TOKEN get -EPERM, the MCP buffer stays untouched and
     the SWd is not notified;
@@ -368,7 +409,8 @@ structurally that `do_client()` runs the gate before `close_extra_fds()` and the
 Build: W=1 on `crownlte-srpmb-ro.c`, `ufshcd.c`, `scsi_lib.c`, `logging.c`, `main.c`: 0
 warnings (fix round 1: `logging.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` again 0; fix round 2:
 `main.c`, `logging.c`, `mcp.c`, `client.c`, `admin.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` 0; fix
-round 3: `logging.c`, `iwp.c`, `mcp.c`, `main.c` 0). Image rc 0, 0 warnings (incremental on the int14 tree), and a re-make compiles
+round 3: `logging.c`, `iwp.c`, `mcp.c`, `main.c` 0; fix round 4: `nq.c`, `iwp.c`, `mcp.c`,
+`main.c`, `scheduler.c`, `admin.c`, `client.c` 0). Image rc 0, 0 warnings (incremental on the int14 tree), and a re-make compiles
 nothing. Config stable under olddefconfig. checkpatch: 0 errors; the remaining warnings are
 long lines, the split format string of `stats` and `sizeof` loops in the host test.
 
@@ -443,7 +485,7 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
      (retries/requeues out=C-N in=D-N)`;
    - `T3 rpmb no-write evidence: ...`;
    - `T3 R1 fatal kmsg lines=0`;
-   - `T3 r1-stop kernel (end): armed=1 latched=0 triggers=0 refused=0 reason=none` and
+   - `T3 r1-stop kernel (end): armed=1 latched=0 triggers=0 refused=0 inflight=0 reason=none` and
      `T3 r1-stop kernel: ...`;
    - `T3 PASS rpmb stage=r1a reads_ok=N`;
    - `T3 RESULT stage=r1a PASS`.
@@ -505,16 +547,16 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | value |
 |---|---|
-| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2), c06d32792 doc; fix round 2 8abb7271c (sticky STOP latch, R2-S3), 69b4e36f2 doc; fix round 3 daff841bc (STOP as the last step before every SWd start, R3-S3/S4/S5) (+ this doc update) |
-| Image | 1c993931e5029b01b272ef817aba9720d06604fb3e11a88088355b169839aaeb (built at daff841bc; KO `/mnt/ssd/tee-r1-tools/ko-r1-fix3`, build `/mnt/ssd/tee-r1-out`); superseded 205f5b0f (`ko-r1-fix2`), 0f4b6f0c (`ko-r1-fix1`), 6dbe31b8 (`ko-r1`) |
+| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2), c06d32792 doc; fix round 2 8abb7271c (sticky STOP latch, R2-S3), 69b4e36f2 doc; fix round 3 daff841bc (STOP as the last step before every SWd start, R3-S3/S4/S5), 3acfc3471 doc; fix round 4 686893d01 (STOP at NQ admission, R4-S6) (+ this doc update) |
+| Image | 93deead78ad23ca502818d86b303086ff7cfdec8b92985bf12f088e9fc699ee8 (built at 686893d01; KO `/mnt/ssd/tee-r1-tools/ko-r1-fix4`, build `/mnt/ssd/tee-r1-out`); superseded 1c993931 (`ko-r1-fix3`), 205f5b0f (`ko-r1-fix2`), 0f4b6f0c (`ko-r1-fix1`), 6dbe31b8 (`ko-r1`) |
 | config | `crownlte-tee-r1.config` 1a870711a6c9e1bf703f43d723470a6e4fa633064da2c59021ae920d77481be4 |
 | DTB tee-r1a | ebc0cc22449d85349909a480b856b384dd6fc60b763e2b64212011c93b896228 (+ `samsung,tee-r1-stop`; was 2ff2c884) |
 | DTB tee-r1b | fa17ac4f47e687b39796c3275695998c853f2e1428689199451af009978f5db1 (+ `samsung,tee-r1-stop`; was df832ce3) |
 | daily DTB (unchanged) | 50db2a14882c156593b3996ea839f8d3f181c01f389acdefb78cfec47ed948a2 (= r6) |
 | int14 trial DTB (unchanged) | 17650d5aba5fb1748e853b79775c317fbbd8254c8828e14de8b1afbd2e61fde7 (= r6) |
-| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery 82906f2c2b0456d18319dc47f11dcc3ca309204851b708da1019a857ce7271e4 (Image 1c993931, DTB ebc0cc22, build-52) |
-| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery 448256a41c9a22a401d25096f3ed61da7620df18cd35a6f5be5adab54bd79525 (Image 1c993931, DTB fa17ac4f, build-53) |
-| superseded packs | `-s3`: `pack-romram-tee-r1-a-s3` 0acd3286, `-b-s3` b233f482 (before fix round 3); `-s2`: `-a-s2` a43e3143, `-b-s2` eb8853f0 (before fix round 2); `-s1`: `-a-s1` 3161613c, `-b-s1` 63eee4af (before the Sol R1 fixes). Do not run any of them |
+| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery c07fcd2f610cf6d9d9e872f96fab5d3bec5f9a204c7ddce252ffd5cea875c944 (Image 93deead7, DTB ebc0cc22, build-52) |
+| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery dfb7149810729c90ba7bc53988d7b11d87364b8c4652eabdabf03719308b3473 (Image 93deead7, DTB fa17ac4f, build-53) |
+| superseded packs | `-s4`: `pack-romram-tee-r1-a-s4` 82906f2c, `-b-s4` 448256a4 (before fix round 4); `-s3`: `pack-romram-tee-r1-a-s3` 0acd3286, `-b-s3` b233f482 (before fix round 3); `-s2`: `-a-s2` a43e3143, `-b-s2` eb8853f0 (before fix round 2); `-s1`: `-a-s1` 3161613c, `-b-s1` 63eee4af (before the Sol R1 fixes). Do not run any of them |
 | shim / restore | bbea9590, restore RECOVERY 8763860c |
 
 ## 8. Open points
@@ -542,8 +584,8 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | state |
 |---|---|
-| R1 kernel (relay, guard exception, tag, SWd log, sticky STOP latch, DTBs) | built, host-tested; Sol R1 CHANGES fixed; Sol R2 CHANGES (S3) fixed in round 2; Sol R3 CHANGES (S3-S5) fixed in round 3; re-review pending |
-| R1 ramdisks build-52/53 (unchanged in round 3), packs tee-r1-a/-b | built; re-review pending; not run (build-48..51 and the -s1/-s2/-s3 packs are superseded) |
+| R1 kernel (relay, guard exception, tag, SWd log, sticky STOP latch, DTBs) | built, host-tested; Sol R1 CHANGES fixed; Sol R2 CHANGES (S3) fixed in round 2; Sol R3 CHANGES (S3-S5) fixed in round 3; Sol R4 CHANGES (S6) fixed in round 4; re-review pending |
+| R1 ramdisks build-52/53 (unchanged in rounds 3 and 4), packs tee-r1-a/-b | built; re-review pending; not run (build-48..51 and the -s1/-s2/-s3/-s4 packs are superseded) |
 | R1-a hardware run | not started (needs a phone slot) |
 | R1-b hardware run | after R1-a PASS |
 | writes (policy b) | not started, separate stage |
@@ -579,11 +621,28 @@ Image).
 | S4 | should | the GP open checked STOP only at its start; `iwp_open_session()` → `iwp_cmd(SID_OPEN_TA)` → `nq_session_notify()` had no later check, so a delayed GP open could enter the SWd after STOP | STOP check for SID_OPEN_TA as the last step of `iwp_cmd()` before the notification; the existing unwind is unchanged. Audit of every SWd path (section 3b): only MCP OPEN_SESSION, CHECK_LOAD_TA, LOAD_TOKEN and IWP SID_OPEN_TA start or load something new, and each is checked last | S4: delayed GP open refused before notify, cleanup checked; other IWP commands pass |
 | S5 | nit | the MCP check ran before the `queue_lock` wait, which can last a whole MCP transaction | re-check after `queue_lock` is held, before the copy or the notification, through the normal error exit | S5: latch during the lock wait refuses all three guarded commands, buffer untouched, no notify, locks released, log FAILED/EPERM |
 
-**Remaining window (narrowed).** For every SWd call that starts or loads something new, the
-last STOP check is now immediately before the call:
-- `mcp_cmd()`: after `queue_lock` is held, followed only by `memcpy()` into the MCP buffer and
-  `mcp_notify()`;
-- `iwp_cmd()`: followed only by `nq_session_notify()`.
+The residual stated here in round 3 was too narrow. Sol review R4-S6 showed that
+`nq_session_notify()` takes the sleeping `notifications_mutex` after these checks. Section 13
+gives the final residual.
 
-A trigger can only be missed if it is latched during those few instructions, after the check
-of an open that is already being submitted. Every later open is refused.
+## 13. Sol review R4 (CHANGES) and fix round 4
+
+R3 S3 and S5 are resolved. The SWd route audit was confirmed independently (no other route),
+and the cleanup on all new refusal exits, the read-only property and the DTB isolation are
+intact. Kernel only; the ramdisks build-52/53 are kept and repacked.
+
+| id | severity | finding | fix (686893d01) | tests |
+|---|---|---|---|---|
+| S6 | should | the final MCP/IWP checks came before `nq_session_notify()`'s sleeping `notifications_mutex`; an open could pass them, block, and publish after STOP latched; overflow notifications could wait for a later flush | the start/load flag is carried into NQ submission (`nq_session_notify_r1()`). Under `notifications_mutex`, the STOP check and the admission (ring push or overflow add) run under the latch spinlock that every trigger takes. A refusal returns -EPERM through the callers' existing cleanup. Overflow policy: admitted = in flight, delivered by the next flush, counted and logged | `r1-boundary-test.sh` now compiles the real NQ path with STOP injected in the real `notifications_mutex` wait (509 checks, 17/17 mutants); `r1-stop-test.sh` in-flight accounting (1,518 checks, 12/12) |
+
+**Final residual.** For a start/load notification there is no time window between the last
+STOP check and its admission: the two run under the latch lock, so every such notification
+is refused or admitted strictly before the latch. What remains is by definition:
+- a notification admitted before the latch is in flight;
+- if it sits in the NQ overflow list, the next flush delivers it after the latch. That is
+  counted in `r1_stop` `inflight=` and logged as `tee r1-stop: in-flight start notification
+  ...`;
+- the R1 runner fails the stage whenever the latch is set, whatever the in-flight count.
+
+Commands to already open sessions (invoke, close, cancel, notify) and non-start MCP commands
+are not refused (section 3b).
