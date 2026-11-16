@@ -1,0 +1,81 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# crownlte int15 s1: G-SD power model (sd-power-model/model.c) on the real
+# crownlte-acpm-sd.c and the real dw_mmc / mmc core / mmc regulator
+# functions (sd-power-model/extract.py), against kshim.h.
+#
+# Usage (from the kernel tree):
+#   tools/testing/crownlte/sd-power-model.sh            working tree + mutants
+#   tools/testing/crownlte/sd-power-model.sh --rev REV  REV only (expect FAIL
+#                                                       on a revision with a bug)
+# MODEL_VERBOSE=1 SD_MODEL_KEEP=FILE keeps the working-tree trace.
+# The working tree must PASS and every mutant must FAIL in its scenario:
+#   M1 dw_mmc.c: 1.8 V accepted at power-up without CMD11 -> S1-failed-restore-after-uhs
+#   M2 crownlte-acpm-sd.c: self-test result ignored       -> S4-selftest-*
+#   M3 dw_mmc.c: card I/O not blocked when unconfirmed     -> S1-failed-restore-after-uhs
+#   M4 dw_mmc.c: vqmmc enabled while vmmc is off           -> P6-vmmc-refused
+set -eu
+here=tools/testing/crownlte/sd-power-model
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+FILES="drivers/mmc/core/core.c drivers/mmc/core/regulator.c drivers/mmc/host/dw_mmc.c
+drivers/mmc/host/dw_mmc.h drivers/regulator/crownlte-acpm-sd.c
+include/soc/samsung/acpm_mfd.h include/soc/samsung/acpm_mfd_rail.h"
+
+for h in linux/err.h linux/ktime.h linux/module.h linux/of.h linux/platform_device.h \
+	linux/regulator/driver.h linux/regulator/machine.h linux/regulator/of_regulator.h \
+	linux/sysfs.h linux/types.h linux/errno.h linux/scatterlist.h linux/mmc/core.h \
+	linux/dmaengine.h linux/reset.h linux/fault-inject.h linux/hrtimer.h \
+	linux/interrupt.h linux/workqueue.h soc/samsung/acpm_ipc_ctrl.h; do
+	mkdir -p "$t/shim/$(dirname $h)"
+	echo '#include "kshim.h"' > "$t/shim/$h"
+done
+echo 'enum dma_transfer_direction { DMA_MEM_TO_DEV };' >> "$t/shim/linux/dmaengine.h"
+echo "#include <asm-generic/errno.h>" > "$t/shim/linux/errno.h"
+
+tree() {	# $1 dir, $2 revision ("" = working tree)
+	for f in $FILES; do
+		mkdir -p "$1/$(dirname $f)"
+		if [ -n "$2" ]; then git show "$2:$f" > "$1/$f"; else cp "$f" "$1/$f"; fi
+	done
+}
+
+run() {		# $1 dir: build and run the model, model output in $1/out
+	python3 "$here/extract.py" "$1" "$1/gen.c"
+	gcc -std=gnu11 -O1 -g -Wall -Werror -Wno-unused-function -Wno-unused-variable \
+		-Wno-unused-but-set-variable -fsanitize=address,undefined \
+		-DCONFIG_EXYNOS_ACPM -I"$t/shim" -I"$here" -I"$1/include" \
+		-I"$1/drivers/mmc/host" -DGEN_C="\"$1/gen.c\"" \
+		-DPROVIDER_C="\"$1/drivers/regulator/crownlte-acpm-sd.c\"" \
+		-o "$1/model" "$here/model.c"
+	ASAN_OPTIONS=detect_leaks=0 "$1/model" > "$1/out" 2>&1 && return 0 || return 1
+}
+
+mutant() {	# $1 name, $2 file, $3 perl substitution, $4 scenario that must fail
+	d="$t/$1"
+	tree "$d" ""
+	perl -0pi -e "$3" "$d/$2"
+	if cmp -s "$d/$2" "$2"; then echo "FAIL $1: mutation did not apply"; exit 1; fi
+	if run "$d"; then
+		echo "FAIL $1: mutant passes"; cat "$d/out"; exit 1
+	fi
+	grep -q "^FAIL $4" "$d/out" || { echo "FAIL $1: $4 not failed"; cat "$d/out"; exit 1; }
+	echo "killed $1: $(grep -c '^FAIL ' "$d/out") failed checks, e.g. $(grep -m1 "^FAIL $4" "$d/out")"
+}
+
+if [ "${1:-}" = "--rev" ]; then
+	tree "$t/rev" "$2"
+	run "$t/rev" && rc=0 || rc=1
+	cat "$t/rev/out"
+	exit $rc
+fi
+
+tree "$t/wt" ""
+run "$t/wt" || { cat "$t/wt/out"; exit 1; }
+[ -n "${SD_MODEL_KEEP:-}" ] && cp "$t/wt/out" "$SD_MODEL_KEEP"
+tail -1 "$t/wt/out"
+mutant M1 drivers/mmc/host/dw_mmc.c 's/host->state != STATE_WAITING_CMD11_DONE/0/' S1-failed-restore-after-uhs
+mutant M2 drivers/regulator/crownlte-acpm-sd.c 's/if \(selftest && sd_selftest\(dev, policy\)\)/if (selftest \&\& (sd_selftest(dev, policy), 0))/' S4-selftest
+mutant M3 drivers/mmc/host/dw_mmc.c 's/(WARN_ON\(slot->mrq\);\s+\/\*[^*]*\*\/\s+if \()dw_mci_vsig_unconfirmed\(slot\)/${1}0/' S1-failed-restore-after-uhs
+mutant M4 drivers/mmc/host/dw_mmc.c 's/!mmc->regulator_enabled\) \{/0) {/' P6-vmmc-refused
+echo "PASS sd-power-model.sh: working tree passes, 4/4 mutants killed"
