@@ -383,6 +383,28 @@ max77705-ro-battery ...-0036: G-CHG-RESTART: charger restarted after CHG_DTLS b 
 
 The self-test compares CNFG_06 with bits 1:0 masked while kicking (WDTCLR is a strobe).
 
+
+## 3. Hardware owner gates opened for testing (integration 15, owner decision 2026-11-16)
+
+Each gate: its own trial pack, a Sol review and an attended fail-safe hardware test (ROM-RAM
+RUN-SHEET section "int15") before it reaches the daily DTB, which stays int14 r6's until then
+(integration-15.md).
+
+| Gate | DT property (node) | Writes it allows | Armed dtsi | Self-test switch | Status |
+|---|---|---|---|---|---|
+| G-HAPTIC | `samsung,g-haptic-armed` (`pmic@66/haptic`) + PWM node | MAX77705 0x66 MAINCTRL1 BIASEN, MCONFIG LRA/EN/DIVIDER; PWM timer 1 (`samsung,tcfg-init`); gpg1-7 boost line | `hw1-haptic-armed` | `samsung,haptic-selftest` | trial `int15-haptic`, `int15-gates`; daily closed |
+| G-LED | `samsung,g-led-armed` (`pmic@66/rgb`) | 0x66 LEDEN, LED1-3BRT, LEDRMP, LEDBLNK | `hw1-led-armed` | `samsung,led-selftest` | trial `int15-led`, `int15-gates`; daily closed |
+| G-SD | `samsung,sd-rail-update` (`s2mps18-pmic`) | S2MPS18 LDO31 0x68 on/off (vsel 0x28), LDO2 0x4A on/off and vsel 0x28/0x00 only (4.9), through the sealed ACPM policy | `hw3-sd-armed` (+ UHS caps) | `samsung,sd-rail-selftest` (`/sd-rails`) | trial `int15-sd`, `int15-gates`; daily closed (no SD host, as int14) |
+| G-OTG | `samsung,g-otg-armed` (`muic@25`) | charger 0x69 CNFG_00 OTG\|BOOST, CNFG_02 OTG_ILIM, CNFG_08 FSW, CNFG_12 DISKIP (snapshot restored) | `hw4-usb-armed` | `samsung,otg-selftest` | trial `int15-otg`, `int15-gates`; daily closed |
+| G-USBC-IRQ | `samsung,g-usbc-irq-armed` + `interrupts-extended` gpa1-6 (`muic@25`) | 0x25 CC_INT_M, PD_INT_M; 0x66 INTSRC_MASK (saved and restored exactly); UIC_INT_M APCmdResI only for a registered event consumer (none in int15) | `hw4-usb-armed` | (with G-OTG) | as G-OTG |
+
+Interactions with section 2: the boost and the G-CHG-RESTART CHG write share one CNFG_00 lock
+(`exynos9810_max77705_chg_cnfg00_lock()`); during an OTG session the charger watchdog is not
+kicked (CNFG_00/02 differ from probe, and there is no input), as on 4.9. The MCU event latches
+(UIC/CC/PD/VDM_INT) belong to the USB-C driver alone; a later charger consumer (AFC/QC/PD, chg-49)
+attaches through its event hook (integration-15.md section 2.5), never as a second reader.
+Still closed: G-NFC-FW, G-NFC-PWR, G-CHG-MODE, G-PD-FW (and G-CHG-CURRENT/CV, track chg-49).
+
 ## Test DTB
 
 `panel-bright-work/dtb/exynos9810-crownlte-romram-power.dtb` = ROM-RAM v18 plus
