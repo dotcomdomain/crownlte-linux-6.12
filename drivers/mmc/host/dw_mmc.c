@@ -1500,6 +1500,17 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		if (!slot->host->vqmmc_enabled || slot->host->vqmmc_off_failed) {
 			if (slot->host->vqmmc_enabled) {
 				/* still enabled since the failed power off */
+			} else if (!IS_ERR(mmc->supply.vqmmc) &&
+				   !IS_ERR(mmc->supply.vmmc) &&
+				   !mmc->regulator_enabled) {
+				/*
+				 * crownlte int15: vmmc did not come on (its
+				 * enable was refused or failed in POWER_UP):
+				 * no I/O rail into an unpowered card. The
+				 * next power on tries both again.
+				 */
+				dev_err(slot->host->dev,
+					"vmmc is not on: vqmmc not enabled\n");
 			} else if (!IS_ERR(mmc->supply.vqmmc)) {
 				ret = regulator_enable(mmc->supply.vqmmc);
 				if (ret < 0)
@@ -1588,6 +1599,32 @@ static int dw_mci_card_busy(struct mmc_host *mmc)
 	return !!(status & SDMMC_STATUS_BUSY);
 }
 
+/*
+ * crownlte int15, Exynos9810 (drv_data->vswitch_49): the 4.9 order before
+ * a vqmmc change (4.9 dw_mmc.c:1996-2012). Before 1.8 V: a controller
+ * reset, then DAT0 must be released within 10 ms, else another reset, at
+ * most 10 times; before every change (3.3 V signalling at each power up,
+ * 1.8 V after CMD11) a 10 ms settle ("waiting for stable", 4.9 mdelay(10);
+ * the same minimum, sleeping: the caller holds the host, process context).
+ */
+static void dw_mci_vswitch_49_settle(struct dw_mci *host, struct mmc_ios *ios)
+{
+	int retry = 10;
+	u32 status;
+
+	if (ios->signal_voltage != MMC_SIGNAL_VOLTAGE_330) {
+		dw_mci_ctrl_reset(host, SDMMC_CTRL_RESET);
+		do {
+			if (!readl_poll_timeout(host->regs + SDMMC_STATUS, status,
+						!(status & SDMMC_STATUS_BUSY),
+						1, 10 * USEC_PER_MSEC))
+				break;
+			dw_mci_ctrl_reset(host, SDMMC_CTRL_RESET);
+		} while (--retry);
+	}
+	usleep_range(10000, 11000);
+}
+
 static int dw_mci_switch_voltage(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct dw_mci_slot *slot = mmc_priv(mmc);
@@ -1612,15 +1649,24 @@ static int dw_mci_switch_voltage(struct mmc_host *mmc, struct mmc_ios *ios)
 		uhs |= v18;
 
 	if (!IS_ERR(mmc->supply.vqmmc)) {
+		if (drv_data && drv_data->vswitch_49)
+			dw_mci_vswitch_49_settle(host, ios);
 		ret = mmc_regulator_set_vqmmc(mmc, ios);
 		if (ret < 0) {
-			dev_dbg(&mmc->class_dev,
-					 "Regulator set error %d - %s V\n",
-					 ret, uhs & v18 ? "1.8" : "3.3");
+			if (drv_data && drv_data->vswitch_49)
+				dev_err(&mmc->class_dev,
+					"Regulator set error %d - %s V\n",
+					ret, uhs & v18 ? "1.8" : "3.3");
+			else
+				dev_dbg(&mmc->class_dev,
+					"Regulator set error %d - %s V\n",
+					ret, uhs & v18 ? "1.8" : "3.3");
 			return ret;
 		}
 	}
 	mci_writel(host, UHS_REG, uhs);
+	if (drv_data && drv_data->vswitch_49)
+		del_timer(&host->cmd11_timer);	/* 4.9 dw_mmc.c:2022 */
 
 	return 0;
 }
@@ -3017,6 +3063,9 @@ static int dw_mci_init_slot_caps(struct dw_mci_slot *slot)
 
 	if (host->pdata->caps2)
 		mmc->caps2 = host->pdata->caps2;
+
+	if (drv_data)
+		mmc->caps2 |= drv_data->common_caps2;
 
 	/* if host has set a minimum_freq, we should respect it */
 	if (host->minimum_speed)

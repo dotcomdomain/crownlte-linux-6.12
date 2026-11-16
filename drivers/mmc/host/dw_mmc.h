@@ -597,6 +597,10 @@ struct dw_mci_slot {
  * @set_data_timeout: implementation specific timeout.
  * @get_drto_clks: implementation specific cycle count for data read timeout.
  * @hw_reset: implementation specific HW reset.
+ * @common_caps2: mmc caps2 added for all controllers (crownlte int15).
+ * @vswitch_49: crownlte int15, Exynos9810: the 4.9 signal voltage switch
+ *	order (controller reset and DAT0 release wait before 1.8 V, 10 ms
+ *	before every vqmmc change, cmd11 timer stopped after it).
  *
  * Provide controller implementation specific extensions. The usage of this
  * data structure is fully optional and usage of each member in this structure
@@ -618,5 +622,7 @@ struct dw_mci_drv_data {
 					  unsigned int timeout_ns);
 	u32		(*get_drto_clks)(struct dw_mci *host);
 	void		(*hw_reset)(struct dw_mci *host);
+	u32		common_caps2;
+	bool		vswitch_49;
 };
 #endif /* _DW_MMC_H_ */

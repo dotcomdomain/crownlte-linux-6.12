@@ -10,6 +10,7 @@
 #include <linux/clk.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mmc/slot-gpio.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
@@ -714,6 +715,30 @@ static const struct dw_mci_drv_data exynos_drv_data = {
 	.prepare_hs400_tuning	= dw_mci_exynos_prepare_hs400_tuning,
 };
 
+/*
+ * crownlte int15: Exynos9810 (the microSD host, 4.9 dwmmc2 = "mshc2"). 4.9
+ * gave it exynos_dwmmc_caps[2] = MMC_CAP_CMD23 (dw_mmc-exynos.c:1624-1629;
+ * the 6.12 DT has no mshc alias, so caps[0], the eMMC channel's 8-bit and
+ * 1.8 V DDR, would apply: not used here), DT supports-highspeed = SD and
+ * MMC high speed (4.9 dw_mmc.c:3942-3945), the card-detect GPIO as a wake
+ * source (enable_irq_wake(), 4.9 dw_mmc-exynos.c:1455-1460, set at probe
+ * below), no slot power-up before the first card scan (4.9 card-detect-gpio
+ * -> MMC_CAP2_NO_PRESCAN_POWERUP, dw_mmc.c:3971-3975: no rail is switched
+ * at boot without a card) and the 4.9 signal voltage switch order
+ * (dw_mmc.c dw_mci_vswitch_49_settle()).
+ */
+static const struct dw_mci_drv_data exynos9810_drv_data = {
+	.common_caps		= MMC_CAP_CMD23 | MMC_CAP_MMC_HIGHSPEED |
+				  MMC_CAP_CD_WAKE,
+	.common_caps2		= MMC_CAP2_NO_PRESCAN_POWERUP,
+	.vswitch_49		= true,
+	.init			= dw_mci_exynos_priv_init,
+	.set_ios		= dw_mci_exynos_set_ios,
+	.parse_dt		= dw_mci_exynos_parse_dt,
+	.execute_tuning		= dw_mci_exynos_execute_tuning,
+	.prepare_hs400_tuning	= dw_mci_exynos_prepare_hs400_tuning,
+};
+
 static const struct dw_mci_drv_data artpec_drv_data = {
 	.common_caps		= MMC_CAP_CMD23,
 	.init			= dw_mci_exynos_priv_init,
@@ -740,7 +765,7 @@ static const struct of_device_id dw_mci_exynos_match[] = {
 	{ .compatible = "samsung,exynos7870-dw-mshc",
 			.data = &exynos_drv_data, },
 	{ .compatible = "samsung,exynos9810-dw-mshc-smu",
-			.data = &exynos_drv_data, },
+			.data = &exynos9810_drv_data, },
 	{ .compatible = "samsung,exynos7870-dw-mshc-smu",
 			.data = &exynos_drv_data, },
 	{ .compatible = "axis,artpec8-dw-mshc",
@@ -769,6 +794,17 @@ static int dw_mci_exynos_probe(struct platform_device *pdev)
 		pm_runtime_put_noidle(&pdev->dev);
 
 		return ret;
+	}
+
+	/* 4.9: the card-detect interrupt wakes the system, from probe on */
+	if (drv_data == &exynos9810_drv_data) {
+		struct dw_mci *host = platform_get_drvdata(pdev);
+
+		if (host && host->slot) {
+			ret = mmc_gpio_set_cd_wake(host->slot->mmc, true);
+			if (ret)
+				dev_warn(&pdev->dev, "card detect wake: %d\n", ret);
+		}
 	}
 
 	return 0;
