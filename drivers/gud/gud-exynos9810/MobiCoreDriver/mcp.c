@@ -297,6 +297,18 @@ static bool mcp_cmd_r1_guarded(enum cmd_id cmd_id)
 	       cmd_id == MC_MCP_CMD_LOAD_TOKEN;
 }
 
+/* crownlte TEE R1: notify the SWd, marking start/load MCP commands (Sol R4-S6) */
+static int mcp_notify_r1(struct mcp_session *session, bool r1_start)
+{
+	if (session->sid == SID_MCP)
+		mc_dev_devel("notify MCP");
+	else
+		mc_dev_devel("notify session %x", session->sid);
+
+	return nq_session_notify_r1(&session->nq_session, session->sid, 0,
+				    r1_start);
+}
+
 static int mcp_cmd(union mcp_message *cmd,
 		   /* The fields below are for debug purpose only */
 		   u32 in_session_id,
@@ -365,8 +377,13 @@ static int mcp_cmd(union mcp_message *cmd,
 	/* Copy message to MCP buffer */
 	memcpy(msg, cmd, sizeof(*msg));
 
-	/* Poke TEE */
-	ret = mcp_notify(&l_ctx.mcp_session);
+	/*
+	 * Poke TEE. A start/load command is admitted only under the sticky STOP
+	 * (NQ admission, Sol R4-S6); refused, the message in the MCP buffer is
+	 * never notified, and the next MCP command overwrites it before its own
+	 * notification (queue_lock serialises MCP commands).
+	 */
+	ret = mcp_notify_r1(&l_ctx.mcp_session, mcp_cmd_r1_guarded(cmd_id));
 	if (ret)
 		goto out;
 
@@ -721,12 +738,7 @@ static int mcp_close(void)
 
 int mcp_notify(struct mcp_session *session)
 {
-	if (session->sid == SID_MCP)
-		mc_dev_devel("notify MCP");
-	else
-		mc_dev_devel("notify session %x", session->sid);
-
-	return nq_session_notify(&session->nq_session, session->sid, 0);
+	return mcp_notify_r1(session, false);
 }
 
 static inline void session_notif_handler(struct mcp_session *session, u32 id,

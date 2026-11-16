@@ -26,6 +26,8 @@ struct nq_session {
 	u32			payload;
 	/* Notifications list */
 	struct list_head	list;
+	/* crownlte TEE R1: the queued notification starts/loads something */
+	bool			r1_start;
 	/* Notification debug mutex */
 	struct mutex		mutex;
 	/* Current notification/session state */
@@ -106,6 +108,9 @@ void nq_session_state_update(struct nq_session *session,
 			     enum nq_notif_state state);
 const char *nq_session_state_string(struct nq_session *session);
 int nq_session_notify(struct nq_session *session, u32 id, u32 payload);
+/* crownlte TEE R1: @r1_start = starts or loads something new in the SWd */
+int nq_session_notify_r1(struct nq_session *session, u32 id, u32 payload,
+			 bool r1_start);
 bool nq_notifications_flush(void);
 
 #endif /* _MC_NQ_H_ */

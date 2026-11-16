@@ -28,6 +28,10 @@
 
 /* crownlte TEE R1 sticky STOP (main.c, r1_stop.h): -EPERM once latched */
 int mc_r1_stop_check(const char *what);
+/* Sol R4-S6: NQ admission of start/load notifications (nq.c) */
+int mc_r1_stop_admit_begin(const char *what, unsigned long *flags);
+void mc_r1_stop_admit_end(unsigned long flags);
+void mc_r1_stop_inflight(u32 id);
 
 #define mc_dev_err(fmt, ...) \
 	dev_err(g_ctx.mcd, "%s: " fmt "\n", __func__, ##__VA_ARGS__)

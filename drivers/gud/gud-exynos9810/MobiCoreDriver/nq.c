@@ -122,6 +122,9 @@ static inline bool nq_notifications_flush_nolock(void)
 		session = list_first_entry(&l_ctx.notifications,
 					   struct nq_session, list);
 		mc_dev_devel("pop %x", session->id);
+		/* crownlte TEE R1: admitted before any latch, so in flight */
+		if (session->r1_start)
+			mc_r1_stop_inflight(session->id);
 		notif_queue_push(session->id, session->payload);
 		nq_session_state_update(session, NQ_NOTIF_SENT);
 		list_del_init(&session->list);
@@ -143,40 +146,66 @@ bool nq_notifications_flush(void)
 
 int nq_session_notify(struct nq_session *session, u32 id, u32 payload)
 {
+	return nq_session_notify_r1(session, id, payload, false);
+}
+
+/*
+ * crownlte TEE R1 (Sol R4-S6): @r1_start marks a notification that starts or
+ * loads something new in the SWd (MCP OPEN_SESSION / CHECK_LOAD_TA /
+ * LOAD_TOKEN, IWP SID_OPEN_TA). With notifications_mutex held, the sticky
+ * STOP check and the admission (push to the NQ ring, or add to the overflow
+ * list) run under the latch lock: such a notification is refused (-EPERM,
+ * nothing published, the caller unwinds) or admitted before the latch.
+ * Admitted means in flight: an overflow entry is pushed by a later flush and
+ * may reach the SWd after the latch (counted, logged).
+ */
+int nq_session_notify_r1(struct nq_session *session, u32 id, u32 payload,
+			 bool r1_start)
+{
+	unsigned long r1_flags = 0;
+	bool queued = false, sent = false;
 	int ret = 0;
 
 	if (!l_ctx.scheduler_cb)
 		return -EAGAIN;
 
 	mutex_lock(&l_ctx.notifications_mutex);
+	if (r1_start && mc_r1_stop_admit_begin("nq-start-notification", &r1_flags)) {
+		mutex_unlock(&l_ctx.notifications_mutex);
+		return -EPERM;
+	}
+	/* r1_start: latch lock held until mc_r1_stop_admit_end(), no sleeping */
 	session->id = id;
 	session->payload = payload;
 	if (!list_empty(&l_ctx.notifications) || notif_queue_full()) {
 		if (!list_empty(&session->list)) {
-			if (payload != session->payload) {
-				mc_dev_err("skip %x payload change %x -> %x",
-					   session->id, session->payload,
-					   payload);
-			} else {
-				mc_dev_devel("skip %x payload %x",
-					     session->id, payload);
-			}
 			ret = -EAGAIN;
 		} else {
-			mc_dev_devel("push %x payload %x", session->id,
-				     payload);
-			/* session->payload = payload; */
+			session->r1_start = r1_start;
 			list_add_tail(&session->list, &l_ctx.notifications);
-			nq_session_state_update(session, NQ_NOTIF_QUEUED);
+			queued = true;
 		}
+	} else {
+		notif_queue_push(session->id, payload);
+		sent = true;
+	}
+	if (r1_start)
+		mc_r1_stop_admit_end(r1_flags);
+
+	if (queued || ret) {
+		if (ret)
+			mc_dev_devel("skip %x payload %x", session->id, payload);
+		else
+			mc_dev_devel("push %x payload %x", session->id, payload);
+		if (queued)
+			nq_session_state_update(session, NQ_NOTIF_QUEUED);
 
 		nq_notifications_flush_nolock();
 
 		if (l_ctx.scheduler_cb(MC_NQ_YIELD))
 			ret = -EPROTO;
-	} else {
+	} else if (sent) {
 		mc_dev_devel("send %x payload %x", session->id, payload);
-		notif_queue_push(session->id, payload);
 		nq_session_state_update(session, NQ_NOTIF_SENT);
 		if (l_ctx.scheduler_cb(MC_NQ_NSIQ))
 			ret = -EPROTO;
@@ -282,6 +311,7 @@ void nq_session_init(struct nq_session *session, bool is_gp)
 {
 	session->id = SID_INVALID;
 	session->payload = 0;
+	session->r1_start = false;
 	INIT_LIST_HEAD(&session->list);
 	mutex_init(&session->mutex);
 	session->state = NQ_NOTIF_IDLE;

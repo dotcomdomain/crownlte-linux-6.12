@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Host harness for the TEE R1 sticky STOP enforcement windows (Sol review
- * R3-S3/S4/S5). It compiles the REAL functions, extracted from the kernel
- * sources by tools/testing/crownlte/r1-boundary-test.sh, against stubs:
+ * R3-S3/S4/S5, R4-S6). It compiles the REAL functions, extracted from the
+ * kernel sources by tools/testing/crownlte/r1-boundary-test.sh, against stubs:
  *   logging.c  log_eol(), log_char()       -> r1-logging.inc
+ *   nq.c       notif_queue_full/push(), nq_notifications_flush(_nolock)(),
+ *              nq_session_notify(_r1)(), nq_session_state_update() -> r1-nq.inc
  *   iwp.c      iwp_cmd(), iwp_open_session() -> r1-iwp.inc
- *   mcp.c      mcp_cmd_to_string(), mcp_cmd_r1_guarded(), mcp_cmd() -> r1-mcp.inc
- * The STOP latch is modelled by mc_r1_stop_check() / crownlte_tee_r1_stop().
+ *   mcp.c      mcp_cmd_to_string(), mcp_cmd_r1_guarded(), mcp_notify_r1(),
+ *              mcp_cmd(), mcp_notify()     -> r1-mcp.inc
+ * so the last step before the SWd (the NQ ring / overflow list) is real code.
+ * The STOP latch is modelled by mc_r1_stop_check(), crownlte_tee_r1_stop(),
+ * mc_r1_stop_admit_begin/end() (the latch lock: nothing may sleep while it
+ * is held, checked in mutex_lock()) and mc_r1_stop_inflight().
  *
  * S3: a fatal SWd line latches STOP before the line is printed (also a
  *     pattern split by the 256-byte line buffer).
@@ -17,6 +23,14 @@
  * S5: STOP latching while mcp_cmd() waits for queue_lock refuses OPEN_SESSION,
  *     CHECK_LOAD_TA and LOAD_TOKEN before the message is copied or the SWd
  *     is notified, through the normal error exit; other commands proceed.
+ * S6: STOP latching while a start/load notification waits for the real
+ *     notifications_mutex refuses it at NQ admission (GP open and MCP start,
+ *     through their cleanup); nothing reaches the NQ ring or the overflow
+ *     list; the next MCP command overwrites the never-notified buffer; a
+ *     start notification admitted to the overflow list before the latch is
+ *     in flight and delivered by the next flush (counted); after the latch
+ *     no start notification is admitted to either; nothing sleeps under the
+ *     latch lock.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -37,6 +51,7 @@ typedef int32_t s32;
 #include "public/mc_user.h"
 #include "mci/mcimcp.h"
 #include "mci/mciiwp.h"
+#include "mci/mcinq.h"
 /* the kernel BIT() is unsigned long; mc_user.h's host fallback is a signed int */
 #undef BIT
 #define BIT(n) (1UL << (n))
@@ -97,30 +112,117 @@ static void wait_for_completion(struct completion *c) { (void)c; }
 static u64 local_clock(void) { return 0; }
 static struct { pid_t pid; } cur_task = { 42 };
 #define current (&cur_task)
-struct nq_session { int dummy; };
-
-static u32 notified[64];
-static int n_notified;
-int nq_session_notify(struct nq_session *s, u32 id, u32 payload)
-{
-	(void)s;
-	(void)payload;
-	if (n_notified < 64)
-		notified[n_notified] = id;
-	n_notified++;
-	return 0;
-}
-
 /* mutex_lock: the hook latches STOP while "waiting" for one chosen mutex */
 static struct mutex *latch_on_lock;
+static int admit_held, sleep_under_latch_lock;
 static void mutex_lock(struct mutex *m)
 {
+	if (admit_held)
+		sleep_under_latch_lock++;	/* a sleeping lock under the latch spinlock */
 	if (m == latch_on_lock)
 		latched = 1;
 	m->held++;
 	m->locks++;
 }
 static void mutex_unlock(struct mutex *m) { m->held--; }
+
+/* ---------------- NQ (real nq.c code below) */
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_first_entry(head, type, member) container_of((head)->next, type, member)
+static void list_del_init(struct list_head *n)
+{
+	n->prev->next = n->next;
+	n->next->prev = n->prev;
+	INIT_LIST_HEAD(n);
+}
+#define smp_mb() __sync_synchronize()
+#define rmb() __sync_synchronize()
+enum nq_scheduler_commands { MC_NQ_YIELD, MC_NQ_NSIQ };
+struct nq_session {
+	u32 id;
+	u32 payload;
+	struct list_head list;
+	bool r1_start;
+	struct mutex mutex;
+	enum nq_notif_state { NQ_NOTIF_IDLE, NQ_NOTIF_QUEUED, NQ_NOTIF_SENT, NQ_NOTIF_RECEIVED,
+			      NQ_NOTIF_CONSUMED, NQ_NOTIF_DEAD } state;
+	u64 cpu_clk;
+	bool is_gp;
+};
+static int admits, admit_refusals, inflight_late;
+int mc_r1_stop_admit_begin(const char *what, unsigned long *flags)
+{
+	(void)what;
+	*flags = 0x5a;
+	if (admit_held)
+		printf("FAIL nested admission\n"), exit(1);
+	if (latched) {
+		admit_refusals++;
+		return -EPERM;
+	}
+	admit_held = 1;
+	admits++;
+	return 0;
+}
+void mc_r1_stop_admit_end(unsigned long flags)
+{
+	if (!admit_held || flags != 0x5a)
+		printf("FAIL admission end without begin\n"), exit(1);
+	admit_held = 0;
+}
+void mc_r1_stop_inflight(u32 id)
+{
+	(void)id;
+	if (latched)
+		inflight_late++;
+}
+#define NQ_TEST_SIZE 4
+static struct {
+	struct notification_queue *tx;
+	struct notification_queue *rx;
+} nq_q;
+static unsigned char nq_mem[sizeof(struct notification_queue) + 64 * sizeof(struct notification)];
+static int sched_calls;
+static u32 *sched_peek, sched_peeked;
+/* the SWd is poked: record what the MCP buffer holds at that moment */
+static int sched_cb(enum nq_scheduler_commands c) { (void)c; sched_calls++; if (sched_peek) sched_peeked = *sched_peek; return 0; }
+static struct {
+	struct { struct notification_queue *tx, *rx; } nq;
+	struct mutex notifications_mutex;
+	struct list_head notifications;
+	int (*scheduler_cb)(enum nq_scheduler_commands);
+} nq_lctx;
+#define l_ctx nq_lctx
+#include "r1-nq.inc"
+#undef l_ctx
+
+static void nq_reset(void)
+{
+	memset(nq_mem, 0, sizeof(nq_mem));
+	memset(&nq_lctx, 0, sizeof(nq_lctx));
+	nq_lctx.nq.tx = (struct notification_queue *)nq_mem;
+	nq_lctx.nq.tx->hdr.queue_size = NQ_TEST_SIZE;
+	INIT_LIST_HEAD(&nq_lctx.notifications);
+	nq_lctx.scheduler_cb = sched_cb;
+	admits = admit_refusals = inflight_late = 0;
+	sched_calls = 0;
+	(void)nq_q;
+}
+
+/* notifications published to the SWd ring so far, and the last one's id */
+static u32 nq_pushed(void) { return nq_lctx.nq.tx->hdr.write_cnt; }
+static u32 nq_last_id(void)
+{
+	struct notification_queue *tx = nq_lctx.nq.tx;
+
+	return tx->notification[(tx->hdr.write_cnt - 1) % tx->hdr.queue_size].session_id;
+}
+static void nq_session_reset(struct nq_session *n)
+{
+	memset(n, 0, sizeof(*n));
+	n->id = SID_INVALID;
+	INIT_LIST_HEAD(&n->list);
+}
 
 /* ================================================================ S3: logging */
 #define LOG_LINE_SIZE 256
@@ -251,7 +353,9 @@ static void iwp_reset(struct iwp_session *s)
 	s->slot = 1;
 	iws_pool[1].command_id = 2;	/* temp slot */
 	iws_pool[1].status = TEEC_SUCCESS;
-	n_notified = 0;
+	nq_reset();
+	nq_session_reset(&s->nq_session);
+	sched_peek = NULL;
 	latched = 0;
 	latch_on_lock = NULL;
 }
@@ -269,7 +373,7 @@ static void test_s4_gp_open(void)
 	iwp_reset(&s);
 	s.iws_lock.held = 1;	/* iwp_open_session_prepare() left it held */
 	ret = iwp_open_session(&s, &op, &ta, maps, &gr);
-	CHECK(ret == 0 && n_notified == 1 && notified[0] == SID_OPEN_TA, "clean GP open: ret %d notified %d", ret, n_notified);
+	CHECK(ret == 0 && nq_pushed() == 1 && nq_last_id() == SID_OPEN_TA, "clean GP open: ret %d pushed %u", ret, nq_pushed());
 	CHECK(!list_empty(&iwp_lctx.sessions) && s.iws_lock.held == 0, "clean GP open: list/lock");
 
 	/* the GP open passed its first guard, then STOP latched on another CPU */
@@ -279,7 +383,8 @@ static void test_s4_gp_open(void)
 	latched = 1;
 	ret = iwp_open_session(&s, &op, &ta, maps, &gr);
 	CHECK(ret == -EPERM, "delayed GP open: ret %d (want -EPERM)", ret);
-	CHECK(n_notified == 0, "delayed GP open reached nq_session_notify (%d)", n_notified);
+	CHECK(nq_pushed() == 0 && list_empty(&nq_lctx.notifications) && admits == 0,
+	      "delayed GP open reached the NQ (%u pushed)", nq_pushed());
 	CHECK(list_empty(&iwp_lctx.sessions), "delayed GP open: session left on the list");
 	CHECK(slot_puts[1] == 1 && slot_puts[2] == 1, "delayed GP open: slots put %d/%d (want 1/1)",
 	      slot_puts[1], slot_puts[2]);
@@ -296,9 +401,9 @@ static void test_s4_gp_open(void)
 			latched = 1;
 			ret = iwp_cmd(&s, ids[i]);
 			if (ids[i] == SID_OPEN_TA)
-				CHECK(ret == -EPERM && n_notified == 0, "SID_OPEN_TA notified after STOP");
+				CHECK(ret == -EPERM && nq_pushed() == 0, "SID_OPEN_TA notified after STOP");
 			else
-				CHECK(ret == 0 && n_notified == 1 && notified[0] == ids[i],
+				CHECK(ret == 0 && nq_pushed() == 1 && nq_last_id() == ids[i],
 				      "IWP 0x%x refused after STOP", ids[i]);
 		}
 	}
@@ -326,9 +431,7 @@ static struct {
 } mcp_lctx;
 static atomic_t mcp_cmds_total, mcp_cmds_get_version;
 static union mcp_message mcp_buf;
-static int mcp_notifies;
 static union mcp_message *nq_get_mcp_message(void) { return &mcp_buf; }
-static int mcp_notify(struct mcp_session *s) { (void)s; mcp_notifies++; return 0; }
 static int wait_mcp_notification(void)
 {
 	mcp_buf.rsp_header.rsp_id = mcp_buf.cmd_header.cmd_id | FLAG_RESPONSE;
@@ -343,7 +446,11 @@ static void mcp_reset(void)
 {
 	memset(&mcp_lctx, 0, sizeof(mcp_lctx));
 	memset(&mcp_buf, 0xaa, sizeof(mcp_buf));
-	mcp_notifies = 0;
+	nq_reset();
+	nq_session_reset(&mcp_lctx.mcp_session.nq_session);
+	mcp_lctx.mcp_session.sid = SID_MCP;
+	sched_peek = &mcp_buf.cmd_header.cmd_id;
+	sched_peeked = 0;
 	latched = 0;
 	latch_on_lock = NULL;
 	stop_checks = 0;
@@ -383,7 +490,7 @@ static void test_s5_mcp(void)
 		memset(&cmd, 0, sizeof(cmd));
 		cmd.cmd_header.cmd_id = guarded[i];
 		ret = mcp_cmd(&cmd, 0, &sid, NULL);
-		CHECK(ret == 0 && mcp_notifies == 1, "cmd 0x%x clean: ret %d notifies %d", guarded[i], ret, mcp_notifies);
+		CHECK(ret == 0 && nq_pushed() == 1, "cmd 0x%x clean: ret %d pushed %u", guarded[i], ret, nq_pushed());
 
 		/* latched before entry: refused early, the queue is not even taken
 		 * (mcp_cmd() copies the response back into cmd: rebuild it) */
@@ -392,7 +499,7 @@ static void test_s5_mcp(void)
 		cmd.cmd_header.cmd_id = guarded[i];
 		latched = 1;
 		ret = mcp_cmd(&cmd, 0, &sid, NULL);
-		CHECK(ret == -EPERM && mcp_notifies == 0 && mcp_lctx.queue_lock.locks == 0 && sentinel_intact(),
+		CHECK(ret == -EPERM && nq_pushed() == 0 && mcp_lctx.queue_lock.locks == 0 && sentinel_intact(),
 		      "cmd 0x%x latched at entry", guarded[i]);
 
 		/* STOP latches while the command waits for queue_lock */
@@ -402,7 +509,7 @@ static void test_s5_mcp(void)
 		latch_on_lock = &mcp_lctx.queue_lock;
 		ret = mcp_cmd(&cmd, 0, &sid, NULL);
 		CHECK(ret == -EPERM, "cmd 0x%x latched in queue_lock wait: ret %d (want -EPERM)", guarded[i], ret);
-		CHECK(mcp_notifies == 0, "cmd 0x%x latched in queue_lock wait: SWd notified", guarded[i]);
+		CHECK(nq_pushed() == 0, "cmd 0x%x latched in queue_lock wait: SWd notified", guarded[i]);
 		CHECK(sentinel_intact(), "cmd 0x%x latched in queue_lock wait: message copied to the MCP buffer",
 		      guarded[i]);
 		CHECK(mcp_lctx.queue_lock.held == 0 && mcp_lctx.last_mcp_cmds_mutex.held == 0,
@@ -419,8 +526,108 @@ static void test_s5_mcp(void)
 		memset(&cmd, 0, sizeof(cmd));
 		cmd.cmd_header.cmd_id = others[i];
 		ret = mcp_cmd(&cmd, 0, NULL, NULL);
-		CHECK(ret == 0 && mcp_notifies == 1, "cmd 0x%x refused after STOP (ret %d)", others[i], ret);
+		CHECK(ret == 0 && nq_pushed() == 1, "cmd 0x%x refused after STOP (ret %d)", others[i], ret);
 	}
+}
+
+/* ================================================================ S6: NQ admission */
+static void test_s6_nq(void)
+{
+	struct iwp_session s;
+	struct gp_operation op;
+	struct mcp_buffer_map ta = { 0 };
+	struct iwp_buffer_map maps[4];
+	struct gp_return gr = { 0 };
+	union mcp_message cmd;
+	struct nq_session other[NQ_TEST_SIZE];
+	u32 sid = 0;
+	int ret;
+
+	/* GP open: iwp_cmd's own check passes, STOP latches while waiting for the
+	 * real notifications_mutex: refused at NQ admission, unwound */
+	iwp_reset(&s);
+	s.iws_lock.held = 1;
+	latch_on_lock = &nq_lctx.notifications_mutex;
+	ret = iwp_open_session(&s, &op, &ta, maps, &gr);
+	CHECK(ret == -EPERM, "GP open, latch in NQ lock wait: ret %d (want -EPERM)", ret);
+	CHECK(admit_refusals == 1 && admits == 0, "GP open: admission refusals %d admits %d", admit_refusals, admits);
+	CHECK(nq_pushed() == 0 && list_empty(&nq_lctx.notifications), "GP open: published after STOP");
+	CHECK(list_empty(&iwp_lctx.sessions) && slot_puts[1] == 1 && slot_puts[2] == 1 && s.iws_lock.held == 0,
+	      "GP open: cleanup after the NQ refusal");
+	CHECK(nq_lctx.notifications_mutex.held == 0, "GP open: notifications_mutex not released");
+	CHECK(s.nq_session.id == SID_INVALID, "GP open: session id changed before admission");
+
+	/* MCP start: both mcp_cmd checks pass, STOP latches in the NQ lock wait */
+	for (int k = 0; k < 3; k++) {
+		static const enum cmd_id starts[] = { MC_MCP_CMD_OPEN_SESSION, MC_MCP_CMD_CHECK_LOAD_TA,
+						      MC_MCP_CMD_LOAD_TOKEN };
+
+		mcp_reset();
+		latch_on_lock = &nq_lctx.notifications_mutex;
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.cmd_header.cmd_id = starts[k];
+		ret = mcp_cmd(&cmd, 0, &sid, NULL);
+		CHECK(ret == -EPERM, "MCP 0x%x, latch in NQ lock wait: ret %d", starts[k], ret);
+		CHECK(nq_pushed() == 0 && list_empty(&nq_lctx.notifications), "MCP 0x%x published after STOP", starts[k]);
+		CHECK(stop_checks == 2 && admit_refusals == 1, "MCP 0x%x: checks %d refusals %d", starts[k],
+		      stop_checks, admit_refusals);
+		CHECK(mcp_lctx.queue_lock.held == 0 && nq_lctx.notifications_mutex.held == 0,
+		      "MCP 0x%x: locks not released", starts[k]);
+		CHECK(mcp_lctx.last_mcp_cmds[0].state == FAILED && mcp_lctx.last_mcp_cmds[0].errno == EPERM,
+		      "MCP 0x%x: log state %d errno %d", starts[k], mcp_lctx.last_mcp_cmds[0].state,
+		      mcp_lctx.last_mcp_cmds[0].errno);
+		/* the never-notified message is overwritten by the next command first */
+		latch_on_lock = NULL;
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.cmd_header.cmd_id = MC_MCP_CMD_CLOSE_SESSION;
+		ret = mcp_cmd(&cmd, 0, NULL, NULL);
+		CHECK(ret == 0 && nq_pushed() == 1 && nq_last_id() == SID_MCP,
+		      "MCP CLOSE after a refused 0x%x: ret %d pushed %u", starts[k], ret, nq_pushed());
+		CHECK(sched_peeked == MC_MCP_CMD_CLOSE_SESSION,
+		      "MCP buffer held 0x%x, not CLOSE, when the SWd was poked after a refused 0x%x", sched_peeked, starts[k]);
+	}
+
+	/* overflow: a start notification admitted to the overflow list before
+	 * the latch is in flight; the next flush delivers it (counted) */
+	iwp_reset(&s);
+	for (int k = 0; k < NQ_TEST_SIZE; k++) {
+		nq_session_reset(&other[k]);
+		CHECK(nq_session_notify(&other[k], 0x100 + k, 0) == 0, "fill %d", k);
+	}
+	CHECK(notif_queue_full(), "ring not full");
+	ret = iwp_cmd(&s, SID_OPEN_TA);
+	CHECK(ret == 0 && !list_empty(&nq_lctx.notifications) && s.nq_session.r1_start &&
+	      s.nq_session.state == NQ_NOTIF_QUEUED, "start notification not admitted to the overflow list");
+	CHECK(nq_pushed() == NQ_TEST_SIZE, "overflow entry pushed early");
+	latched = 1;			/* STOP latches after the admission */
+	nq_lctx.nq.tx->hdr.read_cnt = nq_lctx.nq.tx->hdr.write_cnt;	/* the SWd drained the ring */
+	CHECK(nq_notifications_flush(), "flush did nothing");
+	CHECK(nq_pushed() == NQ_TEST_SIZE + 1 && nq_last_id() == SID_OPEN_TA && list_empty(&nq_lctx.notifications),
+	      "in-flight start notification not delivered by the flush");
+	CHECK(inflight_late == 1, "in-flight delivery after the latch not counted (%d)", inflight_late);
+
+	/* overflow after the latch: neither the list nor the ring takes it */
+	iwp_reset(&s);
+	for (int k = 0; k < NQ_TEST_SIZE; k++) {
+		nq_session_reset(&other[k]);
+		nq_session_notify(&other[k], 0x100 + k, 0);
+	}
+	latched = 1;
+	ret = nq_session_notify_r1(&s.nq_session, SID_OPEN_TA, 1, true);
+	CHECK(ret == -EPERM && list_empty(&nq_lctx.notifications), "start notification queued after STOP");
+	nq_lctx.nq.tx->hdr.read_cnt = nq_lctx.nq.tx->hdr.write_cnt;
+	nq_notifications_flush();
+	CHECK(nq_pushed() == NQ_TEST_SIZE && inflight_late == 0, "refused start notification delivered later");
+	/* non-start notifications still flow after STOP (ring and overflow) */
+	ret = nq_session_notify(&s.nq_session, SID_INVOKE_COMMAND, 1);
+	CHECK(ret == 0 && nq_pushed() == NQ_TEST_SIZE + 1 && nq_last_id() == SID_INVOKE_COMMAND,
+	      "non-start notification refused after STOP");
+
+	/* direct: a start notification before the latch goes to the ring */
+	iwp_reset(&s);
+	ret = nq_session_notify_r1(&s.nq_session, SID_OPEN_TA, 1, true);
+	CHECK(ret == 0 && nq_pushed() == 1 && admits == 1, "clean start notification not published");
+	CHECK(sleep_under_latch_lock == 0, "%d sleeping lock(s) taken under the latch lock", sleep_under_latch_lock);
 }
 
 int main(void)
@@ -428,6 +635,8 @@ int main(void)
 	test_s3_logging();
 	test_s4_gp_open();
 	test_s5_mcp();
+	test_s6_nq();
+	CHECK(sleep_under_latch_lock == 0, "%d sleeping lock(s) taken under the latch lock", sleep_under_latch_lock);
 	printf("%s: %lu checks, %lu FAIL\n", fails ? "FAIL" : "PASS", checks, fails);
 	return fails ? 1 : 0;
 }

@@ -46,7 +46,16 @@ m latch-ignores-armed '	if (!s->armed)
 	s->triggers++;' '	s->triggers++;'
 # (refuse-ignores-armed is equivalent: an unarmed latch can never be latched;
 # the armed test in mc_r1_stop_refuses() is defence in depth.)
-m refuse-without-latch '	if (!s->armed || !s->latched)' '	if (!s->armed)'
+m refuse-without-latch '	if (!s->armed || !s->latched)
+		return false;
+	s->refused++;' '	if (!s->armed)
+		return false;
+	s->refused++;'
+m inflight-without-latch '	if (!s->armed || !s->latched)
+		return false;
+	s->inflight++;' '	if (!s->armed)
+		return false;
+	s->inflight++;'
 m one-shot-unlatch '	s->refused++;
 	return true;' '	s->refused++;
 	s->latched = s->refused < 5000;

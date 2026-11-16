@@ -189,6 +189,21 @@ static void test_swd_trigger_path(void)
 	}
 }
 
+/* Sol R4-S6: an admitted start notification delivered from the NQ overflow
+ * list counts as in flight only when the latch is set by then */
+static void test_inflight(void)
+{
+	struct mc_r1_stop s = { 0 };
+
+	CHECK(!mc_r1_stop_note_inflight(&s) && !s.inflight, "unarmed counted in flight");
+	s.armed = true;
+	CHECK(!mc_r1_stop_note_inflight(&s) && !s.inflight, "counted in flight before the latch");
+	mc_r1_stop_latch(&s, "mcp", "result 32 DOWNGRADE_NOT_AUTHORIZED");
+	CHECK(mc_r1_stop_note_inflight(&s) && mc_r1_stop_note_inflight(&s) && s.inflight == 2,
+	      "in-flight deliveries after the latch not counted (%u)", s.inflight);
+	CHECK(s.latched && !s.refused, "in-flight accounting changed the latch or the refusals");
+}
+
 static void test_long_reason(void)
 {
 	struct mc_r1_stop s = { .armed = true };
@@ -208,6 +223,7 @@ int main(void)
 	test_each_trigger();
 	test_swd_trigger_path();
 	test_long_reason();
+	test_inflight();
 	printf("%s: %lu checks, %lu FAIL\n", fails ? "FAIL" : "PASS", checks, fails);
 	return fails ? 1 : 0;
 }

@@ -774,9 +774,10 @@ static int mc_r1_stop_get(char *buf, const struct kernel_param *kp)
 	int n;
 
 	spin_lock_irqsave(&mc_r1_lock, flags);
-	n = scnprintf(buf, PAGE_SIZE, "armed=%d latched=%d triggers=%u refused=%u reason=%s\n",
+	n = scnprintf(buf, PAGE_SIZE,
+		      "armed=%d latched=%d triggers=%u refused=%u inflight=%u reason=%s\n",
 		      mc_r1.armed, mc_r1.latched, mc_r1.triggers, mc_r1.refused,
-		      mc_r1.latched ? mc_r1.reason : "none");
+		      mc_r1.inflight, mc_r1.latched ? mc_r1.reason : "none");
 	spin_unlock_irqrestore(&mc_r1_lock, flags);
 	return n;
 }
@@ -833,6 +834,47 @@ int mc_r1_stop_check(const char *what)
 	pr_warn("tee r1-stop: refused %s by %s[%d] (latched by %s)\n",
 		what, current->comm, task_pid_nr(current), reason);
 	return -EPERM;
+}
+
+/*
+ * Sol R4-S6: admission of a start/load notification to the NQ (ring or
+ * overflow list), ordered with the latch by the latch lock. Returns 0 with the
+ * lock held (admit, then mc_r1_stop_admit_end()), or -EPERM (lock released,
+ * refusal logged). Only non-sleeping work may run in between.
+ */
+int mc_r1_stop_admit_begin(const char *what, unsigned long *flags)
+	__acquires(&mc_r1_lock)
+{
+	char reason[MC_R1_STOP_REASON];
+
+	spin_lock_irqsave(&mc_r1_lock, *flags);
+	if (!mc_r1_stop_refuses(&mc_r1))
+		return 0;
+	memcpy(reason, mc_r1.reason, sizeof(reason));
+	spin_unlock_irqrestore(&mc_r1_lock, *flags);
+	pr_warn("tee r1-stop: refused %s by %s[%d] (latched by %s)\n",
+		what, current->comm, task_pid_nr(current), reason);
+	return -EPERM;
+}
+
+void mc_r1_stop_admit_end(unsigned long flags)
+	__releases(&mc_r1_lock)
+{
+	spin_unlock_irqrestore(&mc_r1_lock, flags);
+}
+
+/* An admitted start notification leaves the overflow list (in flight). */
+void mc_r1_stop_inflight(u32 id)
+{
+	unsigned long flags;
+	bool late;
+
+	spin_lock_irqsave(&mc_r1_lock, flags);
+	late = mc_r1_stop_note_inflight(&mc_r1);
+	spin_unlock_irqrestore(&mc_r1_lock, flags);
+	if (late)
+		pr_warn_ratelimited("tee r1-stop: in-flight start notification 0x%x delivered after the latch (admitted before it)\n",
+				    id);
 }
 
 int mc_session_guard(const struct mc_uuid_t *uuid, bool gp, const char *what)

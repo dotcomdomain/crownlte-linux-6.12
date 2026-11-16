@@ -8,8 +8,14 @@
  * Latched, every new TEE open is refused at the guard entry points and again
  * as the last step before every SWd call that starts or loads something new:
  * mcp_cmd() OPEN_SESSION / CHECK_LOAD_TA / LOAD_TOKEN (before and after
- * queue_lock) and iwp_cmd() SID_OPEN_TA (GP open). The SWd log scan latches
- * before the matching line is printed.
+ * queue_lock) and iwp_cmd() SID_OPEN_TA (GP open), and finally at NQ
+ * admission (Sol R4-S6): with notifications_mutex held, the STOP check and the
+ * admission of the start/load notification to the NQ ring or the overflow
+ * list happen under the latch lock (mc_r1_stop_admit_begin/end), so every such
+ * notification is either refused or admitted before the latch. Admitted means
+ * in flight; one in the overflow list may reach the SWd after the latch (it is
+ * counted in "inflight"). The SWd log scan latches before the matching line is
+ * printed.
  *
  * Triggers (kernel callers of crownlte_tee_r1_stop()):
  *  - the read-only RPMB relay refused a request, a served read failed, or a
@@ -44,6 +50,8 @@ struct mc_r1_stop {
 	bool latched;
 	unsigned int triggers;		/* trigger events while armed, first included */
 	unsigned int refused;		/* opens refused while latched */
+	unsigned int inflight;		/* start notifications admitted before the
+					 * latch and delivered after it (NQ overflow) */
 	char reason[MC_R1_STOP_REASON];	/* the first trigger, never overwritten */
 };
 
@@ -114,6 +122,19 @@ static inline bool mc_r1_stop_refuses(struct mc_r1_stop *s)
 	if (!s->armed || !s->latched)
 		return false;
 	s->refused++;
+	return true;
+}
+
+/*
+ * An admitted start/load notification leaves the NQ overflow list: if the
+ * latch is set by now it was admitted before the latch (admission and latch
+ * are ordered by the latch lock) and is in flight; count it.
+ */
+static inline bool mc_r1_stop_note_inflight(struct mc_r1_stop *s)
+{
+	if (!s->armed || !s->latched)
+		return false;
+	s->inflight++;
 	return true;
 }
 

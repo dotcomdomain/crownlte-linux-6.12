@@ -172,8 +172,9 @@ static int iwp_cmd(struct iwp_session *iwp_session, u32 id)
 	 */
 	if (id == SID_OPEN_TA && mc_r1_stop_check("iwp-open-ta"))
 		return -EPERM;
-	ret = nq_session_notify(&iwp_session->nq_session, id,
-				iwp_session->slot);
+	/* the final check is at NQ admission (Sol R4-S6) */
+	ret = nq_session_notify_r1(&iwp_session->nq_session, id,
+				   iwp_session->slot, id == SID_OPEN_TA);
 	if (ret) {
 		mc_dev_err("sid [%08x]: sending failed, ret = %d",
 			   iwp_session->sid, ret);

@@ -1,8 +1,11 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
-# TEE R1 sticky STOP enforcement windows (Sol review R3-S3/S4/S5): compiles
-# the REAL log_eol()/log_char() (logging.c), iwp_cmd()/iwp_open_session()
-# (iwp.c) and mcp_cmd_to_string()/mcp_cmd_r1_guarded()/mcp_cmd() (mcp.c),
+# TEE R1 sticky STOP enforcement windows (Sol review R3-S3/S4/S5, R4-S6):
+# compiles the REAL log_eol()/log_char() (logging.c), the NQ submission path
+# notif_queue_full/push(), nq_notifications_flush(_nolock)(),
+# nq_session_notify(_r1)(), nq_session_state_update() (nq.c),
+# iwp_cmd()/iwp_open_session() (iwp.c) and mcp_cmd_to_string(),
+# mcp_cmd_r1_guarded(), mcp_notify_r1(), mcp_cmd(), mcp_notify() (mcp.c),
 # extracted from the sources, against the stubs in
 # MobiCoreDriver/tests/r1-boundary-fixture.c, then runs mutants of those
 # sources (each must fail).
@@ -15,13 +18,18 @@ trap 'rm -rf "$T"' EXIT
 # extract <file> <literal start of the first line> : the function up to its closing "}"
 ex() { awk -v start="$2" 'index($0, start) == 1 {p = 1} p {print} p && /^}/ {exit}' "$1"; }
 
-build() {	# build <dir with logging.c iwp.c mcp.c> <out binary>
+build() {	# build <dir with logging.c nq.c iwp.c mcp.c> <out binary>
 	local s=$1 o=$2
 	{ ex "$s/logging.c" 'static inline void log_eol('; ex "$s/logging.c" 'static inline void log_char('; } > "$s/r1-logging.inc"
+	{ ex "$s/nq.c" 'void nq_session_state_update('; ex "$s/nq.c" 'static inline bool notif_queue_full(';
+	  ex "$s/nq.c" 'static inline void notif_queue_push('; ex "$s/nq.c" 'static inline bool nq_notifications_flush_nolock(';
+	  ex "$s/nq.c" 'bool nq_notifications_flush(void)'; ex "$s/nq.c" 'int nq_session_notify_r1(';
+	  ex "$s/nq.c" 'int nq_session_notify(struct nq_session *session, u32 id, u32 payload)'; } > "$s/r1-nq.inc"
 	{ ex "$s/iwp.c" 'static int iwp_cmd('; ex "$s/iwp.c" 'int iwp_open_session('; } > "$s/r1-iwp.inc"
 	{ ex "$s/mcp.c" 'static const char *mcp_cmd_to_string('; ex "$s/mcp.c" 'static bool mcp_cmd_r1_guarded(';
-	  ex "$s/mcp.c" 'static int mcp_cmd('; } > "$s/r1-mcp.inc"
-	for f in r1-logging.inc r1-iwp.inc r1-mcp.inc; do
+	  ex "$s/mcp.c" 'static int mcp_notify_r1('; ex "$s/mcp.c" 'static int mcp_cmd(';
+	  ex "$s/mcp.c" 'int mcp_notify(struct mcp_session *session)'; } > "$s/r1-mcp.inc"
+	for f in r1-logging.inc r1-nq.inc r1-iwp.inc r1-mcp.inc; do
 		[ -s "$s/$f" ] || { echo "extraction failed: $f"; return 2; }
 	done
 	gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter \
@@ -30,14 +38,14 @@ build() {	# build <dir with logging.c iwp.c mcp.c> <out binary>
 }
 
 mkdir "$T/ok"
-cp $D/logging.c $D/iwp.c $D/mcp.c "$T/ok/"
+cp $D/logging.c $D/nq.c $D/iwp.c $D/mcp.c "$T/ok/"
 build "$T/ok" "$T/t" || exit 1
 "$T/t" || exit 1
 
 caught=0; total=0; bad=0
 m() {	# m <name> <file> <old> <new> [<old2> <new2>]
 	total=$((total + 1))
-	rm -rf "$T/m"; mkdir "$T/m"; cp $D/logging.c $D/iwp.c $D/mcp.c "$T/m/"
+	rm -rf "$T/m"; mkdir "$T/m"; cp $D/logging.c $D/nq.c $D/iwp.c $D/mcp.c "$T/m/"
 	if ! python3 -I - "$T/m/$2" "$3" "$4" "${5-}" "${6-}" <<'PYEOF'
 import sys
 p = sys.argv[1]
@@ -77,17 +85,10 @@ m log-no-latch logging.c '	log_ctx.cut = false;
 	(void)r1_hit;
 '
 # S4: no IWP check / check for every IWP command
-m iwp-no-open-ta-check iwp.c '	if (id == SID_OPEN_TA && mc_r1_stop_check("iwp-open-ta"))
-		return -EPERM;
-' ''
+# (iwp-no-open-ta-check and iwp-check-after-notify are equivalent since R4-S6:
+#  the NQ admission check refuses the same open; the iwp_cmd() check is an
+#  earlier, clearer refusal and stays. S6 below removes the NQ check instead.)
 m iwp-checks-every-command iwp.c '	if (id == SID_OPEN_TA && mc_r1_stop_check("iwp-open-ta"))' '	if (mc_r1_stop_check("iwp-open-ta"))'
-m iwp-check-after-notify iwp.c '	if (id == SID_OPEN_TA && mc_r1_stop_check("iwp-open-ta"))
-		return -EPERM;
-	ret = nq_session_notify(&iwp_session->nq_session, id,
-				iwp_session->slot);' '	ret = nq_session_notify(&iwp_session->nq_session, id,
-				iwp_session->slot);
-	if (id == SID_OPEN_TA && mc_r1_stop_check("iwp-open-ta"))
-		return -EPERM;'
 # S5: no re-check after queue_lock / re-check after the copy / wrong error
 m mcp-no-recheck-after-lock mcp.c '	if (mcp_cmd_r1_guarded(cmd_id) && mc_r1_stop_check(mcp_cmd_to_string(cmd_id))) {
 		ret = -EPERM;
@@ -115,5 +116,40 @@ m mcp-no-early-check mcp.c '	if (mcp_cmd_r1_guarded(cmd_id) && mc_r1_stop_check(
 		return -EPERM;' ''
 m mcp-classifier-drops-load-token mcp.c '	       cmd_id == MC_MCP_CMD_LOAD_TOKEN;' '	       0;'
 m mcp-classifier-adds-close mcp.c '	       cmd_id == MC_MCP_CMD_LOAD_TOKEN;' '	       cmd_id == MC_MCP_CMD_LOAD_TOKEN || cmd_id == MC_MCP_CMD_CLOSE_SESSION;'
+# S6: NQ admission
+m nq-no-admission-check nq.c '	if (r1_start && mc_r1_stop_admit_begin("nq-start-notification", &r1_flags)) {' '	if ((void)r1_flags, 0) {' '	if (r1_start)
+		mc_r1_stop_admit_end(r1_flags);
+
+	if (queued || ret) {' '	if (queued || ret) {'
+m nq-check-before-lock nq.c '	mutex_lock(&l_ctx.notifications_mutex);
+	if (r1_start && mc_r1_stop_admit_begin("nq-start-notification", &r1_flags)) {
+		mutex_unlock(&l_ctx.notifications_mutex);
+		return -EPERM;
+	}' '	if (r1_start && mc_r1_stop_admit_begin("nq-start-notification", &r1_flags))
+		return -EPERM;
+	if (r1_start)
+		mc_r1_stop_admit_end(r1_flags);
+	mutex_lock(&l_ctx.notifications_mutex);' '	if (r1_start)
+		mc_r1_stop_admit_end(r1_flags);
+
+	if (queued || ret) {' '	if (queued || ret) {'
+m nq-sleep-under-latch-lock nq.c '	if (r1_start)
+		mc_r1_stop_admit_end(r1_flags);
+
+	if (queued || ret) {' '	if (queued)
+		nq_session_state_update(session, NQ_NOTIF_QUEUED);
+	if (r1_start)
+		mc_r1_stop_admit_end(r1_flags);
+
+	if (queued || ret) {'
+m nq-no-inflight-count nq.c '		if (session->r1_start)
+			mc_r1_stop_inflight(session->id);' ''
+m nq-overflow-forgets-flag nq.c '			session->r1_start = r1_start;
+' ''
+m iwp-not-marked-start iwp.c '				   iwp_session->slot, id == SID_OPEN_TA);' '				   iwp_session->slot, false);'
+m mcp-not-marked-start mcp.c '	ret = mcp_notify_r1(&l_ctx.mcp_session, mcp_cmd_r1_guarded(cmd_id));' '	ret = mcp_notify_r1(&l_ctx.mcp_session, false);'
+m mcp-notify-r1-drops-flag mcp.c '	return nq_session_notify_r1(&session->nq_session, session->sid, 0,
+				    r1_start);' '	return nq_session_notify_r1(&session->nq_session, session->sid, 0,
+				    false);'
 echo "mutants: $caught/$total caught"
 [ $bad -eq 0 ] && [ $caught -eq $total ]
