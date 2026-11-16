@@ -10,7 +10,8 @@ round 2 adds the kernel sticky STOP latch (section 3b) and a sticky gate inside 
 and the DTB isolation are confirmed, and three kernel enforcement windows remain. Fix round 3
 closes them (section 12). Sol review R4 = CHANGES: R3 S3/S5 resolved, the SWd route audit
 confirmed; one finding (S6, the NQ lock wait) keeps R2-S3/R3-S4 open end to end. Fix round 4
-moves the final check to NQ admission, ordered with the latch (section 13). Re-review pending.
+moves the final check to NQ admission, ordered with the latch (section 13). Sol review R5 =
+APPROVE, with one nit (in-flight undercount) fixed in round 5 (section 14).
 Base: `crownlte-integration-14` f7647c1e7 (int14 r6, Sol-approved, hardware PASS).
 `crownlte-tee-3` 22a6b88cc (MobiCore driver, session, blob and registry guards) is already
 an ancestor of f7647c1e7, so nothing had to be merged.
@@ -265,7 +266,8 @@ held in the kernel, at the TEE-open boundary.
       that lock.
     - **Admitted means in flight.** A start notification in the overflow list when STOP
       latches is delivered by the next flush. It was admitted before the latch, and it is
-      counted (`inflight=`) and logged (`tee r1-stop: in-flight start notification 0x...
+      counted (`inflight=`, with the latch observation, the ring push and the count in one
+      latch-lock section, Sol R5-S1) and logged (`tee r1-stop: in-flight start notification 0x...
       delivered after the latch (admitted before it)`). Dropping it would leave the
       submitter waiting forever (the IWP wait is not interruptible).
     - A refused MCP start command leaves its message in the MCP buffer, never notified. The
@@ -345,7 +347,7 @@ compiles the **real** functions, extracted from the kernel sources, against stub
 - `mcp_cmd_to_string()`, `mcp_cmd_r1_guarded()`, `mcp_notify_r1()`, `mcp_cmd()`,
   `mcp_notify()`.
 
-The last step before the SWd is therefore real code. **509 checks, 0 FAIL; mutants 17/17
+The last step before the SWd is therefore real code. **517 checks, 0 FAIL; mutants 18/18
 caught.**
 - S3: when the line completing a pattern is printed, STOP is already latched. This holds for a
   whole line and for a split at every position by the 256-byte buffer; benign lines do not
@@ -365,7 +367,12 @@ caught.**
   - no sleeping lock is taken under the latch lock.
 
   S6 mutants: no admission check, the check before the lock, a state update under the latch
-  lock, no in-flight count, the overflow flag dropped, IWP or MCP not marked as start. The
+  lock, the overflow flag dropped, IWP or MCP not marked as start.
+- R5-S1: the barrier macros inside the real `notif_queue_push()` are hooks. A trigger injected
+  between the slot write and the `write_cnt` publication of an overflow start entry is ordered
+  after the publication (no late publication, no count). With STOP latched before the flush,
+  the late publication is counted. A trigger during a direct admission push waits for the
+  latch lock. Mutants: the count released before the push, start publications uncounted. The
   `iwp_cmd()`-level mutants are now equivalent (the NQ check refuses the same open), as the
   script notes.
 - S5: STOP latching while `mcp_cmd()` waits for `queue_lock`:
@@ -547,16 +554,16 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | value |
 |---|---|
-| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2), c06d32792 doc; fix round 2 8abb7271c (sticky STOP latch, R2-S3), 69b4e36f2 doc; fix round 3 daff841bc (STOP as the last step before every SWd start, R3-S3/S4/S5), 3acfc3471 doc; fix round 4 686893d01 (STOP at NQ admission, R4-S6) (+ this doc update) |
-| Image | 93deead78ad23ca502818d86b303086ff7cfdec8b92985bf12f088e9fc699ee8 (built at 686893d01; KO `/mnt/ssd/tee-r1-tools/ko-r1-fix4`, build `/mnt/ssd/tee-r1-out`); superseded 1c993931 (`ko-r1-fix3`), 205f5b0f (`ko-r1-fix2`), 0f4b6f0c (`ko-r1-fix1`), 6dbe31b8 (`ko-r1`) |
+| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2), c06d32792 doc; fix round 2 8abb7271c (sticky STOP latch, R2-S3), 69b4e36f2 doc; fix round 3 daff841bc (STOP as the last step before every SWd start, R3-S3/S4/S5), 3acfc3471 doc; fix round 4 686893d01 (STOP at NQ admission, R4-S6), 429c784b8 doc; fix round 5 740d615e9 (in-flight count serialised with the publication, R5-S1) (+ this doc update) |
+| Image | 90827334ae0b2fc19ac9954d06fc84f6cd745bb1f57e988ab850aa4bfc82cf9e (built at 740d615e9; KO `/mnt/ssd/tee-r1-tools/ko-r1-fix5`, build `/mnt/ssd/tee-r1-out`); superseded 93deead7 (`ko-r1-fix4`), 1c993931 (`ko-r1-fix3`), 205f5b0f (`ko-r1-fix2`), 0f4b6f0c (`ko-r1-fix1`), 6dbe31b8 (`ko-r1`) |
 | config | `crownlte-tee-r1.config` 1a870711a6c9e1bf703f43d723470a6e4fa633064da2c59021ae920d77481be4 |
 | DTB tee-r1a | ebc0cc22449d85349909a480b856b384dd6fc60b763e2b64212011c93b896228 (+ `samsung,tee-r1-stop`; was 2ff2c884) |
 | DTB tee-r1b | fa17ac4f47e687b39796c3275695998c853f2e1428689199451af009978f5db1 (+ `samsung,tee-r1-stop`; was df832ce3) |
 | daily DTB (unchanged) | 50db2a14882c156593b3996ea839f8d3f181c01f389acdefb78cfec47ed948a2 (= r6) |
 | int14 trial DTB (unchanged) | 17650d5aba5fb1748e853b79775c317fbbd8254c8828e14de8b1afbd2e61fde7 (= r6) |
-| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery c07fcd2f610cf6d9d9e872f96fab5d3bec5f9a204c7ddce252ffd5cea875c944 (Image 93deead7, DTB ebc0cc22, build-52) |
-| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery dfb7149810729c90ba7bc53988d7b11d87364b8c4652eabdabf03719308b3473 (Image 93deead7, DTB fa17ac4f, build-53) |
-| superseded packs | `-s4`: `pack-romram-tee-r1-a-s4` 82906f2c, `-b-s4` 448256a4 (before fix round 4); `-s3`: `pack-romram-tee-r1-a-s3` 0acd3286, `-b-s3` b233f482 (before fix round 3); `-s2`: `-a-s2` a43e3143, `-b-s2` eb8853f0 (before fix round 2); `-s1`: `-a-s1` 3161613c, `-b-s1` 63eee4af (before the Sol R1 fixes). Do not run any of them |
+| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery 972c6700ba5cff386e0645be091e521e88d90f4f4131918239cc7fb41530579d (Image 90827334, DTB ebc0cc22, build-52) |
+| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery 22f06aadeebcdf07c18c5e18342fb51e2e10c1d297161b83816b0b2286cb6bec (Image 90827334, DTB fa17ac4f, build-53) |
+| superseded packs | `-s5`: `pack-romram-tee-r1-a-s5` c07fcd2f, `-b-s5` dfb71498 (before fix round 5); `-s4`: `pack-romram-tee-r1-a-s4` 82906f2c, `-b-s4` 448256a4 (before fix round 4); `-s3`: `pack-romram-tee-r1-a-s3` 0acd3286, `-b-s3` b233f482 (before fix round 3); `-s2`: `-a-s2` a43e3143, `-b-s2` eb8853f0 (before fix round 2); `-s1`: `-a-s1` 3161613c, `-b-s1` 63eee4af (before the Sol R1 fixes). Do not run any of them |
 | shim / restore | bbea9590, restore RECOVERY 8763860c |
 
 ## 8. Open points
@@ -584,8 +591,8 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | state |
 |---|---|
-| R1 kernel (relay, guard exception, tag, SWd log, sticky STOP latch, DTBs) | built, host-tested; Sol R1 CHANGES fixed; Sol R2 CHANGES (S3) fixed in round 2; Sol R3 CHANGES (S3-S5) fixed in round 3; Sol R4 CHANGES (S6) fixed in round 4; re-review pending |
-| R1 ramdisks build-52/53 (unchanged in rounds 3 and 4), packs tee-r1-a/-b | built; re-review pending; not run (build-48..51 and the -s1/-s2/-s3/-s4 packs are superseded) |
+| R1 kernel (relay, guard exception, tag, SWd log, sticky STOP latch, DTBs) | built, host-tested; Sol R1 CHANGES fixed; Sol R2 CHANGES (S3) fixed in round 2; Sol R3 CHANGES (S3-S5) fixed in round 3; Sol R4 CHANGES (S6) fixed in round 4; Sol R5 APPROVE, nit S1 fixed in round 5 |
+| R1 ramdisks build-52/53 (unchanged in rounds 3 to 5), packs tee-r1-a/-b | built; approved; not run (build-48..51 and the -s1 to -s5 packs are superseded) |
 | R1-a hardware run | not started (needs a phone slot) |
 | R1-b hardware run | after R1-a PASS |
 | writes (policy b) | not started, separate stage |
@@ -646,3 +653,15 @@ is refused or admitted strictly before the latch. What remains is by definition:
 
 Commands to already open sessions (invoke, close, cancel, notify) and non-start MCP commands
 are not refused (section 3b).
+
+## 14. Sol review R5 (APPROVE) and fix round 5
+
+Approved: R4 S6, R2 S3 and R3 S4 resolved, no lock inversion, the harness uses the production
+NQ/MCP functions, no daily-build regression.
+
+| id | severity | finding | fix (740d615e9) | tests |
+|---|---|---|---|---|
+| S1 | nit | `inflight=` could undercount: `mc_r1_stop_inflight()` released the latch lock before `notif_queue_push()`, so a latch in between let an overflow start entry be published after STOP uncounted | `mc_r1_stop_publish_begin/end()`: latch observation, ring push and count in one latch-lock section, logged after the unlock | `r1-boundary-test.sh` 517 checks: trigger injected inside the real `notif_queue_push()`; mutants 18/18 |
+
+The final residual is the one in section 13. Every in-flight start publication that happens
+after the latch is now counted exactly.
