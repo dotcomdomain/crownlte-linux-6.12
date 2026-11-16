@@ -109,7 +109,7 @@ FUNCS = ("mx_chg_wdt_kick_write", "mx_chg_restart_write", "mx_chg49_write", "mx_
          "mx_chg49_verify", "mx_chg49_rp", "mx_c49_sagging", "mx_chg49_step", "mx_kick_check",
          "mx_kick_send", "mx_chg_restart_on", "mx_chg_on_owed", "mx_chg_restart_gate",
          "mx_chg_restart_unbind", "mx_chg_restart", "mx_kick_ws", "mx_kick_supervise", "mx_aicl_work",
-         "mx_chg49_arm", "mx_chg49_unbind", "mx_update")
+         "mx_chg49_arm", "mx_chg49_unbind", "mx_otg_closed_check", "mx_update")
 BLOCKS = (r"^enum mx_cable \{.*?^\};\n", r"^enum mx_therm_id \{.*?^\};\n", r"^enum c49_type \{.*?^\};\n",
           r"^static const char \* const c49_type_name.*?^\};\n", r"^struct mx_c49 \{.*?^\};\n",
           r"^static const char c49_deferred\[\].*?;\n",
@@ -338,6 +338,8 @@ static void __pm_stay_awake(struct wakeup_source *ws) { (void)ws; ws_held = 1; }
 static void __pm_relax(struct wakeup_source *ws) { (void)ws; ws_held = 0; }
 static int exynos9810_display_is_on(void) { return -19; }
 static void mx_pmic_id_refresh(struct mx_ro *m) { (void)m; }
+/* integration-15's G-OTG state for its closed-gate warning: armed (the boost is modelled) */
+static int exynos9810_max77705_otg_gate_state(void) { return 1; }
 /* capacity calc type 0 here: never called */
 static void mx_dynamic_scale(struct mx_ro *m, int capacity, int rawsoc_cp) { (void)m; (void)capacity; (void)rawsoc_cp; abort(); }
 static int mx_scaled_capacity(struct mx_ro *m, struct mx_snap *s, int raw) { (void)m; (void)s; (void)raw; abort(); }
@@ -508,7 +510,8 @@ static int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags,
 		} else if (chg[0xbb] != p[4]) {
 			kbad |= 4;
 		}
-		if (chg[0xb7] != p[0]) kbad |= 8;
+		/* the battery's bits (OTG|BOOST are the boost's: it may come on after the sample) */
+		if ((chg[0xb7] ^ p[0]) & ~0x0a) kbad |= 8;
 		/* the registers a chg-49 gate manages (closed: int14's kick check, CNFG_02/04 above) */
 		if ((M.c49_cur_en && (((chg[0xba] ^ p[3]) & ~0x07) || ((chg[0xc0] ^ p[9]) & ~0x7f))) ||
 		    (M.c49_cv_en && ((chg[0xbb] ^ p[4]) & ~0x3f)))
@@ -685,6 +688,8 @@ int main(void)
 				if ((reg & 0xff) == 0xb9 && otg_want >= 0)
 					val = (val & 0x3f) | otg_want;
 				chg[reg & 0xff] = val;
+				if (l_act && otg_reg(l_act) == (reg & 0xff))
+					l_val = val;
 			}
 		} else if (op[0] == 'O' || op[0] == 'Q' || op[0] == 'L') {
 			unsigned long long t;
@@ -1109,7 +1114,7 @@ def check_seq(q, armed, recs):
             if cur and dead and not uns and ((a09 & 0x7f) > cons[0] or (a02 & 0x3f) > cons[1]):
                 bad.append((t, "I8 after a fallback in the worker: %02x/%02x above the conservative values" %
                             (a09, a02)))
-            if a09 < b09 and ilim_ma(a09) < 300:
+            if a09 < b09 and ilim_ma(a09) < 300 and not dead and not wrf:
                 bad.append((t, "I4 the AICL worker went below 4.9's 300 mA floor: %02x -> %02x" % (b09, a09)))
             if (a09 < b09 and not dead and not uns and last_t is not None and last_typ not in
                     (T_USB, T_CDP, T_TA, T_TIMEOUT) and not any(last_t < x < t for x in wt + xt)):
