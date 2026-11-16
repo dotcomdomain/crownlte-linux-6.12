@@ -759,7 +759,9 @@ static void mc_guard_init(struct device_node *np)
  * crownlte TEE R1 (Sol review R2-S3): sticky STOP latch, r1_stop.h. Armed by
  * DT samsung,tee-r1-stop (R1 trial DTBs only); latched by the first trigger
  * (crownlte_tee_r1_stop()); never cleared. Latched, every new open is refused
- * here (guard entry points) and in mcp_cmd() (OPEN_SESSION, CHECK_LOAD_TA).
+ * here (guard entry points), in mcp_cmd() (OPEN_SESSION, CHECK_LOAD_TA,
+ * LOAD_TOKEN; before and after queue_lock) and in iwp_cmd() (SID_OPEN_TA, the
+ * GP open), each the last step before the SWd call.
  */
 #include <linux/crownlte-tee-r1.h>
 #include "r1_stop.h"

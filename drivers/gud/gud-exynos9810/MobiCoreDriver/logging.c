@@ -82,10 +82,16 @@ static inline void log_eol(u16 source, u32 cpuid)
 	if (!log_ctx.line_len)
 		return;
 
-	/* crownlte TEE R1: fatal SWd RPMB lines latch the sticky STOP */
+	/*
+	 * crownlte TEE R1: fatal SWd RPMB lines latch the sticky STOP, before
+	 * the line is printed (Sol R3-S3): console output or preemption must
+	 * not delay the latch while another CPU passes the open checks.
+	 */
 	r1_hit = mc_r1_stop_scan(&log_ctx.r1scan, log_ctx.prev_source,
 				 log_ctx.line, log_ctx.cut);
 	log_ctx.cut = false;
+	if (r1_hit >= 0)
+		crownlte_tee_r1_stop("swd log", mc_r1_stop_patterns[r1_hit]);
 
 	if (log_ctx.prev_source)
 		/* TEE user-space */
@@ -105,8 +111,6 @@ static inline void log_eol(u16 source, u32 cpuid)
 #endif
 	log_ctx.line[0] = '\0';
 	log_ctx.line_len = 0;
-	if (r1_hit >= 0)
-		crownlte_tee_r1_stop("swd log", mc_r1_stop_patterns[r1_hit]);
 }
 
 /*

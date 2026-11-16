@@ -164,6 +164,14 @@ static int iwp_cmd(struct iwp_session *iwp_session, u32 id)
 	int ret;
 
 	mc_dev_devel("psid [%08x], sid [%08x]", id, iwp_session->sid);
+	/*
+	 * crownlte TEE R1 (Sol R3-S4): SID_OPEN_TA is the one IWP command that
+	 * starts new code in the SWd (GP TA open). The sticky STOP is checked
+	 * again as the last step before the notification; iwp_open_session()
+	 * unwinds on the error. Invoke/close/cancel act on open sessions.
+	 */
+	if (id == SID_OPEN_TA && mc_r1_stop_check("iwp-open-ta"))
+		return -EPERM;
 	ret = nq_session_notify(&iwp_session->nq_session, id,
 				iwp_session->slot);
 	if (ret) {

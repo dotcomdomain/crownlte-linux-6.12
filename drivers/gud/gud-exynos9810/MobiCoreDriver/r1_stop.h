@@ -6,8 +6,10 @@
  * Armed only by DT "samsung,tee-r1-stop" (the R1 trial DTBs). Once armed, the
  * first trigger latches it for the rest of the boot; there is no un-latch.
  * Latched, every new TEE open is refused at the guard entry points and again
- * at the MCP boundary (mcp_cmd OPEN_SESSION / CHECK_LOAD_TA): open-session,
- * gp-open-session, open-trustlet, admin LOAD_DRIVER / LOAD_CHECK.
+ * as the last step before every SWd call that starts or loads something new:
+ * mcp_cmd() OPEN_SESSION / CHECK_LOAD_TA / LOAD_TOKEN (before and after
+ * queue_lock) and iwp_cmd() SID_OPEN_TA (GP open). The SWd log scan latches
+ * before the matching line is printed.
  *
  * Triggers (kernel callers of crownlte_tee_r1_stop()):
  *  - the read-only RPMB relay refused a request, a served read failed, or a

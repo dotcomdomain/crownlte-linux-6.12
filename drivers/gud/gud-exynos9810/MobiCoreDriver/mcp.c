@@ -285,6 +285,18 @@ static inline int wait_mcp_notification(void)
 static atomic_t mcp_cmds_total;
 static atomic_t mcp_cmds_get_version;
 
+/*
+ * crownlte TEE R1: the MCP commands that start or load something new in the
+ * SWd (session/driver open, load check, token load); the sticky STOP refuses
+ * them. Close, map/unmap, suspend/resume, version and MCP close only act on
+ * what exists and stay allowed.
+ */
+static bool mcp_cmd_r1_guarded(enum cmd_id cmd_id)
+{
+	return cmd_id == MC_MCP_CMD_OPEN_SESSION || cmd_id == MC_MCP_CMD_CHECK_LOAD_TA ||
+	       cmd_id == MC_MCP_CMD_LOAD_TOKEN;
+}
+
 static int mcp_cmd(union mcp_message *cmd,
 		   /* The fields below are for debug purpose only */
 		   u32 in_session_id,
@@ -298,11 +310,10 @@ static int mcp_cmd(union mcp_message *cmd,
 
 	/*
 	 * crownlte TEE R1: the MCP boundary of every new session/driver open.
-	 * Once the sticky STOP is latched nothing new reaches the SWd.
+	 * Once the sticky STOP is latched nothing new reaches the SWd. Checked
+	 * here (early) and again once queue_lock is held (Sol R3-S5).
 	 */
-	if ((cmd_id == MC_MCP_CMD_OPEN_SESSION || cmd_id == MC_MCP_CMD_CHECK_LOAD_TA) &&
-	    mc_r1_stop_check(cmd_id == MC_MCP_CMD_OPEN_SESSION ? "mcp-open-session" :
-			     "mcp-check-load-ta"))
+	if (mcp_cmd_r1_guarded(cmd_id) && mc_r1_stop_check(mcp_cmd_to_string(cmd_id)))
 		return -EPERM;
 
 	atomic_inc(&mcp_cmds_total);
@@ -340,6 +351,16 @@ static int mcp_cmd(union mcp_message *cmd,
 	mutex_lock(&l_ctx.queue_lock);
 	if (l_ctx.mcp_dead)
 		goto out;
+
+	/*
+	 * crownlte TEE R1 (Sol R3-S5): waiting for queue_lock can take a whole
+	 * MCP transaction; re-check the sticky STOP before the command is
+	 * copied or submitted.
+	 */
+	if (mcp_cmd_r1_guarded(cmd_id) && mc_r1_stop_check(mcp_cmd_to_string(cmd_id))) {
+		ret = -EPERM;
+		goto out;
+	}
 
 	/* Copy message to MCP buffer */
 	memcpy(msg, cmd, sizeof(*msg));
