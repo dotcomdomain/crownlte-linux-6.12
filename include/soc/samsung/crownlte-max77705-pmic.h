@@ -13,6 +13,8 @@
 #include <linux/errno.h>
 #include <linux/types.h>
 
+struct pwm_device;
+
 #define CROWNLTE_MAX77705_PMIC_ADDR	0x66
 
 #if IS_ENABLED(CONFIG_CROWNLTE_MAX77705_PMIC)
@@ -38,6 +40,17 @@ int crownlte_max77705_pmic_read(u8 reg, u8 *val);
  * the write.
  */
 int crownlte_max77705_pmic_usbc_irq_mask(u8 mask, u8 val, u8 *before, u8 *after);
+/*
+ * int15 (G-HAPTIC): 4.9 haptic_homekey_press()/haptic_homekey_release()
+ * (drivers/motor/sec_haptic.c:610-658), called by the 4.9 touch driver
+ * (sec_ts y771 sec_ts.c:1458-1470) after it reported KEY_HOMEPAGE for a
+ * force-touch home key event outside the normal power state: MOTOR_EN on
+ * for 7 ms with the PWM as it is, through the gated run path. Process
+ * context (sleeps: mutex + I2C). 0, -ENODEV when no vibrator is
+ * registered (gate closed, before probe, after remove; 4.9 returned -1),
+ * -ESHUTDOWN while suspended/shut down, or the write error.
+ */
+int crownlte_max77705_haptic_homekey(bool press);
 #else
 static inline bool crownlte_max77705_pmic_present(void)
 {
@@ -58,6 +71,38 @@ static inline int crownlte_max77705_pmic_usbc_irq_mask(u8 mask, u8 val, u8 *befo
 						       u8 *after)
 {
 	return -ENODEV;
+}
+
+static inline int crownlte_max77705_haptic_homekey(bool press)
+{
+	return -ENODEV;
+}
+#endif
+
+/*
+ * int15 self-test read-back of the AP PWM timer that drives the motor
+ * (drivers/pwm/pwm-samsung.c). Raw registers of @pwm's channel and the
+ * timer base clock rate, read under the PWM lock; no write. -EINVAL if
+ * @pwm is not a pwm-samsung channel.
+ */
+struct crownlte_pwm_regs {
+	u32 tcfg0;
+	u32 tcfg1;
+	u32 tcon;		/* whole TCON register */
+	u32 tcon_shift;		/* this channel's 4 TCON bits start here */
+	u32 tcntb;
+	u32 tcmpb;
+	u32 tcnto[2];		/* counter observation, two samples ~10 us apart */
+	unsigned long rate;	/* "timers" clock, Hz */
+};
+
+#if IS_REACHABLE(CONFIG_PWM_SAMSUNG)
+int crownlte_pwm_samsung_regs(struct pwm_device *pwm, struct crownlte_pwm_regs *r);
+#else
+static inline int crownlte_pwm_samsung_regs(struct pwm_device *pwm,
+					    struct crownlte_pwm_regs *r)
+{
+	return -EOPNOTSUPP;
 }
 #endif
 

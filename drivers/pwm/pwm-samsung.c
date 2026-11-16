@@ -22,6 +22,8 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/time.h>
+#include <linux/delay.h>
+#include <soc/samsung/crownlte-max77705-pmic.h>
 
 /* For struct samsung_timer_variant and samsung_pwm_lock. */
 #include <clocksource/samsung_pwm.h>
@@ -32,6 +34,7 @@
 
 #define REG_TCNTB(chan)			(0x0c + ((chan) * 0xc))
 #define REG_TCMPB(chan)			(0x10 + ((chan) * 0xc))
+#define REG_TCNTO(chan)			(0x14 + ((chan) * 0xc))
 
 #define TCFG0_PRESCALER_MASK		0xff
 #define TCFG0_PRESCALER1_SHIFT		8
@@ -72,6 +75,7 @@ struct samsung_pwm_channel {
  * @variant:		local copy of hardware variant data
  * @inverter_mask:	inverter status for all channels - one bit per channel
  * @disabled_mask:	disabled status for all channels - one bit per channel
+ * @tcfg_init:		crownlte: 4.9 prescaler/divider init (samsung,tcfg-init)
  * @base:		base address of mapped PWM registers
  * @base_clk:		base clock used to drive the timers
  * @tclk0:		external clock 0 (can be ERR_PTR if not present)
@@ -82,6 +86,7 @@ struct samsung_pwm_chip {
 	struct samsung_pwm_variant variant;
 	u8 inverter_mask;
 	u8 disabled_mask;
+	bool tcfg_init;
 
 	void __iomem *base;
 	struct clk *base_clk;
@@ -537,6 +542,56 @@ static int pwm_samsung_parse_dt(struct pwm_chip *chip)
 }
 #endif
 
+/*
+ * crownlte (int15, G-HAPTIC): the 4.9 Exynos9810 driver cleared both
+ * prescalers at probe and restored that TCFG0 at resume, and zeroed the
+ * divider mux at probe (4.9 pwm-samsung.c:691-698, :785, :800), so the
+ * motor timer counts the undivided 26 MHz OSCCLK whatever the boot loader
+ * or a power-down left there. Only with "samsung,tcfg-init" in the DT.
+ */
+static void pwm_samsung_tcfg_init(struct samsung_pwm_chip *our_chip, bool mux)
+{
+	unsigned long flags;
+	u32 reg;
+
+	spin_lock_irqsave(&samsung_pwm_lock, flags);
+	reg = readl(our_chip->base + REG_TCFG0);
+	reg &= ~(TCFG0_PRESCALER_MASK |
+		 (TCFG0_PRESCALER_MASK << TCFG0_PRESCALER1_SHIFT));
+	writel(reg, our_chip->base + REG_TCFG0);
+	if (mux)
+		writel(0, our_chip->base + REG_TCFG1);
+	spin_unlock_irqrestore(&samsung_pwm_lock, flags);
+}
+
+/* crownlte-max77705-pmic.h: int15 self-test read-back, no write */
+int crownlte_pwm_samsung_regs(struct pwm_device *pwm, struct crownlte_pwm_regs *r)
+{
+	struct samsung_pwm_chip *our_chip;
+	unsigned int chan;
+	unsigned long flags;
+
+	if (!pwm || !pwm->chip || pwm->chip->ops != &pwm_samsung_ops)
+		return -EINVAL;
+	our_chip = to_samsung_pwm_chip(pwm->chip);
+	chan = pwm->hwpwm;
+
+	spin_lock_irqsave(&samsung_pwm_lock, flags);
+	r->tcfg0 = readl(our_chip->base + REG_TCFG0);
+	r->tcfg1 = readl(our_chip->base + REG_TCFG1);
+	r->tcon = readl(our_chip->base + REG_TCON);
+	r->tcntb = readl(our_chip->base + REG_TCNTB(chan));
+	r->tcmpb = readl(our_chip->base + REG_TCMPB(chan));
+	r->tcnto[0] = readl(our_chip->base + REG_TCNTO(chan));
+	udelay(10);
+	r->tcnto[1] = readl(our_chip->base + REG_TCNTO(chan));
+	spin_unlock_irqrestore(&samsung_pwm_lock, flags);
+	r->tcon_shift = 4 * to_tcon_channel(chan);
+	r->rate = clk_get_rate(our_chip->base_clk);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(crownlte_pwm_samsung_regs);
+
 static int pwm_samsung_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -586,6 +641,10 @@ static int pwm_samsung_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(our_chip->base_clk),
 				     "failed to get timer base clk\n");
 
+	our_chip->tcfg_init = of_property_read_bool(dev->of_node, "samsung,tcfg-init");
+	if (our_chip->tcfg_init)
+		pwm_samsung_tcfg_init(our_chip, true);
+
 	for (chan = 0; chan < SAMSUNG_PWM_NUM; ++chan)
 		if (our_chip->variant.output_mask & BIT(chan))
 			pwm_samsung_set_invert(our_chip, chan, true);
@@ -613,6 +672,10 @@ static int pwm_samsung_resume(struct device *dev)
 	struct pwm_chip *chip = dev_get_drvdata(dev);
 	struct samsung_pwm_chip *our_chip = to_samsung_pwm_chip(chip);
 	unsigned int i;
+
+	/* 4.9 restored the probe-time TCFG0 (prescalers 0) first */
+	if (our_chip->tcfg_init)
+		pwm_samsung_tcfg_init(our_chip, false);
 
 	for (i = 0; i < SAMSUNG_PWM_NUM; i++) {
 		struct pwm_device *pwm = &chip->pwms[i];
