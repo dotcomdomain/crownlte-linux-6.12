@@ -26,8 +26,9 @@
  * (FIRM high at the VEN rise) and SET_NPT_MODE ON are refused with -EPERM
  * and logged; with them the HAL could rewrite the chip firmware.
  *
- * Owner gate G-NFC-BL (DT samsung,g-nfc-bl-armed; closed in the hw5 trial
- * and daily DTBs, open only in the -nfcbl trial DTB): a command-1-only
+ * Owner gate G-NFC-BL (DT samsung,g-nfc-bl-armed; open in the int14 daily
+ * DTB from r6 and in the -nfcbl trial DTBs, closed in the other trial
+ * DTBs): a command-1-only
  * bootloader session. SET_MODE bootloader is allowed; in that session one
  * write is forwarded, the HAL's "get bootloader information" (command 1,
  * crownlte-sec-nfc-bl.h), the exact packet the same HAL sends at every NFC
@@ -67,6 +68,7 @@
 #include <soc/samsung/crownlte-trial.h>
 
 #include "crownlte-sec-nfc-bl.h"
+#include "crownlte-sec-nfc-poll.h"
 #include "crownlte-sec-nfc-seq.h"
 
 /*
@@ -683,22 +685,25 @@ out:
 static __poll_t sec_nfc_poll(struct file *file, poll_table *wait)
 {
 	struct sec_nfc *nfc = file_nfc(file);
-	__poll_t ret = 0;
+	bool off, pending = false;
 
-	mutex_lock(&nfc->mutex);
-	if (nfc->mode == SEC_NFC_MODE_OFF) {
-		ret = EPOLLERR;	/* 4.9 returned -ENODEV cast to a mask */
-		goto out;
-	}
+	/*
+	 * int14 r6: registered whatever the mode, so a select() that waits
+	 * while the chip is off is woken by the interrupt after a later
+	 * SET_MODE; chip off = nothing ready (crownlte-sec-nfc-poll.h: the
+	 * HAL's read thread spun on read() = -ENODEV with 4.9's mask).
+	 */
 	poll_wait(file, &nfc->read_wait, wait);
-	mutex_lock(&nfc->read_mutex);
-	/* r1 S5: data pending whenever the count reached READ_TIMES (or more) */
-	if (nfc->read_irq >= SEC_NFC_READ_TIMES)
-		ret = EPOLLIN | EPOLLRDNORM;
-	mutex_unlock(&nfc->read_mutex);
-out:
+	mutex_lock(&nfc->mutex);
+	off = nfc->mode == SEC_NFC_MODE_OFF;
+	if (!off) {
+		mutex_lock(&nfc->read_mutex);
+		/* r1 S5: data pending whenever the count reached READ_TIMES (or more) */
+		pending = nfc->read_irq >= SEC_NFC_READ_TIMES;
+		mutex_unlock(&nfc->read_mutex);
+	}
 	mutex_unlock(&nfc->mutex);
-	return ret;
+	return sec_nfc_poll_mask(off, pending);
 }
 
 static void sec_nfc_state_print(struct sec_nfc *nfc)
