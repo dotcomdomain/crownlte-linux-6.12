@@ -38,6 +38,10 @@ touch the charging logic of `max77705-ro-battery.c` (section 4 lists the one loc
 | `f9c344c04` | fix round 1: S3, S4, S5 (OTG) | soc: samsung: exynos9810-max77705-muic: int15 s1, hook generation and self-test FAIL block |
 | `d465f5e35` | fix round 1: chg-49 R2-S7 | soc: samsung: exynos9810-max77705-muic: int15 s1b, CNFG_02 under the shared CHG_CNFG lock |
 | (fix round 1 docs) | docs | integration-15.md sections 2, 5, 8, 10, 11; power-gates.md |
+| `12bf73426`, `88f290651` | fix round 2: S6 (SD) | regulator: crownlte-acpm-sd: a self-test FAIL switches found-on rails off; sd-power-model: rails found on at boot |
+| `ec5f4bfbb` | fix round 2: S7, S6 (haptic/LED) | soc: samsung: crownlte-max77705-pmic: int15 s2 no enable over a failed config, found-active cleanup |
+| `203232a57` | fix round 2: S6 (OTG) | soc: samsung: exynos9810-max77705-muic: int15 s2, switch off a boost found on |
+| (fix round 2 docs) | docs | integration-15.md sections 1, 8, 12 |
 
 How the work was done: three agents audited and fixed one area each in this tree (haptic + LED,
 SD, OTG + USB-C interrupt), with strict file ownership and a shared make/git lock; the
@@ -320,34 +324,36 @@ dtc warnings as int14 (33 each with this count).
 | rail-outcome-test | 864 cases, 0 failed |
 | i15check (DTBs) / dt-bus-check | PASS / 7 DTBs, 0 findings |
 
-## 8. Packs (fix round 1)
+## 8. Packs (fix round 2)
 
 - Kernel: KO `/mnt/ssd/int15-tools/ko`, Image
-  `024d0a11d4d69db7d78bb7683afcd32683e3f9d06928b0adcad12413e5e71cc7` (d465f5e35), config
-  de8e1bb6, the five trial DTBs of section 6 (unchanged by fix round 1).
+  `6d97236183e471cc212b989d2984d45439ee3dd7079d7079fb5cd7ffe78f3fd9` (203232a57), config
+  de8e1bb6, the five trial DTBs of section 6 (unchanged by both fix rounds).
 - Inputs: ramdisk **build-41** `9c899d792103106853ad0ca181560c7e8755d4a0e4ca6ce88ca63a4574b27ad5`
   (`romram-adb-audio-pid1` 04d7074, 600 s), shim `bbea9590ba9bf57c673cee723e4e6817c08cdea7`,
   parent `a8198be0`, restore RECOVERY `8763860c`. Each recovery.img is 68149248 bytes.
 
 | Pack | recovery.img sha256 | manifest.json sha256 | loader |
 |---|---|---|---|
-| `rom-ram/pack-romram-int15-gates` | `55cc1b8389ad9e9d8f57549c08dbc16d4b4f088353e305b272089cb9af161753` | `2dd0da7d35fb57a5117fde601e0e620b57f274c6f8e71fa349b958c8e2260f9d` | `0eb677c5...` |
-| `rom-ram/pack-romram-int15-haptic` | `31c6110482c1478e7b9b3b5cc921406f906f6c45c4284f514fe10e76cdd44e7f` | `b05ac1fc07bdef6f33e45b9024ec5150a4dbcfe7f1ed0e4e232f88b863eb50ac` | `47beb5db...` |
-| `rom-ram/pack-romram-int15-led` | `7a328878321efa2efb1b3e651d1dc3bfef0c426023a9ea40bbfca0831b147ef5` | `ba2e8a527f4e5f0d051a87c02279e5f889ad0e60f7544e6b17b7b14394c7e07c` | `c13007f1...` |
-| `rom-ram/pack-romram-int15-sd` | `3ac1f5b970dcdc25233a642eac1f87b83f4e4e83bb549782f28aba9e06c81aa0` | `83525342d10a6c3140eeff5ffdf40e461e8fd67feac4bc6895320fe2be9efe42` | `e98eea1b...` |
-| `rom-ram/pack-romram-int15-otg` | `57bb1d6456c87bb9c9fafda9d865179f54a679b7bb52676647a1a0caeb464a80` | `db00f9bb7849e86bf90976e0be7706e0794c9d05a927182544fe02f376c103e5` | `308904fe...` |
+| `rom-ram/pack-romram-int15-gates` | `dccc84677534e9800b7f134b2700e4d0f2be33b47e15ce2ea791208aea5b9f2b` | `f3768f37d005c74f3439b5560caa6c40fb72cf42d7cd3fd77f3f701ea2c60a4e` | `e7aa9eb3...` |
+| `rom-ram/pack-romram-int15-haptic` | `116802904d216079b12c12d1de9191abcaef18f34804544f86c19e1b09af600a` | `098844ee347d59a326752ca2b48ef1e4e4648c2f6b00c7cd69e987c42bb31ddf` | `74dcd3e2...` |
+| `rom-ram/pack-romram-int15-led` | `3f9bf4683f6df92353c53c4a762414039b82a8571885ec39b9c02cf3fbd84c15` | `29f9eca089088d5495217e6d31adef632d67b68b97be88cca79ca36217142f30` | `adef357d...` |
+| `rom-ram/pack-romram-int15-sd` | `5094b233621736c53a04fdcfcf74b96136d5b2fc09d3f44d28fe1336dec49c1a` | `3d9bfbbc08e8e6c4d510cf3a7f13bc470ccb9a2bc0b4dacbd6cce5d118cd4f3c` | `e5fe89d3...` |
+| `rom-ram/pack-romram-int15-otg` | `00ce67bf9b39b77c400b4e91f6adbcd87474f5091179c4b0ab4f7a1729d28593` | `4d6b31a9ff071263545314a2bedeb6012e5db79954f328e776ce019221f65601` | `72a160c7...` |
 
 PC: `trial-romram-20261104\int15-gates\`, `\int15-haptic\`, `\int15-led\`, `\int15-sd\`,
 `\int15-otg\`, each with `PROVENANCE.txt` and `SHA256SUMS` (sha256 verified after the copy). The
 packs contain device data: do not publish.
 
 Superseded (kept, `SUPERSEDED.txt` in each, do not run):
-- `int15-*-s1` (gekko and PC): the packs Sol R1 reviewed (d914656cf, Image `fcc327c7...`):
-  gates `d1f10bb7...`, haptic `5323fcc3...`, led `ce60c8b3...`, sd `ceb7fc4a...`, otg `7ee0a902...`.
-- `int15-*-f1a` (gekko and PC): an interim fix-round-1 set (f9c344c04, Image `744ae814...`) built
-  before the CNFG_02 lock extension; never reported or run.
-- `pack-romram-int15-*-r0` (gekko only): built before the USB-C event hook (70d8056f6), never
-  copied.
+- `int15-*-s2` (gekko and PC): the fix-round-1 packs Sol R2 reviewed (d465f5e35, Image
+  `024d0a11...`): gates `55cc1b83...`, haptic `31c61104...`, led `7a328878...`, sd `3ac1f5b9...`,
+  otg `57bb1d64...`.
+- `int15-*-s1` (gekko and PC): the packs Sol R1 reviewed (d914656cf, Image `fcc327c7...`).
+- `int15-*-f1a` (PC only): an interim round-1 set (f9c344c04), never run. The gekko copies of
+  `-f1a` and of the pre-hook `-r0` set (70d8056f6) were deleted for disk space (owner permission,
+  2026-11-16) after checking each manifest's kernel commit and recovery.img sha against its pack
+  log.
 
 ## 9. Test plan
 
@@ -432,3 +438,50 @@ sd-rail-policy 16777748 cases; i15check PASS.
 **RUN-SHEET** (`romram-adb-audio-pid1-sleep` a8674d6): every self-test FAIL must be followed by its
 "blocked for this boot" line (abort otherwise); int15-sd lines that must never appear and the exact
 2.8 V restore order after UHS; the home-key click honours intensity 0.
+
+## 12. Fix round 2 (Sol R2 = CHANGES: S6 blocker, S7, S8; R1 S1-S3 and S5 resolved, S4 open via S6)
+
+Sol R2 also passed the shared-lock audit: every CNFG_00/CNFG_02 RMW takes the lock, no inversion,
+OTG writes only 0xc0 of CNFG_02.
+
+| # | Finding | Fix | Commit |
+|---|---|---|---|
+| S6 [blocker] | a USB-C self-test FAIL with CNFG_00 already holding OTG\|BOOST at boot left the boost on: `vbus_on` stayed false, so no cleanup cleared the bits (Sol: CNFG_00 0x0f after the FAIL, a detach and shutdown, zero charger writes) | with G-OTG open the driver tracks a boost it did not switch on (`t->stray`, read once at the first poll, retried while unreadable), whatever the reason; it clears only OTG\|BOOST under the shared CHG_CNFG lock, reads it back, waits 4.9's 50 ms; until confirmed off: retried every poll, the `max77705-otg` wakeup source held, system sleep refused, deep vetoed (arbiter otg-host), no new session; remove/shutdown try too. It runs after a self-test FAIL as well (cleanup, not activation). The model's `write_faults` exemption no longer covers a boost on without a session | `203232a57` |
+| S6 cross-check, SD | rails left on by the boot firmware stay on after a self-test FAIL (not registered) | gate open + FAIL: vqmmc then vmmc off through the exact 4.9 off request (mask 0xc0, value 0x00), read back, at most 3 tries each 1-2 ms apart, vmmc only after vqmmc is confirmed off, a non-4.9 state left as found and reported; gate open + PASS: the rails register vqmmc first so the 6.12 unused-rail late cleanup (~30 s, no card) switches the I/O rail off first, as 4.9's late cleanup did | `12bf73426`, `88f290651` |
+| S6 cross-check, haptic/LED | a motor or LED found active at probe | motor: already cleared at probe in every open-gate case (EN off first, PWM stopped, retries, suspend refused while owed), now covered by the model; LED: a blocked LED after a FAIL now clears everything it may have found lit (the 4.9 reset plus all LEDEN incl. LED0) right after the FAIL and at shutdown/remove | `ec5f4bfbb` |
+| S7 | `led_blink` wrote LEDEN after failed current writes (`ret \|=`): Sol: three failed red-current writes, -EIO, yet LEDEN 0x08, red at the stale 0x55 | LEDEN only after the reset, the currents and LEDBLNK all read back; any failure: the 4.9 LED-off and -EIO. Same rule for `led_pattern` (each step only after the previous read back, off on failure) and `led_r/g/b` (an unconfirmed enable turned off again); haptic `cfg_ok`: after a failed BIASEN/LRA/DIVIDER init (e.g. at resume) the next run retries it once and refuses MOTOR_EN if it fails (new invariant I6: EN only with BIASEN and DIVIDER_128 set). The off paths keep accumulating errors on purpose (every step must be tried); the full `ret \|=` site list is in hl-audit.md section 11 | `ec5f4bfbb` |
+| S8 | RUN-SHEET int15-sd step 4: pulling a mounted card during a large write can corrupt filesystem metadata; no expendable-card prerequisite | an expendable, freshly formatted card with nothing of value is required; corruption is stated as possible and expected; an offline filesystem check on a PC (`fsck.vfat -a` / `fsck.exfat` / `chkdsk /f`) or a reformat before reuse | romram-src `3e015f3` |
+
+**Closed gates (daily) unchanged.** No CNFG_00 read, no PMIC or MAX77705 write with the gates
+closed (model and trace checks). Residual risk, not changed by rule: with G-OTG closed a boost
+left on by the boot firmware or a previous kernel is neither seen nor cleared (4.9's own shutdown
+writes CNFG_00 = 0x04); the read-only battery monitor reads CNFG_00 every poll and could log it -
+an owner decision. Likewise SD rails left on at boot stay on with G-SD closed (4.9's late cleanup
+would have switched them off); the hw3 line shows their state.
+
+**Regressions, each failing on the 8ac03a00b code** (suite entries "must FAIL"):
+- S6 OTG: typec `s2_stray` on the 8ac03a00b driver: the boost on without a session is not tracked.
+- S6 SD: `sd-power-model --rev 8ac03a00b`: 5 failures (`S6-found-on-fail-cleared`,
+  `S6-off-retried`, `S6-off-fails-bounded`, `L-late-cleanup-no-card`).
+- S7 + LED cross-check: `max77705-pmic-test.sh` on the 8ac03a00b driver: 16 failures (nine LED
+  config/read-back cases incl. Sol's LEDEN 0x08 at the stale 0x55, five for a run after a failed
+  resume init incl. I6, two for an LED found lit after a FAIL).
+- New mutants: typec `stray-not-tracked`, `stray-off-unconfirmed` (8/8 caught); SD M5 found-on rails
+  not cleared, M6 failed off not retried, M7 vmmc registered first (7/7 killed); pmic
+  leden-after-config-error, pattern-half-on-error, run-over-failed-init,
+  found-motor-not-cleared-at-probe, found-motor-not-cleared-after-fail,
+  found-led-not-cleared-after-fail (13/13 caught).
+
+**Build (203232a57):** W=1 0 warnings (`crownlte-max77705-pmic.o`, `crownlte-acpm-sd.o`,
+`exynos9810-max77705-muic.o`, `max77705-ro-battery.o`); Image rc 0, 0 warnings, `6d972361...`;
+re-make compiles nothing; config unchanged; shub guard rc 0; DTBs unchanged.
+
+**Host suite (203232a57):** 50 entries; every required-pass entry rc 0, all 13 "must FAIL" entries
+fail. typec 19 scenarios + 20000 storms and 8 hook scenarios + 20000 hook storms on both paths;
+pmic maths 2477692 + model 249 checks; sd-power-model 105 checks; kick49 1650000 polls + 54/54;
+sd-rail-policy 16777748; touch-lp 6279514; i15check PASS. The typec trace with G-OTG open has one
+more CNFG_00 read per instance (the found-on check); without it the trace equals 70d8056f6's.
+
+**RUN-SHEET** (romram-src `3e015f3` S8, `b8c194f` round-2 additions): the found-on boost line and
+its abort; the SD FAIL "rails confirmed off" lines and new step 1b (late cleanup, vqmmc first); the
+LED goes off after a failed write; two haptic I2C error lines.
