@@ -116,6 +116,21 @@ void exynos9810_max77705_chg_cnfg00_unlock(void);
  * closed-gate warning. Lock-free, never sleeps.
  */
 int exynos9810_max77705_otg_gate_state(void);
+/*
+ * int15 s4, user space: with G-OTG armed (only then) the MUIC device has a
+ * read-only sysfs file otg_boost_state with one line:
+ *   state=<off|session|found-on|unknown|off-unconfirmed|given-up>
+ *   wakeup=<0|1> sleep_refused=<0|1> deep_veto=<0|1>
+ *   failures=<n> since_s=<s> next_retry_ms=<ms>
+ * off: no boost; session: the driver's boost on; found-on: a boost the
+ * driver did not switch on, being switched off; unknown: CNFG_00 not read
+ * yet; off-unconfirmed: the driver's boost, its off not confirmed;
+ * given-up: teardown left the state unresolved. wakeup: the max77705-otg
+ * wakeup source held; sleep_refused: system sleep refused; deep_veto: the
+ * sleep arbiter's otg-host state (also host mode). failures, since_s,
+ * next_retry_ms: the backoff (500 ms doubling to 60 s) of the unresolved
+ * state, 0 when resolved.
+ */
 /* int15 hook: one consumer at a time (-EBUSY); -EINVAL without @event */
 int exynos9810_max77705_usbc_register(const struct exynos9810_max77705_usbc_consumer *c);
 void exynos9810_max77705_usbc_unregister(const struct exynos9810_max77705_usbc_consumer *c);
