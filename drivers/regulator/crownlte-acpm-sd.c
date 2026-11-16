@@ -33,6 +33,7 @@
  * read-only rail_regs file shows both registers.
  */
 
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -495,6 +496,83 @@ static const struct attribute_group sd_attr_group = {
 	.attrs = sd_attrs,
 };
 
+/*
+ * int15 s2 (Sol R2, same pattern as OTG S6): a failed trial self-test with
+ * G-SD open registers no rail, so neither the card host nor the regulator
+ * core's unused-rail cleanup would ever touch a rail the boot firmware left
+ * on: the slot would stay powered for the whole boot. Both rails are switched
+ * off instead, I/O rail first (vqmmc, then vmmc: no I/O rail into an
+ * unpowered card; also 4.9's order, whose regulator_late_cleanup() reached
+ * LDO2 before LDO31), each only through the exact 4.9 "off" request
+ * (mask 0xc0, value 0x00) of the policy, which reads the register before
+ * and back after. A request that fails is retried: at most SD_OFF_TRIES
+ * requests per rail, 1-2 ms apart (the codec rail's bounded verified off,
+ * ACPM_MFD_CODEC_OFF_TRIES), every failure logged; the rail counts as off
+ * only when a fresh read decodes to off. A state 4.9 never set has no off
+ * request (the policy refuses it): left as found and reported. vmmc is
+ * switched off only once vqmmc is confirmed off. Nothing is written with
+ * the gate closed (the caller checks).
+ */
+#define SD_OFF_TRIES	3
+
+static int sd_safe_off(struct device *dev, int id, u8 *last)
+{
+	u8 reg = sd_id_reg(id);
+	int i, on, ret = -EIO;
+
+	for (i = 0; i <= SD_OFF_TRIES; i++) {
+		if (i)
+			usleep_range(1000, 2000);
+		ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, reg, last);
+		if (ret) {
+			dev_err(dev, "int15 selftest: sd-rail %s: read %d (%d/%d)\n",
+				sd_desc[id].name, ret, i + 1, SD_OFF_TRIES + 1);
+			continue;
+		}
+		on = acpm_mfd_sd_decode(reg, *last);
+		if (!on)
+			return 0;		/* confirmed off */
+		if (on < 0) {
+			dev_err(dev, "int15 selftest: sd-rail %s: state %#04x is not 4.9's: no off request, left as found\n",
+				sd_desc[id].name, *last);
+			return -EIO;
+		}
+		if (i == SD_OFF_TRIES)
+			break;
+		ret = exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, reg, ACPM_MFD_SD_RAIL_OFF,
+						  ACPM_MFD_SD_RAIL_MASK, NULL);
+		if (ret)
+			dev_err(dev, "int15 selftest: sd-rail %s: off request %d (%d/%d)\n",
+				sd_desc[id].name, ret, i + 1, SD_OFF_TRIES);
+	}
+	return ret ? ret : -EIO;
+}
+
+static void sd_fail_off(struct device *dev)
+{
+	u8 l2 = 0, l31 = 0;
+	int r2, r31 = -ECANCELED;
+
+	r2 = sd_safe_off(dev, SD_VQMMC, &l2);
+	if (!r2)
+		r31 = sd_safe_off(dev, SD_VMMC, &l31);
+	if (!r2 && !r31)
+		dev_err(dev, "int15 selftest: sd-rail FAIL: rails confirmed off: L2CTRL1(0x4a)=%#04x L31CTRL(0x68)=%#04x\n",
+			l2, l31);
+	else
+		dev_err(dev, "int15 selftest: sd-rail FAIL: rails NOT confirmed off: vqmmc %d L2CTRL1(0x4a)=%#04x, vmmc %d%s\n",
+			r2, l2, r31, r2 ? " (not attempted: vqmmc not off)" : "");
+}
+
+/*
+ * Registration order vqmmc, then vmmc: the regulator core's unused-rail
+ * cleanup (regulator_late_cleanup(), 30 s after late init) visits rails in
+ * registration order, so rails the boot firmware left on with no card
+ * (no consumer) are switched off I/O rail first, as 4.9's cleanup did
+ * (LDO2 before LDO31).
+ */
+static const int sd_reg_order[SD_NUM] = { SD_VQMMC, SD_VMMC };
+
 static int sd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -521,6 +599,9 @@ static int sd_probe(struct platform_device *pdev)
 	 */
 	if (selftest && sd_selftest(dev, policy))
 		st_failed = true;
+	/* int15 s2: and no rail stays on as found (gate open only: a write) */
+	if (st_failed && policy == 1)
+		sd_fail_off(dev);
 
 	rr[SD_VMMC] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SD_L31_REG, &v[SD_VMMC]);
 	rr[SD_VQMMC] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SD_L2_REG, &v[SD_VQMMC]);
@@ -538,16 +619,17 @@ static int sd_probe(struct platform_device *pdev)
 		struct regulator_config cfg = { .dev = dev, .driver_data = s };
 		struct regulator_dev *rdev;
 		struct device_node *np;
+		int id = sd_reg_order[i];
 
-		cfg.init_data = sd_init_data(dev, i, &np);
+		cfg.init_data = sd_init_data(dev, id, &np);
 		if (IS_ERR(cfg.init_data))
 			return dev_err_probe(dev, PTR_ERR(cfg.init_data), "%s node\n",
-					     sd_desc[i].name);
+					     sd_desc[id].name);
 		cfg.of_node = np;
-		rdev = devm_regulator_register(dev, &sd_desc[i], &cfg);
+		rdev = devm_regulator_register(dev, &sd_desc[id], &cfg);
 		of_node_put(np);
 		if (IS_ERR(rdev))
-			return dev_err_probe(dev, PTR_ERR(rdev), "%s\n", sd_desc[i].name);
+			return dev_err_probe(dev, PTR_ERR(rdev), "%s\n", sd_desc[id].name);
 	}
 	if (selftest) {
 		ret = devm_device_add_group(dev, &sd_attr_group);
