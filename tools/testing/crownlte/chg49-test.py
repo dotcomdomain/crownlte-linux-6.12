@@ -151,6 +151,7 @@ struct mx_ro {
 	struct mx_c49 c49_tgt;
 	const char *c49_why;
 	unsigned long c49_writes, c49_fails, aicl_steps;
+	unsigned int c49_logs;
 	bool c49_autoibus_logged;
 	struct delayed_work aicl;
 	void *adap, *dev;

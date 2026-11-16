@@ -501,6 +501,7 @@ static const struct {
 #define C49_AICL_MS		100	/* AICL_WORK_DELAY */
 #define C49_HV_VBYP_MV		7500	/* an HV input: VBYP above it on two samples in a row */
 #define C49_FLOAT_DROP_MV	4150	/* swelling_drop_float_voltage */
+#define C49_LOG_MAX		64	/* "chg-49: cable ..." change lines per boot */
 
 /* 4.9 cable types as this driver tells them apart (4.9 name in the log) */
 enum c49_type {
@@ -724,6 +725,7 @@ struct mx_ro {
 	struct mx_c49 c49_tgt;		/* the last target (selftest) */
 	const char *c49_why;		/* why the last poll wrote nothing that it wanted */
 	unsigned long c49_writes, c49_fails, aicl_steps;
+	unsigned int c49_logs;
 	bool c49_autoibus_logged;
 	struct delayed_work aicl;
 
@@ -2301,6 +2303,7 @@ static const char *mx_chg49_apply(struct mx_ro *m, const struct mx_snap *s,
 static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow)
 {
 	struct mx_c49 t = { 0 };
+	unsigned long w0;
 	const char *why;
 	int type;
 
@@ -2362,8 +2365,23 @@ static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow
 				 s->cnfg09);
 		}
 	}
+	w0 = m->c49_writes;
 	why = mx_chg49_apply(m, s, &t, allow || type == C49_NONE);
 	m->c49_why = why;
+	/*
+	 * every change, for the trials on a wall charger (no serial: the
+	 * console tail in pmsg is the record); at most C49_LOG_MAX per boot
+	 */
+	if (m->c49_writes != w0 && !m->c49_dead && m->c49_logs < C49_LOG_MAX) {
+		m->c49_logs++;
+		dev_info(m->dev, "chg-49: cable %s%s: now CNFG_09 %02x (%d mA) CNFG_02 %02x (%d mA) CNFG_03 %02x (%d mA) CNFG_04 %02x (%d mV)%s%s%s\n",
+			 c49_type_name[type], t.rp ? " (Rp)" : "", m->c49_exp09,
+			 conv_chgin_ilim(m->c49_exp09), m->c49_exp02, conv_chg_cc_ma(m->c49_exp02),
+			 m->c49_exp03, conv_topoff_ma(m->c49_exp03), m->c49_exp04,
+			 conv_float_mv(m->c49_exp04), allow ? "" : type == C49_NONE ?
+			 " (unplugged: the probe values)" : " (4.9 charging off: decreases only)",
+			 why ? "; " : "", why ?: "");
+	}
 	/* what the registers hold now (a failure fell back) */
 	s->cnfg02 = m->c49_exp02;
 	s->cnfg03 = m->c49_exp03;
