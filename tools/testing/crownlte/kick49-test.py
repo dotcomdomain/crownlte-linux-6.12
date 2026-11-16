@@ -84,6 +84,7 @@ def build(src, tmp):
 #include <stdio.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 typedef uint8_t u8; typedef uint16_t u16; typedef uint64_t u64; typedef int64_t s64; typedef int8_t s8;
 #define BIT(n) (1U << (n))
 #define max(a, b) ((a) > (b) ? (a) : (b))
@@ -126,6 +127,24 @@ static unsigned long nwr, n_on;
 #define dev_err(dev, ...) do { (void)(dev); } while (0)
 #define dev_info(dev, ...) do { (void)(dev); } while (0)
 #define dev_warn(dev, ...) do { (void)(dev); } while (0)
+/*
+ * int15 (request R1): the CNFG_00 lock shared with the USB-C boost. Checked:
+ * never nested, never released unheld, held for every CNFG_00 write, free at
+ * the end of every poll (abort() fails the run).
+ */
+static int cnfg00_locked;
+static void exynos9810_max77705_chg_cnfg00_lock(void)
+{
+	if (cnfg00_locked)
+		abort();
+	cnfg00_locked = 1;
+}
+static void exynos9810_max77705_chg_cnfg00_unlock(void)
+{
+	if (!cnfg00_locked)
+		abort();
+	cnfg00_locked = 0;
+}
 static int mx_read_u8(struct mx_ro *m, u16 addr, u8 reg, u8 *v)
 {
 	(void)m; (void)addr;
@@ -135,6 +154,8 @@ static int mx_read_u8(struct mx_ro *m, u16 addr, u8 reg, u8 *v)
 static int mx_chg_restart_write(void *adap, u8 cnfg00, bool on)
 {
 	(void)adap;
+	if (!cnfg00_locked)
+		abort();
 	nwr++;
 	n_on += on;
 	if (on && fail_on > 0) {	/* injected: the CHG-on write fails */
@@ -222,6 +243,8 @@ int main(void)
 		mx_kick_ws(&m, sfail ? NULL : &s);
 		if (unbind)
 			mx_chg_restart_unbind(&m);
+		if (cnfg00_locked)
+			abort();
 		printf("%d %d %lu %lu %lu %lu %d %d %llu %s\n", !w && !l, kicked, m.restarts - r0,
 		       m.restart_fails - f0, nwr - w0, n_on - o0, fake_cnfg00, ws_held,
 		       (unsigned long long)m.t49_expired_ms, w ? w : l ? l : "-");

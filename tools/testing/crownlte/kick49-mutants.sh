@@ -103,7 +103,7 @@ m r4-edge-ignored '	if (dtls != 0x0b && dtls != 0x08 && !m->t49_rechg_edge)' '	i
 m r4-08-ignored '	if (dtls != 0x0b && dtls != 0x08 && !m->t49_rechg_edge)' '	if (dtls != 0x0b && !m->t49_rechg_edge)'
 m r4-0b-ignored '	if (dtls != 0x0b && dtls != 0x08 && !m->t49_rechg_edge)' '	if (dtls != 0x08 && !m->t49_rechg_edge)'
 m r4-edge-not-consumed '	m->t49_rechg_edge = false;
-	if (!(want & MX_RESTART_CHG)) {' '	if (!(want & MX_RESTART_CHG)) {'
+	exynos9810_max77705_chg_cnfg00_lock();' '	exynos9810_max77705_chg_cnfg00_lock();'
 m r4-detach-keeps-edge '		m->t49_rechg_edge = false;
 		t49_event(m, 0, T49_EV_SW_MODE);' '		t49_event(m, 0, T49_EV_SW_MODE);'
 m r4-gate-ignored '	if (!m->restart_en)
@@ -147,5 +147,12 @@ m r5-hold-at-full '			    !(m->t49_status == T49_ST_FULL && m->t49_mode_none);' 
 m r5-unbind-ignores-policy '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (1)'
 m r5-unbind-ignores-kick-dead '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED)'
 m r5-unbind-unplugged-left-off '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (!m->kick_dead && m->chg_on_ok)'
+# int15 request R1: the CNFG_00 lock shared with the USB-C boost (the harness aborts without it)
+m r1-restart-unlocked '	exynos9810_max77705_chg_cnfg00_lock();	/* int15: read .. CHG on read-back */
+' '' '	exynos9810_max77705_chg_cnfg00_unlock();
+	if (off_why || why) {' '	if (off_why || why) {'
+m r1-owed-unlocked '	exynos9810_max77705_chg_cnfg00_lock();	/* int15: shared with the USB-C boost RMW */
+' '' '	exynos9810_max77705_chg_cnfg00_unlock();
+	if (why) {' '	if (why) {'
 echo "mutants: $caught of $total caught"
 rm -rf $W

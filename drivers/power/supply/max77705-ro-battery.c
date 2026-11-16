@@ -1910,7 +1910,9 @@ static const char *mx_chg_on_owed(struct mx_ro *m, const char *when)
 		return NULL;
 	m->chg_reinit = false;
 	m->restart_off = true;		/* mx_chg_restart_on() clears it when done */
+	exynos9810_max77705_chg_cnfg00_lock();	/* int15: shared with the USB-C boost RMW */
 	why = mx_chg_restart_on(m);
+	exynos9810_max77705_chg_cnfg00_unlock();
 	if (why) {
 		m->restart_fails++;
 		dev_err(m->dev, "G-CHG-RESTART: setting CHG again (%s) failed: %s%s\n", when, why,
@@ -2001,6 +2003,7 @@ static void mx_chg_restart(struct mx_ro *m)
 	if (dtls != 0x0b && dtls != 0x08 && !m->t49_rechg_edge)
 		return;
 	m->t49_rechg_edge = false;
+	exynos9810_max77705_chg_cnfg00_lock();	/* int15: read .. CHG on read-back */
 	if (!(want & MX_RESTART_CHG)) {
 		why = "CNFG_00 at probe has CHG off: nothing to restart";
 	} else if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
@@ -2020,6 +2023,7 @@ static void mx_chg_restart(struct mx_ro *m)
 		off_why = why;
 		why = mx_chg_restart_on(m);
 	}
+	exynos9810_max77705_chg_cnfg00_unlock();
 	if (off_why || why) {
 		m->restart_fails++;
 		dev_err(m->dev, "G-CHG-RESTART: charger restart (CHG_DTLS %x) failed: %s%s%s (CNFG_00 read %02x, probe %02x)%s\n",
