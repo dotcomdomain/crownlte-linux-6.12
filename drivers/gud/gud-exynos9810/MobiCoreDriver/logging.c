@@ -23,9 +23,7 @@
 #include "fastcall.h"
 #include "logging.h"
 #include "platform.h"
-
-/* Supported log buffer version */
-#define MC_LOG_VERSION			2
+#include "logging_reader.h"
 
 /* Default length of the log ring buffer 256KiB */
 #define LOG_BUF_ORDER			6
@@ -51,19 +49,7 @@
 #define LOG_CPUID_MASK            (0xF000)
 #define LOG_CPUID_SHIFT           12
 
-struct mc_logmsg {
-	u16	ctrl;		/* Type and format of data */
-	u16	source;		/* Unique value for each event source */
-	u32	log_data;	/* Value, if any */
-};
-
-/* MobiCore internal trace buffer structure. */
-struct mc_trace_buf {
-	u32	version;	/* version of trace buffer */
-	u32	length;		/* length of buff */
-	u32	head;		/* last write position */
-	u8	buff[];		/* start of the log buffer */
-};
+/* struct mc_logmsg, struct mc_trace_buf: logging_reader.h */
 
 static struct logging_ctx {
 	struct work_struct work;
@@ -160,9 +146,9 @@ static inline void log_number(u32 format, u32 value, u16 source, u32 cpuid)
 		log_char(*reader++, source, cpuid);
 }
 
-static inline int log_msg(void *data)
+/* @msg is a private copy (mc_log_drain), never the shared buffer */
+static void log_msg(const struct mc_logmsg *msg)
 {
-	struct mc_logmsg *msg = (struct mc_logmsg *)data;
 	int log_type = msg->ctrl & LOG_TYPE_MASK;
 	int cpuid = ((msg->ctrl & LOG_CPUID_MASK) >> LOG_CPUID_SHIFT);
 
@@ -176,57 +162,35 @@ static inline int log_msg(void *data)
 	}
 	if (msg->ctrl & LOG_EOL)
 		log_eol(msg->source, cpuid);
-
-	return sizeof(*msg);
 }
 
 /*
- * crownlte TEE R1: the SWd owns head and length. A length beyond the pages
- * we shared or a head that is not a message boundary inside it would make
- * the loop below read past the buffer or never meet head; stop instead.
+ * crownlte TEE R1 (Sol R1-S1): the SWd owns the whole trace buffer, header
+ * included. mc_log_drain() (logging_reader.h) fetches version, length and
+ * head once per run, validates that snapshot, wraps with it only and copies
+ * each whole message before decoding it; a bad snapshot stops forwarding.
  */
-static bool log_header_sane(u32 head, u32 length)
-{
-	size_t max = BIT(LOG_BUF_ORDER) * PAGE_SIZE -
-		     offsetof(struct mc_trace_buf, buff);
-
-	return length >= sizeof(struct mc_logmsg) && length <= max &&
-	       head < length && !(head % sizeof(struct mc_logmsg));
-}
-
 static void log_worker(struct work_struct *work)
 {
 	static DEFINE_MUTEX(local_mutex);
-	u32 head, length, budget;
+	u32 version, length, head;
+	int ret;
 
 	mutex_lock(&local_mutex);
-	length = READ_ONCE(log_ctx.trace_buf->length);
-	budget = length / sizeof(struct mc_logmsg);
-	while ((head = READ_ONCE(log_ctx.trace_buf->head)) != log_ctx.tail) {
-		if (log_ctx.trace_buf->version != MC_LOG_VERSION) {
-			mc_dev_err("Bad log data v%d (exp. v%d), stop",
-				   log_ctx.trace_buf->version, MC_LOG_VERSION);
-			log_ctx.dead = true;
-			break;
-		}
-		if (!log_header_sane(head, length) ||
-		    READ_ONCE(log_ctx.trace_buf->length) != length ||
-		    log_ctx.tail >= length) {
-			mc_dev_err("Bad log header head %u length %u tail %u, stop",
-				   head, length, log_ctx.tail);
-			log_ctx.dead = true;
-			break;
-		}
-		/* one buffer's worth per run; the next SWd exit reschedules */
-		if (!budget--)
-			break;
-
-		log_ctx.tail += log_msg(&log_ctx.trace_buf->buff[log_ctx.tail]);
-		/* Wrap over if no space left for a complete message */
-		if ((log_ctx.tail + sizeof(struct mc_logmsg)) >
-						log_ctx.trace_buf->length)
-			log_ctx.tail = 0;
+	if (log_ctx.dead)
+		goto out;
+	ret = mc_log_drain(log_ctx.trace_buf, BIT(LOG_BUF_ORDER) * PAGE_SIZE,
+			   &log_ctx.tail, &version, &length, &head, log_msg);
+	if (ret == MC_LOG_BAD_VERSION) {
+		mc_dev_err("Bad log data v%u (exp. v%d), stop",
+			   version, MC_LOG_VERSION);
+		log_ctx.dead = true;
+	} else if (ret) {
+		mc_dev_err("Bad log header head %u length %u tail %u, stop",
+			   head, length, log_ctx.tail);
+		log_ctx.dead = true;
 	}
+out:
 	mutex_unlock(&local_mutex);
 }
 
@@ -237,8 +201,9 @@ static void log_worker(struct work_struct *work)
  */
 void mc_logging_run(void)
 {
+	/* a hint only: log_worker() validates its own snapshot */
 	if (log_ctx.enabled && !log_ctx.dead &&
-	    log_ctx.trace_buf->head != log_ctx.tail)
+	    READ_ONCE(log_ctx.trace_buf->head) != log_ctx.tail)
 		schedule_work(&log_ctx.work);
 }
 
