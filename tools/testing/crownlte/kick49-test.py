@@ -106,6 +106,7 @@ struct mx_ro {
 	bool t49_cv_drop;	/* chg-49: 4.9's swelling float voltage state */
 	bool t49_cont;		/* chg-49: the poll reached continue_monitor */
 	bool c49_unsafe;	/* chg-49 fix round 1: no safe state (mx_kick_ws, restart unbind) */
+	bool c49_latched;	/* chg-49 fix round 2: no recovery (mx_kick_ws) */
 	bool restart_en;
 	/* G-CHG-RESTART, mx_chg_restart*(), mx_kick_ws() */
 	u8 chg_cfg0[16];
@@ -343,7 +344,7 @@ class Sec49:
             self.set_charge("CHARGING")
         self.polling_count = 1
 
-    def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd, vbus=3, present=1):
+    def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd, vbus=3, present=1, chg_on=True):
         self.rechg_event = False       # sec_bat_check_recharge() fired: 4.9 sets CHG again
         self.cont_ran = False          # chg-49: continue_monitor -> sec_bat_set_charging_current()
         lcd = lcd != 0                 # lcd_status; unknown (-1): on
@@ -364,7 +365,7 @@ class Sec49:
         self.cisd_check(v)             # sec_bat_get_battery_info()
         if not self.battery_cable_check(present):
             return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
-        if not self.voltage_check(v, dtls, vbus, wl):
+        if not self.voltage_check(v, dtls, vbus, wl, chg_on):
             return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
         if not full_poll:              # skip_current_monitor
             return self.result(wl, cc, cv, inp)
@@ -413,13 +414,13 @@ class Sec49:
                     self.set_charge("CHARGING")
         return True
 
-    def voltage_check(self, v, dtls, vbus, wl):  # :1460-1505
+    def voltage_check(self, v, dtls, vbus, wl, chg_on=True):  # :1460-1505
         if not (self.status == "FULL" and self.charging_mode == "NONE") and \
                 self.health in ("GOOD", "OVERVOLTAGE", "UNDERVOLTAGE"):
             if vbus == 2:
                 h = "OVERVOLTAGE"
-            elif not wl and vbus <= 1 and ((dtls & 8) or self.health == "UNDERVOLTAGE"):
-                h = "UNDERVOLTAGE"     # CNFG_00 buck and charger on in this model
+            elif not wl and vbus <= 1 and (((dtls & 8) and chg_on) or self.health == "UNDERVOLTAGE"):
+                h = "UNDERVOLTAGE"     # chg_on: CNFG_00 buck and charger on (chg49-test: sampled)
             else:
                 h = "GOOD"
             if h != self.health:       # sec_bat_ovp_uvlo_result()
