@@ -2,8 +2,13 @@
 
 Status: build-only, 2026-11-16. Nothing here has run on the phone. Sol review R1 = CHANGES
 (S1 blocker: SWd log reader double fetch; S2: guard counters per attempt; S3: R1-b started the
-gatekeeper after a failed keymaster client). All three are fixed below (section 10); re-review
-pending.
+gatekeeper after a failed keymaster client). All three are fixed below (section 10). Sol review
+R2 = CHANGES: S1 and S2 are resolved (read-only property re-confirmed, including bsg/SG_IO), and
+one finding remains (S3: a late fatal line could still slip into the next client launch). Fix
+round 2 adds the kernel sticky STOP latch (section 3b) and a sticky gate inside every launch
+(section 11). Sol review R3 = CHANGES: the read-only property, the latch locking, the cleanup
+and the DTB isolation are confirmed, and three kernel enforcement windows remain. Fix round 3
+closes them (section 12). Re-review pending.
 Base: `crownlte-integration-14` f7647c1e7 (int14 r6, Sol-approved, hardware PASS).
 `crownlte-tee-3` 22a6b88cc (MobiCore driver, session, blob and registry guards) is already
 an ancestor of f7647c1e7, so nothing had to be merged.
@@ -38,8 +43,9 @@ Owner decisions (2026-11-07):
 | relay tag | `include/scsi/scsi_cmnd.h` `SCMD_CROWNLTE_RPMB_RO`, cleared per request in `scsi_initialize_rq()` | none |
 | guard counters | `struct ufs_hba` `crownlte_rpmb_{out_checked,in_checked,refused,out_submitted,in_submitted}` | 0 |
 | SWd log forwarding | `MobiCoreDriver/main.c` DT `samsung,tee-swd-log` → `mc_logging_enable()`; reader `mc_log_drain()` in `logging_reader.h` (one header snapshot per run) | off (as 4.9) |
+| sticky STOP latch | `MobiCoreDriver/r1_stop.h` (pure), `main.c` (`crownlte_tee_r1_stop()`, `mc_r1_stop_check()`, sysfs `r1_stop`), checks in the guard entry points, `mcp.c` `mcp_cmd()` and `iwp.c` `iwp_cmd()`; triggers in `logging.c`, `mcp.c`, `crownlte-srpmb-ro.c`, `ufshcd.c` via `include/linux/crownlte-tee-r1.h` | armed only by DT `samsung,tee-r1-stop` |
 | R1 trial DTBs | `exynos9810-crownlte-tee-r1.dtsi`, `romram-v23a-int14-tee-r1a.dts`, `-tee-r1b.dts` | only these two DTBs |
-| config | `arch/arm64/configs/crownlte-tee-r1.config` = `crownlte-int14.config` + `CONFIG_SCSI_UFS_CROWNLTE_SRPMB_RO=y` | |
+| config | `arch/arm64/configs/crownlte-tee-r1.config` = `crownlte-int14.config` + `CONFIG_SCSI_UFS_CROWNLTE_SRPMB_RO=y` (the relay depends on `TRUSTONIC_TEE=y`; the config is unchanged) | |
 
 **No other DTB changes.** The daily DTB `exynos9810-crownlte-int14.dtb` and the int14
 trial, -rtc, -nfcbl, -deep and -rtc-deep DTBs compile byte-identical to r6
@@ -50,7 +56,7 @@ relay's tag.
 The R1 DTBs differ from `romram-v23a-int14` in four places (decompiled diff):
 - `model`;
 - `/tee`: okay, SPI 233 rising, self-test report at 110 s, session guard, the FSD2 and
-  DebugSession allow list, the pins, `samsung,tee-swd-log`;
+  DebugSession allow list, the pins, `samsung,tee-swd-log`, `samsung,tee-r1-stop`;
 - the new root node `/ufs-srpmb`: `samsung,ufs-srpmb-ro`, SPI 460 (0x1cc) rising,
   `samsung,ufs` = the existing phandle 0x6f of `/soc@0/ufs@11120000`.
 
@@ -232,16 +238,28 @@ held in the kernel, at the TEE-open boundary.
 
   A line cut by the 256-byte line buffer carries its last 31 bytes into the scan of the next
   line of the same source, so a pattern split by the cut still matches. A real line end or a
-  source change does not join lines.
+  source change does not join lines. The latch is set as soon as the scan matches, before the
+  line is printed (Sol R3-S3).
 - **Latched:**
   - one `tee r1-stop: LATCHED by <what>: <detail>; every new open-session, open-trustlet,
     LOAD_DRIVER and LOAD_CHECK is refused until reboot` line;
   - every new open is refused with `tee r1-stop: refused <what> by <comm>[<pid>] (latched by
     ...)`, first in the guard entry points (`mc_session_guard()`: open-session,
     gp-open-session, admin LOAD_CHECK; `mc_blob_guard_precheck()` and `mc_blob_guard()`:
-    open-trustlet, admin LOAD_DRIVER) and again at the MCP boundary (`mcp_cmd()` for
-    OPEN_SESSION and CHECK_LOAD_TA, the only commands that start something new in the SWd);
+    open-trustlet, admin LOAD_DRIVER) and again as the last step before every SWd call that
+    starts or loads something new (Sol R3-S4/S5):
+    - `mcp_cmd()` for OPEN_SESSION, CHECK_LOAD_TA and LOAD_TOKEN (classifier
+      `mcp_cmd_r1_guarded()`), once on entry and once more after `queue_lock` is held, before
+      the message is copied or the SWd notified;
+    - `iwp_cmd()` for SID_OPEN_TA (the GP TA open), immediately before `nq_session_notify()`;
+      `iwp_open_session()` unwinds on the error;
   - nothing un-latches it, and the first reason is kept. Existing sessions may still close.
+- **Paths into the SWd that stay allowed after STOP** (audit, Sol R3-S4): invoke, close and
+  cancel on open GP sessions; `mcp_notify()` to an open legacy session; MCP CLOSE_SESSION,
+  MAP, UNMAP, SUSPEND, RESUME, GET_VERSION and CLOSE_MCP; the fastcalls (init, info,
+  mem_trace, nsiq, yield, swap_cpu), which only schedule. None of them starts or loads code.
+  SID_OPEN_SESSION and SID_REQ_TA are never sent by this driver. LOAD_TOKEN is guarded although
+  a token is data, not code (conservative).
 - **State:** `/sys/module/mcDrvModule/parameters/r1_stop` (read-only):
   `armed=1 latched=0 triggers=0 refused=0 reason=none`.
 
@@ -298,6 +316,29 @@ verbatim. **1,514 checks, 0 FAIL; mutants 11/11 caught.**
   dropped pattern, no or wrong carry, carry across sources or line ends, a short carry, the
   wrong reason. (Refuse-ignores-armed is equivalent and documented in the script.)
 
+`tools/testing/crownlte/r1-boundary-test.sh` (host, ASan/UBSan; Sol R3-S3/S4/S5) compiles the
+**real** `log_eol()`/`log_char()`, `iwp_cmd()`/`iwp_open_session()` and
+`mcp_cmd_to_string()`/`mcp_cmd_r1_guarded()`/`mcp_cmd()`, extracted from the kernel sources,
+against stubs (`MobiCoreDriver/tests/r1-boundary-fixture.c`). **466 checks, 0 FAIL; mutants
+11/11 caught.**
+- S3: when the line completing a pattern is printed, STOP is already latched. This holds for a
+  whole line and for a split at every position by the 256-byte buffer; benign lines do not
+  latch.
+- S4: a GP open that passed its first guard and is then delayed while STOP latches returns
+  -EPERM and never reaches `nq_session_notify()`. The session leaves the list, both IWS slots
+  are put and `iws_lock` is released. Every other IWP command still notifies after STOP.
+- S5: STOP latching while `mcp_cmd()` waits for `queue_lock`:
+  - OPEN_SESSION, CHECK_LOAD_TA and LOAD_TOKEN get -EPERM, the MCP buffer stays untouched and
+    the SWd is not notified;
+  - the locks are released and the MCP log shows FAILED/EPERM, with two STOP checks;
+  - a latch before entry never takes the queue;
+  - the other seven commands proceed;
+  - the classifier is checked over 0..0x20.
+- Mutants: latch after the print or never; no SID_OPEN_TA check, a check on every IWP command,
+  or the check after the notification; no re-check after the lock, the re-check after the
+  copy, or -ENOTCONN instead of -EPERM; no early check; LOAD_TOKEN dropped from the
+  classifier, or CLOSE_SESSION added.
+
 The ROM-RAM side has `t3-rpmb-fixture.c` (171 checks; Sol R1-S2/S3, R2-S3; built by
 `build.sh`). It runs the runner's own parser, gate and end verdict on stats lines in the kernel
 format:
@@ -326,7 +367,8 @@ structurally that `do_client()` runs the gate before `close_extra_fds()` and the
 
 Build: W=1 on `crownlte-srpmb-ro.c`, `ufshcd.c`, `scsi_lib.c`, `logging.c`, `main.c`: 0
 warnings (fix round 1: `logging.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` again 0; fix round 2:
-`main.c`, `logging.c`, `mcp.c`, `client.c`, `admin.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` 0). Image rc 0, 0 warnings (incremental on the int14 tree), and a re-make compiles
+`main.c`, `logging.c`, `mcp.c`, `client.c`, `admin.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` 0; fix
+round 3: `logging.c`, `iwp.c`, `mcp.c`, `main.c` 0). Image rc 0, 0 warnings (incremental on the int14 tree), and a re-make compiles
 nothing. Config stable under olddefconfig. checkpatch: 0 errors; the remaining warnings are
 long lines, the split format string of `stats` and `sizeof` loops in the host test.
 
@@ -463,16 +505,16 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | value |
 |---|---|
-| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2), c06d32792 doc; fix round 2 8abb7271c (sticky STOP latch, R2-S3) (+ this doc update) |
-| Image | 205f5b0f08a45c69fc1c9afb3f3fe50fd4b04e414cc004e630b63d6acf851ac1 (built at 8abb7271c; KO `/mnt/ssd/tee-r1-tools/ko-r1-fix2`, build `/mnt/ssd/tee-r1-out`); superseded 0f4b6f0c (`ko-r1-fix1`), 6dbe31b8 (`ko-r1`) |
+| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2), c06d32792 doc; fix round 2 8abb7271c (sticky STOP latch, R2-S3), 69b4e36f2 doc; fix round 3 daff841bc (STOP as the last step before every SWd start, R3-S3/S4/S5) (+ this doc update) |
+| Image | 1c993931e5029b01b272ef817aba9720d06604fb3e11a88088355b169839aaeb (built at daff841bc; KO `/mnt/ssd/tee-r1-tools/ko-r1-fix3`, build `/mnt/ssd/tee-r1-out`); superseded 205f5b0f (`ko-r1-fix2`), 0f4b6f0c (`ko-r1-fix1`), 6dbe31b8 (`ko-r1`) |
 | config | `crownlte-tee-r1.config` 1a870711a6c9e1bf703f43d723470a6e4fa633064da2c59021ae920d77481be4 |
 | DTB tee-r1a | ebc0cc22449d85349909a480b856b384dd6fc60b763e2b64212011c93b896228 (+ `samsung,tee-r1-stop`; was 2ff2c884) |
 | DTB tee-r1b | fa17ac4f47e687b39796c3275695998c853f2e1428689199451af009978f5db1 (+ `samsung,tee-r1-stop`; was df832ce3) |
 | daily DTB (unchanged) | 50db2a14882c156593b3996ea839f8d3f181c01f389acdefb78cfec47ed948a2 (= r6) |
 | int14 trial DTB (unchanged) | 17650d5aba5fb1748e853b79775c317fbbd8254c8828e14de8b1afbd2e61fde7 (= r6) |
-| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery 0acd3286f26c162a5287d9473dd117937f36a3297af417a580f07c5f705784e8 (Image 205f5b0f, DTB ebc0cc22, build-52) |
-| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery b233f4828c380824113b58c47b0e6fbe8ff95aaea214b71e4ee3133a05d179eb (Image 205f5b0f, DTB fa17ac4f, build-53) |
-| superseded packs | `-s2`: `pack-romram-tee-r1-a-s2` a43e3143, `-b-s2` eb8853f0 (before fix round 2); `-s1`: `-a-s1` 3161613c, `-b-s1` 63eee4af (before the Sol R1 fixes). Do not run either |
+| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery 82906f2c2b0456d18319dc47f11dcc3ca309204851b708da1019a857ce7271e4 (Image 1c993931, DTB ebc0cc22, build-52) |
+| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery 448256a41c9a22a401d25096f3ed61da7620df18cd35a6f5be5adab54bd79525 (Image 1c993931, DTB fa17ac4f, build-53) |
+| superseded packs | `-s3`: `pack-romram-tee-r1-a-s3` 0acd3286, `-b-s3` b233f482 (before fix round 3); `-s2`: `-a-s2` a43e3143, `-b-s2` eb8853f0 (before fix round 2); `-s1`: `-a-s1` 3161613c, `-b-s1` 63eee4af (before the Sol R1 fixes). Do not run any of them |
 | shim / restore | bbea9590, restore RECOVERY 8763860c |
 
 ## 8. Open points
@@ -500,8 +542,8 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | state |
 |---|---|
-| R1 kernel (relay, guard exception, tag, SWd log, sticky STOP latch, DTBs) | built, host-tested; Sol R1 CHANGES fixed; Sol R2 CHANGES (S3) fixed in round 2; re-review pending |
-| R1 ramdisks build-52/53, packs tee-r1-a/-b | built; re-review pending; not run (build-48..51 and the -s1/-s2 packs are superseded) |
+| R1 kernel (relay, guard exception, tag, SWd log, sticky STOP latch, DTBs) | built, host-tested; Sol R1 CHANGES fixed; Sol R2 CHANGES (S3) fixed in round 2; Sol R3 CHANGES (S3-S5) fixed in round 3; re-review pending |
+| R1 ramdisks build-52/53 (unchanged in round 3), packs tee-r1-a/-b | built; re-review pending; not run (build-48..51 and the -s1/-s2/-s3 packs are superseded) |
 | R1-a hardware run | not started (needs a phone slot) |
 | R1-b hardware run | after R1-a PASS |
 | writes (policy b) | not started, separate stage |
@@ -523,6 +565,25 @@ no OUT other than 0x0004 can be sent.
 |---|---|---|---|---|
 | S3 | should | `tee-t3.sh` sampled kmsg before the counter gate, and the inner launch gate never checked kmsg. A late fatal line (for example `check magic fail`) left the counters clean and let gatekeeper start (Sol reproduced gate_rc=0, fatal_after_gate=1) | kernel 8abb7271c: sticky STOP latch at the TEE-open boundary (section 3b; DT-armed in the R1 DTBs only, every other DTB byte-identical). rom-ram 1354d4d: `r1_stop_gate()` (sticky file, kernel latch armed and clear, relay clean, kmsg scan) at the pre-flight, as `rpmb-gate`, and inside every client launch after setup, immediately before the client; the end verdict fails on a latch or a sticky STOP | kernel `r1-stop-test.sh` 1,514 checks, mutants 11/11; rom-ram `t3-rpmb-fixture` 171 checks (late injection, stickiness, latch states), mutants 28/28, `t3-r1-gate-shtest.sh` 38 checks, structural `do_client` order check |
 
-The remaining window is a fatal event that arrives after the last user-space check while an
-open is already past the kernel latch check inside `mcp_cmd()`. Such an open was started
-before the event. The latch refuses everything after it.
+Fix round 3 (section 12) narrows the residual window stated here.
+
+## 12. Sol review R3 (CHANGES) and fix round 3
+
+Confirmed: the read-only property, the latch locking, the cleanup and the DTB isolation.
+Kernel only; the ramdisk is unchanged (build-52/53 are kept and only repacked with the new
+Image).
+
+| id | severity | finding | fix (daff841bc) | tests |
+|---|---|---|---|---|
+| S3 | should | `log_eol()` matched a fatal SWd line before `dev_info()` but latched after printing. Console output or preemption could delay the latch while another CPU passed every open check, and a split pattern cannot be recovered from kmsg | latch right after a successful scan, before the line is printed | `r1-boundary-test.sh` S3: latched at the print, whole line and every split position |
+| S4 | should | the GP open checked STOP only at its start; `iwp_open_session()` → `iwp_cmd(SID_OPEN_TA)` → `nq_session_notify()` had no later check, so a delayed GP open could enter the SWd after STOP | STOP check for SID_OPEN_TA as the last step of `iwp_cmd()` before the notification; the existing unwind is unchanged. Audit of every SWd path (section 3b): only MCP OPEN_SESSION, CHECK_LOAD_TA, LOAD_TOKEN and IWP SID_OPEN_TA start or load something new, and each is checked last | S4: delayed GP open refused before notify, cleanup checked; other IWP commands pass |
+| S5 | nit | the MCP check ran before the `queue_lock` wait, which can last a whole MCP transaction | re-check after `queue_lock` is held, before the copy or the notification, through the normal error exit | S5: latch during the lock wait refuses all three guarded commands, buffer untouched, no notify, locks released, log FAILED/EPERM |
+
+**Remaining window (narrowed).** For every SWd call that starts or loads something new, the
+last STOP check is now immediately before the call:
+- `mcp_cmd()`: after `queue_lock` is held, followed only by `memcpy()` into the MCP buffer and
+  `mcp_notify()`;
+- `iwp_cmd()`: followed only by `nq_session_notify()`.
+
+A trigger can only be missed if it is latched during those few instructions, after the check
+of an open that is already being submitted. Every later open is refused.
