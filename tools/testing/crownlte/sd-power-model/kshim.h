@@ -118,6 +118,36 @@ static inline int test_bit(int nr, const unsigned long *a) { return !!(*a & (1UL
 struct list_head { struct list_head *next, *prev; };
 struct timer_list { int pending; };
 struct work_struct { int x; };
+/* int15 s5: delayed work, mutex, jiffies (1 ms), runtime PM, detect change */
+struct delayed_work { struct work_struct work; int pending; unsigned long delay;
+	void (*fn)(struct work_struct *); };
+struct workqueue_struct { int x; };
+extern struct workqueue_struct *system_wq;
+#define INIT_DELAYED_WORK(dw, f) do { (dw)->fn = (f); (dw)->pending = 0; } while (0)
+static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw,
+				    unsigned long d)
+{
+	dw->pending = 1;
+	dw->delay = d;
+	return true;
+}
+static inline bool cancel_delayed_work_sync(struct delayed_work *dw)
+{
+	int p = dw->pending;
+
+	dw->pending = 0;
+	return p;
+}
+#define to_delayed_work(w) container_of(w, struct delayed_work, work)
+struct mutex { int locked; };
+void model_mutex_fail(void);
+static inline void mutex_init(struct mutex *m) { m->locked = 0; }
+static inline void mutex_lock(struct mutex *m) { if (m->locked) model_mutex_fail(); m->locked = 1; }
+static inline void mutex_unlock(struct mutex *m) { m->locked = 0; }
+#define jiffies ((unsigned long)(model_time_us / 1000))
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define time_before(a, b) ((long)((a) - (b)) < 0)
+#define READ_ONCE(x) (x)
 struct hrtimer { int x; };
 struct scatterlist { int x; };
 struct sg_mapping_iter { int x; };
@@ -145,6 +175,12 @@ struct device_node { const char *name; struct device_node *child[4]; int nchild;
 	bool selftest; };
 struct device { struct device_node *of_node; void *driver_data; const char *name; };
 struct platform_device { struct device dev; };
+static inline void *dev_get_drvdata(const struct device *d) { return d->driver_data; }
+static inline void *platform_get_drvdata(const struct platform_device *p) { return p->dev.driver_data; }
+extern int model_rpm_gets, model_rpm_puts;
+static inline int pm_runtime_get_sync(struct device *d) { model_rpm_gets++; return 0; }
+static inline void pm_runtime_mark_last_busy(struct device *d) { }
+static inline int pm_runtime_put_autosuspend(struct device *d) { model_rpm_puts++; return 0; }
 struct of_device_id { const char *compatible; const void *data; };
 struct device_driver { const char *name; const struct of_device_id *of_match_table;
 	bool suppress_bind_attrs; const void *pm; int probe_type; };
@@ -302,6 +338,7 @@ static inline void mmc_pwrseq_post_power_on(struct mmc_host *h) { }
 static inline void mmc_pwrseq_power_off(struct mmc_host *h) { }
 static inline void mmc_delay(unsigned int ms) { model_time_us += ms * 1000; }
 void mmc_request_done(struct mmc_host *h, struct mmc_request *mrq);
+void mmc_detect_change(struct mmc_host *h, unsigned long delay);
 int mmc_wait_for_cmd(struct mmc_host *h, struct mmc_command *cmd, int retries);
 static inline int mmc_gpio_get_ro(struct mmc_host *h) { return 0; }
 static inline int mmc_gpio_get_cd(struct mmc_host *h) { return -1; }

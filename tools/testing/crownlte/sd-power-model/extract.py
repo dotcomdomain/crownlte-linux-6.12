@@ -26,13 +26,28 @@ FUNCS = [
     ("drivers/mmc/host/dw_mmc.c", [
         "dw_mci_ctrl_reset", "dw_mci_wait_while_busy", "mci_send_cmd",
         "dw_mci_setup_bus", "?dw_mci_vsig_unconfirmed", "dw_mci_request",
-        "dw_mci_set_ios", "dw_mci_card_busy", "?dw_mci_vswitch_49_settle",
-        "dw_mci_switch_voltage"]),
+        "?dw_mci_vqmmc_off", "?dw_mci_9810_power_off",
+        "?#DW_MCI_PWROFF_RETRY_MIN_MS", "?#DW_MCI_PWROFF_RETRY_MAX_MS",
+        "?#DW_MCI_PWROFF_SUSPEND_GRACE_MS",
+        "?dw_mci_9810_power_off_done", "?dw_mci_9810_rpm_get",
+        "?dw_mci_9810_rpm_put", "?dw_mci_pwroff_work", "?dw_mci_9810_latched",
+        "?dw_mci_9810_suspend", "?dw_mci_9810_resume",
+        "?dw_mci_9810_keep_clocks", "?dw_mci_9810_shutdown",
+        "dw_mci_set_ios", "?__dw_mci_set_ios", "dw_mci_card_busy",
+        "?dw_mci_vswitch_49_settle", "dw_mci_switch_voltage"]),
+    ("drivers/mmc/host/dw_mmc-exynos.c", [
+        "?dw_mci_exynos_runtime_suspend", "?dw_mci_exynos_suspend",
+        "?dw_mci_exynos_resume", "?dw_mci_exynos_shutdown"]),
 ]
 
 
 def extract(text, name, path):
     lines = text.split("\n")
+    if name.startswith("#"):	# a #define line
+        for i, line in enumerate(lines):
+            if re.match(r"^#define\s+" + re.escape(name[1:]) + r"\b", line):
+                return line + "\n"
+        return None
     pat = re.compile(r"^[A-Za-z_].*\b" + re.escape(name) + r"\(")
     for i, line in enumerate(lines):
         if not pat.match(line) or line.rstrip().endswith(";"):
@@ -61,7 +76,7 @@ def main():
         text = open("%s/%s" % (root, path)).read()
         for n in names:
             opt = n.startswith("?")
-            n = n.lstrip("?")
+            n = n[1:] if opt else n
             body = extract(text, n, path)
             if body is None:
                 if opt:

@@ -30,7 +30,7 @@ long long model_time_us;
 static int verbose;
 static unsigned long checks, fails;
 static const char *scen = "";
-static char failed_list[512];
+static char failed_list[4096];
 
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; model_fail(__VA_ARGS__); } } while (0)
 
@@ -43,7 +43,7 @@ static void model_fail(const char *fmt, ...)
 	vprintf(fmt, ap);
 	va_end(ap);
 	printf("\n");
-	if (!strstr(failed_list, scen)) {
+	if (!strstr(failed_list, scen) && strlen(failed_list) + strlen(scen) + 2 < sizeof(failed_list)) {
 		strcat(failed_list, " ");
 		strcat(failed_list, scen);
 	}
@@ -52,6 +52,8 @@ static void model_fail(const char *fmt, ...)
 /* ---------------- log ---------------- */
 static int log_st_pass, log_st_fail, log_closed, log_blocked, log_off_ok, log_off_bad;
 static int log_found_on, log_vmmc_refused, log_vqmmc_refused, log_clk_kept;
+static int log_susp_refused, log_forced, log_retry_failed;
+static bool forced_now;
 
 void model_log(int level, const struct device *dev, const char *fmt, ...)
 {
@@ -84,6 +86,14 @@ void model_log(int level, const struct device *dev, const char *fmt, ...)
 		log_vqmmc_refused++;
 	if (strstr(line, "card clock stop not confirmed: rails left on"))
 		log_clk_kept++;
+	if (strstr(line, "system suspend refused: SD power off pending"))
+		log_susp_refused++;
+	if (strstr(line, "rails off in the safe order anyway")) {
+		log_forced++;
+		forced_now = true;
+	}
+	if (strstr(line, "SD power off retry") && strstr(line, "failed, next in"))
+		log_retry_failed++;
 	if (strstr(line, "sd-rail FAIL: rails NOT confirmed off"))
 		log_off_bad++;
 	if (verbose)
@@ -105,6 +115,8 @@ static struct upd_fault upd_fail[4];
 static int n_upd_fail;
 static unsigned long pmic_writes;
 static bool ciu_clk_on, dat0_stuck;	/* controller: latched card clock, DAT0 held */
+static bool clk_on_latched;		/* a clock enable taken while a power off was pending */
+static bool latched(void);
 static int cmd_timeout;			/* CIU command timeouts to inject */
 static struct upd_fault wlog[64];	/* successful writes, in order */
 static int n_wlog;
@@ -129,7 +141,7 @@ static void card_rails_changed(u8 reg, u8 before)
 {
 	/* I6 (int15 s4, Sol R4 S11): a rail goes off only with the card clock stopped */
 	if (((reg == 0x4a && !l2_on()) || (reg == 0x68 && !l31_on())) && (before & 0xc0))
-		CHECK(!ciu_clk_on, "I6 %s off with the card clock not confirmed stopped",
+		CHECK(!ciu_clk_on || forced_now, "I6 %s off with the card clock not confirmed stopped",
 		      reg == 0x4a ? "vqmmc" : "vmmc");
 	/* I3 at every PMIC write (int15 s3, Sol R3 S10): never vqmmc on, vmmc off */
 	CHECK(!(l2_on() && !l31_on()), "I3 write %#04x: vqmmc on with vmmc off (0x68=%#04x 0x4a=%#04x)",
@@ -465,6 +477,7 @@ static struct dw_mci host;
 static struct dw_mci_slot slot;
 static struct mmc_host mmc;
 static struct device hostdev = { NULL, NULL, "11500000.dwmmc2" };
+static struct platform_device hostpdev;
 static struct regulator c_vmmc, c_vqmmc;
 static bool queued, done;
 static struct dw_mci_drv_data drv = {
@@ -515,6 +528,8 @@ void model_writel(u32 v, volatile void *addr)
 		v &= ~SDMMC_CMD_START;
 		if (v & SDMMC_CMD_UPD_CLK) {
 			ciu_clk_on = sfr[SDMMC_CLKENA / 4] & SDMMC_CLKEN_ENABLE;
+			if (ciu_clk_on && latched())
+				clk_on_latched = true;
 			/* the clock is back after a 1.8 V switch: the card releases DAT0 */
 			if (ciu_clk_on && card.v18)
 				card.busy = false;
@@ -533,6 +548,34 @@ static void dw_mci_queue_request(struct dw_mci *h, struct dw_mci_slot *s,
 {
 	queued = true;
 }
+
+/* int15 s5 glue: the core's detect change, runtime PM counters, the host's clocks */
+struct workqueue_struct model_wq, *system_wq = &model_wq;
+int model_rpm_gets, model_rpm_puts;
+static int detect_changes;
+static bool clocks_gated;
+
+void mmc_detect_change(struct mmc_host *h, unsigned long delay)
+{
+	detect_changes++;
+}
+
+void model_mutex_fail(void)
+{
+	CHECK(0, "mutex taken twice (deadlock)");
+}
+
+/* the upstream dw_mci_runtime_suspend(): gates the controller clocks */
+int dw_mci_runtime_suspend(struct device *dev)
+{
+	clocks_gated = true;
+	return 0;
+}
+
+#ifdef MODEL_HAS_PWROFF
+static bool dw_mci_9810_latched(struct dw_mci *host);
+static void __dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios);
+#endif
 
 void mmc_request_done(struct mmc_host *h, struct mmc_request *mrq)
 {
@@ -591,8 +634,61 @@ static int send_cmd(u32 opcode)
 	return mmc_wait_for_cmd(&mmc, &cmd, 0);
 }
 
+static bool latched(void)
+{
+#ifdef MODEL_HAS_PWROFF
+	return host.pwroff_pending;
+#else
+	return false;
+#endif
+}
+
+/* the pending power off retry work, once (time passes by its delay) */
+static bool run_work(void)
+{
+#ifdef MODEL_HAS_PWROFF
+	if (!host.pwroff_work.pending)
+		return false;
+	host.pwroff_work.pending = 0;
+	model_time_us += host.pwroff_work.delay * 1000;
+	host.pwroff_work.fn(&host.pwroff_work.work);
+	return true;
+#else
+	return false;
+#endif
+}
+
+/* the host's system suspend: dw_mmc-exynos .suspend (new) */
+static int host_system_suspend(void)
+{
+#ifdef MODEL_HAS_PWROFF
+	return dw_mci_exynos_suspend(&hostdev);
+#else
+	return 0;			/* no .suspend before s5 */
+#endif
+}
+
+static int host_runtime_suspend(void)
+{
+#ifdef MODEL_HAS_PWROFF
+	return dw_mci_exynos_runtime_suspend(&hostdev);
+#else
+	return dw_mci_runtime_suspend(&hostdev);
+#endif
+}
+
+static void host_shutdown(void)
+{
+#ifdef MODEL_HAS_PWROFF
+	dw_mci_exynos_shutdown(&hostpdev);
+#endif
+}
+
 static void end_step(const char *what)
 {
+	/* s5: before a confirmed power off no card clock and no rail goes on */
+	CHECK(!clk_on_latched, "S5 after %s: card clock enabled while a power off was pending", what);
+	forced_now = false;
 	CHECK(!(l2_on() && !l31_on()), "I3 after %s: vqmmc on with vmmc off (0x68=%#04x 0x4a=%#04x)",
 	      what, pmic[0x68], pmic[0x4a]);
 	CHECK(!(l2_on() && l31_on() && l2_vsel() == 0x00 && !card.v18),
@@ -620,7 +716,8 @@ static void boot(int g, bool selftest, u8 l31, u8 l2)
 	registrations = attr_groups = 0;
 	log_st_pass = log_st_fail = log_closed = log_blocked = log_off_ok = log_off_bad = 0;
 	log_found_on = log_vmmc_refused = log_vqmmc_refused = log_clk_kept = 0;
-	ciu_clk_on = dat0_stuck = false;
+	log_susp_refused = log_forced = log_retry_failed = 0;
+	ciu_clk_on = dat0_stuck = clk_on_latched = forced_now = false;
 	cmd_timeout = 0;
 #ifdef MODEL_RESET_ONCE
 	sd_found_on_warned = false;	/* a new boot */
@@ -640,6 +737,14 @@ static void boot(int g, bool selftest, u8 l31, u8 l2)
 	host.drv_data = &drv;
 	host.slot = &slot;
 	host.dev = &hostdev;
+	hostdev.driver_data = &host;
+	hostpdev.dev.driver_data = &host;
+#ifdef MODEL_HAS_PWROFF
+	mutex_init(&host.pwroff_lock);
+	INIT_DELAYED_WORK(&host.pwroff_work, dw_mci_pwroff_work);
+#endif
+	detect_changes = 0;
+	clocks_gated = false;
 	host.state = STATE_IDLE;
 	slot.mmc = &mmc;
 	slot.host = &host;
@@ -1005,6 +1110,141 @@ int main(int argc, char **argv)
 		end_step("power off, one clock-stop timeout");
 		CHECK(!l2_on() && !l31_on() && log_clk_kept == 0 && !ciu_clk_on,
 		      "reset + retry: 0x68=%#04x 0x4a=%#04x kept %d", pmic[0x68], pmic[0x4a], log_clk_kept);
+	}
+
+	/* ---- int15 s5 (Sol R5 S14/S15): the pending power off ---- */
+	scenario("S14-cmd0-after-recovery");	/* Sol's reproduction */
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		dat0_stuck = true;
+		mmc_power_off(&mmc);
+		end_step("power off, DAT0 busy");
+		dat0_stuck = false;
+		mmc_power_up(&mmc, mmc.ocr_avail);	/* the core's next power up */
+		end_step("power up while the power off is pending");
+		ret = send_cmd(MMC_GO_IDLE_STATE);
+		CHECK(ret == -ENOMEDIUM, "CMD0 while the power off is pending: %d (want -ENOMEDIUM)", ret);
+		end_step("CMD0 while pending");
+	}
+
+	scenario("S15-second-power-off");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		dat0_stuck = true;
+		mmc_power_off(&mmc);
+		dat0_stuck = false;
+		mmc_power_off(&mmc);		/* the core's power_mode shortcut */
+		run_work();
+		end_step("pending power off retried");
+		CHECK(!l2_on() && !l31_on() && !latched(), "second power off: 0x68=%#04x 0x4a=%#04x latched %d",
+		      pmic[0x68], pmic[0x4a], latched());
+	}
+
+	scenario("S15-fresh-init");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		dat0_stuck = true;
+		mmc_power_off(&mmc);
+		dat0_stuck = false;
+		run_work();
+		CHECK(!l2_on() && !l31_on() && !card.v18 && detect_changes == 1,
+		      "recovery: 0x68=%#04x 0x4a=%#04x card v18 %d rescans %d", pmic[0x68], pmic[0x4a],
+		      card.v18, detect_changes);
+		/* the rescan: a new insertion */
+		mmc_power_off(&mmc);
+		mmc_power_up(&mmc, mmc.ocr_avail);
+		end_step("fresh power up");
+		ret = send_cmd(MMC_GO_IDLE_STATE);
+		CHECK(ret == 0 && pmic[0x4a] == 0xe8 && pmic[0x68] == 0xe8,
+		      "fresh init: CMD0 %d 0x68=%#04x 0x4a=%#04x", ret, pmic[0x68], pmic[0x4a]);
+	}
+
+	scenario("S15-suspend-latched");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		dat0_stuck = true;
+		mmc_power_off(&mmc);		/* the card's suspend */
+		ret = host_system_suspend();
+		end_step("system suspend with a pending power off");
+		CHECK(ret == -EBUSY && l2_on() && l31_on() && log_susp_refused == 1,
+		      "suspend with a pending power off: %d (want -EBUSY, refused line %d)", ret,
+		      log_susp_refused);
+		model_time_us += 31000000;	/* past the bound */
+		ret = host_system_suspend();
+		end_step("system suspend past the bound");
+		CHECK(ret == 0 && !l2_on() && !l31_on() && !latched() && log_forced == 1 &&
+		      off_at(0x4a) >= 0 && off_at(0x68) > off_at(0x4a),
+		      "bounded suspend: %d 0x68=%#04x 0x4a=%#04x forced %d order %d/%d", ret, pmic[0x68],
+		      pmic[0x4a], log_forced, off_at(0x4a), off_at(0x68));
+	}
+
+	scenario("S15-shutdown-suspended-latched");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		dat0_stuck = true;
+		mmc_power_off(&mmc);		/* suspended card: the core skips it */
+		host_shutdown();
+		end_step("shutdown with a pending power off");
+		CHECK(!l2_on() && !l31_on() && off_at(0x4a) >= 0 && off_at(0x68) > off_at(0x4a),
+		      "shutdown: 0x68=%#04x 0x4a=%#04x order %d/%d", pmic[0x68], pmic[0x4a],
+		      off_at(0x4a), off_at(0x68));
+		CHECK(!run_work(), "work still scheduled after shutdown");
+	}
+
+	scenario("S15-runtime-suspend-latched");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		dat0_stuck = true;
+		mmc_power_off(&mmc);
+		ret = host_runtime_suspend();
+		CHECK(ret == -EBUSY && !clocks_gated, "runtime suspend with a pending power off: %d gated %d",
+		      ret, clocks_gated);
+	}
+
+	scenario("S15-cd-removal-latched");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		dat0_stuck = true;
+		mmc_power_off(&mmc);
+		card.present = false;		/* removal: the core's CMD13, then power off */
+		ret = send_cmd(MMC_SEND_STATUS);
+		CHECK(ret == -ENOMEDIUM, "CMD13 after removal while pending: %d", ret);
+		mmc_power_off(&mmc);
+		CHECK(latched() && l2_on() && l31_on(), "removal cleared the pending power off");
+		dat0_stuck = false;
+		run_work();
+		end_step("pending power off after removal");
+		CHECK(!l2_on() && !l31_on() && !latched(), "after removal: 0x68=%#04x 0x4a=%#04x",
+		      pmic[0x68], pmic[0x4a]);
+	}
+
+	scenario("S15-backoff-bound");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		int i, n = 0;
+		unsigned long last = 0;
+
+		insert_uhs();
+		dat0_stuck = true;		/* never clears */
+		mmc_power_off(&mmc);
+		for (i = 0; i < 30; i++) {
+#ifdef MODEL_HAS_PWROFF
+			last = host.pwroff_work.delay;
+#endif
+			n += run_work();
+		}
+		end_step("30 retries");
+		CHECK(n == 30 && last == 5000 && latched() && l2_on() && l31_on(),
+		      "backoff: %d runs, last delay %lu ms (want 30, 5000), latched %d", n, last, latched());
+		CHECK(log_retry_failed == 5, "retry failure lines %d over 30 retries (want 5: 1,2,4,8,16)",
+		      log_retry_failed);
 	}
 
 	/* Sol R4 S13: strictly once per boot, also over a repeated probe */

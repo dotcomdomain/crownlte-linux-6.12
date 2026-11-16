@@ -25,19 +25,25 @@
 #   M13 dw_mmc.c: rails off after a failed clock stop            -> S11-clock-stop-timeout
 #   M14 crownlte-acpm-sd.c: per-instance (per-probe) warning flag -> S13-warning-once
 #   M15 dw_mmc.c: no controller reset + clock-stop retry          -> S11-clock-stop-retry
+#   M16 dw_mmc.c: no latch (pending power off not latched)         -> S15-second-power-off
+#   M17 dw_mmc.c: latch ignored by requests                         -> S14-cmd0-after-recovery
+#   M18 dw_mmc.c: power up allowed while latched                    -> S14-cmd0-after-recovery
+#   M19 dw_mmc.c: suspend ignores the latch                         -> S15-suspend-latched
+#   M20 dw_mmc.c: shutdown skips the pending power off              -> S15-shutdown-suspended-latched
+#   M21 dw_mmc.c: recovery without a fresh init (no rescan)         -> S15-fresh-init
 set -eu
 here=tools/testing/crownlte/sd-power-model
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 FILES="drivers/mmc/core/core.c drivers/mmc/core/regulator.c drivers/mmc/host/dw_mmc.c
-drivers/mmc/host/dw_mmc.h drivers/regulator/crownlte-acpm-sd.c
+drivers/mmc/host/dw_mmc.h drivers/mmc/host/dw_mmc-exynos.c drivers/regulator/crownlte-acpm-sd.c
 include/soc/samsung/acpm_mfd.h include/soc/samsung/acpm_mfd_rail.h"
 
 for h in linux/delay.h linux/err.h linux/ktime.h linux/module.h linux/of.h linux/platform_device.h \
 	linux/regulator/driver.h linux/regulator/machine.h linux/regulator/of_regulator.h \
 	linux/sysfs.h linux/types.h linux/errno.h linux/scatterlist.h linux/mmc/core.h \
 	linux/dmaengine.h linux/reset.h linux/fault-inject.h linux/hrtimer.h \
-	linux/interrupt.h linux/workqueue.h soc/samsung/acpm_ipc_ctrl.h; do
+	linux/interrupt.h linux/workqueue.h linux/mutex.h soc/samsung/acpm_ipc_ctrl.h; do
 	mkdir -p "$t/shim/$(dirname $h)"
 	echo '#include "kshim.h"' > "$t/shim/$h"
 done
@@ -57,6 +63,9 @@ run() {		# $1 dir: build and run the model, model output in $1/out
 	once=
 	grep -q 'static bool sd_found_on_warned' "$1/drivers/regulator/crownlte-acpm-sd.c" &&
 		once=-DMODEL_RESET_ONCE
+	# a host with the pending power off (int15 s5)
+	grep -q 'dw_mci_9810_power_off_done' "$1/drivers/mmc/host/dw_mmc.c" &&
+		once="$once -DMODEL_HAS_PWROFF"
 	gcc -std=gnu11 -O1 -g -Wall -Werror -Wno-unused-function -Wno-unused-variable \
 		-Wno-unused-but-set-variable -fsanitize=address,undefined $once \
 		-DCONFIG_EXYNOS_ACPM -I"$t/shim" -I"$here" -I"$1/include" \
@@ -91,7 +100,7 @@ run "$t/wt" || { cat "$t/wt/out"; exit 1; }
 tail -1 "$t/wt/out"
 mutant M1 drivers/mmc/host/dw_mmc.c 's/host->state != STATE_WAITING_CMD11_DONE/0/' S1-failed-restore-after-uhs
 mutant M2 drivers/regulator/crownlte-acpm-sd.c 's/if \(selftest && sd_selftest\(dev, policy\)\)/if (selftest \&\& (sd_selftest(dev, policy), 0))/' S4-selftest
-mutant M3 drivers/mmc/host/dw_mmc.c 's/(WARN_ON\(slot->mrq\);\s+\/\*[^*]*\*\/\s+if \()dw_mci_vsig_unconfirmed\(slot\)/${1}0/' S1-failed-restore-after-uhs
+mutant M3 drivers/mmc/host/dw_mmc.c 's/if \(dw_mci_vsig_unconfirmed\(slot\)\) \{(\s+mrq->cmd->error = -EIO;)/if (0) {${1}/' S1-failed-restore-after-uhs
 mutant M4 drivers/mmc/host/dw_mmc.c 's/!mmc->regulator_enabled\) \{/0) {/' P6-vmmc-refused
 mutant M5 drivers/regulator/crownlte-acpm-sd.c 's/if \(st_failed && policy == 1\)(\s+sd_fail_off)/if (0)${1}/' S6-found-on-fail-cleared
 mutant M6 drivers/regulator/crownlte-acpm-sd.c 's/#define SD_OFF_TRIES\t3/#define SD_OFF_TRIES\t1/' S6-off-retried
@@ -99,9 +108,15 @@ mutant M7 drivers/regulator/crownlte-acpm-sd.c 's/\{ SD_VQMMC, SD_VMMC \}/{ SD_V
 mutant M8 drivers/regulator/crownlte-acpm-sd.c 's/else if \(rdev_get_id\(rdev\) == SD_VMMC && !sd_vqmmc_fresh_off\(s->dev\)\)/else if (0)/' S10-cleanup-vqmmc-off-fails
 mutant M9 drivers/regulator/crownlte-acpm-sd.c 's/i < SD_NUM && policy == 1 && !st_failed/i < SD_NUM \&\& !st_failed/' I5-gate-closed
 mutant M10 drivers/regulator/crownlte-acpm-sd.c 's/if \(policy != 1 && !rr\[SD_VMMC\]/if (0 \&\& !rr[SD_VMMC]/' S10-closed-found-on
-mutant M11 drivers/mmc/host/dw_mmc.c 's/!\(drv_data && drv_data->vswitch_49\)\)(\s+mmc_regulator_set_ocr)/1)${1}/' S10-power-off-order
+mutant M11 drivers/mmc/host/dw_mmc.c 's/(\tdw_mci_vqmmc_off\(slot\);\n\tif \(host->vqmmc_enabled\) \{)/\tif (!IS_ERR(mmc->supply.vmmc))\n\t\tmmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);\n${1}/' S10-power-off-order
 mutant M12 drivers/regulator/crownlte-acpm-sd.c 's/if \(rdev_get_id\(rdev\) == SD_VQMMC && !sd_vmmc_fresh_on\(s->dev\)\)/if (0)/' S10-vqmmc-enable-needs-vmmc
 mutant M13 drivers/mmc/host/dw_mmc.c 's/clk_off = dw_mci_setup_bus\(slot, false\);/clk_off = (dw_mci_setup_bus(slot, false), true);/' S11-clock-stop-timeout
 mutant M14 drivers/regulator/crownlte-acpm-sd.c 's/ &&\s+!sd_found_on_warned\) \{/) {/' S13-warning-once
-mutant M15 drivers/mmc/host/dw_mmc.c 's/clk_off = dw_mci_ctrl_reset\(slot->host, SDMMC_CTRL_RESET\) &&/clk_off = 0 \&\&/' S11-clock-stop-retry
-echo "PASS sd-power-model.sh: working tree passes, 15/15 mutants killed"
+mutant M15 drivers/mmc/host/dw_mmc.c 's/clk_off = dw_mci_ctrl_reset\(host, SDMMC_CTRL_RESET\) &&/clk_off = 0 \&\&/' S11-clock-stop-retry
+mutant M16 drivers/mmc/host/dw_mmc.c 's/host->pwroff_pending = true;/host->pwroff_pending = false;/' S15-second-power-off
+mutant M17 drivers/mmc/host/dw_mmc.c 's/if \(dw_mci_9810_latched\(host\)\) \{(\s+mrq->cmd->error = -ENOMEDIUM;)/if (0) {${1}/' S14-cmd0-after-recovery
+mutant M18 drivers/mmc/host/dw_mmc.c 's/if \(host->pwroff_pending && ios->power_mode != MMC_POWER_OFF\)/if (0)/' S14-cmd0-after-recovery
+mutant M19 drivers/mmc/host/dw_mmc.c 's/if \(!host->pwroff_pending\)\n\t\tgoto out;/if (1)\n\t\tgoto out;/' S15-suspend-latched
+mutant M20 drivers/mmc/host/dw_mmc.c 's/if \(host->pwroff_pending\) \{(\s+ok = dw_mci_9810_power_off\(host->slot, false\) \|\|)/if (0) {${1}/' S15-shutdown-suspended-latched
+mutant M21 drivers/mmc/host/dw_mmc.c 's/mmc_detect_change\(slot->mmc, 0\);/(void)0;/' S15-fresh-init
+echo "PASS sd-power-model.sh: working tree passes, 21/21 mutants killed"
