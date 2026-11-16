@@ -100,12 +100,13 @@ FUNCS = ("mx_chg_wdt_kick_write", "mx_chg_restart_write", "mx_chg49_write", "mx_
          "mx_adc_avg", "mx_adc_to_temp", "mx_sample_therm", "mx_sample", "mx_sample_fresh",
          "mx_kick_therm_bad", "t49_event", "t49_off",
          "t49_set_status", "t49_set_charge", "t49_cisd_check", "t49_input_health", "t49_safety_step",
-         "t49_recharge_due", "mx_kick_t49", "mx_kick_t49_limit", "mx_cnfg00_ok", "mx_kick_batt_input",
+         "t49_recharge_due", "mx_kick_t49", "mx_kick_t49_limit", "mx_cnfg00_ok", "mx_c00_ref_init",
+         "mx_c00_ref_check", "mx_kick_batt_input",
          "c49_ilim_code", "c49_cc_code", "c49_to_code", "c49_cv_code", "conv_topoff_ma", "mx_c49_live",
          "mx_chg49_type", "mx_chg49_table", "mx_c49_cons", "mx_c49_cv", "mx_chg49_target", "mx_c49_own",
          "mx_c49_shared", "mx_c49_idx", "mx_c49_transport", "mx_chg49_set",
          "mx_c49_exp", "mx_c49_smp", "mx_c49_code", "mx_chg49_chg_off", "mx_chg49_chg_on",
-         "mx_chg49_unsafe", "mx_chg49_retry_off", "mx_chg49_fail", "mx_chg49_recover", "mx_chg49_apply",
+         "mx_chg49_unsafe", "mx_chg49_retry_off", "mx_chg49_fail", "mx_kick_regs", "mx_chg49_recover", "mx_chg49_apply",
          "mx_chg49_verify", "mx_chg49_rp", "mx_c49_sagging", "mx_chg49_step", "mx_kick_check",
          "mx_kick_send", "mx_chg_restart_on", "mx_chg_on_owed", "mx_chg_restart_gate",
          "mx_chg_restart_unbind", "mx_chg_restart", "mx_kick_ws", "mx_kick_supervise", "mx_aicl_work",
@@ -225,6 +226,11 @@ HARNESS_STUBS = r"""
 #define RECOV() 0
 #define RECN() 0
 #endif
+#if HAVE_R3
+#define PEND() M.c00_pending
+#else
+#define PEND() 0
+#endif
 static struct mx_ro M;
 static struct i2c_adapter ADAP;
 static struct wakeup_source WS;
@@ -239,6 +245,7 @@ static int usbc_fail, fg_fail, off_fail, rd49_fail;
 static unsigned long rfail_ppm, wfail_ppm, rng_state;
 static int inj_wfail, inj_rbbad, inj_fbfail, inj_rdfail, j_inj;
 static int wr_failed, fb_hit, rd_failed;
+static int rd_any;		/* reads that failed in this run */
 static unsigned long fails0;	/* c49_fails at the start of the run: a fallback ran since */
 static int viol, kbad, kicks_now;
 static int k09, k02, k03, k04;
@@ -257,6 +264,7 @@ static int cnfg00_locked;
 static int otg_want = -1;	/* OTG_ILIM bits it set (-1: none) */
 static int otg_saved;
 static int q_act, q_reg, q_n, q_defer;	/* preempt at the battery's q_n-th read of q_reg */
+static int z_n;			/* the input gone right after the z_n-th PD_STATUS1 read (the sample's last) */
 static int y_reg, y_val, y_n;		/* a register changed right after the battery's y_n-th read */
 static int l_act, l_val, l_wr;	/* mid-RMW holding the lock, read l_val; the battery wrote it since */
 static u8 otg_reg(int act) { return act == 1 || act == 4 ? 0xb9 : 0xb7; }
@@ -421,6 +429,7 @@ static int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags,
 	if (rw == I2C_SMBUS_READ) {
 		if (rfail_ppm && rnd() < rfail_ppm) {
 			rd_failed++;
+			rd_any++;
 			return -EIO;
 		}
 		if (addr == 0x25 && usbc_fail)
@@ -431,10 +440,16 @@ static int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags,
 			d->word = fg_read(cmd);
 			return 0;
 		}
-		if (addr == 0x69 && rd49_fail && is49(cmd))
+		if (addr == 0x69 && rd49_fail && is49(cmd)) {
+			rd_any++;
 			return -EIO;
+		}
 		d->byte = addr == 0x69 ? chg_read(cmd) : addr == 0x25 ? usbc_read(cmd) : 0;
 		d->word = d->byte;
+		if (addr == 0x25 && z_n && cmd == 0x0d && --z_n <= 0) {
+			w_class = 0; w_bc = w_cc0 = w_pd1 = 0;	/* an unplug after this read */
+			z_n = 0;
+		}
 		if (addr == 0x69 && y_reg && cmd == y_reg && --y_n <= 0) {
 			chg[cmd] = cmd == 0xb9 && otg_want >= 0 ? (y_val & 0x3f) | otg_want : y_val;
 			y_reg = 0;
@@ -538,6 +553,10 @@ static void end_run(void)
 		viol |= 256;
 	rd49_fail = 0;
 	y_reg = 0;
+	if (z_n) {
+		w_class = 0; w_bc = w_cc0 = w_pd1 = 0;
+		z_n = 0;
+	}
 }
 """
 
@@ -551,7 +570,7 @@ static void run_aicl_until(u64 t)
 		aicl_due = -1;
 		wd_tick();
 		viol = 0;
-		wr_failed = fb_hit = 0;
+		wr_failed = fb_hit = rd_any = 0;
 		fails0 = M.c49_fails;
 		inj_wfail = !!(j_inj & 1); inj_rbbad = !!(j_inj & 2); inj_fbfail = !!(j_inj & 4);
 		inj_rdfail = !!(j_inj & 64);
@@ -559,9 +578,9 @@ static void run_aicl_until(u64 t)
 		mx_aicl_work(&M.aicl.work);
 		end_run();
 		inj_wfail = inj_rbbad = inj_fbfail = inj_rdfail = 0;
-		printf("A %llu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", (unsigned long long)g_now,
+		printf("A %llu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", (unsigned long long)g_now,
 		       b09, chg[0xc0], b02, chg[0xb9], b03, chg[0xba], b04, chg[0xbb], M.c49_dead, M.c49_unsafe,
-		       LATCHED(), OFFR(), viol, chg[0xb7], wr_failed, fb_hit, w_class);
+		       LATCHED(), OFFR(), viol, chg[0xb7], wr_failed, fb_hit, w_class, rd_any);
 	}
 }
 
@@ -571,15 +590,15 @@ int main(void)
 
 	while (scanf("%3s", op) == 1) {
 		if (op[0] == 'S') {
-			int cur, hv, cv, p09, p02, p03, p04, i;
+			int cur, hv, cv, p09, p02, p03, p04, p00, i;
 			unsigned long seed;
 
-			if (scanf("%d %d %d %d %d %d %d %lu %d %lu", &cur, &hv, &cv, &p09, &p02, &p03, &p04,
-				  &rfail_ppm, &collapse, &seed) != 10)
+			if (scanf("%d %d %d %d %d %d %d %lu %d %lu %d", &cur, &hv, &cv, &p09, &p02, &p03, &p04,
+				  &rfail_ppm, &collapse, &seed, &p00) != 11)
 				return 1;
 			memset(&M, 0, sizeof(M));
 			memset(chg, 0, sizeof(chg));
-			chg[0xb7] = """ + str(PROBE00) + r"""; chg[0xbd] = """ + str(PROBE06) + r""";
+			chg[0xb7] = p00; chg[0xbd] = """ + str(PROBE06) + r""";
 			chg[0xb9] = p02; chg[0xba] = p03; chg[0xbb] = p04; chg[0xc0] = p09; chg[0xc1] = 0x13;
 			for (i = 0xb7; i <= 0xc5; i++)
 				M.chg_cfg0[i - 0xb7] = chg[i];
@@ -607,7 +626,10 @@ int main(void)
 			rng_state = seed;
 			w_class = 0; w_cap = 0; w_bi = 1; wd_exp = false; wd_t = 0; g_now = 0; aicl_due = -1;
 			wfail_ppm = 0; usbc_fail = fg_fail = off_fail = rd49_fail = 0; j_inj = 0;
-			otg_want = -1; otg_saved = 0; q_act = q_defer = l_act = 0; y_reg = 0;
+			otg_want = -1; otg_saved = 0; q_act = q_defer = l_act = 0; y_reg = 0; z_n = 0;
+#if HAVE_R3
+			mx_c00_ref_init(&M);	/* as the probe */
+#endif
 			mx_chg49_arm(&M);
 			printf("S %d %d %d\n", M.c49_cur_en, M.c49_hv_en, M.c49_cv_en);
 		} else if (op[0] == 'W') {
@@ -631,7 +653,7 @@ int main(void)
 			wd_tick();
 		} else if (op[0] == 'P') {
 			unsigned long long t;
-			int inj, bi, b09, b02, b03, b04, sret;
+			int inj, bi, b09, b02, b03, b04, b00, sret;
 			u64 ot;
 			struct mx_snap s;
 			const char *why;
@@ -649,7 +671,7 @@ int main(void)
 			fg_fail = !!(inj & """ + str(INJ_SFAIL) + r""");
 			off_fail = !!(inj & """ + str(INJ_OFFFAIL) + r""");
 			w_bi = bi;
-			b09 = chg[0xc0]; b02 = chg[0xb9]; b03 = chg[0xba]; b04 = chg[0xbb];
+			b09 = chg[0xc0]; b02 = chg[0xb9]; b03 = chg[0xba]; b04 = chg[0xbb]; b00 = chg[0xb7];
 			viol = kbad = kicks_now = 0;
 			wr_failed = fb_hit = 0;
 			fails0 = M.c49_fails;
@@ -668,14 +690,14 @@ int main(void)
 			end_run();
 			why = M.kicking ? NULL : M.kick_why;
 			inj_wfail = inj_rbbad = inj_fbfail = inj_rdfail = usbc_fail = fg_fail = off_fail = 0;
-			printf("P %llu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %llu %lu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d|%s\n",
+			printf("P %llu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %llu %lu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d|%s\n",
 			       t, kicks_now > 0, kbad, viol, chg[0xc0], chg[0xb9], chg[0xba], chg[0xbb], chg[0xb7],
 			       b09, b02, b03, b04, M.c49_dead, M.c49_unsafe, k09, k02, k03, k04,
 			       sret ? -1 : s.cable, sret ? -1 : DTLS00_CHGIN(s.dtls0), sret ? -1 : DTLS01_CHG(s.dtls1),
 			       (unsigned long long)M.t49_expired_ms, nwr49, M.c49_aicl_ma, sret != 0,
 			       M.c49_tgt.type, wd_exp, ws_held, LATCHED(), OFFR(), RECOV(), RECN(),
 			       sret ? -1 : s.capacity, otg_want, wr_failed, fb_hit, sret ? -1 : s.cnfg00,
-			       M.t49_cv_drop, why ? why : "-");
+			       M.t49_cv_drop, b00, w_class, PEND(), why ? why : "-");
 		} else if (op[0] == 'X') {
 			unsigned long long t;
 			int reg, val;
@@ -708,6 +730,15 @@ int main(void)
 			} else {
 				l_act = act; l_val = chg[otg_reg(act)]; l_wr = 0;
 			}
+		} else if (op[0] == 'Z') {
+			unsigned long long t;
+			int n;
+
+			if (scanf("%llu %d", &t, &n) != 2)
+				return 1;
+			run_aicl_until(t);
+			g_now = t;
+			z_n = n;
 		} else if (op[0] == 'Y') {
 			unsigned long long t;
 			int reg, val, n;
@@ -773,9 +804,11 @@ def build(src, tmp):
     # tree merged with integration-15), every CNFG_00 write must hold it
     lock_all = "exynos9810_max77705_chg_cnfg00_lock" in cut_opt(text, "mx_chg_restart")
     have_r2 = "c49_latched" in text
+    have_r3 = "mx_c00_ref_init" in text
     # C49_NO02LOCK (diagnostics on a pre-round-2 driver only): no shared lock required on CNFG_02
-    c = (HARNESS_HEAD + "#define LOCK_ALL %d\n#define HAVE_R2 %d\n#define C49_DEBUG %d\n#define NO02LOCK %d\n" %
-         (lock_all, have_r2, bool(os.environ.get("C49_DEBUG")), bool(os.environ.get("C49_NO02LOCK"))) +
+    c = (HARNESS_HEAD + "#define LOCK_ALL %d\n#define HAVE_R2 %d\n#define HAVE_R3 %d\n#define C49_DEBUG %d\n"
+         "#define NO02LOCK %d\n" % (lock_all, have_r2, have_r3, bool(os.environ.get("C49_DEBUG")),
+                                   bool(os.environ.get("C49_NO02LOCK"))) +
          defines(text) +
          "\n" + "".join(blocks) + HARNESS_STUBS + body + HARNESS_MAIN)
     cf = os.path.join(tmp, "c49.c")
@@ -958,9 +991,12 @@ class Cur49:
 
 class Seq:
     def __init__(self, name, cur=1, hv=0, cv=1, probe=(0x13, 0x09, 0x02, 0x13), rfail=0, collapse=0,
-                 seed=1, clean=True):
+                 seed=1, clean=True, probe00=PROBE00):
         self.name, self.cur, self.hv, self.cv = name, cur, hv, cv
         self.probe, self.rfail, self.collapse, self.seed = probe, rfail, collapse, seed
+        self.probe00 = probe00
+        if probe00 & 0x0a:
+            self.clean = clean = False
         self.clean = clean and not collapse and not rfail
         self.fault = bool(rfail)    # I10: a fault source exists
         self.ev = []        # ('W', t, world) ('P', t, inj, bi) ('X', t, reg, val) ('U', t) ...
@@ -991,6 +1027,12 @@ class Seq:
         self.clean = False
         self.fault = self.fault or bool(rppm or wppm)
 
+    def unplug_mid(self, t_poll, n):
+        """the input goes away right after the n-th sample's last read (PD_STATUS1) from t_poll on"""
+        self.ev.append(("Z", t_poll - 1, n))
+        self.ev.append(("WZ", t_poll, dict(kind=K_NONE)))
+        self.clean = False
+
     def rogue(self, t, reg, val, n):
         """a register changed right after the battery's n-th read of it in the next run"""
         self.ev.append(("Y", t, reg, val, n))
@@ -1020,8 +1062,9 @@ def run(exe, seqs, lock_all=False):
     lines = []
     for q in seqs:
         q.ev.sort(key=lambda e: e[1])       # stable: same-time events keep their order
-        lines.append("S %d %d %d %d %d %d %d %d %d %d" % (q.cur, q.hv, q.cv, q.probe[0], q.probe[1],
-                                                       q.probe[2], q.probe[3], q.rfail, q.collapse, q.seed))
+        lines.append("S %d %d %d %d %d %d %d %d %d %d %d" % (q.cur, q.hv, q.cv, q.probe[0], q.probe[1],
+                                                          q.probe[2], q.probe[3], q.rfail, q.collapse, q.seed,
+                                                          q.probe00))
         w = dict(DEFW)
         for e in q.ev:
             if e[0] == "W":
@@ -1037,6 +1080,10 @@ def run(exe, seqs, lock_all=False):
                 lines.append("F %d %d %d" % (e[1], e[2], e[3]))
             elif e[0] == "Y":
                 lines.append("Y %d %d %d %d" % (e[1], e[2], e[3], e[4]))
+            elif e[0] == "Z":
+                lines.append("Z %d %d" % (e[1], e[2]))
+            elif e[0] == "WZ":
+                w.update(e[2])          # the C side changed the world itself
             elif e[0] == "J":
                 lines.append("J %d %d" % (e[1], e[2]))
             else:
@@ -1083,7 +1130,7 @@ def check_seq(q, armed, recs):
     xt = [e[1] for e in q.ev if e[0] in "XY"]
     cw = dict(DEFW)
     for e in q.ev:
-        if e[0] == "W":
+        if e[0] in ("W", "WZ"):
             cw = dict(cw, **e[2])
             wt.append(e[1])
             wv.append(cw)
@@ -1093,6 +1140,7 @@ def check_seq(q, armed, recs):
         return wv[i - 1] if i else dict(DEFW)
 
     pevs = [e for e in q.ev if e[0] == "P"]
+    ref00 = ((q.probe00 & ~0x0a) | 1) if q.probe00 & 0x0a else q.probe00
     hv_samples = 0
     st = dict(uns=0, latched=0, dead=0, rec=0)
     poll_s = None
@@ -1104,7 +1152,7 @@ def check_seq(q, armed, recs):
         if r.startswith("A"):
             f = [int(x) for x in r.split()[1:]]
             (t, b09, a09, b02, a02, b03, a03, b04, a04, dead, uns, latched, offr, viol, r00, wrf, fbh,
-             wcls) = f
+             wcls, rdf) = f
             arecs.append(dict(t=t, b09=b09, a09=a09, a02=a02, dead=dead, uns=uns, latched=latched,
                               r00=r00, wcls=wcls))
             if viol:
@@ -1118,9 +1166,10 @@ def check_seq(q, armed, recs):
                             (a09, a02)))
             if a09 < b09 and ilim_ma(a09) < 300 and not dead and not wrf:
                 bad.append((t, "I4 the AICL worker went below 4.9's 300 mA floor: %02x -> %02x" % (b09, a09)))
-            if (a09 < b09 and not dead and not uns and last_t is not None and last_typ not in
-                    (T_USB, T_CDP, T_TA, T_TIMEOUT) and not any(last_t < x < t for x in wt + xt)):
-                bad.append((t, "I4 an AICL step on a %s input (4.9 runs AICL on wired 5 V types only)" % last_typ))
+            if a09 < b09 and not dead and not uns and last_t is not None and \
+                    (last_typ not in (T_USB, T_CDP, T_TA, T_TIMEOUT) or KIND[world_at(t, True)["kind"]][0] != 1):
+                bad.append((t, "I4 an AICL step on a %s input (world class %d; 4.9 runs AICL on wired 5 V types only)" %
+                            (last_typ, KIND[world_at(t, True)["kind"]][0])))
             if wrf and not (dead or uns):
                 bad.append((t, "I9 the worker ignored a failed write"))
             if fbh and not uns:
@@ -1129,8 +1178,9 @@ def check_seq(q, armed, recs):
                 bad.append((t, "I10 a fallback/safety stop in the worker without a fault"))
             if uns and not st["uns"] and (r00 & 1) and not offr:
                 bad.append((t, "I6 the worker's safety stop left CNFG_00 CHG set"))
-            # I2/I3 while the world is the one of the last poll (the work ran before any event at t)
-            if last_t is not None and not uns and not any(last_t < x < t for x in wt + xt):
+            # I2/I3 after every run, on the last sampled poll's policy and caps (exempt only: a
+            # register changed behind the driver since that poll while this run's reads failed)
+            if last_t is not None and not uns and not (rdf and any(last_t < x < t for x in xt)):
                 if last_cap and (ilim_ma(a09) > last_cap[0] or cc_ma(a02) > last_cap[1]):
                     bad.append((t, "I2 after the worker: %d/%d mA above 4.9's cap %d/%d" %
                                 (ilim_ma(a09), cc_ma(a02), last_cap[0], last_cap[1])))
@@ -1156,7 +1206,7 @@ def check_seq(q, armed, recs):
         f = [int(x) for x in head.split()[1:]]
         (t, kick, kbad, viol, r09, r02, r03, r04, r00, b09, b02, b03, b04, dead, uns, k09, k02, k03, k04,
          scable, schgin, sdtls, exp_ms, nw, daicl, sfail, ttype, wdexp, wsheld, latched, offr, rec, recn,
-         scap, otgw, wrf, fbh, sc00, cvd) = f
+         scap, otgw, wrf, fbh, sc00, cvd, b00, wend, pend) = f
         ev = pevs[pi]
         pi += 1
         inj, bi = ev[2], ev[3]
@@ -1243,18 +1293,38 @@ def check_seq(q, armed, recs):
         # the 4.9 float voltage state: the driver's equals the model's wherever both ran
         if not sfail and not latched_prev and (b.float_voltage == 4150) != bool(cvd):
             bad.append((t, "parity: 4.9 float voltage %d mV, driver cv_drop %d" % (b.float_voltage, cvd)))
-        # I6: a recovery ends verified: CHG set, at most the conservative values and 4.9's CV
+        # I6: a recovery ends verified: CHG set, at most the conservative values
         if rec > rec_prev:
-            if (r00 & ~0x0a) != PROBE00 or not dead:
+            if (r00 & ~0x0a) != ref00 or not dead:
                 bad.append((t, "I6 recovered with CNFG_00 %02x dead %d" % (r00, dead)))
             if cur and ((r09 & 0x7f) > cons[0] or (r02 & 0x3f) > cons[1]):
                 bad.append((t, "I6 recovered above the conservative values: %02x/%02x" % (r09, r02)))
-            if cv and (r04 & 0x3f) > cv_code(b.float_voltage):
-                bad.append((t, "I6 recovered with CV %02x above 4.9's %d mV" % (r04, b.float_voltage)))
+        # I11 (fix round 3, Sol R3-S9): CHG set in this poll only where the next kick
+        # check lets 4.9 charge, whatever write gate is open
+        if b00 >= 0 and not (b00 & 1) and (r00 & 1):
+            wl = scable == CABLE_WL
+            inp_ = 500 if wl else ilim_ma(r09)
+            ccmax = 2850 if cur and not dead else 1500
+            why_ = None
+            if not wend:
+                why_ = "no input after the poll"
+            elif sfail or not allow49 or not bi or r_ is None:
+                why_ = "4.9 not charging or the battery/input checks fail"
+            elif not b.result(wl, cc_ma(r02), cv_mv(r04), inp_)[0]:
+                why_ = "a 4.9 limit (swelling CV/CC, cold tier, mix, wireless) fails on CV %02x CC %02x input %02x" % (
+                    r04, r02, r09)
+            elif cv_mv(r04) > 4350 or cc_ma(r02) > ccmax or (cur and not dead and not wl and inp_ > 3000):
+                why_ = "a register limit of the kick fails"
+            if why_:
+                bad.append((t, "I11 CNFG_00 CHG set without authorization: %s (%s)" % (why_, why)))
         # I2: caps for the cable actually attached
         cap = cap49(b, kind, typ, rp, cons)
-        last_t, last_cap, last_fv, last_typ = t, None, cv and b.float_voltage == 4150 and not uns, typ
-        if cur and cap and not sfail and not uns:
+        if not sfail:
+            last_t, last_cap, last_fv, last_typ = t, None, cv and b.float_voltage == 4150 and not uns and \
+                not pend, typ
+        elif uns:
+            last_cap, last_fv = None, False
+        if cur and cap and not sfail and not uns and not pend and wend:
             last_cap = cap
             for nm, regs in (("after the poll", (r09, r02)), ("at the kick", (k09, k02))):
                 if regs[0] < 0:
@@ -1263,7 +1333,7 @@ def check_seq(q, armed, recs):
                     bad.append((t, "I2 %s: input %d mA / charging %d mA above 4.9's cap %d/%d for %s Rp %d" %
                                 (nm, ilim_ma(regs[0]), cc_ma(regs[1]), cap[0], cap[1], typ, rp)))
         # I3: the swelling CV
-        if cv and not uns and not sfail and b.float_voltage == 4150:
+        if cv and not uns and not sfail and not pend and wend and b.float_voltage == 4150:
             for nm, v4 in (("after the poll", r04), ("at the kick", k04)):
                 if v4 >= 0 and (v4 & 0x3f) > 0x03:
                     bad.append((t, "I3 %s: CV %02x while 4.9's float voltage is 4150 mV" % (nm, v4)))
@@ -1380,9 +1450,9 @@ def main():
             return 1000000 + 10000 * i
 
         def simple(name, worlds, n, probe=(0x13, 0x09, 0x02, 0x13), cur=1, hv=0, cv=1, injs=None, bis=None,
-                   collapse=0, post=None, unbind=False, xs=None, extra=None):
+                   collapse=0, post=None, unbind=False, xs=None, extra=None, probe00=PROBE00):
             """extra: [(poll index, ms before the poll (negative: after), method, args)]"""
-            q = Seq(name, cur, hv, cv, probe, collapse=collapse)
+            q = Seq(name, cur, hv, cv, probe, collapse=collapse, probe00=probe00)
             for i in range(n):
                 t = T(i)
                 if i in worlds:
@@ -1393,6 +1463,8 @@ def main():
             for i, dt, meth, args in extra or ():
                 if meth == "world":
                     q.world(T(i) - dt, **args[0])
+                elif meth == "unplug_mid":
+                    q.unplug_mid(T(i), *args)
                 else:
                     getattr(q, meth)(T(i) - dt, *args)
             if unbind:
@@ -1624,6 +1696,62 @@ def main():
                {0: dict(kind=K_DCP), 1: dict(cap=1300)}, 8, extra=[(1, 1000, "wjob", (INJ_WFAIL | INJ_FBFAIL,))],
                post=lambda polls, arecs: None if any(p["rec"] for p in polls) else "never recovered")
 
+        # --- fix round 3 (Sol R3-S9): the recovery's CHG-on only where the kick would charge
+        def rec_after(k):
+            def post(polls, arecs):
+                if any(p["rec"] for p in polls[:k]):
+                    return "recovered before poll %d (while a kick limit still fails)" % k
+                if not any(p["rec"] for p in polls[k:]):
+                    return "never recovered after poll %d" % k
+                if any(p["regs"][4] & 1 for p in polls[3:k]):
+                    return "CHG set while the limit still fails"
+                return None
+            return post
+        simple("S9 (Sol R3): G-CHG-CV closed, a swelling top-up at 42.0 C / 3950 mV: the recovery keeps CHG off (CV 4350 mV)",
+               {0: dict(kind=K_DCP), 1: dict(tb=420, v=3950), 9: dict(tb=380)}, 14, cv=0,
+               injs={3: INJ_WFAIL | INJ_FBFAIL}, post=rec_after(9))
+        simple("S9 (Sol R3): G-CHG-CURRENT closed, the swelling CC cap (1400 mA) under a 1500 mA probe CC: CHG off",
+               {0: dict(kind=K_DCP), 1: dict(tb=420, v=3950), 9: dict(tb=380)}, 14, cur=0,
+               probe=(0x13, 0x1e, 0x02, 0x13), injs={3: INJ_WFAIL | INJ_FBFAIL}, post=rec_after(9))
+        simple("S9 (Sol R3): G-CHG-CURRENT closed, 4.9's mix limit (425 mA) under a 500 mA probe input: CHG off",
+               {0: dict(kind=K_DCP), 1: dict(tb=430, tc=510, v=3950), 9: dict(tb=380, tc=300)}, 14, cur=0,
+               probe=(0x13, 0x09, 0x02, 0x13), injs={3: INJ_WFAIL | INJ_FBFAIL}, post=rec_after(9))
+        simple("S9 (Sol R3): an unplug between the sample and the CHG-on: CHG stays off, no attempt used",
+               {0: dict(kind=K_DCP), 2: dict(siop=50), 5: dict(kind=K_DCP)}, 9, injs={2: INJ_WFAIL | INJ_FBFAIL},
+               extra=[(3, 0, "unplug_mid", (1,))],
+               post=lambda polls, arecs: None if not (polls[3]["regs"][4] & 1) and not polls[3]["rec"] and
+               polls[3]["recn"] == 0 and any(p["rec"] for p in polls[5:]) else
+               "poll 3: CNFG_00 %02x rec %d recn %d" % (polls[3]["regs"][4], polls[3]["rec"], polls[3]["recn"]))
+        # --- fix round 3 (Sol R3-S8): the worker verifies every managed register
+        simple("S8 (Sol R3): CNFG_02 raised behind the driver during AICL: the next worker run falls back",
+               {0: dict(kind=K_DCP), 1: dict(cap=1300)}, 4, extra=[(1, -150, "corrupt", (0xb9, 0x39))],
+               post=lambda polls, arecs: None if any(r["t"] == T(1) + 200 and r["dead"] and (r["a02"] & 0x3f) <= 0x0a
+                                                     for r in arecs) else "no fallback in the worker run after the change")
+        # --- fix round 3 (Sol R3-S10): a boost on at probe
+        def boot_boost(k_val, want00):
+            def post(polls, arecs):
+                if any(p["kick"] or p["nw"] for p in polls[:k_val]):
+                    return "a kick or a chg-49 write before the reference was verified"
+                if not all(p["kick"] for p in polls[7:]):
+                    return "no kick after the boost-off (%s)" % polls[-1]["why"]
+                if polls[-1]["regs"] != (0x47, 0x2a, 0x01, 0x13, want00):
+                    return "regs %s" % ["%02x" % x for x in polls[-1]["regs"]]
+                if any(p["dead"] or p["uns"] for p in polls):
+                    return "a fallback"
+                return None
+            return post
+        simple("S10 (Sol R3): boot with the boost on (CNFG_00 1f), OTG session, boost off: charging resumes verified",
+               {0: dict(kind=K_NONE), 6: dict(kind=K_DCP)}, 10, probe00=0x1f,
+               extra=[(3, 3000, "otg", ("O", OTG_OFF))], post=boot_boost(4, 0x15))
+        simple("S10 (Sol R3): boot with the boost on and CHG off (CNFG_00 1e): CHG set again once 4.9 charges",
+               {0: dict(kind=K_NONE), 6: dict(kind=K_DCP)}, 10, probe00=0x1e,
+               extra=[(3, 3000, "otg", ("O", OTG_OFF))], post=boot_boost(4, 0x15))
+        simple("S10 (Sol R3): boot with the boost on, CNFG_00 not the reference after it (BUCK off): no kick, no write",
+               {0: dict(kind=K_NONE), 6: dict(kind=K_DCP)}, 10, probe00=0x1f,
+               extra=[(3, 3000, "otg", ("O", OTG_OFF)), (3, 2000, "corrupt", (0xb7, 0x11))],
+               post=lambda polls, arecs: None if not any(p["kick"] or p["nw"] for p in polls) else
+               "a kick or a write over an unverified CNFG_00")
+
         # --- random walks
         rng = random.Random(a.seed)
         kinds = list(KIND)
@@ -1638,7 +1766,8 @@ def main():
             q = Seq("random %d" % n, cur, hv, cv, probe,
                     rfail=rng.choice((0, 300, 3000)) if faulty else 0,
                     collapse=rng.choice((0, 1, 2)) if faulty else 0, seed=rng.randrange(1, 1 << 30),
-                    clean=not faulty)
+                    clean=not faulty, probe00=rng.choice((0x1f, 0x1e)) if rng.random() < 0.05 else PROBE00)
+            boot_off = rng.randint(1, 20) if q.probe00 & 0x0a else -1
             t = 1000000
             w = dict(DEFW, kind=rng.choice(kinds[1:]), tb=rng.randint(0, 520), tc=rng.randint(250, 520))
             q.world(t - 1000, **w)
@@ -1689,6 +1818,11 @@ def main():
                 if faulty and rng.random() < 0.06:
                     inj = rng.choice((INJ_WFAIL, INJ_RBBAD, INJ_RBBAD | INJ_FBFAIL, INJ_USBC, INJ_USBC,
                                       INJ_SFAIL, INJ_WFAIL | INJ_FBFAIL, INJ_RDFAIL, INJ_WFAIL | INJ_FBFAIL | INJ_OFFFAIL))
+                if i == boot_off:
+                    q.otg(t - rng.randint(1, 9900), "O", OTG_OFF)
+                if rng.random() < 0.002:
+                    q.unplug_mid(t, rng.randint(1, 2))
+                    w["kind"] = K_NONE
                 q.poll(t, inj, rng.choice((0, 2)) if rng.random() < 0.02 else 1)
                 if faulty and rng.random() < 0.01:
                     q.corrupt(t - rng.randint(1, 9000), rng.choice((0xbb, 0xb9, 0xba, 0xc0)),

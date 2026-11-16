@@ -107,6 +107,7 @@ struct mx_ro {
 	bool t49_cont;		/* chg-49: the poll reached continue_monitor */
 	bool c49_unsafe;	/* chg-49 fix round 1: no safe state (mx_kick_ws, restart unbind) */
 	bool c49_latched;	/* chg-49 fix round 2: no recovery (mx_kick_ws) */
+	bool c00_pending;	/* chg-49 fix round 3: CNFG_00 reference pending (mx_cnfg00_ok) */
 	bool restart_en;
 	/* G-CHG-RESTART, mx_chg_restart*(), mx_kick_ws() */
 	u8 chg_cfg0[16];

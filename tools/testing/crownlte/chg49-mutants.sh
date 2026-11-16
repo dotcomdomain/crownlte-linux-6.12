@@ -169,11 +169,7 @@ m r2-recovery-no-lowering '		if ((*exp & mask) <= cap)
 m r2-recovery-kicks-same-poll '	return "chg-49 recovered: kick from the next poll";' '	return NULL;'
 m r2-recovery-unbounded '	if (sem || m->c49_recov_n >= C49_RECOV_TRIES) {' '	if (sem) {'
 m r2-recovery-chg-on-unlocked '	exynos9810_max77705_chg_cnfg00_lock();
-	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
-		st = 1;
-	} else if ((v & CNFG00_OTG_BOOST) && !(off & CNFG00_OTG_BOOST)) {' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
-		st = 1;
-	} else if ((v & CNFG00_OTG_BOOST) && !(off & CNFG00_OTG_BOOST)) {' '	exynos9810_max77705_chg_cnfg00_unlock();
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||' '	exynos9810_max77705_chg_cnfg00_unlock();
 	return st;
 }
 
@@ -187,4 +183,24 @@ m r2-no-chg-off-retry '	if (m->c49_unsafe && m->c49_off_retry)
 		mx_chg49_retry_off(m);' ''
 # fix round 2: the unbind
 m r2-unbind-from-expected '		else if ((v & mask) > cap)' '		else if ((*mx_c49_exp(m, r) & mask) > cap)'
+# fix round 3, Sol R3-S9: the recovery's CHG-on authorized as the kick
+m r3-recovery-no-limit-check '	why = mx_kick_regs(m, &k, &lim);' '	why = NULL;'
+m r3-recovery-limits-of-open-gates-only '	why = mx_kick_regs(m, &k, &lim);' '	why = m->c49_cv_en ? mx_kick_regs(m, &k, &lim) : NULL;'
+m r3-chg-on-no-input-reread '	} else if (DTLS00_CHGIN(d0) == IN_DTLS_OV || DTLS00_WCIN(d0) == IN_DTLS_OV ||' '	} else if (0 && (DTLS00_CHGIN(d0) == IN_DTLS_OV || DTLS00_WCIN(d0) == IN_DTLS_OV ||' '		     ((ok & INT_OK_WCIN) && DTLS00_WCIN(d0) == IN_DTLS_VALID))) {' '		     ((ok & INT_OK_WCIN) && DTLS00_WCIN(d0) == IN_DTLS_VALID)))) {'
+# fix round 3, Sol R3-S8: the worker verifies every managed register
+m r3-worker-no-verify '			mx_chg49_fail(m, NULL, r, "register changed outside this driver");' ''
+# fix round 3, Sol R3-S10: a boost on at probe
+m r3-no-ref-init '	if (!(*p & CNFG00_OTG_BOOST))
+		return;
+	m->c00_boot = *p;' '	return;
+	m->c00_boot = *p;'
+m r3-pending-ignored '	if (m->c00_pending)
+		return false;
+	return cnfg00 == want ||' '	return cnfg00 == want ||'
+m r3-ref-never-verified '	if (++m->c00_seen < 2)
+		return;' '	if (1)
+		return;'
+m r3-ref-one-sample '	if (++m->c00_seen < 2)' '	if (++m->c00_seen < 1)'
+m r3-ref-no-owed-chg-on '		*p |= MX_RESTART_CHG;
+		m->chg_reinit = true;' '		;'
 echo "mutants: $caught of $total caught"
