@@ -117,7 +117,9 @@ BLOCKS = (r"^enum mx_cable \{.*?^\};\n", r"^enum mx_therm_id \{.*?^\};\n", r"^en
           r"^struct mx_therm \{.*?^\};\n",
           r"^static const u8 fg_cfg_regs\[\] = \{.*?^\};\n", r"^static const u8 fg_learn_regs\[\] = \{.*?^\};\n",
           r"^struct mx_snap \{.*?^\};\n", r"^struct mx_ro \{.*?^\};\n",
-          r"^static const struct \{\n\tu8 reg, mask;.*?^\} c49_regs\[\] = .*?^\};\n")
+          r"^static const struct \{\n\tu8 reg, mask;.*?^\} c49_regs\[\] = .*?^\};\n",
+          # integration-15 (1082c83e7): mx_otg_closed_check()'s once-per-boot flag
+          r"^static bool mx_otg_closed_warned;\n")
 PROBE00, PROBE06 = 0x15, 0x6c          # CHG, BUCK, WDTEN; CNFG_06 CHGPROT unlocked
 # injections, per poll (bit mask); 1/2/4 also for the next AICL worker run ('J')
 INJ_WFAIL, INJ_RBBAD, INJ_FBFAIL, INJ_USBC, INJ_SFAIL, INJ_OFFFAIL, INJ_RDFAIL = 1, 2, 4, 8, 16, 32, 64
