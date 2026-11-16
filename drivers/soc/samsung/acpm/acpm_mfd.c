@@ -232,6 +232,8 @@ int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest)
 		ret = acpm_ipc_send_data(channel_num, &config);
 		if (ret) {
 			pr_err(ACPM_MFD_PREFIX "%s - acpm_ipc_send_data fail.\n", __func__);
+			/* int15: the channel request is released on every path */
+			acpm_ipc_release_channel(acpm_mfd_node, channel_num);
 			return ret;
 		}
 
@@ -239,6 +241,7 @@ int exynos_acpm_read_reg(u16 type, u8 reg, u8 *dest)
 		ret = read_protocol(config.cmd[1], RETURN);
 		if (ret) {
 			pr_err(ACPM_MFD_PREFIX "%s - APM's speedy_rx fail.\n", __func__);
+			acpm_ipc_release_channel(acpm_mfd_node, channel_num);
 			return -EREMOTEIO;
 		}
 
@@ -278,12 +281,14 @@ int exynos_acpm_bulk_read(u16 type, u8 reg, int count, u8 *buf)
 		ret = acpm_ipc_send_data(channel_num, &config);
 		if (ret) {
 			pr_err(ACPM_MFD_PREFIX "%s - acpm_ipc_send_data fail.\n", __func__);
+			acpm_ipc_release_channel(acpm_mfd_node, channel_num);
 			return ret;
 		}
 
 		ret = read_protocol(config.cmd[1], RETURN);
 		if (ret) {
 			pr_err(ACPM_MFD_PREFIX "%s - APM's speedy_rx fail.\n", __func__);
+			acpm_ipc_release_channel(acpm_mfd_node, channel_num);
 			return -EREMOTEIO;
 		}
 
@@ -328,12 +333,14 @@ int exynos_acpm_write_reg(u16 type, u8 reg, u8 value)
 		ret = acpm_ipc_send_data(channel_num, &config);
 		if (ret) {
 			pr_err(ACPM_MFD_PREFIX "%s - acpm_ipc_send_data fail.\n", __func__);
+			acpm_ipc_release_channel(acpm_mfd_node, channel_num);
 			return ret;
 		}
 
 		ret = read_protocol(config.cmd[1], RETURN);
 		if (ret) {
 			pr_err(ACPM_MFD_PREFIX "%s - APM's speedy_tx fail.\n", __func__);
+			acpm_ipc_release_channel(acpm_mfd_node, channel_num);
 			return -EREMOTEIO;
 		}
 
@@ -384,12 +391,14 @@ int exynos_acpm_bulk_write(u16 type, u8 reg, int count, u8 *buf)
 		ret = acpm_ipc_send_data(channel_num, &config);
 		if (ret) {
 			pr_err(ACPM_MFD_PREFIX "%s - acpm_ipc_send_data fail.\n", __func__);
+			acpm_ipc_release_channel(acpm_mfd_node, channel_num);
 			return ret;
 		}
 
 		ret = read_protocol(config.cmd[1], RETURN);
 		if (ret) {
 			pr_err(ACPM_MFD_PREFIX "%s - APM's speedy_tx fail.\n", __func__);
+			acpm_ipc_release_channel(acpm_mfd_node, channel_num);
 			return -EREMOTEIO;
 		}
 
@@ -830,42 +839,36 @@ static int acpm_mfd_shub_rail_verify(u8 value, u8 *l37)
 }
 
 /*
- * The microSD requests (gate G-SD, acpm_mfd.h). Exact match: LDO31 enable
- * (mask 0xc0, 0xc0/0x00), LDO2 enable (mask 0xc0, 0xc0/0x00), LDO2 vsel
- * (mask 0x3f, 0x3c/0x00).
+ * The microSD requests (gate G-SD, acpm_mfd_rail.h): exactly LDO31 enable
+ * (mask 0xc0, 0xc0/0x00), LDO2 enable (mask 0xc0, 0xc0/0x00) and LDO2 vsel
+ * (mask 0x3f, 0x28 = 2.8 V, 4.9's 3.3 V signalling / 0x00 = 1.8 V, UHS).
+ * Every other value, mask or register is not an SD request and falls
+ * through to the refusal at the end of acpm_mfd_update().
  */
 static bool acpm_mfd_sd_rail_request(u16 type, u8 reg, u8 value, u8 mask)
 {
-	if (type != ACPM_MFD_TYPE_PMIC)
-		return false;
-	if (mask == ACPM_MFD_SD_RAIL_MASK &&
-	    (reg == ACPM_MFD_SD_L31_REG || reg == ACPM_MFD_SD_L2_REG))
-		return value == ACPM_MFD_SD_RAIL_ON || value == ACPM_MFD_SD_RAIL_OFF;
-	return reg == ACPM_MFD_SD_L2_REG && mask == ACPM_MFD_SD_VSEL_MASK &&
-	       (value == ACPM_MFD_SD_L2_VSEL_3V3 || value == ACPM_MFD_SD_L2_VSEL_1V8);
+	return type == ACPM_MFD_TYPE_PMIC && acpm_mfd_sd_rail_exact(reg, value, mask);
 }
 
 static DEFINE_MUTEX(acpm_mfd_sd_lock);	/* read-check-update-verify, on rate */
 static struct acpm_mfd_rail_stat acpm_mfd_sd_stat;	/* under acpm_mfd_sd_lock */
-static struct crownlte_backoff acpm_mfd_sd_on_rl =
+/* one "on" rate limit per rail: [0] LDO31 vmmc, [1] LDO2 vqmmc */
+static struct crownlte_backoff acpm_mfd_sd_on_rl[2] = {
 	CROWNLTE_BACKOFF_INIT(ACPM_MFD_SD_ON_BURST, ACPM_MFD_SD_ON_WINDOW_MS,
-			      ACPM_MFD_SD_ON_BACKOFF_MS, ACPM_MFD_SD_ON_BACKOFF_MAX_MS);
+			      ACPM_MFD_SD_ON_BACKOFF_MS, ACPM_MFD_SD_ON_BACKOFF_MAX_MS),
+	CROWNLTE_BACKOFF_INIT(ACPM_MFD_SD_ON_BURST, ACPM_MFD_SD_ON_WINDOW_MS,
+			      ACPM_MFD_SD_ON_BACKOFF_MS, ACPM_MFD_SD_ON_BACKOFF_MAX_MS),
+};
 static struct crownlte_loglimit acpm_mfd_sd_ll =
 	CROWNLTE_LOGLIMIT_INIT("acpm-mfd microSD rail updates", 32);
 
-static bool acpm_mfd_sd_vsel_ok(u8 reg, u8 v)
-{
-	v &= ACPM_MFD_SD_VSEL_MASK;
-	if (reg == ACPM_MFD_SD_L31_REG)
-		return v == ACPM_MFD_SD_L31_VSEL;
-	return v == ACPM_MFD_SD_L2_VSEL_3V3 || v == ACPM_MFD_SD_L2_VSEL_1V8;
-}
-
-/* Caller holds acpm_mfd_sd_lock. Reads the register; refuses unknown states. */
+/*
+ * Caller holds acpm_mfd_sd_lock. Reads the register; refuses every state
+ * 4.9 never set (acpm_mfd_sd_decode(): vsel not 4.9's, mode 0b01/0b10).
+ */
 static int acpm_mfd_sd_rail_check(u8 reg, u8 value, u8 mask, u8 *cur,
 				  enum acpm_mfd_rail_check *kind)
 {
-	u8 mode;
 	int ret;
 
 	*kind = ACPM_MFD_CHK_READ_FAILED;
@@ -875,9 +878,7 @@ static int acpm_mfd_sd_rail_check(u8 reg, u8 value, u8 mask, u8 *cur,
 		       reg, value, ret);
 		return ret;
 	}
-	mode = *cur & ACPM_MFD_SD_RAIL_MASK;
-	if (!acpm_mfd_sd_vsel_ok(reg, *cur) ||
-	    (mode != ACPM_MFD_SD_RAIL_OFF && mode != ACPM_MFD_SD_RAIL_ON)) {
+	if (acpm_mfd_sd_decode(reg, *cur) < 0) {
 		pr_err(ACPM_MFD_PREFIX "sd rail %#04x val %#04x mask %#04x refused: unexpected state %#04x\n",
 		       reg, value, mask, *cur);
 		*kind = ACPM_MFD_CHK_DENIED;
@@ -887,7 +888,7 @@ static int acpm_mfd_sd_rail_check(u8 reg, u8 value, u8 mask, u8 *cur,
 		unsigned long long left;
 		bool engaged;
 
-		left = crownlte_backoff_take(&acpm_mfd_sd_on_rl,
+		left = crownlte_backoff_take(&acpm_mfd_sd_on_rl[reg == ACPM_MFD_SD_L2_REG],
 					     ktime_get_boottime_ns() / NSEC_PER_MSEC,
 					     &engaged);
 		if (left) {
@@ -904,7 +905,7 @@ static int acpm_mfd_sd_rail_check(u8 reg, u8 value, u8 mask, u8 *cur,
 /* Caller holds acpm_mfd_sd_lock: the register must read exactly the merge. */
 static int acpm_mfd_sd_rail_verify(u8 reg, u8 value, u8 mask, u8 before, u8 *after)
 {
-	u8 want = (before & ~mask) | value;
+	u8 want = acpm_mfd_sd_merge(before, value, mask);
 	int ret;
 
 	ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, reg, after);

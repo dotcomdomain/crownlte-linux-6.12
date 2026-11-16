@@ -1,31 +1,47 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * crownlte hw3: the microSD card rails as regulators, over the ACPM PMIC
- * transport (Documentation/crownlte/hardware-3.md, gate G-SD).
+ * transport (Documentation/crownlte/hardware-3.md, gate G-SD; int15
+ * sd-audit.md).
  *
  *   "vmmc"  S2MPS18 LDO31, L31CTRL 0x68, fixed 2.8 V (vsel 0x28)
- *   "vqmmc" S2MPS18 LDO2,  L2CTRL1 0x4A, 3.3 V (vsel 0x3c) or 1.8 V (0x00)
+ *   "vqmmc" S2MPS18 LDO2,  L2CTRL1 0x4A, 2.8 V (vsel 0x28) or 1.8 V (0x00)
  *
- * 4.9 used the same LDOs (dw_mmc "vmmc"/"vqmmc" by regulator name). State is
- * always read from the PMIC (exynos_acpm_read_reg()). Every change goes
- * through exynos_acpm_mfd_rail_update(), whose sealed policy allows the
+ * 4.9 used the same LDOs (dw_mmc "vmmc"/"vqmmc" by regulator name) and
+ * programmed exactly these values (acpm_mfd_rail.h): for 3.3 V signalling
+ * 4.9's mmc_regulator_set_vqmmc() asked "close to vmmc" first and so set
+ * LDO2 to 2.8 V, never to 3.3 V; 1.8 V only for UHS. So these regulators
+ * offer exactly 2.8 V (vmmc) and 1.8 / 2.8 V (vqmmc); any other voltage has
+ * no selector and the regulator core refuses it before a driver call.
+ *
+ * State is always read from the PMIC (exynos_acpm_read_reg()). Every change
+ * goes through exynos_acpm_mfd_rail_update(), whose sealed policy allows the
  * exact requests only with DT samsung,sd-rail-update on the S2MPS18 node
- * (gate G-SD; acpm_mfd.h has the registers, the read-check and the exact
- * read-back). With the gate closed nothing is written: a request that
- * asks for the state the rail is already in succeeds, anything else
- * returns -EPERM and says so once per boot and request kind. So a card
- * works only if the rails are already as needed; the card host reports it.
- * A register that does not decode to on/off at an expected vsel (sd_decode)
- * is an error for every operation, never "already as wanted".
+ * (gate G-SD; the read-check and the exact read-back are in acpm_mfd.c).
+ * With the gate closed nothing is written: a request that asks for the
+ * state the rail is already in succeeds, anything else returns -EPERM and
+ * says so once per boot and request kind. So a card works only if the rails
+ * are already as needed; the card host reports it. A register that does not
+ * decode to on/off at an expected vsel (acpm_mfd_sd_decode()) is an error
+ * for every operation, never "already as wanted".
+ *
+ * int15: DT samsung,sd-rail-selftest (trial DTBs only) runs a self-test of
+ * the transport before the rails are registered (no consumer can use them
+ * yet): every vsel request that is not 4.9's exact value is refused without
+ * a PMIC write, the exact requests for the state each rail is already in
+ * are accepted and read back (gate open) or refused (gate closed), and a
+ * read-only rail_regs file shows both registers.
  */
 
 #include <linux/err.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/regulator/of_regulator.h>
+#include <linux/sysfs.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
 #include <soc/samsung/acpm_mfd.h>
 
@@ -36,9 +52,14 @@ struct sd_rails {
 	bool warned[SD_NUM][3];		/* enable, disable, voltage refused */
 };
 
+static u8 sd_id_reg(int id)
+{
+	return id == SD_VMMC ? ACPM_MFD_SD_L31_REG : ACPM_MFD_SD_L2_REG;
+}
+
 static u8 sd_reg(struct regulator_dev *rdev)
 {
-	return rdev_get_id(rdev) == SD_VMMC ? ACPM_MFD_SD_L31_REG : ACPM_MFD_SD_L2_REG;
+	return sd_id_reg(rdev_get_id(rdev));
 }
 
 static int sd_read(struct regulator_dev *rdev, u8 *v)
@@ -69,30 +90,6 @@ static int sd_change(struct regulator_dev *rdev, int kind, u8 value, u8 mask)
 	return ret;
 }
 
-/*
- * Decode a control register: 1 = on, 0 = off, -EIO = a state 4.9 never set
- * (mode 0b01/0b10, i.e. a sequencer-controlled or low-power mode, or a vsel
- * other than the expected ones). Every caller rejects -EIO before any
- * "already as wanted" success, so an unknown state is never reported or
- * used as on or off.
- */
-static int sd_decode(int id, u8 v)
-{
-	u8 vsel = v & ACPM_MFD_SD_VSEL_MASK;
-
-	if (id == SD_VMMC ? vsel != ACPM_MFD_SD_L31_VSEL :
-	    vsel != ACPM_MFD_SD_L2_VSEL_3V3 && vsel != ACPM_MFD_SD_L2_VSEL_1V8)
-		return -EIO;
-	switch (v & ACPM_MFD_SD_RAIL_MASK) {
-	case ACPM_MFD_SD_RAIL_ON:
-		return 1;
-	case ACPM_MFD_SD_RAIL_OFF:
-		return 0;
-	default:
-		return -EIO;
-	}
-}
-
 static int sd_state(struct regulator_dev *rdev)
 {
 	struct sd_rails *s = rdev_get_drvdata(rdev);
@@ -101,7 +98,7 @@ static int sd_state(struct regulator_dev *rdev)
 
 	if (ret)
 		return ret;
-	ret = sd_decode(rdev_get_id(rdev), v);
+	ret = acpm_mfd_sd_decode(sd_reg(rdev), v);
 	if (ret < 0)
 		dev_err_ratelimited(s->dev, "%s: unknown rail state %#04x, refused\n",
 				    rdev_get_name(rdev), v);
@@ -152,8 +149,27 @@ static int sd_disable(struct regulator_dev *rdev)
 	return ret ? -ECANCELED : 0;
 }
 
-/* vqmmc selector 0 = 1.8 V (vsel 0x00), 1 = 3.3 V (vsel 0x3c); vmmc: one 2.8 V */
-static const unsigned int sd_vqmmc_uV[] = { 1800000, 3300000 };
+/*
+ * Selector <-> vsel. vmmc: selector 0 = 2.8 V (0x28). vqmmc: selector 0 =
+ * 1.8 V (0x00), 1 = 2.8 V (0x28). Any other vsel is a state 4.9 never set:
+ * -EINVAL, no selector, no change offered.
+ */
+static const unsigned int sd_vmmc_uV[] = { ACPM_MFD_SD_L31_UV };
+static const unsigned int sd_vqmmc_uV[] = { ACPM_MFD_SD_L2_1V8_UV, ACPM_MFD_SD_L2_2V8_UV };
+static const u8 sd_vqmmc_vsel[] = { ACPM_MFD_SD_L2_VSEL_1V8, ACPM_MFD_SD_L2_VSEL_2V8 };
+
+static int sd_vsel_to_sel(int id, u8 v)
+{
+	unsigned int i;
+
+	v &= ACPM_MFD_SD_VSEL_MASK;
+	if (id == SD_VMMC)
+		return v == ACPM_MFD_SD_L31_VSEL ? 0 : -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(sd_vqmmc_vsel); i++)
+		if (v == sd_vqmmc_vsel[i])
+			return i;
+	return -EINVAL;
+}
 
 static int sd_get_voltage_sel(struct regulator_dev *rdev)
 {
@@ -162,14 +178,7 @@ static int sd_get_voltage_sel(struct regulator_dev *rdev)
 
 	if (ret)
 		return ret;
-	v &= ACPM_MFD_SD_VSEL_MASK;
-	if (rdev_get_id(rdev) == SD_VMMC)
-		return v == ACPM_MFD_SD_L31_VSEL ? 0 : -EINVAL;
-	if (v == ACPM_MFD_SD_L2_VSEL_1V8)
-		return 0;
-	if (v == ACPM_MFD_SD_L2_VSEL_3V3)
-		return 1;
-	return -EINVAL;		/* a state 4.9 never set: no change offered */
+	return sd_vsel_to_sel(rdev_get_id(rdev), v);
 }
 
 static int sd_set_voltage_sel(struct regulator_dev *rdev, unsigned int sel)
@@ -179,11 +188,30 @@ static int sd_set_voltage_sel(struct regulator_dev *rdev, unsigned int sel)
 	if (cur < 0)
 		return cur;
 	if (cur == sel)
-		return 0;
-	if (rdev_get_id(rdev) == SD_VMMC || sel > 1)
+		return 0;	/* already as wanted: nothing written */
+	if (rdev_get_id(rdev) == SD_VMMC || sel >= ARRAY_SIZE(sd_vqmmc_vsel))
 		return -EINVAL;
-	return sd_change(rdev, 2, sel ? ACPM_MFD_SD_L2_VSEL_3V3 : ACPM_MFD_SD_L2_VSEL_1V8,
-			 ACPM_MFD_SD_VSEL_MASK);
+	return sd_change(rdev, 2, sd_vqmmc_vsel[sel], ACPM_MFD_SD_VSEL_MASK);
+}
+
+/*
+ * 4.9 s2m_set_voltage_time_sel() (s2mps18.c:359-385) with the DT49 ramp
+ * (regulator-ramp-delay 12000 uV/us): a rising change waits for the ramp
+ * (1.8 -> 2.8 V: 84 us), a falling one does not. The core asks only while
+ * the rail is enabled and the selector changes, as 4.9.
+ */
+static int sd_set_voltage_time_sel(struct regulator_dev *rdev,
+				   unsigned int old_sel, unsigned int new_sel)
+{
+	unsigned int ramp = rdev->constraints->ramp_delay ?
+			    rdev->constraints->ramp_delay : rdev->desc->ramp_delay;
+	int ret = acpm_mfd_sd_ramp_us(rdev->desc->ops->list_voltage(rdev, old_sel),
+				      rdev->desc->ops->list_voltage(rdev, new_sel),
+				      ramp);
+
+	if (ret < 0)
+		pr_warn("%s: ramp_delay not set\n", rdev->desc->name);
+	return ret;
 }
 
 static const struct regulator_ops sd_ops = {
@@ -194,33 +222,287 @@ static const struct regulator_ops sd_ops = {
 	.map_voltage = regulator_map_voltage_iterate,
 	.get_voltage_sel = sd_get_voltage_sel,
 	.set_voltage_sel = sd_set_voltage_sel,
+	.set_voltage_time_sel = sd_set_voltage_time_sel,
 };
 
-static const unsigned int sd_vmmc_uV[] = { 2800000 };
-
+/*
+ * No of_match: the probe parses each node itself (sd_init_data()), so the
+ * core takes config.init_data / config.of_node (regulator_register()).
+ */
 static const struct regulator_desc sd_desc[SD_NUM] = {
 	[SD_VMMC] = {
-		.name = "vmmc", .of_match = "vmmc", .regulators_node = "regulators", .id = SD_VMMC,
+		.name = "vmmc", .id = SD_VMMC,
 		.ops = &sd_ops, .type = REGULATOR_VOLTAGE, .owner = THIS_MODULE,
 		.volt_table = sd_vmmc_uV, .n_voltages = ARRAY_SIZE(sd_vmmc_uV),
 		.enable_time = 128,	/* 4.9 S2MPS18_ENABLE_TIME_LDO */
+		.ramp_delay = ACPM_MFD_SD_RAMP_UV_PER_US,	/* DT49 */
 	},
 	[SD_VQMMC] = {
-		.name = "vqmmc", .of_match = "vqmmc", .regulators_node = "regulators", .id = SD_VQMMC,
+		.name = "vqmmc", .id = SD_VQMMC,
 		.ops = &sd_ops, .type = REGULATOR_VOLTAGE, .owner = THIS_MODULE,
 		.volt_table = sd_vqmmc_uV, .n_voltages = ARRAY_SIZE(sd_vqmmc_uV),
 		.enable_time = 128,
+		.ramp_delay = ACPM_MFD_SD_RAMP_UV_PER_US,
 	},
+};
+
+/*
+ * The node's constraints without apply_uV. 6.12's of_regulator sets it for
+ * every min/max pair, and regulator registration then needs the current
+ * voltage: a vsel 4.9 never programmed (no selector, -EINVAL) failed the
+ * whole probe (seen on hardware: "vqmmc: failed to get the current voltage:
+ * -22"), so neither rail, the card host nor the self-test line came up. 4.9
+ * read any vsel linearly and wrote nothing here for an in-range one; this
+ * provider never writes a vsel at registration either way. An unknown state
+ * stays registered and refused by every operation (and reported below).
+ */
+static struct regulator_init_data *sd_init_data(struct device *dev, int id,
+						struct device_node **np)
+{
+	struct device_node *regs = of_get_child_by_name(dev->of_node, "regulators");
+	struct regulator_init_data *init;
+
+	*np = regs ? of_get_child_by_name(regs, id == SD_VMMC ? "vmmc" : "vqmmc") : NULL;
+	of_node_put(regs);
+	if (!*np)
+		return ERR_PTR(-ENODEV);
+	init = of_get_regulator_init_data(dev, *np, &sd_desc[id]);
+	if (!init) {
+		of_node_put(*np);
+		return ERR_PTR(-ENOMEM);
+	}
+	init->constraints.apply_uV = false;
+	return init;
+}
+
+static const char *sd_state_name(int id, u8 v)
+{
+	int on = acpm_mfd_sd_decode(sd_id_reg(id), v);
+
+	return on < 0 ? "unknown" : on ? "on" : "off";
+}
+
+static const char *sd_volt_name(int id, u8 v)
+{
+	int sel = sd_vsel_to_sel(id, v);
+
+	if (sel < 0)
+		return "?";
+	return id == SD_VQMMC && sd_vqmmc_uV[sel] == ACPM_MFD_SD_L2_1V8_UV ?
+	       "1.8 V" : "2.8 V";
+}
+
+/* ---- int15 trial self-test (DT samsung,sd-rail-selftest) ---- */
+
+struct sd_st {
+	struct device *dev;
+	int policy;
+	unsigned int refused, refused_want;
+	unsigned int accepted, accepted_want;
+	unsigned int fails;
+};
+
+static void sd_st_fail(struct sd_st *t, const char *fmt, ...)
+{
+	struct va_format vaf;
+	va_list args;
+
+	t->fails++;
+	va_start(args, fmt);
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	dev_err(t->dev, "int15 selftest: sd-rail detail: %pV\n", &vaf);
+	va_end(args);
+}
+
+/* a request that must be refused by the policy, with nothing sent */
+static void sd_st_refuse(struct sd_st *t, u8 reg, u8 value, u8 mask)
+{
+	enum acpm_mfd_rail_outcome o = ACPM_MFD_RAIL_OK;
+	int ret;
+
+	t->refused_want++;
+	ret = exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, reg, value, mask, &o);
+	if (ret == -EPERM && o == ACPM_MFD_RAIL_REFUSED)
+		t->refused++;
+	else
+		sd_st_fail(t, "reg %#04x val %#04x mask %#04x not refused: %d outcome %d",
+			   reg, value, mask, ret, o);
+}
+
+/*
+ * The exact request for the field state the rail is already in. Gate open:
+ * accepted, the transport reads back the merge, and the register reads the
+ * same as before (the card, if any, sees no change). Gate closed: refused,
+ * nothing sent. A changed register is put back with the exact request for
+ * its previous field value (allowed: the precheck accepted that state).
+ */
+static void sd_st_exact(struct sd_st *t, u8 reg, u8 before, u8 value, u8 mask)
+{
+	enum acpm_mfd_rail_outcome o = ACPM_MFD_RAIL_OK;
+	u8 after = 0;
+	int ret, rr;
+
+	ret = exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, reg, value, mask, &o);
+	rr = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, reg, &after);
+	if (t->policy != 1) {
+		t->refused_want++;
+		if (ret == -EPERM && o == ACPM_MFD_RAIL_REFUSED)
+			t->refused++;
+		else
+			sd_st_fail(t, "gate closed: exact reg %#04x val %#04x mask %#04x not refused: %d outcome %d",
+				   reg, value, mask, ret, o);
+	} else {
+		t->accepted_want++;
+		if (!ret && o == ACPM_MFD_RAIL_OK)
+			t->accepted++;
+		else
+			sd_st_fail(t, "exact reg %#04x val %#04x mask %#04x not accepted: %d outcome %d",
+				   reg, value, mask, ret, o);
+	}
+	if (rr) {
+		sd_st_fail(t, "reg %#04x read after exact request failed: %d", reg, rr);
+		return;
+	}
+	if (after == before)
+		return;
+	sd_st_fail(t, "reg %#04x changed %#04x -> %#04x by the exact request for its own state",
+		   reg, before, after);
+	if (t->policy == 1 && acpm_mfd_sd_rail_exact(reg, before & mask, mask)) {
+		ret = exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, reg, before & mask,
+						  mask, NULL);
+		rr = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, reg, &after);
+		sd_st_fail(t, "reg %#04x restore %#04x/%#04x: %d, now %#04x (read %d)",
+			   reg, before & mask, mask, ret, after, rr);
+	}
+}
+
+static int sd_selftest(struct device *dev, int policy)
+{
+	static const u8 regs[SD_NUM] = { ACPM_MFD_SD_L31_REG, ACPM_MFD_SD_L2_REG };
+	struct sd_st t = { .dev = dev, .policy = policy };
+	ktime_t t0 = ktime_get();
+	u8 r0[SD_NUM] = { 0 }, r1[SD_NUM] = { 0 };
+	int rr0[SD_NUM], rr1[SD_NUM];
+	int i, v;
+
+	for (i = 0; i < SD_NUM; i++)
+		rr0[i] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, regs[i], &r0[i]);
+	if (rr0[SD_VMMC] || rr0[SD_VQMMC]) {
+		dev_err(dev, "int15 selftest: sd-rail FAIL unavailable: L31CTRL(0x68) read %d, L2CTRL1(0x4a) read %d, nothing requested\n",
+			rr0[SD_VMMC], rr0[SD_VQMMC]);
+		return -EIO;
+	}
+
+	/*
+	 * 1. Every vsel request that is not 4.9's exact value, on both rails
+	 * (LDO31: no vsel request at all, its only 4.9 value is fixed; LDO2:
+	 * all but 0x28 / 0x00), plus the enable field's standby/PWREN modes and
+	 * whole-register writes: refused by the policy before any PMIC access.
+	 */
+	for (i = 0; i < SD_NUM; i++) {
+		for (v = 0; v <= ACPM_MFD_SD_VSEL_MASK; v++)
+			if (!acpm_mfd_sd_rail_exact(regs[i], v, ACPM_MFD_SD_VSEL_MASK))
+				sd_st_refuse(&t, regs[i], v, ACPM_MFD_SD_VSEL_MASK);
+		sd_st_refuse(&t, regs[i], 0x40, ACPM_MFD_SD_RAIL_MASK);
+		sd_st_refuse(&t, regs[i], 0x80, ACPM_MFD_SD_RAIL_MASK);
+		sd_st_refuse(&t, regs[i], ACPM_MFD_SD_RAIL_ON | 0x3c, 0xff);
+		sd_st_refuse(&t, regs[i], ACPM_MFD_SD_RAIL_ON | ACPM_MFD_SD_L31_VSEL, 0xff);
+	}
+	for (i = 0; i < SD_NUM; i++) {
+		rr1[i] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, regs[i], &r1[i]);
+		if (rr1[i])
+			sd_st_fail(&t, "reg %#04x read after the refusals failed: %d",
+				   regs[i], rr1[i]);
+		else if (r1[i] != r0[i])
+			sd_st_fail(&t, "reg %#04x changed %#04x -> %#04x during refused requests",
+				   regs[i], r0[i], r1[i]);
+	}
+
+	/*
+	 * 2. The exact requests for the state each rail is already in: the
+	 * enable field of both rails and the LDO2 vsel. Only from a state 4.9
+	 * set; an unknown state must be refused by the precheck instead.
+	 */
+	for (i = 0; i < SD_NUM; i++) {
+		int on = acpm_mfd_sd_decode(regs[i], r0[i]);
+
+		if (rr1[i])
+			continue;
+		if (on < 0) {
+			sd_st_fail(&t, "reg %#04x unknown state %#04x (not 4.9's)",
+				   regs[i], r0[i]);
+			sd_st_refuse(&t, regs[i], ACPM_MFD_SD_RAIL_OFF, ACPM_MFD_SD_RAIL_MASK);
+			continue;
+		}
+		sd_st_exact(&t, regs[i], r0[i], on ? ACPM_MFD_SD_RAIL_ON : ACPM_MFD_SD_RAIL_OFF,
+			    ACPM_MFD_SD_RAIL_MASK);
+		if (i == SD_VQMMC)
+			sd_st_exact(&t, regs[i], r0[i], r0[i] & ACPM_MFD_SD_VSEL_MASK,
+				    ACPM_MFD_SD_VSEL_MASK);
+	}
+
+	for (i = 0; i < SD_NUM; i++)
+		if (!exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, regs[i], &r1[i]) &&
+		    r1[i] != r0[i])
+			sd_st_fail(&t, "reg %#04x ends %#04x, was %#04x", regs[i], r1[i], r0[i]);
+
+	if (t.fails)
+		dev_err(dev, "int15 selftest: sd-rail FAIL %u check(s), gate G-SD %s: refused %u/%u, accepted %u/%u, L31CTRL(0x68) %#04x -> %#04x, L2CTRL1(0x4a) %#04x -> %#04x, %lld us\n",
+			t.fails, policy == 1 ? "OPEN" : "closed", t.refused, t.refused_want,
+			t.accepted, t.accepted_want, r0[SD_VMMC], r1[SD_VMMC],
+			r0[SD_VQMMC], r1[SD_VQMMC], ktime_us_delta(ktime_get(), t0));
+	else
+		dev_info(dev, "int15 selftest: sd-rail PASS gate G-SD %s: refused %u/%u with no write (%s), accepted %u/%u with read-back, L31CTRL(0x68)=%#04x (vmmc %s 2.8 V) L2CTRL1(0x4a)=%#04x (vqmmc %s %s) unchanged, %lld us\n",
+			 policy == 1 ? "OPEN" : "closed", t.refused, t.refused_want,
+			 policy == 1 ? "every non-4.9 value" :
+				       "every non-4.9 value and, gate closed, the exact ones",
+			 t.accepted, t.accepted_want,
+			 r0[SD_VMMC], sd_state_name(SD_VMMC, r0[SD_VMMC]),
+			 r0[SD_VQMMC], sd_state_name(SD_VQMMC, r0[SD_VQMMC]),
+			 sd_volt_name(SD_VQMMC, r0[SD_VQMMC]),
+			 ktime_us_delta(ktime_get(), t0));
+	return t.fails ? -EIO : 0;
+}
+
+/* read only, trial DTBs with the self-test switch: both registers, live */
+static ssize_t rail_regs_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	u8 v[SD_NUM] = { 0 };
+	int rr[SD_NUM], i;
+
+	for (i = 0; i < SD_NUM; i++)
+		rr[i] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, sd_id_reg(i), &v[i]);
+	if (rr[SD_VMMC] || rr[SD_VQMMC])
+		return sysfs_emit(buf, "read failed: L31CTRL(0x68) %d L2CTRL1(0x4a) %d\n",
+				  rr[SD_VMMC], rr[SD_VQMMC]);
+	return sysfs_emit(buf, "L31CTRL(0x68)=%#04x vmmc %s %s L2CTRL1(0x4a)=%#04x vqmmc %s %s gate G-SD %s\n",
+			  v[SD_VMMC], sd_state_name(SD_VMMC, v[SD_VMMC]),
+			  sd_volt_name(SD_VMMC, v[SD_VMMC]),
+			  v[SD_VQMMC], sd_state_name(SD_VQMMC, v[SD_VQMMC]),
+			  sd_volt_name(SD_VQMMC, v[SD_VQMMC]),
+			  exynos_acpm_mfd_sd_rails_policy() == 1 ? "OPEN" : "closed");
+}
+static DEVICE_ATTR_RO(rail_regs);
+
+static struct attribute *sd_attrs[] = {
+	&dev_attr_rail_regs.attr,
+	NULL
+};
+
+static const struct attribute_group sd_attr_group = {
+	.attrs = sd_attrs,
 };
 
 static int sd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct regulator_config cfg = { .dev = dev };
 	struct sd_rails *s;
-	int policy, i;
+	int policy, i, ret;
 	u8 v[SD_NUM] = { 0 };
 	int rr[SD_NUM];
+	bool selftest = of_property_read_bool(dev->of_node, "samsung,sd-rail-selftest");
 
 	policy = exynos_acpm_mfd_sd_rails_policy();
 	if (policy == -EAGAIN)
@@ -229,37 +511,54 @@ static int sd_probe(struct platform_device *pdev)
 	if (!s)
 		return -ENOMEM;
 	s->dev = dev;
-	cfg.driver_data = s;
+
+	/* before registration: no consumer can hold or switch a rail yet */
+	if (selftest)
+		sd_selftest(dev, policy);
+
 	rr[SD_VMMC] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SD_L31_REG, &v[SD_VMMC]);
 	rr[SD_VQMMC] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SD_L2_REG, &v[SD_VQMMC]);
 
 	for (i = 0; i < SD_NUM; i++) {
-		struct regulator_dev *rdev = devm_regulator_register(dev, &sd_desc[i], &cfg);
+		struct regulator_config cfg = { .dev = dev, .driver_data = s };
+		struct regulator_dev *rdev;
+		struct device_node *np;
 
+		cfg.init_data = sd_init_data(dev, i, &np);
+		if (IS_ERR(cfg.init_data))
+			return dev_err_probe(dev, PTR_ERR(cfg.init_data), "%s node\n",
+					     sd_desc[i].name);
+		cfg.of_node = np;
+		rdev = devm_regulator_register(dev, &sd_desc[i], &cfg);
+		of_node_put(np);
 		if (IS_ERR(rdev))
 			return dev_err_probe(dev, PTR_ERR(rdev), "%s\n", sd_desc[i].name);
 	}
+	if (selftest) {
+		ret = devm_device_add_group(dev, &sd_attr_group);
+		if (ret)
+			dev_warn(dev, "rail_regs: %d\n", ret);
+	}
 	/*
 	 * PASS only if both registers were read and both decode to a state
-	 * 4.9 set (on/off, expected vsel); a failed read is "unavailable",
-	 * an unknown state FAIL. The rails stay registered either way (each
+	 * 4.9 set (on/off, 4.9's vsel); a failed read is "unavailable", an
+	 * unknown state FAIL. The rails stay registered either way (each
 	 * operation re-reads and refuses what it cannot decode).
 	 */
 	if (rr[SD_VMMC] || rr[SD_VQMMC])
 		dev_err(dev, "hw3 selftest: sd-rails FAIL unavailable: L31CTRL(0x68) read %d, L2CTRL1(0x4a) read %d, gate G-SD %s\n",
 			rr[SD_VMMC], rr[SD_VQMMC],
 			policy == 1 ? "OPEN" : "closed (read only)");
-	else if (sd_decode(SD_VMMC, v[SD_VMMC]) < 0 ||
-		 sd_decode(SD_VQMMC, v[SD_VQMMC]) < 0)
+	else if (acpm_mfd_sd_decode(ACPM_MFD_SD_L31_REG, v[SD_VMMC]) < 0 ||
+		 acpm_mfd_sd_decode(ACPM_MFD_SD_L2_REG, v[SD_VQMMC]) < 0)
 		dev_err(dev, "hw3 selftest: sd-rails FAIL unknown state L31CTRL(0x68)=%#04x L2CTRL1(0x4a)=%#04x, gate G-SD %s\n",
 			v[SD_VMMC], v[SD_VQMMC],
 			policy == 1 ? "OPEN" : "closed (read only)");
 	else
 		dev_info(dev, "hw3 selftest: sd-rails PASS L31CTRL(0x68)=%#04x (vmmc %s) L2CTRL1(0x4a)=%#04x (vqmmc %s %s), gate G-SD %s\n",
-			 v[SD_VMMC], sd_decode(SD_VMMC, v[SD_VMMC]) ? "on" : "off",
-			 v[SD_VQMMC], sd_decode(SD_VQMMC, v[SD_VQMMC]) ? "on" : "off",
-			 (v[SD_VQMMC] & ACPM_MFD_SD_VSEL_MASK) == ACPM_MFD_SD_L2_VSEL_3V3 ?
-			 "3.3 V" : "1.8 V",
+			 v[SD_VMMC], sd_state_name(SD_VMMC, v[SD_VMMC]),
+			 v[SD_VQMMC], sd_state_name(SD_VQMMC, v[SD_VQMMC]),
+			 sd_volt_name(SD_VQMMC, v[SD_VQMMC]),
 			 policy == 1 ? "OPEN" : "closed (read only)");
 	return 0;
 }

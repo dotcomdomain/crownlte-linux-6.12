@@ -216,34 +216,11 @@ enum mfd_func {
 #define ACPM_MFD_SHUB_ON_BACKOFF_MAX_MS	300000
 
 /*
- * microSD card rails, owner gate G-SD (crownlte hw3, hardware-3.md). 4.9:
- * dw_mmc gets "vmmc" and "vqmmc" by regulator name (regulator_dev_lookup()
- * falls back to regulator_lookup_by_name()): S2MPS18 LDO31 "vmmc" 2.8 V
- * (min = max) and LDO2 "vqmmc" 1.7-3.3 V; s2mps18.c LDO_DESC: vsel_reg =
- * enable_reg = L31CTRL 0x68 / L2CTRL1 0x4A, vsel 1.8 V + 25 mV steps (bits
- * 5:0), enable bits 7:6 = 0b11 (opmode = enable_mask, no initial-mode).
- *   LDO31 0x68: vsel 0x28 (2.8 V); on 0xc0 -> 0xe8, off 0x00 -> 0x28
- *   LDO2  0x4A: vsel 0x3c (3.3 V) or 0x00 (1.8 V, UHS signalling);
- *               on 0xc0 / off 0x00 (mask 0xc0); vsel 0x3c <-> 0x00 (mask 0x3f)
- * Same FUNC_UPDATE, read-check before and exact read-back after as the
- * other rails; "on" requests rate-limited (burst, then backoff, never a
- * per-boot end). Allowed only with policy @sd_rails (DT
- * samsung,sd-rail-update on the S2MPS18 node = gate G-SD, absent in hw3).
- * Every change is reversible by the opposite request.
+ * microSD card rails, owner gate G-SD (crownlte hw3, hardware-3.md): the
+ * registers, the exact requests and the values 4.9 programmed are in
+ * acpm_mfd_rail.h (host-tested). Allowed only with policy @sd_rails (DT
+ * samsung,sd-rail-update on the S2MPS18 node = gate G-SD).
  */
-#define ACPM_MFD_SD_RAIL_MASK		0xc0
-#define ACPM_MFD_SD_VSEL_MASK		0x3f
-#define ACPM_MFD_SD_RAIL_ON		0xc0
-#define ACPM_MFD_SD_RAIL_OFF		0x00
-#define ACPM_MFD_SD_L31_REG		0x68
-#define ACPM_MFD_SD_L31_VSEL		0x28	/* 2.8 V */
-#define ACPM_MFD_SD_L2_REG		0x4a
-#define ACPM_MFD_SD_L2_VSEL_3V3		0x3c	/* 3.3 V */
-#define ACPM_MFD_SD_L2_VSEL_1V8		0x00	/* 1.8 V */
-#define ACPM_MFD_SD_ON_BURST		20
-#define ACPM_MFD_SD_ON_WINDOW_MS	60000
-#define ACPM_MFD_SD_ON_BACKOFF_MS	10000
-#define ACPM_MFD_SD_ON_BACKOFF_MAX_MS	300000
 
 /*
  * Write policy of the ACPM PMIC transport. Until a policy is sealed every
