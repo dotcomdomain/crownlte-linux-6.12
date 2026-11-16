@@ -1412,12 +1412,32 @@ static void dw_mci_queue_request(struct dw_mci *host, struct dw_mci_slot *slot,
 	}
 }
 
+/*
+ * crownlte int15 s1 (Sol S1), Exynos9810 (drv_data->vswitch_49): true while
+ * vqmmc is not confirmed at this power-up's signal voltage (vqmmc_sig_ok).
+ * Then vqmmc is not enabled at POWER_ON and no request reaches the card.
+ */
+static bool dw_mci_vsig_unconfirmed(struct dw_mci_slot *slot)
+{
+	struct dw_mci *host = slot->host;
+
+	return host->drv_data && host->drv_data->vswitch_49 &&
+	       !IS_ERR(slot->mmc->supply.vqmmc) && !host->vqmmc_sig_ok;
+}
+
 static void dw_mci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 {
 	struct dw_mci_slot *slot = mmc_priv(mmc);
 	struct dw_mci *host = slot->host;
 
 	WARN_ON(slot->mrq);
+
+	/* no card I/O at a signal voltage that is not confirmed (int15 s1) */
+	if (dw_mci_vsig_unconfirmed(slot)) {
+		mrq->cmd->error = -EIO;
+		mmc_request_done(mmc, mrq);
+		return;
+	}
 
 	/*
 	 * The check for card presence and queueing of the request must be
@@ -1481,6 +1501,8 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	switch (ios->power_mode) {
 	case MMC_POWER_UP:
+		/* int15 s1: this power-up's signal voltage is not set yet */
+		slot->host->vqmmc_sig_ok = false;
 		if (!IS_ERR(mmc->supply.vmmc)) {
 			ret = mmc_regulator_set_ocr(mmc, mmc->supply.vmmc,
 					ios->vdd);
@@ -1511,6 +1533,16 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 				 */
 				dev_err(slot->host->dev,
 					"vmmc is not on: vqmmc not enabled\n");
+			} else if (dw_mci_vsig_unconfirmed(slot)) {
+				/*
+				 * int15 s1 (Sol S1): the power-up could not set
+				 * vqmmc to 2.8 V (3.3 V signalling) and the
+				 * 1.8 V fallback is refused without CMD11, so
+				 * the I/O rail stays off and no request goes
+				 * to the card; the next power-up tries again.
+				 */
+				dev_err(slot->host->dev,
+					"vqmmc signal voltage not set: vqmmc not enabled, card I/O blocked\n");
 			} else if (!IS_ERR(mmc->supply.vqmmc)) {
 				ret = regulator_enable(mmc->supply.vqmmc);
 				if (ret < 0)
@@ -1536,6 +1568,7 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 		break;
 	case MMC_POWER_OFF:
+		slot->host->vqmmc_sig_ok = false;	/* int15 s1 */
 		/* Turn clock off before power goes down */
 		dw_mci_setup_bus(slot, false);
 
@@ -1649,9 +1682,28 @@ static int dw_mci_switch_voltage(struct mmc_host *mmc, struct mmc_ios *ios)
 		uhs |= v18;
 
 	if (!IS_ERR(mmc->supply.vqmmc)) {
+		/*
+		 * int15 s1 (Sol S1): 1.8 V (or 1.2 V) only after the card
+		 * accepted CMD11 (STATE_WAITING_CMD11_DONE, dw_mci_request_end()).
+		 * mmc_set_initial_signal_voltage() falls back to 1.8 V when the
+		 * 2.8 V restore fails at power-up (e.g. LDO2 left at 0x00 by a
+		 * UHS card): refused, the card stays at 3.3 V signalling and the
+		 * power-up's I/O stays blocked (vqmmc_sig_ok clear).
+		 */
+		if (drv_data && drv_data->vswitch_49 &&
+		    ios->signal_voltage != MMC_SIGNAL_VOLTAGE_330 &&
+		    host->state != STATE_WAITING_CMD11_DONE) {
+			dev_err(&mmc->class_dev,
+				"%s V signalling refused: no CMD11 accepted\n",
+				ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180 ?
+				"1.8" : "1.2");
+			return -EINVAL;
+		}
 		if (drv_data && drv_data->vswitch_49)
 			dw_mci_vswitch_49_settle(host, ios);
 		ret = mmc_regulator_set_vqmmc(mmc, ios);
+		if (drv_data && drv_data->vswitch_49)
+			host->vqmmc_sig_ok = ret >= 0;
 		if (ret < 0) {
 			if (drv_data && drv_data->vswitch_49)
 				dev_err(&mmc->class_dev,

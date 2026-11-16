@@ -124,6 +124,11 @@ struct dw_mci_dma_slave {
  * @vqmmc_enabled: Status of vqmmc, should be true or false.
  * @vqmmc_off_failed: The last vqmmc disable was refused before the
  *	reference was consumed (-ECANCELED): reference kept.
+ * @vqmmc_sig_ok: crownlte int15 (drv_data->vswitch_49): vqmmc was set to
+ *	the signal voltage of this power-up (2.8 V for 3.3 V signalling, or
+ *	1.8 V after an accepted CMD11). Cleared at every power off and power
+ *	up and by a failed change; while clear, vqmmc is not enabled and no
+ *	request reaches the card.
  * @irq_flags: The flags to be passed to request_irq.
  * @irq: The irq value to be passed to request_irq.
  * @sdio_id0: Number of slot0 in the SDIO interrupt registers.
@@ -232,6 +237,7 @@ struct dw_mci {
 	u32			quirks;
 	bool			vqmmc_enabled;
 	bool			vqmmc_off_failed;
+	bool			vqmmc_sig_ok;
 	unsigned long		irq_flags; /* IRQ flags */
 	int			irq;
 
