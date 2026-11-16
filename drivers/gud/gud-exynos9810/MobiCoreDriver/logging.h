@@ -19,6 +19,7 @@ int  mc_logging_init(void);
 void mc_logging_exit(void);
 int mc_logging_start(void);
 void mc_logging_stop(void);
+void mc_logging_enable(void);
 
 /* crownlte boot self-test helper: read-only, no SMC */
 struct mc_logging_selftest_info {

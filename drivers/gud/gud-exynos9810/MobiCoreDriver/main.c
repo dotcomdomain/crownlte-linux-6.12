@@ -1099,6 +1099,12 @@ static int mobicore_probe(struct platform_device *pdev)
 		mc_dev_err("Log init failed!");
 		goto err_log;
 	}
+	/* crownlte TEE R1: SWd log lines in the kernel log from the start */
+	if (pdev && of_property_read_bool(pdev->dev.of_node,
+					  "samsung,tee-swd-log")) {
+		mc_logging_enable();
+		mc_dev_info("SWd log forwarding on (samsung,tee-swd-log)");
+	}
 
 	err = mc_scheduler_init();
 	if (err) {

@@ -180,18 +180,46 @@ static inline int log_msg(void *data)
 	return sizeof(*msg);
 }
 
+/*
+ * crownlte TEE R1: the SWd owns head and length. A length beyond the pages
+ * we shared or a head that is not a message boundary inside it would make
+ * the loop below read past the buffer or never meet head; stop instead.
+ */
+static bool log_header_sane(u32 head, u32 length)
+{
+	size_t max = BIT(LOG_BUF_ORDER) * PAGE_SIZE -
+		     offsetof(struct mc_trace_buf, buff);
+
+	return length >= sizeof(struct mc_logmsg) && length <= max &&
+	       head < length && !(head % sizeof(struct mc_logmsg));
+}
+
 static void log_worker(struct work_struct *work)
 {
 	static DEFINE_MUTEX(local_mutex);
+	u32 head, length, budget;
 
 	mutex_lock(&local_mutex);
-	while (log_ctx.trace_buf->head != log_ctx.tail) {
+	length = READ_ONCE(log_ctx.trace_buf->length);
+	budget = length / sizeof(struct mc_logmsg);
+	while ((head = READ_ONCE(log_ctx.trace_buf->head)) != log_ctx.tail) {
 		if (log_ctx.trace_buf->version != MC_LOG_VERSION) {
 			mc_dev_err("Bad log data v%d (exp. v%d), stop",
 				   log_ctx.trace_buf->version, MC_LOG_VERSION);
 			log_ctx.dead = true;
 			break;
 		}
+		if (!log_header_sane(head, length) ||
+		    READ_ONCE(log_ctx.trace_buf->length) != length ||
+		    log_ctx.tail >= length) {
+			mc_dev_err("Bad log header head %u length %u tail %u, stop",
+				   head, length, log_ctx.tail);
+			log_ctx.dead = true;
+			break;
+		}
+		/* one buffer's worth per run; the next SWd exit reschedules */
+		if (!budget--)
+			break;
 
 		log_ctx.tail += log_msg(&log_ctx.trace_buf->buff[log_ctx.tail]);
 		/* Wrap over if no space left for a complete message */
@@ -218,6 +246,15 @@ void mc_logging_run(void)
  * crownlte: boot self-test view of the shared trace buffer header. Plain
  * reads of NWd RAM, no SMC.
  */
+/*
+ * crownlte TEE R1: DT "samsung,tee-swd-log" turns SWd log forwarding on
+ * from probe (4.9 and the other 6.12 DTBs: off, debugfs swd_debug only).
+ */
+void mc_logging_enable(void)
+{
+	log_ctx.enabled = true;
+}
+
 void mc_logging_get_selftest_info(struct mc_logging_selftest_info *info)
 {
 	memset(info, 0, sizeof(*info));
