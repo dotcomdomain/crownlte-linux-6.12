@@ -1,2 +1,3 @@
 #include "kshim.h"
-int exynos9810_max77705_muic_write_count(void);
+/* int15 hook: the real header (its structs and the API) */
+#include "../../../../../../../../include/linux/soc/samsung/exynos9810-max77705-muic.h"

@@ -158,4 +158,14 @@ void free_irq(unsigned int irq, void *d);
 int enable_irq_wake(unsigned int irq);
 int disable_irq_wake(unsigned int irq);
 void disable_irq_nosync(unsigned int irq);
+/* int15 hook */
+typedef struct { int locked; } spinlock_t;
+static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
+void spin_lock(spinlock_t *l);
+void spin_unlock(spinlock_t *l);
+struct task_struct { int id; };
+extern struct task_struct model_task;
+#define current (&model_task)
+#define CONFIG_EXYNOS9810_DIAGNOSTIC_MUIC 1
+#define IS_ENABLED(x) (x)
 #endif

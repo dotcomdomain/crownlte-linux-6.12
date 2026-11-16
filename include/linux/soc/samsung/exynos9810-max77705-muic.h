@@ -6,6 +6,88 @@
 #ifndef __LINUX_SOC_SAMSUNG_EXYNOS9810_MAX77705_MUIC_H
 #define __LINUX_SOC_SAMSUNG_EXYNOS9810_MAX77705_MUIC_H
 
+#include <linux/errno.h>
+#include <linux/types.h>
+
+/*
+ * int15 hook: a consumer of the MAX77705 USB-C MCU events (for a later
+ * charger driver: 4.9 runs AFC/QC/PD negotiation through the MCU command
+ * results and the PD messages). No consumer exists in int15.
+ *
+ * Ownership. The USB-C driver (exynos9810-max77705-muic.c, I2C 0x25) is the
+ * only reader of the MCU's event and status registers and the only user of
+ * its command channel; a consumer must never access them itself:
+ *  - UIC_INT 0x02, CC_INT 0x03, PD_INT 0x04, VDM_INT 0x05: clear-on-read
+ *    latches. Read by the USB-C poll (tc_poll(): the poll work or the
+ *    threaded G-USBC-IRQ handler) every poll; the path switch reads them
+ *    only in its probe, before the USB-C part exists. A second reader would
+ *    steal events from the owner (and the owner from it).
+ *  - CC_STATUS0 0x0a, CC_STATUS1 0x0b, PD_STATUS0 0x0c, PD_STATUS1 0x0d,
+ *    BC_STATUS 0x08: read by the poll (BC_STATUS by the path-switch poll
+ *    and the sleep arbiter).
+ *  - AP_DATAOUT0 0x21 .. AP_DATAOUT32 0x41 (command) and AP_DATAIN0 0x51 ..
+ *    (result): the path switch's CONTROL1 command (opcode 0x06) uses them;
+ *    with a consumer registered the poll reads the result window when
+ *    UIC_INT APCmdResI is latched. Both run under the owner's command lock
+ *    (struct s9p_muic.cmd_lock), so a result is read for the command that
+ *    raised it. A later command-submit API (HV/AFC/PDO work) must go
+ *    through the owner: the same lock as muic_set_path(), an opcode
+ *    allow-list behind a new charger owner gate, the result matched by its
+ *    opcode echo; nothing of that exists in int15.
+ *  - UIC_INT_M 0x0e, CC_INT_M 0x0f, PD_INT_M 0x10, VDM_INT_M 0x11 and the
+ *    top-level INTSRC_MASK (0x66:0x23): written only by the owner (gate
+ *    G-USBC-IRQ). A consumer may ask for one bit only: UIC_INT_M APCmdResI
+ *    (@cmd_irq below). Everything else it gets by polling latency.
+ *
+ * Events. One call of @event per USB-C poll whose four latch reads saw
+ * anything set (the poll period: 100 ms as a VBUS source, 500 ms
+ * otherwise, 2 s backup with G-USBC-IRQ serving; or at once from the
+ * interrupt). Process context, no owner lock held: the callback may sleep
+ * and may call exynos9810_max77705_usbc_register()/_unregister() itself.
+ * Calls are serialised and in poll order. exynos9810_max77705_usbc_unregister()
+ * from any other context waits until a running callback has returned; after
+ * it returns @event is never called again for that consumer, so the
+ * consumer may free it then (from inside its own callback: once the callback
+ * has returned).
+ */
+#define EXYNOS9810_MAX77705_UIC_APCMDRESI	0x80	/* UIC_INT bit 7 */
+#define EXYNOS9810_MAX77705_PD_PDMSGI		0x80	/* PD_INT bit 7 */
+#define EXYNOS9810_MAX77705_CMD_RESULT_LEN	32	/* AP_DATAIN0 0x51 .. 0x70 */
+
+struct exynos9810_max77705_usbc_event {
+	/* the four clear-on-read latches as this poll read them */
+	u8 uic_int, cc_int, pd_int, vdm_int;
+	/* bit 0..3: that latch's read failed (reported 0); bit 4: PD_STATUS0 */
+	u8 failed;
+	/* PD_STATUS0 (the PDMsg code) when PD_INT PDMsgI was latched, else -1 */
+	int pd_msg;
+	/*
+	 * UIC_INT APCmdResI latched: bytes read into @cmd_result (> 0), or a
+	 * negative errno (read failed); 0 when not latched. @cmd_result[0] is
+	 * the opcode echo (the owner's CONTROL1 path switch, opcode 0x06,
+	 * produces results too: filter on it).
+	 */
+	int cmd_len;
+	u8 cmd_result[EXYNOS9810_MAX77705_CMD_RESULT_LEN];
+	/* events dropped (queue overflow) right before this one */
+	unsigned int dropped;
+};
+
+struct exynos9810_max77705_usbc_consumer {
+	void (*event)(const struct exynos9810_max77705_usbc_event *ev,
+		      void *data);
+	void *data;
+	/*
+	 * Ask for UIC_INT_M APCmdResI unmasked, so a command result raises the
+	 * MCU interrupt. Applied only while G-USBC-IRQ is armed and its
+	 * interrupt is serving; the owner saves the mask before its first
+	 * write, reads every write back, and restores it exactly at
+	 * unregister, remove, shutdown and when the interrupt stops serving
+	 * (storm). Without it results arrive at the poll period.
+	 */
+	bool cmd_irq;
+};
+
 #if IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_MUIC)
 /* Number of I2C write transactions the MUIC driver issued since boot. */
 int exynos9810_max77705_muic_write_count(void);
@@ -19,6 +101,9 @@ int exynos9810_max77705_muic_write_count(void);
  */
 void exynos9810_max77705_chg_cnfg00_lock(void);
 void exynos9810_max77705_chg_cnfg00_unlock(void);
+/* int15 hook: one consumer at a time (-EBUSY); -EINVAL without @event */
+int exynos9810_max77705_usbc_register(const struct exynos9810_max77705_usbc_consumer *c);
+void exynos9810_max77705_usbc_unregister(const struct exynos9810_max77705_usbc_consumer *c);
 #else
 static inline int exynos9810_max77705_muic_write_count(void)
 {
@@ -26,6 +111,11 @@ static inline int exynos9810_max77705_muic_write_count(void)
 }
 static inline void exynos9810_max77705_chg_cnfg00_lock(void) { }
 static inline void exynos9810_max77705_chg_cnfg00_unlock(void) { }
+static inline int exynos9810_max77705_usbc_register(const struct exynos9810_max77705_usbc_consumer *c)
+{
+	return -ENODEV;
+}
+static inline void exynos9810_max77705_usbc_unregister(const struct exynos9810_max77705_usbc_consumer *c) { }
 #endif
 
 #endif

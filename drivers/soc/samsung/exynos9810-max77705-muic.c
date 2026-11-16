@@ -36,6 +36,8 @@
 #include <linux/of_irq.h>
 #include <linux/pm_qos.h>
 #include <linux/pm_wakeup.h>
+#include <linux/sched.h>
+#include <linux/spinlock.h>
 #include <linux/soc/samsung/exynos9810-max77705-muic.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
@@ -122,6 +124,14 @@ struct s9p_muic {
 	struct s9p_typec *tc;	/* hw4, NULL without samsung,typec-roles */
 	struct delayed_work work;	/* eff-2: deferrable poll */
 	struct delayed_work backstop;	/* eff-2: normal-timer poll */
+	/*
+	 * int15 hook: the MCU command channel (AP_DATAOUT0..32 / AP_DATAIN0..).
+	 * Held by muic_set_path() from the command write to its result read,
+	 * and by the USB-C poll from its latch reads to the result-window read
+	 * when a consumer is registered. A leaf lock (after poll_lock or the
+	 * typec lock; nothing is taken inside it).
+	 */
+	struct mutex cmd_lock;
 	struct mutex poll_lock;		/* the poll state below, both works */
 	bool polls_stopped;		/* remove/shutdown: never re-armed */
 	u8 edge_polls;			/* normal-timer polls left after a change */
@@ -195,13 +205,16 @@ static int muic_set_path(struct s9p_muic *m, u8 val)
 	u8 res[4] = {};
 	int ret;
 
+	mutex_lock(&m->cmd_lock);	/* int15: the command channel */
 	ret = muic_opcode_write(m, OPCODE_CONTROL1_WRITE, &val, 1);
 	if (ret) {
+		mutex_unlock(&m->cmd_lock);
 		dev_err(&m->client->dev, "CONTROL1 write failed: %d\n", ret);
 		return ret;
 	}
 	msleep(20);
 	muic_opcode_result(m, res, sizeof(res));
+	mutex_unlock(&m->cmd_lock);
 	if (crownlte_loglimit(&muic_apply_ll))
 		dev_info(&m->client->dev,
 			 "CONTROL1 <= %02x, MCU answered %02x %02x %02x %02x\n",
@@ -430,6 +443,9 @@ EXPORT_SYMBOL_GPL(exynos9810_max77705_bc_status);
  *     poll (after the status registers: race-free order) so a detach and
  *     re-attach between two polls (CCStatI with an unchanged CCStat) is seen,
  *     and so the interrupt line is released when G-USBC-IRQ is open.
+ *     int15: once this part exists the poll is their only reader
+ *     (muic_log_status() reads them only in probe, before tc_probe()); a
+ *     consumer gets them through the hook, never by reading them.
  *
  * State rules (the host model in the hw4 doc checks them):
  *  - dwc3 host only while attached with DataRole DFP and host not given up
@@ -463,6 +479,18 @@ EXPORT_SYMBOL_GPL(exynos9810_max77705_bc_status);
 #define CCINT_CCSTATI		BIT(0)
 #define PDINT_PDMSGI		BIT(7)
 #define PDINT_DATAROLEI		BIT(5)
+/*
+ * int15 hook: UIC_INT bit 7 APCmdResI, the AP command result (4.9
+ * include/linux/ccic/max77705.h:104 BIT_APCmdResI; mfd/max77705-irq.c:83
+ * MAX77705_USBC_IRQ_APC_INT mask 1 << 7 in UIC_INT_M). The result window
+ * 4.9 reads: max77705_i2c_opcode_read() (ccic/max77705_usbc.c:1534-1548)
+ * reads length + OPCODE_SIZE bytes from OPCODE_READ 0x51 (max77705.h:
+ * 466-472, at most OPCODE_MAX_LENGTH = 32 + 1) with
+ * i2c_smbus_read_i2c_block_data() (mfd/max77705.c:100-107), which clamps
+ * to I2C_SMBUS_BLOCK_MAX 32 (i2c-core-smbus.c): 0x51..0x70.
+ */
+#define UICINT_APCMDRESI	EXYNOS9810_MAX77705_UIC_APCMDRESI
+#define TC_HOOK_QLEN		8
 #define PD1_DATAROLE_DFP	BIT(7)
 /*
  * int15: CC_STATUS1 (0x0b) bit 1 ConnStat, 1 = WATER, 0 = DRY: 4.9
@@ -607,6 +635,20 @@ struct s9p_typec {
 	bool pend_intsrc, pend_ccm, pend_pdm;	/* mask may differ from saved */
 	unsigned long storm_start;
 	unsigned int storm_n;
+
+	/*
+	 * int15 hook (include/linux/soc/samsung/exynos9810-max77705-muic.h):
+	 * the event this poll collects (under the lock), the queue it is
+	 * dispatched from (after the unlock), and the consumer's optional
+	 * UIC_INT_M APCmdResI unmask (saved before its first write).
+	 */
+	struct exynos9810_max77705_usbc_event hk_ev;
+	bool hk_have, hk_pd_read;
+	spinlock_t hk_qlock;
+	struct exynos9810_max77705_usbc_event hk_q[TC_HOOK_QLEN];
+	unsigned int hk_qhead, hk_qn, hk_dropped;
+	u8 sv_uic_int_m;
+	bool pend_uicm, uicm_on;
 };
 
 static const char *const tc_role_name[] = {
@@ -1131,10 +1173,213 @@ static void tc_disconnect(struct s9p_typec *t)
 	t->mon_fails = 0;
 }
 
+/*
+ * ---- int15 hook: one consumer of the MCU events ----
+ * (include/linux/soc/samsung/exynos9810-max77705-muic.h). Without a consumer
+ * none of this touches the bus: no read, no write, no log line, no poll.
+ *
+ * Locks: s9p_hook_lock guards the consumer pointer and serialises the
+ * dispatch; the callback runs with it held and no other lock. A register or
+ * unregister from inside the callback (s9p_hook_task == current) does not
+ * take it again. The poll never takes s9p_hook_lock while it holds the typec
+ * lock (collect under t->lock, queue under the hk_qlock spinlock, dispatch
+ * after the unlock), so a callback can never wait for the poll that waits for
+ * it. The UIC_INT_M change a consumer asks for is applied by the poll, which
+ * register/unregister kick.
+ */
+static DEFINE_MUTEX(s9p_hook_lock);
+static const struct exynos9810_max77705_usbc_consumer *s9p_hook;
+static struct task_struct *s9p_hook_task;	/* the task inside the callback */
+static bool s9p_hook_on, s9p_hook_cmd_irq;	/* hints for the poll (READ_ONCE) */
+
+/* register/unregister: let the poll apply the UIC_INT_M request now */
+static void tc_hook_kick(void)
+{
+	struct s9p_muic *m;
+
+	mutex_lock(&s9p_muic_global_lock);
+	m = s9p_muic_global;
+	if (m && m->tc)
+		mod_delayed_work(system_freezable_power_efficient_wq,
+				 &m->tc->work, 0);
+	mutex_unlock(&s9p_muic_global_lock);
+}
+
+int exynos9810_max77705_usbc_register(const struct exynos9810_max77705_usbc_consumer *c)
+{
+	bool inside = READ_ONCE(s9p_hook_task) == current;
+	int ret = 0;
+
+	if (!c || !c->event)
+		return -EINVAL;
+	if (!inside)
+		mutex_lock(&s9p_hook_lock);
+	if (s9p_hook) {
+		ret = -EBUSY;
+	} else {
+		s9p_hook = c;
+		WRITE_ONCE(s9p_hook_cmd_irq, c->cmd_irq);
+		WRITE_ONCE(s9p_hook_on, true);
+	}
+	if (!inside)
+		mutex_unlock(&s9p_hook_lock);
+	if (!ret)
+		tc_hook_kick();
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_usbc_register);
+
+void exynos9810_max77705_usbc_unregister(const struct exynos9810_max77705_usbc_consumer *c)
+{
+	bool inside = READ_ONCE(s9p_hook_task) == current;
+	bool was = false;
+
+	if (!inside)
+		mutex_lock(&s9p_hook_lock);	/* waits for a running callback */
+	if (c && s9p_hook == c) {
+		s9p_hook = NULL;
+		WRITE_ONCE(s9p_hook_on, false);
+		WRITE_ONCE(s9p_hook_cmd_irq, false);
+		was = true;
+	}
+	if (!inside)
+		mutex_unlock(&s9p_hook_lock);
+	if (was)
+		tc_hook_kick();
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_usbc_unregister);
+
+/*
+ * t->lock held, a consumer registered, right after the four latch reads
+ * (the command lock still held): start this poll's event; the result window
+ * when APCmdResI is latched.
+ */
+static void tc_hook_collect(struct s9p_typec *t, int uic, int cc, int pd,
+			    int vdm)
+{
+	struct exynos9810_max77705_usbc_event *ev = &t->hk_ev;
+	int v[4] = { uic, cc, pd, vdm }, i, ret;
+
+	t->hk_have = false;
+	t->hk_pd_read = false;
+	memset(ev, 0, sizeof(*ev));
+	ev->pd_msg = -1;
+	for (i = 0; i < 4; i++)
+		if (v[i] < 0)
+			ev->failed |= BIT(i);
+	ev->uic_int = uic < 0 ? 0 : uic;
+	ev->cc_int = cc < 0 ? 0 : cc;
+	ev->pd_int = pd < 0 ? 0 : pd;
+	ev->vdm_int = vdm < 0 ? 0 : vdm;
+	if (!(ev->uic_int | ev->cc_int | ev->pd_int | ev->vdm_int))
+		return;
+	t->hk_have = true;
+	if (ev->uic_int & UICINT_APCMDRESI) {
+		ret = muic_opcode_result(t->m, ev->cmd_result,
+					 sizeof(ev->cmd_result));
+		ev->cmd_len = ret == 0 ? -EIO : ret;
+	}
+}
+
+/* t->lock held: the PD message (if the poll did not read it), then queue */
+static void tc_hook_finish(struct s9p_typec *t)
+{
+	struct exynos9810_max77705_usbc_event *ev = &t->hk_ev;
+	unsigned int tail;
+	int msg;
+
+	t->hk_have = false;
+	if ((ev->pd_int & PDINT_PDMSGI) && !t->hk_pd_read) {
+		msg = muic_read(t->m, REG_PD_STATUS0);
+		if (msg < 0)
+			ev->failed |= BIT(4);
+		else
+			ev->pd_msg = msg;
+	}
+	spin_lock(&t->hk_qlock);
+	if (t->hk_qn == TC_HOOK_QLEN) {		/* drop the oldest */
+		t->hk_qhead = (t->hk_qhead + 1) % TC_HOOK_QLEN;
+		t->hk_qn--;
+		t->hk_dropped++;
+	}
+	ev->dropped = t->hk_dropped;
+	t->hk_dropped = 0;
+	tail = (t->hk_qhead + t->hk_qn) % TC_HOOK_QLEN;
+	t->hk_q[tail] = *ev;
+	t->hk_qn++;
+	spin_unlock(&t->hk_qlock);
+}
+
+/* no lock held: hand the queued events to the consumer, in order */
+static void tc_hook_dispatch(struct s9p_typec *t)
+{
+	struct exynos9810_max77705_usbc_event ev;
+	const struct exynos9810_max77705_usbc_consumer *c;
+	bool got;
+
+	mutex_lock(&s9p_hook_lock);
+	s9p_hook_task = current;
+	for (;;) {
+		spin_lock(&t->hk_qlock);
+		got = t->hk_qn > 0;
+		if (got) {
+			ev = t->hk_q[t->hk_qhead];
+			t->hk_qhead = (t->hk_qhead + 1) % TC_HOOK_QLEN;
+			t->hk_qn--;
+		}
+		spin_unlock(&t->hk_qlock);
+		if (!got)
+			break;
+		c = s9p_hook;		/* re-read: the callback may unregister */
+		if (c)
+			c->event(&ev, c->data);
+	}
+	s9p_hook_task = NULL;
+	mutex_unlock(&s9p_hook_lock);
+}
+
+/*
+ * t->lock held, every poll: the consumer's UIC_INT_M APCmdResI request
+ * (G-USBC-IRQ armed and serving only), with the discipline of the other
+ * masks: saved before the first write, read back, pending until restored.
+ * No consumer and nothing pending: no access at all.
+ */
+static void tc_hook_mask(struct s9p_typec *t)
+{
+	u16 a = t->m->client->addr;
+	bool want = READ_ONCE(s9p_hook_cmd_irq) && t->irq_armed && t->irq_on &&
+		    !t->stopping;
+	int v;
+
+	if (want && !t->uicm_on) {
+		if (!t->pend_uicm) {
+			v = tc_xread(t, a, REG_UIC_INT_M);
+			if (v < 0)
+				return;
+			t->sv_uic_int_m = v;
+			t->pend_uicm = true;
+		}
+		if (!tc_xupdate(t, a, REG_UIC_INT_M, UICINT_APCMDRESI, 0,
+				"G-USBC-IRQ"))
+			t->uicm_on = true;
+	} else if (!want && t->pend_uicm) {
+		if (!tc_xupdate(t, a, REG_UIC_INT_M, 0xff, t->sv_uic_int_m,
+				"G-USBC-IRQ"))
+			t->pend_uicm = t->uicm_on = false;
+	}
+}
+
 static void tc_pd_message(struct s9p_typec *t)
 {
 	int msg = muic_read(t->m, REG_PD_STATUS0);
 
+	if (t->hk_have) {		/* int15 hook: the same read, reported */
+		t->hk_pd_read = true;
+		if (msg < 0)
+			t->hk_ev.failed |= BIT(4);
+		else
+			t->hk_ev.pd_msg = msg;
+	}
 	switch (msg) {
 	case PDMSG_SRCTOSWAP:
 	case PDMSG_SWAPTOSNK:
@@ -1176,8 +1421,9 @@ static void tc_pd_message(struct s9p_typec *t)
 
 static unsigned int tc_poll_locked(struct s9p_typec *t)
 {
-	int cc0, pd1, ccint, pdint, cc;
+	int cc0, pd1, uic, ccint, pdint, vdm, cc;
 	bool now, want_vbus, role_ok, was_sink, wet;
+	bool hook = READ_ONCE(s9p_hook_on);	/* int15: a consumer is registered */
 
 	/* a timed hold ends at its deadline in every state */
 	if (t->hold == TC_HOLD_TIMED && time_after_eq(jiffies, t->hold_until)) {
@@ -1186,13 +1432,25 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 			dev_info(t->dev, "VBUS hold over\n");
 	}
 
-	/* status first, then the latches: see the header */
+	/*
+	 * status first, then the latches: see the header. int15 hook: with a
+	 * consumer, the command lock from the latch reads to the result
+	 * window, so the window belongs to the command whose APCmdResI was
+	 * read (the path switch cannot start another one in between).
+	 */
+	if (hook)
+		mutex_lock(&t->m->cmd_lock);
 	cc0 = muic_read(t->m, REG_CC_STATUS0);
 	pd1 = muic_read(t->m, REG_PD_STATUS1);
-	muic_read(t->m, REG_UIC_INT);
+	uic = muic_read(t->m, REG_UIC_INT);
 	ccint = muic_read(t->m, REG_CC_INT);
 	pdint = muic_read(t->m, REG_PD_INT);
-	muic_read(t->m, REG_VDM_INT);
+	vdm = muic_read(t->m, REG_VDM_INT);
+	t->hk_have = false;
+	if (hook) {
+		tc_hook_collect(t, uic, ccint, pdint, vdm);
+		mutex_unlock(&t->m->cmd_lock);
+	}
 
 	if (cc0 < 0 || pd1 < 0 || ccint < 0 || pdint < 0) {
 		if (++t->fails >= TC_FAIL_MAX && !t->comm_lost) {
@@ -1316,6 +1574,7 @@ static int tc_host_state(struct s9p_typec *t)
 static void tc_poll(struct s9p_typec *t)
 {
 	unsigned int ms;
+	bool queued;
 
 	mutex_lock(&t->lock);
 	if (t->stopping) {
@@ -1342,7 +1601,11 @@ static void tc_poll(struct s9p_typec *t)
 		tc_selftest(t);
 		t->st_pending = false;
 	}
+	tc_hook_mask(t);	/* int15: nothing without a consumer */
 	ms = tc_poll_locked(t);
+	queued = t->hk_have;
+	if (queued)
+		tc_hook_finish(t);
 	WRITE_ONCE(s9p_otg_host_cache, tc_host_state(t));
 	if (ms) {
 		cancel_delayed_work(&t->idle);
@@ -1355,6 +1618,9 @@ static void tc_poll(struct s9p_typec *t)
 						  TC_POLL_IDLE_MS));
 	}
 	mutex_unlock(&t->lock);
+	/* int15 hook: to the consumer, no owner lock held */
+	if (queued)
+		tc_hook_dispatch(t);
 }
 
 static void tc_work(struct work_struct *work)
@@ -1414,6 +1680,12 @@ static int tc_irq_restore_masks(struct s9p_typec *t)
 		r = tc_xupdate(t, a, REG_PD_INT_M, 0xff, t->sv_pd_int_m, "G-USBC-IRQ");
 		if (!r)
 			t->pend_pdm = false;
+		ret = ret ?: r;
+	}
+	if (t->pend_uicm) {	/* int15 hook: the consumer's APCmdResI unmask */
+		r = tc_xupdate(t, a, REG_UIC_INT_M, 0xff, t->sv_uic_int_m, "G-USBC-IRQ");
+		if (!r)
+			t->pend_uicm = t->uicm_on = false;
 		ret = ret ?: r;
 	}
 	return ret;
@@ -1600,7 +1872,7 @@ static void tc_stop(struct s9p_typec *t, const char *why)
 		ret = 0;
 		if (t->vbus_on || tc_otg_fields_pending(t))
 			ret = tc_otg_off(t, why);
-		if (t->pend_intsrc || t->pend_ccm || t->pend_pdm)
+		if (t->pend_intsrc || t->pend_ccm || t->pend_pdm || t->pend_uicm)
 			ret = tc_irq_restore_masks(t) ?: ret;
 		if (!ret)
 			break;
@@ -1611,6 +1883,9 @@ static void tc_stop(struct s9p_typec *t, const char *why)
 			why, TC_STOP_TRIES, t->vbus_on ? "ON" : "off",
 			t->wr_ilim, t->wr_fsw, t->wr_skip,
 			t->pend_intsrc, t->pend_ccm, t->pend_pdm);
+	if (t->pend_uicm)	/* int15 hook: only ever set with a consumer */
+		dev_err(t->dev, "%s: UIC_INT_M not restored to %02x: ownership given up\n",
+			why, t->sv_uic_int_m);
 	tc_otg_qos(t, false);
 	if (t->ws_held)
 		__pm_relax(t->ws);
@@ -1642,6 +1917,7 @@ static struct s9p_typec *tc_probe(struct s9p_muic *m)
 	t->role_req = USB_ROLE_DEVICE;
 	t->role_req_t = jiffies;
 	mutex_init(&t->lock);
+	spin_lock_init(&t->hk_qlock);	/* int15 hook */
 	INIT_DELAYED_WORK(&t->work, tc_work);
 	INIT_DEFERRABLE_WORK(&t->idle, tc_idle_work);
 	t->otg_armed = of_property_read_bool(np, "samsung,g-otg-armed");
@@ -1730,6 +2006,7 @@ static int s9p_muic_probe(struct i2c_client *client)
 	if (!m)
 		return -ENOMEM;
 	m->client = client;
+	mutex_init(&m->cmd_lock);
 	i2c_set_clientdata(client, m);
 
 	hw = muic_read(m, REG_UIC_HW_REV);
