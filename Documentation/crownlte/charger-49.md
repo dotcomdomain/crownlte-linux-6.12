@@ -330,27 +330,29 @@ existing PASS/FAIL line stays meaningful. At probe:
   `mx_aicl_work()`, `mx_chg49_arm()`, over stub registers in a closed loop, and
   compares each 10 s poll with kick49-test's 4.9 model (extended) plus a model
   of 4.9's current selection, Rp, chg_limit, mix, siop, swelling currents,
-  AICL and call timing written from the 4.9 source. 31 named scenarios (each
-  run with 5 gate combinations) and random walks (1500 sequences, ~195,000
+  AICL and call timing written from the 4.9 source. 32 named scenarios (most
+  run with 5 gate combinations) and random walks (1500 sequences, 230,078
   polls: cable kinds incl. Rp, PRCHGTYP, DCD timeout, PD, wireless, 9 V;
   temperatures through every 4.9 zone; siop_level changes; AICL bursts;
   battery/input check failures; write, read-back and fallback failures;
-  unreadable USB-C status). Checked every poll: the registers equal 4.9's
+  CNFG_09 changed behind the driver; unreadable USB-C status). Checked every
+  poll: the registers equal 4.9's
   values whenever 4.9 charges; no field rises while 4.9 has charging off; the
   unplug restores the probe values and 4350 mV; the kick decision; the
   safety timer (ms); the fallback and no-kick-after-a-failed-fallback rules;
   closed gates: no write and int14's kick. Result: PASS, 0 mismatches.
 - `kick49-test.py`: the C harness and the Sec49 model gained siop_level, the
   float-voltage state and the continue_monitor flag; all r5 scenarios and
-  random walks still PASS; `kick49-mutants.sh` unchanged.
+  random walks still PASS (1,650,000 polls, 0 mismatches); `kick49-mutants.sh`
+  unchanged, 52 of 52 caught.
 - `chg49-mutants.sh`: 36 mutations (the owner rule three ways, each CV
   restore and the CV drop, the unplug, type-change resets, the USB-C glitch
   hold, read-back, expected-value check, fallback, fallback-failure kick, Rp,
   Rp on CDP, DCD timeout, PRCHGTYP, PD, the sub-switch, the mix formula and
   siop rule, chg_limit thresholds and its 14.5 W branch, siop limits and
   stop_timer, swelling and cold-tier caps, topoff, recompute timing, AICL
-  floor/HV/trigger, the kick's expected-value and CC checks). Result in the
-  commit message and integration notes.
+  floor/HV/trigger, the kick's expected-value and CC checks): 36 of 36 caught.
+- The int14 host-test suite on this tree: every entry rc 0.
 
 ## 6. Trial packs and run sheet
 
