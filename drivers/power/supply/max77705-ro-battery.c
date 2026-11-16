@@ -2279,6 +2279,7 @@ static u8 mx_c49_code(const struct mx_c49 *t, u8 reg)
 static void mx_chg49_unsafe(struct mx_ro *m, const char *why)
 {
 	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST], v, rb;
+	int st = 0;
 
 	if (m->c49_unsafe)
 		return;
@@ -2289,21 +2290,31 @@ static void mx_chg49_unsafe(struct mx_ro *m, const char *why)
 			why);
 		return;
 	}
+	/*
+	 * int15 (G-OTG x G-CHG-RESTART): the CNFG_00 read-modify-write holds the
+	 * shared leaf lock from the read to the read-back, as mx_chg_restart()
+	 */
+	exynos9810_max77705_chg_cnfg00_lock();
 	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v) || !(want & MX_RESTART_CHG) ||
 	    (v != want && v != (want & ~MX_RESTART_CHG))) {
+		st = 1;
+	} else if (v == want) {
+		m->writes++;
+		if (mx_chg_restart_write(m->adap, v, false) < 0 ||
+		    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &rb) ||
+		    rb != (want & ~MX_RESTART_CHG))
+			st = 2;
+	}
+	exynos9810_max77705_chg_cnfg00_unlock();
+	if (st == 1) {
 		dev_err(m->dev, "chg-49: no safe charger state could be verified (%s); CNFG_00 not readable or not this driver's: no kick for the rest of the boot, the watchdog ends charging within ~80 s\n",
 			why);
 		return;
 	}
-	if (v == want) {
-		m->writes++;
-		if (mx_chg_restart_write(m->adap, v, false) < 0 ||
-		    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &rb) ||
-		    rb != (want & ~MX_RESTART_CHG)) {
-			dev_err(m->dev, "chg-49: no safe charger state could be verified (%s); the CHG-off write failed: no kick for the rest of the boot, the watchdog ends charging within ~80 s\n",
-				why);
-			return;
-		}
+	if (st == 2) {
+		dev_err(m->dev, "chg-49: no safe charger state could be verified (%s); the CHG-off write failed: no kick for the rest of the boot, the watchdog ends charging within ~80 s\n",
+			why);
+		return;
 	}
 	m->c49_chg_off = true;
 	dev_err(m->dev, "chg-49: no safe charger state could be verified (%s): charging ended now (CNFG_00 CHG cleared through G-CHG-RESTART), no kick and no CHG-on for the rest of the boot\n",

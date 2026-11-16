@@ -69,6 +69,10 @@ m s2-unsafe-kicks-same-poll '	if (m->c49_unsafe)
 	if (!(s->cnfg00' '	if (!(s->cnfg00'
 m s2-dead-raises '		t.in_code = min(t.in_code, cons.in_code);
 		raise = false;' '		t.in_code = min(t.in_code, cons.in_code);'
+# int15 R1: the safety stop's CNFG_00 read-modify-write holds the shared lock
+m int15-safety-stop-unlocked '	exynos9810_max77705_chg_cnfg00_lock();
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v) || !(want & MX_RESTART_CHG) ||' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v) || !(want & MX_RESTART_CHG) ||' '	exynos9810_max77705_chg_cnfg00_unlock();
+	if (st == 1) {' '	if (st == 1) {'
 # S3: an unreadable USB-C status
 m s3-unknown-keeps-target '		mx_c49_cons(m, &t);
 		mx_c49_cv(m, &t);

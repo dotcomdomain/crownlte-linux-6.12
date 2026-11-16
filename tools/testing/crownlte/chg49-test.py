@@ -189,6 +189,12 @@ static u64 wd_t;
 static long aicl_due = -1;
 static unsigned long nwr49;
 static int ws_held;
+/* the int15 shared CNFG_00 lock: nesting, unheld release, held at the end of a
+ * poll, or (LOCK_ALL: every CNFG_00 write; else the chg-49 safety stop) a
+ * CNFG_00 write without it: violations 64 / 128 */
+static int cnfg00_locked;
+static void exynos9810_max77705_chg_cnfg00_lock(void) { if (cnfg00_locked) viol |= 64; cnfg00_locked = 1; }
+static void exynos9810_max77705_chg_cnfg00_unlock(void) { if (!cnfg00_locked) viol |= 64; cnfg00_locked = 0; }
 #define ktime_get_boottime() ((s64)0)
 #define ktime_to_ms(x) (g_now + (u64)(x))
 #define dev_err(d, ...) ((void)(d))
@@ -276,7 +282,10 @@ static int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags,
 	if (addr != 0x69) { viol |= 1; return -EIO; }
 	old = chg[cmd];
 	switch (cmd) {
-	case 0xb7: if ((old ^ nv) & ~0x01) viol |= 2; break;
+	case 0xb7:
+		if ((old ^ nv) & ~0x01) viol |= 2;
+		if (!cnfg00_locked && (LOCK_ALL || M.c49_unsafe)) viol |= 128;
+		break;
 	case 0xbd: if ((old ^ nv) & ~0x03) viol |= 4; break;
 	case 0xb9: if ((old ^ nv) & ~0x3f) viol |= 8; break;
 	case 0xba: if ((old ^ nv) & ~0x07) viol |= 8; break;
@@ -431,6 +440,7 @@ static void run_aicl_until(u64 t)
 		before = chg[0xc0];
 		viol = 0;
 		mx_aicl_work(&M.aicl.work);
+		if (cnfg00_locked) { viol |= 64; cnfg00_locked = 0; }
 		printf("A %llu %d %d %d %d %d %d %d\n", (unsigned long long)g_now, before, chg[0xc0],
 		       M.c49_dead, M.c49_unsafe, viol, chg[0xb7], w_class);
 	}
@@ -511,6 +521,7 @@ int main(void)
 			sret = (inj & """ + str(INJ_SFAIL) + r""") ? -EIO :
 			       do_sample(&s, bi, w_tb, w_tc, w_tu, w_v, w_capa, w_iavg);
 			mx_kick_supervise(&M, sret ? NULL : &s);
+			if (cnfg00_locked) { viol |= 64; cnfg00_locked = 0; }
 			if (!sret)
 				M.snap = s;
 			why = M.kicking ? NULL : M.kick_why;
@@ -544,6 +555,7 @@ int main(void)
 			M.stopping = true;
 			mx_chg_restart_unbind(&M);
 			mx_chg49_unbind(&M);
+			if (cnfg00_locked) { viol |= 64; cnfg00_locked = 0; }
 			aicl_due = -1;
 			printf("U %d %d %d %d %d %d %d %d\n", chg[0xc0], chg[0xb9], chg[0xbb], b04, chg[0xb7],
 			       viol, M.c49_unsafe, M.c49_dead);
@@ -562,7 +574,11 @@ def build(src, tmp):
         if mm:
             blocks.append(mm.group(0))
     body = "".join(cut_opt(text, n) for n in FUNCS)
-    c = HARNESS_HEAD + defines(text) + "\n" + "".join(blocks) + HARNESS_STUBS + body + HARNESS_MAIN
+    # int15 R1: once G-CHG-RESTART's own CNFG_00 RMW takes the shared lock (the
+    # tree merged with integration-15), every CNFG_00 write must hold it
+    lock_all = "exynos9810_max77705_chg_cnfg00_lock" in cut_opt(text, "mx_chg_restart")
+    c = (HARNESS_HEAD + "#define LOCK_ALL %d\n" % lock_all + defines(text) + "\n" + "".join(blocks) +
+         HARNESS_STUBS + body + HARNESS_MAIN)
     cf = os.path.join(tmp, "c49.c")
     open(cf, "w").write(c)
     exe = os.path.join(tmp, "c49")
