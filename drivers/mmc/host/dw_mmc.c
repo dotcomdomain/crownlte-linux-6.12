@@ -1572,7 +1572,15 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		/* Turn clock off before power goes down */
 		dw_mci_setup_bus(slot, false);
 
-		if (!IS_ERR(mmc->supply.vmmc))
+		/*
+		 * crownlte int15 s3 (Sol R3 S10), Exynos9810 (vswitch_49): the
+		 * I/O rail goes off first and vmmc only once vqmmc is off, so
+		 * vqmmc is never on into an unpowered card (back-powering).
+		 * 4.9 (and upstream) switched vmmc off first (4.9
+		 * dw_mmc.c:1924-1933); that order is kept for other hosts.
+		 */
+		if (!IS_ERR(mmc->supply.vmmc) &&
+		    !(drv_data && drv_data->vswitch_49))
 			mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
 
 		if (!IS_ERR(mmc->supply.vqmmc) && slot->host->vqmmc_enabled) {
@@ -1604,6 +1612,25 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 			}
 		} else {
 			slot->host->vqmmc_enabled = false;
+		}
+
+		if (!IS_ERR(mmc->supply.vmmc) && drv_data && drv_data->vswitch_49) {
+			if (slot->host->vqmmc_enabled)
+				/*
+				 * vqmmc refused to go off (reference kept):
+				 * vmmc stays on with it (safe) and keeps its
+				 * reference (mmc->regulator_enabled); the next
+				 * power off retries both, I/O rail first.
+				 */
+				dev_warn(slot->host->dev,
+					 "vqmmc still on: vmmc left on, next power off retries\n");
+			else
+				/*
+				 * The provider also refuses (-ECANCELED, reference
+				 * kept) unless vqmmc freshly reads off, e.g. after a
+				 * vqmmc error that dropped the reference.
+				 */
+				mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
 		}
 
 		regs = mci_readl(slot->host, PWREN);
