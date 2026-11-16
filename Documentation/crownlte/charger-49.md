@@ -183,11 +183,16 @@ refuses anything else: CNFG_09 bits 6:0 <= 0x77 (3000 mA), CNFG_02 bits 5:0 <=
 0x39 (2850 mA), CNFG_03 bits 2:0 <= 0x05 (400 mA), CNFG_04 bits 5:0 = 0x13 or
 0x03. CNFG_00 is never written by these gates (G-CHG-MODE stays impossible).
 
-`mx_chg49_set()`: read the register; it must equal the value this driver
-expects there (the probe value, or its own last verified write), else
-"register changed outside this driver"; write the field (other bits as read);
-read back; the read-back must equal the value written. The sample takes only
-verified read-backs (Sol R1-S1).
+`mx_chg49_set()`: read the register; the bits chg-49 owns there must equal
+the value this driver expects (the probe value, or its own last verified
+write), else "register changed outside this driver"; write the field, every
+other bit as just read; read back; the read-back must equal the byte written.
+CNFG_02 is shared with the USB-C boost (fix round 2, Sol R2-S7, section 2.7):
+chg-49 owns CHG_CC (bits 5:0) only, compares and writes nothing else there,
+and holds the shared CHG_CNFG lock from the read through the read-back. A
+write that was sent but not read back is remembered (`c49_try[]`): it may
+have reached the register, and the recovery (2.8) accepts it. The sample
+takes only verified read-backs (Sol R1-S1).
 
 Before anything is applied, every register chg-49 manages, armed or not
 (CNFG_02/03/04, and CNFG_09 while the charger owns it), must hold what the
@@ -198,32 +203,43 @@ read-back failure, calls `mx_chg49_fail()` (Sol R1-S2):
   state); the CV down to at most 4.9's present float voltage (a swelling
   4150 mV is kept); the topoff as it is; each write read back;
 - the bits outside the fields, and every field of a closed gate, must still be
-  the probe values;
+  the probe values (CNFG_02 OTG_ILIM excepted: the boost's, 2.7);
 - from then on chg-49 only lowers (`c49_dead`): every later target is capped
   at the conservative values and no field rises, also not at an unplug; the
   kick runs on int14's checks (CC <= 1500 mA);
 - if any of that cannot be verified (a read fails, a write fails, a foreign bit
-  or a changed closed field), `mx_chg49_unsafe()`: no kick for the rest of the
-  boot and, with G-CHG-RESTART open (int14 r4 on), CNFG_00 CHG cleared at once
-  through G-CHG-RESTART's CHG-off write, read back: charging ends in that poll.
-  That read-modify-write holds the shared CNFG_00 lock of integration-15
-  (`exynos9810_max77705_chg_cnfg00_lock()`, section 2.7) from the read to the
-  read-back, so it cannot drop the USB-C boost's OTG|BOOST bits.
-  No CHG-on follows (not at unbind/shutdown either) and the wakeup source is
-  released. With G-CHG-RESTART closed, or if the CHG-off write fails, the
-  charger keeps its present settings until its watchdog expires (~80 s,
-  inferred from the q34/q48 logs) and stays off until a reboot; the log says
-  which.
+  or a changed closed field), `mx_chg49_unsafe()`: no kick and, with
+  G-CHG-RESTART open (int14 r4 on), CNFG_00 CHG cleared at once (CHG-off:
+  field only, the byte just read with bit 0 cleared, under the shared
+  CHG_CNFG lock from the read to the read-back, whatever the boost's OTG|BOOST
+  bits hold; 2.7), read back: charging ends in that poll; a CHG-off that
+  failed on a transfer error is tried again at every poll. A failure that was
+  only an I2C transfer error gets the bounded recovery (2.8); anything else
+  (a value read that this driver did not write, a read-back that is not the
+  byte written, a changed closed field) latches: no kick and no CHG-on for
+  the rest of the boot (not at unbind/shutdown either), the wakeup source
+  released. With G-CHG-RESTART closed every failure latches, and the charger
+  keeps its present settings until its watchdog expires (~80 s, inferred from
+  the q34/q48 logs) and stays off until a reboot; the log says which.
 
 The conservative values (`mx_c49_cons()`) are never above the probe values
 and never above the lowest 4.9 wired caps: input 425 mA (the mix limit,
-CNFG_09 0x10), charging current 500 mA (TIMEOUT); topoff the probe value. They
-are below every 4.9 cap for any cable and state.
+CNFG_09 0x10), charging current 500 mA (TIMEOUT); topoff at most 4.9's 200 mA
+(fix round 2: the probe topoff can be outside 4.9's range, up to 500 mA, which
+the writer refuses, so a change from a programmed type to these values fell
+back). They are below every 4.9 cap for any cable and state.
 
 Order inside a poll: CV first (4.9 writes the swelling float voltage before it
 turns charging on), then input limit, charging current, topoff (4.9 order).
 
 ### 2.3 When it writes (the policy interplay)
+
+`mx_chg49_step()` first checks CNFG_00 field by field (fix round 2, Sol
+R2-S7): OTG|BOOST (bits 3 and 1) are the USB-C boost's, every other bit must
+be this driver's (the probe value, or it with CHG cleared while
+G-CHG-RESTART owes the CHG-on), else hands off for that poll. While the boost
+is on, decreases only (no raise, no AICL start): the swelling CV and a lower
+limit still apply, as WCIN can charge while CHGIN sources.
 
 `mx_kick_check()` now runs: sensor checks; the 4.9 policy step; then
 
@@ -307,41 +323,116 @@ charges again).
 `mx_chg49_unbind()` (from `mx_cancel()`, after the G-CHG-RESTART unbind rule):
 input limit and charging current down to the conservative values (never up),
 topoff and CV as they are (a swelling 4150 mV stays); read back, failures
-logged. After a chg-49 safety stop nothing is written and CHG stays cleared.
+logged. Fix round 2: as the fallback, from whatever the field holds (a value
+changed behind the driver included; the bits outside the field must still be
+the probe values, CNFG_02 OTG_ILIM excepted), the read and write tried up to 3
+times while the read is what failed, CNFG_09 not while the USB-C firmware owns
+it (AUTOIBUS clear in the last sample, as the poll). After a chg-49 safety stop
+(recovering or latched) nothing is written and CHG stays cleared.
 SBoot programs the charger at the next boot. The AICL work is cancelled
 synchronously after the monitor.
 
-### 2.7 integration-15: the CNFG_00 lock and the merge
+### 2.7 integration-15: the shared CHG_CNFG lock, field ownership and the merge
 
 integration-15 (a41ef37b3, cb2223a94) puts every CNFG_00 read-modify-write
 under one leaf lock, `exynos9810_max77705_chg_cnfg00_lock()/unlock()` in the
-MUIC driver: the USB-C boost (G-OTG) and G-CHG-RESTART's CHG off/on. chg-49
-writes CNFG_00 in one place only, the safety stop's CHG-off in
-`mx_chg49_unsafe()` (the gates never touch the CNFG_00 mode bits: G-CHG-MODE
-closed); it takes that lock (d91642dd1). The lock API itself is ported into
-chg-49 byte for byte from a41ef37b3 (13225f43c: the header declarations and
-stubs, the mutex and the two exported functions; nothing else of that
-commit).
+MUIC driver: the USB-C boost (G-OTG) and G-CHG-RESTART's CHG off/on. The lock
+API itself is ported into chg-49 byte for byte from a41ef37b3 (13225f43c: the
+header declarations and stubs, the mutex and the two exported functions;
+nothing else of that commit).
 
-Merging chg-49 onto integration-15 (checked against f9c344c04 and, with a
-build and the tests, dd8a5c3d4): the driver, the MUIC driver, power-gates.md
-and kick49-test.py merge automatically; one textual conflict in
-`include/linux/soc/samsung/exynos9810-max77705-muic.h`, where int15's
-d914656cf appended its USB-C hook declarations right after the same lock
-lines. Resolution: take integration-15's header unchanged (a superset of
-chg-49's). The merged tree: max77705-ro-battery.o and
-exynos9810-max77705-muic.o build with W=1 and no warning; the merged driver
-has three CNFG_00 lock sites (int15's two, chg-49's one) and one lock
-definition; chg49-test PASS with every CNFG_00 write required to hold the
-lock (the harness switches to that when G-CHG-RESTART's own path takes it);
-kick49-test PASS; int15's kick49-mutants 54 of 54.
+Fix round 2 (Sol R2-S7, the owner's decision, int15 told the same): the same
+lock (same API names) covers every shared CHG_CNFG read-modify-write, CNFG_00
+and CNFG_02; the comments in the header and the MUIC driver say so, in
+integration-15's own wording. The boost programs CNFG_02 OTG_ILIM before it
+turns on and restores it after it turned off, so a chg-49 poll can run with
+OTG_ILIM changed while CNFG_00 is still the probe value; before round 2 that
+read as foreign bits and stopped charging for the boot. Field ownership:
+
+| register | chg-49 | the USB-C boost (G-OTG) | the rest |
+|---|---|---|---|
+| CNFG_00 0xB7 | bit 0 CHG: the safety stop's CHG-off and the recovery's one CHG-on (G-CHG-RESTART's writer) | OTG|BOOST (bits 3, 1) | probe values (G-CHG-MODE closed): compared, never written |
+| CNFG_02 0xB9 | CHG_CC (bits 5:0) | OTG_ILIM (bits 7:6) | - |
+
+chg-49 never compares, latches on or writes a field it does not own; every
+CNFG_02 write (the step, AICL never, the fallback, the recovery, the unbind)
+and every chg-49 CNFG_00 write holds the lock from the read through the
+read-back and writes the byte just read with only its own field changed
+(lock order: the driver lock, then the leaf lock). The kick check and the
+self-test compare CNFG_02 on bits 5:0 once a chg-49 gate is armed (closed:
+the whole byte, as int14). chg49-test runs the boost as a second writer
+(setup, on, off, restore; between runs, preempting right after one of the
+driver's reads, or holding the lock mid-RMW across a run), including both
+transition windows.
+
+Merging chg-49 onto integration-15: see section 2.9 (round 2).
 
 The later chg49-hv work (AFC, QC 2.0, PD) attaches to int15's USB-C
 command-result consumer hook, `exynos9810_max77705_usbc_register()`
 (d914656cf; ownership table in integration-15.md section 2.5): it never reads
 the MCU latches or the command window itself.
 
-### 2.8 What stays as before
+### 2.8 The bounded recovery (fix round 2)
+
+A failure that was only an I2C transfer error (a read, a write or a read-back
+transfer that failed; nothing read that was wrong) with G-CHG-RESTART open
+starts an episode instead of the latch:
+- charging stays off: the safety stop's CHG-off (read back; tried again at
+  every poll after a transfer error);
+- attempts only from the kick check of a poll whose sample is fresh and valid,
+  after the 4.9 policy and the kick's battery/input checks passed (4.9 would
+  charge), with an input and the boost off; a poll without them waits and
+  uses no attempt; never a kick in that poll;
+- at most 3 attempts per episode, the first 10 s after the failure, then
+  20 s and 30 s later (~60 s); at most 8 recoveries per boot;
+- one attempt: the CHG-off must have been read back; every managed register
+  read fresh: the bits chg-49 owns must be the probe value outside the armed
+  fields, and in an armed field this driver's expected value or its last
+  write that was not read back; the input limit and charging current down to
+  at most min(the conservative values, the last 4.9 target), the CV to at most
+  4.9's present float voltage, each read back; all four read again and
+  compared; then one CHG-on (probe value with CHG cleared to the probe
+  value, under the shared lock), read back;
+- a transfer error ends the attempt (the CHG-off is made sure again); a value
+  that cannot be explained (in a field chg-49 owns, or outside them), a
+  read-back that is not the byte written, or the attempts used up latch: no
+  kick and no CHG-on for the rest of the boot;
+- after a recovery only decreases for the rest of the boot (`c49_dead`), the
+  target recomputed at the next poll, the kick from the next poll on (4.9's
+  restart handles a watchdog that expired meanwhile);
+- the wakeup source is held while an episode waits on an input outside a 4.9
+  stop that does not end by itself.
+
+Log lines: `chg-49: no safe charger state could be verified (...): ...; a
+transfer error only: verified recovery in 10 s (at most 3 attempts in ~60 s,
+charging off meanwhile)`, `chg-49: recovery attempt n of 3 failed (...): the
+next in N s, charging off meanwhile`, `chg-49: recovered after a transfer
+error (attempt n of 3, recovery m of 8 this boot): every managed register
+verified, ...`, or the latch: `... no kick and no CHG-on for the rest of the
+boot`.
+
+### 2.9 Merging with integration-15
+
+Merging chg-49 onto integration-15 1082c83e7 (round 2; `git merge-tree`, and
+a real merge in a temporary worktree): the driver, the MUIC driver,
+power-gates.md and kick49-test.py merge automatically. chg-49 uses
+integration-15's own `CNFG00_OTG_BOOST` line and name (c80327bc2), so the
+define a0b62b289 added for its closed-gate boost warning is the same line on
+both sides. One textual conflict, as in round 1, in
+`include/linux/soc/samsung/exynos9810-max77705-muic.h`: int15 appended its
+USB-C hook and G-OTG state declarations right after the lock lines.
+Resolution: take integration-15's header unchanged (a superset of chg-49's;
+the lock comment is the same text on both sides now). The merged tree:
+max77705-ro-battery.o and exynos9810-max77705-muic.o build with W=1 and no
+warning; one `CNFG00_OTG_BOOST` define; five lock sites in the battery driver
+(int15's two in G-CHG-RESTART, chg-49's three: the CNFG_02 write, the CHG-off,
+the recovery's CHG-on); chg49-test PASS with every CNFG_00 write required to
+hold the lock (LOCK_ALL; the harness cuts int15's `mx_otg_closed_check()` and its
+once-per-boot flag too, the G-OTG state stubbed as armed); kick49-test PASS; int15's
+bat-otg-closed-test PASS; int15's kick49-mutants 54 of 54; chg49-mutants
+71 of 71.
+
+### 2.10 What stays as before
 
 The 4.9 temperature policy, the safety timer, the CISD overvoltage latch, the
 watchdog kick and its CNFG_06 rules, G-CHG-RESTART and the wakeup-source rules
@@ -390,54 +481,87 @@ max77705-ro-battery ...-0036: chg-49: cable TA: now CNFG_09 47 (1800 mA) CNFG_02
 ```
 (The probe values shown are the int14 SDP trial's; the real ones are in the
 probe line.) Other suffixes: `(USB-C status unreadable: conservative values)`,
-`(input sagging: decreases only)`, `(after a fallback: decreases only)`. Failure
-lines: `chg-49: register .. : ...: down to safe values ...`, `chg-49: no safe
-charger state could be verified (...): charging ended now (CNFG_00 CHG cleared
-through G-CHG-RESTART) ...`.
+`(input sagging: decreases only)`, `(the USB-C boost is on: decreases only)`,
+`(after a fallback: decreases only)`. Failure lines: `chg-49: register .. :
+...: down to safe values ...`, `chg-49: no safe charger state could be
+verified (...): charging ended now (CNFG_00 CHG cleared through
+G-CHG-RESTART) ...`, and the recovery lines of 2.8.
 
 PASS: no fallback, and while kicking every armed field holds what the last poll
 applied (the conservative values for PD, wireless, 9 V without the sub-switch,
-an unreadable status). The second line ends `FELL BACK (decreases only)` or `NO
-SAFE STATE (no kick, CHG cleared)` after a failure. The selftest's
+an unreadable status). The second line also reports `recoveries N` and ends
+`FELL BACK (decreases only)` after a fallback (also after a recovery), `NO
+SAFE STATE (recovering, no kick, CHG cleared)` during an episode, or `NO SAFE
+STATE (no kick, CHG cleared)` after the latch. The selftest's
 `chg_cnfg_changed` compares CNFG_02/03/04/09 with the expected values, so the
 existing PASS/FAIL line stays meaningful. At probe:
 `chg-49: G-CHG-CURRENT ARMED (...), G-CHG-CV ARMED; probe CNFG_09 13 (500 mA) ...`.
 
 ## 5. Tests
 
-- `tools/testing/crownlte/chg49-test.py` (fix round 1, Sol R1-S6): compiles,
-  cut out of the driver, its own structs, `mx_read()`/`mx_read_u8()`, the three
-  real writers (kick, G-CHG-RESTART, chg-49) and the whole poll path from
-  `mx_kick_supervise()` down, `mx_aicl_work()`, `mx_chg49_arm()` and the unbind
-  paths, over a stub SMBus charger: a watchdog (80 s without a kick: CHG_DTLS
+- `tools/testing/crownlte/chg49-test.py` (fix rounds 1 and 2): compiles, cut
+  out of the driver, its own structs, `mx_read()`/`mx_read_u8()`/
+  `mx_fg_word()`, the three real writers (kick, G-CHG-RESTART, chg-49), the
+  real sample (`mx_update()` -> `mx_sample()`: the fuel gauge words, the
+  thermistor ADC path, the classification and the health chain; round 2,
+  Sol R2-S6) and the whole poll path from `mx_kick_supervise()` down (the 4.9
+  policy step, chg-49 and its recovery, the kick, G-CHG-RESTART, the wakeup
+  source), `mx_aicl_work()`, `mx_chg49_arm()` and the unbind paths, over a
+  stub SMBus charger and fuel gauge: a watchdog (80 s without a kick: CHG_DTLS
   0x0B until CHG is set again), weak sources (AICL, or a collapse to
-  undervoltage with or without CHGIN_OK), per-read failures, write / read-back /
-  fallback failures, an unreadable USB-C status, registers changed behind the
-  driver, varied probe values (input up to 3200 mA, CC up to 3150 mA, CV
-  4300/4350/4360 mV); AICL work on its own 100 ms timeline interleaved with
-  cable, Rp and unplug changes between the polls. Absolute invariants on every
-  poll, AICL step and kick: writer confinement (CNFG_00 only bit 0, CNFG_06
-  only WDTCLR, the four fields, CV 4350/4150 only); input and charging current
-  never above 4.9's cap for the cable actually attached (ground truth) and
-  policy; CV <= 4150 mV whenever 4.9's float voltage is 4150; no rise while 4.9
-  is off, the checks fail, the status is unreadable or the input sags; a kick
-  only in a verified state; after an unverifiable state no kick and CHG
-  cleared in the same poll; unbind at most the conservative values. On clean
-  sequences also 4.9 parity (registers, kick, safety timer) with the 4.9 model
-  on the driver's 30 s full-poll clock. 19 named scenarios, including every
-  Sol R1 reproduction (each fails on the pre-fix driver 66e312248), and 1500
-  random sequences (728 clean), 195,655 polls, 570 fallbacks, 261 unverifiable
-  states: 0 violations.
-- `kick49-test.py`: its harness gained the `c49_unsafe` field; PASS
-  (1,650,000 polls, 0 mismatches); `kick49-mutants.sh` 52 of 52.
-- `chg49-mutants.sh`: 50 mutations (the round-0 set on the new code plus the
-  fix-round ones: no verification, the old sample overwrite, the fallback's old
-  probe restore and missing caps, foreign bits accepted, no CHG-off, a kick in
-  the unverifiable poll, raises after a fallback, unknown status keeping the
-  target or raising, Rp change ignored, sag taken as unplug, the undervoltage
-  early return, AICL needing a valid input or not started on a sag, the
-  unconfirmed unplug, conservative values above the tables, the safety stop
-  without the int15 CNFG_00 lock): 51 of 51 caught.
+  undervoltage with or without CHGIN_OK), per-read failures and read/write
+  failure bursts, write / read-back / fallback / CHG-off failures (also inside
+  the AICL worker), an unreadable USB-C status, registers changed behind the
+  driver (also right after one of its reads), battery absent and dead,
+  varied probe values (input up to 3200 mA, CC up to 3150 mA, topoff up to
+  500 mA, CV 4300/4350/4360 mV). The USB-C boost is a second writer of CNFG_00
+  OTG|BOOST and CNFG_02 OTG_ILIM, each step an RMW under the shared lock:
+  between runs, preempting right after one of the driver's reads (blocked
+  until its unlock while it holds the lock), or holding the lock mid-RMW across
+  a run (Sol R2-S7). Event order (Sol R2-S6): every AICL work item due at or
+  before an event's time runs first in the old world (an item due at the
+  event's own ms runs first); `queue_delayed_work()` keeps a pending item's
+  deadline. Invariants after every poll, every AICL worker run (Sol R2-S8)
+  and the unbind: writer confinement (CNFG_00 only bit 0, CNFG_06 only WDTCLR,
+  the four fields, CV 4350/4150 only, never OTG_ILIM; CNFG_02 and chg-49's
+  CNFG_00 writes under the lock; no update lost against the boost); input and
+  charging current never above 4.9's cap for the cable actually attached and
+  the 4.9 policy; CV <= 4150 mV whenever 4.9's float voltage is 4150; no rise
+  while 4.9 is off, the checks fail, the status is unreadable, the input sags,
+  the boost is on, after a fallback or during a recovery; the worker only
+  lowers, never below 4.9's 300 mA floor, and runs AICL on 5 V wired types
+  only; a kick only in a verified state (also: every bit outside the chg-49
+  fields the probe value); the safety stop clears CHG in the same run, CHG
+  stays cleared while a recovery waits, no kick while unsafe, in the
+  recovering poll or after the latch, a recovery ends with CHG set, at most
+  the conservative values and 4.9's CV; after a fallback at most the
+  conservative values; a failed write never ignored, a failed fallback write
+  always the safety stop; no fallback or safety stop without a fault source
+  (the boost and its transition windows included); the driver's 4.9 float
+  voltage state equals the model's; unbind at most the conservative values. On
+  clean sequences also 4.9 parity (registers, kick, safety timer). 53 named
+  scenarios, including every Sol R1 and R2 reproduction, and 1500 random
+  sequences (606 clean, 291 with the boost): 191,250 polls, 3,735 AICL worker
+  runs, 64,479 kicks, 26,419 chg-49 writes, 483 fallbacks, 300 without a safe
+  state (105 recovered, 183 latched), 0 violations. 100 further seeds (20 to
+  119): 100 of 100 PASS.
+  On the fix-round-1 driver (058570930) the new harness fails every S7
+  scenario (with the CNFG_02 lock requirement off as well: the boost windows,
+  the interleavings, the CHG-off during the boost), every recovery scenario and
+  the unbind scenario; the S6 and S8 scenarios check the harness itself and
+  pass there.
+- `kick49-test.py`: its harness gained `c49_latched`, and its 4.9 model an
+  optional sampled `chg_on` for the input-undervoltage rule (default as
+  before); PASS (1,650,000 polls, 0 mismatches); `kick49-mutants.sh` 52 of 52.
+- `chg49-mutants.sh`: 71 mutations, 71 caught (the round-0 and round-1 set on the new
+  code, plus round 2: the worker ignoring its failed write, the fallback
+  without the safety stop, CNFG_02 compared as a whole byte or OTG_ILIM owned,
+  an unlocked CNFG_02 write, a CNFG_02 write from the cached value, a CHG-off
+  that is not field only, hands-off or raises while the boost is on, the
+  conservative topoff at the probe value, transport and semantic failures
+  swapped, a recovery without verification, accepting a foreign field, without
+  lowering, without its bound or the CHG-off retry, a kick in the recovery poll,
+  an unlocked CHG-on, the unbind from the cached value).
 - The int14 host-test suite on this tree: every entry rc 0.
 
 ## 6. Trial packs and run sheet
@@ -507,3 +631,10 @@ connector, the charger makes noise, or the screen shows a charging error.
   them (probe line).
 - AUTOIBUS = 0 on some input (USB-C firmware owning the limit) would leave the
   input limit to the MCU; the log says so once.
+- int14's `mx_sample()` updates the temperature-health hysteresis only when the
+  charger reports no DEAD battery, no input over- or undervoltage: during such a
+  report the hysteresis stands still (conservative; int14 code, unchanged here;
+  the chg49-test model follows it).
+- A CNFG_00 with the boost on at probe makes chg-49 hands-off for the boot (the
+  probe value would contain OTG|BOOST), as int14's kick check; integration-15's
+  closed-gate warning logs such a boot.

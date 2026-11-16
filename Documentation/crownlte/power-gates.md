@@ -110,7 +110,7 @@ A kick is sent only if all of these hold; otherwise no kick, and the first stop
 | charger state | CHG_DTLS a known code; no charging state (0x0-0x3) without CHGIN/WCIN |
 | input (raw DETAILS_00, every sample, independent of the cable type) | CHGIN_DTLS and WCIN_DTLS not 01 (UV) or 10 (OV); CHGIN_OK with CHGIN_DTLS 11, or WCIN_OK with WCIN_DTLS 11 (4.9 `max77705_get_vbus_state()`, `max77705_get_charging_health()`). No valid input = no kick |
 | CNFG_00 | WDTEN set, value unchanged since probe |
-| CNFG_02 / CNFG_04 | unchanged since probe; CC <= 1500 mA, CV <= 4350 mV. chg-49 (G-CHG-CURRENT / G-CHG-CV armed): the value this driver last wrote (or the probe value), CNFG_03 and CNFG_09 too while G-CHG-CURRENT is live; CC <= 2850 mA, input <= 3000 mA (charger-49.md) |
+| CNFG_02 / CNFG_04 | unchanged since probe; CC <= 1500 mA, CV <= 4350 mV. chg-49 (G-CHG-CURRENT / G-CHG-CV armed): the value this driver last wrote (or the probe value), CNFG_03 and CNFG_09 too while G-CHG-CURRENT is live; CNFG_02 on CHG_CC (bits 5:0) only, OTG_ILIM (7:6) is the USB-C boost's (fix round 2); CC <= 2850 mA, input <= 3000 mA (charger-49.md) |
 | CNFG_06 | CHGPROT = 11; bits 7:2 unchanged since probe (a mismatch or locked CHGPROT stops kicking for the boot) |
 
 Shutdown (`.shutdown`) and unbind stop the kicks and all three works
@@ -374,19 +374,25 @@ the daily DTB stays closed until the hardware trials pass.
 anything is applied, re-read before and read back after each write; on any
 mismatch or failure a fallback that only lowers (never above the conservative
 values or 4.9's limits, the swelling CV kept); if no safe state can be verified
-no kick and, with G-CHG-RESTART open, CNFG_00 CHG cleared at once), the policy
-interplay (no raise while 4.9 has charging off, the kick's battery/input checks
-fail, the USB-C status is unreadable or the input sags; decreases at once; a
-confirmed unplug to the conservative values and 4350 mV; Rp changes and AICL
-as 4.9, also on a sagging input),
-the self-test and the tests (chg49-test, chg49-mutants).
+no kick and, with G-CHG-RESTART open, CNFG_00 CHG cleared at once; fix round 2:
+a failure that was only an I2C transfer error gets a bounded, verified
+recovery (3 attempts in ~60 s, charging off meanwhile, one CHG-on under the
+shared lock, then decreases only), anything else latches until a reboot), the
+shared CHG_CNFG lock and field ownership with the USB-C boost (CNFG_00
+OTG|BOOST and CNFG_02 OTG_ILIM are G-OTG's; every CNFG_02 and chg-49 CNFG_00
+read-modify-write under `exynos9810_max77705_chg_cnfg00_lock()`; decreases
+only while the boost is on), the policy interplay (no raise while 4.9 has
+charging off, the kick's battery/input checks fail, the USB-C status is
+unreadable or the input sags; decreases at once; a confirmed unplug to the
+conservative values and 4350 mV; Rp changes and AICL as 4.9, also on a
+sagging input), the self-test and the tests (chg49-test, chg49-mutants).
 
 | gate | status | registers |
 |---|---|---|
 | G-CHG-CURRENT (5 V parity) | open for testing (trial DTB only) | CNFG_09 CHGIN_ILIM, CNFG_02 CHG_CC, CNFG_03 TO_ITH |
 | G-CHG-CURRENT 9 V sub-switch | trial DTB `-chg49-hv` only; inert: no HV negotiation in chg-49 | as above, 4.9's 9V_TA values |
 | G-CHG-CV | open for testing (trial DTB only) | CNFG_04 CHG_CV_PRM, 4350 / 4150 mV only |
-| G-CHG-MODE | closed (owner) | CNFG_00 mode / BUCK: never written by chg-49 |
+| G-CHG-MODE | closed (owner) | CNFG_00 mode / BUCK: never written by chg-49 (only CHG, bit 0, through G-CHG-RESTART's writer: the safety stop and the recovery's CHG-on) |
 
 ### Expected log
 
