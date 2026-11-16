@@ -41,4 +41,6 @@ mut restore-whole-byte s1b_cnfg02 's/^\t\*sv = v & mask;$/\t*sv = v;/; s/r = tc_
 mut stray-not-tracked s2_stray '/^static int tc_otg_stray_off/,/^}/s/^\t\t\tt->stray = true;$/\t\t\t;/'
 # s2: the found boost cleared without the read-back (tc_xupdate) but taken as off at once
 mut stray-off-unconfirmed s2_stray '/^static int tc_otg_stray_off/,/^}/s/^\tret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_00, CNFG00_OTG_CTRL, 0, "G-OTG");$/\tret = 0;/'
+# s3 (Sol R3-S9): the pending stray check not protected (only a confirmed stray is)
+mut pending-not-protected s3_pending 's/^\treturn t->stray || t->stray_check;$/\treturn t->stray;/'
 exit $missed

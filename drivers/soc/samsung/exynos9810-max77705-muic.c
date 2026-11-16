@@ -412,6 +412,22 @@ static DEFINE_MUTEX(s9p_muic_global_lock);
 static struct s9p_muic *s9p_muic_global;
 
 /*
+ * s3: G-OTG as decided at probe, for the battery monitor's closed-gate
+ * warning (include/linux/soc/samsung/exynos9810-max77705-muic.h): 1 armed
+ * (the USB-C part owns the boost), 0 closed (no samsung,g-otg-armed, no
+ * USB-C part, or its setup failed: the plain path switch never boosts),
+ * -EAGAIN not decided (before the probe decided, after remove). Set once
+ * per bind, read lock-free.
+ */
+static int s9p_otg_gate = -EAGAIN;
+
+int exynos9810_max77705_otg_gate_state(void)
+{
+	return READ_ONCE(s9p_otg_gate);
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_otg_gate_state);
+
+/*
  * crownlte sleep-1 (include/soc/samsung/exynos9810-sleep.h): a fresh read of
  * BC_STATUS for the sleep arbiter. Read only; process context (I2C).
  */
@@ -811,9 +827,21 @@ static int tc_top_update(struct s9p_typec *t, u8 reg, u8 mask, u8 val)
  * lost-boost watch is a poll on a freezable workqueue, and the charger
  * interrupt is not used) and while a timed VBUS return is pending.
  */
+/*
+ * s3 (Sol R3-S9): the stray-boost obligation, G-OTG open only. A boost
+ * found on (stray) and a boost not yet ruled out (stray_check: CNFG_00 not
+ * read successfully since probe) are treated alike: unknown counts as on.
+ * Until resolved: no new session, the wakeup source held, system sleep
+ * refused, VBUS for the sleep arbiter; teardown tries once more.
+ */
+static bool tc_stray_owed(struct s9p_typec *t)
+{
+	return t->stray || t->stray_check;
+}
+
 static void tc_ws_update(struct s9p_typec *t)
 {
-	bool want = t->vbus_on || t->hold == TC_HOLD_TIMED || t->stray;	/* s2: stray */
+	bool want = t->vbus_on || t->hold == TC_HOLD_TIMED || tc_stray_owed(t);	/* s2, s3 */
 
 	if (want == t->ws_held)
 		return;
@@ -1001,8 +1029,8 @@ static int tc_otg_on(struct s9p_typec *t)
 	 */
 	if (t->sleeping || t->st_pending)
 		return -EAGAIN;
-	/* s2: a boost found on is switched off first (tc_otg_stray_off()) */
-	if (t->stray)
+	/* s2: a boost found on is switched off first (tc_otg_stray_off()); s3: or ruled out */
+	if (tc_stray_owed(t))
 		return -EAGAIN;
 	/* s1 (R1-S4): the trial self-test failed: no boost for this boot */
 	if (t->st_failed) {
@@ -1681,7 +1709,7 @@ static int tc_irq_restore_masks(struct s9p_typec *t);
 
 static int tc_host_state(struct s9p_typec *t)
 {
-	return t->vbus_on || t->stray || t->role_req == USB_ROLE_HOST ||	/* s2: stray */
+	return t->vbus_on || tc_stray_owed(t) || t->role_req == USB_ROLE_HOST ||	/* s2, s3 */
 	       (!t->comm_lost && t->attached && t->dfp && !t->host_failed);
 }
 
@@ -2043,6 +2071,8 @@ static void tc_stop(struct s9p_typec *t, const char *why)
 			t->pend_intsrc, t->pend_ccm, t->pend_pdm);
 	if (t->stray)	/* s2: only ever set with G-OTG open */
 		dev_err(t->dev, "%s: VBUS boost found on could not be switched off: ownership given up\n", why);
+	else if (t->stray_check)	/* s3 */
+		dev_err(t->dev, "%s: CNFG_00 unreadable, a boost left on could not be ruled out: ownership given up\n", why);
 	if (t->pend_uicm)	/* int15 hook: only ever set with a consumer */
 		dev_err(t->dev, "%s: UIC_INT_M not restored to %02x: ownership given up\n",
 			why, t->sv_uic_int_m);
@@ -2203,6 +2233,8 @@ static int s9p_muic_probe(struct i2c_client *client)
 			PTR_ERR(m->tc));
 		m->tc = NULL;
 	}
+	/* s3: decided: the USB-C part with G-OTG armed, or not */
+	WRITE_ONCE(s9p_otg_gate, m->tc && m->tc->otg_armed ? 1 : 0);
 	/* sleep-1: published once complete (int13: with m->tc for the host read) */
 	mutex_lock(&s9p_muic_global_lock);
 	s9p_muic_global = m;
@@ -2218,6 +2250,7 @@ static void s9p_muic_remove(struct i2c_client *client)
 	mutex_lock(&s9p_muic_global_lock);
 	s9p_muic_global = NULL;
 	mutex_unlock(&s9p_muic_global_lock);
+	WRITE_ONCE(s9p_otg_gate, -EAGAIN);	/* s3: unbound */
 	tc_stop(m->tc, "remove");
 	WRITE_ONCE(s9p_otg_host_cache, -ENODEV);	/* int13 r1: unbound */
 	if (m->tc)
@@ -2277,10 +2310,12 @@ static int s9p_muic_prepare(struct device *dev)
 	if (!t || !t->otg_armed)
 		return 0;
 	mutex_lock(&t->lock);
-	if (t->vbus_on || t->stray) {	/* s2: also a boost found on, until confirmed off */
+	if (t->vbus_on || tc_stray_owed(t)) {	/* s2, s3: a boost found on or not ruled out */
 		ret = -EBUSY;
 		dev_err_ratelimited(t->dev, "system sleep refused: VBUS boost on (%s; the charger watch does not run in a sleep)\n",
-				    t->vbus_on ? "G-OTG session" : "found on, not yet switched off");
+				    t->vbus_on ? "G-OTG session" :
+				    t->stray ? "found on, not yet switched off" :
+				    "not yet ruled out, CNFG_00 unreadable");
 	} else {
 		t->sleeping = true;
 	}

@@ -108,6 +108,14 @@ int exynos9810_max77705_muic_write_count(void);
  */
 void exynos9810_max77705_chg_cnfg00_lock(void);
 void exynos9810_max77705_chg_cnfg00_unlock(void);
+/*
+ * int15 s3: G-OTG as the USB-C part decided it at probe: 1 = armed (the
+ * USB-C part owns the VBUS boost), 0 = closed (no samsung,g-otg-armed, or no
+ * USB-C part on the probed MUIC node), -EAGAIN = not decided yet (before the
+ * MUIC probe decided, or after its remove). For the battery monitor's
+ * closed-gate warning. Lock-free, never sleeps.
+ */
+int exynos9810_max77705_otg_gate_state(void);
 /* int15 hook: one consumer at a time (-EBUSY); -EINVAL without @event */
 int exynos9810_max77705_usbc_register(const struct exynos9810_max77705_usbc_consumer *c);
 void exynos9810_max77705_usbc_unregister(const struct exynos9810_max77705_usbc_consumer *c);
@@ -118,6 +126,10 @@ static inline int exynos9810_max77705_muic_write_count(void)
 }
 static inline void exynos9810_max77705_chg_cnfg00_lock(void) { }
 static inline void exynos9810_max77705_chg_cnfg00_unlock(void) { }
+static inline int exynos9810_max77705_otg_gate_state(void)
+{
+	return 0;	/* driver not built: nobody switches the boost on */
+}
 static inline int exynos9810_max77705_usbc_register(const struct exynos9810_max77705_usbc_consumer *c)
 {
 	return -ENODEV;

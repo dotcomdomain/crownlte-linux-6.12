@@ -47,7 +47,8 @@ static void tr(unsigned long long x)
 }
 
 /* int15: every driver log line; the trial self-test result is captured */
-static int st_pass, st_fail, st_blocked, st_closed_found;
+static int st_pass, st_fail, st_blocked, st_closed_found, st_given_up;
+static int gate_at_dt = 99;	/* s3: the gate state while tc_probe() reads the DT */
 static char st_line[600];
 
 void model_log(const char *lvl, const char *fmt, ...)
@@ -66,6 +67,8 @@ void model_log(const char *lvl, const char *fmt, ...)
 	}
 	if (strstr(buf, "int15 selftest: otg PASS"))
 		st_pass++;
+	if (strstr(buf, "could not be ruled out: ownership given up"))
+		st_given_up++;
 	if (strstr(buf, "with G-OTG closed: left as found"))
 		st_closed_found++;
 	if (strstr(buf, "blocked for this boot")) {
@@ -144,6 +147,17 @@ static int model_hook_on(void) { return s9p_hook_gen & 1; }
 #else
 #define M_STRAY(t)	((t)->stray)
 #define M_HAS_STRAY	1
+#endif
+/* s3: the pending stray check (f2da6dae3 has it, unprotected); the gate state API */
+#if M_HAS_STRAY
+#define M_PENDING(t)	((t)->stray_check)
+#else
+#define M_PENDING(t)	0
+#endif
+#if M_HAS_STRAY && !defined(MODEL_OLD_S3)
+#define M_HAS_GATE	1
+#else
+#define M_HAS_GATE	0
 #endif
 /* s1: the model's own registration generation, and per result/PD code the
  * generation it was read under (a later consumer must never get it) */
@@ -501,6 +515,10 @@ static struct device_node np;
 bool of_property_read_bool(const struct device_node *n, const char *name)
 {
 	if (!strcmp(name, "samsung,typec-roles")) return n->typec;
+#if M_HAS_GATE
+	if (!strcmp(name, "samsung,g-otg-armed"))
+		gate_at_dt = exynos9810_max77705_otg_gate_state();
+#endif
 	if (!strcmp(name, "samsung,g-otg-armed")) return n->armed_otg;
 	if (!strcmp(name, "samsung,g-usbc-irq-armed")) return n->armed_irq;
 	if (!strcmp(name, "samsung,otg-selftest")) return n->selftest;
@@ -569,7 +587,7 @@ static void check(void)
 	 * failure took away may be on in the driver and off on the charger.
 	 */
 	if (hw_on && !T->vbus_on)
-		CHECK(np.armed_otg ? M_STRAY(T) : boot_boost);
+		CHECK(np.armed_otg ? (M_STRAY(T) || M_PENDING(T)) : boot_boost);
 	if (!np.armed_otg)
 		CHECK(!T->vbus_on && hw_on == boot_boost);
 	if (T->vbus_on && !write_faults)
@@ -582,10 +600,17 @@ static void check(void)
 	if (T->vbus_on && !write_faults)
 		CHECK(!T->ovc && !T->lost && !T->fault && T->hold == TC_HOLD_NONE &&
 		      T->pr_src && !T->comm_lost && T->attached);
-	if (!T->vbus_on && T->hold != TC_HOLD_TIMED && !M_STRAY(T))
+	if (!T->vbus_on && T->hold != TC_HOLD_TIMED && !M_STRAY(T) && !M_PENDING(T))
 		CHECK(!ws0.active);
-	if (M_STRAY(T))		/* s2: held until switched off */
-		CHECK(ws0.active);
+	/*
+	 * s2/s3 (R2-S6, R3-S9): a boost found on, or not yet ruled out, holds
+	 * the wakeup source, is VBUS for the arbiter and admits no session
+	 */
+	if (M_STRAY(T) || M_PENDING(T))
+		CHECK(ws0.active && !T->vbus_on && exynos9810_max77705_otg_host_cached() == 1);
+#if M_HAS_GATE
+	CHECK(exynos9810_max77705_otg_gate_state() == (np.armed_otg ? 1 : 0));
+#endif
 	/*
 	 * int15: the CNFG_00 lock is free between polls and no RMW loses the
 	 * battery's CHG bit; no boost before the trial self-test, during a
@@ -668,7 +693,7 @@ static void check(void)
 	CHECK(s9p_hook_gen == model_gen);
 	/* s1 (R1-S4): after a self-test FAIL no boost and no interrupt this boot */
 	if (T->st_failed)
-		CHECK(!T->vbus_on && (!vbus_hw() || M_STRAY(T) || !np.armed_otg) && !T->irq_on && !T->uicm_on && !T->irq_pending);
+		CHECK(!T->vbus_on && (!vbus_hw() || M_STRAY(T) || M_PENDING(T) || !np.armed_otg) && !T->irq_on && !T->uicm_on && !T->irq_pending);
 #endif
 	if (!T->pend_uicm)
 		CHECK(reg[A_USBC][0x0e] == init_usbc[0x0e] && !T->uicm_on);
@@ -743,7 +768,7 @@ static void start(const char *name, int otg, int irq, u32 cpu_max)
 	hold_cancel_ok = hold_sink_seen = 0;
 	last_usb_cc = 0;
 	polls = 0;
-	st_pass = st_fail = st_blocked = st_closed_found = 0;
+	st_pass = st_fail = st_blocked = st_closed_found = st_given_up = 0;
 	st_line[0] = 0;
 	if (pre_probe) {
 		pre_probe();
@@ -787,6 +812,9 @@ static void settled(const char *why)
 static void teardown(void)
 {
 	s9p_muic_remove(&cl);
+#if M_HAS_GATE
+	CHECK(exynos9810_max77705_otg_gate_state() == -EAGAIN);	/* s3: unbound */
+#endif
 	CHECK(!ws0.active && !qos_active);
 	free(T);
 	free(M);
@@ -1696,6 +1724,8 @@ static void boost_at_boot_stuck(void) { boost_at_boot(); fail_wr[A_CHG][0xb7] = 
 static void boost_at_boot_once(void) { boost_at_boot(); fail_wr[A_CHG][0xb7] = 3; }
 static void ccm_glitch(void) { glitch_ccm = 1; }
 static void chg_dead(void) { dead_rd[A_CHG] = 1; }
+/* s3: OTG|BOOST at boot and the charger unreadable */
+static void chg_dead_boost(void) { reg[A_CHG][0xb7] |= 0x0a; boot_boost = 1; dead_rd[A_CHG] = 1; }
 /* the trial self-test: PASS paths, then each FAIL it must catch */
 static void s_selftest(void)
 {
@@ -2379,6 +2409,109 @@ static void s_s2_stray(void)
 }
 #endif
 
+/* ---------------- s3 (Sol R3-S9): the stray check unresolved ---------------- */
+#ifndef MODEL_NO_HOOK
+static void s_s3_pending(void)
+{
+	/* Sol's reproduction: boost on, CNFG_00 unreadable, self-test FAIL, a suspend */
+	next_selftest = 1;
+	pre_probe = chg_dead_boost;
+	start("s3 R3-S9: boost on, CNFG_00 unreadable, self-test FAIL, suspend", 1, 1, 1690000);
+	CHECK(st_fail == 1 && strstr(st_line, "charger register unreadable"));
+	CHECK(vbus_hw() && M_PENDING(T) && !M_STRAY(T) && !T->vbus_on);
+	CHECK(ws0.active);					/* wakeup source held */
+	CHECK(exynos9810_max77705_otg_host_cached() == 1 && exynos9810_max77705_otg_host() == 1);
+	CHECK(s9p_muic_prepare(&cl.dev) == -EBUSY && !T->sleeping);	/* suspend refused */
+	hw_cc(2, 1); run(1500);
+	CHECK(!T->vbus_on && M_PENDING(T) && ws0.active);	/* no session */
+	dead_rd[A_CHG] = 0; run(1000);				/* reads recover */
+	CHECK(!vbus_hw() && !M_PENDING(T) && !M_STRAY(T) && !ws0.active && !T->vbus_on);
+	CHECK(s9p_muic_prepare(&cl.dev) == 0);
+	s9p_muic_complete(&cl.dev);
+	hw_cc(0, 0); run(2000);
+	teardown();
+
+	/* no self-test: no session until resolved, then one */
+	pre_probe = chg_dead_boost;
+	start("s3 R3-S9: boost on, CNFG_00 unreadable, no self-test", 1, 0, 1690000);
+	CHECK(M_PENDING(T) && ws0.active && s9p_muic_prepare(&cl.dev) == -EBUSY);
+	hw_cc(2, 1); run(1500);
+	CHECK(!T->vbus_on && vbus_hw());
+	dead_rd[A_CHG] = 0; run(1500);
+	CHECK(!M_PENDING(T) && !M_STRAY(T) && T->vbus_on && vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+
+	/* no boost: unreadable, then readable: released without a write */
+	pre_probe = chg_dead;
+	start("s3 R3-S9: CNFG_00 unreadable, no boost", 1, 0, 1690000);
+	CHECK(M_PENDING(T) && ws0.active);
+	dead_rd[A_CHG] = 0; run(600);
+	CHECK(!M_PENDING(T) && !ws0.active && wr_count[A_CHG] == 0);
+	teardown();
+
+	/* teardown while pending: tries once more, then gives ownership up */
+	pre_probe = chg_dead_boost;
+	start("s3 R3-S9: teardown while the check is pending", 1, 0, 1690000);
+	s9p_muic_remove(&cl);
+	CHECK(st_given_up == 1 && !ws0.active && vbus_hw());
+	free(T); free(M); T = NULL;
+
+	/* teardown while pending, the charger readable again: cleared there */
+	pre_probe = chg_dead_boost;
+	start("s3 R3-S9: teardown while pending, reads back", 1, 0, 1690000);
+	dead_rd[A_CHG] = 0;
+	s9p_muic_remove(&cl);
+	CHECK(!vbus_hw() && !ws0.active && !st_given_up);
+	free(T); free(M); T = NULL;
+}
+
+/* s3: exynos9810_max77705_otg_gate_state() at each stage */
+static void s_s3_gate(void)
+{
+#if M_HAS_GATE
+	CHECK(exynos9810_max77705_otg_gate_state() == -EAGAIN);	/* nothing bound */
+	gate_at_dt = 99;
+	start("s3 gate: G-OTG armed", 1, 0, 1690000);
+	CHECK(gate_at_dt == -EAGAIN);					/* during the probe */
+	CHECK(exynos9810_max77705_otg_gate_state() == 1);
+	teardown();							/* checks -EAGAIN */
+	start("s3 gate: G-OTG closed", 0, 1, 1690000);
+	CHECK(exynos9810_max77705_otg_gate_state() == 0);
+	teardown();
+
+	/* no USB-C part on the node: the plain path switch, closed */
+	scen = "s3 gate: no USB-C part";
+	hw_reset();
+	memset(&np, 0, sizeof(np));
+	np.armed_otg = 1;		/* ignored without samsung,typec-roles */
+	memset(&cl, 0, sizeof(cl));
+	cl.addr = 0x25; cl.adapter = &adap0; cl.dev.of_node = &np;
+	CHECK(s9p_muic_probe(&cl) == 0);
+	M = i2c_get_clientdata(&cl);
+	CHECK(!M->tc && exynos9810_max77705_otg_gate_state() == 0);
+	s9p_muic_remove(&cl);
+	CHECK(exynos9810_max77705_otg_gate_state() == -EAGAIN);
+	free(M);
+
+	/* the MCU does not answer: the probe fails, nothing decided */
+	scen = "s3 gate: probe fails";
+	hw_reset();
+	memset(&np, 0, sizeof(np));
+	np.typec = 1; np.armed_otg = 1;
+	dead_rd[A_USBC] = 1;
+	memset(&cl, 0, sizeof(cl));
+	cl.addr = 0x25; cl.adapter = &adap0; cl.dev.of_node = &np;
+	CHECK(s9p_muic_probe(&cl) != 0);
+	CHECK(exynos9810_max77705_otg_gate_state() == -EAGAIN);
+	free(i2c_get_clientdata(&cl));
+	dead_rd[A_USBC] = 0;
+	M = NULL;
+#endif
+}
+#endif
+
 static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
 	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
@@ -2398,6 +2531,7 @@ static const struct { const char *name; void (*fn)(void); } hscens[] = {
 	{ "s1_hook_gen", s_s1_hook_gen }, { "s1_selftest_fail", s_s1_selftest_fail },
 	{ "s1b_cnfg02", s_s1b_cnfg02 },
 	{ "s2_stray", s_s2_stray },
+	{ "s3_pending", s_s3_pending }, { "s3_gate", s_s3_gate },
 };
 #endif
 
