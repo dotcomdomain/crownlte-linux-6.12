@@ -506,6 +506,18 @@ static const struct {
 #define C49_LOG_MAX		64	/* "chg-49: cable ..." change lines per boot */
 #define C49_CONS_IN		425	/* conservative: the 4.9 mix input (CNFG_09 0x10) */
 #define C49_CONS_CC		500	/* conservative: 4.9 TIMEOUT charging current */
+/*
+ * fix round 2: a failure that is only an I2C transfer error gets a bounded,
+ * verified recovery: C49_RECOV_TRIES attempts per episode, the first
+ * C49_RECOV_MS after the failure and each further one C49_RECOV_MS later than
+ * the one before (10 s, 20 s, 30 s: ~60 s in all); at most C49_RECOV_BOOT
+ * recoveries per boot. Charging stays off meanwhile.
+ */
+#define C49_RECOV_TRIES		3
+#define C49_RECOV_MS		10000
+#define C49_RECOV_BOOT		8
+/* CNFG_02 OTG_ILIM (bits 7:6) belongs to the USB-C boost (int15 G-OTG) */
+#define MX_C49_OWN_02		0x3f
 
 /* 4.9 cable types as this driver tells them apart (4.9 name in the log) */
 enum c49_type {
@@ -537,6 +549,12 @@ struct mx_c49 {
 };
 
 static const char c49_deferred[] = "raise deferred";
+/* fix round 2: the transport-only failures (an I2C transfer error, nothing read wrong) */
+static const char c49_e_rd[] = "read before the write failed";
+static const char c49_e_wr[] = "write failed";
+static const char c49_e_rb[] = "read-back failed";
+static const char c49_e_rd2[] = "a register read failed";
+static const char c49_e_wr2[] = "a write to a safe value failed";
 
 #define MX_ADC_RETRY_CNT	3	/* 4.9 sec_adc.h RETRY_CNT */
 #define MX_ADC_MAX_COUNT	16
@@ -717,8 +735,15 @@ struct mx_ro {
 	 */
 	bool c49_cur_en, c49_hv_en, c49_cv_en;
 	bool c49_dead;			/* fell back to safe values: only decreases from then on */
-	bool c49_unsafe;		/* no safe state verified: no kick for the boot */
+	bool c49_unsafe;		/* no safe state verified: no kick */
 	bool c49_chg_off;		/* ...and CNFG_00 CHG cleared by chg-49 (G-CHG-RESTART) */
+	/* fix round 2: the bounded recovery of a transport-only failure */
+	bool c49_off_retry;		/* the CHG-off failed on a transfer error: again each poll */
+	bool c49_latched;		/* no recovery: no kick for the rest of the boot */
+	u8 c49_recov_n;			/* recovery attempts used in this episode */
+	u8 c49_recovered;		/* recoveries this boot (at most C49_RECOV_BOOT) */
+	u64 c49_recov_at;		/* boottime ms of the next recovery attempt */
+	int c49_try[4];			/* per c49_regs[]: the byte last written, not read back (-1: none) */
 	bool c49_force;			/* recompute the target at the next poll */
 	int c49_last_rp;		/* Rp level of the last target (-1: none) */
 	u8 c49_exp02, c49_exp03, c49_exp04, c49_exp09;	/* expected register values */
@@ -2089,7 +2114,9 @@ static void mx_chg49_table(const struct mx_snap *s, int type, int *in, int *cc, 
  * sub-switch, an unreadable USB-C status) and as the ceiling of a fallback:
  * never above the probe values nor the lowest 4.9 wired limits: input 425 mA
  * (the mix limit, CNFG_09 0x10), charging current 500 mA (TIMEOUT), so below
- * every 4.9 cap for any cable and state; topoff the probe value.
+ * every 4.9 cap for any cable and state; topoff at most 4.9's 200 mA (fix
+ * round 2: the probe topoff can be above 4.9's range, up to 500 mA, which
+ * the writer refuses: a change to these values then fell back).
  */
 static void mx_c49_cons(const struct mx_ro *m, struct mx_c49 *t)
 {
@@ -2100,7 +2127,8 @@ static void mx_c49_cons(const struct mx_ro *m, struct mx_c49 *t)
 			   c49_ilim_code(C49_CONS_IN));
 	t->cc_code = min_t(u8, p[CHG_REG_CNFG_02 - CHG_REG_CNFG_FIRST] & MX_C49_MASK_CC,
 			   c49_cc_code(C49_CONS_CC));
-	t->to_code = p[CHG_REG_CNFG_03 - CHG_REG_CNFG_FIRST] & MX_C49_MASK_TO;
+	t->to_code = min_t(u8, p[CHG_REG_CNFG_03 - CHG_REG_CNFG_FIRST] & MX_C49_MASK_TO,
+			   c49_to_code(C49_TOPOFF));
 	t->in_ma = conv_chgin_ilim(t->in_code);
 	t->cc_ma = conv_chg_cc_ma(t->cc_code);
 	t->to_ma = conv_topoff_ma(t->to_code);
@@ -2185,33 +2213,103 @@ static void mx_chg49_target(struct mx_ro *m, const struct mx_snap *s, int tc,
 }
 
 /*
- * One field of one register, read-modify-write from the value this driver
- * expects there (@exp: the probe value or its own last verified write), read
- * back. NULL when the register holds @field afterwards; *@rb then is the
- * verified register value. Caller holds m->lock.
+ * fix round 2 (Sol R2-S7): the bits of @reg chg-49 compares and keeps. With
+ * a chg-49 gate armed, CNFG_02 is shared with the USB-C boost (int15 G-OTG):
+ * chg-49 owns CHG_CC (bits 5:0); OTG_ILIM (bits 7:6) is the boost's, which
+ * chg-49 never compares, latches on or writes (its writes keep the bits
+ * just read under the shared lock). With every chg-49 gate closed the kick
+ * check compares the whole byte, as int14.
+ */
+static u8 mx_c49_own(const struct mx_ro *m, u8 reg)
+{
+	return reg == MX_C49_REG_CNFG_02 && (m->c49_cur_en || m->c49_cv_en) ?
+	       MX_C49_OWN_02 : 0xff;
+}
+
+/* CNFG_00 and CNFG_02: read-modify-written under the shared CHG_CNFG lock */
+static bool mx_c49_shared(u8 reg)
+{
+	return reg == MX_C49_REG_CNFG_02 || reg == CHG_REG_CNFG_00;
+}
+
+/* index into c49_regs[] and c49_try[] */
+static int mx_c49_idx(u8 reg)
+{
+	switch (reg) {
+	case MX_C49_REG_CNFG_04:
+		return 0;
+	case MX_C49_REG_CNFG_09:
+		return 1;
+	case MX_C49_REG_CNFG_02:
+		return 2;
+	default:
+		return 3;
+	}
+}
+
+/* fix round 2: an I2C transfer error, nothing read that was wrong */
+static bool mx_c49_transport(const char *why)
+{
+	return why == c49_e_rd || why == c49_e_wr || why == c49_e_rb ||
+	       why == c49_e_rd2 || why == c49_e_wr2;
+}
+
+/*
+ * One field of one register, read-modify-write, read back. The bits chg-49
+ * owns there (mx_c49_own()) must be what this driver expects (@exp: the
+ * probe value or its own last verified write); the byte written is the byte
+ * just read with only @field changed. CNFG_02 holds the shared CHG_CNFG lock
+ * from the read through the read-back (fix round 2, Sol R2-S7: the USB-C
+ * boost's OTG_ILIM RMW cannot interleave). NULL when the register holds
+ * @field afterwards; *@exp and *@rbp then are the verified register value.
+ * A write that was not read back stays in c49_try[] (it may have reached
+ * the register: the recovery accepts it). Caller holds m->lock (lock order:
+ * m->lock, then the shared leaf lock).
  */
 static const char *mx_chg49_set(struct mx_ro *m, u8 reg, u8 mask, u8 field, u8 *exp, u8 *rbp)
 {
+	int *try = &m->c49_try[mx_c49_idx(reg)];
+	const char *why = NULL;
 	u8 old, rb, want;
+	int ret;
 
-	if (mx_read_u8(m, MX_ADDR_CHG, reg, &old))
-		return "read before the write failed";
-	if (old != *exp)
-		return "register changed outside this driver";
-	want = (old & ~mask) | (field & mask);
-	if (want != old) {
-		m->writes++;
-		m->c49_writes++;
-		if (mx_chg49_write(m->adap, reg, old, mask, field) < 0)
-			return "write failed";
-		if (mx_read_u8(m, MX_ADDR_CHG, reg, &rb))
-			return "read-back failed";
-		if (rb != want)
-			return "read-back is not the value written";
-		*exp = rb;
+	if (mx_c49_shared(reg))
+		exynos9810_max77705_chg_cnfg00_lock();
+	if (mx_read_u8(m, MX_ADDR_CHG, reg, &old)) {
+		why = c49_e_rd;
+		goto out;
 	}
+	if ((old ^ *exp) & mx_c49_own(m, reg)) {
+		why = "register changed outside this driver";
+		goto out;
+	}
+	want = (old & ~mask) | (field & mask);
+	if (want == old) {
+		*exp = old;
+		goto out;
+	}
+	m->writes++;
+	m->c49_writes++;
+	*try = want;
+	ret = mx_chg49_write(m->adap, reg, old, mask, field);
+	if (ret == -EPERM) {
+		*try = -1;		/* refused here: nothing sent */
+		why = "write refused (outside 4.9's range)";
+	} else if (ret < 0) {
+		why = c49_e_wr;
+	} else if (mx_read_u8(m, MX_ADDR_CHG, reg, &rb)) {
+		why = c49_e_rb;
+	} else if (rb != want) {
+		why = "read-back is not the value written";
+	} else {
+		*exp = rb;
+		*try = -1;
+	}
+out:
+	if (mx_c49_shared(reg))
+		exynos9810_max77705_chg_cnfg00_unlock();
 	*rbp = *exp;
-	return NULL;
+	return why;
 }
 
 static const struct {
@@ -2269,56 +2367,131 @@ static u8 mx_c49_code(const struct mx_c49 *t, u8 reg)
 }
 
 /*
- * fix round 1 (Sol R1-S2): no safe state could be verified. No kick for the
- * rest of the boot, and charging ends now where a gate allows a write that
- * ends it: with G-CHG-RESTART open, CNFG_00 CHG cleared (its CHG-off write,
- * 4.9 set_charger_state(off)), read back. Without it (or if that fails) the
- * charger runs on whatever it holds until its watchdog expires (~80 s, from
- * the q34/q48 logs) and then stays off until a reboot. Caller holds m->lock.
+ * chg-49's CNFG_00 writes (G-CHG-RESTART's CHG bit 0, 4.9
+ * set_charger_state()), field only (fix round 2, Sol R2-S7): under the
+ * shared CHG_CNFG lock from the read through the read-back, the byte just
+ * read with only CHG changed; never the boost's OTG|BOOST bits (int15
+ * G-OTG) or any other bit. 0: done; 1: a transfer error; 2: the read-back
+ * is not the byte written. CHG-off clears CHG whatever the other bits hold
+ * (it only ends charging). Caller holds m->lock.
  */
-static void mx_chg49_unsafe(struct mx_ro *m, const char *why)
+static int mx_chg49_chg_off(struct mx_ro *m)
 {
-	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST], v, rb;
+	u8 v, rb;
 	int st = 0;
 
-	if (m->c49_unsafe)
-		return;
-	m->c49_unsafe = true;
+	exynos9810_max77705_chg_cnfg00_lock();
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
+		st = 1;
+	} else if (v & MX_RESTART_CHG) {
+		m->writes++;
+		if (mx_chg_restart_write(m->adap, v, false) < 0 ||
+		    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &rb))
+			st = 1;
+		else if (rb != (v & ~MX_RESTART_CHG))
+			st = 2;
+	}
+	exynos9810_max77705_chg_cnfg00_unlock();
+	return st;
+}
+
+/*
+ * The recovery's one CHG-on: only from exactly the probe value with CHG
+ * cleared (no boost bits, nothing else changed), to the probe value, read
+ * back. 0: done; 1: a transfer error; 2: CNFG_00 not in that state, or the
+ * read-back is not the probe value; 3: the boost is on (wait). Caller holds
+ * m->lock.
+ */
+static int mx_chg49_chg_on(struct mx_ro *m)
+{
+	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
+	u8 off = want & ~MX_RESTART_CHG, v, rb;
+	int st = 0;
+
+	exynos9810_max77705_chg_cnfg00_lock();
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
+		st = 1;
+	} else if ((v & CNFG00_OTG_CTRL) && !(off & CNFG00_OTG_CTRL)) {
+		st = 3;
+	} else if (v != off) {
+		st = 2;
+	} else if (want != off) {
+		m->writes++;
+		if (mx_chg_restart_write(m->adap, v, true) < 0 ||
+		    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &rb))
+			st = 1;
+		else if (rb != want)
+			st = 2;
+	}
+	exynos9810_max77705_chg_cnfg00_unlock();
+	return st;
+}
+
+/*
+ * No safe state could be verified (fix round 1, Sol R1-S2). No kick, and
+ * charging ends now where a gate allows a write that ends it: with
+ * G-CHG-RESTART open, CNFG_00 CHG cleared (mx_chg49_chg_off()), read back;
+ * a CHG-off that failed on a transfer error is tried again at every poll.
+ * fix round 2: @transport (the failure was only an I2C transfer error) with
+ * G-CHG-RESTART open starts the bounded recovery (mx_chg49_recover());
+ * anything else latches: no kick and no CHG-on for the rest of the boot.
+ * Without G-CHG-RESTART (or while CHG is not cleared) the charger runs on
+ * whatever it holds until its watchdog expires (~80 s, from the q34/q48
+ * logs) and then stays off. Caller holds m->lock.
+ */
+static void mx_chg49_unsafe(struct mx_ro *m, const char *why, bool transport)
+{
+	int st;
+
 	m->c49_aicl_run = false;
+	if (m->c49_unsafe) {
+		if (!transport && !m->c49_latched) {
+			m->c49_latched = true;
+			dev_err(m->dev, "chg-49: %s during the recovery: no kick and no CHG-on for the rest of the boot\n",
+				why);
+		}
+		return;
+	}
+	m->c49_unsafe = true;
+	m->c49_recov_n = 0;
+	m->c49_recov_at = ktime_to_ms(ktime_get_boottime()) + C49_RECOV_MS;
+	if (!transport || !m->restart_en || m->c49_recovered >= C49_RECOV_BOOT)
+		m->c49_latched = true;
 	if (!m->restart_en) {
 		dev_err(m->dev, "chg-49: no safe charger state could be verified (%s): no kick for the rest of the boot; G-CHG-RESTART closed, so the charger runs on its present settings until its watchdog expires (~80 s) and then stays off until a reboot\n",
 			why);
 		return;
 	}
-	/*
-	 * int15 (G-OTG x G-CHG-RESTART): the CNFG_00 read-modify-write holds the
-	 * shared leaf lock from the read to the read-back, as mx_chg_restart()
-	 */
-	exynos9810_max77705_chg_cnfg00_lock();
-	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v) || !(want & MX_RESTART_CHG) ||
-	    (v != want && v != (want & ~MX_RESTART_CHG))) {
-		st = 1;
-	} else if (v == want) {
-		m->writes++;
-		if (mx_chg_restart_write(m->adap, v, false) < 0 ||
-		    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &rb) ||
-		    rb != (want & ~MX_RESTART_CHG))
-			st = 2;
-	}
-	exynos9810_max77705_chg_cnfg00_unlock();
-	if (st == 1) {
-		dev_err(m->dev, "chg-49: no safe charger state could be verified (%s); CNFG_00 not readable or not this driver's: no kick for the rest of the boot, the watchdog ends charging within ~80 s\n",
-			why);
+	st = mx_chg49_chg_off(m);
+	m->c49_chg_off = !st;
+	m->c49_off_retry = st == 1;
+	if (st == 2)
+		m->c49_latched = true;
+	dev_err(m->dev, "chg-49: no safe charger state could be verified (%s): %s; %s\n", why,
+		st == 0 ? "charging ended now (CNFG_00 CHG cleared through G-CHG-RESTART)" :
+		st == 1 ? "the CHG-off write failed (again at every poll; the watchdog ends charging within ~80 s)" :
+		"CNFG_00 read back wrong after CHG off (the watchdog ends charging within ~80 s)",
+		!m->c49_latched ? "a transfer error only: verified recovery in 10 s (at most 3 attempts in ~60 s, charging off meanwhile)" :
+		m->c49_recovered >= C49_RECOV_BOOT && transport && st != 2 ?
+		"recoveries used up for this boot: no kick and no CHG-on for the rest of the boot" :
+		"no kick and no CHG-on for the rest of the boot");
+}
+
+/* fix round 2: the CHG-off again, every poll after a transfer error. Caller holds m->lock. */
+static void mx_chg49_retry_off(struct mx_ro *m)
+{
+	int st = mx_chg49_chg_off(m);
+
+	if (st == 1)
 		return;
+	m->c49_off_retry = false;
+	m->c49_chg_off = !st;
+	if (st == 2 && !m->c49_latched) {
+		m->c49_latched = true;
+		dev_err(m->dev, "chg-49: CNFG_00 read back wrong after CHG off: no kick and no CHG-on for the rest of the boot\n");
+	} else if (!st) {
+		dev_warn(m->dev, "chg-49: charging ended (CNFG_00 CHG cleared through G-CHG-RESTART, retried)\n");
 	}
-	if (st == 2) {
-		dev_err(m->dev, "chg-49: no safe charger state could be verified (%s); the CHG-off write failed: no kick for the rest of the boot, the watchdog ends charging within ~80 s\n",
-			why);
-		return;
-	}
-	m->c49_chg_off = true;
-	dev_err(m->dev, "chg-49: no safe charger state could be verified (%s): charging ended now (CNFG_00 CHG cleared through G-CHG-RESTART), no kick and no CHG-on for the rest of the boot\n",
-		why);
 }
 
 /*
@@ -2328,15 +2501,19 @@ static void mx_chg49_unsafe(struct mx_ro *m, const char *why)
  * conservative values, the current 4.9 target for this cable and state), the
  * CV to at most 4.9's present float voltage (the swelling 4150 mV kept), the
  * topoff as it is; the bits outside the fields and every field of a closed
- * gate must still be the probe values. Each write read back. From then on
- * the gates only lower values (c49_dead). If any of that cannot be verified,
- * mx_chg49_unsafe(). @s (may be NULL) gets the verified values. Caller holds
- * m->lock.
+ * gate must still be the probe values (CNFG_02 OTG_ILIM excepted: the
+ * boost's, fix round 2). Each write through mx_chg49_set() (CNFG_02 under
+ * the shared lock), read back. From then on the gates only lower values
+ * (c49_dead). If any of that cannot be verified, mx_chg49_unsafe(): a
+ * transport-only failure (fix round 2) when @why and every failure here
+ * were I2C transfer errors. @s (may be NULL) gets the verified values.
+ * Caller holds m->lock.
  */
 static void mx_chg49_fail(struct mx_ro *m, struct mx_snap *s, u8 reg, const char *why)
 {
-	struct mx_c49 cons;
-	const char *bad = NULL;
+	struct mx_c49 cons, cv;
+	const char *bad = NULL, *e;
+	bool sem = !mx_c49_transport(why);
 	int i;
 
 	m->c49_fails++;
@@ -2348,40 +2525,35 @@ static void mx_chg49_fail(struct mx_ro *m, struct mx_snap *s, u8 reg, const char
 	m->c49_dead = true;
 	m->c49_aicl_run = false;
 	mx_c49_cons(m, &cons);
+	mx_c49_cv(m, &cv);
 	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
-		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask;
+		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask, own = mx_c49_own(m, r);
 		u8 probe = m->chg_cfg0[r - CHG_REG_CNFG_FIRST], v, rb, cap;
 		bool armed = r == MX_C49_REG_CNFG_04 ? m->c49_cv_en : m->c49_cur_en;
 
 		if (r == MX_C49_REG_CNFG_09 && s && !(s->dtls0 & DTLS00_AUTOIBUS))
 			continue;		/* the USB-C firmware's (followed) */
 		if (mx_read_u8(m, MX_ADDR_CHG, r, &v)) {
-			bad = "a register read failed";
+			bad = c49_e_rd2;
 			continue;
 		}
-		if ((v & ~mask) != (probe & ~mask) || (!armed && v != probe)) {
+		if (((v ^ probe) & own & ~mask) || (!armed && ((v ^ probe) & own))) {
 			bad = "a register holds bits this driver never wrote";
+			sem = true;
 			continue;
 		}
+		m->c49_try[i] = -1;	/* the field is known again */
 		if (armed) {
 			cap = r == MX_C49_REG_CNFG_03 ? v & mask :
+			      r == MX_C49_REG_CNFG_04 ? min(probe & mask, cv.cv_code) :
 			      min(mx_c49_code(&cons, r), mx_c49_code(&m->c49_tgt, r));
-			if (r == MX_C49_REG_CNFG_04) {
-				struct mx_c49 cv;
-
-				mx_c49_cv(m, &cv);
-				cap = min(probe & mask, cv.cv_code);
-			}
 			if ((v & mask) > cap) {
-				m->writes++;
-				m->c49_writes++;
-				if (mx_chg49_write(m->adap, r, v, mask, cap) < 0 ||
-				    mx_read_u8(m, MX_ADDR_CHG, r, &rb) ||
-				    rb != ((v & ~mask) | cap)) {
-					bad = "a write to a safe value failed";
+				e = mx_chg49_set(m, r, mask, cap, &v, &rb);
+				if (e) {
+					bad = mx_c49_transport(e) ? c49_e_wr2 : e;
+					sem = sem || !mx_c49_transport(e);
 					continue;
 				}
-				v = rb;
 			}
 		}
 		*mx_c49_exp(m, r) = v;
@@ -2389,7 +2561,145 @@ static void mx_chg49_fail(struct mx_ro *m, struct mx_snap *s, u8 reg, const char
 			*mx_c49_smp(s, r) = v;
 	}
 	if (bad)
-		mx_chg49_unsafe(m, bad);
+		mx_chg49_unsafe(m, bad, !sem);
+}
+
+/*
+ * fix round 2: the bounded recovery of a transport-only failure (G-CHG-RESTART
+ * open), from the kick check of a poll whose sample is fresh and valid, after
+ * the 4.9 policy and the battery and input checks passed (4.9 would charge),
+ * on a wired or wireless input without the boost; never a kick in that poll.
+ * Charging stays off (CNFG_00 CHG cleared) until the end of a good attempt.
+ * One attempt (C49_RECOV_TRIES per episode, C49_RECOV_MS * n apart):
+ *  1. the CHG-off must have been read back;
+ *  2. every managed register read fresh: the bits chg-49 owns must be the
+ *     probe value outside the armed fields and, in an armed field, this
+ *     driver's expected value or its last write that was not read back;
+ *     anything else latches;
+ *  3. the input limit and charging current down to at most min(the
+ *     conservative values, the last 4.9 target), the CV to at most 4.9's
+ *     present float voltage (the topoff as it is), each read back;
+ *  4. all of them read again and compared;
+ *  5. one CHG-on under the shared CHG_CNFG lock, read back.
+ * Then only decreases for the rest of the boot (c49_dead). A transfer error
+ * ends the attempt (the CHG-off is made sure again first); with the attempts
+ * used up the state latches. Returns why there is no kick in this poll.
+ * Caller holds m->lock.
+ */
+static const char *mx_chg49_recover(struct mx_ro *m, const struct mx_snap *s, u64 now)
+{
+	struct mx_c49 cons, cv;
+	const char *e = NULL;
+	bool sem = false;
+	int i, st;
+
+	if (s->cable == CABLE_NONE || (s->cnfg00 & CNFG00_OTG_CTRL))
+		return "chg-49 recovery: waits for an input (charging off)";
+	if (now < m->c49_recov_at)
+		return "chg-49 recovery: next attempt pending (charging off)";
+	m->c49_recov_n++;
+	m->c49_recov_at = now + (u64)C49_RECOV_MS * (m->c49_recov_n + 1);
+	if (!m->c49_chg_off) {
+		e = "the CHG-off write failed";
+		goto fail;
+	}
+	mx_c49_cons(m, &cons);
+	mx_c49_cv(m, &cv);
+	if (!(s->dtls0 & DTLS00_AUTOIBUS))
+		m->c49_exp09 = s->cnfg09;	/* the USB-C firmware's: followed */
+	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
+		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask, own = mx_c49_own(m, r);
+		u8 probe = m->chg_cfg0[r - CHG_REG_CNFG_FIRST], *exp = mx_c49_exp(m, r), v;
+		bool armed = r == MX_C49_REG_CNFG_04 ? m->c49_cv_en : m->c49_cur_en;
+		int try = m->c49_try[i];
+
+		if (r == MX_C49_REG_CNFG_09 && !(s->dtls0 & DTLS00_AUTOIBUS))
+			continue;
+		if (mx_read_u8(m, MX_ADDR_CHG, r, &v)) {
+			e = c49_e_rd2;
+			goto fail;
+		}
+		if (((v ^ probe) & own & ~mask) || (!armed && ((v ^ probe) & own)) ||
+		    (armed && (v & mask) != (*exp & mask) &&
+		     (try < 0 || (v & mask) != (try & mask)))) {
+			e = "a register holds bits this driver never wrote";
+			sem = true;
+			goto fail;
+		}
+		*exp = v;
+		m->c49_try[i] = -1;
+	}
+	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
+		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask, *exp = mx_c49_exp(m, r), cap, rb;
+		bool armed = r == MX_C49_REG_CNFG_04 ? m->c49_cv_en : m->c49_cur_en;
+
+		if (!armed || r == MX_C49_REG_CNFG_03 ||
+		    (r == MX_C49_REG_CNFG_09 && !(s->dtls0 & DTLS00_AUTOIBUS)))
+			continue;
+		cap = r == MX_C49_REG_CNFG_04 ?
+		      min(m->chg_cfg0[r - CHG_REG_CNFG_FIRST] & mask, cv.cv_code) :
+		      min(mx_c49_code(&cons, r), mx_c49_code(&m->c49_tgt, r));
+		if ((*exp & mask) <= cap)
+			continue;
+		e = mx_chg49_set(m, r, mask, cap, exp, &rb);
+		if (e) {
+			sem = !mx_c49_transport(e);
+			goto fail;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
+		u8 r = c49_regs[i].reg, v;
+
+		if (r == MX_C49_REG_CNFG_09 && !(s->dtls0 & DTLS00_AUTOIBUS))
+			continue;
+		if (mx_read_u8(m, MX_ADDR_CHG, r, &v)) {
+			e = c49_e_rd2;
+			goto fail;
+		}
+		if ((v ^ *mx_c49_exp(m, r)) & mx_c49_own(m, r)) {
+			e = "a register changed during the recovery";
+			sem = true;
+			goto fail;
+		}
+	}
+	st = mx_chg49_chg_on(m);
+	if (st == 3) {
+		m->c49_recov_n--;	/* the boost came on: not an attempt */
+		m->c49_recov_at = now;
+		return "chg-49 recovery: waits for an input (charging off)";
+	}
+	if (st) {
+		e = st == 1 ? c49_e_wr2 : "CNFG_00 not the probe value with CHG cleared, or read back wrong after CHG on";
+		sem = st == 2;
+		/* CHG may be set: off again (field only), tried at every poll until read back */
+		st = mx_chg49_chg_off(m);
+		m->c49_chg_off = !st;
+		m->c49_off_retry = st == 1;
+		sem = sem || st == 2;
+		goto fail;
+	}
+	m->c49_unsafe = false;
+	m->c49_chg_off = false;
+	m->c49_off_retry = false;
+	m->c49_dead = true;
+	m->c49_force = true;
+	m->c49_recovered++;
+	dev_warn(m->dev, "chg-49: recovered after a transfer error (attempt %u of %d, recovery %u of %d this boot): every managed register verified, input %d mA cc %d mA cv %d mV at most, CHG set again; only decreases from now on, the kick from the next poll\n",
+		 m->c49_recov_n, C49_RECOV_TRIES, m->c49_recovered, C49_RECOV_BOOT,
+		 conv_chgin_ilim(m->c49_exp09), conv_chg_cc_ma(m->c49_exp02),
+		 conv_float_mv(m->c49_exp04));
+	m->c49_recov_n = 0;
+	return "chg-49 recovered: kick from the next poll";
+fail:
+	if (sem || m->c49_recov_n >= C49_RECOV_TRIES) {
+		m->c49_latched = true;
+		dev_err(m->dev, "chg-49: recovery attempt %u of %d failed (%s)%s: no kick and no CHG-on for the rest of the boot\n",
+			m->c49_recov_n, C49_RECOV_TRIES, e, sem ? "" : ", attempts used up");
+		return "chg-49 fallback failed: charger settings not known good (no kick for the boot)";
+	}
+	dev_warn(m->dev, "chg-49: recovery attempt %u of %d failed (%s): the next in %d s, charging off meanwhile\n",
+		 m->c49_recov_n, C49_RECOV_TRIES, e, C49_RECOV_MS * (m->c49_recov_n + 1) / 1000);
+	return "chg-49 recovery: attempt failed (charging off)";
 }
 
 /*
@@ -2436,7 +2746,8 @@ static const char *mx_chg49_apply(struct mx_ro *m, struct mx_snap *s,
 /*
  * fix round 1 (Sol R1-S1): every register chg-49 manages, armed or not, must
  * hold what this driver expects (the probe value or its own verified write)
- * before anything is applied. Returns the register that does not, else 0.
+ * before anything is applied (fix round 2: the bits it owns; CNFG_02
+ * OTG_ILIM is the boost's). Returns the register that does not, else 0.
  */
 static u8 mx_chg49_verify(const struct mx_ro *m, const struct mx_snap *s)
 {
@@ -2444,7 +2755,7 @@ static u8 mx_chg49_verify(const struct mx_ro *m, const struct mx_snap *s)
 		return MX_C49_REG_CNFG_04;
 	if ((s->dtls0 & DTLS00_AUTOIBUS) && s->cnfg09 != m->c49_exp09)
 		return MX_C49_REG_CNFG_09;
-	if (s->cnfg02 != m->c49_exp02)
+	if ((s->cnfg02 ^ m->c49_exp02) & mx_c49_own(m, MX_C49_REG_CNFG_02))
 		return MX_C49_REG_CNFG_02;
 	if (s->cnfg03 != m->c49_exp03)
 		return MX_C49_REG_CNFG_03;
@@ -2476,7 +2787,8 @@ static bool mx_c49_sagging(const struct mx_snap *s)
 /*
  * chg-49, in every poll whose sample passed the kick's sensor checks, right
  * after the 4.9 policy step. Order (fix round 1):
- *  1. CNFG_00 must be this driver's (no OTG boost), else hands off;
+ *  1. CNFG_00 must be this driver's apart from the boost's OTG|BOOST bits,
+ *     else hands off; while the boost is on, decreases only (fix round 2);
  *  2. the cable type and the target: 4.9's values, the conservative values
  *     for the types it does not program and while the USB-C status is
  *     unreadable (no type change, no reset then: S3); while the source sags
@@ -2498,15 +2810,21 @@ static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow
 	struct mx_snap ws;
 	unsigned long w0;
 	const char *why;
-	bool unknown, sag, uv, raise;
+	bool unknown, sag, uv, raise, otg;
 	int type, rp;
 	u8 reg;
 
 	if ((!m->c49_cur_en && !m->c49_cv_en) || m->c49_unsafe)
 		return;
-	/* the boost (G-OTG) or a CNFG_00 that is not this driver's: hands off */
-	if ((s->cnfg00 & CNFG00_OTG_CTRL) || !mx_cnfg00_ok(m, s->cnfg00)) {
-		m->c49_why = "CNFG_00 is not the probe value (OTG boost or changed): no chg-49 write";
+	/*
+	 * fix round 2 (Sol R2-S7), CNFG_00 field by field: OTG|BOOST are the
+	 * USB-C boost's (int15 G-OTG); the rest must be this driver's, else
+	 * hands off. While the boost is on: decreases only (the swelling CV and
+	 * the lower limits of the cable still apply: WCIN can charge then)
+	 */
+	otg = s->cnfg00 & CNFG00_OTG_CTRL;
+	if (!mx_cnfg00_ok(m, s->cnfg00 & ~CNFG00_OTG_CTRL)) {
+		m->c49_why = "CNFG_00 is not the probe value (changed outside the boost's bits): no chg-49 write";
 		return;
 	}
 	if (!(s->dtls0 & DTLS00_AUTOIBUS)) {
@@ -2603,6 +2921,8 @@ static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow
 		return;
 	}
 	raise = !unknown && !sag && !uv && (allow || type == C49_NONE);
+	if (otg)
+		raise = false;	/* the boost is on: decreases only */
 	if (m->c49_dead) {
 		/* after a fallback: only decreases, never above the conservative values */
 		mx_c49_cons(m, &cons);
@@ -2627,6 +2947,7 @@ static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow
 			 m->c49_exp04, conv_float_mv(m->c49_exp04),
 			 unknown ? " (USB-C status unreadable: conservative values)" :
 			 sag || uv ? " (input sagging: decreases only)" :
+			 otg ? " (the USB-C boost is on: decreases only)" :
 			 m->c49_dead ? " (after a fallback: decreases only)" :
 			 type == C49_NONE ? " (unplugged: conservative values)" :
 			 allow ? "" : " (4.9 charging off: decreases only)",
@@ -2643,7 +2964,7 @@ static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow
 	if ((!why || why == c49_deferred) && !t.cons && mx_c49_live(m) && t.type != C49_HV &&
 	    (s->dtls0 & DTLS00_AUTOIBUS) && (allow || sag || uv) &&
 	    (!(s->int_ok & INT_OK_AICL) || sag || uv) &&
-	    !m->c49_aicl_run && conv_chgin_ilim(s->cnfg09) > C49_AICL_MIN) {
+	    !m->c49_aicl_run && !otg && conv_chgin_ilim(s->cnfg09) > C49_AICL_MIN) {
 		m->c49_aicl_run = true;
 		queue_delayed_work(system_power_efficient_wq, &m->aicl,
 				   msecs_to_jiffies(C49_AICL_MS));
@@ -2658,7 +2979,10 @@ static const char *mx_kick_check(struct mx_ro *m, struct mx_snap *s,
 	int tb, tc;
 
 	m->kick_policy_stop = false;
-	if (m->c49_unsafe)
+	/* chg-49: a CHG-off that failed on a transfer error, again (fix round 2) */
+	if (m->c49_unsafe && m->c49_off_retry)
+		mx_chg49_retry_off(m);
+	if (m->c49_unsafe && m->c49_latched)
 		return "chg-49 fallback failed: charger settings not known good (no kick for the boot)";
 	if (!s || !s->valid)
 		return "FG/charger read failed";
@@ -2703,17 +3027,20 @@ static const char *mx_kick_check(struct mx_ro *m, struct mx_snap *s,
 	mx_chg49_step(m, s, tc, !why);
 	if (why)
 		return why;
+	/* fix round 2: 4.9 would charge: the bounded recovery, no kick in this poll */
 	if (m->c49_unsafe)
-		return "chg-49 fallback failed: charger settings not known good (no kick for the boot)";
+		return mx_chg49_recover(m, s, now);
 
 	if (!(s->cnfg00 & CNFG00_WDTEN))
 		return "CNFG_00 WDTEN clear (nothing to kick)";
 	/*
 	 * chg-49: CNFG_02/03/04/09 must be what this driver expects there
 	 * (the probe value, or its own last write; CNFG_09 only while the
-	 * charger owns the input limit)
+	 * charger owns the input limit; CNFG_02 the bits chg-49 owns, fix
+	 * round 2)
 	 */
-	if (!mx_cnfg00_ok(m, s->cnfg00) || s->cnfg02 != m->c49_exp02 ||
+	if (!mx_cnfg00_ok(m, s->cnfg00) ||
+	    ((s->cnfg02 ^ m->c49_exp02) & mx_c49_own(m, MX_C49_REG_CNFG_02)) ||
 	    s->cnfg04 != m->c49_exp04 ||
 	    (mx_c49_live(m) && (s->cnfg03 != m->c49_exp03 ||
 				((s->dtls0 & DTLS00_AUTOIBUS) && s->cnfg09 != m->c49_exp09))))
@@ -2983,9 +3310,14 @@ static void mx_kick_ws(struct mx_ro *m, const struct mx_snap *s)
 			    !(m->t49_status == T49_ST_FULL && m->t49_mode_none);
 	bool hold = !m->stopping && ((input && (m->kicking || recoverable)) || restart_hold);
 
-	/* chg-49 (fix round 1): nothing to wait for after its safety stop */
+	/*
+	 * chg-49 (fix round 1): nothing to wait for after its safety stop;
+	 * fix round 2: except its recovery, on an input, outside a 4.9 stop
+	 * that does not end by itself
+	 */
 	if (m->c49_unsafe)
-		hold = false;
+		hold = !m->c49_latched && !m->stopping && input &&
+		       (!m->kick_policy_stop || recoverable);
 
 	if (!m->kick_ws)
 		return;
@@ -3667,13 +3999,15 @@ static bool mx_chg49_selftest(struct mx_ro *m, const u8 *cfg)
 		 t->rp ? " (4.9 Rp level applied)" : "", t->in_ma, t->cc_ma, t->to_ma, t->cv_mv,
 		 t->cons ? " (conservative values)" : "");
 	dev_info(m->dev,
-		 "battery selftest: chg-49: read back CNFG_09 %02x (%d mA) CNFG_02 %02x (%d mA) CNFG_03 %02x (%d mA) CNFG_04 %02x (%d mV); 4.9 state health %u status %u swelling %d block %d events %02x cv_drop %d mix %d chg_limit %d siop %d aicl %d mA max_power %d mW; writes %lu fails %lu aicl_steps %lu%s%s%s%s -> %s\n",
+		 "battery selftest: chg-49: read back CNFG_09 %02x (%d mA) CNFG_02 %02x (%d mA) CNFG_03 %02x (%d mA) CNFG_04 %02x (%d mV); 4.9 state health %u status %u swelling %d block %d events %02x cv_drop %d mix %d chg_limit %d siop %d aicl %d mA max_power %d mW; writes %lu fails %lu aicl_steps %lu recoveries %u%s%s%s%s -> %s\n",
 		 c09, conv_chgin_ilim(c09), c02, conv_chg_cc_ma(c02), c03, conv_topoff_ma(c03),
 		 c04, conv_float_mv(c04), m->t49_health, m->t49_status, m->t49_swell,
 		 m->t49_block, m->t49_ev, m->t49_cv_drop, m->t49_mix, m->c49_chg_limit,
 		 m->siop, m->c49_aicl_ma, m->c49_max_mw, m->c49_writes, m->c49_fails,
-		 m->aicl_steps, m->c49_dead ? ", FELL BACK (decreases only)" : "",
-		 m->c49_unsafe ? (m->c49_chg_off ? ", NO SAFE STATE (no kick, CHG cleared)" : ", NO SAFE STATE (no kick)") : "",
+		 m->aicl_steps, m->c49_recovered, m->c49_dead ? ", FELL BACK (decreases only)" : "",
+		 !m->c49_unsafe ? "" : !m->c49_latched ?
+		 (m->c49_chg_off ? ", NO SAFE STATE (recovering, no kick, CHG cleared)" : ", NO SAFE STATE (recovering, no kick)") :
+		 m->c49_chg_off ? ", NO SAFE STATE (no kick, CHG cleared)" : ", NO SAFE STATE (no kick)",
 		 m->c49_why ? ", last: " : "", m->c49_why ?: "",
 		 ok ? "PASS" : at ? "FAIL" : "FAIL (registers are not the target while charging)");
 	return ok;
@@ -3714,7 +4048,7 @@ static void mx_selftest_work(struct work_struct *work)
 		for (i = 0; i < CHG_NUM_CNFG; i++) {
 			u8 reg = CHG_REG_CNFG_FIRST + i;
 			u8 mask = m->kick_en && reg == CHG_REG_CNFG_06 ?
-				  (u8)~MX_KICK_MASK : 0xff;
+				  (u8)~MX_KICK_MASK : mx_c49_own(m, reg);
 			/* chg-49: its registers against its expected values (= probe when closed) */
 			u8 ref = reg == MX_C49_REG_CNFG_02 || reg == MX_C49_REG_CNFG_03 ||
 				 reg == MX_C49_REG_CNFG_04 || reg == MX_C49_REG_CNFG_09 ?
@@ -4009,6 +4343,7 @@ static void mx_chg49_arm(struct mx_ro *m)
 	m->c49_exp03 = c03;
 	m->c49_exp04 = c04;
 	m->c49_exp09 = c09;
+	memset(m->c49_try, 0xff, sizeof(m->c49_try));	/* -1: no write pending */
 	m->c49_last_rp = -1;
 	m->c49_tgt.type = -1;
 	mx_c49_cons(m, &m->c49_tgt);
@@ -4029,28 +4364,47 @@ static void mx_chg49_arm(struct mx_ro *m)
  * chg-49 at unbind/shutdown (no further poll): the input limit and charging
  * current down to the conservative values (never up); topoff and CV as they
  * are (a CV never goes up here: 4150 mV in swelling stays). SBoot programs
- * the charger again at the next boot. Caller holds m->lock.
+ * the charger again at the next boot. fix round 2: as the fallback, from
+ * whatever the field holds (a value changed behind this driver included),
+ * the bits outside the field still the probe values (CNFG_02 OTG_ILIM the
+ * boost's); the read tried up to 3 times; every failure logged; CNFG_09 not
+ * while the USB-C firmware owns it (AUTOIBUS clear in the last sample, as
+ * the poll). Caller holds m->lock.
  */
 static void mx_chg49_unbind(struct mx_ro *m)
 {
 	struct mx_c49 cons;
-	int i;
+	int i, n;
 
 	if (!m->c49_cur_en || m->c49_unsafe)
 		return;
 	mx_c49_cons(m, &cons);
 	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
-		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask, cur, rb;
-		const char *why;
+		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask, own = mx_c49_own(m, r);
+		u8 probe = m->chg_cfg0[r - CHG_REG_CNFG_FIRST], cap, v = 0, rb;
+		const char *why = NULL;
 
 		if (r != MX_C49_REG_CNFG_09 && r != MX_C49_REG_CNFG_02)
 			continue;
-		if (mx_read_u8(m, MX_ADDR_CHG, r, &cur) || (cur & mask) <= mx_c49_code(&cons, r))
+		if (r == MX_C49_REG_CNFG_09 && m->snap.valid && !(m->snap.dtls0 & DTLS00_AUTOIBUS))
 			continue;
-		why = mx_chg49_set(m, r, mask, mx_c49_code(&cons, r), mx_c49_exp(m, r), &rb);
-		if (why)
+		cap = mx_c49_code(&cons, r);
+		for (n = 0; n < 3; n++) {	/* a read that failed: nothing written yet */
+			why = NULL;
+			if (mx_read_u8(m, MX_ADDR_CHG, r, &v))
+				why = c49_e_rd2;
+			else if ((v ^ probe) & own & ~mask)
+				why = "the register holds bits this driver never wrote: not touched";
+			else if ((v & mask) > cap)
+				why = mx_chg49_set(m, r, mask, cap, &v, &rb);
+			if (why != c49_e_rd2 && why != c49_e_rd)
+				break;
+		}
+		if (!why)
+			*mx_c49_exp(m, r) = v;
+		else
 			dev_err(m->dev, "chg-49: %s down to %02x at unbind/shutdown: %s\n",
-				c49_regs[i].name, mx_c49_code(&cons, r), why);
+				c49_regs[i].name, cap, why);
 	}
 }
 
