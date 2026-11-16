@@ -1636,6 +1636,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	if (s->cable == CABLE_NONE) {
 		if (m->t49_online) {
 			/* sec_bat_cable_work() detach (sec_battery.c:3960-4031) */
+			m->t49_cv_drop = false;	/* chg-49: :3914-3920 float voltage restored */
 			m->t49_online = false;
 			m->t49_mode_none = true;
 			m->t49_rechg = false;
@@ -1646,7 +1647,6 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 			m->t49_mix = false;
 			m->t49_health = T49_GOOD;
 			m->t49_vbatovlo = false;
-			m->t49_cv_drop = false;	/* chg-49: :3914-3920 float voltage restored */
 			t49_set_charge(m, T49_CHG_OFF);
 			m->t49_swell = false;	/* no-charge cable: swelling NONE */
 		}
