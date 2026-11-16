@@ -231,7 +231,8 @@ static void dw_mci_wait_while_busy(struct dw_mci *host, u32 cmd_flags)
 	}
 }
 
-static void mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
+/* crownlte int15 s4: true when the CIU took the command (CMD_START cleared) */
+static bool mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
 {
 	struct dw_mci *host = slot->host;
 	unsigned int cmd_status = 0;
@@ -243,10 +244,13 @@ static void mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
 
 	if (readl_poll_timeout_atomic(host->regs + SDMMC_CMD, cmd_status,
 				      !(cmd_status & SDMMC_CMD_START),
-				      1, 500 * USEC_PER_MSEC))
+				      1, 500 * USEC_PER_MSEC)) {
 		dev_err(&slot->mmc->class_dev,
 			"Timeout sending command (cmd %#x arg %#x status %#x)\n",
 			cmd, arg, cmd_status);
+		return false;
+	}
+	return true;
 }
 
 static u32 dw_mci_prepare_command(struct mmc_host *mmc, struct mmc_command *cmd)
@@ -1200,13 +1204,18 @@ static void dw_mci_submit_data(struct dw_mci *host, struct mmc_data *data)
 	}
 }
 
-static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
+/*
+ * crownlte int15 s4: returns true when every clock update command was taken
+ * by the CIU (mci_send_cmd()); the result is used by the Exynos9810 power off.
+ */
+static bool dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 {
 	struct dw_mci *host = slot->host;
 	unsigned int clock = slot->clock;
 	u32 div;
 	u32 clk_en_a;
 	u32 sdmmc_cmd_bits = SDMMC_CMD_UPD_CLK | SDMMC_CMD_PRV_DAT_WAIT;
+	bool ok = true;
 
 	/* We must continue to set bit 28 in CMD until the change is complete */
 	if (host->state == STATE_WAITING_CMD11_DONE)
@@ -1216,7 +1225,7 @@ static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 
 	if (!clock) {
 		mci_writel(host, CLKENA, 0);
-		mci_send_cmd(slot, sdmmc_cmd_bits, 0);
+		ok = mci_send_cmd(slot, sdmmc_cmd_bits, 0);
 	} else if (clock != host->current_speed || force_clkinit) {
 		div = host->bus_hz / clock;
 		if (host->bus_hz % clock && host->bus_hz > clock)
@@ -1253,13 +1262,13 @@ static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 		mci_writel(host, CLKSRC, 0);
 
 		/* inform CIU */
-		mci_send_cmd(slot, sdmmc_cmd_bits, 0);
+		ok &= mci_send_cmd(slot, sdmmc_cmd_bits, 0);
 
 		/* set clock to desired speed */
 		mci_writel(host, CLKDIV, div);
 
 		/* inform CIU */
-		mci_send_cmd(slot, sdmmc_cmd_bits, 0);
+		ok &= mci_send_cmd(slot, sdmmc_cmd_bits, 0);
 
 		/* enable clock; only low power if no SDIO */
 		clk_en_a = SDMMC_CLKEN_ENABLE << slot->id;
@@ -1268,7 +1277,7 @@ static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 		mci_writel(host, CLKENA, clk_en_a);
 
 		/* inform CIU */
-		mci_send_cmd(slot, sdmmc_cmd_bits, 0);
+		ok &= mci_send_cmd(slot, sdmmc_cmd_bits, 0);
 
 		/* keep the last clock value that was requested from core */
 		slot->__clk_old = clock;
@@ -1280,6 +1289,7 @@ static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 
 	/* Set the current slot bus width */
 	mci_writel(host, CTYPE, (slot->ctype << slot->id));
+	return ok;
 }
 
 static void dw_mci_set_data_timeout(struct dw_mci *host,
@@ -1464,6 +1474,7 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	const struct dw_mci_drv_data *drv_data = slot->host->drv_data;
 	u32 regs;
 	int ret;
+	bool clk_off;
 
 	switch (ios->bus_width) {
 	case MMC_BUS_WIDTH_4:
@@ -1570,14 +1581,45 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	case MMC_POWER_OFF:
 		slot->host->vqmmc_sig_ok = false;	/* int15 s1 */
 		/* Turn clock off before power goes down */
-		dw_mci_setup_bus(slot, false);
+		clk_off = dw_mci_setup_bus(slot, false);
+
+		/*
+		 * crownlte int15 s4 (Sol R4 S11), Exynos9810 (vswitch_49): the
+		 * rails go off only on an idle bus, i.e. once the CIU took the
+		 * clock-stop update (mci_send_cmd()). If it did not, one verified
+		 * controller reset and the clock stop again (4.9's recovery of a
+		 * stuck command: SDMMC_CTRL_RESET and re-issue, 4.9
+		 * dw_mmc.c:1499-1507). If that fails too, both rails stay on with
+		 * their references (vqmmc_enabled with vqmmc_off_failed, as for a
+		 * refused disable; mmc->regulator_enabled for vmmc) and PWREN is
+		 * left set; the next power off (removal, suspend, shutdown,
+		 * remove, power cycle) tries the clock stop and the rails again.
+		 * Both rails on is a safe state. 4.9 logged the timeout and
+		 * switched the rails off anyway; other hosts keep that.
+		 */
+		if (drv_data && drv_data->vswitch_49 && !clk_off) {
+			clk_off = dw_mci_ctrl_reset(slot->host, SDMMC_CTRL_RESET) &&
+				  dw_mci_setup_bus(slot, false);
+			if (!clk_off) {
+				dev_err(slot->host->dev,
+					"card clock stop not confirmed: rails left on, next power off retries\n");
+				if (slot->host->vqmmc_enabled)
+					slot->host->vqmmc_off_failed = true;
+				break;
+			}
+		}
 
 		/*
 		 * crownlte int15 s3 (Sol R3 S10), Exynos9810 (vswitch_49): the
-		 * I/O rail goes off first and vmmc only once vqmmc is off, so
-		 * vqmmc is never on into an unpowered card (back-powering).
-		 * 4.9 (and upstream) switched vmmc off first (4.9
-		 * dw_mmc.c:1924-1933); that order is kept for other hosts.
+		 * I/O rail goes off first and vmmc only once vqmmc is off. This
+		 * order is a design choice on an unverified circuit assumption
+		 * (a powered I/O rail into an unpowered card may back-power it;
+		 * the board's pull-up supplies and isolation are not known),
+		 * enforced conservatively and not hardware-verified: the
+		 * attended int15-sd run is the evidence needed before G-SD
+		 * reaches the daily DTB. 4.9 (and upstream) switched vmmc off
+		 * first (4.9 dw_mmc.c:1924-1933); that order is kept for other
+		 * hosts.
 		 */
 		if (!IS_ERR(mmc->supply.vmmc) &&
 		    !(drv_data && drv_data->vswitch_49))
