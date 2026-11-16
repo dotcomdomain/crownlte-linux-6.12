@@ -59,8 +59,16 @@ struct scsi_pointer {
  */
 #define SCMD_FORCE_EH_SUCCESS	(1 << 3)
 #define SCMD_FAIL_IF_RECOVERING	(1 << 4)
+/*
+ * crownlte TEE R1: set only by the read-only RPMB relay through
+ * scsi_exec_args.scmd_flags; cleared for every new request in
+ * scsi_initialize_rq(), so no other submitter (bsg, SG_IO) carries it. The
+ * UFS read-only guard passes SECURITY PROTOCOL only with it.
+ */
+#define SCMD_CROWNLTE_RPMB_RO	(1 << 5)
 /* flags preserved across unprep / reprep */
-#define SCMD_PRESERVED_FLAGS	(SCMD_INITIALIZED | SCMD_FAIL_IF_RECOVERING)
+#define SCMD_PRESERVED_FLAGS	(SCMD_INITIALIZED | SCMD_FAIL_IF_RECOVERING | \
+				 SCMD_CROWNLTE_RPMB_RO)
 
 /* for scmd->state */
 #define SCMD_STATE_COMPLETE	0

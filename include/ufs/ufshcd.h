@@ -1035,6 +1035,13 @@ struct ufs_hba {
 	 * the read-only diagnostic guard pass the system-PM START STOP UNIT.
 	 */
 	bool crownlte_sys_pm;
+	/*
+	 * crownlte TEE R1: SECURITY PROTOCOL commands the read-only guard
+	 * passed (relay OUT/IN) or refused (ufshcd_crownlte_rpmb_ro()).
+	 */
+	atomic_t crownlte_rpmb_out_ok;
+	atomic_t crownlte_rpmb_in_ok;
+	atomic_t crownlte_rpmb_refused;
 
 	/* Auto-Hibernate Idle Timer register value */
 	u32 ahit;

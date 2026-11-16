@@ -1253,6 +1253,8 @@ static void scsi_initialize_rq(struct request *rq)
 	memset(cmd->cmnd, 0, sizeof(cmd->cmnd));
 	cmd->cmd_len = MAX_COMMAND_SIZE;
 	cmd->sense_len = 0;
+	/* crownlte TEE R1: only scsi_execute_cmd() of the relay sets it again */
+	cmd->flags &= ~SCMD_CROWNLTE_RPMB_RO;
 	init_rcu_head(&cmd->rcu);
 	cmd->jiffies_at_alloc = jiffies;
 	cmd->retries = 0;

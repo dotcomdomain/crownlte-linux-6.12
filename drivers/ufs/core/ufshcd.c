@@ -3054,6 +3054,55 @@ static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, const struct scsi_cmnd *
 	       c[4] == UFS_POWERDOWN_PWR_MODE << 4;
 }
 
+/*
+ * crownlte TEE R1 (Documentation/crownlte/tee-r1.md): a SECURITY PROTOCOL
+ * command of the read-only RPMB relay. ufshcd_rpmb_read_command() decides;
+ * the OUT frame type is read from the scatterlist that the controller will
+ * DMA, not from the relay's state.
+ */
+static bool ufshcd_crownlte_rpmb_ro(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+{
+	const unsigned char *c = cmd->cmnd;
+	enum ufshcd_ro_dir dir;
+	int frame_req = -1;
+	u8 req[2];
+	bool ok;
+
+	if (c[0] != SECURITY_PROTOCOL_IN && c[0] != SECURITY_PROTOCOL_OUT)
+		return false;
+	switch (cmd->sc_data_direction) {
+	case DMA_TO_DEVICE:
+		dir = UFSHCD_RO_DIR_OUT;
+		break;
+	case DMA_FROM_DEVICE:
+		dir = UFSHCD_RO_DIR_IN;
+		break;
+	case DMA_BIDIRECTIONAL:
+		dir = UFSHCD_RO_DIR_BIDI;
+		break;
+	default:
+		dir = UFSHCD_RO_DIR_NONE;
+		break;
+	}
+	if (dir == UFSHCD_RO_DIR_OUT &&
+	    scsi_bufflen(cmd) == UFSHCD_RO_RPMB_FRAME &&
+	    sg_pcopy_to_buffer(scsi_sglist(cmd), scsi_sg_count(cmd), req,
+			       sizeof(req), UFSHCD_RO_RPMB_FRAME - sizeof(req)) ==
+	    sizeof(req))
+		frame_req = req[0] << 8 | req[1];
+	ok = ufshcd_rpmb_read_command(c, cmd->cmd_len, dir, cmd->device->lun,
+				      scsi_bufflen(cmd),
+				      !!(cmd->flags & SCMD_CROWNLTE_RPMB_RO),
+				      frame_req);
+	if (!ok)
+		atomic_inc(&hba->crownlte_rpmb_refused);
+	else if (c[0] == SECURITY_PROTOCOL_OUT)
+		atomic_inc(&hba->crownlte_rpmb_out_ok);
+	else
+		atomic_inc(&hba->crownlte_rpmb_in_ok);
+	return ok;
+}
+
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
  * @host: SCSI host pointer
@@ -3076,7 +3125,8 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	    !ufshcd_read_only_command(cmd->cmnd, cmd->cmd_len,
 		cmd->sc_data_direction == DMA_TO_DEVICE ||
 		cmd->sc_data_direction == DMA_BIDIRECTIONAL) &&
-	    !ufshcd_crownlte_pm_ssu(hba, cmd)) {
+	    !ufshcd_crownlte_pm_ssu(hba, cmd) &&
+	    !ufshcd_crownlte_rpmb_ro(hba, cmd)) {
 		dev_warn_ratelimited(hba->dev, "diagnostic rejects SCSI opcode %02x\n",
 				    cmd->cmnd[0]);
 		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
