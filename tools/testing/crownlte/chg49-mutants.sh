@@ -150,8 +150,8 @@ m r2-cnfg02-write-unlocked '	if (mx_c49_shared(reg))
 	if (mx_c49_shared(reg))
 		exynos9810_max77705_chg_cnfg00_unlock();' 'out:'
 m r2-cnfg02-write-from-cache '	ret = mx_chg49_write(m->adap, reg, old, mask, field);' '	ret = mx_chg49_write(m->adap, reg, *exp, mask, field);'
-m r2-safety-stop-not-field-only '	} else if (v & MX_RESTART_CHG) {' '	} else if ((v & MX_RESTART_CHG) && !(v & CNFG00_OTG_CTRL)) {'
-m r2-boost-hands-off '	if (!mx_cnfg00_ok(m, s->cnfg00 & ~CNFG00_OTG_CTRL)) {' '	if (otg || !mx_cnfg00_ok(m, s->cnfg00)) {'
+m r2-safety-stop-not-field-only '	} else if (v & MX_RESTART_CHG) {' '	} else if ((v & MX_RESTART_CHG) && !(v & CNFG00_OTG_BOOST)) {'
+m r2-boost-hands-off '	if (!mx_cnfg00_ok(m, s->cnfg00 & ~CNFG00_OTG_BOOST)) {' '	if (otg || !mx_cnfg00_ok(m, s->cnfg00)) {'
 m r2-boost-raises '	if (otg)
 		raise = false;	/* the boost is on: decreases only */' ''
 m r2-cons-topoff-probe '	t->to_code = min_t(u8, p[CHG_REG_CNFG_03 - CHG_REG_CNFG_FIRST] & MX_C49_MASK_TO,
@@ -171,9 +171,9 @@ m r2-recovery-unbounded '	if (sem || m->c49_recov_n >= C49_RECOV_TRIES) {' '	if 
 m r2-recovery-chg-on-unlocked '	exynos9810_max77705_chg_cnfg00_lock();
 	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
 		st = 1;
-	} else if ((v & CNFG00_OTG_CTRL) && !(off & CNFG00_OTG_CTRL)) {' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
+	} else if ((v & CNFG00_OTG_BOOST) && !(off & CNFG00_OTG_BOOST)) {' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
 		st = 1;
-	} else if ((v & CNFG00_OTG_CTRL) && !(off & CNFG00_OTG_CTRL)) {' '	exynos9810_max77705_chg_cnfg00_unlock();
+	} else if ((v & CNFG00_OTG_BOOST) && !(off & CNFG00_OTG_BOOST)) {' '	exynos9810_max77705_chg_cnfg00_unlock();
 	return st;
 }
 

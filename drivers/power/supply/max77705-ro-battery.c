@@ -254,7 +254,7 @@ static int mx_chg49_write(struct i2c_adapter *adap, u8 reg, u8 old, u8 mask, u8 
 #define  CNFG00_CHG		BIT(0)
 #define  CNFG00_BUCK		BIT(2)
 #define  CNFG00_WDTEN		BIT(4)
-#define  CNFG00_OTG_CTRL	0x0a	/* OTG and BOOST mode bits (G-OTG's) */
+#define  CNFG00_OTG_BOOST	(BIT(1) | BIT(3))	/* OTG | BOOST: the VBUS boost */
 #define CHG_REG_CNFG_02		0xb9
 #define CHG_REG_CNFG_03		0xba
 #define CHG_REG_CNFG_04		0xbb
@@ -2411,7 +2411,7 @@ static int mx_chg49_chg_on(struct mx_ro *m)
 	exynos9810_max77705_chg_cnfg00_lock();
 	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
 		st = 1;
-	} else if ((v & CNFG00_OTG_CTRL) && !(off & CNFG00_OTG_CTRL)) {
+	} else if ((v & CNFG00_OTG_BOOST) && !(off & CNFG00_OTG_BOOST)) {
 		st = 3;
 	} else if (v != off) {
 		st = 2;
@@ -2593,7 +2593,7 @@ static const char *mx_chg49_recover(struct mx_ro *m, const struct mx_snap *s, u6
 	bool sem = false;
 	int i, st;
 
-	if (s->cable == CABLE_NONE || (s->cnfg00 & CNFG00_OTG_CTRL))
+	if (s->cable == CABLE_NONE || (s->cnfg00 & CNFG00_OTG_BOOST))
 		return "chg-49 recovery: waits for an input (charging off)";
 	if (now < m->c49_recov_at)
 		return "chg-49 recovery: next attempt pending (charging off)";
@@ -2822,8 +2822,8 @@ static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow
 	 * hands off. While the boost is on: decreases only (the swelling CV and
 	 * the lower limits of the cable still apply: WCIN can charge then)
 	 */
-	otg = s->cnfg00 & CNFG00_OTG_CTRL;
-	if (!mx_cnfg00_ok(m, s->cnfg00 & ~CNFG00_OTG_CTRL)) {
+	otg = s->cnfg00 & CNFG00_OTG_BOOST;
+	if (!mx_cnfg00_ok(m, s->cnfg00 & ~CNFG00_OTG_BOOST)) {
 		m->c49_why = "CNFG_00 is not the probe value (changed outside the boost's bits): no chg-49 write";
 		return;
 	}
@@ -3421,7 +3421,7 @@ static void mx_aicl_work(struct work_struct *work)
 	present = chgin == IN_DTLS_VALID || (chgin == IN_DTLS_UV && vbus);
 	/* a wired input (valid or sagging) the charger limits, still the probe CNFG_00 */
 	if (!present || (ok & INT_OK_WCIN) || DTLS00_WCIN(d0) == IN_DTLS_OV ||
-	    !(d0 & DTLS00_AUTOIBUS) || (c00 & CNFG00_OTG_CTRL) || !mx_cnfg00_ok(m, c00) ||
+	    !(d0 & DTLS00_AUTOIBUS) || (c00 & CNFG00_OTG_BOOST) || !mx_cnfg00_ok(m, c00) ||
 	    m->c49_tgt.cons || m->c49_tgt.type == C49_HV)
 		goto out;
 	if (c09 != m->c49_exp09) {
