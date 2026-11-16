@@ -483,7 +483,7 @@ def run(exe, seqs):
             regs = (r09, r02, r03, r04)
             recs.append((p, kick, regs, why, nw))
             cable, bc, cc0, pd1, vbyp = KIND[p["kind"]]
-            if p["inj"] & INJ_USBC and cable != NONE:
+            if p["inj"] & INJ_USBC and cable not in (NONE, WL):
                 # an unreadable USB-C status: the driver holds this poll; the
                 # model holds too (no type change, no new 4.9 currents)
                 pass
@@ -502,7 +502,7 @@ def run(exe, seqs):
             # (after a failed fallback the driver no longer runs the policy, as after kick_dead)
             if r is not None and not hv_seen and not unsafe and exp_ms != b.expired_time:
                 bad.append((p, "safety timer: driver %d ms, 4.9 %d ms" % (exp_ms, b.expired_time)))
-            if p["inj"] & INJ_USBC and cable != NONE:
+            if p["inj"] & INJ_USBC and cable not in (NONE, WL):
                 exp = None
             else:
                 typ = muic49(p["kind"], hv_samples, hv, cur)

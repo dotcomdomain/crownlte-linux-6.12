@@ -1646,9 +1646,9 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 			m->t49_mix = false;
 			m->t49_health = T49_GOOD;
 			m->t49_vbatovlo = false;
+			m->t49_cv_drop = false;	/* chg-49: :3914-3920 float voltage restored */
 			t49_set_charge(m, T49_CHG_OFF);
 			m->t49_swell = false;	/* no-charge cable: swelling NONE */
-			m->t49_cv_drop = false;	/* chg-49: :3914-3920 float voltage restored */
 		}
 		/* every DISCHARGING poll: the swelling check resets swelling */
 		m->t49_swell = false;
