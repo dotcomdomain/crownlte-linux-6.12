@@ -5,8 +5,9 @@
  * 1) only, the exact packet the same HAL sends at every NFC start on 4.9;
  * every other bootloader packet (all update, erase and write commands the
  * HAL knows) is refused before the chip. What command 1 does inside the
- * bootloader is not known. Included only by the -nfcbl trial DTB and the
- * gates-open compile check.
+ * bootloader is not known. Included by the -nfcbl trial DTBs, the
+ * gates-open compile check and, from int14 r6, the int14 daily DTB (owner
+ * rule met: chip firmware 45.00.51 = vendor, the HAL sends only command 1).
  */
 
 &hw5_nfc {
