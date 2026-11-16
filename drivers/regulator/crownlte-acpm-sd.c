@@ -111,14 +111,62 @@ static int sd_is_enabled(struct regulator_dev *rdev)
 	return sd_state(rdev);
 }
 
+/*
+ * int15 s3 (Sol R3 S10): the I/O rail is never on while the card supply is
+ * off (an I/O rail into an unpowered card back-powers it). Enforced where a
+ * rail is switched, for every caller (card host power on/off, the regulator
+ * core's unused-rail cleanup, regulator_force_disable(), the self-test FAIL
+ * cleanup): vmmc goes off only while vqmmc freshly reads off, vqmmc goes on
+ * only while vmmc freshly reads on. "Off"/"on" is the enable field (bits
+ * 7:6 = 0b00 / 0b11) of a fresh read; a failed read is neither.
+ */
+static int sd_fresh_mode(struct device *dev, int id, u8 *v)
+{
+	int ret = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, sd_id_reg(id), v);
+
+	if (ret) {
+		dev_err_ratelimited(dev, "%s: state read failed: %d\n",
+				    id == SD_VMMC ? "vmmc" : "vqmmc", ret);
+		return ret;
+	}
+	return *v & ACPM_MFD_SD_RAIL_MASK;
+}
+
+static bool sd_vqmmc_fresh_off(struct device *dev)
+{
+	u8 v = 0;
+	int m = sd_fresh_mode(dev, SD_VQMMC, &v);
+
+	if (m == ACPM_MFD_SD_RAIL_OFF)
+		return true;
+	dev_warn_ratelimited(dev, "vmmc: off refused: vqmmc not confirmed off (L2CTRL1(0x4a)=%#04x, %d), vmmc left on\n",
+			     v, m);
+	return false;
+}
+
+static bool sd_vmmc_fresh_on(struct device *dev)
+{
+	u8 v = 0;
+	int m = sd_fresh_mode(dev, SD_VMMC, &v);
+
+	if (m == ACPM_MFD_SD_RAIL_ON)
+		return true;
+	dev_warn_ratelimited(dev, "vqmmc: on refused: vmmc not confirmed on (L31CTRL(0x68)=%#04x, %d), vqmmc left off\n",
+			     v, m);
+	return false;
+}
+
 static int sd_enable(struct regulator_dev *rdev)
 {
+	struct sd_rails *s = rdev_get_drvdata(rdev);
 	int on = sd_state(rdev);
 
 	if (on < 0)
 		return on;	/* read failed or unknown: never "already on" */
 	if (on == 1)
 		return 0;	/* already as wanted: nothing written */
+	if (rdev_get_id(rdev) == SD_VQMMC && !sd_vmmc_fresh_on(s->dev))
+		return -EPERM;	/* int15 s3: no I/O rail into an unpowered card */
 	return sd_change(rdev, 0, ACPM_MFD_SD_RAIL_ON, ACPM_MFD_SD_RAIL_MASK);
 }
 
@@ -144,6 +192,15 @@ static int sd_disable(struct regulator_dev *rdev)
 		ret = on;	/* read failed or unknown: never "already off" */
 		dev_err_ratelimited(s->dev, "%s: disable: rail state unavailable: %d\n",
 				    rdev_get_name(rdev), ret);
+	} else if (rdev_get_id(rdev) == SD_VMMC && !sd_vqmmc_fresh_off(s->dev)) {
+		/*
+		 * int15 s3: vmmc stays on while vqmmc is on or unreadable;
+		 * -ECANCELED below: refused, nothing consumed. The card host
+		 * keeps its reference (mmc regulator_enabled) and its next power
+		 * off retries; the core's one-shot unused-rail cleanup leaves
+		 * the rail on (safe: vmmc on with vqmmc on or off).
+		 */
+		ret = -EBUSY;
 	} else {
 		ret = sd_change(rdev, 1, ACPM_MFD_SD_RAIL_OFF, ACPM_MFD_SD_RAIL_MASK);
 	}
@@ -539,6 +596,9 @@ static int sd_safe_off(struct device *dev, int id, u8 *last)
 		}
 		if (i == SD_OFF_TRIES)
 			break;
+		/* int15 s3: vmmc only while vqmmc freshly reads off */
+		if (id == SD_VMMC && !sd_vqmmc_fresh_off(dev))
+			return -EBUSY;
 		ret = exynos_acpm_mfd_rail_update(ACPM_MFD_TYPE_PMIC, reg, ACPM_MFD_SD_RAIL_OFF,
 						  ACPM_MFD_SD_RAIL_MASK, NULL);
 		if (ret)
@@ -659,6 +719,17 @@ static int sd_probe(struct platform_device *pdev)
 			 policy == 1 ? "OPEN" : "closed (read only)");
 	if (policy != 1)
 		dev_info(dev, "G-SD closed: rails not registered, no SD host (int14 r6 behaviour until the int15-sd hardware test)\n");
+	/*
+	 * int15 s3 (owner, Sol R3): with the gate closed nothing switches a rail
+	 * the boot firmware left on (no write is allowed); say so once per boot,
+	 * from the two reads above (probe runs once: it defers only before them
+	 * and does not fail after them with the gate closed).
+	 */
+	if (policy != 1 && !rr[SD_VMMC] && !rr[SD_VQMMC] &&
+	    ((v[SD_VMMC] | v[SD_VQMMC]) & ACPM_MFD_SD_RAIL_MASK))
+		dev_warn(dev, "G-SD closed: SD rails found powered at boot (L31CTRL(0x68)=%#04x vmmc %s, L2CTRL1(0x4a)=%#04x vqmmc %s): left unchanged: gate closed\n",
+			 v[SD_VMMC], sd_state_name(SD_VMMC, v[SD_VMMC]),
+			 v[SD_VQMMC], sd_state_name(SD_VQMMC, v[SD_VQMMC]));
 	if (st_failed)
 		dev_err(dev, "int15 selftest: sd-rail FAIL: rails not registered this boot, no SD host\n");
 	return 0;
