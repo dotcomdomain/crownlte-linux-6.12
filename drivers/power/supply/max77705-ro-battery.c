@@ -64,6 +64,15 @@
  * itself. The watchdog is never disabled and no other register is written.
  * mx_chg_wdt_kick_write() is the only write and is defined before the
  * poison, with the address, register and value fixed.
+ *
+ * chg-49 (owner gates G-CHG-CURRENT and G-CHG-CV, DT samsung,chg-current and
+ * samsung,chg-cv, both only with the kick; Documentation/crownlte/charger-49.md):
+ * 4.9's charging currents and float voltage. mx_chg49_write() (also before
+ * the poison) writes one field of CNFG_09 (CHGIN_ILIM), CNFG_02 (CHG_CC),
+ * CNFG_03 (TO_ITH) or CNFG_04 (CHG_CV_PRM, 4350 or 4150 mV only), each
+ * re-read before and read back after; a mismatch falls back to the probe-time
+ * values for the rest of the boot. CNFG_00 (charger mode, G-CHG-MODE) is
+ * never written by these gates.
  */
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -129,6 +138,55 @@ static int mx_chg_restart_write(struct i2c_adapter *adap, u8 cnfg00, bool on)
 			      MX_RESTART_REG, I2C_SMBUS_BYTE_DATA, &d);
 }
 
+/*
+ * chg-49, owner gates G-CHG-CURRENT / G-CHG-CV: one field of one charger
+ * register, @old the value just read. Only these registers and fields, and
+ * only values inside 4.9's range: CNFG_09 CHGIN_ILIM (bits 6:0) <= 3000 mA,
+ * CNFG_02 CHG_CC (bits 5:0) <= 2850 mA, CNFG_03 TO_ITH (bits 2:0) <= 400 mA,
+ * CNFG_04 CHG_CV_PRM (bits 5:0) = 4350 or 4150 mV. Anything else is refused
+ * here, whatever the caller asks.
+ */
+#define MX_C49_REG_CNFG_02	0xb9
+#define MX_C49_REG_CNFG_03	0xba
+#define MX_C49_REG_CNFG_04	0xbb
+#define MX_C49_REG_CNFG_09	0xc0
+#define MX_C49_MASK_CC		0x3f
+#define MX_C49_MASK_TO		0x07
+#define MX_C49_MASK_CV		0x3f
+#define MX_C49_MASK_ILIM	0x7f
+#define MX_C49_ILIM_MAX		0x77	/* (3000 / 25) - 1 */
+#define MX_C49_CC_MAX		0x39	/* 2850 / 50 */
+#define MX_C49_TO_MAX		0x05	/* (400 - 150) / 50 */
+#define MX_C49_CV_4350		0x13	/* (4350 - 4200) / 10 + 4 */
+#define MX_C49_CV_4150		0x03	/* (4150 - 4000) / 50 */
+
+static int mx_chg49_write(struct i2c_adapter *adap, u8 reg, u8 old, u8 mask, u8 field)
+{
+	union i2c_smbus_data d = { .byte = (old & ~mask) | (field & mask) };
+	bool ok;
+
+	switch (reg) {
+	case MX_C49_REG_CNFG_09:
+		ok = mask == MX_C49_MASK_ILIM && field <= MX_C49_ILIM_MAX;
+		break;
+	case MX_C49_REG_CNFG_02:
+		ok = mask == MX_C49_MASK_CC && field <= MX_C49_CC_MAX;
+		break;
+	case MX_C49_REG_CNFG_03:
+		ok = mask == MX_C49_MASK_TO && field <= MX_C49_TO_MAX;
+		break;
+	case MX_C49_REG_CNFG_04:
+		ok = mask == MX_C49_MASK_CV && (field == MX_C49_CV_4350 || field == MX_C49_CV_4150);
+		break;
+	default:
+		ok = false;
+	}
+	if (!ok)
+		return -EPERM;
+	return i2c_smbus_xfer(adap, MX_KICK_ADDR, 0, I2C_SMBUS_WRITE, reg,
+			      I2C_SMBUS_BYTE_DATA, &d);
+}
+
 #pragma GCC poison i2c_smbus_write_byte i2c_smbus_write_byte_data
 #pragma GCC poison i2c_smbus_write_word_data i2c_smbus_write_block_data
 #pragma GCC poison i2c_smbus_write_i2c_block_data i2c_master_send
@@ -158,9 +216,20 @@ static int mx_chg_restart_write(struct i2c_adapter *adap, u8 cnfg00, bool on)
 #define  CHGTYP_SDP		1
 #define  CHGTYP_CDP		2
 #define  CHGTYP_DCP		3
+#define  BC_DCDTMO		BIT(2)
+/*
+ * chg-49: CC and PD status (status registers, not the clear-on-read
+ * latches), 4.9 include/linux/ccic/max77705.h
+ */
+#define USBC_REG_CC_STATUS0	0x0a
+#define  CC0_CCSTAT(x)		((x) & 0x7)	/* 1 = SINK: we sink */
+#define  CC0_CCISTAT(x)		(((x) >> 4) & 0x3)	/* source Rp: 1 default, 2 1.5 A, 3 3.0 A */
+#define USBC_REG_PD_STATUS1	0x0d
+#define  PD1_PSRDY		BIT(4)		/* BIT_PD_PSRDY: explicit PD contract */
 
 /* Charger (0x69). CHG_INT (0xb0) is clear-on-read and is never read. */
 #define CHG_REG_INT_OK		0xb2
+#define  INT_OK_AICL		BIT(7)		/* MAX77705_AICL_OK: clear = AICL active */
 #define  INT_OK_BATP		BIT(2)
 #define  INT_OK_WCIN		BIT(5)
 #define  INT_OK_CHGIN		BIT(6)
@@ -183,7 +252,9 @@ static int mx_chg_restart_write(struct i2c_adapter *adap, u8 cnfg00, bool on)
 #define  CNFG00_CHG		BIT(0)
 #define  CNFG00_BUCK		BIT(2)
 #define  CNFG00_WDTEN		BIT(4)
+#define  CNFG00_OTG_CTRL	0x0a	/* OTG and BOOST mode bits (G-OTG's) */
 #define CHG_REG_CNFG_02		0xb9
+#define CHG_REG_CNFG_03		0xba
 #define CHG_REG_CNFG_04		0xbb
 #define CHG_REG_CNFG_06		0xbd
 #define CHG_REG_CNFG_09		0xc0
@@ -397,6 +468,68 @@ static const struct {
 #define KICK_LOG_MAX		16	/* stop/start messages per boot */
 #define KICK_CHGPROT_MASK	0x0c	/* CNFG_06 bits 3:2, 11 = unlocked */
 
+/*
+ * chg-49 (G-CHG-CURRENT, G-CHG-CV): 4.9 sec_bat_set_charging_current()
+ * (sec_battery.c:773-945), sec_bat_set_rp_current() (:5184-5227), the
+ * swelling float voltage (:1596-1640, :2096-2100, :3914-3920), the charger's
+ * AICL (max77705_charger.c:1993-2069), crownlte 4.9 DT battery and
+ * cable-info nodes. mA, mV, 0.1 C.
+ */
+#define C49_TA_IN		1800	/* default_input_current: TA, UNOFFICIAL TA */
+#define C49_TA_CC		2100	/* default_charging_current */
+#define C49_USB_IN		475	/* current_group_12 (cable 1, 4): USB */
+#define C49_USB_CC		550
+#define C49_CDP_CUR		1500	/* current_group_3 (cable 5): USB_CDP, in and cc */
+#define C49_TIMEOUT_CUR		500	/* current_group_1 (cable 30): TIMEOUT, in and cc */
+#define C49_HV_IN		1650	/* current_group_4 (cable 6, 7, 8): 9V_TA */
+#define C49_HV_CC		2850
+#define C49_RP3_IN		3000	/* RP_CURRENT_RP3 */
+#define C49_RP2_CUR		1500	/* RP_CURRENT_RP2 */
+#define C49_MAX_CC		2850	/* max_charging_current */
+#define C49_TOPOFF		200	/* full_check_current_2nd, swelling_*_topoff */
+#define C49_CHG_HIGH_TEMP	460	/* chg_high_temp (charger NTC) */
+#define C49_CHG_HIGH_RECOV	440	/* chg_high_temp_recovery */
+#define C49_CHG_LIMIT_IN	1000	/* chg_input_limit_current */
+#define C49_CHG_LIMIT_CC	1700	/* chg_charging_limit_current */
+#define C49_PD_POWER_MW		14500	/* pd_charging_charge_power 15000 - 500 */
+#define C49_MIX_MAX_IN		450	/* full_check_current_1st 400 + 50 */
+#define C49_SIOP_CC		1800	/* sec_bat_get_charging_current_by_siop(), wired */
+#define C49_SIOP_IN		1200	/* siop_input_limit_current */
+#define C49_SIOP_HV_IN		500	/* siop_hv_input_limit_current */
+#define C49_AICL_STEP		100	/* REDUCE_CURRENT_STEP */
+#define C49_AICL_MIN		300	/* MINIMUM_INPUT_CURRENT */
+#define C49_AICL_MS		100	/* AICL_WORK_DELAY */
+#define C49_HV_VBYP_MV		7500	/* an HV input: VBYP above it on two samples in a row */
+#define C49_FLOAT_DROP_MV	4150	/* swelling_drop_float_voltage */
+
+/* 4.9 cable types as this driver tells them apart (4.9 name in the log) */
+enum c49_type {
+	C49_NONE,		/* no input */
+	C49_UNKNOWN,		/* BC/CC/PD status unreadable: probe values */
+	C49_PD,			/* PD contract (PSRDY): 4.9 PDIC, PDO list not read here: probe values */
+	C49_WIRELESS,		/* G-WPC, not this task: probe values */
+	C49_USB,		/* SDP */
+	C49_CDP,
+	C49_TA,			/* DCP, and SDP/CDP with PRCHGTYP 1..5 (4.9 UNOFFICIAL_TA: cable TA) */
+	C49_TIMEOUT,		/* DCD timeout or no BC1.2 result: 4.9 TIMEOUT */
+	C49_HV,			/* 9 V input (needs samsung,chg-hv-input) */
+	C49_NUM,
+};
+
+static const char * const c49_type_name[C49_NUM] = {
+	"none", "unknown (USB-C status unreadable)", "PD (PDO list not read: probe values)",
+	"wireless (G-WPC closed: probe values)", "USB (SDP)", "USB_CDP", "TA",
+	"TIMEOUT", "9V_TA",
+};
+
+/* the 4.9 values this driver wants for one sample; probe values when @probe */
+struct mx_c49 {
+	int type;
+	bool probe;		/* in/cc/topoff: the probe-time fields */
+	int in_ma, cc_ma, to_ma, cv_mv;
+	bool rp;		/* 4.9 sec_bat_set_rp_current() applied */
+};
+
 #define MX_ADC_RETRY_CNT	3	/* 4.9 sec_adc.h RETRY_CNT */
 #define MX_ADC_MAX_COUNT	16
 
@@ -428,9 +561,11 @@ struct mx_snap {
 	/* raw */
 	u16 fg_status, config;
 	u8 int_ok, dtls0, dtls1, dtls2, cnfg00, cnfg02, cnfg04, cnfg09, cnfg10;
+	u8 cnfg03;		/* chg-49 */
 	u64 t_ms;		/* boottime before the sample's first read */
 	const char *in_fault;	/* raw input check, NULL = valid input */
 	int bc;			/* USBC BC_STATUS or -errno */
+	int cc0, pd1;		/* chg-49: USBC CC_STATUS0, PD_STATUS1 or -errno */
 	/* converted, 4.9 units */
 	int vcell_mv, avgvcell_mv, vfocv_mv, vbyp_mv;
 	int inow_ma, iavg_ma, inow_ua, iavg_ua;
@@ -567,6 +702,30 @@ struct mx_ro {
 	unsigned int kick_logs;
 	unsigned long kicks, kick_stops;
 	u64 last_kick_ms;
+
+	/*
+	 * chg-49, owner gates G-CHG-CURRENT (samsung,chg-current, sub-switch
+	 * samsung,chg-hv-input) and G-CHG-CV (samsung,chg-cv); under lock
+	 */
+	bool c49_cur_en, c49_hv_en, c49_cv_en;
+	bool c49_dead;			/* fell back to the probe values: no more chg-49 writes */
+	bool c49_unsafe;		/* the fallback failed too: no kick for the boot */
+	u8 c49_exp02, c49_exp03, c49_exp04, c49_exp09;	/* expected register values */
+	int siop;			/* 4.9 battery/siop_level, 100 = no limit */
+	bool t49_cv_drop;		/* 4.9's float voltage is the swelling 4150 mV */
+	bool t49_cont;			/* this poll reached 4.9's continue_monitor */
+	int c49_tgt_siop, c49_tgt_aicl;	/* siop_level and aicl of the last target */
+	bool c49_chg_limit;		/* 4.9 chg_limit (sec_bat_check_afc_temp()) */
+	int c49_max_mw;			/* 4.9 max_charge_power of this connection */
+	int c49_aicl_ma;		/* 4.9 aicl_current, 0 = none */
+	bool c49_aicl_run;		/* the AICL step work is armed */
+	u8 c49_hv_cnt;			/* consecutive samples with VBYP > 7.5 V */
+	int c49_last_type;
+	struct mx_c49 c49_tgt;		/* the last target (selftest) */
+	const char *c49_why;		/* why the last poll wrote nothing that it wanted */
+	unsigned long c49_writes, c49_fails, aicl_steps;
+	bool c49_autoibus_logged;
+	struct delayed_work aicl;
 
 	struct power_supply *psy_bat, *psy_ac, *psy_usb, *psy_wl;
 	struct delayed_work monitor;
@@ -1078,6 +1237,7 @@ static int mx_sample(struct mx_ro *m, struct mx_snap *s)
 	      mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_02, &s->dtls2) ?:
 	      mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &s->cnfg00) ?:
 	      mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_02, &s->cnfg02) ?:
+	      mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_03, &s->cnfg03) ?:
 	      mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_04, &s->cnfg04) ?:
 	      mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_09, &s->cnfg09) ?:
 	      mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_10, &s->cnfg10);
@@ -1087,6 +1247,11 @@ static int mx_sample(struct mx_ro *m, struct mx_snap *s)
 	/* BC1.2 result from the USB-C MCU; optional */
 	ret = mx_read_u8(m, MX_ADDR_USBC, USBC_REG_BC_STATUS, &bc);
 	s->bc = ret ? ret : bc;
+	/* chg-49: Rp level and PD contract (status registers, optional) */
+	ret = mx_read_u8(m, MX_ADDR_USBC, USBC_REG_CC_STATUS0, &bc);
+	s->cc0 = ret ? ret : bc;
+	ret = mx_read_u8(m, MX_ADDR_USBC, USBC_REG_PD_STATUS1, &bc);
+	s->pd1 = ret ? ret : bc;
 
 	/* cable: max77705_chg_get_property(ONLINE) + BC1.2 type */
 	if (s->int_ok & INT_OK_WCIN) {
@@ -1246,10 +1411,12 @@ static const char *t49_off(const struct mx_ro *m)
  * NOT_CHARGING (and DISCHARGING, the detach) restores expired_time and
  * clears prev_safety_time: a temperature, input, battery or timer stop
  * starts the next charge with a full safety timer. 4.9's CHARGING with
- * siop_level != 100 also sets stop_timer; 6.12 has no SIOP (level 100).
+ * siop_level != 100 also sets stop_timer (chg-49: battery/siop_level).
  */
 static void t49_set_status(struct mx_ro *m, u8 st)
 {
+	if (st == T49_ST_CHARGING && m->siop != 100)
+		m->t49_stop_timer = true;
 	if (st == T49_ST_NOTCHG || st == T49_ST_DISCH) {
 		m->t49_expired_ms = T49_EXPIRED_MS;
 		m->t49_prev_s = 0;
@@ -1463,6 +1630,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	bool full_poll, en_swelling = false, en_rechg = false;
 	u8 pre;
 
+	m->t49_cont = false;
 	if (s->cable == CABLE_NONE) {
 		if (m->t49_online) {
 			/* sec_bat_cable_work() detach (sec_battery.c:3960-4031) */
@@ -1478,6 +1646,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 			m->t49_vbatovlo = false;
 			t49_set_charge(m, T49_CHG_OFF);
 			m->t49_swell = false;	/* no-charge cable: swelling NONE */
+			m->t49_cv_drop = false;	/* chg-49: :3914-3920 float voltage restored */
 		}
 		/* every DISCHARGING poll: the swelling check resets swelling */
 		m->t49_swell = false;
@@ -1616,6 +1785,7 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 			else
 				t49_event(m, T49_EV_LOW_SW, T49_EV_LOW_SW);
 		} else {
+			m->t49_cv_drop = false;	/* chg-49: :2096-2100 "restore 4.4V float voltage" */
 			t49_set_charge(m, m->t49_status == T49_ST_FULL && m->t49_mode_none ?
 					  T49_CHG_OFF : T49_CHG_CHARGING);
 			if (tb <= T49_COOL_BLOCK || (tb < T49_COOL_RECOV && pre == T49_COLD))
@@ -1648,9 +1818,11 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 			else
 				t49_event(m, 0, T49_EV_SW_MODE);
 			t49_set_charge(m, T49_CHG_CHARGING);
+			m->t49_cv_drop = false;	/* chg-49: :1615-1618 normal float voltage */
 		} else if (s->vcell_mv < T49_SWELL_RECHG_MV && m->t49_block) {
 			m->t49_mode_none = false;	/* charging_mode 1ST */
 			en_rechg = true;
+			m->t49_cv_drop = true;	/* chg-49: :1629-1632 drop float voltage first */
 			t49_set_charge(m, T49_CHG_CHARGING);
 			if (tb < T49_SWELL_LOW_RECOV_2ND)
 				t49_event(m, T49_EV_LOW_SW, T49_EV_SW_MODE);
@@ -1682,9 +1854,12 @@ static const char *mx_kick_t49(struct mx_ro *m, const struct mx_snap *s,
 	}
 
 continue_monitor:
+	m->t49_cont = true;	/* chg-49: 4.9 calls sec_bat_set_charging_current() here */
 	/* sec_bat_set_charging_current(): mix (wired), wpc chg_limit (wireless) */
-	m->t49_mix = !wl && ((!m->t49_mix && tb >= T49_MIX_BATT && tc >= T49_MIX_CHG) ||
-			     (m->t49_mix && tb > T49_MIX_RECOV));
+	/* chg-49: 4.9 checks the mix limit only at siop_level >= 100 */
+	m->t49_mix = !wl && m->siop >= 100 &&
+		     ((!m->t49_mix && tb >= T49_MIX_BATT && tc >= T49_MIX_CHG) ||
+		      (m->t49_mix && tb > T49_MIX_RECOV));
 	m->t49_wpc_limit = wl && ((!m->t49_wpc_limit && tb >= T49_WPC_LIMIT_TEMP) ||
 				  (m->t49_wpc_limit && tb > T49_WPC_LIMIT_RECOV));
 	if (!m->t49_block)
@@ -1707,7 +1882,7 @@ static const char *mx_kick_t49_limit(const struct mx_ro *m, const struct mx_snap
 	if (s->cable == CABLE_NONE)
 		return NULL;
 	if (m->t49_swell && !m->t49_block && conv_float_mv(s->cnfg04) > T49_SWELL_CV_MV)
-		return "swelling zone: CV above 4.9's swelling 4150 mV (4.9 writes it before a top-up; G-CHG-CV not implemented): no top-up until the temperature recovers";
+		return "swelling zone: CV above 4.9's swelling 4150 mV (4.9 writes it before a top-up; G-CHG-CV closed): no top-up until the temperature recovers";
 	if (m->t49_ev & T49_EV_LOW_SW) {
 		cap = wl ? T49_SWELL_WC_CC_MA : T49_SWELL_LOW_CC_MA;
 		why = "low swelling: CC above 4.9's 950 mA";
@@ -1743,14 +1918,484 @@ static bool mx_cnfg00_ok(const struct mx_ro *m, u8 cnfg00)
 		cnfg00 == (want & ~MX_RESTART_CHG));
 }
 
+/*
+ * The kick's battery and input checks (after the 4.9 policy step): NULL when
+ * they pass. chg-49 raises currents only then.
+ */
+static const char *mx_kick_batt_input(const struct mx_snap *s)
+{
+	if (!s->present)
+		return "battery not present";
+	if (s->vcell_mv > KICK_VCELL_MAX_MV || s->avgvcell_mv > KICK_VCELL_MAX_MV)
+		return "VCELL high";
+	if (s->vcell_mv < KICK_VCELL_MIN_MV || s->avgvcell_mv < KICK_VCELL_MIN_MV)
+		return "VCELL implausibly low";
+	/* UNKNOWN = input undervoltage (4.9 HEALTH_UNDERVOLTAGE: charging off) */
+	if (s->health != POWER_SUPPLY_HEALTH_GOOD)
+		return "battery/input health not good";
+	if (!((s->int_ok & INT_OK_BATP) || !DTLS00_BATP(s->dtls0)))
+		return "charger reports no battery";
+	if (s->status == POWER_SUPPLY_STATUS_UNKNOWN ||
+	    chg_dtls_status(DTLS01_CHG(s->dtls1)) == POWER_SUPPLY_STATUS_UNKNOWN)
+		return "unknown charger state";
+	if (s->cable == CABLE_NONE && DTLS01_CHG(s->dtls1) <= 0x3)
+		return "charging state without input";
+	if (s->in_fault)
+		return s->in_fault;
+	return NULL;
+}
+
+/* --- chg-49: owner gates G-CHG-CURRENT and G-CHG-CV ---------------------- */
+
+/*
+ * Register codes as 4.9 writes them: max77705_set_input_current(),
+ * _set_charge_current(), _set_topoff_current(), _set_float_voltage().
+ */
+static u8 c49_ilim_code(int ma)
+{
+	ma = min(ma, 3200);
+	return ma < 100 ? 0 : ma / 25 - 1;
+}
+
+static u8 c49_cc_code(int ma)
+{
+	ma = min(ma, 3150);
+	return ma < 100 ? 0 : ma / 50;
+}
+
+static u8 c49_to_code(int ma)
+{
+	ma = clamp(ma, 150, 500);
+	return (ma - 150) / 50;
+}
+
+static u8 c49_cv_code(int mv)
+{
+	return mv <= 4000 ? 0 : mv >= 4500 ? 0x23 :
+	       mv <= 4200 ? (mv - 4000) / 50 : (mv - 4200) / 10 + 4;
+}
+
+static int conv_topoff_ma(u8 r)
+{
+	return (r & MX_C49_MASK_TO) * 50 + 150;
+}
+
+/* G-CHG-CURRENT is live (armed, not fallen back) */
+static bool mx_c49_live(const struct mx_ro *m)
+{
+	return m->c49_cur_en && !m->c49_dead;
+}
+
+/*
+ * The 4.9 cable type (4.9 max77705_muic_check_new_dev()/_resolve_chgtyp(),
+ * sec_bat_cable_check()): BC1.2 CHGTYP, a DCD timeout on an SDP and the
+ * proprietary PRCHGTYP 1..5 (Samsung 2 A, Apple) on an SDP/CDP, which 4.9 MUIC
+ * resolves to UNOFFICIAL_TA, battery cable TA (one type here: no reset between
+ * them, as 4.9 sees no cable change). A PD contract (PSRDY) is 4.9's PDIC, whose PDO list this
+ * driver does not read: probe values. @hv: VBYP above 7.5 V on two samples.
+ */
+static int mx_chg49_type(const struct mx_snap *s, bool hv)
+{
+	u8 pr;
+
+	if (s->cable == CABLE_NONE)
+		return C49_NONE;
+	if (s->cable == CABLE_WIRELESS)
+		return C49_WIRELESS;
+	if (s->bc < 0 || s->cc0 < 0 || s->pd1 < 0)
+		return C49_UNKNOWN;
+	if (s->pd1 & PD1_PSRDY)
+		return C49_PD;
+	if (hv)
+		return C49_HV;
+	pr = BC_PRCHGTYP(s->bc);
+	switch (BC_CHGTYP(s->bc)) {
+	case CHGTYP_SDP:
+		if (s->bc & BC_DCDTMO)
+			return C49_TIMEOUT;
+		return pr >= 1 && pr <= 5 ? C49_TA : C49_USB;
+	case CHGTYP_CDP:
+		return pr >= 1 && pr <= 5 ? C49_TA : C49_CDP;
+	case CHGTYP_DCP:
+		return C49_TA;
+	default:
+		return C49_TIMEOUT;	/* VBUS without a BC1.2 result */
+	}
+}
+
+/*
+ * 4.9 charging_current[cable_type] (DT cable-info), with
+ * sec_bat_set_rp_current() for USB and TA: the source's Rp while we sink
+ * (CCStat 1) on a non-PD source: 3.0 A -> 3000/2850 mA, 1.5 A -> 1500/1500
+ * mA, default -> the table.
+ */
+static void mx_chg49_table(const struct mx_snap *s, int type, int *in, int *cc, bool *rp)
+{
+	*rp = false;
+	switch (type) {
+	case C49_USB:
+		*in = C49_USB_IN;
+		*cc = C49_USB_CC;
+		break;
+	case C49_TA:
+		*in = C49_TA_IN;
+		*cc = C49_TA_CC;
+		break;
+	case C49_CDP:
+		*in = *cc = C49_CDP_CUR;
+		return;
+	case C49_HV:
+		*in = C49_HV_IN;
+		*cc = C49_HV_CC;
+		return;
+	default:
+		*in = *cc = C49_TIMEOUT_CUR;
+		return;
+	}
+	if (CC0_CCSTAT(s->cc0) != 1)
+		return;
+	switch (CC0_CCISTAT(s->cc0)) {
+	case 3:
+		*in = C49_RP3_IN;
+		*cc = C49_MAX_CC;
+		*rp = true;
+		break;
+	case 2:
+		*in = *cc = C49_RP2_CUR;
+		*rp = true;
+		break;
+	case 1:
+		*rp = true;		/* default Rp: the table values */
+		break;
+	}
+}
+
+/*
+ * 4.9 sec_bat_set_charging_current() for @t->type, in 4.9's order: the table
+ * (and Rp), aicl_current, the mix limit (input 435 mA at 5 V), the
+ * charger-NTC limit sec_bat_check_afc_temp() (HV inputs, or a connection
+ * that reached 14.5 W: 46.0 C / 44.0 C), SIOP below 100, the swelling and
+ * cold-tier charging current, topoff 200 mA; the float voltage from 4.9's
+ * swelling state (t49_cv_drop). Updates 4.9's chg_limit and max_charge_power.
+ * Caller holds m->lock.
+ */
+static void mx_chg49_target(struct mx_ro *m, const struct mx_snap *s, int tc,
+			    struct mx_c49 *t)
+{
+	int in, cc, tin, tcc, vin = t->type == C49_HV ? 9 : 5;
+
+	t->cv_mv = m->t49_cv_drop ? C49_FLOAT_DROP_MV : T49_FLOAT_MV;
+	t->to_ma = C49_TOPOFF;
+	t->rp = false;
+	t->probe = !mx_c49_live(m) || t->type <= C49_WIRELESS ||
+		   (t->type == C49_HV && !m->c49_hv_en);
+	if (t->probe) {
+		t->in_ma = conv_chgin_ilim(m->chg_cfg0[CHG_REG_CNFG_09 - CHG_REG_CNFG_FIRST]);
+		t->cc_ma = conv_chg_cc_ma(m->chg_cfg0[CHG_REG_CNFG_02 - CHG_REG_CNFG_FIRST]);
+		t->to_ma = conv_topoff_ma(m->chg_cfg0[CHG_REG_CNFG_03 - CHG_REG_CNFG_FIRST]);
+		return;
+	}
+	mx_chg49_table(s, t->type, &tin, &tcc, &t->rp);
+	in = m->c49_aicl_ma ? m->c49_aicl_ma : tin;
+	cc = tcc;
+	if (m->t49_mix) {
+		/* sec_bat_check_mix_temp(); it skips the heating control below */
+		in = min(T49_FLOAT_MV * C49_MIX_MAX_IN / (vin * 90) / 10, C49_MIX_MAX_IN);
+	} else if (m->siop >= 100) {
+		bool hvw = t->type == C49_HV, pw = m->c49_max_mw >= C49_PD_POWER_MW;
+
+		if (!m->c49_chg_limit && hvw && tc >= C49_CHG_HIGH_TEMP) {
+			in = C49_CHG_LIMIT_IN;
+			cc = C49_CHG_LIMIT_CC;
+			m->c49_chg_limit = true;
+		} else if (!m->c49_chg_limit && pw && tc >= C49_CHG_HIGH_TEMP) {
+			in = C49_TA_IN;		/* default_input_current */
+			cc = C49_TA_CC;
+			m->c49_chg_limit = true;
+		} else if (m->c49_chg_limit && (hvw || pw)) {
+			if (tc <= C49_CHG_HIGH_RECOV) {
+				in = tin;
+				cc = tcc;
+				m->c49_chg_limit = false;
+			} else {
+				in = C49_CHG_LIMIT_IN;
+				cc = C49_CHG_LIMIT_CC;
+			}
+		}
+	}
+	if (m->siop < 100) {	/* sec_bat_get_charging_current_by_siop(), wired */
+		cc = min(cc, C49_SIOP_CC);
+		in = min(in, t->type == C49_HV ? C49_SIOP_HV_IN : C49_SIOP_IN);
+	}
+	if (m->t49_ev & T49_EV_LOW_SW)
+		cc = min(cc, T49_SWELL_LOW_CC_MA);
+	else if (m->t49_ev & T49_EV_HIGH_SW)
+		cc = min(cc, T49_SWELL_HIGH_CC_MA);
+	else if (m->t49_ev & T49_EV_LOW_TEMP)
+		cc = min(cc, T49_SWELL_LOW_CC_MA);
+	t->in_ma = in;
+	t->cc_ma = cc;
+	/* 4.9 charge_power = input_voltage * input_current, max_charge_power */
+	m->c49_max_mw = max(m->c49_max_mw, vin * in);
+}
+
+/*
+ * One field of one register, read-modify-write from the value this driver
+ * expects there (@exp: the probe value or its own last write), read back.
+ * NULL when the register holds @field afterwards. Caller holds m->lock.
+ */
+static const char *mx_chg49_set(struct mx_ro *m, u8 reg, u8 mask, u8 field, u8 *exp)
+{
+	u8 old, rb, want;
+
+	if (mx_read_u8(m, MX_ADDR_CHG, reg, &old))
+		return "read before the write failed";
+	if (old != *exp)
+		return "register changed outside this driver";
+	want = (old & ~mask) | (field & mask);
+	if (want == old)
+		return NULL;
+	m->writes++;
+	m->c49_writes++;
+	if (mx_chg49_write(m->adap, reg, old, mask, field) < 0)
+		return "write failed";
+	if (mx_read_u8(m, MX_ADDR_CHG, reg, &rb))
+		return "read-back failed";
+	if (rb != want)
+		return "read-back is not the value written";
+	*exp = rb;
+	return NULL;
+}
+
+static const struct {
+	u8 reg, mask;
+	const char *name;
+} c49_regs[] = {	/* fallback order: CV, input, charging current, topoff */
+	{ MX_C49_REG_CNFG_04, MX_C49_MASK_CV, "CNFG_04 CV" },
+	{ MX_C49_REG_CNFG_09, MX_C49_MASK_ILIM, "CNFG_09 CHGIN_ILIM" },
+	{ MX_C49_REG_CNFG_02, MX_C49_MASK_CC, "CNFG_02 CHG_CC" },
+	{ MX_C49_REG_CNFG_03, MX_C49_MASK_TO, "CNFG_03 TO_ITH" },
+};
+
+static u8 *mx_c49_exp(struct mx_ro *m, u8 reg)
+{
+	switch (reg) {
+	case MX_C49_REG_CNFG_02:
+		return &m->c49_exp02;
+	case MX_C49_REG_CNFG_03:
+		return &m->c49_exp03;
+	case MX_C49_REG_CNFG_04:
+		return &m->c49_exp04;
+	default:
+		return &m->c49_exp09;
+	}
+}
+
+/*
+ * A chg-49 write or read-back failed: every field back to its probe value
+ * (whatever the other bits are now), read back; no chg-49 write after this
+ * for the rest of the boot (c49_dead): the charger runs on the settings it
+ * had before (int14). If that fails too, c49_unsafe stops the kick for the
+ * boot, so the charger watchdog ends charging within ~80 s. Caller holds
+ * m->lock.
+ */
+static void mx_chg49_fail(struct mx_ro *m, u8 reg, const char *why)
+{
+	int i;
+
+	m->c49_fails++;
+	if (m->c49_dead)
+		return;
+	m->c49_dead = true;
+	m->c49_aicl_run = false;
+	dev_err(m->dev, "chg-49: register %02x: %s: back to the probe-time charger settings; no G-CHG-CURRENT/G-CHG-CV write for the rest of the boot\n",
+		reg, why);
+	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
+		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask;
+		u8 probe = m->chg_cfg0[r - CHG_REG_CNFG_FIRST] & mask, v = 0, rb = 0;
+		bool ok;
+
+		if ((r == MX_C49_REG_CNFG_04 && !m->c49_cv_en) ||
+		    (r != MX_C49_REG_CNFG_04 && !m->c49_cur_en))
+			continue;
+		ok = !mx_read_u8(m, MX_ADDR_CHG, r, &v);
+		if (ok && (v & mask) != probe) {
+			m->writes++;
+			m->c49_writes++;
+			ok = mx_chg49_write(m->adap, r, v, mask, probe) >= 0 &&
+			     !mx_read_u8(m, MX_ADDR_CHG, r, &rb) && (rb & mask) == probe;
+			v = rb;
+		}
+		if (ok) {
+			*mx_c49_exp(m, r) = v;
+			continue;
+		}
+		m->c49_unsafe = true;
+		dev_err(m->dev, "chg-49: %s could not be set back to its probe value %02x: no charger watchdog kick for the rest of the boot (the watchdog ends charging within ~80 s)\n",
+			c49_regs[i].name, probe);
+	}
+}
+
+/*
+ * Write the fields that differ from @t: CV first (4.9 writes the swelling
+ * float voltage before it turns charging on), then the input limit, the
+ * charging current and the topoff (sec_bat_set_charging_current() order). A
+ * raise only with @raise; a decrease always. The input limit only while the
+ * charger owns it (DETAILS_00 AUTOIBUS set: 4.9 otherwise first switches the
+ * USB-C firmware's auto-IBUS off with an MCU opcode, which this driver does
+ * not send). Returns NULL, "deferred" or the failure. Caller holds m->lock.
+ */
+static const char *mx_chg49_apply(struct mx_ro *m, const struct mx_snap *s,
+				  const struct mx_c49 *t, bool raise)
+{
+	const char *deferred = NULL, *why;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
+		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask, cur, want;
+
+		if (r == MX_C49_REG_CNFG_04) {
+			if (!m->c49_cv_en)
+				continue;
+			want = c49_cv_code(t->cv_mv);
+			cur = s->cnfg04;
+		} else {
+			if (!m->c49_cur_en)
+				continue;
+			if (r == MX_C49_REG_CNFG_09 && !(s->dtls0 & DTLS00_AUTOIBUS))
+				continue;
+			if (t->probe) {
+				want = m->chg_cfg0[r - CHG_REG_CNFG_FIRST] & mask;
+			} else {
+				want = r == MX_C49_REG_CNFG_09 ? c49_ilim_code(t->in_ma) :
+				       r == MX_C49_REG_CNFG_02 ? c49_cc_code(t->cc_ma) :
+				       c49_to_code(t->to_ma);
+			}
+			cur = r == MX_C49_REG_CNFG_09 ? s->cnfg09 :
+			      r == MX_C49_REG_CNFG_02 ? s->cnfg02 : s->cnfg03;
+		}
+		cur &= mask;
+		if (want == cur)
+			continue;
+		if (want > cur && !raise) {
+			deferred = "raise deferred: 4.9 has charging off";
+			continue;
+		}
+		why = mx_chg49_set(m, r, mask, want, mx_c49_exp(m, r));
+		if (why) {
+			mx_chg49_fail(m, r, why);
+			return why;
+		}
+	}
+	return deferred;
+}
+
+/*
+ * chg-49, in every poll whose sample passed the kick's sensor checks, right
+ * after the 4.9 policy step: 4.9's values for this state, written with a
+ * raise only when @allow (4.9 charges and the kick's battery/input checks
+ * pass), a decrease always; a confirmed unplug back to the probe values and
+ * CV 4350 mV (4.9's detach). The sample gets the values read back, so the
+ * kick's register checks that follow see them. Caller holds m->lock.
+ */
+static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow)
+{
+	struct mx_c49 t = { 0 };
+	const char *why;
+	int type;
+
+	if ((!m->c49_cur_en && !m->c49_cv_en) || m->c49_dead || m->c49_unsafe)
+		return;
+	m->c49_hv_cnt = s->cable != CABLE_NONE && s->cable != CABLE_WIRELESS &&
+			s->vbyp_mv > C49_HV_VBYP_MV ? min(m->c49_hv_cnt + 1, 2) : 0;
+	type = mx_chg49_type(s, m->c49_hv_cnt >= 2);
+	if (type == C49_UNKNOWN) {
+		/*
+		 * a USB-C status read failed: no type change, no write this poll
+		 * (a glitch must not reset 4.9's chg_limit or AICL state). With
+		 * the swelling CV not yet written the kick's limit check stops.
+		 */
+		m->c49_tgt.type = type;
+		m->c49_why = "USB-C status unreadable: nothing written this poll";
+		return;
+	}
+	if (type != m->c49_last_type) {
+		/* a new connection or type: 4.9 resets aicl_current, max_charge_power, chg_limit */
+		m->c49_aicl_ma = 0;
+		m->c49_aicl_run = false;
+		m->c49_max_mw = 0;
+		m->c49_chg_limit = false;
+		m->c49_last_type = type;
+		m->t49_cont = true;	/* 4.9 sec_bat_cable_work(): set_charging_current */
+	}
+	/*
+	 * 4.9 runs sec_bat_set_charging_current() at continue_monitor (the
+	 * full polls, 30 s, and the polls that end early), at a cable change,
+	 * a siop_level write and the AICL notify; in between its values stand
+	 */
+	if (m->t49_cont || m->siop != m->c49_tgt_siop || m->c49_aicl_ma != m->c49_tgt_aicl) {
+		t.type = type;
+		mx_chg49_target(m, s, tc, &t);
+		m->c49_tgt = t;
+		m->c49_tgt_siop = m->siop;
+		m->c49_tgt_aicl = m->c49_aicl_ma;
+	} else {
+		t = m->c49_tgt;
+		t.cv_mv = m->t49_cv_drop ? C49_FLOAT_DROP_MV : T49_FLOAT_MV;
+		m->c49_tgt = t;
+	}
+	/* the boost (G-OTG) or a CNFG_00 that is not this driver's: hands off */
+	if ((s->cnfg00 & CNFG00_OTG_CTRL) || !mx_cnfg00_ok(m, s->cnfg00)) {
+		m->c49_why = "CNFG_00 is not the probe value (OTG boost or changed): no chg-49 write";
+		return;
+	}
+	if (type != C49_NONE && s->in_fault) {
+		m->c49_why = s->in_fault;
+		return;
+	}
+	if (!(s->dtls0 & DTLS00_AUTOIBUS)) {
+		/* the USB-C firmware sets CHGIN_ILIM: follow it, never write it */
+		m->c49_exp09 = s->cnfg09;
+		if (m->c49_cur_en && !m->c49_autoibus_logged) {
+			m->c49_autoibus_logged = true;
+			dev_warn(m->dev, "chg-49: DETAILS_00 AUTOIBUS clear: the USB-C firmware owns the input limit (CNFG_09 %02x); not written (4.9 sends the AUTOIBUS-off opcode)\n",
+				 s->cnfg09);
+		}
+	}
+	why = mx_chg49_apply(m, s, &t, allow || type == C49_NONE);
+	m->c49_why = why;
+	/* what the registers hold now (a failure fell back) */
+	s->cnfg02 = m->c49_exp02;
+	s->cnfg03 = m->c49_exp03;
+	s->cnfg04 = m->c49_exp04;
+	if (s->dtls0 & DTLS00_AUTOIBUS)
+		s->cnfg09 = m->c49_exp09;
+	if (s->cable != CABLE_NONE && s->cable != CABLE_WIRELESS)
+		s->input_ma = conv_chgin_ilim(s->cnfg09);
+	/*
+	 * 4.9's AICL (max77705_aicl_isr_work(), enabled for wired inputs that
+	 * are not HV): INT_OK.AICL_OK clear -> the input limit down 100 mA
+	 * every 100 ms to 300 mA at least, while it stays clear
+	 */
+	if (!why && !t.probe && allow && type != C49_HV && !m->c49_dead &&
+	    (s->dtls0 & DTLS00_AUTOIBUS) && !(s->int_ok & INT_OK_AICL) &&
+	    !m->c49_aicl_run && conv_chgin_ilim(s->cnfg09) > C49_AICL_MIN) {
+		m->c49_aicl_run = true;
+		queue_delayed_work(system_power_efficient_wq, &m->aicl,
+				   msecs_to_jiffies(C49_AICL_MS));
+	}
+}
+
 /* NULL = kick allowed; else the reason. Caller holds m->lock. */
-static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
+static const char *mx_kick_check(struct mx_ro *m, struct mx_snap *s,
 				 u64 now)
 {
 	const char *why;
 	int tb, tc;
 
 	m->kick_policy_stop = false;
+	if (m->c49_unsafe)
+		return "chg-49 fallback failed: charger settings not known good (no kick for the boot)";
 	if (!s || !s->valid)
 		return "FG/charger read failed";
 	if (!mx_sample_fresh(s, now))
@@ -1785,38 +2430,38 @@ static const char *mx_kick_check(struct mx_ro *m, const struct mx_snap *s,
 	why = mx_kick_t49(m, s, tb, tc, s->therm_dc[THERM_USB]);
 	if (why) {
 		m->kick_policy_stop = true;
+		/* chg-49: 4.9 has charging off: decreases only */
+		mx_chg49_step(m, s, tc, false);
 		return why;
 	}
-	if (!s->present)
-		return "battery not present";
-
-	if (s->vcell_mv > KICK_VCELL_MAX_MV || s->avgvcell_mv > KICK_VCELL_MAX_MV)
-		return "VCELL high";
-	if (s->vcell_mv < KICK_VCELL_MIN_MV || s->avgvcell_mv < KICK_VCELL_MIN_MV)
-		return "VCELL implausibly low";
-	/* UNKNOWN = input undervoltage (4.9 HEALTH_UNDERVOLTAGE: charging off) */
-	if (s->health != POWER_SUPPLY_HEALTH_GOOD)
-		return "battery/input health not good";
-	if (!((s->int_ok & INT_OK_BATP) || !DTLS00_BATP(s->dtls0)))
-		return "charger reports no battery";
-	if (s->status == POWER_SUPPLY_STATUS_UNKNOWN ||
-	    chg_dtls_status(DTLS01_CHG(s->dtls1)) == POWER_SUPPLY_STATUS_UNKNOWN)
-		return "unknown charger state";
-	if (s->cable == CABLE_NONE && DTLS01_CHG(s->dtls1) <= 0x3)
-		return "charging state without input";
-	if (s->in_fault)
-		return s->in_fault;
+	why = mx_kick_batt_input(s);
+	/* chg-49: a raise only when the battery and input checks pass too */
+	mx_chg49_step(m, s, tc, !why);
+	if (why)
+		return why;
+	if (m->c49_unsafe)
+		return "chg-49 fallback failed: charger settings not known good (no kick for the boot)";
 
 	if (!(s->cnfg00 & CNFG00_WDTEN))
 		return "CNFG_00 WDTEN clear (nothing to kick)";
-	if (!mx_cnfg00_ok(m, s->cnfg00) ||
-	    s->cnfg02 != m->chg_cfg0[CHG_REG_CNFG_02 - CHG_REG_CNFG_FIRST] ||
-	    s->cnfg04 != m->chg_cfg0[CHG_REG_CNFG_04 - CHG_REG_CNFG_FIRST])
-		return "CNFG_00/02/04 changed since probe";
+	/*
+	 * chg-49: CNFG_02/03/04/09 must be what this driver expects there
+	 * (the probe value, or its own last write; CNFG_09 only while the
+	 * charger owns the input limit)
+	 */
+	if (!mx_cnfg00_ok(m, s->cnfg00) || s->cnfg02 != m->c49_exp02 ||
+	    s->cnfg04 != m->c49_exp04 ||
+	    (mx_c49_live(m) && (s->cnfg03 != m->c49_exp03 ||
+				((s->dtls0 & DTLS00_AUTOIBUS) && s->cnfg09 != m->c49_exp09))))
+		return mx_c49_live(m) || m->c49_cv_en ?
+		       "CNFG_00/02/03/04/09 changed since probe or since this driver's last write" :
+		       "CNFG_00/02/04 changed since probe";
 	if (conv_float_mv(s->cnfg04) > KICK_CV_MAX_MV)
 		return "CV above 4350 mV";
-	if (conv_chg_cc_ma(s->cnfg02) > KICK_CC_MAX_MA)
-		return "CC above 1500 mA";
+	if (conv_chg_cc_ma(s->cnfg02) > (mx_c49_live(m) ? C49_MAX_CC : KICK_CC_MAX_MA))
+		return mx_c49_live(m) ? "CC above 2850 mA" : "CC above 1500 mA";
+	if (mx_c49_live(m) && s->cable != CABLE_WIRELESS && s->input_ma > C49_RP3_IN)
+		return "input limit above 3000 mA";
 	/* the current limits of 4.9's temperature states (set by mx_kick_t49()) */
 	why = mx_kick_t49_limit(m, s);
 	m->kick_policy_stop = why != NULL;
@@ -2078,7 +2723,7 @@ static void mx_kick_ws(struct mx_ro *m, const struct mx_snap *s)
 }
 
 /* After every sample attempt; @s is NULL when the sample failed. */
-static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
+static void mx_kick_supervise(struct mx_ro *m, struct mx_snap *s)
 {
 	u64 now = ktime_to_ms(ktime_get_boottime());
 	const char *why;
@@ -2136,6 +2781,65 @@ static void mx_kick_supervise(struct mx_ro *m, const struct mx_snap *s)
 	m->kicking = false;
 	m->kick_why = why;
 	mx_kick_ws(m, s);
+}
+
+/*
+ * chg-49 (G-CHG-CURRENT): 4.9's AICL, max77705_aicl_isr_work()
+ * (max77705_charger.c:1993-2069) on a poll instead of the AICL interrupt:
+ * while CHG_INT_OK.AICL_OK is clear on a wired input that is not HV, the
+ * input limit goes down 100 mA (REDUCE_CURRENT_STEP) every 100 ms
+ * (AICL_WORK_DELAY), not below 300 mA (MINIMUM_INPUT_CURRENT). The result is
+ * 4.9's aicl_current: it replaces the table input until the type changes or
+ * the input is removed. Every step is a guarded CNFG_09 write with read-back.
+ */
+static void mx_aicl_work(struct work_struct *work)
+{
+	struct mx_ro *m = container_of(to_delayed_work(work), struct mx_ro, aicl);
+	u8 ok, d0, c00, c09;
+	bool again = false;
+	const char *why;
+	int cur, nxt;
+
+	mutex_lock(&m->lock);
+	if (m->stopping || !m->c49_aicl_run || !mx_c49_live(m) || m->c49_unsafe)
+		goto out;
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &c00) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_09, &c09))
+		goto out;
+	/* still a valid wired input the charger limits, still the probe CNFG_00 */
+	if (!(ok & INT_OK_CHGIN) || (ok & INT_OK_WCIN) ||
+	    DTLS00_CHGIN(d0) != IN_DTLS_VALID || !(d0 & DTLS00_AUTOIBUS) ||
+	    (c00 & CNFG00_OTG_CTRL) || !mx_cnfg00_ok(m, c00) ||
+	    m->c49_tgt.probe || m->c49_tgt.type == C49_HV)
+		goto out;
+	if (ok & INT_OK_AICL)
+		goto out;			/* AICL over: the limit stays */
+	cur = conv_chgin_ilim(c09);
+	if (cur <= C49_AICL_MIN)
+		goto out;
+	nxt = max(cur - C49_AICL_STEP, C49_AICL_MIN);
+	why = mx_chg49_set(m, MX_C49_REG_CNFG_09, MX_C49_MASK_ILIM, c49_ilim_code(nxt),
+			   &m->c49_exp09);
+	if (why) {
+		mx_chg49_fail(m, MX_C49_REG_CNFG_09, why);
+		goto out;
+	}
+	m->aicl_steps++;
+	m->c49_aicl_ma = conv_chgin_ilim(m->c49_exp09);
+	/* 4.9 POWER_SUPPLY_EXT_PROP_AICL_CURRENT: max_charge_power = 5 V * aicl */
+	m->c49_max_mw = 5 * m->c49_aicl_ma;
+	if (m->aicl_steps <= KICK_LOG_MAX)
+		dev_info(m->dev, "chg-49: AICL active: input limit %d -> %d mA (4.9 aicl)\n",
+			 cur, m->c49_aicl_ma);
+	again = m->c49_aicl_ma > C49_AICL_MIN;
+out:
+	m->c49_aicl_run = again;
+	mutex_unlock(&m->lock);
+	if (again)
+		queue_delayed_work(system_power_efficient_wq, &m->aicl,
+				   msecs_to_jiffies(C49_AICL_MS));
 }
 
 /*
@@ -2546,8 +3250,53 @@ static ssize_t lcd_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(lcd);
 
+/*
+ * chg-49: 4.9 battery/siop_level (sec_battery_sysfs.c:1305-1320): 0..100,
+ * anything else is 100. Below 100: wired charging current <= 1800 mA, input
+ * <= 1200 mA (9 V: 500 mA), no mix limit, and the safety timer stands still
+ * while charging. It only lowers currents (G-CHG-CURRENT); it takes effect
+ * at the next poll (<= 10 s). Nothing on Lineage writes it: default 100.
+ */
+static ssize_t siop_level_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct mx_ro *m = power_supply_get_drvdata(to_power_supply(dev));
+	int v;
+
+	mutex_lock(&m->lock);
+	v = m->siop;
+	mutex_unlock(&m->lock);
+	return sysfs_emit(buf, "%d\n", v);
+}
+
+static ssize_t siop_level_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct mx_ro *m = power_supply_get_drvdata(to_power_supply(dev));
+	int v, ret = kstrtoint(buf, 10, &v);
+
+	if (ret)
+		return ret;
+	if (v < 0 || v > 100)
+		v = 100;
+	mutex_lock(&m->lock);
+	/* only with G-CHG-CURRENT armed: a closed gate keeps int14's policy */
+	if (!m->c49_cur_en) {
+		mutex_unlock(&m->lock);
+		return -EPERM;
+	}
+	if (m->siop != v)
+		dev_info(m->dev, "siop_level %d -> %d%s\n", m->siop, v,
+			 mx_c49_live(m) ? "" : " (G-CHG-CURRENT fell back: no current change)");
+	m->siop = v;
+	mutex_unlock(&m->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(siop_level);
+
 static struct attribute *mx_bat_attrs[] = {
 	&dev_attr_lcd.attr,
+	&dev_attr_siop_level.attr,
 	&dev_attr_batt_temp.attr,
 	&dev_attr_batt_temp_adc.attr,
 	&dev_attr_chg_temp.attr,
@@ -2600,6 +3349,60 @@ static int mx_snapshot_cfg(struct mx_ro *m, u16 *fg_cfg, u16 *fg_learn,
 	return 0;
 }
 
+/*
+ * chg-49 trial self-test: the cable type as 4.9 would see it, the target,
+ * the registers read back just now and the 4.9 policy state. PASS: no
+ * fallback, and while kicking (4.9 charges) every armed field holds the
+ * target (probe values for the types this driver leaves alone). Caller holds
+ * m->lock; @cfg is the CNFG_00..14 snapshot just read.
+ */
+static bool mx_chg49_selftest(struct mx_ro *m, const u8 *cfg)
+{
+	const struct mx_c49 *t = &m->c49_tgt;
+	const struct mx_snap *s = &m->snap;
+	u8 c02 = cfg[CHG_REG_CNFG_02 - CHG_REG_CNFG_FIRST];
+	u8 c03 = cfg[CHG_REG_CNFG_03 - CHG_REG_CNFG_FIRST];
+	u8 c04 = cfg[CHG_REG_CNFG_04 - CHG_REG_CNFG_FIRST];
+	u8 c09 = cfg[CHG_REG_CNFG_09 - CHG_REG_CNFG_FIRST];
+	bool ok = !m->c49_dead && !m->c49_unsafe, at = true;
+	int type = clamp(t->type, 0, C49_NUM - 1);
+
+	if (ok && m->kicking && s->valid) {
+		if (m->c49_cur_en) {
+			const u8 *p = m->chg_cfg0;
+
+			at = (c02 & MX_C49_MASK_CC) == (t->probe ? p[CHG_REG_CNFG_02 - CHG_REG_CNFG_FIRST] &
+							 MX_C49_MASK_CC : c49_cc_code(t->cc_ma)) &&
+			     (c03 & MX_C49_MASK_TO) == (t->probe ? p[CHG_REG_CNFG_03 - CHG_REG_CNFG_FIRST] &
+							 MX_C49_MASK_TO : c49_to_code(t->to_ma)) &&
+			     (!(s->dtls0 & DTLS00_AUTOIBUS) ||
+			      (c09 & MX_C49_MASK_ILIM) == (t->probe ? p[CHG_REG_CNFG_09 - CHG_REG_CNFG_FIRST] &
+							    MX_C49_MASK_ILIM : c49_ilim_code(t->in_ma)));
+		}
+		if (m->c49_cv_en)
+			at = at && (c04 & MX_C49_MASK_CV) == c49_cv_code(t->cv_mv);
+		ok = at;
+	}
+	dev_info(m->dev,
+		 "battery selftest: chg-49: G-CHG-CURRENT %s (9 V sub-switch %s, no HV negotiation in this build), G-CHG-CV %s; cable %s (bc %02x cc0 %02x pd1 %02x vbyp %d mV autoibus %d)%s; target in %d mA cc %d mA topoff %d mA cv %d mV%s\n",
+		 m->c49_cur_en ? "armed" : "closed", m->c49_hv_en ? "armed" : "closed",
+		 m->c49_cv_en ? "armed" : "closed", c49_type_name[type], s->bc & 0xff,
+		 s->cc0 & 0xff, s->pd1 & 0xff, s->vbyp_mv, !!(s->dtls0 & DTLS00_AUTOIBUS),
+		 t->rp ? " (4.9 Rp level applied)" : "", t->in_ma, t->cc_ma, t->to_ma, t->cv_mv,
+		 t->probe ? " (probe-time values)" : "");
+	dev_info(m->dev,
+		 "battery selftest: chg-49: read back CNFG_09 %02x (%d mA) CNFG_02 %02x (%d mA) CNFG_03 %02x (%d mA) CNFG_04 %02x (%d mV); 4.9 state health %u status %u swelling %d block %d events %02x cv_drop %d mix %d chg_limit %d siop %d aicl %d mA max_power %d mW; writes %lu fails %lu aicl_steps %lu%s%s%s%s -> %s\n",
+		 c09, conv_chgin_ilim(c09), c02, conv_chg_cc_ma(c02), c03, conv_topoff_ma(c03),
+		 c04, conv_float_mv(c04), m->t49_health, m->t49_status, m->t49_swell,
+		 m->t49_block, m->t49_ev, m->t49_cv_drop, m->t49_mix, m->c49_chg_limit,
+		 m->siop, m->c49_aicl_ma, m->c49_max_mw, m->c49_writes, m->c49_fails,
+		 m->aicl_steps, m->c49_dead ? ", FELL BACK to the probe values" : "",
+		 m->c49_unsafe ? ", FALLBACK FAILED (no kick)" : "",
+		 m->c49_why ? ", last: " : "", m->c49_why ?: "",
+		 ok ? "PASS" : at ? "FAIL" : "FAIL (registers are not the target while charging)");
+	return ok;
+}
+
 static void mx_selftest_work(struct work_struct *work)
 {
 	struct mx_ro *m = container_of(to_delayed_work(work), struct mx_ro,
@@ -2607,7 +3410,7 @@ static void mx_selftest_work(struct work_struct *work)
 	u16 fg_cfg[ARRAY_SIZE(fg_cfg_regs)], fg_learn[ARRAY_SIZE(fg_learn_regs)];
 	u8 chg_cfg[CHG_NUM_CNFG];
 	int fg_diff = 0, learn_diff = 0, chg_diff = 0, muic_now, i, ret;
-	bool sane, pass;
+	bool sane, pass, c49_ok = true;
 	struct mx_snap s;
 
 	mx_update(m, true);
@@ -2633,16 +3436,23 @@ static void mx_selftest_work(struct work_struct *work)
 				 fg_learn_regs[i], m->fg_learn0[i], fg_learn[i]);
 		}
 		for (i = 0; i < CHG_NUM_CNFG; i++) {
-			u8 mask = m->kick_en && CHG_REG_CNFG_FIRST + i == CHG_REG_CNFG_06 ?
+			u8 reg = CHG_REG_CNFG_FIRST + i;
+			u8 mask = m->kick_en && reg == CHG_REG_CNFG_06 ?
 				  (u8)~MX_KICK_MASK : 0xff;
+			/* chg-49: its registers against its expected values (= probe when closed) */
+			u8 ref = reg == MX_C49_REG_CNFG_02 || reg == MX_C49_REG_CNFG_03 ||
+				 reg == MX_C49_REG_CNFG_04 || reg == MX_C49_REG_CNFG_09 ?
+				 *mx_c49_exp(m, reg) : m->chg_cfg0[i];
 
-			if (!((chg_cfg[i] ^ m->chg_cfg0[i]) & mask))
+			if (!((chg_cfg[i] ^ ref) & mask))
 				continue;
 			chg_diff++;
 			dev_warn(m->dev,
 				 "battery selftest: CHG CNFG reg 0x%02x changed %02x -> %02x\n",
-				 CHG_REG_CNFG_FIRST + i, m->chg_cfg0[i], chg_cfg[i]);
+				 reg, ref, chg_cfg[i]);
 		}
+		if (m->c49_cur_en || m->c49_cv_en)
+			c49_ok = mx_chg49_selftest(m, chg_cfg);
 	}
 	mutex_unlock(&m->lock);
 
@@ -2696,13 +3506,15 @@ static void mx_selftest_work(struct work_struct *work)
 	       s.capacity >= 0 && s.capacity <= 100 &&
 	       s.temp_dc > -200 && s.temp_dc < 800;
 	pass = !ret && sane && (m->kick_en || m->writes == 0) && fg_diff == 0 &&
-	       chg_diff == 0;
+	       chg_diff == 0 && c49_ok;
 	dev_info(m->dev,
-		 "battery selftest: i2c reads=%lu read_errors=%lu writes=%lu (%s) fg_cfg_changed=%d chg_cnfg_changed=%d learned_changed=%d muic_opcode_writes=%d (at probe %d) sane=%d -> %s\n",
+		 "battery selftest: i2c reads=%lu read_errors=%lu writes=%lu (%s%s) fg_cfg_changed=%d chg_cnfg_changed=%d learned_changed=%d muic_opcode_writes=%d (at probe %d) sane=%d -> %s\n",
 		 m->reads, m->read_errors, m->writes,
 		 !m->kick_en ? "no write enabled" : m->restart_en ?
-		 "CNFG_06 WDTCLR kicks and G-CHG-RESTART CNFG_00 CHG off/on only" :
-		 "CNFG_06 WDTCLR kicks only",
+		 "CNFG_06 WDTCLR kicks and G-CHG-RESTART CNFG_00 CHG off/on" :
+		 "CNFG_06 WDTCLR kicks",
+		 !m->kick_en ? "" : m->c49_cur_en || m->c49_cv_en ?
+		 ", chg-49 CNFG_02/03/04/09 fields" : " only",
 		 fg_diff, chg_diff, learn_diff, muic_now, m->muic_writes_at_probe,
 		 sane, pass ? "PASS" : "FAIL");
 }
@@ -2847,6 +3659,15 @@ static void mx_parse_dt(struct mx_ro *m)
 	m->kick_en = of_property_read_bool(np, "samsung,charger-wdt-kick");
 	/* int13-fix r2: owner gate G-CHG-RESTART, only together with the kick */
 	m->restart_en = m->kick_en && of_property_read_bool(np, "samsung,charger-wdt-restart");
+	/*
+	 * chg-49 owner gates, only together with the kick (the kick's policy
+	 * step decides every write): G-CHG-CURRENT, its 9 V sub-switch, G-CHG-CV
+	 */
+	m->c49_cur_en = m->kick_en && of_property_read_bool(np, "samsung,chg-current");
+	m->c49_hv_en = m->c49_cur_en && of_property_read_bool(np, "samsung,chg-hv-input");
+	m->c49_cv_en = m->kick_en && of_property_read_bool(np, "samsung,chg-cv");
+	m->siop = 100;
+	m->c49_last_type = -1;
 	m->t49_expired_ms = T49_EXPIRED_MS;	/* 4.9 parse: battery->expired_time */
 	m->t49_disp = -1;			/* r4: display state unknown */
 
@@ -2892,6 +3713,70 @@ static void mx_ws_unregister(void *data)
 	wakeup_source_unregister(m->kick_ws);
 }
 
+/*
+ * chg-49 at probe: the expected values are the probe values; a gate is armed
+ * only when its fallback (back to the probe values) is a write that
+ * mx_chg49_write() allows: CHGIN_ILIM <= 3000 mA, CC <= 2850 mA, TO_ITH <=
+ * 400 mA, CV exactly 4350 mV (4.9's chg_float_voltage). Otherwise the gate
+ * stays closed for the boot (int14 behaviour), with a log line.
+ */
+static void mx_chg49_arm(struct mx_ro *m)
+{
+	const u8 *p = m->chg_cfg0;
+	u8 c02 = p[CHG_REG_CNFG_02 - CHG_REG_CNFG_FIRST], c03 = p[CHG_REG_CNFG_03 - CHG_REG_CNFG_FIRST];
+	u8 c04 = p[CHG_REG_CNFG_04 - CHG_REG_CNFG_FIRST], c09 = p[CHG_REG_CNFG_09 - CHG_REG_CNFG_FIRST];
+
+	m->c49_exp02 = c02;
+	m->c49_exp03 = c03;
+	m->c49_exp04 = c04;
+	m->c49_exp09 = c09;
+	if (m->c49_cur_en && ((c09 & MX_C49_MASK_ILIM) > MX_C49_ILIM_MAX ||
+			      (c02 & MX_C49_MASK_CC) > MX_C49_CC_MAX ||
+			      (c03 & MX_C49_MASK_TO) > MX_C49_TO_MAX)) {
+		dev_err(m->dev, "chg-49: probe-time CNFG_09 %02x / CNFG_02 %02x / CNFG_03 %02x outside what G-CHG-CURRENT may write back: G-CHG-CURRENT stays closed\n",
+			c09, c02, c03);
+		m->c49_cur_en = m->c49_hv_en = false;
+	}
+	if (m->c49_cv_en && (c04 & MX_C49_MASK_CV) != MX_C49_CV_4350) {
+		dev_err(m->dev, "chg-49: probe-time CNFG_04 %02x is not CV 4350 mV: G-CHG-CV stays closed\n",
+			c04);
+		m->c49_cv_en = false;
+	}
+	if (m->c49_cur_en || m->c49_cv_en)
+		dev_info(m->dev, "chg-49: G-CHG-CURRENT %s (9 V sub-switch %s; no HV negotiation in this build), G-CHG-CV %s; probe CNFG_09 %02x (%d mA) CNFG_02 %02x (%d mA) CNFG_03 %02x (%d mA) CNFG_04 %02x (%d mV)\n",
+			 m->c49_cur_en ? "ARMED" : "closed", m->c49_hv_en ? "armed" : "closed",
+			 m->c49_cv_en ? "ARMED" : "closed", c09, conv_chgin_ilim(c09), c02,
+			 conv_chg_cc_ma(c02), c03, conv_topoff_ma(c03), c04, conv_float_mv(c04));
+}
+
+/*
+ * chg-49 at unbind/shutdown (no further poll): the input limit, charging
+ * current and topoff back to their probe values; the CV back to 4350 mV
+ * unless 4.9's state is the swelling 4150 mV (then the lower one stays).
+ * SBoot programs the charger again at the next boot. Caller holds m->lock.
+ */
+static void mx_chg49_unbind(struct mx_ro *m)
+{
+	int i;
+
+	if ((!m->c49_cur_en && !m->c49_cv_en) || m->c49_dead || m->c49_unsafe)
+		return;
+	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
+		u8 r = c49_regs[i].reg, mask = c49_regs[i].mask;
+		u8 want = m->chg_cfg0[r - CHG_REG_CNFG_FIRST] & mask, cur;
+		const char *why;
+
+		if (r == MX_C49_REG_CNFG_04 ? !m->c49_cv_en || m->t49_cv_drop : !m->c49_cur_en)
+			continue;
+		if (mx_read_u8(m, MX_ADDR_CHG, r, &cur) || (cur & mask) == want)
+			continue;
+		why = mx_chg49_set(m, r, mask, want, mx_c49_exp(m, r));
+		if (why)
+			dev_err(m->dev, "chg-49: %s back to %02x at unbind/shutdown: %s\n",
+				c49_regs[i].name, want, why);
+	}
+}
+
 static void mx_cancel(void *data)
 {
 	struct mx_ro *m = data;
@@ -2905,6 +3790,7 @@ static void mx_cancel(void *data)
 	mutex_lock(&m->lock);
 	m->stopping = true;
 	mx_chg_restart_unbind(m);	/* an owed CHG-on, only where 4.9 would charge (r5) */
+	mx_chg49_unbind(m);		/* chg-49: the probe values again */
 	if (m->kick_ws)
 		__pm_relax(m->kick_ws);
 	mutex_unlock(&m->lock);
@@ -2912,6 +3798,7 @@ static void mx_cancel(void *data)
 	cancel_delayed_work_sync(&m->adc_selftest);
 	cancel_delayed_work_sync(&m->selftest);
 	cancel_delayed_work_sync(&m->monitor);
+	cancel_delayed_work_sync(&m->aicl);
 }
 
 /*
@@ -2953,6 +3840,7 @@ static int mx_probe(struct i2c_client *client)
 	INIT_DELAYED_WORK(&m->notify, mx_notify_work);
 	INIT_DELAYED_WORK(&m->selftest, mx_selftest_work);
 	INIT_DELAYED_WORK(&m->adc_selftest, mx_adc_selftest_work);
+	INIT_DELAYED_WORK(&m->aicl, mx_aicl_work);
 	i2c_set_clientdata(client, m);
 	mx_parse_dt(m);
 
@@ -3032,6 +3920,7 @@ static int mx_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "config snapshot failed\n");
 	m->muic_writes_at_probe = exynos9810_max77705_muic_write_count();
+	mx_chg49_arm(m);
 
 	/* 4.9 probe: capacity_max from DT, dynamic scale if raw > max */
 	m->capacity_max = m->cap_max_dt;
