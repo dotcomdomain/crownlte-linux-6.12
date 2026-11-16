@@ -183,6 +183,7 @@ static int mx_chg_restart_write(struct i2c_adapter *adap, u8 cnfg00, bool on)
 #define  CNFG00_CHG		BIT(0)
 #define  CNFG00_BUCK		BIT(2)
 #define  CNFG00_WDTEN		BIT(4)
+#define  CNFG00_OTG_BOOST	(BIT(1) | BIT(3))	/* OTG | BOOST: the VBUS boost */
 #define CHG_REG_CNFG_02		0xb9
 #define CHG_REG_CNFG_04		0xbb
 #define CHG_REG_CNFG_06		0xbd
@@ -518,6 +519,7 @@ struct mx_ro {
 	bool kick_en;
 	bool kicking;			/* last decision was "kick" */
 	bool kick_dead;			/* CNFG_06 changed: never again */
+	bool otg_closed_warned;		/* int15: closed-gate boost logged (once per boot) */
 	/*
 	 * int13-fix r2: 4.9's temperature state, as sec_battery.c keeps it
 	 * (see mx_kick_t49()): health, status NOT_CHARGING, swelling_mode,
@@ -2177,6 +2179,27 @@ static void mx_pmic_id_refresh(struct mx_ro *m)
  * uevent after a good sample (the temperatures are not in @changed), "ac"
  * when its temperature (the charger NTC) changed.
  */
+/*
+ * int15 (Sol R3, closed-gate leftover): log once per boot when the charger
+ * reports the VBUS boost on (CNFG_00 OTG|BOOST) while G-OTG is closed (the
+ * USB-C owner decided so at its probe; armed or not yet decided: nothing
+ * here, the USB-C driver owns the boost then). Read-only: @cnfg00 is the
+ * value this poll's sample already read; nothing is written. With G-OTG
+ * closed no driver may switch the boost off (4.9's own shutdown wrote
+ * CNFG_00 = 0x04), so a boost left on by the boot firmware or a previous
+ * kernel is reported for the owner.
+ */
+static void mx_otg_closed_check(struct mx_ro *m, u8 cnfg00)
+{
+	if (m->otg_closed_warned || !(cnfg00 & CNFG00_OTG_BOOST))
+		return;
+	if (exynos9810_max77705_otg_gate_state() != 0)
+		return;
+	m->otg_closed_warned = true;
+	dev_warn(m->dev, "G-OTG closed: VBUS boost found on (CNFG_00 %02x, OTG|BOOST %02x): left unchanged: gate closed\n",
+		 cnfg00, (u8)(cnfg00 & CNFG00_OTG_BOOST));
+}
+
 static void mx_update(struct mx_ro *m, bool kick)
 {
 	struct mx_snap s = {};
@@ -2193,6 +2216,7 @@ static void mx_update(struct mx_ro *m, bool kick)
 		dev_warn_ratelimited(m->dev, "sample failed: %d\n", ret);
 		return;
 	}
+	mx_otg_closed_check(m, s.cnfg00);
 	changed = !m->snap.valid || s.status != m->snap.status ||
 		  s.cable != m->snap.cable || s.capacity != m->snap.capacity ||
 		  s.health != m->snap.health || s.present != m->snap.present;
