@@ -320,6 +320,13 @@ struct mx_haptic {
 	 * (suspend, shutdown, remove, the EN-off retry) still runs.
 	 */
 	bool blocked;
+	/*
+	 * int15 s2: the 4.9 register init (BIASEN, LRA, DIVIDER_128) read back
+	 * complete. MOTOR_EN is never set while it is not: a failed init (probe,
+	 * resume, self-test restore) is retried before the next run and the run
+	 * refused if it fails again.
+	 */
+	bool cfg_ok;
 };
 
 struct mx_led {
@@ -600,6 +607,7 @@ static int mx_haptic_init_regs(struct mx_haptic *h)
 	if (!ret)
 		ret = mx_update(mx, MX_HAPTIC, MX_REG_MCONFIG, MX_DIVIDER_128,
 				MX_DIVIDER_128);
+	h->cfg_ok = !ret;
 	return ret;
 }
 
@@ -615,6 +623,12 @@ static int mx_haptic_en_on(struct mx_haptic *h)
 	/* s1: the one place MOTOR_EN is set; never after a failed self-test */
 	if (h->blocked)
 		return -EPERM;
+	/* s2: never over a failed register init (retried once here) */
+	if (!h->cfg_ok && mx_haptic_init_regs(h)) {
+		dev_err(&h->mx->client->dev,
+			"haptic: register init not confirmed, MOTOR_EN refused\n");
+		return -EIO;
+	}
 	ret = mx_update(h->mx, MX_HAPTIC, MX_REG_MCONFIG,
 			MX_MOTOR_LRA | MX_MOTOR_EN, MX_MOTOR_LRA | MX_MOTOR_EN);
 	if (ret)
@@ -1676,6 +1690,17 @@ static int mx_led_reset(struct mx_led *l)
 	return ret ? -EIO : 0;
 }
 
+/*
+ * s2: a blocked LED (failed self-test) owns whatever it found lit: the 4.9
+ * reset, then all of LEDEN (incl. the unused LED0 bits) cleared.
+ */
+static int mx_led_all_off(struct mx_led *l)
+{
+	int ret = mx_led_reset(l);
+
+	return mx_led_leden(l, 0xff, 0) ?: ret;
+}
+
 /* 4.9 store_max77705_rgb_blink() after the parse (leds-max77705-rgb.c:674-763). l->lock held. */
 static int mx_led_do_blink(struct mx_led *l, u32 color, unsigned int on,
 			   unsigned int off)
@@ -1693,8 +1718,14 @@ static int mx_led_do_blink(struct mx_led *l, u32 color, unsigned int on,
 		en |= LED_BLINK << (2 * n);
 	}
 	ret |= mx_led_blink(l, on, off);
-	ret |= mx_led_leden(l, 0xff, en);
-	return ret ? -EIO : 0;
+	/* s2: never enable over a failed configuration write; off instead */
+	if (!ret)
+		ret = mx_led_leden(l, 0xff, en);
+	if (ret) {
+		mx_led_reset(l);
+		return -EIO;
+	}
+	return 0;
 }
 
 /*
@@ -1773,37 +1804,47 @@ static ssize_t led_pattern_store(struct device *dev, struct device_attribute *at
 	mutex_lock(&l->lock);
 	l->pattern = mode;
 	ret = mx_led_reset(l);
-	if (mode == 0)
+	/* s2: every step only after the previous one read back (4.9 order) */
+	if (mode == 0 || ret)
 		goto out;
 	cur = l->dynamic_current = l->lowpower == 1 ? l->low_current : l->normal_current;
 	switch (mode) {
 	case 1:		/* charging */
-		ret |= mx_led_set_state(l, MX_RED, cur, LED_ALWAYS_ON);
+		ret = mx_led_set_state(l, MX_RED, cur, LED_ALWAYS_ON);
 		break;
 	case 2:		/* charging error */
-		ret |= mx_led_blink(l, 500, 500);
-		ret |= mx_led_set_state(l, MX_RED, cur, LED_BLINK);
+		ret = mx_led_blink(l, 500, 500);
+		if (!ret)
+			ret = mx_led_set_state(l, MX_RED, cur, LED_BLINK);
 		break;
 	case 3:		/* missed notification */
-		ret |= mx_led_blink(l, 500, 5000);
-		ret |= mx_led_set_state(l, MX_BLUE, cur, LED_BLINK);
+		ret = mx_led_blink(l, 500, 5000);
+		if (!ret)
+			ret = mx_led_set_state(l, MX_BLUE, cur, LED_BLINK);
 		break;
 	case 4:		/* low battery */
-		ret |= mx_led_blink(l, 500, 5000);
-		ret |= mx_led_set_state(l, MX_RED, cur, LED_BLINK);
+		ret = mx_led_blink(l, 500, 5000);
+		if (!ret)
+			ret = mx_led_set_state(l, MX_RED, cur, LED_BLINK);
 		break;
 	case 5:		/* fully charged */
-		ret |= mx_led_set_state(l, MX_GREEN, cur, LED_ALWAYS_ON);
+		ret = mx_led_set_state(l, MX_GREEN, cur, LED_ALWAYS_ON);
 		break;
 	case 6:		/* powering */
-		ret |= mx_led_ramp(l, 800, 800);
-		ret |= mx_led_blink(l, 200, 200);
-		ret |= mx_led_set_state(l, MX_BLUE, cur, LED_ALWAYS_ON);
-		ret |= mx_led_set_state(l, MX_GREEN, cur, LED_BLINK);
+		ret = mx_led_ramp(l, 800, 800);
+		if (!ret)
+			ret = mx_led_blink(l, 200, 200);
+		if (!ret)
+			ret = mx_led_set_state(l, MX_BLUE, cur, LED_ALWAYS_ON);
+		if (!ret)
+			ret = mx_led_set_state(l, MX_GREEN, cur, LED_BLINK);
 		break;
 	default:	/* 4.9: unknown patterns leave everything off */
 		break;
 	}
+	/* s2: a failed step: off, never half a pattern */
+	if (ret)
+		mx_led_reset(l);
 out:
 	mutex_unlock(&l->lock);
 	return ret ? -EIO : count;
@@ -1879,6 +1920,9 @@ static ssize_t mx_led_single(struct device *dev, const char *buf, size_t count,
 	}
 	mutex_lock(&l->lock);
 	ret = mx_led_set_state(l, n, v, v ? LED_ALWAYS_ON : LED_DISABLE);
+	/* s2: a failed enable leaves that colour off */
+	if (ret && v)
+		mx_led_set_state(l, n, 0, LED_DISABLE);
 	mutex_unlock(&l->lock);
 	return ret ? -EIO : count;
 }
@@ -2071,7 +2115,7 @@ static int mx_led_probe(struct mx_pmic *mx, struct device_node *np, bool selftes
 			/* s1: blocked for the boot, kept for the off path (shutdown, remove) */
 			mutex_lock(&l->lock);
 			l->blocked = true;
-			if (mx_led_reset(l))
+			if (mx_led_all_off(l))
 				dev_err(dev, "led: off after the failed self-test failed, retried at shutdown\n");
 			mutex_unlock(&l->lock);
 			mx->led = l;
@@ -2095,8 +2139,12 @@ static int mx_led_probe(struct mx_pmic *mx, struct device_node *np, bool selftes
 static void mx_led_off(struct mx_led *l, bool always)
 {
 	mutex_lock(&l->lock);
-	if ((always || l->touched) && mx_led_reset(l))
+	if (l->blocked) {
+		if (mx_led_all_off(l))	/* s2: what a blocked LED found lit */
+			dev_err(&l->mx->client->dev, "led: off failed\n");
+	} else if ((always || l->touched) && mx_led_reset(l)) {
 		dev_err(&l->mx->client->dev, "led: off failed\n");
+	}
 	mutex_unlock(&l->lock);
 }
 
@@ -2288,7 +2336,7 @@ static int mx_resume(struct device *dev)
 	mutex_lock(&h->lock);
 	/* a quarantined haptic is never configured, only kept off */
 	if (!h->quarantined && mx_haptic_init_regs(h))
-		dev_err(dev, "haptic: register re-init after resume failed\n");
+		dev_err(dev, "haptic: register re-init after resume failed, retried before the next run\n");
 	h->dead = false;
 	mutex_unlock(&h->lock);
 	return 0;

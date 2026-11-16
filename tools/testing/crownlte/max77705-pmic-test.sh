@@ -6,7 +6,7 @@
 # 2. int15 s1: max77705-pmic-model/, the real driver (probe, run, stop, timer
 #    expiry, home key, packets, suspend, resume, shutdown, remove, self-tests)
 #    against a simulated MAX77705 0x66 register file and PWM timer with I2C and
-#    PWM fault injection, plus four mutants that must be caught.
+#    PWM fault injection, plus the model mutants below (s1, s2) that must be caught.
 # Usage: tools/testing/crownlte/max77705-pmic-test.sh [driver.c]   (from the kernel tree)
 set -eu
 src=${1:-drivers/soc/samsung/crownlte-max77705-pmic.c}
@@ -64,3 +64,12 @@ mutant model missing-expiry-stop '/on every expiry \*\//{n;s/mx_haptic_stop_lock
 # a failed self-test is ignored and the function activated
 mutant model ignored-haptic-selftest-fail 's/if (ret || h->off_owed) {/if (h->off_owed) {/'
 mutant model ignored-led-selftest-fail 's/ret = mx_led_selftest(l);/ret = mx_led_selftest(l); ret = 0;/'
+# s2: an LED enable after a failed configuration write; half a pattern after a failed step
+mutant model leden-after-config-error '/s2: never enable over a failed configuration write/{n;s/if (!ret)/if (1)/}'
+mutant model pattern-half-on-error '/s2: a failed step: off, never half a pattern/{n;s/if (ret)/if (0)/}'
+# s2: a run over a failed register init
+mutant model run-over-failed-init 's/if (!h->cfg_ok \&\& mx_haptic_init_regs(h)) {/if (0) {/'
+# s2: found-active hardware not cleared (motor at probe, motor and LED after a FAIL)
+mutant model found-motor-not-cleared-at-probe '/3. MOTOR_EN (and LRA) off first/{n;n;s/mx_haptic_stop_locked(h);/;/}'
+mutant model found-motor-not-cleared-after-fail '/h->blocked = true;/,/mx_haptic_stop_locked(h);/s/mx_haptic_stop_locked(h);/;/'
+mutant model found-led-not-cleared-after-fail '/l->blocked = true;/{n;s/mx_led_all_off/mx_led_reset/}'

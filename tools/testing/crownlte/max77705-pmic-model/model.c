@@ -14,6 +14,8 @@
  *   I3 haptic self-test failed => MOTOR_EN never rises, no hub "on"
  *   I4 LED self-test failed => LEDEN never gains an enable bit
  *   I5 hub callback "on" only while MOTOR_EN is set
+ *   I6 (s2) MOTOR_EN rises only over the 4.9 init (MAINCTRL1 BIASEN,
+ *      MCONFIG DIVIDER_128)
  * plus per-scenario end states (every stop: EN and LRA off, PWM stopped at
  * the neutral duty; cleanup after a failed self-test).
  *
@@ -49,7 +51,7 @@ static const char *scen = "";
 /* ---- simulated world ---- */
 static s64 now_ns;
 static u8 regs[256], stuck[256], stick_on_set[256];
-static int wr_fail[256], rd_fail[256];
+static int wr_fail[256], rd_fail[256], rd_fail_after_write[256];
 static unsigned long n_writes, en_rises, cb_on;
 static struct pwm_device sim_pwm;
 static struct { u32 tcon, tcntb, tcmpb, cnt; } hw;
@@ -132,11 +134,18 @@ int i2c_smbus_write_byte_data(const struct i2c_client *c, u8 reg, u8 v)
 	}
 	regs[reg] = (v & ~stuck[reg]) | (old & stuck[reg]);
 	stuck[reg] |= regs[reg] & stick_on_set[reg];
+	if (rd_fail_after_write[reg]) {		/* the write landed, its read-back fails */
+		rd_fail[reg] = rd_fail_after_write[reg];
+		rd_fail_after_write[reg] = 0;
+	}
 	if (reg == R_MCONFIG) {
 		if (!(old & EN) && (regs[reg] & EN)) {
 			en_rises++;
 			if (hap_blocked)
 				VIOL("I3 MOTOR_EN set after a failed self-test");
+			if (!(regs[reg] & DIV) || !(regs[R_MAINCTRL1] & BIASEN))
+				VIOL("I6 MOTOR_EN set without the init: MCONFIG 0x%02x MAINCTRL1 0x%02x",
+				     regs[reg], regs[R_MAINCTRL1]);
 		}
 		monitor("MCONFIG write");
 	}
@@ -497,6 +506,7 @@ static void world(const char *name, bool hap, bool led, bool hst, bool lst)
 	memset(stick_on_set, 0, sizeof(stick_on_set));
 	memset(wr_fail, 0, sizeof(wr_fail));
 	memset(rd_fail, 0, sizeof(rd_fail));
+	memset(rd_fail_after_write, 0, sizeof(rd_fail_after_write));
 	regs[0x00] = 0x05;
 	regs[0x01] = 0x02;
 	n_writes = en_rises = cb_on = 0;
@@ -509,6 +519,7 @@ static void world(const char *name, bool hap, bool led, bool hst, bool lst)
 	ntimers = nworks = ndworks = 0;
 	for (i = 0; i < ndevs; i++)
 		devs[i]->live = 0;
+	ndevs = 0;
 	pins_selected = 0;
 
 	memset(&n_pmic, 0, sizeof(n_pmic));
@@ -960,6 +971,186 @@ static void s_selftest_fail(void)
 const char *__asan_default_options(void);
 const char *__asan_default_options(void) { return "detect_leaks=0"; }
 
+/* Sol R2-S7: no LED enable over a failed configuration write; haptic: no run over a failed init */
+static void s_config_errors(void)
+{
+	world("cfg-blink-brt", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	regs[R_LED1BRT] = 0x55;			/* stale red current */
+	wr_fail[R_LED1BRT] = 3;
+	CHECK(wr("led", "led_blink", "0x00ff0000 500 500") < 0, "blink with a failed current write");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x after a failed red current write (stale 0x55)", regs[R_LEDEN]);
+	done();
+
+	world("cfg-blink-blnk", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	wr_fail[R_LEDBLNK] = 3;
+	CHECK(wr("led", "led_blink", "0x0000ff00 500 500") < 0, "blink with a failed LEDBLNK write");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x after a failed LEDBLNK write", regs[R_LEDEN]);
+	done();
+
+	world("cfg-blink-reset", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	regs[R_LEDRMP] = 0x88;			/* the reset must write LEDRMP 0 */
+	wr_fail[R_LEDRMP] = 3;
+	CHECK(wr("led", "led_blink", "0x00ff0000 500 500") < 0, "blink with a failed reset");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x after a failed reset (LEDRMP)", regs[R_LEDEN]);
+	done();
+
+	world("cfg-blink-leden", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	rd_fail_after_write[R_LEDEN] = 3;	/* the enable lands, its read-back fails */
+	CHECK(wr("led", "led_blink", "0x00ff0000 500 500") < 0, "blink with an unconfirmed enable");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x left lit after an unconfirmed enable", regs[R_LEDEN]);
+	done();
+
+	world("cfg-pattern2-blnk", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	wr_fail[R_LEDBLNK] = 3;
+	CHECK(wr("led", "led_pattern", "2") < 0, "pattern 2 with a failed LEDBLNK write");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x after pattern 2 with a failed LEDBLNK", regs[R_LEDEN]);
+	done();
+
+	world("cfg-pattern6-rmp", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	wr_fail[R_LEDRMP] = 3;
+	CHECK(wr("led", "led_pattern", "6") < 0, "pattern 6 with a failed LEDRMP write");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x after pattern 6 with a failed LEDRMP", regs[R_LEDEN]);
+	CHECK(wr("led", "led_pattern", "6") > 0 && regs[R_LEDEN] == 0x60 && regs[R_LEDRMP] == 0x88,
+	      "pattern 6: LEDEN 0x%02x LEDRMP 0x%02x", regs[R_LEDEN], regs[R_LEDRMP]);
+	done();
+
+	world("cfg-pattern6-leden", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	rd_fail_after_write[R_LEDEN] = 3;	/* the blue enable lands, its read-back fails */
+	CHECK(wr("led", "led_pattern", "6") < 0, "pattern 6 with an unconfirmed enable");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x: half of pattern 6 left lit", regs[R_LEDEN]);
+	done();
+
+	world("cfg-pattern1-reset", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	regs[R_LEDBLNK] = 0x41;
+	wr_fail[R_LEDBLNK] = 3;			/* the reset's LEDBLNK 0 */
+	CHECK(wr("led", "led_pattern", "1") < 0, "pattern 1 with a failed reset");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x after pattern 1 with a failed reset", regs[R_LEDEN]);
+	done();
+
+	world("cfg-led-r", false, true, false, false);
+	CHECK(probe() == 0, "probe");
+	rd_fail_after_write[R_LEDEN] = 3;	/* the red enable lands, its read-back fails */
+	CHECK(wr("led", "led_r", "300") < 0, "led_r with an unconfirmed enable");
+	CHECK(regs[R_LEDEN] == 0, "LEDEN 0x%02x left lit after an unconfirmed led_r", regs[R_LEDEN]);
+	CHECK(wr("led", "led_r", "300") > 0 && regs[R_LEDEN] == 0x04, "led_r 300");
+	CHECK(wr("led", "led_r", "0") > 0 && regs[R_LEDEN] == 0, "led_r 0");
+	done();
+
+	/* haptic: resume init fails (DIVIDER_128 cannot be set): no run until it reads back */
+	world("cfg-haptic-resume", true, false, false, false);
+	CHECK(probe() == 0, "probe");
+	CHECK(pm_suspend() == 0, "suspend");
+	regs[R_MCONFIG] = 0;			/* PMIC state lost */
+	stuck[R_MCONFIG] = DIV;			/* DIVIDER_128 stays 0 */
+	CHECK(pm_resume() == 0, "resume");
+	wr("vibrator", "intensity", "10000");
+	en_rises = 0;
+	CHECK(wr("vibrator", "enable", "100") < 0, "run over a failed init refused");
+	CHECK(en_rises == 0 && !(regs[R_MCONFIG] & EN), "MOTOR_EN over a failed init");
+	CHECK(crownlte_max77705_haptic_homekey(true) != 0 && !(regs[R_MCONFIG] & EN), "click over a failed init");
+	stuck[R_MCONFIG] = 0;			/* recovers: the next run re-inits */
+	CHECK(wr("vibrator", "enable", "50") > 0 && (regs[R_MCONFIG] & (EN | DIV)) == (EN | DIV),
+	      "run after the init recovered");
+	advance(51);
+	check_stopped("after recovery");
+	done();
+}
+
+/* Sol R2-S6: hardware found active at probe */
+static void preset_active(void)
+{
+	regs[R_MCONFIG] = EN | LRA | DIV;	/* motor enabled before this boot */
+	regs[R_MAINCTRL1] = BIASEN;
+	hw.tcon = T_START | T_AUTO | T_INVERT;	/* PWM timer 1 running (the core thinks it is off) */
+	hw.tcntb = 1283;
+	hw.tcmpb = 100;
+	regs[R_LEDEN] = 0x83;			/* LED0 (white) on + blue blinking */
+	regs[R_LED3BRT] = 0x30;
+	regs[R_LEDRMP] = 0x88;
+	regs[R_LEDBLNK] = 0x41;
+}
+
+static void s_found_active(void)
+{
+	world("found-closed", false, false, false, false);
+	preset_active();
+	CHECK(probe() == 0, "probe");
+	CHECK(n_writes == 0, "gate closed: %lu writes", n_writes);
+	CHECK(logged("mconfig=0xc2 leden=0x83 haptic=gate-closed led=gate-closed"), "found state logged");
+	done();
+
+	world("found-open", true, true, false, false);
+	preset_active();
+	CHECK(probe() == 0, "probe");
+	CHECK(!(regs[R_MCONFIG] & EN) && !(hw.tcon & T_AUTO), "motor found on: MCONFIG 0x%02x TCON 0x%x",
+	      regs[R_MCONFIG], hw.tcon);
+	CHECK(regs[R_LEDEN] == 0x83, "4.9: no LED write at probe without the self-test");
+	CHECK(find_dev("vibrator") && find_dev("led"), "registered");
+	done();
+
+	world("found-pass", true, true, true, true);
+	preset_active();
+	zero_ctx = true;
+	CHECK(probe() == 0, "probe");
+	zero_ctx = false;
+	CHECK(logged("int15 selftest: haptic PASS") && logged("int15 selftest: led PASS"), "PASS");
+	CHECK(!(regs[R_MCONFIG] & EN) && !sim_pwm.state.enabled && !(hw.tcon & T_AUTO), "motor off");
+	CHECK(regs[R_LEDEN] == 0 && regs[R_LEDRMP] == 0 && regs[R_LEDBLNK] == 0, "LED off: LEDEN 0x%02x",
+	      regs[R_LEDEN]);
+	done();
+
+	world("found-fail-motor", true, false, true, false);
+	preset_active();
+	pwm_fail_disable_at = 2;		/* the self-test's PWM stop fails */
+	zero_ctx = true;
+	CHECK(probe() == 0, "probe");
+	zero_ctx = false;
+	hap_blocked = true;
+	CHECK(logged("int15 selftest: haptic FAIL"), "FAIL");
+	CHECK(!(regs[R_MCONFIG] & EN) && !sim_pwm.state.enabled, "blocked: motor found on not cleared");
+	mx_driver.shutdown(&client);
+	CHECK(!(regs[R_MCONFIG] & EN) && !sim_pwm.state.enabled, "shutdown");
+	done();
+	hap_blocked = false;
+
+	world("found-fail-led", false, true, false, true);
+	preset_active();
+	regs[R_LEDEN] = 0x03;			/* only LED0 (white) found on */
+	wr_fail[R_LEDEN] = 3;			/* the self-test's blink enable fails */
+	CHECK(probe() == 0, "probe");
+	CHECK(logged("int15 selftest: led FAIL"), "FAIL");
+	led_blocked = true;
+	CHECK(regs[R_LEDEN] == 0, "blocked: LED found on not cleared (LEDEN 0x%02x)", regs[R_LEDEN]);
+	regs[R_LEDEN] = 0x03;			/* lit again behind our back */
+	mx_driver.shutdown(&client);
+	CHECK(regs[R_LEDEN] == 0, "shutdown: LEDEN 0x%02x", regs[R_LEDEN]);
+	done();
+	led_blocked = false;
+
+	world("found-quarantine", true, false, true, false);
+	preset_active();
+	stuck[R_MCONFIG] = EN;			/* the found EN cannot be cleared */
+	CHECK(probe() == 0, "probe");
+	CHECK(!find_dev("vibrator") && logged("quarantined-off-owed"), "quarantined");
+	CHECK((regs[R_MCONFIG] & EN) && sim_pwm.state.enabled && sim_pwm.state.duty_cycle == 24414,
+	      "neutral fail-safe while owed");
+	CHECK(pm_suspend() == -EBUSY, "suspend refused while owed");
+	stuck[R_MCONFIG] = 0;
+	advance(6000);
+	CHECK(!(regs[R_MCONFIG] & EN) && !sim_pwm.state.enabled, "retry cleared the found EN");
+	CHECK(pm_suspend() == 0 && pm_resume() == 0, "pm after the retry");
+	CHECK(wr("vibrator", "enable", "100") == -ENOENT && !(regs[R_MCONFIG] & EN), "never registered");
+	done();
+}
+
 int main(int argc, char **argv)
 {
 	verbose = argc > 1 && !strcmp(argv[1], "-v");
@@ -971,6 +1162,8 @@ int main(int argc, char **argv)
 	s_led();
 	s_selftest_pass();
 	s_selftest_fail();
+	s_config_errors();
+	s_found_active();
 	printf("max77705-pmic model: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
