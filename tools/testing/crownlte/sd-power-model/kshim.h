@@ -82,6 +82,7 @@ void model_log(int level, const struct device *dev, const char *fmt, ...);
 #define dev_info(d, ...) model_log(6, d, __VA_ARGS__)
 #define dev_dbg(d, ...) model_log(7, d, __VA_ARGS__)
 #define dev_err_ratelimited dev_err
+#define dev_warn_ratelimited dev_warn
 #define pr_err(...) model_log(3, NULL, __VA_ARGS__)
 #define pr_warn(...) model_log(4, NULL, __VA_ARGS__)
 #define pr_info(...) model_log(6, NULL, __VA_ARGS__)

@@ -17,6 +17,11 @@
 #   M5 crownlte-acpm-sd.c: found-on rails not cleared after a FAIL -> S6-found-on-fail-cleared
 #   M6 crownlte-acpm-sd.c: a failed off request not retried        -> S6-off-retried
 #   M7 crownlte-acpm-sd.c: vmmc registered first (cleanup order)   -> L-late-cleanup-no-card
+#   M8 crownlte-acpm-sd.c: vmmc off without the fresh vqmmc-off read -> S10-cleanup-vqmmc-off-fails
+#   M9 crownlte-acpm-sd.c: rails registered with the gate closed    -> I5-gate-closed
+#   M10 crownlte-acpm-sd.c: no closed-gate found-powered warning    -> S10-closed-found-on
+#   M11 dw_mmc.c: power off vmmc first (4.9 order)                  -> S10-power-off-order
+#   M12 crownlte-acpm-sd.c: vqmmc on without the fresh vmmc-on read -> S10-vqmmc-enable-needs-vmmc
 set -eu
 here=tools/testing/crownlte/sd-power-model
 t=$(mktemp -d)
@@ -84,4 +89,9 @@ mutant M4 drivers/mmc/host/dw_mmc.c 's/!mmc->regulator_enabled\) \{/0) {/' P6-vm
 mutant M5 drivers/regulator/crownlte-acpm-sd.c 's/if \(st_failed && policy == 1\)(\s+sd_fail_off)/if (0)${1}/' S6-found-on-fail-cleared
 mutant M6 drivers/regulator/crownlte-acpm-sd.c 's/#define SD_OFF_TRIES\t3/#define SD_OFF_TRIES\t1/' S6-off-retried
 mutant M7 drivers/regulator/crownlte-acpm-sd.c 's/\{ SD_VQMMC, SD_VMMC \}/{ SD_VMMC, SD_VQMMC }/' L-late-cleanup-no-card
-echo "PASS sd-power-model.sh: working tree passes, 7/7 mutants killed"
+mutant M8 drivers/regulator/crownlte-acpm-sd.c 's/else if \(rdev_get_id\(rdev\) == SD_VMMC && !sd_vqmmc_fresh_off\(s->dev\)\)/else if (0)/' S10-cleanup-vqmmc-off-fails
+mutant M9 drivers/regulator/crownlte-acpm-sd.c 's/i < SD_NUM && policy == 1 && !st_failed/i < SD_NUM \&\& !st_failed/' I5-gate-closed
+mutant M10 drivers/regulator/crownlte-acpm-sd.c 's/if \(policy != 1 && !rr\[SD_VMMC\]/if (0 \&\& !rr[SD_VMMC]/' S10-closed-found-on
+mutant M11 drivers/mmc/host/dw_mmc.c 's/!\(drv_data && drv_data->vswitch_49\)\)(\s+mmc_regulator_set_ocr)/1)${1}/' S10-power-off-order
+mutant M12 drivers/regulator/crownlte-acpm-sd.c 's/if \(rdev_get_id\(rdev\) == SD_VQMMC && !sd_vmmc_fresh_on\(s->dev\)\)/if (0)/' S10-vqmmc-enable-needs-vmmc
+echo "PASS sd-power-model.sh: working tree passes, 12/12 mutants killed"

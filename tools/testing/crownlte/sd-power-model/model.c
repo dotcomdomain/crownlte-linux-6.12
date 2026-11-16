@@ -51,6 +51,7 @@ static void model_fail(const char *fmt, ...)
 
 /* ---------------- log ---------------- */
 static int log_st_pass, log_st_fail, log_closed, log_blocked, log_off_ok, log_off_bad;
+static int log_found_on, log_vmmc_refused, log_vqmmc_refused;
 
 void model_log(int level, const struct device *dev, const char *fmt, ...)
 {
@@ -74,6 +75,13 @@ void model_log(int level, const struct device *dev, const char *fmt, ...)
 		log_blocked++;
 	if (strstr(line, "sd-rail FAIL: rails confirmed off"))
 		log_off_ok++;
+	if (strstr(line, "G-SD closed: SD rails found powered at boot") &&
+	    strstr(line, "left unchanged: gate closed"))
+		log_found_on++;
+	if (strstr(line, "vmmc: off refused"))
+		log_vmmc_refused++;
+	if (strstr(line, "vqmmc: on refused"))
+		log_vqmmc_refused++;
 	if (strstr(line, "sd-rail FAIL: rails NOT confirmed off"))
 		log_off_bad++;
 	if (verbose)
@@ -115,6 +123,9 @@ static u8 l2_vsel(void) { return pmic[0x4a] & 0x3f; }
 
 static void card_rails_changed(u8 reg, u8 before)
 {
+	/* I3 at every PMIC write (int15 s3, Sol R3 S10): never vqmmc on, vmmc off */
+	CHECK(!(l2_on() && !l31_on()), "I3 write %#04x: vqmmc on with vmmc off (0x68=%#04x 0x4a=%#04x)",
+	      reg, pmic[0x68], pmic[0x4a]);
 	if (reg == 0x68 && !l31_on()) {
 		card.cmd11 = card.v18 = card.busy = false;	/* the card resets */
 		return;
@@ -572,6 +583,7 @@ static void boot(int g, bool selftest, u8 l31, u8 l2)
 	np_rails.selftest = selftest;
 	registrations = attr_groups = 0;
 	log_st_pass = log_st_fail = log_closed = log_blocked = log_off_ok = log_off_bad = 0;
+	log_found_on = log_vmmc_refused = log_vqmmc_refused = 0;
 	pmic_writes = 0;
 	n_wlog = 0;
 	memset(attempts, 0, sizeof(attempts));
@@ -701,6 +713,9 @@ int main(int argc, char **argv)
 	mmc_power_up(&mmc, mmc.ocr_avail);
 	end_step("power up with vmmc refused");
 	CHECK(!l2_on() && !l31_on(), "vmmc refused: 0x68=%#04x 0x4a=%#04x", pmic[0x68], pmic[0x4a]);
+	/* the host's own guard (P6), not only the provider's (s3), keeps vqmmc off */
+	CHECK(log_vqmmc_refused == 0, "dw_mmc asked for vqmmc with vmmc off (provider refused %d)",
+	      log_vqmmc_refused);
 
 	}
 	/* Sol S4: a failed self-test blocks the rails for the boot */
@@ -810,6 +825,94 @@ int main(int argc, char **argv)
 		late_cleanup();
 		CHECK(pmic[0x68] == 0xe8 && pmic[0x4a] == 0xe8, "cleanup touched a card in use");
 	}
+
+	/* int15 s3 (Sol R3 S10): the dependency in every disable path */
+	scenario("S10-cleanup-vqmmc-off-fails");
+	boot(1, true, 0xe8, 0xe8);
+	if (need_host()) {
+		upd_fail[n_upd_fail++] = (struct upd_fault){ 0x4a, 0x00, 0xc0 };
+		late_cleanup();
+		end_step("late cleanup, vqmmc off failing");
+		CHECK(pmic[0x4a] == 0xe8 && pmic[0x68] == 0xe8 && log_vmmc_refused >= 1,
+		      "vqmmc off failed: 0x68=%#04x 0x4a=%#04x (want both on), refused %d",
+		      pmic[0x68], pmic[0x4a], log_vmmc_refused);
+		/* the same op through any other caller (regulator_force_disable()) */
+		CHECK(rdevs[0]->desc->ops->disable(rdevs[0]) == -ECANCELED && pmic[0x68] == 0xe8,
+		      "vmmc ops->disable with vqmmc on: not -ECANCELED or vmmc off");
+	}
+
+	scenario("S10-cleanup-vqmmc-unreadable");
+	boot(1, true, 0xe8, 0xe8);
+	if (need_host()) {
+		read_fail_reg = 0x4a;
+		late_cleanup();
+		end_step("late cleanup, vqmmc unreadable");
+		CHECK(pmic[0x68] == 0xe8, "vmmc switched off with vqmmc unreadable (0x68=%#04x)", pmic[0x68]);
+	}
+
+	scenario("S10-vqmmc-enable-needs-vmmc");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		CHECK(regulator_enable(&c_vqmmc) < 0 && !l2_on(), "vqmmc enabled with vmmc off (0x4a=%#04x)",
+		      pmic[0x4a]);
+		end_step("vqmmc enable with vmmc off");
+	}
+
+	scenario("S10-power-off-order");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		mmc_power_off(&mmc);
+		end_step("power off");
+		CHECK(off_at(0x4a) >= 0 && off_at(0x68) > off_at(0x4a) && log_vmmc_refused == 0,
+		      "power off order: vqmmc off at %d, vmmc off at %d, refusals %d", off_at(0x4a),
+		      off_at(0x68), log_vmmc_refused);
+		CHECK(pmic[0x68] == 0x28 && !l2_on() && !mmc.regulator_enabled && !host.vqmmc_enabled,
+		      "power off: 0x68=%#04x 0x4a=%#04x", pmic[0x68], pmic[0x4a]);
+	}
+
+	scenario("S10-power-off-vqmmc-refused");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		upd_fail[n_upd_fail++] = (struct upd_fault){ 0x4a, 0x00, 0xc0, 1 };	/* once */
+		mmc_power_off(&mmc);	/* card removal / suspend / shutdown / remove */
+		end_step("power off, vqmmc off refused");
+		CHECK(l2_on() && pmic[0x68] == 0xe8 && mmc.regulator_enabled && host.vqmmc_enabled &&
+		      rdevs[0]->use_count == 1 && rdevs[1]->use_count == 1,
+		      "refused vqmmc off: 0x68=%#04x 0x4a=%#04x refs %d/%d", pmic[0x68], pmic[0x4a],
+		      rdevs[0]->use_count, rdevs[1]->use_count);
+		mmc_power_up(&mmc, mmc.ocr_avail);
+		end_step("power up after a refused power off");
+		mmc_power_off(&mmc);	/* the next power off retries both */
+		end_step("retried power off");
+		CHECK(pmic[0x68] == 0x28 && !l2_on() && rdevs[0]->use_count == 0 && rdevs[1]->use_count == 0,
+		      "retried power off: 0x68=%#04x 0x4a=%#04x", pmic[0x68], pmic[0x4a]);
+	}
+
+	scenario("S10-power-cycle-vqmmc-refused");
+	boot(1, false, 0x28, 0x28);
+	if (need_host()) {
+		insert_uhs();
+		upd_fail[n_upd_fail++] = (struct upd_fault){ 0x4a, 0x00, 0xc0 };
+		mmc_power_cycle(&mmc, mmc.ocr_avail);	/* error recovery / CMD11 failure */
+		end_step("power cycle, vqmmc off refused");
+		CHECK(pmic[0x68] == 0xe8, "vmmc off during a power cycle with vqmmc on");
+	}
+
+	/* the owner's closed-gate leftover warning (log only) */
+	scenario("S10-closed-found-on");
+	boot(0, false, 0xe8, 0xe8);
+	CHECK(log_found_on == 1 && pmic_writes == 0 && registrations == 0 && !host_up,
+	      "closed, rails on: warning %d writes %lu registrations %d", log_found_on, pmic_writes,
+	      registrations);
+	boot(0, false, 0x28, 0xe8);
+	CHECK(log_found_on == 1 && pmic_writes == 0 && registrations == 0,
+	      "closed, vqmmc on: warning %d writes %lu", log_found_on, pmic_writes);
+	boot(0, false, 0x28, 0x28);
+	CHECK(log_found_on == 0 && pmic_writes == 0, "closed, rails off: warning %d", log_found_on);
+	boot(1, false, 0xe8, 0xe8);
+	CHECK(log_found_on == 0, "gate open: closed-gate warning printed");
 
 	printf("%s sd-power-model: %lu checks, %lu failures%s%s\n", fails ? "FAIL" : "PASS",
 	       checks, fails, fails ? ", failed:" : "", failed_list);
