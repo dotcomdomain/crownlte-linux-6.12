@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM trial DTB chg49-5v: the int14 r6 trial DTB (G-CHG-RESTART open,
+ * PMIC RTC off) plus OWNER GATES G-CHG-CURRENT (5 V parity) and G-CHG-CV
+ * (g-chg-49.dtsi). Documentation/crownlte/charger-49.md.
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int14.dts"
+#include "exynos9810-crownlte-g-chg-49.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 14 chg49-5v (int14 r6 trial + G-CHG-CURRENT 5 V parity + G-CHG-CV; G-CHG-RESTART open, other owner gates closed; PMIC RTC off)";
+};

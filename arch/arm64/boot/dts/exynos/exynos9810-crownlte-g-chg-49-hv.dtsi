@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * TRIAL ONLY: the 9 V sub-switch of G-CHG-CURRENT (charger-49.md). With an
+ * input already at 9 V (VBYP > 7.5 V on two samples in a row) the 4.9
+ * 9V_TA values: 1650/2850 mA, charger-NTC limit 1000/1700 mA at 46.0 C until
+ * 44.0 C, siop_level input 500 mA, mix input 241 mA. This build has no HV
+ * negotiation (AFC, QC 2.0, PD SRCCAP_REQUEST): nothing raises VBUS to
+ * 9 V, so the sub-switch only arms the 9 V table. Needs g-chg-49.dtsi.
+ */
+
+&{/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36} {
+	samsung,chg-hv-input;
+};
