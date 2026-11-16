@@ -110,7 +110,7 @@ A kick is sent only if all of these hold; otherwise no kick, and the first stop
 | charger state | CHG_DTLS a known code; no charging state (0x0-0x3) without CHGIN/WCIN |
 | input (raw DETAILS_00, every sample, independent of the cable type) | CHGIN_DTLS and WCIN_DTLS not 01 (UV) or 10 (OV); CHGIN_OK with CHGIN_DTLS 11, or WCIN_OK with WCIN_DTLS 11 (4.9 `max77705_get_vbus_state()`, `max77705_get_charging_health()`). No valid input = no kick |
 | CNFG_00 | WDTEN set, value unchanged since probe |
-| CNFG_02 / CNFG_04 | unchanged since probe; CC <= 1500 mA, CV <= 4350 mV |
+| CNFG_02 / CNFG_04 | unchanged since probe; CC <= 1500 mA, CV <= 4350 mV. chg-49 (G-CHG-CURRENT / G-CHG-CV armed): the value this driver last wrote (or the probe value), CNFG_03 and CNFG_09 too while G-CHG-CURRENT is live; CC <= 2850 mA, input <= 3000 mA (charger-49.md) |
 | CNFG_06 | CHGPROT = 11; bits 7:2 unchanged since probe (a mismatch or locked CHGPROT stops kicking for the boot) |
 
 Shutdown (`.shutdown`) and unbind stop the kicks and all three works
@@ -172,12 +172,12 @@ checks; then continue_monitor (input limits, safety timer).
 | battery <= 0.0 C | COLD: charging off | stops |
 | recovery: USB <= 75.0 C (from the limit) and battery <= 45.0 C (wireless 40.0 C) and >= 5.0 C | GOOD; > 39.0 C or < 10.0 C enters swelling (off); full at 100 % stays off; else charging on | as 4.9 |
 | battery >= 41.0 C or <= 5.0 C | swelling: charging off (BUCK_OFF), safety timer restarted | stops |
-| in swelling, VCELL < 4000 mV | top-up: **CV written to 4150 mV first**, then 1400 mA (high) / 950 mA (low, wireless) until the charger reports full | **r3 (Sol R3-S2): no top-up unless the charger's CV already reads <= 4150 mV**. CV is 4350 mV here, so in the swelling zone charging resumes only when the temperature recovers. Stricter than 4.9, no write |
+| in swelling, VCELL < 4000 mV | top-up: **CV written to 4150 mV first**, then 1400 mA (high) / 950 mA (low, wireless) until the charger reports full | **r3 (Sol R3-S2): no top-up unless the charger's CV already reads <= 4150 mV**. CV is 4350 mV here, so in the swelling zone charging resumes only when the temperature recovers. Stricter than 4.9, no write. **chg-49, G-CHG-CV armed: as 4.9** (CV 4150 mV written before the top-up's kick, 4350 mV again at 4.9's restore sites) |
 | swelling ends at <= 39.0 C and >= 10.0 C | charging on | resumes |
 | battery <= 15.0 C until >= 20.0 C (not in swelling) | CC 950 mA | kicks if CC <= 950 mA |
 | batt >= 42.0 C and charger >= 50.0 C until batt <= 39.0 C (wired) | input 435 mA (CNFG_09 0x10 = 425 mA) | kicks if input <= 425 mA |
 | wireless, batt >= 38.0 C until <= 36.0 C | input 600 mA | kicks if WCIN input <= 600 mA |
-| **charger NTC alone** (`sec_bat_check_afc_temp()`, 46.0 C / 44.0 C) | limits only HV (AFC/QC) inputs or PD at >= 14.5 W, to 1000/1700 mA (HV) or 1800/2100 mA (PD) | **no rule**: 6.12 negotiates neither, and those limits are above the CC <= 1500 mA check |
+| **charger NTC alone** (`sec_bat_check_afc_temp()`, 46.0 C / 44.0 C) | limits only HV (AFC/QC) inputs or a connection that reached 14.5 W, to 1000/1700 mA (HV) or 1800/2100 mA then 1000/1700 mA | **no rule** with the gates closed: 6.12 negotiates neither, and those limits are above the CC <= 1500 mA check. **chg-49, G-CHG-CURRENT armed: programmed as 4.9** (a 5 V Rp 3.0 A source reaches 15 W) |
 | safety timer (`sec_bat_time_management()`, `sec_bat_calculate_safety_time()`) | 3 h at `standard_curr` 2850 mA, scaled by the charging current (19 h at 450 mA), 1.5 h after a recharge; stands still while the screen is on (`lcd_status`); restarted by 5 full polls with a negative average current, by swelling, and by every change to NOT_CHARGING or DISCHARGING (r4, below); expired: SAFETY_TIMER_EXPIRE, CHG off until unplug | **r3/r4: implemented** (no write): stops until unplug. 4.9's arithmetic and rounding. Screen state from the display power notifier (r4) |
 | input OV/UV (`sec_bat_ovp_uvlo()`, every poll) | CHGIN/WCIN OVLO, or UV on a wired input while charging (kept while the input stays low): NOT_CHARGING, CHG off; GOOD again: charging on | r4: in the 4.9 state (timer reset); the kick also stops on the raw input check |
 | battery missing (`sec_bat_battery_cable_check()`) | UNSPEC_FAILURE, NOT_CHARGING, BUCK_OFF; back: charging on | r4: in the 4.9 state (timer reset); the kick stops |
@@ -293,11 +293,12 @@ stops, sec_bat_set_charge() keeps the count).
 | 4.9 feature | 4.9 does | 6.12 now | harm without it | plan |
 |---|---|---|---|---|
 | safety timer | above | implemented (no write) | none now | done |
-| end of charge | 1st full (topoff 400 mA), CHG toggled with the 2nd topoff 200 mA, 2nd full at 100 %: CHG off; recharge at 4280 mV | charger hardware termination at its probe-time topoff current and timer (CNFG_03) and its own restart (CNFG_01); kick stop at 4.9's full with G-CHG-RESTART open | no overcharge: CV 4350 mV bounds the cell, the charger terminates and restarts by itself; the restart threshold may differ from 4.9's 4280 mV | 4.9's topoff currents need G-CHG-CURRENT (CNFG_03) |
-| SIOP (`siop_level` from the framework) | below 100: wired CC <= 1800 mA, input <= 1200 mA (`siop_input_limit_current`), level 0 the DT minimum; wireless 1000/500/0 mA | none (no `siop_level` attribute; behaves as level 100) | none on 6.12's inputs: CC <= 1500 mA (kick check) is under 1800 mA, and USB input is 450 mA; an input above 1200 mA at a low SIOP level would charge harder than 4.9 (heat, not overcharge) | current writes: future gate **G-CHG-CURRENT** (CNFG_02/09/10), with a `siop_level` attribute. A no-write "stop" would turn 4.9's limit into charging off: not done |
+| end of charge | 1st full (topoff 400 mA), CHG toggled with the 2nd topoff 200 mA, 2nd full at 100 %: CHG off; recharge at 4280 mV | charger hardware termination at its probe-time topoff current and timer (CNFG_03) and its own restart (CNFG_01); kick stop at 4.9's full with G-CHG-RESTART open | no overcharge: CV 4350 mV bounds the cell, the charger terminates and restarts by itself; the restart threshold may differ from 4.9's 4280 mV | **chg-49 (G-CHG-CURRENT armed): topoff 200 mA (4.9's 2nd full) from the start**; the 1st-full stage is not reproduced (charger-49.md section 3) |
+| SIOP (`siop_level` from the framework) | below 100: wired CC <= 1800 mA, input <= 1200 mA (`siop_input_limit_current`), level 0 the DT minimum; wireless 1000/500/0 mA | none (no `siop_level` attribute; behaves as level 100) | none on 6.12's inputs: CC <= 1500 mA (kick check) is under 1800 mA, and USB input is 450 mA; an input above 1200 mA at a low SIOP level would charge harder than 4.9 (heat, not overcharge) | **chg-49 (G-CHG-CURRENT armed): `battery/siop_level` (0..100) with 4.9's wired limits, mix off and stop_timer below 100** (writable only with the gate armed) |
 | store mode (`store_mode` sysfs, retail demo) | charge between 60 and 70 % (or 70/80): CHG off / BUCK_OFF above, CHG on below | none (no attribute; never in store mode) | none (normal charging) | the CHG-off half is a kick stop, the resume needs G-CHG-RESTART, BUCK_OFF needs **G-CHG-MODE** (CNFG_00 mode): later, with an attribute |
 | slate mode (`batt_slate_mode`, factory/test) | BUCK_OFF (no input power) | none | none | **G-CHG-MODE** |
-| swelling CV 4150 mV | CV written before a swelling top-up | no top-up in the swelling zone (stricter) | none (less charge at >= 41 C or <= 5 C until the temperature recovers) | future gate **G-CHG-CV** (CNFG_04): CV 4150 mV in swelling, back to 4350 mV after |
+| swelling CV 4150 mV | CV written before a swelling top-up | no top-up in the swelling zone (stricter) | none (less charge at >= 41 C or <= 5 C until the temperature recovers) | **G-CHG-CV (chg-49, trial DTB only)**: CV 4150 mV in swelling, back to 4350 mV after, as 4.9 |
+| input / charging current per cable (4.9 cable-info, Rp, AICL, mix, charger NTC) | SDP 475/550, CDP 1500/1500, DCP 1800/2100, Rp 3.0 A 3000/2850, HV 1650/2850 mA ... | SBoot's values (SDP trial: 500/450 mA) | slower charging than 4.9 on a wall charger | **G-CHG-CURRENT (chg-49, trial DTB only)**: 5 V parity; 9 V table behind `samsung,chg-hv-input`, no HV negotiation yet (charger-49.md) |
 
 ### Recovery after the watchdog expired: owner gate G-CHG-RESTART
 
@@ -360,6 +361,27 @@ swelling period) charging needs a replug (as after 4.9's safety timer anyway), t
 end of charge is the charger's own, and the driver says so once: `watchdog had
 already expired (chg_dtls b); a kick does not restart charging (4.9 restarts it:
 owner gate G-CHG-RESTART, closed)`.
+
+### Owner gates G-CHG-CURRENT and G-CHG-CV (chg-49)
+
+Owner decision 2026-11-16 ("Match 4.9"): both open for testing; G-CHG-MODE
+stays closed. `samsung,chg-current` (sub-switch `samsung,chg-hv-input`) and
+`samsung,chg-cv` on `battery-monitor@36`, only with the kick, armed in the
+trial DTB `romram-v23a-int14-chg49-5v` (`exynos9810-crownlte-g-chg-49.dtsi`);
+the daily DTB stays closed until the hardware trials pass.
+`Documentation/crownlte/charger-49.md` has the 4.9 parity spec, the writes
+(one field of CNFG_09/02/03/04 each, re-read before, read back after, fallback
+to the probe values on any mismatch, no kick if the fallback fails), the policy
+interplay (no raise while 4.9 has charging off or the kick's battery/input
+checks fail; decreases at once; unplug back to the probe values and 4350 mV),
+the self-test and the tests (chg49-test, chg49-mutants).
+
+| gate | status | registers |
+|---|---|---|
+| G-CHG-CURRENT (5 V parity) | open for testing (trial DTB only) | CNFG_09 CHGIN_ILIM, CNFG_02 CHG_CC, CNFG_03 TO_ITH |
+| G-CHG-CURRENT 9 V sub-switch | trial DTB `-chg49-hv` only; inert: no HV negotiation in chg-49 | as above, 4.9's 9V_TA values |
+| G-CHG-CV | open for testing (trial DTB only) | CNFG_04 CHG_CV_PRM, 4350 / 4150 mV only |
+| G-CHG-MODE | closed (owner) | CNFG_00 mode / BUCK: never written by chg-49 |
 
 ### Expected log
 
