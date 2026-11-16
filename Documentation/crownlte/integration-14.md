@@ -799,7 +799,9 @@ other than `-nfcbl` keep G-NFC-BL closed (where the poll fix keeps the HAL quiet
 - Image `97d1e8887ab6754ecf058479dfcae6f5a259fd884026af753326da97589d179d`, rc 0, 0 warnings; a re-make
   compiles nothing; S2 guard rc 0;
 - DTBs: daily `50db2a14882c156593b3996ea839f8d3f181c01f389acdefb78cfec47ed948a2` = r4 + exactly
-  `samsung,g-nfc-bl-armed` on `nfc@27` (`int14-tools/i14check-r6.py`); trial, `-rtc`, `-nfcbl`,
+  `samsung,g-nfc-bl-armed` on `nfc@27`, comparing everything except `/model`
+  (`int14-tools/i14check-r6.py` excludes it); `/model` changes only its gate list, from
+  "G-CHG-RESTART open" to "G-CHG-RESTART and G-NFC-BL open"; trial, `-rtc`, `-nfcbl`,
   `-deep`, `-rtc-deep` byte-identical to r4/r5; gates: daily {G-CHG-RESTART, G-NFC-BL}, trial
   {G-CHG-RESTART}, `-rtc` and `-rtc-deep` {G-CHG-RESTART, S-RTC}, `-nfcbl` {G-CHG-RESTART, G-NFC-BL};
   34 dtc warnings each; dt-bus-check 0 findings;
