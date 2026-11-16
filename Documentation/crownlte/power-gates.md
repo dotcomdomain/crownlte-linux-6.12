@@ -398,8 +398,10 @@ RUN-SHEET section "int15") before it reaches the daily DTB, which stays int14 r6
 | G-OTG | `samsung,g-otg-armed` (`muic@25`) | charger 0x69 CNFG_00 OTG\|BOOST, CNFG_02 OTG_ILIM, CNFG_08 FSW, CNFG_12 DISKIP (snapshot restored) | `hw4-usb-armed` | `samsung,otg-selftest` | trial `int15-otg`, `int15-gates`; daily closed |
 | G-USBC-IRQ | `samsung,g-usbc-irq-armed` + `interrupts-extended` gpa1-6 (`muic@25`) | 0x25 CC_INT_M, PD_INT_M; 0x66 INTSRC_MASK (saved and restored exactly); UIC_INT_M APCmdResI only for a registered event consumer (none in int15) | `hw4-usb-armed` | (with G-OTG) | as G-OTG |
 
-Interactions with section 2: the boost and the G-CHG-RESTART CHG write share one CNFG_00 lock
-(`exynos9810_max77705_chg_cnfg00_lock()`); during an OTG session the charger watchdog is not
+Interactions with section 2: the boost and the G-CHG-RESTART CHG write share the **shared
+CHG_CNFG lock (CNFG_00, CNFG_02)** (`exynos9810_max77705_chg_cnfg00_lock()`; field ownership:
+CNFG_00 mode bits OTG/G-CHG-MODE side, CHG bit the restart/safety stop; CNFG_02[7:6] OTG,
+[5:0] the charger; integration-15.md section 2.5); during an OTG session the charger watchdog is not
 kicked (CNFG_00/02 differ from probe, and there is no input), as on 4.9. The MCU event latches
 (UIC/CC/PD/VDM_INT) belong to the USB-C driver alone; a later charger consumer (AFC/QC/PD, chg-49)
 attaches through its event hook (integration-15.md section 2.5), never as a second reader.

@@ -29,7 +29,15 @@ touch the charging logic of `max77705-ro-battery.c` (section 4 lists the one loc
 | `70d8056f6` | DT (trial DTBs) | arm64: dts: crownlte: integration 15 trial DTBs (G-HAPTIC, G-LED, G-SD, G-OTG + G-USBC-IRQ open for testing) |
 | `d914656cf` | G-USBC-IRQ (event hook) | soc: samsung: exynos9810-max77705-muic: int15 USB-C event hook for one consumer |
 | `1c98c8792` | docs | Documentation: crownlte: int15 corrections to hardware-3 (G-SD) and the hardware survey (G-HAPTIC, G-LED) |
-| (this file) | docs | integration-15.md, power-gates.md |
+| `1c98c8792` | docs | Documentation: crownlte: int15 corrections to hardware-3 (G-SD) and the hardware survey (G-HAPTIC, G-LED) |
+| `dd8a5c3d4` | docs | Documentation: crownlte: integration 15 (hardware owner gates open for testing) |
+| `fe11ae8bd` | fix round 1: S2, S4, S5 (haptic/LED) | soc: samsung: crownlte-max77705-pmic: int15 s1 home-key drive, self-test FAIL blocks, host model |
+| `8775e61c8` | fix round 1: S1 (SD host) | mmc: dw_mmc: crownlte 9810: no 1.8 V power-up without CMD11 (int15 s1) |
+| `88ea82000` | fix round 1: S4 (SD) | regulator: crownlte-acpm-sd: a failed trial self-test blocks the rails (int15 s1) |
+| `2c45276dc` | fix round 1: S5 (SD) | tools/testing/crownlte: G-SD power model on the real provider and MMC code (int15 s1) |
+| `f9c344c04` | fix round 1: S3, S4, S5 (OTG) | soc: samsung: exynos9810-max77705-muic: int15 s1, hook generation and self-test FAIL block |
+| `d465f5e35` | fix round 1: chg-49 R2-S7 | soc: samsung: exynos9810-max77705-muic: int15 s1b, CNFG_02 under the shared CHG_CNFG lock |
+| (fix round 1 docs) | docs | integration-15.md sections 2, 5, 8, 10, 11; power-gates.md |
 
 How the work was done: three agents audited and fixed one area each in this tree (haptic + LED,
 SD, OTG + USB-C interrupt), with strict file ownership and a shared make/git lock; the
@@ -52,7 +60,7 @@ haptic/LED, 48 OTG, the SD table) are summarised below; the notes are on gekko i
 | timer expiry (`sec_haptic.c:191-222`) | partial stop | the full stop path |
 | sysfs parsing `enable`/`intensity` | own parser | `kstrtoint`, -EINVAL on error, as 4.9 |
 | `force_touch_intensity`, `multi_freq` (7 DT period/duty pairs, normal and overdrive ratios), `haptic_engine` packets, `/sys/class/sec/motor` `duty`/`period` (`sec_haptic.c:224-460`) | not ported | ported |
-| AOD force-touch home-key click (`sec_ts.c:1456-1471`, `sec_haptic.c:610-658`) | not called | `crownlte_max77705_haptic_homekey()` (7 ms, `force_touch_intensity`), called by the touch driver for a low-power force event; -ENODEV (no hardware) while G-HAPTIC is closed |
+| AOD force-touch home-key click (`sec_ts.c:1456-1471`, `sec_haptic.c:610-658`) | not called | `crownlte_max77705_haptic_homekey()`, called by the touch driver for a low-power force event; -ENODEV (no hardware) while G-HAPTIC is closed. **Fix round 1 (Sol R1-S2), deliberate deviation from 4.9:** 4.9 set MOTOR_EN without touching the PWM at any intensity (the stopped PWM = full drive in one direction); the click now runs the normal run path: the PWM at the duty 4.9's normal path uses for the current vibrator intensity, then MOTOR_EN for 7 ms, then the normal stop; intensity 0 = no drive (EN never set); a PWM or register failure stops through the normal stop. `force_touch_intensity` stays display-only as in 4.9 (only printed there) |
 | motor-boost pin power-down state (DT49 `:2393-2402`) | unset | output 0, no pull in SoC power-down (haptic-armed dtsi only) |
 | PWM prescaler/divider reset at probe, prescaler at resume (`pwm-samsung.c:691-698, 800`) | not done | done with the new DT flag `samsung,tcfg-init` (haptic-armed dtsi only) |
 
@@ -117,7 +125,7 @@ dw_mmc stage, not rail-related.
 
 | Gap | int15 |
 |---|---|
-| **CNFG_00 race with the battery monitor**: the boost's OTG\|BOOST read-modify-write and the battery's G-CHG-RESTART CHG off/on run under different locks on the same I2C adapter and can drop each other's bit | a shared leaf lock `exynos9810_max77705_chg_cnfg00_lock()` held by both from the CNFG_00 read to the read-back (section 4) |
+| **CNFG_00 race with the battery monitor**: the boost's OTG\|BOOST read-modify-write and the battery's G-CHG-RESTART CHG off/on run under different locks on the same I2C adapter and can drop each other's bit | a shared leaf lock `exynos9810_max77705_chg_cnfg00_lock()` held by both from the CNFG_00 read to the read-back (section 4); from fix round 1 (chg-49 Sol R2-S7) the **shared CHG_CNFG lock (CNFG_00, CNFG_02)**: every CNFG_02[7:6] OTG_ILIM RMW holds it too, bits 5:0 preserved |
 | **system sleep with the boost on**: a plain `echo mem` ignores wakeup sources, and the otg-host veto only turns deep into s2idle, where the charger watch stops | `.prepare` returns -EBUSY while VBUS is on; no session starts between `.prepare` and `.complete`; `.complete` polls at once (G-OTG open only) |
 | **water**: 4.9 refuses the whole attach when CC_STATUS1 ConnStat reports water (`max77705_cc.c:196-200, 817-820`) | no boost starts while the port is wet and a running one is switched off; back when dry, not a latch (G-OTG open only; the 4.9 host-role block and D+/D- open on water would change closed-gate behaviour: not done) |
 | CPU cap removed before the field restore | after it, as 4.9 (`max77705_charger.c:951-962`) |
@@ -170,6 +178,25 @@ HV/AFC/PDO request, and no consumer in int15.**
   result delivered exactly once with every byte checked; unregister during dispatch,
   re-entry, mask restore at unregister/storm/remove/shutdown, PASS1, gate closed, late 0x66 owner.
 
+**Shared charger register fields (agreed with chg-49, chg-49 Sol R2-S7):** every read-modify-write
+of a shared CHG_CNFG register holds the **shared CHG_CNFG lock (CNFG_00, CNFG_02)**
+(`exynos9810_max77705_chg_cnfg00_lock()`/`_unlock()`, the names kept), from the read through the
+read-back, the byte computed from a read under the lock:
+
+| Register | Bits | Owner |
+|---|---|---|
+| CNFG_00 0xB7 | mode bits (OTG bit 1, BOOST bit 3, the rest of the mode field) | the OTG side (G-OTG) / G-CHG-MODE |
+| CNFG_00 0xB7 | CHG bit 0 | the battery monitor: G-CHG-RESTART restart and the safety stop |
+| CNFG_02 0xB9 | 7:6 OTG_ILIM | the OTG side (set to 01 = 900 mA for a session, the snapshot field restored after; never the snapshot's 5:0) |
+| CNFG_02 0xB9 | 5:0 charge current | the charger side (chg-49); never compared or written by int15 |
+
+chg-49 treats CNFG_02[7:6] as OTG-owned and never compares or writes it; int15 never writes
+CNFG_02[5:0], so no transition state is exported. CNFG_08 FSW (1:0) and CNFG_12 DISKIP (0) are
+OTG-only (field snapshot and field restore), outside the lock. The typec model checks every
+interleaving of the OTG steps (on, off/restore, teardown, error undo, pending-restore retry)
+against a charger-side CNFG_02[5:0] RMW (before, at each CNFG_02 read, after): no lost update in
+any order; without the lock it fails.
+
 **Latch and register ownership (for the chg-49 HV work):** the USB-C driver
 (`exynos9810-max77705-muic.c`, I2C 0x25) is the only reader and writer of these; a consumer never
 touches them and gets them as events:
@@ -193,8 +220,8 @@ closed:
   sysfs, no new log line; `crownlte_max77705_haptic_homekey()` returns -ENODEV; the PWM node stays
   disabled (`samsung,tcfg-init` only in the haptic-armed dtsi).
 - OTG/USB-C: no new read, write, log line or poll timing with G-OTG/G-USBC-IRQ closed (checked by
-  the host model after every poll); the CNFG_00 lock is only taken around writes that need an open
-  gate.
+  the host model after every poll); the shared CHG_CNFG lock (CNFG_00, CNFG_02) is only taken
+  around writes that need an open gate.
 - **SD (integrator decision):** c69e31f57 fixed the provider probe, which would have made the
   microSD host come up for the first time in the daily (new SoC/pinctrl writes, card-detect wake,
   a card used on boot-firmware rails), untested on hardware. c6a52710a keeps int14 r6's behaviour:
@@ -225,9 +252,13 @@ keep these two lock pairs when that branch changes the same functions.
 | G-SD | `samsung,sd-rail-selftest` (`/sd-rails`) | in the provider probe, before the rails are registered (no card can be disturbed): every non-4.9 vsel on both rails, modes 01/10 and full-register writes must be refused with no PMIC write (registers read before/after); the exact request for each rail's state accepted with read-back (gate open) or refused (closed); read-only `rail_regs` sysfs | `int15 selftest: sd-rail PASS gate G-SD OPEN: refused 134/134 with no write ..., accepted 3/3 with read-back, ...` |
 | G-OTG + G-USBC-IRQ | `samsung,otg-selftest` (`muic@25`) | from the first USB-C poll, waits at most 10 s for the 0x66 owner: never turns the boost on, writes nothing; reads CNFG_00 (OTG\|BOOST clear), CNFG_02/08/12, runs the off/restore path (0 writes when off), reads back every mask G-USBC-IRQ wrote, the water state | `int15 selftest: otg PASS boost off (CNFG_00=xx), ... (0 writes), G-OTG OPEN, G-USBC-IRQ OPEN CC_INT_M=xx PD_INT_M=xx INTSRC_MASK=xx (saved ...), port dry, hw4 writes N` |
 
-A FAIL leaves that function unregistered (haptic/LED: LED off first) and prints
-`... FAIL step=<x> reg=.. want=.. got=..` (+ detail lines); a switch with its gate closed prints
-`SKIP`; no switch, nothing new.
+A FAIL prints `... FAIL step=<x> reg=.. want=.. got=..` (+ detail lines) and, **from fix round 1
+(Sol R1-S4), blocks that gate for the boot** while cleanup still runs: haptic/LED `self-test failed:
+blocked for this boot` (MOTOR_EN and LED enables refused at their only write points, no sysfs,
+motor stopped and LED off, the EN-off retry and the suspend refusal kept while owed); SD `rails
+not registered this boot, no SD host`; OTG `VBUS boost and G-USBC-IRQ blocked for this boot`
+(no boost, interrupt off, masks restored; roles, the safe state, teardown and the path switch keep
+working). A switch with its gate closed prints `SKIP`; no switch, nothing new.
 
 ## 6. DTBs
 
@@ -289,26 +320,34 @@ dtc warnings as int14 (33 each with this count).
 | rail-outcome-test | 864 cases, 0 failed |
 | i15check (DTBs) / dt-bus-check | PASS / 7 DTBs, 0 findings |
 
-## 8. Packs
+## 8. Packs (fix round 1)
 
-- Kernel: KO `/mnt/ssd/int15-tools/ko`, Image `fcc327c7...` (d914656cf), config de8e1bb6, the
-  five trial DTBs of section 6.
+- Kernel: KO `/mnt/ssd/int15-tools/ko`, Image
+  `024d0a11d4d69db7d78bb7683afcd32683e3f9d06928b0adcad12413e5e71cc7` (d465f5e35), config
+  de8e1bb6, the five trial DTBs of section 6 (unchanged by fix round 1).
 - Inputs: ramdisk **build-41** `9c899d792103106853ad0ca181560c7e8755d4a0e4ca6ce88ca63a4574b27ad5`
   (`romram-adb-audio-pid1` 04d7074, 600 s), shim `bbea9590ba9bf57c673cee723e4e6817c08cdea7`,
   parent `a8198be0`, restore RECOVERY `8763860c`. Each recovery.img is 68149248 bytes.
 
 | Pack | recovery.img sha256 | manifest.json sha256 | loader |
 |---|---|---|---|
-| `rom-ram/pack-romram-int15-gates` | `d1f10bb7bb5e33cc6ca66dda67a0498d95d048943855546709e79976b5effcf7` | `3d01d3856f72361db4aca4b8f81fa625c28bbfeb99c2e4d47d4afb81e510e4e5` | `8cd0b283...` |
-| `rom-ram/pack-romram-int15-haptic` | `5323fcc3784890ebc64aeb701fcbdf7fdfce5f50c6dca219816b204131775191` | `c0bafd6f6c0f535d4e5478e9f19bd208e23f8a087488e757d5ea42c9346de532` | `90202701...` |
-| `rom-ram/pack-romram-int15-led` | `ce60c8b3504944ebc24428395b88b981bfe8265013769fe4f426ac3794d3a4c2` | `39aff1f668cadaaee3e7a8c8ca754d1b9729a0976f1b9b48de90b8a1b549a7fc` | `97ece23d...` |
-| `rom-ram/pack-romram-int15-sd` | `ceb7fc4a29eca7d6d4fc011b0acc545205242367e24efe76032234253e20cbb5` | `e568963e84516b1cc1c2ae3634794029f2f3919a5f5f9602ca0916f6f3730d9e` | `94fbbb31...` |
-| `rom-ram/pack-romram-int15-otg` | `7ee0a90224bea8cf821bd7793de0eb01f051e12b658dd3fcc8799f131468c079` | `188f566cd91bd4a5b8cac189d31e8d6b9848700768e670d712ddd1ae7566c8d3` | `e573322d...` |
+| `rom-ram/pack-romram-int15-gates` | `55cc1b8389ad9e9d8f57549c08dbc16d4b4f088353e305b272089cb9af161753` | `2dd0da7d35fb57a5117fde601e0e620b57f274c6f8e71fa349b958c8e2260f9d` | `0eb677c5...` |
+| `rom-ram/pack-romram-int15-haptic` | `31c6110482c1478e7b9b3b5cc921406f906f6c45c4284f514fe10e76cdd44e7f` | `b05ac1fc07bdef6f33e45b9024ec5150a4dbcfe7f1ed0e4e232f88b863eb50ac` | `47beb5db...` |
+| `rom-ram/pack-romram-int15-led` | `7a328878321efa2efb1b3e651d1dc3bfef0c426023a9ea40bbfca0831b147ef5` | `ba2e8a527f4e5f0d051a87c02279e5f889ad0e60f7544e6b17b7b14394c7e07c` | `c13007f1...` |
+| `rom-ram/pack-romram-int15-sd` | `3ac1f5b970dcdc25233a642eac1f87b83f4e4e83bb549782f28aba9e06c81aa0` | `83525342d10a6c3140eeff5ffdf40e461e8fd67feac4bc6895320fe2be9efe42` | `e98eea1b...` |
+| `rom-ram/pack-romram-int15-otg` | `57bb1d6456c87bb9c9fafda9d865179f54a679b7bb52676647a1a0caeb464a80` | `db00f9bb7849e86bf90976e0be7706e0794c9d05a927182544fe02f376c103e5` | `308904fe...` |
 
 PC: `trial-romram-20261104\int15-gates\`, `\int15-haptic\`, `\int15-led\`, `\int15-sd\`,
 `\int15-otg\`, each with `PROVENANCE.txt` and `SHA256SUMS` (sha256 verified after the copy). The
-packs contain device data: do not publish. The five packs built before the hook (70d8056f6, Image
-`b5d8161f...`) are kept on gekko as `pack-romram-int15-*-r0`, never copied; superseded.
+packs contain device data: do not publish.
+
+Superseded (kept, `SUPERSEDED.txt` in each, do not run):
+- `int15-*-s1` (gekko and PC): the packs Sol R1 reviewed (d914656cf, Image `fcc327c7...`):
+  gates `d1f10bb7...`, haptic `5323fcc3...`, led `ce60c8b3...`, sd `ceb7fc4a...`, otg `7ee0a902...`.
+- `int15-*-f1a` (gekko and PC): an interim fix-round-1 set (f9c344c04, Image `744ae814...`) built
+  before the CNFG_02 lock extension; never reported or run.
+- `pack-romram-int15-*-r0` (gekko only): built before the USB-C event hook (70d8056f6), never
+  copied.
 
 ## 9. Test plan
 
@@ -328,10 +367,9 @@ daily DTB only after its pack passed and Sol approved.
   int15-sd step 1 reads it.
 - **SD rate limit (SD Q3):** 60 "on" per rail per 60 s replaces hw3's 20 per 60 s shared: a change
   of a reviewed value, for Sol.
-- **Home-key click (haptic Q1):** as 4.9 it drives MOTOR_EN for 7 ms with the PWM stopped (the
-  static level the hw1 analysis calls full drive in one direction); the owner may prefer the
-  max-duty PWM. Kept 4.9 for parity. Only reachable with the touch force key, which no current DTB
-  enables.
+- **Home-key click (haptic Q1):** resolved by fix round 1 (Sol R1-S2): the normal PWM path at the
+  current intensity, no drive at intensity 0 (section 2.1). Only reachable with the touch force key,
+  which no current DTB enables.
 - **PWM tick maths (haptic Q2):** one tick off 4.9 (0.08 % in frequency) to keep the neutral exactly
   50 %; or match 4.9's rounding.
 - **`/sys/class/leds` (LED R3):** not ported (needs LEDS_CLASS, no consumer); owner decision.
@@ -343,3 +381,54 @@ daily DTB only after its pack passed and Sol approved.
 - **G-CHG-MODE information (OTG R2):** 4.9 clears CHG during OTG (mode 0x0e) and moves CHGINSEL at
   sink/PR_Swap; 6.12 keeps CHG (0x0f) and never writes CHGINSEL. Charger mode: not touched.
 - **chg-49 HV work:** attach through the hook of section 2.5; command submission is not built.
+
+## 11. Fix round 1 (Sol R1 = CHANGES: S1, S2 blockers; S3, S4, S5; plus chg-49 Sol R2-S7)
+
+| # | Finding | Fix | Commit |
+|---|---|---|---|
+| S1 [blocker] | `dw_mmc.c`: after UHS left LDO2 at vsel 0x00, two failed 2.8 V restores let `mmc_set_initial_signal_voltage()` fall back to 1.8 V and POWER_ON enable LDO2 at 0xc0 for a card at 2.8/3.3 V signalling | `dw_mci_switch_voltage()` refuses 1.8/1.2 V unless the card accepted CMD11 (`1.8 V signalling refused: no CMD11 accepted`); a `vqmmc_sig_ok` flag (cleared at power-up/off and by a failed vqmmc change) blocks the vqmmc enable and every request (-EIO) until 2.8 V is confirmed; the next power-up retries. Host driver only, mmc core unchanged; stricter than 4.9 (which had the same fallback) | `8775e61c8` |
+| S2 [blocker] | the home-key click set MCONFIG LRA\|EN with the PWM stopped (could drive at intensity 0) | the normal run path: validated PWM duty for the current intensity before EN, 7 ms, the normal stop; intensity 0 = no drive; any configuration failure stops through the normal stop; blocked/quarantined/suspended: -ESHUTDOWN, no write. Deviation from 4.9 documented (section 2.1) | `fe11ae8bd` |
+| S3 | hook: queued events carried no consumer identity, so C1's result could reach C2 after a handover | a registration generation `s9p_hook_gen` (odd = registered) stamped on each event when the poll starts; dispatch only to that registration, others discarded and counted (incl. a handover inside the callback with events queued behind it) | `f9c344c04` |
+| S4 | a failed trial self-test did not block normal activation (SD registered the rails, OTG cleared `st_pending`; haptic/LED released the object, so a failed cleanup was not retried) | a FAIL blocks the gate for the boot, cleanup kept (section 5): SD no rail registration; OTG no boost, interrupt off, masks restored (roles and the path switch keep working); haptic/LED activation refused at the only EN/LEDEN write points, object kept for the stops at suspend/shutdown/remove and the EN-off retry | `88ea82000`, `f9c344c04`, `fe11ae8bd` |
+| S5 | the advertised haptic/LED and SD checks ran only arithmetic/parser/policy helpers | host models of the real operational code with fault injection: `max77705-pmic-model` (probe, run, expiry, restart, home key, packets, multi_freq, suspend/resume, shutdown, remove, self-test PASS/FAIL over a simulated 0x66 register file and PWM timer 1), `sd-power-model` (the real provider + the real dw_mmc/mmc-core power-up and signal-voltage functions over a simulated PMIC/regulator core/card), the typec model's new S3/S4 scenarios; mutants for each finding | `fe11ae8bd`, `2c45276dc`, `f9c344c04` |
+| chg-49 R2-S7 | CNFG_02 is shared: the OTG side RMWs bits 7:6, chg-49 bits 5:0, whole-byte writes without shared serialization | the existing lock is the shared CHG_CNFG lock (CNFG_00, CNFG_02), held for every CNFG_02 RMW of the OTG paths (on, restore, teardown, error undo, pending retries); only 7:6 written, from a read under the lock; field ownership in section 2.5 | `d465f5e35` |
+
+**Every Sol reproduction is a regression test that fails on the code before the fix** (in the
+suite, `/mnt/ssd/int15-tools/tests-i15.sh`, entries marked "must FAIL"):
+- S1/S4 (SD): `sd-power-model.sh --rev dd8a5c3d4`: 82 checks, 11 failures
+  (`S1-failed-restore-after-uhs`: "I1 LDO2 on at 1.8 V (0x4a 0000 -> 0xc0) without CMD11", "I2
+  command 0 reached the card at 0x4a=0xc0"; `S1-no-1v8-without-cmd11`; `S4-selftest-fail-blocks`;
+  `S4-selftest-unavailable-blocks`); the tree: 79 checks, 0 failures; 4/4 mutants killed (1.8 V
+  fallback accepted, self-test ignored, card I/O not blocked, vqmmc without vmmc).
+- S2/S4 (haptic/LED): `max77705-pmic-test.sh` on the dd8a5c3d4 driver: 15 failures ("MOTOR_EN set
+  with the PWM stopped", the click at intensity 0 set MOTOR_EN, EN after a failed PWM config, the
+  PWM running and the LED lit after a failed self-test); the tree: maths 2477692 checks + model 183
+  checks, 0 failures; 7/7 mutants (incl. homekey-en-without-pwm, missing-expiry-stop,
+  ignored-haptic-selftest-fail, ignored-led-selftest-fail).
+- S3/S4 (OTG): the typec model on the dd8a5c3d4 driver fails `s1_hook_gen` (C1's result reached C2),
+  `s1_selftest_fail` (the interrupt still serving after the FAIL) and `selftest` "0x66 owner never"
+  (the boost came on after the FAIL).
+- R2-S7: `s1b_cnfg02` (25 interleavings) fails on the f9c344c04 driver with a charger RMW at CNFG_02
+  read 1 (OTG off/restore), 2 (OTG on) and 4 (error undo), and with the charger writer unlocked;
+  typec mutants 6/6 (nogen, selftest-ignored, boost-not-refused, irq-left-on, cnfg02-nolock,
+  restore-whole-byte).
+
+**Unchanged with the gates closed:** the closed-gate log lines and writes in the pmic model equal
+dd8a5c3d4's; the SD daily path still registers nothing (c6a52710a); the typec no-consumer trace
+(I2C transfers, poll times, log lines) is identical for d465f5e35, f9c344c04 and 70d8056f6 (owner
+path `b37da49d18763a37`, 120002249 transfers; raw `472a3ef30b3fadaa`). The DTBs are unchanged.
+
+**Build (d465f5e35):** W=1 0 warnings on every changed object (`crownlte-max77705-pmic.o`,
+`dw_mmc.o`, `dw_mmc-exynos.o`, `dw_mmc-pltfm.o`, `crownlte-acpm-sd.o`,
+`exynos9810-max77705-muic.o`, `max77705-ro-battery.o`, `sec_ts_y771.o`); Image rc 0, 0 warnings,
+`024d0a11...`; re-make compiles nothing; config unchanged; shub guard rc 0.
+
+**Host suite (d465f5e35):** 47 entries; every required-pass entry rc 0, all 10 "must FAIL" entries
+fail. typec model 19 scenarios + 20000 storms and 7 hook scenarios + 20000 hook storms on both
+paths (754993 events, 37926 results and 18587 PD messages discarded for an earlier registration,
+98328 charger CNFG_02 RMWs); kick49 1650000 polls + 54/54 mutants; touch-lp 6279514 checks;
+sd-rail-policy 16777748 cases; i15check PASS.
+
+**RUN-SHEET** (`romram-adb-audio-pid1-sleep` a8674d6): every self-test FAIL must be followed by its
+"blocked for this boot" line (abort otherwise); int15-sd lines that must never appear and the exact
+2.8 V restore order after UHS; the home-key click honours intensity 0.
