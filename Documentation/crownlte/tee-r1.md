@@ -213,6 +213,38 @@ kernel) and `<source>|...` (TAs and drivers).
 - `mc_logging_run()` reads head once, as a scheduling hint only. The self-test view
   (`mc_logging_get_selftest_info()`) only reports the header values.
 
+## 3b. Sticky STOP latch (Sol review R2-S3)
+
+A user-space check cannot stop an open that starts right after it. The STOP state is therefore
+held in the kernel, at the TEE-open boundary.
+
+- **Armed** only by DT `samsung,tee-r1-stop` on the TEE node (only `tee-r1.dtsi` sets it).
+  Without it the latch never latches and never refuses, and every other DTB is byte-identical
+  to r6. Boot line: `tee r1-stop: armed (samsung,tee-r1-stop): ...`.
+- **Triggers**, via `crownlte_tee_r1_stop(what, detail)`:
+  - the relay refused a request (any decision), a served read failed, or a request arrived
+    during suspend;
+  - the UFS guard refused a SECURITY PROTOCOL command;
+  - MCP result 32 (`DOWNGRADE_NOT_AUTHORIZED`) on any command;
+  - a forwarded SWd log line containing one of `check magic fail`, `Initialized magic number`,
+    `partition ctx loading fail`, `RPMB work is out of retry_cnt`, `read data error in LDFW`,
+    `write error in LDFW`, `error in CryptoManager F/W`, `exceed maximum SMC retry count`.
+
+  A line cut by the 256-byte line buffer carries its last 31 bytes into the scan of the next
+  line of the same source, so a pattern split by the cut still matches. A real line end or a
+  source change does not join lines.
+- **Latched:**
+  - one `tee r1-stop: LATCHED by <what>: <detail>; every new open-session, open-trustlet,
+    LOAD_DRIVER and LOAD_CHECK is refused until reboot` line;
+  - every new open is refused with `tee r1-stop: refused <what> by <comm>[<pid>] (latched by
+    ...)`, first in the guard entry points (`mc_session_guard()`: open-session,
+    gp-open-session, admin LOAD_CHECK; `mc_blob_guard_precheck()` and `mc_blob_guard()`:
+    open-trustlet, admin LOAD_DRIVER) and again at the MCP boundary (`mcp_cmd()` for
+    OPEN_SESSION and CHECK_LOAD_TA, the only commands that start something new in the SWd);
+  - nothing un-latches it, and the first reason is kept. Existing sessions may still close.
+- **State:** `/sys/module/mcDrvModule/parameters/r1_stop` (read-only):
+  `armed=1 latched=0 triggers=0 refused=0 reason=none`.
+
 ## 4. Tests
 
 `tools/testing/crownlte/srpmb-ro-test.sh` (host, ASan/UBSan) uses both policy headers verbatim.
@@ -254,18 +286,47 @@ after every fetch and every copy. **21,375,915 checks, 0 FAIL; mutants 13/13 cau
 - Mutants: the wrap or the loop re-fetches; each range, alignment, version or minimum check
   dropped; wrap at length; the allocation as the maximum; tail moved on error.
 
-The ROM-RAM side has `t3-rpmb-fixture.c` (119 checks; Sol R1-S2/S3; built by `build.sh`). It
-runs the runner's own parser, gate and end verdict on stats lines in the kernel format:
+`tools/testing/crownlte/r1-stop-test.sh` (host, ASan/UBSan; Sol R2-S3) uses `r1_stop.h`
+verbatim. **1,514 checks, 0 FAIL; mutants 11/11 caught.**
+- every pattern, the required SWd lines and near misses;
+- each pattern split at every position across a line-buffer cut (185 splits), with no join
+  across a real line end or another source and no stale carry;
+- unarmed: no trigger latches, nothing is refused;
+- each kernel trigger kind latches; every open kind is refused afterwards; later triggers keep
+  the first reason; no un-latch after 10,000 refusals; the reason is bounded.
+- Mutants: re-latch overwrites, latch or refuse without the latch, one-shot un-latch, a
+  dropped pattern, no or wrong carry, carry across sources or line ends, a short carry, the
+  wrong reason. (Refuse-ignores-armed is equivalent and documented in the script.)
+
+The ROM-RAM side has `t3-rpmb-fixture.c` (171 checks; Sol R1-S2/S3, R2-S3; built by
+`build.sh`). It runs the runner's own parser, gate and end verdict on stats lines in the kernel
+format:
 - a clean run, UNIT ATTENTION retries and HOST_BUSY requeues: PASS;
 - each refusal type, guard refusal, read failure, suspend, unavailable counter, refusal-sum
   mismatch, logical mismatch, no read, an unsubmitted OUT/IN and an unvalidated submission:
   FAIL;
-- parser edge cases.
+- parser edge cases;
+- the R1 STOP gate (section 11) on fixture files and a mocked kernel log, covering:
+  - the late injection: the shell gate passes, a fatal line arrives, and the launch gate
+    refuses;
+  - stickiness after the line is gone;
+  - a latched, unarmed, missing or garbage kernel latch;
+  - the kernel latching between the shell gate and the launch;
+  - each fatal line, also as an unterminated last line;
+  - near misses and the latch's `armed` line;
+  - an unreadable log, dirty counters, and a relay that is not ready;
+  - the end verdict with a latch or a sticky STOP.
 
-`t3-rpmb-mutants.sh`: 14/14 caught, including the old `checked == logical` equality.
+`t3-rpmb-mutants.sh`: 28/28 caught, including the old `checked == logical` equality and 14
+gate mutants (sticky check and record, latched, armed, kmsg scan, unreadable log, relay check,
+dropped patterns, a fatal `armed` line, the lost last line, the end verdict ignoring the latch
+or the sticky STOP). `t3-r1-gate-shtest.sh`: 38 checks of the real `tee-t3.sh` gate functions
+with mocked dmesg and runner, including the late injection. `build.sh` also checks
+structurally that `do_client()` runs the gate before `close_extra_fds()` and the client.
 
 Build: W=1 on `crownlte-srpmb-ro.c`, `ufshcd.c`, `scsi_lib.c`, `logging.c`, `main.c`: 0
-warnings (fix round: `logging.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` again 0). Image rc 0, 0 warnings (incremental on the int14 tree), and a re-make compiles
+warnings (fix round 1: `logging.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` again 0; fix round 2:
+`main.c`, `logging.c`, `mcp.c`, `client.c`, `admin.c`, `ufshcd.c`, `crownlte-srpmb-ro.c` 0). Image rc 0, 0 warnings (incremental on the int14 tree), and a re-make compiles
 nothing. Config stable under olddefconfig. checkpatch: 0 errors; the remaining warnings are
 long lines, the split format string of `stats` and `sizeof` loops in the host test.
 
@@ -276,13 +337,16 @@ rom-ram branch `tee-r1` (worktree `/mnt/ssd/tee-r1-romram`) starts at `romram-ad
 - 3a15079 merges `tee-t3` 68655ca.
 - ce205a2 adds stages `r1a`/`r1b` (see `RUN-SHEET.md` "TEE R1").
 - 925deac makes the accounting retry-aware and adds the stop gates (Sol R1-S2/S3).
+- 1354d4d adds the sticky R1 STOP gate inside every client launch and reads the kernel latch
+  (Sol R2-S3).
 
 Rebuilt from this branch, build-41's recipe gives a byte-identical ramdisk (9c899d79).
 
 | ramdisk | flags | sha256 |
 |---|---|---|
-| build-50 | `TEE_T2=1 TEE_T3=r1a ADB=1 ADB_ROOT=1 DEADLINE=600` | 3e54fa99a14ec0198090e1f42b6303ad5c45f7ae5c1ccbebec8a2c38e39cb958 |
-| build-51 | `TEE_T2=1 TEE_T3=r1b ADB=1 ADB_ROOT=1 DEADLINE=600` | d85486365c7cacc76a6e0b531f105722f656ece758f9109859300f16d3207213 |
+| build-52 | `TEE_T2=1 TEE_T3=r1a ADB=1 ADB_ROOT=1 DEADLINE=600` | 1ebfb0925173b56dd69e3d9b74241e167731b7eeb0814bbe231c26cca98420ea |
+| build-53 | `TEE_T2=1 TEE_T3=r1b ADB=1 ADB_ROOT=1 DEADLINE=600` | e81df087f7e3dcc884a8a6b592022f4c1c5fbd4970bc8facf4eb4f666763f9e7 |
+| build-50 / build-51 (superseded) | the same flags before fix round 2 | 3e54fa99... / d8548636... |
 | build-48 / build-49 (superseded) | the same flags before the Sol R1 fixes | 6b09b8ec... / 50f44c17... |
 
 `EFS_RO_DIR` cannot be combined with `TEE_T2`; T2 mounts a read-only RAM copy of the whole
@@ -304,7 +368,8 @@ Inherited from T2/T3:
 Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 1. Kernel at boot: the relay probe line, then `waiting for the UFS RPMB W-LUN`.
-2. TEE: `SWd log forwarding on`, then Kinibi `mtk|` lines.
+2. TEE: `tee r1-stop: armed (samsung,tee-r1-stop): ...`, `SWd log forwarding on`, then Kinibi
+   `mtk|` lines.
 3. After the UFS release:
    - `RPMB W-LUN 0:0:0:49476 found`;
    - `REQUEST SENSE on the RPMB W-LUN: 0`;
@@ -313,18 +378,22 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
    - `T3 rpmb relay ready after ...`;
    - `T3 rpmb gate irqs=... refused=0 ... guard_refused=0 ...`;
    - `T3 PASS RPMB relay ready, read-only, nothing refused or failed so far`;
+   - `T3 PASS R1 gate before pre-flight: kernel latch armed and clear, relay clean, no fatal
+     kmsg line`;
    - `T3 PASS pre-flight stage=r1a (..., read-only RPMB relay ready)`.
 5. Daemon: `tee session-guard: admin-load-driver ... allowed` ×3, and **no**
    `mcp_cmd: open session: res 32`.
    - The relay logs `#n read addr 0x.... ...: ok` during the loads; 4.9 did about 3 here.
    - Then `T3 daemon ready=1 driver_loads_allowed=3 (want 3) blob_refusals=0` and
      `T3 rpmb after-driver-loads ...`.
-6. Before the keymaster client: `T3 R1 gate before the keymaster client: fatal kmsg lines=0`, the
-   runner gate (step 4 lines again), then the client launch, which runs the gate once more.
+6. Before the keymaster client: `T3 R1 gate before the keymaster client: fatal kmsg lines=0` and
+   `T3 PASS R1 gate before shell gate: ...`. After its namespace setup, the launch prints
+   `T3 PASS R1 gate before client 0 launch: ...`, immediately before the client starts.
 7. Keymaster client: `tee session-guard: open-trustlet uuid=ffff..3e type=3 ... allowed`, more
    relay reads (4.9: about 15), then `T3 PASS km stage=a0`.
-8. R1-b only: `T3 R1 gate before the gatekeeper client ...`, the gatekeeper open-trustlet
-   allowed, `T3 PASS gk stage=b0`.
+8. R1-b only: `T3 R1 gate before the gatekeeper client ...`,
+   `T3 PASS R1 gate before client 1 launch: ...`, the gatekeeper open-trustlet allowed,
+   `T3 PASS gk stage=b0`.
 9. End, on the P; stream and in kmsg as `crownlte-romram: T3 rpmb ...`:
    - `T3 rpmb end <stats>`;
    - `T3 rpmb refusals by type: ... total=0 guard=0`;
@@ -332,12 +401,15 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
      (retries/requeues out=C-N in=D-N)`;
    - `T3 rpmb no-write evidence: ...`;
    - `T3 R1 fatal kmsg lines=0`;
+   - `T3 r1-stop kernel (end): armed=1 latched=0 triggers=0 refused=0 reason=none` and
+     `T3 r1-stop kernel: ...`;
    - `T3 PASS rpmb stage=r1a reads_ok=N`;
    - `T3 RESULT stage=r1a PASS`.
 
 **PASS (R1-a):**
 - `T3 RESULT stage=r1a PASS`. The runner requires: daemon ready, 3 driver loads, keymaster
   opened, no blob refusal, no EFS write, rpmb end verdict clean, no fatal kmsg line;
+- the kernel latch never latched (`r1_stop` `latched=0`) and no gate wrote the sticky STOP;
 - the rpmb end verdict (`rpmb_end_problems()`, retry-aware):
   - every refusal counter, `refused`, `guard_refused`, `reads_failed` and `suspended` are 0,
     and no counter is unavailable;
@@ -345,9 +417,11 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
   - `out_sent` = `served` and `in_sent` = `out_sent`;
   - `guard_out_submitted` ≥ `out_sent` and `guard_in_submitted` ≥ `in_sent`;
   - `guard_out_checked` ≥ `guard_out_submitted` and `guard_in_checked` ≥ `guard_in_submitted`;
-- no fatal kmsg line: `mcp_cmd: open session: res 32`, `Initialized magic number`,
-  `check magic fail`, `partition ctx loading fail`, `RPMB work is out of retry_cnt`,
-  `read data error in LDFW`, `write error in LDFW`, `diagnostic rejects SCSI opcode a2|b5`.
+- no fatal kmsg line (`R1_FATAL` in `tee-t3-run.c`, the same list in `tee-t3.sh`):
+  - the kernel latch's SWd patterns (section 3b);
+  - `open session: res 32/`;
+  - `diagnostic rejects SCSI opcode a2|b5`;
+  - `tee r1-stop: LATCHED|refused|trigger` (the `armed` line is not fatal).
 
 **PASS (R1-b):** the same, plus `T3 PASS gk stage=b0` and both open-trustlet lines allowed.
 
@@ -360,11 +434,20 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
   a read request.
 - The relay has no code that could send anything else (section 3).
 
-**STOP rules** (the runner enforces them; Sol R1-S3):
-- The gate (`rpmb-gate`; also part of the pre-flight and of every client launch) refuses to
-  start anything when any of these is non-zero: a refusal, `guard_refused`, `reads_failed`,
-  `suspended`, or an unavailable counter. `tee-t3.sh` additionally refuses on any fatal kmsg
-  line (list above).
+**STOP rules** (enforced by the runner and the kernel; Sol R1-S3, R2-S3):
+- The R1 STOP gate (`r1_stop_gate()`) runs at the pre-flight, as `rpmb-gate` from `tee-t3.sh`
+  before each client, and inside every client launch after its setup, immediately before the
+  client starts. It refuses when:
+  - the sticky STOP exists;
+  - the kernel latch is latched, unarmed or unreadable;
+  - the relay is not clean (a refusal, `guard_refused`, `reads_failed`, `suspended`, or an
+    unavailable counter);
+  - the kernel log has a fatal line or cannot be read.
+
+  The first refusal writes `/dev/crownlte/t3-r1-stop`, and every later gate refuses.
+  `tee-t3.sh` also scans kmsg itself before calling it.
+- The kernel latch (section 3b) refuses every new open after a trigger. That covers an open
+  that starts after the last user-space check.
 - R1-b starts the gatekeeper client only if the keymaster client exited 0 with its PASS line
   and the gate is clean. Otherwise:
   `T3 STOP: gatekeeper client NOT started ...; collecting evidence`, then the stage goes
@@ -380,16 +463,16 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | value |
 |---|---|
-| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2) (+ this doc update) |
-| Image | 0f4b6f0cc353a034fa87b115236dae10fb6987ccfc9d645cf3f4996f5dc6cc24 (KO `/mnt/ssd/tee-r1-tools/ko-r1-fix1`, build `/mnt/ssd/tee-r1-out`); superseded 6dbe31b8 (`ko-r1`) |
+| kernel commits | 0ce2b435d guard, 7d50b66e2 relay + tests + config, ff4792fbf SWd log, de11c2d1d DTBs, 8979f2eee doc; Sol R1 fixes 8e4a59307 (S1), 464dad793 (S2), c06d32792 doc; fix round 2 8abb7271c (sticky STOP latch, R2-S3) (+ this doc update) |
+| Image | 205f5b0f08a45c69fc1c9afb3f3fe50fd4b04e414cc004e630b63d6acf851ac1 (built at 8abb7271c; KO `/mnt/ssd/tee-r1-tools/ko-r1-fix2`, build `/mnt/ssd/tee-r1-out`); superseded 0f4b6f0c (`ko-r1-fix1`), 6dbe31b8 (`ko-r1`) |
 | config | `crownlte-tee-r1.config` 1a870711a6c9e1bf703f43d723470a6e4fa633064da2c59021ae920d77481be4 |
-| DTB tee-r1a | 2ff2c8849b779647ba34f943444dc5a9324329be3ebd35e82375974ced2b8a9b |
-| DTB tee-r1b | df832ce316194452828f9f73b32f480ae82f2593a0b8b6b8b95e08ea39d03808 |
+| DTB tee-r1a | ebc0cc22449d85349909a480b856b384dd6fc60b763e2b64212011c93b896228 (+ `samsung,tee-r1-stop`; was 2ff2c884) |
+| DTB tee-r1b | fa17ac4f47e687b39796c3275695998c853f2e1428689199451af009978f5db1 (+ `samsung,tee-r1-stop`; was df832ce3) |
 | daily DTB (unchanged) | 50db2a14882c156593b3996ea839f8d3f181c01f389acdefb78cfec47ed948a2 (= r6) |
 | int14 trial DTB (unchanged) | 17650d5aba5fb1748e853b79775c317fbbd8254c8828e14de8b1afbd2e61fde7 (= r6) |
-| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery a43e3143d81a16b7b87f551b95cedb4fcf00790870d43d79b16081c37972fd77 (Image 0f4b6f0c, build-50) |
-| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery eb8853f0c18930f873a02d21eaff73a76f3b2d1248193409c05238cab7039ee8 (Image 0f4b6f0c, build-51) |
-| superseded packs | `pack-romram-tee-r1-a-s1` 3161613c, `pack-romram-tee-r1-b-s1` 63eee4af (before the Sol R1 fixes; do not run) |
+| pack tee-r1-a | `rom-ram/pack-romram-tee-r1-a` recovery 0acd3286f26c162a5287d9473dd117937f36a3297af417a580f07c5f705784e8 (Image 205f5b0f, DTB ebc0cc22, build-52) |
+| pack tee-r1-b | `rom-ram/pack-romram-tee-r1-b` recovery b233f4828c380824113b58c47b0e6fbe8ff95aaea214b71e4ee3133a05d179eb (Image 205f5b0f, DTB fa17ac4f, build-53) |
+| superseded packs | `-s2`: `pack-romram-tee-r1-a-s2` a43e3143, `-b-s2` eb8853f0 (before fix round 2); `-s1`: `-a-s1` 3161613c, `-b-s1` 63eee4af (before the Sol R1 fixes). Do not run either |
 | shim / restore | bbea9590, restore RECOVERY 8763860c |
 
 ## 8. Open points
@@ -417,8 +500,8 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 
 | item | state |
 |---|---|
-| R1 kernel (relay, guard exception, tag, SWd log, DTBs) | built, host-tested; Sol R1 CHANGES (S1-S3) fixed; re-review pending |
-| R1 ramdisks build-50/51, packs tee-r1-a/-b | built; re-review pending; not run (build-48/49 and the -s1 packs are superseded) |
+| R1 kernel (relay, guard exception, tag, SWd log, sticky STOP latch, DTBs) | built, host-tested; Sol R1 CHANGES fixed; Sol R2 CHANGES (S3) fixed in round 2; re-review pending |
+| R1 ramdisks build-52/53, packs tee-r1-a/-b | built; re-review pending; not run (build-48..51 and the -s1/-s2 packs are superseded) |
 | R1-a hardware run | not started (needs a phone slot) |
 | R1-b hardware run | after R1-a PASS |
 | writes (policy b) | not started, separate stage |
@@ -430,3 +513,16 @@ Order: R1-a first; R1-b only after R1-a passes. Relevant lines, in order:
 | S1 | blocker | `logging.c`: the wrap re-read the SWd length after validation of a cached copy; validation checked only `tail < length`. The SWd could raise the length during the wrap and restore it, so a message read went 4 bytes past the 256 KiB allocation | 8e4a59307: `logging_reader.h` `mc_log_drain()`. One snapshot of version/length/head per run; snapshot validated with the tail (`p + 8 <= length <= allocation − header`); wrap with the snapshot only; whole message copied before decoding. The rest of the reader was reviewed: `log_msg()` decoded `ctrl` twice from shared memory and now decodes a copy; `mc_logging_run()` reads head once as a hint | `swd-log-test.sh`: 21,375,915 checks, mutants 13/13 |
 | S2 | should | guard counters counted queue attempts (requeues included) but were compared for equality with logical commands | 464dad793: three levels, logical / validated attempts / submissions (section 3). Validation still runs on every attempt. rom-ram 925deac: retry-aware end verdict | `t3-rpmb-fixture` 119 checks, mutants 14/14 |
 | S3 | should | R1-b launched the gatekeeper client after a failed keymaster client; the pre-flight did not check `reads_failed` | rom-ram 925deac: the gate (refusals, guard refusals, read failures, suspend, unavailable counters) at pre-flight, before and inside every client launch, plus a fatal kmsg scan; gatekeeper only after keymaster status 0 + PASS + clean gate; any fatal line fails the stage | `t3-rpmb-fixture` (gate cases), `tee-t3.sh` syntax check; no hardware |
+
+## 11. Sol review R2 (CHANGES) and fix round 2
+
+S1 and S2 are resolved. Sol re-confirmed the read-only property, including the bsg/SG_IO paths:
+no OUT other than 0x0004 can be sent.
+
+| id | severity | finding | fix | tests |
+|---|---|---|---|---|
+| S3 | should | `tee-t3.sh` sampled kmsg before the counter gate, and the inner launch gate never checked kmsg. A late fatal line (for example `check magic fail`) left the counters clean and let gatekeeper start (Sol reproduced gate_rc=0, fatal_after_gate=1) | kernel 8abb7271c: sticky STOP latch at the TEE-open boundary (section 3b; DT-armed in the R1 DTBs only, every other DTB byte-identical). rom-ram 1354d4d: `r1_stop_gate()` (sticky file, kernel latch armed and clear, relay clean, kmsg scan) at the pre-flight, as `rpmb-gate`, and inside every client launch after setup, immediately before the client; the end verdict fails on a latch or a sticky STOP | kernel `r1-stop-test.sh` 1,514 checks, mutants 11/11; rom-ram `t3-rpmb-fixture` 171 checks (late injection, stickiness, latch states), mutants 28/28, `t3-r1-gate-shtest.sh` 38 checks, structural `do_client` order check |
+
+The remaining window is a fatal event that arrives after the last user-space check while an
+open is already past the kernel latch check inside `mcp_cmd()`. Such an open was started
+before the event. The latch refuses everything after it.
