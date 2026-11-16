@@ -503,6 +503,7 @@ static int sd_probe(struct platform_device *pdev)
 	u8 v[SD_NUM] = { 0 };
 	int rr[SD_NUM];
 	bool selftest = of_property_read_bool(dev->of_node, "samsung,sd-rail-selftest");
+	bool st_failed = false;
 
 	policy = exynos_acpm_mfd_sd_rails_policy();
 	if (policy == -EAGAIN)
@@ -512,9 +513,14 @@ static int sd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	s->dev = dev;
 
-	/* before registration: no consumer can hold or switch a rail yet */
-	if (selftest)
-		sd_selftest(dev, policy);
+	/*
+	 * Before registration: no consumer can hold or switch a rail yet. A
+	 * FAIL blocks the rails for this boot (int15 s1, Sol S4): nothing is
+	 * registered, so the card host stays deferred, no card is probed and
+	 * no PMIC write follows; rail_regs stays readable for the diagnosis.
+	 */
+	if (selftest && sd_selftest(dev, policy))
+		st_failed = true;
 
 	rr[SD_VMMC] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SD_L31_REG, &v[SD_VMMC]);
 	rr[SD_VQMMC] = exynos_acpm_read_reg(ACPM_MFD_TYPE_PMIC, ACPM_MFD_SD_L2_REG, &v[SD_VQMMC]);
@@ -528,7 +534,7 @@ static int sd_probe(struct platform_device *pdev)
 	 * (Documentation/crownlte/integration-15.md). With the gate open the
 	 * rails register as below.
 	 */
-	for (i = 0; i < SD_NUM && policy == 1; i++) {
+	for (i = 0; i < SD_NUM && policy == 1 && !st_failed; i++) {
 		struct regulator_config cfg = { .dev = dev, .driver_data = s };
 		struct regulator_dev *rdev;
 		struct device_node *np;
@@ -571,6 +577,8 @@ static int sd_probe(struct platform_device *pdev)
 			 policy == 1 ? "OPEN" : "closed (read only)");
 	if (policy != 1)
 		dev_info(dev, "G-SD closed: rails not registered, no SD host (int14 r6 behaviour until the int15-sd hardware test)\n");
+	if (st_failed)
+		dev_err(dev, "int15 selftest: sd-rail FAIL: rails not registered this boot, no SD host\n");
 	return 0;
 }
 
