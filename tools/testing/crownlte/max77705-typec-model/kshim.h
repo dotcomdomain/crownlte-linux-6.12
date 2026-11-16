@@ -57,14 +57,17 @@ typedef struct { int v; } atomic_t;
 static inline void atomic_inc(atomic_t *a) { a->v++; }
 static inline int atomic_read(atomic_t *a) { return a->v; }
 
-struct device_node { int armed_otg, armed_irq, typec; u32 cpu_max; };
+struct device_node { int armed_otg, armed_irq, typec, selftest; u32 cpu_max; };
 struct device { struct device_node *of_node; void *drvdata; };
-struct dev_pm_ops { int (*resume)(struct device *); };
+struct dev_pm_ops { int (*prepare)(struct device *); void (*complete)(struct device *); int (*resume)(struct device *); };
+#define SYSTEM_SLEEP_PM_OPS(s, r) .resume = (r),
+#define __maybe_unused __attribute__((unused))
 static inline void *dev_get_drvdata(struct device *d) { return d->drvdata; }
 extern int model_verbose;
-#define dev_info(d, ...) do { if (model_verbose) { printf("  [info] "); printf(__VA_ARGS__); } } while (0)
-#define dev_warn(d, ...) do { if (model_verbose) { printf("  [warn] "); printf(__VA_ARGS__); } } while (0)
-#define dev_err(d, ...) do { if (model_verbose) { printf("  [err]  "); printf(__VA_ARGS__); } } while (0)
+void model_log(const char *lvl, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+#define dev_info(d, ...) model_log("info", __VA_ARGS__)
+#define dev_warn(d, ...) model_log("warn", __VA_ARGS__)
+#define dev_err(d, ...) model_log("err ", __VA_ARGS__)
 #define dev_err_ratelimited dev_err
 static inline int dev_err_probe(struct device *d, int e, const char *f, ...) { return e; }
 static inline void *devm_kzalloc(struct device *d, size_t n, gfp_t g) { return calloc(1, n); }

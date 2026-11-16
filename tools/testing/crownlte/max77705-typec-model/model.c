@@ -17,6 +17,29 @@ static long ctrl1_writes;	/* CONTROL1 opcode writes that succeeded */
 static int mcu_ctrl1;		/* eff-2 r1: the MCU holds the D+/D- switch to the AP */
 
 #include "../../../../drivers/soc/samsung/exynos9810-max77705-muic.c"
+#include <stdarg.h>
+
+/* int15: every driver log line; the trial self-test result is captured */
+static int st_pass, st_fail;
+static char st_line[600];
+
+void model_log(const char *lvl, const char *fmt, ...)
+{
+	char buf[600];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (strstr(buf, "int15 selftest: otg PASS"))
+		st_pass++;
+	if (strstr(buf, "int15 selftest: otg FAIL"))
+		st_fail++;
+	if (strstr(buf, "int15 selftest: otg"))
+		snprintf(st_line, sizeof(st_line), "%s", buf);
+	if (model_verbose)
+		printf("  [%s] %s", lvl, buf);
+}
 
 /* ---------------- simulated hardware ---------------- */
 enum { A_USBC, A_TOP, A_CHG, A_N };
@@ -31,6 +54,34 @@ static int hold_cancel_ok;		/* since the hold was set: CCStat 0 read or PR_Swap 
 static int hold_sink_seen;		/* sink observed while the hold existed or right before it (source edge possible) */
 static int last_usb_cc;			/* last CCStat 0/1/2 read successfully */
 static int write_faults;		/* charger write failures injected (mismatch allowed) */
+/*
+ * int15: the battery monitor's G-CHG-RESTART CNFG_00 RMW (CHG bit 0), as
+ * requested in int15-notes/requests-otg.md: atomic under the shared CNFG_00
+ * lock; it writes only when CNFG_00 has no OTG|BOOST (its probe value or that
+ * with CHG cleared). bat_pending fires at the next CNFG_00 read (inside a
+ * driver RMW: after the driver's unlock). MODEL_BAT_NOLOCK=1 (mutant: the
+ * battery driver as it is, without the lock) interposes it inside the RMW.
+ */
+static int bat_pending, bat_nolock, bat_chg;
+static long bat_writes, bat_skipped;
+static long rd_cc1, rd_cc1_probe;	/* CC_STATUS1 reads (water) */
+static int glitch_ccm;			/* the MCU changes CC_INT_M after the setup */
+static void (*pre_probe)(void);
+static int next_selftest, late_owner_start;
+
+static void bat_rmw(void)
+{
+	u8 v = reg[A_CHG][0xb7];
+
+	bat_pending = 0;
+	if (v & 0x0a) {			/* not its probe value: not touched */
+		bat_skipped++;
+		return;
+	}
+	reg[A_CHG][0xb7] = v ^ 1;
+	bat_chg = !(v & 1);
+	bat_writes++;
+}
 
 static int aidx(u16 addr)
 {
@@ -57,6 +108,9 @@ static void hw_reset(void)
 	memcpy(init_top, reg[A_TOP], 256);
 	memcpy(init_usbc, reg[A_USBC], 256);
 	disc_seen[0] = disc_seen[1] = disc_seen[2] = 1;
+	bat_pending = 0;
+	bat_chg = reg[A_CHG][0xb7] & 1;
+	glitch_ccm = 0;
 }
 
 static struct s9p_typec *T;
@@ -116,6 +170,12 @@ int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char r
 			last_usb_cc = d->byte & 7;
 		if (i == A_USBC && cmd == 0x0c && d->byte == 0x1d)
 			hold_cancel_ok = 1;	/* PR_Swap to source */
+		if (i == A_USBC && cmd == 0x0b)
+			rd_cc1++;
+		/* int15: the battery RMW lands here, or after the driver's unlock */
+		if (i == A_CHG && cmd == 0xb7 && bat_pending &&
+		    (bat_nolock || !s9p_chg_cnfg00_lock.locked))
+			bat_rmw();
 		return 0;
 	}
 	if (fail_wr[i][cmd]) {
@@ -201,7 +261,12 @@ static struct wakeup_source ws0;
 struct wakeup_source *wakeup_source_register(struct device *d, const char *n) { memset(&ws0, 0, sizeof(ws0)); return &ws0; }
 void __pm_stay_awake(struct wakeup_source *w) { w->active = 1; }
 void __pm_relax(struct wakeup_source *w) { w->active = 0; }
-int request_threaded_irq(unsigned int irq, irq_handler_t h, irq_handler_t t, unsigned long f, const char *n, void *d) { return 0; }
+int request_threaded_irq(unsigned int irq, irq_handler_t h, irq_handler_t t, unsigned long f, const char *n, void *d)
+{
+	if (glitch_ccm)
+		reg[A_USBC][0x0f] ^= 0x02;	/* int15: a mask changed behind the driver */
+	return 0;
+}
 void free_irq(unsigned int irq, void *d) { }
 int enable_irq_wake(unsigned int irq) { return 0; }
 int disable_irq_wake(unsigned int irq) { return 0; }
@@ -213,6 +278,7 @@ bool of_property_read_bool(const struct device_node *n, const char *name)
 	if (!strcmp(name, "samsung,typec-roles")) return n->typec;
 	if (!strcmp(name, "samsung,g-otg-armed")) return n->armed_otg;
 	if (!strcmp(name, "samsung,g-usbc-irq-armed")) return n->armed_irq;
+	if (!strcmp(name, "samsung,otg-selftest")) return n->selftest;
 	return false;
 }
 int of_property_read_u32(const struct device_node *n, const char *name, u32 *v)
@@ -223,7 +289,13 @@ int of_property_read_u32(const struct device_node *n, const char *name, u32 *v)
 int of_irq_get(struct device_node *n, int i) { return 50; }
 
 void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
-void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
+void mutex_unlock(struct mutex *m)
+{
+	assert(m->locked);
+	m->locked = 0;
+	if (m == &s9p_chg_cnfg00_lock && bat_pending)
+		bat_rmw();	/* int15: the battery waited for the lock */
+}
 void msleep(unsigned int ms) { jiffies += ms; }
 
 bool mod_delayed_work(struct workqueue_struct *q, struct delayed_work *w, unsigned long d) { w->due = jiffies + d; return true; }
@@ -265,6 +337,20 @@ static void check(void)
 		      T->pr_src && !T->comm_lost && T->attached);
 	if (!T->vbus_on && T->hold != TC_HOLD_TIMED)
 		CHECK(!ws0.active);
+	/*
+	 * int15: the CNFG_00 lock is free between polls and no RMW loses the
+	 * battery's CHG bit; no boost before the trial self-test, during a
+	 * system sleep entry or while the port reports water; CC_STATUS1 is
+	 * read by the USB-C part only with G-OTG open (or by the self-test).
+	 */
+	CHECK(!s9p_chg_cnfg00_lock.locked);
+	CHECK((reg[A_CHG][0xb7] & 1) == bat_chg);
+	if (T->st_pending || T->sleeping)
+		CHECK(!T->vbus_on && !hw_on);
+	if (T->water)
+		CHECK(!T->vbus_on);
+	if (!np.armed_otg && !np.selftest)
+		CHECK(rd_cc1 == rd_cc1_probe);
 	CHECK(qos_active == (T->qos_on ? 1 : 0));
 	/*
 	 * int13: the sleep arbiter's read (veto "otg-host"): host whenever
@@ -355,6 +441,8 @@ static void start(const char *name, int otg, int irq, u32 cpu_max)
 	np.armed_otg = otg;
 	np.armed_irq = irq;
 	np.cpu_max = cpu_max;
+	np.selftest = next_selftest;
+	next_selftest = 0;
 	memset(&cl, 0, sizeof(cl));
 	cl.addr = 0x25;
 	cl.adapter = &adap0;
@@ -365,12 +453,20 @@ static void start(const char *name, int otg, int irq, u32 cpu_max)
 	hold_cancel_ok = hold_sink_seen = 0;
 	last_usb_cc = 0;
 	polls = 0;
+	st_pass = st_fail = 0;
+	st_line[0] = 0;
+	if (pre_probe) {
+		pre_probe();
+		pre_probe = NULL;
+	}
 	CHECK(s9p_muic_probe(&cl) == 0);
+	rd_cc1_probe = rd_cc1;
 	M = i2c_get_clientdata(&cl);
 	T = M->tc;
 	CHECK(T);
-	if (irq)
+	if (irq && !glitch_ccm && !late_owner_start)
 		CHECK(T->irq_on && reg[A_TOP][0x23] == 0xf7 && reg[A_USBC][0x0f] == 0xfe && reg[A_USBC][0x10] == 0x5f);
+	late_owner_start = 0;
 	run(50);
 }
 
@@ -626,6 +722,7 @@ static void s_storm(int seed)
 		case 12: pol_avail = rnd(4) != 0; break;
 		case 13: reg[A_USBC][0x0d] ^= 0x80; break;
 		case 14: hw_cc(3 + rnd(5), rnd(2)); break;	/* accessory/error/disabled/RFU */
+		case 15: bat_pending = 1; break;	/* int15: battery CNFG_00 RMW */
 		default: break;
 		}
 		run(rnd(1500));
@@ -800,6 +897,7 @@ static void s_owner_late(void)
 	cl.dev.of_node = &np;
 	polls = 0;
 	CHECK(s9p_muic_probe(&cl) == 0);
+	rd_cc1_probe = rd_cc1;
 	M = i2c_get_clientdata(&cl);
 	T = M->tc;
 	CHECK(T && T->irq_pending && !T->irq_on && !T->irq_req);
@@ -1128,6 +1226,196 @@ static void s_path_sleep(void)
 	T = NULL;
 }
 
+/* ---------------- int15 (G-OTG + G-USBC-IRQ audit) ---------------- */
+static void src_at_boot(void) { reg[A_USBC][0x0a] = 2; reg[A_USBC][0x0d] = 0x80; }
+static void wet_src_at_boot(void) { src_at_boot(); reg[A_USBC][0x0b] = 0x02; }
+/* charger and driver disagree on purpose: write_faults allows it */
+static void boost_at_boot(void) { reg[A_CHG][0xb7] |= 0x0a; write_faults = 1; }
+static void ccm_glitch(void) { glitch_ccm = 1; }
+static void chg_dead(void) { dead_rd[A_CHG] = 1; }
+/* the trial self-test: PASS paths, then each FAIL it must catch */
+static void s_selftest(void)
+{
+	int saved = owner_mode, never;
+
+	next_selftest = 1;
+	start("int15 selftest: gates closed", 0, 0, 1690000);
+	CHECK(st_pass == 1 && !st_fail && !T->st_pending);
+	CHECK(wr_count[A_CHG] == 0 && wr_count[A_TOP] == 0 && wr_count[A_USBC] == 0);
+	CHECK(strstr(st_line, "G-OTG closed") && strstr(st_line, "port dry"));
+	teardown();
+
+	next_selftest = 1;
+	start("int15 selftest: G-OTG + G-USBC-IRQ open", 1, 1, 1690000);
+	CHECK(st_pass == 1 && !st_fail && wr_count[A_CHG] == 0);
+	CHECK(strstr(st_line, "G-USBC-IRQ OPEN CC_INT_M=fe PD_INT_M=5f INTSRC_MASK=f7"));
+	hw_cc(2, 1); run(1000);			/* a normal session afterwards */
+	CHECK(vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+
+	/* a source attached at boot: the boost waits for the self-test */
+	next_selftest = 1;
+	pre_probe = src_at_boot;
+	start("int15 selftest: source attached at boot", 1, 0, 1690000);
+	CHECK(st_pass == 1 && !st_fail);
+	run(1000);
+	CHECK(vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+
+	/* water at boot: reported, not a failure; no boost until dry */
+	next_selftest = 1;
+	pre_probe = wet_src_at_boot;
+	start("int15 selftest: water at boot", 1, 0, 1690000);
+	CHECK(st_pass == 1 && strstr(st_line, "port WATER"));
+	run(1000);
+	CHECK(!vbus_hw() && T->water);
+	reg[A_USBC][0x0b] = 0; run(500);
+	CHECK(vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+
+	/* FAIL: the boost found on before any session (not ours: no write) */
+	next_selftest = 1;
+	pre_probe = boost_at_boot;
+	start("int15 selftest: boost on at boot", 0, 0, 1690000);
+	CHECK(st_fail == 1 && strstr(st_line, "OTG|BOOST set before any session"));
+	CHECK(wr_count[A_CHG] == 0);
+	teardown();
+
+	/* FAIL: a mask not as written */
+	next_selftest = 1;
+	pre_probe = ccm_glitch;
+	start("int15 selftest: mask read back differs", 1, 1, 1690000);
+	CHECK(st_fail == 1 && strstr(st_line, "interrupt mask not as written"));
+	teardown();
+
+	/* FAIL: charger unreadable */
+	next_selftest = 1;
+	pre_probe = chg_dead;
+	start("int15 selftest: charger unreadable", 1, 0, 1690000);
+	CHECK(st_fail == 1 && strstr(st_line, "charger register unreadable") &&
+	      strstr(st_line, "CNFG_00=ee/ee"));
+	heal();
+	teardown();
+
+	/* the 0x66 owner late: the self-test waits, then passes; never: FAIL */
+	for (never = 0; never <= 1; never++) {
+		owner_mode = 2;
+		next_selftest = 1;
+		late_owner_start = 1;
+		start(never ? "int15 selftest: 0x66 owner never" :
+		      "int15 selftest: 0x66 owner late", 1, 1, 1690000);
+		CHECK(T->irq_pending && T->st_pending && !st_pass && !st_fail);
+		hw_cc(2, 1);
+		run(3000);
+		CHECK(T->st_pending && !vbus_hw() && !st_pass && !st_fail);
+		if (!never)
+			owner_mode = 1;
+		run(8000);
+		CHECK(!T->st_pending);
+		if (never)
+			CHECK(st_fail == 1 && strstr(st_line, "0x66 owner not probed"));
+		else
+			CHECK(st_pass == 1 && T->irq_on);
+		CHECK(vbus_hw());	/* the session starts once it ran */
+		hw_cc(0, 0); run(3000);
+		settled("end");
+		owner_mode = 1;
+		teardown();
+	}
+	owner_mode = saved;
+}
+
+/* water (CC_STATUS1 ConnStat): no boost while wet, not a latch */
+static void s_water(void)
+{
+	start("int15 water: no boost while the port is wet", 1, 0, 1690000);
+	reg[A_USBC][0x0b] = 0x02;
+	hw_cc(2, 1); run(1000);
+	CHECK(!vbus_hw() && T->water && !T->fault && !T->ovc && wr_count[A_CHG] == 0);
+	CHECK(sw0.actual == USB_ROLE_HOST);	/* host role as before */
+	reg[A_USBC][0x0b] = 0; run(300);
+	CHECK(vbus_hw() && !T->water);
+	reg[A_USBC][0x0b] = 0x02; run(300);	/* wet while on: off */
+	CHECK(!vbus_hw() && !T->vbus_on && !tc_otg_fields_pending(T) && !ws0.active && !qos_active);
+	reg[A_USBC][0x0b] = 0; run(300);	/* dry: back on (no latch) */
+	CHECK(vbus_hw());
+	fail_rd[A_USBC] = 0;
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+
+	start("int15 water: gate closed never reads it", 0, 0, 1690000);
+	reg[A_USBC][0x0b] = 0x02;
+	hw_cc(2, 1); run(3000);
+	CHECK(rd_cc1 == rd_cc1_probe && !T->water && sw0.actual == USB_ROLE_HOST);
+	hw_cc(0, 0); run(3000);
+	teardown();
+}
+
+/* system sleep: refused with the boost on, no session from .prepare to .complete */
+static void s_sleep(void)
+{
+	long due;
+
+	start("int15 sleep: no suspend with the boost on", 1, 1, 1690000);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw());
+	CHECK(s9p_muic_prepare(&cl.dev) == -EBUSY && !T->sleeping && vbus_hw());
+	hw_cc(0, 0); run(1000);
+	CHECK(!vbus_hw());
+	CHECK(s9p_muic_prepare(&cl.dev) == 0 && T->sleeping);
+	hw_cc(2, 1);				/* attach during the entry: the IRQ thread polls */
+	CHECK(!vbus_hw() && T->attached && T->pr_src);
+	CHECK(s9p_muic_resume(&cl.dev) == 0);
+	s9p_muic_complete(&cl.dev);
+	CHECK(!T->sleeping && T->work.due == (long)jiffies);
+	run(300);
+	CHECK(vbus_hw());
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+
+	start("int15 sleep: gate closed unchanged", 0, 0, 1690000);
+	hw_cc(2, 1); run(1000);
+	due = T->work.due;
+	CHECK(s9p_muic_prepare(&cl.dev) == 0 && !T->sleeping);
+	s9p_muic_complete(&cl.dev);
+	CHECK(T->work.due == due);		/* no extra poll */
+	hw_cc(0, 0); run(1000);
+	teardown();
+}
+
+/* the battery monitor's CNFG_00 RMW under the shared lock: no lost bit */
+static void s_cnfg00(void)
+{
+	long sk;
+
+	start("int15 CNFG_00: battery RMW inside the boost on/off RMW", 1, 0, 1690000);
+	hw_cc(2, 1);
+	/* fire at the boost-on CNFG_00 read: deferred to the unlock, sees OTG */
+	sk = bat_skipped;
+	bat_pending = 1;
+	run(1000);
+	CHECK(vbus_hw() && bat_skipped == sk + 1 && (reg[A_CHG][0xb7] & 1) == bat_chg);
+	/* fire at the boost-off CNFG_00 read: lands after the off write */
+	hw_cc(0, 0);
+	bat_pending = 1;
+	run(3000);
+	CHECK(!vbus_hw() && !bat_pending && bat_writes >= 1);
+	/* the next session with CHG cleared by the battery keeps it cleared */
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw() && (reg[A_CHG][0xb7] & 1) == bat_chg);
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+}
+
 static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
 	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
@@ -1135,6 +1423,8 @@ static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "teardown", s_teardown }, { "nonusb", s_nonusb }, { "comm_hold", s_comm_hold },
 	{ "owner_late", s_owner_late },
 	{ "path_poll", s_path_poll }, { "path_sleep", s_path_sleep },
+	{ "selftest", s_selftest }, { "water", s_water }, { "sleep", s_sleep },
+	{ "cnfg00", s_cnfg00 },
 };
 
 int main(int argc, char **argv)
@@ -1146,6 +1436,8 @@ int main(int argc, char **argv)
 	/* int13-fix B1: MODEL_OWNER=0 runs the raw 0x66 path of hw-4 */
 	if (getenv("MODEL_OWNER"))
 		owner_mode = atoi(getenv("MODEL_OWNER")) ? 1 : 0;
+	/* int15 mutant: the battery CNFG_00 RMW without the shared lock (must FAIL) */
+	bat_nolock = getenv("MODEL_BAT_NOLOCK") && atoi(getenv("MODEL_BAT_NOLOCK"));
 	for (i = 0; i < (int)ARRAY_SIZE(scens); i++)
 		if (!only || !strcmp(only, scens[i].name))
 			scens[i].fn();
@@ -1158,6 +1450,8 @@ int main(int argc, char **argv)
 			s_storm(i);
 	printf("coverage (polls in state): vbus_on %ld ovc %ld lost %ld fault %ld comm_lost %ld host_failed %ld hold_timed %ld hold_edge %ld fields_pending %ld dwc3_none %ld otg_host %ld\n",
 	       cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none, cov_otg);
+	printf("int15: battery CNFG_00 RMWs %ld written, %ld skipped (OTG|BOOST set)\n",
+	       bat_writes, bat_skipped);
 	printf("model: %d scenarios + %d storms PASS (%d polls in the last run)\n",
 	       only ? 1 : (int)ARRAY_SIZE(scens), n, polls);
 	return 0;

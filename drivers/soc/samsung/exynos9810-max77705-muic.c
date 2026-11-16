@@ -100,6 +100,21 @@ int exynos9810_max77705_muic_write_count(void)
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_muic_write_count);
 
+/* int15: see include/linux/soc/samsung/exynos9810-max77705-muic.h */
+static DEFINE_MUTEX(s9p_chg_cnfg00_lock);
+
+void exynos9810_max77705_chg_cnfg00_lock(void)
+{
+	mutex_lock(&s9p_chg_cnfg00_lock);
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_chg_cnfg00_lock);
+
+void exynos9810_max77705_chg_cnfg00_unlock(void)
+{
+	mutex_unlock(&s9p_chg_cnfg00_lock);
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_chg_cnfg00_unlock);
+
 struct s9p_typec;
 
 struct s9p_muic {
@@ -449,6 +464,12 @@ EXPORT_SYMBOL_GPL(exynos9810_max77705_bc_status);
 #define PDINT_PDMSGI		BIT(7)
 #define PDINT_DATAROLEI		BIT(5)
 #define PD1_DATAROLE_DFP	BIT(7)
+/*
+ * int15: CC_STATUS1 (0x0b) bit 1 ConnStat, 1 = WATER, 0 = DRY: 4.9
+ * max77705_cc.c:817-820 (probe) and :334-366 (VCONNSC interrupt) read
+ * REG_CC_STATUS1 & BIT_ConnStat (include/linux/ccic/max77705.h:166,450-451).
+ */
+#define CC1_CONNSTAT_WATER	BIT(1)
 /* enum max77705_pdmsg (4.9 include/linux/ccic/max77705.h:387-413) */
 #define PDMSG_SRC_RESP_TIMEOUT	0x06	/* Source_PD_SenderResponseTimer_Timeout */
 #define PDMSG_HARDRESET_RX	0x16	/* HARDRESET_RECEIVED */
@@ -470,6 +491,7 @@ EXPORT_SYMBOL_GPL(exynos9810_max77705_bc_status);
 #define TC_HARDRESET_MS		760	/* 4.9 vbus_hard_reset_work */
 #define TC_RESP_TIMEOUT_MS	800	/* 4.9 SenderResponseTimer case */
 #define TC_STOP_TRIES		3
+#define TC_SELFTEST_WAIT_MS	10000	/* int15: the 0x66 owner may probe late */
 
 /*
  * MAX77705 charger (I2C 0x69), 4.9 include/linux/mfd/max77705-private.h and
@@ -556,6 +578,18 @@ struct s9p_typec {
 	struct freq_qos_request qos;
 	bool qos_on;
 	unsigned long otg_on_count, ovc_count;
+	/*
+	 * int15: water (CC_STATUS1 ConnStat), read only with G-OTG open while
+	 * we are source: no boost while wet; not a latch (back when dry).
+	 */
+	bool water;
+	/* int15: system sleep entered (.prepare to .complete): no boost on */
+	bool sleeping;
+	unsigned long hw4_writes;	/* MAX77705 writes of this part (self-test) */
+
+	/* int15 trial self-test, DT samsung,otg-selftest (never in the daily DTB) */
+	bool st_pending;
+	unsigned long st_deadline;
 
 	/* MCU interrupt, gate G-USBC-IRQ */
 	bool irq_armed;
@@ -599,8 +633,8 @@ static int tc_xread(struct s9p_typec *t, u16 addr, u8 reg)
  * field only, the register re-read right before and read back after (the
  * field must read as written, else -EIO). Callers checked their gate.
  */
-static int tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask, u8 val,
-		      const char *gate)
+static int __tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask,
+			u8 val, const char *gate)
 {
 	union i2c_smbus_data d;
 	int i, old, rb, ret = -EIO;
@@ -613,6 +647,7 @@ static int tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask, u8 val,
 		return 0;
 	for (i = 0; i < XFER_TRIES; i++) {
 		atomic_inc(&s9p_muic_writes);
+		t->hw4_writes++;
 		ret = i2c_smbus_xfer(t->adap, addr, 0, I2C_SMBUS_WRITE, reg,
 				     I2C_SMBUS_BYTE_DATA, &d);
 		if (!ret)
@@ -632,6 +667,28 @@ static int tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask, u8 val,
 	dev_info(t->dev, "%s: %02x:%02x %02x -> %02x\n", gate, addr, reg, old,
 		 rb);
 	return 0;
+}
+
+/*
+ * int15: charger CNFG_00 is also read-modify-written by the battery
+ * monitor (G-CHG-RESTART, CHG bit 0) through its own I2C transfers under its
+ * own lock; the I2C adapter lock only serialises single transfers. Every
+ * CNFG_00 RMW of this driver (read, write, read-back) runs under the shared
+ * leaf lock exynos9810_max77705_chg_cnfg00_lock(), so that once the battery
+ * monitor takes it too (int15-notes/requests-otg.md) neither RMW can write
+ * back a stale copy of the other's bit.
+ */
+static int tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask, u8 val,
+		      const char *gate)
+{
+	int ret;
+
+	if (addr != CHG_ADDR || reg != CHG_CNFG_00)
+		return __tc_xupdate(t, addr, reg, mask, val, gate);
+	exynos9810_max77705_chg_cnfg00_lock();
+	ret = __tc_xupdate(t, addr, reg, mask, val, gate);
+	exynos9810_max77705_chg_cnfg00_unlock();
+	return ret;
 }
 
 /*
@@ -660,8 +717,10 @@ static int tc_top_update(struct s9p_typec *t, u8 reg, u8 mask, u8 val)
 	if (reg != TOP_INTSRC_MASK)
 		return -EPERM;
 	ret = crownlte_max77705_pmic_usbc_irq_mask(mask, val, &before, &after);
-	if (before != after)
+	if (before != after) {
 		atomic_inc(&s9p_muic_writes);	/* the MAX77705 write count */
+		t->hw4_writes++;
+	}
 	if (ret)
 		dev_err(t->dev, "G-USBC-IRQ: %02x:%02x via the 0x66 owner: %02x -> %02x, wanted %02x/%02x: %d\n",
 			TOP_ADDR, reg, before, after, val & mask, mask, ret);
@@ -772,11 +831,16 @@ static int tc_otg_off(struct s9p_typec *t, const char *why)
 		t->vbus_on = false;
 		dev_info(t->dev, "VBUS off (%s)\n", why);
 	}
-	tc_otg_qos(t, false);
 	tc_ws_update(t);
 	ret = tc_otg_restore_fields(t);
 	if (ret)
 		dev_err(t->dev, "charger field restore pending (%d): retrying\n", ret);
+	/*
+	 * int15: the cap last, as 4.9 max77705_set_otg() (charger.c:951-962:
+	 * FSW and skip mode back, then max77705_set_otg_limit(DEFAULT)); it
+	 * does not wait for a failed restore (4.9 does not check either).
+	 */
+	tc_otg_qos(t, false);
 	return ret;
 }
 
@@ -813,6 +877,13 @@ static int tc_otg_on(struct s9p_typec *t)
 		}
 		return -EPERM;
 	}
+	/*
+	 * int15: no new session while a system sleep is being entered
+	 * (.prepare to .complete: the interrupt thread still polls) or
+	 * before the trial self-test has run; retried by the next poll.
+	 */
+	if (t->sleeping || t->st_pending)
+		return -EAGAIN;
 	/* the previous session's snapshot is the baseline until restored */
 	if (tc_otg_fields_pending(t) && tc_otg_restore_fields(t))
 		return -EAGAIN;
@@ -923,6 +994,38 @@ static void tc_otg_monitor(struct s9p_typec *t)
 		dev_err(t->dev, "VBUS boost found off (CNFG_00 %02x): latched until detach\n", c00);
 		tc_otg_off(t, "lost");
 	}
+}
+
+/*
+ * int15, G-OTG open, only while VBUS is wanted (we are source, no hold, no
+ * latch): 4.9's water state, CC_STATUS1 ConnStat (max77705_cc.c:817-820,
+ * :334-366). On WATER 4.9 blocks the host role at attach
+ * (max77705_notify_dr_status(), :196-200), forces D+/D- open
+ * (max77705-muic.c:1815-1822) and reports a detach to the battery
+ * (sec_battery.c:5355-5366); it has no explicit boost refusal. Here no
+ * boost is switched on, and a running one is switched off, while the MCU
+ * reports WATER: not a latch, VBUS comes back once it reports DRY.
+ * Returns true to block VBUS. An unreadable CC_STATUS1 blocks a new
+ * session only (a running one is left to the MCU fallback and the charger
+ * watch).
+ */
+static bool tc_water_block(struct s9p_typec *t)
+{
+	int cc1 = muic_read(t->m, REG_CC_STATUS1);
+	bool wet;
+
+	if (cc1 < 0)
+		return !t->vbus_on;
+	wet = !!(cc1 & CC1_CONNSTAT_WATER);
+	if (wet != t->water && crownlte_loglimit(&tc_ll)) {
+		if (wet)
+			dev_err(t->dev, "water at the USB-C port (CC_STATUS1 %02x): no VBUS until dry\n",
+				cc1);
+		else
+			dev_info(t->dev, "USB-C port dry (CC_STATUS1 %02x)\n", cc1);
+	}
+	t->water = wet;
+	return wet;
 }
 
 /* ---- dwc3 role ---- */
@@ -1074,7 +1177,7 @@ static void tc_pd_message(struct s9p_typec *t)
 static unsigned int tc_poll_locked(struct s9p_typec *t)
 {
 	int cc0, pd1, ccint, pdint, cc;
-	bool now, want_vbus, role_ok, was_sink;
+	bool now, want_vbus, role_ok, was_sink, wet;
 
 	/* a timed hold ends at its deadline in every state */
 	if (t->hold == TC_HOLD_TIMED && time_after_eq(jiffies, t->hold_until)) {
@@ -1160,11 +1263,16 @@ static unsigned int tc_poll_locked(struct s9p_typec *t)
 	/* VBUS first (4.9: the cc interrupt before the data-role one) */
 	want_vbus = t->pr_src && t->hold == TC_HOLD_NONE &&
 		    !t->ovc && !t->lost && !t->fault;
+	/* int15: G-OTG open only (closed: no read, as before) */
+	wet = want_vbus && t->otg_armed && tc_water_block(t);
+	if (wet)
+		want_vbus = false;
 	if (want_vbus && !t->vbus_on)
 		tc_otg_on(t);
 	else if (!want_vbus && (t->vbus_on || tc_otg_fields_pending(t)))
 		tc_otg_off(t, !t->pr_src ? "now sink" :
-			   t->hold != TC_HOLD_NONE ? "PD hold" : "latched");
+			   t->hold != TC_HOLD_NONE ? "PD hold" :
+			   wet ? "water" : "latched");
 	if (t->vbus_on)
 		tc_otg_monitor(t);
 
@@ -1197,6 +1305,7 @@ next:
 static int s9p_otg_host_cache = -ENODEV;
 
 static int tc_irq_setup(struct s9p_typec *t);
+static void tc_selftest(struct s9p_typec *t);
 
 static int tc_host_state(struct s9p_typec *t)
 {
@@ -1222,6 +1331,16 @@ static void tc_poll(struct s9p_typec *t)
 			if (r)
 				dev_err(t->dev, "G-USBC-IRQ: setup after the 0x66 owner failed: %d: polling\n", r);
 		}
+	}
+	/*
+	 * int15 trial self-test: once, before the port is looked at; it waits
+	 * (bounded) for an interrupt setup that waits for the 0x66 owner. The
+	 * port is polled meanwhile; only the boost waits for it.
+	 */
+	if (t->st_pending &&
+	    (!t->irq_pending || time_after_eq(jiffies, t->st_deadline))) {
+		tc_selftest(t);
+		t->st_pending = false;
 	}
 	ms = tc_poll_locked(t);
 	WRITE_ONCE(s9p_otg_host_cache, tc_host_state(t));
@@ -1353,6 +1472,101 @@ restore:
 	return ret;
 }
 
+/* ---- int15 trial self-test, DT samsung,otg-selftest ---- */
+
+#define ST_B(x)		((x) < 0 ? 0xee : (x))	/* ee: unreadable */
+
+/*
+ * Once, from the first USB-C poll (t->lock held; process context), before
+ * the port is looked at. It never switches the boost on (tc_otg_on() waits
+ * until it has run) and writes nothing itself:
+ *  - charger CNFG_00/02/08/12 read: CNFG_00 OTG|BOOST clear, and no boost
+ *    state held (VBUS, a pending field, the wakeup source, the CPU cap);
+ *  - the off/restore path run with the boost off: no MAX77705 write, and
+ *    the four registers read back unchanged;
+ *  - G-USBC-IRQ open: every mask register its setup wrote read back: the
+ *    written bits as written, every other bit as saved before the setup;
+ *    G-USBC-IRQ closed: no write of this part at all;
+ *  - the sleep arbiter's cached OTG-host state equals the port state;
+ *  - the water state (CC_STATUS1 ConnStat), reported.
+ * One line "int15 selftest: otg PASS|FAIL ...".
+ */
+static void tc_selftest(struct s9p_typec *t)
+{
+	static const u8 regs[4] = { CHG_CNFG_00, CHG_CNFG_02, CHG_CNFG_08,
+				    CHG_CNFG_12 };
+	u16 a = t->m->client->addr;
+	int v[4], w[4], i, ret, cc1, cm = -1, pm = -1, im = -1;
+	unsigned long w0 = t->hw4_writes;
+	const char *why = NULL;
+	char irq[112];
+
+	for (i = 0; i < 4; i++) {
+		v[i] = tc_xread(t, CHG_ADDR, regs[i]);
+		if (v[i] < 0 && !why)
+			why = "charger register unreadable";
+	}
+	if (!why && (v[0] & CNFG00_OTG_CTRL))
+		why = "CNFG_00 OTG|BOOST set before any session";
+	if (!why && (t->vbus_on || tc_otg_fields_pending(t) || t->ws_held ||
+		     t->qos_on))
+		why = "boost state not idle";
+
+	/* the off/restore path with nothing on: must not write */
+	ret = tc_otg_off(t, "selftest");
+	if (!why && (ret || t->hw4_writes != w0))
+		why = "the off path wrote with the boost off";
+	for (i = 0; i < 4; i++) {
+		w[i] = tc_xread(t, CHG_ADDR, regs[i]);
+		if (!why && w[i] != v[i])
+			why = "charger register changed across the off path";
+	}
+
+	if (!t->irq_armed) {
+		snprintf(irq, sizeof(irq), "closed (no mask written)");
+		if (!why && t->hw4_writes)
+			why = "MAX77705 written with G-USBC-IRQ and the boost off";
+	} else if (!t->irq_on) {
+		snprintf(irq, sizeof(irq), "armed, NOT serving (%s)",
+			 t->irq_pending ? "0x66 owner not probed" :
+			 t->irq <= 0 ? "no interrupt in DT" : "setup refused or failed");
+		if (!why)
+			why = "G-USBC-IRQ armed but its interrupt is not set up";
+	} else {
+		cm = tc_xread(t, a, REG_CC_INT_M);
+		pm = tc_xread(t, a, REG_PD_INT_M);
+		im = tc_top_read(t, TOP_INTSRC_MASK);
+		snprintf(irq, sizeof(irq),
+			 "OPEN CC_INT_M=%02x PD_INT_M=%02x INTSRC_MASK=%02x (saved %02x %02x %02x)",
+			 ST_B(cm), ST_B(pm), ST_B(im), t->sv_cc_int_m,
+			 t->sv_pd_int_m, t->sv_intsrc_mask);
+		if (!why && (cm < 0 || pm < 0 || im < 0))
+			why = "interrupt mask unreadable";
+		else if (!why &&
+			 (cm != (t->sv_cc_int_m & ~CCINT_CCSTATI) ||
+			  pm != (t->sv_pd_int_m & ~(PDINT_PDMSGI | PDINT_DATAROLEI)) ||
+			  im != ((t->sv_intsrc_mask & ~(INTSRC_CHG_TOP_FG | INTSRC_USBC)) |
+				 INTSRC_CHG_TOP_FG)))
+			why = "interrupt mask not as written";
+	}
+	if (!why && READ_ONCE(s9p_otg_host_cache) != tc_host_state(t))
+		why = "sleep arbiter OTG-host state not the published one";
+
+	cc1 = muic_read(t->m, REG_CC_STATUS1);
+	if (why)
+		dev_err(t->dev, "int15 selftest: otg FAIL %s: CNFG_00=%02x/%02x CNFG_02=%02x/%02x CNFG_08=%02x/%02x CNFG_12=%02x/%02x (before/after the off path, ee unreadable), off %d, hw4 writes %lu->%lu, G-OTG %s, G-USBC-IRQ %s, CC_STATUS1 %02x\n",
+			why, ST_B(v[0]), ST_B(w[0]), ST_B(v[1]), ST_B(w[1]),
+			ST_B(v[2]), ST_B(w[2]), ST_B(v[3]), ST_B(w[3]), ret,
+			w0, t->hw4_writes, t->otg_armed ? "OPEN" : "closed", irq,
+			ST_B(cc1));
+	else
+		dev_info(t->dev, "int15 selftest: otg PASS boost off (CNFG_00=%02x), CNFG_02=%02x CNFG_08=%02x CNFG_12=%02x read back unchanged after the off path (0 writes), G-OTG %s, G-USBC-IRQ %s, port %s, hw4 writes %lu\n",
+			 v[0], v[1], v[2], v[3],
+			 t->otg_armed ? "OPEN" : "closed", irq,
+			 cc1 < 0 ? "water state unreadable" :
+			 cc1 & CC1_CONNSTAT_WATER ? "WATER" : "dry", t->hw4_writes);
+}
+
 /* ---- lifetime ---- */
 
 /*
@@ -1432,6 +1646,9 @@ static struct s9p_typec *tc_probe(struct s9p_muic *m)
 	INIT_DEFERRABLE_WORK(&t->idle, tc_idle_work);
 	t->otg_armed = of_property_read_bool(np, "samsung,g-otg-armed");
 	t->irq_armed = of_property_read_bool(np, "samsung,g-usbc-irq-armed");
+	/* int15 trial self-test (trial DTBs only): set before anything polls */
+	t->st_pending = of_property_read_bool(np, "samsung,otg-selftest");
+	t->st_deadline = jiffies + msecs_to_jiffies(TC_SELFTEST_WAIT_MS);
 	t->cpu = 4;
 	of_property_read_u32(np, "samsung,otg-cpu", &t->cpu);
 	of_property_read_u32(np, "samsung,otg-cpu-max-khz", &t->cpu_max_khz);
@@ -1601,7 +1818,55 @@ static int s9p_muic_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(s9p_muic_pm, NULL, s9p_muic_resume);
+/*
+ * int15, G-OTG open only (closed: nothing to do, behaviour as before): no
+ * system sleep of any kind (s2idle or deep) with the boost on. The wakeup
+ * source "max77705-otg" stops autosleep and wakeup_count suspends, but a
+ * plain "echo mem > /sys/power/state" does not check it, and the arbiter's
+ * otg-host veto only turns deep into s2idle; in either the freezable USB-C
+ * poll (overcurrent, lost boost, unplug) stops while the boost would run on.
+ * (4.9 did suspend with the boost on, woken by its BYP_I interrupt, which is
+ * not used here; hardware-4.md S5.) From .prepare to .complete no session
+ * is started (the interrupt thread still runs until the IRQs are
+ * suspended); .complete polls at once.
+ */
+static int s9p_muic_prepare(struct device *dev)
+{
+	struct s9p_muic *m = dev_get_drvdata(dev);
+	struct s9p_typec *t = m->tc;
+	int ret = 0;
+
+	if (!t || !t->otg_armed)
+		return 0;
+	mutex_lock(&t->lock);
+	if (t->vbus_on) {
+		ret = -EBUSY;
+		dev_err_ratelimited(t->dev, "system sleep refused: VBUS boost on (G-OTG session; the charger watch does not run in a sleep)\n");
+	} else {
+		t->sleeping = true;
+	}
+	mutex_unlock(&t->lock);
+	return ret;
+}
+
+static void s9p_muic_complete(struct device *dev)
+{
+	struct s9p_muic *m = dev_get_drvdata(dev);
+	struct s9p_typec *t = m->tc;
+
+	if (!t || !t->otg_armed)
+		return;
+	mutex_lock(&t->lock);
+	t->sleeping = false;
+	mutex_unlock(&t->lock);
+	mod_delayed_work(system_freezable_power_efficient_wq, &t->work, 0);
+}
+
+static const struct dev_pm_ops s9p_muic_pm __maybe_unused = {
+	.prepare = pm_sleep_ptr(s9p_muic_prepare),
+	.complete = pm_sleep_ptr(s9p_muic_complete),
+	SYSTEM_SLEEP_PM_OPS(NULL, s9p_muic_resume)
+};
 
 static const struct of_device_id s9p_muic_of_match[] = {
 	{ .compatible = "samsung,exynos9810-max77705-muic" },
