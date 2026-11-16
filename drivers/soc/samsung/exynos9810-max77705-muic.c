@@ -100,6 +100,21 @@ int exynos9810_max77705_muic_write_count(void)
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_muic_write_count);
 
+/* int15: see include/linux/soc/samsung/exynos9810-max77705-muic.h */
+static DEFINE_MUTEX(s9p_chg_cnfg00_lock);
+
+void exynos9810_max77705_chg_cnfg00_lock(void)
+{
+	mutex_lock(&s9p_chg_cnfg00_lock);
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_chg_cnfg00_lock);
+
+void exynos9810_max77705_chg_cnfg00_unlock(void)
+{
+	mutex_unlock(&s9p_chg_cnfg00_lock);
+}
+EXPORT_SYMBOL_GPL(exynos9810_max77705_chg_cnfg00_unlock);
+
 struct s9p_typec;
 
 struct s9p_muic {
