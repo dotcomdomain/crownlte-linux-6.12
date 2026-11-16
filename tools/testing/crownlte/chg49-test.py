@@ -1617,6 +1617,10 @@ def main():
                {0: dict(kind=K_DCP), 3: dict(tb=420, v=3950), 8: dict(tb=510), 12: dict(tb=300)}, 20,
                post=lambda polls, arecs: None if any((p["regs"][3] & 0x3f) == 0x03 for p in polls[3:8]) and
                (polls[-1]["regs"][3] & 0x3f) == 0x13 else "CV not 4150 in the top-up or not 4350 after the recovery")
+        simple("S3: the USB-C status unreadable with the cable on, AICL settled at 400 mA: no raise to 425 mA",
+               {0: dict(kind=K_DCP, cap=400)}, 9, injs={i: INJ_USBC for i in range(4, 9)},
+               post=lambda polls, arecs: None if all(p["regs"][0] <= 0x0f for p in polls[2:]) else
+               "input above the AICL's 400 mA while the USB-C status is unreadable")
         simple("S3: an unplug with the USB-C status unreadable after AICL settled at 400 mA: no raise to 425 mA",
                {0: dict(kind=K_DCP, cap=400), 5: dict(kind=K_NONE, cap=0)}, 9, injs={i: INJ_USBC for i in range(5, 9)},
                post=lambda polls, arecs: None if all(p["regs"][0] <= 0x0f for p in polls[2:]) else
