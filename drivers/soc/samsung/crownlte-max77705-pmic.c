@@ -39,6 +39,9 @@
  * child node (samsung,haptic-selftest, samsung,led-selftest), run once in
  * probe before the sysfs files exist, through the normal gated paths, with
  * a read-back of every register written; one "int15 selftest:" line each.
+ * int15 s1: a FAIL blocks that function for the boot (never registered, no
+ * MOTOR_EN set / no LED enabled again) while its cleanup (motor off, LED
+ * off at suspend, shutdown, remove) still runs.
  *
  * int13-fix B1: this driver is the ONE owner of 0x66 (its DT client exists
  * from the adapter registration on, so no other driver can create a client
@@ -310,6 +313,13 @@ struct mx_haptic {
 	 * (off_owed) and refusing suspend until that is confirmed.
 	 */
 	bool quarantined;
+	/*
+	 * int15 s1: the trial self-test failed. Never registered, MOTOR_EN is
+	 * never set and no non-neutral PWM is applied again this boot
+	 * (mx_haptic_en_on()/mx_haptic_pwm_run() refuse); only the stop path
+	 * (suspend, shutdown, remove, the EN-off retry) still runs.
+	 */
+	bool blocked;
 };
 
 struct mx_led {
@@ -324,6 +334,8 @@ struct mx_led {
 	u8 lowpower;			/* 4.9: any u8, low power only when 1 */
 	u8 pattern;
 	bool touched;			/* we wrote LED state this boot */
+	/* int15 s1: self-test FAIL: no sysfs, no LEDEN enable bit, only the off path */
+	bool blocked;
 };
 
 struct mx_pmic {
@@ -529,6 +541,9 @@ static int mx_haptic_pwm_run(struct mx_haptic *h, u32 duty)
 {
 	struct pwm_state st;
 
+	/* s1: after a failed self-test only the neutral (fail-safe) PWM */
+	if (h->blocked && duty != h->period / 2)
+		return -EPERM;
 	pwm_init_state(h->pwm, &st);
 	st.period = h->period;
 	st.duty_cycle = duty;
@@ -597,6 +612,9 @@ static int mx_haptic_en_on(struct mx_haptic *h)
 {
 	int ret;
 
+	/* s1: the one place MOTOR_EN is set; never after a failed self-test */
+	if (h->blocked)
+		return -EPERM;
 	ret = mx_update(h->mx, MX_HAPTIC, MX_REG_MCONFIG,
 			MX_MOTOR_LRA | MX_MOTOR_EN, MX_MOTOR_LRA | MX_MOTOR_EN);
 	if (ret)
@@ -628,7 +646,8 @@ static int mx_haptic_en_off(struct mx_haptic *h)
 			MX_MOTOR_LRA | MX_MOTOR_EN, 0);
 	if (ret) {
 		ret = mx_update(h->mx, MX_HAPTIC, MX_REG_MCONFIG, MX_MOTOR_EN, 0);
-		if (!ret)
+		/* s1: EN confirmed off; LRA once more, best effort (not the fail-safe) */
+		if (!ret && mx_update(h->mx, MX_HAPTIC, MX_REG_MCONFIG, MX_MOTOR_LRA, 0))
 			dev_err(&h->mx->client->dev,
 				"haptic: MOTOR_LRA clear not confirmed, MOTOR_EN off confirmed\n");
 	}
@@ -905,22 +924,34 @@ int crownlte_max77705_haptic_homekey(bool press)
 	h = mx_owner ? mx_owner->haptic : NULL;
 	if (h && h->to_dev) {
 		mutex_lock(&h->lock);
-		if (h->dead || h->quarantined) {
+		if (h->dead || h->quarantined || h->blocked) {
 			ret = -ESHUTDOWN;
+		} else if (!h->intensity) {
+			/* s1 (deviation): intensity 0 never drives; 4.9 set MOTOR_EN anyway */
+			ret = 0;
+			if (crownlte_loglimit(&mx_haptic_ll))
+				dev_info(&h->mx->client->dev,
+					 "haptic: homekey %s at intensity 0: no drive\n",
+					 press ? "press" : "release");
 		} else {
+			/*
+			 * s1 (deviation): the PWM at the duty of the normal run
+			 * path for the current intensity, then MOTOR_EN (4.9 set
+			 * MOTOR_EN with the PWM as it was: stopped when idle).
+			 */
 			h->timeout = 7;		/* 4.9 HOMEKEY_DURATION */
-			ret = mx_haptic_en_on(h);
+			ret = mx_haptic_drive(h);
 			if (ret) {
-				h->on = true;
+				h->on = true;	/* make the stop path run fully */
 				mx_haptic_stop_locked(h);
 			} else {
 				mx_haptic_arm(h, h->timeout);
 			}
 			if (ret || crownlte_loglimit(&mx_haptic_ll))
 				dev_info(&h->mx->client->dev,
-					 "haptic: homekey %s, intensity %d, %u ms%s\n",
-					 press ? "press" : "release",
-					 h->force_touch_intensity, h->timeout,
+					 "haptic: homekey %s, intensity %u, duty %u/%u ns, %u ms%s\n",
+					 press ? "press" : "release", h->intensity,
+					 h->duty, h->period, h->timeout,
 					 ret ? " FAILED" : "");
 		}
 		mutex_unlock(&h->lock);
@@ -1491,12 +1522,23 @@ static int mx_haptic_probe(struct mx_pmic *mx, struct device_node *np, bool self
 
 	if (selftest) {
 		ret = mx_haptic_selftest(h);
-		if (h->off_owed) {
-			dev_err(dev, "haptic: MOTOR_EN off unconfirmed after the self-test: quarantined, retrying, suspend refused\n");
+		if (ret || h->off_owed) {
+			/*
+			 * s1: blocked for the boot, kept (quarantined) for its
+			 * cleanup: one more full stop now, and again at suspend,
+			 * shutdown and remove; the EN-off retry if owed.
+			 */
+			mutex_lock(&h->lock);
+			h->blocked = true;
+			h->quarantined = true;
+			mx_haptic_packets_clear(h);
+			h->on = true;
+			mx_haptic_stop_locked(h);
+			mutex_unlock(&h->lock);
+			dev_err(dev, "haptic: self-test failed: blocked for this boot%s\n",
+				h->off_owed ? ", MOTOR_EN off unconfirmed: retrying, suspend refused" : "");
 			return -EIO;
 		}
-		if (ret)
-			goto release;
 	}
 
 	ret = class_register(&mx_timed_output_class);
@@ -1554,7 +1596,7 @@ static void mx_haptic_quiesce(struct mx_haptic *h, bool dead)
 	mutex_lock(&h->lock);
 	/* a stop here is 4.9's enable 0: the packet sequence is dropped */
 	mx_haptic_packets_clear(h);
-	if (h->on || h->off_owed)
+	if (h->on || h->off_owed || h->blocked)
 		mx_haptic_stop_locked(h);
 	mutex_unlock(&h->lock);
 }
@@ -1598,18 +1640,25 @@ static int mx_led_ramp(struct mx_led *l, int up, int down)
  * LEDEN state. A failed current write skips the LEDEN write (deliberate:
  * 4.9 went on and enabled the LED at an unknown current).
  */
+/* every LEDEN write; s1: no enable bit after a failed self-test */
+static int mx_led_leden(struct mx_led *l, u8 mask, u8 val)
+{
+	if (l->blocked && (val & mask))
+		return -EPERM;
+	return mx_update(l->mx, MX_LED, MX_REG_LEDEN, mask, val);
+}
+
 static int mx_led_set_state(struct mx_led *l, int n, unsigned int br, u8 state)
 {
 	u8 v = mx_led_ratio_br(br, l->lowpower == 1 ? l->ratio_low[n] : l->ratio[n]);
 	int ret;
 
 	if (!v)
-		ret = mx_update(l->mx, MX_LED, MX_REG_LEDEN, 3 << (2 * n), 0);
+		ret = mx_led_leden(l, 3 << (2 * n), 0);
 	else
 		ret = mx_update(l->mx, MX_LED, MX_REG_LED0BRT + n, 0xff, v);
 	if (!ret)
-		ret = mx_update(l->mx, MX_LED, MX_REG_LEDEN, 3 << (2 * n),
-				state << (2 * n));
+		ret = mx_led_leden(l, 3 << (2 * n), state << (2 * n));
 	l->touched = true;
 	return ret;
 }
@@ -1644,7 +1693,7 @@ static int mx_led_do_blink(struct mx_led *l, u32 color, unsigned int on,
 		en |= LED_BLINK << (2 * n);
 	}
 	ret |= mx_led_blink(l, on, off);
-	ret |= mx_update(l->mx, MX_LED, MX_REG_LEDEN, 0xff, en);
+	ret |= mx_led_leden(l, 0xff, en);
 	return ret ? -EIO : 0;
 }
 
@@ -1963,10 +2012,7 @@ out:
 		 pre[0], pre[1], pre[2], pre[3], run[0], run[1], run[2], run[3],
 		 off[0], off[1], off[2], off[3]);
 	if (st.step) {
-		/* never leave a LED lit after a failed test */
-		mutex_lock(&l->lock);
-		mx_led_reset(l);
-		mutex_unlock(&l->lock);
+		/* the caller blocks the LED and turns it off (never left lit) */
 		dev_err(st.dev, "int15 selftest: led FAIL step=%s reg=%s want=0x%x got=0x%x\n",
 			st.step, st.reg, st.want, st.got);
 		return -EIO;
@@ -2021,8 +2067,17 @@ static int mx_led_probe(struct mx_pmic *mx, struct device_node *np, bool selftes
 
 	if (selftest) {
 		ret = mx_led_selftest(l);
-		if (ret)
+		if (ret) {
+			/* s1: blocked for the boot, kept for the off path (shutdown, remove) */
+			mutex_lock(&l->lock);
+			l->blocked = true;
+			if (mx_led_reset(l))
+				dev_err(dev, "led: off after the failed self-test failed, retried at shutdown\n");
+			mutex_unlock(&l->lock);
+			mx->led = l;
+			dev_err(dev, "led: self-test failed: blocked for this boot\n");
 			return ret;
+		}
 	}
 
 	/* no parent: the vendor policy labels /sys/devices/virtual/sec/led/led_blink */
@@ -2070,9 +2125,12 @@ static void mx_selftest(struct mx_pmic *mx, int hret, int lret)
 		 "hw1 selftest: max77705-pmic %s id=0x%02x rev=0x%02x mainctrl1=0x%02x mconfig=0x%02x leden=0x%02x haptic=%s led=%s\n",
 		 (hret || lret) ? "FAIL" : "PASS", id, rev, mc1, mcfg, leden,
 		 !mx->gate[MX_HAPTIC] ? (hret ? "error" : "gate-closed") :
+		 mx->haptic && mx->haptic->blocked ? "selftest-failed" :
 		 mx->haptic && mx->haptic->quarantined ? "quarantined-off-owed" :
 		 hret ? "error" : "armed",
-		 !mx->gate[MX_LED] ? "gate-closed" : lret ? "error" : "armed");
+		 !mx->gate[MX_LED] ? "gate-closed" :
+		 mx->led && mx->led->blocked ? "selftest-failed" :
+		 lret ? "error" : "armed");
 }
 
 static int mx_probe(struct i2c_client *client)
@@ -2149,7 +2207,9 @@ static int mx_probe(struct i2c_client *client)
 		/* never defer once the haptic may own hardware state */
 		if (lret) {
 			dev_err(dev, "led: not registered (%d)\n", lret);
-			mx->gate[MX_LED] = false;
+			/* a blocked LED keeps the gate for its off path only */
+			if (!mx->led)
+				mx->gate[MX_LED] = false;
 		}
 	} else {
 		dev_info(dev, "led: gate G-LED closed, nothing registered or written\n");
