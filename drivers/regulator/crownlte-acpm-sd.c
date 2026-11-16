@@ -113,7 +113,11 @@ static int sd_is_enabled(struct regulator_dev *rdev)
 
 /*
  * int15 s3 (Sol R3 S10): the I/O rail is never on while the card supply is
- * off (an I/O rail into an unpowered card back-powers it). Enforced where a
+ * off. A design choice on an unverified circuit assumption (a powered I/O
+ * rail into an unpowered card may back-power it; the board's pull-up
+ * supplies and isolation are not known), enforced conservatively and not
+ * hardware-verified (the attended int15-sd run is the evidence needed
+ * before G-SD reaches the daily DTB). Enforced where a
  * rail is switched, for every caller (card host power on/off, the regulator
  * core's unused-rail cleanup, regulator_force_disable(), the self-test FAIL
  * cleanup): vmmc goes off only while vqmmc freshly reads off, vqmmc goes on
@@ -633,6 +637,8 @@ static void sd_fail_off(struct device *dev)
  */
 static const int sd_reg_order[SD_NUM] = { SD_VQMMC, SD_VMMC };
 
+static bool sd_found_on_warned;	/* the closed-gate warning, once per boot */
+
 static int sd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -721,15 +727,18 @@ static int sd_probe(struct platform_device *pdev)
 		dev_info(dev, "G-SD closed: rails not registered, no SD host (int14 r6 behaviour until the int15-sd hardware test)\n");
 	/*
 	 * int15 s3 (owner, Sol R3): with the gate closed nothing switches a rail
-	 * the boot firmware left on (no write is allowed); say so once per boot,
-	 * from the two reads above (probe runs once: it defers only before them
-	 * and does not fail after them with the gate closed).
+	 * the boot firmware left on (no write is allowed); say so from the two
+	 * reads above, strictly once per boot (int15 s4, Sol R4 S13: a static
+	 * flag, not per probe: a deferred or repeated probe does not repeat it).
 	 */
 	if (policy != 1 && !rr[SD_VMMC] && !rr[SD_VQMMC] &&
-	    ((v[SD_VMMC] | v[SD_VQMMC]) & ACPM_MFD_SD_RAIL_MASK))
+	    ((v[SD_VMMC] | v[SD_VQMMC]) & ACPM_MFD_SD_RAIL_MASK) &&
+	    !sd_found_on_warned) {
+		sd_found_on_warned = true;
 		dev_warn(dev, "G-SD closed: SD rails found powered at boot (L31CTRL(0x68)=%#04x vmmc %s, L2CTRL1(0x4a)=%#04x vqmmc %s): left unchanged: gate closed\n",
 			 v[SD_VMMC], sd_state_name(SD_VMMC, v[SD_VMMC]),
 			 v[SD_VQMMC], sd_state_name(SD_VQMMC, v[SD_VQMMC]));
+	}
 	if (st_failed)
 		dev_err(dev, "int15 selftest: sd-rail FAIL: rails not registered this boot, no SD host\n");
 	return 0;
