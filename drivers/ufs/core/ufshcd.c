@@ -3094,13 +3094,41 @@ static bool ufshcd_crownlte_rpmb_ro(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 				      scsi_bufflen(cmd),
 				      !!(cmd->flags & SCMD_CROWNLTE_RPMB_RO),
 				      frame_req);
+	/* per queue attempt: a requeue or retry is validated (and counted) again */
 	if (!ok)
 		atomic_inc(&hba->crownlte_rpmb_refused);
 	else if (c[0] == SECURITY_PROTOCOL_OUT)
-		atomic_inc(&hba->crownlte_rpmb_out_ok);
+		atomic_inc(&hba->crownlte_rpmb_out_checked);
 	else
-		atomic_inc(&hba->crownlte_rpmb_in_ok);
+		atomic_inc(&hba->crownlte_rpmb_in_checked);
 	return ok;
+}
+
+/*
+ * crownlte TEE R1: which relay SECURITY PROTOCOL command this is (0 none,
+ * 1 OUT, 2 IN). Taken before ufshcd_send_command(): the command may
+ * complete and be reused as soon as it is submitted.
+ */
+static int ufshcd_crownlte_rpmb_kind(const struct scsi_cmnd *cmd)
+{
+	if (!(cmd->flags & SCMD_CROWNLTE_RPMB_RO))
+		return 0;
+	if (cmd->cmnd[0] == SECURITY_PROTOCOL_OUT)
+		return 1;
+	return cmd->cmnd[0] == SECURITY_PROTOCOL_IN ? 2 : 0;
+}
+
+/*
+ * A relay command reached the controller. Every such submission passed
+ * ufshcd_crownlte_rpmb_ro() earlier in the same ufshcd_queuecommand() call
+ * whenever the read-only guard is armed.
+ */
+static void ufshcd_crownlte_rpmb_submitted(struct ufs_hba *hba, int kind)
+{
+	if (kind == 1)
+		atomic_inc(&hba->crownlte_rpmb_out_submitted);
+	else if (kind == 2)
+		atomic_inc(&hba->crownlte_rpmb_in_submitted);
 }
 
 /**
@@ -3115,7 +3143,7 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	struct ufs_hba *hba = shost_priv(host);
 	int tag = scsi_cmd_to_rq(cmd)->tag;
 	struct ufshcd_lrb *lrbp;
-	int err = 0;
+	int err = 0, rpmb_kind;
 	struct ufs_hw_queue *hwq = NULL;
 
 	/* Reject host data writes before DMA mapping, keys or submission. */
@@ -3210,7 +3238,9 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	if (hba->mcq_enabled)
 		hwq = ufshcd_mcq_req_to_hwq(hba, scsi_cmd_to_rq(cmd));
 
+	rpmb_kind = ufshcd_crownlte_rpmb_kind(cmd);
 	ufshcd_send_command(hba, tag, hwq);
+	ufshcd_crownlte_rpmb_submitted(hba, rpmb_kind);
 
 out:
 	if (ufs_trigger_eh(hba)) {

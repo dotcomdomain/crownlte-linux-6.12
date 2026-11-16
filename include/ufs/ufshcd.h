@@ -1036,12 +1036,16 @@ struct ufs_hba {
 	 */
 	bool crownlte_sys_pm;
 	/*
-	 * crownlte TEE R1: SECURITY PROTOCOL commands the read-only guard
-	 * passed (relay OUT/IN) or refused (ufshcd_crownlte_rpmb_ro()).
+	 * crownlte TEE R1: SECURITY PROTOCOL queue attempts the read-only
+	 * guard validated (every attempt, retries and requeues included) or
+	 * refused (ufshcd_crownlte_rpmb_ro()), and relay commands actually
+	 * handed to the controller (ufshcd_crownlte_rpmb_submitted()).
 	 */
-	atomic_t crownlte_rpmb_out_ok;
-	atomic_t crownlte_rpmb_in_ok;
+	atomic_t crownlte_rpmb_out_checked;
+	atomic_t crownlte_rpmb_in_checked;
 	atomic_t crownlte_rpmb_refused;
+	atomic_t crownlte_rpmb_out_submitted;
+	atomic_t crownlte_rpmb_in_submitted;
 
 	/* Auto-Hibernate Idle Timer register value */
 	u32 ahit;

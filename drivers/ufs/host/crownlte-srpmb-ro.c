@@ -33,7 +33,11 @@
  *
  * Every request is logged (sequence number, decision, frame type, address,
  * block count, length; never nonce, MAC or data) and counted; sysfs "stats"
- * shows the counters, "ready" becomes 1 after the WSM registration.
+ * shows the counters, "ready" becomes 1 after the WSM registration. Counter
+ * levels (Sol R1-S2): out_sent/in_sent count logical commands (one
+ * scsi_execute_cmd() each); the guard's *_checked count validated queue
+ * attempts (requeues and retries are validated again) and *_submitted the
+ * commands actually handed to the controller.
  * DT: "samsung,ufs-srpmb-ro", disabled except in the TEE R1 trial DTBs.
  */
 
@@ -121,8 +125,8 @@ struct srpmb_ro {
 	atomic_t irqs;
 	atomic_t reads_ok;
 	atomic_t reads_failed;
-	atomic_t out_sent;		/* SECURITY PROTOCOL OUT issued (0x0004 frames) */
-	atomic_t in_sent;		/* SECURITY PROTOCOL IN issued */
+	atomic_t out_sent;		/* logical SECURITY PROTOCOL OUT (0x0004 frames) */
+	atomic_t in_sent;		/* logical SECURITY PROTOCOL IN */
 	atomic_t suspended_busy;	/* requests answered FAIL_SUSPEND */
 	atomic_t decisions[SRPMB_RO_NR_DECISIONS];
 };
@@ -456,7 +460,8 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 		"refused=%u wsm_counter=%d wsm_write=%d wsm_unknown=%d read_len=%d "
 		"frame_key=%d frame_counter=%d frame_write=%d frame_result=%d "
 		"frame_config=%d frame_other=%d suspended=%d "
-		"guard_out_ok=%d guard_in_ok=%d guard_refused=%d\n",
+		"guard_out_checked=%d guard_in_checked=%d guard_refused=%d "
+		"guard_out_submitted=%d guard_in_submitted=%d\n",
 		atomic_read(&s->irqs), D(SERVE_READ), atomic_read(&s->reads_ok),
 		atomic_read(&s->reads_failed), atomic_read(&s->out_sent),
 		atomic_read(&s->in_sent), refused,
@@ -465,9 +470,11 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 		D(REFUSE_FRAME_WRITE), D(REFUSE_FRAME_RESULT),
 		D(REFUSE_FRAME_CONFIG), D(REFUSE_FRAME_OTHER),
 		atomic_read(&s->suspended_busy),
-		hba ? atomic_read(&hba->crownlte_rpmb_out_ok) : -1,
-		hba ? atomic_read(&hba->crownlte_rpmb_in_ok) : -1,
-		hba ? atomic_read(&hba->crownlte_rpmb_refused) : -1);
+		hba ? atomic_read(&hba->crownlte_rpmb_out_checked) : -1,
+		hba ? atomic_read(&hba->crownlte_rpmb_in_checked) : -1,
+		hba ? atomic_read(&hba->crownlte_rpmb_refused) : -1,
+		hba ? atomic_read(&hba->crownlte_rpmb_out_submitted) : -1,
+		hba ? atomic_read(&hba->crownlte_rpmb_in_submitted) : -1);
 #undef D
 }
 static DEVICE_ATTR_RO(stats);
