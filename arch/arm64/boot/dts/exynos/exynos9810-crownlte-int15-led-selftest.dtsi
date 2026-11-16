@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * int15 TRIAL ONLY: the G-LED self-test switch, nothing else. Include after
+ * exynos9810-crownlte-hw1-led-armed.dtsi (without the gate the driver only
+ * prints "int15 selftest: led SKIP gate G-LED closed"). At probe, before
+ * /sys/class/sec/led exists: the led_blink path with "0x00000001 500 500"
+ * (blue, lowest current, lit for the few ms of the read-back), read-back of
+ * LEDEN/LED3BRT/LEDRMP/LEDBLNK, the off path (4.9 reset), read-back (all
+ * off), LED3BRT restored; one line "int15 selftest: led PASS|FAIL ...". A
+ * FAIL leaves the LED off and unregistered. Never in the daily DTB.
+ */
+
+&hw1_max77705_pmic {
+	rgb {
+		samsung,led-selftest;
+	};
+};

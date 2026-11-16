@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OWNER GATE G-LED OPEN (int15 split of the hw1 armed dtsi). Include on top
+ * of a DTB that has exynos9810-crownlte-hw1-max77705.dtsi. Enables the
+ * notification LED MAX77705 writes (LEDEN, LED1-3BRT, LEDRMP, LEDBLNK) and
+ * /sys/class/sec/led. Needs neither the PWM nor the motor pins; G-HAPTIC
+ * is independent (exynos9810-crownlte-hw1-haptic-armed.dtsi).
+ */
+
+&hw1_max77705_pmic {
+	rgb {
+		samsung,g-led-armed;
+	};
+};

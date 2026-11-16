@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OWNER GATE G-HAPTIC OPEN (int15 split of the hw1 armed dtsi). Include on
+ * top of a DTB that has exynos9810-crownlte-hw1-max77705.dtsi. Enables the
+ * haptic MAX77705 writes (MAINCTRL1 BIASEN, MCONFIG LRA/EN/DIVIDER), the AP
+ * PWM timer 1 (TOUT1 on gpp3-1) and the gpg1-7 motor boost line; G-LED is
+ * independent (exynos9810-crownlte-hw1-led-armed.dtsi).
+ *
+ * 4.9 parity added in int15 (exynos9810-crownlte_eur_open_26.dts):
+ * - motor-boost-en (4.9 :2393-2402) also has samsung,pin-con-pdn = <0>
+ *   and samsung,pin-pud-pdn = <0>: in the SoC power-down state gpg1-7 is
+ *   output 0, no pull (the boost is off in sleep).
+ * - the PWM block gets the 4.9 timer init (4.9 pwm-samsung.c:691-698,
+ *   :800): prescalers 0 at probe and resume, divider mux 0 at probe
+ *   (samsung,tcfg-init, drivers/pwm/pwm-samsung.c).
+ */
+
+&hw1_pwm {
+	samsung,tcfg-init;
+	status = "okay";
+};
+
+&hw1_motor_boost {
+	samsung,pin-con-pdn = <0>;
+	samsung,pin-pud-pdn = <0>;
+};
+
+&hw1_max77705_pmic {
+	haptic {
+		samsung,g-haptic-armed;
+	};
+};

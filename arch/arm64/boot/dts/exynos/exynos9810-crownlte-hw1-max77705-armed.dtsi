@@ -5,18 +5,9 @@
  * so the armed tree is known to build. Including it enables MAX77705 writes
  * (MAINCTRL1 BIASEN, MCONFIG LRA/EN/DIVIDER; LEDEN, LED1-3BRT, LEDRMP,
  * LEDBLNK), the AP PWM timer 1 and the gpg1-7 motor boost line.
+ *
+ * int15: both gates, each from its own dtsi so either can be armed alone.
  */
 
-&hw1_pwm {
-	status = "okay";
-};
-
-&hw1_max77705_pmic {
-	haptic {
-		samsung,g-haptic-armed;
-	};
-
-	rgb {
-		samsung,g-led-armed;
-	};
-};
+#include "exynos9810-crownlte-hw1-haptic-armed.dtsi"
+#include "exynos9810-crownlte-hw1-led-armed.dtsi"
