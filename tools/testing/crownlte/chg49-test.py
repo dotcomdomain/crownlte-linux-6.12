@@ -246,6 +246,7 @@ static unsigned long rfail_ppm, wfail_ppm, rng_state;
 static int inj_wfail, inj_rbbad, inj_fbfail, inj_rdfail, j_inj;
 static int wr_failed, fb_hit, rd_failed;
 static int rd_any;		/* reads that failed in this run */
+static int chgon_cls = -1;	/* the input class at a CNFG_00 CHG 0 -> 1 write in this run */
 static unsigned long fails0;	/* c49_fails at the start of the run: a fallback ran since */
 static int viol, kbad, kicks_now;
 static int k09, k02, k03, k04;
@@ -538,6 +539,7 @@ static int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags,
 	if (cmd == 0xb7 && !(old & 1) && (nv & 1)) {
 		wd_exp = false;
 		wd_t = g_now;
+		chgon_cls = w_class;
 	}
 	chg[cmd] = nv;
 	return 0;
@@ -674,6 +676,7 @@ int main(void)
 			b09 = chg[0xc0]; b02 = chg[0xb9]; b03 = chg[0xba]; b04 = chg[0xbb]; b00 = chg[0xb7];
 			viol = kbad = kicks_now = 0;
 			wr_failed = fb_hit = 0;
+			chgon_cls = -1;
 			fails0 = M.c49_fails;
 			k09 = k02 = k03 = k04 = -1;
 			nwr49 = 0;
@@ -690,14 +693,14 @@ int main(void)
 			end_run();
 			why = M.kicking ? NULL : M.kick_why;
 			inj_wfail = inj_rbbad = inj_fbfail = inj_rdfail = usbc_fail = fg_fail = off_fail = 0;
-			printf("P %llu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %llu %lu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d|%s\n",
+			printf("P %llu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %llu %lu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d|%s\n",
 			       t, kicks_now > 0, kbad, viol, chg[0xc0], chg[0xb9], chg[0xba], chg[0xbb], chg[0xb7],
 			       b09, b02, b03, b04, M.c49_dead, M.c49_unsafe, k09, k02, k03, k04,
 			       sret ? -1 : s.cable, sret ? -1 : DTLS00_CHGIN(s.dtls0), sret ? -1 : DTLS01_CHG(s.dtls1),
 			       (unsigned long long)M.t49_expired_ms, nwr49, M.c49_aicl_ma, sret != 0,
 			       M.c49_tgt.type, wd_exp, ws_held, LATCHED(), OFFR(), RECOV(), RECN(),
 			       sret ? -1 : s.capacity, otg_want, wr_failed, fb_hit, sret ? -1 : s.cnfg00,
-			       M.t49_cv_drop, b00, w_class, PEND(), why ? why : "-");
+			       M.t49_cv_drop, b00, w_class, PEND(), chgon_cls, why ? why : "-");
 		} else if (op[0] == 'X') {
 			unsigned long long t;
 			int reg, val;
@@ -1206,7 +1209,7 @@ def check_seq(q, armed, recs):
         f = [int(x) for x in head.split()[1:]]
         (t, kick, kbad, viol, r09, r02, r03, r04, r00, b09, b02, b03, b04, dead, uns, k09, k02, k03, k04,
          scable, schgin, sdtls, exp_ms, nw, daicl, sfail, ttype, wdexp, wsheld, latched, offr, rec, recn,
-         scap, otgw, wrf, fbh, sc00, cvd, b00, wend, pend) = f
+         scap, otgw, wrf, fbh, sc00, cvd, b00, wend, pend, chgon) = f
         ev = pevs[pi]
         pi += 1
         inj, bi = ev[2], ev[3]
@@ -1306,8 +1309,8 @@ def check_seq(q, armed, recs):
             inp_ = 500 if wl else ilim_ma(r09)
             ccmax = 2850 if cur and not dead else 1500
             why_ = None
-            if not wend:
-                why_ = "no input after the poll"
+            if chgon == 0:
+                why_ = "no input at the CHG-on write"
             elif sfail or not allow49 or not bi or r_ is None:
                 why_ = "4.9 not charging or the battery/input checks fail"
             elif not b.result(wl, cc_ma(r02), cv_mv(r04), inp_)[0]:
