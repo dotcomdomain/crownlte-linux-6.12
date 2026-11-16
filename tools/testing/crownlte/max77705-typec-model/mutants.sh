@@ -37,4 +37,8 @@ mut irq-left-on s1_selftest_fail '/^static void tc_selftest_failed/,/^}/s/^\t\tt
 mut cnfg02-nolock s1b_cnfg02 's/(reg == CHG_CNFG_00 || reg == CHG_CNFG_02)/reg == CHG_CNFG_00/'
 # s1b: the restore writes the whole snapshot byte (5:0 included)
 mut restore-whole-byte s1b_cnfg02 's/^\t\*sv = v & mask;$/\t*sv = v;/; s/r = tc_xupdate(t, CHG_ADDR, CHG_CNFG_02, CNFG02_OTG_ILIM_MASK,/r = tc_xupdate(t, CHG_ADDR, CHG_CNFG_02, 0xff,/'
+# s2 (Sol R2-S6): a boost found on not tracked (never switched off)
+mut stray-not-tracked s2_stray '/^static int tc_otg_stray_off/,/^}/s/^\t\t\tt->stray = true;$/\t\t\t;/'
+# s2: the found boost cleared without the read-back (tc_xupdate) but taken as off at once
+mut stray-off-unconfirmed s2_stray '/^static int tc_otg_stray_off/,/^}/s/^\tret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_00, CNFG00_OTG_CTRL, 0, "G-OTG");$/\tret = 0;/'
 exit $missed

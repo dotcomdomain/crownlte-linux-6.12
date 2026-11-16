@@ -47,7 +47,7 @@ static void tr(unsigned long long x)
 }
 
 /* int15: every driver log line; the trial self-test result is captured */
-static int st_pass, st_fail, st_blocked;
+static int st_pass, st_fail, st_blocked, st_closed_found;
 static char st_line[600];
 
 void model_log(const char *lvl, const char *fmt, ...)
@@ -66,6 +66,8 @@ void model_log(const char *lvl, const char *fmt, ...)
 	}
 	if (strstr(buf, "int15 selftest: otg PASS"))
 		st_pass++;
+	if (strstr(buf, "with G-OTG closed: left as found"))
+		st_closed_found++;
 	if (strstr(buf, "blocked for this boot")) {
 		st_blocked++;
 	} else {
@@ -91,6 +93,15 @@ static int hold_cancel_ok;		/* since the hold was set: CCStat 0 read or PR_Swap 
 static int hold_sink_seen;		/* sink observed while the hold existed or right before it (source edge possible) */
 static int last_usb_cc;			/* last CCStat 0/1/2 read successfully */
 static int write_faults;		/* charger write failures injected (mismatch allowed) */
+/*
+ * s2 (Sol R2-S6): OTG|BOOST already set at boot (pre_probe boost_at_boot);
+ * CNFG_00 reads (any reader); MODEL_TRACE_S2=1: the trace leaves out the one
+ * CNFG_00 read s2 adds at the first poll of a G-OTG-open instance (the only
+ * difference to the earlier drivers with no boost found on).
+ */
+static int boot_boost, trace_s2, c00_first_seen;
+static long rd_c00;
+static struct device_node np;	/* (tentative: defined with the DT shim below) */
 /*
  * int15: the battery monitor's G-CHG-RESTART CNFG_00 RMW (CHG bit 0), as
  * requested in int15-notes/requests-otg.md: atomic under the shared CNFG_00
@@ -125,6 +136,14 @@ static int model_hook_on(void) { return s9p_hook_gen & 1; }
 #define M_STALE_CMD(t)	((t)->hk_stale_cmd)
 #define M_STALE_PD(t)	((t)->hk_stale_pd)
 #define M_ST_FAILED(t)	((t)->st_failed)
+#endif
+/* s2: the d465f5e35 driver (MODEL_OLD_S2) and older have no stray-boost tracking */
+#if defined(MODEL_NO_HOOK) || defined(MODEL_OLD_S1) || defined(MODEL_OLD_S2)
+#define M_STRAY(t)	0
+#define M_HAS_STRAY	0
+#else
+#define M_STRAY(t)	((t)->stray)
+#define M_HAS_STRAY	1
 #endif
 /* s1: the model's own registration generation, and per result/PD code the
  * generation it was read under (a later consumer must never get it) */
@@ -219,6 +238,9 @@ static void hw_reset(void)
 	cc_pending = cc_at = 0;
 	cc_want = reg[A_CHG][0xb9] & 0x3f;
 	glitch_ccm = 0;
+	boot_boost = 0;
+	c00_first_seen = 0;
+	rd_c00 = 0;
 }
 
 static struct s9p_typec *T;
@@ -280,9 +302,16 @@ int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char r
 	int i = aidx(addr);
 
 	assert(i >= 0 && size == I2C_SMBUS_BYTE_DATA);
+	if (i == A_CHG && cmd == 0xb7 && rw == I2C_SMBUS_READ)
+		rd_c00++;
+	if (trace_s2 && M_HAS_STRAY && np.armed_otg && i == A_CHG && cmd == 0xb7 &&
+	    rw == I2C_SMBUS_READ && !c00_first_seen) {
+		c00_first_seen = 1;	/* s2: the stray check, left out of the trace */
+	} else {
 	trace_xfers++;
 	poll_xfers++;
 	tr(((unsigned long long)addr << 24) | ((unsigned long long)(u8)rw << 16) | ((unsigned long long)cmd << 8) | (rw == I2C_SMBUS_WRITE ? d->byte : 0));
+	}
 	if (rw == I2C_SMBUS_READ) {
 		if (dead_rd[i])
 			return -EIO;
@@ -532,8 +561,19 @@ static void check(void)
 		CHECK(wr_count[A_CHG] == 0);
 	if (!np.armed_irq)
 		CHECK(wr_count[A_TOP] == 0 && wr_count[A_USBC] == 0);
-	if (!write_faults)
-		CHECK(hw_on == T->vbus_on);
+	/*
+	 * s2 (R2-S6), with no write_faults exemption: a boost on the charger
+	 * without a session of the driver is one being switched off (G-OTG
+	 * open: stray) or, with G-OTG closed, the one found at boot, untouched.
+	 * Only a session whose boost a charger reset or an injected write
+	 * failure took away may be on in the driver and off on the charger.
+	 */
+	if (hw_on && !T->vbus_on)
+		CHECK(np.armed_otg ? M_STRAY(T) : boot_boost);
+	if (!np.armed_otg)
+		CHECK(!T->vbus_on && hw_on == boot_boost);
+	if (T->vbus_on && !write_faults)
+		CHECK(hw_on);
 	if (T->vbus_on) {
 		CHECK(ws0.active);
 		if (np.cpu_max)
@@ -542,8 +582,10 @@ static void check(void)
 	if (T->vbus_on && !write_faults)
 		CHECK(!T->ovc && !T->lost && !T->fault && T->hold == TC_HOLD_NONE &&
 		      T->pr_src && !T->comm_lost && T->attached);
-	if (!T->vbus_on && T->hold != TC_HOLD_TIMED)
+	if (!T->vbus_on && T->hold != TC_HOLD_TIMED && !M_STRAY(T))
 		CHECK(!ws0.active);
+	if (M_STRAY(T))		/* s2: held until switched off */
+		CHECK(ws0.active);
 	/*
 	 * int15: the CNFG_00 lock is free between polls and no RMW loses the
 	 * battery's CHG bit; no boost before the trial self-test, during a
@@ -626,7 +668,7 @@ static void check(void)
 	CHECK(s9p_hook_gen == model_gen);
 	/* s1 (R1-S4): after a self-test FAIL no boost and no interrupt this boot */
 	if (T->st_failed)
-		CHECK(!T->vbus_on && (!vbus_hw() || write_faults) && !T->irq_on && !T->uicm_on && !T->irq_pending);
+		CHECK(!T->vbus_on && (!vbus_hw() || M_STRAY(T) || !np.armed_otg) && !T->irq_on && !T->uicm_on && !T->irq_pending);
 #endif
 	if (!T->pend_uicm)
 		CHECK(reg[A_USBC][0x0e] == init_usbc[0x0e] && !T->uicm_on);
@@ -701,7 +743,7 @@ static void start(const char *name, int otg, int irq, u32 cpu_max)
 	hold_cancel_ok = hold_sink_seen = 0;
 	last_usb_cc = 0;
 	polls = 0;
-	st_pass = st_fail = st_blocked = 0;
+	st_pass = st_fail = st_blocked = st_closed_found = 0;
 	st_line[0] = 0;
 	if (pre_probe) {
 		pre_probe();
@@ -1646,8 +1688,12 @@ static void s_path_sleep(void)
 /* ---------------- int15 (G-OTG + G-USBC-IRQ audit) ---------------- */
 static void src_at_boot(void) { reg[A_USBC][0x0a] = 2; reg[A_USBC][0x0d] = 0x80; }
 static void wet_src_at_boot(void) { src_at_boot(); reg[A_USBC][0x0b] = 0x02; }
-/* charger and driver disagree on purpose: write_faults allows it */
-static void boost_at_boot(void) { reg[A_CHG][0xb7] |= 0x0a; write_faults = 1; }
+/* s2: OTG|BOOST already set at boot (no write_faults exemption) */
+static void boost_at_boot(void) { reg[A_CHG][0xb7] |= 0x0a; boot_boost = 1; }
+/* and switching it off fails four times (3 tries each) */
+static void boost_at_boot_stuck(void) { boost_at_boot(); fail_wr[A_CHG][0xb7] = 12; }
+/* and the first attempt fails (the teardown's attempt succeeds) */
+static void boost_at_boot_once(void) { boost_at_boot(); fail_wr[A_CHG][0xb7] = 3; }
 static void ccm_glitch(void) { glitch_ccm = 1; }
 static void chg_dead(void) { dead_rd[A_CHG] = 1; }
 /* the trial self-test: PASS paths, then each FAIL it must catch */
@@ -2262,6 +2308,77 @@ static void s_s1b_cnfg02(void)
 }
 #endif
 
+/* ---------------- s2 (Sol R2-S6): a boost found on ---------------- */
+#ifndef MODEL_NO_HOOK
+static void s_s2_stray(void)
+{
+	/* Sol's reproduction: both gates open, the self-test switch, OTG|BOOST at boot */
+	next_selftest = 1;
+	pre_probe = boost_at_boot;
+	start("s2 R2-S6: boost found on at boot, both gates open, self-test", 1, 1, 1690000);
+	CHECK(st_fail == 1 && strstr(st_line, "OTG|BOOST set before any session") && st_blocked == 1);
+	CHECK(!vbus_hw() && !M_STRAY(T) && wr_reg[A_CHG][0xb7] == 1);	/* off, one write */
+	CHECK(!ws0.active && (reg[A_CHG][0xb7] & ~0x0a) == (init_chg[0xb7] & ~0x0a));
+	hw_cc(2, 1); run(2000);
+	CHECK(!vbus_hw());				/* the FAIL blocks a session */
+	hw_cc(0, 0); run(1000);
+	s9p_muic_shutdown(&cl);
+	CHECK(!vbus_hw());
+	s9p_muic_remove(&cl);
+	free(T); free(M); T = NULL;
+
+	/* no self-test: switched off at the first poll, then sessions work */
+	pre_probe = boost_at_boot;
+	start("s2 R2-S6: boost found on at boot, G-OTG open", 1, 0, 1690000);
+	CHECK(!vbus_hw() && !M_STRAY(T) && !ws0.active);
+	hw_cc(2, 1); run(1000);
+	CHECK(vbus_hw() && T->vbus_on);
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	teardown();
+
+	/* switching it off fails for a while: retried; wakeup source, sleep refused, no session */
+	pre_probe = boost_at_boot_stuck;
+	start("s2 R2-S6: switching the found boost off fails at first", 1, 0, 1690000);
+	CHECK(vbus_hw() && M_STRAY(T) && ws0.active);
+	CHECK(s9p_muic_prepare(&cl.dev) == -EBUSY && !T->sleeping);
+	CHECK(exynos9810_max77705_otg_host_cached() == 1);	/* deep vetoed too */
+	hw_cc(2, 1); run(300);
+	CHECK(!T->vbus_on && M_STRAY(T));		/* no session while owed */
+	run(3000);
+	CHECK(!M_STRAY(T) && T->vbus_on && vbus_hw());	/* off, then our session */
+	hw_cc(0, 0); run(3000);
+	settled("end");
+	CHECK(s9p_muic_prepare(&cl.dev) == 0);
+	s9p_muic_complete(&cl.dev);
+	teardown();
+
+	/* still owed at remove: the teardown switches it off */
+	pre_probe = boost_at_boot_once;
+	start("s2 R2-S6: found boost still owed at remove", 1, 0, 1690000);
+	CHECK(vbus_hw() && M_STRAY(T));
+	s9p_muic_remove(&cl);
+	CHECK(!vbus_hw() && !ws0.active);
+	free(T); free(M); T = NULL;
+
+	/* G-OTG closed: never written; with the switch: FAIL and the closed-gate line */
+	next_selftest = 1;
+	pre_probe = boost_at_boot;
+	start("s2: boost found on at boot, G-OTG closed, self-test", 0, 0, 1690000);
+	CHECK(st_fail == 1 && strstr(st_line, "OTG|BOOST set before any session") && st_closed_found == 1);
+	run(2000);
+	CHECK(vbus_hw() && wr_count[A_CHG] == 0 && !ws0.active);
+	teardown();
+	CHECK(vbus_hw() && wr_count[A_CHG] == 0);
+	/* the daily (G-OTG closed, no switch): as before, CNFG_00 not even read */
+	pre_probe = boost_at_boot;
+	start("s2: boost found on at boot, G-OTG closed, daily", 0, 0, 1690000);
+	hw_cc(2, 1); run(2000); hw_cc(0, 0); run(2000);
+	CHECK(vbus_hw() && wr_count[A_CHG] == 0 && rd_c00 == 0 && !st_closed_found);
+	teardown();
+}
+#endif
+
 static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
 	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
@@ -2280,6 +2397,7 @@ static const struct { const char *name; void (*fn)(void); } hscens[] = {
 	{ "hook_trace", s_hook_trace }, { "hook_irq", s_hook_irq },
 	{ "s1_hook_gen", s_s1_hook_gen }, { "s1_selftest_fail", s_s1_selftest_fail },
 	{ "s1b_cnfg02", s_s1b_cnfg02 },
+	{ "s2_stray", s_s2_stray },
 };
 #endif
 
@@ -2299,6 +2417,7 @@ int main(int argc, char **argv)
 	cc_nolock = getenv("MODEL_CC_NOLOCK") && atoi(getenv("MODEL_CC_NOLOCK"));
 	/* int15 hook: MODEL_TRACE=1: no consumer, print the trace hash */
 	trace = getenv("MODEL_TRACE") && atoi(getenv("MODEL_TRACE"));
+	trace_s2 = getenv("MODEL_TRACE_S2") && atoi(getenv("MODEL_TRACE_S2"));
 	for (i = 0; i < (int)ARRAY_SIZE(scens); i++)
 		if (!only || !strcmp(only, scens[i].name)) {
 			if (trace && !strcmp(scens[i].name, "selftest"))

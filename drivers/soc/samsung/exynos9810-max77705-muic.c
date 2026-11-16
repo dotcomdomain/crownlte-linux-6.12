@@ -622,6 +622,17 @@ struct s9p_typec {
 	/* int15 trial self-test, DT samsung,otg-selftest (never in the daily DTB) */
 	bool st_pending;
 	bool st_failed;			/* s1 (R1-S4): FAIL: no boost, no interrupt this boot */
+	/*
+	 * s2 (Sol R2-S6), G-OTG open only: a VBUS boost this driver did not
+	 * switch on (OTG|BOOST found set in CNFG_00 while vbus_on is false:
+	 * left on at boot, by a previous kernel, or any lost bookkeeping). It
+	 * is cleared like our own boost (only OTG|BOOST, under the shared
+	 * CHG_CNFG lock, read back); until confirmed off it holds the wakeup
+	 * source, refuses system sleep, keeps the poll at the retry period and
+	 * blocks a new session; teardown tries too. stray_check: CNFG_00 not
+	 * read yet for it (the first poll; retried while unreadable).
+	 */
+	bool stray, stray_check;
 	unsigned long st_deadline;
 
 	/* MCU interrupt, gate G-USBC-IRQ */
@@ -802,7 +813,7 @@ static int tc_top_update(struct s9p_typec *t, u8 reg, u8 mask, u8 val)
  */
 static void tc_ws_update(struct s9p_typec *t)
 {
-	bool want = t->vbus_on || t->hold == TC_HOLD_TIMED;
+	bool want = t->vbus_on || t->hold == TC_HOLD_TIMED || t->stray;	/* s2: stray */
 
 	if (want == t->ws_held)
 		return;
@@ -908,6 +919,43 @@ static int tc_otg_off(struct s9p_typec *t, const char *why)
 }
 
 /*
+ * s2 (Sol R2-S6), G-OTG open, t->lock held, every poll while owed: look
+ * once for a boost this driver did not switch on, and switch such a boost
+ * off: OTG|BOOST only, under the shared CHG_CNFG lock, read back
+ * (tc_xupdate()), then the 50 ms of 4.9's off path. Returns 0 when nothing
+ * is owed any more.
+ */
+static int tc_otg_stray_off(struct s9p_typec *t, const char *why)
+{
+	int c00, ret;
+
+	if (t->stray_check && !t->vbus_on) {
+		c00 = tc_xread(t, CHG_ADDR, CHG_CNFG_00);
+		if (c00 < 0)
+			return c00;		/* looked at again next poll */
+		t->stray_check = false;
+		if (c00 & CNFG00_OTG_CTRL) {
+			t->stray = true;
+			dev_err(t->dev, "VBUS boost found on (CNFG_00 %02x) without a session of this driver: switching it off\n",
+				c00);
+		}
+	}
+	if (!t->stray || t->vbus_on)
+		return 0;
+	ret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_00, CNFG00_OTG_CTRL, 0, "G-OTG");
+	if (ret) {
+		dev_err_ratelimited(t->dev, "VBUS boost found on: switching it off failed (%s): %d, retrying\n",
+				    why, ret);
+		return ret;
+	}
+	msleep(50);	/* 4.9: 50 ms after the boost off */
+	t->stray = false;
+	tc_ws_update(t);
+	dev_info(t->dev, "VBUS boost found on: switched off (%s)\n", why);
+	return 0;
+}
+
+/*
  * The snapshot keeps the field only (@mask): the restore writes that field
  * back through tc_xupdate(), from a read made under the shared CHG_CNFG lock,
  * and never the other bits of the byte (s1b: CNFG_02 5:0 belong to the charger
@@ -952,6 +1000,9 @@ static int tc_otg_on(struct s9p_typec *t)
 	 * before the trial self-test has run; retried by the next poll.
 	 */
 	if (t->sleeping || t->st_pending)
+		return -EAGAIN;
+	/* s2: a boost found on is switched off first (tc_otg_stray_off()) */
+	if (t->stray)
 		return -EAGAIN;
 	/* s1 (R1-S4): the trial self-test failed: no boost for this boot */
 	if (t->st_failed) {
@@ -1609,7 +1660,8 @@ next:
 			       10, TC_POLL_SRC_MS) : 10;
 	if (t->vbus_on || (t->attached && t->pr_src && !t->comm_lost))
 		return TC_POLL_SRC_MS;
-	if (t->fails || t->comm_lost || !role_ok || tc_otg_fields_pending(t))
+	if (t->fails || t->comm_lost || !role_ok || tc_otg_fields_pending(t) ||
+	    t->stray || t->stray_check)	/* s2 */
 		return TC_POLL_RETRY_MS;
 	return 0;	/* idle: deferrable */
 }
@@ -1629,7 +1681,7 @@ static int tc_irq_restore_masks(struct s9p_typec *t);
 
 static int tc_host_state(struct s9p_typec *t)
 {
-	return t->vbus_on || t->role_req == USB_ROLE_HOST ||
+	return t->vbus_on || t->stray || t->role_req == USB_ROLE_HOST ||	/* s2: stray */
 	       (!t->comm_lost && t->attached && t->dfp && !t->host_failed);
 }
 
@@ -1668,6 +1720,9 @@ static void tc_poll(struct s9p_typec *t)
 	if (t->st_failed &&
 	    (t->pend_intsrc || t->pend_ccm || t->pend_pdm || t->pend_uicm))
 		tc_irq_restore_masks(t);
+	/* s2 (R2-S6): G-OTG open: a boost found on is switched off (also after a FAIL) */
+	if (t->stray_check || t->stray)
+		tc_otg_stray_off(t, "poll");
 	tc_hook_mask(t);	/* int15: nothing without a consumer */
 	ms = tc_poll_locked(t);
 	queued = t->hk_have;
@@ -1847,6 +1902,10 @@ static bool tc_selftest(struct s9p_typec *t)
 	}
 	if (!why && (v[0] & CNFG00_OTG_CTRL))
 		why = "CNFG_00 OTG|BOOST set before any session";
+	/* s2: with G-OTG open the poll switches it off right after this line */
+	if ((v[0] >= 0) && (v[0] & CNFG00_OTG_CTRL) && !t->otg_armed)
+		dev_err(t->dev, "VBUS boost found on (CNFG_00 %02x) with G-OTG closed: left as found (no charger write with the gate closed)\n",
+			v[0]);
 	if (!why && (t->vbus_on || tc_otg_fields_pending(t) || t->ws_held ||
 		     t->qos_on))
 		why = "boost state not idle";
@@ -1969,6 +2028,8 @@ static void tc_stop(struct s9p_typec *t, const char *why)
 		ret = 0;
 		if (t->vbus_on || tc_otg_fields_pending(t))
 			ret = tc_otg_off(t, why);
+		if ((t->stray || t->stray_check) && !t->vbus_on)	/* s2 */
+			ret = tc_otg_stray_off(t, why) ?: ret;
 		if (t->pend_intsrc || t->pend_ccm || t->pend_pdm || t->pend_uicm)
 			ret = tc_irq_restore_masks(t) ?: ret;
 		if (!ret)
@@ -1980,6 +2041,8 @@ static void tc_stop(struct s9p_typec *t, const char *why)
 			why, TC_STOP_TRIES, t->vbus_on ? "ON" : "off",
 			t->wr_ilim, t->wr_fsw, t->wr_skip,
 			t->pend_intsrc, t->pend_ccm, t->pend_pdm);
+	if (t->stray)	/* s2: only ever set with G-OTG open */
+		dev_err(t->dev, "%s: VBUS boost found on could not be switched off: ownership given up\n", why);
 	if (t->pend_uicm)	/* int15 hook: only ever set with a consumer */
 		dev_err(t->dev, "%s: UIC_INT_M not restored to %02x: ownership given up\n",
 			why, t->sv_uic_int_m);
@@ -2018,6 +2081,7 @@ static struct s9p_typec *tc_probe(struct s9p_muic *m)
 	INIT_DELAYED_WORK(&t->work, tc_work);
 	INIT_DEFERRABLE_WORK(&t->idle, tc_idle_work);
 	t->otg_armed = of_property_read_bool(np, "samsung,g-otg-armed");
+	t->stray_check = t->otg_armed;	/* s2: G-OTG open: look for a boost left on */
 	t->irq_armed = of_property_read_bool(np, "samsung,g-usbc-irq-armed");
 	/* int15 trial self-test (trial DTBs only): set before anything polls */
 	t->st_pending = of_property_read_bool(np, "samsung,otg-selftest");
@@ -2213,9 +2277,10 @@ static int s9p_muic_prepare(struct device *dev)
 	if (!t || !t->otg_armed)
 		return 0;
 	mutex_lock(&t->lock);
-	if (t->vbus_on) {
+	if (t->vbus_on || t->stray) {	/* s2: also a boost found on, until confirmed off */
 		ret = -EBUSY;
-		dev_err_ratelimited(t->dev, "system sleep refused: VBUS boost on (G-OTG session; the charger watch does not run in a sleep)\n");
+		dev_err_ratelimited(t->dev, "system sleep refused: VBUS boost on (%s; the charger watch does not run in a sleep)\n",
+				    t->vbus_on ? "G-OTG session" : "found on, not yet switched off");
 	} else {
 		t->sleeping = true;
 	}
