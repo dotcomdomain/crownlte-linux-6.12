@@ -127,7 +127,7 @@ storms, with the owner and on the raw 0x66 path.
 | Gate | daily | trial | -rtc | -nfcbl |
 |---|---|---|---|---|
 | S-RTC (`rtc-wake-alarm`) | closed | closed | **open** | closed |
-| G-NFC-BL (`g-nfc-bl-armed`) | closed | closed | closed | **open** |
+| G-NFC-BL (`g-nfc-bl-armed`) | **open** (r6) | closed | closed | **open** |
 | G-CHG-RESTART (`charger-wdt-restart`) | **open** (r4) | **open** (r4) | **open** (r4) | **open** (r4) |
 | G-NFC-FW, G-NFC-PWR, G-SD, G-OTG, G-USBC-IRQ, G-HAPTIC, G-LED | closed | closed | closed | closed |
 | S2-PANEL-RAIL, S2-TOUCH-RAIL | not implemented (no property) | | | |
@@ -303,7 +303,8 @@ PC: `trial-romram-20261104\int14\`, `\int14-rtc\`, `\int14-nfcbl\`, each with `S
 
 - **Closed in every int14 DTB:** G-NFC-FW, S-RTC (except `-rtc`), G-SD, G-OTG, G-USBC-IRQ, G-HAPTIC,
   G-LED, G-NFC-PWR (not implemented: S2-PANEL-RAIL, S2-TOUCH-RAIL).
-- **Open:** G-NFC-BL in `-nfcbl` only (owner-approved for int14); **G-CHG-RESTART in every int14
+- **Open:** G-NFC-BL in `-nfcbl` and, from r6, in the daily DTB (owner-approved: chip firmware
+  45.00.51 = vendor, the HAL sends only command 1; section 16); **G-CHG-RESTART in every int14
   DTB from r4** (daily, trial, `-rtc`, `-nfcbl`; owner decision 2026-11-15, "Open it
   (Recommended)", section 14).
 - **Pending owner decisions after int14:**
@@ -689,3 +690,120 @@ applies; S-RTC (`int14-rtc-r4`) only in the owner's attended T3 run.
 PC: `trial-romram-20261104\int14-r5\`, `\int14-rtc-r5\`, `\int14-nfcbl-r5\` (`SHA256SUMS`,
 `PROVENANCE.txt`). They supersede the r4 packs. The trial checklist (section 8, item 2 with the
 G-CHG-RESTART addition) applies; S-RTC (`int14-rtc-r5`) only in the owner's attended T3 run.
+
+## 16. Sleep trial vehicles, the watchdog in deep sleep, r6 (NFC)
+
+### Deep-default trial DTBs and packs (2026-11-16, attended session)
+
+The ROM-RAM adb shell has no root, so Android autosleep (the DT default mem_sleep) is the only way
+into deep. `523e42c76`: `exynos9810-crownlte-romram-v23a-int14-deep.dts` and `-int14-rtc-deep.dts` =
+the int14 trial and `-rtc` DTBs with only `samsung,mem-sleep-default = "deep"` (flattened check:
+exactly that 1 property differs; dt-bus-check 0 findings). DTBs `825f41ed...` and `bf18842a...`.
+
+| Pack (Image `c58d97be...`, ramdisk build-41) | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|
+| `rom-ram/pack-romram-int14-deep-r5` | `9586f1610170021291970da3b392caaa6601a527c2a74dfbf7f0bfdd40ca0dcb` | `22222d38ff15d66a87672ba08ab219551522b7b429c26e1bbec5099a7ec1ac93` |
+| `rom-ram/pack-romram-int14-rtc-deep-r5` | `f380c4bcf1de4eb3fe904d4d6232e1b1ae20d59b85b1a402e41a67b1e370313c` | `7b581889a7b0b648f83283370874274fc2c38d03c572996452f1703716830357` |
+
+They never slept: the attended run (int14-r5 `36922f78`, 02:52) showed that ROM-RAM PID1 masks
+`/sys/power/{state,wakeup_count,mem_sleep,disk,autosleep}` in the container (step 5c, by design), so
+Android's suspend service got EACCES. Hence the SLEEP_OK ramdisks below.
+
+### SLEEP_OK ramdisks and packs
+
+- **build-42** (`romram-adb-audio-pid1-sleep` `02ab1f0`, Sol R1 APPROVE; run-sheet nit `645876a`):
+  build-41 + `SLEEP_OK=1`: the container keeps `/sys/power/state`, `wakeup_count`, `mem_sleep`
+  (`disk`, `autosleep` and every UFS/SCSI/typec mask stay); the deadline and the independent restart
+  timer run on CLOCK_BOOTTIME, the timer child arms a CLOCK_BOOTTIME_ALARM (EPOLLWAKEUP) at the
+  deadline; `sleep_ok=1` in the banner and every heartbeat. `b3503c0e...`.
+- **build-43** (`702ba02`): build-42 with a 420 s deadline; build.sh makes a SLEEP_OK ramdisk exactly
+  420 s and every other ramdisk exactly 600 s. `2ebe5d71afa76ce1e23e69deed5f1b6c2fbe5dcc001358a02fa7dd39aa7e04ef`
+  (PID1 identical to build-42; only `deadline_seconds` and the payload-id differ).
+- Run sheet: RUN-SHEET.md "SLEEP_OK" (the restart rule, PID1 while unplugged, the expected s2idle and
+  deep lines, the one-boot rtc-deep procedure).
+
+| Pack | Image | DTB | ramdisk | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|---|---|---|
+| `int14-sleep-r5` | r5 `c58d97be` | trial `17650d5a` | build-42 | `e091446a63bdd11e3d3c9bfe30688f64f8594d4bf9829f5cdcb5aa1b9820da5d` | `0035f9501936bc8ad692080599e3f5436fc169fa6f9d0701f8c0d419d117d8a5` |
+| `int14-sleep-deep-r5` | r5 | deep `825f41ed` | build-42 | `8b1ab6f9eb95614027c9c8a546e95c88f5b05825792d92c2178192d28866275a` | `833d03f6b5fa3f2f7991df322315a5c2228dc3e4442c8dc7eac059f11ee81edb` |
+| `int14-sleep-rtc-deep-r5` | r5 | rtc-deep `bf18842a` | build-42 | `fc65db83a218794e3eb7e34b7875729451b5fc9dd122f59c5f3033a841ffc42c` | `e0b904d4518b9a3e99885a9e5dbf6c1e18e69f2157b2fd4b71663ab8f709f8d3` |
+| `int14-sleep-r6` | r6 `97d1e888` | trial `17650d5a` | build-43 | `d72ff56b6c50ef7d149d91eb4689b4db62aa67d5a91f0afe51cf5703e2a07df0` | `ab3d884721a7b074f0893eadfd344edefcdef8453a43672de2cb865c4c3fe52d` |
+| `int14-sleep-rtc-deep-r6` | r6 | rtc-deep `bf18842a` | build-43 | `7d2859ff83f33491eab6517d45cf2d20d250e512486505384c8c968c21577ee4` | `2580c65ad810881185dbba10f91fe27813b2b35a4dcba8d18e0c775f11ab1f42` |
+
+The r6 packs supersede the r5 sleep packs; there is no `-sleep-deep-r6` (the deep and RTC tests run
+in one boot of `-sleep-rtc-deep-r6`). PC: `trial-romram-20261104\int14-sleep-r6\`,
+`\int14-sleep-rtc-deep-r6\` (`SHA256SUMS`, `PROVENANCE.txt`).
+
+### The CL0 watchdog in a deep sleep longer than 60 s: not a blocker (no change)
+
+`s3c2410-wdt: deep system sleep keeps it armed (timeout 60 s)` (`samsung,keep-armed-in-deep-suspend`,
+sleep-1 G7). Nothing pets it in deep sleep, and none is needed:
+- **4.9 slept deep with it armed.** `watchdog_cl0@10050000` (index 0 = LITTLE_CLUSTER, `timeout-sec`
+  30): its syscore suspend only pets and saves (`s3c2410_wdt.c:1036-1049`), the counter stays enabled
+  with the reset on, into SYS_SLEEP; 4.9 phones sleep for hours, so the counter cannot reach its reset
+  in SYS_SLEEP.
+- **Same hardware sequence.** 6.12's `cal-if/exynos9810/flexpmu_cal_system_exynos9810.h` is
+  byte-identical to 4.9's; it never writes PMU 0x408/0x40c and saves/restores the CMU_PERIS watchdog
+  Q-channels (`QCH_CON_WDT_CLUSTER0_QCH`); same block at 0x10050000.
+- **6.12 is 4.9 with a longer count**: 60 s instead of 30 s, reset enabled, PMU mask untouched; resume
+  restarts it if WTCON was lost, else goes back to the run-time 30 s.
+- **4.9's resume step is there**: 4.9 clears AUTOMATIC_WDT_RESET_DISABLE / MASK_WDT_RESET bit 24 at
+  every resume; `exynos9810-sleep.c` `e9s_wdt_routing_fix()` does it after every deep sleep and reads
+  both back (`wdt-routing` fault otherwise).
+- What the 60 s still catches: a sleep entry that hangs with the clocks running.
+- **Not yet run on hardware** (T2 was never run): the rtc-deep procedure includes 3 min of deep sleep;
+  a reset ~60 s after `CPU_SUSPEND` would be sleep-1 F5 and a daily blocker.
+
+### r6: the NFC HAL read spin with G-NFC-BL closed; G-NFC-BL open in daily
+
+**Finding** (int14-r5 `36922f78`, 2026-11-16 02:52, `int14-r5\att3-0252\serial-ready.bin`): with
+G-NFC-BL closed the HAL's SET_MODE bootloader was refused (chip off), and its read thread (SecHAL
+pid 320) spun on `device_read: Read error ret = -1, errno = 19, retry:2`: 532694 lines in ~7 min,
+PID1's cache dropped 83303828 bytes (the kernel log from ~140 to ~550 s lost), CPU and battery burnt.
+
+**Cause** (the vendor `nfc_nci_sec.so`, sha256 `14c19ad4...`, decompiled): `read_thread()` blocks in
+`select()` on `/dev/sec-nfc` and its closer pipe, without a timeout, and calls `device_read()` (3
+`read()` attempts 2 ms apart, one log line) whenever `select()` reports the device readable;
+`select()` counts EPOLLERR as readable. Our `poll()` returned EPOLLERR while the chip was off (4.9
+returned `-ENODEV` cast to a mask, readable too; 4.9 never got there, it always allowed bootloader
+mode). `device_set_mode()` ignores the ioctl result; the first write fails once and stops.
+
+**Fix** (`1b2cac211`): `poll()` reports nothing ready while the chip is off and registers on
+`read_wait` in every mode, so the HAL waits in `select()` until it closes the device or the chip,
+powered by a later SET_MODE, raises its interrupt (`crownlte-sec-nfc-poll.h`). `read()`, `write()`,
+the gates and the G-NFC-BL session are unchanged. The `-nfcbl` behaviour is unchanged: the attended
+`-nfcbl` run (03:05: 6 tag reads, 3/3 toggles, only BL command 1) had 0 read errors and mode changes
+0->2 / 2->2 only, i.e. never a poll with the chip off. Test: `sec-nfc-poll-test` (a model of the HAL's
+`select()`/`device_read()` loop: 0 reads in 420 s with the chip off; 4.9's mask 70000 log lines; that
+mutant caught).
+
+**G-NFC-BL open in the daily DTB** (`eceb3e614`): the owner's rule holds (chip firmware 45.00.51 =
+vendor image, the HAL sends only command 1; the `-nfcbl` trial passed attended). The daily DTB
+includes `exynos9810-crownlte-hw5-nfc-bl.dtsi`. G-NFC-FW and G-NFC-PWR stay closed; the trial DTBs
+other than `-nfcbl` keep G-NFC-BL closed (where the poll fix keeps the HAL quiet).
+
+### r6 ledger
+
+| # | Change | Commit |
+|---|---|---|
+| deep DTBs | `-int14-deep`, `-int14-rtc-deep` trial DTS (mem_sleep default deep) | 523e42c76 |
+| NFC | no HAL read spin while the chip is off (poll mask), `sec-nfc-poll-test` | 1b2cac211 |
+| G-NFC-BL | open in the daily DTB | eceb3e614 |
+| ramdisk | build-42 SLEEP_OK (`02ab1f0`, nit `645876a`), build-43 420 s (`702ba02`) | romram-adb-audio-pid1-sleep |
+| watchdog | deep > 60 s: no change needed (above) | - |
+| doc | this section; sections 3, 9 | this doc commit |
+
+**r6 build and tests** (tree eceb3e614):
+- config `de8e1bb6...` unchanged, stable through the build;
+- W=1 (forced) on `crownlte-sec-nfc.c`: 0 warnings, 0 errors; then rebuilt with the normal flags;
+- Image `97d1e8887ab6754ecf058479dfcae6f5a259fd884026af753326da97589d179d`, rc 0, 0 warnings; a re-make
+  compiles nothing; S2 guard rc 0;
+- DTBs: daily `50db2a14882c156593b3996ea839f8d3f181c01f389acdefb78cfec47ed948a2` = r4 + exactly
+  `samsung,g-nfc-bl-armed` on `nfc@27` (`int14-tools/i14check-r6.py`); trial, `-rtc`, `-nfcbl`,
+  `-deep`, `-rtc-deep` byte-identical to r4/r5; gates: daily {G-CHG-RESTART, G-NFC-BL}, trial
+  {G-CHG-RESTART}, `-rtc` and `-rtc-deep` {G-CHG-RESTART, S-RTC}, `-nfcbl` {G-CHG-RESTART, G-NFC-BL};
+  34 dtc warnings each; dt-bus-check 0 findings;
+- host suite: all 32 entries rc 0 (new `sec-nfc-poll-test`; kick49 PASS, mutants 52 of 52).
+
+No regular r6 trial packs were built (the r5 trial packs differ only in the NFC poll fix and the daily
+DTB, which is not in a pack); the r6 sleep packs above carry the r6 Image.
