@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * TEE R1-b trial DTB (Documentation/crownlte/tee-r1.md): R1-a plus the
+ * gatekeeper TA 0813..00 (open-trustlet; pin as in T3b-0). The gatekeeper
+ * TA is opened and closed only; no enroll/verify (those write RPMB on 4.9).
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int14-tee-r1a.dts"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 14 + TEE R1-b (read-only RPMB relay, SWd log; sec/TIMA/CryptoManager drivers + keymaster and gatekeeper TAs pinned)";
+};
+
+&{/tee} {
+	samsung,tee-trustlet-allow = [ff ff ff ff 00 00 00 00 00 00 00 00 00 00 00 3e  40 db c9 84 ec d4 47 99 5b 7a 00 21 a1 e0 c8 e6 21 57 30 89 42 2f e7 48 14 b4 2d 5c 84 21 1e a7
+				      08 13 00 00 00 00 00 00 00 00 00 00 00 00 00 00  50 62 a6 b0 d2 7a 8e bd 89 1f 51 ab d1 15 33 24 7b c6 c6 00 9c 5f 5a ce 0b 98 ff db d0 7c 3f 57];
+};

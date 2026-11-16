@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * TEE R1 trial (Documentation/crownlte/tee-r1.md): Trustonic TEE on with
+ * the T3 session guard, SWd log forwarding (R0 folded into R1), and the
+ * read-only RPMB relay. Included ONLY by the romram-v23a-int14-tee-r1a/-r1b
+ * trial DTBs; the daily DTB and every other DTB stay without it.
+ *
+ * Pins (samsung,tee-trustlet-allow / samsung,tee-driver-allow) are set by
+ * the including DTS. Flat base: the int14 trial chain starts from
+ * exynos9810-crownlte-romram-v23a.dts, which has no labels, so nodes are
+ * addressed by path and cells are raw numbers (GIC: <0 SPI flags>).
+ */
+
+&{/tee} {
+	/* SPI 233, rising edge (q29: no IRQ_TYPE_NONE on 6.12) */
+	interrupts = <0x00 0xe9 0x01>;
+	/* "tee selftest:" report at 110 s: reads NWd state, no SMC/MCP */
+	samsung,tee-selftest;
+	samsung,tee-selftest-ms = <110000>;
+	samsung,tee-session-guard;
+	/*
+	 * T2j/T3: the daemon's FSD2 secure-storage proxy and its DebugSession,
+	 * both resident in the SWd; selected by the SWd, never from a daemon
+	 * blob (registry guard).
+	 */
+	samsung,tee-session-allow = [07 05 05 01 00 00 00 00 00 00 00 00 00 00 00 20
+				     08 05 05 00 00 00 00 00 00 00 00 00 00 00 00 00];
+	/*
+	 * R0 folded into R1: Kinibi/TA log lines (mtk|... and <source>|...) in
+	 * the kernel log from the start, to see the SWd's own reason if a blob
+	 * is still refused.
+	 */
+	samsung,tee-swd-log;
+	status = "okay";
+};
+
+&{/} {
+	/*
+	 * 4.9 "ufs-srpmb" (exynos9810-crownlte_eur_open_26.dts:10328): the
+	 * secure world's RPMB requests arrive on SPI 460 (0x1cc), rising edge
+	 * as 4.9 requested it. This driver serves Authenticated Data Read
+	 * (0x0004) only and refuses every other request in the kernel
+	 * (drivers/ufs/host/crownlte-srpmb-ro.c); the UFS read-only guard
+	 * independently passes only those reads to the RPMB W-LUN.
+	 */
+	ufs-srpmb {
+		compatible = "samsung,ufs-srpmb-ro";
+		interrupts = <0x00 0x1cc 0x01>;
+		samsung,ufs = <&{/soc@0/ufs@11120000}>;
+		status = "okay";
+	};
+};

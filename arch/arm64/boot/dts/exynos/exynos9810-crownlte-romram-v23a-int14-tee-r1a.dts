@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * TEE R1-a trial DTB (Documentation/crownlte/tee-r1.md): the int14 trial
+ * DTB (romram-v23a-int14: G-CHG-RESTART open, other owner gates closed,
+ * PMIC RTC off) + Trustonic TEE with the session guard + SWd log + the
+ * read-only RPMB relay (tee-r1.dtsi). Pinned blobs, all as in T3a-2 (SHA-256
+ * of the vendor files, checked on the kernel's copy): the sec driver
+ * FFFF..01, TIMA d..0a and CryptoManager d..16 (admin LOAD_DRIVER) and the
+ * keymaster TA ffff..3e (open-trustlet). VaultKeeper d..45 not pinned.
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int14.dts"
+#include "exynos9810-crownlte-tee-r1.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 14 + TEE R1-a (read-only RPMB relay, SWd log; sec/TIMA/CryptoManager drivers + keymaster TA pinned)";
+};
+
+&{/tee} {
+	samsung,tee-trustlet-allow = [ff ff ff ff 00 00 00 00 00 00 00 00 00 00 00 3e  40 db c9 84 ec d4 47 99 5b 7a 00 21 a1 e0 c8 e6 21 57 30 89 42 2f e7 48 14 b4 2d 5c 84 21 1e a7];
+	samsung,tee-driver-allow = [ff ff ff ff 00 00 00 00 00 00 00 00 00 00 00 01  7f 64 cb dd 78 e2 da 8c b5 f2 d8 b9 51 b1 cb 3c 7e 5a 3e 15 ba dc 12 63 88 3b b9 c9 73 f2 1c af
+				    ff ff ff ff d0 00 00 00 00 00 00 00 00 00 00 0a  a7 8e 0c 87 4a 99 d7 9e 96 af 5c 46 4d 09 3a e4 1f 31 f0 7e 88 5c 7d e3 0c b4 ef fa b0 d6 4f a8
+				    ff ff ff ff d0 00 00 00 00 00 00 00 00 00 00 16  ba a9 a8 cd 23 af a8 db 5a fe c1 a2 1a 3f 38 fe f3 e2 ae 96 77 68 68 b0 93 74 0a 78 64 66 7a 1e];
+};
