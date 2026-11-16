@@ -160,7 +160,7 @@ On `battery-monitor@36`, only with `samsung,charger-wdt-kick`:
 | property | gate | effect |
 |---|---|---|
 | `samsung,chg-current` | G-CHG-CURRENT | CNFG_09 / CNFG_02 / CNFG_03 per 4.9 (sections 1.3, 1.4, 1.6); battery/siop_level writable |
-| `samsung,chg-hv-input` | G-CHG-CURRENT 9 V sub-switch | with an input already at 9 V (VBYP > 7.5 V on two samples in a row), 4.9's 9V_TA values instead of the probe values. No HV request exists in this build |
+| `samsung,chg-hv-input` | G-CHG-CURRENT 9 V sub-switch | with an input already at 9 V (VBYP > 7.5 V on two samples in a row), 4.9's 9V_TA values instead of the conservative values. No HV request exists in this build |
 | `samsung,chg-cv` | G-CHG-CV | CNFG_04 4150 / 4350 mV per 4.9 (section 1.5) |
 
 `exynos9810-crownlte-g-chg-49.dtsi` (chg-current + chg-cv) and
@@ -169,10 +169,11 @@ On `battery-monitor@36`, only with `samsung,charger-wdt-kick`:
 g-chg-49.dtsi) and `-chg49-hv.dts` (+ the sub-switch). The int14 daily DTB and
 the existing int14 trial DTBs do not change.
 
-At probe a gate is armed only when its fallback is a write that the write
-function allows: probe-time CNFG_09 <= 3000 mA, CNFG_02 <= 2850 mA, CNFG_03 <=
-400 mA, and for G-CHG-CV CNFG_04 exactly 4350 mV. Otherwise the gate stays
-closed for the boot and the log says why.
+At probe, G-CHG-CV is armed only with CNFG_04 exactly 4350 mV (every CV write
+is 4350 or 4150 mV, never above the probe value); otherwise it stays closed for
+the boot and the log says why. The probe currents do not limit the arming:
+they are never written back as such (fix round 1, Sol R1-S2), only used as a
+ceiling of the conservative values.
 
 ### 2.2 The writes
 
@@ -183,13 +184,38 @@ refuses anything else: CNFG_09 bits 6:0 <= 0x77 (3000 mA), CNFG_02 bits 5:0 <=
 0x03. CNFG_00 is never written by these gates (G-CHG-MODE stays impossible).
 
 `mx_chg49_set()`: read the register; it must equal the value this driver
-expects there (the probe value, or its own last write), else "register changed
-outside this driver"; write the field (other bits as read); read back; the
-read-back must equal the value written. Any failure calls `mx_chg49_fail()`:
-every armed field back to its probe value (read back), no chg-49 write for the
-rest of the boot; the charger then runs exactly as int14. If that fallback
-fails too, the kick stops for the boot (`chg-49 fallback failed`), so the
-charger watchdog ends charging within ~80 s.
+expects there (the probe value, or its own last verified write), else
+"register changed outside this driver"; write the field (other bits as read);
+read back; the read-back must equal the value written. The sample takes only
+verified read-backs (Sol R1-S1).
+
+Before anything is applied, every register chg-49 manages, armed or not
+(CNFG_02/03/04, and CNFG_09 while the charger owns it), must hold what the
+driver expects (`mx_chg49_verify()`, Sol R1-S1). A mismatch, or any write or
+read-back failure, calls `mx_chg49_fail()` (Sol R1-S2):
+- every armed input limit and charging current down (never up) to at most
+  min(the conservative values, the current 4.9 target for this cable and
+  state); the CV down to at most 4.9's present float voltage (a swelling
+  4150 mV is kept); the topoff as it is; each write read back;
+- the bits outside the fields, and every field of a closed gate, must still be
+  the probe values;
+- from then on chg-49 only lowers (`c49_dead`): every later target is capped
+  at the conservative values and no field rises, also not at an unplug; the
+  kick runs on int14's checks (CC <= 1500 mA);
+- if any of that cannot be verified (a read fails, a write fails, a foreign bit
+  or a changed closed field), `mx_chg49_unsafe()`: no kick for the rest of the
+  boot and, with G-CHG-RESTART open (int14 r4 on), CNFG_00 CHG cleared at once
+  through G-CHG-RESTART's CHG-off write, read back: charging ends in that poll.
+  No CHG-on follows (not at unbind/shutdown either) and the wakeup source is
+  released. With G-CHG-RESTART closed, or if the CHG-off write fails, the
+  charger keeps its present settings until its watchdog expires (~80 s,
+  inferred from the q34/q48 logs) and stays off until a reboot; the log says
+  which.
+
+The conservative values (`mx_c49_cons()`) are never above the probe values
+and never above the lowest 4.9 wired caps: input 425 mA (the mix limit,
+CNFG_09 0x10), charging current 500 mA (TIMEOUT); topoff the probe value. They
+are below every 4.9 cap for any cable and state.
 
 Order inside a poll: CV first (4.9 writes the swelling float voltage before it
 turns charging on), then input limit, charging current, topoff (4.9 order).
@@ -212,18 +238,26 @@ turns charging on), then input limit, charging current, topoff (4.9 order).
 The owner's rule, "no current increase while the policy forbids charging",
 holds for every field including the CV: a raise waits for the first poll in
 which 4.9 charges and the kick's checks pass, and is written before that poll's
-kick. A decrease is written at once. The confirmed unplug (CABLE_NONE on a
-valid sample) puts the probe values and CV 4350 mV back (4.9 writes 475/550 mA
-and 4350 mV at the detach; the probe values are what SBoot left, the
-conservative int14 setting).
+kick. A decrease is written at once. A confirmed unplug (no input and BC_STATUS
+readable with VBUSDET clear) writes the conservative values and CV 4350 mV (4.9
+writes 475/550 mA and 4350 mV at the detach).
 
 The target follows 4.9's call sites: it is recomputed when the poll reached
 4.9's continue_monitor (the full polls, 30 s, and the early exits), at a type
-change, a siop_level change or an AICL change; between those the last target
-stands (section 1.4, last paragraph). A type change clears AICL,
-max_charge_power and chg_limit (4.9's cable work). An unreadable USB-C status
-(BC_STATUS, CC_STATUS0 or PD_STATUS1) holds everything for that poll: no type
-change, no reset, no write.
+change, an Rp change, a siop_level change or an AICL change; between those the
+last target stands (section 1.4, last paragraph). A type change clears AICL,
+max_charge_power and chg_limit (4.9's cable work); an Rp change on a USB or TA
+cable clears AICL and max_charge_power and recomputes in the same poll (4.9
+`sec_bat_set_rp_current()`, Sol R1-S4).
+
+An unreadable USB-C status (BC_STATUS, CC_STATUS0 or PD_STATUS1), and an input
+that is gone without a confirmed unplug (VBUS present or unreadable), are
+"unknown" (Sol R1-S3): the conservative values at once, decreases only, no type
+change and no reset of 4.9's state; the target is recomputed once the status
+is readable again. A source that sags (CHGIN_DTLS 01 with VBUS still detected,
+whether CHGIN_OK stays or drops; Sol R1-S5) is no detach either: the cable is
+classified from the USB-C status as a wired input, a new cable gets its own
+limits, writes are decreases only, and AICL steps down (2.5).
 
 ### 2.4 Cable types (`mx_chg49_type()`)
 
@@ -234,9 +268,10 @@ change, no reset, no write.
 | TA | CHGTYP DCP, or SDP/CDP with PRCHGTYP 1..5 | 1800 / 2100 mA; Rp as USB |
 | TIMEOUT | SDP with DCDTMO, or VBUS without a BC1.2 type | 500 / 500 mA |
 | 9V_TA | VBYP > 7.5 V twice (sub-switch armed) | 1650 / 2850 mA |
-| PD | PD_STATUS1 PSRDY | probe values (the PDO list is not read) |
-| wireless | WCIN | probe values (G-WPC) |
-| 9 V without the sub-switch | | probe values |
+| PD | PD_STATUS1 PSRDY | conservative values (the PDO list is not read) |
+| wireless | WCIN | conservative values (G-WPC) |
+| 9 V without the sub-switch | | conservative values |
+| unknown | USB-C status unreadable, or no input without a confirmed unplug | conservative values, decreases only |
 
 Topoff is 200 mA for every type the driver programs (4.9's 2nd full and
 swelling topoff, section 3). The 4.9 limits of section 1.4 apply as written
@@ -248,24 +283,30 @@ the mix limit off, in the 4.9 policy step shared with the kick.
 
 ### 2.5 AICL (`mx_aicl_work()`)
 
-The step queues it (100 ms) when 4.9 charges on a programmed wired type that is
-not HV, AUTOIBUS = 1, CHG_INT_OK.AICL_OK is clear and the input limit is above
-300 mA. Each run, under the lock: INT_OK, DETAILS_00, CNFG_00 and CNFG_09
-re-read; still a valid CHGIN input owned by the charger, CNFG_00 the probe
-value; AICL still active; then the input limit 100 mA lower (not below 300 mA)
-through `mx_chg49_set()`, the result kept as 4.9's aicl_current (target input
-from the next recompute) and max_charge_power = 5 V * aicl. It re-queues while
-AICL stays active and the limit is above 300 mA. 4.9 reacts to the AICL
-interrupt; here the AICL state is seen at the next 10 s poll, after that the
-steps run at 4.9's 100 ms.
+The step queues it (100 ms) on a programmed wired type that is not HV, with
+AUTOIBUS = 1 and the input limit above 300 mA, when 4.9 charges and
+CHG_INT_OK.AICL_OK is clear, or when the input sags (Sol R1-S5: 4.9's worker
+does not need a valid input). Each run, under the lock: INT_OK, DETAILS_00,
+CNFG_00, CNFG_09 and BC_STATUS re-read; a wired input that is valid or sags
+with VBUS present, owned by the charger, no overvoltage, no wireless input,
+CNFG_00 the probe value, CNFG_09 still the verified value (else the fallback);
+AICL still active or the input still sagging; then the input limit 100 mA
+lower (not below 300 mA) through `mx_chg49_set()`, the result kept as 4.9's
+aicl_current and max_charge_power = 5 V * aicl. It re-queues while that holds
+and the limit is above 300 mA. 4.9 reacts to the AICL interrupt; here the state
+is seen at the next 10 s poll, then the steps run at 4.9's 100 ms. A source
+that collapses is lowered within that first poll's steps (chg49-test S5: a
+900 mA source collapsing either way is below 900 mA by the 3rd poll and
+charges again).
 
 ### 2.6 Unbind and shutdown
 
 `mx_chg49_unbind()` (from `mx_cancel()`, after the G-CHG-RESTART unbind rule):
-input, charging current and topoff back to the probe values, CV back to 4350 mV
-unless 4.9's state is the swelling 4150 mV (the lower value stays); read back,
-failures logged. SBoot programs the charger at the next boot anyway. The AICL
-work is cancelled synchronously after the monitor.
+input limit and charging current down to the conservative values (never up),
+topoff and CV as they are (a swelling 4150 mV stays); read back, failures
+logged. After a chg-49 safety stop nothing is written and CHG stays cleared.
+SBoot programs the charger at the next boot. The AICL work is cancelled
+synchronously after the monitor.
 
 ### 2.7 What stays as before
 
@@ -282,16 +323,16 @@ runs, so chg-49 writes nothing either; the watchdog ends charging as before.
 
 | 4.9 | 6.12 chg-49 | why |
 |---|---|---|
-| AFC / QC 2.0 9 V, USB PD PDO selection | not negotiated; the input stays 5 V; PD contracts keep the probe values | needs the USB-C MCU opcode path with its result interrupt (APCmdResI) and the PD power-ready event; the MCU interrupt is owner gate G-USBC-IRQ, being opened in int15. Doing it by polling AP_DATAIN now would race the int15 interrupt handler for the same latches. Next step: chg49-hv on int15 (section 6) |
-| PD 5 V: input = PDO 1's current (often 3 A), charge up to 2850 mA | probe values (int14) | PDO list not read (same reason) |
+| AFC / QC 2.0 9 V, USB PD PDO selection | not negotiated; the input stays 5 V; PD contracts get the conservative values | needs the USB-C MCU opcode path with its result interrupt (APCmdResI) and the PD power-ready event; the MCU interrupt is owner gate G-USBC-IRQ, being opened in int15. Doing it by polling AP_DATAIN now would race the int15 interrupt handler for the same latches. Next step: chg49-hv on int15 (section 6) |
+| PD 5 V: input = PDO 1's current (often 3 A), charge up to 2850 mA | conservative values (425/500 mA at most) | PDO list not read (same reason) |
 | AFC detach workaround (TKEY unlock, debug-address writes) | not done | hidden PMIC registers through the 0x66 owner; only relevant after an HV check, which never happens here |
+| unplug: 475 / 550 mA | the conservative values (425 / 500 mA at most) | below every 4.9 cap; the attach programs the cable's values at the first poll |
 | 1st full at topoff 400 mA, then 2nd stage at 200 mA | topoff 200 mA from the start | the 2nd full ends the charge in both; the 1st-full FULL status earlier and the CHG toggle are not reproduced |
 | init writes: CNFG_01 (fast-charge timer, restart threshold, pre-qual off), TO_TIME 30 min, VCHGIN_REG 4.5 V, VBYPSET, FSW 1.5 MHz, skip mode, CHG_EN | SBoot's values stand | not current or CV parity; each is a separate charger behaviour change; listed for a later decision |
 | AUTOIBUS-off opcode when the USB-C firmware owns the input limit | CNFG_09 not written then (followed, logged once) | an MCU opcode write |
 | USB SuperSpeed 900 mA (gadget notify) | 475 mA on an SDP | no notify from the 6.12 gadget to this driver |
 | AICL by interrupt | seen at the next 10 s poll, then 100 ms steps | no charger interrupt in this driver |
-| Rp change mid-connection resets aicl/max_charge_power | only a type change resets | 4.9 reports Rp only before a PD contract; a non-PD source does not change its Rp while attached |
-| charger shutdown hook CNFG_00 = 0x04, CNFG_09 = 0x0F | probe values back, CNFG_00 untouched | CNFG_00 is G-CHG-MODE / G-CHG-RESTART territory |
+| charger shutdown hook CNFG_00 = 0x04, CNFG_09 = 0x0F | input/charging current down to the conservative values, CNFG_00 untouched | CNFG_00 is G-CHG-MODE / G-CHG-RESTART territory |
 | store / slate mode | none | G-CHG-MODE closed |
 | age forecast CV steps | none | inert on Lineage (batt_cycle = -1), see 1.5 |
 | charging CPU frequency cap (owner patch, `charger,charging_cpu_max_freq`) | none | not a charger register; separate item |
@@ -311,47 +352,58 @@ the console tail (pmsg):
 
 ```
 max77705-ro-battery ...-0036: chg-49: cable TA: now CNFG_09 47 (1800 mA) CNFG_02 2a (2100 mA) CNFG_03 01 (200 mA) CNFG_04 13 (4350 mV)
-max77705-ro-battery ...-0036: chg-49: cable none: now CNFG_09 13 (500 mA) CNFG_02 09 (450 mA) CNFG_03 02 (250 mA) CNFG_04 13 (4350 mV) (unplugged: the probe values)
+max77705-ro-battery ...-0036: chg-49: cable none: now CNFG_09 10 (425 mA) CNFG_02 09 (450 mA) CNFG_03 02 (250 mA) CNFG_04 13 (4350 mV) (unplugged: conservative values)
 max77705-ro-battery ...-0036: chg-49: cable TA: now CNFG_09 47 (1800 mA) CNFG_02 1c (1400 mA) CNFG_03 01 (200 mA) CNFG_04 13 (4350 mV) (4.9 charging off: decreases only)
 ```
 (The probe values shown are the int14 SDP trial's; the real ones are in the
-probe line.)
+probe line.) Other suffixes: `(USB-C status unreadable: conservative values)`,
+`(input sagging: decreases only)`, `(after a fallback: decreases only)`. Failure
+lines: `chg-49: register .. : ...: down to safe values ...`, `chg-49: no safe
+charger state could be verified (...): charging ended now (CNFG_00 CHG cleared
+through G-CHG-RESTART) ...`.
 
-PASS: no fallback, and while kicking every armed field holds the target (the
-probe values for PD, wireless, 9 V without the sub-switch). The selftest's
+PASS: no fallback, and while kicking every armed field holds what the last poll
+applied (the conservative values for PD, wireless, 9 V without the sub-switch,
+an unreadable status). The second line ends `FELL BACK (decreases only)` or `NO
+SAFE STATE (no kick, CHG cleared)` after a failure. The selftest's
 `chg_cnfg_changed` compares CNFG_02/03/04/09 with the expected values, so the
 existing PASS/FAIL line stays meaningful. At probe:
 `chg-49: G-CHG-CURRENT ARMED (...), G-CHG-CV ARMED; probe CNFG_09 13 (500 mA) ...`.
 
 ## 5. Tests
 
-- `tools/testing/crownlte/chg49-test.py`: compiles the driver's own
-  `mx_kick_check()` with the 4.9 policy step and every chg-49 function,
-  `mx_aicl_work()`, `mx_chg49_arm()`, over stub registers in a closed loop, and
-  compares each 10 s poll with kick49-test's 4.9 model (extended) plus a model
-  of 4.9's current selection, Rp, chg_limit, mix, siop, swelling currents,
-  AICL and call timing written from the 4.9 source. 32 named scenarios (most
-  run with 5 gate combinations) and random walks (1500 sequences, 230,078
-  polls: cable kinds incl. Rp, PRCHGTYP, DCD timeout, PD, wireless, 9 V;
-  temperatures through every 4.9 zone; siop_level changes; AICL bursts;
-  battery/input check failures; write, read-back and fallback failures;
-  CNFG_09 changed behind the driver; unreadable USB-C status). Checked every
-  poll: the registers equal 4.9's
-  values whenever 4.9 charges; no field rises while 4.9 has charging off; the
-  unplug restores the probe values and 4350 mV; the kick decision; the
-  safety timer (ms); the fallback and no-kick-after-a-failed-fallback rules;
-  closed gates: no write and int14's kick. Result: PASS, 0 mismatches.
-- `kick49-test.py`: the C harness and the Sec49 model gained siop_level, the
-  float-voltage state and the continue_monitor flag; all r5 scenarios and
-  random walks still PASS (1,650,000 polls, 0 mismatches); `kick49-mutants.sh`
-  unchanged, 52 of 52 caught.
-- `chg49-mutants.sh`: 36 mutations (the owner rule three ways, each CV
-  restore and the CV drop, the unplug, type-change resets, the USB-C glitch
-  hold, read-back, expected-value check, fallback, fallback-failure kick, Rp,
-  Rp on CDP, DCD timeout, PRCHGTYP, PD, the sub-switch, the mix formula and
-  siop rule, chg_limit thresholds and its 14.5 W branch, siop limits and
-  stop_timer, swelling and cold-tier caps, topoff, recompute timing, AICL
-  floor/HV/trigger, the kick's expected-value and CC checks): 36 of 36 caught.
+- `tools/testing/crownlte/chg49-test.py` (fix round 1, Sol R1-S6): compiles,
+  cut out of the driver, its own structs, `mx_read()`/`mx_read_u8()`, the three
+  real writers (kick, G-CHG-RESTART, chg-49) and the whole poll path from
+  `mx_kick_supervise()` down, `mx_aicl_work()`, `mx_chg49_arm()` and the unbind
+  paths, over a stub SMBus charger: a watchdog (80 s without a kick: CHG_DTLS
+  0x0B until CHG is set again), weak sources (AICL, or a collapse to
+  undervoltage with or without CHGIN_OK), per-read failures, write / read-back /
+  fallback failures, an unreadable USB-C status, registers changed behind the
+  driver, varied probe values (input up to 3200 mA, CC up to 3150 mA, CV
+  4300/4350/4360 mV); AICL work on its own 100 ms timeline interleaved with
+  cable, Rp and unplug changes between the polls. Absolute invariants on every
+  poll, AICL step and kick: writer confinement (CNFG_00 only bit 0, CNFG_06
+  only WDTCLR, the four fields, CV 4350/4150 only); input and charging current
+  never above 4.9's cap for the cable actually attached (ground truth) and
+  policy; CV <= 4150 mV whenever 4.9's float voltage is 4150; no rise while 4.9
+  is off, the checks fail, the status is unreadable or the input sags; a kick
+  only in a verified state; after an unverifiable state no kick and CHG
+  cleared in the same poll; unbind at most the conservative values. On clean
+  sequences also 4.9 parity (registers, kick, safety timer) with the 4.9 model
+  on the driver's 30 s full-poll clock. 19 named scenarios, including every
+  Sol R1 reproduction (each fails on the pre-fix driver 66e312248), and 1500
+  random sequences (728 clean), 195,655 polls, 570 fallbacks, 261 unverifiable
+  states: 0 violations.
+- `kick49-test.py`: its harness gained the `c49_unsafe` field; PASS
+  (1,650,000 polls, 0 mismatches); `kick49-mutants.sh` 52 of 52.
+- `chg49-mutants.sh`: 50 mutations (the round-0 set on the new code plus the
+  fix-round ones: no verification, the old sample overwrite, the fallback's old
+  probe restore and missing caps, foreign bits accepted, no CHG-off, a kick in
+  the unverifiable poll, raises after a fallback, unknown status keeping the
+  target or raising, Rp change ignored, sag taken as unplug, the undervoltage
+  early return, AICL needing a valid input or not started on a sag, the
+  unconfirmed unplug, conservative values above the tables): 50 of 50 caught.
 - The int14 host-test suite on this tree: every entry rc 0.
 
 ## 6. Trial packs and run sheet
@@ -394,8 +446,8 @@ Watch for:
 1. the cable type in the selftest line: a Samsung 15 W AFC adapter is a DCP:
    `cable TA` with `CNFG_09 47 (1800 mA) CNFG_02 2a (2100 mA)`; with a USB-C
    cable from a non-PD 3 A source: `(4.9 Rp level applied)` and `77 (3000 mA)`,
-   `39 (2850 mA)`; a PD charger: `cable PD (PDO list not read: probe values)`
-   and the probe values (no HV, no PD current in this build);
+   `39 (2850 mA)`; a PD charger: `cable PD (PDO list not read: conservative values)`
+   and at most 425/500 mA (no HV, no PD current in this build);
 2. charging current (current_now) around 1.5-2 A on a DCP below ~80 % (it
    tapers in CV);
 3. temperatures: battery (batt_temp) should stay below 41.0 C on a desk; if it

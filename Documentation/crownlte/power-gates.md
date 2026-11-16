@@ -370,10 +370,15 @@ stays closed. `samsung,chg-current` (sub-switch `samsung,chg-hv-input`) and
 trial DTB `romram-v23a-int14-chg49-5v` (`exynos9810-crownlte-g-chg-49.dtsi`);
 the daily DTB stays closed until the hardware trials pass.
 `Documentation/crownlte/charger-49.md` has the 4.9 parity spec, the writes
-(one field of CNFG_09/02/03/04 each, re-read before, read back after, fallback
-to the probe values on any mismatch, no kick if the fallback fails), the policy
-interplay (no raise while 4.9 has charging off or the kick's battery/input
-checks fail; decreases at once; unplug back to the probe values and 4350 mV),
+(one field of CNFG_09/02/03/04 each, every managed register verified before
+anything is applied, re-read before and read back after each write; on any
+mismatch or failure a fallback that only lowers (never above the conservative
+values or 4.9's limits, the swelling CV kept); if no safe state can be verified
+no kick and, with G-CHG-RESTART open, CNFG_00 CHG cleared at once), the policy
+interplay (no raise while 4.9 has charging off, the kick's battery/input checks
+fail, the USB-C status is unreadable or the input sags; decreases at once; a
+confirmed unplug to the conservative values and 4350 mV; Rp changes and AICL
+as 4.9, also on a sagging input),
 the self-test and the tests (chg49-test, chg49-mutants).
 
 | gate | status | registers |
