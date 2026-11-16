@@ -12,7 +12,10 @@
  * so the last step before the SWd (the NQ ring / overflow list) is real code.
  * The STOP latch is modelled by mc_r1_stop_check(), crownlte_tee_r1_stop(),
  * mc_r1_stop_admit_begin/end() (the latch lock: nothing may sleep while it
- * is held, checked in mutex_lock()) and mc_r1_stop_inflight().
+ * is held, checked in mutex_lock()) and mc_r1_stop_publish_begin/end(). A
+ * trigger fired while the latch lock is held takes effect when it is
+ * released (a spinning CPU), so the harness can inject one in the middle of
+ * the real notif_queue_push() (its barrier macros are hooks).
  *
  * S3: a fatal SWd line latches STOP before the line is printed (also a
  *     pattern split by the 256-byte line buffer).
@@ -31,6 +34,9 @@
  *     in flight and delivered by the next flush (counted); after the latch
  *     no start notification is admitted to either; nothing sleeps under the
  *     latch lock.
+ * R5-S1: a trigger injected between the in-flight observation and the ring
+ *     publication of an overflow entry: every start publication that
+ *     completes with STOP latched is counted, and none is counted otherwise.
  */
 #include <stdint.h>
 #include <stdbool.h>
@@ -76,11 +82,15 @@ int mc_r1_stop_check(const char *what)
 	return latched ? -EPERM : 0;
 }
 
+static int admit_held, pending_latch;
 void crownlte_tee_r1_stop(const char *what, const char *detail)
 {
 	(void)what;
 	(void)detail;
-	latched = 1;
+	if (admit_held)
+		pending_latch = 1;	/* spins until the latch lock is released */
+	else
+		latched = 1;
 }
 
 /* ---------------- common kernel stubs */
@@ -114,7 +124,7 @@ static struct { pid_t pid; } cur_task = { 42 };
 #define current (&cur_task)
 /* mutex_lock: the hook latches STOP while "waiting" for one chosen mutex */
 static struct mutex *latch_on_lock;
-static int admit_held, sleep_under_latch_lock;
+static int sleep_under_latch_lock;
 static void mutex_lock(struct mutex *m)
 {
 	if (admit_held)
@@ -135,8 +145,22 @@ static void list_del_init(struct list_head *n)
 	n->next->prev = n->prev;
 	INIT_LIST_HEAD(n);
 }
-#define smp_mb() __sync_synchronize()
-#define rmb() __sync_synchronize()
+/* notif_queue_push() barriers: hooks around the ring publication */
+static int inject_mid_push, late_start_publications;
+static void hook_mid_push(void)
+{
+	if (inject_mid_push) {
+		inject_mid_push = 0;
+		crownlte_tee_r1_stop("inject", "between the slot write and write_cnt");
+	}
+}
+static void hook_end_push(u32 id)
+{
+	if (latched && id == SID_OPEN_TA)
+		late_start_publications++;	/* published with STOP already latched */
+}
+#define smp_mb() hook_mid_push()
+#define rmb() hook_end_push(session_id)
 enum nq_scheduler_commands { MC_NQ_YIELD, MC_NQ_NSIQ };
 struct nq_session {
 	u32 id;
@@ -164,17 +188,39 @@ int mc_r1_stop_admit_begin(const char *what, unsigned long *flags)
 	admits++;
 	return 0;
 }
+static void latch_lock_release(void)
+{
+	admit_held = 0;
+	if (pending_latch) {
+		pending_latch = 0;
+		latched = 1;
+	}
+}
 void mc_r1_stop_admit_end(unsigned long flags)
 {
 	if (!admit_held || flags != 0x5a)
 		printf("FAIL admission end without begin\n"), exit(1);
-	admit_held = 0;
+	latch_lock_release();
 }
-void mc_r1_stop_inflight(u32 id)
+bool mc_r1_stop_publish_begin(unsigned long *flags)
+{
+	*flags = 0x6b;
+	if (admit_held)
+		printf("FAIL nested latch lock\n"), exit(1);
+	admit_held = 1;
+	if (latched) {
+		inflight_late++;
+		return true;
+	}
+	return false;
+}
+void mc_r1_stop_publish_end(unsigned long flags, u32 id, bool late)
 {
 	(void)id;
-	if (latched)
-		inflight_late++;
+	(void)late;
+	if (!admit_held || flags != 0x6b)
+		printf("FAIL publish end without begin\n"), exit(1);
+	latch_lock_release();
 }
 #define NQ_TEST_SIZE 4
 static struct {
@@ -205,6 +251,7 @@ static void nq_reset(void)
 	INIT_LIST_HEAD(&nq_lctx.notifications);
 	nq_lctx.scheduler_cb = sched_cb;
 	admits = admit_refusals = inflight_late = 0;
+	late_start_publications = inject_mid_push = pending_latch = 0;
 	sched_calls = 0;
 	(void)nq_q;
 }
@@ -630,12 +677,60 @@ static void test_s6_nq(void)
 	CHECK(sleep_under_latch_lock == 0, "%d sleeping lock(s) taken under the latch lock", sleep_under_latch_lock);
 }
 
+/* ================================================================ R5-S1: in-flight count */
+static void overflow_with_admitted_start(struct iwp_session *s, struct nq_session *other)
+{
+	iwp_reset(s);
+	for (int k = 0; k < NQ_TEST_SIZE; k++) {
+		nq_session_reset(&other[k]);
+		nq_session_notify(&other[k], 0x100 + k, 0);
+	}
+	CHECK(iwp_cmd(s, SID_OPEN_TA) == 0 && s->nq_session.r1_start, "start entry not admitted to overflow");
+	nq_lctx.nq.tx->hdr.read_cnt = nq_lctx.nq.tx->hdr.write_cnt;	/* the SWd drained the ring */
+}
+
+static void test_r5_inflight(void)
+{
+	struct iwp_session s;
+	struct nq_session other[NQ_TEST_SIZE];
+	int ret;
+
+	/* a trigger between the in-flight observation and the publication:
+	 * the publication is ordered before the latch, so not counted */
+	overflow_with_admitted_start(&s, other);
+	inject_mid_push = 1;
+	nq_notifications_flush();
+	CHECK(latched, "injected trigger lost");
+	CHECK(late_start_publications == inflight_late,
+	      "mid-publication trigger: %d start publication(s) after STOP, %d counted",
+	      late_start_publications, inflight_late);
+	CHECK(late_start_publications == 0, "start entry published with STOP latched mid-publication");
+
+	/* STOP latched before the flush: the publication is after it, counted */
+	overflow_with_admitted_start(&s, other);
+	latched = 1;
+	nq_notifications_flush();
+	CHECK(late_start_publications == 1 && inflight_late == 1,
+	      "latched before the flush: %d late publication(s), %d counted", late_start_publications, inflight_late);
+
+	/* direct admission: a trigger during the ring push waits for the latch
+	 * lock, so the admitted notification is published before the latch */
+	iwp_reset(&s);
+	inject_mid_push = 1;
+	ret = nq_session_notify_r1(&s.nq_session, SID_OPEN_TA, 1, true);
+	CHECK(ret == 0 && nq_pushed() == 1 && latched && late_start_publications == 0,
+	      "direct admission with a mid-push trigger: ret %d pushed %u latched %d late %d",
+	      ret, nq_pushed(), latched, late_start_publications);
+	CHECK(sleep_under_latch_lock == 0, "%d sleeping lock(s) taken under the latch lock", sleep_under_latch_lock);
+}
+
 int main(void)
 {
 	test_s3_logging();
 	test_s4_gp_open();
 	test_s5_mcp();
 	test_s6_nq();
+	test_r5_inflight();
 	CHECK(sleep_under_latch_lock == 0, "%d sleeping lock(s) taken under the latch lock", sleep_under_latch_lock);
 	printf("%s: %lu checks, %lu FAIL\n", fails ? "FAIL" : "PASS", checks, fails);
 	return fails ? 1 : 0;

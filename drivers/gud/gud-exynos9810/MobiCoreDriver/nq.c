@@ -122,10 +122,21 @@ static inline bool nq_notifications_flush_nolock(void)
 		session = list_first_entry(&l_ctx.notifications,
 					   struct nq_session, list);
 		mc_dev_devel("pop %x", session->id);
-		/* crownlte TEE R1: admitted before any latch, so in flight */
-		if (session->r1_start)
-			mc_r1_stop_inflight(session->id);
-		notif_queue_push(session->id, session->payload);
+		if (session->r1_start) {
+			/*
+			 * crownlte TEE R1: admitted before any latch, so in
+			 * flight. Observing the latch, publishing to the ring
+			 * and counting a publication after the latch happen
+			 * under the latch lock (Sol R5-S1), logged afterwards.
+			 */
+			unsigned long r1_flags;
+			bool late = mc_r1_stop_publish_begin(&r1_flags);
+
+			notif_queue_push(session->id, session->payload);
+			mc_r1_stop_publish_end(r1_flags, session->id, late);
+		} else {
+			notif_queue_push(session->id, session->payload);
+		}
 		nq_session_state_update(session, NQ_NOTIF_SENT);
 		list_del_init(&session->list);
 		flushed = true;

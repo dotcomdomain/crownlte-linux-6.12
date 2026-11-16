@@ -142,8 +142,7 @@ m nq-sleep-under-latch-lock nq.c '	if (r1_start)
 		mc_r1_stop_admit_end(r1_flags);
 
 	if (queued || ret) {'
-m nq-no-inflight-count nq.c '		if (session->r1_start)
-			mc_r1_stop_inflight(session->id);' ''
+# (nq-no-inflight-count is replaced by nq-publish-uncounted below, R5-S1)
 m nq-overflow-forgets-flag nq.c '			session->r1_start = r1_start;
 ' ''
 m iwp-not-marked-start iwp.c '				   iwp_session->slot, id == SID_OPEN_TA);' '				   iwp_session->slot, false);'
@@ -151,5 +150,10 @@ m mcp-not-marked-start mcp.c '	ret = mcp_notify_r1(&l_ctx.mcp_session, mcp_cmd_r
 m mcp-notify-r1-drops-flag mcp.c '	return nq_session_notify_r1(&session->nq_session, session->sid, 0,
 				    r1_start);' '	return nq_session_notify_r1(&session->nq_session, session->sid, 0,
 				    false);'
+# R5-S1: in-flight observation and publication in one latch-lock section
+m nq-publish-outside-latch-lock nq.c '			notif_queue_push(session->id, session->payload);
+			mc_r1_stop_publish_end(r1_flags, session->id, late);' '			mc_r1_stop_publish_end(r1_flags, session->id, late);
+			notif_queue_push(session->id, session->payload);'
+m nq-publish-uncounted nq.c '		if (session->r1_start) {' '		if (0) {'
 echo "mutants: $caught/$total caught"
 [ $bad -eq 0 ] && [ $caught -eq $total ]

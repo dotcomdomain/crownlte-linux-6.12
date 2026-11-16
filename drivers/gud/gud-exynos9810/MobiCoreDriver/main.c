@@ -863,14 +863,23 @@ void mc_r1_stop_admit_end(unsigned long flags)
 	spin_unlock_irqrestore(&mc_r1_lock, flags);
 }
 
-/* An admitted start notification leaves the overflow list (in flight). */
-void mc_r1_stop_inflight(u32 id)
+/*
+ * An admitted start notification leaves the overflow list (in flight).
+ * Sol R5-S1: the latch observation, the ring publication (by the caller,
+ * between begin and end; non-sleeping) and the count of a publication after
+ * the latch are one critical section of the latch lock, so a trigger is
+ * ordered before (counted) or after (not after the latch) the publication.
+ */
+bool mc_r1_stop_publish_begin(unsigned long *flags)
+	__acquires(&mc_r1_lock)
 {
-	unsigned long flags;
-	bool late;
+	spin_lock_irqsave(&mc_r1_lock, *flags);
+	return mc_r1_stop_note_inflight(&mc_r1);
+}
 
-	spin_lock_irqsave(&mc_r1_lock, flags);
-	late = mc_r1_stop_note_inflight(&mc_r1);
+void mc_r1_stop_publish_end(unsigned long flags, u32 id, bool late)
+	__releases(&mc_r1_lock)
+{
 	spin_unlock_irqrestore(&mc_r1_lock, flags);
 	if (late)
 		pr_warn_ratelimited("tee r1-stop: in-flight start notification 0x%x delivered after the latch (admitted before it)\n",
