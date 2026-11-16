@@ -206,6 +206,9 @@ read-back failure, calls `mx_chg49_fail()` (Sol R1-S2):
   or a changed closed field), `mx_chg49_unsafe()`: no kick for the rest of the
   boot and, with G-CHG-RESTART open (int14 r4 on), CNFG_00 CHG cleared at once
   through G-CHG-RESTART's CHG-off write, read back: charging ends in that poll.
+  That read-modify-write holds the shared CNFG_00 lock of integration-15
+  (`exynos9810_max77705_chg_cnfg00_lock()`, section 2.7) from the read to the
+  read-back, so it cannot drop the USB-C boost's OTG|BOOST bits.
   No CHG-on follows (not at unbind/shutdown either) and the wakeup source is
   released. With G-CHG-RESTART closed, or if the CHG-off write fails, the
   charger keeps its present settings until its watchdog expires (~80 s,
@@ -308,7 +311,37 @@ logged. After a chg-49 safety stop nothing is written and CHG stays cleared.
 SBoot programs the charger at the next boot. The AICL work is cancelled
 synchronously after the monitor.
 
-### 2.7 What stays as before
+### 2.7 integration-15: the CNFG_00 lock and the merge
+
+integration-15 (a41ef37b3, cb2223a94) puts every CNFG_00 read-modify-write
+under one leaf lock, `exynos9810_max77705_chg_cnfg00_lock()/unlock()` in the
+MUIC driver: the USB-C boost (G-OTG) and G-CHG-RESTART's CHG off/on. chg-49
+writes CNFG_00 in one place only, the safety stop's CHG-off in
+`mx_chg49_unsafe()` (the gates never touch the CNFG_00 mode bits: G-CHG-MODE
+closed); it takes that lock (d91642dd1). The lock API itself is ported into
+chg-49 byte for byte from a41ef37b3 (13225f43c: the header declarations and
+stubs, the mutex and the two exported functions; nothing else of that
+commit).
+
+Merging chg-49 onto integration-15 (checked against f9c344c04 and, with a
+build and the tests, dd8a5c3d4): the driver, the MUIC driver, power-gates.md
+and kick49-test.py merge automatically; one textual conflict in
+`include/linux/soc/samsung/exynos9810-max77705-muic.h`, where int15's
+d914656cf appended its USB-C hook declarations right after the same lock
+lines. Resolution: take integration-15's header unchanged (a superset of
+chg-49's). The merged tree: max77705-ro-battery.o and
+exynos9810-max77705-muic.o build with W=1 and no warning; the merged driver
+has three CNFG_00 lock sites (int15's two, chg-49's one) and one lock
+definition; chg49-test PASS with every CNFG_00 write required to hold the
+lock (the harness switches to that when G-CHG-RESTART's own path takes it);
+kick49-test PASS; int15's kick49-mutants 54 of 54.
+
+The later chg49-hv work (AFC, QC 2.0, PD) attaches to int15's USB-C
+command-result consumer hook, `exynos9810_max77705_usbc_register()`
+(d914656cf; ownership table in integration-15.md section 2.5): it never reads
+the MCU latches or the command window itself.
+
+### 2.8 What stays as before
 
 The 4.9 temperature policy, the safety timer, the CISD overvoltage latch, the
 watchdog kick and its CNFG_06 rules, G-CHG-RESTART and the wakeup-source rules
@@ -403,7 +436,8 @@ existing PASS/FAIL line stays meaningful. At probe:
   the unverifiable poll, raises after a fallback, unknown status keeping the
   target or raising, Rp change ignored, sag taken as unplug, the undervoltage
   early return, AICL needing a valid input or not started on a sag, the
-  unconfirmed unplug, conservative values above the tables): 50 of 50 caught.
+  unconfirmed unplug, conservative values above the tables, the safety stop
+  without the int15 CNFG_00 lock): 51 of 51 caught.
 - The int14 host-test suite on this tree: every entry rc 0.
 
 ## 6. Trial packs and run sheet
@@ -462,7 +496,8 @@ connector, the charger makes noise, or the screen shows a charging error.
 
 ## 7. Open points
 
-- HV: chg49-hv on int15 once G-USBC-IRQ is in, with AFC (opcode 0x21 and its
+- HV: chg49-hv on int15 through its USB-C consumer hook
+  `exynos9810_max77705_usbc_register()` (2.7), with AFC (opcode 0x21 and its
   result through the interrupt), the 500 mA pre-AFC input, QC 2.0 fallback,
   the detach workaround through the 0x66 owner, PD SRCCAP read and PDO
   selection; the 9 V current policy here is already model-tested.
