@@ -721,6 +721,10 @@ struct mx_ro {
 	/* int14 r5 (Sol R4-S1/S2) */
 	bool chg_reinit;		/* CHG left cleared over an unplug: set at the attach */
 	bool chg_on_ok;			/* the last poll's kick check passed (4.9 charges) */
+	/* fix round 3 (Sol R3-S10): CNFG_00 at probe with the USB-C boost on */
+	bool c00_pending;		/* the CNFG_00 reference is not verified yet */
+	bool c00_logged;
+	u8 c00_boot, c00_seen;		/* CNFG_00 at probe; samples matching the reference */
 	u8 in_state;			/* last confirmed input (valid sample): MX_IN_* */
 	unsigned long restarts, restart_fails;
 	bool kick_expired_logged;
@@ -1946,14 +1950,78 @@ static const char *mx_kick_t49_limit(const struct mx_ro *m, const struct mx_snap
  * or the probe value with CHG cleared while this driver owes the CHG-on (a
  * restart whose CHG-on failed, or CHG left cleared over an unplug). The CHG-on
  * itself runs only after the whole check passed (mx_chg_restart_gate()).
+ * fix round 3 (Sol R3-S10): no reference while it is pending (a boost on at
+ * probe, mx_c00_ref_init()): nothing is accepted then.
  */
 static bool mx_cnfg00_ok(const struct mx_ro *m, u8 cnfg00)
 {
 	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
 
+	if (m->c00_pending)
+		return false;
 	return cnfg00 == want ||
 	       ((m->restart_off || m->chg_reinit) && (want & MX_RESTART_CHG) &&
 		cnfg00 == (want & ~MX_RESTART_CHG));
+}
+
+/*
+ * fix round 3 (Sol R3-S10): CNFG_00 at probe with the USB-C boost on
+ * (OTG|BOOST: a device on the port at boot, or a boost left on by the boot
+ * firmware or a previous kernel). That value is no reference for charging:
+ * the reference becomes the probe value without the boost bits, pending
+ * until mx_c00_ref_check() has verified it. While it is pending CNFG_00 is
+ * accepted nowhere: no kick, no chg-49 write, no G-CHG-RESTART write.
+ * Caller: probe, before mx_chg49_arm().
+ */
+static void mx_c00_ref_init(struct mx_ro *m)
+{
+	u8 *p = &m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
+
+	if (!(*p & CNFG00_OTG_BOOST))
+		return;
+	m->c00_boot = *p;
+	*p &= ~CNFG00_OTG_BOOST;
+	m->c00_pending = true;
+	dev_warn(m->dev, "CNFG_00 %02x at probe with the USB-C boost on: charger reference %02x pending until the boost is off and CNFG_00 reads it twice (no kick, no chg-49 or G-CHG-RESTART write before)\n",
+		 m->c00_boot, *p);
+}
+
+/*
+ * fix round 3 (Sol R3-S10): the pending reference, on every fresh valid
+ * sample. Verified when the boost bits are off and CNFG_00 equals the
+ * reference on two samples in a row, the reference a charger mode (BUCK and
+ * WDTEN set); anything else keeps it pending (and the boot without charging
+ * until it matches: fail closed). A reference with CHG cleared (the boost ran
+ * without the charger) then gets CHG, as an owed CHG-on of G-CHG-RESTART
+ * (4.9 sets charging again after the OTG detach): set at the first poll in
+ * which 4.9 would charge, as after an unplug; with G-CHG-RESTART closed the
+ * reference stays as it is. Caller holds m->lock.
+ */
+static void mx_c00_ref_check(struct mx_ro *m, const struct mx_snap *s)
+{
+	u8 *p = &m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST], ref = *p;
+
+	if (!m->c00_pending)
+		return;
+	if ((s->cnfg00 & CNFG00_OTG_BOOST) || s->cnfg00 != ref ||
+	    (ref & (CNFG00_BUCK | CNFG00_WDTEN)) != (CNFG00_BUCK | CNFG00_WDTEN)) {
+		m->c00_seen = 0;
+		if (!(s->cnfg00 & CNFG00_OTG_BOOST) && !m->c00_logged) {
+			m->c00_logged = true;
+			dev_warn(m->dev, "boost off, but CNFG_00 %02x is not the reference %02x (probe %02x without OTG|BOOST, a charger mode): no kick and no charger write until it is\n",
+				 s->cnfg00, ref, m->c00_boot);
+		}
+		return;
+	}
+	if (++m->c00_seen < 2)
+		return;
+	m->c00_pending = false;
+	if (!(ref & MX_RESTART_CHG) && m->restart_en) {
+		*p |= MX_RESTART_CHG;
+		m->chg_reinit = true;
+	}
+	dev_info(m->dev, "boost off: CNFG_00 %02x verified on two samples: charger reference %02x%s\n",
+		 s->cnfg00, *p, *p != ref ? " (CHG set again at the first poll in which 4.9 would charge, G-CHG-RESTART)" : "");
 }
 
 /*
@@ -2399,18 +2467,27 @@ static int mx_chg49_chg_off(struct mx_ro *m)
  * The recovery's one CHG-on: only from exactly the probe value with CHG
  * cleared (no boost bits, nothing else changed), to the probe value, read
  * back. 0: done; 1: a transfer error; 2: CNFG_00 not in that state, or the
- * read-back is not the probe value; 3: the boost is on (wait). Caller holds
- * m->lock.
+ * read-back is not the probe value; 3: the boost is on (wait); 4: no valid
+ * input any more (fix round 3, Sol R3-S9: INT_OK and DETAILS_00 read again
+ * under the lock right before the write; an unplug after the sample: wait).
+ * Caller holds m->lock.
  */
 static int mx_chg49_chg_on(struct mx_ro *m)
 {
 	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
-	u8 off = want & ~MX_RESTART_CHG, v, rb;
+	u8 off = want & ~MX_RESTART_CHG, v, rb, ok, d0;
 	int st = 0;
 
 	exynos9810_max77705_chg_cnfg00_lock();
-	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {
 		st = 1;
+	} else if (DTLS00_CHGIN(d0) == IN_DTLS_OV || DTLS00_WCIN(d0) == IN_DTLS_OV ||
+		   DTLS00_CHGIN(d0) == IN_DTLS_UV || DTLS00_WCIN(d0) == IN_DTLS_UV ||
+		   !(((ok & INT_OK_CHGIN) && DTLS00_CHGIN(d0) == IN_DTLS_VALID) ||
+		     ((ok & INT_OK_WCIN) && DTLS00_WCIN(d0) == IN_DTLS_VALID))) {
+		st = 4;		/* the input is not valid (as mx_sample()'s input fault) */
 	} else if ((v & CNFG00_OTG_BOOST) && !(off & CNFG00_OTG_BOOST)) {
 		st = 3;
 	} else if (v != off) {
@@ -2565,6 +2642,46 @@ static void mx_chg49_fail(struct mx_ro *m, struct mx_snap *s, u8 reg, const char
 }
 
 /*
+ * The kick check's register and 4.9 limit part, on @s (the sample, or in the
+ * recovery the values it just verified): NULL when the charger settings let
+ * 4.9 charge; *@limit tells a 4.9 limit (mx_kick_t49_limit()) from a register
+ * check. fix round 3 (Sol R3-S9): shared by mx_kick_check() and the recovery's
+ * CHG-on, so both apply every limit, also one whose write gate is closed.
+ */
+static const char *mx_kick_regs(const struct mx_ro *m, const struct mx_snap *s, bool *limit)
+{
+	const char *why;
+
+	*limit = false;
+	if (!(s->cnfg00 & CNFG00_WDTEN))
+		return "CNFG_00 WDTEN clear (nothing to kick)";
+	/*
+	 * chg-49: CNFG_02/03/04/09 must be what this driver expects there
+	 * (the probe value, or its own last write; CNFG_09 only while the
+	 * charger owns the input limit; CNFG_02 the bits chg-49 owns, fix
+	 * round 2)
+	 */
+	if (!mx_cnfg00_ok(m, s->cnfg00) ||
+	    ((s->cnfg02 ^ m->c49_exp02) & mx_c49_own(m, MX_C49_REG_CNFG_02)) ||
+	    s->cnfg04 != m->c49_exp04 ||
+	    (mx_c49_live(m) && (s->cnfg03 != m->c49_exp03 ||
+				((s->dtls0 & DTLS00_AUTOIBUS) && s->cnfg09 != m->c49_exp09))))
+		return mx_c49_live(m) || m->c49_cv_en ?
+		       "CNFG_00/02/03/04/09 changed since probe or since this driver's last write" :
+		       "CNFG_00/02/04 changed since probe";
+	if (conv_float_mv(s->cnfg04) > KICK_CV_MAX_MV)
+		return "CV above 4350 mV";
+	if (conv_chg_cc_ma(s->cnfg02) > (mx_c49_live(m) ? C49_MAX_CC : KICK_CC_MAX_MA))
+		return mx_c49_live(m) ? "CC above 2850 mA" : "CC above 1500 mA";
+	if (mx_c49_live(m) && s->cable != CABLE_WIRELESS && s->input_ma > C49_RP3_IN)
+		return "input limit above 3000 mA";
+	/* the current limits of 4.9's temperature states (set by mx_kick_t49()) */
+	why = mx_kick_t49_limit(m, s);
+	*limit = why != NULL;
+	return why;
+}
+
+/*
  * fix round 2: the bounded recovery of a transport-only failure (G-CHG-RESTART
  * open), from the kick check of a poll whose sample is fresh and valid, after
  * the 4.9 policy and the battery and input checks passed (4.9 would charge),
@@ -2580,7 +2697,11 @@ static void mx_chg49_fail(struct mx_ro *m, struct mx_snap *s, u8 reg, const char
  *     conservative values, the last 4.9 target), the CV to at most 4.9's
  *     present float voltage (the topoff as it is), each read back;
  *  4. all of them read again and compared;
- *  5. one CHG-on under the shared CHG_CNFG lock, read back.
+ *  5. (fix round 3) the kick check's registers and 4.9 limits on those
+ *     values (mx_kick_regs()): if one fails, CHG stays off, no attempt used;
+ *  6. one CHG-on under the shared CHG_CNFG lock, with INT_OK and DETAILS_00
+ *     read again right before it (no valid input: CHG stays off, no attempt
+ *     used), read back.
  * Then only decreases for the rest of the boot (c49_dead). A transfer error
  * ends the attempt (the CHG-off is made sure again first); with the attempts
  * used up the state latches. Returns why there is no kick in this poll.
@@ -2589,8 +2710,9 @@ static void mx_chg49_fail(struct mx_ro *m, struct mx_snap *s, u8 reg, const char
 static const char *mx_chg49_recover(struct mx_ro *m, const struct mx_snap *s, u64 now)
 {
 	struct mx_c49 cons, cv;
-	const char *e = NULL;
-	bool sem = false;
+	struct mx_snap k;
+	const char *e = NULL, *why;
+	bool sem = false, lim;
 	int i, st;
 
 	if (s->cable == CABLE_NONE || (s->cnfg00 & CNFG00_OTG_BOOST))
@@ -2662,9 +2784,32 @@ static const char *mx_chg49_recover(struct mx_ro *m, const struct mx_snap *s, u6
 			goto fail;
 		}
 	}
+	/*
+	 * fix round 3 (Sol R3-S9): CHG only where the next kick check lets 4.9
+	 * charge: every register check and 4.9 limit of the kick check on the
+	 * values just verified and CNFG_00 as the CHG-on leaves it, including a
+	 * limit whose write gate is closed (the swelling top-up's 4150 mV with
+	 * G-CHG-CV closed, a swelling or mix limit with G-CHG-CURRENT closed);
+	 * else CHG stays off and the attempt is not used
+	 */
+	k = *s;
+	k.cnfg02 = m->c49_exp02;
+	k.cnfg03 = m->c49_exp03;
+	k.cnfg04 = m->c49_exp04;
+	k.cnfg09 = m->c49_exp09;
+	k.cnfg00 = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
+	if (k.cable != CABLE_NONE && k.cable != CABLE_WIRELESS)
+		k.input_ma = conv_chgin_ilim(k.cnfg09);
+	why = mx_kick_regs(m, &k, &lim);
+	if (why) {
+		m->c49_recov_n--;
+		m->c49_recov_at = now;
+		m->kick_policy_stop = lim;
+		return why;
+	}
 	st = mx_chg49_chg_on(m);
-	if (st == 3) {
-		m->c49_recov_n--;	/* the boost came on: not an attempt */
+	if (st == 3 || st == 4) {
+		m->c49_recov_n--;	/* the boost came on / the input went: not an attempt */
 		m->c49_recov_at = now;
 		return "chg-49 recovery: waits for an input (charging off)";
 	}
@@ -2814,6 +2959,13 @@ static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow
 	int type, rp;
 	u8 reg;
 
+	/*
+	 * consecutive samples with VBYP above 7.5 V: on every sample the step
+	 * sees (fix round 3: also while hands-off, unsafe or the CNFG_00
+	 * reference is pending, so a 9 V input is known once writes resume)
+	 */
+	m->c49_hv_cnt = s->cable != CABLE_NONE && s->cable != CABLE_WIRELESS &&
+			s->vbyp_mv > C49_HV_VBYP_MV ? min(m->c49_hv_cnt + 1, 2) : 0;
 	if ((!m->c49_cur_en && !m->c49_cv_en) || m->c49_unsafe)
 		return;
 	/*
@@ -2836,8 +2988,6 @@ static void mx_chg49_step(struct mx_ro *m, struct mx_snap *s, int tc, bool allow
 				 s->cnfg09);
 		}
 	}
-	m->c49_hv_cnt = s->cable != CABLE_NONE && s->cable != CABLE_WIRELESS &&
-			s->vbyp_mv > C49_HV_VBYP_MV ? min(m->c49_hv_cnt + 1, 2) : 0;
 	ws = *s;
 	type = mx_chg49_type(s, m->c49_hv_cnt >= 2);
 	sag = false;
@@ -2976,6 +3126,7 @@ static const char *mx_kick_check(struct mx_ro *m, struct mx_snap *s,
 				 u64 now)
 {
 	const char *why;
+	bool lim;
 	int tb, tc;
 
 	m->kick_policy_stop = false;
@@ -2988,6 +3139,8 @@ static const char *mx_kick_check(struct mx_ro *m, struct mx_snap *s,
 		return "FG/charger read failed";
 	if (!mx_sample_fresh(s, now))
 		return "sample not fresh";
+	/* fix round 3 (Sol R3-S10): a CNFG_00 reference pending after a boost-on probe */
+	mx_c00_ref_check(m, s);
 	if (!m->therm[THERM_BATT].ch || !m->therm[THERM_CHG].ch)
 		return "battery/charger NTC not wired";
 	if (mx_kick_therm_bad(s, THERM_BATT))
@@ -3031,31 +3184,8 @@ static const char *mx_kick_check(struct mx_ro *m, struct mx_snap *s,
 	if (m->c49_unsafe)
 		return mx_chg49_recover(m, s, now);
 
-	if (!(s->cnfg00 & CNFG00_WDTEN))
-		return "CNFG_00 WDTEN clear (nothing to kick)";
-	/*
-	 * chg-49: CNFG_02/03/04/09 must be what this driver expects there
-	 * (the probe value, or its own last write; CNFG_09 only while the
-	 * charger owns the input limit; CNFG_02 the bits chg-49 owns, fix
-	 * round 2)
-	 */
-	if (!mx_cnfg00_ok(m, s->cnfg00) ||
-	    ((s->cnfg02 ^ m->c49_exp02) & mx_c49_own(m, MX_C49_REG_CNFG_02)) ||
-	    s->cnfg04 != m->c49_exp04 ||
-	    (mx_c49_live(m) && (s->cnfg03 != m->c49_exp03 ||
-				((s->dtls0 & DTLS00_AUTOIBUS) && s->cnfg09 != m->c49_exp09))))
-		return mx_c49_live(m) || m->c49_cv_en ?
-		       "CNFG_00/02/03/04/09 changed since probe or since this driver's last write" :
-		       "CNFG_00/02/04 changed since probe";
-	if (conv_float_mv(s->cnfg04) > KICK_CV_MAX_MV)
-		return "CV above 4350 mV";
-	if (conv_chg_cc_ma(s->cnfg02) > (mx_c49_live(m) ? C49_MAX_CC : KICK_CC_MAX_MA))
-		return mx_c49_live(m) ? "CC above 2850 mA" : "CC above 1500 mA";
-	if (mx_c49_live(m) && s->cable != CABLE_WIRELESS && s->input_ma > C49_RP3_IN)
-		return "input limit above 3000 mA";
-	/* the current limits of 4.9's temperature states (set by mx_kick_t49()) */
-	why = mx_kick_t49_limit(m, s);
-	m->kick_policy_stop = why != NULL;
+	why = mx_kick_regs(m, s, &lim);
+	m->kick_policy_stop = lim;
 	return why;
 }
 
@@ -3406,7 +3536,7 @@ static void mx_aicl_work(struct work_struct *work)
 	u8 ok, d0, c00, c09, bc, chgin;
 	bool again = false, vbus, present;
 	const char *why;
-	int cur, nxt;
+	int cur, nxt, i;
 
 	mutex_lock(&m->lock);
 	if (m->stopping || !m->c49_aicl_run || !mx_c49_live(m) || m->c49_unsafe)
@@ -3416,6 +3546,23 @@ static void mx_aicl_work(struct work_struct *work)
 	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &c00) ||
 	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_09, &c09))
 		goto out;
+	/*
+	 * fix round 3 (Sol R3-S8): every other managed register verified in
+	 * every run, as in the poll (the bits chg-49 owns): a change behind the
+	 * driver falls back at once, not only at the next poll
+	 */
+	for (i = 0; i < ARRAY_SIZE(c49_regs); i++) {
+		u8 r = c49_regs[i].reg, v;
+
+		if (r == MX_C49_REG_CNFG_09)
+			continue;		/* below, while the charger owns it */
+		if (mx_read_u8(m, MX_ADDR_CHG, r, &v))
+			goto out;
+		if ((v ^ *mx_c49_exp(m, r)) & mx_c49_own(m, r)) {
+			mx_chg49_fail(m, NULL, r, "register changed outside this driver");
+			goto out;
+		}
+	}
 	chgin = DTLS00_CHGIN(d0);
 	vbus = !mx_read_u8(m, MX_ADDR_USBC, USBC_REG_BC_STATUS, &bc) && (bc & BC_VBUSDET);
 	present = chgin == IN_DTLS_VALID || (chgin == IN_DTLS_UV && vbus);
@@ -4551,6 +4698,7 @@ static int mx_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "config snapshot failed\n");
 	m->muic_writes_at_probe = exynos9810_max77705_muic_write_count();
+	mx_c00_ref_init(m);	/* fix round 3: a boost on at probe */
 	mx_chg49_arm(m);
 
 	/* 4.9 probe: capacity_max from DT, dynamic scale if raw > max */
