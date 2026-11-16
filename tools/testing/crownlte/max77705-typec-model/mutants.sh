@@ -43,4 +43,10 @@ mut stray-not-tracked s2_stray '/^static int tc_otg_stray_off/,/^}/s/^\t\t\tt->s
 mut stray-off-unconfirmed s2_stray '/^static int tc_otg_stray_off/,/^}/s/^\tret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_00, CNFG00_OTG_CTRL, 0, "G-OTG");$/\tret = 0;/'
 # s3 (Sol R3-S9): the pending stray check not protected (only a confirmed stray is)
 mut pending-not-protected s3_pending 's/^\treturn t->stray || t->stray_check;$/\treturn t->stray;/'
+# s4 (S9 policy): the backoff without its 60 s cap
+mut no-backoff-cap s4_backoff 's/^#define TC_BO_MAX_MS\t\t60000$/#define TC_BO_MAX_MS\t\t600000/'
+# s4: the protection released before the confirmed off (found boost)
+mut released-before-confirmed s4_backoff 's/^\t\ttc_bo_fail(t, "found on, not switched off");$/&\n\t\tt->stray = false;/'
+# s4: the summary line at every retry
+mut log-every-retry s4_backoff 's/time_after_eq(jiffies, t->bo_logged + msecs_to_jiffies(TC_BO_LOG_MS))/1/'
 exit $missed

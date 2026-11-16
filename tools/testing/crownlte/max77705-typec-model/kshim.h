@@ -168,4 +168,32 @@ extern struct task_struct model_task;
 #define current (&model_task)
 #define CONFIG_EXYNOS9810_DIAGNOSTIC_MUIC 1
 #define IS_ENABLED(x) (x)
+/* int15 s4: the read-only sysfs status */
+#include <stdarg.h>
+#include <sys/types.h>
+struct device_attribute {
+	ssize_t (*show)(struct device *, struct device_attribute *, char *);
+};
+#define DEVICE_ATTR_RO(name) \
+	struct device_attribute dev_attr_##name = { .show = name##_show }
+extern int model_sysfs_files;
+static inline int device_create_file(struct device *d, const struct device_attribute *a)
+{
+	model_sysfs_files++;
+	return 0;
+}
+static inline void device_remove_file(struct device *d, const struct device_attribute *a)
+{
+	model_sysfs_files--;
+}
+static inline int sysfs_emit(char *buf, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	va_start(ap, fmt);
+	n = vsnprintf(buf, 4096, fmt, ap);
+	va_end(ap);
+	return n;
+}
 #endif

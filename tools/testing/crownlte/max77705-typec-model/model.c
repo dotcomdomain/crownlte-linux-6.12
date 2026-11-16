@@ -25,6 +25,7 @@ static int mcu_ctrl1;		/* eff-2 r1: the MCU holds the D+/D- switch to the AP */
 #include <stdarg.h>
 
 struct task_struct model_task;
+int model_sysfs_files;	/* s4: otg_boost_state created */
 void spin_lock(spinlock_t *l) { assert(!l->locked); l->locked = 1; }
 void spin_unlock(spinlock_t *l) { assert(l->locked); l->locked = 0; }
 
@@ -35,15 +36,39 @@ void spin_unlock(spinlock_t *l) { assert(l->locked); l->locked = 0; }
  */
 static unsigned long long trace_h = 1469598103934665603ULL;
 static long trace_xfers, poll_xfers, poll_win;
+/* s4: CNFG_00 retry attempts (1: reads, 2: writes; one per jiffy) and summary lines */
+static int att_mode, att_n, unres_n;
+static unsigned long att_t[512], unres_t[64];
 /* per-poll record (hook_trace): when, and transfers other than the hook window */
 #define REC_MAX 4096
 static int rec_on, rec_n;
 static unsigned long rec_t0;	/* times relative to the script start */
 static unsigned long rec_j[REC_MAX];
 static long rec_x[REC_MAX];
+static int trace_closed;	/* s4: hash G-OTG-closed instances only */
+static unsigned long inst_t0;	/* s4: poll times are hashed relative to the instance start */
+static struct device_node np;	/* (tentative: defined with the DT shim below) */
+/*
+ * s4: each driver instance (hw_reset() to hw_reset()) is hashed on its own
+ * and folded into trace_h at its end. MODEL_TRACE_CLOSED=1 hashes only
+ * G-OTG-closed instances, MODEL_TRACE_NOFAULT=1 leaves out the instances in
+ * which a CNFG_00 access failed (where the s4 backoff changes the timing).
+ */
+static int trace_nofault, inst_faulted;
+static unsigned long long inst_h = 1469598103934665603ULL;
 static void tr(unsigned long long x)
 {
-	trace_h = (trace_h ^ x) * 1099511628211ULL;
+	if (trace_closed && np.armed_otg)
+		return;
+	inst_h = (inst_h ^ x) * 1099511628211ULL;
+}
+
+static void tr_fold(void)
+{
+	if (!(trace_nofault && inst_faulted))
+		trace_h = (trace_h ^ inst_h) * 1099511628211ULL;
+	inst_h = 1469598103934665603ULL;
+	inst_faulted = 0;
 }
 
 /* int15: every driver log line; the trial self-test result is captured */
@@ -67,6 +92,8 @@ void model_log(const char *lvl, const char *fmt, ...)
 	}
 	if (strstr(buf, "int15 selftest: otg PASS"))
 		st_pass++;
+	if (strstr(buf, "VBUS boost state unresolved") && unres_n < 64)
+		unres_t[unres_n++] = jiffies;
 	if (strstr(buf, "could not be ruled out: ownership given up"))
 		st_given_up++;
 	if (strstr(buf, "with G-OTG closed: left as found"))
@@ -158,6 +185,14 @@ static int model_hook_on(void) { return s9p_hook_gen & 1; }
 #define M_HAS_GATE	1
 #else
 #define M_HAS_GATE	0
+#endif
+/* s4: backoff, summary line and otg_boost_state (not in cce0f78d9: MODEL_OLD_S4) */
+#if M_HAS_GATE && !defined(MODEL_OLD_S4)
+#define M_HAS_S4	1
+#define M_BO_FAILS(t)	((t)->bo_fails)
+#else
+#define M_HAS_S4	0
+#define M_BO_FAILS(t)	0
 #endif
 /* s1: the model's own registration generation, and per result/PD code the
  * generation it was read under (a later consumer must never get it) */
@@ -254,6 +289,8 @@ static void hw_reset(void)
 	glitch_ccm = 0;
 	boot_boost = 0;
 	c00_first_seen = 0;
+	tr_fold();	/* s4: a new instance */
+	inst_t0 = jiffies;
 	rd_c00 = 0;
 }
 
@@ -316,6 +353,10 @@ int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char r
 	int i = aidx(addr);
 
 	assert(i >= 0 && size == I2C_SMBUS_BYTE_DATA);
+	if (att_mode && i == A_CHG && cmd == 0xb7 &&
+	    (att_mode == 1) == (rw == I2C_SMBUS_READ) &&
+	    (!att_n || att_t[att_n - 1] != jiffies) && att_n < 512)
+		att_t[att_n++] = jiffies;
 	if (i == A_CHG && cmd == 0xb7 && rw == I2C_SMBUS_READ)
 		rd_c00++;
 	if (trace_s2 && M_HAS_STRAY && np.armed_otg && i == A_CHG && cmd == 0xb7 &&
@@ -327,10 +368,11 @@ int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char r
 	tr(((unsigned long long)addr << 24) | ((unsigned long long)(u8)rw << 16) | ((unsigned long long)cmd << 8) | (rw == I2C_SMBUS_WRITE ? d->byte : 0));
 	}
 	if (rw == I2C_SMBUS_READ) {
-		if (dead_rd[i])
-			return -EIO;
-		if (fail_rd[i]) {
-			fail_rd[i]--;
+		if (dead_rd[i] || fail_rd[i]) {
+			if (!dead_rd[i])
+				fail_rd[i]--;
+			if (i == A_CHG && cmd == 0xb7)
+				inst_faulted = 1;	/* s4 */
 			return -EIO;
 		}
 		d->byte = reg[i][cmd];
@@ -382,6 +424,8 @@ int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags, char r
 	}
 	if (fail_wr[i][cmd]) {
 		fail_wr[i][cmd]--;
+		if (i == A_CHG && cmd == 0xb7)
+			inst_faulted = 1;	/* s4 */
 		return -EIO;
 	}
 	wr_count[i]++;
@@ -590,14 +634,15 @@ static void check(void)
 		CHECK(np.armed_otg ? (M_STRAY(T) || M_PENDING(T)) : boot_boost);
 	if (!np.armed_otg)
 		CHECK(!T->vbus_on && hw_on == boot_boost);
-	if (T->vbus_on && !write_faults)
+	/* s4: or its off failed and waits for the backoff (driver on, charger off: the safe side) */
+	if (T->vbus_on && !write_faults && !M_BO_FAILS(T))
 		CHECK(hw_on);
 	if (T->vbus_on) {
 		CHECK(ws0.active);
 		if (np.cpu_max)
 			CHECK(qos_active == 1);
 	}
-	if (T->vbus_on && !write_faults)
+	if (T->vbus_on && !write_faults && !M_BO_FAILS(T))	/* s4: off backed off */
 		CHECK(!T->ovc && !T->lost && !T->fault && T->hold == TC_HOLD_NONE &&
 		      T->pr_src && !T->comm_lost && T->attached);
 	if (!T->vbus_on && T->hold != TC_HOLD_TIMED && !M_STRAY(T) && !M_PENDING(T))
@@ -610,6 +655,9 @@ static void check(void)
 		CHECK(ws0.active && !T->vbus_on && exynos9810_max77705_otg_host_cached() == 1);
 #if M_HAS_GATE
 	CHECK(exynos9810_max77705_otg_gate_state() == (np.armed_otg ? 1 : 0));
+#endif
+#if M_HAS_S4
+	CHECK(model_sysfs_files == (np.armed_otg ? 1 : 0));	/* s4: only with G-OTG armed */
 #endif
 	/*
 	 * int15: the CNFG_00 lock is free between polls and no RMW loses the
@@ -724,7 +772,7 @@ static void run(unsigned long ms)
 		dwc3_tick();
 		w->due = -1;
 		poll_xfers = poll_win = 0;
-		tr(((unsigned long long)(w == &T->work ? 1 : 2) << 40) | jiffies);
+		tr(((unsigned long long)(w == &T->work ? 1 : 2) << 40) | (jiffies - inst_t0));
 		w->work.fn(&w->work);
 		polls++;
 		if (rec_on && rec_n < REC_MAX) {
@@ -907,14 +955,16 @@ static void s_pd(void)
 
 static void s_retry_off(void)
 {
-	start("S1: failed boost off retried on every disconnected poll", 1, 0, 1690000);
+	start("S1: failed boost off retried (with the s4 backoff)", 1, 0, 1690000);
 	hw_cc(2, 1); run(1000);
 	CHECK(vbus_hw());
 	write_faults = 1;
-	fail_wr[A_CHG][0xb7] = 3 * 20;	/* twenty tc_xupdate attempts fail */
+	fail_wr[A_CHG][0xb7] = 3 * 5;	/* five tc_xupdate attempts fail: 0, .5, 1.5, 3.5, 7.5 s */
 	hw_cc(0, 0); run(1000);
-	CHECK(vbus_hw() && T->vbus_on && ws0.active);
-	run(3000);
+#if M_HAS_S4
+	CHECK(vbus_hw() && T->vbus_on && ws0.active);	/* s4: still backing off */
+#endif
+	run(20000);
 	write_faults = 0;
 	settled("after retries");
 	teardown();
@@ -963,7 +1013,7 @@ static void s_monitor(void)
 	write_faults = 1;	/* the off path cannot read either */
 	dead_rd[A_CHG] = 1; run(1000);
 	CHECK(T->fault && T->vbus_on);
-	dead_rd[A_CHG] = 0; run(1000);
+	dead_rd[A_CHG] = 0; run(5000);	/* s4: the next backed-off attempt */
 	write_faults = 0;
 	CHECK(!vbus_hw() && T->fault);
 	hw_cc(0, 0); run(3000);
@@ -1209,7 +1259,7 @@ static void s_storm_ex(int seed, int hook)
 	}
 #endif
 	hw_cc(0, 0);
-	run(8000);
+	run(70000);	/* s4: a backed-off retry may be up to 60 s out */
 	settled("after storm");
 	teardown();
 }
@@ -1720,6 +1770,8 @@ static void wet_src_at_boot(void) { src_at_boot(); reg[A_USBC][0x0b] = 0x02; }
 static void boost_at_boot(void) { reg[A_CHG][0xb7] |= 0x0a; boot_boost = 1; }
 /* and switching it off fails four times (3 tries each) */
 static void boost_at_boot_stuck(void) { boost_at_boot(); fail_wr[A_CHG][0xb7] = 12; }
+/* s4: and switching it off fails for a long time */
+static void boost_at_boot_stuck_long(void) { boost_at_boot(); fail_wr[A_CHG][0xb7] = 1000000; }
 /* and the first attempt fails (the teardown's attempt succeeds) */
 static void boost_at_boot_once(void) { boost_at_boot(); fail_wr[A_CHG][0xb7] = 3; }
 static void ccm_glitch(void) { glitch_ccm = 1; }
@@ -2375,7 +2427,7 @@ static void s_s2_stray(void)
 	CHECK(exynos9810_max77705_otg_host_cached() == 1);	/* deep vetoed too */
 	hw_cc(2, 1); run(300);
 	CHECK(!T->vbus_on && M_STRAY(T));		/* no session while owed */
-	run(3000);
+	run(10000);	/* s4: 4 failures: 0, .5, 1.5, 3.5 s; off at 7.5 s */
 	CHECK(!M_STRAY(T) && T->vbus_on && vbus_hw());	/* off, then our session */
 	hw_cc(0, 0); run(3000);
 	settled("end");
@@ -2424,7 +2476,7 @@ static void s_s3_pending(void)
 	CHECK(s9p_muic_prepare(&cl.dev) == -EBUSY && !T->sleeping);	/* suspend refused */
 	hw_cc(2, 1); run(1500);
 	CHECK(!T->vbus_on && M_PENDING(T) && ws0.active);	/* no session */
-	dead_rd[A_CHG] = 0; run(1000);				/* reads recover */
+	dead_rd[A_CHG] = 0; run(5000);				/* reads recover (s4: next backed-off try) */
 	CHECK(!vbus_hw() && !M_PENDING(T) && !M_STRAY(T) && !ws0.active && !T->vbus_on);
 	CHECK(s9p_muic_prepare(&cl.dev) == 0);
 	s9p_muic_complete(&cl.dev);
@@ -2437,7 +2489,7 @@ static void s_s3_pending(void)
 	CHECK(M_PENDING(T) && ws0.active && s9p_muic_prepare(&cl.dev) == -EBUSY);
 	hw_cc(2, 1); run(1500);
 	CHECK(!T->vbus_on && vbus_hw());
-	dead_rd[A_CHG] = 0; run(1500);
+	dead_rd[A_CHG] = 0; run(5000);
 	CHECK(!M_PENDING(T) && !M_STRAY(T) && T->vbus_on && vbus_hw());
 	hw_cc(0, 0); run(3000);
 	settled("end");
@@ -2447,7 +2499,7 @@ static void s_s3_pending(void)
 	pre_probe = chg_dead;
 	start("s3 R3-S9: CNFG_00 unreadable, no boost", 1, 0, 1690000);
 	CHECK(M_PENDING(T) && ws0.active);
-	dead_rd[A_CHG] = 0; run(600);
+	dead_rd[A_CHG] = 0; run(2000);
 	CHECK(!M_PENDING(T) && !ws0.active && wr_count[A_CHG] == 0);
 	teardown();
 
@@ -2512,6 +2564,162 @@ static void s_s3_gate(void)
 }
 #endif
 
+/* ---------------- s4: backoff, summary line, otg_boost_state ---------------- */
+#ifndef MODEL_NO_HOOK
+/* failure i (1..) is followed by min(500 ms << (i - 1), 60 s), up to a poll late */
+static void bo_check_intervals(unsigned int slack)
+{
+	int i;
+
+	CHECK(att_n >= 12);
+	for (i = 1; i < att_n; i++) {
+		unsigned long dt = att_t[i] - att_t[i - 1];
+		unsigned long want = 500UL << (i - 1 < 16 ? i - 1 : 16);
+
+		if (want > 60000)
+			want = 60000;
+		CHECK(dt >= want && dt <= want + slack);
+	}
+}
+
+#if M_HAS_S4
+static void bo_sysfs(const char *state, int w, int s, int d, unsigned long t0)
+{
+	char buf[256], st[32];
+	int ww, ss, dd;
+	unsigned int f, since, next;
+
+	CHECK(otg_boost_state_show(&cl.dev, NULL, buf) > 0);
+	CHECK(sscanf(buf, "state=%31s wakeup=%d sleep_refused=%d deep_veto=%d failures=%u since_s=%u next_retry_ms=%u",
+		     st, &ww, &ss, &dd, &f, &since, &next) == 7);
+	if (model_verbose)
+		printf("  [sysfs] %s", buf);
+	CHECK(!strcmp(st, state));
+	CHECK((w < 0 || ww == w) && (s < 0 || ss == s) && (d < 0 || dd == d));
+	CHECK(next <= 60000);
+	if (t0 == 1) {			/* given up: not checked */
+	} else if (t0) {		/* unresolved since t0 */
+		unsigned long el = (jiffies - t0) / 1000;
+
+		CHECK(f >= 1 && since + 1 >= el && since <= el + 1);
+		CHECK(f == (unsigned int)att_n || !att_mode);
+	} else {
+		CHECK(f == 0 && since == 0 && next == 0);
+	}
+}
+#endif
+
+/* kind 0: CNFG_00 unreadable with a boost on; 1: a found boost that does not
+ * switch off; 2: our own boost whose off fails */
+static void bo_outage(int kind)
+{
+	static const char *const what[] = { "CNFG_00 unreadable, boost on",
+					     "found boost not switching off",
+					     "our boost, off failing" };
+	static const char *const st[] = { "unknown", "found-on", "off-unconfirmed" };
+	static char name[96];
+	unsigned long t0;
+	long p0;
+	int min;
+
+	(void)t0;
+
+	snprintf(name, sizeof(name), "s4 backoff: %s, 10 min", what[kind]);
+	att_n = unres_n = 0;
+	att_mode = kind == 0 ? 1 : 2;
+	if (kind == 0)
+		pre_probe = chg_dead_boost;
+	else if (kind == 1)
+		pre_probe = boost_at_boot_stuck_long;
+	else
+		att_mode = 0;
+	start(name, 1, 0, 1690000);
+	scen = name;
+	if (kind == 2) {
+		hw_cc(2, 1); run(1000);
+		CHECK(T->vbus_on && vbus_hw());
+		write_faults = 1;	/* driver on, the off never confirmed */
+		fail_wr[A_CHG][0xb7] = 1000000;
+		att_mode = 2;
+		hw_cc(0, 0);
+		t0 = jiffies;
+		run(50);
+	} else {
+		t0 = att_t[0];
+	}
+	p0 = polls;
+	for (min = 1; min <= 10; min++) {
+		run(60000);
+		/* the protections all along */
+		CHECK(vbus_hw() && ws0.active && exynos9810_max77705_otg_host_cached() == 1);
+		CHECK(s9p_muic_prepare(&cl.dev) == -EBUSY);
+#if M_HAS_S4
+		bo_sysfs(st[kind], 1, 1, 1, t0);
+#endif
+	}
+	/* the other polling is not slowed down: 500 ms (100 ms as a source) */
+	CHECK(polls - p0 >= 600000 / 500 - 10);
+	if (kind != 2) {
+		hw_cc(1, 0); run(600);		/* an attach is still seen at once */
+		CHECK(T->attached && !T->pr_src);
+		hw_cc(0, 0); run(600);
+	}
+	att_mode = 0;
+	bo_check_intervals(kind == 2 ? 150 : 600);
+	/* a summary line at most once a minute, the first at the first failure */
+	CHECK(unres_n >= 10 && unres_n <= 11);
+	for (min = 1; min < unres_n; min++)
+		CHECK(unres_t[min] - unres_t[min - 1] >= 60000);
+	/* recovery: released only with the confirmed off, the backoff reset */
+	if (kind == 0)
+		dead_rd[A_CHG] = 0;
+	else
+		fail_wr[A_CHG][0xb7] = 0;
+	run(61000);
+	CHECK(!vbus_hw() && !T->vbus_on && !M_STRAY(T) && !M_PENDING(T) && !ws0.active);
+	CHECK(s9p_muic_prepare(&cl.dev) == 0);
+	s9p_muic_complete(&cl.dev);
+#if M_HAS_S4
+	CHECK(T->bo_fails == 0);
+	bo_sysfs("off", 0, 0, 0, 0);
+#endif
+	write_faults = 0;
+	settled("recovered");
+	teardown();
+}
+
+static void s_s4_backoff(void)
+{
+	int kind;
+
+	for (kind = 0; kind < 3; kind++)
+		bo_outage(kind);
+
+	/* shutdown during an outage: given up, reported */
+	pre_probe = chg_dead_boost;
+	start("s4: shutdown during an outage", 1, 0, 1690000);
+	run(120000);
+	s9p_muic_shutdown(&cl);
+	CHECK(st_given_up == 1 && !ws0.active);
+#if M_HAS_S4
+	bo_sysfs("given-up", 0, 1, 1, 1);
+#endif
+	s9p_muic_remove(&cl);
+	free(T); free(M); T = NULL;
+
+	/* a session with no fault: state session, no backoff */
+	start("s4: otg_boost_state in a normal session", 1, 0, 1690000);
+#if M_HAS_S4
+	bo_sysfs("off", 0, 0, 0, 0);
+	hw_cc(2, 1); run(1000);
+	bo_sysfs("session", 1, 1, 1, 0);
+	hw_cc(0, 0); run(3000);
+	bo_sysfs("off", 0, 0, 0, 0);
+#endif
+	teardown();
+}
+#endif
+
 static const struct { const char *name; void (*fn)(void); } scens[] = {
 	{ "gate_closed", s_gate_closed }, { "basic", s_basic }, { "latches", s_latches },
 	{ "pd", s_pd }, { "retry_off", s_retry_off }, { "snapshot", s_snapshot },
@@ -2532,6 +2740,7 @@ static const struct { const char *name; void (*fn)(void); } hscens[] = {
 	{ "s1b_cnfg02", s_s1b_cnfg02 },
 	{ "s2_stray", s_s2_stray },
 	{ "s3_pending", s_s3_pending }, { "s3_gate", s_s3_gate },
+	{ "s4_backoff", s_s4_backoff },
 };
 #endif
 
@@ -2552,6 +2761,8 @@ int main(int argc, char **argv)
 	/* int15 hook: MODEL_TRACE=1: no consumer, print the trace hash */
 	trace = getenv("MODEL_TRACE") && atoi(getenv("MODEL_TRACE"));
 	trace_s2 = getenv("MODEL_TRACE_S2") && atoi(getenv("MODEL_TRACE_S2"));
+	trace_closed = getenv("MODEL_TRACE_CLOSED") && atoi(getenv("MODEL_TRACE_CLOSED"));
+	trace_nofault = getenv("MODEL_TRACE_NOFAULT") && atoi(getenv("MODEL_TRACE_NOFAULT"));
 	for (i = 0; i < (int)ARRAY_SIZE(scens); i++)
 		if (!only || !strcmp(only, scens[i].name)) {
 			if (trace && !strcmp(scens[i].name, "selftest"))
@@ -2582,8 +2793,10 @@ int main(int argc, char **argv)
 		       hook_cmd_consumed - ev_cmd_delivered, hook_pd_consumed - ev_pd_delivered);
 	}
 #endif
-	if (trace)
+	if (trace) {
+		tr_fold();
 		printf("trace %016llx transfers %ld\n", trace_h, trace_xfers);
+	}
 	printf("coverage (polls in state): vbus_on %ld ovc %ld lost %ld fault %ld comm_lost %ld host_failed %ld hold_timed %ld hold_edge %ld fields_pending %ld dwc3_none %ld otg_host %ld\n",
 	       cov_vbus, cov_ovc, cov_lost, cov_fault, cov_comm, cov_hostfail, cov_timed, cov_edge, cov_pending, cov_none, cov_otg);
 	printf("int15: battery CNFG_00 RMWs %ld written, %ld skipped (OTG|BOOST set), charger CNFG_02 RMWs %ld\n",

@@ -38,6 +38,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/sched.h>
 #include <linux/spinlock.h>
+#include <linux/sysfs.h>
 #include <linux/soc/samsung/exynos9810-max77705-muic.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
@@ -540,6 +541,16 @@ EXPORT_SYMBOL_GPL(exynos9810_max77705_bc_status);
 #define TC_RESP_TIMEOUT_MS	800	/* 4.9 SenderResponseTimer case */
 #define TC_STOP_TRIES		3
 #define TC_SELFTEST_WAIT_MS	10000	/* int15: the 0x66 owner may probe late */
+/*
+ * s4 (owner policy on Sol R3-S9): the retries that keep the boost protection
+ * (the unresolved first CNFG_00 check, a found boost that does not switch
+ * off, our own boost whose off is not confirmed) back off: the first retry
+ * after TC_BO_BASE_MS, doubling per failure, capped at TC_BO_MAX_MS; reset
+ * on success. A summary line at most every TC_BO_LOG_MS.
+ */
+#define TC_BO_BASE_MS		500
+#define TC_BO_MAX_MS		60000
+#define TC_BO_LOG_MS		60000
 
 /*
  * MAX77705 charger (I2C 0x69), 4.9 include/linux/mfd/max77705-private.h and
@@ -649,6 +660,15 @@ struct s9p_typec {
 	 * read yet for it (the first poll; retried while unreadable).
 	 */
 	bool stray, stray_check;
+	/*
+	 * s4: the backoff of the boost-protection retries (bo_*), the time the
+	 * unresolved state began, the last summary line; given_up: teardown
+	 * left the boost state unresolved; xu_quiet: no per-attempt
+	 * tc_xupdate() lines after the first failure (the summary reports).
+	 */
+	unsigned int bo_fails;
+	unsigned long bo_next, bo_since, bo_logged;
+	bool bo_given_up, xu_quiet;
 	unsigned long st_deadline;
 
 	/* MCU interrupt, gate G-USBC-IRQ */
@@ -734,13 +754,15 @@ static int __tc_xupdate(struct s9p_typec *t, u16 addr, u8 reg, u8 mask,
 			break;
 	}
 	if (ret) {
-		dev_err(t->dev, "%s: write %02x:%02x <= %02x failed: %d\n",
+		if (!t->xu_quiet)	/* s4: the backoff summary reports retries */
+			dev_err(t->dev, "%s: write %02x:%02x <= %02x failed: %d\n",
 			gate, addr, reg, d.byte, ret);
 		return ret;
 	}
 	rb = tc_xread(t, addr, reg);
 	if (rb < 0 || (rb & mask) != (val & mask)) {
-		dev_err(t->dev, "%s: %02x:%02x read back %02x, wanted %02x/%02x\n",
+		if (!t->xu_quiet)
+			dev_err(t->dev, "%s: %02x:%02x read back %02x, wanted %02x/%02x\n",
 			gate, addr, reg, rb < 0 ? 0xee : rb, val & mask, mask);
 		return rb < 0 ? rb : -EIO;
 	}
@@ -839,6 +861,45 @@ static bool tc_stray_owed(struct s9p_typec *t)
 	return t->stray || t->stray_check;
 }
 
+/* s4: the delay after bo_fails failures: 500 ms, 1 s, 2 s, ... 60 s */
+static unsigned int tc_bo_delay(struct s9p_typec *t)
+{
+	unsigned int shift = min_t(unsigned int, t->bo_fails ? t->bo_fails - 1 : 0, 16);
+
+	return min_t(unsigned long, (unsigned long)TC_BO_BASE_MS << shift, TC_BO_MAX_MS);
+}
+
+/* s4: a boost-protection retry may run now (teardown never waits) */
+static bool tc_bo_due(struct s9p_typec *t)
+{
+	return t->stopping || !t->bo_fails || time_after_eq(jiffies, t->bo_next);
+}
+
+/* s4: one more failed attempt: next delay, and the summary at most once a minute */
+static void tc_bo_fail(struct s9p_typec *t, const char *what)
+{
+	if (!t->bo_fails++)
+		t->bo_since = jiffies;
+	t->bo_next = jiffies + msecs_to_jiffies(tc_bo_delay(t));
+	if (t->bo_fails == 1 ||
+	    time_after_eq(jiffies, t->bo_logged + msecs_to_jiffies(TC_BO_LOG_MS))) {
+		t->bo_logged = jiffies;
+		dev_err(t->dev, "VBUS boost state unresolved: %s: %u failed attempts in %u s, next in %u ms; wakeup source held, system sleep refused, deep vetoed\n",
+			what, t->bo_fails, jiffies_to_msecs(jiffies - t->bo_since) / 1000,
+			tc_bo_delay(t));
+	}
+}
+
+/* s4: the boost state is resolved (confirmed off, or no boost) */
+static void tc_bo_ok(struct s9p_typec *t)
+{
+	if (t->bo_fails)
+		dev_info(t->dev, "VBUS boost state resolved after %u failed attempts in %u s\n",
+			 t->bo_fails, jiffies_to_msecs(jiffies - t->bo_since) / 1000);
+	t->bo_fails = 0;
+	t->xu_quiet = false;
+}
+
 static void tc_ws_update(struct s9p_typec *t)
 {
 	bool want = t->vbus_on || t->hold == TC_HOLD_TIMED || tc_stray_owed(t);	/* s2, s3 */
@@ -922,15 +983,22 @@ static int tc_otg_off(struct s9p_typec *t, const char *why)
 	int ret;
 
 	if (t->vbus_on) {
+		/* s4: after a failure the next attempt waits for the backoff */
+		if (!tc_bo_due(t))
+			return -EAGAIN;
+		t->xu_quiet = t->bo_fails > 0;
 		ret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_00, CNFG00_OTG_CTRL, 0,
 				 "G-OTG");
 		if (ret) {
-			dev_err(t->dev, "VBUS off (%s): CNFG_00 write failed: %d, retrying\n",
-				why, ret);
+			if (!t->bo_fails)
+				dev_err(t->dev, "VBUS off (%s): CNFG_00 write failed: %d, retrying\n",
+					why, ret);
+			tc_bo_fail(t, "our boost, off not confirmed");
 			return ret;
 		}
 		msleep(50);	/* 4.9: 50 ms after the boost off */
 		t->vbus_on = false;
+		tc_bo_ok(t);
 		dev_info(t->dev, "VBUS off (%s)\n", why);
 	}
 	tc_ws_update(t);
@@ -957,10 +1025,14 @@ static int tc_otg_stray_off(struct s9p_typec *t, const char *why)
 {
 	int c00, ret;
 
-	if (t->stray_check && !t->vbus_on) {
+	if (t->vbus_on || !tc_bo_due(t))	/* s4: backed off after a failure */
+		return t->vbus_on ? 0 : -EAGAIN;
+	if (t->stray_check) {
 		c00 = tc_xread(t, CHG_ADDR, CHG_CNFG_00);
-		if (c00 < 0)
-			return c00;		/* looked at again next poll */
+		if (c00 < 0) {
+			tc_bo_fail(t, "state unknown, CNFG_00 unreadable");
+			return c00;
+		}
 		t->stray_check = false;
 		if (c00 & CNFG00_OTG_CTRL) {
 			t->stray = true;
@@ -968,16 +1040,19 @@ static int tc_otg_stray_off(struct s9p_typec *t, const char *why)
 				c00);
 		}
 	}
-	if (!t->stray || t->vbus_on)
+	if (!t->stray) {
+		tc_bo_ok(t);			/* s4: read, no boost */
 		return 0;
+	}
+	t->xu_quiet = t->bo_fails > 0;
 	ret = tc_xupdate(t, CHG_ADDR, CHG_CNFG_00, CNFG00_OTG_CTRL, 0, "G-OTG");
 	if (ret) {
-		dev_err_ratelimited(t->dev, "VBUS boost found on: switching it off failed (%s): %d, retrying\n",
-				    why, ret);
+		tc_bo_fail(t, "found on, not switched off");
 		return ret;
 	}
 	msleep(50);	/* 4.9: 50 ms after the boost off */
 	t->stray = false;
+	tc_bo_ok(t);
 	tc_ws_update(t);
 	dev_info(t->dev, "VBUS boost found on: switched off (%s)\n", why);
 	return 0;
@@ -2023,6 +2098,49 @@ static void tc_selftest_failed(struct s9p_typec *t)
 		ret ? "restore pending, retried" : "as saved");
 }
 
+/*
+ * s4: /sys/bus/i2c/devices/<muic>/otg_boost_state, read only, created only
+ * with G-OTG armed. One line:
+ *   state=<off|session|found-on|unknown|off-unconfirmed|given-up>
+ *   wakeup=<0|1> sleep_refused=<0|1> deep_veto=<0|1>
+ *   failures=<n> since_s=<s> next_retry_ms=<ms>
+ * state: off = no boost; session = our boost on; found-on = a boost this
+ * driver did not switch on, being switched off; unknown = CNFG_00 not read
+ * yet (unreadable); off-unconfirmed = our boost, its off not confirmed;
+ * given-up = teardown left one of these unresolved. wakeup = the
+ * max77705-otg wakeup source held; sleep_refused = .prepare refuses;
+ * deep_veto = the sleep arbiter's otg-host state (also host mode).
+ * failures/since_s/next_retry_ms: the backoff of the unresolved state (0
+ * when resolved).
+ */
+static ssize_t otg_boost_state_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct s9p_muic *m = dev_get_drvdata(dev);
+	struct s9p_typec *t = m ? m->tc : NULL;
+	const char *st;
+	unsigned int next = 0, since = 0;
+	ssize_t n;
+
+	if (!t)
+		return -ENODEV;
+	mutex_lock(&t->lock);
+	st = t->bo_given_up ? "given-up" : t->stray_check ? "unknown" :
+	     t->stray ? "found-on" : t->vbus_on && t->bo_fails ? "off-unconfirmed" :
+	     t->vbus_on ? "session" : "off";
+	if (t->bo_fails) {
+		since = jiffies_to_msecs(jiffies - t->bo_since) / 1000;
+		if (time_after(t->bo_next, jiffies))
+			next = jiffies_to_msecs(t->bo_next - jiffies);
+	}
+	n = sysfs_emit(buf, "state=%s wakeup=%d sleep_refused=%d deep_veto=%d failures=%u since_s=%u next_retry_ms=%u\n",
+		       st, t->ws_held, t->vbus_on || tc_stray_owed(t),
+		       tc_host_state(t), t->bo_fails, since, next);
+	mutex_unlock(&t->lock);
+	return n;
+}
+static DEVICE_ATTR_RO(otg_boost_state);
+
 /* ---- lifetime ---- */
 
 /*
@@ -2069,6 +2187,8 @@ static void tc_stop(struct s9p_typec *t, const char *why)
 			why, TC_STOP_TRIES, t->vbus_on ? "ON" : "off",
 			t->wr_ilim, t->wr_fsw, t->wr_skip,
 			t->pend_intsrc, t->pend_ccm, t->pend_pdm);
+	/* s4: the boost state left unresolved (otg_boost_state: given-up) */
+	t->bo_given_up = t->vbus_on || tc_stray_owed(t);
 	if (t->stray)	/* s2: only ever set with G-OTG open */
 		dev_err(t->dev, "%s: VBUS boost found on could not be switched off: ownership given up\n", why);
 	else if (t->stray_check)	/* s3 */
@@ -2145,6 +2265,9 @@ static struct s9p_typec *tc_probe(struct s9p_muic *m)
 			 t->irq_on ? "OPEN" : "closed",
 			 t->irq_on ? "interrupt" : "polling 500/100 ms",
 			 t->cpu, t->cpu_max_khz);
+	/* s4: the boost status, G-OTG armed only (closed: no sysfs change) */
+	if (t->otg_armed && device_create_file(dev, &dev_attr_otg_boost_state))
+		dev_err(dev, "G-OTG: otg_boost_state not created\n");
 	WRITE_ONCE(s9p_otg_host_cache, tc_host_state(t));	/* int13 r1: device at probe */
 	mod_delayed_work(system_freezable_power_efficient_wq, &t->work, 0);
 	return t;
@@ -2250,6 +2373,8 @@ static void s9p_muic_remove(struct i2c_client *client)
 	mutex_lock(&s9p_muic_global_lock);
 	s9p_muic_global = NULL;
 	mutex_unlock(&s9p_muic_global_lock);
+	if (m->tc && m->tc->otg_armed)	/* s4: waits for a running read */
+		device_remove_file(&client->dev, &dev_attr_otg_boost_state);
 	WRITE_ONCE(s9p_otg_gate, -EAGAIN);	/* s3: unbound */
 	tc_stop(m->tc, "remove");
 	WRITE_ONCE(s9p_otg_host_cache, -ENODEV);	/* int13 r1: unbound */
