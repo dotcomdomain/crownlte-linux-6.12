@@ -203,4 +203,7 @@ m r3-ref-never-verified '	if (++m->c00_seen < 2)
 m r3-ref-one-sample '	if (++m->c00_seen < 2)' '	if (++m->c00_seen < 1)'
 m r3-ref-no-owed-chg-on '		*p |= MX_RESTART_CHG;
 		m->chg_reinit = true;' '		;'
+# fix round 4, Sol R4-S11: unbind's CHG-on rule (G-CHG-RESTART, int14 code)
+m r4-unbind-chg-on-unconditional '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (!m->kick_dead)'
+m r4-unbind-chg-on-never-unplugged '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (!m->kick_dead && m->chg_on_ok)'
 echo "mutants: $caught of $total caught"
