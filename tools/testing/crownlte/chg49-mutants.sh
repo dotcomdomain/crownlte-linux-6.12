@@ -207,23 +207,10 @@ m r3-ref-never-verified '	if (++m->c00_seen < 2)
 m r3-ref-one-sample '	if (++m->c00_seen < 2)' '	if (++m->c00_seen < 1)'
 m r3-ref-no-owed-chg-on '		*p |= MX_RESTART_CHG;
 		m->chg_reinit = true;' '		;'
-# fix rounds 4 and 5, Sol R4-S11, R5-S1/S3: unbind's CHG-on rule (G-CHG-RESTART's owed CHG-on)
-m r4-unbind-chg-on-unconditional '	if (m->chg_on_ok)
-		mx_chg_on_owed(m, "unbind");' '	mx_chg_on_owed(m, "unbind");'
-m r4-unbind-chg-on-never-absent '	if (m->restart_off || m->chg_reinit)
-		mx_chg_on_absent(m);' '	if (0)
-		mx_chg_on_absent(m);'
-m r5-unbind-absent-not-verified '	    (ok & (INT_OK_CHGIN | INT_OK_WCIN)) || DTLS00_CHGIN(d0) || DTLS00_WCIN(d0) ||
-	    (bc & BC_VBUSDET)) {' '	    0) {'
-m r5-unbind-absent-ok-bits-only '	    (ok & (INT_OK_CHGIN | INT_OK_WCIN)) || DTLS00_CHGIN(d0) || DTLS00_WCIN(d0) ||
-	    (bc & BC_VBUSDET)) {' '	    (ok & (INT_OK_CHGIN | INT_OK_WCIN))) {'
-m r5-unbind-absent-unlocked '	exynos9810_max77705_chg_cnfg00_lock();
-	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
-	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
-	    mx_read_u8(m, MX_ADDR_USBC, USBC_REG_BC_STATUS, &bc) ||' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
-	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
-	    mx_read_u8(m, MX_ADDR_USBC, USBC_REG_BC_STATUS, &bc) ||' '	exynos9810_max77705_chg_cnfg00_unlock();
-	if (st == 1) {' '	if (st == 1) {'
+# fix rounds 4 to 6, Sol R4-S11, R5-S1/S3, R6-S1/S2: unbind's CHG-on rule (G-CHG-RESTART's owed CHG-on)
+m r4-unbind-chg-on-unconditional '	if (!m->chg_on_ok) {' '	if (0) {'
+m r6-unbind-chg-on-when-unplugged '	if (!m->chg_on_ok) {' '	if (!m->chg_on_ok && m->in_state != MX_IN_UNPLUGGED) {'
+m r6-unbind-never-chg-on '	mx_chg_on_owed(m, "unbind");' '	(void)0;'
 m r5-unbind-ignores-kick-fault '	if (m->kick_dead) {
 		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: permanent kick fault' '	if (0) {
 		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: permanent kick fault'

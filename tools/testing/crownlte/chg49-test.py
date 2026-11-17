@@ -109,7 +109,7 @@ FUNCS = ("mx_chg_wdt_kick_write", "mx_chg_restart_write", "mx_chg49_write", "mx_
          "mx_chg49_unsafe", "mx_chg49_retry_off", "mx_chg49_fail", "mx_kick_regs", "mx_chg49_recover", "mx_chg49_apply",
          "mx_chg49_verify", "mx_chg49_rp", "mx_c49_sagging", "mx_chg49_step", "mx_kick_check",
          "mx_kick_send", "mx_chg_restart_on", "mx_chg_on_owed", "mx_chg_restart_gate",
-         "mx_chg_on_absent", "mx_chg_restart_unbind", "mx_chg_restart", "mx_kick_ws", "mx_kick_supervise", "mx_aicl_work",
+         "mx_chg_restart_unbind", "mx_chg_restart", "mx_kick_ws", "mx_kick_supervise", "mx_aicl_work",
          "mx_chg49_arm", "mx_chg49_unbind", "mx_otg_closed_check", "mx_update")
 BLOCKS = (r"^enum mx_cable \{.*?^\};\n", r"^enum mx_therm_id \{.*?^\};\n", r"^enum c49_type \{.*?^\};\n",
           r"^static const char \* const c49_type_name.*?^\};\n", r"^struct mx_c49 \{.*?^\};\n",
@@ -124,6 +124,7 @@ BLOCKS = (r"^enum mx_cable \{.*?^\};\n", r"^enum mx_therm_id \{.*?^\};\n", r"^en
 PROBE00, PROBE06 = 0x15, 0x6c          # CHG, BUCK, WDTEN; CNFG_06 CHGPROT unlocked
 # injections, per poll (bit mask); 1/2/4 also for the next AICL worker run ('J')
 INJ_WFAIL, INJ_RBBAD, INJ_FBFAIL, INJ_USBC, INJ_SFAIL, INJ_OFFFAIL, INJ_RDFAIL = 1, 2, 4, 8, 16, 32, 64
+INJ_ONFAIL = 128        # fix round 6: the poll's next CNFG_00 CHG-on write fails (G-CHG-RESTART)
 # the boost's steps (int15 G-OTG)
 OTG_SETUP, OTG_ON, OTG_OFF, OTG_RESTORE = 1, 2, 3, 4
 # cable kinds (ground truth): (class 0 none / 1 CHGIN / 2 WCIN, BC_STATUS, CC_STATUS0, PD_STATUS1, VBYP)
@@ -244,6 +245,7 @@ static u64 g_now;
 static int w_class, w_bc, w_cc0, w_pd1, w_vbyp, w_cap, w_dtls, collapse;
 static int w_tb, w_tc, w_tu, w_v, w_capa, w_iavg, w_lcd, w_siop, w_bi = 1;
 static int usbc_fail, fg_fail, off_fail, rd49_fail;
+static int on_fail;		/* fix round 6: the next CNFG_00 CHG-on write fails (INJ_ONFAIL) */
 static unsigned long rfail_ppm, wfail_ppm, rng_state;
 static int inj_wfail, inj_rbbad, inj_fbfail, inj_rdfail, j_inj;
 static int wr_failed, fb_hit, rd_failed;
@@ -252,7 +254,6 @@ static int chgon_cls = -1;	/* the input class at a CNFG_00 CHG 0 -> 1 write in t
 /* fix round 4 (Sol R4-S11): every CHG-on write of a run: CNFG_09/02/04, the input, chg-49 unsafe */
 #define MAXON 8
 static int on_n, on_r09[MAXON], on_r02[MAXON], on_r04[MAXON], on_cls[MAXON], on_uns[MAXON], on_vb[MAXON];
-static int u_absent;		/* fix round 5: an unbind on the input-absent path (the lock required) */
 static void print_ons(void)
 {
 	int i;
@@ -491,7 +492,7 @@ static int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags,
 	switch (cmd) {
 	case 0xb7:
 		if ((old ^ nv) & ~0x01) viol |= 2;
-		if (!cnfg00_locked && (LOCK_ALL || M.c49_unsafe || u_absent)) viol |= 128;
+		if (!cnfg00_locked && (LOCK_ALL || M.c49_unsafe)) viol |= 128;
 		if (off_fail && M.c49_unsafe)
 			return -EIO;
 		break;
@@ -554,6 +555,10 @@ static int i2c_smbus_xfer(struct i2c_adapter *a, u16 addr, unsigned short flags,
 		    (M.c49_cv_en && ((chg[0xbb] ^ p[4]) & ~0x3f)))
 			kbad |= 16;
 		k09 = chg[0xc0]; k02 = chg[0xb9]; k03 = chg[0xba]; k04 = chg[0xbb];
+	}
+	if (cmd == 0xb7 && on_fail && !(old & 1) && (nv & 1)) {
+		on_fail = 0;		/* fix round 6: an injected CHG-on write failure */
+		return -EIO;
 	}
 	if (cmd == 0xb7 && !(old & 1) && (nv & 1)) {
 		wd_exp = false;
@@ -696,6 +701,7 @@ int main(void)
 			usbc_fail = !!(inj & """ + str(INJ_USBC) + r""");
 			fg_fail = !!(inj & """ + str(INJ_SFAIL) + r""");
 			off_fail = !!(inj & """ + str(INJ_OFFFAIL) + r""");
+			on_fail = !!(inj & """ + str(INJ_ONFAIL) + r""");
 			w_bi = bi;
 			b09 = chg[0xc0]; b02 = chg[0xb9]; b03 = chg[0xba]; b04 = chg[0xbb]; b00 = chg[0xb7];
 			viol = kbad = kicks_now = 0;
@@ -717,7 +723,7 @@ int main(void)
 			s = M.snap;
 			end_run();
 			why = M.kicking ? NULL : M.kick_why;
-			inj_wfail = inj_rbbad = inj_fbfail = inj_rdfail = usbc_fail = fg_fail = off_fail = 0;
+			inj_wfail = inj_rbbad = inj_fbfail = inj_rdfail = usbc_fail = fg_fail = off_fail = on_fail = 0;
 			printf("P %llu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %llu %lu %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d|%s",
 			       t, kicks_now > 0, kbad, viol, chg[0xc0], chg[0xb9], chg[0xba], chg[0xbb], chg[0xb7],
 			       b09, b02, b03, b04, M.c49_dead, M.c49_unsafe, k09, k02, k03, k04,
@@ -819,14 +825,12 @@ int main(void)
 			wr_failed = fb_hit = rd_failed = 0;
 			on_n = 0;
 			M.stopping = true;
-			u_absent = HAVE_R5 && !M.chg_on_ok;	/* mx_chg_on_absent(): under the lock */
 			mx_chg_restart_unbind(&M);
-			u_absent = 0;
 			mx_chg49_unbind(&M);
 			end_run();
 			aicl_due = -1;
-			printf("U %d %d %d %d %d %d %d %d %d", chg[0xc0], chg[0xb9], chg[0xbb], b04, chg[0xb7],
-			       viol, M.c49_unsafe, M.c49_dead, wr_failed || rd_failed >= 3);
+			printf("U %d %d %d %d %d %d %d %d %d %d", chg[0xc0], chg[0xb9], chg[0xbb], b04, chg[0xb7],
+			       viol, M.c49_unsafe, M.c49_dead, wr_failed || rd_failed >= 3, M.kick_dead);
 			print_ons();
 		}
 	}
@@ -848,11 +852,10 @@ def build(src, tmp):
     lock_all = "exynos9810_max77705_chg_cnfg00_lock" in cut_opt(text, "mx_chg_restart")
     have_r2 = "c49_latched" in text
     have_r3 = "mx_c00_ref_init" in text
-    have_r5 = "mx_chg_on_absent" in text
     # C49_NO02LOCK (diagnostics on a pre-round-2 driver only): no shared lock required on CNFG_02
     c = (HARNESS_HEAD + "#define LOCK_ALL %d\n#define HAVE_R2 %d\n#define HAVE_R3 %d\n#define C49_DEBUG %d\n"
-         "#define NO02LOCK %d\n#define HAVE_R5 %d\n" % (lock_all, have_r2, have_r3, bool(os.environ.get("C49_DEBUG")),
-                                   bool(os.environ.get("C49_NO02LOCK")), have_r5) +
+         "#define NO02LOCK %d\n" % (lock_all, have_r2, have_r3, bool(os.environ.get("C49_DEBUG")),
+                                   bool(os.environ.get("C49_NO02LOCK"))) +
          defines(text) +
          "\n" + "".join(blocks) + HARNESS_STUBS + body + HARNESS_MAIN)
     cf = os.path.join(tmp, "c49.c")
@@ -1261,22 +1264,20 @@ def check_seq(q, armed, recs):
         if r.startswith("U"):
             uhead, uons = r.split("|", 1)
             f = [int(x) for x in uhead.split()[1:]]
-            u09, u02, u04, b04, u00, viol, uns, dead, wrf = f
-            # I12 (fix rounds 4 and 5, Sol R4-S11, R5-S1/S3): unbind's CHG-on (G-CHG-RESTART's
-            # owed one) has its own rule: never after a chg-49 safety stop or with a permanent
-            # kick fault; else only when the last poll's kick check let 4.9 charge, or with the
-            # input absent at the write itself (no input class, VBUS not detected), not on the
-            # last sample's word (a sagging or overvolted source also reads "no cable", and a
-            # source can be attached after it)
+            u09, u02, u04, b04, u00, viol, uns, dead, wrf, ukd = f
+            # I12 (fix rounds 4 to 6, Sol R4-S11, R5-S1/S3, R6-S1/S2): unbind's CHG-on
+            # (G-CHG-RESTART's owed one) only when the last poll's kick check let 4.9 charge;
+            # never after a chg-49 safety stop or with a permanent kick fault, both as the
+            # driver holds them at the unbind itself (a fault after the last poll counts), and
+            # no exception for an input that reads absent (4.9 clears CHG at remove/shutdown)
             uw = [[int(y) for y in x.split(",")] for x in uons.split(";") if x]
             nu = len(uw)
             UNBIND_ONS[q.name] = nu
             for w09, w02, w04, wcls_, wuns, wvb in uw:
-                absent = wcls_ == 0 and not wvb
-                if st["uns"] or st["kdead"] or not (last_auth or absent):
-                    bad.append((0, "I12 CHG set at unbind without the restoration rule (unsafe %d, kick fault %d, "
-                                   "last poll authorized %d, input absent at the write %d)" %
-                                (st["uns"], st["kdead"], last_auth, absent)))
+                if wuns or uns or st["uns"] or ukd or not last_auth:
+                    bad.append((0, "I12 CHG set at unbind without the restoration rule (unsafe %d, kick fault "
+                                   "at the unbind %d, last poll authorized %d)" % (wuns or uns or st["uns"], ukd,
+                                                                                 last_auth)))
             if viol:
                 bad.append((0, "I1 unbind: " + vtext(viol)))
             # (a write that failed there: the values stay, logged; no poll follows)
@@ -1728,9 +1729,29 @@ def main():
         simple("S3 (Sol R5): unbind with an owed CHG-on, the input absent, a permanent kick fault: CHG off",
                {0: dict(kind=K_NONE)}, 8, probe00=0x1e, unbind=True,
                extra=[(3, 3000, "otg", ("O", OTG_OFF)), (6, 2000, "kick_fault", ())], post=unbind_ons(0))
-        simple("S11 (Sol R4): unbind with an owed CHG-on and the input confirmed unplugged: CHG set",
+        simple("S1 (Sol R6): unbind with an owed CHG-on and the input unplugged at the last poll: CHG left cleared (as 4.9)",
                {0: dict(kind=K_NONE)}, 8, probe00=0x1e, unbind=True,
-               extra=[(3, 3000, "otg", ("O", OTG_OFF))], post=unbind_ons(1))
+               extra=[(3, 3000, "otg", ("O", OTG_OFF))], post=unbind_ons(0))
+        simple("S2 (Sol R6): unplugged, a permanent kick fault after the last poll, then the unbind: CHG left cleared",
+               {0: dict(kind=K_NONE)}, 8, probe00=0x1e, unbind=True,
+               extra=[(3, 3000, "otg", ("O", OTG_OFF)), (8, 1000, "kick_fault", ())], post=unbind_ons(0))
+        # an owed CHG-on after an authorized last poll: the watchdog expired in an overheat
+        # stop, the restart's CHG-on fails at the poll that resumes (INJ_ONFAIL)
+        wdt_owed = dict(worlds={0: dict(kind=K_DCP), 2: dict(tb=510), 12: dict(tb=300)}, n=13,
+                        injs={12: INJ_ONFAIL})
+
+        def owed_at(i):
+            def post(polls, arecs):
+                p = polls[i]
+                return None if p["kick"] and not (p["regs"][4] & 1) else \
+                    "poll %d: kick %d CNFG_00 %02x (want a kick and CHG still owed)" % (i, p["kick"], p["regs"][4])
+            return post
+        simple("R6: unbind after an authorized last poll whose restart CHG-on failed: CHG set at the unbind",
+               wdt_owed["worlds"], wdt_owed["n"], injs=wdt_owed["injs"], unbind=True,
+               post=both(owed_at(12), unbind_ons(1)))
+        simple("S2 (Sol R6): authorized last poll, its CHG-on failed, a permanent kick fault before the unbind: CHG left cleared",
+               wdt_owed["worlds"], wdt_owed["n"], injs=wdt_owed["injs"], unbind=True,
+               extra=[(13, 1000, "kick_fault", ())], post=both(owed_at(12), unbind_ons(0)))
         simple("unbind after CNFG_09 was raised behind the driver (unplugged): down to the conservative values from that value",
                {0: dict(kind=K_DCP), 2: dict(kind=K_NONE)}, 4, unbind=True, extra=[(4, 1000, "corrupt", (0xc0, 0x77))])
         simple("4.9's restore after not charging: swelling top-up (4150 mV), overheat stop, cool: CV 4350 mV again",
@@ -1976,6 +1997,8 @@ def main():
                     q.fails(t0, rng.choice((0, 100000, 300000)), rng.choice((0, 1000000)))
                     q.fails(t0 + rng.randint(5000, 70000), q.rfail, 0)
             if rng.random() < 0.2:
+                if faulty and rng.random() < 0.1:
+                    q.kick_fault(t + 2000)      # fix round 6: after the last poll, before the unbind
                 q.unbind(t + 5000)
             seqs.append(q)
         res = run(exe, seqs, lock_all)

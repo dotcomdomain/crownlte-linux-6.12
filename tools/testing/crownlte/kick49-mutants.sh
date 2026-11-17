@@ -144,13 +144,10 @@ m r5-hold-in-safety-cisd-stop '			    m->t49_health != T49_SAFETY && m->t49_heal
 m r5-hold-in-input-fault '			    m->t49_health != T49_OV && m->t49_health != T49_UV &&
 			    !(m->t49_status' '			    !(m->t49_status'
 m r5-hold-at-full '			    !(m->t49_status == T49_ST_FULL && m->t49_mode_none);' '			    true;'
-m r5-unbind-ignores-policy '	if (m->chg_on_ok)
-		mx_chg_on_owed(m, "unbind");' '	mx_chg_on_owed(m, "unbind");'
+m r5-unbind-ignores-policy '	if (!m->chg_on_ok) {' '	if (0) {'
 m r5-unbind-ignores-kick-dead '	if (m->kick_dead) {
 		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: permanent kick fault' '	if (0) {
 		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: permanent kick fault'
-m r5-unbind-unplugged-left-off '	if (m->restart_off || m->chg_reinit)
-		mx_chg_on_absent(m);' '	if (0)
-		mx_chg_on_absent(m);'
+m r6-unbind-chg-on-when-unplugged '	if (!m->chg_on_ok) {' '	if (!m->chg_on_ok && m->in_state != MX_IN_UNPLUGGED) {'
 echo "mutants: $caught of $total caught"
 rm -rf $W
