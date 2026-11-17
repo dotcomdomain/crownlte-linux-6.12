@@ -4579,7 +4579,7 @@ static void mx_cancel(void *data)
 	spin_unlock_irqrestore(&mx_notify_lock, flags);
 	mutex_lock(&m->lock);
 	m->stopping = true;
-	mx_chg_restart_unbind(m);	/* an owed CHG-on, only where 4.9 would charge (r5) */
+	mx_chg_restart_unbind(m);	/* an owed CHG-on: authorized last poll only (r6) */
 	mx_chg49_unbind(m);		/* chg-49: down to the conservative values */
 	if (m->kick_ws)
 		__pm_relax(m->kick_ws);
@@ -4593,10 +4593,21 @@ static void mx_cancel(void *data)
 
 /*
  * Shutdown does not release devres, so mx_cancel() would not run: stop the
- * kicks and all works here. No charger register is written, except setting
- * CNFG_00 CHG again when a G-CHG-RESTART left it cleared and the last poll
- * allowed charging or the input is unplugged (r5, mx_chg_restart_unbind());
- * the charger watchdog then ends charging by itself if the system stays up.
+ * kicks and all works here, through mx_cancel(), which also writes the
+ * charger (each write read back):
+ * - G-CHG-RESTART (mx_chg_restart_unbind()): CNFG_00 CHG set again when a
+ *   restart left it cleared (owed) only if the last poll's kick check let
+ *   4.9 charge, with no permanent kick fault and no chg-49 safety stop;
+ *   otherwise CHG stays cleared, as 4.9 leaves it (chg-49 fix round 6).
+ *   4.9's whole shutdown value (CNFG_00 0x04, the mode bits) is
+ *   G-CHG-MODE's, closed: not written.
+ * - chg-49 with G-CHG-CURRENT armed (mx_chg49_unbind()): the input limit
+ *   (CNFG_09, not while the USB-C firmware owns it) and the charging current
+ *   (CNFG_02 CHG_CC, under the shared CHG_CNFG lock) down to the
+ *   conservative values, never up; topoff and CV as they are; nothing after a
+ *   chg-49 safety stop.
+ * With CHG set, the charger watchdog ends charging by itself if the system
+ * stays up.
  */
 static void mx_shutdown(struct i2c_client *client)
 {
