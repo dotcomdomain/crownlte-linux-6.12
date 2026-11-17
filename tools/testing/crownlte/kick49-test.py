@@ -1130,8 +1130,8 @@ def main():
         check("chg-49 r5 unbind: CHG left cleared, no cable but a sagging source (CHGIN_DTLS 01): left cleared",
               True, seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0, vbus=1)] * 2),
               None, inj={3: 1, 5: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
-        check("r5 unbind: with a permanent kick fault: left cleared", True,
-              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0)] * 2),
+        check("r5 unbind: the input verified absent, a permanent kick fault: left cleared", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0, vbus=0)] * 2),
               None, inj={3: 1, 4: KICK_DEAD, 5: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
 
         # random walks
