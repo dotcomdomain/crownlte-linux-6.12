@@ -147,7 +147,7 @@ config CMU_EWF
 
 config EXYNOS9810_DIAGNOSTIC_RESTART
 	bool "Checked crownlte diagnostic restart only"
-	depends on EXYNOS9810_LEGACY_CAL && OF && ARM64
+	depends on EXYNOS9810_LEGACY_CAL && OF && ARM64 && I2C=y
 	help
 	  Experimental no-storage diagnostic return using the original Samsung
 	  normal boot reasons, bounded ACPM STOP and original DFD reset masks.

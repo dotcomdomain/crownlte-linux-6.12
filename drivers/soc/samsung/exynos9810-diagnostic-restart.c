@@ -4,11 +4,16 @@
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/gpio/consumer.h>
+#include <linux/gpio/driver.h>
+#include <linux/i2c.h>
+#include <linux/input-event-codes.h>
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/power_supply.h>
 #include <linux/reboot.h>
 #include <linux/rcupdate.h>
 #include <linux/suspend.h>
@@ -27,6 +32,37 @@
 #define DFD_DISABLE_RESET (BIT(9) | BIT(10) | BIT(11) | (0xfU << 24))
 #define DFD_CLEAR_COMMAND 0x00f000e1
 
+/*
+ * int16 G-POWEROFF (owner gate, samsung,g-poweroff-armed): 4.9's power-off,
+ * drivers/staging/samsung/sec_reboot.c sec_power_off() (pm_power_off) and
+ * drivers/soc/samsung/exynos-reboot.c exynos_reboot().
+ */
+#define PS_HOLD_CONTROL 0x330c
+#define PS_HOLD_OUT_HIGH BIT(8)	/* cleared: PS_HOLD low, the PMIC powers off */
+#define SEC_POWER_OFF 0x0	/* 4.9 INFORM2 "power off": sboot may boot LPM */
+#define POWEROFF_TRIES 5	/* 4.9: PS_HOLD tries before the reset */
+#define POWEROFF_KEY_WAIT_S 60	/* 4.9 waits for the key without a bound */
+#define POWEROFF_CONFIRM_MS 500	/* sboot's own charger re-check delay */
+/* above PSCI (SYS_OFF_PRIO_FIRMWARE): 4.9 replaced pm_power_off outright */
+#define POWEROFF_PRIO 255
+/* MAX77705 charger (I2C 0x69) status, as drivers/power/supply/max77705-ro-battery.c */
+#define MAX77705_CHG_ADDR 0x69
+#define MAX77705_CHG_INT_OK 0xb2
+#define  MAX77705_INT_OK_WCIN BIT(5)
+#define  MAX77705_INT_OK_CHGIN BIT(6)
+#define MAX77705_CHG_DTLS_00 0xb3
+#define  MAX77705_DTLS00_WCIN(x) (((x) >> 3) & 0x3)
+#define  MAX77705_DTLS00_CHGIN(x) (((x) >> 5) & 0x3)
+#define  MAX77705_IN_DTLS_VALID 0x3
+#define MAX77705_CHG_CNFG_00 0xb7
+#define  MAX77705_CNFG00_OTG_BOOST (BIT(1) | BIT(3))
+
+enum diagnostic_poweroff_mode {
+	POWEROFF_UNPREPARED,	/* the power-off prepare chain did not run */
+	POWEROFF_PS_HOLD,	/* no source: PS_HOLD low (4.9's no-source branch) */
+	POWEROFF_LPM,		/* a source: INFORM2 0 + SWRESET (4.9's source branch) */
+};
+
 struct diagnostic_restart {
 	void __iomem *pmu;
 	struct device *supplier;
@@ -43,6 +79,15 @@ struct diagnostic_restart {
 	 * concurrent restart(2) cannot withdraw it.
 	 */
 	bool emergency_prepared;
+	/* int16 G-POWEROFF; the handlers exist only with the gate armed */
+	struct sys_off_handler *poweroff_prepare_handler;
+	struct sys_off_handler *poweroff_handler;
+	struct device_node *charger_bus;
+	struct gpio_device *power_key_gdev;
+	struct gpio_desc *power_key;
+	bool power_key_active_low;
+	bool poweroff_reset_ok;
+	int poweroff_mode;
 };
 
 /* This builtin guard survives probe failure and consumer/supplier unbind. */
@@ -108,6 +153,32 @@ static void diagnostic_optional_stop(struct diagnostic_restart *ctx)
 }
 
 /*
+ * The ACPM STOP of a reset, per the reset policy: best effort with
+ * EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET (as 4.9), else required. True if
+ * SWRESET may follow. Shared by the restart preparation, the emergency
+ * reset and the G-POWEROFF preparation.
+ */
+static bool diagnostic_stop_locked(struct diagnostic_restart *ctx)
+{
+	int ret;
+
+	lockdep_assert_held(&diagnostic_context_lock);
+	if (ctx->revision < 1)
+		return true;
+	if (IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET)) {
+		diagnostic_optional_stop(ctx);
+		return true;
+	}
+	/* Keep the existing strict policy when the option is disabled. */
+	ret = acpm_ipc_prepare_restart(ctx->supplier, ctx->framework);
+	if (ret) {
+		pr_emerg("Diagnostic restart STOP refused: %d\n", ret);
+		return false;
+	}
+	return true;
+}
+
+/*
  * Normal boot reasons and the ACPM STOP, shared by the normal restart
  * preparation and the emergency reset. diagnostic_context_lock serialises
  * the two (a concurrent restart(2) and the emergency worker), so the PMU
@@ -116,7 +187,6 @@ static void diagnostic_optional_stop(struct diagnostic_restart *ctx)
 static bool diagnostic_prepare_locked(struct diagnostic_restart *ctx)
 {
 	unsigned int main_rev, sub_rev;
-	int ret;
 
 	lockdep_assert_held(&diagnostic_context_lock);
 	if (!cal_if_is_initialized())
@@ -131,19 +201,7 @@ static bool diagnostic_prepare_locked(struct diagnostic_restart *ctx)
 	writel(NORMAL_INFORM3, ctx->pmu + INFORM3);
 	if (!diagnostic_reasons_valid(ctx))
 		return false;
-	if (ctx->revision >= 1) {
-		if (IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET)) {
-			diagnostic_optional_stop(ctx);
-		} else {
-			/* Keep the existing strict policy when the option is disabled. */
-			ret = acpm_ipc_prepare_restart(ctx->supplier, ctx->framework);
-			if (ret) {
-				pr_emerg("Diagnostic restart STOP refused: %d\n", ret);
-				return false;
-			}
-		}
-	}
-	return true;
+	return diagnostic_stop_locked(ctx);
 }
 
 /*
@@ -237,6 +295,298 @@ static int diagnostic_restart_final(struct sys_off_data *data)
 	writel(1, ctx->pmu + SWRESET);
 	/* If hardware did not reset, do not fall through to PSCI/generic handlers. */
 	return NOTIFY_STOP;
+}
+
+/*
+ * ---- int16 G-POWEROFF: 4.9 sec_power_off() ------------------------------
+ *
+ * Without the gate there is no power-off handler: reboot(POWER_OFF) halts
+ * and the CL0 watchdog (still armed across shutdown) resets into a normal
+ * boot. With it, as 4.9:
+ *  - a charging source: INFORM2 = SEC_POWER_OFF (0) and the exynos_reboot()
+ *    SWRESET (ACPM STOP, DFD preparation); sboot re-checks the charger and
+ *    boots LPM (BOOT, androidboot.mode=charger), or a normal boot without one;
+ *  - none: wait for the power key's release, PS_HOLD_CONTROL bit 8 cleared
+ *    (bit 31 kept), 1 s, again; after five failed tries the reset above.
+ * Differences, each for a stated reason:
+ *  - INFORM3 is written normal (0x12345670) before the LPM reset: sboot then
+ *    sets a sticky PARAM REBOOT_MODE 4 (a RECOVERY trial) back to 0, which
+ *    would otherwise boot RECOVERY and drop LPM. Without a trial it is what
+ *    sboot already has (REBOOT_MODE 0).
+ *  - The source is read fresh from the MAX77705 charger in the prepare
+ *    chain (4.9 used sec_battery's cached ONLINE, up to a poll old), with
+ *    the battery monitor's input rule, the VBUS boost excluded, and
+ *    confirmed after 500 ms as sboot does; 4.9's cached "ac"/"usb"/
+ *    "wireless" ONLINE is the fallback when the read fails. 4.9's water
+ *    detection has no 6.12 counterpart.
+ *  - The key wait ends after 60 s (4.9: never; the watchdog ends it at
+ *    about 30 s anyway, a normal boot).
+ *  - No power key GPIO (or one that can sleep): no wait.
+ */
+
+/*
+ * A charging source now, from the charger's status registers (read-only,
+ * none clear-on-read): CHGIN_OK with CHGIN_DTLS valid or WCIN_OK with
+ * WCIN_DTLS valid (max77705-ro-battery.c's input re-check), with the
+ * phone's own VBUS boost off (an OTG device is no source; 4.9 does not call
+ * an OTG cable online). 1: a source, 0: none, negative: unreadable.
+ */
+static int diagnostic_poweroff_read_source(struct i2c_adapter *adap)
+{
+	union i2c_smbus_data ok, d0, c0;
+	int ret;
+
+	ret = i2c_smbus_xfer(adap, MAX77705_CHG_ADDR, 0, I2C_SMBUS_READ,
+			     MAX77705_CHG_INT_OK, I2C_SMBUS_BYTE_DATA, &ok);
+	if (!ret)
+		ret = i2c_smbus_xfer(adap, MAX77705_CHG_ADDR, 0, I2C_SMBUS_READ,
+				     MAX77705_CHG_DTLS_00, I2C_SMBUS_BYTE_DATA, &d0);
+	if (!ret)
+		ret = i2c_smbus_xfer(adap, MAX77705_CHG_ADDR, 0, I2C_SMBUS_READ,
+				     MAX77705_CHG_CNFG_00, I2C_SMBUS_BYTE_DATA, &c0);
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+	if (c0.byte & MAX77705_CNFG00_OTG_BOOST)
+		return 0;
+	return ((ok.byte & MAX77705_INT_OK_CHGIN) &&
+		MAX77705_DTLS00_CHGIN(d0.byte) == MAX77705_IN_DTLS_VALID) ||
+	       ((ok.byte & MAX77705_INT_OK_WCIN) &&
+		MAX77705_DTLS00_WCIN(d0.byte) == MAX77705_IN_DTLS_VALID);
+}
+
+/* 4.9's own test: "ac", "usb" or "wireless" ONLINE (a missing supply: 0) */
+static int diagnostic_poweroff_cached_source(void)
+{
+	static const char *const names[] = { "ac", "usb", "wireless" };
+	union power_supply_propval val;
+	struct power_supply *psy;
+	unsigned int i;
+	int found = 0;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		psy = power_supply_get_by_name(names[i]);
+		if (!psy)
+			continue;
+		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val) &&
+		    val.intval)
+			found = 1;
+		power_supply_put(psy);
+	}
+	return found;
+}
+
+/* Process context (the power-off prepare chain, after device shutdown). */
+static bool diagnostic_poweroff_source(struct diagnostic_restart *ctx)
+{
+	struct i2c_adapter *adap = NULL;
+	int ret = -ENODEV;
+
+	if (ctx->charger_bus)
+		adap = of_get_i2c_adapter_by_node(ctx->charger_bus);
+	if (adap) {
+		ret = diagnostic_poweroff_read_source(adap);
+		if (ret > 0) {
+			/* an unplug, a boost's VBUS still decaying: look again */
+			msleep(POWEROFF_CONFIRM_MS);
+			ret = diagnostic_poweroff_read_source(adap);
+		}
+		i2c_put_adapter(adap);
+	}
+	if (ret >= 0) {
+		pr_emerg("G-POWEROFF: charger: %s\n",
+			 ret ? "valid input (confirmed after 500 ms)" : "no valid input");
+		return ret;
+	}
+	ret = diagnostic_poweroff_cached_source();
+	pr_emerg("G-POWEROFF: charger status unreadable; 4.9's cached ac/usb/wireless ONLINE: %d\n",
+		 ret);
+	return ret;
+}
+
+/*
+ * 4.9: the first /gpio_keys child with KEY_POWER. Its GPIO is gpio-keys';
+ * it is only read here (raw level, no request), as 4.9 did.
+ */
+static void diagnostic_poweroff_key(struct diagnostic_restart *ctx)
+{
+	struct device_node *keys, *child;
+	struct of_phandle_args args;
+	struct gpio_device *gdev;
+	struct gpio_desc *desc;
+	u32 code;
+
+	if (ctx->power_key)
+		return;
+	keys = of_find_node_by_path("/gpio_keys");
+	for_each_available_child_of_node(keys, child) {
+		if (of_property_read_u32(child, "linux,code", &code) ||
+		    code != KEY_POWER)
+			continue;
+		if (of_parse_phandle_with_args(child, "gpios", "#gpio-cells", 0, &args))
+			continue;
+		gdev = gpio_device_find_by_fwnode(of_fwnode_handle(args.np));
+		of_node_put(args.np);
+		if (!gdev)
+			continue;
+		desc = args.args_count == 2 ? gpio_device_get_desc(gdev, args.args[0]) :
+					      ERR_PTR(-EINVAL);
+		/* read with IRQs off and the other CPUs stopped */
+		if (IS_ERR(desc) || gpiod_cansleep(desc)) {
+			gpio_device_put(gdev);
+			continue;
+		}
+		ctx->power_key_gdev = gdev;
+		ctx->power_key_active_low = args.args[1] & 1;	/* GPIO_ACTIVE_LOW */
+		ctx->power_key = desc;
+		of_node_put(child);
+		break;
+	}
+	of_node_put(keys);
+	if (!ctx->power_key)
+		pr_emerg("G-POWEROFF: no usable power key GPIO (/gpio_keys KEY_POWER): no wait for its release\n");
+}
+
+/*
+ * Power-off prepare chain: process context, after device shutdown (the
+ * charger driver's polls are stopped, the I2C adapter still works). The
+ * source check and 4.9's ACPM STOP (exynos_acpm_reboot(), on both
+ * branches); the decision is handed to the atomic handler below.
+ */
+static int diagnostic_poweroff_prepare(struct sys_off_data *data)
+{
+	struct diagnostic_restart *ctx = data->cb_data;
+	unsigned int main_rev, sub_rev;
+	bool source, reset_ok;
+
+	WRITE_ONCE(ctx->poweroff_mode, POWEROFF_UNPREPARED);
+	diagnostic_poweroff_key(ctx);
+	source = diagnostic_poweroff_source(ctx);
+	mutex_lock(&diagnostic_context_lock);
+	reset_ok = cal_if_is_initialized();
+	if (reset_ok) {
+		id_get_rev(&main_rev, &sub_rev);
+		reset_ok = main_rev == ctx->revision;
+	}
+	if (!diagnostic_stop_locked(ctx))
+		reset_ok = false;
+	WRITE_ONCE(ctx->poweroff_reset_ok, reset_ok);
+	mutex_unlock(&diagnostic_context_lock);
+	if (source && !reset_ok)
+		pr_emerg("G-POWEROFF: charger connected, but no reset is permitted (CAL, revision or STOP): PS_HOLD power-off instead\n");
+	smp_store_release(&ctx->poweroff_mode,
+			  source && reset_ok ? POWEROFF_LPM : POWEROFF_PS_HOLD);
+	return NOTIFY_DONE;
+}
+
+/*
+ * 4.9's reset of sec_power_off() (a source, or five failed PS_HOLD tries):
+ * INFORM2 SEC_POWER_OFF, then exynos_reboot(): DFD preparation, SWRESET.
+ * INFORM3 normal first (see above). Atomic. Returns only if no reset
+ * happened.
+ */
+static void diagnostic_poweroff_reset(struct diagnostic_restart *ctx)
+{
+	unsigned int main_rev, sub_rev;
+
+	if (!READ_ONCE(ctx->poweroff_reset_ok) || !cal_if_is_initialized()) {
+		pr_emerg("G-POWEROFF: reset not permitted (not prepared, CAL, revision or STOP)\n");
+		return;
+	}
+	id_get_rev(&main_rev, &sub_rev);
+	if (main_rev != ctx->revision) {
+		pr_emerg("G-POWEROFF: reset not permitted (chip revision changed)\n");
+		return;
+	}
+	writel(NORMAL_INFORM3, ctx->pmu + INFORM3);
+	writel(SEC_POWER_OFF, ctx->pmu + INFORM2);
+	if (readl(ctx->pmu + INFORM3) != NORMAL_INFORM3 ||
+	    readl(ctx->pmu + INFORM2) != SEC_POWER_OFF ||
+	    diagnostic_dfd_prepare(ctx) ||
+	    readl(ctx->pmu + INFORM3) != NORMAL_INFORM3 ||
+	    readl(ctx->pmu + INFORM2) != SEC_POWER_OFF) {
+		pr_emerg("G-POWEROFF: INFORM2/INFORM3 or the DFD preparation not confirmed: no reset\n");
+		return;
+	}
+	writel(1, ctx->pmu + SWRESET);
+	mdelay(1000);
+	pr_emerg("G-POWEROFF: SWRESET did not reset\n");
+}
+
+/*
+ * Power-off handler: IRQs off, the other CPUs stopped. Does not return: it
+ * resets, the PMIC cuts the power, or it ends spinning for the watchdog
+ * (4.9: while (1)).
+ */
+static int diagnostic_poweroff(struct sys_off_data *data)
+{
+	struct diagnostic_restart *ctx = data->cb_data;
+	int mode = smp_load_acquire(&ctx->poweroff_mode);
+	unsigned int tries = 0, held = 0;
+	int raw;
+	u32 v;
+
+	if (mode == POWEROFF_LPM) {
+		pr_emerg("G-POWEROFF: charger connected: reset into LPM (INFORM2 %#x)\n",
+			 SEC_POWER_OFF);
+		diagnostic_poweroff_reset(ctx);
+		pr_emerg("G-POWEROFF: the reset into LPM failed: PS_HOLD power-off instead\n");
+	} else if (mode == POWEROFF_UNPREPARED) {
+		pr_emerg("G-POWEROFF: not prepared (no source check, no ACPM STOP): PS_HOLD power-off\n");
+	}
+	for (;;) {
+		if (tries >= POWEROFF_TRIES || held >= POWEROFF_KEY_WAIT_S) {
+			pr_emerg("G-POWEROFF: power off failed (%u tries, key held %u s): reset\n",
+				 tries, held);
+			diagnostic_poweroff_reset(ctx);
+			break;
+		}
+		raw = ctx->power_key ? gpiod_get_raw_value(ctx->power_key) : -ENODEV;
+		if (raw >= 0 && raw != ctx->power_key_active_low) {
+			/* held: the PMIC would take it as a power-on */
+			if (!held)
+				pr_emerg("G-POWEROFF: the power key is not released\n");
+			held++;
+		} else {
+			pr_emerg("G-POWEROFF: PS_HOLD low (try %u)\n", tries + 1);
+			v = readl(ctx->pmu + PS_HOLD_CONTROL);
+			writel(v & ~PS_HOLD_OUT_HIGH, ctx->pmu + PS_HOLD_CONTROL);
+			tries++;
+		}
+		mdelay(1000);
+	}
+	for (;;)
+		cpu_relax();
+	return NOTIFY_STOP;	/* not reached */
+}
+
+/* Probe, gate armed. A failure leaves power-off as without the gate. */
+static void diagnostic_poweroff_register(struct device *dev,
+					 struct diagnostic_restart *ctx)
+{
+	struct sys_off_handler *h;
+
+	ctx->charger_bus = of_parse_phandle(dev->of_node,
+					    "samsung,poweroff-charger-bus", 0);
+	if (!ctx->charger_bus)
+		dev_warn(dev, "G-POWEROFF: no samsung,poweroff-charger-bus: the source is 4.9's cached ONLINE only\n");
+	h = register_sys_off_handler(SYS_OFF_MODE_POWER_OFF_PREPARE, POWEROFF_PRIO,
+				     diagnostic_poweroff_prepare, ctx);
+	if (IS_ERR(h))
+		goto fail;
+	ctx->poweroff_prepare_handler = h;
+	h = register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, POWEROFF_PRIO,
+				     diagnostic_poweroff, ctx);
+	if (IS_ERR(h)) {
+		unregister_sys_off_handler(ctx->poweroff_prepare_handler);
+		ctx->poweroff_prepare_handler = NULL;
+		goto fail;
+	}
+	ctx->poweroff_handler = h;
+	dev_warn(dev, "G-POWEROFF armed: 4.9 power-off (a charger: reset into LPM; none: PS_HOLD)\n");
+	return;
+fail:
+	dev_err(dev, "G-POWEROFF: handler registration failed (%ld): power off halts as without the gate\n",
+		PTR_ERR(h));
 }
 
 static int diagnostic_restart_guard(struct notifier_block *nb,
@@ -460,6 +810,12 @@ static void diagnostic_retire_context(void *data)
 
 	/* Blocking notifier unregistration waits for any preparation callback. */
 	unregister_sys_off_handler(ctx->prepare_handler);
+	/* G-POWEROFF (NULL without the gate); the atomic one syncs RCU */
+	unregister_sys_off_handler(ctx->poweroff_prepare_handler);
+	unregister_sys_off_handler(ctx->poweroff_handler);
+	if (ctx->power_key_gdev)
+		gpio_device_put(ctx->power_key_gdev);
+	of_node_put(ctx->charger_bus);
 	mutex_lock(&diagnostic_context_lock);
 	if (rcu_access_pointer(diagnostic_context) == ctx)
 		rcu_assign_pointer(diagnostic_context, NULL);
@@ -558,6 +914,8 @@ static int diagnostic_restart_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, diagnostic_retire_context, ctx);
 	if (ret)
 		return ret;
+	if (of_property_read_bool(dev->of_node, "samsung,g-poweroff-armed"))
+		diagnostic_poweroff_register(dev, ctx);
 	mutex_lock(&diagnostic_context_lock);
 	if (rcu_access_pointer(diagnostic_context))
 		ret = -EBUSY;
