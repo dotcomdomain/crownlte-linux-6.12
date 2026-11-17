@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte int16 unattended sleep test: TEST-ONLY switches. Trial DTBs only;
+ * never in the daily DTB (Documentation/crownlte/integration-16.md section
+ * "Unattended sleep test"). With the phone on the PC cable the whole time:
+ *  - samsung,trial-suspend-on-charger (battery monitor): no wakeup hold for
+ *    the charger watchdog kick, so the system may sleep while charging. The
+ *    charger watchdog ends the charge ~80 s into a sleep; the first poll after
+ *    the wake kicks again and G-CHG-RESTART restarts it.
+ *  - samsung,trial-deep-on-usb-host (sleep platform): the usb-host veto
+ *    lifted, so deep sleep is allowed with the PC attached (every other veto
+ *    and the late checks stay; the USB link drops while asleep).
+ *  - samsung,trial-sleep-plan (sleep platform): <mode seconds> per step, mode
+ *    0 s2idle, 1 deep. Step 1: the first suspend after the screen goes off is
+ *    s2idle with an S-RTC wake alarm at 45 s; step 2: deep, alarm at 120 s
+ *    (twice the 60 s the CL0 watchdog is kept armed for in deep). One
+ *    "trial plan:" line per attempt and a summary with the verdict.
+ */
+
+&{/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36} {
+	samsung,trial-suspend-on-charger;
+};
+
+&{/exynos9810-sleep} {
+	samsung,trial-deep-on-usb-host;
+	samsung,trial-sleep-plan = <0 45 1 120>;
+};
