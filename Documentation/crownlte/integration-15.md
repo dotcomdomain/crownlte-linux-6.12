@@ -440,6 +440,13 @@ evidence from the attended `int15-sd` run (RUN-SHEET int15-sd, expendable card),
    checked offline on a PC with **fsck clean**;
 6. no `refused`, `not confirmed`, `powering off anyway` (the forced power-off, fix round 6) or
    I/O error line outside step 3, and no kernel warning;
+7. evidence for the isolation premise itself (E6), which steps 1-6 cannot establish: successful
+   cycles and a clean fsck do not show that nothing drives CLK/CMD/DAT with LDO2 off, nor that no
+   back-powering occurs. Required: schematic/component evidence for the SD pad bank or level
+   shifter supply (the gpf1 bank's supply pin, or the shifter's VCCA/VCCB), or an electrical
+   measurement (CLK/CMD/DAT and the card VDD with LDO2 off and LDO31 on, and with LDO31 off and
+   LDO2 on: no driven level, no back-powered card VDD). Without it, the forced power-off stays a
+   trial-only policy;
 then Sol approves the promotion. Until then G-SD stays closed in the daily DTB.
 
 ## 10. Open points and owner decisions
