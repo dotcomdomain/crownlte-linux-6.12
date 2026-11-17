@@ -499,6 +499,12 @@ void cal_cp_disable_dump_pc_no_pg(void)
 {
 	pmucal_cp_disable_dump_pc_no_pg();
 }
+
+/* crownlte modem M0: CP_CTRL_NS (@ns) or CP_CTRL_S through EL3, read only */
+int cal_cp_ctrl_read(bool ns, u32 *val)
+{
+	return pmucal_cp_ctrl_read(ns, val);
+}
 #endif
 
 int __init cal_if_init(void *dev)

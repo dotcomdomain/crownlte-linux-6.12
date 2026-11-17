@@ -4,7 +4,7 @@
 /**
  *  pmucal_cp_init - init cp.
  *		        exposed to PWRCAL interface.
-
+ *
  *  Returns 0 on success. Otherwise, negative error code.
  */
 int pmucal_cp_init(void)
@@ -33,7 +33,7 @@ int pmucal_cp_init(void)
 /**
  *  pmucal_cp_status - get cp status.
  *		        exposed to PWRCAL interface.
-
+ *
  *  Returns 1 when the cp is initialized, 0 when not.
  *  Otherwise, negative error code.
  */
@@ -269,6 +269,7 @@ void pmucal_smc_write(struct pmucal_seq *seq)
 	u32 cp_ctrl;
 	u32 cp_ctrl_low;
 	u32 cp_ctrl_high;
+	u32 wval = seq->value;
 
 	if (seq->offset == PMU_CP_CTRL_S_OFFSET) {
 		reg = CP_CTRL_S;
@@ -304,17 +305,44 @@ void pmucal_smc_write(struct pmucal_seq *seq)
 			return;
 		}
 
-		seq->value |= (((cp_ctrl_high << 16) | cp_ctrl_low) & ~seq->mask);
+		/*
+		 * crownlte: 4.9 ORed the live bits into the static table entry
+		 * (seq->value |= ...), so the entry drifted after the first call
+		 * (4.9 log: CP_CTRL_NS 0x002016a2, then 0xc02016a2). The value
+		 * is computed per call; the first call writes what 4.9 wrote.
+		 */
+		wval = seq->value | (((cp_ctrl_high << 16) | cp_ctrl_low) & ~seq->mask);
 
-		ret = exynos_smc(SMC_ID, WRITE_CTRL, seq->value, reg);
+		ret = exynos_smc(SMC_ID, WRITE_CTRL, wval, reg);
 		if (ret > 0) {
 			pr_err("%s%s: ERR! CP_CTRL Write Fail: %d\n", PMUCAL_PREFIX, __func__, ret);
 			return;
 		}
 	}
 
-	pr_info("%s%s\t%s = 0x%08x\n", PMUCAL_PREFIX, "smc_write", seq->sfr_name, seq->value);
+	pr_info("%s%s\t%s = 0x%08x\n", PMUCAL_PREFIX, "smc_write", seq->sfr_name, wval);
 	pmucal_smc_read(seq, 0);
+}
+
+/*
+ * crownlte modem M0 (read-only discovery): CP_CTRL_NS (@ns) or CP_CTRL_S
+ * through EL3, the only path to these registers (a non-secure MMIO read of
+ * PMU+0x30 took a synchronous external abort on 6.12, suspend-s0.md).
+ * Returns 0, or the EL3 status (low 16 bits of the SMC result).
+ */
+int pmucal_cp_ctrl_read(bool ns, u32 *val)
+{
+	u32 reg = ns ? CP_CTRL_NS : CP_CTRL_S;
+	u32 lo, hi;
+
+	lo = (u32)exynos_smc(SMC_ID, READ_CTRL, 0, reg);
+	if (lo & 0xffff)
+		return lo & 0xffff;
+	hi = (u32)exynos_smc(SMC_ID, READ_CTRL, 1, reg);
+	if (hi & 0xffff)
+		return hi & 0xffff;
+	*val = ((hi >> 16) << 16) | (lo >> 16);
+	return 0;
 }
 
 int pmucal_is_cp_regs(int reg) {

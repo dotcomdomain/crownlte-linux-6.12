@@ -32,6 +32,8 @@ extern int pmucal_cp_active_clear(void);
 extern int pmucal_cp_reset_req_clear(void);
 extern int pmucal_cp_enable_dump_pc_no_pg(void);
 extern int pmucal_cp_disable_dump_pc_no_pg(void);
+extern int pmucal_cp_ctrl_read(bool ns, u32 *val);
+extern int pmucal_is_cp_regs(int reg);
 
 extern struct pmucal_cp pmucal_cp_list;
 extern unsigned int pmucal_cp_list_size;
