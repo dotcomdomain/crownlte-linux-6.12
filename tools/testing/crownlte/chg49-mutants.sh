@@ -205,12 +205,10 @@ m r3-ref-no-owed-chg-on '		*p |= MX_RESTART_CHG;
 		m->chg_reinit = true;' '		;'
 # fix rounds 4 and 5, Sol R4-S11, R5-S1/S3: unbind's CHG-on rule (G-CHG-RESTART's owed CHG-on)
 m r4-unbind-chg-on-unconditional '	if (m->chg_on_ok)
-		mx_chg_on_owed(m, "unbind");
-	else
-		mx_chg_on_absent(m);' '	mx_chg_on_owed(m, "unbind");'
-m r4-unbind-chg-on-never-absent '	else
-		mx_chg_on_absent(m);' '	else
-		(void)0;'
+		mx_chg_on_owed(m, "unbind");' '	mx_chg_on_owed(m, "unbind");'
+m r4-unbind-chg-on-never-absent '	if (m->restart_off || m->chg_reinit)
+		mx_chg_on_absent(m);' '	if (0)
+		mx_chg_on_absent(m);'
 m r5-unbind-absent-not-verified '	    (ok & (INT_OK_CHGIN | INT_OK_WCIN)) || DTLS00_CHGIN(d0) || DTLS00_WCIN(d0) ||
 	    (bc & BC_VBUSDET)) {' '	    0) {'
 m r5-unbind-absent-ok-bits-only '	    (ok & (INT_OK_CHGIN | INT_OK_WCIN)) || DTLS00_CHGIN(d0) || DTLS00_WCIN(d0) ||

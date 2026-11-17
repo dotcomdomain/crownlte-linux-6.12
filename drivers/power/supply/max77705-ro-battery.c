@@ -3373,10 +3373,11 @@ static void mx_chg_on_absent(struct mx_ro *m)
 
 /*
  * int14 r5: unbind and shutdown (no further poll). The owed CHG-on runs only
- * when the last poll's kick check passed, or (fix round 5, Sol R5-S1) with
- * the input verified absent right before the write (mx_chg_on_absent()),
- * never with a permanent kick fault. During a 4.9 stop CHG stays cleared, as
- * 4.9 leaves it. Caller holds m->lock.
+ * when the last poll's kick check passed (mx_chg_on_owed()), or (fix round 5,
+ * Sol R5-S1) with the input verified absent right before the write
+ * (mx_chg_on_absent(), also when the first did not set CHG), never with a
+ * permanent kick fault or after a chg-49 safety stop. During a 4.9 stop CHG
+ * stays cleared, as 4.9 leaves it. Caller holds m->lock.
  */
 static void mx_chg_restart_unbind(struct mx_ro *m)
 {
@@ -3394,7 +3395,8 @@ static void mx_chg_restart_unbind(struct mx_ro *m)
 	}
 	if (m->chg_on_ok)
 		mx_chg_on_owed(m, "unbind");
-	else
+	/* still owed (charging was off at the last poll, or that CHG-on did not happen) */
+	if (m->restart_off || m->chg_reinit)
 		mx_chg_on_absent(m);
 }
 
