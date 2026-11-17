@@ -59,6 +59,22 @@ and exits 3 with `RECOVERY STILL ARMED`. The wrapper side:
 - The RUN-SHEET gives the manual restore.
 - The packs are unchanged; only the wrapper changed.
 
+**Fix round 4 (Sol R4 = CHANGES, 2026-11-17).** Sol: R3 S10 resolved for the path after arming;
+the owner's `run-trial.sh` change has no issues. M1 is approved once S11 is fixed, and runs only
+with the owner present, after an M0 PASS that includes the NV guard `passes` line.
+
+S11: a preflight refusal printed `RECOVERY not armed`, because ARMED started at 0, even when
+RECOVERY was found not normal (an earlier, interrupted M1 could have left its image). The fix
+tracks VERIFIED separately from ARMED:
+- VERIFIED is set only when this invocation reads RECOVERY = `8763860c…`, and cleared when a
+  trial starts.
+- The RESULT line says `RECOVERY not armed (verified normal in this run)` only then, and
+  `RECOVERY MAY STILL BE ARMED` otherwise (`(not verified in this run ...)` for refusals and
+  interruptions before the check).
+- The preflight refusal still writes nothing.
+- Tests: the final line is asserted on every refusal and on interruptions before arming. Mutants
+  restore the R3 behaviour and related shortcuts.
+
 ## 1. Commits
 
 | Repo | Commit | Subject |
@@ -83,7 +99,9 @@ and exits 3 with `RECOVERY STILL ARMED`. The wrapper side:
 | rom-ram/src | `01a9fc0` | RUN-SHEET: modem fix round 2 |
 | kernel | `76285a09e` | Documentation: crownlte: modem-1.md fix round 2 |
 | rom-ram/src | `6fe4f22` | modem-m1-run.sh: RECOVERY verified on every exit (R3 S10), and the RUN-SHEET |
-| kernel | (this file) | Documentation: crownlte: modem-1.md fix round 3 |
+| kernel | `25135f956` | Documentation: crownlte: modem-1.md fix round 3 |
+| rom-ram/src | `93e0189` | modem-m1-run.sh: "not armed" only after a verification (R4 S11), and the RUN-SHEET |
+| kernel | (this file) | Documentation: crownlte: modem-1.md fix round 4 |
 
 ## 2. What was ported
 
@@ -221,8 +239,8 @@ IPC, ZMB (data) and VSS (voice) windows; the dump paths that read the BOOT/MAIN/
 | `modem-gate-test.c` (the real `modem_gate.c`): table of every 4.9 boot0 ioctl × 8 gate states (R1: init failed with a partly powered CP, status read failed), the LOG49 boot sequence (first boot, silent reset, failed re-init, failed mode 0), M0 refusals, the failed-init sequence, 5000 random sequences (now drawing status/init failures, R2: and stop/reset outcomes) against an independent model; R2: 10 gate states (confirmed stop, failed stop) and the stop sequences | **PASS 1,526,589 checks**; `modem-gate-mutants.sh` **39/39 caught** (R1: 13 failure-rule mutants; R2: 8 stop mutants) |
 | `modem-framing-test.{c,sh}` (the real `sipc5.h`, `circ_queue.h`, `sipc5_build_config/header` extracted from `modem_io_device.c`): header round trip, padding, multi-frame id/more bit, ring write/read at every wrap, space/usage, start-byte and length checks | **PASS 204,242,098 checks**; **15/15 mutants caught** |
 | `modem-abi-check.py`: ioctl numbers, `modem_state`, struct layouts compiled from both trees, the trial DTB `mif_pdata` node against the 4.9 DTB (297 properties), node names, sysfs names, `ds_detect` in the built object; **S1: no file/block-device/VFS call, no `panic()`, no payload printer in the driver (it cannot write EFS or RADIO)**; **P1 (R1): every printk-family call of `modem_v1` and `mcu_ipc` (486) parsed: scalar conversions or `%s` on a listed kernel-owned string only, no argument indexing or dereferencing a byte buffer, reading CP memory bytewise or copying from userspace, conversion count = argument count, the forced-crash reason a literal at every call; R2: no userspace-chosen name (task name, file/dentry name, renameable net device name), and `current->comm` is no longer allowed** | **PASS 4,503 checks**; `modem-abi-mutants.sh` **33/33 caught** (27 source incl. 16 P1, 6 DTB) |
-| vehicle `modem-vehicle-check.py` (rom-ram): read-only opens, read-only loops, read-only mounts, RADIO only in M1 at 0440, TEE_T2 exclusion, fatal on failure; no EFS bytes in the M0/M1 ramdisks; R1: V7 the NV guard (M1 fatal before RADIO, M0 log only, read-only, rild's constants), V8 `modem-check.sh` (both EFS aliases one read-only loop, EROFS for file and directory creation, the per-stage values, NV fallback lines counted, nothing printed), V9 the stage and NV-watch wiring in `gen_payload.py` and the built rc; R2: V8 the blind-capture logic (S7), V10 the NV reference barrier (M1 only, read-only, whole-file size and sha256, no hash logged, fatal before RADIO), V11 `modem-m1-run.sh` (M1_GO gate, pack checksum, zero tail, 4.9 only, two equal samples, only size and hash read on the phone and never printed, `run-trial.sh` unchanged, patched copy deleted); R3: V12 the wrapper's RECOVERY handling (`run-trial.sh` and its restore image checked, RECOVERY normal before, armed from `run-trial.sh` on, the only phone write is the `dd` of the checked bright image to RECOVERY on 4.9, independent verification, EXIT/INT/TERM traps, status propagated) | **PASS 121 checks** (99 source + build-66/67); `modem-vehicle-mutants.sh` **71/71 caught** |
-| vehicle `modem-m1-run-test.sh` (rom-ram, R3 S10): the wrapper against a fake adb (phone state in files) and fake `run-trial.sh` scripts. Cases:<br>- success;<br>- `run-trial.sh` restore failed (the wrapper restores it, or cannot);<br>- the phone never returns;<br>- the phone back on the trial kernel;<br>- `run-trial.sh` exits 0 with RECOVERY armed (restorable or not);<br>- wrong bright image;<br>- SIGTERM and SIGINT during the trial (reaction within 10 s; phone on 4.9 or on the trial kernel);<br>- SIGTERM before arming;<br>- the refusals: no `M1_GO`, unstable NV, RECOVERY not normal before, `run-trial.sh` without the verified restore or with another restore image, tampered pack, non-zero tail.<br>It checks the record in the flashed image, the patched copy deleted, the staged phone copy removed, and no NV hash printed. Runs on gekko and on the PC (Git Bash) | **PASS 73 checks**; `modem-m1-run-mutants.sh` **24/24 caught** |
+| vehicle `modem-vehicle-check.py` (rom-ram): read-only opens, read-only loops, read-only mounts, RADIO only in M1 at 0440, TEE_T2 exclusion, fatal on failure; no EFS bytes in the M0/M1 ramdisks; R1: V7 the NV guard (M1 fatal before RADIO, M0 log only, read-only, rild's constants), V8 `modem-check.sh` (both EFS aliases one read-only loop, EROFS for file and directory creation, the per-stage values, NV fallback lines counted, nothing printed), V9 the stage and NV-watch wiring in `gen_payload.py` and the built rc; R2: V8 the blind-capture logic (S7), V10 the NV reference barrier (M1 only, read-only, whole-file size and sha256, no hash logged, fatal before RADIO), V11 `modem-m1-run.sh` (M1_GO gate, pack checksum, zero tail, 4.9 only, two equal samples, only size and hash read on the phone and never printed, `run-trial.sh` unchanged, patched copy deleted); R3: V12 the wrapper's RECOVERY handling (`run-trial.sh` and its restore image checked, RECOVERY normal before, armed from `run-trial.sh` on, the only phone write is the `dd` of the checked bright image to RECOVERY on 4.9, independent verification, EXIT/INT/TERM traps, status propagated) | **PASS 122 checks** (100 source + build-66/67); `modem-vehicle-mutants.sh` **74/74 caught** |
+| vehicle `modem-m1-run-test.sh` (rom-ram, R3 S10): the wrapper against a fake adb (phone state in files) and fake `run-trial.sh` scripts. Cases:<br>- success;<br>- `run-trial.sh` restore failed (the wrapper restores it, or cannot);<br>- the phone never returns;<br>- the phone back on the trial kernel;<br>- `run-trial.sh` exits 0 with RECOVERY armed (restorable or not);<br>- wrong bright image;<br>- SIGTERM and SIGINT during the trial (reaction within 10 s; phone on 4.9 or on the trial kernel);<br>- SIGTERM before arming;<br>- the refusals: no `M1_GO`, unstable NV, RECOVERY not normal before, `run-trial.sh` without the verified restore or with another restore image, tampered pack, non-zero tail.<br>It checks the record in the flashed image, the patched copy deleted, the staged phone copy removed, and no NV hash printed. Runs on gekko and on the PC (Git Bash) ; R4 S11: the final RECOVERY line asserted on every refusal (no M1_GO, pack, tail, capture script, run-trial.sh checks, phone unreachable or not on 4.9, RECOVERY not normal before: refused with no write), on interruptions before arming (before and after the RECOVERY check), and after a trial | **PASS 102 checks** (gekko and PC); `modem-m1-run-mutants.sh` **28/28 caught** (incl. the R3 behaviour that printed "not armed" without a verification) |
 | vehicle `modem-nvcheck-test.c` (rom-ram, R1): the NV guard `romram-nvcheck.h` on synthetic files against an independent reference (lengths 0 to the 1 MiB limit, odd lengths, every bit flip of a small file, 1500 random files, truncations); runs in every MODEM build | **PASS 2,639 checks**; `modem-nvcheck-mutants.sh` **14/14 caught** |
 | vehicle `modem-nvref-test.c` (rom-ram, R2 S6): the NV reference barrier `romram-nvref.h` on synthetic files. It covers every byte of the record (changed or NUL), stray padding bytes, uppercase hex, a leading zero, 13 digits, another version, a one-byte change at 8 positions of a 1 MiB file (first half included), the size ±1, a record one block early, unaligned/tiny partitions, and an all-zero NV that passes rild's checksum but fails the reference. In every MODEM build it also checks that the wrapper's own record is byte-identical | **PASS 444 checks** (447 in the builds); `modem-nvref-mutants.sh` **14/14 caught** |
 
@@ -246,7 +264,7 @@ Build: `make O=/mnt/ssd/modem1-out ARCH=arm64 LLVM=-18`, config `crownlte-modem1
 | pack `modem-m0` manifest.json | `48725a867f299030690e78e273db113c441b8c8b17bef810755a4d263e05fbd4` |
 | pack `modem-m1` recovery.img (**do not run until M0 passed and Sol approved M1; only through `modem-m1-run.sh`**) | `5aa48ac553975573f7b659e02786fdedc4d4da453e9e1de07e74ec8a764b8a2b` |
 | pack `modem-m1` manifest.json | `26a4cc4e1de7e37bd6ed0accd22b79c2e3c42f168b64100f9a4f36da294324c7` |
-| `modem-m1/modem-m1-run.sh` (round 3; round 2 was `cef70580`) | `7271e00252ddb77f296d3ec4e38fe772a0357b08609397d9d33a7327f4a5654d` |
+| `modem-m1/modem-m1-run.sh` (round 4; round 3 was `7271e002`, round 2 `cef70580`) | `2a54a9bade509a4ed6bb2eaacc305791e890ef08dc9ee46825eb444d5c2a6965` |
 | superseded `modem-m0-s2` / `modem-m1-s2` recovery.img (round 1: Image `0091b20e`, build-63/64) | `81e383d9...` / `9b54c28f...` |
 | superseded `modem-m0-s1` / `modem-m1-s1` recovery.img (round 0: Image `24348132`, build-61/62) | `5ea23b8f...` / `b2177522...` |
 
