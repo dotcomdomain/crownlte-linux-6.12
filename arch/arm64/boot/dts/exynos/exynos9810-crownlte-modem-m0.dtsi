@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte modem stage M0, TRIAL DTBs ONLY: read-only discovery. The
+ * modem_v1 driver probes, creates /dev/umts_*, rmnet0-7 and the sysfs
+ * nodes, reads the PMU CP registers (syscon), CP_CTRL_NS/S (EL3 SMC only),
+ * the GIC CP pending bit, the mailbox registers and the CP memory map
+ * table once, and logs them. G-CP stays CLOSED: no CP power-on, no SMC
+ * other than the two CP_CTRL reads, no mailbox or CP memory write; cbd's
+ * boot ioctls (SECURITY_REQ, XMIT_BOOT, MODEM_ON, ...) return -EPERM with
+ * "refused: G-CP closed". Documentation/crownlte/modem-1.md section 3.
+ */
+
+#include "exynos9810-crownlte-modem.dtsi"
+
+&{/mif_pdata} {
+	samsung,crownlte-cp-readonly;
+};

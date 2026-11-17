@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte OWNER GATE G-CP (modem stage M1), TRIAL DTBs ONLY. Owner
+ * decision D1 (2026-11-17): the CP may be powered and booted in trial DTBs
+ * from M1 on, AFTER M0 passed on the phone and Sol reviewed the M1 code.
+ * Armed: the mailbox takes writes and its interrupt, cbd's 4.9 boot
+ * protocol runs (PMUCAL CP init through the EL3 SMC path, XMIT_BOOT into
+ * the BOOT window, the secure-boot SMC 0x82000700, AP2CP_CFG, the
+ * 0x900D/0x9F00 handshake, INIT_START/CP_START). The CP firmware comes from
+ * the phone's own RADIO partition (vehicle RAM copy, D2); EFS is the
+ * vehicle's read-only RAM copy (D3/D4). CP dumps stay refused (D5).
+ * Documentation/crownlte/modem-1.md section 3.
+ */
+
+#include "exynos9810-crownlte-modem.dtsi"
+
+&{/mif_pdata} {
+	samsung,crownlte-g-cp;
+};

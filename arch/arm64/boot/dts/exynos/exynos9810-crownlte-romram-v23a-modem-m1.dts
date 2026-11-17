@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM modem trial DTB "modem-m1": the int16 trial base (int14 r6
+ * trial: G-CHG-RESTART open, G-NFC-BL closed, PMIC RTC off) plus the
+ * modem nodes, OWNER GATE G-CP (modem M1) OPEN FOR TESTING, do not run until M0 passed and Sol approved M1.
+ * Every other owner gate stays closed. Trial only: no daily DTB has a
+ * modem node (Documentation/crownlte/modem-1.md).
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int14.dts"
+#include "exynos9810-crownlte-modem-m1.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a modem m1 (int14 r6 trial + modem_v1 port; OWNER GATE G-CP (modem M1) OPEN FOR TESTING, do not run until M0 passed and Sol approved M1; G-CHG-RESTART open, other owner gates closed; PMIC RTC off)";
+};
