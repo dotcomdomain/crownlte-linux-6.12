@@ -26,6 +26,6 @@ extern unsigned int pmucal_p2v_list_size;
 
 /* for cp */
 extern int pmucal_is_cp_smc_regs(struct pmucal_seq *seq);
-extern void pmucal_smc_read(struct pmucal_seq *seq, int update);
-extern void pmucal_smc_write(struct pmucal_seq *seq);
+extern int pmucal_smc_read(struct pmucal_seq *seq, int update);
+extern int pmucal_smc_write(struct pmucal_seq *seq);
 #endif

@@ -2,7 +2,7 @@
 #include "pmucal_common.h"
 #include "pmucal_rae.h"
 
-/**
+/*
  * A global index for pmucal_rae_handle_seq.
  * it should be helpful in ramdump.
  */
@@ -274,7 +274,7 @@ int pmucal_rae_handle_seq(struct pmucal_seq *seq, unsigned int seq_size)
 	return 0;
 }
 
-/**
+/*
  *  pmucal_rae_handle_seq - handles a sequence array based on each element's access_type.
  *			    exposed to PMUCAL common logics.(CP)
  *
@@ -295,18 +295,22 @@ int pmucal_rae_handle_cp_seq(struct pmucal_seq *seq, unsigned int seq_size)
 
 		switch (seq[i].access_type) {
 		case PMUCAL_READ:
-			if (unlikely(pmucal_is_cp_smc_regs(&seq[i])))
-				pmucal_smc_read(&seq[i], 1);
-			else {
+			if (unlikely(pmucal_is_cp_smc_regs(&seq[i]))) {
+				ret = pmucal_smc_read(&seq[i], 1);
+				if (ret)
+					return ret;
+			} else {
 				pmucal_rae_read(&seq[i]);
 				pr_info("%s%s\t%s = 0x%08x\n", PMUCAL_PREFIX, "raw_read", seq[i].sfr_name,
 						__raw_readl(seq[i].base_va + seq[i].offset));
 			}
 			break;
 		case PMUCAL_WRITE:
-			if (unlikely(pmucal_is_cp_smc_regs(&seq[i])))
-				pmucal_smc_write(&seq[i]);
-			else {
+			if (unlikely(pmucal_is_cp_smc_regs(&seq[i]))) {
+				ret = pmucal_smc_write(&seq[i]);
+				if (ret)
+					return ret;
+			} else {
 				u32 reg;
 				reg = __raw_readl(seq[i].base_va + seq[i].offset);
 				reg = (reg & ~seq[i].mask) | seq[i].value;

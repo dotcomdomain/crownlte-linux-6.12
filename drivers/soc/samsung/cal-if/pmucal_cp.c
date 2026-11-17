@@ -221,7 +221,13 @@ int pmucal_is_cp_smc_regs(struct pmucal_seq *seq) {
 	return use_smc;
 }
 
-void pmucal_smc_read(struct pmucal_seq *seq, int update)
+/*
+ * crownlte modem-1: CP_CTRL_S/NS through EL3. Returns 0, -EINVAL for a
+ * register that is neither, or -EIO when EL3 refused the read or write; the
+ * CP sequence (pmucal_rae_handle_cp_seq) stops there and cal_cp_init() /
+ * cal_cp_status() return the error (4.9 logged it and carried on).
+ */
+int pmucal_smc_read(struct pmucal_seq *seq, int update)
 {
 	u32 reg;
 	u32 cp_ctrl;
@@ -234,7 +240,7 @@ void pmucal_smc_read(struct pmucal_seq *seq, int update)
 		reg = CP_CTRL_NS;
 	} else {
 		pr_err("%s%s: ERR! it is not CP_CTRL_S, CP_CTRL_NS\n", PMUCAL_PREFIX, __func__);
-		return;
+		return -EINVAL;
 	}
 
 	cp_ctrl = exynos_smc(SMC_ID, READ_CTRL, 0, reg);
@@ -243,7 +249,7 @@ void pmucal_smc_read(struct pmucal_seq *seq, int update)
 		cp_ctrl_low = cp_ctrl;
 	} else {
 		pr_err("%s%s: ERR! read Fail: %d\n", PMUCAL_PREFIX, __func__, cp_ctrl & 0xffff);
-		return;
+		return -EIO;
 	}
 
 	cp_ctrl = exynos_smc(SMC_ID, READ_CTRL, 1, reg);
@@ -252,7 +258,7 @@ void pmucal_smc_read(struct pmucal_seq *seq, int update)
 		cp_ctrl_high = cp_ctrl;
 	} else {
 		pr_err("%s%s: ERR! read Fail: %d\n", PMUCAL_PREFIX, __func__, cp_ctrl & 0xffff);
-		return;
+		return -EIO;
 	}
 
 	if (update)
@@ -260,9 +266,10 @@ void pmucal_smc_read(struct pmucal_seq *seq, int update)
 
 	pr_info("%s%s\t%s = 0x%08x\n", PMUCAL_PREFIX, "smc_read",
 			seq->sfr_name, ((cp_ctrl_high << 16) | cp_ctrl_low));
+	return 0;
 }
 
-void pmucal_smc_write(struct pmucal_seq *seq)
+int pmucal_smc_write(struct pmucal_seq *seq)
 {
 	u32 reg;
 	int ret = 0;
@@ -277,14 +284,14 @@ void pmucal_smc_write(struct pmucal_seq *seq)
 		reg = CP_CTRL_NS;
 	} else {
 		pr_err("%s%s: ERR! it is not CP_CTRL_S, CP_CTRL_NS\n", PMUCAL_PREFIX, __func__);
-		return;
+		return -EINVAL;
 	}
 
 	if (seq->mask == U32_MAX) {
 		ret = exynos_smc(SMC_ID, WRITE_CTRL, seq->value, reg);
 		if (ret > 0) {
 			pr_err("%s%s: ERR! CP_CTRL Write Fail: %d\n", PMUCAL_PREFIX, __func__, ret);
-			return;
+			return -EIO;
 		}
 	} else {
 		cp_ctrl = exynos_smc(SMC_ID, READ_CTRL, 0, reg);
@@ -293,7 +300,7 @@ void pmucal_smc_write(struct pmucal_seq *seq)
 			cp_ctrl_low = cp_ctrl;
 		} else {
 			pr_err("%s%s: ERR! read Fail: %d\n", PMUCAL_PREFIX, __func__, cp_ctrl & 0xffff);
-			return;
+			return -EIO;
 		}
 
 		cp_ctrl = exynos_smc(SMC_ID, READ_CTRL, 1, reg);
@@ -302,7 +309,7 @@ void pmucal_smc_write(struct pmucal_seq *seq)
 			cp_ctrl_high = cp_ctrl;
 		} else {
 			pr_err("%s%s: ERR! read Fail: %d\n", PMUCAL_PREFIX, __func__, cp_ctrl & 0xffff);
-			return;
+			return -EIO;
 		}
 
 		/*
@@ -316,12 +323,12 @@ void pmucal_smc_write(struct pmucal_seq *seq)
 		ret = exynos_smc(SMC_ID, WRITE_CTRL, wval, reg);
 		if (ret > 0) {
 			pr_err("%s%s: ERR! CP_CTRL Write Fail: %d\n", PMUCAL_PREFIX, __func__, ret);
-			return;
+			return -EIO;
 		}
 	}
 
 	pr_info("%s%s\t%s = 0x%08x\n", PMUCAL_PREFIX, "smc_write", seq->sfr_name, wval);
-	pmucal_smc_read(seq, 0);
+	return pmucal_smc_read(seq, 0);
 }
 
 /*
