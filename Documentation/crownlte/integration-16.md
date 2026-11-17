@@ -324,3 +324,115 @@ Run order:
     not run).
 - **4.9's charger shutdown writes** (CNFG_00=0x04, ...): not mirrored. The battery monitor's unbind
   rule stands (`charger-49.md` 2.6).
+
+## 9. Unattended sleep test (test-only switches; never in the daily DTB)
+
+**Owner decision 2026-11-17:** there will be no attended sleep session, and only the Power-key wake
+is left for daily use. So that the sleep claims can still be proven, one unattended trial boot
+(pack `int16-sleepu`) runs with the phone on the PC cable the whole time and proves:
+- s2idle entry and exit;
+- a deep sleep longer than 60 s with the CL0 watchdog kept armed (60 s), without a watchdog reset,
+  resumed in the same boot;
+- S-RTC alarm wakes from s2idle and from deep (the S-RTC owner gate).
+
+The run steps and greps are in the RUN-SHEET section "int16-sleepu".
+
+| Commit | Subject |
+|---|---|
+| `b28cd5ac6` | soc: samsung: exynos9810-sleep, power: max77705-ro-battery: unattended sleep test switches (trial only) |
+| `6f8054904` | arm64: dts: exynos: crownlte: int16-sleepu trial DTB (unattended sleep test) |
+
+### 9.1 What keeps a phone on the PC cable awake, and what was relaxed
+
+| Holder | What it does | In the test |
+|---|---|---|
+| `max77705-chg-wdt` wakeup source (battery monitor) | Held while the charger watchdog kick runs, i.e. while charging: the kick runs from the poll, which stops in suspend, and the charger stops charging ~80 s without it. | **Relaxed** by `samsung,trial-suspend-on-charger` (battery-monitor@36): the wakeup source is not registered, nothing else changes. The charger watchdog ends the charge ~80 s into the deep step; the first poll after the wake kicks again, and G-CHG-RESTART restarts it (CHG_DTLS b, 4.9's off/on). That path is exercised. `kick_dead` latches only when CNFG_06 bits 7:2 change (a sleep gap cannot latch it); the RUN-SHEET checks that the expiry did not change them. |
+| Sleep arbiter `usb-host` veto (BC1.2 SDP/CDP) | Every deep request with a USB host attached becomes s2idle (4.9 never slept with a USB host: it held the dwc3-otg wakelock). | **Relaxed** by `samsung,trial-deep-on-usb-host` (/exynos9810-sleep): that veto bit alone. `usb-unknown`, `otg-host`, the other vetoes and every late check stay, the USB PHY isolation (`usb-phy-not-isolated`) included. |
+| USB gadget (dwc3 + configfs ACM/NCM) | Holds no wakeup source. Its system suspend (`dwc3_gadget_suspend()`, `dwc3_core_exit()`) disconnects from the host and powers the PHYs off (PMU isolation), in s2idle and deep alike. | Nothing relaxed. The PC sees the device leave while the phone sleeps and enumerate again after. PID1 caches its output and reopens `ttyGS0`; `romram-capture.ps1` reopens the COM port; adb over NCM is not used after the screen-off. |
+| MUIC (`max77705-otg` wakeup source, `.prepare` refusal) | Only with the VBUS boost on (G-OTG). | Not involved: G-OTG is closed, and a PC is a host. |
+| PID1 serial writes | Block while the host is not reading; PID1 is frozen like every task in suspend (interruptible tty wait). | Not involved. |
+| `power_supply_changed()` | A short `pm_stay_awake()` until its work runs. | Not involved. |
+| Android | Display on: screen-off is needed; "stay awake while charging" (default off; the trial's /data is a RAM tmpfs). | The PC helper `romram-sleepu.ps1` (non-root adb shell) sets `stay_on_while_plugged_in` 0 if needed and sends KEYCODE_SLEEP (223). The screen timeout would do the same later. |
+
+**Why these switches never go into the daily DTB:**
+- **Sleeping on the charger without the kick hold** stops the charge every ~80 s of sleep until the
+  next wake. That breaks charging overnight; 4.9 woke every 30 s while charging, the daily keeps
+  the hold.
+- **Deep with a USB host attached** drops the PC's USB session every sleep. 4.9 never did it.
+- **The plan** changes the sleep mode and arms alarms on its own.
+
+All three are DT-only, absent from every daily and non-sleepu DTB (sucheck below).
+
+### 9.2 The trial plan (`samsung,trial-sleep-plan = <0 45 1 120>`)
+
+Code in `drivers/soc/samsung/exynos9810-sleep.c` (section "int16 unattended sleep test"). The
+verdict rule `e9810_plan_verdict()` is in the host-tested `e9810-sleep-pure` block of
+`include/soc/samsung/exynos9810-sleep.h`.
+
+- **One step = one suspend that Android starts by itself.**
+  - At `PM_SUSPEND_PREPARE` a CLOCK_BOOTTIME_ALARM is armed for the step's time; the alarmtimer
+    programs the S-RTC at device suspend.
+  - An s2idle step turns the deep request down (the arbiter's `user` veto). Step 2 is a normal deep
+    request.
+  - At `PM_POST_SUSPEND` one line per attempt gives:
+    - the platform outcome deltas (s2idle/slept/early/aborted/refused);
+    - the time timekeeping was suspended (BOOTTIME − MONOTONIC growth);
+    - the return relative to the alarm;
+    - the first wake IRQ (`pm_wakeup_irq()`, its action name);
+    - for deep, the CL0 watchdog state at `.enter` (now kept in the cycle record).
+- **Verdict:**
+  - **RETRY**, not counted when there was no platform cycle at all: merged cycles, a different
+    mode, a deep outcome other than slept, or woken more than 2 s before the alarm.
+  - **FAIL:** back more than 10 s after the alarm, so the alarm did not wake the system.
+  - **INCONCLUSIVE:**
+    - suspended more than 5 s short of the plan;
+    - the wake IRQ is not `s2mps18-irq`;
+    - deep without the watchdog armed for less than the sleep.
+  - **PASS** otherwise.
+- **Steps and summary:**
+  - three counted attempts per step, then the next step; a FAIL or INCONCLUSIVE also ends the step;
+  - the summary `trial plan: done: verdict=...` is printed when done and again at every later
+    suspend, so the pstore console (`first-return-pmsg.bin`) keeps it.
+- **The third sleep** (deep, plan done) is ended by PID1's deadline alarm (build-47, 420 s), whose
+  deadline evidence verdict is the existing one.
+
+**Timeline:**
+
+| Phase | Time |
+|---|---|
+| `boot_completed` | ~90-120 s |
+| screen off | +5 s |
+| step 1 (s2idle 45 s) | to ~175 s |
+| step 2 (deep 120 s) | to ~300 s |
+| deep, PID1 deadline alarm | 420 s |
+| restart into Lineage | after 420 s |
+
+The steps fit if the screen goes off by ~200 s. A later screen-off leaves step 2 to the deadline:
+`not-run`, INCONCLUSIVE.
+
+### 9.3 Tests, DTB, pack
+
+- **Host tests:**
+  - `tools/testing/crownlte/sleepu-plan-test.py` builds the real verdict and step machine against
+    stubs: 154 checks, 24/24 mutants.
+  - `e9810-sleep-test` 142 checks, unchanged.
+  - W=1 0 warnings on `exynos9810-sleep.c`, `max77705-ro-battery.c` and every user of the header.
+  - Full int16 suite at `6f8054904`: see section 6, plus `sleepu-plan-test` and `sucheck`.
+- **DT:** `exynos9810-crownlte-trial-sleepu.dtsi`; `romram-v23a-int16-sleepu.dts` is the int14 r6
+  rtc-deep trial plus that dtsi.
+  - `/mnt/ssd/int16-tools/sucheck.py`:
+    - the daily DTB from this tree is int14 r6's (`50db2a14`);
+    - no daily or other trial DTB has a trial switch;
+    - int16-sleepu (`e32b147d...`) is the r6 rtc-deep trial (rebuilt byte-identical, `bf18842a`)
+      plus exactly the three properties.
+  - dt-bus-check 0.
+- **Build:** Image `6ad02f3f244e8661912291248c3daafe7c71e8680a7cedab9356012de9962dec`, rc 0, 0
+  warnings, re-make compiles nothing, config unchanged.
+- **Pack** `pack-romram-int16-sleepu`:
+  - ramdisk build-47 `ef1fec47...` (SLEEP_OK, ADB root, 420 s);
+  - recovery.img `b8be44711aab8413a3bcb6e7b106d50d1b60513006075075a6ba44f0f142bb1f`,
+    68,149,248 bytes;
+  - PC copy: `trial-romram-20261104\int16-sleepu\`, with PROVENANCE.txt and SHA256SUMS.
+
+The G-POWEROFF packs of section 6 stay as built from `f0f2e7700`. This Image differs from theirs
+only by the switches, which are off without the trial DTB.
