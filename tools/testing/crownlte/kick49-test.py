@@ -45,9 +45,12 @@ FUNCS = ("conv_chg_cc_ma", "conv_float_mv", "chg_dtls_status", "t49_event", "t49
          # writes, the owed CHG-on and the wakeup source run here too (r5:
          # the CHG-on only after the kick check, the unbind rule)
          "mx_cnfg00_ok", "mx_chg_restart_on", "mx_chg_on_owed", "mx_chg_restart_gate",
-         "mx_chg_restart_unbind", "mx_chg_restart", "mx_kick_ws")
+         "mx_chg_on_absent", "mx_chg_restart_unbind", "mx_chg_restart", "mx_kick_ws")
 RESTART_DEFS = ("MX_RESTART_CHG", "MX_ADDR_CHG", "CHG_REG_CNFG_00", "CHG_REG_CNFG_FIRST", "CHG_REG_DTLS_01",
-                "MX_IN_UNKNOWN", "MX_IN_UNPLUGGED", "MX_IN_PLUGGED")
+                "MX_IN_UNKNOWN", "MX_IN_UNPLUGGED", "MX_IN_PLUGGED",
+                # chg-49 fix round 5: unbind's input-absent check (INT_OK, DETAILS_00, BC_STATUS)
+                "CHG_REG_INT_OK", "CHG_REG_DTLS_00", "INT_OK_CHGIN", "INT_OK_WCIN", "MX_ADDR_USBC",
+                "USBC_REG_BC_STATUS", "BC_VBUSDET")
 PROBE_CNFG00 = 0x15            # CHG (bit 0) and WDTEN set at probe in this harness
 # per-poll injections (run(): {poll index: value}): value % 1000 = CHG-on
 # writes that fail in this poll; + SAMPLE_FAIL: the sample fails (s NULL);
@@ -127,6 +130,10 @@ struct mx_snap {
 """ + "\n".join(defs) + r"""
 /* the charger registers behind the stubs: CNFG_00 and CHG_DTLS */
 static u8 fake_cnfg00, cur_dtls1;
+/* chg-49 fix round 5: the input as unbind's absent check reads it (cable, CHGIN/WCIN DTLS) */
+static int cur_cable, cur_vbus;
+static void exynos9810_max77705_chg_cnfg00_lock(void) { }
+static void exynos9810_max77705_chg_cnfg00_unlock(void) { }
 static int fail_on, ws_held;
 static unsigned long nwr, n_on;
 #define dev_err(dev, ...) do { (void)(dev); } while (0)
@@ -134,8 +141,14 @@ static unsigned long nwr, n_on;
 #define dev_warn(dev, ...) do { (void)(dev); } while (0)
 static int mx_read_u8(struct mx_ro *m, u16 addr, u8 reg, u8 *v)
 {
-	(void)m; (void)addr;
-	*v = reg == CHG_REG_DTLS_01 ? cur_dtls1 : reg == CHG_REG_CNFG_00 ? fake_cnfg00 : 0;
+	(void)m;
+	if (addr == MX_ADDR_USBC) {	/* VBUS detected unless no source (cable none, DTLS 00) */
+		*v = reg == USBC_REG_BC_STATUS && !(cur_cable == CABLE_NONE && cur_vbus == 0) ? BC_VBUSDET : 0;
+		return 0;
+	}
+	*v = reg == CHG_REG_DTLS_01 ? cur_dtls1 : reg == CHG_REG_CNFG_00 ? fake_cnfg00 :
+	     reg == CHG_REG_INT_OK ? (cur_cable == CABLE_USB ? INT_OK_CHGIN : cur_cable == CABLE_WIRELESS ? INT_OK_WCIN : 0) :
+	     reg == CHG_REG_DTLS_00 ? (u8)((cur_vbus << 5) | (cur_vbus << 3)) : 0;
 	return 0;
 }
 static int mx_chg_restart_write(void *adap, u8 cnfg00, bool on)
@@ -189,6 +202,8 @@ int main(void)
 			if (conv_float_mv((u8)r) == cv) { s.cnfg04 = (u8)r; break; }
 		m.t49_disp = (s8)lcd;
 		cur_dtls1 = (u8)dtls;
+		cur_cable = cable;
+		cur_vbus = vbus;
 		if (inj >= """ + str(KICK_DEAD) + r""") {
 			inj -= """ + str(KICK_DEAD) + r""";
 			m.kick_dead = true;
@@ -677,9 +692,10 @@ def run(exe, seqs, strict_restart=True):
             pending = False
         dtls, cable = p[10], p[4]
         # Sol R4-S1 invariant: no CHG-on write in a poll where 4.9 has charging
-        # off (no kick); at an unbind also with the input unplugged (inert)
+        # off (no kick); at an unbind also with the input verified absent (chg-49
+        # fix round 5: no cable and CHGIN/WCIN DTLS 00, inert)
         charge_ok = r is not None and r[0] and not nopol
-        if non and not (charge_ok or (unbind and (r is None or r[0]) and not nopol)):
+        if non and not (charge_ok or (unbind and cable == NONE and p[14] == 0 and not nopol)):
             bad.append((p, "CHG-on write (%d) in a poll where 4.9 has charging off (%s)" %
                         (non, "no input" if r is None else "kick %s" % r[0])))
         if nocmp:
@@ -1109,8 +1125,11 @@ def main():
               seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=510)] * 4),
               None, inj={3: 1, 4: 1, 5: 1, 7: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
         check("r5 unbind: CHG left cleared over an unplug: set at the unbind (no input: inert)", True,
-              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0)] * 2),
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0, vbus=0)] * 2),
               None, inj={3: 1, 5: UNBIND}, post=unbind_post(PROBE_CNFG00, 1))
+        check("chg-49 r5 unbind: CHG left cleared, no cable but a sagging source (CHGIN_DTLS 01): left cleared",
+              True, seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0, vbus=1)] * 2),
+              None, inj={3: 1, 5: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
         check("r5 unbind: with a permanent kick fault: left cleared", True,
               seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0)] * 2),
               None, inj={3: 1, 4: KICK_DEAD, 5: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))

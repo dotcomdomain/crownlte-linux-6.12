@@ -203,7 +203,26 @@ m r3-ref-never-verified '	if (++m->c00_seen < 2)
 m r3-ref-one-sample '	if (++m->c00_seen < 2)' '	if (++m->c00_seen < 1)'
 m r3-ref-no-owed-chg-on '		*p |= MX_RESTART_CHG;
 		m->chg_reinit = true;' '		;'
-# fix round 4, Sol R4-S11: unbind's CHG-on rule (G-CHG-RESTART, int14 code)
-m r4-unbind-chg-on-unconditional '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (!m->kick_dead)'
-m r4-unbind-chg-on-never-unplugged '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (!m->kick_dead && m->chg_on_ok)'
+# fix rounds 4 and 5, Sol R4-S11, R5-S1/S3: unbind's CHG-on rule (G-CHG-RESTART's owed CHG-on)
+m r4-unbind-chg-on-unconditional '	if (m->chg_on_ok)
+		mx_chg_on_owed(m, "unbind");
+	else
+		mx_chg_on_absent(m);' '	mx_chg_on_owed(m, "unbind");'
+m r4-unbind-chg-on-never-absent '	else
+		mx_chg_on_absent(m);' '	else
+		(void)0;'
+m r5-unbind-absent-not-verified '	    (ok & (INT_OK_CHGIN | INT_OK_WCIN)) || DTLS00_CHGIN(d0) || DTLS00_WCIN(d0) ||
+	    (bc & BC_VBUSDET)) {' '	    0) {'
+m r5-unbind-absent-ok-bits-only '	    (ok & (INT_OK_CHGIN | INT_OK_WCIN)) || DTLS00_CHGIN(d0) || DTLS00_WCIN(d0) ||
+	    (bc & BC_VBUSDET)) {' '	    (ok & (INT_OK_CHGIN | INT_OK_WCIN))) {'
+m r5-unbind-absent-unlocked '	exynos9810_max77705_chg_cnfg00_lock();
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
+	    mx_read_u8(m, MX_ADDR_USBC, USBC_REG_BC_STATUS, &bc) ||' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
+	    mx_read_u8(m, MX_ADDR_USBC, USBC_REG_BC_STATUS, &bc) ||' '	exynos9810_max77705_chg_cnfg00_unlock();
+	if (st == 1) {' '	if (st == 1) {'
+m r5-unbind-ignores-kick-fault '	if (m->kick_dead) {
+		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: permanent kick fault' '	if (0) {
+		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: permanent kick fault'
 echo "mutants: $caught of $total caught"

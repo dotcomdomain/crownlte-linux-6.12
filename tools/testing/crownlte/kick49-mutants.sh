@@ -144,8 +144,15 @@ m r5-hold-in-safety-cisd-stop '			    m->t49_health != T49_SAFETY && m->t49_heal
 m r5-hold-in-input-fault '			    m->t49_health != T49_OV && m->t49_health != T49_UV &&
 			    !(m->t49_status' '			    !(m->t49_status'
 m r5-hold-at-full '			    !(m->t49_status == T49_ST_FULL && m->t49_mode_none);' '			    true;'
-m r5-unbind-ignores-policy '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (1)'
-m r5-unbind-ignores-kick-dead '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED)'
-m r5-unbind-unplugged-left-off '	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))' '	if (!m->kick_dead && m->chg_on_ok)'
+m r5-unbind-ignores-policy '	if (m->chg_on_ok)
+		mx_chg_on_owed(m, "unbind");
+	else
+		mx_chg_on_absent(m);' '	mx_chg_on_owed(m, "unbind");'
+m r5-unbind-ignores-kick-dead '	if (m->kick_dead) {
+		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: permanent kick fault' '	if (0) {
+		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: permanent kick fault'
+m r5-unbind-unplugged-left-off '	else
+		mx_chg_on_absent(m);' '	else
+		(void)0;'
 echo "mutants: $caught of $total caught"
 rm -rf $W
