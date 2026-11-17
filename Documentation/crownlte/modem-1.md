@@ -14,6 +14,17 @@ voice/ABOX work; D10 no KLAT and no CP RAM logging; D11 SIM slot 1.
 **No daily DTB changes.** No daily DTB has a modem node, so the daily kernel never probes the
 driver: `exynos9810-crownlte-int14` and every int16 trial DTB rebuild byte-identical.
 
+**Fix round 1 (Sol R1 = CHANGES, 2026-11-17).** Sol confirmed M0 safe, the vehicle unable to write
+EFS back, and the boot map/unmap order and SMC forms equal to 4.9. Fixed:
+- S1: no CP or userspace bytes in kmsg (section 4, test P1).
+- S2: a failed mailbox arm leaves everything disarmed.
+- S3: probe failures unwind the CP interrupts and the mailbox callbacks.
+- S4: a failed CP status read or init ends the boot (section 3).
+- S5: `modem-check.sh` enforces the RUN-SHEET values (section 9).
+- Section 3 now states exactly what M0 maps.
+- Section 10.1 answers Sol's NV/EROFS question; the answer added the vehicle's NV guard.
+The round-0 packs are kept as `modem-m0-s1`/`modem-m1-s1` with `SUPERSEDED.txt`.
+
 ## 1. Commits
 
 | Repo | Commit | Subject |
@@ -22,9 +33,15 @@ driver: `exynos9810-crownlte-int14` and every int16 trial DTB rebuild byte-ident
 | kernel | `eb036598a` | misc: modem_v1, mcu_ipc: forward-port the 4.9 SS310AP modem interface |
 | kernel | `8b92dcac8` | arm64: dts: exynos: crownlte: modem nodes and the M0/M1 trial DTBs |
 | kernel | `9e56c5b06` | crownlte: modem host tests: gate state machine, SIPC5 framing, user ABI |
-| kernel | (this file) | Documentation: crownlte: modem-1.md |
+| kernel | `676274500` | Documentation: crownlte: modem-1.md (round 0) |
+| kernel | `ce9bd273c` | soc: samsung: cal-if: return CP_CTRL SMC errors from the CP sequences (R1 S4) |
+| kernel | `b7d4ca871` | misc: modem_v1, mcu_ipc: fix round 1 (Sol R1 S1-S4) |
+| kernel | `9ca9c9173` | crownlte: modem host tests: CP-failed gate states, print-taint check (R1) |
+| kernel | (this file) | Documentation: crownlte: modem-1.md fix round 1 |
 | rom-ram/src | `b364669` (branch `modem-m0m1`, worktree `/mnt/ssd/modem1-romram`, from build-41's `04d7074`) | romram: MODEM=m0\|m1, whole-EFS and RADIO read-only RAM copies |
-| rom-ram/src | (next) | RUN-SHEET: modem M0 (unattended) and M1 |
+| rom-ram/src | `2bc72db` | RUN-SHEET: modem M0 (unattended) and M1 |
+| rom-ram/src | `4eed98b` | romram: modem fix round 1: NV guard, modem-check stage asserts and EROFS (R1 S5) |
+| rom-ram/src | (next) | RUN-SHEET: modem fix round 1 |
 
 ## 2. What was ported
 
@@ -67,19 +84,30 @@ The DT flags sit on the `mif_pdata` node:
   CP_FAIL or CP_WDT interrupt is requested.
 - `misc_open`/`vnet_open` send no `INIT_END`, `write()` on the link returns `-EPERM`, and
   suspend/resume/shutdown never touch the CP.
+- **CP memory in M0** (corrected in R1: round 0 implied M0 never maps it). M0 maps CP memory as
+  the design allows, and writes none of it:
+  - `shm_ipc` probe maps the first page of `modem_if` (WC), copies the MEM table (TOC + 0xa0) once,
+    as 4.9 does at every boot, and unmaps the page.
+  - Link creation maps the IPC window (`ipc_off` 0x08000000, 5 MiB) and the ZMB window (0x08500000,
+    11 MiB) WC, and only computes pointers into them.
+  - While closed nothing reads or writes either window: `INIT_END`, `write()`, the SBD ring setup
+    (the CP's `INIT_START`) and the RX paths (no mailbox interrupt) never run, and the `rb_info`
+    sysfs node prints "empty" for rings that were never set up.
+  - The BOOT and VSS windows are never mapped in M0.
 
 **Armed:** the 4.9 protocol, with these rules:
 
 | Request | Rule (both checked in `modem_gate.c`, host-tested) |
 |---|---|
-| `SECURITY_REQ` mode 0, 2 | allowed; the first one runs `cal_cp_init()` (as 4.9); **mode 0 first unmaps the BOOT window** and marks it secured whatever EL3 answers; a mode 2 that returns `CP_NO_ERROR` (0) releases it |
+| `SECURITY_REQ` mode 0, 2 | allowed; the first one runs `cal_cp_status()`/`cal_cp_init()` (as 4.9); **mode 0 first unmaps the BOOT window** and marks it secured whatever EL3 answers; a mode 2 that returns `CP_NO_ERROR` (0) releases it |
+| first `SECURITY_REQ`, CP status read or init fails (R1 S4: a PMUCAL wait timeout, or EL3 refusing a `CP_CTRL` read/write, which PMUCAL now returns) | the error goes back to cbd; **the secure-boot SMC is skipped** (SSS clock released); the gate records `cp_failed` (and `cp_partial` once the init sequence started) and refuses every later request that could power, reset or boot the CP with `-EPERM` ("CP init failed in this boot (reboot to retry)"); `MODEM_OFF` and shutdown still stop a partly powered CP. 4.9 ignored the failure, marked the CP powered and issued the SMC |
 | `SECURITY_REQ` mode 1 (dump), 5 (RAM logging) | refused (D5, D10) |
 | `XMIT_BOOT` mode 0 | allowed only while the BOOT window is not secured (maps it on demand) |
 | `XMIT_BOOT` mode 1 (dump boot loader) | refused (D5) |
 | `MODEM_ON`, `BOOT_ON`, `BOOT_OFF`, `DL_START` | need a CP powered in this boot (`cal_cp_init()` ran); 4.9 always issued them after `SECURITY_REQ`, and `AP2CP_CFG` (0x14820000) is unpowered before that |
-| `MODEM_OFF`, shutdown, reboot | stop only a CP powered in this boot (4.9 asserted the CP reset unconditionally) |
+| `MODEM_OFF`, shutdown, reboot | stop only a CP this boot powered or partly powered (`mg_cp_stop_needed`; 4.9 asserted the CP reset unconditionally); `INIT_END`, IPC writes and the suspend/resume PM notices need a CP that completed init (`mg_cp_running`) |
 | `DUMP_START`, `RAMDUMP_START`, `SHMEM/VSS/ACPM/CPLOG_FULL_DUMP` | refused in every state (debug level LOW never asks, D5) |
-| `CP_UPLOAD` | log only, returns 0, no panic, in every state (D5) |
+| `CP_UPLOAD` | log only (operation and length; R1 S1), returns 0, no panic, in every state (D5) |
 | ioctls without a 4.9 handler (cbd 0x36, 0x65, 0xde; RIL 0x61) | `-EINVAL`, as 4.9 |
 
 The boot-state ioctls are serialised by `mc->boot_lock`. After CP boot the AP touches only the
@@ -93,7 +121,9 @@ IPC, ZMB (data) and VSS (voice) windows; the dump paths that read the BOOT/MAIN/
 | PMUCAL table drift | the read-modify-write value is computed per call | 4.9 ORed live bits into the static table (`CP_CTRL_NS` 0x002016a2 at LOG49:949, 0xc02016a2 at LOG49:1298) |
 | shared memory | `memremap` WC for BOOT, IPC, VSS and ZMB; ZMB frames are always copied out of their cell; offsets/lengths from the CP bounds-checked; `dma_wmb`/`dma_rmb` around ring pointers | `modem_if` is `no-map` on 6.12, so no linear map or DMA API; resolves DESIGN R6 for correctness (M4 measures throughput) |
 | BOOT window | mapped only by `XMIT_BOOT`, unmapped before the mode-0 SMC | TZASC: EL3 owns the range after secure boot (DESIGN section 2) |
-| logging | no payload bytes; CP boot log and CP_UPLOAD text sanitised | privacy (DESIGN 1.5, R7) |
+| logging (R1 S1) | **no CP or userspace bytes in kmsg** (printable IMEI/NV bytes would survive any sanitiser into the serial and pstore captures):<br>- `CP_UPLOAD`: the operation and the length; the user text is copied as 4.9 did (same `-EFAULT` cases), measured and wiped.<br>- `GET_CP_BOOTLOG`: the length only; the CP text is never read.<br>- A bad frame: offsets only, no header bytes.<br>- The clock table: logged from the kernel's own tables, never read back from CP-writable memory (4.9 printed its strings and looped on its counts).<br>- The MEM table version: logged as a number.<br>`modem-abi-check` P1 parses all 481 log calls (section 7) | privacy (DESIGN 1.5, R7; Sol R1 S1) |
+| mailbox arming (R1 S2) | `mcu_ipc_arm()` installs the interrupt first, disabled, while writes are still refused; a failed request changes nothing (writes stay refused, a later call retries); then writes are allowed, `INTCR1` cleared, the interrupt enabled; `armed` implies `irq_installed`; calls serialised | round 0 set `armed` first and kept it after a failed request |
+| probe failure (R1 S3) | CP_FAIL/CP_WDT are device-managed (freed and synchronised before devres frees `mc`); devres actions release the mailbox callbacks of `mc` and of the link (and cancel the link's QoS work) on any later probe failure, and the link creation error path releases them before `kfree(mld)`; `mcu_ipc_unregister_handler()` synchronises with a running handler, which reads the callback and its data as a pair under the lock | round 0 leaked a non-devm IRQ with a pointer to freed `mc` |
 | board revision | `androidboot.revision=` as 4.9, else DT `model_info-system_rev` ("028" → 28) | 6.12 trials have no `androidboot.revision` |
 | mailbox | disarmed until G-CP; `GATE_MAILBOX_AP2CP` held (HWACG, so enable/disable are no-ops: it cannot be gated); the interrupt is wake-enabled | s2idle needs it to wake on CP traffic; deep sleep wakes through the PMU mask, as 4.9 |
 | CP DVFS | CL0/CL1 `freq_qos` on policies 0/4 (ECT tables, as 4.9); MIF/INT `dev_pm_qos` on the int16 acpm-devfreq devices; **the MIF/INT tables written to the CP are 6.12's devfreq levels** (8 MIF levels, not ECT's 11; ECT stays the fallback) | 6.12 runs 8 MIF levels; a CP index must name a level the AP can deliver |
@@ -101,7 +131,7 @@ IPC, ZMB (data) and VSS (voice) windows; the dump paths that read the BOOT/MAIN/
 | crash | a CP crash releases the CP wakelock and every CP DVFS floor | 4.9 kept both until the CP rebooted |
 | GRO | only inside the link's own NAPI poll (per-CPU `mif_gro_napi`) | 4.9 used a Samsung `napi_get_current()` |
 | reboot / power-off | `modem_shutdown()` in device shutdown, before the int16 G-POWEROFF sys-off handlers | no CP traffic cut mid-way |
-| 4.9 bugs | `NUM_SIPC_MULTI_FRAME_IDS` was `(2 ^ 7)` = 5 (overran `sk_multi_q[]`); `free_mif_buff()` tested the cell unlocked and accepted the pool end; `kfree()` of devm memory; `BUG()` on a probe error; unchecked ECT level counts; the CP boot log printed without a terminator; a failed ZMB cell offset was written to the ring as an offset | all fixed |
+| 4.9 bugs | `NUM_SIPC_MULTI_FRAME_IDS` was `(2 ^ 7)` = 5 (overran `sk_multi_q[]`); `free_mif_buff()` tested the cell unlocked and accepted the pool end; `kfree()` of devm memory; `BUG()` on a probe error; unchecked ECT level counts; the CP boot log printed without a terminator; a failed ZMB cell offset was written to the ring as an offset; CP init and PMUCAL `CP_CTRL` SMC errors ignored (R1); the mailbox handler read the callback unlocked (R1) | all fixed |
 
 ## 5. User ABI checklist (each compared with 4.9 by `modem-abi-check.py`)
 
@@ -136,7 +166,7 @@ IPC, ZMB (data) and VSS (voice) windows; the dump paths that read the BOOT/MAIN/
 | CP DVFS requests → PM QoS floors | freq_qos / dev_pm_qos | M4 |
 | CP wakelock, PDA_ACTIVE, CP_STAT sleep gate | wakeup source; PDA_ACTIVE for a powered CP; the int16 arbiter's CP_STAT rule | M5 |
 | silent reset (debug LOW), dumps only at MID/HIGH | dumps refused; re-init path via the state machine | M6 |
-| `CP_UPLOAD` panic | log only (D5) | all |
+| `CP_UPLOAD` panic | log only, length only (D5, R1 S1) | all |
 | NV writes through RFS | EFS read-only in M0-M1 (EROFS) | M7 |
 | KLAT, CP RAM logging | not ported (D10) | - |
 | call audio via ABOX VSS | not in this task (D9) | M3b |
@@ -145,37 +175,45 @@ IPC, ZMB (data) and VSS (voice) windows; the dump paths that read the BOOT/MAIN/
 
 | Test | Result |
 |---|---|
-| `modem-gate-test.c` (the real `modem_gate.c`): table of every 4.9 boot0 ioctl × 6 gate states, the LOG49 boot sequence (first boot, silent reset, failed re-init, failed mode 0), M0 refusals, 5000 random sequences against an independent model, the sanitiser | **PASS 894,055 checks**; `modem-gate-mutants.sh` **20/20 caught** |
+| `modem-gate-test.c` (the real `modem_gate.c`): table of every 4.9 boot0 ioctl × 8 gate states (R1: init failed with a partly powered CP, status read failed), the LOG49 boot sequence (first boot, silent reset, failed re-init, failed mode 0), M0 refusals, the failed-init sequence, 5000 random sequences (now drawing status/init failures) against an independent model | **PASS 1,523,023 checks**; `modem-gate-mutants.sh` **31/31 caught** (R1: 13 new failure-rule mutants; the sanitiser and its 2 mutants are gone) |
 | `modem-framing-test.{c,sh}` (the real `sipc5.h`, `circ_queue.h`, `sipc5_build_config/header` extracted from `modem_io_device.c`): header round trip, padding, multi-frame id/more bit, ring write/read at every wrap, space/usage, start-byte and length checks | **PASS 204,242,098 checks**; **15/15 mutants caught** |
-| `modem-abi-check.py`: ioctl numbers, `modem_state`, struct layouts compiled from both trees, the trial DTB `mif_pdata` node against the 4.9 DTB (297 properties), node names, sysfs names, `ds_detect` in the built object; **S1: no file/block-device/VFS call, no `panic()`, no payload printer in the driver (it cannot write EFS or RADIO)** | **PASS 689 checks**; `modem-abi-mutants.sh` **18/18 caught** (12 source, 6 DTB) |
-| vehicle `modem-vehicle-check.py` (rom-ram): read-only opens, read-only loops, read-only mounts, RADIO only in M1 at 0440, TEE_T2 exclusion, fatal on failure; no EFS bytes in the M0/M1 ramdisks | **PASS 26 checks**; `modem-vehicle-mutants.sh` **12/12 caught** |
+| `modem-abi-check.py`: ioctl numbers, `modem_state`, struct layouts compiled from both trees, the trial DTB `mif_pdata` node against the 4.9 DTB (297 properties), node names, sysfs names, `ds_detect` in the built object; **S1: no file/block-device/VFS call, no `panic()`, no payload printer in the driver (it cannot write EFS or RADIO)**; **P1 (R1): every printk-family call of `modem_v1` and `mcu_ipc` (481) parsed: scalar conversions or `%s` on a listed kernel-owned string only, no argument indexing or dereferencing a byte buffer, reading CP memory bytewise or copying from userspace, conversion count = argument count, the forced-crash reason a literal at every call** | **PASS 3,684 checks**; `modem-abi-mutants.sh` **28/28 caught** (22 source incl. 11 P1, 6 DTB) |
+| vehicle `modem-vehicle-check.py` (rom-ram): read-only opens, read-only loops, read-only mounts, RADIO only in M1 at 0440, TEE_T2 exclusion, fatal on failure; no EFS bytes in the M0/M1 ramdisks; R1: V7 the NV guard (M1 fatal before RADIO, M0 log only, read-only, rild's constants), V8 `modem-check.sh` (both EFS aliases one read-only loop, EROFS for file and directory creation, the per-stage values, NV fallback lines counted, nothing printed), V9 the stage and NV-watch wiring in `gen_payload.py` and the built rc | **PASS 89 checks** (69 source + build-63/64); `modem-vehicle-mutants.sh` **40/40 caught** |
+| vehicle `modem-nvcheck-test.c` (rom-ram, R1): the NV guard `romram-nvcheck.h` on synthetic files against an independent reference (lengths 0 to the 1 MiB limit, odd lengths, every bit flip of a small file, 1500 random files, truncations); runs in every MODEM build | **PASS 2,639 checks**; `modem-nvcheck-mutants.sh` **14/14 caught** |
 
 Build: `make O=/mnt/ssd/modem1-out ARCH=arm64 LLVM=-18`, config `crownlte-modem1.config`
 (= `crownlte-int14.config` + `SEC_MODEM_SS310AP`, `MCU_IPC`, `SHM_IPC`; olddefconfig identical).
 **W=1: 0 warnings** on every changed file: `drivers/misc/modem_v1/*`, `drivers/misc/mcu_ipc/*`,
-`pmucal_cp.c`, `cal-if.c`. Image rc 0, 0 new warnings; a re-make compiles nothing.
+`pmucal_cp.c`, `pmucal_rae.c` (R1: two non-kernel-doc `/**` openers fixed), `cal-if.c`. Image rc 0,
+0 warnings.
 
 ## 8. DTBs, ramdisks, packs
 
-| Artifact | sha256 |
+| Artifact (fix round 1) | sha256 |
 |---|---|
-| Image (9e56c5b06) | `24348132d7eebabd97aee8e6c5ebf6be4ee652103ab84e69b52afcbad085949e` |
-| config `crownlte-modem1.config` | `290b95f7c5ef3afba0f88d3c240d2cb51e6cc72eb25d07ddecb2e345f718f06b` |
-| DTB `romram-v23a-modem-m0` (int16 trial base + `modem.dtsi` + `modem-m0.dtsi`) | `f34638795c0665e4d5f08ba0ce31b15dfd443ea91a74259a06f320af12616116` |
-| DTB `romram-v23a-modem-m1` (int16 trial base + `modem.dtsi` + `modem-m1.dtsi`, G-CP) | `6cb7a364433c9dd6f2bfe35a53c076c02814c62f683addbc884a026228b08788` |
-| ramdisk build-61 (MODEM=m0) | `18cf1901733d26a919313411c4a2c1e1ca01d22d8e61caa0f6f5948912a2c8a1` |
-| ramdisk build-62 (MODEM=m1) | `fd49e31b82aa675fe0aea347db7a14833f47ba1aef21d5ffa9b2c2bad4d53c63` |
-| pack `modem-m0` recovery.img | `5ea23b8f0c2664271833dbb702437a4817c92b4928feaf3b8d5c81921a54a67e` |
-| pack `modem-m1` recovery.img (**do not run until M0 passed and Sol approved M1**) | `b21775225c5a6ae9327cbc7cf4b814e0dc6d1035dc6496b67412518be4bdb51c` |
+| Image (9ca9c9173) | `0091b20eea07d0333c5954f9b63dc822a6498132f4218943d6f5c91c05742de0` |
+| config `crownlte-modem1.config` (unchanged) | `290b95f7c5ef3afba0f88d3c240d2cb51e6cc72eb25d07ddecb2e345f718f06b` |
+| DTB `romram-v23a-modem-m0` (int16 trial base + `modem.dtsi` + `modem-m0.dtsi`; unchanged) | `f34638795c0665e4d5f08ba0ce31b15dfd443ea91a74259a06f320af12616116` |
+| DTB `romram-v23a-modem-m1` (int16 trial base + `modem.dtsi` + `modem-m1.dtsi`, G-CP; unchanged) | `6cb7a364433c9dd6f2bfe35a53c076c02814c62f683addbc884a026228b08788` |
+| ramdisk build-63 (MODEM=m0) | `31bec7f1d8965be863b13d34c1b850d1aa7d84fd3cbf7c45a2fee5af0df7bc5e` |
+| ramdisk build-64 (MODEM=m1) | `8e2e4c1f24a457fca710cdeede97c59375b7de6df693686e88521dedae6a80d2` |
+| pack `modem-m0` recovery.img | `81e383d9c6fa419263ecaf8131dd89702d6f94274f293d152c6aa05b826796cc` |
+| pack `modem-m0` manifest.json | `95b3921b02ab161bc11384e00609ceadc97681efb5372dace8ba872a6df3051d` |
+| pack `modem-m1` recovery.img (**do not run until M0 passed and Sol approved M1**) | `9b54c28f97288298954dcb97787a526a25ee1fd20e123e82b496d3f61a348416` |
+| pack `modem-m1` manifest.json | `d45843f13a583915606b6de694ea8a7eb75a5aa4100bf36ca8f49c404339cb59` |
+| superseded `modem-m0-s1` / `modem-m1-s1` recovery.img (round 0: Image `24348132`, build-61/62) | `5ea23b8f...` / `b2177522...` |
 
 - The M0 and M1 DTBs differ only in the gate flag and `/model`.
-- Ramdisks: rom-ram `modem-m0m1` `b364669`, built with build-41's settings (`DEADLINE=600 ADB=1
+- Ramdisks: rom-ram `modem-m0m1` `4eed98b`, built with build-41's settings (`DEADLINE=600 ADB=1
   ADB_ROOT=1 EFS_RO_DIR=a5 SHUB_S2=1 AUDIO_A5=1`) plus `MODEM`. With `MODEM` unset, the same source
-  rebuilds build-41 byte-identical (`9c899d79`).
-- Packs: shim `bbea9590`, parent `a8198be0`, restore RECOVERY `8763860c`, 68,149,248 bytes.
+  rebuilds build-41 byte-identical (`9c899d79`; re-checked in R1).
+- Packs: shim `bbea9590`, parent `a8198be0`, restore RECOVERY `8763860c`, 68,149,248 bytes; loaders
+  m0 `8122860b`, m1 `54fa0613`.
 - PC copies are in `C:\Users\Patrick\tools\trial-romram-20261104\modem-m0\` and `modem-m1\`, each
-  with `PROVENANCE.txt` and `SHA256SUMS`, verified on the PC. modem-m1 also has a
+  with `PROVENANCE.txt` and `SHA256SUMS`, verified on the PC. modem-m1 also has the
   `DO-NOT-RUN-...txt` marker.
+- The round-0 packs are in `modem-m0-s1\` and `modem-m1-s1\` there (and `pack-romram-modem-*-s1` on
+  gekko), each with `SUPERSEDED.txt`; m1-s1 keeps its marker.
 
 **Vehicle (MODEM=m0|m1):**
 - PID1 copies the phone's own **EFS** partition into a private RAM tmpfs. Before the copy it checks
@@ -190,6 +228,19 @@ Build: `make O=/mnt/ssd/modem1-out ARCH=arm64 LLVM=-18`, config `crownlte-modem1
   stage, so cbd never runs on the real EFS.
 - The EFS_RO list is only checked against the copy and feeds the kernel calibration. Its file bytes
   are not packed.
+- R1: the **NV guard** (`romram-nvcheck.h`, section 10.1) runs rild's own `nv_data.bin` check on
+  the copy right after the EFS mount.
+  - M1: a failure ends the stage before RADIO exists, so no CP boots
+    (`modem: NV guard FAIL: ... RADIO withheld, M1 stops here`).
+  - M0: logged only (`modem: NV guard (M0, log only): nv_data.bin passes|FAILS rild's NV check`),
+    so M0 shows the M1 verdict on the real copy.
+  - The log carries the verdict and a reason class; no length, sum or byte.
+- R1: `modem-check.sh boot|late m0|m1` (S5).
+  - It requires `/mnt/vendor/efs` and `/efs` to be one read-only loop ext4 mount, and creating a
+    file and a directory on each to fail with EROFS.
+  - It enforces the per-stage values (section 9) and counts the NV fallback lines (never printed).
+  - M1 adds `crownlte_modem_nv_watch` (`modem-check.sh nv m1`, every 30 s, `reboot_on_failure`): any
+    NV fallback line ends M1 at once.
 
 ## 9. PASS criteria, line by line against LOG49
 
@@ -201,7 +252,7 @@ equivalent where one exists.
 | # | Expected on 6.12 (M0) | LOG49 / 4.9 | PASS rule |
 |---|---|---|---|
 | 1 | `shm_ipc ... modem_if reserved: paddr=0xf0000000 size=0x9200000` | 4.9 probe (before LOG49's window) | present |
-| 2 | `CP memory map: no MEM table (cold boot), DT sizes` or `CP memory map verification: PASS!` + `table_id_ver`; then `paddr=0xF0000000, total_size=0x09200000, ipc_off=0x08000000, ipc_size=0x00500000, cp_size=0x07900000, vss_size=0x00700000` and `zmb_off=0x08500000, zmb_size=0x00B00000` | DESIGN 1.3 (open question 1) | sizes equal; the variant recorded |
+| 2 | `CP memory map: no MEM table (cold boot), DT sizes` or `CP memory map verification: PASS!` + `table_id_ver: MEM, version byte 0x..` (R1: a number, not CP text); then `paddr=0xF0000000, total_size=0x09200000, ipc_off=0x08000000, ipc_size=0x00500000, cp_size=0x07900000, vss_size=0x00700000` and `zmb_off=0x08500000, zmb_size=0x00B00000` | DESIGN 1.3 (open question 1) | sizes equal; the variant recorded |
 | 3 | `mcu_ipc: mcu_ipc_cp: mcu_ipc probe done (disarmed, clock held, irq N not requested yet)` | 4.9 armed at probe | present |
 | 4 | `mif: ss310ap_init_modemctl_device: G-CP closed: CP_FAIL/CP_WDT and the mailbox stay unrequested (M0 read-only discovery)` | 4.9 requested them | present |
 | 5 | `discovery (read only): G-CP closed (M0), ds_detect 1, board_rev 28, CP memory map table ...` | LOG49:703 (`model_info-system_rev: 028`), :1226 (`sys_rev:28`) | board_rev 28 |
@@ -212,16 +263,19 @@ equivalent where one exists.
 | 10 | `mif: modem_probe: mif_sipc5: --- G-CP closed, read-only discovery (M0)` | - | present |
 | 11 | vehicle: `modem: EFS RAM copy on read-only loopN, ext4 ro,noload at /mnt/vendor/efs: bytes=20971520 sha256=<h>` | - | present; `<h>` equal on two runs |
 | 12 | vehicle: `modem: efs-ro list: 24 files match the whole-EFS copy (sha ok)` | - | present (a mismatch line is a finding, not a FAIL) |
-| 13 | `modem-check[boot]`: mount `loopN ext4 ro,...`, `ok write ... refused`, `factory.prop`/`nv_data.bin present`, `by-name/RADIO: absent`, `ds_detect=2 simslotcount=2`, `modem_state=OFFLINE`, all 11 nodes, `rmnet: 8 interfaces`, `PASS` | LOG49:1225 (`Dual SIM detect = 2`) | PASS line; `ds_detect=2` (factory.prop from the copy) |
-| 14 | `modem-m0-probe: ... PASS 41` (11 nodes, 8 rmnet, rmnet0 type 519, the sysfs paths, STATUS 0 before and after, 8 refused ioctls with EPERM, the boot0 write with EPERM, CP_UPLOAD 0) and in kmsg `IOCTL_MODEM_CP_UPLOAD by modem-m0-probe: log only, no panic (D5): CP Crash M0 probe: D5 log-only check.` | 4.9 would panic | PASS; the phone keeps running |
+| 13 | `modem-check[boot]` (R1, all enforced, each failure a `FAIL <reason>` line):<br>- `mount /mnt/vendor/efs` and `mount /efs` both `/dev/block/loopN ext4 ro,...` on the same loop and file system, `loopN: ro=1`;<br>- `ok create in ... refused: EROFS` and `ok mkdir in ... refused: EROFS` for both aliases;<br>- `factory.prop`/`nv_data.bin present`;<br>- `ds_detect=2 simslotcount=2`, `modem_state=OFFLINE`, all 11 nodes, `rmnet: 8 interfaces`, `by-name/RADIO: absent`;<br>- `NV fallback lines in logcat/kmsg: 0`;<br>- `PASS` | LOG49:1225 (`Dual SIM detect = 2`) | PASS line (no `FAIL`); `ds_detect=2` (factory.prop from the copy) |
+| 14 | `modem-m0-probe: ... PASS 41` (11 nodes, 8 rmnet, rmnet0 type 519, the sysfs paths, STATUS 0 before and after, 8 refused ioctls with EPERM, the boot0 write with EPERM, CP_UPLOAD 0) and in kmsg `IOCTL_MODEM_CP_UPLOAD by modem-m0-probe: log only, no panic (D5), text not logged (28 bytes)` (R1: the length only, never the text; the probe's 512-byte buffer holds a 28-byte string) | 4.9 would panic | PASS; the phone keeps running; the probe's text does not appear in kmsg |
 | 15 | one `refused: G-CP closed` line per refused ioctl (from the probe, rild, any cbd attempt) | - | present; no `SECURITY_REQ ... mode=0/2` line, no `CP first Init!`, no `PMUCAL: smc_write` |
 | 16 | cbd: `partition path : .../by-name/RADIO` and an open failure; init restarts it (as every int16 trial without a driver) | LOG49:924-932 (TOC lines need RADIO: they move to M1) | cbd reaches no boot ioctl |
 | 17 | rild: `umts_ipc0 opened, no INIT_END (G-CP closed)` lines | LOG49:1567 (INIT_END) | no INIT_END |
 | 18 | no SError, no `Unable to handle`, no `mcu_ipc ... not armed: write ... refused` except from the probe's refused paths | - | none, or only from the paths listed |
 | 19 | `modem-check[late]` 300 s later: same as #13 | - | PASS |
+| 20 | vehicle (R1): `modem: NV guard (M0, log only): nv_data.bin passes rild's NV check (valid)` | rild's own check on 4.9 (section 10.1) | `passes`; `FAILS (<reason>)` blocks M1 (the M1 vehicle would stop at its guard): report the reason class only |
+| 21 | (R1) no `CP_UPLOAD` text, no CP boot log text, no `BAD MSG` header bytes in kmsg | - | none |
 
 M0 FAIL: any CP power-on line (`CP first Init!`, `PMUCAL: smc_write`, `AP2CP_CFG`), any SError, a
-probe FAIL, a CP_UPLOAD panic, or EFS not the read-only loop copy.
+probe FAIL, a CP_UPLOAD panic, EFS not the read-only loop copy, or a `modem-check[...] FAIL` line.
+M0 passes but **M1 stays blocked** if #20 says `FAILS`.
 
 Deviation from DESIGN M0: the owner restricted RADIO to M1. cbd therefore cannot read the TOC in M0,
 and the TOC comparison (LOG49:924-932) moves to M1 #2. The probe exercises the refusal paths cbd
@@ -245,9 +299,11 @@ would have hit.
 | 12 | `Clear CP boot log`, cbd `Boot up process done!!!` | LOG49:1478,1500 | present |
 | 13 | rild: `write_clk_table_to_shmem`: `TABLE_COUNT[1]: 14`, `[2]: 21`, `MIF: CP table = 6.12 devfreq levels (8) instead of ECT (11)`, `TABLE_COUNT[3]: 8`, INT count as 6.12; `umts_ipc1->INIT_END->ss360ap`; `umts_ipc0`, `umts_rfs0` opened | LOG49:1505-1580 (MIF 11) | MIF 8; INIT_END sent |
 | 14 | 10 min after ONLINE: no `CP_FAIL`, `CP_WDOG`, `CRASH_*`, SError or abort; `modem_state` ONLINE in `modem-check[late]`; mailbox IRQ count sane (`/proc/interrupts`) | - | stable |
-| 15 | vehicle: `modem: RADIO RAM copy on read-only loopN ... bytes=<n> sha256=<h>` (same `<h>` on every M1 run) and `modem-check`: `by-name/RADIO: block node 7:N mode 440 root:radio ... ro=1` | - | present |
-| 16 | EFS untouched: `modem-check` write refused; no `nv not exist`, `create default NV`, `create_empty_nv`, `Def Nv restored`, `Nv restored`, `NvBackup rebuilt`, `IMEI_CERT_FAIL`, `EFS filesystem error` in logcat/kmsg (`NvBackup backup failed` / EROFS from rild are expected) | DESIGN 3.1 | none of the forbidden strings |
+| 15 | vehicle: `modem: NV guard ok: nv_data.bin passes rild's NV check (M1 may boot the CP)` before `modem: RADIO RAM copy on read-only loopN ... bytes=<n> sha256=<h>` (same `<h>` on every M1 run); `modem-check`: `by-name/RADIO: block node 7:N mode 440 root:radio ... ro=1` | - | present; `NV guard FAIL` means the stage ended with no CP boot (a FAIL, not a hazard) |
+| 16 | EFS untouched: `modem-check` EROFS lines as M0 #13; `NV fallback lines in logcat/kmsg: 0` in `modem-check[boot]` and `[late]`, and no `modem-check[nv] FAIL NV fallback path seen` (that line ends M1 at once). The counted strings (section 10.1): rild `Create default Nv data`, `Create Def Nv failed`, `Def Nv restored`, `Nv restored*`, `NvBackup rebuilt`, `check sum NvDataPath invalid`, `Nv checksum fail`, `No valid backup data`, `RFS_NV_RESTORE`, `IMEI_CERT_FAIL`; cbd `create default NV`, `default nv file create fail`, `create NV(`, `create_empty_nv`, `ERR! NV(`, `nv not exist`, `EFS filesystem error`. `NvBackup backup failed` / EROFS from rild are expected | DESIGN 3.1 | 0 lines |
 | 17 | at the return reboot: `ss310ap_shutdown: +++` ... `---` before the reboot | 4.9 `modem_shutdown` | present |
+| 18 | (R1) a failed first init would show `CP init failed (<err>): secure-boot SMC skipped, CP boot refused until reboot`, then only `refused: CP init failed in this boot` lines | - | FAIL (record the error); the shutdown still stops the CP |
+| 19 | (R1) cbd: `start_shannon310_boot: NV validation done` (not `TIMEOUT`) and `prepare_boot_args: NV(/mnt/vendor/efs/nv_data.bin) opened` | LOG49:918,928 | present (record a `TIMEOUT`) |
 
 ## 10. Open questions
 
@@ -269,6 +325,95 @@ would have hit.
    created. Check with the deferred probe P49-4 that 4.9 shows the same node set.
 9. DESIGN says `struct modem_firmware` is 32 bytes; it is 28 on 4.9 and here. The ABI test compares
    the compiled layouts, not the design's number.
+
+### 10.1 NV, EROFS and RF calibration (Sol R1 question; answered before M1)
+
+**Question.** What do cbd and rild do when an RFS/NV write fails with EROFS, and do they fall back to
+creating or sending a default NV? Could the CP run with a default or empty NV in M1/M2, and what
+would that mean for the radio?
+
+**Method.** Static analysis of the phone's own vendor `cbd` and `libsec-ril-impl.so` (gekko
+`rom-ram/testroot`), plus the 4.9 driver and LOG49. `llvm-objdump-18` was used with a string
+cross-reference helper (`/mnt/ssd/modem1-tools/xref.py`: adrp/add pairs resolved to `.rodata`
+strings). No phone data was used.
+
+**cbd.** This phone runs `start_shannon310_boot` (LOG49:704-708: "SS310 modem", "boot SHMEM link").
+1. It waits for `vendor.cbd.rfs_check_done`, which rild sets after its NV check. It then logs
+   `NV validation done` or `TIMEOUT` and continues either way (LOG49:918: `done`).
+2. `prepare_boot_args` opens `/mnt/vendor/efs/nv_data.bin` **O_RDONLY** (LOG49:928). It sends the
+   file as the NV stage (TOC `NV`, 1 MiB at CP 0x44900000). A read-only EFS does not change this
+   path.
+3. Only if that open fails (file missing) does it call `create_empty_nv`. That function opens
+   O_RDWR|O_CREAT|O_SYNC (0600), writes an 0xFF-filled ("erased") NV of the requested size and
+   re-opens the file. On the read-only copy the create
+   fails with EROFS and `prepare_boot_args` fails, so **cbd does not boot the CP**. cbd cannot hand
+   the CP a default or empty NV on a read-only EFS.
+4. `check_nv_file` belongs to the XMM/HSIC boot paths (`hsic_xmit_*`), not the 310 path, and is not
+   reached on this phone.
+   - Its strings are `nv not exist path = %s create default NV`, `default nv file create fail` and
+     `EFS filesystem error - stop cpboot`.
+   - It opens `nv_data.bin` O_RDWR. If it were reached, a read-only EFS would make it stop CP boot
+     (a `sleep` loop), not send a default.
+5. `Send CAL NV`, `Send REG NV` and `Wait CP_REQ_NV_DATA` belong to another boot driver (function
+   at 0x42838) that the 310 path does not use.
+
+**rild.** `Nv::CheckNvDataChecksum` calls `Nv::CheckNvDataCheck(0)` before rild releases cbd. The
+check on `nv_data.bin`:
+- Header at 0x80000: three little-endian u32. The third is the data length L, which must be below
+  0x80000.
+- Data at 0x80010: the 16-bit sum of its little-endian u16 words. For an odd L, the last word read
+  is or'ed with 0xff00.
+- The sum must equal the u16 stored right after the data.
+
+If the check fails, rild tries in turn (each step writes `nv_data.bin`):
+1. the backup (`.nv_data.bak` and its `%s.md5`): `RestoreNvDataFromBackup`, "Nv restored ...";
+2. with no valid backup, "No valid backup data. Create default Nv data" (`Create Def Nv failed` on
+   error).
+
+On the read-only copy all of these writes fail with EROFS and the file stays as it is. cbd then
+sends that invalid file. Later CP-initiated requests fail the same way: `RFS_NV_RESTORE`, and NV
+writes through the RFS channel (`NvBackup backup failed` is expected). The CP keeps running from
+the NV image cbd loaded. rild never sends NV content to the CP itself; the CP gets NV only through
+cbd's boot stage and its own RFS reads of the same file.
+
+**Consequence for M1/M2.**
+- With a valid `nv_data.bin`, the CP gets exactly the NV it gets on 4.9, calibration included. The
+  copy is the phone's own file, which 4.9's rild checks at every boot; an invalid file would have
+  been restored from the backup on 4.9.
+- A default or empty NV cannot be created on the read-only EFS.
+- The only way the CP could run on an invalid NV is a copy whose `nv_data.bin` fails rild's check.
+- In M2 (a writable RAM copy, D3), rild's restore or default path could write the copy, so the
+  same guard is needed there.
+
+**RF calibration.**
+- The per-unit RF calibration travels in the NV image: cbd sends one NV stage, and the separate
+  `CAL NV` logic belongs to another boot driver.
+- Whether this Shannon CP refuses to transmit without valid calibration cannot be told from the AP
+  binaries: that decision is in the CP firmware.
+- It is therefore treated as a **real risk**: a CP on a default, empty or corrupt NV could transmit
+  at uncalibrated power levels.
+
+**M1 guard (implemented in R1).**
+1. **NV guard** (PID1, `romram-nvcheck.h`): rild's exact check, run on the EFS copy before RADIO
+   exists.
+   - M1: a failure ends the ROM stage. Without RADIO, cbd cannot load the CP firmware, so the CP is
+     never powered (M1 #15).
+   - M0: logged only (M0 #20). The algorithm is validated on the phone's real file before M1 may
+     run, and the M1 marker requires `passes`.
+   - Host test: 2,639 checks against an independent reference, 14/14 mutants.
+2. **NV watch** (M1): `modem-check.sh nv m1` counts the rild/cbd fallback lines in logcat and kmsg
+   every 30 s; one hit ends M1 at once (`reboot_on_failure`; the return reboot stops the CP through
+   `ss310ap_shutdown`). `modem-check[boot|late]` FAILs on the same count (M1 #16), and M0 #13 checks
+   it too.
+3. The RUN-SHEET rules stay: SIM slot 1 or no SIM, no calls, never dial emergency numbers, owner
+   present.
+
+**Limits.**
+- The guard checks rild's checksum, not the meaning of the NV content.
+- The second RIL instance (`libsec-ril-dsds-impl.so`, same size, same NV strings) was not
+  disassembled separately.
+- The NV watch reacts after the CP has loaded the file, but that file has already passed the
+  guard.
 
 ## 11. Run sheet
 
