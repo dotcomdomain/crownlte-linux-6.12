@@ -1309,8 +1309,10 @@ def check_seq(q, armed, recs):
             inp_ = 500 if wl else ilim_ma(r09)
             ccmax = 2850 if cur and not dead else 1500
             why_ = None
-            if chgon == 0:
-                why_ = "no input at the CHG-on write"
+            if chgon == 0 and rec > rec_prev:
+                # chg-49's own CHG-on (the recovery) re-reads the input under the lock;
+                # G-CHG-RESTART's owed CHG-on (int14 code) keeps its sample-to-write window
+                why_ = "no input at the recovery's CHG-on write"
             elif sfail or not allow49 or not bi or r_ is None:
                 why_ = "4.9 not charging or the battery/input checks fail"
             elif not b.result(wl, cc_ma(r02), cv_mv(r04), inp_)[0]:
