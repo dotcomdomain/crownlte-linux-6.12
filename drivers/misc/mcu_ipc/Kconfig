@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0
+config MCU_IPC
+	bool
+	help
+	  Exynos AP<->CP mailbox (crownlte modem_v1 port).
+
+config SHM_IPC
+	bool
+	help
+	  Exynos CP shared-memory windows (crownlte modem_v1 port).

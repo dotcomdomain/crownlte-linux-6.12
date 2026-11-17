@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# crownlte: Samsung Shannon SS310AP (Exynos 9810 on-SoC CP) modem interface,
+# forward port of the 4.9 modem_v1 driver (Documentation/crownlte/modem-1.md).
+#
+
+config SEC_MODEM_SS310AP
+	bool "Samsung SS310AP modem interface (crownlte, modem_v1 port)"
+	depends on ARCH_EXYNOS && OF && NET && EXYNOS9810_LEGACY_CAL
+	select MCU_IPC
+	select SHM_IPC
+	help
+	  Shared-memory SIPC5 link to the Exynos 9810 CP: /dev/umts_* misc
+	  devices, rmnet0-7, the cbd/rild boot and IPC protocol. The driver
+	  binds only to a "sec_modem,modem_pdata" DT node; CP power-on, the
+	  secure-boot SMC and every CP/mailbox write additionally need the
+	  owner gate samsung,crownlte-g-cp in that node (trial DTBs only).

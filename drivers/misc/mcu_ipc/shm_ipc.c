@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Copyright (C) 2014 Samsung Electronics Co.Ltd
+ * http://www.samsung.com
+ *
+ * Shared memory driver (crownlte 6.12 forward port of the 4.9 K49
+ * drivers/misc/mcu_ipc/shm_ipc.c, Documentation/crownlte/modem-1.md).
+ *
+ * 6.12 differences, all deliberate:
+ *  - the modem_if reserved memory is "no-map" on 6.12, so every window is
+ *    mapped with memremap(): BOOT, IPC and VSS write-combining (4.9 vmap
+ *    with pgprot_writecombine), ZMB write-combining too (4.9 used the
+ *    cacheable linear map plus dma_map_single(); the port copies every
+ *    frame out of ZMB instead, so no cache maintenance is needed);
+ *  - the BOOT window (CP memory 0 .. ipc_offset: boot loader, MAIN, NV,
+ *    VSS image) is mapped only while the AP may write it: the link device
+ *    maps it for XMIT_BOOT and unmaps it before the secure-boot SMC, after
+ *    which EL3 protects that range with the TZASC. After CP boot the AP
+ *    touches only the IPC, ZMB (data) and VSS (voice) windows;
+ *  - the ACPM dump window is not mapped (CP crash dumps are not supported
+ *    at debug level LOW, decision D5);
+ *  - no "deliver_cp" or CP RAM logging (decision D10).
+ */
+
+#define pr_fmt(fmt) "shm_ipc: " fmt
+
+#include <linux/io.h>
+#include <linux/platform_device.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/shm_ipc.h>
+
+struct shm_plat_data {
+	unsigned long p_addr;
+	void __iomem *v_boot;
+	void __iomem *v_ipc;
+	void __iomem *v_zmb;
+	void __iomem *v_vss;
+	unsigned int t_size;
+	unsigned int cp_size;
+	unsigned int vss_size;
+	unsigned int vparam_size;
+	unsigned int ipc_off;
+	unsigned int ipc_size;
+	unsigned int zmb_off;
+	unsigned int zmb_size;
+	int use_cp_memory_map;
+	bool probed;
+};
+
+static struct shm_plat_data pdata;
+static DEFINE_MUTEX(shm_map_lock);
+
+unsigned long shm_get_phys_base(void)
+{
+	return pdata.p_addr;
+}
+
+unsigned int shm_get_phys_size(void)
+{
+	return pdata.t_size;
+}
+
+unsigned int shm_get_boot_size(void)
+{
+	return pdata.ipc_off;
+}
+
+unsigned int shm_get_ipc_rgn_offset(void)
+{
+	return pdata.ipc_off;
+}
+
+unsigned int shm_get_ipc_rgn_size(void)
+{
+	return pdata.ipc_size;
+}
+
+unsigned int shm_get_zmb_size(void)
+{
+	return pdata.zmb_size;
+}
+
+unsigned int shm_get_cp_size(void)
+{
+	return pdata.cp_size;
+}
+
+unsigned int shm_get_vss_base(void)
+{
+	return shm_get_phys_base() + shm_get_cp_size();
+}
+
+unsigned int shm_get_vss_size(void)
+{
+	return pdata.vss_size;
+}
+
+unsigned int shm_get_vparam_base(void)
+{
+	return shm_get_phys_base() + shm_get_cp_size() + shm_get_vss_size() +
+		shm_get_ipc_rgn_size() + shm_get_zmb_size();
+}
+
+unsigned int shm_get_vparam_size(void)
+{
+	return pdata.vparam_size;
+}
+
+int shm_get_use_cp_memory_map_flag(void)
+{
+	return pdata.use_cp_memory_map;
+}
+
+bool shm_is_probed(void)
+{
+	return READ_ONCE(pdata.probed);
+}
+
+int shm_get_security_param3(unsigned long mode, u32 main_size, unsigned long *param)
+{
+	switch (mode) {
+	case 0: /* CP_BOOT_MODE_NORMAL */
+		*param = main_size;
+		return 0;
+	case 1: /* CP_BOOT_MODE_DUMP */
+		*param = pdata.p_addr + pdata.ipc_off;
+		return 0;
+	case 2: /* CP_BOOT_RE_INIT */
+		*param = 0;
+		return 0;
+	default:
+		pr_info("%s: Invalid sec_mode(%lu)\n", __func__, mode);
+		return -EINVAL;
+	}
+}
+
+int shm_get_security_param2(unsigned long mode, u32 bl_size, unsigned long *param)
+{
+	switch (mode) {
+	case 0: /* CP_BOOT_MODE_NORMAL */
+	case 1: /* CP_BOOT_MODE_DUMP */
+		*param = bl_size;
+		return 0;
+	case 2: /* CP_BOOT_RE_INIT */
+		*param = 0;
+		return 0;
+	default:
+		pr_info("%s: Invalid sec_mode(%lu)\n", __func__, mode);
+		return -EINVAL;
+	}
+}
+
+/* @off/@size inside the reserved modem_if range, never past its end */
+static void __iomem *shm_map(unsigned int off, unsigned int size)
+{
+	void *v;
+
+	if (!pdata.p_addr || !size || off > pdata.t_size ||
+	    size > pdata.t_size - off) {
+		pr_err("refused map off %#x size %#x (total %#x)\n",
+		       off, size, pdata.t_size);
+		return NULL;
+	}
+	v = memremap(pdata.p_addr + off, size, MEMREMAP_WC);
+	if (!v)
+		pr_err("memremap off %#x size %#x failed\n", off, size);
+	return (void __force __iomem *)v;
+}
+
+static void shm_unmap(void __iomem *v)
+{
+	if (v)
+		memunmap((void __force *)v);
+}
+
+void __iomem *shm_get_boot_region(void)
+{
+	void __iomem *v;
+
+	mutex_lock(&shm_map_lock);
+	if (!pdata.v_boot)
+		pdata.v_boot = shm_map(0, pdata.ipc_off);
+	v = pdata.v_boot;
+	mutex_unlock(&shm_map_lock);
+	return v;
+}
+
+/* Unmapped before the secure-boot SMC: from then on EL3 owns the range. */
+void shm_release_boot_region(void)
+{
+	mutex_lock(&shm_map_lock);
+	shm_unmap(pdata.v_boot);
+	pdata.v_boot = NULL;
+	mutex_unlock(&shm_map_lock);
+}
+
+bool shm_boot_region_mapped(void)
+{
+	return READ_ONCE(pdata.v_boot) != NULL;
+}
+
+void __iomem *shm_get_ipc_region(void)
+{
+	void __iomem *v;
+
+	mutex_lock(&shm_map_lock);
+	if (!pdata.v_ipc)
+		pdata.v_ipc = shm_map(pdata.ipc_off, pdata.ipc_size);
+	v = pdata.v_ipc;
+	mutex_unlock(&shm_map_lock);
+	return v;
+}
+
+void __iomem *shm_get_zmb_region(void)
+{
+	void __iomem *v;
+
+	mutex_lock(&shm_map_lock);
+	if (!pdata.v_zmb)
+		pdata.v_zmb = shm_map(pdata.zmb_off, pdata.zmb_size);
+	v = pdata.v_zmb;
+	mutex_unlock(&shm_map_lock);
+	return v;
+}
+
+/* Lock-free reader for the RX path; valid once shm_get_zmb_region() ran. */
+void __iomem *shm_zmb_base(void)
+{
+	return READ_ONCE(pdata.v_zmb);
+}
+
+void __iomem *shm_get_vss_region(void)
+{
+	void __iomem *v;
+
+	mutex_lock(&shm_map_lock);
+	if (!pdata.v_vss)
+		pdata.v_vss = shm_map(pdata.cp_size, pdata.vss_size);
+	v = pdata.v_vss;
+	mutex_unlock(&shm_map_lock);
+	return v;
+}
+
+void shm_release_regions(void)
+{
+	mutex_lock(&shm_map_lock);
+	shm_unmap(pdata.v_boot);
+	shm_unmap(pdata.v_ipc);
+	shm_unmap(pdata.v_vss);
+	shm_unmap(pdata.v_zmb);
+	pdata.v_boot = pdata.v_ipc = pdata.v_vss = pdata.v_zmb = NULL;
+	mutex_unlock(&shm_map_lock);
+}
+
+static int __init modem_if_reserved_mem_setup(struct reserved_mem *remem)
+{
+	pdata.p_addr = remem->base;
+	pdata.t_size = remem->size;
+	pr_info("modem_if reserved: paddr=%#lx size=%#x\n",
+		pdata.p_addr, pdata.t_size);
+	return 0;
+}
+RESERVEDMEM_OF_DECLARE(modem_if, "exynos,modem_if", modem_if_reserved_mem_setup);
+
+#define EXTERN_BIN_MAX_COUNT		5
+
+struct extern_mem_bin_info_tag {
+	unsigned int	ext_bin_tag;		/* Tag */
+	unsigned int	ext_bin_addr;		/* Offset address */
+	unsigned int	ext_bin_size;		/* binary size */
+};
+
+struct cp_reserved_map_table {
+	unsigned int	table_id_ver;		/* MEMn */
+	unsigned int	dram_size;		/* dram size */
+	unsigned int	ext_mem_size;		/* extern mem size */
+	unsigned int	ext_bin_count;		/* extern mem size */
+	struct extern_mem_bin_info_tag sExtBin[EXTERN_BIN_MAX_COUNT];
+	unsigned int	end_flag_not_used;	/* Memory guard for CP boot code */
+};
+
+static struct cp_reserved_map_table cp_mem_map;
+
+/* 4.9 verify_cp_memory_map(), plus bounds against the reserved range */
+static int verify_cp_memory_map(const struct cp_reserved_map_table *tab)
+{
+	unsigned int i;
+
+	if (tab->ext_bin_count == 0 || tab->ext_bin_count > EXTERN_BIN_MAX_COUNT)
+		return 0;
+
+	for (i = 1; i < tab->ext_bin_count; i++)
+		if (tab->sExtBin[i - 1].ext_bin_addr + tab->sExtBin[i - 1].ext_bin_size
+				!= tab->sExtBin[i].ext_bin_addr)
+			return 0;
+
+	for (i = 0; i < tab->ext_bin_count; i++)
+		if (tab->sExtBin[i].ext_bin_addr > pdata.t_size ||
+		    tab->sExtBin[i].ext_bin_size >
+				pdata.t_size - tab->sExtBin[i].ext_bin_addr)
+			return 0;
+
+	return 1;
+}
+
+static int shm_read_dt(struct device *dev)
+{
+	struct device_node *np = dev->of_node;
+
+	if (of_property_read_u32(np, "shmem,ipc_offset", &pdata.ipc_off) ||
+	    of_property_read_u32(np, "shmem,ipc_size", &pdata.ipc_size) ||
+	    of_property_read_u32(np, "shmem,zmb_offset", &pdata.zmb_off) ||
+	    of_property_read_u32(np, "shmem,zmb_size", &pdata.zmb_size)) {
+		dev_err(dev, "failed to get the ipc/zmb properties\n");
+		return -EINVAL;
+	}
+	if (of_property_read_u32(np, "shmem,cp_size", &pdata.cp_size))
+		dev_err(dev, "failed to get property, cp_size\n");
+	if (of_property_read_u32(np, "shmem,vss_size", &pdata.vss_size))
+		dev_err(dev, "failed to get property, vss_size\n");
+	return 0;
+}
+
+static int shm_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	void *cp_mem_base;
+	char table_id_ver[5];
+	unsigned int tmp;
+	int verify, i, ret;
+
+	dev_info(dev, "shmem driver init\n");
+
+	if (!pdata.p_addr || pdata.t_size < SZ_64K) {
+		dev_err(dev, "no exynos,modem_if reserved memory\n");
+		return -ENODEV;
+	}
+
+	/*
+	 * 4.9 reads the CP memory map table from the TOC copy in the first
+	 * page at every boot, before any SMC (0x200: TOC, 0xa0: map offset).
+	 */
+	cp_mem_base = memremap(pdata.p_addr, PAGE_SIZE, MEMREMAP_WC);
+	if (!cp_mem_base) {
+		dev_err(dev, "cannot map the first CP memory page\n");
+		return -ENOMEM;
+	}
+	memcpy_fromio(&cp_mem_map, (void __iomem __force *)cp_mem_base + 0x200 + 0xa0,
+		      sizeof(cp_mem_map));
+	memunmap(cp_mem_base);
+
+	tmp = ntohl(cp_mem_map.table_id_ver + 0x30);
+	if (strncmp((const char *)&tmp, "MEM", 3) == 0) {
+		verify = verify_cp_memory_map(&cp_mem_map);
+		dev_info(dev, "CP memory map verification: %s\n",
+			 verify == 1 ? "PASS!" : "FAIL!");
+		if (!verify) {
+			dev_err(dev, "cp memory map verification fail\n");
+			return -EINVAL;
+		}
+		pdata.use_cp_memory_map = 1;
+		memcpy(table_id_ver, &tmp, 4);
+		table_id_ver[4] = '\0';
+		pdata.cp_size = cp_mem_map.dram_size;
+		dev_info(dev, "table_id_ver: %s\n", table_id_ver);
+		dev_info(dev, "bin_count: %u\n", cp_mem_map.ext_bin_count);
+		dev_info(dev, "cp dram_size: 0x%08X\n", pdata.cp_size);
+		dev_info(dev, "ext_mem_size: 0x%08X\n", cp_mem_map.ext_mem_size);
+		for (i = 0; i < cp_mem_map.ext_bin_count; i++) {
+			const char *ptr;
+
+			tmp = ntohl(cp_mem_map.sExtBin[i].ext_bin_tag);
+			ptr = ((const char *)&tmp) + 1;
+			if (strncmp(ptr, "IPC", 3) == 0) {
+				pdata.ipc_off = cp_mem_map.sExtBin[i].ext_bin_addr;
+				pdata.ipc_size = cp_mem_map.sExtBin[i].ext_bin_size;
+				dev_info(dev, "IPC: 0x%08x: 0x%08X\n",
+					 pdata.ipc_off, pdata.ipc_size);
+			} else if (strncmp(ptr, "VSS", 3) == 0) {
+				pdata.vss_size = cp_mem_map.sExtBin[i].ext_bin_size;
+				dev_info(dev, "VSS: 0x%08X: 0x%08X\n",
+					 cp_mem_map.sExtBin[i].ext_bin_addr, pdata.vss_size);
+			} else if (strncmp(ptr, "VPA", 3) == 0) {
+				pdata.vparam_size = cp_mem_map.sExtBin[i].ext_bin_size;
+				dev_info(dev, "VSS PARAM: 0x%08X: 0x%08X\n",
+					 cp_mem_map.sExtBin[i].ext_bin_addr, pdata.vparam_size);
+			} else if (strncmp(ptr, "ZMC", 3) == 0) {
+				pdata.zmb_off = cp_mem_map.sExtBin[i].ext_bin_addr;
+				pdata.zmb_size = cp_mem_map.sExtBin[i].ext_bin_size;
+				dev_info(dev, "ZMC: 0x%08X: 0x%08X\n",
+					 pdata.zmb_off, pdata.zmb_size);
+			} else if (strncmp(ptr, "LOG", 3) == 0) {
+				dev_info(dev, "LOG: 0x%08X: 0x%08X\n",
+					 cp_mem_map.sExtBin[i].ext_bin_addr,
+					 cp_mem_map.sExtBin[i].ext_bin_size);
+			}
+		}
+	} else {
+		dev_info(dev, "CP memory map: no MEM table (cold boot), DT sizes\n");
+		ret = shm_read_dt(dev);
+		if (ret)
+			return ret;
+	}
+
+	/* Every window must lie inside the reservation (4.9 trusted the DT). */
+	if (!pdata.ipc_off || !pdata.ipc_size || !pdata.zmb_size ||
+	    pdata.ipc_off > pdata.t_size ||
+	    pdata.ipc_size > pdata.t_size - pdata.ipc_off ||
+	    pdata.zmb_off > pdata.t_size ||
+	    pdata.zmb_size > pdata.t_size - pdata.zmb_off ||
+	    pdata.cp_size > pdata.t_size ||
+	    pdata.vss_size > pdata.t_size - pdata.cp_size) {
+		dev_err(dev, "windows outside the reservation: ipc %#x+%#x zmb %#x+%#x cp %#x vss %#x total %#x\n",
+			pdata.ipc_off, pdata.ipc_size, pdata.zmb_off,
+			pdata.zmb_size, pdata.cp_size, pdata.vss_size,
+			pdata.t_size);
+		return -EINVAL;
+	}
+
+	dev_info(dev, "paddr=0x%lX, total_size=0x%08X, ipc_off=0x%08X, ipc_size=0x%08X, cp_size=0x%08X, vss_size=0x%08X\n",
+		 pdata.p_addr, pdata.t_size, pdata.ipc_off, pdata.ipc_size,
+		 pdata.cp_size, pdata.vss_size);
+	dev_info(dev, "zmb_off=0x%08X, zmb_size=0x%08X\n", pdata.zmb_off,
+		 pdata.zmb_size);
+
+	smp_store_release(&pdata.probed, true);
+	return 0;
+}
+
+static const struct of_device_id exynos_shm_dt_match[] = {
+	{ .compatible = "samsung,exynos-shm_ipc", },
+	{},
+};
+MODULE_DEVICE_TABLE(of, exynos_shm_dt_match);
+
+static struct platform_driver shmem_driver = {
+	.probe		= shm_probe,
+	.driver		= {
+		.name = "shm_ipc",
+		.of_match_table = exynos_shm_dt_match,
+		.suppress_bind_attrs = true,
+	},
+};
+module_platform_driver(shmem_driver);
+
+MODULE_DESCRIPTION("Exynos CP shared memory");
+MODULE_LICENSE("GPL");

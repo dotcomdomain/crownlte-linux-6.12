@@ -77,3 +77,6 @@ obj-$(CONFIG_PKVM_SMC_FILTER)  += pkvm-smc/
 obj-$(CONFIG_CROWNLTE_S2DOS05_DIAG) += crownlte-s2dos05-diag.o
 obj-$(CONFIG_SAMSUNG_BCM43XX_BT)	+= samsung-bcm43xx-bt.o
 obj-$(CONFIG_CROWNLTE_SEC_NFC)	+= crownlte-sec-nfc.o
+obj-$(CONFIG_MCU_IPC)		+= mcu_ipc/
+obj-$(CONFIG_SHM_IPC)		+= mcu_ipc/
+obj-$(CONFIG_SEC_MODEM_SS310AP)	+= modem_v1/

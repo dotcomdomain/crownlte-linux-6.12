@@ -669,6 +669,8 @@ source "drivers/misc/uacce/Kconfig"
 source "drivers/misc/pvpanic/Kconfig"
 source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
+source "drivers/misc/mcu_ipc/Kconfig"
+source "drivers/misc/modem_v1/Kconfig"
 config CROWNLTE_S2DOS05_DIAG
 	bool "Read-only crownlte S2DOS05 display PMIC snapshots"
 	depends on ARCH_EXYNOS && I2C=y && OF
