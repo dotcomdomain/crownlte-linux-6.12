@@ -3318,66 +3318,17 @@ static const char *mx_chg_restart_gate(struct mx_ro *m, const struct mx_snap *s,
 }
 
 /*
- * fix round 5 (Sol R5-S1): unbind's owed CHG-on when the last poll's kick
- * check did not pass: only with the input verified absent, read fresh under
- * the shared CHG_CNFG lock right before the write, which runs under the same
- * lock: CHGIN_OK and WCIN_OK clear, CHGIN_DTLS and WCIN_DTLS 00 (below UVLO:
- * no source at all; 01/10 are a source in undervoltage or overvoltage, whose
- * CHGIN_OK also drops), and the USB-C BC_STATUS readable with VBUSDET clear.
- * The last sample's CABLE_NONE is no proof (a sagging or overvolted source
- * reads so, and a source can be attached since). Then CHG charges nothing and
- * CNFG_00 is left at its probe value (4.9 sets CHG at the next attach);
- * anything else leaves CHG cleared. Only from the probe value with CHG
- * cleared. Caller holds m->lock (then the leaf lock).
- */
-static void mx_chg_on_absent(struct mx_ro *m)
-{
-	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST], ok, d0, bc, v, rb;
-	int st = 0;
-
-	exynos9810_max77705_chg_cnfg00_lock();
-	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
-	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
-	    mx_read_u8(m, MX_ADDR_USBC, USBC_REG_BC_STATUS, &bc) ||
-	    (ok & (INT_OK_CHGIN | INT_OK_WCIN)) || DTLS00_CHGIN(d0) || DTLS00_WCIN(d0) ||
-	    (bc & BC_VBUSDET)) {
-		st = 1;			/* not verified absent */
-	} else if (!(want & MX_RESTART_CHG) || mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v) ||
-		   v != (want & ~MX_RESTART_CHG)) {
-		st = 2;			/* not the owed state: never written over */
-	} else {
-		m->writes++;
-		if (mx_chg_restart_write(m->adap, v, true) < 0 ||
-		    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &rb) || rb != want)
-			st = 3;
-	}
-	exynos9810_max77705_chg_cnfg00_unlock();
-	if (st == 1) {
-		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: charging was off at the last poll (%s) and the input is not verified absent, as 4.9 leaves it\n",
-			 m->kick_why ?: "no poll");
-		return;
-	}
-	if (st) {
-		m->restart_fails++;
-		dev_err(m->dev, "G-CHG-RESTART: setting CHG again (unbind, input absent) failed: %s\n",
-			st == 2 ? "CNFG_00 not the probe value with CHG off: not touched" :
-				  "the CHG-on write or its read-back failed");
-		return;
-	}
-	m->restart_off = false;
-	m->chg_reinit = false;
-	m->restarts++;
-	dev_info(m->dev, "G-CHG-RESTART: CHG set again (unbind, the input verified absent), restarts=%lu\n",
-		 m->restarts);
-}
-
-/*
- * int14 r5: unbind and shutdown (no further poll). The owed CHG-on runs only
- * when the last poll's kick check passed (mx_chg_on_owed()), or (fix round 5,
- * Sol R5-S1) with the input verified absent right before the write
- * (mx_chg_on_absent(), also when the first did not set CHG), never with a
- * permanent kick fault or after a chg-49 safety stop. During a 4.9 stop CHG
- * stays cleared, as 4.9 leaves it. Caller holds m->lock.
+ * int14 r5; chg-49 fix round 6 (Sol R6-S1): unbind and shutdown (no further
+ * poll). The owed CHG-on runs only when the last poll's kick check passed
+ * (mx_chg_on_owed()), never with a permanent kick fault or after a chg-49
+ * safety stop. Otherwise CHG stays cleared, as 4.9 leaves it: 4.9 clears CHG
+ * at remove and at shutdown. No exception for an input that reads absent:
+ * DETAILS_00 00 is below UVLO, not disconnected (a depleted wireless receiver
+ * or a wired source can recover right after any read, and power can come
+ * after the unbind while the battery is still hot), and nothing supervises
+ * charging from here on. 4.9's whole shutdown value (CNFG_00 0x04: CHG off
+ * whatever the state, the mode bits) is G-CHG-MODE parity, closed: not
+ * written here. Caller holds m->lock.
  */
 static void mx_chg_restart_unbind(struct mx_ro *m)
 {
@@ -3393,11 +3344,12 @@ static void mx_chg_restart_unbind(struct mx_ro *m)
 			 m->kick_why ?: "-");
 		return;
 	}
-	if (m->chg_on_ok)
-		mx_chg_on_owed(m, "unbind");
-	/* still owed (charging was off at the last poll, or that CHG-on did not happen) */
-	if (m->restart_off || m->chg_reinit)
-		mx_chg_on_absent(m);
+	if (!m->chg_on_ok) {
+		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: charging was off at the last poll (%s), as 4.9 leaves it\n",
+			 m->kick_why ?: "no poll");
+		return;
+	}
+	mx_chg_on_owed(m, "unbind");
 }
 
 /*
