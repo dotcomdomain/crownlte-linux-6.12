@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM trial DTB chg49-hv: chg49-5v plus the 9 V sub-switch of
+ * G-CHG-CURRENT (g-chg-49-hv.dtsi). In chg-49 only a compile and composition
+ * check: without an HV negotiation nothing raises the input to 9 V
+ * (charger-49.md).
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int14-chg49-5v.dts"
+#include "exynos9810-crownlte-g-chg-49-hv.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 14 chg49-hv (chg49-5v + G-CHG-CURRENT 9 V sub-switch, no HV negotiation; G-CHG-RESTART open, other owner gates closed; PMIC RTC off)";
+};

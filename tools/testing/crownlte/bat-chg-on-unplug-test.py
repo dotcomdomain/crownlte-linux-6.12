@@ -12,12 +12,14 @@ Cases: the immediate restart (timer/watchdog/recharge) with an unplug
 between its CHG-off and CHG-on; the owed CHG-on (retry) and the CHG-on at
 attach with an unplug between the sample and the write; each must leave CHG
 off, write no CHG-on and keep the CHG-on owed, then set CHG once the input is
-back; the unbind/shutdown restoration keeps its r5 rule (CHG set with the
-input confirmed unplugged) and does not leak its exemption; WCIN-only input
+back; at unbind/shutdown (merged with chg-49 fix round 6, as 4.9) the owed
+CHG-on only after an authorized last poll, through the re-check, never with
+the input unplugged, a kick fault or a chg-49 safety stop; WCIN-only input
 valid, CHGIN undervoltage, an INT_OK read failure. Invariant: no CHG-on
-write while the charger has no valid input, except the unbind restoration.
-Mutants (each must FAIL): the re-check removed, the WCIN branch dropped, the
-restoration exemption ignored, the exemption not reset after unbind.
+write while the charger has no valid input (the unbind included).
+Mutants (each must FAIL): the re-check removed, the WCIN branch dropped, and
+the unbind rule's: without the policy, when unplugged, never, a kick fault or
+a chg-49 safety stop ignored.
 Usage: bat-chg-on-unplug-test.py [--src TREE] [--driver FILE] [--mutants]
 """
 import argparse
@@ -61,7 +63,7 @@ typedef unsigned short u16;
 struct mx_ro {
 	u8 chg_cfg0[16];
 	unsigned long writes, restarts, restart_fails;
-	bool restart_en, restart_off, chg_reinit, chg_on_ok, restart_restore, kick_dead;
+	bool restart_en, restart_off, chg_reinit, chg_on_ok, kick_dead, c49_unsafe;
 	bool t49_rechg_edge;
 	u8 in_state;
 	const char *kick_why;
@@ -163,15 +165,43 @@ int main(void)
 	CHECK(mx_chg_on_owed(&m, "attach") != NULL, "D attach: reports the CHG-on not done");
 	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off && on_writes == 0, "D attach: CHG off, owed, no write");
 
-	/* E: unbind/shutdown restoration keeps its r5 rule: input confirmed unplugged -> CHG set */
+	/*
+	 * E to K (merged with chg-49 fix round 6, as 4.9): unbind/shutdown with the
+	 * CHG-on owed. Charging not authorized at the last poll: CHG left cleared,
+	 * whatever the input reads (unplugged, below UVLO, sagging, valid). After an
+	 * authorized last poll: the owed CHG-on, through the re-check. Never with a
+	 * permanent kick fault or a chg-49 safety stop.
+	 */
 	reset(); m.restart_off = true; cnfg00 = PROBE & ~MX_RESTART_CHG; unplug(); m.in_state = MX_IN_UNPLUGGED;
-	expect_restore = 1;
 	mx_chg_restart_unbind(&m);
-	expect_restore = 0;
-	CHECK(cnfg00 == PROBE && !m.restart_off && on_writes == 1, "E unbind: CHG restored with the input unplugged");
-	CHECK(!m.restart_restore, "E unbind: the exemption is reset after the restoration");
-	/* G: the exemption does not leak into a later owed CHG-on */
-	m.restart_off = true; cnfg00 = PROBE & ~MX_RESTART_CHG; unplug();
+	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off && on_writes == 0, "E unbind, unplugged at the last poll: CHG left cleared");
+	reset(); m.restart_off = true; cnfg00 = PROBE & ~MX_RESTART_CHG; int_ok = 0; dtls0 = (u8)(IN_DTLS_UV << 5);
+	mx_chg_restart_unbind(&m);
+	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off && on_writes == 0, "H1 unbind, a sagging source (CHGIN_OK lost): CHG left cleared");
+	reset(); m.restart_off = true; cnfg00 = PROBE & ~MX_RESTART_CHG; m.in_state = MX_IN_UNPLUGGED;
+	mx_chg_restart_unbind(&m);
+	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off && on_writes == 0, "H2 unbind, a charger attached after the last unplugged poll: CHG left cleared");
+	reset(); m.restart_off = true; m.chg_on_ok = true; cnfg00 = PROBE & ~MX_RESTART_CHG;
+	mx_chg_restart_unbind(&m);
+	CHECK(cnfg00 == PROBE && !m.restart_off && on_writes == 1, "I1 unbind, an authorized last poll, the input there: CHG set");
+	reset(); m.chg_reinit = true; m.chg_on_ok = true; cnfg00 = PROBE & ~MX_RESTART_CHG;
+	mx_chg_restart_unbind(&m);
+	CHECK(cnfg00 == PROBE && !m.restart_off && !m.chg_reinit && on_writes == 1,
+	      "I2 unbind, CHG left cleared over an unplug, authorized at the attach poll: CHG set");
+	reset(); m.restart_off = true; m.chg_on_ok = true; cnfg00 = PROBE & ~MX_RESTART_CHG; unplug();
+	mx_chg_restart_unbind(&m);
+	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off && on_writes == 0, "I3 unbind, authorized, the input gone at the re-check: CHG left cleared, no write");
+	reset(); m.restart_off = true; m.chg_on_ok = true; cnfg00 = PROBE & ~MX_RESTART_CHG; pull_at_read = 1;
+	mx_chg_restart_unbind(&m);
+	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off && on_writes == 0, "I4 unbind, authorized, pulled between the CNFG_00 read and the re-check: CHG left cleared");
+	reset(); m.restart_off = true; m.chg_on_ok = true; m.kick_dead = true; cnfg00 = PROBE & ~MX_RESTART_CHG;
+	mx_chg_restart_unbind(&m);
+	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off && on_writes == 0, "K1 unbind, authorized, then a permanent kick fault: CHG left cleared");
+	reset(); m.restart_off = true; m.chg_on_ok = true; m.c49_unsafe = true; cnfg00 = PROBE & ~MX_RESTART_CHG;
+	mx_chg_restart_unbind(&m);
+	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off && on_writes == 0, "K2 unbind, authorized, a chg-49 safety stop: CHG left cleared");
+	/* G: no CHG-on without input after an unbind either */
+	m.restart_off = true; m.c49_unsafe = false; cnfg00 = PROBE & ~MX_RESTART_CHG; unplug();
 	mx_chg_on_owed(&m, "retry");
 	CHECK(cnfg00 == (PROBE & ~MX_RESTART_CHG) && m.restart_off, "G after unbind: no CHG-on without input");
 
@@ -195,12 +225,18 @@ int main(void)
 """
 
 MUTANTS = {
-    "no-recheck": ("if (!m->restart_restore) {", "if (0) {"),
-    "wcin-dropped": ("\t\t\t    !((iok & INT_OK_WCIN) && DTLS00_WCIN(d0) == IN_DTLS_VALID))",
-                     "\t\t\t    1)"),
-    "restore-checked": ("if (!m->restart_restore) {", "if (1) {"),
-    "restore-not-reset": ("\t\tmx_chg_on_owed(m, \"unbind\");\n\t\tm->restart_restore = false;",
-                          "\t\tmx_chg_on_owed(m, \"unbind\");"),
+    "no-recheck": ("\t\tif (!((iok & INT_OK_CHGIN) && DTLS00_CHGIN(d0) == IN_DTLS_VALID) &&",
+                   "\t\tif (0 && !((iok & INT_OK_CHGIN) && DTLS00_CHGIN(d0) == IN_DTLS_VALID) &&"),
+    "wcin-dropped": ("\t\t    !((iok & INT_OK_WCIN) && DTLS00_WCIN(d0) == IN_DTLS_VALID))",
+                     "\t\t    1)"),
+    "unbind-owed-without-policy": ("\tif (!m->chg_on_ok) {", "\tif (0) {"),
+    "unbind-chg-on-when-unplugged": ("\tif (!m->chg_on_ok) {",
+                                     "\tif (!m->chg_on_ok && m->in_state != MX_IN_UNPLUGGED) {"),
+    "unbind-never-chg-on": ("\tmx_chg_on_owed(m, \"unbind\");", "\t(void)0;"),
+    "unbind-ignores-kick-dead": ("\tif (m->kick_dead) {\n\t\tdev_warn(m->dev, \"G-CHG-RESTART: CHG left cleared at unbind",
+                                 "\tif (0) {\n\t\tdev_warn(m->dev, \"G-CHG-RESTART: CHG left cleared at unbind"),
+    "unbind-ignores-unsafe": ("\tif (m->c49_unsafe) {\n\t\tdev_warn(m->dev, \"G-CHG-RESTART: CHG left cleared at unbind",
+                              "\tif (0) {\n\t\tdev_warn(m->dev, \"G-CHG-RESTART: CHG left cleared at unbind"),
 }
 
 

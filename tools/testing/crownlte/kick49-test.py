@@ -53,8 +53,10 @@ PROBE_CNFG00 = 0x15            # CHG (bit 0) and WDTEN set at probe in this harn
 # per-poll injections (run(): {poll index: value}): value % 1000 = CHG-on
 # writes that fail in this poll; + SAMPLE_FAIL: the sample fails (s NULL);
 # + UNBIND: unbind after the poll; + KICK_DEAD: a permanent kick fault from
-# this poll on (CNFG_06 changed)
+# this poll on (CNFG_06 changed); + KICK_LATE (chg-49 fix round 6): the fault
+# comes after this poll, right before its unbind
 SAMPLE_FAIL, UNBIND, KICK_DEAD = 1000, 2000, 4000
+KICK_LATE = 2 * KICK_DEAD
 
 
 def cut_func(text, name):
@@ -104,13 +106,18 @@ struct mx_ro {
 	bool t49_cisd_ov, t49_vbatovlo;
 	u8 t49_chg_mode;
 	u64 t49_expired_ms, t49_prev_s, t49_poll_s;
+	int siop;		/* chg-49: 4.9 siop_level (100 here; chg49-test varies it) */
+	bool t49_cv_drop;	/* chg-49: 4.9's swelling float voltage state */
+	bool t49_cont;		/* chg-49: the poll reached continue_monitor */
+	bool c49_unsafe;	/* chg-49 fix round 1: no safe state (mx_kick_ws, restart unbind) */
+	bool c49_latched;	/* chg-49 fix round 2: no recovery (mx_kick_ws) */
+	bool c00_pending;	/* chg-49 fix round 3: CNFG_00 reference pending (mx_cnfg00_ok) */
 	bool restart_en;
 	/* G-CHG-RESTART, mx_chg_restart*(), mx_kick_ws() */
 	u8 chg_cfg0[16];
 	unsigned long writes, restarts, restart_fails;
 	bool restart_off, stopping, kicking, kick_dead, kick_policy_stop;
 	bool chg_reinit, chg_on_ok;
-	bool restart_restore;
 	u8 in_state;
 	const char *kick_why;
 	void *adap, *dev, *kick_ws;
@@ -182,13 +189,14 @@ int main(void)
 		     &v, &av, &in, &cc, &cv, &dtls, &iavg, &cap, &lcd, &vbus, &present, &gate, &inj) == 18) {
 		const char *w = NULL, *l = NULL, *why;
 		unsigned long r0, f0, w0, o0;
-		int r, kicked, sfail, unbind;
+		int r, kicked, sfail, unbind, late = 0;
 		bool cnfg_ok;
 
 		if (cable == 0) {	/* new sequence: driver probe state */
 			m = (struct mx_ro){ 0 };
 			m.t49_expired_ms = T49_EXPIRED_MS;
 			m.t49_disp = -1;
+			m.siop = 100;
 			m.restart_en = gate;
 			m.chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST] = """ + str(PROBE_CNFG00) + r""";
 			m.kick_ws = &m;
@@ -217,8 +225,13 @@ int main(void)
 		cur_int_ok = INT_OK_CHGIN | INT_OK_WCIN;
 		if (inj >= """ + str(KICK_DEAD) + r""") {
 			inj -= """ + str(KICK_DEAD) + r""";
-			m.kick_dead = true;
-			m.kick_why = "CNFG_06 bits 7:2 changed by the kick";
+			late = inj >= """ + str(KICK_DEAD) + r""";	/* KICK_LATE: after this poll */
+			if (late) {
+				inj -= """ + str(KICK_DEAD) + r""";
+			} else {
+				m.kick_dead = true;
+				m.kick_why = "CNFG_06 bits 7:2 changed by the kick";
+			}
 		}
 		unbind = inj >= """ + str(UNBIND) + r""";
 		if (unbind)
@@ -253,6 +266,10 @@ int main(void)
 		if (kicked)
 			mx_chg_restart(&m);
 		mx_kick_ws(&m, sfail ? NULL : &s);
+		if (late) {			/* chg-49 fix round 6: between the poll and its unbind */
+			m.kick_dead = true;
+			m.kick_why = "CNFG_06 bits 7:2 changed by the kick";
+		}
 		if (unbind)
 			mx_chg_restart_unbind(&m);
 		if (cnfg00_locked)
@@ -306,11 +323,17 @@ class Sec49:
         self.polling_count = 1
         self.ab_vbat_check_count = 0   # cisd.ab_vbat_check_count
         self.cisd_over_voltage = False  # cisd.state & CISD_STATE_OVER_VOLTAGE
+        # chg-49: battery->siop_level and the charger's float voltage as
+        # 4.9 writes it (VOLTAGE_MAX): 4350, the swelling 4150
+        self.siop = 100
+        self.float_voltage = FLOAT
 
     def set_ev(self, val, mask):       # sec_bat_set_current_event()
         self.current_event = (self.current_event & ~mask) | val
 
     def set_charging_status(self, st):  # sec_battery.c:1140
+        if st == "CHARGING" and self.siop != 100:
+            self.stop_timer = True                 # :1145-1147
         if st in ("NOT_CHARGING", "DISCHARGING"):
             self.expired_time = EXPIRED
             self.prev_safety_time = 0
@@ -354,6 +377,7 @@ class Sec49:
         self.is_vbatovlo = False
         self.set_charge("CHARGING_OFF")
         self.swelling_mode = 0         # no-charge cable: swelling NONE (:3914)
+        self.float_voltage = FLOAT     # :3914-3920 restore the float voltage
 
     def attach(self):                  # sec_bat_cable_work(), :4041-4076, :4146
         ok = not self.is_vbatovlo and (not self.charging_block or not self.swelling_mode)
@@ -366,8 +390,9 @@ class Sec49:
             self.set_charge("CHARGING")
         self.polling_count = 1
 
-    def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd, vbus=3, present=1):
+    def poll(self, t, tb, tc, tu, cable, v, av, inp, cc, cv, dtls, iavg, cap, lcd, vbus=3, present=1, chg_on=True):
         self.rechg_event = False       # sec_bat_check_recharge() fired: 4.9 sets CHG again
+        self.cont_ran = False          # chg-49: continue_monitor -> sec_bat_set_charging_current()
         lcd = lcd != 0                 # lcd_status; unknown (-1): on
         if cable != self.cable_type:
             if cable == NONE:
@@ -386,7 +411,7 @@ class Sec49:
         self.cisd_check(v)             # sec_bat_get_battery_info()
         if not self.battery_cable_check(present):
             return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
-        if not self.voltage_check(v, dtls, vbus, wl):
+        if not self.voltage_check(v, dtls, vbus, wl, chg_on):
             return self.cont(t, tb, tc, wl, inp, cc, cv, iavg, lcd)
         if not full_poll:              # skip_current_monitor
             return self.result(wl, cc, cv, inp)
@@ -435,13 +460,13 @@ class Sec49:
                     self.set_charge("CHARGING")
         return True
 
-    def voltage_check(self, v, dtls, vbus, wl):  # :1460-1505
+    def voltage_check(self, v, dtls, vbus, wl, chg_on=True):  # :1460-1505
         if not (self.status == "FULL" and self.charging_mode == "NONE") and \
                 self.health in ("GOOD", "OVERVOLTAGE", "UNDERVOLTAGE"):
             if vbus == 2:
                 h = "OVERVOLTAGE"
-            elif not wl and vbus <= 1 and ((dtls & 8) or self.health == "UNDERVOLTAGE"):
-                h = "UNDERVOLTAGE"     # CNFG_00 buck and charger on in this model
+            elif not wl and vbus <= 1 and (((dtls & 8) and chg_on) or self.health == "UNDERVOLTAGE"):
+                h = "UNDERVOLTAGE"     # chg_on: CNFG_00 buck and charger on (chg49-test: sampled)
             else:
                 h = "GOOD"
             if h != self.health:       # sec_bat_ovp_uvlo_result()
@@ -530,6 +555,7 @@ class Sec49:
                 elif t < 100:
                     self.set_ev(LOW_SW, LOW_SW)
             else:
+                self.float_voltage = FLOAT         # :2096-2100 "restore 4.4V float voltage"
                 if self.status == "FULL" and self.charging_mode == "NONE":
                     self.set_charge("CHARGING_OFF")
                 else:
@@ -567,9 +593,11 @@ class Sec49:
                 else:
                     self.set_ev(0, SW_MODE)
                 self.set_charge("CHARGING")
+                self.float_voltage = FLOAT         # :1615-1618
             elif v < 4000 and self.charging_block:
                 self.charging_mode = "1ST"
                 en_rechg = True
+                self.float_voltage = 4150          # :1629-1632, before CHARGING
                 self.set_charge("CHARGING")
                 if t < 100:
                     self.set_ev(LOW_SW, SW_MODE)
@@ -581,9 +609,11 @@ class Sec49:
 
     def cont(self, t, tb, tc, wl, inp, cc, cv, iavg, lcd):
         """continue_monitor: sec_bat_set_charging_current(), the safety time"""
+        self.cont_ran = True
         if not wl:
-            self.mix_limit = (not self.mix_limit and tb >= 420 and tc >= 500) or \
-                             (self.mix_limit and tb > 390)
+            # sec_bat_check_mix_temp(): only at siop_level >= 100
+            self.mix_limit = self.siop >= 100 and \
+                ((not self.mix_limit and tb >= 420 and tc >= 500) or (self.mix_limit and tb > 390))
             self.chg_limit = False
         else:
             self.mix_limit = False
@@ -668,16 +698,18 @@ def run(exe, seqs, strict_restart=True):
         lines.append(" ".join(["0"] * 16 + [str(int(gate)), "0"]))
         b = Sec49(gate)
         # the driver skips its policy from a failed sample or a kick fault on
-        stop_cmp = min([i for i, v in inj.items() if v % UNBIND >= SAMPLE_FAIL or v >= KICK_DEAD]
+        stop_cmp = min([i for i, v in inj.items() if v % UNBIND >= SAMPLE_FAIL or v % KICK_LATE >= KICK_DEAD]
+                       + [i + 1 for i, v in inj.items() if v >= KICK_LATE]
                        + [len(seq)])
         dead = False
         for i, p in enumerate(seq):
             r = b.poll(*p)
             v = inj.get(i, 0)
-            dead = dead or v >= KICK_DEAD
+            dead = dead or v % KICK_LATE >= KICK_DEAD
             lines.append(" ".join(str(int(x)) for x in p) + " %d %d" % (gate, v))
             want.append((p, r, gate, b.rechg_event, bool(inj), i == 0, i >= stop_cmp,
                          v % UNBIND >= SAMPLE_FAIL or dead, (v % KICK_DEAD) >= UNBIND))
+            dead = dead or v >= KICK_LATE
     out = subprocess.run([exe], input="\n".join(lines) + "\n", capture_output=True,
                          text=True, check=True).stdout.splitlines()
     assert len(out) == len(want), (len(out), len(want))
@@ -692,9 +724,10 @@ def run(exe, seqs, strict_restart=True):
             pending = False
         dtls, cable = p[10], p[4]
         # Sol R4-S1 invariant: no CHG-on write in a poll where 4.9 has charging
-        # off (no kick); at an unbind also with the input unplugged (inert)
+        # off (no kick); at an unbind too (chg-49 fix round 6, Sol R6-S1: as 4.9,
+        # which clears CHG at remove/shutdown; no exception for an absent input)
         charge_ok = r is not None and r[0] and not nopol
-        if non and not (charge_ok or (unbind and (r is None or r[0]) and not nopol)):
+        if non and not charge_ok:
             bad.append((p, "CHG-on write (%d) in a poll where 4.9 has charging off (%s)" %
                         (non, "no input" if r is None else "kick %s" % r[0])))
         if nocmp:
@@ -1123,12 +1156,19 @@ def main():
         check("r5 unbind: CHG-on owed during an overheat stop: left cleared (as 4.9)", True,
               seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=510)] * 4),
               None, inj={3: 1, 4: 1, 5: 1, 7: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
-        check("r5 unbind: CHG left cleared over an unplug: set at the unbind (no input: inert)", True,
-              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0)] * 2),
-              None, inj={3: 1, 5: UNBIND}, post=unbind_post(PROBE_CNFG00, 1))
-        check("r5 unbind: with a permanent kick fault: left cleared", True,
-              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0)] * 2),
+        check("chg-49 r6 unbind: CHG left cleared over an unplug, no input at all: left cleared (as 4.9)", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0, vbus=0)] * 2),
+              None, inj={3: 1, 5: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
+        check("chg-49 r5 unbind: CHG left cleared, no cable but a sagging source (CHGIN_DTLS 01): left cleared",
+              True, seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0, vbus=1)] * 2),
+              None, inj={3: 1, 5: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
+        check("r5 unbind: unplugged, a permanent kick fault: left cleared", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300, cable=NONE, inp=0, vbus=0)] * 2),
               None, inj={3: 1, 4: KICK_DEAD, 5: UNBIND}, post=unbind_post(PROBE_CNFG00 & ~1, 0))
+        check("chg-49 r6 unbind: the last poll allowed charging (its CHG-on failed), a permanent kick fault "
+              "before the unbind: left cleared", True,
+              seqt([dict(tb=300)] * 3 + [dict(tb=300, dtls=0xb)] + [dict(tb=300)]),
+              None, inj={3: 1, 4: 1 + UNBIND + KICK_LATE}, post=unbind_post(PROBE_CNFG00 & ~1, 1))
 
         # random walks
         rnd = random.Random(a.seed)

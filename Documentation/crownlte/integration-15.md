@@ -273,9 +273,9 @@ CHG-on write every caller goes through, re-reads INT_OK and DETAILS_00 under the
 lock right before the write (the sample's rule: CHGIN_OK and CHGIN_DTLS valid, or WCIN_OK and
 WCIN_DTLS valid). No valid input or a failed re-read: CHG stays off and the CHG-on stays owed. It
 covers the immediate restart (timer, watchdog, 4.9 recharge) and the owed CHG-on (retry and
-attach); the unbind/shutdown restoration keeps its r5 rule (`m->restart_restore`, CHG set back with
-the input confirmed unplugged). For chg-49: keep the re-check inside the locked write and the
-restoration flag when that branch changes these functions.
+attach) and, merged with chg-49 fix round 6, the unbind/shutdown CHG-on, which runs only after an
+authorized last poll (as 4.9; otherwise CHG stays cleared, so no restoration flag is left). For
+chg-49: keep the re-check inside the locked write when that branch changes these functions.
 
 ## 5. Trial self-tests (DT switch, trial DTBs only)
 
