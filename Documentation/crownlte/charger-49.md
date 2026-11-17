@@ -451,7 +451,7 @@ known once they resume.
 
 ### 2.9 Merging with integration-15
 
-Merging chg-49 onto integration-15 af50f66f9 (round 3; `git merge-tree`, and
+Merging chg-49 onto integration-15 058e218ab (round 4; `git merge-tree`, and
 a real merge in a temporary worktree): the driver, the MUIC driver,
 power-gates.md and kick49-test.py merge automatically. chg-49 uses
 integration-15's own `CNFG00_OTG_BOOST` line and name (c80327bc2), so the
@@ -468,7 +468,7 @@ the recovery's CHG-on); chg49-test PASS with every CNFG_00 write required to
 hold the lock (LOCK_ALL; the harness cuts int15's `mx_otg_closed_check()` and its
 once-per-boot flag too, the G-OTG state stubbed as armed); kick49-test PASS; int15's
 bat-otg-closed-test PASS; int15's kick49-mutants 54 of 54; chg49-mutants
-80 of 80. The branch contains no integration-15 commit (only the byte-identical
+82 of 82. The branch contains no integration-15 commit (only the byte-identical
 port of its lock API, 13225f43c from a41ef37b3); it is based on integration-14
 f7647c1e7.
 
@@ -583,16 +583,27 @@ existing PASS/FAIL line stays meaningful. At probe:
   exceptions for events in between: the caps and the swelling CV of the last
   sampled poll (the policy the driver acted on; the worker never raises and
   verifies every managed register), AICL steps only on the 5 V wired type of
-  that poll with a CHGIN input at the work's time (the only exemption: a
-  register changed behind the driver while that run's reads failed); every
-  CNFG_00 CHG 0 -> 1 in a poll authorized whatever write gate is open: an input
-  after the poll, 4.9 charging, the kick's battery checks, and every limit of
-  the kick check on the registers as left (the 4.9 model's swelling CV and CC,
-  cold tier, mix and wireless limits; CV <= 4350 mV, CC <= 1500/2850 mA, input
-  <= 3000 mA while G-CHG-CURRENT is live). New actors: an unplug right after the
+  that poll with a CHGIN input at the work's time. The only exemption (fix
+  round 4, Sol R4-S12): a register those limits read (CNFG_02, CNFG_04,
+  CNFG_09) was changed behind the driver since that poll and this run could
+  not verify it: CNFG_02/04 not read successfully in the run (the worker
+  compares each one right after its read), CNFG_09 not read or not acted on (the
+  worker compares it only after its input checks; it counts as verified when
+  the run stepped it or fell back). Every CNFG_00 CHG-on write (fix round 4, Sol
+  R4-S11: each write, not the net change of a poll, so the second half of
+  G-CHG-RESTART's off/on restart counts too), on the registers at that write,
+  authorized whatever write gate is open: 4.9 charging, the kick's battery
+  checks, and every limit of the kick check (the 4.9 model's swelling CV and
+  CC, cold tier, mix and wireless limits; CV <= 4350 mV, CC <= 1500/2850 mA,
+  input <= 3000 mA while G-CHG-CURRENT is live); the recovery's also with an
+  input at the write. Unbind's CHG-on (G-CHG-RESTART's owed one) has its own
+  rule, asserted separately: never after a chg-49 safety stop, else only when
+  the last poll's kick check let 4.9 charge (the model's authorization on that
+  poll's registers, CNFG_00 accepted) or the last valid sample confirmed the
+  input unplugged. New actors: an unplug right after the
   sample's last read (between the sample and the CHG-on), and a boost on at
   probe (CNFG_00 1f or 1e). On clean sequences also 4.9 parity (registers,
-  kick, safety timer). 62 named scenarios, including every Sol R1, R2 and
+  kick, safety timer). 64 named scenarios, including every Sol R1, R2 and
   R3 reproduction (S9 with G-CHG-CV closed, its variants for every closed-gate
   limit, the unplug before the CHG-on; S10 with a boost-on probe value, with
   CHG off, and with a CNFG_00 that is not the reference after the boost), and
@@ -608,7 +619,7 @@ existing PASS/FAIL line stays meaningful. At probe:
   4.9 model an optional sampled `chg_on` for the input-undervoltage rule
   (default as before); PASS (1,650,000 polls, 0 mismatches); `kick49-mutants.sh`
   52 of 52.
-- `chg49-mutants.sh`: 80 mutations, 80 caught (the round-0 and round-1 set on the new
+- `chg49-mutants.sh`: 82 mutations, 82 caught (the round-0 and round-1 set on the new
   code, plus round 2: the worker ignoring its failed write, the fallback
   without the safety stop, CNFG_02 compared as a whole byte or OTG_ILIM owned,
   an unlocked CNFG_02 write, a CNFG_02 write from the cached value, a CHG-off
@@ -621,7 +632,8 @@ existing PASS/FAIL line stays meaningful. At probe:
   CHG-on without the input re-read, the worker without the register
   verification, no pending reference at probe, the pending reference
   accepted, never verified or verified on one sample, a reference without CHG
-  given no owed CHG-on).
+  given no owed CHG-on; round 4: unbind's CHG-on unconditional, or without the
+  confirmed-unplugged case).
 - The int14 host-test suite on this tree: every entry rc 0.
 
 ## 6. Trial packs and run sheet
