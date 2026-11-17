@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte OWNER GATE G-POWEROFF (int16), trial DTBs only: 4.9's power-off
+ * (drivers/staging/samsung/sec_reboot.c sec_power_off()) in
+ * drivers/soc/samsung/exynos9810-diagnostic-restart.c. Without it there is
+ * no power-off handler: "power off" halts and the CL0 watchdog resets into
+ * a normal boot about 30 s later (the int14 r6 daily's behaviour).
+ * Armed: a charging source (the MAX77705 charger on this bus, I2C 0x69:
+ * CHGIN/WCIN valid, the VBUS boost off, confirmed after 500 ms; 4.9's
+ * cached ac/usb/wireless ONLINE if unreadable): INFORM3 normal, INFORM2 0,
+ * ACPM STOP, SWRESET, so sboot boots LPM (off-mode charging, BOOT
+ * partition); none: wait for the power key's release, ACPM STOP, PMU
+ * PS_HOLD_CONTROL bit 8 cleared (the PMIC powers off), five tries, then
+ * that reset. Documentation/crownlte/integration-16.md.
+ */
+
+&{/diagnostic-restart@14060000} {
+	samsung,g-poweroff-armed;
+	samsung,poweroff-charger-bus = <&{/soc@0/usi@143600c0/i2c@14360000}>;
+};
