@@ -317,9 +317,12 @@ fresh valid sample, i.e. when 4.9 would charge (temperature, swelling, USB
 connector, CISD, safety timer, battery present, input, limits), never during a
 4.9 stop, where CHG stays cleared until the stop ends. A confirmed unplug moves
 the owed CHG-on to the next attach (4.9 re-initialises charging there). At unbind
-and shutdown it is set only when the last poll's check passed or the input is
-confirmed unplugged (inert), never with a permanent kick fault; during a stop CHG
-stays cleared, as 4.9 leaves it. Every attempt and failure is logged; the
+and shutdown it is set only when the last poll's check passed, or with the
+input verified absent right before the write (CHGIN_OK/WCIN_OK clear,
+CHGIN/WCIN_DTLS 00, USB-C VBUSDET clear, read under the shared CHG_CNFG lock;
+chg-49 fix round 5: the last sample's "unplugged" is no proof), never after a
+chg-49 safety stop or with a permanent kick fault; otherwise CHG stays
+cleared, as 4.9 leaves it. Every attempt and failure is logged; the
 selftest line shows `restarts=<ok>/<failed>`.
 
 4.9 needs this restart itself: its own watchdog expires in its overheat, cold
