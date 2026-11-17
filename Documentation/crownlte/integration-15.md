@@ -52,6 +52,9 @@ touch the charging logic of `max77705-ro-battery.c` (section 4 lists the one loc
 | (fix round 4 docs) | docs | integration-15.md sections 1, 2.3 (S10 row), 8, 9 (facts and assumptions, G-SD promotion criteria), 14 |
 | `73db1482d`, `af50f66f9` | fix round 5: S14, S15 (SD) | mmc: dw_mmc(-exynos): crownlte 9810: latch an incomplete card power off; sd-power-model: pending power off |
 | (fix round 5 docs) | docs | integration-15.md sections 1, 8, 9 (criterion 6), 15 |
+| `4a3e97f82`, `058e218ab` | fix round 6: the latch replaced (owner decision on Sol R6) | mmc: dw_mmc(-exynos): crownlte 9810: forced safe-order power off, minimum off time; sd-power-model: forced power off, minimum off time |
+| `f8475cc47` | fix round 6: CHG-on input re-check (chg-49 Sol R4) | power: supply: max77705-ro-battery: re-check the input right before CHG on |
+| (fix round 6 docs) | docs | integration-15.md sections 1, 4, 8, 9, 16 |
 
 How the work was done: three agents audited and fixed one area each in this tree (haptic + LED,
 SD, OTG + USB-C interrupt), with strict file ownership and a shared make/git lock; the
@@ -265,6 +268,15 @@ lock or a lock still held at the end of a poll; two new kick49 mutants drop it; 
 `cnfg00` scenario fails without the battery side (`MODEL_BAT_NOLOCK=1`). **For the chg-49 track:**
 keep these two lock pairs when that branch changes the same functions.
 
+**Fix round 6 (chg-49 Sol R4): the CHG-on input re-check.** `mx_chg_restart_on()`, the locked
+CHG-on write every caller goes through, re-reads INT_OK and DETAILS_00 under the shared CHG_CNFG
+lock right before the write (the sample's rule: CHGIN_OK and CHGIN_DTLS valid, or WCIN_OK and
+WCIN_DTLS valid). No valid input or a failed re-read: CHG stays off and the CHG-on stays owed. It
+covers the immediate restart (timer, watchdog, 4.9 recharge) and the owed CHG-on (retry and
+attach); the unbind/shutdown restoration keeps its r5 rule (`m->restart_restore`, CHG set back with
+the input confirmed unplugged). For chg-49: keep the re-check inside the locked write and the
+restoration flag when that branch changes these functions.
+
 ## 5. Trial self-tests (DT switch, trial DTBs only)
 
 | Gate | Switch (node) | What it does | PASS line |
@@ -342,11 +354,11 @@ dtc warnings as int14 (33 each with this count).
 | rail-outcome-test | 864 cases, 0 failed |
 | i15check (DTBs) / dt-bus-check | PASS / 7 DTBs, 0 findings |
 
-## 8. Packs (fix round 5)
+## 8. Packs (fix round 6)
 
 - Kernel: KO `/mnt/ssd/int15-tools/ko`, Image
-  `06aafbdf6f29a0c5ed1adb03db2fc92634e68865d59f732c598dc8dc79ae1a9d` (af50f66f9), config
-  de8e1bb6, the five trial DTBs of section 6 (unchanged by all five fix rounds).
+  `45d8cdf1a1ba1157ff6d1e198dc88090994c512caf45c17571ceb73cc61a656b` (f8475cc47), config
+  de8e1bb6, the five trial DTBs of section 6 (unchanged by all six fix rounds).
 - Inputs: ramdisk **build-41** `9c899d792103106853ad0ca181560c7e8755d4a0e4ca6ce88ca63a4574b27ad5`
   (`romram-adb-audio-pid1` 04d7074, 600 s), shim `bbea9590ba9bf57c673cee723e4e6817c08cdea7`,
   parent `a8198be0`, restore RECOVERY `8763860c`. Each recovery.img is 68149248 bytes; the loader
@@ -354,24 +366,25 @@ dtc warnings as int14 (33 each with this count).
 
 | Pack | recovery.img sha256 | manifest.json sha256 |
 |---|---|---|
-| `rom-ram/pack-romram-int15-gates` | `95a6abb13a38380e749c225113f6d7f929043b76ecb92971a164e099652151c8` | `99f24be57cda521fa559cd7744bc90451518d494efd926397a264ac589af1f1a` |
-| `rom-ram/pack-romram-int15-haptic` | `79947ab1aa2f98c06e4b178378f8ed1ae5e3bd05e08fa0f290f193637813f45c` | `3ac6681bf54f3e00bd843b77b63e7a60a1c04f704a83725393faafe9d39042b0` |
-| `rom-ram/pack-romram-int15-led` | `4d9088a1fa14312e9234630ea729c64419df1227b99345311f1e4d0ce2c2c598` | `2944d5e56ab23a695da62fe138f0a1c99dcc1d0efbdad9de36ddb6b2f4c1dfd8` |
-| `rom-ram/pack-romram-int15-sd` | `576d87811b7aa3d627849c735492d2fcc9d73cef36d4fce51e6448950f4f3371` | `2a73664c31a653c1f2de911644d626a7970a1ff926e96f5f7c5194ffd6b21912` |
-| `rom-ram/pack-romram-int15-otg` | `cd27d6ee1f6f0898a3e200ca5d409199072a46ade4aa8bbbc770469c4b71b19e` | `f41bcb07fb57a5e5803d5aa1e6e256ba948dea5bb1a6f8db89ad92321dab5d2f` |
+| `rom-ram/pack-romram-int15-gates` | `15b8735e51682bdb626175e06dc50c82846ac8db29a58db6c9d81e5ddd5ede39` | `fa352cd0e6e5bbf1e80349291c84f3d20742c45d8e6a66c76bf8bec00e6eec77` |
+| `rom-ram/pack-romram-int15-haptic` | `04bde6fd07f94a6e5b69a2ef0d12d2076d1b326144cd245ae1e1208d6ac6fbd1` | `124b547d87e7e9c01d1f9b0c926fed365e3c0c216bf0d9d2595b9fbd5354ecd5` |
+| `rom-ram/pack-romram-int15-led` | `e3f7963d644fa702d01e94ce797a53c55d2311a9c0c072c8b8199f2ba6c93f93` | `e95fb204fb7cb5105470ae1051b6a2633f1b132b080086be3cf8cd9af3c2bf46` |
+| `rom-ram/pack-romram-int15-sd` | `a009d2fac2e7fd42839a3a6e8437815c3f7ea515733cd78eae89bc74f024da6d` | `a144b4511a1d98587520739eab5d2385e0a2ba703affad80d0d7aff1aa90e252` |
+| `rom-ram/pack-romram-int15-otg` | `615ded541b40d909736b4c201ce3095d02efaf3bb32c90b37ac7dd5f2ac013ea` | `cf2325dd5fdeb414baa8f604a669e0a7473aa7f077a210308e511214fe88103e` |
 
 PC: `trial-romram-20261104\int15-gates\`, `\int15-haptic\`, `\int15-led\`, `\int15-sd\`,
 `\int15-otg\`, each with `PROVENANCE.txt` and `SHA256SUMS` (sha256 verified after the copy). The
 packs contain device data: do not publish.
 
 Superseded (`SUPERSEDED.txt` in each, do not run):
-- `int15-*-s5` (gekko and PC): the fix-round-4 packs Sol R5 reviewed (3518cc857, Image
-  `5e60ee12...`): gates `8920c745...`, haptic `988501a2...`, led `f965ce96...`, sd `186759eb...`,
-  otg `46fecb3a...`.
-- `int15-*-s4` (gekko and PC): the fix-round-3 packs Sol R4 reviewed (a0b62b289, Image `aa40a2af...`).
-- `int15-*-s3`, `-s2`, `-s1` (PC only): the packs Sol R3, R2 and R1 reviewed; their gekko copies
-  were deleted for disk space (owner permission) after checking each manifest's kernel commit
-  (203232a57, d465f5e35, d914656cf) and recovery.img sha against its pack log and provenance.
+- `int15-*-s6` (gekko and PC): the fix-round-5 packs Sol R6 reviewed (af50f66f9, Image
+  `06aafbdf...`): gates `95a6abb1...`, haptic `79947ab1...`, led `4d9088a1...`, sd `576d8781...`,
+  otg `cd27d6ee...`.
+- `int15-*-s5` (gekko and PC): the fix-round-4 packs Sol R5 reviewed (3518cc857, Image `5e60ee12...`).
+- `int15-*-s4`, `-s3`, `-s2`, `-s1` (PC only): the packs Sol R4 to R1 reviewed; their gekko copies were
+  deleted for disk space (owner permission) after checking each manifest's kernel commit
+  (a0b62b289, 203232a57, d465f5e35, d914656cf) and recovery.img sha against its pack log and
+  provenance.
 - `int15-*-f1a` (PC only): an interim round-1 set (f9c344c04), never run; the gekko `-f1a` and `-r0`
   sets were deleted likewise.
 
@@ -398,7 +411,18 @@ the host I/O bank and the card, and whether any I/O pull is fed from vmmc.
 
 **So the int15 order is a design choice on an unverified assumption.** The 9810 host powers off
 with the clock stopped (confirmed, fix round 4 S11), then vqmmc off, then vmmc off, and the
-provider refuses vmmc off unless vqmmc reads off, on every path. It rests on the assumption that a
+provider refuses vmmc off unless vqmmc reads off, on every path. **From fix round 6** (owner
+decision, section 16) an unconfirmed clock stop after a controller reset no longer keeps the
+rails on: the card is powered off anyway in this order, on a second assumption, that with vqmmc
+(LDO2) off the SD pads cannot drive CLK/CMD/DAT into the card. The evidence for it (4.9 DT49 and
+source, file:line in section 16): E1 LDO2 is "vqmmc", LDO31 "vmmc"; E2 the dwmmc2 node has no
+pad/I/O supply property; E3 the gpf1 SD pins and states have no supply or pad-voltage property; E4
+4.9 sets the host signalling level only through the LDO2 voltage (`dw_mmc.c:1983, 1993, 2014`, no
+`dw_mmc-exynos` voltage hook); E5 no 9810 pad-voltage-select or MMC2 pad-retention register exists
+in 4.9. E4 and E5 show the host-side SD signalling level follows LDO2 alone (the gpf1 pad bank or
+an LDO2-powered level shifter); **not shown** (E6): which of the two, and that no other supply can
+drive the lines with LDO2 off. A documented, hardware-unverified assumption, with 4.9's own
+behaviour (power off anyway after a clock-stop timeout) as precedent. It rests on the assumption that a
 powered host I/O rail into an unpowered card may back-power the card, while the card powered with
 its host I/O bank off and the bus idle is the harmless direction. Both are plausible from the
 verified facts above, but neither is proven for this board; 4.9 used the opposite order (vmmc
@@ -414,8 +438,8 @@ evidence from the attended `int15-sd` run (RUN-SHEET int15-sd, expendable card),
 4. suspend/resume with the card mounted at least 5 cycles, the card still mounted and readable;
 5. power-off/on cycles (full shutdown and boot) with the card in, at least 3, the card then
    checked offline on a PC with **fsck clean**;
-6. no `refused`, `not confirmed`, `clock stop not confirmed` or I/O error line outside step 3,
-   no `SD power off incomplete` (a latched power-off, fix round 5) and no kernel warning;
+6. no `refused`, `not confirmed`, `powering off anyway` (the forced power-off, fix round 6) or
+   I/O error line outside step 3, and no kernel warning;
 then Sol approves the promotion. Until then G-SD stays closed in the daily DTB.
 
 ## 10. Open points and owner decisions
@@ -656,3 +680,58 @@ failures). sd-power-model 620 checks, 0 failures; the other entries as in sectio
 run, what to record and the expected recovery if one does, the bounded suspend refusal, the
 shutdown line; a latched power-off is a G-SD promotion blocker until understood (promotion
 criterion 6 in section 9).
+
+## 16. Fix round 6 (Sol R6 = CHANGES: S16, S17, S18; owner decision: the latch replaced; plus chg-49 Sol R4)
+
+Sol R6 found three more holes in the fix round 5 power-off-pending latch: **S16** the 30 s suspend
+bound could be bypassed (the card's own `_mmc_sd_suspend()` got -ENOMEDIUM and aborted the suspend
+before the host callback ran); **S17** a successful retry cleared the latch right after the rails
+went off, so a power-up could follow without the minimum off time and a UHS card might not reset;
+**S18** `pm_runtime_get_sync()` errors were ignored (MMIO with the clocks off). **Owner decision:
+replace the latch with a simpler design** for a failure (the controller will not confirm the clock
+stop even after a reset) that should be close to impossible.
+
+| Change | Detail | Commit |
+|---|---|---|
+| forced safe-order power off | at power-off: the clock stop confirmed, else one controller reset and a retry; if still unconfirmed, logged loudly (`card clock stop not confirmed after a controller reset: powering off anyway, vqmmc then vmmc`) and the card powered off anyway: vqmmc off (read back), then vmmc off; a rail the provider refuses keeps its reference. This matches 4.9 (power off after a timeout) with the safer order; the pad-supply premise is the documented, hardware-unverified assumption of section 9 (evidence E1-E6) | `4a3e97f82` |
+| minimum off time | vmmc must have been off at least 1000 us (the core `mmc_power_off()` `mmc_delay(1)`) before it goes on again; a power-up that comes sooner waits in the 9810 power-up path (S17); a power-off left incomplete by a refused rail is retried before a power-up, and if that fails the power-up is refused (no vmmc, no signal voltage, no I/O) | `4a3e97f82` |
+| removed | the latch, the retry work, the -ENOMEDIUM request blocking (S16), the runtime-suspend clock hold, the 30 s suspend logic, every `pm_runtime_get_sync()` path (S18), and the dw_mmc-exynos `.suspend`/`.resume`/`.shutdown`/runtime-suspend callbacks that only served the latch (`dw_mmc-exynos.c` back to its pre-round-5 content) | `4a3e97f82` |
+| kept | rounds 1-5's other protections: no 1.8 V without CMD11, the vmmc/vqmmc dependency in the rail driver, the found-on cleanup, the closed-gate warning, the clock-stop result reporting | |
+| CHG-on input re-check (chg-49 Sol R4) | section 4: re-read INT_OK/DETAILS_00 under the shared lock right before every CHG-on write; no valid input: CHG off, still owed; the unbind/shutdown restoration excepted | `f8475cc47` |
+
+**Process note.** The SD agent first stopped (no code change) because the pad-supply evidence was
+inconclusive (`sd-s6-STOP.md`). The owner's rule was to stop if the evidence showed the pads are
+**not** powered from vqmmc; it did not show that (E4/E5 support the premise, E6 leaves it
+unproven), so the integrator had the design implemented with the premise documented as an
+assumption, as for the power-off order in fix round 4.
+
+**Regressions.** SD (`sd-power-model.sh`, 590 checks, 0 failures, 18/18 mutants killed): Sol's
+CMD0-after-recovery case (S14) now **passes** (the rails really go off and the card is power
+cycled); new S18-forced-order, S17-power-up-too-soon, S17-power-cycle-refused,
+S16-suspend-after-stuck-clock; the real core `mmc_power_off()`/`mmc_power_up()` and their delays
+run, and a new check I7 requires vmmc off at least 1000 us before it goes on again. On af50f66f9
+(the latch) it FAILS with 9 failures (`S14-cmd0-after-recovery: CMD0 after the recovery: -123, card
+power cycles 0`, `S17-power-up-too-soon`, `S16-suspend-after-stuck-clock: card suspend: CMD7 -123
+(a failure aborts the system suspend)`, ...); older revisions fail too (db0791bd1 14, cce0f78d9 21,
+f2da6dae3 53, 8ac03a00b 59, dd8a5c3d4 74). New mutants M22 power off skipped after an unconfirmed
+clock stop, M23 vmmc before vqmmc in the forced path, M24 minimum off time not respected, M25 no
+power-off retry before a power-up; retired with the latch: the S15 latch scenarios and mutants
+M13, M16-M21. Battery (`bat-chg-on-unplug-test.py`, new, real `mx_chg_restart_on`,
+`mx_chg_on_owed`, `mx_chg_restart`, `mx_chg_restart_unbind`): an unplug between the CHG off and CHG
+on of the immediate restart, and between the sample and the write of the owed (retry) and attach
+CHG-on: CHG stays off, no write, still owed, then CHG set with the input back; the unbind
+restoration still sets CHG unplugged and does not leak its exemption; on 058e218ab it FAILS (5
+CHG-on writes without input); mutants 4/4 caught. kick49 PASS (1650000 polls, 0 mismatches; its
+stub answers the re-read with a valid input, it does not model the race), kick49 mutants 54/54.
+
+**Build (f8475cc47):** W=1 0 warnings (`dw_mmc.o`, `dw_mmc-exynos.o`, `dw_mmc-pltfm.o`,
+`crownlte-acpm-sd.o`, `max77705-ro-battery.o`); Image rc 0, 0 warnings, `45d8cdf1...`; re-make
+compiles nothing; config unchanged; shub guard rc 0; DTBs unchanged. Daily: unchanged (no SD host
+with G-SD closed; the CHG-on re-check adds two reads only on a G-CHG-RESTART CHG-on).
+
+**Host suite (f8475cc47):** 59 entries; every required-pass entry rc 0, all 20 "must FAIL" entries
+fail.
+
+**RUN-SHEET** (romram-src `0daab9c`): the round-5 latch lines and the round-4 rails-left-on line are
+gone; the forced power-off line is what to report (with the vqmmc-then-vmmc pair and `rail_regs`);
+G-SD promotion criterion 6 updated.
