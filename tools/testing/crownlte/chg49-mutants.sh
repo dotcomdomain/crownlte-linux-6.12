@@ -169,7 +169,11 @@ m r2-recovery-no-lowering '		if ((*exp & mask) <= cap)
 m r2-recovery-kicks-same-poll '	return "chg-49 recovered: kick from the next poll";' '	return NULL;'
 m r2-recovery-unbounded '	if (sem || m->c49_recov_n >= C49_RECOV_TRIES) {' '	if (sem) {'
 m r2-recovery-chg-on-unlocked '	exynos9810_max77705_chg_cnfg00_lock();
-	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||' '	exynos9810_max77705_chg_cnfg00_unlock();
+	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {' '	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &ok) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0) ||
+	    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v)) {' '	exynos9810_max77705_chg_cnfg00_unlock();
 	return st;
 }
 
