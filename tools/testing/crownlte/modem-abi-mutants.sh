@@ -32,6 +32,16 @@ SRCMUT=(
 "param-name|$M/modem_ctrl_ss310ap.c|s/module_param\(ds_detect, int, 0664\)/module_param(ds_det, int, 0664)/"
 "driver-name|$M/modem_main.c|s/\.name = \"mif_sipc5\"/.name = \"mif_shmem\"/"
 "mcu-block-io|drivers/misc/mcu_ipc/shm_ipc.c|s/bool shm_is_probed\(void\)\n\{\n/bool shm_is_probed(void)\n{\n\tsubmit_bio(0);\n/"
+"p1-cp-upload-text|$M/modem_io_device.c|s/current->comm, len\);/current->comm, len, info);/;s/\(%zu bytes\)\\\\n/(%zu bytes) %s\\\\n/"
+"p1-bad-msg-bytes|$M/link_device_shmem.c|s/BAD MSG \(header bytes not logged\)\\\\n\",\n\t\tld->name, arrow\(RX\), ld->mc->name\);/BAD MSG: %02x\\\\n\",\n\t\tld->name, arrow(RX), ld->mc->name, hdr[0]);/"
+"p1-bootlog-text|$M/link_device_shmem.c|s/mif_info\(\"CP boot log: %u bytes \(text not logged\)\\\\n\", size\);/mif_info(\"CP boot log: %s\\\\n\", (char *)base);/"
+"p1-hex-header|$M/link_device_shmem.c|s/(\t\tmif_err\(\"%s: ERR! %s BAD CFG)/\t\tmif_err(\"%*ph\\\\n\", 4, hdr);\n\$1/"
+"p1-char-header|$M/link_device_shmem.c|s/BAD CFG \(in:%d out:%d rest:%d\)\\\\n\",\n\t\t\tld->name, dev->name, in, out, rest\);/BAD CFG %c (in:%d out:%d rest:%d)\\\\n\",\n\t\t\tld->name, dev->name, cfg, in, out, rest);/"
+"p1-clk-readback|$M/link_device_shmem.c|s/mif_info\(\"PARSER_VERSION: CT0\\\\n\"\);/mif_info(\"PARSER_VERSION: %s\\\\n\", clk_tb->parser_version);/"
+"p1-clk-count-readback|$M/link_device_shmem.c|s/mif_info\(\"TOTAL_TABLE_COUNT: %d\\\\n\", 4\);/mif_info(\"TOTAL_TABLE_COUNT: %d\\\\n\", clk_tb->total_table_count);/"
+"p1-mem-tag-text|drivers/misc/mcu_ipc/shm_ipc.c|s/version byte 0x%02x\\\\n\",\n\t\t\t \(tmp >> 24\) & 0xff\);/tag %s\\\\n\",\n\t\t\t (char *)\&tmp);/"
+"p1-crash-reason-not-literal|$M/link_device_shmem.c|s/\"forced crash is called by ioctl command\"/ld->crash_text/"
+"p1-format-count|$M/modem_io_device.c|s/current->comm, len\);/current->comm);/"
 )
 DTMUT=(
 "dt-ds-det-pos|s/sbi_ds_det_pos = <0x0e>;/sbi_ds_det_pos = <0x0f>;/"

@@ -14,7 +14,9 @@ Compares the 6.12 port with the 4.9 sources it replaces:
   A5 node and sysfs names: iodev names created, sysfs attribute names,
      the modem_ctrl_ss310ap.ds_detect module parameter in the built object;
   S1 the driver has no file, block-device or VFS call (it can never write
-     EFS or RADIO), no panic() (D5), no payload printer.
+     EFS or RADIO), no panic() (D5), no payload printer;
+  P1 no log call prints bytes from the CP or from userspace (only scalars
+     and kernel-owned strings; see the P1 block).
 
 usage: modem-abi-check.py --k49 /root/crownlte-hid-kernel --tree /mnt/ssd/modem1
        --dtb <romram-v23a-modem-m0.dtb> --dtc <dtc> [--obj <out>/drivers/misc/modem_v1]
@@ -247,10 +249,144 @@ for f, t in allc.items():
         check(False, "%s: forbidden call %s" % (f, m.group(1)))
 check(len(allc) > 15, "safety scan saw %d files" % len(allc))
 
+# P1 privacy (fix round 1, S1): no log line carries bytes that come from the
+# CP (shared memory, frame headers, CP text) or from userspace (ioctl
+# buffers). Every printk-family call of modem_v1 and mcu_ipc is parsed:
+#  - its conversions are scalars (%d %u %x ..., %p/%pS/%pK/%pa), or %s;
+#  - a %s argument is one of the kernel-owned strings listed in ALLOW_S;
+#  - no argument indexes or dereferences a byte buffer, reads CP memory a
+#    byte at a time or copies from userspace (DENY);
+#  - the conversion count matches the argument count.
+# The forced-crash reason (printed with %s) must be a literal at every call.
+LOGF = re.compile(r"\b(mif_err|mif_info|mif_debug|mif_err_limited|mif_com_log|printk|"
+                  r"pr_(?:err|info|warn|notice|debug|cont|emerg|alert|crit)(?:_ratelimited|_once)?|"
+                  r"dev_(?:err|info|warn|notice|dbg|emerg|alert|crit)(?:_ratelimited|_once)?|"
+                  r"netdev_(?:err|info|warn|dbg)|seq_printf|trace_printk)\s*\(")
+SPEC = re.compile(r"%([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?(hh|h|ll|l|z|t|j|L)?([a-zA-Z%])")
+SCALAR = {"d", "i", "u", "x", "X", "o", "p", "pS", "pF", "pK", "pB", "pa"}
+ALLOW_S = [re.compile(x) for x in (
+    r"__func__", r"current->comm", r"CONFIG_OPTION_REGION", r"tag", r"prop", r"names\[i\]",
+    r"(?:\w+(?:\[\w+\])?(?:->|\.))*(?:name|link_name)",
+    r"(?:mc_state|cp_state_str|mg_verdict_str|arrow|netdev_name|udl_str|dev_str)\((?:[^()]|\([^()]*\))*\)",
+    r"[^?\"]+\?\s*\"[^\"]*\"\s*:\s*\"[^\"]*\"",
+    r"iod->app \? iod->app : \"corresponding\"",
+    r"\(err >= 0 && err < ARRAY_SIZE\(smc_err_string\) && smc_err_string\[err\]\) \? "
+    r"smc_err_string\[err\] : \"NULL\"",
+    r"crash_reason_string",
+)]
+DENY = re.compile(r"\b(?:hdr|str|buf|buff|data|payload|text|msg|raw|bytes|frame|cmdline|bootlog|"
+                  r"clk_tb|info|base|src|ptr)\s*(?:\[|->)|skb->data|->buff\b|"
+                  r"\b(?:readb|ioread8|__raw_readb|memcpy_fromio|copy_from_user|strncpy_from_user|"
+                  r"get_user)\s*\(|(?<!sizeof)\(\s*(?:const\s+)?(?:u8|s8|char|unsigned char)\s*\*\s*\)")
+
+
+def p1_text(t):
+    """comments and preprocessor lines removed, string literals kept"""
+    t = re.sub(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*", "", t, flags=re.M)
+    out, i, n = [], 0, len(t)
+    while i < n:
+        c = t[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and t[j] != c:
+                j += 2 if t[j] == "\\" else 1
+            out.append(t[i:j + 1]); i = j + 1
+        elif t.startswith("/*", i):
+            j = t.find("*/", i + 2); out.append(" "); i = (j + 2) if j >= 0 else n
+        elif t.startswith("//", i):
+            j = t.find("\n", i); out.append(" "); i = j if j >= 0 else n
+        else:
+            out.append(c); i += 1
+    return "".join(out)
+
+
+def p1_args(t, start):
+    depth, i, n, cur, args = 0, start, len(t), [], []
+    while i < n:
+        c = t[i]
+        if c in "\"'":
+            j = i + 1
+            while j < n and t[j] != c:
+                j += 2 if t[j] == "\\" else 1
+            cur.append(t[i:j + 1]); i = j + 1; continue
+        if c in "([{":
+            depth += 1
+            if depth == 1:
+                i += 1; continue
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append(" ".join("".join(cur).split()))
+                return args
+        elif c == "," and depth == 1:
+            args.append(" ".join("".join(cur).split())); cur = []; i += 1; continue
+        cur.append(c); i += 1
+    return args
+
+
+def p1_literal(a):
+    lits = re.findall(r'"((?:\\.|[^"\\])*)"', a)
+    return "".join(lits) if lits else None
+
+
+def p1_convs(fmt):
+    out, i = [], 0
+    while True:
+        m = SPEC.search(fmt, i)
+        if not m:
+            return out
+        i = m.end()
+        flags, width, prec, length, conv = m.groups()
+        if conv == "%":
+            continue
+        if conv == "p":
+            ext = re.match(r"[a-zA-Z0-9]*", fmt[i:]).group(0)
+            i += len(ext)
+            conv = "p" + ext
+        for _ in range((width == "*") + (prec == "*")):
+            out.append("*")
+        out.append(conv)
+
+
+p1_calls = 0
+for d in (P, os.path.join(a.tree, "drivers/misc/mcu_ipc")):
+    for f in sorted(os.listdir(d)):
+        if not f.endswith((".c", ".h")):
+            continue
+        t = p1_text(read(os.path.join(d, f)))
+        for m in LOGF.finditer(t):
+            p1_calls += 1
+            where = "%s:%d" % (f, t.count("\n", 0, m.start()) + 1)
+            args = p1_args(t, m.end() - 1)
+            fi = next((k for k, x in enumerate(args) if p1_literal(x) is not None), None)
+            check(fi is not None, "%s: %s without a literal format" % (where, m.group(1)))
+            if fi is None:
+                continue
+            vals = args[fi + 1:]
+            convs = p1_convs(p1_literal(args[fi]))
+            check(len(convs) == len(vals), "%s: %d conversions, %d arguments" %
+                  (where, len(convs), len(vals)))
+            for conv, val in zip(convs, vals):
+                check(conv == "*" or conv == "s" or conv in SCALAR,
+                      "%s: conversion %%%s prints buffer bytes" % (where, conv))
+                check(not DENY.search(val), "%s: argument %r reads a CP/user buffer" % (where, val))
+                if conv == "s":
+                    check(any(r.fullmatch(val) for r in ALLOW_S),
+                          "%s: %%s argument %r is not a kernel-owned string" % (where, val))
+check(p1_calls > 300, "P1 saw only %d log calls" % p1_calls)
+shm = p1_text(read(os.path.join(P, "link_device_shmem.c")))
+for m in re.finditer(r"\bshmem_forced_cp_crash\s*\(", shm):
+    args = p1_args(shm, m.end() - 1)
+    if args and args[0].startswith("struct mem_link_device"):
+        continue	# the definition
+    check(len(args) == 3 and re.fullmatch(r'"[^"]*"(?: "[^"]*")*', args[2]) is not None,
+          "shmem_forced_cp_crash reason is not a literal: %r" % (args[2:],))
+
+
 if fails:
     for f in fails[:40]:
         print("FAIL", f)
     print("modem-abi-check: FAIL %d of %d checks" % (len(fails), checks))
     sys.exit(1)
-print("modem-abi-check: PASS %d checks (%d ioctls, %d DT properties)" %
-      (checks, len(k_io), len(p49) if n49 and n612 else 0))
+print("modem-abi-check: PASS %d checks (%d ioctls, %d DT properties, %d log calls)" %
+      (checks, len(k_io), len(p49) if n49 and n612 else 0, p1_calls))

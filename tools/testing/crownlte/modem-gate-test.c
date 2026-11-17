@@ -16,8 +16,9 @@
  *     safety properties: nothing that writes the CP, the mailbox or the PMU
  *     is allowed with G-CP closed; XMIT_BOOT is never allowed while the
  *     BOOT window is secured; CP dumps / RAM logging never; CP_UPLOAD is
- *     log only (errno 0) in every state;
- *  T4 the text sanitiser used for CP_UPLOAD and the CP boot log.
+ *     log only (errno 0) in every state; after a failed CP status read
+ *     or init nothing but MODEM_OFF and status/read requests is allowed,
+ *     and a partly powered CP is still stopped at shutdown.
  * Exit status 0 = PASS. Prints "modem-gate-test: PASS <n> checks".
  */
 #include <stdio.h>
@@ -43,9 +44,12 @@ static unsigned long checks, fails;
 } while (0)
 
 /* gate states: C closed (no flags), R readonly (M0), A armed unpowered,
- * P armed powered, S armed powered + secured, B both DT flags (closed) */
-enum st { ST_C, ST_R, ST_A, ST_P, ST_S, ST_B, NR_ST };
-static const char *const stn[NR_ST] = { "closed", "readonly", "armed", "powered", "secured", "both-flags" };
+ * P armed powered, S armed powered + secured, B both DT flags (closed),
+ * F armed, cal_cp_init() started and failed (CP partly powered),
+ * Q armed, the CP status read failed (nothing powered) */
+enum st { ST_C, ST_R, ST_A, ST_P, ST_S, ST_B, ST_F, ST_Q, NR_ST };
+static const char *const stn[NR_ST] = { "closed", "readonly", "armed", "powered", "secured",
+					"both-flags", "init-failed", "status-failed" };
 
 static void mk(struct modem_gate *g, enum st s)
 {
@@ -57,6 +61,8 @@ static void mk(struct modem_gate *g, enum st s)
 	case ST_S: mg_init(g, true, false); mg_cp_powered(g);
 		mg_sec_req_post(g, CP_BOOT_MODE_NORMAL, 0); break;
 	case ST_B: mg_init(g, true, true); break;
+	case ST_F: mg_init(g, true, false); mg_cp_init_begin(g); mg_cp_init_failed(g); break;
+	case ST_Q: mg_init(g, true, false); mg_cp_init_failed(g); break;
 	default: break;
 	}
 }
@@ -66,50 +72,51 @@ static void mk(struct modem_gate *g, enum st s)
 #define N MG_REFUSE_NOT_POWERED
 #define U MG_REFUSE_UNSUPPORTED
 #define L MG_LOG_ONLY
+#define F MG_REFUSE_CP_FAILED
 
 static const struct {
 	unsigned int cmd;
 	const char *name;
-	enum mg_verdict v[NR_ST];	/* C R A P S B */
+	enum mg_verdict v[NR_ST];	/* C R A P S B F Q */
 } table[] = {
-	{ IOCTL_MODEM_ON, "ON 0x19", { X, X, N, A, A, X } },
-	{ IOCTL_MODEM_OFF, "OFF 0x20", { X, X, A, A, A, X } },
-	{ IOCTL_MODEM_RESET, "RESET 0x21", { X, X, A, A, A, X } },
-	{ IOCTL_MODEM_BOOT_ON, "BOOT_ON 0x22", { X, X, N, A, A, X } },
-	{ IOCTL_MODEM_BOOT_OFF, "BOOT_OFF 0x23", { X, X, N, A, A, X } },
-	{ IOCTL_MODEM_BOOT_DONE, "BOOT_DONE 0x24", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_PROTOCOL_SUSPEND, "PROT_SUSPEND 0x25", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_PROTOCOL_RESUME, "PROT_RESUME 0x26", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_STATUS, "STATUS 0x27", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_DL_START, "DL_START 0x28", { X, X, N, A, A, X } },
-	{ IOCTL_MODEM_FW_UPDATE, "FW_UPDATE 0x29", { X, X, A, A, A, X } },
-	{ IOCTL_MODEM_NET_SUSPEND, "NET_SUSPEND 0x30", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_NET_RESUME, "NET_RESUME 0x31", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_DUMP_START, "DUMP_START 0x32", { U, U, U, U, U, U } },
-	{ IOCTL_MODEM_DUMP_UPDATE, "DUMP_UPDATE 0x33", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_FORCE_CRASH_EXIT, "FORCE_CRASH_EXIT 0x34", { X, X, A, A, A, X } },
-	{ IOCTL_MODEM_CP_UPLOAD, "CP_UPLOAD 0x35", { L, L, L, L, L, L } },
-	{ IOCTL_MODEM_SET_TX_LINK, "SET_TX_LINK 0x37", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_XMIT_BOOT, "XMIT_BOOT 0x40", { X, X, A, A, A, X } },
-	{ IOCTL_MODEM_GET_SHMEM_SRINFO, "GET_SRINFO 0x45", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_SET_SHMEM_SRINFO, "SET_SRINFO 0x46", { X, X, A, A, A, X } },
-	{ IOCTL_MODEM_GET_CP_BOOTLOG, "GET_CP_BOOTLOG 0x47", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_CLR_CP_BOOTLOG, "CLR_CP_BOOTLOG 0x48", { X, X, A, A, A, X } },
-	{ IOCTL_MIF_LOG_DUMP, "MIF_LOG_DUMP 0x51", { A, A, A, A, A, A } },
-	{ IOCTL_SECURITY_REQ, "SECURITY_REQ 0x53", { X, X, A, A, A, X } },
-	{ IOCTL_SHMEM_FULL_DUMP, "SHMEM_DUMP 0x54", { U, U, U, U, U, U } },
-	{ IOCTL_MODEM_CRASH_REASON, "CRASH_REASON 0x55", { A, A, A, A, A, A } },
-	{ IOCTL_MODEM_AIRPLANE_MODE, "AIRPLANE 0x56", { A, A, A, A, A, A } },
-	{ IOCTL_VSS_FULL_DUMP, "VSS_DUMP 0x57", { U, U, U, U, U, U } },
-	{ IOCTL_ACPM_FULL_DUMP, "ACPM_DUMP 0x58", { U, U, U, U, U, U } },
-	{ IOCTL_CPLOG_FULL_DUMP, "CPLOG_DUMP 0x59", { U, U, U, U, U, U } },
-	{ IOCTL_MODEM_RAMDUMP_START, "RAMDUMP_START 0xce", { U, U, U, U, U, U } },
-	{ IOCTL_MODEM_RAMDUMP_STOP, "RAMDUMP_STOP 0xcf", { A, A, A, A, A, A } },
+	{ IOCTL_MODEM_ON, "ON 0x19", { X, X, N, A, A, X, F, F } },
+	{ IOCTL_MODEM_OFF, "OFF 0x20", { X, X, A, A, A, X, A, A } },
+	{ IOCTL_MODEM_RESET, "RESET 0x21", { X, X, A, A, A, X, F, F } },
+	{ IOCTL_MODEM_BOOT_ON, "BOOT_ON 0x22", { X, X, N, A, A, X, F, F } },
+	{ IOCTL_MODEM_BOOT_OFF, "BOOT_OFF 0x23", { X, X, N, A, A, X, F, F } },
+	{ IOCTL_MODEM_BOOT_DONE, "BOOT_DONE 0x24", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_PROTOCOL_SUSPEND, "PROT_SUSPEND 0x25", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_PROTOCOL_RESUME, "PROT_RESUME 0x26", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_STATUS, "STATUS 0x27", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_DL_START, "DL_START 0x28", { X, X, N, A, A, X, F, F } },
+	{ IOCTL_MODEM_FW_UPDATE, "FW_UPDATE 0x29", { X, X, A, A, A, X, F, F } },
+	{ IOCTL_MODEM_NET_SUSPEND, "NET_SUSPEND 0x30", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_NET_RESUME, "NET_RESUME 0x31", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_DUMP_START, "DUMP_START 0x32", { U, U, U, U, U, U, U, U } },
+	{ IOCTL_MODEM_DUMP_UPDATE, "DUMP_UPDATE 0x33", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_FORCE_CRASH_EXIT, "FORCE_CRASH_EXIT 0x34", { X, X, A, A, A, X, F, F } },
+	{ IOCTL_MODEM_CP_UPLOAD, "CP_UPLOAD 0x35", { L, L, L, L, L, L, L, L } },
+	{ IOCTL_MODEM_SET_TX_LINK, "SET_TX_LINK 0x37", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_XMIT_BOOT, "XMIT_BOOT 0x40", { X, X, A, A, A, X, F, F } },
+	{ IOCTL_MODEM_GET_SHMEM_SRINFO, "GET_SRINFO 0x45", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_SET_SHMEM_SRINFO, "SET_SRINFO 0x46", { X, X, A, A, A, X, F, F } },
+	{ IOCTL_MODEM_GET_CP_BOOTLOG, "GET_CP_BOOTLOG 0x47", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_CLR_CP_BOOTLOG, "CLR_CP_BOOTLOG 0x48", { X, X, A, A, A, X, F, F } },
+	{ IOCTL_MIF_LOG_DUMP, "MIF_LOG_DUMP 0x51", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_SECURITY_REQ, "SECURITY_REQ 0x53", { X, X, A, A, A, X, F, F } },
+	{ IOCTL_SHMEM_FULL_DUMP, "SHMEM_DUMP 0x54", { U, U, U, U, U, U, U, U } },
+	{ IOCTL_MODEM_CRASH_REASON, "CRASH_REASON 0x55", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_AIRPLANE_MODE, "AIRPLANE 0x56", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_VSS_FULL_DUMP, "VSS_DUMP 0x57", { U, U, U, U, U, U, U, U } },
+	{ IOCTL_ACPM_FULL_DUMP, "ACPM_DUMP 0x58", { U, U, U, U, U, U, U, U } },
+	{ IOCTL_CPLOG_FULL_DUMP, "CPLOG_DUMP 0x59", { U, U, U, U, U, U, U, U } },
+	{ IOCTL_MODEM_RAMDUMP_START, "RAMDUMP_START 0xce", { U, U, U, U, U, U, U, U } },
+	{ IOCTL_MODEM_RAMDUMP_STOP, "RAMDUMP_STOP 0xcf", { A, A, A, A, A, A, A, A } },
 	/* commands without a 4.9 handler (cbd 0x36/0x65/0xde, RIL 0x61): 4.9 -EINVAL path */
-	{ _IO('o', 0x36), "cbd 0x36", { A, A, A, A, A, A } },
-	{ _IO('o', 0x65), "cbd 0x65", { A, A, A, A, A, A } },
-	{ _IO('o', 0xde), "cbd 0xde", { A, A, A, A, A, A } },
-	{ _IO('o', 0x61), "RIL 0x61", { A, A, A, A, A, A } },
+	{ _IO('o', 0x36), "cbd 0x36", { A, A, A, A, A, A, A, A } },
+	{ _IO('o', 0x65), "cbd 0x65", { A, A, A, A, A, A, A, A } },
+	{ _IO('o', 0xde), "cbd 0xde", { A, A, A, A, A, A, A, A } },
+	{ _IO('o', 0x61), "RIL 0x61", { A, A, A, A, A, A, A, A } },
 };
 
 static void t1_table(void)
@@ -134,25 +141,45 @@ static void t1_table(void)
 	/* hardware paths */
 	for (s = 0; s < NR_ST; s++) {
 		mk(&g, s);
-		CHECK(mg_hw_allowed(&g) == (s == ST_A || s == ST_P || s == ST_S),
+		CHECK(mg_hw_allowed(&g) == (s == ST_A || s == ST_P || s == ST_S ||
+					    s == ST_F || s == ST_Q),
 		      "hw_allowed in %s", stn[s]);
-		CHECK(mg_cp_stop_needed(&g) == (s == ST_P || s == ST_S),
+		CHECK(mg_cp_stop_needed(&g) == (s == ST_P || s == ST_S || s == ST_F),
 		      "cp_stop_needed in %s", stn[s]);
+		CHECK(mg_cp_running(&g) == (s == ST_P || s == ST_S),
+		      "cp_running in %s", stn[s]);
 	}
-	/* mg_cp_powered() must not power a closed gate */
+	/* mg_cp_powered()/mg_cp_init_begin() must not power a closed gate */
 	mk(&g, ST_R);
+	mg_cp_init_begin(&g);
 	mg_cp_powered(&g);
-	CHECK(!g.cp_powered && !mg_cp_stop_needed(&g), "closed gate powered");
+	CHECK(!g.cp_powered && !g.cp_partial && !mg_cp_stop_needed(&g), "closed gate powered");
+	/* nor power, or un-fail, a CP whose init failed */
+	mk(&g, ST_F);
+	mg_cp_powered(&g);
+	mg_cp_init_begin(&g);
+	CHECK(!g.cp_powered && g.cp_failed && mg_cp_stop_needed(&g) && !mg_cp_running(&g),
+	      "failed init powered");
+	/* a failure report after a completed init changes nothing */
+	mk(&g, ST_P);
+	mg_cp_init_failed(&g);
+	CHECK(g.cp_powered && !g.cp_failed && mg_cp_running(&g), "failure after power");
+	CHECK(mg_errno(F) == -EPERM, "cp failed errno");
 
 	/* XMIT_BOOT and SECURITY_REQ details */
 	for (s = 0; s < NR_ST; s++) {
 		mk(&g, s);
+		int failed = s == ST_F || s == ST_Q;
+
 		CHECK(mg_xmit_boot(&g, 0) ==
-		      (!g.armed ? X : (s == ST_S ? MG_REFUSE_SECURED : A)),
+		      (!g.armed ? X : failed ? F : (s == ST_S ? MG_REFUSE_SECURED : A)),
 		      "xmit mode 0 in %s", stn[s]);
 		CHECK(mg_xmit_boot(&g, 1) == (!g.armed ? X : U), "xmit dump mode in %s", stn[s]);
-		CHECK(mg_sec_req_pre(&g, CP_BOOT_MODE_NORMAL) == (g.armed ? A : X), "sec 0 %s", stn[s]);
-		CHECK(mg_sec_req_pre(&g, CP_BOOT_RE_INIT) == (g.armed ? A : X), "sec 2 %s", stn[s]);
+		CHECK(mg_sec_req_pre(&g, CP_BOOT_MODE_NORMAL) == (g.armed ? (failed ? F : A) : X),
+		      "sec 0 %s", stn[s]);
+		CHECK(mg_sec_req_pre(&g, CP_BOOT_RE_INIT) == (g.armed ? (failed ? F : A) : X),
+		      "sec 2 %s", stn[s]);
+		CHECK(mg_sec_req_pre(&g, 7) == (g.armed ? (failed ? F : A) : X), "sec 7 %s", stn[s]);
 		CHECK(mg_sec_req_pre(&g, CP_BOOT_MODE_DUMP) == (g.armed ? U : X), "sec 1 %s", stn[s]);
 		CHECK(mg_sec_req_pre(&g, CP_BOOT_REQ_CP_RAM_LOGGING) == (g.armed ? U : X),
 		      "sec 5 %s", stn[s]);
@@ -215,10 +242,29 @@ static void t2_log49(void)
 	CHECK(mg_ioctl(&g, IOCTL_MODEM_ON) == X, "m0 on refused");
 	CHECK(mg_ioctl(&g, IOCTL_MODEM_STATUS) == A, "m0 status");
 	CHECK(mg_ioctl(&g, IOCTL_MODEM_CP_UPLOAD) == L, "m0 cp_upload log only");
+
+	/* M1, first SECURITY_REQ: cal_cp_init() times out (a PMUCAL wait) */
+	mg_init(&g, true, false);
+	CHECK(mg_sec_req_pre(&g, 2) == A, "sec2 before init");
+	mg_cp_init_begin(&g);
+	CHECK(mg_cp_stop_needed(&g) && !mg_cp_running(&g), "init running: stop needed, not running");
+	mg_cp_init_failed(&g);
+	CHECK(!g.cp_powered && g.cp_partial && g.cp_failed, "failed init state");
+	CHECK(mg_sec_req_pre(&g, 2) == F && mg_sec_req_pre(&g, 0) == F, "no SMC after failed init");
+	CHECK(mg_xmit_boot(&g, 0) == F, "no XMIT_BOOT after failed init");
+	CHECK(mg_ioctl(&g, IOCTL_MODEM_ON) == F && mg_ioctl(&g, IOCTL_MODEM_RESET) == F &&
+	      mg_ioctl(&g, IOCTL_MODEM_BOOT_ON) == F, "no boot ioctl after failed init");
+	CHECK(mg_ioctl(&g, IOCTL_MODEM_OFF) == A && mg_cp_stop_needed(&g),
+	      "a partly powered CP is still stopped");
+	CHECK(mg_ioctl(&g, IOCTL_MODEM_STATUS) == A, "status after failed init");
+	/* the status read fails before anything is written */
+	mg_init(&g, true, false);
+	mg_cp_init_failed(&g);
+	CHECK(!mg_cp_stop_needed(&g) && mg_sec_req_pre(&g, 2) == F, "status read failure");
 }
 
 /* reference model, written independently of modem_gate.c */
-struct ref { int armed, powered, secured; };
+struct ref { int armed, powered, secured, partial, failed; };
 
 static unsigned int rnd(void) { return (unsigned int)rand(); }
 
@@ -244,6 +290,8 @@ static void t3_random(void)
 		r.armed = gcp && !ro;
 		r.powered = 0;
 		r.secured = 0;
+		r.partial = 0;
+		r.failed = 0;
 		for (step = 0; step < 60; step++) {
 			unsigned int cmd = cmds[rnd() % (sizeof(cmds) / sizeof(cmds[0]))];
 			enum mg_verdict v = mg_ioctl(&g, cmd);
@@ -251,6 +299,11 @@ static void t3_random(void)
 
 			if (!r.armed && writes)
 				CHECK(mg_errno(v) != 0, "closed gate allowed 0x%x", cmd);
+			if (r.failed && writes && cmd != IOCTL_MODEM_OFF &&
+			    v != MG_REFUSE_UNSUPPORTED)
+				CHECK(v == MG_REFUSE_CP_FAILED, "failed CP allowed 0x%x", cmd);
+			if (cmd == IOCTL_MODEM_OFF)
+				CHECK((v == MG_ALLOW) == !!r.armed, "off 0x%x", cmd);
 			if (cmd == IOCTL_MODEM_CP_UPLOAD)
 				CHECK(v == MG_LOG_ONLY && mg_errno(v) == 0, "cp_upload");
 			if (cmd == IOCTL_MODEM_DUMP_START || cmd == IOCTL_SHMEM_FULL_DUMP ||
@@ -263,7 +316,7 @@ static void t3_random(void)
 				unsigned int mode = rnd() % 3;
 				enum mg_verdict xv = mg_xmit_boot(&g, mode);
 
-				CHECK((xv == MG_ALLOW) == (r.armed && !r.secured && mode == 0),
+				CHECK((xv == MG_ALLOW) == (r.armed && !r.secured && mode == 0 && !r.failed),
 				      "xmit mode %u armed %d secured %d -> %s", mode,
 				      r.armed, r.secured, mg_verdict_str(xv));
 			}
@@ -274,9 +327,28 @@ static void t3_random(void)
 
 				CHECK((sv == MG_ALLOW) == (mode != 1 && mode != 5),
 				      "sec pre mode %u", mode);
-				if (sv == MG_ALLOW && (mode == 0 || mode == 2)) {
-					mg_cp_powered(&g);
-					r.powered = 1;
+				CHECK(!r.failed, "sec allowed after a failed init");
+				if (sv == MG_ALLOW && (mode == 0 || mode == 2) && !r.powered) {
+					/* first power-up: 0 status read fails, 1 init fails */
+					unsigned int o = rnd() % 10;
+
+					if (o == 0) {
+						mg_cp_init_failed(&g);
+						r.failed = 1;
+					} else {
+						mg_cp_init_begin(&g);
+						r.partial = 1;
+						if (o == 1) {
+							mg_cp_init_failed(&g);
+							r.failed = 1;
+						} else {
+							mg_cp_powered(&g);
+							r.powered = 1;
+							r.partial = 0;
+						}
+					}
+				}
+				if (sv == MG_ALLOW && (mode == 0 || mode == 2) && r.powered) {
 					mg_sec_req_post(&g, mode, ret);
 					if (mode == 0)
 						r.secured = 1;
@@ -285,39 +357,14 @@ static void t3_random(void)
 				}
 			}
 			CHECK(g.secured == !!r.secured && g.cp_powered == !!r.powered &&
-			      g.armed == !!r.armed, "state drift");
+			      g.armed == !!r.armed && g.cp_partial == !!r.partial &&
+			      g.cp_failed == !!r.failed, "state drift");
 			CHECK(!(g.cp_powered && !g.armed), "powered while closed");
+			CHECK(mg_cp_stop_needed(&g) == (r.armed && (r.powered || r.partial)),
+			      "stop needed");
+			CHECK(mg_cp_running(&g) == (r.armed && r.powered), "running");
 		}
 	}
-}
-
-static void t4_sanitize(void)
-{
-	char b[16];
-	unsigned int n;
-
-	strcpy(b, "CP Crash ok\n");
-	n = mg_sanitize_text(b, sizeof(b));
-	CHECK(n == 12 && !strcmp(b, "CP Crash ok\n"), "plain text");
-
-	memset(b, 'A', sizeof(b));	/* no terminator at all */
-	n = mg_sanitize_text(b, sizeof(b));
-	CHECK(n == sizeof(b) - 1 && b[sizeof(b) - 1] == '\0', "terminator added");
-
-	memcpy(b, "a\x01\x1b[\x80\xff" "b", 8);	/* 7 bytes + NUL */
-	n = mg_sanitize_text(b, sizeof(b));
-	CHECK(n == 7 && !strcmp(b, "a..[..b"), "controls mapped: %u %s", n, b);
-	{
-		int i, bad = 0;
-
-		for (i = 0; b[i]; i++)
-			if ((unsigned char)b[i] < 0x20 && b[i] != '\n')
-				bad = 1;
-			else if ((unsigned char)b[i] > 0x7e)
-				bad = 1;
-		CHECK(!bad, "non-printable left");
-	}
-	CHECK(mg_sanitize_text(b, 0) == 0, "zero size");
 }
 
 int main(void)
@@ -325,7 +372,6 @@ int main(void)
 	t1_table();
 	t2_log49();
 	t3_random();
-	t4_sanitize();
 	if (fails) {
 		printf("modem-gate-test: FAIL %lu of %lu checks\n", fails, checks);
 		return 1;
