@@ -18,7 +18,9 @@
  *     BOOT window is secured; CP dumps / RAM logging never; CP_UPLOAD is
  *     log only (errno 0) in every state; after a failed CP status read
  *     or init nothing but MODEM_OFF and status/read requests is allowed,
- *     and a partly powered CP is still stopped at shutdown.
+ *     and a partly powered CP is still stopped at shutdown; a confirmed
+ *     stop clears the powered/running state (keeping the latch and the
+ *     secured window), a failed stop keeps the CP "possibly powered".
  * Exit status 0 = PASS. Prints "modem-gate-test: PASS <n> checks".
  */
 #include <stdio.h>
@@ -46,10 +48,13 @@ static unsigned long checks, fails;
 /* gate states: C closed (no flags), R readonly (M0), A armed unpowered,
  * P armed powered, S armed powered + secured, B both DT flags (closed),
  * F armed, cal_cp_init() started and failed (CP partly powered),
- * Q armed, the CP status read failed (nothing powered) */
-enum st { ST_C, ST_R, ST_A, ST_P, ST_S, ST_B, ST_F, ST_Q, NR_ST };
+ * Q armed, the CP status read failed (nothing powered),
+ * X armed, booted, then stopped with the reset confirmed (R2 S9),
+ * Y armed, booted, then the stop failed: possibly powered (R2 S8) */
+enum st { ST_C, ST_R, ST_A, ST_P, ST_S, ST_B, ST_F, ST_Q, ST_X, ST_Y, NR_ST };
 static const char *const stn[NR_ST] = { "closed", "readonly", "armed", "powered", "secured",
-					"both-flags", "init-failed", "status-failed" };
+					"both-flags", "init-failed", "status-failed", "stopped",
+					"stop-failed" };
 
 static void mk(struct modem_gate *g, enum st s)
 {
@@ -63,6 +68,10 @@ static void mk(struct modem_gate *g, enum st s)
 	case ST_B: mg_init(g, true, true); break;
 	case ST_F: mg_init(g, true, false); mg_cp_init_begin(g); mg_cp_init_failed(g); break;
 	case ST_Q: mg_init(g, true, false); mg_cp_init_failed(g); break;
+	case ST_X: mg_init(g, true, false); mg_cp_init_begin(g); mg_cp_powered(g);
+		mg_cp_stopped(g); break;
+	case ST_Y: mg_init(g, true, false); mg_cp_init_begin(g); mg_cp_powered(g);
+		mg_cp_stop_failed(g); break;
 	default: break;
 	}
 }
@@ -77,46 +86,46 @@ static void mk(struct modem_gate *g, enum st s)
 static const struct {
 	unsigned int cmd;
 	const char *name;
-	enum mg_verdict v[NR_ST];	/* C R A P S B F Q */
+	enum mg_verdict v[NR_ST];	/* C R A P S B F Q X Y */
 } table[] = {
-	{ IOCTL_MODEM_ON, "ON 0x19", { X, X, N, A, A, X, F, F } },
-	{ IOCTL_MODEM_OFF, "OFF 0x20", { X, X, A, A, A, X, A, A } },
-	{ IOCTL_MODEM_RESET, "RESET 0x21", { X, X, A, A, A, X, F, F } },
-	{ IOCTL_MODEM_BOOT_ON, "BOOT_ON 0x22", { X, X, N, A, A, X, F, F } },
-	{ IOCTL_MODEM_BOOT_OFF, "BOOT_OFF 0x23", { X, X, N, A, A, X, F, F } },
-	{ IOCTL_MODEM_BOOT_DONE, "BOOT_DONE 0x24", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_PROTOCOL_SUSPEND, "PROT_SUSPEND 0x25", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_PROTOCOL_RESUME, "PROT_RESUME 0x26", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_STATUS, "STATUS 0x27", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_DL_START, "DL_START 0x28", { X, X, N, A, A, X, F, F } },
-	{ IOCTL_MODEM_FW_UPDATE, "FW_UPDATE 0x29", { X, X, A, A, A, X, F, F } },
-	{ IOCTL_MODEM_NET_SUSPEND, "NET_SUSPEND 0x30", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_NET_RESUME, "NET_RESUME 0x31", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_DUMP_START, "DUMP_START 0x32", { U, U, U, U, U, U, U, U } },
-	{ IOCTL_MODEM_DUMP_UPDATE, "DUMP_UPDATE 0x33", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_FORCE_CRASH_EXIT, "FORCE_CRASH_EXIT 0x34", { X, X, A, A, A, X, F, F } },
-	{ IOCTL_MODEM_CP_UPLOAD, "CP_UPLOAD 0x35", { L, L, L, L, L, L, L, L } },
-	{ IOCTL_MODEM_SET_TX_LINK, "SET_TX_LINK 0x37", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_XMIT_BOOT, "XMIT_BOOT 0x40", { X, X, A, A, A, X, F, F } },
-	{ IOCTL_MODEM_GET_SHMEM_SRINFO, "GET_SRINFO 0x45", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_SET_SHMEM_SRINFO, "SET_SRINFO 0x46", { X, X, A, A, A, X, F, F } },
-	{ IOCTL_MODEM_GET_CP_BOOTLOG, "GET_CP_BOOTLOG 0x47", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_CLR_CP_BOOTLOG, "CLR_CP_BOOTLOG 0x48", { X, X, A, A, A, X, F, F } },
-	{ IOCTL_MIF_LOG_DUMP, "MIF_LOG_DUMP 0x51", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_SECURITY_REQ, "SECURITY_REQ 0x53", { X, X, A, A, A, X, F, F } },
-	{ IOCTL_SHMEM_FULL_DUMP, "SHMEM_DUMP 0x54", { U, U, U, U, U, U, U, U } },
-	{ IOCTL_MODEM_CRASH_REASON, "CRASH_REASON 0x55", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_MODEM_AIRPLANE_MODE, "AIRPLANE 0x56", { A, A, A, A, A, A, A, A } },
-	{ IOCTL_VSS_FULL_DUMP, "VSS_DUMP 0x57", { U, U, U, U, U, U, U, U } },
-	{ IOCTL_ACPM_FULL_DUMP, "ACPM_DUMP 0x58", { U, U, U, U, U, U, U, U } },
-	{ IOCTL_CPLOG_FULL_DUMP, "CPLOG_DUMP 0x59", { U, U, U, U, U, U, U, U } },
-	{ IOCTL_MODEM_RAMDUMP_START, "RAMDUMP_START 0xce", { U, U, U, U, U, U, U, U } },
-	{ IOCTL_MODEM_RAMDUMP_STOP, "RAMDUMP_STOP 0xcf", { A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_ON, "ON 0x19", { X, X, N, A, A, X, F, F, N, F } },
+	{ IOCTL_MODEM_OFF, "OFF 0x20", { X, X, A, A, A, X, A, A, A, A } },
+	{ IOCTL_MODEM_RESET, "RESET 0x21", { X, X, A, A, A, X, F, F, A, F } },
+	{ IOCTL_MODEM_BOOT_ON, "BOOT_ON 0x22", { X, X, N, A, A, X, F, F, N, F } },
+	{ IOCTL_MODEM_BOOT_OFF, "BOOT_OFF 0x23", { X, X, N, A, A, X, F, F, N, F } },
+	{ IOCTL_MODEM_BOOT_DONE, "BOOT_DONE 0x24", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_PROTOCOL_SUSPEND, "PROT_SUSPEND 0x25", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_PROTOCOL_RESUME, "PROT_RESUME 0x26", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_STATUS, "STATUS 0x27", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_DL_START, "DL_START 0x28", { X, X, N, A, A, X, F, F, N, F } },
+	{ IOCTL_MODEM_FW_UPDATE, "FW_UPDATE 0x29", { X, X, A, A, A, X, F, F, A, F } },
+	{ IOCTL_MODEM_NET_SUSPEND, "NET_SUSPEND 0x30", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_NET_RESUME, "NET_RESUME 0x31", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_DUMP_START, "DUMP_START 0x32", { U, U, U, U, U, U, U, U, U, U } },
+	{ IOCTL_MODEM_DUMP_UPDATE, "DUMP_UPDATE 0x33", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_FORCE_CRASH_EXIT, "FORCE_CRASH_EXIT 0x34", { X, X, A, A, A, X, F, F, A, F } },
+	{ IOCTL_MODEM_CP_UPLOAD, "CP_UPLOAD 0x35", { L, L, L, L, L, L, L, L, L, L } },
+	{ IOCTL_MODEM_SET_TX_LINK, "SET_TX_LINK 0x37", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_XMIT_BOOT, "XMIT_BOOT 0x40", { X, X, A, A, A, X, F, F, A, F } },
+	{ IOCTL_MODEM_GET_SHMEM_SRINFO, "GET_SRINFO 0x45", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_SET_SHMEM_SRINFO, "SET_SRINFO 0x46", { X, X, A, A, A, X, F, F, A, F } },
+	{ IOCTL_MODEM_GET_CP_BOOTLOG, "GET_CP_BOOTLOG 0x47", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_CLR_CP_BOOTLOG, "CLR_CP_BOOTLOG 0x48", { X, X, A, A, A, X, F, F, A, F } },
+	{ IOCTL_MIF_LOG_DUMP, "MIF_LOG_DUMP 0x51", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_SECURITY_REQ, "SECURITY_REQ 0x53", { X, X, A, A, A, X, F, F, A, F } },
+	{ IOCTL_SHMEM_FULL_DUMP, "SHMEM_DUMP 0x54", { U, U, U, U, U, U, U, U, U, U } },
+	{ IOCTL_MODEM_CRASH_REASON, "CRASH_REASON 0x55", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_MODEM_AIRPLANE_MODE, "AIRPLANE 0x56", { A, A, A, A, A, A, A, A, A, A } },
+	{ IOCTL_VSS_FULL_DUMP, "VSS_DUMP 0x57", { U, U, U, U, U, U, U, U, U, U } },
+	{ IOCTL_ACPM_FULL_DUMP, "ACPM_DUMP 0x58", { U, U, U, U, U, U, U, U, U, U } },
+	{ IOCTL_CPLOG_FULL_DUMP, "CPLOG_DUMP 0x59", { U, U, U, U, U, U, U, U, U, U } },
+	{ IOCTL_MODEM_RAMDUMP_START, "RAMDUMP_START 0xce", { U, U, U, U, U, U, U, U, U, U } },
+	{ IOCTL_MODEM_RAMDUMP_STOP, "RAMDUMP_STOP 0xcf", { A, A, A, A, A, A, A, A, A, A } },
 	/* commands without a 4.9 handler (cbd 0x36/0x65/0xde, RIL 0x61): 4.9 -EINVAL path */
-	{ _IO('o', 0x36), "cbd 0x36", { A, A, A, A, A, A, A, A } },
-	{ _IO('o', 0x65), "cbd 0x65", { A, A, A, A, A, A, A, A } },
-	{ _IO('o', 0xde), "cbd 0xde", { A, A, A, A, A, A, A, A } },
-	{ _IO('o', 0x61), "RIL 0x61", { A, A, A, A, A, A, A, A } },
+	{ _IO('o', 0x36), "cbd 0x36", { A, A, A, A, A, A, A, A, A, A } },
+	{ _IO('o', 0x65), "cbd 0x65", { A, A, A, A, A, A, A, A, A, A } },
+	{ _IO('o', 0xde), "cbd 0xde", { A, A, A, A, A, A, A, A, A, A } },
+	{ _IO('o', 0x61), "RIL 0x61", { A, A, A, A, A, A, A, A, A, A } },
 };
 
 static void t1_table(void)
@@ -142,9 +151,9 @@ static void t1_table(void)
 	for (s = 0; s < NR_ST; s++) {
 		mk(&g, s);
 		CHECK(mg_hw_allowed(&g) == (s == ST_A || s == ST_P || s == ST_S ||
-					    s == ST_F || s == ST_Q),
+					    s == ST_F || s == ST_Q || s == ST_X || s == ST_Y),
 		      "hw_allowed in %s", stn[s]);
-		CHECK(mg_cp_stop_needed(&g) == (s == ST_P || s == ST_S || s == ST_F),
+		CHECK(mg_cp_stop_needed(&g) == (s == ST_P || s == ST_S || s == ST_F || s == ST_Y),
 		      "cp_stop_needed in %s", stn[s]);
 		CHECK(mg_cp_running(&g) == (s == ST_P || s == ST_S),
 		      "cp_running in %s", stn[s]);
@@ -169,7 +178,7 @@ static void t1_table(void)
 	/* XMIT_BOOT and SECURITY_REQ details */
 	for (s = 0; s < NR_ST; s++) {
 		mk(&g, s);
-		int failed = s == ST_F || s == ST_Q;
+		int failed = s == ST_F || s == ST_Q || s == ST_Y;
 
 		CHECK(mg_xmit_boot(&g, 0) ==
 		      (!g.armed ? X : failed ? F : (s == ST_S ? MG_REFUSE_SECURED : A)),
@@ -261,6 +270,52 @@ static void t2_log49(void)
 	mg_init(&g, true, false);
 	mg_cp_init_failed(&g);
 	CHECK(!mg_cp_stop_needed(&g) && mg_sec_req_pre(&g, 2) == F, "status read failure");
+
+	/* R2 S9: a full boot, then MODEM_OFF with the reset confirmed */
+	mg_init(&g, true, false);
+	mg_cp_init_begin(&g);
+	mg_cp_powered(&g);
+	mg_sec_req_post(&g, 2, 0xb);
+	mg_sec_req_post(&g, 0, 0);
+	CHECK(mg_cp_running(&g) && g.secured, "booted");
+	CHECK(mg_ioctl(&g, IOCTL_MODEM_OFF) == A, "off allowed");
+	mg_cp_stopped(&g);
+	CHECK(!g.cp_powered && !g.cp_partial && !mg_cp_running(&g) && !mg_cp_stop_needed(&g),
+	      "confirmed stop: not running, nothing to stop");
+	CHECK(g.secured && mg_xmit_boot(&g, 0) == MG_REFUSE_SECURED, "stop keeps the window secured");
+	CHECK(mg_ioctl(&g, IOCTL_MODEM_ON) == N && mg_ioctl(&g, IOCTL_MODEM_BOOT_ON) == N,
+	      "no boot handshake after a stop");
+	CHECK(mg_ioctl(&g, IOCTL_SECURITY_REQ) == A && mg_sec_req_pre(&g, 2) == A,
+	      "re-init after a stop goes through first init again");
+	/* a stop keeps the failed-init latch */
+	mg_init(&g, true, false);
+	mg_cp_init_begin(&g);
+	mg_cp_init_failed(&g);
+	mg_cp_stopped(&g);
+	CHECK(g.cp_failed && !mg_cp_stop_needed(&g) && mg_sec_req_pre(&g, 2) == F,
+	      "stop after a failed init: latch kept, nothing to stop");
+
+	/* R2 S8: the stop fails (reset not confirmed) */
+	mg_init(&g, true, false);
+	mg_cp_init_begin(&g);
+	mg_cp_powered(&g);
+	mg_cp_stop_failed(&g);
+	CHECK(!mg_cp_running(&g) && mg_cp_stop_needed(&g) && g.cp_failed,
+	      "failed stop: possibly powered, latched");
+	CHECK(mg_ioctl(&g, IOCTL_MODEM_OFF) == A && mg_sec_req_pre(&g, 2) == F &&
+	      mg_ioctl(&g, IOCTL_MODEM_RESET) == F && mg_xmit_boot(&g, 0) == F,
+	      "failed stop: only another stop");
+	mg_cp_powered(&g);
+	CHECK(!g.cp_powered, "no power after a failed stop");
+	mg_cp_stopped(&g);
+	CHECK(!mg_cp_stop_needed(&g) && g.cp_failed, "a later confirmed stop clears possibly-powered");
+	/* stop transitions do nothing on a closed gate or an unpowered CP */
+	mg_init(&g, false, true);
+	mg_cp_stop_failed(&g);
+	CHECK(!g.cp_failed && !g.cp_partial, "closed gate: stop failure ignored");
+	mg_init(&g, true, false);
+	mg_cp_stop_failed(&g);
+	CHECK(!g.cp_failed && !g.cp_partial, "unpowered: stop failure ignored");
 }
 
 /* reference model, written independently of modem_gate.c */
@@ -304,6 +359,25 @@ static void t3_random(void)
 				CHECK(v == MG_REFUSE_CP_FAILED, "failed CP allowed 0x%x", cmd);
 			if (cmd == IOCTL_MODEM_OFF)
 				CHECK((v == MG_ALLOW) == !!r.armed, "off 0x%x", cmd);
+			/* MODEM_OFF / MODEM_RESET outcomes (R2 S8/S9): 1 in 4 fails */
+			if (cmd == IOCTL_MODEM_OFF && v == MG_ALLOW && (r.powered || r.partial)) {
+				if (rnd() % 4 == 0) {
+					mg_cp_stop_failed(&g);
+					r.powered = 0;
+					r.partial = 1;
+					r.failed = 1;
+				} else {
+					mg_cp_stopped(&g);
+					r.powered = 0;
+					r.partial = 0;
+				}
+			}
+			if (cmd == IOCTL_MODEM_RESET && v == MG_ALLOW && r.powered && rnd() % 4 == 0) {
+				mg_cp_stop_failed(&g);
+				r.powered = 0;
+				r.partial = 1;
+				r.failed = 1;
+			}
 			if (cmd == IOCTL_MODEM_CP_UPLOAD)
 				CHECK(v == MG_LOG_ONLY && mg_errno(v) == 0, "cp_upload");
 			if (cmd == IOCTL_MODEM_DUMP_START || cmd == IOCTL_SHMEM_FULL_DUMP ||

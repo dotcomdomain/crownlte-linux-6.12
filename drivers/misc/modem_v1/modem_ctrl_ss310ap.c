@@ -287,26 +287,46 @@ static int ss310ap_on(struct modem_ctl *mc)
 	return 0;
 }
 
-static void ss310ap_stop_cp(struct modem_ctl *mc)
+/*
+ * Stop the CP: 0 only when the reset was asserted and confirmed (the
+ * cp_reset_assert sequence ends with a PMUCAL wait for the CP sequencer's
+ * reset state, CENTRAL_SEQ_CP_STATUS = 0x80). Any error (a wait timeout, an
+ * EL3 CP_CTRL refusal) leaves the CP "possibly powered" in the gate.
+ */
+static int ss310ap_stop_cp(struct modem_ctl *mc)
 {
+	int ret;
+
 	mbox_set_interrupt(MCU_CP, mc->int_cp_wakeup);
 	msleep(5);
 	CP_CAL_VOID(cal_cp_enable_dump_pc_no_pg());
-	CP_CAL_CALL(cal_cp_reset_assert());
+	ret = CP_CAL_CALL(cal_cp_reset_assert());
+	if (ret) {
+		mg_cp_stop_failed(&mc->gate);
+		mif_err("CP stop FAILED (%d): reset not confirmed, CP possibly powered\n", ret);
+		return ret < 0 ? ret : -EIO;
+	}
+	mg_cp_stopped(&mc->gate);
+	mif_err("CP stopped: reset asserted and confirmed\n");
+	return 0;
 }
 
 static int ss310ap_off(struct modem_ctl *mc)
 {
+	int ret;
+
 	mif_err("+++\n");
 
 	if (!mg_cp_stop_needed(&mc->gate)) {
 		mif_err("CP not powered in this boot: nothing to stop\n");
 		return 0;
 	}
-	ss310ap_stop_cp(mc);
-
-	mif_err("---\n");
-	return 0;
+	ret = ss310ap_stop_cp(mc);
+	if (ret)
+		mif_err("--- CP stop FAILED (%d)\n", ret);
+	else
+		mif_err("--- CP stopped\n");
+	return ret;
 }
 
 static int ss310ap_shutdown(struct modem_ctl *mc)
@@ -335,13 +355,18 @@ static int ss310ap_shutdown(struct modem_ctl *mc)
 	}
 
 exit:
-	ss310ap_stop_cp(mc);
-	mif_err("---\n");
+	if (ss310ap_stop_cp(mc)) {
+		mif_err("--- CP stop FAILED: CP possibly powered at reboot\n");
+		return -EIO;
+	}
+	mif_err("--- CP stopped\n");
 	return 0;
 }
 
 static int ss310ap_reset(struct modem_ctl *mc)
 {
+	int ret;
+
 	mif_err("+++\n");
 
 	mc->receive_first_ipc = 0;
@@ -360,8 +385,16 @@ static int ss310ap_reset(struct modem_ctl *mc)
 		mbox_set_interrupt(MCU_CP, mc->int_cp_wakeup);
 		msleep(5);
 		CP_CAL_VOID(cal_cp_enable_dump_pc_no_pg());
-		CP_CAL_CALL(cal_cp_reset_assert());
-		CP_CAL_CALL(cal_cp_reset_release());
+		ret = CP_CAL_CALL(cal_cp_reset_assert());
+		if (!ret)
+			ret = CP_CAL_CALL(cal_cp_reset_release());
+		if (ret) {
+			/* CP left in an unknown power state: stop it at shutdown */
+			mg_cp_stop_failed(&mc->gate);
+			mif_err("CP reset FAILED (%d): CP possibly powered, boot refused until reboot\n",
+				ret);
+			return ret < 0 ? ret : -EIO;
+		}
 		mbox_sw_reset(MCU_CP);
 	}
 

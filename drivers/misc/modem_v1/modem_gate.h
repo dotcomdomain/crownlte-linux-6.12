@@ -67,6 +67,18 @@ void mg_cp_init_begin(struct modem_gate *g);
 void mg_cp_powered(struct modem_gate *g);
 void mg_cp_init_failed(struct modem_gate *g);
 
+/*
+ * CP stop (MODEM_OFF, MODEM_RESET's assert, shutdown). mg_cp_stopped(): the
+ * reset was asserted and confirmed (the PMUCAL sequence waits for the CP
+ * sequencer's reset state): the CP is neither running nor powered by this
+ * boot any more; cp_failed and secured are kept. mg_cp_stop_failed(): the
+ * sequence failed, so the CP may still be powered: it stays "possibly
+ * powered" (cp_partial, so shutdown tries again), stops running, and every
+ * request that could power, reset or boot it is refused until reboot.
+ */
+void mg_cp_stopped(struct modem_gate *g);
+void mg_cp_stop_failed(struct modem_gate *g);
+
 /* write-capable paths (mailbox, CP memory, PMU) may run */
 bool mg_hw_allowed(const struct modem_gate *g);
 /* a CP this boot powered up completely: INIT_END, IPC writes, PM notices */

@@ -23,7 +23,12 @@
  *             the secure-boot SMC is skipped and every later request that
  *             could power, reset or boot the CP is refused until reboot
  *             (the CP may be partly powered: only MODEM_OFF and the
- *             shutdown path, which stop it, still run).
+ *             shutdown path, which stop it, still run);
+ *           - a stop whose reset is confirmed clears the powered and
+ *             running state (the next SECURITY_REQ goes through the
+ *             first-init status check again); a failed stop leaves the CP
+ *             "possibly powered" and latches the same refusal as a failed
+ *             init.
  *  IOCTL_MODEM_CP_UPLOAD never panics (D5): log only, in every state.
  */
 
@@ -90,6 +95,23 @@ void mg_cp_init_failed(struct modem_gate *g)
 {
 	if (g->armed && !g->cp_powered)
 		g->cp_failed = true;
+}
+
+void mg_cp_stopped(struct modem_gate *g)
+{
+	if (g->armed) {
+		g->cp_powered = false;
+		g->cp_partial = false;
+	}
+}
+
+void mg_cp_stop_failed(struct modem_gate *g)
+{
+	if (g->armed && (g->cp_powered || g->cp_partial)) {
+		g->cp_powered = false;
+		g->cp_partial = true;
+		g->cp_failed = true;
+	}
 }
 
 static enum mg_verdict armed_or_closed(const struct modem_gate *g)
