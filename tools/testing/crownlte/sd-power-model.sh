@@ -22,15 +22,14 @@
 #   M10 crownlte-acpm-sd.c: no closed-gate found-powered warning    -> S10-closed-found-on
 #   M11 dw_mmc.c: power off vmmc first (4.9 order)                  -> S10-power-off-order
 #   M12 crownlte-acpm-sd.c: vqmmc on without the fresh vmmc-on read -> S10-vqmmc-enable-needs-vmmc
-#   M13 dw_mmc.c: rails off after a failed clock stop            -> S11-clock-stop-timeout
 #   M14 crownlte-acpm-sd.c: per-instance (per-probe) warning flag -> S13-warning-once
 #   M15 dw_mmc.c: no controller reset + clock-stop retry          -> S11-clock-stop-retry
-#   M16 dw_mmc.c: no latch (pending power off not latched)         -> S15-second-power-off
-#   M17 dw_mmc.c: latch ignored by requests                         -> S14-cmd0-after-recovery
-#   M18 dw_mmc.c: power up allowed while latched                    -> S14-cmd0-after-recovery
-#   M19 dw_mmc.c: suspend ignores the latch                         -> S15-suspend-latched
-#   M20 dw_mmc.c: shutdown skips the pending power off              -> S15-shutdown-suspended-latched
-#   M21 dw_mmc.c: recovery without a fresh init (no rescan)         -> S15-fresh-init
+#   (retired in s6: M13 rails off after a failed clock stop = now the design;
+#    M16-M21 the s5 latch)
+#   M22 dw_mmc.c: power off skipped after an unconfirmed clock stop -> S11-clock-stop-timeout
+#   M23 dw_mmc.c: vmmc before vqmmc in the forced power off        -> S18-forced-order
+#   M24 dw_mmc.c: minimum off time not respected                   -> S17-power-up-too-soon
+#   M25 dw_mmc.c: no power off retry before a power up             -> S17-power-up-too-soon
 set -eu
 here=tools/testing/crownlte/sd-power-model
 t=$(mktemp -d)
@@ -110,13 +109,10 @@ mutant M9 drivers/regulator/crownlte-acpm-sd.c 's/i < SD_NUM && policy == 1 && !
 mutant M10 drivers/regulator/crownlte-acpm-sd.c 's/if \(policy != 1 && !rr\[SD_VMMC\]/if (0 \&\& !rr[SD_VMMC]/' S10-closed-found-on
 mutant M11 drivers/mmc/host/dw_mmc.c 's/(\tdw_mci_vqmmc_off\(slot\);\n\tif \(host->vqmmc_enabled\) \{)/\tif (!IS_ERR(mmc->supply.vmmc))\n\t\tmmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);\n${1}/' S10-power-off-order
 mutant M12 drivers/regulator/crownlte-acpm-sd.c 's/if \(rdev_get_id\(rdev\) == SD_VQMMC && !sd_vmmc_fresh_on\(s->dev\)\)/if (0)/' S10-vqmmc-enable-needs-vmmc
-mutant M13 drivers/mmc/host/dw_mmc.c 's/clk_off = dw_mci_setup_bus\(slot, false\);/clk_off = (dw_mci_setup_bus(slot, false), true);/' S11-clock-stop-timeout
 mutant M14 drivers/regulator/crownlte-acpm-sd.c 's/ &&\s+!sd_found_on_warned\) \{/) {/' S13-warning-once
 mutant M15 drivers/mmc/host/dw_mmc.c 's/clk_off = dw_mci_ctrl_reset\(host, SDMMC_CTRL_RESET\) &&/clk_off = 0 \&\&/' S11-clock-stop-retry
-mutant M16 drivers/mmc/host/dw_mmc.c 's/host->pwroff_pending = true;/host->pwroff_pending = false;/' S15-second-power-off
-mutant M17 drivers/mmc/host/dw_mmc.c 's/if \(dw_mci_9810_latched\(host\)\) \{(\s+mrq->cmd->error = -ENOMEDIUM;)/if (0) {${1}/' S14-cmd0-after-recovery
-mutant M18 drivers/mmc/host/dw_mmc.c 's/if \(host->pwroff_pending && ios->power_mode != MMC_POWER_OFF\)/if (0)/' S14-cmd0-after-recovery
-mutant M19 drivers/mmc/host/dw_mmc.c 's/if \(!host->pwroff_pending\)\n\t\tgoto out;/if (1)\n\t\tgoto out;/' S15-suspend-latched
-mutant M20 drivers/mmc/host/dw_mmc.c 's/if \(host->pwroff_pending\) \{(\s+ok = dw_mci_9810_power_off\(host->slot, false\) \|\|)/if (0) {${1}/' S15-shutdown-suspended-latched
-mutant M21 drivers/mmc/host/dw_mmc.c 's/mmc_detect_change\(slot->mmc, 0\);/(void)0;/' S15-fresh-init
-echo "PASS sd-power-model.sh: working tree passes, 21/21 mutants killed"
+mutant M22 drivers/mmc/host/dw_mmc.c 's/forced = true;/return false;/' S11-clock-stop-timeout
+mutant M23 drivers/mmc/host/dw_mmc.c 's/(\tdw_mci_vqmmc_off\(slot\);\n\tif \(host->vqmmc_enabled\) \{)/\tif (forced \&\& !IS_ERR(mmc->supply.vmmc))\n\t\tmmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);\n${1}/' S18-forced-order
+mutant M24 drivers/mmc/host/dw_mmc.c 's/if \(left > 0\)(\s+usleep_range)/if (0)${1}/' S17-power-up-too-soon
+mutant M25 drivers/mmc/host/dw_mmc.c 's/if \(host->vqmmc_enabled \|\| mmc->regulator_enabled\) \{/if (0) {/' S17-power-up-too-soon
+echo "PASS sd-power-model.sh: working tree passes, 18/18 mutants killed"

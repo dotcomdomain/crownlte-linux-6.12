@@ -27,6 +27,7 @@ FUNCS = [
         "dw_mci_ctrl_reset", "dw_mci_wait_while_busy", "mci_send_cmd",
         "dw_mci_setup_bus", "?dw_mci_vsig_unconfirmed", "dw_mci_request",
         "?dw_mci_vqmmc_off", "?dw_mci_9810_power_off",
+        "?#DW_MCI_9810_MIN_OFF_US", "?dw_mci_9810_power_up_ready",
         "?#DW_MCI_PWROFF_RETRY_MIN_MS", "?#DW_MCI_PWROFF_RETRY_MAX_MS",
         "?#DW_MCI_PWROFF_SUSPEND_GRACE_MS",
         "?dw_mci_9810_power_off_done", "?dw_mci_9810_rpm_get",
