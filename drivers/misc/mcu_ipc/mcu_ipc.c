@@ -127,11 +127,21 @@ static irqreturn_t mcu_ipc_handler(int irq, void *data)
 
 	for (i = 0; i < 16; i++) {
 		if (irq_stat & (1 << (i + 16))) {
-			if ((1 << (i + 16)) & mcu_dat[id].registered_irq)
-				mcu_dat[id].hd[i].handler(mcu_dat[id].hd[i].data);
+			void (*handler)(void *) = NULL;
+			void *hdata = NULL;
+
+			/* a consistent pair: unregister may run on another CPU */
+			spin_lock(&mcu_dat[id].reg_lock);
+			if ((1 << (i + 16)) & mcu_dat[id].registered_irq) {
+				handler = mcu_dat[id].hd[i].handler;
+				hdata = mcu_dat[id].hd[i].data;
+			}
+			spin_unlock(&mcu_dat[id].reg_lock);
+			if (handler)
+				handler(hdata);
 			else
-				dev_err(mcu_dat[id].mcu_ipc_dev,
-					"Unregistered INT received.\n");
+				dev_err_ratelimited(mcu_dat[id].mcu_ipc_dev,
+						    "Unregistered INT received.\n");
 
 			irq_stat &= ~(1 << (i + 16));
 		}
@@ -262,21 +272,32 @@ int mbox_disable_irq(enum mcu_ipc_region id, u32 int_num)
 }
 EXPORT_SYMBOL(mbox_disable_irq);
 
+/*
+ * Process context only (it may sleep). When it returns, @handler is not
+ * running and will not be called again, so its data may be freed.
+ */
 int mcu_ipc_unregister_handler(enum mcu_ipc_region id, u32 int_num,
 			       void (*handler)(void *))
 {
 	unsigned long flags;
 
-	if (id >= MCU_MAX || int_num > 15 || !handler ||
-	    mcu_dat[id].hd[int_num].handler != handler)
+	if (id >= MCU_MAX || int_num > 15 || !handler)
 		return -EINVAL;
 
 	spin_lock_irqsave(&mcu_dat[id].reg_lock, flags);
+	if (mcu_dat[id].hd[int_num].handler != handler) {
+		spin_unlock_irqrestore(&mcu_dat[id].reg_lock, flags);
+		return -EINVAL;
+	}
 	mcu_dat[id].hd[int_num].data = NULL;
 	mcu_dat[id].hd[int_num].handler = NULL;
 	mcu_dat[id].registered_irq &= ~(1 << (int_num + 16));
 	clear_bit(int_num, &mcu_dat[id].unmasked_irq);
 	spin_unlock_irqrestore(&mcu_dat[id].reg_lock, flags);
+
+	/* a handler call that took the old pair before the unlock finishes here */
+	if (READ_ONCE(mcu_dat[id].irq_installed))
+		synchronize_irq(mcu_dat[id].irq);
 
 	return 0;
 }
@@ -378,42 +399,55 @@ unsigned int mcu_ipc_refused_writes(enum mcu_ipc_region id)
 }
 EXPORT_SYMBOL(mcu_ipc_refused_writes);
 
+static DEFINE_MUTEX(mcu_ipc_arm_lock);
+
 /*
- * Arm the mailbox (G-CP armed only): allow writes, clear every pending
- * AP-side interrupt as 4.9's probe did (INTCR1), then request the interrupt
- * and make it a wakeup source. Once only; never disarmed.
+ * Arm the mailbox (G-CP armed only). The interrupt is installed first,
+ * disabled (IRQF_NO_AUTOEN), while writes are still refused: if that fails
+ * nothing changes (writes stay refused; another call retries the request).
+ * Only then are writes allowed, every pending AP-side interrupt cleared as
+ * 4.9's probe did (INTCR1), and the interrupt enabled and made a wakeup
+ * source. Nothing can fail after writes are allowed, so armed always means
+ * the interrupt is installed. Never disarmed.
  */
 int mcu_ipc_arm(enum mcu_ipc_region id)
 {
 	struct mcu_ipc_drv_data *d;
-	int err;
+	int err = 0;
 
 	if (!mcu_ipc_ready(id))
 		return -EPROBE_DEFER;
 	d = &mcu_dat[id];
+
+	mutex_lock(&mcu_ipc_arm_lock);
 	if (READ_ONCE(d->armed))
-		return 0;
+		goto out;
+
+	if (!d->irq_installed) {
+		err = devm_request_irq(d->mcu_ipc_dev, d->irq, mcu_ipc_handler,
+				       IRQF_NO_AUTOEN, dev_name(d->mcu_ipc_dev), d);
+		if (err) {
+			dev_err(d->mcu_ipc_dev, "Can't request MCU_IPC IRQ %d (%d): stays disarmed\n",
+				d->irq, err);
+			goto out;
+		}
+		WRITE_ONCE(d->irq_installed, true);
+	}
 
 	WRITE_ONCE(d->armed, true);
 	mcu_ipc_writel(id, 0xFFFF, EXYNOS_MCU_IPC_INTCR1);
+	enable_irq(d->irq);
 
-	err = devm_request_irq(d->mcu_ipc_dev, d->irq, mcu_ipc_handler, 0,
-			       dev_name(d->mcu_ipc_dev), d);
-	if (err) {
-		dev_err(d->mcu_ipc_dev, "Can't request MCU_IPC IRQ %d (%d)\n",
-			d->irq, err);
-		return err;
-	}
 	device_init_wakeup(d->mcu_ipc_dev, true);
-	err = enable_irq_wake(d->irq);
-	if (err)
-		dev_err(d->mcu_ipc_dev, "enable_irq_wake(%d) failed (%d)\n",
-			d->irq, err);
+	if (enable_irq_wake(d->irq))
+		dev_err(d->mcu_ipc_dev, "enable_irq_wake(%d) failed\n", d->irq);
 	else
 		d->wake_enabled = true;
 	dev_info(d->mcu_ipc_dev, "armed (G-CP): writes allowed, irq %d%s\n",
 		 d->irq, d->wake_enabled ? ", wakeup" : "");
-	return 0;
+out:
+	mutex_unlock(&mcu_ipc_arm_lock);
+	return err;
 }
 EXPORT_SYMBOL(mcu_ipc_arm);
 

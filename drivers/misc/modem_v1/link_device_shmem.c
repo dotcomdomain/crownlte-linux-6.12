@@ -424,6 +424,10 @@ static void qos_table_from_devfreq(struct mem_link_device *mld,
 /* called from misc_open (process context) at INIT_END */
 static void write_clk_table_to_shmem(struct mem_link_device *mld)
 {
+	static const char *const names[4] = { "CL0", "CL1", "MIF", "INT" };
+	const struct freq_table *tabs[4] = {
+		&mld->cl0_table, &mld->cl1_table, &mld->mif_table, &mld->int_table,
+	};
 	struct clock_table *clk_tb;
 	u32 *clk_data;
 	size_t bytes;
@@ -464,7 +468,8 @@ static void write_clk_table_to_shmem(struct mem_link_device *mld)
 	strcpy(clk_tb->table_info[3].table_name, "INT");
 	clk_tb->table_info[3].table_count = mld->int_table.num_of_table;
 
-	clk_data = (u32 *)&(clk_tb->table_info[clk_tb->total_table_count]);
+	/* 4 tables: never re-read the count from CP-writable memory */
+	clk_data = (u32 *)&(clk_tb->table_info[4]);
 
 	/* CL0 */
 	for (i = 0; i < mld->cl0_table.num_of_table; i++) {
@@ -490,22 +495,22 @@ static void write_clk_table_to_shmem(struct mem_link_device *mld)
 		clk_data++;
 	}
 
-	mif_info("PARSER_VERSION: %s\n", clk_tb->parser_version);
-	mif_info("TOTAL_TABLE_COUNT: %d\n", clk_tb->total_table_count);
+	/*
+	 * Logged (4.9 format) from the kernel's own tables: the shared copy
+	 * is CP-writable, so neither its strings nor its counts are read back.
+	 */
+	mif_info("PARSER_VERSION: CT0\n");
+	mif_info("TOTAL_TABLE_COUNT: %d\n", 4);
 
-	for (i = 0; i < clk_tb->total_table_count; i++) {
-		mif_info("TABLE_NAME[%d] : %s\n", i+1,
-			clk_tb->table_info[i].table_name);
-		mif_info("TABLE_COUNT[%d]: %d\n", i+1,
-			clk_tb->table_info[i].table_count);
+	for (i = 0; i < 4; i++) {
+		mif_info("TABLE_NAME[%d] : %s\n", i + 1, names[i]);
+		mif_info("TABLE_COUNT[%d]: %d\n", i + 1, tabs[i]->num_of_table);
 	}
 
-	clk_data = (u32 *)&(clk_tb->table_info[clk_tb->total_table_count]);
-
-	for (i = 0; i < clk_tb->total_table_count; i++) {
-		for (j = 0; j < clk_tb->table_info[i].table_count; j++)
+	for (i = 0; i < 4; i++) {
+		for (j = 0; j < tabs[i]->num_of_table; j++)
 			mif_info("CLOCK_TABLE[%d][%d] : %d\n",
-				i+1, j+1, *clk_data++);
+				i + 1, j + 1, tabs[i]->freq[j]);
 	}
 }
 
@@ -1345,9 +1350,9 @@ static struct sk_buff *rxq_read(struct mem_link_device *mld,
 
 	/* Check the config field in the header */
 	if (unlikely(!sipc5_start_valid(hdr))) {
-		mif_err("%s: ERR! %s BAD CFG 0x%02X (in:%d out:%d rest:%d)\n",
-			ld->name, dev->name, hdr[SIPC5_CONFIG_OFFSET],
-			in, out, rest);
+		/* the header bytes are CP data: never logged */
+		mif_err("%s: ERR! %s BAD CFG (in:%d out:%d rest:%d)\n",
+			ld->name, dev->name, in, out, rest);
 		goto bad_msg;
 	}
 
@@ -1380,9 +1385,8 @@ static struct sk_buff *rxq_read(struct mem_link_device *mld,
 	return skb;
 
 bad_msg:
-	mif_err("%s%s%s: ERR! BAD MSG: %02x %02x %02x %02x\n",
-		ld->name, arrow(RX), ld->mc->name,
-		hdr[0], hdr[1], hdr[2], hdr[3]);
+	mif_err("%s%s%s: ERR! BAD MSG (header bytes not logged)\n",
+		ld->name, arrow(RX), ld->mc->name);
 	set_rxq_tail(dev, in);	/* Reset tail (out) pointer */
 	shmem_forced_cp_crash(mld, CRASH_REASON_MIF_RX_BAD_DATA,
 		"ERR! BAD MSG from CP in rxq_read()");
@@ -1877,7 +1881,7 @@ static int shmem_init_comm(struct link_device *ld, struct io_device *iod)
 
 	/* INIT_END writes the clock table and rings the CP: only for a CP
 	 * that G-CP let this boot power up (M0: rild may open the nodes). */
-	if (!mg_cp_stop_needed(&mc->gate)) {
+	if (!mg_cp_running(&mc->gate)) {
 		mif_info("%s: %s opened, no INIT_END (%s)\n", ld->name, iod->name,
 			 mg_hw_allowed(&mc->gate) ? "CP not powered" : "G-CP closed");
 		return 0;
@@ -1932,7 +1936,7 @@ static int shmem_send(struct link_device *ld, struct io_device *iod,
 	u8 ch = iod->id;
 
 	/* every path below writes CP memory (and rings the CP) */
-	if (unlikely(!mg_cp_stop_needed(&mc->gate))) {
+	if (unlikely(!mg_cp_running(&mc->gate))) {
 		mif_err_limited("%s: %s write refused (%s)\n", ld->name, iod->name,
 				mg_hw_allowed(&mc->gate) ? "CP not powered" : "G-CP closed");
 		return -EPERM;
@@ -2082,6 +2086,40 @@ static int shmem_xmit_boot(struct link_device *ld, struct io_device *iod,
  * powers the CP through PMUCAL (cal_cp_init(): CP_CTRL_NS/S via SMC only),
  * as 4.9 did. Mode 0 hands the BOOT window to EL3: it is unmapped first.
  */
+/*
+ * The first SECURITY_REQ powers the CP (4.9: "CP first Init!"). A failed
+ * status read or init sequence (a PMUCAL wait timeout, an EL3 CP_CTRL
+ * error) is returned to cbd and the secure-boot SMC is skipped; the gate
+ * then refuses every boot request until reboot, and a partly powered CP is
+ * still stopped by MODEM_OFF and the shutdown path (mg_cp_stop_needed).
+ */
+static int shmem_cp_first_init(struct link_device *ld)
+{
+	struct modem_ctl *mc = ld->mc;
+	int st, ret;
+
+	st = ss310ap_cp_status();
+	if (st < 0) {
+		mg_cp_init_failed(&mc->gate);
+		mif_err("%s: CP status read failed (%d): secure-boot SMC skipped, CP boot refused until reboot\n",
+			ld->name, st);
+		return st;
+	}
+	if (st == 0) {
+		mif_err("CP first Init!\n");
+		mg_cp_init_begin(&mc->gate);
+		ret = ss310ap_cp_init();
+		if (ret) {
+			mg_cp_init_failed(&mc->gate);
+			mif_err("%s: CP init failed (%d): secure-boot SMC skipped, CP boot refused until reboot\n",
+				ld->name, ret);
+			return ret < 0 ? ret : -EIO;
+		}
+	}
+	mg_cp_powered(&mc->gate);
+	return 0;
+}
+
 static int shmem_security_request(struct link_device *ld, struct io_device *iod,
 				unsigned long arg)
 {
@@ -2131,11 +2169,11 @@ static int shmem_security_request(struct link_device *ld, struct io_device *iod,
 	if (shm_get_use_cp_memory_map_flag() && msr.mode == 0)
 		msr.mode |= (unsigned int)shm_get_phys_base();
 	if (!mc->gate.cp_powered) {
-		if (ss310ap_cp_status() == 0) {
-			mif_err("CP first Init!\n");
-			ss310ap_cp_init();
+		err = shmem_cp_first_init(ld);
+		if (err) {
+			exynos_smc(SMC_ID_CLK, SSS_CLK_DISABLE, 0, 0);
+			return err;
 		}
-		mg_cp_powered(&mc->gate);
 	}
 	err = exynos_smc(SMC_ID, msr.mode, param2, param3);
 	exynos_smc(SMC_ID_CLK, SSS_CLK_DISABLE, 0, 0);
@@ -2482,21 +2520,21 @@ static int shmem_ioctl(struct link_device *ld, struct io_device *iod,
 
 	case IOCTL_MODEM_GET_CP_BOOTLOG:
 	{
+		/*
+		 * 4.9 printed the CP boot loader text here. CP text can carry
+		 * NV or IMEI bytes, so 6.12 never reads or logs it: only the
+		 * length word is checked and the length logged.
+		 */
 		struct mem_link_device *mld = ld_to_mem_link_device(ld);
 		u8 __iomem *base = mld->base + SHMEM_BOOTLOG_BASE;
-		char str[SHMEM_BOOTLOG_BUFF + 1];
 		unsigned int size = readb(base) + (readb(base + 1) << 8)
 				 + (readb(base + 2) << 16) + (readb(base + 3) << 24);
-		if (size <= 0 || size > SHMEM_BOOTLOG_BUFF - SHMEM_BOOTLOG_OFFSET) {
-			mif_info("Invalid CP boot log[%d]\n", size);
+
+		if (size == 0 || size > SHMEM_BOOTLOG_BUFF - SHMEM_BOOTLOG_OFFSET) {
+			mif_info("Invalid CP boot log length\n");
 			return -EINVAL;
 		}
-
-		/* CP boot loader text: printable characters only, terminated */
-		memset(str, 0, sizeof(str));
-		memcpy_fromio(str, base + SHMEM_BOOTLOG_OFFSET, size);
-		mg_sanitize_text(str, sizeof(str));
-		mif_info("CP boot log[%d] : %s\n", size, str);
+		mif_info("CP boot log: %u bytes (text not logged)\n", size);
 		break;
 	}
 
@@ -3341,6 +3379,36 @@ static const struct attribute_group napi_group = {		\
 	.name = "napi",
 };
 
+/*
+ * Unregister every mailbox callback of @mld (sleeps: mcu_ipc synchronises
+ * with a running handler). Callbacks never registered are skipped (-EINVAL).
+ * The link creation error path calls it before freeing mld; devres calls it
+ * on a later modem_probe() failure.
+ */
+static void shmem_release_mbox(void *data)
+{
+	struct mem_link_device *mld = data;
+
+	mcu_ipc_unregister_handler(MCU_CP, mld->irq_cp2ap_msg, shmem_irq_handler);
+	mcu_ipc_unregister_handler(MCU_CP, mld->irq_perf_req_cpu, shmem_qos_cpu_req_handler);
+	mcu_ipc_unregister_handler(MCU_CP, mld->irq_perf_req_mif, shmem_qos_mif_req_handler);
+	mcu_ipc_unregister_handler(MCU_CP, mld->irq_perf_req_int, shmem_qos_int_req_handler);
+	mcu_ipc_unregister_handler(MCU_CP, mld->irq_cp2ap_wakelock, shmem_cp2ap_wakelock_handler);
+	mcu_ipc_unregister_handler(MCU_CP, mld->irq_cp2ap_status, shmem_tx_state_handler);
+}
+
+/* devres (later modem_probe() failure): also no QoS work left to run */
+static void shmem_release_mbox_devm(void *data)
+{
+	struct mem_link_device *mld = data;
+
+	shmem_release_mbox(mld);
+	cancel_work_sync(&mld->pm_qos_work_cpu);
+	cancel_work_sync(&mld->pm_qos_work_mif);
+	cancel_work_sync(&mld->pm_qos_work_int);
+	cancel_work_sync(&mld->pm_qos_work);
+}
+
 struct link_device *shmem_create_link_device(struct platform_device *pdev)
 {
 	struct modem_data *modem;
@@ -3691,6 +3759,14 @@ struct link_device *shmem_create_link_device(struct platform_device *pdev)
 		goto error;
 	}
 
+	/*
+	 * Nothing below fails: from here a later modem_probe() failure (an
+	 * io device, the link list) releases the callbacks through devres,
+	 * before it frees msd and mc that they reach.
+	 */
+	if (devm_add_action_or_reset(&pdev->dev, shmem_release_mbox_devm, mld))
+		goto error;
+
 	/* Link mem_link_device to modem_data */
 	modem->mld = mld;
 
@@ -3720,6 +3796,7 @@ struct link_device *shmem_create_link_device(struct platform_device *pdev)
 
 error:
 	/* probe failure: the platform device stays unbound (no remove path) */
+	shmem_release_mbox(mld);
 	if (mld->cp_ws)
 		wakeup_source_unregister(mld->cp_ws);
 	if (mld->dummy_net) {

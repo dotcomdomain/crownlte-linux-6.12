@@ -460,7 +460,6 @@ struct modem_shared {
 	spinlock_t lock;
 
 	/* CP crash information */
-	char cp_crash_info[530];
 
 	/* loopbacked IP address
 	 * default is 0.0.0.0 (disabled)

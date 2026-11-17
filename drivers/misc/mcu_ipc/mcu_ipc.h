@@ -33,7 +33,8 @@ struct mcu_ipc_drv_data {
 	spinlock_t reg_lock;
 
 	bool probed;		/* registers mapped, clock held */
-	bool armed;		/* G-CP: writes allowed, irq requested */
+	bool irq_installed;	/* interrupt requested (enabled once armed) */
+	bool armed;		/* G-CP: writes allowed; implies irq_installed */
 	bool wake_enabled;
 	atomic_t refused_writes;
 };

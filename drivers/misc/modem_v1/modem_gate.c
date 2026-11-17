@@ -18,7 +18,12 @@
  *             cal_cp_init() powered in this boot (4.9 always issued them
  *             after SECURITY_REQ; AP2CP_CFG is unpowered before that);
  *           - CP dumps (dump boot mode, dump ioctls, RAMDUMP) and CP RAM
- *             logging are refused (debug level LOW never asks, D5/D10).
+ *             logging are refused (debug level LOW never asks, D5/D10);
+ *           - if the CP status read or the cal_cp_init() sequence fails,
+ *             the secure-boot SMC is skipped and every later request that
+ *             could power, reset or boot the CP is refused until reboot
+ *             (the CP may be partly powered: only MODEM_OFF and the
+ *             shutdown path, which stop it, still run).
  *  IOCTL_MODEM_CP_UPLOAD never panics (D5): log only, in every state.
  */
 
@@ -38,6 +43,7 @@ static const char *const mg_names[MG_NR_VERDICTS] = {
 	[MG_REFUSE_NOT_POWERED] = "CP not initialised in this boot",
 	[MG_REFUSE_UNSUPPORTED] = "CP dump/RAM logging not supported (debug LOW)",
 	[MG_LOG_ONLY] = "log only (D5)",
+	[MG_REFUSE_CP_FAILED] = "CP init failed in this boot (reboot to retry)",
 };
 
 void mg_init(struct modem_gate *g, bool dt_gcp, bool dt_readonly)
@@ -45,6 +51,8 @@ void mg_init(struct modem_gate *g, bool dt_gcp, bool dt_readonly)
 	g->readonly = dt_readonly;
 	g->armed = dt_gcp && !dt_readonly;
 	g->cp_powered = false;
+	g->cp_partial = false;
+	g->cp_failed = false;
 	g->secured = false;
 	g->refusals = 0;
 }
@@ -54,26 +62,49 @@ bool mg_hw_allowed(const struct modem_gate *g)
 	return g->armed;
 }
 
-bool mg_cp_stop_needed(const struct modem_gate *g)
+bool mg_cp_running(const struct modem_gate *g)
 {
 	return g->armed && g->cp_powered;
 }
 
+bool mg_cp_stop_needed(const struct modem_gate *g)
+{
+	return g->armed && (g->cp_powered || g->cp_partial);
+}
+
+void mg_cp_init_begin(struct modem_gate *g)
+{
+	if (g->armed && !g->cp_failed)
+		g->cp_partial = true;
+}
+
 void mg_cp_powered(struct modem_gate *g)
 {
-	if (g->armed)
+	if (g->armed && !g->cp_failed) {
 		g->cp_powered = true;
+		g->cp_partial = false;
+	}
+}
+
+void mg_cp_init_failed(struct modem_gate *g)
+{
+	if (g->armed && !g->cp_powered)
+		g->cp_failed = true;
 }
 
 static enum mg_verdict armed_or_closed(const struct modem_gate *g)
 {
-	return g->armed ? MG_ALLOW : MG_REFUSE_CLOSED;
+	if (!g->armed)
+		return MG_REFUSE_CLOSED;
+	return g->cp_failed ? MG_REFUSE_CP_FAILED : MG_ALLOW;
 }
 
 static enum mg_verdict needs_power(const struct modem_gate *g)
 {
 	if (!g->armed)
 		return MG_REFUSE_CLOSED;
+	if (g->cp_failed)
+		return MG_REFUSE_CP_FAILED;
 	return g->cp_powered ? MG_ALLOW : MG_REFUSE_NOT_POWERED;
 }
 
@@ -86,7 +117,9 @@ enum mg_verdict mg_ioctl(const struct modem_gate *g, unsigned int cmd)
 	case IOCTL_MODEM_BOOT_OFF:
 	case IOCTL_MODEM_DL_START:
 		return needs_power(g);
+	/* stopping is always allowed on an armed gate, failed init included */
 	case IOCTL_MODEM_OFF:
+		return g->armed ? MG_ALLOW : MG_REFUSE_CLOSED;
 	case IOCTL_MODEM_RESET:
 	case IOCTL_MODEM_FW_UPDATE:
 	case IOCTL_MODEM_FORCE_CRASH_EXIT:
@@ -126,6 +159,8 @@ enum mg_verdict mg_xmit_boot(const struct modem_gate *g, u32 fw_mode)
 		return MG_REFUSE_CLOSED;
 	if (fw_mode != 0)	/* 1: dump boot loader into the IPC window */
 		return MG_REFUSE_UNSUPPORTED;
+	if (g->cp_failed)
+		return MG_REFUSE_CP_FAILED;
 	return g->secured ? MG_REFUSE_SECURED : MG_ALLOW;
 }
 
@@ -136,13 +171,13 @@ enum mg_verdict mg_sec_req_pre(const struct modem_gate *g, u32 mode)
 	switch (mode) {
 	case CP_BOOT_MODE_NORMAL:
 	case CP_BOOT_RE_INIT:
-		return MG_ALLOW;
+		return g->cp_failed ? MG_REFUSE_CP_FAILED : MG_ALLOW;
 	case CP_BOOT_MODE_DUMP:
 	case CP_BOOT_REQ_CP_RAM_LOGGING:
 		return MG_REFUSE_UNSUPPORTED;
 	default:
 		/* shm_get_security_param*() reject it with -EINVAL, as 4.9 */
-		return MG_ALLOW;
+		return g->cp_failed ? MG_REFUSE_CP_FAILED : MG_ALLOW;
 	}
 }
 
@@ -175,18 +210,3 @@ void mg_count(struct modem_gate *g, enum mg_verdict v)
 		g->refusals++;
 }
 
-unsigned int mg_sanitize_text(char *s, unsigned int n)
-{
-	unsigned int i;
-
-	if (!n)
-		return 0;
-	for (i = 0; i < n - 1 && s[i]; i++) {
-		unsigned char c = (unsigned char)s[i];
-
-		if (c != '\n' && (c < 0x20 || c > 0x7e))
-			s[i] = '.';
-	}
-	s[i] = '\0';
-	return i;
-}

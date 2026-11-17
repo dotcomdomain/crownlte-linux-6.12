@@ -24,13 +24,19 @@ enum mg_verdict {
 	MG_REFUSE_NOT_POWERED,	/* CP never initialised in this boot: -EPERM */
 	MG_REFUSE_UNSUPPORTED,	/* CP dump / RAM logging (D5 debug LOW, D10): -EPERM */
 	MG_LOG_ONLY,		/* IOCTL_MODEM_CP_UPLOAD (D5): log, return 0, no panic */
+	MG_REFUSE_CP_FAILED,	/* CP status/init failed in this boot: -EPERM until reboot */
 	MG_NR_VERDICTS
 };
 
 struct modem_gate {
 	bool armed;		/* DT samsung,crownlte-g-cp, and not readonly */
 	bool readonly;		/* DT samsung,crownlte-cp-readonly (M0) */
-	bool cp_powered;	/* cal_cp_init() ran in this boot */
+	bool cp_powered;	/* cal_cp_init() completed in this boot */
+	bool cp_partial;	/* cal_cp_init() started and did not complete:
+				 * the CP may be partly powered (stop it at
+				 * shutdown) but is not running */
+	bool cp_failed;		/* cal_cp_status()/cal_cp_init() failed in this
+				 * boot: no further boot request until reboot */
 	bool secured;		/* a mode-0 secure-boot SMC was issued and no
 				 * mode-2 re-init has returned CP_NO_ERROR since */
 	u32 refusals;		/* refused requests, any reason */
@@ -51,24 +57,26 @@ enum mg_verdict mg_sec_req_pre(const struct modem_gate *g, u32 mode);
 bool mg_sec_req_unmap_boot(u32 mode);
 /* after the SMC with its return value (smc_err_string index) */
 void mg_sec_req_post(struct modem_gate *g, u32 mode, int smc_ret);
-/* cal_cp_init() ran (first SECURITY_REQ that reached the SMC) */
+/*
+ * First SECURITY_REQ that reaches the CP power-up: mg_cp_init_begin() before
+ * cal_cp_init(), then mg_cp_powered() if it (or the status read showing an
+ * initialised CP) succeeded, or mg_cp_init_failed() if the status read or
+ * the init sequence failed; the secure-boot SMC is then skipped.
+ */
+void mg_cp_init_begin(struct modem_gate *g);
 void mg_cp_powered(struct modem_gate *g);
+void mg_cp_init_failed(struct modem_gate *g);
 
 /* write-capable paths (mailbox, CP memory, PMU) may run */
 bool mg_hw_allowed(const struct modem_gate *g);
-/* reboot / power-off must stop the CP (modem_shutdown) */
+/* a CP this boot powered up completely: INIT_END, IPC writes, PM notices */
+bool mg_cp_running(const struct modem_gate *g);
+/* off / reset / reboot / power-off must stop the CP: powered or partly powered */
 bool mg_cp_stop_needed(const struct modem_gate *g);
 
 /* -EPERM for every refusal, 0 for MG_ALLOW and MG_LOG_ONLY */
 int mg_errno(enum mg_verdict v);
 const char *mg_verdict_str(enum mg_verdict v);
 void mg_count(struct modem_gate *g, enum mg_verdict v);
-
-/*
- * Make @s (buffer of @n bytes) a printable, NUL-terminated string in place:
- * stops at the first NUL, maps control and non-ASCII bytes to '.', keeps
- * '\n'; always writes a terminator inside @n. Returns the string length.
- */
-unsigned int mg_sanitize_text(char *s, unsigned int n);
 
 #endif

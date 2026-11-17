@@ -685,7 +685,7 @@ static int modem_suspend(struct device *pdev)
 {
 	struct modem_ctl *mc = dev_get_drvdata(pdev);
 
-	if (!mc || !mg_cp_stop_needed(&mc->gate))
+	if (!mc || !mg_cp_running(&mc->gate))
 		return 0;
 
 	modem_tell_cp_pm(mc, false);
@@ -699,7 +699,7 @@ static int modem_resume(struct device *pdev)
 {
 	struct modem_ctl *mc = dev_get_drvdata(pdev);
 
-	if (!mc || !mg_cp_stop_needed(&mc->gate))
+	if (!mc || !mg_cp_running(&mc->gate))
 		return 0;
 
 	set_wakeup_packet_log(false);

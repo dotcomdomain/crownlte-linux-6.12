@@ -26,6 +26,7 @@
 #include <net/ip.h>
 #include <linux/ip.h>
 #include <linux/tcp.h>
+#include <linux/slab.h>
 
 #include "modem_prj.h"
 #include "modem_utils.h"
@@ -778,22 +779,29 @@ static long __misc_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	{
 		/*
 		 * D5: 4.9 panicked here ("Go to UPLOAD mode", debug MID/HIGH).
-		 * 6.12 has no Samsung upload mode: log the crash string and
-		 * return 0; the debug level stays LOW.
+		 * 6.12 has no Samsung upload mode: return 0; the debug level
+		 * stays LOW. The crash text comes from userspace and can carry
+		 * NV or IMEI bytes, so it is never logged: the same
+		 * CP_CRASH_INFO_SIZE bytes as 4.9 are copied (same -EFAULT
+		 * cases), measured and wiped; only the length is logged.
 		 */
-		char *info = iod->msd->cp_crash_info;
-		size_t tag = strlen(CP_CRASH_TAG);
-		void __user *user_buff = (void __user *)arg;
+		size_t len = 0;
 
-		BUILD_BUG_ON(sizeof(iod->msd->cp_crash_info) <
-			     sizeof(CP_CRASH_TAG) + CP_CRASH_INFO_SIZE);
-		memset(info, 0, sizeof(iod->msd->cp_crash_info));
-		strscpy(info, CP_CRASH_TAG, sizeof(iod->msd->cp_crash_info));
-		if (arg && copy_from_user(info + tag, user_buff, CP_CRASH_INFO_SIZE))
-			return -EFAULT;
-		mg_sanitize_text(info, sizeof(iod->msd->cp_crash_info));
-		mif_err("%s: IOCTL_MODEM_CP_UPLOAD by %s: log only, no panic (D5): %s\n",
-			iod->name, current->comm, info);
+		if (arg) {
+			char *info = kzalloc(CP_CRASH_INFO_SIZE, GFP_KERNEL);
+
+			if (!info)
+				return -ENOMEM;
+			if (copy_from_user(info, (void __user *)arg,
+					   CP_CRASH_INFO_SIZE)) {
+				kfree_sensitive(info);
+				return -EFAULT;
+			}
+			len = strnlen(info, CP_CRASH_INFO_SIZE);
+			kfree_sensitive(info);
+		}
+		mif_err("%s: IOCTL_MODEM_CP_UPLOAD by %s: log only, no panic (D5), text not logged (%zu bytes)\n",
+			iod->name, current->comm, len);
 		return 0;
 	}
 

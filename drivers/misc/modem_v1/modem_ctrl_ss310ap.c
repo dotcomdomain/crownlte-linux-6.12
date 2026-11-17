@@ -509,7 +509,11 @@ static void ss310ap_get_pdata(struct modem_ctl *mc, struct modem_data *modem)
 	mc->sbi_crash_type_pos = mbx->sbi_crash_type_pos;
 }
 
-/* G-CP armed only: CP_FAIL (index 0) and CP_WDT (index 1), both disabled */
+/*
+ * G-CP armed only: CP_FAIL (index 0) and CP_WDT (index 1), both disabled.
+ * Device-managed, requested after mc was allocated: a probe failure frees
+ * them (free_irq synchronises) before devres frees mc.
+ */
 static int ss310ap_request_cp_irqs(struct modem_ctl *mc,
 				   struct platform_device *pdev)
 {
@@ -520,7 +524,7 @@ static int ss310ap_request_cp_irqs(struct modem_ctl *mc,
 	if (irq < 0)
 		return irq;
 	mif_init_irq(&mc->irq_cp_fail, irq, "cp_fail", flags);
-	ret = mif_request_irq(&mc->irq_cp_fail, cp_fail_handler, mc);
+	ret = mif_request_irq(mc->dev, &mc->irq_cp_fail, cp_fail_handler, mc);
 	if (ret)
 		return ret;
 	/* CP_FAIL interrupt must be enabled only during CP booting */
@@ -530,12 +534,20 @@ static int ss310ap_request_cp_irqs(struct modem_ctl *mc,
 	if (irq < 0)
 		return irq;
 	mif_init_irq(&mc->irq_cp_wdt, irq, "cp_wdt", flags);
-	ret = mif_request_irq(&mc->irq_cp_wdt, cp_wdt_handler, mc);
+	ret = mif_request_irq(mc->dev, &mc->irq_cp_wdt, cp_wdt_handler, mc);
 	if (ret)
 		return ret;
 	/* CP_WDT interrupt must be enabled only after CP booting */
 	mc->irq_cp_wdt.active = false;
 	return 0;
+}
+
+/* devres, on probe failure before mc is freed: no mailbox callback reaches mc */
+static void ss310ap_release_mbox(void *data)
+{
+	struct modem_ctl *mc = data;
+
+	mcu_ipc_unregister_handler(MCU_CP, mc->irq_phone_active, cp_active_handler);
 }
 
 int ss310ap_init_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata)
@@ -574,6 +586,9 @@ int ss310ap_init_modemctl_device(struct modem_ctl *mc, struct modem_data *pdata)
 				mc->irq_phone_active, ret);
 		return ret;
 	}
+	ret = devm_add_action_or_reset(mc->dev, ss310ap_release_mbox, mc);
+	if (ret)
+		return ret;
 
 	mif_err("---\n");
 	return 0;

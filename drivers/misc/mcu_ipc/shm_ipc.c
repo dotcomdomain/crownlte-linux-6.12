@@ -329,7 +329,6 @@ static int shm_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	void *cp_mem_base;
-	char table_id_ver[5];
 	unsigned int tmp;
 	int verify, i, ret;
 
@@ -363,10 +362,10 @@ static int shm_probe(struct platform_device *pdev)
 			return -EINVAL;
 		}
 		pdata.use_cp_memory_map = 1;
-		memcpy(table_id_ver, &tmp, 4);
-		table_id_ver[4] = '\0';
 		pdata.cp_size = cp_mem_map.dram_size;
-		dev_info(dev, "table_id_ver: %s\n", table_id_ver);
+		/* CP memory bytes are never printed as text: the version as a number */
+		dev_info(dev, "table_id_ver: MEM, version byte 0x%02x\n",
+			 (tmp >> 24) & 0xff);
 		dev_info(dev, "bin_count: %u\n", cp_mem_map.ext_bin_count);
 		dev_info(dev, "cp dram_size: 0x%08X\n", pdata.cp_size);
 		dev_info(dev, "ext_mem_size: 0x%08X\n", cp_mem_map.ext_mem_size);

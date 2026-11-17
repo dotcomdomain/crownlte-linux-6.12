@@ -258,11 +258,13 @@ void mif_init_irq(struct modem_irq *irq, unsigned int num, const char *name,
 	mif_info("name:%s num:%d flags:0x%08lX\n", name, num, flags);
 }
 
-int mif_request_irq(struct modem_irq *irq, irq_handler_t isr, void *data)
+/* device-managed: freed (and synchronised) when @dev's probe fails */
+int mif_request_irq(struct device *dev, struct modem_irq *irq,
+		    irq_handler_t isr, void *data)
 {
 	int ret;
 
-	ret = request_irq(irq->num, isr, irq->flags, irq->name, data);
+	ret = devm_request_irq(dev, irq->num, isr, irq->flags, irq->name, data);
 	if (ret) {
 		mif_err("%s: ERR! request_irq fail (%d)\n", irq->name, ret);
 		return ret;
