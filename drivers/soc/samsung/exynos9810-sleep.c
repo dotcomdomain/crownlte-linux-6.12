@@ -47,6 +47,7 @@
 
 #define pr_fmt(fmt) "sleep: " fmt
 
+#include <linux/alarmtimer.h>
 #include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
@@ -54,6 +55,7 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/irq.h>
+#include <linux/irqdesc.h>
 #include <linux/irqdomain.h>
 #include <linux/ktime.h>
 #include <linux/mfd/syscon.h>
@@ -69,6 +71,7 @@
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 #include <linux/sysfs.h>
+#include <linux/timekeeping.h>
 #include <linux/wakeup_reason.h>
 
 #include <asm/arch_timer.h>
@@ -196,7 +199,12 @@ struct e9s_cycle {
 	u32 eint_pend[ALIVE_NR_WAKE_BANKS];
 	u32 inform0, grp2_en, m610;
 	u64 cnt0, cnt1;			/* CNTPCT around the SMC */
+	bool wdt_armed;			/* int16: CL0 watchdog armed at .enter */
+	unsigned int wdt_timeout;	/* its timeout then, seconds */
 };
+
+#define E9S_PLAN_MAX		4
+#define E9S_PLAN_ATTEMPTS	3
 
 static struct e9s {
 	struct device *dev;
@@ -221,6 +229,10 @@ static struct e9s {
 	bool deep_default;
 	u32 dpu_status_off;		/* PMU DPU_STATUS */
 	bool display_trial;		/* samsung,deep-display-retention-trial */
+	/* int16 unattended sleep test, trial DTBs only (section "trial" below) */
+	bool trial_usb_host_ok;		/* samsung,trial-deep-on-usb-host */
+	unsigned int plan_n;		/* samsung,trial-sleep-plan steps, 0: none */
+	u32 plan_mode[E9S_PLAN_MAX], plan_s[E9S_PLAN_MAX];
 	struct device_node *ufs_np;	/* NULL: no UFS host in the DT */
 
 	/* policy (arb_lock) */
@@ -607,6 +619,8 @@ static void e9s_fold_faults_locked(void)
 			       fault_name[i]);
 }
 
+static bool e9s_plan_force_s2idle(void);
+
 static suspend_state_t e9s_arbiter(void)
 {
 	struct e9810_inputs in = { };
@@ -617,8 +631,14 @@ static suspend_state_t e9s_arbiter(void)
 	mutex_lock(&e9s.arb_lock);
 	e9s_fold_faults_locked();
 	in.user_allowed = e9s.user_allowed;
+	/* trial plan: an s2idle step is a deep request turned down as "user" */
+	if (e9s_plan_force_s2idle())
+		in.user_allowed = 0;
 	now = boot_ms();
 	v = e9810_sleep_vetoes(&e9s.pol, &in, now);
+	/* trial only: deep with a USB host attached (the link drops while asleep) */
+	if (e9s.trial_usb_host_ok)
+		v &= ~(1U << E9810_VETO_USB_HOST);
 	e9s.cnt_deep_req++;
 	if (v) {
 		e9s.cnt_demoted++;
@@ -815,6 +835,8 @@ static int e9s_enter(suspend_state_t state)
 			e9s_required(), c->m610, c->inform0, c->grp2_en,
 			w.enabled ? "armed " : "stopped ", w.enabled ? w.timeout : 0);
 
+	c->wdt_armed = w.enabled;
+	c->wdt_timeout = w.timeout;
 	c->cnt0 = __arch_counter_get_cntpct();
 	ret = cpu_suspend(0, e9s_finisher);
 	c->cnt1 = __arch_counter_get_cntpct();
@@ -1114,6 +1136,246 @@ static void e9s_end(void)
 			c->eint_pend[2], c->eint_pend[3], c->wmask_60c, ms);
 }
 
+/* ------------------------------------------------------------------------ */
+/* int16 unattended sleep test (trial DTBs only, never the daily DTB)       */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * samsung,trial-sleep-plan = <mode seconds>...: up to four steps, mode 0 =
+ * s2idle, 1 = deep. Each step is one suspend that Android starts by itself
+ * after the screen goes off: at PM_SUSPEND_PREPARE a CLOCK_BOOTTIME_ALARM is
+ * armed (the alarmtimer programs the wake alarm RTC, the S-RTC) and an s2idle
+ * step turns the deep request down (as the "user" veto); at PM_POST_SUSPEND
+ * one line gives that attempt's evidence and e9810_plan_verdict(). A step
+ * whose attempt was not its sleep is tried again (three platform cycles at
+ * most); then the next step. After the last step every later suspend prints
+ * the summary again (the trial's pstore console keeps the end of the log).
+ * samsung,trial-deep-on-usb-host lifts the usb-host veto alone (every other
+ * veto and the late checks, the USB PHY isolation included, stay).
+ */
+static struct e9s_plan {
+	struct alarm alarm;
+	bool armed, active, done;
+	unsigned int step, attempt, nocycle;
+	enum e9810_plan_result res[E9S_PLAN_MAX];
+	const char *why[E9S_PLAN_MAX];
+	u32 c_s2idle, c_slept, c_early, c_aborted, c_refused;
+	s64 gap0_ns, expiry_ns;
+	int fired;
+} e9s_plan;
+
+static const char * const e9s_plan_res_name[] = {
+	[E9810_PLAN_PASS] = "PASS",
+	[E9810_PLAN_RETRY] = "RETRY",
+	[E9810_PLAN_INCONCLUSIVE] = "INCONCLUSIVE",
+	[E9810_PLAN_FAIL] = "FAIL",
+};
+
+static enum alarmtimer_restart e9s_plan_fired(struct alarm *a, ktime_t now)
+{
+	WRITE_ONCE(e9s_plan.fired, 1);
+	return ALARMTIMER_NORESTART;
+}
+
+/* The arbiter runs in pm_suspend(), before PM_SUSPEND_PREPARE. */
+static bool e9s_plan_force_s2idle(void)
+{
+	return e9s_plan.active && !e9s_plan.done &&
+	       e9s.plan_mode[e9s_plan.step] == E9810_PLAN_S2IDLE;
+}
+
+static s64 e9s_gap_ns(void)
+{
+	return ktime_get_boottime_ns() - ktime_get_ns();
+}
+
+static void e9s_irq_name(unsigned int irq, char *buf, size_t len)
+{
+	struct irq_desc *desc = irq ? irq_to_desc(irq) : NULL;
+	unsigned long flags;
+
+	strscpy(buf, irq ? "(unnamed)" : "none", len);
+	if (!desc)
+		return;
+	raw_spin_lock_irqsave(&desc->lock, flags);
+	if (desc->action && desc->action->name)
+		strscpy(buf, desc->action->name, len);
+	raw_spin_unlock_irqrestore(&desc->lock, flags);
+}
+
+static void e9s_plan_summary(const char *when)
+{
+	struct e9s_plan *p = &e9s_plan;
+	enum e9810_plan_result all = E9810_PLAN_PASS;
+	char buf[192];
+	int n = 0;
+	unsigned int i;
+
+	buf[0] = '\0';
+	for (i = 0; i < e9s.plan_n; i++) {
+		if (p->res[i] == E9810_PLAN_FAIL)
+			all = E9810_PLAN_FAIL;
+		else if (p->res[i] != E9810_PLAN_PASS && all != E9810_PLAN_FAIL)
+			all = E9810_PLAN_INCONCLUSIVE;
+		n += scnprintf(buf + n, sizeof(buf) - n, "%s step%u %s %us %s%s%s",
+			       i ? "," : "", i + 1,
+			       e9s.plan_mode[i] ? "deep" : "s2idle", e9s.plan_s[i],
+			       e9s_plan_res_name[p->res[i]],
+			       p->why[i][0] ? ":" : "", p->why[i]);
+	}
+	pr_info("trial plan: %s: verdict=%s:%s (cycles without a platform outcome %u)\n",
+		when, e9s_plan_res_name[all], buf, p->nocycle);
+}
+
+static void e9s_plan_prepare(void)
+{
+	struct e9s_plan *p = &e9s_plan;
+	u32 ms;
+
+	if (p->done) {
+		e9s_plan_summary("done");
+		return;
+	}
+	mutex_lock(&e9s.arb_lock);
+	p->c_s2idle = e9s.cnt_s2idle;
+	p->c_slept = e9s.cnt_slept;
+	p->c_early = e9s.cnt_early;
+	p->c_aborted = e9s.cnt_aborted;
+	p->c_refused = e9s.cnt_refused;
+	mutex_unlock(&e9s.arb_lock);
+	ms = e9s.plan_s[p->step] * 1000;
+	WRITE_ONCE(p->fired, 0);
+	p->gap0_ns = e9s_gap_ns();
+	p->expiry_ns = ktime_get_boottime_ns() + (s64)ms * NSEC_PER_MSEC;
+	alarm_start(&p->alarm, ns_to_ktime(p->expiry_ns));
+	p->armed = true;
+}
+
+static void e9s_plan_post(void)
+{
+	struct e9s_plan *p = &e9s_plan;
+	struct e9810_plan_obs o = { };
+	enum e9810_plan_result r;
+	unsigned int irq = pm_wakeup_irq();
+	const char *why;
+	char name[48];
+	bool next = false;
+
+	if (p->done || !p->armed)
+		return;
+	p->armed = false;
+	alarm_try_to_cancel(&p->alarm);
+	o.mode = e9s.plan_mode[p->step];
+	o.plan_ms = e9s.plan_s[p->step] * 1000;
+	mutex_lock(&e9s.arb_lock);
+	o.d_s2idle = e9s.cnt_s2idle - p->c_s2idle;
+	o.d_slept = e9s.cnt_slept - p->c_slept;
+	o.d_early = e9s.cnt_early - p->c_early;
+	o.d_aborted = e9s.cnt_aborted - p->c_aborted;
+	o.d_refused = e9s.cnt_refused - p->c_refused;
+	o.wdt_armed = e9s.last.deep && e9s.last.wdt_armed;
+	o.wdt_timeout_s = e9s.last.wdt_timeout;
+	mutex_unlock(&e9s.arb_lock);
+	o.suspended_ms = div_s64(e9s_gap_ns() - p->gap0_ns, NSEC_PER_MSEC);
+	o.wake_offset_ms = div_s64(ktime_get_boottime_ns() - p->expiry_ns, NSEC_PER_MSEC);
+	e9s_irq_name(irq, name, sizeof(name));
+	o.wake_irq_pmic = irq && !strcmp(name, "s2mps18-irq");
+	r = e9810_plan_verdict(&o, &why);
+	if (r == E9810_PLAN_RETRY && !strcmp(why, "no-platform-cycle")) {
+		p->nocycle++;		/* the freeze or a device failed: not an attempt */
+		return;
+	}
+	p->attempt++;
+	pr_info("trial plan: step %u/%u attempt %u: want %s %u s: s2idle+%u slept+%u early+%u aborted+%u refused+%u suspended %lld ms back %+lld ms from the alarm (fired %d) wake irq %u %s wdt %s %u s: %s%s%s\n",
+		p->step + 1, e9s.plan_n, p->attempt, o.mode ? "deep" : "s2idle",
+		e9s.plan_s[p->step], o.d_s2idle, o.d_slept, o.d_early, o.d_aborted,
+		o.d_refused, o.suspended_ms, o.wake_offset_ms, READ_ONCE(p->fired),
+		irq, name, o.wdt_armed ? "armed" : "not armed", o.wdt_timeout_s,
+		e9s_plan_res_name[r], why[0] ? ": " : "", why);
+	if (r != E9810_PLAN_RETRY) {
+		p->res[p->step] = r;
+		p->why[p->step] = why;
+		next = true;
+	} else if (p->attempt >= E9S_PLAN_ATTEMPTS) {
+		p->res[p->step] = E9810_PLAN_INCONCLUSIVE;
+		p->why[p->step] = why;	/* the last attempt's reason */
+		next = true;
+	}
+	if (!next)
+		return;
+	p->step++;
+	p->attempt = 0;
+	if (p->step >= e9s.plan_n) {
+		p->done = true;
+		e9s_plan_summary("done");
+	}
+}
+
+static int e9s_plan_pm(struct notifier_block *nb, unsigned long ev, void *unused)
+{
+	if (ev == PM_SUSPEND_PREPARE)
+		e9s_plan_prepare();
+	else if (ev == PM_POST_SUSPEND)
+		e9s_plan_post();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block e9s_plan_nb = {
+	.notifier_call = e9s_plan_pm,
+};
+
+static int e9s_plan_parse(struct device *dev, struct device_node *np)
+{
+	u32 v[2 * E9S_PLAN_MAX];
+	int n, i;
+
+	e9s.trial_usb_host_ok = of_property_read_bool(np, "samsung,trial-deep-on-usb-host");
+	n = of_property_count_u32_elems(np, "samsung,trial-sleep-plan");
+	if (n == -EINVAL)
+		return 0;		/* no plan */
+	if (n <= 0 || n % 2 || n > 2 * E9S_PLAN_MAX ||
+	    of_property_read_u32_array(np, "samsung,trial-sleep-plan", v, n))
+		return -EINVAL;
+	for (i = 0; i < n / 2; i++) {
+		if (v[2 * i] > E9810_PLAN_DEEP || v[2 * i + 1] < 10 || v[2 * i + 1] > 600)
+			return -EINVAL;
+		e9s.plan_mode[i] = v[2 * i];
+		e9s.plan_s[i] = v[2 * i + 1];
+	}
+	e9s.plan_n = n / 2;
+	return 0;
+}
+
+static void e9s_trial_start(struct device *dev)
+{
+	char buf[96];
+	unsigned int i;
+	int ret, n = 0;
+
+	if (e9s.trial_usb_host_ok)
+		dev_warn(dev, "TRIAL ONLY (samsung,trial-deep-on-usb-host): deep sleep with a USB host attached; the USB link drops while asleep\n");
+	if (!e9s.plan_n)
+		return;
+	for (i = 0; i < e9s.plan_n; i++) {
+		e9s_plan.res[i] = E9810_PLAN_INCONCLUSIVE;
+		e9s_plan.why[i] = "not-run";
+	}
+	alarm_init(&e9s_plan.alarm, ALARM_BOOTTIME, e9s_plan_fired);
+	ret = register_pm_notifier(&e9s_plan_nb);
+	if (ret) {
+		dev_err(dev, "trial plan: no PM notifier (%d): plan not run\n", ret);
+		return;
+	}
+	e9s_plan.active = true;
+	for (i = 0; i < e9s.plan_n; i++)
+		n += scnprintf(buf + n, sizeof(buf) - n, "%s%s %u s", i ? ", then " : "",
+			       e9s.plan_mode[i] ? "deep" : "s2idle", e9s.plan_s[i]);
+	dev_warn(dev, "TRIAL ONLY (samsung,trial-sleep-plan): %u steps: %s; default mem_sleep %s; wake alarm RTC %s\n",
+		 e9s.plan_n, buf,
+		 e9s.deep_default ? "deep" : "s2idle (deep steps cannot run)",
+		 alarmtimer_get_rtcdev() ? "present" : "NOT present yet (the alarm needs it at each step)");
+}
+
 static const struct platform_suspend_ops e9s_ops = {
 	.valid		= suspend_valid_only_mem,
 	.begin		= e9s_begin,
@@ -1221,7 +1483,7 @@ static int e9s_parse(struct device *dev, struct device_node *np)
 	struct device_node *psci;
 	const char *def = NULL;
 	u32 fn = 0;
-	int n;
+	int n, ret;
 
 	if (of_property_read_u32(np, "samsung,sleep-mode-idx", &e9s.sleep_mode) ||
 	    e9s.sleep_mode != E9S_SYS_SLEEP)
@@ -1283,6 +1545,9 @@ static int e9s_parse(struct device *dev, struct device_node *np)
 		return -EINVAL;
 	e9s.display_trial = of_property_read_bool(np,
 						  "samsung,deep-display-retention-trial");
+	ret = e9s_plan_parse(dev, np);
+	if (ret)
+		return ret;
 	of_property_read_string(np, "samsung,mem-sleep-default", &def);
 	if (def && strcmp(def, "deep") && strcmp(def, "s2idle"))
 		return -EINVAL;
@@ -1353,6 +1618,7 @@ static int e9s_probe(struct platform_device *pdev)
 	register_syscore_ops(&e9s_syscore_ops);
 	suspend_set_ops_mem_default(&e9s_ops, e9s.deep_default);
 	suspend_set_mem_arbiter(e9s_arbiter);
+	e9s_trial_start(dev);
 
 	dev_info(dev, "armed: deep = SYS_SLEEP (mode %u, PSCI %#x state %#x), default mem_sleep %s; masks 0x610=%#x; required EINT wake bits %#x (0x60c armed by pinctrl, now %#x); USB PHYs %u%s; UFS %s; G3D status %#x; s2idle whenever the arbiter vetoes\n",
 		 e9s.sleep_mode, E9S_PSCI_FN_CPU_SUSPEND, e9s.psci_state,

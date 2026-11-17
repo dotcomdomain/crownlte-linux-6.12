@@ -4855,8 +4855,17 @@ static int mx_probe(struct i2c_client *client)
 		if (ret)
 			dev_warn(dev, "charger wdt kick: no display notifier (%d): the 4.9 safety timer counts only with a known screen-off state\n",
 				 ret);
-		m->kick_ws = wakeup_source_register(dev, "max77705-chg-wdt");
-		if (!m->kick_ws)
+		/*
+		 * int16 unattended sleep test, trial DTBs only, never the
+		 * daily: no wakeup source, so mx_kick_ws() holds nothing and
+		 * the system may sleep while charging. The charger watchdog
+		 * then ends charging ~80 s into a sleep; the first poll after
+		 * the wake kicks again and G-CHG-RESTART (when open) restarts
+		 * it. Nothing else changes.
+		 */
+		if (of_property_read_bool(dev->of_node, "samsung,trial-suspend-on-charger"))
+			dev_warn(dev, "charger wdt kick: TRIAL ONLY (samsung,trial-suspend-on-charger): no wakeup hold while charging; a sleep longer than ~80 s ends the charge until the next poll after the wake\n");
+		else if (!(m->kick_ws = wakeup_source_register(dev, "max77705-chg-wdt")))
 			dev_err(dev, "charger wdt kick: no wakeup source: a suspend longer than ~80 s while charging ends the charge\n");
 		else {
 			ret = devm_add_action_or_reset(dev, mx_ws_unregister, m);

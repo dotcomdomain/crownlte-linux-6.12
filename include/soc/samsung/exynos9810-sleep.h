@@ -316,6 +316,99 @@ static inline int e9810_wakeup_stat_spi(const unsigned int irqno[32],
 	return (int)irqno[bit];
 }
 
+/*
+ * int16 trial sleep plan (DT samsung,trial-sleep-plan; trial DTBs only, never
+ * the daily): the verdict of one attempt of a plan step. The driver arms a
+ * CLOCK_BOOTTIME_ALARM (the S-RTC wakes the system) for the step's time at
+ * PM_SUSPEND_PREPARE and observes at PM_POST_SUSPEND:
+ *  - the platform outcome deltas of that suspend (each cycle counts as
+ *    exactly one of s2idle / slept / early / aborted / refused);
+ *  - the time timekeeping was suspended (growth of BOOTTIME - MONOTONIC);
+ *  - when it was back, relative to the alarm's expiry (negative: before);
+ *  - whether the first wake IRQ was the S2MPS18 PMIC's (the RTC alarm's
+ *    interrupt chain);
+ *  - deep: whether the CL0 watchdog was armed at entry and its timeout.
+ * A step that is not this attempt's sleep (no platform cycle, a different
+ * mode, woken before the alarm by another source) is retried; a sleep of the
+ * planned kind that the alarm did not end is a FAIL; a sleep of the planned
+ * kind ended at the alarm but with incomplete evidence is INCONCLUSIVE.
+ */
+enum e9810_plan_mode {
+	E9810_PLAN_S2IDLE = 0,
+	E9810_PLAN_DEEP = 1,
+};
+
+enum e9810_plan_result {
+	E9810_PLAN_PASS,
+	E9810_PLAN_RETRY,
+	E9810_PLAN_INCONCLUSIVE,
+	E9810_PLAN_FAIL,
+};
+
+#define E9810_PLAN_EARLY_MS	2000	/* back this much before the alarm (RTC seconds resolution): woken by another source */
+#define E9810_PLAN_LATE_MS	10000	/* back later than this after the alarm: the alarm did not wake */
+#define E9810_PLAN_SHORT_MS	5000	/* suspended at least the planned time minus this */
+
+struct e9810_plan_obs {
+	int mode;			/* enum e9810_plan_mode requested */
+	unsigned int plan_ms;		/* the alarm, relative to PM_SUSPEND_PREPARE */
+	unsigned int d_s2idle, d_slept, d_early, d_aborted, d_refused;
+	long long suspended_ms;
+	long long wake_offset_ms;	/* back (PM_POST_SUSPEND) - alarm expiry */
+	int wake_irq_pmic;		/* first wake IRQ: S2MPS18 */
+	int wdt_armed;			/* deep: CL0 watchdog armed at entry */
+	unsigned int wdt_timeout_s;
+};
+
+static inline enum e9810_plan_result
+e9810_plan_verdict(const struct e9810_plan_obs *o, const char **why)
+{
+	unsigned int deep_out = o->d_slept + o->d_early + o->d_aborted + o->d_refused;
+
+	*why = "";
+	if (o->d_s2idle + deep_out == 0) {
+		*why = "no-platform-cycle";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->d_s2idle + deep_out != 1) {
+		*why = "merged-cycles";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->mode == E9810_PLAN_S2IDLE && !o->d_s2idle) {
+		*why = "not-s2idle";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->mode == E9810_PLAN_DEEP && !o->d_slept) {
+		*why = o->d_s2idle ? "deep-demoted-to-s2idle" :
+		       o->d_refused ? "deep-refused" :
+		       o->d_early ? "deep-early-return" : "deep-aborted";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->wake_offset_ms < -(long long)E9810_PLAN_EARLY_MS) {
+		*why = "woken-before-the-alarm";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->wake_offset_ms > E9810_PLAN_LATE_MS) {
+		*why = "alarm-did-not-wake";
+		return E9810_PLAN_FAIL;
+	}
+	if (o->suspended_ms + E9810_PLAN_SHORT_MS < (long long)o->plan_ms) {
+		*why = "suspended-time-short";
+		return E9810_PLAN_INCONCLUSIVE;
+	}
+	if (!o->wake_irq_pmic) {
+		*why = "wake-irq-not-s2mps18";
+		return E9810_PLAN_INCONCLUSIVE;
+	}
+	if (o->mode == E9810_PLAN_DEEP &&
+	    (!o->wdt_armed ||
+	     (long long)o->wdt_timeout_s * 1000 >= o->suspended_ms)) {
+		*why = "watchdog-not-tested";
+		return E9810_PLAN_INCONCLUSIVE;
+	}
+	return E9810_PLAN_PASS;
+}
+
 /* e9810-sleep-pure-end */
 
 #ifdef __KERNEL__
