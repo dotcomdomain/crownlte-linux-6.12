@@ -18,7 +18,7 @@
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/workqueue.h>
-#include <linux/mutex.h>
+#include <linux/ktime.h>
 
 enum dw_mci_state {
 	STATE_IDLE = 0,
@@ -239,15 +239,10 @@ struct dw_mci {
 	bool			vqmmc_enabled;
 	bool			vqmmc_off_failed;
 	bool			vqmmc_sig_ok;
-	/* int15 s5 (vswitch_49): pending card power off, see dw_mmc.c */
-	bool			pwroff_pending;
-	bool			pwroff_closed;
-	bool			pwroff_sleep_ok;
-	unsigned int		pwroff_tries;
-	unsigned int		pwroff_delay_ms;
-	unsigned long		pwroff_since;
-	struct delayed_work	pwroff_work;
-	struct mutex		pwroff_lock;
+	/* int15 s6 (vswitch_49): see dw_mci_9810_power_up_ready() */
+	bool			pwrcycle_failed;
+	bool			vmmc_off_valid;
+	ktime_t			vmmc_off_at;
 	unsigned long		irq_flags; /* IRQ flags */
 	int			irq;
 
@@ -557,11 +552,6 @@ static inline void mci_fifo_l_writeq(void __iomem *addr, u64 value)
 
 extern int dw_mci_probe(struct dw_mci *host);
 extern void dw_mci_remove(struct dw_mci *host);
-/* crownlte int15 s5: Exynos9810 pending power off (no-ops for other hosts) */
-extern int dw_mci_9810_suspend(struct dw_mci *host);
-extern void dw_mci_9810_resume(struct dw_mci *host);
-extern bool dw_mci_9810_keep_clocks(struct dw_mci *host);
-extern void dw_mci_9810_shutdown(struct dw_mci *host);
 #ifdef CONFIG_PM
 extern int dw_mci_runtime_suspend(struct device *device);
 extern int dw_mci_runtime_resume(struct device *device);

@@ -1422,8 +1422,6 @@ static void dw_mci_queue_request(struct dw_mci *host, struct dw_mci_slot *slot,
 	}
 }
 
-static bool dw_mci_9810_latched(struct dw_mci *host);
-
 /*
  * crownlte int15 s1 (Sol S1), Exynos9810 (drv_data->vswitch_49): true while
  * vqmmc is not confirmed at this power-up's signal voltage (vqmmc_sig_ok).
@@ -1443,13 +1441,6 @@ static void dw_mci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	struct dw_mci *host = slot->host;
 
 	WARN_ON(slot->mrq);
-
-	/* int15 s5: the card was not power cycled: as if it were gone */
-	if (dw_mci_9810_latched(host)) {
-		mrq->cmd->error = -ENOMEDIUM;
-		mmc_request_done(mmc, mrq);
-		return;
-	}
 
 	/* no card I/O at a signal voltage that is not confirmed (int15 s1) */
 	if (dw_mci_vsig_unconfirmed(slot)) {
@@ -1513,34 +1504,46 @@ static void dw_mci_vqmmc_off(struct dw_mci_slot *slot)
 /*
  * crownlte int15, Exynos9810 (drv_data->vswitch_49): the card power off.
  *
- * s4 (Sol R4 S11): the rails go off only on an idle bus, once the CIU took
- * the clock-stop update (mci_send_cmd()); if not, one verified controller
- * reset and the clock stop again (4.9's recovery of a stuck command,
- * SDMMC_CTRL_RESET and re-issue, 4.9 dw_mmc.c:1499-1507). 4.9 logged the
- * timeout and switched the rails off anyway.
+ * s4 (Sol R4 S11): the clock stop is confirmed first (the CIU took the
+ * update, mci_send_cmd()); if not, one verified controller reset and the
+ * clock stop again (4.9's recovery of a stuck command, SDMMC_CTRL_RESET and
+ * re-issue, 4.9 dw_mmc.c:1499-1507).
+ *
+ * s6 (owner decision, Sol R6): if the clock stop is still not confirmed the
+ * card is powered off anyway, loudly logged, in the safe order. 4.9 did the
+ * same (it logged the command timeout and switched the rails off, 4.9
+ * dw_mmc.c:1508-1513 and :1924-1933); our order is the safer variant. This
+ * rests on a documented, hardware-unverified assumption: vqmmc (LDO2) is the
+ * host-side SD I/O supply, so with it off the host cannot drive CLK/CMD/DAT
+ * into the card whatever the CIU clock does. Supported by: DT49 names LDO2
+ * "vqmmc" (exynos9810-crownlte_eur_open_26.dts:8938-8945); 4.9 changes the
+ * host signalling level (2.8 V / 1.8 V) only through the LDO2 voltage
+ * (dw_mmc.c:1983, :1993, :2014; dw_mmc-exynos.c has no switch hook); no 9810
+ * pad-voltage or MMC2 pad-retention register exists in 4.9 (cal-if/exynos9810,
+ * pinctrl/samsung); DT49 gives gpf1 (pinctrl@11430000, dts:1417-1434,
+ * :1446-1527) and dwmmc2 (dts:9927-9983) no pad supply. Not shown: whether
+ * the pads or an LDO2-powered level shifter carry it, and that no other
+ * supply can drive the lines with LDO2 off (int15 sd-audit.md 8.2, s6).
  *
  * s3 (Sol R3 S10): the I/O rail goes off first and vmmc only once vqmmc is
- * off. This order is a design choice on an unverified circuit assumption (a
- * powered I/O rail into an unpowered card may back-power it; the board's
- * pull-up supplies and isolation are not known), enforced conservatively and
- * not hardware-verified: the attended int15-sd run is the evidence needed
- * before G-SD reaches the daily DTB. 4.9 (and upstream) switched vmmc off
- * first (4.9 dw_mmc.c:1924-1933); that order is kept for other hosts.
+ * off, a design choice on an unverified circuit assumption (a powered I/O
+ * rail into an unpowered card may back-power it), enforced conservatively
+ * and not hardware-verified; 4.9 (and upstream) switched vmmc off first (4.9
+ * dw_mmc.c:1924-1933), kept for other hosts.
  *
- * Returns true only for a complete power off: clock stop confirmed, vqmmc
- * off, vmmc off (references released). Otherwise the rails that are still on
- * keep their references (vqmmc_enabled + vqmmc_off_failed, mmc->
- * regulator_enabled), PWREN stays set, and the caller latches the pending
- * power off (s5). @force (shutdown, remove, the suspend bound): the clock
- * stop is attempted but not required; the rails still go off only in the
- * safe order and only through the provider (which refuses vmmc while vqmmc
- * reads on).
+ * Returns true when vmmc is off (the card physically power cycled). A rail
+ * the provider refuses (-ECANCELED) stays on with its reference
+ * (vqmmc_enabled + vqmmc_off_failed, mmc->regulator_enabled; vmmc never goes
+ * off while vqmmc is on) and PWREN stays set; the next power up retries the
+ * power off first (dw_mci_9810_power_up_ready()).
  */
-static bool dw_mci_9810_power_off(struct dw_mci_slot *slot, bool force)
+#define DW_MCI_9810_MIN_OFF_US	1000	/* the core's mmc_power_off() mmc_delay(1) */
+
+static bool dw_mci_9810_power_off(struct dw_mci_slot *slot)
 {
 	struct dw_mci *host = slot->host;
 	struct mmc_host *mmc = slot->mmc;
-	bool clk_off;
+	bool clk_off, forced = false, vmmc_was_on;
 	u32 regs;
 
 	slot->clock = 0;
@@ -1549,28 +1552,28 @@ static bool dw_mci_9810_power_off(struct dw_mci_slot *slot, bool force)
 		clk_off = dw_mci_ctrl_reset(host, SDMMC_CTRL_RESET) &&
 			  dw_mci_setup_bus(slot, false);
 	if (!clk_off) {
-		if (!force) {
-			dev_err(host->dev,
-				"card clock stop not confirmed: rails left on\n");
-			if (host->vqmmc_enabled)
-				host->vqmmc_off_failed = true;	/* reference kept */
-			return false;
-		}
 		dev_err(host->dev,
-			"card clock stop not confirmed: rails off in the safe order anyway (losing power)\n");
+			"card clock stop not confirmed after a controller reset: powering off anyway, vqmmc then vmmc\n");
+		forced = true;
 	}
 
 	dw_mci_vqmmc_off(slot);
 	if (host->vqmmc_enabled) {
 		/* vqmmc refused: vmmc stays on with it (safe), reference kept */
-		dev_warn(host->dev, "vqmmc still on: vmmc left on\n");
+		dev_warn(host->dev, "vqmmc still on: vmmc left on%s\n",
+			 forced ? " (forced power off)" : "");
 		return false;
 	}
 	if (!IS_ERR(mmc->supply.vmmc)) {
+		vmmc_was_on = mmc->regulator_enabled;
 		/* the provider also refuses unless vqmmc freshly reads off */
 		mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
 		if (mmc->regulator_enabled)
 			return false;
+		if (vmmc_was_on) {
+			host->vmmc_off_at = ktime_get();
+			host->vmmc_off_valid = true;
+		}
 	}
 
 	regs = mci_readl(host, PWREN);
@@ -1580,213 +1583,41 @@ static bool dw_mci_9810_power_off(struct dw_mci_slot *slot, bool force)
 }
 
 /*
- * int15 s5 (Sol R5 S14/S15): an incomplete card power off latches
- * pwroff_pending. While it is set the card has not been power cycled (it may
- * still be in 1.8 V mode), so:
- *  - every request fails at once with -ENOMEDIUM (dw_mci_request());
- *  - every set_ios() other than a power off and every signal voltage change
- *    is refused: no power up, no clock (dw_mci_set_ios(),
- *    dw_mci_switch_voltage());
- *  - pwroff_work retries the whole power off, independent of the core's
- *    ios.power_mode shortcut, after DW_MCI_PWROFF_RETRY_MIN_MS doubling to
- *    DW_MCI_PWROFF_RETRY_MAX_MS, for as long as it fails (the rails meanwhile
- *    stay on, a safe state); a failure is logged on retries 1, 2, 4, 8, ...;
- *  - a core power off (removal, suspend, shutdown, power cycle) also retries.
- * A complete power off clears the latch and asks the core for a rescan: the
- * card, physically power cycled, is initialized from scratch as a new
- * insertion. Callers hold pwroff_lock.
+ * int15 s6 (Sol R5 S14, R6 S17), POWER_UP of the 9810 host: the card must
+ * have been physically power cycled, and vmmc must have been off for at
+ * least the core's own power-off delay (mmc_power_off()'s mmc_delay(1)).
+ * A power off left incomplete by a refused rail is retried here first; if it
+ * still fails the power up is refused (pwrcycle_failed: no vmmc enable, no
+ * signal voltage, so no vqmmc and no request, dw_mci_vsig_unconfirmed()),
+ * and the next power off / power up tries again.
  */
-#define DW_MCI_PWROFF_RETRY_MIN_MS	10	/* 4.9 mci_send_cmd() poll */
-#define DW_MCI_PWROFF_RETRY_MAX_MS	5000
-#define DW_MCI_PWROFF_SUSPEND_GRACE_MS	30000
-
-static void dw_mci_9810_power_off_done(struct dw_mci_slot *slot, bool ok)
+static bool dw_mci_9810_power_up_ready(struct dw_mci_slot *slot)
 {
 	struct dw_mci *host = slot->host;
+	struct mmc_host *mmc = slot->mmc;
+	s64 left;
 
-	if (ok) {
-		if (host->pwroff_pending) {
-			host->pwroff_pending = false;
-			dev_info(host->dev,
-				 "SD power off completed (retry %u): card power cycled, rescanning\n",
-				 host->pwroff_tries);
-			mmc_detect_change(slot->mmc, 0);
+	if (host->vqmmc_enabled || mmc->regulator_enabled) {
+		dev_warn(host->dev,
+			 "previous power off incomplete: powering off before the power up\n");
+		if (!dw_mci_9810_power_off(slot)) {
+			dev_err(host->dev,
+				"card not power cycled: power up refused\n");
+			host->pwrcycle_failed = true;
+			return false;
 		}
-		return;
 	}
-	if (!host->pwroff_pending) {
-		host->pwroff_pending = true;
-		host->pwroff_since = jiffies;
-		host->pwroff_tries = 0;
-		host->pwroff_delay_ms = DW_MCI_PWROFF_RETRY_MIN_MS;
-		dev_err(host->dev,
-			"SD power off incomplete: rails kept on, card I/O and power up refused until a confirmed power off\n");
+	host->pwrcycle_failed = false;
+	if (host->vmmc_off_valid) {
+		left = DW_MCI_9810_MIN_OFF_US -
+		       ktime_us_delta(ktime_get(), host->vmmc_off_at);
+		if (left > 0)
+			usleep_range(left, left + 100);
 	}
-	if (!host->pwroff_closed)
-		mod_delayed_work(system_wq, &host->pwroff_work,
-				 msecs_to_jiffies(host->pwroff_delay_ms));
+	return true;
 }
-
-/* the controller registers are touched outside the core's host claim */
-static void dw_mci_9810_rpm_get(struct dw_mci *host)
-{
-	pm_runtime_get_sync(host->dev);
-}
-
-static void dw_mci_9810_rpm_put(struct dw_mci *host)
-{
-	pm_runtime_mark_last_busy(host->dev);
-	pm_runtime_put_autosuspend(host->dev);
-}
-
-static void dw_mci_pwroff_work(struct work_struct *work)
-{
-	struct dw_mci *host = container_of(to_delayed_work(work), struct dw_mci,
-					   pwroff_work);
-	bool ok;
-
-	dw_mci_9810_rpm_get(host);
-	mutex_lock(&host->pwroff_lock);
-	if (host->pwroff_pending && host->slot) {
-		ok = dw_mci_9810_power_off(host->slot, false);
-		host->pwroff_tries++;
-		if (!ok) {
-			if ((host->pwroff_tries & (host->pwroff_tries - 1)) == 0)
-				dev_err(host->dev,
-					"SD power off retry %u failed, next in %u ms\n",
-					host->pwroff_tries, host->pwroff_delay_ms);
-			host->pwroff_delay_ms = min(host->pwroff_delay_ms * 2,
-						    (unsigned int)DW_MCI_PWROFF_RETRY_MAX_MS);
-		}
-		dw_mci_9810_power_off_done(host->slot, ok);
-	}
-	mutex_unlock(&host->pwroff_lock);
-	dw_mci_9810_rpm_put(host);
-}
-
-static bool dw_mci_9810_latched(struct dw_mci *host)
-{
-	return host->drv_data && host->drv_data->vswitch_49 &&
-	       READ_ONCE(host->pwroff_pending);
-}
-
-/*
- * System suspend (dw_mmc-exynos .suspend, after the card's own suspend):
- * the pending power off is tried first. If it still fails, the suspend is
- * refused (-EBUSY, logged, the work keeps retrying) for at most
- * DW_MCI_PWROFF_SUSPEND_GRACE_MS from the latch; after that the forced
- * safe-order power off of shutdown is applied and the suspend goes on (with
- * the rails on if even that is refused: logged, pwroff_sleep_ok lets runtime
- * suspend gate the clocks).
- */
-int dw_mci_9810_suspend(struct dw_mci *host)
-{
-	int ret = 0;
-	bool ok;
-
-	if (!host->drv_data || !host->drv_data->vswitch_49 || !host->slot)
-		return 0;
-	cancel_delayed_work_sync(&host->pwroff_work);
-	dw_mci_9810_rpm_get(host);
-	mutex_lock(&host->pwroff_lock);
-	if (!host->pwroff_pending)
-		goto out;
-	ok = dw_mci_9810_power_off(host->slot, false);
-	if (!ok && time_before(jiffies, host->pwroff_since +
-			       msecs_to_jiffies(DW_MCI_PWROFF_SUSPEND_GRACE_MS))) {
-		dev_err(host->dev,
-			"system suspend refused: SD power off pending (retrying)\n");
-		dw_mci_9810_power_off_done(host->slot, false);
-		ret = -EBUSY;
-		goto out;
-	}
-	if (!ok)
-		ok = dw_mci_9810_power_off(host->slot, true);
-	if (!ok) {
-		dev_err(host->dev,
-			"suspending with SD rails on: power off still refused\n");
-		host->pwroff_sleep_ok = true;
-		goto out;
-	}
-	dw_mci_9810_power_off_done(host->slot, true);
-out:
-	mutex_unlock(&host->pwroff_lock);
-	dw_mci_9810_rpm_put(host);
-	return ret;
-}
-EXPORT_SYMBOL(dw_mci_9810_suspend);
-
-void dw_mci_9810_resume(struct dw_mci *host)
-{
-	if (!host->drv_data || !host->drv_data->vswitch_49 || !host->slot)
-		return;
-	mutex_lock(&host->pwroff_lock);
-	host->pwroff_sleep_ok = false;
-	if (host->pwroff_pending)
-		dw_mci_9810_power_off_done(host->slot, false);
-	mutex_unlock(&host->pwroff_lock);
-}
-EXPORT_SYMBOL(dw_mci_9810_resume);
-
-/* runtime suspend gates the controller clocks: not while a power off is pending */
-bool dw_mci_9810_keep_clocks(struct dw_mci *host)
-{
-	return dw_mci_9810_latched(host) && !READ_ONCE(host->pwroff_sleep_ok);
-}
-EXPORT_SYMBOL(dw_mci_9810_keep_clocks);
-
-/*
- * Shutdown / poweroff / remove: no more retries; the pending power off once
- * more, then, as the system is losing power regardless, the forced
- * safe-order power off (vqmmc, then vmmc, through the provider).
- */
-void dw_mci_9810_shutdown(struct dw_mci *host)
-{
-	bool ok;
-
-	if (!host->drv_data || !host->drv_data->vswitch_49 || !host->slot)
-		return;
-	mutex_lock(&host->pwroff_lock);
-	host->pwroff_closed = true;
-	mutex_unlock(&host->pwroff_lock);
-	cancel_delayed_work_sync(&host->pwroff_work);
-	dw_mci_9810_rpm_get(host);
-	mutex_lock(&host->pwroff_lock);
-	if (host->pwroff_pending) {
-		ok = dw_mci_9810_power_off(host->slot, false) ||
-		     dw_mci_9810_power_off(host->slot, true);
-		if (ok)
-			host->pwroff_pending = false;
-		dev_err(host->dev, "shutdown: pending SD power off %s\n",
-			ok ? "completed" : "FAILED, rails on");
-	}
-	mutex_unlock(&host->pwroff_lock);
-	dw_mci_9810_rpm_put(host);
-}
-EXPORT_SYMBOL(dw_mci_9810_shutdown);
-
-static void __dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios);
 
 static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
-{
-	struct dw_mci_slot *slot = mmc_priv(mmc);
-	struct dw_mci *host = slot->host;
-
-	if (!host->drv_data || !host->drv_data->vswitch_49) {
-		__dw_mci_set_ios(mmc, ios);
-		return;
-	}
-	mutex_lock(&host->pwroff_lock);
-	if (host->pwroff_pending && ios->power_mode != MMC_POWER_OFF)
-		/* int15 s5: no power up, no clock before a confirmed power off */
-		dev_warn_ratelimited(host->dev,
-				     "SD power off pending: power up / bus change refused\n");
-	else
-		__dw_mci_set_ios(mmc, ios);
-	mutex_unlock(&host->pwroff_lock);
-}
-
-static void __dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct dw_mci_slot *slot = mmc_priv(mmc);
 	const struct dw_mci_drv_data *drv_data = slot->host->drv_data;
@@ -1831,6 +1662,10 @@ static void __dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	case MMC_POWER_UP:
 		/* int15 s1: this power-up's signal voltage is not set yet */
 		slot->host->vqmmc_sig_ok = false;
+		/* int15 s6: a power cycled card, after the minimum off time */
+		if (drv_data && drv_data->vswitch_49 &&
+		    !dw_mci_9810_power_up_ready(slot))
+			return;
 		if (!IS_ERR(mmc->supply.vmmc)) {
 			ret = mmc_regulator_set_ocr(mmc, mmc->supply.vmmc,
 					ios->vdd);
@@ -1898,8 +1733,8 @@ static void __dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	case MMC_POWER_OFF:
 		slot->host->vqmmc_sig_ok = false;	/* int15 s1 */
 		if (drv_data && drv_data->vswitch_49) {
-			/* int15 s4/s5: confirmed, ordered, latched if incomplete */
-			dw_mci_9810_power_off_done(slot, dw_mci_9810_power_off(slot, false));
+			/* int15 s4/s6: clock stop confirmed or forced, vqmmc then vmmc */
+			dw_mci_9810_power_off(slot);
 			break;
 		}
 		/* Turn clock off before power goes down */
@@ -1974,8 +1809,8 @@ static int dw_mci_switch_voltage(struct mmc_host *mmc, struct mmc_ios *ios)
 	if (drv_data && drv_data->switch_voltage)
 		return drv_data->switch_voltage(mmc, ios);
 
-	/* int15 s5: no signal voltage change before a confirmed power off */
-	if (dw_mci_9810_latched(host))
+	/* int15 s6: no signal voltage before the card was power cycled */
+	if (drv_data && drv_data->vswitch_49 && host->pwrcycle_failed)
 		return -EIO;
 
 	/*
@@ -3523,8 +3358,6 @@ static void dw_mci_cleanup_slot(struct dw_mci_slot *slot)
 {
 	/* Debugfs stuff is cleaned up by mmc core */
 	mmc_remove_host(slot->mmc);
-	/* int15 s5: a pending 9810 power off is finished before the slot goes */
-	dw_mci_9810_shutdown(slot->host);
 	slot->host->slot = NULL;
 	mmc_free_host(slot->mmc);
 }
@@ -3982,8 +3815,6 @@ int dw_mci_probe(struct dw_mci *host)
 		host->fifo_reg = host->regs + DATA_240A_OFFSET;
 
 	INIT_WORK(&host->bh_work, dw_mci_work_func);
-	mutex_init(&host->pwroff_lock);			/* int15 s5 */
-	INIT_DELAYED_WORK(&host->pwroff_work, dw_mci_pwroff_work);
 	ret = devm_request_irq(host->dev, host->irq, dw_mci_interrupt,
 			       host->irq_flags, "dw-mci", host);
 	if (ret)

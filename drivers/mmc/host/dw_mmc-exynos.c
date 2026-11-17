@@ -239,39 +239,9 @@ static int dw_mci_exynos_runtime_resume(struct device *dev)
 
 	return ret;
 }
-
-/*
- * crownlte int15 s5 (Sol R5 S15): while an Exynos9810 card power off is
- * pending the controller clocks stay on (no runtime suspend); other hosts
- * and the normal case: dw_mci_runtime_suspend() as before.
- */
-static int dw_mci_exynos_runtime_suspend(struct device *dev)
-{
-	struct dw_mci *host = dev_get_drvdata(dev);
-
-	if (dw_mci_9810_keep_clocks(host))
-		return -EBUSY;
-	return dw_mci_runtime_suspend(dev);
-}
 #endif /* CONFIG_PM */
 
 #ifdef CONFIG_PM_SLEEP
-/*
- * crownlte int15 s5: system suspend (after the card's own suspend) finishes a
- * pending Exynos9810 card power off first or refuses the suspend, bounded
- * (dw_mci_9810_suspend()); a no-op for other hosts.
- */
-static int dw_mci_exynos_suspend(struct device *dev)
-{
-	return dw_mci_9810_suspend(dev_get_drvdata(dev));
-}
-
-static int dw_mci_exynos_resume(struct device *dev)
-{
-	dw_mci_9810_resume(dev_get_drvdata(dev));
-	return 0;
-}
-
 /**
  * dw_mci_exynos_suspend_noirq - Exynos-specific suspend code
  * @dev: Device to suspend (this device)
@@ -852,33 +822,14 @@ static void dw_mci_exynos_remove(struct platform_device *pdev)
 static const struct dev_pm_ops dw_mci_exynos_pmops = {
 	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(dw_mci_exynos_suspend_noirq,
 				      dw_mci_exynos_resume_noirq)
-	SET_RUNTIME_PM_OPS(dw_mci_exynos_runtime_suspend,
+	SET_RUNTIME_PM_OPS(dw_mci_runtime_suspend,
 			   dw_mci_exynos_runtime_resume,
 			   NULL)
-#ifdef CONFIG_PM_SLEEP
-	.suspend = dw_mci_exynos_suspend,
-	.resume = dw_mci_exynos_resume,
-#endif
 };
-
-/*
- * crownlte int15 s5: at shutdown/poweroff a pending Exynos9810 card power off
- * runs once more and then, the system losing power regardless, in the safe
- * order without the clock confirmation (dw_mci_9810_shutdown()); no-op for
- * other hosts.
- */
-static void dw_mci_exynos_shutdown(struct platform_device *pdev)
-{
-	struct dw_mci *host = platform_get_drvdata(pdev);
-
-	if (host)
-		dw_mci_9810_shutdown(host);
-}
 
 static struct platform_driver dw_mci_exynos_pltfm_driver = {
 	.probe		= dw_mci_exynos_probe,
 	.remove_new	= dw_mci_exynos_remove,
-	.shutdown	= dw_mci_exynos_shutdown,
 	.driver		= {
 		.name		= "dwmmc_exynos",
 		.probe_type	= PROBE_PREFER_ASYNCHRONOUS,
