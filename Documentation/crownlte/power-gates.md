@@ -377,7 +377,11 @@ values or 4.9's limits, the swelling CV kept); if no safe state can be verified
 no kick and, with G-CHG-RESTART open, CNFG_00 CHG cleared at once; fix round 2:
 a failure that was only an I2C transfer error gets a bounded, verified
 recovery (3 attempts in ~60 s, charging off meanwhile, one CHG-on under the
-shared lock, then decreases only), anything else latches until a reboot), the
+shared lock only where every limit of the kick check holds, closed gates
+included, and the input is still there, then decreases only), anything else
+latches until a reboot; fix round 3: a boost on at probe keeps CNFG_00
+unaccepted until the boost is off and the reference is verified, then
+charging resumes), the
 shared CHG_CNFG lock and field ownership with the USB-C boost (CNFG_00
 OTG|BOOST and CNFG_02 OTG_ILIM are G-OTG's; every CNFG_02 and chg-49 CNFG_00
 read-modify-write under `exynos9810_max77705_chg_cnfg00_lock()`; decreases
