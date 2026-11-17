@@ -336,24 +336,20 @@ SBoot programs the charger at the next boot. The AICL work is cancelled
 synchronously after the monitor.
 
 G-CHG-RESTART's owed CHG-on at unbind/shutdown (`mx_chg_restart_unbind()`,
-before the above; fix round 5, Sol R5-S1/S3): never after a chg-49 safety stop
-or with a permanent kick fault (`kick_dead`); after a last poll whose kick
-check let 4.9 charge (`chg_on_ok`), the owed CHG-on as at a poll; otherwise
-(charging was off at the last poll, or that CHG-on did not happen) only with
-the input verified absent right before the write (`mx_chg_on_absent()`): INT_OK
-CHGIN_OK and WCIN_OK clear, DETAILS_00 CHGIN_DTLS and WCIN_DTLS both 00 (below
-UVLO; 01 and 10 are a source in under- or overvoltage, whose CHGIN_OK drops
-too) and the USB-C BC_STATUS readable with VBUSDET clear, all read under the
-shared CHG_CNFG lock, which the CNFG_00 read, the CHG-on write and its
-read-back keep. Anything else leaves CHG cleared, as 4.9 leaves it during a
-stop (logged). Round 4 accepted the last valid sample's "unplugged" instead,
-which proves nothing at the write: a DCP sagging out of its valid window loses
-CHGIN_OK while VBUS stays (at 51.0 C, in 4.9's overheat stop, CHG was set), and
-a charger can be attached after that sample; both are chg49-test scenarios and
-fail on the round-4 driver. The verified-absent case is kept rather than
-dropped: with no source at all CHG charges nothing, and it leaves CNFG_00 at
-its probe value for whatever runs next, as round 4 intended; only its proof
-was wrong.
+before the above; fix round 6, Sol R6-S1, as 4.9): it runs only when the last
+poll's kick check let 4.9 charge (`chg_on_ok`; the owed CHG-on as at a poll),
+never after a chg-49 safety stop or with a permanent kick fault (`kick_dead`,
+also one that came after the last poll). Otherwise CHG stays cleared, as 4.9
+leaves it: 4.9 clears CHG at remove and at shutdown. There is no exception for
+an input that reads absent (round 5 had one: CHGIN_OK/WCIN_OK clear,
+CHGIN/WCIN_DTLS 00, no VBUSDET, read under the lock): DETAILS_00 00 is below
+UVLO, not disconnected; a depleted wireless receiver or a wired source can
+recover right after the reads, power can come after the unbind while the
+battery is still hot, the shared lock keeps out software writers but not
+source transitions, and nothing supervises charging once the driver is gone.
+4.9's whole shutdown value (CNFG_00 0x04: CHG off whatever the state, and the
+mode bits) is G-CHG-MODE parity, which stays closed: when nothing is owed,
+CNFG_00 is left as it is (section 3).
 
 ### 2.7 integration-15: the shared CHG_CNFG lock, field ownership and the merge
 
@@ -471,52 +467,49 @@ known once they resume.
 
 ### 2.9 Merging with integration-15
 
-Merging chg-49 onto integration-15 9d67c92bb (round 5; `git merge-tree`, and a
+Merging chg-49 onto integration-15 9d67c92bb (round 6; `git merge-tree`, and a
 real merge in a temporary worktree). chg-49 uses integration-15's own
 `CNFG00_OTG_BOOST` line and name (c80327bc2). Textual conflicts and their
 resolution:
 
-- `include/linux/soc/samsung/exynos9810-max77705-muic.h` (as in rounds 1 to 4):
+- `include/linux/soc/samsung/exynos9810-max77705-muic.h` (as in rounds 1 to 5):
   take integration-15's header (a superset of chg-49's).
-- `max77705-ro-battery.c`, two hunks. The `struct mx_ro` fields: both sides
-  (int15's `restart_restore`, chg-49's flags). `mx_chg_restart_unbind()`: take
-  chg-49's (above, 2.6). int15 s6 (f8475cc47) re-reads INT_OK and DETAILS_00
-  under the lock right before G-CHG-RESTART's CHG-on in `mx_chg_restart_on()`
-  and exempts the unbind restoration from it (`restart_restore`, set around
-  the unbind's owed CHG-on). With chg-49's unbind nothing sets
-  `restart_restore` any more: the unbind's authorized path goes through int15's
-  re-check as a poll does (stricter, and right: the last poll saw the input),
-  and the input-absent path writes on its own verification. int15 can drop
-  `restart_restore` and its check; until then it is dead and harmless.
-  `mx_chg_restart_on()` itself merges unchanged (no conflict with chg-49).
-- `tools/testing/crownlte/kick49-test.py`, four hunks: the register list (chg-49's,
-  a superset); the stub registers: int15's INT_OK/DETAILS_00 stubs (the input
-  present at every poll, for its re-check) plus chg-49's cable/VBUS for the
-  USB-C BC_STATUS stub, and a poll without cable and without VBUS reads absent
-  (INT_OK and DETAILS_00 clear). Taking chg-49's stub instead derives INT_OK
-  from the cable class and makes int15's re-check refuse every restart on a TA
-  (18,306 mismatches): not that way.
+- `max77705-ro-battery.c`, two hunks. The `struct mx_ro` fields: chg-49's
+  (int15's `restart_restore` dropped). `mx_chg_restart_unbind()`: chg-49's
+  (2.6). int15 s6 (f8475cc47) re-reads INT_OK and DETAILS_00 under the lock
+  right before G-CHG-RESTART's CHG-on in `mx_chg_restart_on()` and exempted
+  the unbind restoration from it (`restart_restore`, set around the unbind's
+  owed CHG-on). chg-49's unbind sets no such flag, so the merge also removes
+  the flag's bypass (Sol R6): the re-check, un-indented, applies to every
+  CHG-on, the unbind's authorized one included, and its comment says so.
+  `mx_chg_restart_on()` has no textual conflict otherwise.
 - `tools/testing/crownlte/kick49-mutants.sh`: chg-49's three unbind mutants
   (the new code) plus int15's lock mutants.
-- `tools/testing/crownlte/bat-chg-on-unplug-test.py` (int15, no textual
-  conflict, but it cuts `mx_chg_restart_unbind()` into its own harness): on the
-  merged tree it also cuts `mx_chg_on_absent()`, gains `c49_unsafe` and a
-  BC_STATUS stub, its case E reads "the input verified absent", and it gains
-  the merged unbind's cases (a sagging source, a charger attached since the
-  last poll, only VBUSDET, only CHGIN DTLS UV, a kick fault, a chg-49 safety
-  stop, an authorized last poll, and an authorized one pulled before the
-  write: int15's re-check refuses, then the verified-absent path sets CHG).
-  Its mutants `restore-checked` (now equivalent) and `restore-not-reset` (no
-  anchor) give way to seven on the merged rule.
+- Without a textual conflict, edited by the resolution: `kick49-test.py`
+  (merges by itself since chg-49's harness no longer touches the input stubs;
+  the stub struct's dead `restart_restore` goes), `integration-15.md` (its
+  sentence about the restoration flag), and int15's
+  `bat-chg-on-unplug-test.py`, which cuts `mx_chg_restart_unbind()` into its
+  own harness: its struct gains `c49_unsafe` and loses `restart_restore`, its
+  case E (unplugged at the last poll) expects CHG left cleared, and new cases
+  cover a sagging source, a charger attached since the last poll, an
+  authorized last poll (CHG set; the input gone at the re-check or pulled
+  between the CNFG_00 read and the re-check: left cleared, no write), a
+  CHG-on owed over an unplug and authorized at the attach poll, a kick fault
+  and a chg-49 safety stop after an authorized poll. Its mutants: the re-check
+  removed, the WCIN branch dropped, and the unbind rule's (without the policy,
+  when unplugged, never, a kick fault or a safety stop ignored); the two on the
+  flag go with it.
 
-The merge tooling is `resolve6.py` (per hunk) on the build host. The merged
-tree: max77705-ro-battery.o and exynos9810-max77705-muic.o build with W=1 and
-no warning; one `CNFG00_OTG_BOOST` define; six lock sites;
-bat-chg-on-unplug-test (adapted) PASS, its mutants 9 of 9 caught;
-kick49-test PASS (1,650,000 polls, 0 mismatches); bat-otg-closed-test PASS; chg49-test PASS
-(69 named scenarios, 1500 random sequences, 0 violations; every CNFG_00 write required to hold the lock); kick49-mutants 54 of 54; chg49-mutants 86 of 86. The branch
-contains no integration-15 commit (only the byte-identical port of its lock
-API, 13225f43c from a41ef37b3); it is based on integration-14 f7647c1e7.
+The resolution tool is `resolve7.py` (per hunk, then the edits above) on the
+build host. The merged tree: max77705-ro-battery.o and exynos9810-max77705-muic.o
+build with W=1 and no warning; one `CNFG00_OTG_BOOST` define; five lock sites;
+no `restart_restore` left in the code; bat-chg-on-unplug-test (adapted) PASS,
+its mutants 7 of 7 caught; kick49-test PASS (1,650,000 polls, 0 mismatches); bat-otg-closed-test PASS;
+chg49-test PASS (73 named scenarios, 1500 random sequences, 0 violations; every CNFG_00 write required to hold the lock); kick49-mutants 54 of 54; chg49-mutants 84 of 84.
+The branch contains no integration-15 commit (only the byte-identical port of
+its lock API, 13225f43c from a41ef37b3); it is based on integration-14
+f7647c1e7.
 
 ### 2.10 What stays as before
 
@@ -542,7 +535,7 @@ runs, so chg-49 writes nothing either; the watchdog ends charging as before.
 | AUTOIBUS-off opcode when the USB-C firmware owns the input limit | CNFG_09 not written then (followed, logged once) | an MCU opcode write |
 | USB SuperSpeed 900 mA (gadget notify) | 475 mA on an SDP | no notify from the 6.12 gadget to this driver |
 | AICL by interrupt | seen at the next 10 s poll, then 100 ms steps | no charger interrupt in this driver |
-| charger shutdown hook CNFG_00 = 0x04, CNFG_09 = 0x0F | input/charging current down to the conservative values, CNFG_00 untouched | CNFG_00 is G-CHG-MODE / G-CHG-RESTART territory |
+| charger remove/shutdown: CNFG_00 = 0x04 (CHG off whatever the state, the mode bits), CNFG_09 = 0x0F | input/charging current down to the conservative values; CNFG_00 CHG left cleared when G-CHG-RESTART owes it and the last poll did not let 4.9 charge (fix round 6), otherwise CNFG_00 untouched | the whole CNFG_00 value is G-CHG-MODE parity (closed); SBoot programs the charger at the next boot |
 | store / slate mode | none | G-CHG-MODE closed |
 | age forecast CV steps | none | inert on Lineage (batt_cycle = -1), see 1.5 |
 | charging CPU frequency cap (owner patch, `charger,charging_cpu_max_freq`) | none | not a charger register; separate item |
@@ -645,26 +638,34 @@ existing PASS/FAIL line stays meaningful. At probe:
   CC, cold tier, mix and wireless limits; CV <= 4350 mV, CC <= 1500/2850 mA,
   input <= 3000 mA while G-CHG-CURRENT is live); the recovery's also with an
   input at the write. Unbind's CHG-on (G-CHG-RESTART's owed one) has its own
-  rule, asserted separately (fix round 5, Sol R5-S1/S3): never after a chg-49
-  safety stop or with a permanent kick fault; else only when the last poll's
-  kick check let 4.9 charge (the model's authorization on that poll's
-  registers, CNFG_00 accepted) or with the input absent at the write itself (no
-  input class and VBUS not detected at that write; the last sample's
-  "unplugged" does not count). Actors: an unplug right after the sample's last
+  rule, asserted separately (fix rounds 5 and 6, Sol R5-S1/S3, R6-S1/S2): only
+  when the last poll's kick check let 4.9 charge (the model's authorization on
+  that poll's registers, CNFG_00 accepted), never after a chg-49 safety stop or
+  with a permanent kick fault, both as the driver holds them at the unbind
+  itself (the U record reports `kick_dead`: a fault after the last poll
+  counts), no exception for an absent input. INJ_ONFAIL fails a poll's next
+  CNFG_00 CHG-on write, which leaves G-CHG-RESTART's CHG-on owed after an
+  authorized poll. Actors: an unplug right after the sample's last
   read (between the sample and the CHG-on), a boost on at probe (CNFG_00 1f or
-  1e), and (round 5) a permanent kick fault, also in the random walks. The
+  1e), and (rounds 5 and 6) a permanent kick fault, also in the random walks,
+  some between the last poll and the unbind. The
   HV sample count reads the 9 V the sample saw (round 5: at an unplug right
   after the sample it had read the unplugged world; seeds 59 and 71 found it
   with an HV source pulled and attached again between two samples). On clean sequences also 4.9 parity (registers,
-  kick, safety timer). 69 named scenarios, including every Sol R1 to R5
+  kick, safety timer). 73 named scenarios, including every Sol R1 to R6
   reproduction (S9 with G-CHG-CV closed, its variants for every closed-gate
   limit, the unplug before the CHG-on; S10 with a boost-on probe value, with
   CHG off, and with a CNFG_00 that is not the reference after the boost; R5:
   unbind with a sagging DCP at 51.0 C, with a charger attached after the last
   unplugged sample, with a kick fault; the HV source pulled and back, or
-  replaced by a DCP), and 1500 random sequences (453 clean, 376 with the boost): 196,808 polls, 2,966 AICL worker runs, 62,119 kicks, 26,150 chg-49 writes, 442 fallbacks, 253 without a safe state (80 recovered, 136 latched), 0 violations. 100 further
-  seeds (20 to 119): 100 of 100 PASS (before the harness fix 98 of 100: seeds 59 and 71, the HV sample count above). On the round-4 driver (2329a8050) both
-  R5-S1 unbind scenarios fail. On the round-2 driver (5e5693cd6) every S9 scenario, the
+  replaced by a DCP; R6: unbind unplugged at the last poll (left cleared; fails
+  on the round-5 driver), a kick fault between the last poll and the unbind,
+  unplugged and after an authorized poll whose restart CHG-on failed, and that
+  authorized case without the fault: CHG set), 4.9's mix limit on a 5 V
+  source (parity; round 6: the mix-formula mutant had been caught only by the
+  random walks), and 1500 random sequences (422 clean, 374 with the boost): 200,279 polls, 3,270 AICL worker runs, 62,191 kicks, 25,773 chg-49 writes, 477 fallbacks, 257 without a safe state (61 recovered, 162 latched), 0 violations. 100 further seeds (20 to
+  119): 100 of 100 PASS. On the round-4 driver (2329a8050) both R5-S1 unbind scenarios
+  fail. On the round-2 driver (5e5693cd6) every S9 scenario, the
   worker-verification scenario and both S10 resume scenarios fail.
   On the fix-round-1 driver (058570930) the new harness fails every S7
   scenario (with the CNFG_02 lock requirement off as well: the boost windows,
@@ -673,14 +674,13 @@ existing PASS/FAIL line stays meaningful. At probe:
   pass there.
 - `kick49-test.py`: its harness gained `c49_latched` and `c00_pending`, and its
   4.9 model an optional sampled `chg_on` for the input-undervoltage rule
-  (default as before); round 5: it cuts `mx_chg_on_absent()`, its stub reads
-  INT_OK, DETAILS_00 and BC_STATUS from the poll's cable and VBUS, the unbind
-  oracle allows a CHG-on only for an authorized last poll or no cable with VBUS
-  0, the unplugged unbind case has VBUS 0, a sagging-source unbind case is left
-  cleared, and the kick-fault unbind case has the input verified absent (so the
-  kick-fault guard is what it tests); PASS (1,650,000 polls, 0 mismatches); `kick49-mutants.sh`
-  52 of 52.
-- `chg49-mutants.sh`: 86 mutations, 86 caught (the round-0 and round-1 set on the new
+  (default as before); round 6: the unbind oracle allows a CHG-on only where
+  4.9 charges (no exception for an absent input; its round-5 input stubs are
+  gone again), the unplugged unbind case is left cleared, a sagging-source
+  case too, and KICK_LATE puts a kick fault after an authorized poll whose
+  CHG-on failed, right before its unbind (left cleared); PASS (1,650,000 polls, 0 mismatches);
+  `kick49-mutants.sh` 52 of 52.
+- `chg49-mutants.sh`: 84 mutations, 84 caught (the round-0 and round-1 set on the new
   code, plus round 2: the worker ignoring its failed write, the fallback
   without the safety stop, CNFG_02 compared as a whole byte or OTG_ILIM owned,
   an unlocked CNFG_02 write, a CNFG_02 write from the cached value, a CHG-off
@@ -694,8 +694,9 @@ existing PASS/FAIL line stays meaningful. At probe:
   verification, no pending reference at probe, the pending reference
   accepted, never verified or verified on one sample, a reference without CHG
   given no owed CHG-on; round 4: unbind's CHG-on unconditional, or without the
-  unplugged case; round 5: unbind's absent check removed, on INT_OK only, or
-  unlocked, the kick-fault guard removed, the round-4 pair on the new code).
+  unplugged case; round 5: the kick-fault guard removed; round 6: the
+  unbind's CHG-on unconditional, when unplugged, or never; the round-5
+  absent-check mutants went with the code).
   The recovery's unlocked-CHG-on mutant has a longer anchor since round 5
   (its old one also matched `mx_chg_on_absent()` and was not applied).
 - The int14 host-test suite on this tree: every entry rc 0.
@@ -777,7 +778,7 @@ connector, the charger makes noise, or the screen shows a charging error.
   nothing; 4.9 sets CHG at the attach anyway). chg49-test reaches it with its
   unplug actor. integration-15 s6 (f8475cc47) adds the re-read of
   INT_OK/DETAILS_00 under the lock right before that write; on the merged tree
-  it also covers the unbind's authorized path (2.9).
+  it covers every CHG-on, the unbind's authorized one included (2.9).
 - A CNFG_00 that is not the reference after a boost-on probe (2.8a: BUCK or
   WDTEN off, a mode bit changed) keeps the boot without charging (fail closed,
   logged once); only a matching value resumes it.
