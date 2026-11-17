@@ -41,7 +41,12 @@ SRCMUT=(
 "p1-clk-count-readback|$M/link_device_shmem.c|s/mif_info\(\"TOTAL_TABLE_COUNT: %d\\\\n\", 4\);/mif_info(\"TOTAL_TABLE_COUNT: %d\\\\n\", clk_tb->total_table_count);/"
 "p1-mem-tag-text|drivers/misc/mcu_ipc/shm_ipc.c|s/version byte 0x%02x\\\\n\",\n\t\t\t \(tmp >> 24\) & 0xff\);/tag %s\\\\n\",\n\t\t\t (char *)\&tmp);/"
 "p1-crash-reason-not-literal|$M/link_device_shmem.c|s/\"forced crash is called by ioctl command\"/ld->crash_text/"
-"p1-format-count|$M/modem_io_device.c|s/current->comm, len\);/current->comm);/"
+"p1-format-count|$M/modem_io_device.c|s/task_tgid_nr\(current\), len\);/task_tgid_nr(current));/"
+"p1-comm-ioctl-refusal|$M/modem_io_device.c|s/ioctl 0x%x by pid %d refused: %s\\\\n\", iod->name, cmd,\n\t\t\ttask_tgid_nr\(current\)/ioctl 0x%x by %s refused: %s\\\\n\", iod->name, cmd,\n\t\t\tcurrent->comm/"
+"p1-comm-open|$M/modem_io_device.c|s/by pid %d\\\\n\",\n\t\tiod->name, atomic_read\(&iod->opened\), task_tgid_nr\(current\)\);/by %s\\\\n\",\n\t\tiod->name, atomic_read(\&iod->opened), current->comm);/"
+"p1-comm-cp-upload|$M/modem_io_device.c|s/CP_UPLOAD by pid %d:/CP_UPLOAD by %s:/;s/\t\t\tiod->name, task_tgid_nr\(current\), len\);/\t\t\tiod->name, current->comm, len);/"
+"p1-get-task-comm|$M/modem_io_device.c|s/by pid %d refused: %s\\\\n\", iod->name, cmd,\n\t\t\ttask_tgid_nr\(current\)/by %s refused: %s\\\\n\", iod->name, cmd,\n\t\t\tget_task_comm(tc, current)/"
+"p1-netdev-name|$M/modem_io_device.c|s/(\tmif_err\(\"%s \(opened %d\) by pid %d\\\\n\",\n\t\t)iod->name,/\$1ndev->name,/"
 )
 DTMUT=(
 "dt-ds-det-pos|s/sbi_ds_det_pos = <0x0e>;/sbi_ds_det_pos = <0x0f>;/"

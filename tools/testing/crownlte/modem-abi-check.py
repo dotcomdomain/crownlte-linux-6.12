@@ -256,6 +256,9 @@ check(len(allc) > 15, "safety scan saw %d files" % len(allc))
 #  - a %s argument is one of the kernel-owned strings listed in ALLOW_S;
 #  - no argument indexes or dereferences a byte buffer, reads CP memory a
 #    byte at a time or copies from userspace (DENY);
+#  - no argument is a name userspace chooses (UNAME, R2 S1): the task name
+#    (current->comm: PR_SET_NAME can store an IMEI there; the logs carry the
+#    TGID instead), file/dentry names, renameable net device names;
 #  - the conversion count matches the argument count.
 # The forced-crash reason (printed with %s) must be a literal at every call.
 LOGF = re.compile(r"\b(mif_err|mif_info|mif_debug|mif_err_limited|mif_com_log|printk|"
@@ -265,7 +268,7 @@ LOGF = re.compile(r"\b(mif_err|mif_info|mif_debug|mif_err_limited|mif_com_log|pr
 SPEC = re.compile(r"%([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?(hh|h|ll|l|z|t|j|L)?([a-zA-Z%])")
 SCALAR = {"d", "i", "u", "x", "X", "o", "p", "pS", "pF", "pK", "pB", "pa"}
 ALLOW_S = [re.compile(x) for x in (
-    r"__func__", r"current->comm", r"CONFIG_OPTION_REGION", r"tag", r"prop", r"names\[i\]",
+    r"__func__", r"CONFIG_OPTION_REGION", r"tag", r"prop", r"names\[i\]",
     r"(?:\w+(?:\[\w+\])?(?:->|\.))*(?:name|link_name)",
     r"(?:mc_state|cp_state_str|mg_verdict_str|arrow|netdev_name|udl_str|dev_str)\((?:[^()]|\([^()]*\))*\)",
     r"[^?\"]+\?\s*\"[^\"]*\"\s*:\s*\"[^\"]*\"",
@@ -274,6 +277,10 @@ ALLOW_S = [re.compile(x) for x in (
     r"smc_err_string\[err\] : \"NULL\"",
     r"crash_reason_string",
 )]
+# userspace-named objects (R2 S1): a task name (PR_SET_NAME can hold an IMEI),
+# a file or dentry name, a renameable net device name
+UNAME = re.compile(r"\bcomm\b|get_task_comm|\bd_name\b|\bf_path\b|\bd_iname\b|"
+                   r"\b(?:ndev|netdev|net_dev|skb->dev)->name\b|\bnetdev_name\(\s*(?:ndev|iod->ndev|skb->dev)\b")
 DENY = re.compile(r"\b(?:hdr|str|buf|buff|data|payload|text|msg|raw|bytes|frame|cmdline|bootlog|"
                   r"clk_tb|info|base|src|ptr)\s*(?:\[|->)|skb->data|->buff\b|"
                   r"\b(?:readb|ioread8|__raw_readb|memcpy_fromio|copy_from_user|strncpy_from_user|"
@@ -370,6 +377,7 @@ for d in (P, os.path.join(a.tree, "drivers/misc/mcu_ipc")):
                 check(conv == "*" or conv == "s" or conv in SCALAR,
                       "%s: conversion %%%s prints buffer bytes" % (where, conv))
                 check(not DENY.search(val), "%s: argument %r reads a CP/user buffer" % (where, val))
+                check(not UNAME.search(val), "%s: argument %r is a userspace-chosen name" % (where, val))
                 if conv == "s":
                     check(any(r.fullmatch(val) for r in ALLOW_S),
                           "%s: %%s argument %r is not a kernel-owned string" % (where, val))

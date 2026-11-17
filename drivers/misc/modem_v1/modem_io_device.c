@@ -521,8 +521,8 @@ static int misc_open(struct inode *inode, struct file *filp)
 		}
 	}
 
-	mif_err("%s (opened %d) by %s\n",
-		iod->name, atomic_read(&iod->opened), current->comm);
+	mif_err("%s (opened %d) by pid %d\n",
+		iod->name, atomic_read(&iod->opened), task_tgid_nr(current));
 
 	return 0;
 }
@@ -547,8 +547,8 @@ static int misc_release(struct inode *inode, struct file *filp)
 			ld->terminate_comm(ld, iod);
 	}
 
-	mif_err("%s (opened %d) by %s\n",
-		iod->name, atomic_read(&iod->opened), current->comm);
+	mif_err("%s (opened %d) by pid %d\n",
+		iod->name, atomic_read(&iod->opened), task_tgid_nr(current));
 
 	return 0;
 }
@@ -800,8 +800,8 @@ static long __misc_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			len = strnlen(info, CP_CRASH_INFO_SIZE);
 			kfree_sensitive(info);
 		}
-		mif_err("%s: IOCTL_MODEM_CP_UPLOAD by %s: log only, no panic (D5), text not logged (%zu bytes)\n",
-			iod->name, current->comm, len);
+		mif_err("%s: IOCTL_MODEM_CP_UPLOAD by pid %d: log only, no panic (D5), text not logged (%zu bytes)\n",
+			iod->name, task_tgid_nr(current), len);
 		return 0;
 	}
 
@@ -958,8 +958,8 @@ static long misc_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	v = mg_ioctl(&mc->gate, cmd);
 	if (mg_errno(v)) {
 		mg_count(&mc->gate, v);
-		mif_err("%s: ioctl 0x%x by %s refused: %s\n", iod->name, cmd,
-			current->comm, mg_verdict_str(v));
+		mif_err("%s: ioctl 0x%x by pid %d refused: %s\n", iod->name, cmd,
+			task_tgid_nr(current), mg_verdict_str(v));
 		ret = mg_errno(v);
 	} else {
 		ret = __misc_ioctl(filp, cmd, arg);
@@ -1177,8 +1177,8 @@ static int vnet_open(struct net_device *ndev)
 
 	netif_start_queue(ndev);
 
-	mif_err("%s (opened %d) by %s\n",
-		iod->name, atomic_read(&iod->opened), current->comm);
+	mif_err("%s (opened %d) by pid %d\n",
+		iod->name, atomic_read(&iod->opened), task_tgid_nr(current));
 
 	return 0;
 }
@@ -1203,8 +1203,8 @@ static int vnet_stop(struct net_device *ndev)
 	spin_unlock(&msd->active_list_lock);
 	netif_stop_queue(ndev);
 
-	mif_err("%s (opened %d) by %s\n",
-		iod->name, atomic_read(&iod->opened), current->comm);
+	mif_err("%s (opened %d) by pid %d\n",
+		iod->name, atomic_read(&iod->opened), task_tgid_nr(current));
 
 	return 0;
 }
