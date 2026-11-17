@@ -1588,6 +1588,11 @@ def main():
                {0: dict(kind=K_DCP_RP3, tc=300), 2: dict(tc=470), 7: dict(tc=450), 12: dict(tc=430)}, 17)
         simple("chg_limit cleared by a type change (Rp 3.0 A DCP -> Rp 3.0 A SDP), set again from 4.9's state",
                {0: dict(kind=K_DCP_RP3, tc=470), 6: dict(kind=K_SDP_RP3)}, 14)
+        simple("mix limit on a DCP (battery 43.0 C, charger NTC 51.0 C): 4.9's 5 V input 440 mA, parity",
+               {0: dict(kind=K_DCP), 2: dict(tb=430, tc=510, v=3950)}, 9,
+               post=lambda polls, arecs: None if all(400 <= ilim_ma(p["regs"][0]) <= 450 for p in polls[4:]) else
+               "input %s mA in the mix limit, want 4.9's 440 mA (400..450 after the register step)" %
+               [ilim_ma(p["regs"][0]) for p in polls[4:]])
         simple("AICL on a soft 1300 mA source: 1800 -> 1300 mA",
                {0: dict(kind=K_DCP, cap=1300)}, 8, post=at(5, (0x33, 0x2a, 0x01, 0x13)))
         simple("battery absent (FG STATUS.BST) and dead (BAT_DTLS 2): no raise, no kick",
