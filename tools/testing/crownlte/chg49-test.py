@@ -1193,6 +1193,9 @@ def check_seq(q, armed, recs):
         return wv[i - 1] if i else dict(DEFW)
 
     pevs = [e for e in q.ev if e[0] == "P"]
+    # polls with an unplug right after the sample's last read (unplug_mid): the world at t
+    # is already unplugged, the sample saw the world before it
+    wz_t = set(e[1] for e in q.ev if e[0] == "WZ")
     ref00 = ((q.probe00 & ~0x0a) | 1) if q.probe00 & 0x0a else q.probe00
     hv_samples = 0
     st = dict(uns=0, latched=0, dead=0, rec=0, kdead=0)
@@ -1298,7 +1301,11 @@ def check_seq(q, armed, recs):
         kind = w["kind"]
         cls = KIND[kind][0]
         if not sfail:
-            hv_samples = min(hv_samples + 1, 2) if scable not in (CABLE_NONE, CABLE_WL) and KIND[kind][4] > 7500 else 0
+            # fix round 5: the 9 V the sample read (seed 59/71 random walks: an HV source pulled
+            # right after the sample and attached again before the next one; the driver saw 9 V
+            # on both samples, the count here had read the unplugged world)
+            ks = world_at(t, True)["kind"] if t in wz_t and scable not in (CABLE_NONE, CABLE_WL) else kind
+            hv_samples = min(hv_samples + 1, 2) if scable not in (CABLE_NONE, CABLE_WL) and KIND[ks][4] > 7500 else 0
         typ = type49(kind, hv_samples, hv, cur)
         if typ == T_HV and hv_samples < 2:
             typ = T_TA
@@ -1746,6 +1753,18 @@ def main():
                {0: dict(kind=K_HV, cap=1300)}, 6, hv=1,
                post=lambda polls, arecs: None if not any(r["t"] > T(1) and r["a09"] < r["b09"] for r in arecs) else
                "AICL stepped on the 9 V input")
+        # fix round 5 (seeds 59/71): an HV source pulled right after the sample (the driver saw 9 V)
+        simple("HV pulled right after the sample, the same 9 V source back before the next: HV values (9 V on both samples)",
+               {0: dict(kind=K_HV)}, 8, hv=1,
+               extra=[(4, 0, "unplug_mid", (1,)), (5, 3000, "world", (dict(kind=K_HV),))],
+               post=at(5, (0x41, 0x39, 0x01, 0x13)))
+        simple("HV pulled right after the sample, a 5 V DCP attached before the next: 4.9's TA caps at once",
+               {0: dict(kind=K_HV)}, 8, hv=1,
+               extra=[(4, 0, "unplug_mid", (1,)), (5, 3000, "world", (dict(kind=K_DCP),))],
+               post=lambda polls, arecs: None if polls[3]["regs"][:2] == (0x41, 0x39) and
+               ilim_ma(polls[5]["regs"][0]) <= 1800 and cc_ma(polls[5]["regs"][1]) <= 2100 else
+               "poll 3 regs %s (want HV 41/39), poll 5 regs %s (want <= 1800/2100 mA)" %
+               (["%02x" % x for x in polls[3]["regs"][:2]], ["%02x" % x for x in polls[5]["regs"][:2]]))
         simple("AICL on an SDP source below 300 mA: 475, 375, then 4.9's 300 mA floor",
                {0: dict(kind=K_SDP, cap=200)}, 6,
                post=lambda polls, arecs: None if arecs and min(r["a09"] for r in arecs) == 0x0b else
