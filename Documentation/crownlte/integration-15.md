@@ -50,6 +50,8 @@ touch the charging logic of `max77705-ro-battery.c` (section 4 lists the one loc
 | `41a3be678`, `30b1a19c4`, `54ee03f36` | fix round 4: S11, S12 comments, S13 (SD) | mmc: dw_mmc: crownlte 9810: rails off only after a confirmed clock stop; regulator: crownlte-acpm-sd: closed-gate warning strictly once per boot; sd-power-model: real clock stop, once-per-boot warning |
 | `9f486c762`, `3518cc857` | fix round 4: owner S9 policy | soc: samsung: exynos9810-max77705-muic: int15 s4, backoff, summary line and otg_boost_state; document otg_boost_state |
 | (fix round 4 docs) | docs | integration-15.md sections 1, 2.3 (S10 row), 8, 9 (facts and assumptions, G-SD promotion criteria), 14 |
+| `73db1482d`, `af50f66f9` | fix round 5: S14, S15 (SD) | mmc: dw_mmc(-exynos): crownlte 9810: latch an incomplete card power off; sd-power-model: pending power off |
+| (fix round 5 docs) | docs | integration-15.md sections 1, 8, 9 (criterion 6), 15 |
 
 How the work was done: three agents audited and fixed one area each in this tree (haptic + LED,
 SD, OTG + USB-C interrupt), with strict file ownership and a shared make/git lock; the
@@ -340,35 +342,36 @@ dtc warnings as int14 (33 each with this count).
 | rail-outcome-test | 864 cases, 0 failed |
 | i15check (DTBs) / dt-bus-check | PASS / 7 DTBs, 0 findings |
 
-## 8. Packs (fix round 4)
+## 8. Packs (fix round 5)
 
 - Kernel: KO `/mnt/ssd/int15-tools/ko`, Image
-  `5e60ee12e58ebf0162b1c2132924862b919d8d7c1b7c40340d7491a0dc454375` (3518cc857), config
-  de8e1bb6, the five trial DTBs of section 6 (unchanged by all four fix rounds).
+  `06aafbdf6f29a0c5ed1adb03db2fc92634e68865d59f732c598dc8dc79ae1a9d` (af50f66f9), config
+  de8e1bb6, the five trial DTBs of section 6 (unchanged by all five fix rounds).
 - Inputs: ramdisk **build-41** `9c899d792103106853ad0ca181560c7e8755d4a0e4ca6ce88ca63a4574b27ad5`
   (`romram-adb-audio-pid1` 04d7074, 600 s), shim `bbea9590ba9bf57c673cee723e4e6817c08cdea7`,
-  parent `a8198be0`, restore RECOVERY `8763860c`. Each recovery.img is 68149248 bytes.
+  parent `a8198be0`, restore RECOVERY `8763860c`. Each recovery.img is 68149248 bytes; the loader
+  sha of each pack is in its PROVENANCE.txt.
 
-| Pack | recovery.img sha256 | manifest.json sha256 | loader |
-|---|---|---|---|
-| `rom-ram/pack-romram-int15-gates` | `8920c74509ca9a97673c1e4f6f4cb8480f282c180d80e9a36db196165b963d50` | `3e670d44ae8d94e382ceeb90942476287f247587ba6de5d2274af7bc9cb27958` | `07c12d1c...` |
-| `rom-ram/pack-romram-int15-haptic` | `988501a2aace9ae5fc84d39e052b756f900c2fe3ae31a0b9e09666a46e50c256` | `b10338784c35f0d6116ce4fe210c0b80e11ecf5ff51642cbe7a9907f4d75b722` | `566ec492...` |
-| `rom-ram/pack-romram-int15-led` | `f965ce968f90e233eed2623a1b5c3c7c0fae9889def68b64d47827ab8fef67d7` | `e5309723972606e2a0e068ecc432bf2a2c83499d0c3bbcd46798ac7f5c065c92` | `1ecaff61...` |
-| `rom-ram/pack-romram-int15-sd` | `186759ebe571d656207f2b96ccd93b355be9f964e3067e843e9e4aa9c42b1bf6` | `3035b44add476daaba79e8683a357b34948c791b8d25e7bf4cb6e485069c7a93` | `d81362bf...` |
-| `rom-ram/pack-romram-int15-otg` | `46fecb3ad023efd3995efbc24095e5ef60778257e32da8e58c0992ebe813dae4` | `60b5b450bc05b17b6b8d487c36b10e1a8314ddee8984ed7618d269ac7857b91f` | `4fe1ef28...` |
+| Pack | recovery.img sha256 | manifest.json sha256 |
+|---|---|---|
+| `rom-ram/pack-romram-int15-gates` | `95a6abb13a38380e749c225113f6d7f929043b76ecb92971a164e099652151c8` | `99f24be57cda521fa559cd7744bc90451518d494efd926397a264ac589af1f1a` |
+| `rom-ram/pack-romram-int15-haptic` | `79947ab1aa2f98c06e4b178378f8ed1ae5e3bd05e08fa0f290f193637813f45c` | `3ac6681bf54f3e00bd843b77b63e7a60a1c04f704a83725393faafe9d39042b0` |
+| `rom-ram/pack-romram-int15-led` | `4d9088a1fa14312e9234630ea729c64419df1227b99345311f1e4d0ce2c2c598` | `2944d5e56ab23a695da62fe138f0a1c99dcc1d0efbdad9de36ddb6b2f4c1dfd8` |
+| `rom-ram/pack-romram-int15-sd` | `576d87811b7aa3d627849c735492d2fcc9d73cef36d4fce51e6448950f4f3371` | `2a73664c31a653c1f2de911644d626a7970a1ff926e96f5f7c5194ffd6b21912` |
+| `rom-ram/pack-romram-int15-otg` | `cd27d6ee1f6f0898a3e200ca5d409199072a46ade4aa8bbbc770469c4b71b19e` | `f41bcb07fb57a5e5803d5aa1e6e256ba948dea5bb1a6f8db89ad92321dab5d2f` |
 
 PC: `trial-romram-20261104\int15-gates\`, `\int15-haptic\`, `\int15-led\`, `\int15-sd\`,
 `\int15-otg\`, each with `PROVENANCE.txt` and `SHA256SUMS` (sha256 verified after the copy). The
 packs contain device data: do not publish.
 
 Superseded (`SUPERSEDED.txt` in each, do not run):
-- `int15-*-s4` (gekko and PC): the fix-round-3 packs Sol R4 reviewed (a0b62b289, Image
-  `aa40a2af...`): gates `0ea76c1c...`, haptic `5f4d392c...`, led `6c1ee2ca...`, sd `c756f1d6...`,
-  otg `57fcc31b...`.
-- `int15-*-s3` (gekko and PC): the fix-round-2 packs Sol R3 reviewed (203232a57, Image `6d972361...`).
-- `int15-*-s2`, `int15-*-s1` (PC only): the packs Sol R2 and Sol R1 reviewed; their gekko copies
-  were deleted for disk space (owner permission, 2026-11-16) after checking each manifest's kernel
-  commit (d465f5e35, d914656cf) and recovery.img sha against its pack log and provenance.
+- `int15-*-s5` (gekko and PC): the fix-round-4 packs Sol R5 reviewed (3518cc857, Image
+  `5e60ee12...`): gates `8920c745...`, haptic `988501a2...`, led `f965ce96...`, sd `186759eb...`,
+  otg `46fecb3a...`.
+- `int15-*-s4` (gekko and PC): the fix-round-3 packs Sol R4 reviewed (a0b62b289, Image `aa40a2af...`).
+- `int15-*-s3`, `-s2`, `-s1` (PC only): the packs Sol R3, R2 and R1 reviewed; their gekko copies
+  were deleted for disk space (owner permission) after checking each manifest's kernel commit
+  (203232a57, d465f5e35, d914656cf) and recovery.img sha against its pack log and provenance.
 - `int15-*-f1a` (PC only): an interim round-1 set (f9c344c04), never run; the gekko `-f1a` and `-r0`
   sets were deleted likewise.
 
@@ -412,7 +415,7 @@ evidence from the attended `int15-sd` run (RUN-SHEET int15-sd, expendable card),
 5. power-off/on cycles (full shutdown and boot) with the card in, at least 3, the card then
    checked offline on a PC with **fsck clean**;
 6. no `refused`, `not confirmed`, `clock stop not confirmed` or I/O error line outside step 3,
-   and no kernel warning;
+   no `SD power off incomplete` (a latched power-off, fix round 5) and no kernel warning;
 then Sol approves the promotion. Until then G-SD stays closed in the daily DTB.
 
 ## 10. Open points and owner decisions
@@ -612,3 +615,44 @@ kick49 1650000 polls + 54/54; sd-rail-policy 16777748; touch-lp 6279514; i15chec
 the power-off order marked hardware-unverified; the G-SD promotion criteria; the closed-gate
 warnings at most once per boot; int15-otg reads `otg_boost_state` at boot, in and after a session,
 and an unresolved state is an abort criterion with a 5-minute limit.
+
+## 15. Fix round 5 (Sol R5 = CHANGES: S14, S15; R4 S12 and S13 resolved, S11 open via S14/S15)
+
+Sol R5 passed everything else, including the S9 backoff, the timer lifetime and the sysfs status.
+
+| # | Finding | Fix | Commit |
+|---|---|---|---|
+| S14 | after a failed clock stop the rails stayed on, and the next power-up restored 3.3 V signalling while the same powered UHS card was still in 1.8 V mode (a controller reset does not reset the card); Sol: CMD0 after recovery reached the card at `0x4a=0xe8 (card at 1.8 V)` | an incomplete power-off latches a 9810-host **pending power-off**: every request fails at once with -ENOMEDIUM (as if the card were gone), every `set_ios` except a power-off is refused (no power-up, no clock), signal-voltage changes fail; the latch clears only after a confirmed physical power cycle (clock stop confirmed, vqmmc off, vmmc off), then `mmc_detect_change()`: the card is initialized from scratch as a new insertion | `73db1482d` |
+| S15 | "the next power off retries" was not guaranteed: the core had already set `ios.power_mode = MMC_POWER_OFF` so a second `mmc_power_off()` returns at once; suspend recorded the card suspended, runtime suspend gated the clocks without checking, shutdown of a suspended card skipped the power-off | a host-owned delayed work retries the full power-off independent of the core's power-mode shortcut: 10 ms (4.9's `mci_send_cmd()` poll) doubling to a 5 s cap, indefinitely, both rails on meanwhile (safe), failures logged on retries 1, 2, 4, 8, ...; system suspend (new exynos `.suspend`) runs the pending power-off first and, if it still fails, is refused (-EBUSY, logged) for at most 30 s after the latch, then the forced safe-order power-off is applied and the suspend proceeds (if even that is refused it suspends with both rails on, logged); runtime suspend returns -EBUSY while latched (clocks stay on); shutdown/poweroff (new `.shutdown`) and remove stop the retries, try once more, then force the rails off in the safe order (vqmmc, then vmmc) because the system is losing power anyway, also for a suspended card; CD removal keeps the latch until the rails are confirmed off. 9810 host path only, no mmc core change; 4.9 had no such state (it switched the rails off after a clock-stop timeout and never retried a failed disable): deliberate deviation | `73db1482d`, `af50f66f9` |
+
+**Bounded suspend refusal (decision).** A stuck card or controller never blocks system sleep
+indefinitely: at most 30 s of refused suspends after the latch (each attempt also runs one full
+retry), then the shutdown-style forced safe-order power-off. Turning vqmmc off first unpowers the
+host I/O bank, including the clock pin, before vmmc; this forced order is the documented exception
+to "rails off only with the clock confirmed stopped", used only for suspend after 30 s and for
+shutdown/remove. Like the power-off order itself (section 9) it is hardware-unverified.
+
+**Regressions, each failing on the db0791bd1 code** (`sd-power-model.sh --rev db0791bd1`: 604
+checks, 15 failures; every new scenario fails): `S14-cmd0-after-recovery` (Sol's case: "I2 command 0
+reached the card at 0x4a=0xe8 (card at 1.8 V)"), `S15-second-power-off` (the core's power-mode
+shortcut: "0x68=0xe8 0x4a=0xc0 latched 0"), `S15-fresh-init`, `S15-suspend-latched` ("want -EBUSY"),
+`S15-shutdown-suspended-latched` (both rails left on), `S15-runtime-suspend-latched` (clocks gated),
+`S15-cd-removal-latched`, `S15-backoff-bound` (30 retries: delay capped at 5000 ms, 5 log lines). The
+model runs the real power-off, latch, retry work, suspend, resume, runtime-suspend and shutdown code
+of `dw_mmc.c`/`dw_mmc-exynos.c` and the real core `mmc_power_off()` with its shortcut; a new check
+fails if the card clock is enabled while a power-off is pending. New mutants (21/21 killed): M16 no
+latch, M17 latch ignored by requests, M18 power-up allowed while latched, M19 suspend ignores the
+latch, M20 shutdown skips the pending power-off, M21 recovery without a fresh init.
+
+**Build (af50f66f9):** W=1 0 warnings (`dw_mmc.o`, `dw_mmc-exynos.o`, `dw_mmc-pltfm.o`,
+`crownlte-acpm-sd.o`); Image rc 0, 0 warnings, `06aafbdf...`; re-make compiles nothing; config
+unchanged; shub guard rc 0; DTBs unchanged. Daily (G-SD closed, no SD host): unchanged.
+
+**Host suite (af50f66f9):** 56 entries; every required-pass entry rc 0, all 18 "must FAIL" entries
+fail (the SD model on db0791bd1, cce0f78d9, f2da6dae3, 8ac03a00b and dd8a5c3d4 with 15/36/71/77/91
+failures). sd-power-model 620 checks, 0 failures; the other entries as in section 14.
+
+**RUN-SHEET** (romram-src `4acb968`): the latched-power-off lines that must not appear in a normal
+run, what to record and the expected recovery if one does, the bounded suspend refusal, the
+shutdown line; a latched power-off is a G-SD promotion blocker until understood (promotion
+criterion 6 in section 9).
