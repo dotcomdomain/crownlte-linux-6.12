@@ -561,6 +561,7 @@ struct mx_ro {
 	/* int14 r5 (Sol R4-S1/S2) */
 	bool chg_reinit;		/* CHG left cleared over an unplug: set at the attach */
 	bool chg_on_ok;			/* the last poll's kick check passed (4.9 charges) */
+	bool restart_restore;		/* int15 s6: unbind/shutdown restoration (no input re-check) */
 	u8 in_state;			/* last confirmed input (valid sample): MX_IN_* */
 	unsigned long restarts, restart_fails;
 	bool kick_expired_logged;
@@ -1866,11 +1867,24 @@ static const char *mx_kick_send(struct mx_ro *m, const struct mx_snap *s)
  * failure leaves restart_off set. r5 (Sol R4-S1): called only where 4.9 would
  * charge: within a restart right after an allowed kick, and through
  * mx_chg_on_owed(). Caller holds m->lock.
+ *
+ * int15 s6 (as chg-49's recovery, chg-49 Sol R4): the input is re-read
+ * right before the CHG-on write, under the shared CHG_CNFG lock every caller
+ * holds, with the sample's own rule (CHGIN_OK and CHGIN_DTLS valid, or
+ * WCIN_OK and WCIN_DTLS valid): a cable pulled between the sample and this
+ * write must not get CHG set with no input. It covers every caller: the
+ * immediate restart (timer, watchdog, 4.9 recharge; mx_chg_restart()) and
+ * the owed CHG-on (retry and attach; mx_chg_on_owed()). No valid input (or
+ * the re-read failed): CHG stays off and the CHG-on stays owed (restart_off),
+ * for the next poll that allows charging. The one exception is the
+ * unbind/shutdown restoration (m->restart_restore, mx_chg_restart_unbind()),
+ * which keeps its r5 rule: with the input confirmed unplugged CHG is set
+ * back to the probe value (it charges nothing, and no poll follows).
  */
 static const char *mx_chg_restart_on(struct mx_ro *m)
 {
 	u8 want = m->chg_cfg0[CHG_REG_CNFG_00 - CHG_REG_CNFG_FIRST];
-	u8 v;
+	u8 v, iok, d0;
 
 	if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_CNFG_00, &v))
 		return "CNFG_00 read failed before CHG on";
@@ -1879,6 +1893,14 @@ static const char *mx_chg_restart_on(struct mx_ro *m)
 			/* not our state: never write over it */
 			m->restart_off = false;
 			return "CNFG_00 neither the probe value nor it with CHG off: not touched";
+		}
+		if (!m->restart_restore) {
+			if (mx_read_u8(m, MX_ADDR_CHG, CHG_REG_INT_OK, &iok) ||
+			    mx_read_u8(m, MX_ADDR_CHG, CHG_REG_DTLS_00, &d0))
+				return "input re-read failed right before CHG on: CHG stays off, still owed";
+			if (!((iok & INT_OK_CHGIN) && DTLS00_CHGIN(d0) == IN_DTLS_VALID) &&
+			    !((iok & INT_OK_WCIN) && DTLS00_WCIN(d0) == IN_DTLS_VALID))
+				return "no valid input right before CHG on (unplugged?): CHG stays off, still owed";
 		}
 		m->writes++;
 		if (mx_chg_restart_write(m->adap, v, true) < 0)
@@ -1965,8 +1987,11 @@ static void mx_chg_restart_unbind(struct mx_ro *m)
 {
 	if (!m->restart_off && !m->chg_reinit)
 		return;
-	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED))
+	if (!m->kick_dead && (m->chg_on_ok || m->in_state == MX_IN_UNPLUGGED)) {
+		m->restart_restore = true;	/* int15 s6: its r5 rule, no input re-check */
 		mx_chg_on_owed(m, "unbind");
+		m->restart_restore = false;
+	}
 	else
 		dev_warn(m->dev, "G-CHG-RESTART: CHG left cleared at unbind/shutdown: charging was off at the last poll (%s), as 4.9 leaves it\n",
 			 m->kick_why ?: "no poll");

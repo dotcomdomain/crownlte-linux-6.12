@@ -47,6 +47,7 @@ FUNCS = ("conv_chg_cc_ma", "conv_float_mv", "chg_dtls_status", "t49_event", "t49
          "mx_cnfg00_ok", "mx_chg_restart_on", "mx_chg_on_owed", "mx_chg_restart_gate",
          "mx_chg_restart_unbind", "mx_chg_restart", "mx_kick_ws")
 RESTART_DEFS = ("MX_RESTART_CHG", "MX_ADDR_CHG", "CHG_REG_CNFG_00", "CHG_REG_CNFG_FIRST", "CHG_REG_DTLS_01",
+                "CHG_REG_INT_OK", "CHG_REG_DTLS_00", "INT_OK_CHGIN", "INT_OK_WCIN",
                 "MX_IN_UNKNOWN", "MX_IN_UNPLUGGED", "MX_IN_PLUGGED")
 PROBE_CNFG00 = 0x15            # CHG (bit 0) and WDTEN set at probe in this harness
 # per-poll injections (run(): {poll index: value}): value % 1000 = CHG-on
@@ -109,6 +110,7 @@ struct mx_ro {
 	unsigned long writes, restarts, restart_fails;
 	bool restart_off, stopping, kicking, kick_dead, kick_policy_stop;
 	bool chg_reinit, chg_on_ok;
+	bool restart_restore;
 	u8 in_state;
 	const char *kick_why;
 	void *adap, *dev, *kick_ws;
@@ -120,8 +122,8 @@ struct mx_snap {
 	const char *in_fault;
 };
 """ + "\n".join(defs) + r"""
-/* the charger registers behind the stubs: CNFG_00 and CHG_DTLS */
-static u8 fake_cnfg00, cur_dtls1;
+/* the charger registers behind the stubs: CNFG_00, CHG_DTLS and (int15 s6) the input */
+static u8 fake_cnfg00, cur_dtls1, cur_int_ok, cur_dtls0;
 static int fail_on, ws_held;
 static unsigned long nwr, n_on;
 #define dev_err(dev, ...) do { (void)(dev); } while (0)
@@ -148,7 +150,8 @@ static void exynos9810_max77705_chg_cnfg00_unlock(void)
 static int mx_read_u8(struct mx_ro *m, u16 addr, u8 reg, u8 *v)
 {
 	(void)m; (void)addr;
-	*v = reg == CHG_REG_DTLS_01 ? cur_dtls1 : reg == CHG_REG_CNFG_00 ? fake_cnfg00 : 0;
+	*v = reg == CHG_REG_DTLS_01 ? cur_dtls1 : reg == CHG_REG_CNFG_00 ? fake_cnfg00 :
+	     reg == CHG_REG_INT_OK ? cur_int_ok : reg == CHG_REG_DTLS_00 ? cur_dtls0 : 0;
 	return 0;
 }
 static int mx_chg_restart_write(void *adap, u8 cnfg00, bool on)
@@ -203,6 +206,15 @@ int main(void)
 			if (conv_float_mv((u8)r) == cv) { s.cnfg04 = (u8)r; break; }
 		m.t49_disp = (s8)lcd;
 		cur_dtls1 = (u8)dtls;
+		/*
+		 * int15 s6: the CHG-on input re-read. This harness decides the kick
+		 * from its own 4.9 policy and does not model an unplug between the
+		 * sample and the write, so the re-read sees the input still valid
+		 * (behaviour as before s6); the race is tested by
+		 * bat-chg-on-unplug-test.py.
+		 */
+		cur_dtls0 = (u8)((3 << 5) | (3 << 3));
+		cur_int_ok = INT_OK_CHGIN | INT_OK_WCIN;
 		if (inj >= """ + str(KICK_DEAD) + r""") {
 			inj -= """ + str(KICK_DEAD) + r""";
 			m.kick_dead = true;
