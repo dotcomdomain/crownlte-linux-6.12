@@ -1142,3 +1142,26 @@ Host test:
 - only the Image differs from r11 (unpack-verify and shim rebuild).
 
 **r11 must not be run.**
+
+**Sol 6.2 R5 on r12: APPROVE.** Two nits, no new review round.
+- **S26 (run sheet only, romram-src `64e62c9`):** the USB check now also counts PID1's
+  `independent timer child reaped` and `independent timer child cannot be waited for` as restart
+  returns in both captures. The timer child exits only after `reboot()` returned (`init.c:780`,
+  `:872`), so its reap proves the restart failed even when the return records were lost in a gap.
+  This applies to the r12 pack as it is; nothing was rebuilt.
+- **S25 (kernel, the poll_ms debug path), committed after the pack:**
+  - The problem: turning the poll off drops the cached read but keeps the activity. A PC unplugged
+    and a power-only port plugged while the poll was off (dwc3 missing the disconnect) could let the
+    PC's old setups override the new port's DCD timeout once the poll came back.
+  - The fix: the DCD-timeout override (S22) now also needs a setup since the poll was last turned
+    on or off (`h->fresh`). Turning the poll on or off clears the override.
+  - A DCD-timeout read with only older setups refuses and releases the hold but keeps the activity.
+    A still-attached slow host holds again at its next setup or at a read with data contact. A
+    power-only port never holds.
+  - `e9810_hold_poll_on()` acts on transitions only, as the driver calls it.
+  - Host test: 308 checks, 435,984,839 sequences, 0 violations. The model drops the r12 "poll off
+    makes it don't-care" exemption and adds the S25 sequences.
+  - **Not in the r12 pack.** The trial never writes `poll_ms`, and its trial DTB leaves the hold
+    unregistered anyway. The fix ships with the next integration build. `int16-sleepu-r12`
+    (recovery `0d8e9b9d`, Image `e402489f`) stays the pack to run. The tree after this commit
+    builds Image `403df590...`, which no pack contains.

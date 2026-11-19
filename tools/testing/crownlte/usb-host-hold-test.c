@@ -20,6 +20,8 @@
  *    enumerated host attached" (except a session carried over an unseen
  *    swap to another VBUS port without a charger class whose reads cannot
  *    show the swap).
+ * r12b (Sol R5-S25): a swap to a power-only port while the poll is off is
+ * no longer a don't-care: it must not hold after the poll is back on.
  * r12 (Sol R4-S22): a slow host whose BC_STATUS reads a DCD timeout (0x85)
  * until its detection settles to 0x81 must hold once it enumerates; a
  * power-only port (0x85, no setups) never holds.
@@ -46,6 +48,7 @@ struct w {
 	int cable, held;
 	unsigned int serial, act_ser, bc_ser, setups, sset;
 	bool host_active, ghost, ghost_dcd, fail_next, reset_seen, dip_next, sdip;
+	bool son;	/* a setup since the poll was last turned on or off */
 	bool infl;		/* a read in flight */
 	unsigned int sgen, sser;
 	int sval;
@@ -143,15 +146,19 @@ static int step(struct w *s, int e)
 		if (!is_host(s->cable) || !s->reset_seen)
 			return 1;
 		s->host_active = true;
+		s->son = true;
 		s->setups++;
 		return act(s, true);
 	case 10: return start(s);
 	case 11: return apply(s);
 	case 12:
-		if (s->ghost)
-			s->ghost_dcd = true;	/* the cached read that could show the swap is gone */
+		if (s->h.poll_on)
+			s->son = false;	/* transitions only */
 		return pair(s, e9810_hold_poll_on(&s->h, false));
-	case 13: return pair(s, e9810_hold_poll_on(&s->h, true));
+	case 13:
+		if (!s->h.poll_on)
+			s->son = false;	/* transitions only */
+		return pair(s, e9810_hold_poll_on(&s->h, true));
 	case 14: s->fail_next = true; return 1;
 	case 15: s->dip_next = true; return 1;	/* the next read sees no VBUS (a dip) */
 	}
@@ -193,7 +200,9 @@ static int settle(struct w *s)
 	s->dip_next = false;
 	if (!kicks(s))
 		return 0;
-	if (s->h.poll_on && s->h.fails == 0 && is_host(s->cable) && s->host_active && !s->h.held) {
+	if (s->h.poll_on && s->h.fails == 0 && is_host(s->cable) && s->host_active && !s->h.held &&
+	    (s->son || !e9810_hold_dcd_open((unsigned char)bcv[s->cable])) &&
+	    s->h.bc_valid && s->h.bc == bcv[s->cable]) {
 		s->why = "an enumerated host not held after the requested reads";
 		return 0;
 	}
@@ -204,7 +213,9 @@ static int settle(struct w *s)
 	if (s->ghost && (e9810_hold_bc_ok((unsigned char)bcv[s->cable]) ||
 			 (e9810_hold_dcd_open((unsigned char)bcv[s->cable]) && s->ghost_dcd)))
 		return 1;	/* carried over an unseen swap: up to the next unplug/charger read */
-	want = s->h.poll_on && s->h.fails == 0 && is_host(s->cable) && s->host_active;
+	/* S25: a DCD-timeout host needs a setup since the poll was last turned on */
+	want = s->h.poll_on && s->h.fails == 0 && is_host(s->cable) && s->host_active &&
+	       (s->son || !e9810_hold_dcd_open((unsigned char)bcv[s->cable]));
 	if (s->h.held != want) {
 		s->why = want ? "should hold" : "should not hold";
 		return 0;
@@ -291,6 +302,27 @@ int main(void)
 	e9810_hold_poll_on(&h, true);
 	for (int i = 0; i < 4; i++)
 		T(poll(&h, 0x85) == E9810_HOLD_NONE && !h.held && !h.dcd_host, "S22: power-only port, read %d: never held", i);
+	/* S25: a PC session, the poll off, swap to a power-only port unseen by dwc3, the poll on */
+	memset(&h, 0, sizeof(h));
+	e9810_hold_poll_on(&h, true);
+	e9810_hold_activity(&h, false);
+	e9810_hold_activity(&h, true);
+	T(poll(&h, 0x81) == E9810_HOLD_TAKE, "S25: the PC session holds");
+	T(e9810_hold_poll_on(&h, false) == E9810_HOLD_RELEASE && h.activity, "S25: poll off releases, the activity stays");
+	T(e9810_hold_poll_on(&h, true) == E9810_HOLD_NONE && h.kick, "S25: poll back on: a read at once");
+	T(poll(&h, 0x85) == E9810_HOLD_NONE && !h.held && !h.dcd_host, "S25: the power-only port's 0x85 does not take on the PC's old setups");
+	for (int i = 0; i < 3; i++)
+		T(poll(&h, 0x85) == E9810_HOLD_NONE && !h.held, "S25: power-only port, read %d after poll on: never held", i);
+	T(e9810_hold_poll_on(&h, true) == E9810_HOLD_NONE && !h.kick, "poll on while on: no transition");
+	memset(&h, 0, sizeof(h));
+	e9810_hold_poll_on(&h, true);
+	e9810_hold_activity(&h, true);
+	T(poll(&h, 0x85) == E9810_HOLD_TAKE, "slow host held");
+	e9810_hold_poll_on(&h, false);
+	e9810_hold_poll_on(&h, true);
+	T(poll(&h, 0x85) == E9810_HOLD_NONE && !h.held, "S25: slow host after poll off/on: no take on old setups");
+	T(e9810_hold_activity(&h, true) == E9810_HOLD_NONE && h.kick, "S25: its next setup requests a read");
+	T(poll(&h, 0x85) == E9810_HOLD_TAKE, "S25: a fresh setup and a 0x85 read take again");
 	/* exhaustive */
 	for (int n = 1; n <= 7; n++) {
 		long lim = 1;

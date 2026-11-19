@@ -40,8 +40,18 @@
  * changes from data contact to a DCD timeout (a new attachment that dwc3
  * did not report) still ends the session. The override ends with a
  * disconnect, a read with data contact or a read without VBUS or with a
- * charger class (after the poll is turned off, the next read decides it
- * again: no read is cached then).
+ * charger class, and the poll turned off (r12b).
+ *
+ * r12b (Sol R5-S25, the poll_ms debug path): turning the poll off drops
+ * the cached read but keeps the activity. A PC unplugged and a power-only
+ * port plugged while the poll was off (dwc3 missing the disconnect) would
+ * then let the PC's old setups override the new port's DCD timeout. The
+ * override also needs a setup seen since the poll was last turned on or
+ * off (h->fresh; both clear the override). A DCD-timeout read with only
+ * older setups refuses (and releases) the hold but keeps the activity: a
+ * still-attached slow host holds again at its next setup or at a read with
+ * data contact; a power-only port sends no setup and reads no data
+ * contact, so it never holds.
  *
  * RELEASE: the gadget disconnects, a current read sees no VBUS, a charger
  * class or a DCD-timeout port (the session is over: the activity is
@@ -76,6 +86,7 @@ struct e9810_hold {
 	bool held, activity, bc_valid, poll_on;
 	bool kick;			/* a read is requested at once */
 	bool dcd_host;			/* r12: DCD timeout overridden by setups */
+	bool fresh;			/* r12b: a setup since the poll was turned on */
 	unsigned char bc;		/* the cached valid BC_STATUS sample */
 	unsigned int fails;		/* failed reads in a row */
 	unsigned int gen;		/* activity events (setups, disconnects) */
@@ -137,6 +148,7 @@ static inline int e9810_hold_activity(struct e9810_hold *h, bool connected)
 		return e9810_hold_release(h);
 	}
 	h->activity = true;
+	h->fresh = true;
 	h->gen++;			/* the host talked after any read in flight */
 	act = e9810_hold_try_take(h);
 	if (!h->held && h->poll_on)
@@ -154,6 +166,8 @@ static inline unsigned int e9810_hold_sample(struct e9810_hold *h)
 /* its result: @bc the value, or < 0 when the read failed */
 static inline int e9810_hold_poll(struct e9810_hold *h, unsigned int gen, int bc)
 {
+	bool wait;
+
 	/*
 	 * Older than an activity change: dropped. That change requested its
 	 * own read if the hold needs one (an attach that could not take kicks;
@@ -167,11 +181,21 @@ static inline int e9810_hold_poll(struct e9810_hold *h, unsigned int gen, int bc
 		return h->fails >= E9810_HOLD_FAIL_MAX ? e9810_hold_release(h) : E9810_HOLD_NONE;
 	}
 	h->fails = 0;
+	wait = false;
 	if (e9810_hold_dcd_open((unsigned char)bc) && (bc & E9810_HOLD_VBUSDET) &&
 	    !e9810_hold_charger((unsigned char)bc)) {
-		/* r12 (S22): this attachment's setups override the DCD timeout */
-		if (h->activity && !(h->bc_valid && e9810_hold_bc_ok(h->bc)))
-			h->dcd_host = true;
+		/*
+		 * r12 (S22): this attachment's setups override the DCD timeout.
+		 * r12b (S25): only setups since the poll was turned on; with
+		 * older ones the hold waits (activity kept) for a fresh setup or
+		 * a read with data contact.
+		 */
+		if (h->activity && !(h->bc_valid && e9810_hold_bc_ok(h->bc))) {
+			if (h->fresh)
+				h->dcd_host = true;
+			else
+				wait = !h->dcd_host;
+		}
 	} else {
 		h->dcd_host = false;
 	}
@@ -179,7 +203,8 @@ static inline int e9810_hold_poll(struct e9810_hold *h, unsigned int gen, int bc
 	h->bc = (unsigned char)bc;
 	if (!e9810_hold_usable(h)) {
 		/* no VBUS, a charger, no data contact without setups: over */
-		h->activity = false;
+		if (!wait)
+			h->activity = false;
 		return e9810_hold_release(h);
 	}
 	return e9810_hold_try_take(h);
@@ -188,7 +213,11 @@ static inline int e9810_hold_poll(struct e9810_hold *h, unsigned int gen, int bc
 /* the poll turned on (poll_ms > 0) or off (poll_ms 0, stopped) */
 static inline int e9810_hold_poll_on(struct e9810_hold *h, bool on)
 {
+	if (h->poll_on == on)
+		return E9810_HOLD_NONE;	/* r12b: transitions only (as the driver calls it) */
 	h->poll_on = on;
+	h->fresh = false;	/* r12b (S25): setups before this do not override a DCD timeout */
+	h->dcd_host = false;
 	if (on) {
 		h->kick = true;		/* read at once */
 		return E9810_HOLD_NONE;
