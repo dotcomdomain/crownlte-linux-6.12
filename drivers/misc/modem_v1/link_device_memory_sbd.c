@@ -111,8 +111,19 @@ static int sbd_layout_check(struct sbd_link_device *sl)
 					sl->link_attr[i].buff_size[dir]);
 				return -EINVAL;
 			}
+			/*
+			 * R8 (Sol R3 S24): a DL zero-copy ring also needs at
+			 * least 2 slots: INIT_START sizes its kfifo from the
+			 * length (0 would be a zero-size kfifo_alloc) and a
+			 * one-slot circular queue holds nothing.
+			 */
 			if (dir == DL && sl->link_attr[i].zerocopy &&
-			    sl->link_attr[i].rb_len[dir] &&
+			    sl->link_attr[i].rb_len[dir] < 2) {
+				mif_err("SBD: zero-copy ring %u: length %u < 2\n",
+					i, sl->link_attr[i].rb_len[dir]);
+				return -EINVAL;
+			}
+			if (dir == DL && sl->link_attr[i].zerocopy &&
 			    sl->link_attr[i].buff_size[dir] < sizeof(u64)) {
 				mif_err("SBD: zero-copy ring %u: buffer size %u < %zu (ZMB offset)\n",
 					i, sl->link_attr[i].buff_size[dir], sizeof(u64));
