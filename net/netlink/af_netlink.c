@@ -1262,9 +1262,11 @@ int netlink_attachskb(struct sock *sk, struct sk_buff *skb,
  * protocol and portid, sender portid and group, and what it is. The rate
  * limit (32 lines per 5 s) is checked before the payload is looked at. A
  * uevent's "action@devpath" is shown only when the kernel generated it:
- * alloc_uevent_skb() sets NETLINK_CB(skb).portid = 0, which a user-space
- * sender (portid of its bound socket, never 0) cannot have; other uevents get
- * metadata only. RTM_NEWLINK/RTM_DELLINK show ifindex, flags, change and the
+ * alloc_uevent_skb() sets NETLINK_SKB_CROWNLTE_KUEVENT in NETLINK_CB(skb).flags
+ * (r6, Sol R2-S7: portid 0 alone does not prove it, the privileged uevent
+ * relay also broadcasts a user payload with portid 0; the relay clears the
+ * bit, user sends never have it, clones and cross-netns delivery keep the
+ * control block); other uevents get metadata only. RTM_NEWLINK/RTM_DELLINK show ifindex, flags, change and the
  * IFLA_IFNAME read from the message itself (bounded,
  * crownlte_trial_nl_ifname()), so an unlisted device or another netns still
  * reads right. An EPOLLWAKEUP listener on such a socket aborts the suspend
@@ -1278,7 +1280,7 @@ static void crownlte_trial_nl_note(struct sock *sk, const struct sk_buff *skb)
 	char what[112];
 	struct nlmsghdr nlh;
 	unsigned int i, n;
-	bool kernel = NETLINK_CB(skb).portid == 0;
+	bool kernel = NETLINK_CB(skb).flags & NETLINK_SKB_CROWNLTE_KUEVENT;
 
 	BUILD_BUG_ON(NLMSG_HDRLEN != 16 || NLMSG_ALIGN(sizeof(struct ifinfomsg)) != 16);
 	BUILD_BUG_ON(IFLA_IFNAME != 3 || (NLA_TYPE_MASK & 0xffff) != 0x3fff);
@@ -1297,7 +1299,8 @@ static void crownlte_trial_nl_note(struct sock *sk, const struct sk_buff *skb)
 				if (what[i] < 0x20 || what[i] > 0x7e || what[i] == '%')
 					what[i] = '_';
 		} else {
-			scnprintf(what, sizeof(what), "uevent not from the kernel, %u bytes", skb->len);
+			scnprintf(what, sizeof(what), "uevent not marked kernel-generated (relay or user space), %u bytes",
+				  skb->len);
 		}
 	} else if (skb->len >= sizeof(nlh) && !skb_copy_bits(skb, 0, &nlh, sizeof(nlh))) {
 		int len = scnprintf(what, sizeof(what), "nlmsg type %u flags 0x%x len %u",
@@ -1325,7 +1328,7 @@ static void crownlte_trial_nl_note(struct sock *sk, const struct sk_buff *skb)
 	}
 	printk_deferred(KERN_INFO "crownlte trial: netlink during suspend: proto %d to portid %u from portid %u%s group %u: %s\n",
 			sk->sk_protocol, nlk_sk(sk)->portid, NETLINK_CB(skb).portid,
-			kernel ? " (kernel)" : "", NETLINK_CB(skb).dst_group, what);
+			kernel ? " (kernel uevent)" : "", NETLINK_CB(skb).dst_group, what);
 }
 #else
 static inline void crownlte_trial_nl_note(struct sock *sk, const struct sk_buff *skb)

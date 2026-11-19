@@ -301,6 +301,10 @@ static struct sk_buff *alloc_uevent_skb(struct kobj_uevent_env *env,
 	parms->creds.gid = GLOBAL_ROOT_GID;
 	parms->dst_group = 1;
 	parms->portid = 0;
+#ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
+	/* kernel-generated: the trial netlink log may show action@devpath */
+	parms->flags |= NETLINK_SKB_CROWNLTE_KUEVENT;
+#endif
 
 	return skb;
 }
@@ -728,6 +732,10 @@ static int uevent_net_broadcast(struct sock *usk, struct sk_buff *skb,
 	/* set portid 0 to inform userspace message comes from kernel */
 	NETLINK_CB(skbc).portid = 0;
 	NETLINK_CB(skbc).dst_group = 1;
+#ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
+	/* relayed user payload: never marked kernel-generated (the copy keeps the cb) */
+	NETLINK_CB(skbc).flags &= ~NETLINK_SKB_CROWNLTE_KUEVENT;
+#endif
 
 	ret = netlink_broadcast(usk, skbc, 0, 1, GFP_KERNEL);
 	/* ENOBUFS should be handled in userspace */
