@@ -6,7 +6,11 @@
  * every QUERY REQUEST (function x opcode x idn, index and selector from a
  * boundary set) and every other transaction code is compared with it.
  * Prints the allowed writes. Exit 0 and "ufs-query-guard-test: PASS" only
- * if nothing differs.
+ * if nothing differs; exit 1 and "ufs-query-guard-test: FAIL" otherwise.
+ *
+ * Limits: the oracle is written separately but repeats the policy's literals
+ * (IDNs, opcodes, functions), so it catches coding slips, not a wrong reading
+ * of the UFS spec; nor does it test the kernel's submission path.
  */
 #include <stdio.h>
 #include <stdlib.h>

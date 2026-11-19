@@ -1043,9 +1043,10 @@ struct ufs_hba {
 	/*
 	 * crownlte query guard self-test (ufs-query-guard.md), written only by
 	 * the self-test's own task. While crownlte_qst_task == current,
-	 * ufshcd_issue_dev_cmd() counts each UPIU it sends for that task in
-	 * crownlte_qst_sent, and with crownlte_qst_dry_run it returns the
-	 * guard's verdict before the doorbell instead of sending.
+	 * ufshcd_issue_dev_cmd() counts in crownlte_qst_sent each call of that
+	 * task about to ring the doorbell, and with crownlte_qst_dry_run its
+	 * requests stop after the guard's verdict, before the reserved slot is
+	 * written (-EPERM refused, -EINPROGRESS allowed).
 	 */
 	struct task_struct *crownlte_qst_task;
 	bool crownlte_qst_dry_run;

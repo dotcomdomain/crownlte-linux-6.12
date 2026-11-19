@@ -24,11 +24,32 @@ Every device-management UPIU leaves the host through `ufshcd_issue_dev_cmd()`. I
 - `ufshcd_issue_devman_upiu_cmd()`, the raw-UPIU path of `ufshcd_exec_raw_upiu_cmd()` (UFS BSG only);
 - `ufshcd_advanced_rpmb_req_handler()` (UFS BSG only).
 
-At that point the request is already composed in the UTP command descriptor. The guard reads the
-bytes that would go on the wire (transaction code, query function, opcode, IDN, index, selector), not
-the caller's intent, and checks them with the pure policy `ufshcd_read_only_devman()` in
-`ufshcd-readonly.h`. A refused request returns **-EPERM** before `dev_cmd.complete`, the trace point and
-the doorbell, so nothing is sent.
+The guard checks each request twice with the pure policy `ufshcd_read_only_devman()` in
+`ufshcd-readonly.h`. Both checks read the request fields (transaction code, query function, opcode,
+IDN, index, selector), not the caller's intent.
+
+1. **Before the slot is touched** (Fix round 1, S1). Each of the three entry points first runs
+   `ufshcd_crownlte_devman_precheck()` on a CPU-only copy of the request:
+   - `ufshcd_exec_dev_cmd()` builds the copy with the same function that composes the real header
+     (`ufshcd_fill_query_req_upiu()`);
+   - the raw-UPIU and RPMB paths check the caller's request buffer.
+
+   The pre-check first requires the reserved slot to be idle (below). Then it refuses with
+   **-EPERM**. A refused request therefore never reaches the slot's DMA descriptors (UTRD and UCD).
+2. **At the submission boundary.** `ufshcd_issue_dev_cmd()` checks the composed bytes once more
+   before `dev_cmd.complete`, the trace point and the doorbell.
+
+**Slot ownership.** If a device-management request times out and clearing it fails,
+`ufshcd_wait_for_dev_cmd()` returns while the slot is still set in `outstanding_reqs` and possibly in
+the doorbell. The controller may still fetch from those descriptors. On a diagnostic host the
+pre-check refuses to compose into the slot (**-EBUSY**, rate-limited line `ufs diag guard:
+device-management slot N still owned by the controller`) until one of two things clears both the
+`outstanding_reqs` bit and the doorbell bit:
+- the completion path;
+- a host reset by the error handler.
+
+MCQ keeps no such record here, so on a diagnostic host every device-management request fails closed
+with -EOPNOTSUPP. ufs-exynos9810 (UFSHCI 2.1) never enables MCQ.
 
 The refusal is logged once per (opcode, idn):
 
@@ -39,15 +60,23 @@ ufs diag guard: refused query: function 81 opcode 04 idn 0c index 00 selector 00
 A non-query transaction (for example an advanced RPMB COMMAND UPIU) is logged once per transaction
 code as `ufs diag guard: refused UPIU: transaction 01, ...`. Run sheets can grep `ufs diag guard: refused`.
 
-`ufshcd_issue_devman_upiu_cmd()` ignores the return value of `ufshcd_issue_dev_cmd()` by design. It
-therefore runs the same check itself first and returns -EPERM instead of an empty response.
+`ufshcd_issue_devman_upiu_cmd()` ignores the return value of `ufshcd_issue_dev_cmd()` by design. Its
+pre-check therefore returns -EPERM to the caller instead of an empty response.
 
-UFS BSG stays compiled out (`# CONFIG_SCSI_UFS_BSG is not set`); the raw and RPMB paths are covered
-anyway. Task-management requests (ABORT TASK, LU RESET and the like, on the UTMR doorbell) are not
-device-management UPIUs and are not filtered. They change no device configuration.
+**UFS BSG** stays compiled out (`# CONFIG_SCSI_UFS_BSG is not set`). Since Fix round 1 (S3) it is also
+**not registered on a diagnostic host** even if it is enabled later; boot then logs
+`ufs diag guard: UFS BSG not registered on a read-only diagnostic host`. UFS BSG also carries two
+paths that this guard does not see:
+- raw UIC commands, passed straight to the UIC dispatcher;
+- raw task-management UPIUs, copied into a UTMR descriptor without a type check.
+
+The kernel's own UIC commands stay unfiltered: link startup, power mode, hibern8 and the host
+driver's DME settings, which section 8 covers. So do its own task-management requests (ABORT TASK, LU
+RESET from the SCSI error handler). These set volatile link or command state and change no device
+configuration. Generic SCSI BSG (`/dev/bsg/*`) goes through `ufshcd_queuecommand()` and the SCSI guard.
 
 The gate is `ufshcd_crownlte_diag()`. Its expression is the one `ufshcd_queuecommand()` used before,
-now shared by the SCSI guard, the query guard and the RTC gating below. Every current crownlte DTB has
+now shared by the SCSI guard, the query guard, the RTC gating and the BSG skip. Every current crownlte DTB has
 the property, the daily int14 DTB too (`integration-16.md`, `ufs-write-plan.md`).
 
 ## 2. Policy
@@ -115,10 +144,16 @@ KLUDG4U1EA-B0C1 (UFS 2.1 [inf], Appendix U). A read-only check on a trial,
 | U9 qTimestamp | Below UFS 4.0, `ufshcd_set_timestamp_attr()` returns before any query. On 4.0+: refused, one "failed to set timestamp" line per init or resume, no retry. |
 | U10 WriteBooster flags | WB is not allowed on this device. If it were: refused, `ufshcd_wb_toggle()` and friends log and return the error; init continues. |
 | U12 HID writes | Sysfs group invisible below UFS 4.1. If visible, the store returns -EPERM. |
-| U13 WRITE_DESC, raw UPIU, advanced RPMB | BSG compiled out. If built: -EPERM to the BSG caller. |
+| U13 WRITE_DESC, raw UPIU, advanced RPMB | BSG compiled out, and not registered on a diagnostic host if built (Fix round 1 S3). The raw-UPIU and RPMB entry points still refuse with -EPERM before touching the slot. |
 
-Callers that use the `_retry` wrappers make three attempts on a refusal and log their usual final
-error. The guard line itself appears once per (opcode, idn). None of the refused writes is on the
+On a diagnostic host -EPERM is terminal (Fix round 1 S6):
+- the `_retry` wrappers stop at the first -EPERM;
+- the query helpers and wrappers print no error line of their own for it;
+- the guard line appears once per (opcode, idn), keyed on the full opcode byte.
+
+The only other source of -EPERM there is a device Reject UPIU, which logs its own line in
+`ufshcd_dev_cmd_completion()`. A caller's own message stays, for example "bRefClkFreq setting ...
+failed" or "failed writing bMaxNumOfRTT". None of the refused writes is on the
 init or resume path of a UFS 2.1 device. The allowlisted writes behave exactly as before, so init,
 suspend (`ufshcd_disable_auto_bkops()`) and resume (`ufshcd_bkops_ctrl()`, ICC level and fDeviceInit
 on a reset-and-restore) are unchanged.
@@ -127,9 +162,17 @@ on a reset-and-restore) are unchanged.
 
 `ufshcd_crownlte_query_selftest()` runs once at the end of `ufshcd_async_scan()` after the first
 successful probe and LU scan of a diagnostic host. That is late: after PID1 releases the held probe.
-It takes `host_sem` and a runtime-PM reference, then does the following:
+Since Fix round 1 (S5) it runs only under three conditions:
+- it holds a reference to the device W-LU, taken under `host_lock` as `ufshcd_set_dev_pwr_mode()`
+  does;
+- it holds a runtime-PM reference on that same device (`pm_runtime_resume_and_get()`), and the
+  resume succeeded;
+- with `host_sem` held, the host is not shutting down and `ufshcd_state` is OPERATIONAL.
 
-1. It reads bMaxNumOfRTT and bActiveICCLevel for real. These are allowed queries.
+Otherwise it prints `FAIL (not run: ...)`. When the conditions hold:
+
+1. It reads bMaxNumOfRTT and bActiveICCLevel for real. These are allowed queries. It stops at the
+   first failed read (Fix round 1 S1).
 2. It switches its own task into a dry run and makes four requests through the normal query API:
    - WRITE_ATTR bMaxNumOfRTT with the value just read, through `ufshcd_query_attr()`. Must return -EPERM.
    - TOGGLE_FLAG fBackgroundOpsEn, through `ufshcd_query_flag()`. Must return -EPERM.
@@ -137,39 +180,45 @@ It takes `host_sem` and a runtime-PM reference, then does the following:
      `__ufshcd_query_descriptor()`. Must return -EPERM.
    - WRITE_ATTR bActiveICCLevel with the value just read, through `ufshcd_query_attr()`. This one is
      allowlisted: it must return -EINPROGRESS ("allowed, stopped by the dry run").
-3. It counts the UPIUs that `ufshcd_issue_dev_cmd()` really sent for this task. The count must be
-   2 after the reads and still 2 at the end.
+3. It counts this task's calls that are about to ring the doorbell in `ufshcd_issue_dev_cmd()`. The
+   count must be 2 after the reads and still 2 at the end. The reads' successful completion is the
+   evidence that they were sent.
 
 It prints exactly one line, which the run sheets grep. The attribute values below are examples; -1 is
--EPERM and -115 is -EINPROGRESS:
+-EPERM, -115 is -EINPROGRESS, and 1 means "not attempted":
 
 ```
 ufs diag guard self-test: PASS (dry run: WRITE_ATTR bMaxNumOfRTT=0x2 -1, TOGGLE_FLAG fBackgroundOpsEn -1, WRITE_DESC DEVICE -1, expect -1; allowlisted WRITE_ATTR bActiveICCLevel=0x.. -115, expect -115; reads 0 0; UPIUs sent by the test 2 after the reads, 2 at the end, expect 2 and 2)
 ```
 
-Every other outcome prints `ufs diag guard self-test: FAIL (...)` at KERN_ERR with the same fields.
-That includes "FAIL (not run: host not operational)" when the host is not usable. If a read fails,
-the write that depends on it is not attempted and the line says FAIL.
+Every other outcome prints `ufs diag guard self-test: FAIL (...)` at KERN_ERR with the same fields, or
+`FAIL (not run: ...)` when the W-LU, its runtime resume or the host state is not usable. If a read
+fails, nothing after it is attempted.
 
 **Why the dry run cannot reach the device.**
 
 - **Marker scope.** `hba->crownlte_qst_task` and `crownlte_qst_dry_run` are written only by the
   self-test, for its own task. Every query in 6.12 runs synchronously in the caller's task, so the
   marker `crownlte_qst_task == current` matches the self-test's own requests and no others.
-- **Where the dry run stops.** The first statement of `ufshcd_issue_dev_cmd()` is the dry-run branch.
-  For the marked task in a dry run, it computes the guard's verdict (without logging) and returns that
-  verdict, or -EINPROGRESS when the guard allows the request. It returns in every case, before the
-  guard's real branch, `dev_cmd.complete`, the trace point and `ufshcd_send_command()`. The doorbell
-  is not reachable from it whatever the guard decides.
-  - A broken guard therefore makes a refused request come back -EINPROGRESS: the self-test reports
-    FAIL, and still nothing has been sent.
+- **Where the dry run stops** (Fix round 1 S1/S2). Every dry-run request goes through
+  `ufshcd_crownlte_devman_precheck()` in `ufshcd_exec_dev_cmd()`, on the CPU-only copy, before
+  `ufshcd_compose_dev_cmd()` writes anything to the reserved slot. In order:
+  1. the slot must be idle;
+  2. the **production refusal**, the same branch every caller gets, returns -EPERM;
+  3. the dry-run stop returns -EINPROGRESS whatever the verdict.
+
+  So a dry-run request never writes the slot's DMA descriptors and never reaches the doorbell.
+  `ufshcd_issue_dev_cmd()` also stops dry-run requests unconditionally after its own production
+  check, before the doorbell, as a backstop.
+  - If the production refusal is broken or removed, a refused request comes back -EINPROGRESS. The
+    self-test reports FAIL, and still nothing has been composed or sent.
   - The positive control (bActiveICCLevel) shows that the stop does not depend on a refusal.
-- **What it shares with a real write.** Everything before the doorbell is the same as a real write:
-  the same API functions, `ufshcd_dev_man_lock()`, `ufshcd_compose_dev_cmd()` into the real reserved
-  slot's descriptor, and the same policy function on the same composed bytes.
+- **What it shares with a real write.** It uses the same API functions, `ufshcd_dev_man_lock()`, the
+  same header-filling function and the same pre-check, refusal branch and policy function. It does
+  not compose into the slot.
 - **Counting.** `crownlte_qst_sent` is incremented for the marked task right before
-  `ufshcd_send_command()`. The two real reads prove that the counter sees this task's UPIUs (2 after
-  the reads). It must not move during the dry run (2 at the end).
+  `ufshcd_send_command()`, after the dry-run stop. It counts calls about to ring the doorbell: 2 after
+  the reads, and it must not move during the dry run (2 at the end).
 - **Second line of defence.** Each request is harmless if it were sent: the two attribute writes
   repeat the values just read, toggling fBackgroundOpsEn is volatile, and the Device descriptor is
   not writable. No persistent flag such as fPermanentWPEn is used in the test.
@@ -210,6 +259,14 @@ needs nothing beyond the four volatile writes.
   - It also builds five mutants of the policy, and all five must FAIL. They allow bMaxNumOfRTT, drop
     the write-function check, allow CLEAR fPermanentWPEn, allow COMMAND UPIUs, and allow reads with
     any function. Result: 5/5 killed.
+  - Since Fix round 1 (S7):
+    - the script fails unless the baseline binary itself exits 0 with its PASS summary;
+    - a mutant counts as killed only on exit 1 with the FAIL summary;
+    - a sanitizer abort (ASan exit 97, UBSan exit 98) or any other status is reported as a broken
+      run, not a kill.
+  - **Limit:** the oracle is written separately but repeats the policy's literals (IDNs, opcodes,
+    functions). It catches coding slips, not a wrong reading of the UFS spec (section 2 covers that),
+    and it does not test the kernel's submission path (sections 1 and 4).
 - **Existing test.** `ufs-ro-guard-test.sh` (SCSI policy) is unchanged and still passes.
 - **Build:** `make O=/mnt/ssd/ufsq-out ARCH=arm64 LLVM=-18` with the int16 config (sha256
   `31502178...`, olddefconfig identical):
@@ -217,7 +274,7 @@ needs nothing beyond the four volatile writes.
   - W=1 on `ufshcd.o` and `ufs-sysfs.o` gives 0 warnings.
   - A re-make compiles nothing.
   - Image with both commits applied, sha256 `a2a550092cf5443f34a0c98f1fe23c13ad08c60fc4abfc55a954cb7390e8ab1b`
-    (33,677,320 bytes).
+    (33,677,320 bytes). Superseded by Fix round 1 (section 8).
 - **Self-test on hardware:** not run. The first trial with this Image should check, in this order:
   1. `ufs diag guard self-test: PASS`;
   2. no `ufs diag guard: refused` line on a UFS 2.1 boot, suspend and resume, because no refused write
@@ -230,4 +287,42 @@ needs nothing beyond the four volatile writes.
   writers run and are refused with an error line each, and the sysfs RTT store reaches the guard.
 - A new 6.12 caller needs a write. It must be added to `ufshcd_read_only_devman()` with persistence
   evidence, and to the host test's oracle.
-- `CONFIG_SCSI_UFS_BSG` is turned on. It is covered, but it is a new userspace path.
+- `CONFIG_SCSI_UFS_BSG` is turned on. It is not registered on a diagnostic host; on a daily kernel
+  without the property it is a new userspace path.
+
+## 8. Fix round 1 (Sol 6.2 R1 on `52cf5131c` + `aaba3dc4c`)
+
+Each finding was checked against the code before the fix.
+
+| # | Finding (verified) | Fix |
+|---|---|---|
+| S1 (blocker) | **Confirmed.** On a timed-out request whose clear fails, `ufshcd_wait_for_dev_cmd()` returns -ETIMEDOUT with the slot still in `outstanding_reqs` (SDB) or not tracked (MCQ). The next composition, whether a dry-run write or a normally refused query, rewrote the same UTRD and UCD before any check, so a late controller fetch could see it. | (1) **CPU-only check first.** On a diagnostic host every entry point (`ufshcd_exec_dev_cmd()`, raw UPIU, RPMB) runs `ufshcd_crownlte_devman_precheck()` on a CPU-only copy before the slot is touched. `ufshcd_exec_dev_cmd()` builds the copy with `ufshcd_fill_query_req_upiu()`, the function that also fills the real header. A refused or dry-run request never writes the slot. (2) **No reuse of an uncleared slot.** The pre-check returns -EBUSY while the slot's `outstanding_reqs` bit or doorbell bit is set, until the completion path or a host reset releases it. MCQ fails closed. (3) **Self-test** stops at the first failed read. |
+| S2 (blocker) | **Confirmed.** The dry run returned before the production branch, so deleting the production `return err` would leave the self-test passing. | The dry run now goes through the production refusal (the pre-check's guard branch, the same one every caller gets) and is then stopped unconditionally, whatever the verdict, before composition. `ufshcd_issue_dev_cmd()` keeps the order production check, then unconditional dry-run stop, then counter, then doorbell. If the production refusal is removed, a refused request comes back -EINPROGRESS and the test FAILs. The counter is described as "calls about to ring the doorbell"; the reads' successful completion is the evidence they were sent. |
+| S3 (should) | **Confirmed in code** (`ufs_bsg.c`: UIC to `ufshcd_send_bsg_uic_cmd()`; TASK_REQ copied into `treq` without a type check). Not reachable: `CONFIG_SCSI_UFS_BSG=n`, and generic SCSI BSG goes through `ufshcd_queuecommand()`. | Ruling: `ufshcd_add_lus()` does not call `ufs_bsg_probe()` on a diagnostic host, even if UFS BSG is enabled later. Boot logs `ufs diag guard: UFS BSG not registered on a read-only diagnostic host` in that case. `ufs_bsg_remove()` already returns without a node. A comment there explains why the kernel's own UIC and task-management paths stay unfiltered (section 1). |
+| S4 (should) | **Confirmed:** the POWERDOWN exception did not check the target LU or the request type. | Ruling: **keep** the exception. Stock 4.9 sends SSU POWERDOWN on every suspend and the sleep trial needs it. In diagnostic mode no host data is written; a device-internal cache flush on POWERDOWN is device housekeeping, outside the host-issued-write guarantee (Appendix U). Tightened to match exactly how `ufshcd_set_dev_pwr_mode()` / `ufshcd_execute_start_stop()` build it: `cmd->device == hba->ufs_device_wlun` and `RQF_PM` set on the request (`BLK_MQ_REQ_PM` becomes `RQF_PM` in `block/blk-mq.c`). The existing conditions are unchanged: system sleep, `pm_op_in_progress`, the exact CDB, no data. |
+| S5 (should) | **Confirmed:** the access check only tested `shutting_down`, and the result of `ufshcd_rpm_get_sync()` was ignored. | The self-test takes a W-LU reference under `host_lock` (as `ufshcd_set_dev_pwr_mode()` does), calls `pm_runtime_resume_and_get()` on that same device, and requires the resume to succeed and `ufshcd_state` OPERATIONAL before any read. It drops the PM reference and the device reference on the same device. |
+| S6 (should) | **Confirmed:** the `_retry` wrappers retried refusals three times and the helpers logged each one. The log key merged opcodes from 0Eh up. | On a diagnostic host -EPERM is terminal in all three `_retry` wrappers. `ufshcd_crownlte_quiet_err()` suppresses the helper and wrapper error lines for -EPERM and for dry-run requests. The log bitmaps are keyed on the full opcode byte x IDN (64 Ki bits), plus one bit per transaction code for non-query UPIUs. |
+| S7 (should) | **Confirmed:** `"$t/t" \| tail` reported tail's status, and any nonzero mutant exit counted as a kill. | The script captures the baseline output and requires exit 0 plus the PASS summary. A mutant is killed only on exit 1 plus the FAIL summary. ASan and UBSan exit 97 and 98, reported as "broken run". Checked both ways: a broken baseline header makes the script exit 1 ("baseline FAILED"), and a mutant that crashes (UBSan, exit 98) is reported as a broken run, so the script exits 1. The oracle's limit is stated in the test and in section 6. |
+| S8 (nit) | **Confirmed.** | `Documentation/ABI/testing/sysfs-driver-ufs`: writing `max_number_of_rtt` is supported from UFS 4.0 (wSpecVersion >= 0x0400); earlier devices return -EOPNOTSUPP and the attribute is unchanged. |
+
+**Out of scope by ruling: UniPro peer attribute writes.** These are link-layer settings sent as
+DME_PEER_SET over UIC, not query UPIUs:
+- the calibration's PA_TActivate peer write, `ufs-cal-9810.c:568`, via `ufs_lld_dme_peer_set()`;
+- the core's Samsung quirk tuning, `ufshcd_quirk_tune_host_pa_tactivate()` (PA_TACTIVATE peer set);
+- TX_LCC disable, `ufshcd_disable_tx_lcc()` (peer).
+
+All of them use `ATTR_SET_NOR`. No caller in `drivers/ufs` uses the STATIC variants
+(`ufshcd_dme_st_set()`, `ufshcd_dme_peer_st_set()`). These values are reset at link startup and power
+cycle, so they are recorded as volatile link configuration and not filtered.
+
+**Fix round 1 build and tests.**
+- **Build:** `make O=/mnt/ssd/ufsq-out ARCH=arm64 LLVM=-18`, int16 config unchanged:
+  - rc 0, no new warnings;
+  - W=1 on `ufshcd.o` gives 0 warnings;
+  - a re-make compiles nothing.
+- **Image** sha256 `8967a71ce73493a3722aa50eff99f41c35af6e4eec3e4f4ff5f6ed928b72600b` (33,677,320 bytes). It replaces `a2a55009...` for the first trial
+  (section 6).
+- **Host tests:** `ufs-query-guard-test.sh` PASS (268,501,009 checks, 5 allowed writes, 5/5 mutants
+  killed); `ufs-ro-guard-test.sh` PASS.
+- **Not covered by a test:** the slot-ownership refusal and the S4/S5 conditions are kernel paths with
+  no host model. They were checked by reading the code only.
