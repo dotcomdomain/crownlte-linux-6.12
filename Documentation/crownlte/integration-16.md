@@ -782,3 +782,64 @@ diagnostics, so the fixes simplify rather than add.
 - PC copy: `trial-romram-20261104\int16-sleepu-r7\`.
 
 **r6 must not be run.**
+
+## 15. int16-sleepu-r8: the USB state uevent and the S2MPS18 interrupt (r7 on hardware)
+
+The r7 run (2026-11-19) was clean (RECOVERY restored, no oops), and the r4/r5 diagnostics named two
+blockers.
+
+**1. USB state uevent during the suspend (`7e83376e4`; daily code).** All four attempts, s2idle and
+deep, aborted about 9 ms after dwc3's `crownlte system suspend entry` (cable in, gadget configured).
+- **Evidence:** the trial log showed a kernel uevent
+  `change@/devices/virtual/android_usb/android0` delivered to portids 326 582 504 425 331 318 296 84 5,
+  and the abort `NETLINK-15:android.hardwar:318/588`. Pid 318 is `vendor.health-samsung` (the health
+  HAL, whose HealthLoop uevent socket uses EPOLLWAKEUP).
+- **Chain:**
+  - `dwc3_gadget_suspend()` -> `dwc3_disconnect_gadget()` -> `__composite_disconnect()` ->
+    `android_set_disconnected()` (and `reset_config()` -> `android_set_unconfigured()`);
+  - ACK `android_configfs_uevent.c` then schedules its work on `system_wq`, which is not freezable;
+  - `android_work()` sends `USB_STATE=DISCONNECTED` in the device phase.
+- **4.9:** `dwc3_otg_start_gadget(on)` holds the `dwc3-otg` wakelock while the gadget is on, so 4.9
+  never suspends with a USB host attached.
+- **Fix:** the work goes on `system_freezable_wq`. It waits until the thaw after resume and then reports
+  the state as it is: CONFIGURED again after the host re-enumerates, DISCONNECTED if the cable went.
+- **event_count:** 200 / 213 / 221 / 231 at the four aborts (about 0.11/s), cumulative over all
+  uevents on that socket. It is not driven by the adbd FunctionFS retry loop, which sends no uevent.
+- **Daily:** the daily holds `max77705-chg-wdt` while charging, so on a PC cable it normally does not
+  suspend (like 4.9). When it does with the gadget connected, the state uevent now follows the resume
+  instead of aborting it.
+
+**2. S2MPS18 interrupt never armed (`4b3f5832a`; S-RTC code).** Every sleepu run logged
+`IRQ mask TOP[0x02] <= 0xff failed (-5, read back 0x07)` and `IRQ mask PMIC[0x0c] <= 0xff failed (-5,
+read back 0x7f)`, then `PMIC IRQ not armed` and `alarm IRQ NOT wired`.
+- **Cause:** TOP 0x02 is INTSRC_MASK (bits 2..0 exist) and PMIC 0x0c is INT6M (bits 6..0). The -5 was
+  the driver's own full-byte compare. 4.9 never reads these back, and sets INTSRC_MASK =
+  read-back & ~PMIC = 0x06, the value 6.12 finds at probe.
+- **Fix:** `s2mps18_irqmask_readback_ok()` (`include/linux/mfd/samsung/s2mps18-irqmask.h`) compares
+  the implemented bits only (0x07, 0x7f, else 0xff), and unimplemented bits must read 0.
+- **Unchanged:** the writes and the ACPM write policy.
+- **Write sequence:**
+  - TOP 0x02 <= 0xff (reads 0x07);
+  - PMIC 0x07..0x0d <= 0xff (0x0c reads 0x7f);
+  - INT1..INT7 cleared by reading them;
+  - the handler requested;
+  - PMIC 0x08 <= 0xfb;
+  - TOP 0x02 <= 0xfe (reads 0x06).
+- **Host test:** 30 checks; 4/4 mutants killed.
+- **Daily:** the daily DTB keeps S-RTC closed and never runs this code.
+
+**3. Trial plan RTC line (`11b34e838`).** The plan's boot line is printed before the RTC registers. At
+its first step the plan now logs `trial plan: wake alarm RTC present (step N)` (or NOT present).
+
+**Image** `f143e80853891af52d0300c459f439d9b63b931764d281ed01b68495e2bc1597` (`11b34e838`).
+- Build rc 0, 0 warnings, and a re-make compiles nothing.
+- W=1: only the pre-existing ACK prototype warnings in `android_configfs_uevent.c`.
+- `sleepu-plan-test` PASS (a `pr_warn` stub added); `e9810-sleep-test` 142 checks.
+
+**DTB:** r4's `09d59e45`. **Ramdisk:** build-60.
+
+**Pack `int16-sleepu-r8`:**
+- recovery.img `ee22198257b3359dcc4ca1338450e0b6d9c55063fc700e4d22c2cae089ba2189`, 68,149,248 bytes;
+- unpack-verify and a shim rebuild: only the Image and the build date differ from r7.
+
+**r7 must not be run.**
