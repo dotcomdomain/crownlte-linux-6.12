@@ -1,21 +1,25 @@
 # crownlte 4.9 -> 6.12 kernel config parity
 
-Date: 2026-11-19. Build-only work; the phone was not used.
+Date: 2026-11-19 (fix round 1 the same day). Build-only work; the phone was not used by this branch.
+Runtime facts marked *(owner phone, read-only)* were read from the owner's 4.9 phone by the
+coordinating agent on 2026-11-19 and are quoted, not re-measured here.
 
 Branch `crownlte-config-parity` on int16 `e98ad47f0`. Scope: PARITY-GAPS.md items P2 (USB host
 classes), P3 (containers/root, kernel config part), P4 (security) and P5 (suspend sync). P1
-(multimedia) is out of scope.
+(multimedia) is out of scope. Section 7 maps the GPT Sol 6.2 review (R1, S1-S10) to the changes.
 
 ## 1. Method
 
 - 4.9: `/proc/config.gz` from the owner's phone (4.9.337, D0 2026-11-19, `config-4.9.gz`).
 - 6.12: the int16 build `.config` (`/mnt/ssd/int16-out/.config`, md5 `920376940eb5...`), which is
-  `arch/arm64/configs/crownlte-int14.config` after olddefconfig (identical).
+  `arch/arm64/configs/crownlte-int14.config` at `e98ad47f0` after olddefconfig (identical).
 - Every option that is `=y` or `=m` in 4.9 and not `=y` in 6.12 was listed, including symbols that are
   absent from the 6.12 `.config`. Each absent symbol was looked up in the Kconfig files of both trees
   (6.12: this tree; 4.9: `/root/crownlte-hid-kernel`) to tell "defined in 6.12 but dependencies unmet"
   from "does not exist in 6.12", and to find where 4.9 defined it (Samsung driver directories).
 - Reference for P3: this tree's `arch/arm64/configs/gki_defconfig` (android16-6.12).
+- Scope limit: options that are off in **both** kernels (for example `NTFS_FS`/`NTFS3_FS`) are not
+  in the 837; section 4.5 lists the ones that matter for daily use.
 
 Result: **837** options.
 
@@ -27,12 +31,15 @@ Result: **837** options.
 
 ## 2. What this branch changes
 
-One config commit:
-- `arch/arm64/configs/crownlte_parity.fragment` (new): the requested options, commented.
-- `arch/arm64/configs/crownlte-int14.config` (the config the int16 build uses) regenerated:
+One config commit (plus the fix-round-1 config commit):
+- `arch/arm64/configs/crownlte_parity.fragment` (new): the requested options, commented (136 `=y`
+  lines, one `is not set` line).
+- `arch/arm64/configs/crownlte-int14.config` (the config the int16 build uses) regenerated from its
+  `e98ad47f0` version:
 
+      git show e98ad47f0:arch/arm64/configs/crownlte-int14.config > base.config
       ARCH=arm64 LLVM=-18 scripts/kconfig/merge_config.sh -m -O $O \
-          arch/arm64/configs/crownlte-int14.config arch/arm64/configs/crownlte_parity.fragment
+          base.config arch/arm64/configs/crownlte_parity.fragment
       make O=$O ARCH=arm64 LLVM=-18 olddefconfig
       cp $O/.config arch/arm64/configs/crownlte-int14.config
 
@@ -52,28 +59,36 @@ Exynos 9810 block. Every driver added is a USB/HID class driver, a protocol, or 
 | P2 MIDI gadget | `USB_CONFIGFS_F_MIDI` | `USB_F_MIDI` |
 | P2 LED core (for HID/gamepad LEDs) | `NEW_LEDS`, `LEDS_CLASS`, `LEDS_CLASS_MULTICOLOR`, `LEDS_TRIGGERS`, `INPUT_LEDS` | `RFKILL_LEDS`. Every LED *hardware* driver and every optional trigger stays off |
 | P2 gamepads, FF, tablets | `INPUT_FF_MEMLESS`, `INPUT_JOYSTICK`, `JOYSTICK_XPAD(_FF,_LEDS)`, `TABLET_USB_{ACECAD,AIPTEK,HANWANG,KBTAB}` | all other joystick drivers off |
-| P2 HID drivers | the 61 `HID_*` / `*_FF` options 4.9 had (section 5, "enabled"), plus GKI's `HID_PLAYSTATION` + `PLAYSTATION_FF` (DualSense), `HID_STEAM`, `HID_PLANTRONICS`, `HID_BATTERY_STRENGTH`, `NINTENDO_FF` | |
+| P2 HID drivers | the 61 `HID_*` / `*_FF` options 4.9 had (section 6, "enabled"), plus GKI's `HID_PLAYSTATION` + `PLAYSTATION_FF` (DualSense), `HID_STEAM`, `HID_PLANTRONICS`, `HID_BATTERY_STRENGTH`, `NINTENDO_FF` | |
 | P3 IPC, cgroups, XDP | `SYSVIPC`, `CGROUP_DEVICE`, `CGROUP_NET_PRIO`, `XDP_SOCKETS`, `XDP_SOCKETS_DIAG` | `SYSVIPC_SYSCTL`, `SYSVIPC_COMPAT` |
-| P3 iptables | `IP6_NF_NAT`, `IP6_NF_TARGET_MASQUERADE`, `NETFILTER_XT_MATCH_{ADDRTYPE,CONNLABEL,RECENT,SCTP}`, `NF_CONNTRACK_LABELS`, `IP_NF_MATCH_AH`, `NF_LOG_IPV4`, `BRIDGE_NETFILTER` | |
+| P3 iptables | `IP6_NF_NAT`, `IP6_NF_TARGET_MASQUERADE`, `NETFILTER_XT_MATCH_{ADDRTYPE,CONNLABEL,RECENT,SCTP}`, `NF_CONNTRACK_LABELS`, `IP_NF_MATCH_AH` | |
 | P3 ipset | `IP_SET`, `IP_SET_HASH_IP`, `IP_SET_HASH_NET`, `NETFILTER_XT_SET` (the 4.9 set types) | `IP_SET_MAX=256` |
 | P3 nftables | `NF_TABLES`, `NF_TABLES_{INET,IPV4,IPV6,BRIDGE}`, `NFT_{CT,LIMIT,LOG,MASQ,NAT,REDIR,REJECT,COMPAT}` (the 4.9 set; the 4.9 `NFT_COUNTER/META/EXTHDR/SET_*/CHAIN_*` are core in 6.12) | `NFT_REJECT_{INET,IPV4,IPV6}`, `NETFILTER_FAMILY_BRIDGE` |
-| P4 | `DM_CRYPT` (+ `CRYPTO_TWOFISH`, as 4.9), `INET6_AH`, `HW_RANDOM` (core only) | `CRYPTO_ESSIV`, `XFRM_AH`, `HW_RANDOM_ARM_SMCCC_TRNG` (see 4.3) |
-| P5 | `SUSPEND_SKIP_SYNC` | |
+| P4 | `DM_CRYPT` (+ `CRYPTO_TWOFISH`, as 4.9), `INET6_AH`, `HW_RANDOM` (core only) | `CRYPTO_ESSIV`, `XFRM_AH`, `HW_RANDOM_ARM_SMCCC_TRNG` (cannot bind here, 4.4) |
 | other parity | `DNOTIFY` (fcntl `F_NOTIFY` API), `ZRAM_BACKEND_LZO` (4.9 zram could use lzo; lz4/zstd were already on) | |
 
 **GKI android16-6.12 check (P3).** GKI enables `CGROUP_NET_PRIO`, `XDP_SOCKETS`, `DM_CRYPT`,
 `HW_RANDOM`, `SND_USB_AUDIO`, the USB net drivers (as modules) and the HID set above. It does **not**
-enable `NF_TABLES`, `IP_SET`, `IP6_NF_NAT`, `BRIDGE_NETFILTER`, `SYSVIPC` or `CGROUP_DEVICE`. Those
-are enabled here for 4.9 parity only: the owner's 4.9 kernel has them and the `droidspaces` container
-and Magisk modules run on it. Every netfilter option GKI enables was already on in int16.
+enable `NF_TABLES`, `IP_SET`, `IP6_NF_NAT`, `BRIDGE_NETFILTER`, `SYSVIPC` or `CGROUP_DEVICE`. The
+ones enabled here are kernel prerequisites the 4.9 kernel provides; that the owner's workloads run
+on 6.12 with them is a runtime question (section 5), not something the config proves.
 
-### 2.2 Investigated, left off (open)
+### 2.2 Considered and not enabled (fix round 1)
+
+| Option | 4.9 | Decision | Why |
+|---|---|---|---|
+| `SUSPEND_SKIP_SYNC` | y | off (`sync_on_suspend` = 1, the 6.12 default) | durability on a writable daily kernel (4.2, S1) |
+| `BRIDGE_NETFILTER` | y | off, available on demand | owner's container uses host networking; per-netns cost before any bridge (4.3, S3) |
+| `NF_LOG_IPV4` | y | not needed | only selects `NF_LOG_SYSLOG`, already on in int16 (S4) |
+| `NF_CONNTRACK_BRIDGE` | n | off | bridge `ct` only for a demonstrated workload (4.3, S4) |
+
+### 2.3 Investigated, left off (open)
 
 | Option | Why left off | What it would take |
 |---|---|---|
 | `RANDOMIZE_BASE` | No seed source on this platform (section 3) | a seed path first |
-| `SLUB_CPU_PARTIAL` | Efficiency: default `y` in mainline, GKI and 4.9; off in int16 with no recorded reason. It changes SLUB per-CPU caching (faster alloc/free, a little more memory) | an efficiency trial; then one line |
-| `ARM64_VA_BITS_39` | 4.9 and GKI use 39-bit VA (3-level page tables); int16 uses 48 (4-level: one more level per TLB-miss walk, more page-table memory) | changes the kernel VA layout: an efficiency-track decision with a trial |
+| `SLUB_CPU_PARTIAL` | Efficiency: default `y` in mainline, GKI and 4.9; off in int16 with no recorded reason. It changes SLUB per-CPU caching (faster alloc/free, a little more memory) | a measured efficiency trial; then one line |
+| `ARM64_VA_BITS_39` | 4.9 and GKI use 39-bit VA (3-level page tables); int16 uses 48 (4-level: one more level per TLB-miss walk, more page-table memory) | changes the kernel VA layout: an efficiency-track decision with a measured trial |
 | `BPF_LSM` | BPF-LSM programs need BTF (`DEBUG_INFO_BTF` + pahole): a large build and Image change; no known consumer on the phone | BTF build first |
 | `ECRYPT_FS` | Lineage 23 uses FBE (fscrypt); no known consumer | one line if a consumer appears |
 | `GPIO_SYSFS` | deprecated sysfs GPIO ABI; no known consumer | one line |
@@ -82,31 +97,43 @@ and Magisk modules run on it. Every netfilter option GKI enables was already on 
 
 **Recommendation: leave it off for now.** Turning it on would build a relocatable-at-runtime kernel
 that never randomizes, on both the trial path and a future sboot BOOT image, because nothing hands
-the kernel a seed. Real KASLR needs a seed path first (options at the end). Tags: [C] confirmed from
-code or binary, [I] inferred.
+the kernel a seed. Two different things share the name "KASLR" on this phone and are kept apart
+below: sboot's *physical placement and reservation* (`kaslr_region=`), and Linux *virtual* KASLR
+(the image offset from a seed). Tags: [C] confirmed from code or binary, [I] inferred.
 
 **4.9.**
 - [C] Config: `RANDOMIZE_BASE=y`, `RELOCATABLE=y`; Samsung's `RELOCATABLE_KERNEL` (sboot passes
   PHYS_OFFSET/TEXT_OFFSET in x1/x2 and the kernel relocates itself) is **not set**.
-- [C] The only seed source is `/chosen/kaslr-seed` (`arch/arm64/kernel/kaslr.c`
-  `get_kaslr_seed()`); with seed 0, `kaslr_early_init()` returns 0 and the kernel stays at
-  `KIMAGE_VADDR`. 4.9 has no Samsung KASLR code and nothing consumes a `kaslr_region` bootarg.
+- [C] Virtual KASLR seed: only `/chosen/kaslr-seed` (`arch/arm64/kernel/kaslr.c:28-44`
+  `get_kaslr_seed()`, which zeroes the property in place after reading it); with seed 0,
+  `kaslr_early_init()` returns 0 (`kaslr.c:100-105`) and the image stays at `KIMAGE_VADDR`.
+- [C] `kaslr_region=` **is** consumed (correction of the first version of this document, whose grep
+  was truncated): `arch/arm64/mm/init.c:569-590` (`__setup("kaslr_region=")`, built with
+  `RELOCATABLE=y`) parses `size@base` and `memblock_reserve()`s it. It does not feed the virtual
+  offset.
 
 **sboot** (N960FXXU9FVG2, `watchdog-research/sdb-analysis.elf`, sha256 09d0dd96...):
 - [C] No `kaslr-seed` or `rng-seed` string anywhere. The `/chosen` properties it writes are
   `bootargs`, `linux,initrd-start` and `linux,initrd-end`.
-- [C] It has its own scheme: it fetches a random number from the crypto manager over SMC
-  (`[CM] get random number`, `KASLR failed to get random number %x` at 0x13ab48) and has a
-  ` kaslr_region=0x%x@0x%x` bootarg format at 0x13a4d0 (referenced at 0x8d92c). The trial DTs reserve
-  `sboot-kaslr@80001000` (one page), so sboot keeps KASLR data there.
-- [I] So 4.9's KASLR most likely never randomizes on this phone. Read-only check for the phone owner
-  (root): `ls /proc/device-tree/chosen/` (no `kaslr-seed`), `cat /proc/cmdline` (the
-  `kaslr_region=` value), and `_text` in `/proc/kallsyms` with `kptr_restrict=0`: if it is
-  `ffffff8008080000` on every boot, 4.9 runs unrandomized.
+- [C] It fetches a random number from the crypto manager over SMC (`[CM] get random number`,
+  `KASLR failed to get random number %x` at 0x13ab48) and emits a ` kaslr_region=0x%x@0x%x` bootarg
+  (format at 0x13a4d0, referenced at 0x8d92c). The trial DTs and the daily int14 DTB (decoded:
+  `sboot-kaslr@80001000 { reg = <0x00 0x80001000 0x1000>; no-map; }`) reserve that page. What sboot
+  stores there and how the random number is used is not reverse-engineered.
+- [I] So 4.9's virtual KASLR most likely never randomizes on this phone. Read-only check that does
+  not change `kptr_restrict`: `ls /proc/device-tree/chosen/` (no `kaslr-seed` property: a seeded boot
+  would leave the property, zeroed), `cat /proc/cmdline` (the `kaslr_region=` value), and the 4.9
+  boot log's "Virtual kernel memory layout" `.text` line (`arch/arm64/mm/init.c:468-478`, printed
+  with `%p`; [I] unhashed in 4.9) from `dmesg` or the last-kmsg/pstore console if it is still in the
+  buffer. The live offset stays unverified until then.
 
 **6.12.**
-- [C] Seed sources (`arch/arm64/kernel/pi/kaslr_early.c`): `/chosen/kaslr-seed`, else `RNDR` if the
-  CPU has FEAT_RNG. Cortex-A55 and Exynos M3 (Armv8.2) have no FEAT_RNG.
+- [C] Seed sources (`arch/arm64/kernel/pi/kaslr_early.c:23-54`): `/chosen/kaslr-seed`, else `RNDR`
+  if the CPU has FEAT_RNG. Cortex-A55 and Exynos M3 (Armv8.2) have no FEAT_RNG. `RELOCATABLE=y` is
+  already set.
+- [C] 6.12 has no `kaslr_region=` handler. The sboot page is protected only by the DT reservation,
+  which the daily DTB carries. **A future native BOOT image must keep `sboot-kaslr@80001000` (or an
+  equivalent reservation matching sboot's `kaslr_region=` value) in its DT.**
 - [C] Trial path (ROM-in-RAM RECOVERY): the uniLoader shim copies the Image to 0x92000000 and enters
   it with its own embedded DTB (`/chosen/bootargs = "panic=30 ro ..."`, no `kaslr-seed`), x1-x3 = 0.
   sboot's FDT and bootargs are not passed on. A future BOOT image booted by sboot directly would get
@@ -122,13 +149,15 @@ code or binary, [I] inferred.
   address use; `RUN-SHEET.md` uses System.map only to check that symbols exist. The pstore/serial
   captures are text.
 
-**Seed options, if KASLR is wanted:**
-1. Shim: have uniLoader put a `/chosen/kaslr-seed` into the DTB it passes. It needs entropy; the same
-   CM SMC sboot uses, or the data sboot leaves in the `sboot-kaslr` page, are candidates (both need
-   RE of sboot's `kaslr_region` code first; the TRNG SMC must not disturb the secure world).
-2. BOOT image: the same, or a small early-boot kernel patch that derives the seed from sboot's
-   `kaslr_region` page.
-3. Then: `RANDOMIZE_BASE=y`, check the boot log for the randomized offset, re-check the pstore and
+**Seed options, if KASLR is wanted.** No cheap, verified seed source exists for the current boot
+paths.
+1. A loader stage with a verified entropy source writes a fresh `/chosen/kaslr-seed` before kernel
+   entry (the shim for trials; for a native BOOT, the only pre-kernel code is sboot itself). The
+   standard source would be the SMCCC TRNG, but this firmware's support for it is unknown: the DT
+   uses PSCI 0.1 function IDs, so 6.12 never even discovers the SMCCC version (4.4). The CM SMC sboot
+   uses and the contents of the `sboot-kaslr` page are other candidates; both need RE first, and any
+   new SMC needs a TEE-track review.
+2. Then: `RANDOMIZE_BASE=y`, check the boot log for the randomized offset, re-check the pstore and
    ramoops paths, and keep `nokaslr` on the trial command line as a fallback.
 
 ## 4. Risk notes
@@ -140,89 +169,196 @@ bcmdhd and identical to int16's base build; no new warning. A re-make compiles n
 DTBs are byte-identical to int16's, and the daily DTB from `build-dtb.sh` is `40b0a1432365ae9a...`
 (integration-16.md section 10): the config does not touch DT.
 
-| | int16 `e98ad47f0` | this branch | delta |
+| | int16 `e98ad47f0` | this branch (fix round 1) | delta |
 |---|---|---|---|
 | Image | 33,677,320 | 35,725,320 | +2,048,000 (+6.1 %) |
-| Image.gz | 11,817,083 | 12,650,559 | +833,476 |
-| header `image_size` (with BSS) | 35,258,368 | 37,289,984 | +2,031,616 |
-| Image sha256 | `403df590acbff8f9...` (int16-out) | `c943cc30566e928d3aff91c957d5267becebcd2a6536131230bbeb09cebc70e9` | |
+| Image.gz | 11,817,083 | 12,642,562 | +825,479 |
+| header `image_size` (with BSS) | 35,258,368 | 37,289,984 (0x02390000) | +2,031,616 |
+| Image sha256 | `403df590acbff8f9...` (int16-out) | `3d8b6d861946253c811dddd020f0f974cdc06cd65ac8d4b8678df8fb6497ee41` | |
 
-- Trial path: the shim copies the Image to 0x92000000. The kernel then spans up to about
-  0x9439_0000; the next reserved region above 0x92000000 in the trial DTs is 0xa0000000, so about
-  190 MB stay free. The loader (shim + embedded Image) at 0x87000000 must end below 0x92000000
-  (packer check): +2 MB is far inside that.
-- RECOVERY packs grow by about the Image delta. A BOOT image grows by the Image.gz or Image delta,
-  depending on what it carries.
-- Runtime memory: about 2 MB more kernel text/data. nf_tables, ipset and the USB/HID drivers
-  allocate nothing until used.
+The first version of the branch (`6fa7e0ca9`) built Image `c943cc30566e928d...`, the same size: the
+three options removed in fix round 1 did not cross a section alignment boundary.
 
-### 4.2 Suspend (`SUSPEND_SKIP_SYNC`)
+- **Fixed-address clearance (trial path).** The shim copies the Image to 0x92000000. The header
+  `image_size` 0x02390000 puts its end at 0x94390000 (exclusive). The next fixed reservation above it
+  in the decoded int14 and sleepu-r12 DTBs is 0xa0000000: 0x0bc70000 = 197,591,040 bytes (188.44 MiB) between them. The DT
+  also has a dynamically placed 192 MiB reusable CMA pool (`size = <0xc000000>`, `alloc-ranges`
+  0x80000000-0xffffffff), which memblock places outside the kernel image. The loader at 0x87000000
+  must end below 0x92000000 (packer check, `pack-rom-ram.py:74`).
+- **Packing estimate (RECOVERY).** The int16-sleepu-r12 pack header gives an unpadded body of
+  34,510,864 bytes (loader with embedded Image 34,198,592, DT 307,200); with this Image it becomes
+  about 36,558,864 bytes, against the 68,149,248-byte partition image. The first parity pack must still
+  pass the packer's own overlap and size checks (`pack-rom-ram.py:74,95-101`). A native BOOT layout
+  is not checked here.
+- **Runtime memory.** About 2 MB more kernel text/data. At init (not only on use): ipset allocates
+  its set-pointer table per network namespace (`IP_SET_MAX` 256 x 8 B = 2 KiB,
+  `ip_set_core.c:2370-2386`); nftables initializes per-net and global state
+  (`nf_tables_api.c:11826-11876`); the hwrng core allocates its two buffers; the LED selection also
+  registers RFKill LED triggers (`net/rfkill/core.c:204-217,1434`) besides input LEDs. No new
+  unconditional periodic polling was found in these paths. Idle residency and power are unmeasured.
 
-- [C] 6.12: `sync_on_suspend_enabled = !IS_ENABLED(CONFIG_SUSPEND_SKIP_SYNC)`
-  (`kernel/power/main.c`); `/sys/power/sync_on_suspend` now reads `0`, as 4.9's behaviour. Writing
-  `1` restores the sync at runtime without a rebuild.
-- Effect: `enter_state()` no longer calls `pm_sleep_fs_sync()` before freezing. 4.9 skipped it too
-  (Android 4.9 behaviour): less time and fewer UFS wakes per suspend.
-- Durability trade-off: dirty page-cache data is not forced to storage before each suspend. Writeback
-  is freezable, so data dirtied shortly before a suspend waits until the next resume; if the phone
-  then loses power or crashes while asleep, that data is lost. Anything an app `fsync()`ed is
-  unaffected, and sd's device suspend still sends SYNCHRONIZE CACHE, so data that reached the UFS
-  device is flushed from its cache. The exposure is the usual writeback window (`vm.dirty_expire_centisecs`).
-- Today 6.12 runs UFS read-only (`ufs-write-plan.md`; the guard completes SYNCHRONIZE CACHE
-  locally, integration-16.md section 11), so the option changes no durability now. It matters once a
-  write-enable stage lands; that stage must keep sd's SYNCHRONIZE CACHE reaching the device.
+### 4.2 Suspend: sync stays on (S1)
 
-### 4.3 Netfilter with Android netd and BPF
+- 4.9 skips the global filesystem sync before suspend (`SUSPEND_SKIP_SYNC=y`). The daily 6.12
+  config keeps the 6.12 default: `sync_on_suspend_enabled = !IS_ENABLED(CONFIG_SUSPEND_SKIP_SYNC)`
+  (`kernel/power/main.c:288`), so `/sys/power/sync_on_suspend` reads `1`.
+- What the knob does (`kernel/power/suspend.c:642-654`): with `1`, `enter_state()` runs
+  `pm_sleep_fs_sync()` before the freezer, and that sync is abortable by a wakeup event. With `0`,
+  neither happens. Explicit `fsync()` and device PM are unaffected either way.
+- Why `1` on a writable daily kernel: writeback does **not** pause cleanly for sleep (`bdi_wq` is not
+  a freezable workqueue, `mm/backing-dev.c:493-501`; the first version of this document said
+  otherwise), and `vm.dirty_expire_centisecs` is only the age at which data becomes eligible for
+  writeback, not a bound on loss. Without the sync, dirty data can sit in RAM for the whole sleep. The
+  global sync is also what requests an f2fs checkpoint (`fs/f2fs/super.c:1803-1823`) or waits for an
+  ext4 journal commit (`fs/ext4/super.c:6324-6360`). FBE does not change these rules. sd's suspend
+  flush (SYNCHRONIZE CACHE) is conditional and only flushes the device cache; it cannot write dirty
+  page-cache pages (`drivers/scsi/sd.c:4209-4241`, `drivers/ufs/core/ufshcd.c:3076-3101`).
+- Today 6.12 runs UFS read-only and the guard completes matching flushes locally
+  (integration-16.md section 11), so skipping the sync would add no persistence risk *now*. The
+  writable path must forward real flushes again, including explicit filesystem flushes
+  (`ufs-write-plan.md`).
+- `checkpoint=disable` (planned for the first rw /data boots, W5): with it, f2fs skips checkpointing
+  and its normal `fsync()` recovery and flush path (`fs/f2fs/file.c:300-309`: return right after the
+  data write when `SBI_CP_DISABLED`; `402-404`: the flush is never reached; `f2fs_sync_fs()` returns
+  without a checkpoint). Under that mount even `fsync()`ed data rolls back to the last checkpoint by
+  design. It is a safety net for the 4.9 view of /data, not a durability mode.
+- Trials may write `0` to `/sys/power/sync_on_suspend` at runtime to measure. A faster default is
+  reconsidered only after writable-suspend measurements with normal mount options (suspend latency,
+  power, sudden-loss recovery). Unverified today: writable suspend, sudden-loss recovery, latency and
+  power savings.
 
-- netd programs the legacy xtables (`iptables`/`ip6tables`) and eBPF (cgroup skb, tc). Nothing here
-  changes those modules; every xtables option netd needs was already on.
-- nftables is built in but registers no hooks until a table is created, so it costs nothing until a
-  container or tool uses it. Legacy and nft rules coexist on the same hooks and run by priority, as
-  on 4.9.
-- `BRIDGE_NETFILTER`: once a bridge exists (droidspaces), bridged frames also traverse
-  iptables/ip6tables (`net.bridge.bridge-nf-call-*` default 1), so container bridge traffic meets
-  netd's FORWARD chains. Same behaviour as 4.9, which has it on. Android itself creates no bridge
-  (tethering is routed).
-- `SYSVIPC`, `CGROUP_DEVICE`, `CGROUP_NET_PRIO`, `XDP_SOCKETS`: unused by Android; the cgroup-v1
-  controllers appear only if someone mounts them (Android's cgroups.json does not).
+### 4.3 Netfilter, cgroups and sockets next to Android (S3, S4, S5)
+
+Owner phone facts *(owner phone, read-only, 4.9)*: `iptables` is v1.8.11 (legacy); there is no nft
+userspace binary; the droidspaces container "t3" uses `net_mode=host` (no bridge) and a sparse image
+on a loop device (`BLK_DEV_LOOP=y` in both kernels); Tailscale runs (`tailscaled`, `tailscale0` on
+`/dev/net/tun`); interfaces include `rndis0`, `swlan0` (hotspot) and `p2p0`.
+
+- netd programs the legacy xtables and eBPF (cgroup skb, tc). Nothing here changes those; every
+  xtables option netd needs was already on. Android's legacy rules must be preserved.
+- nftables: a bare nft table installs no packet hook. A table with a hooked base chain is a second,
+  independent firewall: it can drop traffic that netd's rules accepted, and for NAT the first rule
+  that initializes a mapping wins (`nf_tables_api.c:381`, `nf_nat_core.c:938-957`). With no nft
+  binary on the phone and the container in host mode, nothing creates nft tables today. If a
+  container userland brings `iptables-nft`, record which backend it uses and validate host and NAT
+  modes together with Tailscale, hotspot (`swlan0`) and IPv6.
+- `NF_TABLES_BRIDGE` gives stateless bridge-family rules only. Native bridge conntrack needs
+  `NF_CONNTRACK_BRIDGE`, which stays off; without modules a bridge `ct` expression fails with
+  `-EPROTO` (`nft_ct.c:507`, `nf_conntrack_proto.c:483-492,590-599`). Enable it only for a
+  demonstrated workload.
+- `BRIDGE_NETFILTER` is **off** (fix round 1). When built in, br_netfilter keeps per-netns state, a
+  sysctl table and a netdev notifier from boot; on the first bridge in a network namespace it
+  installs its hooks and keeps them until that namespace is torn down. IPv4, IPv6 and ARP calls into
+  netfilter default on, and per-bridge options can enable them independently
+  (`br_netfilter_hooks.c:526-539,764,1117-1140,1252-1259,1311-1319`). A host-side bridge would then
+  push bridged packets through Android's forwarding policy. The owner's container uses host
+  networking, so it is not needed; it is one line if a bridged container is wanted, and then blanket
+  `bridge-nf-call-*` sysctl changes should be avoided (they could disable filtering a container
+  expects).
+- cgroups: `CGROUP_BPF` already provided the cgroup-v2 device-policy hook. `CGROUP_DEVICE` adds the
+  v1 `devices` controller **and** an extra permission check on device-node operations
+  (`security/device_cgroup.c:815-870`), even when its default policy allows. `CGROUP_NET_PRIO` adds a
+  transmit-path check that returns early when no priority map is set (`net/core/dev.c:4017-4039,4472`).
+  4.9 mounts v1 `blkio`, `cpu` (`/dev/cpuctl`), `cpuset`, `schedtune` (`/dev/stune`), `freezer` and
+  cgroup2 at `/sys/fs/cgroup` *(owner phone)*; neither `devices` nor `net_prio` is mounted there.
+- `SYSVIPC` adds the IPC syscalls and per-IPC-namespace state; it does not change cgroup-v2 policy.
+  `/proc/sysvipc/{msg,sem,shm}` exist on 4.9 *(owner phone)*.
+- `XDP_SOCKETS` registers the AF_XDP family, per-net state and a netdev notifier
+  (`net/xdp/xsk.c:1696-1707,1747-1796`). It attaches nothing to any interface and does not speed up
+  Tailscale's TUN by itself. Zero-copy support on the phone's interfaces is unverified.
 - AOSP's android-base config has historically listed `SYSVIPC` as must-be-off (VTS kernel-config
-  test). The 4.9 daily kernel has `SYSVIPC=y` and `IP6_NF_NAT=y` with Lineage 23 and boots and runs
-  normally, so this restores 4.9 behaviour rather than adding a new deviation.
+  test). The 4.9 daily kernel has `SYSVIPC=y` and `IP6_NF_NAT=y` with Lineage 23 and boots normally.
 
 ### 4.4 Other side effects reviewed
 
-- `HW_RANDOM_ARM_SMCCC_TRNG` (default with `HW_RANDOM`) binds only to the `smccc_trng` device that
-  `drivers/firmware/smccc/smccc.c` registers when the firmware reports the SMCCC TRNG. That probe SMC
-  already runs at boot with or without this option, so no new SMC is issued. `HW_RANDOM_EXYNOS`
-  (5250/850 TRNG) is set off explicitly, as the other generic Exynos drivers.
+- **SMCCC TRNG (S8 and owner item).** `HW_RANDOM_ARM_SMCCC_TRNG=y` came with `HW_RANDOM`
+  (`ARM_SMCCC_TRNG` itself is not a symbol in this tree). It binds only to the `smccc_trng` platform
+  device, which `smccc_devices_init()` registers only if `smccc_trng_available`
+  (`drivers/firmware/smccc/smccc.c:74-78`). That flag is set only by `arm_smccc_version_init()`,
+  whose only caller is `psci_init_smccc()` from `psci_probe()` (`drivers/firmware/psci/psci.c:619,673`),
+  and `psci_probe()` runs for PSCI 0.2/1.0 only. The crownlte DTs use `compatible = "arm,psci"` with
+  function IDs (PSCI 0.1), and every 6.12 trial log shows `psci: Using PSCI v0.1 Function IDs from DT`
+  (e.g. `trial-romram-20261104/sleep3/kmsg-serial.txt`). So on this platform the kernel never
+  probes the SMCCC version or the TRNG, the device is never registered, the driver never binds, and
+  no TRNG SMC is issued (the first version of this document wrongly said a probe SMC already ran).
+  Whether the firmware implements the SMCCC TRNG is unknown (4.9 predates it; no trial log has a
+  `smccc`/`trng` line). **First trial must observe:** no `smccc_trng` in dmesg, no
+  `/sys/bus/platform/devices/smccc_trng`, and `/sys/class/misc/hw_random/rng_current` = `none`. A
+  DT change to PSCI 0.2+ would start SMCCC discovery and needs this re-reviewed.
+- `HW_RANDOM_EXYNOS` (5250/850 TRNG) is set off explicitly, as the other generic Exynos drivers.
 - The 9810 TRNG: 4.9 used `HW_RANDOM_EXYNOS_SWD` + `EXYRNG_USE_CRYPTOMANAGER`, an SMC interface
   to the secure-world crypto manager. Not ported (secure-world interface; PARITY-GAPS P4). Porting it
   would mean a small hwrng driver issuing the 4.9 SMC sequence, a TEE-track review of that SMC, and a
-  trial. Until then `/dev/hwrng` exists without a device (reads fail with ENODEV); the kernel CRNG is
-  unaffected.
-- HID drivers apply to Bluetooth HID too (Android's Bluetooth stack feeds HID through `uhid`), so
-  they matter as soon as Bluetooth works, not only with OTG host.
-- `USB_CONFIGFS_F_MIDI` is a gadget function: it works with the existing gadget path (UsbManager
-  "MIDI" mode). All other P2 drivers are host-side and stay idle until OTG host (G-OTG) works.
+  trial. Until then `/dev/hwrng` exists without a device (reads fail); the kernel CRNG is unaffected.
+- HID drivers apply to Bluetooth HID too (Android's Bluetooth stack feeds HID through `uhid`; `UHID`
+  and `USB_HID` are both built in), so they matter as soon as Bluetooth works, not only with OTG
+  host. Controller LEDs need no optional timer/heartbeat trigger.
+- `USB_CONFIGFS_F_MIDI` is a gadget function; it still needs the Android USB gadget configuration
+  ("midi" function) and an enumeration check (section 5). All other P2 drivers are host-side and
+  stay idle until OTG host (G-OTG) works.
 - LED class: `/sys/class/leds` appears and holds only LEDs registered by input/HID devices. The
   phone's own notification LED is still unported (integration-15.md, owner decision).
+- **schedtune.** 4.9 mounts the Samsung/Android `schedtune` controller at `/dev/stune` *(owner
+  phone)*, and the vendor `cgroups.json` declares it without `"Optional": true`
+  (`rom-ram/testroot/vendor/etc/cgroups.json`; `task_profiles.json` uses `schedtune.boost` and
+  `schedtune.prefer_idle`). Upstream 6.12 has no schedtune, but **this tree does**:
+  `CGROUP_SCHEDTUNE=y` in int16, a private compat controller (`kernel/sched/stune_compat.c`,
+  `8819c221c`). Every 6.12 ROM-in-RAM trial logs `schedtune: real legacy groups with SPC and
+  wake-up preference adapter`, and the trial logcat checked (`bt-hal-r2-efs/logcat-all.txt`) has no
+  schedtune setup failure. Runtime acceptance item: section 5 (A6).
 
-## 5. Classification of all 837 options
+### 4.5 Removable storage (S7)
+
+- Built in (unchanged by this branch): `VFAT_FS`, `EXFAT_FS`, `NLS_UTF8`, `USB_STORAGE`, `USB_UAS`
+  (int16 config lines 5549, 5553, 5678, 3950, 3965). Upstream exFAT replaces Samsung's sdFAT for the
+  filesystem format. sdFAT also exposed a virtual SELinux xattr and vendor uevents
+  (`SDFAT_VIRTUAL_XATTR`, `SDFAT_UEVENT`, 4.9 `fs/sdfat/Kconfig`); upstream exFAT has neither, so
+  labeling relies on Android's mount context.
+- Expected: FAT and exFAT on SD (behind G-SD) and USB OTG storage (behind G-OTG) mount through vold.
+  No SD card or OTG storage is in use today *(owner phone)*.
+- `NTFS3_FS`/`NTFS_FS` are off in both kernels: an optional gap if the owner ever needs NTFS media.
+- Unverified: actual vold mounting, labeling and app access (section 5).
+
+## 5. Daily-use acceptance (runtime checks, S10)
+
+The config shows only that the kernel prerequisites exist (for example `POSIX_MQUEUE`, already on in
+int16, and `BLK_DEV_LOOP`). Each item below needs its own check on the parity build before the
+daily switch. None has been run.
+
+| # | Check | Pass criterion |
+|---|---|---|
+| A1 | Magisk patches the 6.12 BOOT image and it boots | Magisk app shows installed; `su` works |
+| A2 | Zygisk (Zygisk Next) injects | Zygisk status enabled; a Zygisk module (e.g. playintegrityfix, zygisk_vector) reports loaded |
+| A3 | droidspaces container "t3" starts in host mode | container up from its sparse image on a loop device; network reachable from inside; SysV IPC works inside; device-node access as its policy expects (the container's cgroup v1/v2 use recorded) |
+| A4 | Tailscale reconnects after suspend | `tailscale0` up after boot; after a suspend/resume cycle the tailnet is reachable again without manual action |
+| A5 | zram 4 GiB zstd (`big_zram_4gb`) | `/sys/block/zram0/comp_algorithm` shows `[zstd]`, `disksize` 4 GiB, swap active, no errors under memory pressure |
+| A6 | schedtune with the vendor task profiles | `/dev/stune` mounted with the vendor groups; no libprocessgroup/task-profile errors for `schedtune.*` in logcat; uclamp present |
+| A7 | USB accessories (once G-OTG) | the accessories the owner actually uses enumerate and work: USB-C audio/DAC, gamepad (incl. rumble), keyboard/mouse, USB Ethernet, OTG storage (vold mount, app access, exFAT and FAT) |
+| A8 | Bluetooth HID accessories (once Bluetooth works) | the owner's BT gamepad/keyboard bind a specific HID driver where one exists |
+| A9 | MIDI gadget | selecting MIDI in the USB settings builds the configfs "midi" function and a host enumerates a USB MIDI device |
+| A10 | Netfilter coexistence | netd rules intact (`iptables -S`, `ip6tables -S`); hotspot (`swlan0`), USB tethering (`rndis0`), IPv6 and Tailscale all work with the container running |
+| A11 | Suspend behaviour | `/sys/power/sync_on_suspend` = 1; suspend/resume cycles complete; the measurements of 4.2 before any change of default |
+| A12 | hwrng | the "first trial must observe" items of 4.4 |
+| A13 | KASLR evidence on 4.9 (read-only) | the section 3 checks, without changing `kptr_restrict` |
+
+## 6. Classification of all 837 options
 
 Classes: **enabled** (real gap, closed here); **renamed/replaced** (the 6.12 equivalent is named);
-**intentionally off** (citation); **open** (real gap left off, section 2.2); **debug**
-(instrumentation, not a user feature); **P1 multimedia**; **obsolete/n.a.** (removed upstream,
-other architecture/SoC, build-only, or selected automatically); **Samsung-only/hardware track**
-(out-of-tree Samsung driver; the track that owns it).
+**intentionally off** (citation); **open** (real gap left off, section 2.3); **debug**
+(instrumentation, not a user feature); **P1 multimedia**; **obsolete/n.a.** (removed upstream or
+from Android, other architecture/SoC, build-only, or selected automatically);
+**Samsung-only/hardware track** (out-of-tree Samsung driver; the track that owns it).
 
-The machine-readable list (symbol, 4.9 value, int16 state, class, note) was generated by
-`classify.py` from `gap-raw.tsv` (both in `/mnt/ssd/cfgpar-tools/` on gekko).
+The machine-readable list (symbol, 4.9 value, int16 state, class, note) is generated by
+`classify.py` from `gap-raw.tsv` (both in `/mnt/ssd/cfgpar-tools/` on gekko); fix round 1 moved
+`SUSPEND_SKIP_SYNC` and `BRIDGE_NETFILTER` to intentionally off, `NF_LOG_IPV4`, `ASHMEM` and
+`SCHED_TUNE` to renamed/replaced, and the AOA audio gadget to obsolete.
 
 | Class | Count |
 |---|---|
-| enabled | 146 |
-| renamed/replaced | 94 |
-| intentionally off | 43 |
+| enabled | 143 |
+| renamed/replaced | 96 |
+| intentionally off | 44 |
 | open (left off) | 6 |
 | debug | 24 |
 | P1 multimedia | 21 |
@@ -230,11 +366,10 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | Samsung-only/hardware track | 367 |
 | **total** | **837** |
 
-### enabled (146)
+### enabled (143)
 
 | Symbol | 4.9 | int16 | Note |
 |---|---|---|---|
-| `BRIDGE_NETFILTER` | y | off | P3 |
 | `CGROUP_DEVICE` | y | off | P3 |
 | `CGROUP_NET_PRIO` | y | off | P3 |
 | `CRYPTO_TWOFISH` | y | off | P4 (dm-crypt cipher parity) |
@@ -334,7 +469,6 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | `NFT_REJECT_IPV4` | y | absent (deps unmet) | P3 |
 | `NFT_REJECT_IPV6` | y | absent (deps unmet) | P3 |
 | `NF_CONNTRACK_LABELS` | y | off | P3 |
-| `NF_LOG_IPV4` | y | off | P3 |
 | `NF_TABLES` | y | off | P3 |
 | `NF_TABLES_BRIDGE` | y | absent (deps unmet) | P3 |
 | `NF_TABLES_INET` | y | absent (deps unmet) | P3 |
@@ -349,7 +483,6 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | `SND_RAWMIDI` | y | absent (deps unmet) | P2 |
 | `SND_USB_AUDIO` | y | off | P2 |
 | `SONY_FF` | y | absent (deps unmet) | P2 |
-| `SUSPEND_SKIP_SYNC` | y | off | P5 |
 | `SWPHY` | y | absent (deps unmet) | P2 |
 | `SYSVIPC` | y | off | P3 |
 | `SYSVIPC_COMPAT` | y | absent (deps unmet) | P3 |
@@ -381,7 +514,7 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | `XDP_SOCKETS` | y | off | P3 |
 | `XDP_SOCKETS_DIAG` | y | absent (deps unmet) | P3 |
 
-### renamed/replaced (94)
+### renamed/replaced (96)
 
 | Reason / replacement | Symbols |
 |---|---|
@@ -389,9 +522,9 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | merged into NF_CONNTRACK / NF_NAT / NF_NAT_MASQUERADE / NF_LOG_SYSLOG (on) | `NF_CONNTRACK_IPV4`, `NF_CONNTRACK_IPV6`, `NF_LOG_COMMON`, `NF_NAT_IPV4`, `NF_NAT_IPV6`, `NF_NAT_MASQUERADE_IPV4`, `NF_NAT_MASQUERADE_IPV6`, `NF_NAT_NEEDED`, `NF_NAT_PROTO_DCCP`, `NF_NAT_PROTO_GRE`, `NF_NAT_PROTO_SCTP`, `NF_NAT_PROTO_UDPLITE` |
 | merged into NF_TABLES core / NFT_NAT / NFT_MASQ / NFT_REDIR (enabled here) | `NFT_CHAIN_NAT_IPV4`, `NFT_CHAIN_NAT_IPV6`, `NFT_CHAIN_ROUTE_IPV4`, `NFT_COUNTER`, `NFT_EXTHDR`, `NFT_MASQ_IPV4`, `NFT_MASQ_IPV6`, `NFT_META`, `NFT_REDIR_IPV4`, `NFT_REDIR_IPV6`, `NFT_SET_HASH`, `NFT_SET_RBTREE` |
 | Android gadget: ANDROID_USB_CONFIGFS_UEVENT / ANDROID_USB_CONFIGFS_F_ACC (on); MTP/PTP run in userspace over FunctionFS | `USB_CONFIGFS_F_ACC`, `USB_CONFIGFS_F_MTP`, `USB_CONFIGFS_F_PTP`, `USB_CONFIGFS_UEVENT`, `USB_F_ACC`, `USB_F_MTP`, `USB_F_PTP`, `USB_G_ANDROID` |
-| Samsung sdFAT replaced by upstream EXFAT_FS/VFAT_FS (see open questions) | `SDFAT_ALIGNED_MPAGE_WRITE`, `SDFAT_DELAYED_META_DIRTY`, `SDFAT_FS`, `SDFAT_STATISTICS`, `SDFAT_SUPPORT_STLOG`, `SDFAT_UEVENT`, `SDFAT_USE_FOR_EXFAT`, `SDFAT_VIRTUAL_XATTR` |
-| Samsung EMS/schedtune replaced by upstream EAS + uclamp | `DEFAULT_USE_ENERGY_AWARE`, `FREQVAR_TUNE`, `PELT_UTIL_HALFLIFE_16`, `SCHED_EMS`, `SCHED_TUNE`, `SCHED_USE_FLUID_RT`, `SIMPLIFIED_ENERGY_MODEL` |
+| S7: Samsung sdFAT replaced by upstream EXFAT_FS + VFAT_FS (on); sdFAT virtual SELinux xattr and vendor uevents not provided (config-parity.md 4.5) | `SDFAT_ALIGNED_MPAGE_WRITE`, `SDFAT_DELAYED_META_DIRTY`, `SDFAT_FS`, `SDFAT_STATISTICS`, `SDFAT_SUPPORT_STLOG`, `SDFAT_UEVENT`, `SDFAT_USE_FOR_EXFAT`, `SDFAT_VIRTUAL_XATTR` |
 | ION replaced by DMA-BUF heaps (DMABUF_HEAPS_SYSTEM/CMA on; libion_exynos prefers /dev/dma_heap) | `HPA`, `ION`, `ION_EXYNOS`, `ION_EXYNOS_STAT_LOG`, `ION_RBIN_HEAP`, `RBIN` |
+| Samsung EMS replaced by upstream EAS + uclamp (the schedtune cgroup ABI is CGROUP_SCHEDTUNE) | `DEFAULT_USE_ENERGY_AWARE`, `FREQVAR_TUNE`, `PELT_UTIL_HALFLIFE_16`, `SCHED_EMS`, `SCHED_USE_FLUID_RT`, `SIMPLIFIED_ENERGY_MODEL` |
 | IPsec modes are built into XFRM since 5.2 | `INET6_XFRM_MODE_BEET`, `INET6_XFRM_MODE_TRANSPORT`, `INET6_XFRM_MODE_TUNNEL`, `INET_XFRM_MODE_TRANSPORT`, `INET_XFRM_MODE_TUNNEL` |
 | legacy I/O schedulers removed in 5.0; blk-mq schedulers are used | `CFQ_GROUP_IOSCHED`, `DEFAULT_CFQ`, `IOSCHED_CFQ`, `IOSCHED_NOOP` |
 | replaced by MFD_S2MPS18_ACPM / RTC_DRV_S2MPS18_ACPM (PMIC over ACPM) | `MFD_S2MPS18`, `MFD_SEC_CORE`, `REGULATOR_S2MPS18`, `RTC_DRV_S2MPS18` |
@@ -401,12 +534,15 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | Android wakelocks: PM_WAKELOCKS (on) | `WAKELOCK` |
 | EROFS uses the generic LZ4 decompressor | `EROFS_FS_ARMV8_ACCELERATED_LZ4` |
 | NO_HZ is a compat alias; NO_HZ_IDLE is on | `NO_HZ` |
+| S4: NF_LOG_IPV4 only selects NF_LOG_SYSLOG, which int16 already has | `NF_LOG_IPV4` |
+| S6: replaced by ASHMEM_C (on): /dev/ashmem with the ashmem ioctl ABI, C driver without Rust | `ASHMEM` |
+| replaced by CGROUP_SCHEDTUNE (on): private crownlte compat controller, kernel/sched/stune_compat.c (8819c221c) | `SCHED_TUNE` |
 | replaced by EXYNOS9810_ACPM_TMU; generic driver kept off (crownlte_android.fragment) | `EXYNOS_THERMAL` |
 | replaced by PSTORE_COMPRESS | `PSTORE_ZLIB_COMPRESS` |
 | replaced by SCSI_UFS_EXYNOS9810 (generic driver off: crownlte_android.fragment) | `SCSI_UFS_EXYNOS` |
 | zram selects algorithms with ZRAM_BACKEND_* in 6.12: ZRAM_BACKEND_LZO enabled here (lz4, zstd already on) | `CRYPTO_LZO` |
 
-### intentionally off (43)
+### intentionally off (44)
 
 | Symbol | 4.9 | int16 | Note |
 |---|---|---|---|
@@ -414,8 +550,8 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | `ARM64_MODULE_PLTS` | y | not in 6.12 | android-config.txt (built-in only, MODULES off) |
 | `ARM_ARCH_TIMER_EVTSTREAM` | y | off | efficiency-1.md (WFE event stream only, no idle effect) |
 | `ARM_PMU` | y | off | crownlte_android.fragment (would bind the cortex-a55/mongoose PMU nodes); means no hardware counters for simpleperf |
-| `ASHMEM` | y | absent (deps unmet) | android-config.txt: ASHMEM depends on RUST in this ACK; Lineage 23 uses memfd |
 | `BOOTPARAM_SOFTLOCKUP_PANIC` | y | off | integration-7.md (soft lockups are reported only) |
+| `BRIDGE_NETFILTER` | y | off | S3: owner container uses host networking (no bridge); br_netfilter has per-netns cost before any bridge; available on demand (4.3) |
 | `BT` | y | off | bluetooth-port.md (UART + userspace stack) |
 | `BT_BREDR` | y | absent (deps unmet) | bluetooth-port.md (UART + userspace stack) |
 | `BT_HS` | y | not in 6.12 | bluetooth-port.md (UART + userspace stack) |
@@ -433,8 +569,8 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | `OF_PCI` | y | not in 6.12 | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
 | `OF_PCI_IRQ` | y | not in 6.12 | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
 | `PCIEAER` | y | absent (deps unmet) | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
-| `PCIEASPM` | y | off | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
-| `PCIEASPM_DEFAULT` | y | absent (deps unmet) | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
+| `PCIEASPM` | y | off | integration-6.md (ASPM off for Wi-Fi bring-up). Wi-Fi L1.2 is a real efficiency gap tracked in wifi-port.md (L1SS/ASPM row; stage 3) |
+| `PCIEASPM_DEFAULT` | y | absent (deps unmet) | integration-6.md (ASPM off for Wi-Fi bring-up). Wi-Fi L1.2 is a real efficiency gap tracked in wifi-port.md (L1SS/ASPM row; stage 3) |
 | `PCIEPORTBUS` | y | off | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
 | `PCIE_IOMMU_HISTORY_LOG` | y | not in 6.12 | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
 | `PCIE_PME` | y | absent (deps unmet) | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
@@ -450,6 +586,7 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | `SND_PCI` | y | off | integration-10.md (as A5b) |
 | `SND_SPI` | y | off | integration-10.md (as A5b) |
 | `SPI_SPIDEV` | y | off | integration-10.md (no userspace I2C/SPI access, as A5b) |
+| `SUSPEND_SKIP_SYNC` | y | off | S1: daily keeps sync_on_suspend=1 (6.12 default); a trial may write 0 at runtime; config-parity.md 4.2 |
 | `USB_DWC3_PCI` | y | absent (deps unmet) | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
 | `USB_XHCI_PCI` | y | absent (deps unmet) | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
 | `VGA_ARB` | y | off | integration-6.md (PCIe = PCIE_EXYNOS9810 for Wi-Fi; port services forced off) |
@@ -531,7 +668,7 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | selected automatically by a consumer when needed | `CRYPTO_ABLK_HELPER`, `CRYPTO_ARC4`, `CRYPTO_BLKCIPHER`, `CRYPTO_BLKCIPHER2`, `CRYPTO_CRYPTD`, `CRYPTO_GF128MUL`, `CRYPTO_WORKQUEUE` |
 | build-only option | `BUILDTIME_EXTABLE_SORT`, `BUILD_BIN2C`, `FIRMWARE_IN_KERNEL`, `PREVENT_FIRMWARE_BUILD`, `SECTION_MISMATCH_WARN_ONLY`, `STANDALONE` |
 | kernel IP autoconfiguration for NFS root; unused on Android | `IP_PNP`, `IP_PNP_BOOTP`, `IP_PNP_DHCP`, `IP_PNP_RARP` |
-| Android audio_source gadget removed from ACK (UAC2 replaces it) | `USB_CONFIGFS_F_AUDIO_SRC`, `USB_F_AUDIO_SRC` |
+| S6: AOAv2 accessory audio, deprecated in Android 8.0 (API 26); the CDD says devices SHOULD NOT implement it. UAC1/UAC2 gadget functions are a different feature and stay off | `USB_CONFIGFS_F_AUDIO_SRC`, `USB_F_AUDIO_SRC` |
 | fbdev mode helpers, no consumer (DPU adopt driver) | `FB_CMDLINE`, `FB_MODE_HELPERS` |
 | APM X-Gene clock driver, not this SoC | `COMMON_CLK_XGENE` |
 | Android uses netlink uevents (ueventd); usermode helper is static | `UEVENT_HELPER` |
@@ -589,3 +726,35 @@ The machine-readable list (symbol, 4.9 value, int16 state, class, note) was gene
 | modem track (Samsung CP IPC) | `PHONET` |
 | storage crypto (FMP) track | `EXYNOS_FMP` |
 | thermal (replaced by EXYNOS9810_ACPM_TMU) | `EXYNOS_ACPM_THERMAL` |
+
+## 7. Fix round 1 (GPT Sol 6.2 high, R1 on `6fa7e0ca9` + `c0cf63cd8`)
+
+Every cited code location was re-read in this tree (or in `/root/crownlte-hid-kernel` for 4.9)
+before acting. Owner rulings were applied as given; where the evidence disagreed with a ruling or a
+review statement, the evidence is recorded.
+
+| S | Sol | Verified | Change |
+|---|---|---|---|
+| S1 | keep `sync_on_suspend=1` | yes: `suspend.c:642-654`; `bdi_wq` not freezable (`backing-dev.c:493-501`); f2fs `SBI_CP_DISABLED` paths (`file.c:300-309,402-404`, `super.c:1803-1823`) | `SUSPEND_SKIP_SYNC=y` removed from the fragment (owner ruling). Section 4.2 rewritten (the "writeback is freezable" claim was wrong). `checkpoint=disable` note added here and to `ufs-write-plan.md` (W5). |
+| S2 | correct the 4.9 KASLR evidence | yes: 4.9 `mm/init.c:569-590` consumes `kaslr_region=` (my first grep was truncated by `head`); seed zeroed in place (`kaslr.c:28-44`) | Section 3 separates sboot physical reservation from virtual KASLR; native BOOT must keep the `sboot-kaslr` reservation (6.12 has no `kaslr_region=` handler; the daily DTB has the node); the `kptr_restrict=0` check is removed and replaced by a read-only boot-log check. KASLR stays off. |
+| S3 | bridge policy, firewall coexistence | yes: br_netfilter hooks per netns on first bridge (`br_netfilter_hooks.c:1117-1140`), defaults on (`1252-1259`); nft base-chain hook registration (`nf_tables_api.c:381`) | Owner ruling: container uses host mode, and br_netfilter is not free before a bridge exists (per-netns state + sysctl table + netdev notifier from boot), so `BRIDGE_NETFILTER` is **dropped** and listed as available on demand. Section 4.3 records the owner's backend facts and the validation list. |
+| S4 | `NF_LOG_IPV4` redundant; bridge ct limitation | yes: `net/ipv4/netfilter/Kconfig:80-86`, `NF_LOG_SYSLOG=y` at base config; `NF_CONNTRACK_BRIDGE` off; `nft_ct.c:507` / `nf_conntrack_proto.c:483-492` | `NF_LOG_IPV4` removed (now "renamed/replaced" in section 6); `NF_CONNTRACK_BRIDGE` kept off and the limitation documented (4.3, fragment comment). |
+| S5 | cgroup / AF_XDP effects | yes: `device_cgroup.c:815-870`, `dev.c:4017-4039,4472`, `xsk.c:1696-1707,1747-1796` | The blanket "unused by Android" claim is replaced by the per-option effects in 4.3, with the owner's mounted v1 controllers. Container cgroup use is acceptance item A3. |
+| S6 | ASHMEM, accessory audio, Wi-Fi L1.2 | ASHMEM: yes (`ASHMEM_C=y`, `drivers/staging/android/Kconfig:13-22`). Accessory audio: Sol says "open, use-dependent gap"; **owner ruling, verified**: AOAv2 audio is deprecated since Android 8.0 (API 26) and the CDD says devices SHOULD NOT implement it (source.android.com AOA 2.0 page and Android 8.0 CDD). L1.2: yes (wifi-port.md L1SS/ASPM row and stage 3) | `ASHMEM` -> renamed/replaced (`ASHMEM_C`). `USB_CONFIGFS_F_AUDIO_SRC`/`USB_F_AUDIO_SRC` -> obsolete (Android removed the feature); the false "UAC2 replaces it" note is gone (UAC gadgets are a different feature and stay off). `PCIEASPM` row cross-references the Wi-Fi L1.2 efficiency gap. `SLUB_CPU_PARTIAL` and VA bits stay open as measured follow-ups. |
+| S7 | removable storage | yes: config lines 3950, 3965, 5549, 5553, 5555-5556, 5678 | New section 4.5; sdFAT row notes the missing virtual xattr/uevents; NTFS listed as optional; vold/app checks in A7. |
+| S8 | idle cost and hwrng | ipset 2 KiB/netns: yes (`ip_set_core.c:2370-2386`); nftables per-net init: yes; RFKill LED triggers: yes (`rfkill/core.c:204-217,1434`); hwrng buffers: yes. SMCCC TRNG: Sol's "if firmware advertises it, the driver can start the fill thread" is right in general, but on this platform discovery never runs (PSCI 0.1, `psci.c:619,673`), so it cannot bind | 4.1 and 4.4 rewritten: no "allocates nothing" or "no new SMC" claims; first-trial observations for the TRNG listed (A12). |
+| S9 | exact margins | yes: header `image_size` 0x02390000 (first build); decoded DTBs: next fixed reservation 0xa0000000; 192 MiB reusable CMA pool; r12 header body 34,510,864 B against 68,149,248 B | 4.1 labels the fixed-address clearance and the packing estimate separately and requires the packer checks (`pack-rom-ram.py:74,95-101`) on the first parity pack. Numbers updated for the fix-round-1 Image. |
+| S10 | daily-use acceptance | n/a (process) | New section 5 (A1-A13), with the owner's runtime facts. |
+
+**Owner items.**
+- *schedtune.* The ruling said `/dev/stune` "does not exist in 6.12 (uclamp replaces it)". That holds
+  for upstream 6.12 but **not for this tree**: int16 has `CGROUP_SCHEDTUNE=y`
+  (`init/Kconfig:1047`, `kernel/sched/stune_compat.c`, commit `8819c221c`), and every 6.12
+  ROM-in-RAM trial logs `schedtune: real legacy groups with SPC and wake-up preference adapter`.
+  The vendor `cgroups.json` declares the controller as non-optional; the trial logcat checked shows
+  no schedtune setup failure. The section 6 classification of `SCHED_TUNE` is corrected to "replaced
+  by `CGROUP_SCHEDTUNE`". It stays a runtime acceptance item (A6).
+- *SMCCC TRNG.* `HW_RANDOM_ARM_SMCCC_TRNG` was enabled by this branch (default with `HW_RANDOM`); it
+  cannot bind under PSCI 0.1 (4.4). No 6.12 trial kmsg has an `smccc`/`trng` line; 4.9 has no SMCCC
+  TRNG support. Firmware support is unknown; A12 lists what the first trial must observe.
+

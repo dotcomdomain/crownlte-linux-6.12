@@ -226,6 +226,10 @@ All writes here are ordinary 4.9 /data writes. As root (su):
 
 Mount f2fs with `checkpoint=disable` for the first rw boots: f2fs writes out of place and does not commit a checkpoint. A later 4.9 mount rolls back to the last checkpoint, so the 4.9-visible /data state survives a bad 6.12 session.
 
+`checkpoint=disable` is a rollback safety net, not a durability mode. With it, f2fs bypasses checkpointing and its normal `fsync()` recovery and flush path: `f2fs_do_sync_file()` returns right after writing the data pages when `SBI_CP_DISABLED` is set (`fs/f2fs/file.c:300-309`), so the flush at `file.c:402-404` is never issued, and `f2fs_sync_fs()` returns without a checkpoint (`fs/f2fs/super.c:1803-1823`). Under that mount even `fsync()`ed data rolls back to the last checkpoint after a crash or power loss. Writable suspend and sudden-loss recovery must be established with normal mount options before any daily use (config-parity.md section 4.2).
+
+The writable path must forward real flushes to the device again: SYNCHRONIZE CACHE from sd's suspend and every explicit filesystem flush (REQ_OP_FLUSH, f2fs/ext4 barriers). The read-only guard's local GOOD completion (integration-16.md section 11) must never apply where writes are allowed. The daily config keeps the global sync before suspend (`/sys/power/sync_on_suspend` = 1); see config-parity.md section 4.2.
+
 This does **not** protect keystore or keymaster state in the TEE. A KEY UPGRADE is irreversible: see the TEE hard rules (`trustonic-tee.md`).
 
 ## 5. Risks
