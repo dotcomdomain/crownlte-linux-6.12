@@ -11,6 +11,27 @@
 
 static struct android_uevent_opts *android_opts;
 
+/*
+ * crownlte (int16-sleepu-r8): the USB_STATE uevent work runs on the freezable
+ * system workqueue. dwc3_gadget_suspend() disconnects the gadget during
+ * system suspend (__composite_disconnect() -> android_set_disconnected()),
+ * after user space and the freezable workqueues are frozen. On system_wq the
+ * work sent "change@/devices/virtual/android_usb/android0 USB_STATE=
+ * DISCONNECTED" right then; every EPOLLWAKEUP uevent listener (the health
+ * HAL) took a wakeup event and pm_wakeup_pending() aborted the suspend
+ * (int16-sleepu-r7: all four attempts). Queued here, the work waits for the
+ * thaw after resume and then reports the state as it is by then (CONFIGURED
+ * again after the host re-enumerates, or DISCONNECTED if the cable went), as
+ * android_work() compares the current state with the last one sent. User
+ * space is frozen in that window and could not read the uevent anyway.
+ * 4.9 never sent one there: its dwc3-otg wakelock kept the system awake while
+ * the gadget was on. Outside a suspend the work runs as before.
+ */
+static void android_queue_work(struct android_uevent_opts *opts)
+{
+	queue_work(system_freezable_wq, &opts->work);
+}
+
 static DEFINE_SPINLOCK(opts_lock);
 static DEFINE_IDA(android_ida);
 
@@ -233,7 +254,7 @@ void __android_set_connected(struct android_uevent_opts *opts,
 	// Don't send the uevent if connected state is not changed
 	if (opts->connected != connected) {
 		opts->connected = connected;
-		schedule_work(&opts->work);
+		android_queue_work(opts);
 	}
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
@@ -247,7 +268,7 @@ void __android_set_configured(struct android_uevent_opts *opts,
 	// Don't send the uevent if configure state is not changed
 	if (opts->configured != configured) {
 		opts->configured = configured;
-		schedule_work(&opts->work);
+		android_queue_work(opts);
 	}
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
