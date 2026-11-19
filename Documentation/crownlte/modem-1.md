@@ -160,9 +160,13 @@ dump script and NCM helper changed; none of them is in the pack's `SHA256SUMS`.
   fallback hit in any source is a FAIL. C20-K (cbd, kernel records) can be covered through
   `container reaped`. C20-L (rild, logcat) cannot be covered after the last forwarded `L;` frame:
   that tail is lost at the SIGKILL (0.16 s in M0 r8, 0.94 s in r7), and no build-71 capture
-  observes it. The sheet states plainly that C20-L is INCONCLUSIVE in every build-71 run, so a
-  healthy M1 ends INCONCLUSIVE on that item alone unless the owner decides otherwise. Section 10,
-  item 13 has the vehicle change that would make the tail observable.
+  observes it. **Owner decision (option a):** for build-71 that tail is a recorded, bounded
+  limitation, not an INCONCLUSIVE. C20-L PASSes if (i) there is no fallback hit anywhere, (ii)
+  logcat coverage is otherwise complete per the capture-loss rules from the container launch to the
+  last forwarded `L;` frame, and (iii) that frame is within 2.0 s of the teardown (heartbeat
+  offset). The verdict records the measured tail; a tail over 2.0 s is INCONCLUSIVE. Rationale:
+  the NV guard and the NV reference barrier protect the file independently, and the observed tails
+  were 0.16 s (r8) and 0.94 s (r7). Option (b), the vehicle change, stays section 10, item 13.
 - **S47:** every checklist item has independent start and end markers. A same-boot verified dump
   may extend kernel coverage beyond the last serial record, up to its own last record. A missing
   C22 marker is INCONCLUSIVE unless the same-boot pstore tail brackets it between the teardown
@@ -988,14 +992,14 @@ The former rows #1-#19 of this section (cited in the round sections above) map t
     in `modem-vehicle-check.py` guarantees that no packed list contains a line where they differ.
 13. (R12, S46) Make M1's logcat tail observable at the next vehicle rebuild. Today the logd
     contents after the last forwarded `L;` frame are lost at the namespace SIGKILL (0.16 s in M0
-    r8, 0.94 s in r7), so checklist item C20-L (rild's NV fallback strings) is INCONCLUSIVE in every
-    build-71 run. The change, before the SIGKILL:
+    r8, 0.94 s in r7). For build-71 the owner accepted that tail as a recorded, bounded limitation:
+    C20-L passes with a tail of 2.0 s or less (RUN-SHEET checklist, C20). The change (option b),
+    before the SIGKILL:
     - PID1 stops rild and cbd (SIGSTOP, or a cgroup freeze of the container);
     - it writes a unique tail marker into logcat;
     - it keeps forwarding until that marker has arrived on the serial link;
     - then it kills the namespace.
-    The marker's arrival brackets C20-L's end. Until then the owner decides whether an M1 that
-    passes every other item with only C20-L unobserved is acceptable.
+    The marker's arrival brackets C20-L's end and removes the limitation.
 
 ### 10.1 NV, EROFS and RF calibration (Sol R1 question; answered before M1)
 
