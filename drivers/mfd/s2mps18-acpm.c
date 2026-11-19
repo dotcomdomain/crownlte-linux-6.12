@@ -358,6 +358,13 @@ static irqreturn_t s2mps18_irq_thread(int irq, void *data)
 	void *cb_data;
 	unsigned long flags;
 	int ret;
+	/*
+	 * r11 (Sol R3-S18): the arm this run follows, taken at entry; the
+	 * suspend callback synchronize_irq()s before it numbers a new arm, so
+	 * a run never straddles two arm numbers.
+	 */
+	unsigned int arm = READ_ONCE(pmic->arm_seq);
+	bool armed = READ_ONCE(pmic->irq_wake_on);
 
 	ret = s2mps18_acpm_read(pmic, ACPM_MFD_TYPE_TOP, S2MPS18_TOP_INTSRC, &src);
 	if (!ret && (src & S2MPS18_TOP_INTSRC_PMIC))
@@ -394,8 +401,7 @@ static irqreturn_t s2mps18_irq_thread(int irq, void *data)
 		 */
 		if (crownlte_trial_wakeup_names_on())
 			dev_info(pmic->dev, "crownlte trial: RTC alarm 0 interrupt after PMIC wake arm #%u (wake %s)\n",
-				 READ_ONCE(pmic->arm_seq),
-				 READ_ONCE(pmic->irq_wake_on) ? "still armed" : "disarmed, after resume");
+				 arm, armed ? "still armed" : "disarmed, after resume");
 		atomic_inc(&pmic->irq_alarms);
 		spin_lock_irqsave(&pmic->cb_lock, flags);
 		cb = pmic->alarm_cb;
@@ -568,7 +574,12 @@ static int s2mps18_acpm_suspend(struct device *dev)
 		} else {
 			pmic->irq_wake_on = true;
 			WRITE_ONCE(pmic->wake_lost, false);
-			/* r9 trial marker (Sol R1-S3); r10 (S13): numbered */
+			/*
+			 * r9 trial marker (Sol R1-S3); r10 (S13): numbered; r11
+			 * (S18): a handler run still going belongs to the
+			 * previous number: let it finish first.
+			 */
+			synchronize_irq(pmic->irq);
 			WRITE_ONCE(pmic->arm_seq, pmic->arm_seq + 1);
 			if (crownlte_trial_wakeup_names_on())
 				dev_info(dev, "crownlte trial: PMIC IRQ wake armed for this suspend #%u (irq %d, gpa0-1)\n",
