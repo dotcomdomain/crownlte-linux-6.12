@@ -37,6 +37,7 @@
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
 #include "ufshcd-readonly.h"
+#include <linux/crownlte_trial_wakeup.h>
 #include <linux/unaligned.h>
 
 #define CREATE_TRACE_POINTS
@@ -5742,6 +5743,23 @@ void ufshcd_release_scsi_cmd(struct ufs_hba *hba,
 	ufshcd_clk_scaling_update_busy(hba);
 }
 
+/*
+ * crownlte trial (int16-sleepu-r5; only with the trial suspend diagnostic on,
+ * DT /chosen crownlte,trial-wakeup-names): the first READ that completes
+ * GOOD after a successful W-LU system resume, as positive evidence that UFS
+ * serves reads again (RUN-SHEET UFS verdict). Logged once per resume.
+ */
+static void ufshcd_crownlte_rd_probe(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+{
+	unsigned char op = cmd->cmnd[0];
+
+	if (cmd->result || !(op == READ_6 || op == READ_10 || op == READ_12 || op == READ_16) ||
+	    !atomic_xchg(&hba->crownlte_rd_probe, 0))
+		return;
+	dev_info(hba->dev, "crownlte: UFS first read after system resume: LUN %llu opcode %02x %u bytes: GOOD\n",
+		 (unsigned long long)cmd->device->lun, op, scsi_bufflen(cmd));
+}
+
 /**
  * ufshcd_compl_one_cqe - handle a completion queue entry
  * @hba: per adapter instance
@@ -5767,6 +5785,8 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
 			ufshcd_update_monitor(hba, lrbp);
 		ufshcd_add_command_trace(hba, task_tag, UFS_CMD_COMP);
 		cmd->result = ufshcd_transfer_rsp_status(hba, lrbp, cqe);
+		if (unlikely(atomic_read(&hba->crownlte_rd_probe)))
+			ufshcd_crownlte_rd_probe(hba, cmd);
 		ufshcd_release_scsi_cmd(hba, lrbp);
 		/* Do not touch lrbp after scsi done */
 		scsi_done(cmd);
@@ -10359,14 +10379,17 @@ static int ufshcd_wl_suspend(struct device *dev)
 	struct scsi_device *sdev = to_scsi_device(dev);
 	struct ufs_hba *hba;
 	int ret = 0;
+	bool rpm_skip = false;
 	ktime_t start = ktime_get();
 
 	hba = shost_priv(sdev->host);
 	down(&hba->host_sem);
 	hba->system_suspending = true;
 
-	if (pm_runtime_suspended(dev))
+	if (pm_runtime_suspended(dev)) {
+		rpm_skip = true;
 		goto out;
+	}
 
 	ret = __ufshcd_wl_suspend(hba, UFS_SYSTEM_PM);
 	if (ret) {
@@ -10380,6 +10403,11 @@ out:
 	trace_ufshcd_wl_suspend(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
+	/* crownlte trial (int16-sleepu-r5): expected "done: ret 0, dev pwr mode 3, link state 0" */
+	if (crownlte_trial_wakeup_names_on())
+		dev_info(hba->dev, "crownlte: UFS W-LU system suspend %s: ret %d, dev pwr mode %d, link state %d\n",
+			 ret ? "FAILED" : rpm_skip ? "skipped (runtime-suspended)" : "done",
+			 ret, hba->curr_dev_pwr_mode, hba->uic_link_state);
 
 	return ret;
 }
@@ -10389,12 +10417,15 @@ static int ufshcd_wl_resume(struct device *dev)
 	struct scsi_device *sdev = to_scsi_device(dev);
 	struct ufs_hba *hba;
 	int ret = 0;
+	bool rpm_skip = false;
 	ktime_t start = ktime_get();
 
 	hba = shost_priv(sdev->host);
 
-	if (pm_runtime_suspended(dev))
+	if (pm_runtime_suspended(dev)) {
+		rpm_skip = true;
 		goto out;
+	}
 
 	ret = __ufshcd_wl_resume(hba, UFS_SYSTEM_PM);
 	if (ret)
@@ -10403,6 +10434,14 @@ out:
 	trace_ufshcd_wl_resume(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
 		hba->curr_dev_pwr_mode, hba->uic_link_state);
+	/* crownlte trial (int16-sleepu-r5): expected "done: ret 0, dev pwr mode 1, link state 1" */
+	if (crownlte_trial_wakeup_names_on()) {
+		dev_info(hba->dev, "crownlte: UFS W-LU system resume %s: ret %d, dev pwr mode %d, link state %d\n",
+			 ret ? "FAILED" : rpm_skip ? "skipped (runtime-suspended)" : "done",
+			 ret, hba->curr_dev_pwr_mode, hba->uic_link_state);
+		if (!ret && !rpm_skip)
+			atomic_set(&hba->crownlte_rd_probe, 1);
+	}
 	if (!ret)
 		hba->is_sys_suspended = false;
 	hba->system_suspending = false;

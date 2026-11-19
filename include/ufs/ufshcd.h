@@ -1035,6 +1035,11 @@ struct ufs_hba {
 	 * the read-only diagnostic guard pass the system-PM START STOP UNIT.
 	 */
 	bool crownlte_sys_pm;
+	/*
+	 * crownlte trial (int16-sleepu-r5): 1 after a successful W-LU system
+	 * resume until the first successful READ completes (logged once).
+	 */
+	atomic_t crownlte_rd_probe;
 
 	/* Auto-Hibernate Idle Timer register value */
 	u32 ahit;
