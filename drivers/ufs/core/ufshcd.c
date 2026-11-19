@@ -3140,66 +3140,37 @@ static bool ufshcd_crownlte_qst_dry(struct ufs_hba *hba)
 }
 
 /*
- * Fix round 3 (ufs-query-guard.md section 10): the terminal device-management
- * latch, diagnostic hosts only. It is set, under outstanding_lock and at most
- * once, whenever the reserved slot may still be owned by the controller:
- * - a timed-out request whose clear failed while its bit is still pending
- *   (ufshcd_wait_for_dev_cmd());
- * - ufshcd_hba_stop() failing, or the slot's doorbell bit still set after it;
- * - the slot's outstanding or doorbell bit found set before composing.
- * It is never cleared: not by a completion, a reset or a resume. From then on
- * every device-management entry point (query, NOP OUT, raw UPIU, RPMB, from
- * any caller including probe, the error handler and link recovery) returns
- * -EIO at once, before the slot's descriptors are touched and without
- * waiting. Recovery is left to upstream: its device-management requests fail
- * fast, so probe and reset fail and the host ends in UFSHCD_STATE_ERROR the
- * upstream way. SCSI commands (the read-only SCSI guard) are not affected.
+ * Fix round 4 (ufs-query-guard.md section 11): fail-stop, diagnostic hosts
+ * only. If the reserved device-management slot may still be owned by the
+ * controller, the kernel panics on the spot (the trial bootargs carry
+ * panic=30, so the phone restarts and the run is INCONCLUSIVE):
+ * - ufshcd_wait_for_dev_cmd(): a timed-out request whose clear failed, its bit
+ *   still pending and its doorbell bit still set when re-read under
+ *   outstanding_lock (a doorbell already cleared is a late completion,
+ *   claimed and delivered normally); the waiter still holds dev_cmd.lock,
+ *   so no other request can be composed first;
+ * - ufshcd_hba_stop() failing with the slot's doorbell bit set;
+ * - the slot's outstanding or doorbell bit found set before composing (no
+ *   path leaves it set; checked as an invariant).
+ * There is no latch and no recovery path of our own.
  */
-static bool ufshcd_crownlte_devcmd_dead(struct ufs_hba *hba)
+static void __noreturn ufshcd_crownlte_slot_lost(struct ufs_hba *hba,
+						 const char *why)
 {
-	return IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
-	       READ_ONCE(hba->crownlte_devcmd_dead);
-}
-
-/* With outstanding_lock held. Returns true if this call set the latch. */
-static bool ufshcd_crownlte_devcmd_kill_locked(struct ufs_hba *hba)
-{
-	lockdep_assert_held(&hba->outstanding_lock);
-	if (hba->crownlte_devcmd_dead)
-		return false;
-	WRITE_ONCE(hba->crownlte_devcmd_dead, true);
-	return true;
-}
-
-static void ufshcd_crownlte_devcmd_killed(struct ufs_hba *hba, const char *why)
-{
-	dev_err(hba->dev, "ufs diag: device-management slot lost, failing closed (%s)\n",
-		why);
-}
-
-static void ufshcd_crownlte_devcmd_kill(struct ufs_hba *hba, const char *why)
-{
-	unsigned long flags;
-	bool first;
-
-	spin_lock_irqsave(&hba->outstanding_lock, flags);
-	first = ufshcd_crownlte_devcmd_kill_locked(hba);
-	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
-	if (first)
-		ufshcd_crownlte_devcmd_killed(hba, why);
+	dev_emerg(hba->dev, "ufs diag: device-management slot %u may still be owned by the controller (%s)\n",
+		  hba->reserved_slot, why);
+	panic("ufs diag: device-management slot lost");
 }
 
 /*
  * No query helper error line and no retry for a guard refusal (the guard
- * logged it once), for a request refused by the latch (logged once when it
- * was set), or for a dry-run request of the self-test. On a diagnostic host
- * -EPERM is terminal; a device Reject UPIU, the only other source of -EPERM
- * here, logs its own line in ufshcd_dev_cmd_completion().
+ * logged it once) or for a dry-run request of the self-test. On a diagnostic
+ * host -EPERM is terminal; a device Reject UPIU, the only other source of
+ * -EPERM here, logs its own line in ufshcd_dev_cmd_completion().
  */
 static bool ufshcd_crownlte_terminal_err(struct ufs_hba *hba, int err)
 {
-	return (err == -EPERM && ufshcd_crownlte_diag(hba)) ||
-	       (err == -EIO && ufshcd_crownlte_devcmd_dead(hba));
+	return err == -EPERM && ufshcd_crownlte_diag(hba);
 }
 
 static bool ufshcd_crownlte_quiet_err(struct ufs_hba *hba, int err)
@@ -3209,32 +3180,50 @@ static bool ufshcd_crownlte_quiet_err(struct ufs_hba *hba, int err)
 }
 
 /*
- * Before anything is written to the reserved slot: -EIO if the latch is set,
- * or if the slot's outstanding or doorbell bit is set (the controller may own
- * it: set the latch). MCQ has no such per-slot record here; ufs-exynos9810
- * never enables it, so it fails closed.
+ * Before anything is written to the reserved slot (caller holds
+ * dev_cmd.lock): the slot's outstanding and doorbell bits must be clear.
+ * Fail-stop never leaves them set, so finding one set means the controller
+ * may own the slot with nobody waiting: panic. MCQ has no such per-slot
+ * record here; ufs-exynos9810 never enables it, so it fails closed.
  */
 static int ufshcd_crownlte_slot_idle(struct ufs_hba *hba)
 {
 	const u32 tag = hba->reserved_slot;
-	bool dead, first = false;
 	unsigned long flags;
+	bool owned;
 
 	if (hba->mcq_enabled) {
 		dev_err_once(hba->dev, "ufs diag guard: MCQ is not supported, device-management request refused\n");
 		return -EOPNOTSUPP;
 	}
 	spin_lock_irqsave(&hba->outstanding_lock, flags);
-	dead = hba->crownlte_devcmd_dead;
-	if (!dead && (test_bit(tag, &hba->outstanding_reqs) ||
-		      (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag)))) {
-		first = ufshcd_crownlte_devcmd_kill_locked(hba);
-		dead = true;
-	}
+	owned = test_bit(tag, &hba->outstanding_reqs) ||
+		(ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag));
 	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
-	if (first)
-		ufshcd_crownlte_devcmd_killed(hba, "slot found owned before composing");
-	return dead ? -EIO : 0;
+	if (owned)
+		ufshcd_crownlte_slot_lost(hba, "slot found owned before composing");
+	return 0;
+}
+
+/*
+ * The submission boundary check, on the composed bytes, before the doorbell:
+ * the guard (diagnostic hosts), then the self-test's dry-run stop whatever the
+ * verdict. ufshcd_issue_dev_cmd() runs it; the raw-UPIU path also runs it
+ * itself, because it ignores ufshcd_issue_dev_cmd()'s result by design.
+ */
+static int ufshcd_crownlte_submit_check(struct ufs_hba *hba,
+					struct ufshcd_lrb *lrbp)
+{
+	int err;
+
+	if (ufshcd_crownlte_diag(hba)) {
+		err = ufshcd_crownlte_devman_guard(hba, lrbp->ucd_req_ptr, true);
+		if (err)
+			return err;
+	}
+	if (unlikely(ufshcd_crownlte_qst_dry(hba)))
+		return -EINPROGRESS;
+	return 0;
 }
 
 /*
@@ -3586,7 +3575,8 @@ retry:
 				goto retry;
 			}
 		} else {
-			bool diag = ufshcd_crownlte_diag(hba), first = false;
+			bool diag = ufshcd_crownlte_diag(hba);
+			bool late = false, lost = false;
 
 			dev_err(hba->dev, "%s: failed to clear tag %d\n",
 				__func__, lrbp->task_tag);
@@ -3597,16 +3587,35 @@ retry:
 			if (pending) {
 				hba->dev_cmd.complete = NULL;
 				/*
-				 * crownlte (Fix round 3): the controller may
-				 * still own the slot. Terminal latch, in this
-				 * same locked section; never released.
+				 * crownlte (Fix round 4, fail-stop; S18): re-read
+				 * the doorbell under the same lock. Cleared since
+				 * the clear's last poll: a late completion that no
+				 * completer has claimed yet - claim it here, as
+				 * ufshcd_poll() would, and deliver it below. Still
+				 * set: the controller may own the slot - panic,
+				 * with dev_cmd.lock still held by this waiter.
 				 */
-				if (diag)
-					first = ufshcd_crownlte_devcmd_kill_locked(hba);
+				if (diag) {
+					if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
+					    BIT(lrbp->task_tag)) {
+						lost = true;
+					} else {
+						__clear_bit(lrbp->task_tag,
+							    &hba->outstanding_reqs);
+						late = true;
+					}
+				}
 			}
 			spin_unlock_irqrestore(&hba->outstanding_lock, flags);
-			if (first)
-				ufshcd_crownlte_devcmd_killed(hba, "request timed out and could not be cleared");
+			if (lost)
+				ufshcd_crownlte_slot_lost(hba, "request timed out, clear failed, doorbell still set");
+			if (late) {
+				dev_warn(hba->dev, "ufs diag: device-management request completed after its clear attempt; delivered as a normal completion\n");
+				err = ufshcd_get_tr_ocs(lrbp, NULL);
+				if (!err)
+					err = ufshcd_dev_cmd_completion(hba, lrbp);
+				return err;
+			}
 
 			if (!pending) {
 				/*
@@ -3651,16 +3660,9 @@ static int ufshcd_issue_dev_cmd(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 	 * composition). crownlte_qst_sent counts the self-test task's calls
 	 * that are about to ring the doorbell.
 	 */
-	if (ufshcd_crownlte_diag(hba)) {
-		/* latch set since the pre-check (e.g. a failed host stop) */
-		if (ufshcd_crownlte_devcmd_dead(hba))
-			return -EIO;
-		err = ufshcd_crownlte_devman_guard(hba, lrbp->ucd_req_ptr, true);
-		if (err)
-			return err;
-	}
-	if (unlikely(ufshcd_crownlte_qst_dry(hba)))
-		return -EINPROGRESS;
+	err = ufshcd_crownlte_submit_check(hba, lrbp);
+	if (err)
+		return err;
 	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
 	    unlikely(READ_ONCE(hba->crownlte_qst_task) == current))
 		hba->crownlte_qst_sent++;
@@ -3759,7 +3761,7 @@ int ufshcd_query_flag_retry(struct ufs_hba *hba,
 
 	for (retries = 0; retries < QUERY_REQ_RETRIES; retries++) {
 		ret = ufshcd_query_flag(hba, opcode, idn, index, flag_res);
-		/* crownlte: a guard refusal or the latch is terminal (ufs-query-guard.md) */
+		/* crownlte: a guard refusal is terminal (ufs-query-guard.md) */
 		if (ufshcd_crownlte_terminal_err(hba, ret))
 			break;
 		if (ret)
@@ -3933,7 +3935,7 @@ int ufshcd_query_attr_retry(struct ufs_hba *hba,
 	for (retries = QUERY_REQ_RETRIES; retries > 0; retries--) {
 		ret = ufshcd_query_attr(hba, opcode, idn, index,
 						selector, attr_val);
-		/* crownlte: a guard refusal or the latch is terminal (ufs-query-guard.md) */
+		/* crownlte: a guard refusal is terminal (ufs-query-guard.md) */
 		if (ufshcd_crownlte_terminal_err(hba, ret))
 			break;
 		if (ret)
@@ -4041,7 +4043,7 @@ int ufshcd_query_descriptor_retry(struct ufs_hba *hba,
 						selector, desc_buf, buf_len);
 		if (!err || err == -EINVAL)
 			break;
-		/* crownlte: a guard refusal or the latch is terminal (ufs-query-guard.md) */
+		/* crownlte: a guard refusal is terminal (ufs-query-guard.md) */
 		if (ufshcd_crownlte_terminal_err(hba, err))
 			break;
 	}
@@ -5274,18 +5276,15 @@ void ufshcd_hba_stop(struct ufs_hba *hba)
 		dev_err(hba->dev, "%s: Controller disable failed\n", __func__);
 
 	/*
-	 * crownlte (ufs-query-guard.md Fix round 3, S9): on a diagnostic host a
-	 * failed stop gives no proof that the controller has stopped fetching
-	 * the device-management slot, and a slot doorbell bit still set after
-	 * the stop means it was not released: terminal latch in both cases.
+	 * crownlte (ufs-query-guard.md Fix round 4, fail-stop; S9): on a
+	 * diagnostic host, a failed stop while the device-management slot's
+	 * doorbell bit is set gives no proof that the controller has stopped
+	 * fetching that slot: panic.
 	 */
-	if (ufshcd_crownlte_diag(hba)) {
-		if (err)
-			ufshcd_crownlte_devcmd_kill(hba, "controller disable failed");
-		else if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
-			 BIT(hba->reserved_slot))
-			ufshcd_crownlte_devcmd_kill(hba, "slot doorbell still set after the controller stop");
-	}
+	if (err && ufshcd_crownlte_diag(hba) &&
+	    (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
+	     BIT(hba->reserved_slot)))
+		ufshcd_crownlte_slot_lost(hba, "controller disable failed with the slot doorbell set");
 }
 EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
 
@@ -7854,6 +7853,15 @@ static int ufshcd_issue_devman_upiu_cmd(struct ufs_hba *hba,
 	memset(lrbp->ucd_rsp_ptr, 0, sizeof(struct utp_upiu_rsp));
 
 	/*
+	 * crownlte (Fix round 4, S23): a submission refusal (guard, dry run)
+	 * is returned to the caller before any response is copied, since the
+	 * result of ufshcd_issue_dev_cmd() is ignored below by design.
+	 */
+	err = ufshcd_crownlte_submit_check(hba, lrbp);
+	if (err)
+		return err;
+
+	/*
 	 * ignore the returning value here - ufshcd_check_query_response is
 	 * bound to fail since dev_cmd.query and dev_cmd.type were left empty.
 	 * read the response directly ignoring all errors.
@@ -7980,17 +7988,18 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
 	u16 ehs_len;
 	int ehs = (hba->capabilities & MASK_EHSLUTRD_SUPPORTED) ? 2 : 0;
 
+	/*
+	 * crownlte (Fix round 4, S23): advanced RPMB is refused outright on a
+	 * diagnostic host, before the supplied UPIU is looked at, before any
+	 * lock and before the slot is touched.
+	 */
+	if (ufshcd_crownlte_diag(hba)) {
+		dev_warn_once(hba->dev, "ufs diag guard: refused advanced RPMB request (-EPERM)\n");
+		return -EPERM;
+	}
+
 	/* Protects use of hba->reserved_slot. */
 	ufshcd_dev_man_lock(hba);
-
-	/* crownlte query guard: refused before the slot is touched */
-	if (ufshcd_crownlte_diag(hba)) {
-		err = ufshcd_crownlte_devman_precheck(hba, req_upiu);
-		if (err) {
-			ufshcd_dev_man_unlock(hba);
-			return err;
-		}
-	}
 
 	ufshcd_setup_dev_cmd(hba, lrbp, DEV_CMD_TYPE_RPMB, UFS_UPIU_RPMB_WLUN, tag);
 

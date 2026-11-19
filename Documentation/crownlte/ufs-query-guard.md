@@ -39,15 +39,16 @@ IDN, index, selector), not the caller's intent.
 2. **At the submission boundary.** `ufshcd_issue_dev_cmd()` checks the composed bytes once more
    before `dev_cmd.complete`, the trace point and the doorbell.
 
-**Slot ownership (terminal latch, Fix round 3, section 10).** On a diagnostic host the latch is set
-whenever the reserved slot may still be owned by the controller:
-- a request timed out and could not be cleared;
-- `ufshcd_hba_stop()` failed, or the slot's doorbell bit was still set after it;
-- the slot's outstanding or doorbell bit was found set before composing.
+**Slot ownership (fail-stop, Fix round 4, section 11).** On a diagnostic host the kernel panics
+(`panic("ufs diag: device-management slot lost")`) as soon as the reserved slot may still be owned by
+the controller:
+- a request timed out, its clear failed, and its doorbell bit is still set when re-read under
+  `outstanding_lock`. If the doorbell has cleared by then, this is a late completion: it is claimed
+  and delivered normally;
+- `ufshcd_hba_stop()` failed while the slot's doorbell bit was set;
+- the slot's outstanding or doorbell bit was found set before composing (an invariant check).
 
-From then on every device-management request fails with **-EIO** at once, before the slot is
-touched. The latch is never released. One log line: `ufs diag: device-management slot lost,
-failing closed (<reason>)`.
+The trial bootargs carry `panic=30`. There is no latch and no recovery path of our own.
 
 MCQ keeps no such record here, so on a diagnostic host every device-management request fails closed
 with -EOPNOTSUPP. ufs-exynos9810 (UFSHCI 2.1) never enables MCQ.
@@ -485,6 +486,9 @@ equivalent, as the model's docstring states.
 
 ## 10. Fix round 3: fail-closed latch (Sol 6.2 R2b on `00a7931f4`)
 
+**Superseded by Fix round 4 (section 11).** The latch and its -EIO refusals were replaced by
+fail-stop. The ruling that drops slot release stands. This section is kept as the record of R2b.
+
 R2b confirmed that the normal SDB completion path fenced and released correctly, for the interrupt
 and for blk-mq polling. It also confirmed:
 - no sleep under `outstanding_lock` and no lock inversion;
@@ -599,4 +603,139 @@ Result: **PASS**, 718 states. All 5 mutants are caught:
 - **What the first trial should look for:**
   - the self-test PASS line;
   - no `ufs diag: device-management slot lost` line;
+  - no `ufs diag guard: refused` line on boot, suspend and resume.
+
+## 11. Fix round 4: fail-stop (Sol 6.2 R3 on `e7a57ced0`)
+
+R3 confirmed:
+- with the property absent, behaviour is identical to upstream apart from the deliberate RTT gate;
+- the allowlist, the CPU-memory check with the shared encoder, the dry-run stops and the self-test
+  prerequisites;
+- no sleep under `outstanding_lock`;
+- all host tests pass.
+
+It raised S17-S24.
+
+### Scope
+
+The guard's job is **no host-issued persistent UFS write in diagnostic mode**. Liveness of
+*upstream* error recovery after the UFS link has already failed is out of scope (ruling), unless our
+code adds the path. R3's evidence for those paths is recorded here and not patched:
+- **S19:** a latched request could spin in `ufshcd_hold()`'s clock-ungate loop when hibern8 exit
+  fails, and `host_sem` held by sysfs or the self-test blocks the error handler.
+- **S20:** a PM resume reset and the error handler's `pm_op_in_progress` shortcut
+  (`ufshcd_link_recovery()`) can reset concurrently.
+- **S21:** a system-suspend SSU timeout can keep re-arming its timer, and a failed suspend leaves
+  `system_suspending` set (cleared only in `ufshcd_wl_resume()`).
+
+In that state only allowlisted volatile commands are sent; the read-only SCSI guard and the query
+guard are unaffected. The trial is bounded by the PID1 deadline restart and the watchdog.
+
+### Design
+
+On a diagnostic host, if the reserved device-management slot may still be owned by the controller,
+`ufshcd_crownlte_slot_lost()` logs one `dev_emerg` line with the reason, then calls
+`panic("ufs diag: device-management slot lost")`.
+
+**Timed-out request whose clear failed** (`ufshcd_wait_for_dev_cmd()`, SDB):
+- **Bit already claimed** by a completer: wait again for the delivery, as upstream does.
+- **Bit pending:** `dev_cmd.complete = NULL`, and the slot's doorbell bit is **re-read under the same
+  `outstanding_lock`** (S18).
+  - *Still set:* panic.
+  - *Cleared:* the controller finished after the clear's last poll and no completer has claimed it
+    yet. This is a **late completion**. It is claimed here exactly as `ufshcd_poll()` claims (clear
+    the bit under the lock; the completers only take bits whose doorbell is clear and whose bit is
+    set, so they cannot claim it again). It is then delivered like a normal completion (OCS, then
+    `ufshcd_dev_cmd_completion()`), with one warning line. It never panics.
+- **Who holds `dev_cmd.lock`.** The waiter holds it across the wait, so nothing else can be composed
+  before the panic. Every path into `ufshcd_issue_dev_cmd()` takes it:
+  - `ufshcd_query_flag()`, `ufshcd_query_attr()`, `__ufshcd_query_descriptor()`,
+    `ufshcd_verify_dev_init()`, `ufshcd_set_timestamp_attr()`, the raw-UPIU path and RPMB use
+    `ufshcd_dev_man_lock()`;
+  - `ufshcd_read_device_lvl_exception_id()` uses `mutex_lock()`;
+  - `ufshcd_exec_dev_cmd()` and `ufshcd_issue_devman_upiu_cmd()` assert it.
+
+**Other triggers.**
+- **`ufshcd_hba_stop()`** failing (HCE did not clear) while the slot's doorbell bit is set: panic.
+  This is the only place outside `dev_cmd.lock`; nothing is composed by the stop itself.
+- **Pre-check invariant.** `ufshcd_crownlte_slot_idle()` panics if it finds the slot's outstanding
+  or doorbell bit set before composing. Fail-stop never leaves either set, so this is an invariant
+  check.
+
+**`panic=30`.** Confirmed in the trial DTB with `fdtq.py`: int16-sleepu `09d59e45` `/chosen/bootargs`
+= `panic=30 ro sched_verbose no_console_suspend firmware_class.path=/vendor/firmware`. The int14 DTB
+on the build host (`50db2a14`) also carries `panic=30`. The phone restarts 30 s after the panic, and
+the trial harness treats it as an early return (INCONCLUSIVE). **Note:** every current crownlte DTB
+has `crownlte,read-only-diagnostic`, the 6.12 daily one included, so the same fail-stop applies there.
+
+**What else changed.**
+- **Removed:** the latch (`crownlte_devcmd_dead`) and all its checks, -EIO as a terminal error, and
+  the latch-on-stop-success case. Nothing remaining depends on a latch, and no error-handler
+  scheduling is added against `e98ad47f0`.
+- **RPMB (S23):** `ufshcd_advanced_rpmb_req_handler()` returns -EPERM at entry on a diagnostic host,
+  before looking at the supplied UPIU, before any lock and before the slot.
+- **Raw UPIU (S23):** `ufshcd_issue_devman_upiu_cmd()` runs the submission check
+  (`ufshcd_crownlte_submit_check()`, the same guard and dry-run stop that `ufshcd_issue_dev_cmd()`
+  runs) and returns its error before any response is copied. That function's own result stays
+  ignored by design.
+
+### Mapping S17-S24
+
+| # | Finding | Round 4 |
+|---|---|---|
+| S17 | The latch was not serialized with composition and the doorbell: `slot_idle` dropped `outstanding_lock` before composing, `hba_stop` could latch between `READ_ONCE` and `send_command`, and `hba_stop` does not take `dev_cmd.lock` | No latch. A lost slot panics in the waiter while it holds `dev_cmd.lock`, or in `ufshcd_hba_stop()` immediately; no later composition exists to race with |
+| S18 | A late normal completion could trip the latch: the clear's last poll saw the doorbell set, the controller cleared it before the waiter took `outstanding_lock`, and the stale software bit latched | Doorbell re-read under `outstanding_lock`; cleared means claim and deliver normally, never panic (model P2) |
+| S19 | Latched requests could spin in the `ufshcd_hold()` ungate loop before checking the latch | Out of scope (upstream liveness after link failure), recorded above; no latch exists any more |
+| S20 | The PM resume reset and the error handler's link recovery can reset concurrently | Out of scope (upstream), recorded; our code schedules no error handler |
+| S21 | System-suspend SSU timeout timer; failed suspend leaves `system_suspending` set | Out of scope (upstream), recorded, not fixed here |
+| S22 | Probe could report success after a mid-probe latch; the fDeviceInit poll ran to its deadline; a BKOPS-disable failure skipped link-off | Gone with the latch: a lost slot panics on the spot. Ordinary device errors behave as upstream |
+| S23 | The raw-UPIU helper ignored a terminal error and read the response; RPMB decided on the supplied UPIU header | RPMB refused at entry (-EPERM); raw UPIU returns the submission refusal before copying |
+| S24 | The model made check, compose and submit atomic, had a single recovery actor, and no PM or SSU | Replaced by `ufs-devcmd-failstop-model.py` (below). PM and SSU are out of scope per the ruling |
+
+### Host model: `tools/testing/crownlte/ufs-devcmd-failstop-model.py`
+
+It replaces `ufs-devcmd-latch-model.py`. Every step is separate:
+- lock, check, compose, ring;
+- the doorbell clear;
+- the clear attempt and the locked timeout decision;
+- the IRQ and poll claim, then delivery;
+- one `ufshcd_hba_stop()`, succeeding or failing.
+
+Actors: two submitters (one holds `dev_cmd.lock` at a time, across the wait), the controller
+(completes at any time or never), the IRQ and poll completers, and the stop.
+
+It checks:
+- **P1.** Nothing is composed while the controller may own the slot, or while an old completion
+  is between claim and delivery.
+- **P2.** A late completion never panics.
+- **P3.** A waiter gets only its own completion.
+- **P4.** After a failed clear with the doorbell still set, the only next step is panic.
+- **P5.** A failed stop with the doorbell set panics.
+- **P6.** A request is claimed at most once.
+- **T.** No stuck state.
+
+Result: **PASS**, 1,568 states. Each mutant breaks its intended property:
+- re-read removed (panic on any pending bit): P2;
+- upstream timeout handling, no panic: P4;
+- late completion delivered without claiming: P3;
+- no panic on a failed stop: P5;
+- re-read and claim not atomic with the completers: P6.
+
+**Limits.** The model leaves out MCQ (still refused), PM, SSU and error-handler liveness (out of scope
+above). It also does not model the hardware response contents.
+
+### Build and tests (Fix round 4)
+
+- **Build:** `make O=/mnt/ssd/ufsq-out ARCH=arm64 LLVM=-18`, int16 config unchanged:
+  - rc 0, 0 warnings;
+  - W=1 on `ufshcd.o` gives 0 warnings;
+  - a re-make compiles nothing.
+- **Image** sha256 `7089e2e5cc9607ab4c608a10c5cebc23cb0897c4e60446350f5858ee197edef8` (33,677,320 bytes). It replaces `427fe561...` for the first trial.
+- **Host tests:**
+  - `ufs-query-guard-test.sh` PASS (268,501,009 checks, 5 allowed writes, 5/5 mutants caught);
+  - `ufs-ro-guard-test.sh` PASS;
+  - `ufs-devcmd-failstop-model.py` PASS (5/5 mutants, each by its intended property).
+- **What the first trial should look for:**
+  - the self-test PASS line;
+  - no `ufs diag: device-management slot` emergency line, and no panic;
   - no `ufs diag guard: refused` line on boot, suspend and resume.

@@ -1051,14 +1051,6 @@ struct ufs_hba {
 	struct task_struct *crownlte_qst_task;
 	bool crownlte_qst_dry_run;
 	unsigned int crownlte_qst_sent;
-	/*
-	 * crownlte query guard, Fix round 3 (ufs-query-guard.md section 10):
-	 * terminal latch, diagnostic hosts only. Set under outstanding_lock
-	 * when the reserved device-management slot may still be owned by the
-	 * controller; never cleared. Afterwards every device-management
-	 * request fails with -EIO before the slot is touched.
-	 */
-	bool crownlte_devcmd_dead;
 
 	/* Auto-Hibernate Idle Timer register value */
 	u32 ahit;
