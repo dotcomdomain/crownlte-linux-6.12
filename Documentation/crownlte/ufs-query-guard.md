@@ -39,14 +39,15 @@ IDN, index, selector), not the caller's intent.
 2. **At the submission boundary.** `ufshcd_issue_dev_cmd()` checks the composed bytes once more
    before `dev_cmd.complete`, the trace point and the doorbell.
 
-**Slot ownership (fence).** If a device-management request times out and clearing it fails,
-`ufshcd_wait_for_dev_cmd()` returns while the slot is still set in `outstanding_reqs` and possibly in
-the doorbell. The controller may still fetch from those descriptors. On a diagnostic host that path
-now **fences** the slot and schedules a forced host reset (Fix round 2, section 9). The pre-check
-refuses to compose into a fenced slot with **-EBUSY** (rate-limited line `ufs diag guard:
-device-management slot N fenced`). The fence is released only in two ways:
-- that request's own completion, once it has been fully handled;
-- the host reset, after the controller has been stopped and every completion has run.
+**Slot ownership (terminal latch, Fix round 3, section 10).** On a diagnostic host the latch is set
+whenever the reserved slot may still be owned by the controller:
+- a request timed out and could not be cleared;
+- `ufshcd_hba_stop()` failed, or the slot's doorbell bit was still set after it;
+- the slot's outstanding or doorbell bit was found set before composing.
+
+From then on every device-management request fails with **-EIO** at once, before the slot is
+touched. The latch is never released. One log line: `ufs diag: device-management slot lost,
+failing closed (<reason>)`.
 
 MCQ keeps no such record here, so on a diagnostic host every device-management request fails closed
 with -EOPNOTSUPP. ufs-exynos9810 (UFSHCI 2.1) never enables MCQ.
@@ -329,6 +330,10 @@ cycle, so they are recorded as volatile link configuration and not filtered.
 
 ## 9. Fix round 2 (Sol 6.2 R2 on `7684640f9` + `489262a43`)
 
+**Superseded by Fix round 3 (section 10).** The fence, its release paths, the counted completions,
+the reset drain and the suspend refusal described here were removed. This section is kept as the
+record of what R2 found.
+
 The R2 review was cut off by the reviewer platform's content filter. That is not a finding. Before it
 stopped, it reported that both host test suites passed and named two timeout cases in the round-1
 slot-busy logic. Both were verified in the code before fixing.
@@ -477,3 +482,121 @@ equivalent, as the model's docstring states.
   - `ufs-query-guard-test.sh` PASS (268,501,009 checks, 5 allowed writes, 5/5 mutants caught);
   - `ufs-ro-guard-test.sh` PASS;
   - `ufs-slot-fence-model.py` PASS (7/7 mutants caught).
+
+## 10. Fix round 3: fail-closed latch (Sol 6.2 R2b on `00a7931f4`)
+
+R2b confirmed that the normal SDB completion path fenced and released correctly, for the interrupt
+and for blk-mq polling. It also confirmed:
+- no sleep under `outstanding_lock` and no lock inversion;
+- the dry run exits before composition;
+- the self-test prerequisites hold;
+- -EPERM is terminal.
+
+But the **release** machinery had blockers in reset, PM and probe (S9-S15).
+
+**Ruling: no slot release in diagnostic mode.** On a RAM-only trial, an uncleared device-management
+request is already a fatal fault. The trial result is INCONCLUSIVE whatever happens next, and the
+phone comes back through the PID1 deadline restart. Losing UFS for the rest of the trial is
+acceptable; a hang or a second reset is not.
+
+### Design
+
+- **Latch** `hba->crownlte_devcmd_dead`, diagnostic hosts only. It is set under `outstanding_lock`
+  at most once and never cleared: not by a completion, a reset or a resume. The first set logs
+  `ufs diag: device-management slot lost, failing closed (<reason>)`. It is set when:
+  - a request timed out, `ufshcd_clear_cmd()` failed and the bit is still pending. This is the same
+    locked section in `ufshcd_wait_for_dev_cmd()` that forgets the waiter;
+  - `ufshcd_hba_stop()` failed (S9): HCE did not clear, so nothing proves that the controller stopped
+    fetching the slot;
+  - after a successful `ufshcd_hba_stop()`, the slot's doorbell bit is still set. Every reset path
+    goes through `ufshcd_hba_stop()`;
+  - `ufshcd_crownlte_slot_idle()` (the pre-check) finds the slot's outstanding or doorbell bit set.
+- **After the latch**, every device-management entry point returns **-EIO** at once. That covers
+  `ufshcd_exec_dev_cmd()` (queries and NOP OUT, from any caller: probe, the error handler, link
+  recovery, PM, sysfs, the self-test), the raw-UPIU path and the RPMB handler. The pre-check
+  returns before the slot's descriptors are touched, and nothing waits.
+  `ufshcd_issue_dev_cmd()` also returns -EIO before the doorbell if the latch was set after the
+  pre-check, for example by a failed stop in the error handler.
+- **Retries and logging.** The `_retry` wrappers treat -EIO under the latch as terminal (no retry),
+  and the query helpers print no error line for it.
+- **No custom recovery ownership.** The latch schedules no error handler and adds no wait.
+  Upstream error handling and PM run their normal code: their device-management requests fail
+  fast, so link recovery or probe fails and the host reaches `UFSHCD_STATE_ERROR` the upstream way.
+  The diff against `e98ad47f0` adds no `ufshcd_force_error_recovery()` or `ufshcd_schedule_eh_work()`
+  call; the four that remain are upstream's.
+- **SCSI is unaffected.** SCSI commands use other slots and still pass the read-only SCSI guard.
+- **Removed from rounds 1-2:** the fence and both releases (completion, reset), the generation and
+  completion counters, the reset drain loop, and the suspend -EBUSY special case.
+- **Kept:** the CPU-only pre-check before composing, the dry-run stop, the allowlist, the self-test
+  and -EPERM as terminal.
+
+### Every path terminates with device-management requests returning -EIO
+
+Checked in the code; all bounds are upstream constants.
+
+| Path | Behaviour after the latch |
+|---|---|
+| `ufshcd_verify_dev_init()` (probe and every reset) | NOP OUT loop, at most `NOP_OUT_RETRIES` (10) attempts, each -EIO at once, then the probe fails |
+| `ufshcd_probe_hba()` / initial async scan (S13) | the probe fails and sets `UFSHCD_STATE_ERROR`; `ufshcd_async_scan()` skips LU add and self-test and returns. No recovery owner is needed |
+| `ufshcd_reset_and_restore()` | at most `MAX_HOST_RESET_RETRIES` (5) host resets, then `UFSHCD_STATE_ERROR`; link startup is UIC (not latched), at most `DME_LINKSTARTUP_RETRIES` |
+| `ufshcd_err_handler()` | at most `MAX_ERR_HANDLER_RETRIES` (5) rounds, then `UFSHCD_STATE_ERROR` |
+| `ufshcd_link_recovery()` (error handler during a PM operation, S12) | single `ufshcd_host_reset_and_restore()`, which fails, then ERROR. Round 3 starts no error handler, so it adds no concurrent recovery |
+| system suspend | `__ufshcd_wl_suspend()` ignores device-management results on the system path (`ufshcd_disable_auto_bkops()`); SSU is SCSI. No new failure path |
+| resume | link off: `ufshcd_reset_and_restore()` fails (bounded) and resume returns the error. Link active: `ufshcd_bkops_ctrl()`'s result is ignored |
+| shutdown | its device-management requests fail fast; no wait |
+| exception-event work (`eeh_work`), sysfs/debugfs, hwmon | fail fast with -EIO |
+
+### Mapping S9-S16
+
+| # | Finding | Round 3 |
+|---|---|---|
+| S9 | Release after a failed `ufshcd_hba_stop()` (void, it only logs the HCE timeout) with no proof that DMA stopped | No release exists. A failed stop, or a slot doorbell bit still set after a stop, sets the latch |
+| S10 | The drain timeout kept the fence, but the caller re-enabled and probed anyway; NOP OUT got -EBUSY, and single-attempt link recovery marked ERROR | Drain removed. After the latch, probe's NOP OUT gets -EIO at once and the host reaches ERROR the upstream way, which the ruling accepts |
+| S11 | System suspend could deadlock: suspend holds `host_sem`, then `flush_work(eh_work)`, while the error-handler worker waits for `host_sem` | The suspend special case and all forced recovery from this code are removed; the latch schedules no error handler. The only `flush_work(&hba->eh_work)` is in `ufshcd_eh_host_reset_handler()`, which upstream already avoids during a PM operation (link recovery instead) |
+| S12 | The error handler's `pm_op_in_progress` shortcut started a second `ufshcd_link_recovery()` alongside resume's reset, bypassing `shutting_down` | Not triggered by this code any more; upstream behaviour is unchanged |
+| S13 | A fence before the W-LU exists left no recovery owner | No owner needed: the probe fails and sets ERROR (table above) |
+| S14 | The suspend -EBUSY path left `system_suspending` set | Path removed. Upstream clears `system_suspending` only in `ufshcd_wl_resume()`, but the latch adds no system-suspend failure path (table above), so nothing else changed |
+| S15 | The model left out these interleavings | Replaced by `ufs-devcmd-latch-model.py` (below): stop failure, forced completion, bounded probe retries, the error handler starting at any point |
+| S16 | The RTT sysfs gate applies in all modes | Kept, deliberately (section 5). `Documentation/ABI/testing/sysfs-driver-ufs` now says it is deliberate in every mode. It returns -EOPNOTSUPP before parsing on pre-4.0 devices; parsing first is not needed for correctness |
+
+### Host model: `tools/testing/crownlte/ufs-devcmd-latch-model.py`
+
+It replaces `ufs-slot-fence-model.py`. A breadth-first search over these actors:
+- the user submitter: pre-check, submit, timeout with the clear succeeding or failing;
+- the controller: completes, or never; not quiesced after a failed stop;
+- a completer: claim, then `ufshcd_compl_one_cqe()`;
+- one error-handler run, starting at any point: up to 2 host resets. Each reset is a stop
+  (succeeding or failing), a forced completion, then up to 2 NOP OUT attempts through the same
+  pre-check; failure ends in ERROR.
+
+It checks:
+- **P1.** The latch is set at most once and never cleared.
+- **P2.** No request is composed after the latch.
+- **P3.** Nothing is composed while the controller may own the slot: bit or doorbell set,
+  controller not quiesced, or an old completion still in progress.
+- **P4.** A waiter is woken only by its own completion.
+- **T.** Every path terminates: no cycle, no stuck state, and a finite state space.
+
+Result: **PASS**, 718 states. All 5 mutants are caught:
+- release after the latch: P1;
+- slot touched after the latch: P2;
+- no latch on a failed clear: P3;
+- no latch on a failed stop: P3;
+- an error handler whose reset retries never run out: T, unbounded growth. This shows the
+  termination check is not vacuous.
+
+### Build and tests (Fix round 3)
+
+- **Build:** `make O=/mnt/ssd/ufsq-out ARCH=arm64 LLVM=-18`, int16 config unchanged:
+  - rc 0, 0 warnings;
+  - W=1 on `ufshcd.o` gives 0 warnings;
+  - a re-make compiles nothing.
+- **Image** sha256 `427fe56153e85995e9c2bfdc7eb86edd5486289e178cf9cdb1a399d865682b13` (33,677,320 bytes). It replaces `1193ae9e...` for the first trial.
+- **Host tests:**
+  - `ufs-query-guard-test.sh` PASS (268,501,009 checks, 5 allowed writes, 5/5 mutants caught);
+  - `ufs-ro-guard-test.sh` PASS;
+  - `ufs-devcmd-latch-model.py` PASS (5/5 mutants caught).
+- **What the first trial should look for:**
+  - the self-test PASS line;
+  - no `ufs diag: device-management slot lost` line;
+  - no `ufs diag guard: refused` line on boot, suspend and resume.

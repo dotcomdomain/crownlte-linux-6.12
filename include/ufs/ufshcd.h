@@ -1052,19 +1052,13 @@ struct ufs_hba {
 	bool crownlte_qst_dry_run;
 	unsigned int crownlte_qst_sent;
 	/*
-	 * crownlte query guard, reserved-slot fence (ufs-query-guard.md Fix
-	 * round 2), diagnostic hosts only, all under outstanding_lock:
-	 * crownlte_slot_gen counts device-management submissions; a request
-	 * that timed out and could not be cleared fences the slot with
-	 * crownlte_fence_gen = its generation until its own completion has
-	 * been fully handled or a host reset has stopped the controller.
-	 * crownlte_slot_completing counts completions of the fenced slot
-	 * between their claim and the end of ufshcd_compl_one_cqe().
+	 * crownlte query guard, Fix round 3 (ufs-query-guard.md section 10):
+	 * terminal latch, diagnostic hosts only. Set under outstanding_lock
+	 * when the reserved device-management slot may still be owned by the
+	 * controller; never cleared. Afterwards every device-management
+	 * request fails with -EIO before the slot is touched.
 	 */
-	bool crownlte_slot_fenced;
-	unsigned long crownlte_slot_gen;
-	unsigned long crownlte_fence_gen;
-	unsigned int crownlte_slot_completing;
+	bool crownlte_devcmd_dead;
 
 	/* Auto-Hibernate Idle Timer register value */
 	u32 ahit;
