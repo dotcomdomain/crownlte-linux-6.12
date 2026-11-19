@@ -57,7 +57,7 @@
 #define REG_BC_STATUS		0x08
 #define  BC_STATUS_VBUSDET		BIT(7)
 #define  BC_STATUS_PRCHGTYP_MASK	(0x7 << 3)
-#define  BC_STATUS_DCDTMO		BIT(2)
+#define  BC_STATUS_DCDTMO		BIT(2)	/* = E9810_BC_DCDTMO */
 #define  BC_STATUS_CHGTYP_MASK		(0x3 << 0)
 #define REG_CC_STATUS0		0x0a
 #define REG_CC_STATUS1		0x0b
@@ -145,6 +145,13 @@ struct s9p_muic {
 	bool resume_check;		/* eff-2 r1: re-apply if VBUS is present after a sleep */
 	u8 last_bc;
 	bool applied;
+	/*
+	 * r9 (owner, 4.9 dwc3-otg parity): held while BC_STATUS shows a USB
+	 * host session (e9810_usb_host_session()); NULL with the trial switch
+	 * samsung,trial-deep-on-usb-host or if registration failed.
+	 */
+	struct wakeup_source *host_ws;
+	bool host_held;
 };
 
 static int muic_read(struct s9p_muic *m, u8 reg)
@@ -237,6 +244,43 @@ static struct crownlte_loglimit muic_bc_ll =
 	CROWNLTE_LOGLIMIT_INIT("max77705 BC_STATUS changes", 32);
 static struct crownlte_loglimit tc_ll =
 	CROWNLTE_LOGLIMIT_INIT("max77705 USB-C attach/role/PD lines", 64);
+static struct crownlte_loglimit muic_host_ll =
+	CROWNLTE_LOGLIMIT_INIT("max77705 USB host-session hold lines", 32);
+
+/*
+ * r9 (owner decision, 4.9 parity): 4.9 holds the "dwc3-otg" wakelock while
+ * the gadget is on (drivers/usb/dwc3/otg.c:369 dwc3_otg_start_gadget(on),
+ * released at :414 when it is turned off), and turns the gadget on for a
+ * USB host port and off at detach or for a charger (usb_notifier.c:443-452,
+ * usb_typec_manager_notifier.c:349/795-811). So a 4.9 phone on a PC data
+ * cable never suspends in the middle of a USB session. Here the same
+ * session is read from BC_STATUS by the path poll (every poll_ms while
+ * running, MUIC_BACKSTOP_MS idle, at once after a resume):
+ * e9810_usb_host_session() = VBUS and CDP, or SDP without a data-contact
+ * timeout. The source "max77705-usb-host" is held while that is true and
+ * released when it goes (cable out, charger, VBUS gone), or at remove and
+ * shutdown. A failed read keeps the last state. The trial switch
+ * samsung,trial-deep-on-usb-host (/exynos9810-sleep: the trial sleeps with
+ * the PC host attached, accepting that the USB link drops while asleep)
+ * turns the hold off. poll_lock held.
+ */
+static void muic_host_hold_locked(struct s9p_muic *m, int bc)
+{
+	int want = e9810_usb_host_session(bc);
+
+	lockdep_assert_held(&m->poll_lock);
+	if (!m->host_ws || want < 0 || !!want == m->host_held)
+		return;
+	m->host_held = want;
+	if (want)
+		__pm_stay_awake(m->host_ws);
+	else
+		__pm_relax(m->host_ws);
+	if (crownlte_loglimit(&muic_host_ll))
+		dev_info(&m->client->dev, "USB host session (4.9 dwc3-otg hold): wakeup source max77705-usb-host %s (BC_STATUS %02x: VBUS %d, CHGTYP %d, DCD timeout %d)\n",
+			 want ? "held" : "released", bc, !!(bc & BC_STATUS_VBUSDET),
+			 bc & BC_STATUS_CHGTYP_MASK, !!(bc & BC_STATUS_DCDTMO));
+}
 
 /*
  * eff-2: the path-switch poll (4.9 re-applied CONTROL1 from the MUIC
@@ -330,6 +374,8 @@ static void muic_poll_run(struct s9p_muic *m)
 		return;
 	}
 	bc = muic_read(m, REG_BC_STATUS);
+	if (bc >= 0)
+		muic_host_hold_locked(m, bc);
 	if (bc >= 0 && (u8)bc != m->last_bc) {
 		if (crownlte_loglimit(&muic_bc_ll))
 			dev_info(&m->client->dev, "BC_STATUS %02x -> %02x\n",
@@ -2345,7 +2391,20 @@ static int s9p_muic_probe(struct i2c_client *client)
 	mutex_init(&m->poll_lock);
 	INIT_DEFERRABLE_WORK(&m->work, muic_poll);
 	INIT_DELAYED_WORK(&m->backstop, muic_poll_backstop);
+	/* r9: the 4.9 dwc3-otg hold, unless the sleep trial lifts it */
+	{
+		struct device_node *sn = of_find_node_by_path("/exynos9810-sleep");
+		bool trial = sn && of_property_read_bool(sn, "samsung,trial-deep-on-usb-host");
+
+		of_node_put(sn);
+		if (trial)
+			dev_warn(&client->dev, "TRIAL ONLY (samsung,trial-deep-on-usb-host): no USB host-session wakeup hold (4.9 dwc3-otg); the system may sleep with a USB host attached\n");
+		else if (!(m->host_ws = wakeup_source_register(&client->dev, "max77705-usb-host")))
+			dev_err(&client->dev, "USB host-session wakeup source not registered: the system may sleep during a USB session\n");
+	}
 	mutex_lock(&m->poll_lock);
+	if (bc >= 0)
+		muic_host_hold_locked(m, bc);
 	muic_poll_arm_locked(m);
 	mutex_unlock(&m->poll_lock);
 
@@ -2381,6 +2440,11 @@ static void s9p_muic_remove(struct i2c_client *client)
 	if (m->tc)
 		wakeup_source_unregister(m->tc->ws);
 	muic_poll_stop(m);
+	if (m->host_ws) {
+		__pm_relax(m->host_ws);	/* r9: no poll runs any more */
+		wakeup_source_unregister(m->host_ws);
+		m->host_ws = NULL;
+	}
 }
 
 /* reboot/power off: dwc3 back to device, the boost off, the masks restored */
@@ -2390,6 +2454,8 @@ static void s9p_muic_shutdown(struct i2c_client *client)
 
 	tc_stop(m->tc, "shutdown");
 	muic_poll_stop(m);
+	if (m->host_ws)
+		__pm_relax(m->host_ws);	/* r9 */
 }
 
 static int s9p_muic_resume(struct device *dev)

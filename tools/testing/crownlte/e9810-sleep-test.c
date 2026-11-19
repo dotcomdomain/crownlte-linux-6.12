@@ -58,6 +58,19 @@ static void test_usb(void)
 	CHECK(e9810_usb_host(0x80) == 1, "VBUS, type 0 (detecting/unknown)");
 	CHECK(e9810_usb_host(0xbb) == 0, "DCP with prchgtyp bits");
 	CHECK(e9810_usb_host(0xf9) == 1, "SDP with other bits");
+	/* r9: the 4.9 host session (MUIC "max77705-usb-host" hold) */
+	CHECK(e9810_usb_host_session(-EIO) == -1, "session: read error is unknown");
+	CHECK(e9810_usb_host_session(0x01) == 0, "session: SDP bits without VBUS");
+	CHECK(e9810_usb_host_session(0x81) == 1, "session: SDP");
+	CHECK(e9810_usb_host_session(0x82) == 1, "session: CDP");
+	CHECK(e9810_usb_host_session(0x86) == 1, "session: CDP with DCD timeout");
+	CHECK(e9810_usb_host_session(0x85) == 0, "session: SDP with DCD timeout (open data)");
+	CHECK(e9810_usb_host_session(0x83) == 0, "session: DCP");
+	CHECK(e9810_usb_host_session(0x80) == 0, "session: type 0 (detecting/unknown)");
+	CHECK(e9810_usb_host_session(0xb9) == 1, "session: SDP with prchgtyp bits");
+	for (int bc = 0; bc < 256; bc++)
+		CHECK(e9810_usb_host_session(bc) == ((bc & 0x80) && (((bc & 3) == 2) || ((bc & 3) == 1 && !(bc & 4)))),
+		      "session: all BC_STATUS values");
 }
 
 static void test_vetoes(void)
