@@ -23,6 +23,8 @@ cc -O1 -Wall -Werror -I"$SRC/drivers/misc/mcu_ipc" "$T/modem-shm-map-test.c" \
 step shm-map $?
 bash "$T/modem-shm-map-mutants.sh" "$SRC" "$W/sm" > "$W/shm-map-mutants.log" 2>&1
 step shm-map-mutants $?
+bash "$T/modem-sbd-layout-test.sh" "$SRC" "$W/sbd" > "$W/sbd-layout.log" 2>&1
+step sbd-layout $?
 python3 -I "$T/modem-abi-check.py" --k49 "$K49" --tree "$SRC" --dtb "$DTB" --dtc "$DTC" \
 	--obj "$OBJ" > "$W/abi.log" 2>&1
 step abi $?

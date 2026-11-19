@@ -6,7 +6,11 @@
  * (4.9 sec_log 2026-11-19), the 4.9 count/contiguity rule against 4.9's own
  * code (verify_cp_memory_map, K49 shm_ipc.c:395-415, ntohl + strncmp tag
  * match), each placement rule, and random tables against an independent
- * model. Synthetic numbers only.
+ * model. R6 (Sol R1 S1/S3): the production MEM decoder against 4.9's, the
+ * table-to-window extraction and the effective-window check (warm MEM0 as
+ * observed, the cold DT fallback, a valid table whose derived VPA window
+ * leaves modem_if, an IPC window below the 4 MiB layout, each rule at its
+ * boundary, random windows against a model). Synthetic numbers only.
  * Usage: modem-shm-map-test [random-count]
  */
 #include <arpa/inet.h>
@@ -112,7 +116,12 @@ static struct cp_reserved_map_table phone_table(void)
 	struct cp_reserved_map_table t;
 
 	memset(&t, 0, sizeof(t));
-	t.table_id_ver = 0x4d454d30;
+	/*
+	 * R6 (Sol R1 S3): the stored value, not the printed text. The phone
+	 * printed "version byte 0x30" (4.9: MEM0), so the CP stores 0x4d454d00
+	 * (4.9 adds 0x30); round 5 had 0x4d454d30 here, which decodes to 0x60.
+	 */
+	t.table_id_ver = 0x4d454d00;
 	t.dram_size = 0x07900000; t.ext_mem_size = 0x01900000; t.ext_bin_count = 5;
 	t.sExtBin[0] = (struct extern_mem_bin_info_tag){ tag_of("VSS", 0), 0x07900000, 0x00700000 };
 	t.sExtBin[1] = (struct extern_mem_bin_info_tag){ tag_of("IPC", 0), 0x08000000, 0x00500000 };
@@ -319,11 +328,187 @@ static void randomized(unsigned long n)
 	}
 }
 
+/* ------------------------------------------------ R6: decoder and windows */
+
+/* 4.9 shm_probe() MEM detection and the version character it printed */
+static int mem49(unsigned int table_id_ver, unsigned int *version)
+{
+	unsigned int tmp = ntohl(table_id_ver + 0x30);
+	char table_id[5];
+
+	if (strncmp((const char *)&tmp, "MEM", 3) != 0)
+		return 0;
+	memcpy(table_id, &tmp, 4);	/* 4.9: strncpy(table_id_ver, &tmp, 4) */
+	*version = (unsigned char)table_id[3];
+	return 1;
+}
+
+/* independent model of shm_check_windows(): 128-bit ends, same order */
+static enum shm_win_check win_model(const struct shm_windows *w, unsigned long long t)
+{
+	__uint128_t T = t;
+
+	if (!w->ipc_off || !w->ipc_size)
+		return SHM_WIN_IPC_EMPTY;
+	if (w->ipc_size < 0x400000u)
+		return SHM_WIN_IPC_SMALL;
+	if ((__uint128_t)w->ipc_off + w->ipc_size > T)
+		return SHM_WIN_IPC_OUTSIDE;
+	if (!w->zmb_size)
+		return SHM_WIN_ZMB_EMPTY;
+	if ((__uint128_t)w->zmb_off + w->zmb_size > T)
+		return SHM_WIN_ZMB_OUTSIDE;
+	if (w->cp_size > T)
+		return SHM_WIN_CP_OUTSIDE;
+	if ((__uint128_t)w->cp_size + w->vss_size > T)
+		return SHM_WIN_VSS_OUTSIDE;
+	if ((__uint128_t)w->cp_size + w->vss_size + w->ipc_size + w->zmb_size +
+	    w->vparam_size > T)
+		return SHM_WIN_VPARAM_OUTSIDE;
+	return SHM_WIN_OK;
+}
+
+static void expect_win(const char *name, const struct shm_windows *w, unsigned long long t,
+		       enum shm_win_check want)
+{
+	enum shm_win_check got = shm_check_windows(w, t), m = win_model(w, t);
+
+	CHECK(got == want, "%s: window check %d, expected %d", name, got, want);
+	CHECK(m == want, "%s: model %d, expected %d", name, m, want);
+}
+
+/* the production probe path on a table: MEM detection, verify, extract, check */
+static enum shm_win_check probe_like(const struct cp_reserved_map_table *t, int *mem, int *verified,
+				     struct shm_windows *w)
+{
+	struct shm_map_verdict v;
+	unsigned int ver;
+
+	memset(w, 0, sizeof(*w));
+	*mem = shm_mem_table_id(t->table_id_ver, &ver);
+	*verified = 0;
+	if (!*mem) {
+		/* cold boot: the DT sizes (exynos9810-crownlte-modem.dtsi) */
+		w->cp_size = 126877696; w->vss_size = 7340032;
+		w->ipc_off = 134217728; w->ipc_size = 5242880;
+		w->zmb_off = 139460608; w->zmb_size = 11534336;
+		return shm_check_windows(w, PHONE.modem_size);
+	}
+	*verified = shm_verify_map(t, &PHONE, &v);
+	if (!*verified)
+		return SHM_WIN_OK;
+	shm_map_windows(t, w);
+	return shm_check_windows(w, PHONE.modem_size);
+}
+
+static void windows(void)
+{
+	struct cp_reserved_map_table t = phone_table(), u;
+	struct shm_windows w, x;
+	unsigned int ver = 0, ver49 = 0;
+	int mem, ok;
+
+	/* the decoder: the observed table, Sol's fixture, 4.9 equivalence */
+	CHECK(shm_mem_table_id(0x4d454d00, &ver) && ver == 0x30, "MEM0 stored 0x4d454d00: version 0x%x", ver);
+	CHECK(shm_mem_table_id(0x4d454d30, &ver) && ver == 0x60, "0x4d454d30 decodes to 0x60, got 0x%x", ver);
+	CHECK(!shm_mem_table_id(0, &ver), "zero page is no MEM table");
+	CHECK(!shm_mem_table_id(0x4d454d00 ^ 0x100, &ver), "MEL is no MEM table");
+	for (unsigned int x0 = 0; x0 < (1u << 24); x0 += 3) {
+		unsigned int vals[3] = { x0 << 8 | (x0 & 0xff), 0x4d454d00 + (x0 & 0xff) - 0x30 + (x0 >> 8 & 1),
+					 0x4d450000 + (x0 & 0xffff) };
+
+		for (int k = 0; k < 3; k++) {
+			int a = shm_mem_table_id(vals[k], &ver), b = mem49(vals[k], &ver49);
+
+			CHECK(a == b, "MEM detection differs from 4.9 at 0x%08x", vals[k]);
+			if (a && b)
+				CHECK(ver == ver49, "version differs from 4.9 at 0x%08x", vals[k]);
+		}
+	}
+
+	/* warm MEM0, the observed table: 4.9 sec_log values */
+	CHECK(probe_like(&t, &mem, &ok, &w) == SHM_WIN_OK && mem && ok, "phone table: probe path");
+	CHECK(w.cp_size == 0x07900000 && w.vss_size == 0x00700000 && w.vparam_size == 0x00200000 &&
+	      w.ipc_off == 0x08000000 && w.ipc_size == 0x00500000 &&
+	      w.zmb_off == 0x08500000 && w.zmb_size == 0x00B00000,
+	      "phone table windows differ from 4.9's");
+	/* S7 (accepted nit, recorded): here the derived VSS/VPA starts equal the bins */
+	CHECK(w.cp_size == t.sExtBin[0].ext_bin_addr &&
+	      w.cp_size + w.vss_size + w.ipc_size + w.zmb_size == t.sExtBin[3].ext_bin_addr,
+	      "phone table: derived VSS/VPA starts differ from the bins");
+
+	/* cold boot: DT sizes, the same windows, no VPA */
+	memset(&u, 0, sizeof(u));
+	CHECK(probe_like(&u, &mem, &ok, &x) == SHM_WIN_OK && !mem, "cold boot: DT fallback");
+	CHECK(x.cp_size == w.cp_size && x.vss_size == w.vss_size && x.ipc_off == w.ipc_off &&
+	      x.ipc_size == w.ipc_size && x.zmb_off == w.zmb_off && x.zmb_size == w.zmb_size &&
+	      x.vparam_size == 0, "cold boot windows differ from the warm ones");
+
+	/* bins that fit, derived VPA window past modem_if (dram_size 1 MiB larger) */
+	u = t; u.dram_size = 0x07A00000;
+	CHECK(probe_like(&u, &mem, &ok, &x) == SHM_WIN_VPARAM_OUTSIDE && mem && ok,
+	      "derived VPA past modem_if not refused");
+	/* dram_size past modem_if, VSS past it */
+	u = t; u.dram_size = 0x09200001;
+	CHECK(probe_like(&u, &mem, &ok, &x) == SHM_WIN_CP_OUTSIDE, "dram_size past modem_if");
+	u = t; u.dram_size = 0x08F00000;
+	CHECK(probe_like(&u, &mem, &ok, &x) == SHM_WIN_VSS_OUTSIDE, "VSS past modem_if");
+	/* S1: an IPC bin smaller than the 4 MiB layout, table otherwise valid */
+	memset(&u, 0, sizeof(u));
+	u.table_id_ver = 0x4d454d00; u.dram_size = 0x07900000; u.ext_bin_count = 4;
+	u.sExtBin[0] = (struct extern_mem_bin_info_tag){ tag_of("VSS", 0), 0x07900000, 0x00700000 };
+	u.sExtBin[1] = (struct extern_mem_bin_info_tag){ tag_of("IPC", 0), 0x08000000, 0x003FF000 };
+	u.sExtBin[2] = (struct extern_mem_bin_info_tag){ tag_of("ZMC", 0), 0x083FF000, 0x00B00000 };
+	u.sExtBin[3] = (struct extern_mem_bin_info_tag){ tag_of("VPA", 0), 0x08EFF000, 0x00200000 };
+	CHECK(probe_like(&u, &mem, &ok, &x) == SHM_WIN_IPC_SMALL && ok, "small IPC bin not refused");
+	/* no IPC or ZMC bin in a valid table */
+	u = t; u.ext_bin_count = 1;
+	CHECK(probe_like(&u, &mem, &ok, &x) == SHM_WIN_IPC_EMPTY && ok, "table without IPC");
+	/* the last bin of a kind wins (4.9) */
+	memset(&u, 0, sizeof(u));
+	u.table_id_ver = 0x4d454d00; u.dram_size = 0x07900000; u.ext_bin_count = 2;
+	u.sExtBin[0] = (struct extern_mem_bin_info_tag){ tag_of("IPC", 0), 0x01000000, 0x00400000 };
+	u.sExtBin[1] = (struct extern_mem_bin_info_tag){ tag_of("IPC", 0), 0x01400000, 0x00500000 };
+	shm_map_windows(&u, &x);
+	CHECK(x.ipc_off == 0x01400000 && x.ipc_size == 0x00500000, "last IPC bin does not win");
+
+	/* each window rule at its boundary */
+	x = w; expect_win("observed", &x, 0x09200000, SHM_WIN_OK);
+	x = w; x.ipc_off = 0; expect_win("ipc_off 0", &x, 0x09200000, SHM_WIN_IPC_EMPTY);
+	x = w; x.ipc_size = 0; expect_win("ipc_size 0", &x, 0x09200000, SHM_WIN_IPC_EMPTY);
+	x = w; x.ipc_size = 0x3FFFFF; expect_win("ipc 4 MiB - 1", &x, 0x09200000, SHM_WIN_IPC_SMALL);
+	x = w; x.ipc_size = 0x400000; expect_win("ipc 4 MiB", &x, 0x09200000, SHM_WIN_OK);
+	x = w; x.ipc_off = 0x08E00001; expect_win("ipc 1 byte past", &x, 0x09200000, SHM_WIN_IPC_OUTSIDE);
+	x = w; x.zmb_size = 0; expect_win("zmb 0", &x, 0x09200000, SHM_WIN_ZMB_EMPTY);
+	x = w; x.zmb_off = 0x08700001; expect_win("zmb 1 byte past", &x, 0x09200000, SHM_WIN_ZMB_OUTSIDE);
+	x = w; x.zmb_off = 0x08700000; x.vparam_size = 0;
+	expect_win("zmb exactly to the end", &x, 0x09200000, SHM_WIN_OK);
+	x = w; x.vparam_size = 0x200001; expect_win("vparam 1 byte past", &x, 0x09200000, SHM_WIN_VPARAM_OUTSIDE);
+	x = w; x.vss_size = 0xFFFFFFFF; expect_win("vss maximal", &x, 0x09200000, SHM_WIN_VSS_OUTSIDE);
+	x = w; x.cp_size = 0x09200000; x.vss_size = 0; x.vparam_size = 0;
+	expect_win("cp exactly modem_if, vparam window past", &x, 0x09200000, SHM_WIN_VPARAM_OUTSIDE);
+
+	/* random windows against the model */
+	for (unsigned long r = 0; r < 200000; r++) {
+		unsigned int *f[] = { &x.cp_size, &x.vss_size, &x.vparam_size, &x.ipc_off,
+				      &x.ipc_size, &x.zmb_off, &x.zmb_size };
+
+		unsigned long long t_size = rnd() % 4 ? 0x09200000 : rnd() % 0x10000000;
+
+		x = w;
+		for (int k = 0; k < 7; k++)
+			if (rnd() % 3 == 0)
+				*f[k] = rnd() % 4 ? rnd() % 0x0A000000 : rnd();
+		expect_win("random", &x, t_size, win_model(&x, t_size));
+	}
+}
+
 int main(int argc, char **argv)
 {
 	unsigned long n = argc > 1 ? strtoul(argv[1], NULL, 0) : 300000;
 
 	fixed();
+	windows();
 	randomized(n);
 	if (fails) {
 		printf("modem-shm-map-test: FAIL %lu of %lu checks\n", fails, checks);

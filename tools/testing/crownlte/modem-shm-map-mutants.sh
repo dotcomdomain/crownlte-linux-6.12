@@ -48,8 +48,25 @@ MUT=(
 'verdict-bin-wrong|s/\t\tv->bin = i;\n\t\tv->kind/\t\tv->bin = 0;\n\t\tv->kind/'
 'start-not-offset|s/unsigned long long start = lim->modem_base \+ tab->sExtBin\[i\].ext_bin_addr;/unsigned long long start = tab->sExtBin[i].ext_bin_addr;/'
 'last-bin-unchecked|s/for \(i = 0; i < total_bin; i\+\+\) \{\n\t\tunsigned long long start/for (i = 0; i + 1 < total_bin; i++) {\n\t\tunsigned long long start/'
+# R6: the MEM decoder, the extraction and the effective-window check
+'mem-no-offset|s/unsigned int v = table_id_ver \+ 0x30;/unsigned int v = table_id_ver;/'
+'mem-version-top-byte|s/\*version = v & 0xff;/*version = (v >> 24) \& 0xff;/'
+'mem-two-letters|s/ \|\|\n\t    \(\(v >> 8\) & 0xff\) != .M.\)/)/'
+'extract-vss-to-vparam|s/w->vss_size = b->ext_bin_size;/w->vparam_size = b->ext_bin_size;/'
+'extract-zmc-off-from-size|s/w->zmb_off = b->ext_bin_addr;/w->zmb_off = b->ext_bin_size;/'
+'extract-first-ipc-wins|s/\t\tcase SHM_BIN_IPC:\n\t\t\tw->ipc_off/\t\tcase SHM_BIN_IPC:\n\t\t\tif (w->ipc_size)\n\t\t\t\tbreak;\n\t\t\tw->ipc_off/'
+'extract-dram-ignored|s/w->cp_size = tab->dram_size;/w->cp_size = 0x07900000;/'
+'win-ipc-small-dropped|s/\tif \(w->ipc_size < SHM_MAP_IPC_MIN_SIZE\)\n\t\treturn SHM_WIN_IPC_SMALL;\n//'
+'win-ipc-min-off-by-one|s/if \(w->ipc_size < SHM_MAP_IPC_MIN_SIZE\)/if (w->ipc_size <= SHM_MAP_IPC_MIN_SIZE)/'
+'win-zmb-unchecked|s/\tif \(!shm_range_in\(0, t_size, w->zmb_off, w->zmb_size\)\)\n\t\treturn SHM_WIN_ZMB_OUTSIDE;\n//'
+'win-cp-unchecked|s/\tif \(w->cp_size > t_size\)\n\t\treturn SHM_WIN_CP_OUTSIDE;\n//'
+'win-vss-unchecked|s/\tif \(!shm_range_in\(0, t_size, w->cp_size, w->vss_size\)\)\n\t\treturn SHM_WIN_VSS_OUTSIDE;\n//'
+'win-vparam-no-zmb|s/ \+ w->ipc_size \+\n\t\t     w->zmb_size;/ + w->ipc_size;/'
+'win-vparam-size-ignored|s/vparam_off, w->vparam_size\)\)/vparam_off, 0))/'
 )
-caught=0; total=0
+# R6 (Sol R1 S8): a mutant counts as caught only if it builds and the test
+# then fails its checks (exit status 1); a build error is reported, not a kill.
+caught=0; total=0; broken=0
 for m in "${MUT[@]}"; do
 	name=${m%%|*}; sub=${m#*|}
 	total=$((total + 1))
@@ -60,10 +77,12 @@ for m in "${MUT[@]}"; do
 	fi
 	build_run > /dev/null
 	rc=$?
-	if [ $rc -ne 0 ]; then
-		caught=$((caught + 1)); echo "mutant $name: caught (rc $rc)"
+	if [ $rc -eq 1 ] && grep -q "^modem-shm-map-test: FAIL " "$W/run.log"; then
+		caught=$((caught + 1)); echo "mutant $name: caught"
+	elif [ $rc -eq 2 ]; then
+		broken=$((broken + 1)); echo "mutant $name: DOES NOT BUILD (not counted)"
 	else
-		echo "mutant $name: SURVIVED"
+		echo "mutant $name: SURVIVED (rc $rc)"
 	fi
 done
 cp "$H" "$W/inc/shm_ipc_map.h"
