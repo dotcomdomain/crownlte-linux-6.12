@@ -47,9 +47,16 @@ static void init_desc_alloc(struct sbd_link_device *sl, unsigned int offset)
 	sl->desc_alloc_offset = offset;
 }
 
+/* R6 (Sol R1 S1): the descriptor region ends at DESC_RGN_OFFSET + DESC_RGN_SIZE, inside the window */
 static void *desc_alloc(struct sbd_link_device *sl, size_t size)
 {
-	u8 *desc = (sl->shmem + sl->desc_alloc_offset);
+	u8 *desc;
+
+	if (sl->shmem_size < DESC_RGN_OFFSET + DESC_RGN_SIZE ||
+	    sl->desc_alloc_offset > DESC_RGN_OFFSET + DESC_RGN_SIZE ||
+	    size > DESC_RGN_OFFSET + DESC_RGN_SIZE - sl->desc_alloc_offset)
+		return NULL;
+	desc = sl->shmem + sl->desc_alloc_offset;
 	sl->desc_alloc_offset += size;
 	return desc;
 }
@@ -59,11 +66,51 @@ static void init_buff_alloc(struct sbd_link_device *sl, unsigned int offset)
 	sl->buff_alloc_offset = offset;
 }
 
+/* R6 (Sol R1 S1): the buffers end at the end of the IPC window */
 static u8 *buff_alloc(struct sbd_link_device *sl, unsigned int size)
 {
-	u8 *buff = (sl->shmem + sl->buff_alloc_offset);
+	u8 *buff;
+
+	if (sl->buff_alloc_offset > sl->shmem_size ||
+	    size > sl->shmem_size - sl->buff_alloc_offset)
+		return NULL;
+	buff = sl->shmem + sl->buff_alloc_offset;
 	sl->buff_alloc_offset += size;
 	return buff;
+}
+
+/*
+ * R6 (Sol R1 S1): the whole SBD layout (global descriptor, RBP arrays, per
+ * ring the SBD address/size arrays and the data buffers) must fit the IPC
+ * window before anything is written to it. Sizes in 64 bits: the ring
+ * lengths and buffer sizes come from DT.
+ */
+static int sbd_layout_check(struct sbd_link_device *sl)
+{
+	u64 desc_need = sizeof(struct sbd_global_desc) +
+			(u64)sizeof(u16) * ULDL * RDWR * sl->num_channels;
+	u64 buff_need = 0;
+	unsigned int i, dir;
+
+	if (sl->num_channels > MAX_LINK_CHANNELS) {
+		mif_err("SBD: %u channels > %d\n", sl->num_channels, MAX_LINK_CHANNELS);
+		return -EINVAL;
+	}
+	for (i = 0; i < sl->num_channels; i++) {
+		for (dir = 0; dir < ULDL; dir++) {
+			desc_need += 2ULL * sizeof(u32) * sl->link_attr[i].rb_len[dir];
+			buff_need += (u64)sl->link_attr[i].rb_len[dir] *
+				     sl->link_attr[i].buff_size[dir];
+		}
+	}
+	if (sl->shmem_size < BUFF_RGN_OFFSET || desc_need > DESC_RGN_SIZE ||
+	    buff_need > sl->shmem_size - BUFF_RGN_OFFSET) {
+		mif_err("SBD layout does not fit the IPC window (%u): descriptors %llu of %u, buffers %llu of %u\n",
+			sl->shmem_size, desc_need, (unsigned int)DESC_RGN_SIZE, buff_need,
+			sl->shmem_size < BUFF_RGN_OFFSET ? 0 : sl->shmem_size - BUFF_RGN_OFFSET);
+		return -ENOSPC;
+	}
+	return 0;
 }
 
 /*
@@ -173,7 +220,7 @@ static int setup_sbd_rb(struct sbd_link_device *sl, struct sbd_ring_buffer *rb,
 	return 0;
 }
 
-static void setup_desc_rgn(struct sbd_link_device *sl)
+static int setup_desc_rgn(struct sbd_link_device *sl)
 {
 	size_t size;
 
@@ -187,6 +234,8 @@ static void setup_desc_rgn(struct sbd_link_device *sl)
 	*/
 	size = sizeof(struct sbd_global_desc);
 	sl->g_desc = (struct sbd_global_desc *)desc_alloc(sl, size);
+	if (!sl->g_desc)
+		return -ENOSPC;
 
 #if 1
 	mif_err("G_DESC_OFFSET = %d(0x%pK)\n",
@@ -204,6 +253,8 @@ static void setup_desc_rgn(struct sbd_link_device *sl)
 
 	size = sizeof(u16) * ULDL * RDWR * sl->num_channels;
 	sl->rbps = (u16 *)desc_alloc(sl, size);
+	if (!sl->rbps)
+		return -ENOSPC;
 #if 1
 	mif_err("RBP_SET_OFFSET = %d (0x%pK)\n",
 		calc_offset(sl->rbps, sl->shmem), sl->rbps);
@@ -227,6 +278,7 @@ static void setup_desc_rgn(struct sbd_link_device *sl)
 #if 1
 	mif_err("Complete!!\n");
 #endif
+	return 0;
 }
 
 static void setup_link_attr(struct sbd_link_attr *link_attr, u16 id, u16 ch,
@@ -460,9 +512,11 @@ static int init_sbd_ipc(struct sbd_link_device *sl,
 			struct sbd_ipc_device ipc_dev[],
 			struct sbd_link_attr link_attr[])
 {
-	int i;
+	int i, err;
 
-	setup_desc_rgn(sl);
+	err = setup_desc_rgn(sl);
+	if (err)
+		return err;
 
 	for (i = 0; i < sl->num_channels; i++) {
 		struct sbd_rb_channel *rb_ch = &sl->g_desc->rb_ch[i];
@@ -598,6 +652,10 @@ int init_sbd_link(struct sbd_link_device *sl)
 	if (!sl)
 		return -ENOMEM;
 
+	/* R6 (Sol R1 S1): nothing is written unless the whole layout fits */
+	err = sbd_layout_check(sl);
+	if (err)
+		return err;
 	memset(sl->shmem + DESC_RGN_OFFSET, 0, DESC_RGN_SIZE);
 
 	init_desc_alloc(sl, DESC_RGN_OFFSET);
@@ -634,6 +692,9 @@ int create_sbd_link_device(struct link_device *ld, struct sbd_link_device *sl,
 	sl->shmem_size = shmem_size;
 
 	sl->num_channels = init_ctrl_tables(sl, num_iodevs, iodevs);
+	/* R6 (Sol R1 S1): refuse at probe a layout INIT_START could not write */
+	if (sbd_layout_check(sl))
+		return -ENOSPC;
 
 	for (i = 0; i < sl->num_channels; i++)
 		init_ipc_device(sl, i, sbd_id2dev(sl, i));

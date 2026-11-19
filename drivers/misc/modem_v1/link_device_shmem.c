@@ -3597,6 +3597,17 @@ struct link_device *shmem_create_link_device(struct platform_device *pdev)
 	 * Initialize SHMEM maps for IPC (physical map -> logical map)
 	 */
 	mld->size = shm_get_ipc_rgn_size();
+	/*
+	 * R6 (Sol R1 S1): the legacy map and the SBD layout are fixed; an IPC
+	 * window too small for them is refused before it is mapped (shm_ipc
+	 * already refuses it; SBD checks its own layout below).
+	 */
+	BUILD_BUG_ON(sizeof(struct shmem_4mb_phys_map) != SHM_IPC_LEGACY_MAP_SIZE);
+	if (mld->size < sizeof(struct shmem_4mb_phys_map)) {
+		mif_err("ipc_size %lu < the IPC layout (%zu): refused\n",
+			(unsigned long)mld->size, sizeof(struct shmem_4mb_phys_map));
+		goto error;
+	}
 	mld->base = shm_get_ipc_region();
 	if (!mld->base) {
 		mif_err("Failed to map ipc_region\n");
