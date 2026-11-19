@@ -266,6 +266,14 @@ static struct crownlte_loglimit muic_host_ll =
  * (no VBUS, a charger class, E9810_HOLD_FAIL_MAX failed reads in a row),
  * the poll turned off or stopped. s9p_host_lock (irq-safe) protects
  * m->hold and s9p_host_m (cleared first at remove).
+ *
+ * r11 (Sol R3-S15): every BC_STATUS read is tagged with the session
+ * generation when it starts (muic_host_sample()); a result older than an
+ * activity change is dropped and read again. A read the machine requests
+ * (m->hold.kick: activity without a usable sample, the poll turned on, a
+ * dropped result) runs at once, and every re-arm of the backstop keeps
+ * it at zero delay while the request is open (muic_backstop_arm(), under
+ * this lock like the activity's own kick).
  */
 static DEFINE_SPINLOCK(s9p_host_lock);
 static struct s9p_muic *s9p_host_m;
@@ -290,7 +298,6 @@ void exynos9810_max77705_usb_host_activity(bool connected)
 {
 	struct s9p_muic *m;
 	unsigned long flags;
-	bool kick = false;
 
 	spin_lock_irqsave(&s9p_host_lock, flags);
 	m = s9p_host_m;
@@ -299,17 +306,30 @@ void exynos9810_max77705_usb_host_activity(bool connected)
 
 		muic_host_apply(m, act, connected ? "the host sent a control request" :
 				"the gadget disconnected");
-		/* activity without a usable read yet: let the poll decide now */
-		kick = connected && !m->hold.held && m->hold.poll_on;
-		if (kick)
+		/* activity without a usable sample: read BC_STATUS now */
+		if (m->hold.kick)
 			mod_delayed_work(system_wq, &m->backstop, 0);
 	}
 	spin_unlock_irqrestore(&s9p_host_lock, flags);
 }
 EXPORT_SYMBOL_GPL(exynos9810_max77705_usb_host_activity);
 
-/* poll_lock held: a BC_STATUS read result (< 0 failed) */
-static void muic_host_poll(struct s9p_muic *m, int bc)
+/* poll_lock held: a BC_STATUS read starts; its session generation */
+static unsigned int muic_host_sample(struct s9p_muic *m)
+{
+	unsigned long flags;
+	unsigned int gen;
+
+	if (!m->host_ws)
+		return 0;
+	spin_lock_irqsave(&s9p_host_lock, flags);
+	gen = e9810_hold_sample(&m->hold);
+	spin_unlock_irqrestore(&s9p_host_lock, flags);
+	return gen;
+}
+
+/* poll_lock held: the result of the read started at @gen (< 0 failed) */
+static void muic_host_poll(struct s9p_muic *m, unsigned int gen, int bc)
 {
 	unsigned long flags;
 	int act;
@@ -317,11 +337,24 @@ static void muic_host_poll(struct s9p_muic *m, int bc)
 	if (!m->host_ws)
 		return;
 	spin_lock_irqsave(&s9p_host_lock, flags);
-	act = e9810_hold_poll(&m->hold, bc);
+	act = e9810_hold_poll(&m->hold, gen, bc);
 	muic_host_apply(m, act, bc < 0 ? "BC_STATUS unreadable 5 times in a row" :
 			!(bc & BC_STATUS_VBUSDET) ? "VBUS gone" :
 			e9810_hold_charger((u8)bc) ? "a charger (DCP or a Samsung/Apple signature)" :
+			e9810_hold_dcd_open((u8)bc) ? "no data contact (SDP with DCD timeout, 4.9 TIMEOUT_OPEN)" :
 			"host session confirmed by BC_STATUS");
+	spin_unlock_irqrestore(&s9p_host_lock, flags);
+}
+
+/* poll_lock held: (re)arm the backstop; a requested read keeps delay 0 */
+static void muic_backstop_arm(struct s9p_muic *m, unsigned long delay)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&s9p_host_lock, flags);
+	if (m->hold.kick)
+		delay = 0;
+	mod_delayed_work(system_wq, &m->backstop, delay);
 	spin_unlock_irqrestore(&s9p_host_lock, flags);
 }
 
@@ -406,26 +439,26 @@ static void muic_poll_arm_locked(struct s9p_muic *m)
 
 	lockdep_assert_held(&m->poll_lock);
 	if (m->polls_stopped || ms <= 0) {
+		/* r10 (Sol R2-S11): no stale hold; r11: before the cancel */
+		muic_host_poll_on(m, false);
 		cancel_delayed_work(&m->work);
 		cancel_delayed_work(&m->backstop);
-		muic_host_poll_on(m, false);	/* r10 (Sol R2-S11): no stale hold */
 		return;
 	}
-	muic_host_poll_on(m, true);
+	muic_host_poll_on(m, true);	/* r11: requests a read at once */
 	if (m->edge_polls || m->set_owed || m->resume_check) {
 		cancel_delayed_work(&m->work);
-		mod_delayed_work(system_wq, &m->backstop,
-				 muic_delay(muic_owed_ms(m, ms)));
+		muic_backstop_arm(m, muic_delay(muic_owed_ms(m, ms)));
 		return;
 	}
 	mod_delayed_work(system_wq, &m->work, muic_delay(ms));
-	mod_delayed_work(system_wq, &m->backstop,
-			 muic_delay(max(ms, MUIC_BACKSTOP_MS)));
+	muic_backstop_arm(m, muic_delay(max(ms, MUIC_BACKSTOP_MS)));
 }
 
 static void muic_poll_run(struct s9p_muic *m)
 {
 	int path = READ_ONCE(s9p_muic_path);
+	unsigned int gen;
 	int bc;
 
 	mutex_lock(&m->poll_lock);
@@ -433,8 +466,9 @@ static void muic_poll_run(struct s9p_muic *m)
 		mutex_unlock(&m->poll_lock);
 		return;
 	}
+	gen = muic_host_sample(m);	/* r11 (Sol R3-S15): before the read */
 	bc = muic_read(m, REG_BC_STATUS);
-	muic_host_poll(m, bc);	/* r10: release (or a deferred take) */
+	muic_host_poll(m, gen, bc);	/* r10: release (or a deferred take) */
 	if (bc >= 0 && (u8)bc != m->last_bc) {
 		if (crownlte_loglimit(&muic_bc_ll))
 			dev_info(&m->client->dev, "BC_STATUS %02x -> %02x\n",
@@ -492,13 +526,21 @@ static void muic_poll_backstop(struct work_struct *work)
 	muic_poll_run(container_of(work, struct s9p_muic, backstop.work));
 }
 
-/* remove/shutdown: no poll after this returns */
-static void muic_poll_stop(struct s9p_muic *m)
+/*
+ * remove/shutdown, first step (r11, Sol R3-S20): the hold off and no poll
+ * re-armed from now on (a running poll returns or stops at its re-arm).
+ */
+static void muic_poll_halt(struct s9p_muic *m)
 {
 	mutex_lock(&m->poll_lock);
 	m->polls_stopped = true;
-	muic_host_poll_on(m, false);	/* r10 */
+	muic_host_poll_on(m, false);	/* releases the host-session hold */
 	mutex_unlock(&m->poll_lock);
+}
+
+/* remove/shutdown, after muic_poll_halt(): no poll after this returns */
+static void muic_poll_cancel(struct s9p_muic *m)
+{
 	cancel_delayed_work_sync(&m->work);
 	cancel_delayed_work_sync(&m->backstop);
 }
@@ -517,6 +559,13 @@ static void muic_poll_stop(struct s9p_muic *m)
  */
 static DEFINE_MUTEX(s9p_muic_global_lock);
 static struct s9p_muic *s9p_muic_global;
+/*
+ * r11 (Sol R3-S20): the instance whose poll the poll_ms setter re-arms,
+ * published under s9p_muic_global_lock in the same critical section as
+ * the probe's first arm (so a write is either seen by that arm or finds
+ * the instance), cleared under it first at remove and shutdown.
+ */
+static struct s9p_muic *s9p_muic_poll_m;
 
 /*
  * r10 (Sol R2-S11): poll_ms written at run time re-arms the poll of the
@@ -531,7 +580,7 @@ static int muic_poll_ms_set(const char *val, const struct kernel_param *kp)
 	if (ret)
 		return ret;
 	mutex_lock(&s9p_muic_global_lock);
-	m = s9p_muic_global;
+	m = s9p_muic_poll_m;
 	if (m) {
 		mutex_lock(&m->poll_lock);
 		muic_poll_arm_locked(m);
@@ -2487,15 +2536,23 @@ static int s9p_muic_probe(struct i2c_client *client)
 		else if (!(m->host_ws = wakeup_source_register(&client->dev, "max77705-usb-host")))
 			dev_err(&client->dev, "USB host-session wakeup source not registered: the system may sleep during a USB session\n");
 	}
+	/*
+	 * r11 (Sol R3-S20): the first arm and the publication for the poll_ms
+	 * setter in one s9p_muic_global_lock section. The hold's first read
+	 * is requested by the arm (poll on) and runs at once; the probe's own
+	 * read above is not used for it (no generation).
+	 */
+	mutex_lock(&s9p_muic_global_lock);
 	mutex_lock(&m->poll_lock);
 	muic_poll_arm_locked(m);
-	muic_host_poll(m, bc);
 	mutex_unlock(&m->poll_lock);
 	if (m->host_ws) {
 		spin_lock_irq(&s9p_host_lock);
 		s9p_host_m = m;		/* r10: host activity may take the hold from now */
 		spin_unlock_irq(&s9p_host_lock);
 	}
+	s9p_muic_poll_m = m;
+	mutex_unlock(&s9p_muic_global_lock);
 
 	/* hw4: a failure here never takes the path switch (adb) down */
 	m->tc = tc_probe(m);
@@ -2520,10 +2577,12 @@ static void s9p_muic_remove(struct i2c_client *client)
 	/* sleep-1 R1-S5: no arbiter read after this (before the teardown) */
 	mutex_lock(&s9p_muic_global_lock);
 	s9p_muic_global = NULL;
+	s9p_muic_poll_m = NULL;		/* r11: no poll_ms re-arm after this */
 	mutex_unlock(&s9p_muic_global_lock);
 	spin_lock_irq(&s9p_host_lock);
 	s9p_host_m = NULL;	/* r10: no take from host activity after this */
 	spin_unlock_irq(&s9p_host_lock);
+	muic_poll_halt(m);	/* r11 (Sol R3-S20): the hold off before the rest */
 	if (m->tc && m->tc->otg_armed)	/* s4: waits for a running read */
 		device_remove_file(&client->dev, &dev_attr_otg_boost_state);
 	WRITE_ONCE(s9p_otg_gate, -EAGAIN);	/* s3: unbound */
@@ -2531,9 +2590,9 @@ static void s9p_muic_remove(struct i2c_client *client)
 	WRITE_ONCE(s9p_otg_host_cache, -ENODEV);	/* int13 r1: unbound */
 	if (m->tc)
 		wakeup_source_unregister(m->tc->ws);
-	muic_poll_stop(m);
+	muic_poll_cancel(m);
 	if (m->host_ws) {
-		__pm_relax(m->host_ws);	/* r9/r10: the poll stopped (released there too) */
+		__pm_relax(m->host_ws);	/* released at the halt already */
 		wakeup_source_unregister(m->host_ws);
 		m->host_ws = NULL;
 	}
@@ -2544,13 +2603,15 @@ static void s9p_muic_shutdown(struct i2c_client *client)
 {
 	struct s9p_muic *m = i2c_get_clientdata(client);
 
-	tc_stop(m->tc, "shutdown");
+	mutex_lock(&s9p_muic_global_lock);
+	s9p_muic_poll_m = NULL;		/* r11: no poll_ms re-arm after this */
+	mutex_unlock(&s9p_muic_global_lock);
 	spin_lock_irq(&s9p_host_lock);
 	s9p_host_m = NULL;	/* r10 */
 	spin_unlock_irq(&s9p_host_lock);
-	muic_poll_stop(m);
-	if (m->host_ws)
-		__pm_relax(m->host_ws);
+	muic_poll_halt(m);	/* r11 (Sol R3-S20): the hold off first */
+	tc_stop(m->tc, "shutdown");
+	muic_poll_cancel(m);
 }
 
 static int s9p_muic_resume(struct device *dev)
