@@ -18,8 +18,8 @@ retry), after earlier kernel init has run. It is the *state at subsys_initcall*.
 attribute that state to the bootloader: a kernel component that ran earlier could have changed a
 domain. The evaluator labels it that way.
 
-**Status.** Code, DT, host tests and the build are done; Sol R1 and R2 fix rounds applied (sections 11
-and 12; round 2 changed host tools only).
+**Status.** Code, DT, host tests and the build are done; Sol R1, R2 and R3 fix rounds applied (sections
+11-13; rounds 2 and 3 changed host tools only).
 Not done yet: the merge onto the UFS query-guard branch (waits for that branch's approval), the pack,
 the pack-stage DT/binding checks (section 6), the next Sol review and the run.
 
@@ -340,7 +340,8 @@ Both DTBs were built with `/mnt/ssd/int14-tools/romram-src/build-dtb.sh` (`KSRC=
 same 33 pre-existing dtc warnings as the int16 trial DTBs.
 
 **Two stages.** Without the pack inputs the checker ends in `PARTIAL` (exit 3), never `PASS`. A final
-`PASS` (exit 0) needs `--record <D>/record.json --recovery <pack>/recovery.img` (S10).
+`PASS` (exit 0) needs `--record <D>/record.json --recovery <pack>/recovery.img --shim-elf
+<pack>/shim-out/uniLoader.o` (S10; the shim ELF since fix round 3, section 13).
 
 1. **Build record**, made on the build host right after the build:
 
@@ -365,11 +366,19 @@ same 33 pre-existing dtc warnings as the int16 trial DTBs.
      build `.config`;
    - `--trial`/`--ref` equal to the record's DTBs.
 
-   It then **extracts from the recovery.img itself**: the Android boot header's kernel part (the shim
-   loader), exactly one arm64 Image header in it, and the Image there, with the record's sha256. From that
-   Image it checks the embedded config (the record's sha256 and the required options) and the pinned guard
-   marker and survey marker. It also requires exactly one valid FDT in the loader outside the Image, with
-   the record's trial DTB sha256. That extracted DTB is the one the DT checks compare.
+   It then **extracts from the recovery.img itself, the way sboot and the shim read it** (fix round 3,
+   section 13), and checks:
+   - the boot header as `pack-rom-ram.py` writes it: page 2048, every part inside the file, id = SHA1 of
+     the parts, `SEANDROIDENFORCE` then zeros;
+   - the kernel part byte-identical to the shim ELF's flat image;
+   - the Image and the DTB taken at the shim's own linker symbols (`kernel`/`kernel_size`, `dtb`,
+     `ramdisk`/`ramdisk_size`), every region inside the image and none overlapping;
+   - no other arm64 Image header anywhere in the recovery.img, and no other valid FDT in the loader
+     outside the Image.
+
+   That Image must have the record's sha256; its embedded config the record's sha256 and the required
+   options; and it must hold the pinned guard marker and the survey marker. That DTB must have the
+   record's trial DTB sha256, and it is the one the DT checks compare.
 
 The guard branch keeps the existing `CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO` option
 (`/mnt/ssd/ufsq/drivers/ufs/host/Kconfig:155`), which the required options include. The pinned commit and
@@ -523,8 +532,8 @@ counters `kmsg_lost=0 cache_dropped=0`) would now make a run INCONCLUSIVE by the
 3. Pin the approved guard commit in `PINNED_GUARDS` (`mm0a-build-record.py`) by a reviewed commit. If
    the merge changes the survey driver blob, pin the reviewed blob too. Make the build record from the
    clean merged tree (`mm0a-build-record.py`, section 6) and record its sha256 in PROVENANCE.
-4. Sol review, then pack. Run `mm0a-dt-check.py --record <D>/record.json --recovery <pack>/recovery.img`
-   with `--trial`/`--ref` from `<D>`. Only `mm0a-dt-check: PASS` (exit 0) clears the static item;
+4. Sol review, then pack. Run `mm0a-dt-check.py --record <D>/record.json --recovery <pack>/recovery.img
+   --shim-elf <pack>/shim-out/uniLoader.o` with `--trial`/`--ref` from `<D>`. Only `mm0a-dt-check: PASS` (exit 0) clears the static item;
    `PARTIAL` does not.
 5. The capture-script check (READY-only: contains `CROWNLTE-UFS-READY-1`, not `CROWNLTE-UFS-PROBE-1` or
    `CROWNLTE-ROMRAM-START-1`), then `run-trial.sh <pack-dir> 470 <pack-dir>\ready-capture.ps1`. With the
@@ -638,3 +647,28 @@ printable ASCII and leaves no marker, conflicting copy or gap cannot be detected
 such case reached PASS in the 19,000 fuzz cases (free-text-edit PASS: 0), because junk carrying a
 marker or a non-printable byte makes the frame lost. A real splice joins two lines, so it leaves a
 marker or a seq gap.
+
+## 13. Fix round 3 (GPT-6.2-Sol R3, host tools only)
+
+Sol's R3 was cut off by the reviewer platform's content filter; that is not a finding. Before stopping, it
+confirmed that the R2 capture fixtures return FAIL/INCONCLUSIVE as expected, and named two suspected
+gaps. Both were real. The driver, the DT and the Image are unchanged (`847e3129...`; DTBs `3aeba28f...`
+and `227286c6...`).
+
+| Item | Finding (verified) | Fix | Regression |
+|---|---|---|---|
+| P1 | Frame copies were compared on prio, timestamp and text only. The frame pattern did not capture the kmsg flag (`-`, `c`, `+`) or extra header fields, so a `c`/`+` copy and a `-` copy of the same text were one identity. | Copy identity is every header field (prio, timestamp, flag and any extra fields) plus the text. Copies that differ in any of them conflict, so the seq is lost (INCONCLUSIVE). A splice is accepted beside its clean copy only with an equal header. A survey or vehicle frame copy must have flag `-` and no extra fields (all 126 of the real r7 capture do; `c` occurs only on other frames), else that copy is unclean. The fuzzer gained a flag mutation (in-place flip, or an added copy with another flag or a `caller=` field). | `r3-flag-conflict-survey`, `r3-flag-conflict-heartbeat`, `r3-flag-splice`, `r3-field-conflict`, `r3-flag-c-on-survey-all-copies`: INCONCLUSIVE; `r3-flag-consistent-continuation` (both copies of a non-survey frame with `c`): PASS |
+| P2 | The pack check searched the loader for an arm64 header and an FDT anywhere, without verifying that those are what the shim loads. | The shim's own view. `pack-rom-ram.py` puts `shim-out/uniLoader` (objcopied from `uniLoader.o`) in the boot kernel part. The shim's `_start` takes the `kernel`, `dtb` and `ramdisk` section symbols and copies `kernel_size`/`ramdisk_size` bytes, absolute linker symbols (`shim-src/arch/aarch64/start.S`, `load-kernel.c`, `linker.lds.S`). The check takes `--shim-elf` and verifies the boot header as the packer writes it (page 2048, parts inside the file, id = SHA1 of the parts, `SEANDROIDENFORCE` then zeros). It requires the kernel part to be byte-identical to the ELF's single PT_LOAD, and the symbols to equal their sections; `kernel_size`/`ramdisk_size` must be absolute. All regions must lie inside the image and none may overlap. The Image and DTB are extracted at exactly those offsets and sizes; the DTB region must be one FDT of exactly its size. Any other arm64 Image header anywhere in the recovery.img, or any other valid FDT in the loader outside the Image, is a FAIL. The boot image's own sboot DT part is not the shim's input and is not counted. The signature search only detects decoys now. | 12 new pack cases on synthetic shim ELFs built to the shim's linker layout: decoy Image in the loader, decoy after the boot parts, a record-matching decoy while the shim loads another Image, boot kernel size past EOF, `kernel_size` past the flat image, `.dtb` overlapping `.kernel`, symbol/section disagreement, a loader that is not the ELF's flat image, a bad id, no trailer, an oversized dtb region, a second FDT in rodata; all FAIL. The **real int16-sleepu-r12 pack** (`recovery.img` + `shim-out/uniLoader.o`): every check passes, and the extracted Image and DTB equal its manifest's (`kernel` +0xb000, 33677320 bytes; `dtb` +0x202a000, 61536 bytes). |
+
+**Results.**
+
+| Run | Result |
+|---|---|
+| `mm0a-survey-test.sh` (`/mnt/ssd/mm0a-tools/tests-r3.log`) | PASS |
+| `mm0a-eval-test.py` | 102 runs, 0 bad (64 synthetic, 38 fixture/real) |
+| `mm0a-dt-check-test.py` | 31 cases, 0 bad |
+| Fuzz, seed 20261119 | 4000 cases, 0 violations (PASS: identical 1653, redundant-splice 60, digit-substitution 14) |
+| Fuzz, seeds 1, 2, 3 | 3 x 5000 cases, 0 violations |
+
+No fuzz run crashed or hung, and the slowest case took 6 ms. This build's own record and Image, in a
+synthetic shim and recovery.img, still FAIL only for the missing approved guard.
