@@ -843,3 +843,50 @@ its first step the plan now logs `trial plan: wake alarm RTC present (step N)` (
 - unpack-verify and a shim rebuild: only the Image and the build date differ from r7.
 
 **r7 must not be run.**
+
+## 16. int16-sleepu-r9: Sol 6.2 R1 on r8, and the 4.9 USB host-session hold
+
+Sol 6.2 R1 on r8 confirmed the approach and asked for:
+- **S1 (daily), `959724576`:** with the USB state work deferred past the freeze, a host that sends
+  GET_DESCRIPTOR on resume and then stalls left user space at CONFIGURED.
+  - `android_uevent_plan()` (pure, `android_configfs_uevent_state.h`) also tracks the last reported
+    CONFIGURED state and sends what makes user space match the snapshot (CONFIGURED -> CONNECTED now
+    sends CONNECTED).
+  - Exhaustive host test: every sequence of up to 8 operations (6,725,600) with the freeze, 0
+    violations. The pre-r9 logic fails the Sol interleaving.
+- **S2, S3:** trial lines for every USB state uevent sent (`during system suspend: yes|no`) and for
+  the PMIC suspend callback's successful wake arm. The run sheet judges them per suspend window.
+- **S4, `1695000d0`:** `device_init_wakeup()` checked. A parent failure undoes the arm; a child failure
+  keeps time reads without wired alarms.
+
+**The 4.9 USB host-session hold (owner decision, daily), `8b6681455`.**
+- **4.9:** `drivers/usb/dwc3/otg.c:369` `dwc3_otg_start_gadget(on)` takes the `dwc3-otg` wakelock and
+  `:414` releases it when the gadget is turned off. The gadget is on for a USB host port, from attach
+  to detach:
+  - `usb_notifier.c:443-452`: MUIC USB/CDP -> `NOTIFY_EVENT_VBUS` -> `dwc3_exynos_vbus_event()` ->
+    `b_sess_vld` -> the `otg.c:67-78` state machine;
+  - it is turned off for chargers (`usb_typec_manager_notifier.c` `cable_type_check()`, MUIC TA).
+- **6.12:** dwc3 does not learn of an unplug from VBUS, so the MUIC path poll decides from BC_STATUS,
+  every 2 s running, at most 5 s idle, and at once after a resume. `e9810_usb_host_session()`: VBUS and
+  CDP, or SDP without a data-contact-detect timeout. While it holds, the wakeup source
+  `max77705-usb-host` is held, with one line per change. It is released when the session goes, and
+  at remove or shutdown.
+- **Trial bypass:** the existing `samsung,trial-deep-on-usb-host` (the trial accepts sleeping with the
+  PC host attached and the link dropping) means no source is registered, with a TRIAL ONLY line.
+- **Difference to 4.9:** no "no enumeration within N s -> charger" step. While charging,
+  `max77705-chg-wdt` holds anyway.
+- **Daily impact:** on a PC data cable the daily does not suspend until the cable is pulled, as on 4.9.
+  On a wall charger (DCP) nothing changes.
+
+**Image** `592dad41bdbdbf9010973ff9d5c7da2dffa4c760fcc41a11c1f43a21e6ce950f` (`1695000d0`).
+- Build rc 0, 0 warnings.
+- `e9810-sleep-test` 407 checks, `android-uevent-test` exhaustive, `sleepu-plan-test` PASS,
+  `s2mps18-irqmask-test` 30 checks.
+
+**DTB:** r4's `09d59e45`.
+
+**Pack `int16-sleepu-r9`:**
+- recovery.img `a526d61820045f6d222baa1854eb32573577b3fca337008d85a812ad52c3fc35`;
+- only the Image differs from r8 (unpack-verify and shim rebuild).
+
+**r8 must not be run.**
