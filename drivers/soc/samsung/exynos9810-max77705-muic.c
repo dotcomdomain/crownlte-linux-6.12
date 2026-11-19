@@ -341,7 +341,10 @@ static void muic_host_poll(struct s9p_muic *m, unsigned int gen, int bc)
 	muic_host_apply(m, act, bc < 0 ? "BC_STATUS unreadable 5 times in a row" :
 			!(bc & BC_STATUS_VBUSDET) ? "VBUS gone" :
 			e9810_hold_charger((u8)bc) ? "a charger (DCP or a Samsung/Apple signature)" :
-			e9810_hold_dcd_open((u8)bc) ? "no data contact (SDP with DCD timeout, 4.9 TIMEOUT_OPEN)" :
+			e9810_hold_dcd_open((u8)bc) && m->hold.dcd_host ?
+			"host session: setups on a DCD-timeout port (4.9 TIMEOUT_OPEN, enumerated)" :
+			e9810_hold_dcd_open((u8)bc) ?
+			"no data contact without setups (SDP with DCD timeout, 4.9 TIMEOUT_OPEN)" :
 			"host session confirmed by BC_STATUS");
 	spin_unlock_irqrestore(&s9p_host_lock, flags);
 }

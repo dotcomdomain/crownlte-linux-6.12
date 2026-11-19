@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Host test of include/soc/samsung/exynos9810-usb-host-hold.h (r10, r11).
+ * Host test of include/soc/samsung/exynos9810-usb-host-hold.h (r10-r12).
  *
  * A model of the physical side drives the machine: cables plugged and pulled
  * (dwc3 never reports an unplug: no gadget event), a host that resets the
@@ -18,9 +18,13 @@
  *    take the hold for an enumerated host;
  *  - one more periodic read then makes held exactly "poll on, an
  *    enumerated host attached" (except a session carried over an unseen
- *    swap to another VBUS port with data contact: one poll period).
- * Every sequence of up to 7 of the 15 events (exhaustive), 3,000,000 random
- * ones, the named S15 cases, and the BC classes on all 256 values.
+ *    swap to another VBUS port without a charger class whose reads cannot
+ *    show the swap).
+ * r12 (Sol R4-S22): a slow host whose BC_STATUS reads a DCD timeout (0x85)
+ * until its detection settles to 0x81 must hold once it enumerates; a
+ * power-only port (0x85, no setups) never holds.
+ * Every sequence of up to 7 of the 17 events (exhaustive), 3,000,000 random
+ * ones, the named S15 and S22 cases, and the BC classes on all 256 values.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,16 +35,17 @@ static int checks, fails;
 #define T(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 /* cables: none, SDP host, CDP host, DCP, power-only port (SDP + DCD timeout),
- * Apple 1 A, a port with data contact and no host (a PC that is off) */
-static const int bcv[] = { 0x00, 0x81, 0x82, 0x83, 0x85, 0x91, 0x81 };
-#define NCABLE 7
-#define NEV 15
+ * Apple 1 A, a port with data contact and no host (a PC that is off), a slow
+ * host reading a DCD timeout, the same host once its detection settled */
+static const int bcv[] = { 0x00, 0x81, 0x82, 0x83, 0x85, 0x91, 0x81, 0x85, 0x81 };
+#define NCABLE 9
+#define NEV 17
 
 struct w {
 	struct e9810_hold h;
 	int cable, held;
 	unsigned int serial, act_ser, bc_ser, setups, sset;
-	bool host_active, ghost, fail_next, reset_seen, dip_next, sdip;
+	bool host_active, ghost, ghost_dcd, fail_next, reset_seen, dip_next, sdip;
 	bool infl;		/* a read in flight */
 	unsigned int sgen, sser;
 	int sval;
@@ -49,7 +54,7 @@ struct w {
 
 static int is_host(int c)
 {
-	return c == 1 || c == 2;
+	return c == 1 || c == 2 || c == 7 || c == 8;
 }
 
 static int pair(struct w *s, int a)
@@ -114,32 +119,41 @@ static int step(struct w *s, int e)
 		s->host_active = false;
 		s->reset_seen = false;
 		return 1;
-	case 1: case 2: case 3: case 4: case 5: case 6:
+	case 1: case 2: case 3: case 4: case 5: case 6: case 7:
 		if (s->cable)
 			return 1;
 		s->cable = e;
 		s->serial++;
 		s->ghost = s->h.activity;
+		/* a DCD-timeout read can only show the swap after a data-contact read */
+		s->ghost_dcd = !s->h.bc_valid || !e9810_hold_bc_ok(s->h.bc) || s->infl;
 		return 1;
-	case 7:		/* the host resets the bus (composite_reset(): a gadget disconnect) */
+	case 16:	/* the slow host's detection settles: 0x85 -> 0x81, same attachment */
+		if (s->cable == 7)
+			s->cable = 8;
+		return 1;
+	case 8:		/* the host resets the bus (composite_reset(): a gadget disconnect) */
 		if (!is_host(s->cable))
 			return 1;
 		s->reset_seen = true;
 		s->host_active = false;	/* enumerated again only by its next setup */
 		s->ghost = false;
 		return act(s, false);
-	case 8:		/* the host sends a control request (after its first reset) */
+	case 9:		/* the host sends a control request (after its first reset) */
 		if (!is_host(s->cable) || !s->reset_seen)
 			return 1;
 		s->host_active = true;
 		s->setups++;
 		return act(s, true);
-	case 9: return start(s);
-	case 10: return apply(s);
-	case 11: return pair(s, e9810_hold_poll_on(&s->h, false));
-	case 12: return pair(s, e9810_hold_poll_on(&s->h, true));
-	case 13: s->fail_next = true; return 1;
-	case 14: s->dip_next = true; return 1;	/* the next read sees no VBUS (a dip) */
+	case 10: return start(s);
+	case 11: return apply(s);
+	case 12:
+		if (s->ghost)
+			s->ghost_dcd = true;	/* the cached read that could show the swap is gone */
+		return pair(s, e9810_hold_poll_on(&s->h, false));
+	case 13: return pair(s, e9810_hold_poll_on(&s->h, true));
+	case 14: s->fail_next = true; return 1;
+	case 15: s->dip_next = true; return 1;	/* the next read sees no VBUS (a dip) */
 	}
 	return 1;
 }
@@ -149,7 +163,7 @@ static int inv(struct w *s)
 	const struct e9810_hold *h = &s->h;
 
 	if (s->held != h->held) { s->why = "pairing mirror"; return 0; }
-	if (h->held && !(h->poll_on && h->bc_valid && e9810_hold_bc_ok(h->bc) && h->activity &&
+	if (h->held && !(h->poll_on && e9810_hold_usable(h) && h->activity &&
 			 h->fails < E9810_HOLD_FAIL_MAX)) { s->why = "invariant"; return 0; }
 	return 1;
 }
@@ -187,7 +201,8 @@ static int settle(struct w *s)
 	start(s);
 	if (!apply(s) || !inv(s) || !kicks(s))
 		return 0;
-	if (s->ghost && e9810_hold_bc_ok((unsigned char)bcv[s->cable]))
+	if (s->ghost && (e9810_hold_bc_ok((unsigned char)bcv[s->cable]) ||
+			 (e9810_hold_dcd_open((unsigned char)bcv[s->cable]) && s->ghost_dcd)))
 		return 1;	/* carried over an unseen swap: up to the next unplug/charger read */
 	want = s->h.poll_on && s->h.fails == 0 && is_host(s->cable) && s->host_active;
 	if (s->h.held != want) {
@@ -256,6 +271,26 @@ int main(void)
 	T(e9810_hold_poll_on(&h, false) == E9810_HOLD_RELEASE && !h.kick, "poll disabled releases");
 	T(e9810_hold_activity(&h, true) == E9810_HOLD_NONE && !h.kick, "no take and no read while the poll is off");
 	T(e9810_hold_poll_on(&h, true) == E9810_HOLD_NONE && h.kick && poll(&h, 0x82) == E9810_HOLD_TAKE, "re-enabled: the read at once takes");
+	/* S22: a slow host enumerates while BC_STATUS reads a DCD timeout */
+	memset(&h, 0, sizeof(h));
+	e9810_hold_poll_on(&h, true);
+	T(poll(&h, 0x85) == E9810_HOLD_NONE && !h.held, "slow host attached, no setup yet: no hold");
+	e9810_hold_activity(&h, false);			/* its bus reset */
+	T(e9810_hold_activity(&h, true) == E9810_HOLD_NONE && h.kick, "its first setup: read requested");
+	T(poll(&h, 0x85) == E9810_HOLD_TAKE && h.dcd_host, "S22: the first read after enumeration (0x85) takes");
+	T(poll(&h, 0x85) == E9810_HOLD_NONE && h.held, "more 0x85 reads: kept");
+	T(poll(&h, 0x81) == E9810_HOLD_NONE && h.held && !h.dcd_host, "detection settles to 0x81: kept");
+	T(poll(&h, 0x85) == E9810_HOLD_RELEASE && !h.activity, "0x81 -> 0x85: a new attachment (unseen swap): released");
+	memset(&h, 0, sizeof(h));
+	e9810_hold_poll_on(&h, true);
+	T(poll(&h, 0x85) == E9810_HOLD_NONE, "slow host read before its setups");
+	T(e9810_hold_activity(&h, true) == E9810_HOLD_NONE && h.kick, "S22: a setup on the cached 0x85: read requested");
+	T(poll(&h, 0x85) == E9810_HOLD_TAKE, "S22: the read (0x85 again, same attachment) takes");
+	T(e9810_hold_activity(&h, false) == E9810_HOLD_RELEASE && !h.dcd_host, "disconnect ends the override");
+	memset(&h, 0, sizeof(h));
+	e9810_hold_poll_on(&h, true);
+	for (int i = 0; i < 4; i++)
+		T(poll(&h, 0x85) == E9810_HOLD_NONE && !h.held && !h.dcd_host, "S22: power-only port, read %d: never held", i);
 	/* exhaustive */
 	for (int n = 1; n <= 7; n++) {
 		long lim = 1;
@@ -284,7 +319,13 @@ int main(void)
 		int len = 1 + rand() % 40, rev[40];
 		for (int i = 0; i < len; i++)
 			rev[i] = rand() % NEV;
-		if (!seq_ok(rev, len)) { T(0, "random %d (%s)", r, seq_why); break; }
+		if (!seq_ok(rev, len)) {
+			T(0, "random %d (%s)", r, seq_why);
+			for (int i = 0; i < len; i++)
+				printf(" %d", rev[i]);
+			printf("\n");
+			break;
+		}
 	}
 	checks++;
 	printf("usb-host-hold-test: %d checks, %d failures\n", checks, fails);
