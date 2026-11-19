@@ -39,16 +39,17 @@ IDN, index, selector), not the caller's intent.
 2. **At the submission boundary.** `ufshcd_issue_dev_cmd()` checks the composed bytes once more
    before `dev_cmd.complete`, the trace point and the doorbell.
 
-**Slot ownership (fail-stop, Fix round 4, section 11).** On a diagnostic host the kernel panics
-(`panic("ufs diag: device-management slot lost")`) as soon as the reserved slot may still be owned by
-the controller:
+**Slot ownership (fail-stop, Fix rounds 4-5, sections 11-12).** On a diagnostic host the kernel
+panics (`panic("ufs diag: device-management slot lost")`) as soon as the reserved slot may still be
+owned by the controller:
 - a request timed out, its clear failed, and its doorbell bit is still set when re-read under
   `outstanding_lock`. If the doorbell has cleared by then, this is a late completion: it is claimed
-  and delivered normally;
-- `ufshcd_hba_stop()` failed while the slot's doorbell bit was set;
+  and delivered through the normal completion path;
 - the slot's outstanding or doorbell bit was found set before composing (an invariant check).
 
-The trial bootargs carry `panic=30`. There is no latch and no recovery path of our own.
+The `ufshcd_hba_stop()` trigger was removed in round 5. **A panic leaves a halted kernel**: the board
+resets only if a watchdog is armed at that moment, otherwise the owner force-restarts it (section 12,
+S26). There is no latch and no recovery path of our own.
 
 MCQ keeps no such record here, so on a diagnostic host every device-management request fails closed
 with -EOPNOTSUPP. ufs-exynos9810 (UFSHCI 2.1) never enables MCQ.
@@ -657,16 +658,17 @@ On a diagnostic host, if the reserved device-management slot may still be owned 
 
 **Other triggers.**
 - **`ufshcd_hba_stop()`** failing (HCE did not clear) while the slot's doorbell bit is set: panic.
-  This is the only place outside `dev_cmd.lock`; nothing is composed by the stop itself.
+  **Removed in Fix round 5 (section 12, S25).**
 - **Pre-check invariant.** `ufshcd_crownlte_slot_idle()` panics if it finds the slot's outstanding
   or doorbell bit set before composing. Fail-stop never leaves either set, so this is an invariant
   check.
 
 **`panic=30`.** Confirmed in the trial DTB with `fdtq.py`: int16-sleepu `09d59e45` `/chosen/bootargs`
 = `panic=30 ro sched_verbose no_console_suspend firmware_class.path=/vendor/firmware`. The int14 DTB
-on the build host (`50db2a14`) also carries `panic=30`. The phone restarts 30 s after the panic, and
-the trial harness treats it as an early return (INCONCLUSIVE). **Note:** every current crownlte DTB
-has `crownlte,read-only-diagnostic`, the 6.12 daily one included, so the same fail-stop applies there.
+on the build host (`50db2a14`) also carries `panic=30`. **Corrected in Fix round 5 (S26):**
+`panic=30` does **not** guarantee a board reset, and a panic can end in a halted kernel (section 12).
+**Note:** every current crownlte DTB has `crownlte,read-only-diagnostic`, the 6.12 daily one included,
+so the same fail-stop applies there.
 
 **What else changed.**
 - **Removed:** the latch (`crownlte_devcmd_dead`) and all its checks, -EIO as a terminal error, and
@@ -739,3 +741,124 @@ above). It also does not model the hardware response contents.
   - the self-test PASS line;
   - no `ufs diag: device-management slot` emergency line, and no panic;
   - no `ufs diag guard: refused` line on boot, suspend and resume.
+
+## 12. Fix round 5 (Sol 6.2 R4 on `ca0d30333`)
+
+R4 confirmed:
+- the late-completion claim is sound against the IRQ and blk-mq poll: no double claim, no lost
+  wakeup, no use of the stack waiter after return;
+- no false panic in serialized suspend, resume and shutdown, by inspection;
+- the panic sites run in task context with the UFS spinlocks released;
+- with the property absent, behaviour is identical to upstream apart from the RTT gate;
+- the allowlist, encoder, dry run, self-test, -EPERM, RPMB and raw-UPIU handling are intact;
+- the tests (268,501,009 and 3,101,876 checks) and the model (1,568 states, 5/5) pass.
+
+### S25: the `ufshcd_hba_stop()` check is removed
+
+**Finding.** `ufshcd_hba_stop()` writes HCE, drops `host_lock`, polls HCE, and only then samples the
+doorbell. Neither read is tied to that disable attempt. With an overlapping reset (the PM resume reset
+and the error handler's PM shortcut), the panic could fire on a healthy NOP OUT of a later controller
+run.
+
+**Ruling: evaluate removing the check.** The argument holds, so the check is removed and
+`ufshcd_hba_stop()` is upstream again. No generation machinery.
+1. **Only a lock holder rings.** The reserved doorbell bit is set only by `ufshcd_issue_dev_cmd()`
+   (`ufshcd_send_command()` on `hba->reserved_slot`). Every caller holds `dev_cmd.lock` (section 11
+   lists them) and keeps it while it waits in `ufshcd_wait_for_dev_cmd()`.
+2. **The waiter never returns while its doorbell bit is set.** It leaves only by:
+   - *delivery*, after a completer claimed its bit:
+     - `ufshcd_poll()` claims only bits whose doorbell is clear;
+     - the LU-reset handler delivers only after its own clear succeeded, or after it re-reads the
+       doorbell as clear;
+     - the late-completion path claims only with the doorbell clear;
+   - *a successful clear*: `ufshcd_clear_cmd()` returns 0 only once the doorbell bit reads clear;
+     the waiter then drops its pending bit and returns -EAGAIN;
+   - *the diagnostic decision*: pending bit and doorbell still set means panic.
+
+   When its bit was claimed by someone else, it waits again; it does not return.
+3. **The SDB LU-reset path.** `ufshcd_eh_device_reset_handler()` touches the reserved tag on a reset
+   of LUN 0, because device commands use LUN 0 in their `lrb`. Under `outstanding_lock` it claims the
+   bit whatever the doorbell, then calls `ufshcd_clear_cmd()`. On success it delivers. On failure it
+   puts the bit back if the doorbell still reads set, and delivers otherwise.
+   - While it holds the claim, the waiter sees "not pending" and waits again.
+   - After a put-back, the waiter's next decision sees the bit pending. It then panics if the
+     doorbell is set, or claims a late completion if it is clear.
+
+   So the waiter's decision stays correct.
+4. **Recovery traffic needs the lock.** The reset path's own device commands (NOP OUT, fDeviceInit,
+   ...) take `dev_cmd.lock`, so none can be composed while a waiter is still deciding.
+
+**Conclusion.** A reserved doorbell that is set at a (failed) stop always has a live waiter holding
+`dev_cmd.lock`. That waiter's own timeout decision covers the case: it sees the doorbell cleared (late
+or forced completion) and delivers, or it panics. The stop check added nothing but the S25 false
+panic.
+
+### S26: what fail-stop actually ends in (doc corrected; restart not fixed here)
+
+`panic()` calls `emergency_restart()`, which bypasses restart preparation. The priority-255 diagnostic
+restart guard (`exynos9810-diagnostic-restart.c`) refuses an unprepared restart and stops the
+notifier chain. So `panic=30` does not guarantee a board reset. The CL0 watchdog can still reset the
+board, but its arm can be refused at boot, and the driver stops it for s2idle.
+
+**What fail-stop ends in.**
+- A **halted kernel**. The board resets only if the watchdog is armed at that moment; otherwise the
+  owner force-restarts the phone.
+- **Storage safety holds either way.** After the panic nothing more is composed or sent, and nothing
+  in a halted kernel issues UFS commands.
+- This is acceptable **only as a double-fault outcome**: an uncleared device-management request means
+  the link has already failed.
+
+A panic-safe restart path for all trial kernels is a separate investigation. Sections 1 and 11 are
+corrected.
+
+### S27: model extended
+
+`tools/testing/crownlte/ufs-devcmd-failstop-model.py` now has:
+- **Split stop.** `ufshcd_hba_stop()` is two steps: write HCE=0 (the doorbell clears, or the disable
+  does not take), then a later HCE poll that can observe a newer state. A competing re-enable can run
+  in between. The stop never panics.
+- **LU-reset path.** Claim of the LUN-0 reserved tag whatever the doorbell, clear, then put-back or
+  delivery as separate steps.
+- **Two requests per submitter.** Submitter B also stands for the error handler's NOP OUT.
+- **Pre-check panic is a failure** (P0).
+- **New properties:**
+  - P2 every panic is justified: the waiter's decision on its own pending request after its own
+    failed clear, with its doorbell set;
+  - P3 a waiter gets its own completion at most once;
+  - P7 a waiter never returns while its request is claimed but undelivered, pending, or in the
+    doorbell.
+- P1, P4 and T are kept.
+
+Result: **PASS**, 9,065 states. Each mutant breaks its intended property:
+- noreread: P2;
+- upstream timeout, no panic: P4;
+- late completion not claimed: P3, delivered twice;
+- re-read and claim not atomic: P3, delivered twice;
+- **stalestop**, the round-4 stop check: P2, panic on a newer run's healthy request (S25);
+- **earlyreturn**, a waiter returning while a claimed completion is undelivered: P7.
+
+### S28: a late completion goes through the normal completion path
+
+On a pending bit with the doorbell clear after a failed clear, the waiter:
+- claims the bit under `outstanding_lock`, exactly as `ufshcd_poll()` does;
+- keeps `dev_cmd.complete` published;
+- calls `ufshcd_compl_one_cqe()` outside the spinlock (monitor timestamp,
+  `trace_android_vh_ufs_compl_command()`, `complete()`);
+- consumes the result through the regular wait path (`goto retry`; the completion is already done).
+
+Logging:
+- "failed to clear tag" is printed only for the unrecovered outcome, just before the panic. A late
+  completion logs one warning instead.
+- With the property absent, the upstream line is printed unchanged, before the lock.
+
+### Build and tests (Fix round 5)
+
+- **Build:** `make O=/mnt/ssd/ufsq-out ARCH=arm64 LLVM=-18`, int16 config unchanged:
+  - rc 0, 0 warnings;
+  - W=1 on `ufshcd.o` gives 0 warnings;
+  - a re-make compiles nothing.
+- **Image** sha256 `2a87dff95d6067d2286812d5d79d0379f9c922ecf3d77d97afa4d17ebc6c9c6d` (33,677,320 bytes). It replaces `7089e2e5...` for the first trial.
+- **Host tests:**
+  - `ufs-query-guard-test.sh` PASS (268,501,009 checks, 5 allowed writes, 5/5 mutants caught);
+  - `ufs-ro-guard-test.sh` PASS (3,101,876 checks);
+  - `ufs-devcmd-failstop-model.py` PASS (9,065 states, 6/6 mutants, each by its intended property).

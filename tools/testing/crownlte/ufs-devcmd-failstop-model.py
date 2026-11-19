@@ -2,50 +2,57 @@
 # SPDX-License-Identifier: GPL-2.0
 """
 Host model of the crownlte query guard's fail-stop rule for the reserved
-device-management slot (Documentation/crownlte/ufs-query-guard.md section 11;
-drivers/ufs/core/ufshcd.c, diagnostic hosts, SDB).
+device-management slot (Documentation/crownlte/ufs-query-guard.md sections
+11-12; drivers/ufs/core/ufshcd.c, diagnostic hosts, SDB).
 
-Actors and their separate atomic steps:
-  submitters A and B   (one holds dev_cmd.lock at a time, across the wait)
-      lock -> check (ufshcd_crownlte_slot_idle(), under outstanding_lock:
-      outstanding or doorbell bit set -> panic) -> compose (descriptors) ->
-      ring (outstanding bit, doorbell, dev_cmd.complete) -> wait.
-      Timeout -> ufshcd_clear_cmd(): succeeds (controller drops the request)
-      or fails (its last poll saw the doorbell set). Then the locked section
-      of ufshcd_wait_for_dev_cmd(): bit already claimed -> wait again for the
-      delivery; bit pending and clear succeeded -> drop it (-EAGAIN); bit
-      pending and clear failed -> re-read the doorbell under the same lock:
-      cleared -> late completion, claim it and deliver to itself; still set
-      -> panic, with dev_cmd.lock still held.
-  controller  clears the doorbell (completes) at any time, or never.
-  IRQ, poll   ufshcd_poll(): claim under outstanding_lock (doorbell clear,
-      bit set -> clear the bit), then deliver (complete dev_cmd.complete).
-  stop        one ufshcd_hba_stop() at any time (the error handler does not
-      hold dev_cmd.lock): succeeds (doorbell cleared) or fails (doorbell
-      unchanged); a failed stop with the slot doorbell set panics.
+Every step below is a separate atomic transition:
+  submitters A and B (one holds dev_cmd.lock at a time, across the wait; B also
+      stands for the error handler's recovery NOP OUT)
+      lock -> check (ufshcd_crownlte_slot_idle(): bit or doorbell set ->
+      panic) -> compose -> ring (bit, dev_cmd.complete; the doorbell only if
+      the controller is enabled) -> wait.
+      Timeout -> ufshcd_clear_cmd(): succeeds (doorbell clear) or fails (its
+      last poll saw the doorbell set). Then the locked section: bit claimed
+      by someone else -> wait again for the delivery; bit pending and clear
+      succeeded -> drop it, return -EAGAIN; bit pending, clear failed ->
+      re-read the doorbell under the lock: set -> panic (dev_cmd.lock still
+      held); clear -> late completion: claim, keep the waiter published,
+      ufshcd_compl_one_cqe() (deliver) outside the lock, consume.
+  controller  clears the doorbell at any time (or never) while enabled.
+  IRQ, poll   ufshcd_poll(): claim (doorbell clear, bit set -> clear the
+      bit), then deliver (complete dev_cmd.complete) as a separate step.
+  LU reset    (once) the SDB LU-reset handler for LUN 0: claim the bit
+      whatever the doorbell, ufshcd_clear_cmd(): success -> deliver; failure
+      -> separate step: doorbell still set -> put the bit back; else deliver.
+  stop        (once) ufshcd_hba_stop() split in two: write HCE=0 (doorbell
+      cleared; or the disable does not take), and a later poll of HCE that
+      may observe a newer state; a competing re-enable (HCE=1) can run in
+      between. Round 5: the stop never panics.
 
 Properties:
-  P1 nothing is composed into a slot the controller may own (doorbell or bit
-     set) or while an old completion is between claim and delivery;
-  P2 a late completion never triggers panic (panic only with the doorbell set);
-  P3 a waiter is delivered only its own request's completion;
-  P4 after a failed clear with the bit pending and the doorbell set, the next
-     step is panic (no composition, no return);
-  P5 a failed stop with the slot doorbell set panics;
-  P6 a request is claimed at most once;
-  T  no stuck state (every non-final state has a step).
+  P0 the pre-check never panics (an unexpected pre-check panic is a failure);
+  P1 nothing is composed while the doorbell or bit is set or a claimed
+     completion (IRQ, poll, LU reset) is not yet delivered;
+  P2 every panic is justified: it is the waiter decision for its own pending
+     request after its own failed clear, with its doorbell set right then;
+  P3 a waiter gets only its own completion, at most once;
+  P4 after a failed clear, bit pending, doorbell set, the next step is panic;
+  P7 a waiter never returns while its request is claimed but not delivered,
+     still pending, or still in the doorbell;
+  T  no stuck state.
 Mutants, each must break its intended property: noreread (P2), nopanic (P4),
-noclaim (P3), nostoppanic (P5), split (P6: re-read and claim not atomic with
-the completers' claim).
+noclaim (P3), split (P3, delivered twice), stalestop (P2: the round-4 stop
+check panicking on a newer run's request), earlyreturn (P7: waiter returns
+while a claimed completion is still to be delivered).
 Exit 0 only if the model passes and every mutant breaks its own property.
 """
 import sys
 from collections import deque
 
-K = 2   # requests per submitter
+K = 2   # requests per submitter (B is also the EH's NOP OUT)
 
-FIELDS = ('lock', 'pa', 'pb', 'na', 'nb', 'db', 'outst', 'dcc', 'irq', 'poll',
-          'stopped', 'panic', 'nid', 'claimed')
+FIELDS = ('lock', 'pa', 'pb', 'na', 'nb', 'hce', 'db', 'outst', 'dcc', 'irq', 'poll',
+          'lu', 'lurun', 'stop', 'panic', 'nid', 'delivered')
 
 
 def steps(s, m):
@@ -60,113 +67,155 @@ def steps(s, m):
     if st['panic']:
         return out
 
+    def waiter_of(rid):
+        for me in ('a', 'b'):
+            ph = st['p' + me]
+            if isinstance(ph, tuple) and ph[1] == rid:
+                return me
+        return None
+
+    def ret(me, rid, extra):
+        """waiter returns; P7 check"""
+        v = None
+        held = [c for c in (st['irq'], st['poll']) if c == rid]
+        if st['lu'] is not None and st['lu'][1] == rid:
+            held.append(rid)
+        o = extra.get('outst', st['outst'])
+        d = extra.get('db', st['db'])
+        if held or o == rid or d == rid:
+            v = 'P7: waiter of %d returned while its request is still owned or undelivered' % rid
+        dd = dict(extra)
+        dd.update({'p' + me: 'idle', 'n' + me: st['n' + me] + 1, 'lock': None})
+        return mk(**dd), v
+
+    def deliver(rid, who, extra):
+        """completion of rid delivered by 'who'"""
+        v = None
+        d = dict(extra)
+        if rid in st['delivered']:
+            v = 'P3: request %d delivered twice' % rid
+        d['delivered'] = st['delivered'] + (rid,)
+        if st['dcc'] is not None:
+            if st['dcc'] != rid:
+                v = 'P3: waiter of %d got the completion of %d' % (st['dcc'], rid)
+            me = waiter_of(st['dcc'])
+            d['dcc'] = None
+            if me is not None:
+                d.update({'p' + me: 'idle', 'n' + me: st['n' + me] + 1, 'lock': None})
+        return mk(**d), v
+
     for me in ('a', 'b'):
         ph = st['p' + me]
-        n = st['n' + me]
-        pkey, nkey = 'p' + me, 'n' + me
-        if ph == 'idle' and n < K and st['lock'] is None:
-            out.append(('lock-' + me, mk(lock=me, **{pkey: 'locked'}), None))
+        pk = 'p' + me
+        if ph == 'idle' and st['n' + me] < K and st['lock'] is None:
+            out.append(('lock-' + me, mk(lock=me, **{pk: 'locked'}), None))
         if ph == 'locked':
             if st['outst'] is not None or st['db'] is not None:
-                # the slot may be owned: panic (never reached in the model)
-                out.append(('check-panic-' + me, mk(panic=True), None))
+                out.append(('check-panic-' + me, mk(panic=True), 'P0: unexpected pre-check panic'))
             else:
-                out.append(('check-' + me, mk(**{pkey: 'checked'}), None))
+                out.append(('check-' + me, mk(**{pk: 'checked'}), None))
         if ph == 'checked':
             v = None
-            if st['db'] is not None or st['outst'] is not None:
-                v = 'P1: composed while the controller may own the slot'
-            for c in (st['irq'], st['poll']):
-                if c is not None:
-                    v = 'P1: composed while an old completion is being delivered'
-            out.append(('compose-' + me, mk(**{pkey: 'composed'}), v))
+            if (st['db'] is not None or st['outst'] is not None or st['irq'] is not None or
+                    st['poll'] is not None or st['lu'] is not None):
+                v = 'P1: composed while the slot may be owned or a completion is undelivered'
+            out.append(('compose-' + me, mk(**{pk: 'composed'}), v))
         if ph == 'composed':
             nid = st['nid'] + 1
-            out.append(('ring-' + me, mk(db=nid, outst=nid, dcc=nid, nid=nid,
-                                          **{pkey: ('wait', nid)}), None))
-        if isinstance(ph, tuple) and ph[0] == 'wait':
-            rid = ph[1]
-            # clear succeeds: the controller drops the request
-            if st['db'] in (rid, None):
-                out.append(('clear-ok-' + me, mk(db=None if st['db'] == rid else st['db'],
-                                                 **{pkey: ('clearok', rid)}), None))
-            # clear fails: its last poll saw the doorbell set
-            if st['db'] == rid:
-                out.append(('clear-fail-' + me, mk(**{pkey: ('clearfail', rid)}), None))
-        if isinstance(ph, tuple) and ph[0] == 'clearok':
-            rid = ph[1]
-            if st['outst'] == rid:
-                out.append(('eagain-' + me, mk(outst=None, dcc=None, lock=None,
-                                               **{pkey: 'idle', nkey: n + 1}), None))
+            out.append(('ring-' + me, mk(db=nid if st['hce'] else None, outst=nid, dcc=nid,
+                                          nid=nid, **{pk: ('wait', nid)}), None))
+        if not isinstance(ph, tuple):
+            continue
+        kind, rid = ph
+        if kind == 'wait':
+            if st['db'] != rid:
+                out.append(('clear-ok-' + me, mk(**{pk: ('clearok', rid)}), None))
             else:
-                out.append(('rewait-' + me, mk(**{pkey: ('wait2', rid)}), None))
-        if isinstance(ph, tuple) and ph[0] == 'clearfail':
-            rid = ph[1]
+                out.append(('clear-ok-' + me, mk(db=None, **{pk: ('clearok', rid)}), None))
+                out.append(('clear-fail-' + me, mk(**{pk: ('clearfail', rid)}), None))
+        elif kind == 'clearok':
             if st['outst'] == rid:
-                if m == 'split':
-                    # re-read without the lock: decide, claim in a later step
-                    if st['db'] is None:
-                        out.append(('lateread-' + me, mk(**{pkey: ('late', rid)}), None))
-                    else:
-                        out.append(('lost-' + me, mk(panic=True), None))
-                elif m == 'nopanic':
-                    # upstream: forget the waiter, return -ETIMEDOUT, drop the lock
-                    v = 'P4: failed clear with the doorbell set did not panic' if st['db'] is not None else None
-                    out.append(('timeout-' + me, mk(dcc=None, lock=None,
-                                                    **{pkey: 'idle', nkey: n + 1}), v))
-                elif st['db'] is not None or m == 'noreread':
-                    v = None if st['db'] is not None else 'P2: panic on a late completion'
-                    out.append(('lost-' + me, mk(panic=True), v))
+                ns, v = ret(me, rid, {'outst': None, 'dcc': None})
+                out.append(('eagain-' + me, ns, v))
+            else:
+                out.append(('rewait-' + me, mk(**{pk: ('wait', rid)}), None))
+        elif kind == 'clearfail':
+            if st['outst'] == rid:
+                if m == 'nopanic':
+                    ns, v = ret(me, rid, {'dcc': None})
+                    if st['db'] is not None:
+                        v = 'P4: failed clear with the doorbell set did not panic'
+                    out.append(('timeout-' + me, ns, v))
+                elif m == 'split':
+                    out.append(('late-decided-' + me, mk(**{pk: ('lateread', rid)}), None)
+                               if st['db'] is None else ('lost-' + me, mk(panic=True), None))
+                elif st['db'] is not None:
+                    out.append(('lost-' + me, mk(panic=True), None))
+                elif m == 'noreread':
+                    out.append(('lost-' + me, mk(panic=True),
+                                'P2: panic on a late completion'))
                 else:
-                    # late completion: claim under the lock, deliver to itself
-                    cl = st['claimed'] + (rid,)
-                    v = 'P6: request claimed twice' if rid in st['claimed'] else None
+                    # claim, waiter stays published; deliver outside the lock
                     nout = st['outst'] if m == 'noclaim' else None
-                    cl2 = st['claimed'] if m == 'noclaim' else cl
-                    out.append(('late-' + me, mk(outst=nout, dcc=None, lock=None, claimed=cl2,
-                                                 **{pkey: 'idle', nkey: n + 1}), v))
+                    out.append(('late-claim-' + me, mk(outst=nout, **{pk: ('late', rid)}), None))
             else:
-                out.append(('rewait-' + me, mk(**{pkey: ('wait2', rid)}), None))
-        if isinstance(ph, tuple) and ph[0] == 'late':
-            rid = ph[1]
-            v = 'P6: request claimed twice' if rid in st['claimed'] else None
-            out.append(('lateclaim-' + me, mk(outst=None, dcc=None, lock=None,
-                                              claimed=st['claimed'] + (rid,),
-                                              **{pkey: 'idle', nkey: n + 1}), v))
+                if m == 'earlyreturn':
+                    ns, v = ret(me, rid, {'dcc': None})
+                    out.append(('return-unclaimed-' + me, ns, v))
+                else:
+                    out.append(('rewait-' + me, mk(**{pk: ('wait', rid)}), None))
+        elif kind == 'late':
+            ns, v = deliver(rid, me, {})
+            out.append(('late-deliver-' + me, ns, v))
+        elif kind == 'lateread':
+            # split mutant: claim after an unlocked decision
+            ns, v = deliver(rid, me, {'outst': None})
+            out.append(('late-deliver-' + me, ns, v))
     # controller
-    if st['db'] is not None:
+    if st['db'] is not None and st['hce']:
         out.append(('ctrl-complete', mk(db=None), None))
     # completers
     for c in ('irq', 'poll'):
-        cs = st[c]
-        if cs is None and st['outst'] is not None and st['db'] is None:
-            rid = st['outst']
-            v = 'P6: request claimed twice' if rid in st['claimed'] else None
-            out.append((c + '-claim', mk(**{c: rid, 'outst': None,
-                                            'claimed': st['claimed'] + (rid,)}), v))
-        if cs is not None:
-            d = {c: None}
-            v = None
-            if st['dcc'] is not None:
-                if st['dcc'] != cs:
-                    v = 'P3: waiter of %d delivered the completion of %d' % (st['dcc'], cs)
-                for me in ('a', 'b'):
-                    ph = st['p' + me]
-                    if isinstance(ph, tuple) and ph[1] == st['dcc'] and ph[0] in ('wait', 'wait2', 'clearok', 'clearfail'):
-                        d['p' + me] = 'idle'
-                        d['n' + me] = st['n' + me] + 1
-                        d['lock'] = None
-                d['dcc'] = None
-            out.append((c + '-deliver', mk(**d), v))
-    # one ufshcd_hba_stop()
-    if not st['stopped']:
-        out.append(('stop-ok', mk(db=None, stopped=True), None))
-        if st['db'] is not None and m != 'nostoppanic':
-            out.append(('stop-fail-panic', mk(stopped=True, panic=True), None))
-        elif st['db'] is not None:
-            out.append(('stop-fail', mk(stopped=True), 'P5: failed stop with the slot doorbell set did not panic'))
-        else:
-            out.append(('stop-fail', mk(stopped=True), None))
+        if st[c] is None and st['outst'] is not None and st['db'] is None:
+            out.append((c + '-claim', mk(**{c: st['outst'], 'outst': None}), None))
+        if st[c] is not None:
+            ns, v = deliver(st[c], c, {c: None})
+            out.append((c + '-deliver', ns, v))
+    # LU reset of LUN 0
+    if not st['lurun'] and st['lu'] is None and st['outst'] is not None:
+        out.append(('lu-claim', mk(lu=('cl', st['outst']), outst=None, lurun=True), None))
+    if st['lu'] is not None:
+        k, rid = st['lu']
+        if k == 'cl':
+            if st['db'] == rid:
+                out.append(('lu-clear-ok', mk(db=None, lu=('ok', rid)), None))
+                out.append(('lu-clear-fail', mk(lu=('fail', rid)), None))
+            else:
+                out.append(('lu-clear-ok', mk(lu=('ok', rid)), None))
+        elif k == 'ok':
+            ns, v = deliver(rid, 'lu', {'lu': None})
+            out.append(('lu-deliver', ns, v))
+        elif k == 'fail':
+            if st['db'] == rid:
+                out.append(('lu-reinsert', mk(outst=rid, lu=None), None))
+            else:
+                ns, v = deliver(rid, 'lu', {'lu': None})
+                out.append(('lu-deliver', ns, v))
+    # ufshcd_hba_stop(), split; competing re-enable
+    if st['stop'] is None:
+        out.append(('stop-write', mk(hce=0, db=None, stop='written'), None))
+        out.append(('stop-write-stuck', mk(stop='written'), None))
+    if st['stop'] == 'written':
+        if m == 'stalestop' and st['hce'] and st['db'] is not None:
+            # the round-4 check: observes HCE=1 (maybe a newer run), panics
+            w = waiter_of(st['db'])
+            ph = st['p' + w] if w else None
+            just = isinstance(ph, tuple) and ph[0] == 'clearfail'
+            out.append(('stop-observe-panic', mk(panic=True, stop='done'),
+                        None if just else 'P2: panic on a request whose own clear did not fail'))
+        out.append(('stop-observe', mk(stop='done'), None))
+    if st['stop'] in ('written', 'done') and not st['hce']:
+        out.append(('re-enable', mk(hce=1), None))
     return [(l, ns, v) for (l, ns, v) in out if ns != s]
 
 
@@ -174,11 +223,12 @@ def final(s):
     st = dict(zip(FIELDS, s))
     return st['panic'] or (st['pa'] == 'idle' and st['pb'] == 'idle' and
                            st['na'] == K and st['nb'] == K and
-                           st['irq'] is None and st['poll'] is None)
+                           st['irq'] is None and st['poll'] is None and st['lu'] is None)
 
 
 def run(m):
-    init = (None, 'idle', 'idle', 0, 0, None, None, None, None, None, False, False, 0, ())
+    init = (None, 'idle', 'idle', 0, 0, 1, None, None, None, None, None, None, False,
+            None, False, 0, ())
     seen = {init}
     q = deque([init])
     viol = []
@@ -196,8 +246,8 @@ def run(m):
     return len(seen), viol
 
 
-INTENDED = {'noreread': 'P2', 'nopanic': 'P4', 'noclaim': 'P3',
-            'nostoppanic': 'P5', 'split': 'P6'}
+INTENDED = {'noreread': 'P2', 'nopanic': 'P4', 'noclaim': 'P3', 'split': 'P3',
+            'stalestop': 'P2', 'earlyreturn': 'P7'}
 
 
 def main():

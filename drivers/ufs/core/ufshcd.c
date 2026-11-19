@@ -3140,18 +3140,21 @@ static bool ufshcd_crownlte_qst_dry(struct ufs_hba *hba)
 }
 
 /*
- * Fix round 4 (ufs-query-guard.md section 11): fail-stop, diagnostic hosts
- * only. If the reserved device-management slot may still be owned by the
- * controller, the kernel panics on the spot (the trial bootargs carry
- * panic=30, so the phone restarts and the run is INCONCLUSIVE):
+ * Fix rounds 4-5 (ufs-query-guard.md sections 11-12): fail-stop, diagnostic
+ * hosts only. If the reserved device-management slot may still be owned by
+ * the controller, the kernel panics on the spot (a halted kernel; the board
+ * resets only if a watchdog is armed - section 12):
  * - ufshcd_wait_for_dev_cmd(): a timed-out request whose clear failed, its bit
  *   still pending and its doorbell bit still set when re-read under
  *   outstanding_lock (a doorbell already cleared is a late completion,
- *   claimed and delivered normally); the waiter still holds dev_cmd.lock,
- *   so no other request can be composed first;
- * - ufshcd_hba_stop() failing with the slot's doorbell bit set;
+ *   claimed and delivered through the normal completion path); the waiter
+ *   still holds dev_cmd.lock, so no other request can be composed first;
  * - the slot's outstanding or doorbell bit found set before composing (no
  *   path leaves it set; checked as an invariant).
+ * Round 5 removed the ufshcd_hba_stop() check (S25): the reserved doorbell
+ * is only ever set by a waiter that holds dev_cmd.lock until its bit is
+ * claimed with the doorbell clear, or until this decision, so a set doorbell
+ * at a stop always has a live waiter whose own decision covers it.
  * There is no latch and no recovery path of our own.
  */
 static void __noreturn ufshcd_crownlte_slot_lost(struct ufs_hba *hba,
@@ -3578,43 +3581,51 @@ retry:
 			bool diag = ufshcd_crownlte_diag(hba);
 			bool late = false, lost = false;
 
-			dev_err(hba->dev, "%s: failed to clear tag %d\n",
-				__func__, lrbp->task_tag);
+			/* mode off: logged here as upstream; diagnostic: below */
+			if (!diag)
+				dev_err(hba->dev, "%s: failed to clear tag %d\n",
+					__func__, lrbp->task_tag);
 
 			spin_lock_irqsave(&hba->outstanding_lock, flags);
 			pending = test_bit(lrbp->task_tag,
 					   &hba->outstanding_reqs);
 			if (pending) {
-				hba->dev_cmd.complete = NULL;
 				/*
-				 * crownlte (Fix round 4, fail-stop; S18): re-read
-				 * the doorbell under the same lock. Cleared since
-				 * the clear's last poll: a late completion that no
-				 * completer has claimed yet - claim it here, as
-				 * ufshcd_poll() would, and deliver it below. Still
+				 * crownlte (Fix rounds 4-5, fail-stop; S18, S28):
+				 * re-read the doorbell under the same lock. Still
 				 * set: the controller may own the slot - panic,
 				 * with dev_cmd.lock still held by this waiter.
+				 * Cleared since the clear's last poll: a late
+				 * completion no completer has claimed yet - claim
+				 * it here as ufshcd_poll() does, keep the waiter
+				 * published, run ufshcd_compl_one_cqe() outside
+				 * the lock and consume it through the normal
+				 * wait path below.
 				 */
-				if (diag) {
-					if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
-					    BIT(lrbp->task_tag)) {
-						lost = true;
-					} else {
-						__clear_bit(lrbp->task_tag,
-							    &hba->outstanding_reqs);
-						late = true;
-					}
+				if (!diag) {
+					hba->dev_cmd.complete = NULL;
+				} else if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
+					   BIT(lrbp->task_tag)) {
+					hba->dev_cmd.complete = NULL;
+					lost = true;
+				} else {
+					__clear_bit(lrbp->task_tag,
+						    &hba->outstanding_reqs);
+					late = true;
 				}
 			}
 			spin_unlock_irqrestore(&hba->outstanding_lock, flags);
-			if (lost)
+			if (lost) {
+				dev_err(hba->dev, "%s: failed to clear tag %d\n",
+					__func__, lrbp->task_tag);
 				ufshcd_crownlte_slot_lost(hba, "request timed out, clear failed, doorbell still set");
+			}
 			if (late) {
-				dev_warn(hba->dev, "ufs diag: device-management request completed after its clear attempt; delivered as a normal completion\n");
-				err = ufshcd_get_tr_ocs(lrbp, NULL);
-				if (!err)
-					err = ufshcd_dev_cmd_completion(hba, lrbp);
-				return err;
+				dev_warn(hba->dev, "ufs diag: device-management request %d completed after its clear attempt; delivered through the normal completion path\n",
+					 lrbp->task_tag);
+				ufshcd_compl_one_cqe(hba, lrbp->task_tag, NULL);
+				time_left = 1;
+				goto retry;
 			}
 
 			if (!pending) {
@@ -5274,17 +5285,6 @@ void ufshcd_hba_stop(struct ufs_hba *hba)
 					10, 1);
 	if (err)
 		dev_err(hba->dev, "%s: Controller disable failed\n", __func__);
-
-	/*
-	 * crownlte (ufs-query-guard.md Fix round 4, fail-stop; S9): on a
-	 * diagnostic host, a failed stop while the device-management slot's
-	 * doorbell bit is set gives no proof that the controller has stopped
-	 * fetching that slot: panic.
-	 */
-	if (err && ufshcd_crownlte_diag(hba) &&
-	    (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
-	     BIT(hba->reserved_slot)))
-		ufshcd_crownlte_slot_lost(hba, "controller disable failed with the slot doorbell set");
 }
 EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
 
