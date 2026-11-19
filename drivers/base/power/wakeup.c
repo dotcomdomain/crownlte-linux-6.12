@@ -22,6 +22,7 @@
 #include <trace/events/power.h>
 
 #include "power.h"
+#include <linux/crownlte_trial_wakeup.h>
 
 #define list_for_each_entry_rcu_locked(pos, head, member) \
 	list_for_each_entry_rcu(pos, head, member, \
@@ -903,6 +904,42 @@ void pm_print_active_wakeup_sources(void)
 }
 EXPORT_SYMBOL_GPL(pm_print_active_wakeup_sources);
 
+#ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
+/*
+ * crownlte trial (int16-sleepu-r5; only with DT /chosen
+ * crownlte,trial-wakeup-names): at a suspend abort, every active wakeup
+ * source on its own line. The "Pending Wakeup Sources:" summary is cut at
+ * MAX_SUSPEND_ABORT_LEN (256) bytes and the per-source pm_pr_dbg() lines
+ * need pm_debug_messages, so long trial names could hide a source.
+ */
+static void crownlte_trial_print_pending(void)
+{
+	struct wakeup_source *ws;
+	int srcuidx, n = 0;
+
+	if (!crownlte_trial_wakeup_names_on())
+		return;
+	srcuidx = srcu_read_lock(&wakeup_srcu);
+	list_for_each_entry_rcu_locked(ws, &wakeup_sources, entry) {
+		if (!ws->active)
+			continue;
+		if (++n > 32) {
+			pr_info("crownlte trial: pending wakeup source: (more not shown)\n");
+			break;
+		}
+		pr_info("crownlte trial: pending wakeup source: %s (event_count %lu active_count %lu)\n",
+			ws->name, ws->event_count, ws->active_count);
+	}
+	srcu_read_unlock(&wakeup_srcu, srcuidx);
+	if (!n)
+		pr_info("crownlte trial: pending wakeup source: none active (an event was counted)\n");
+}
+#else
+static inline void crownlte_trial_print_pending(void)
+{
+}
+#endif
+
 /**
  * pm_wakeup_pending - Check if power transition in progress should be aborted.
  *
@@ -932,7 +969,9 @@ bool pm_wakeup_pending(void)
 		pm_print_active_wakeup_sources();
 		pm_get_active_wakeup_sources(suspend_abort,
 					     MAX_SUSPEND_ABORT_LEN);
-		log_suspend_abort_reason(suspend_abort);
+		/* the text holds wakeup-source names: never a format string (Sol r4 R1-S1) */
+		log_suspend_abort_reason("%s", suspend_abort);
+		crownlte_trial_print_pending();
 		pr_info("PM: %s\n", suspend_abort);
 	}
 
