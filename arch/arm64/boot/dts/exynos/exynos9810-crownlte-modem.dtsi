@@ -11,7 +11,9 @@
  *    (only 4.9 get_system_rev() read them, compiled out there);
  *  - mcu_ipc@14170000 (DT49:13164-13173) with the GATE_MAILBOX_AP2CP clock;
  *  - shmem (DT49:12600-12609) sizes;
- *  - the modem_if reservation (already no-map) gets its 4.9 compatible.
+ *  - the modem_if reservation (already no-map) gets its 4.9 compatible;
+ *  - so does the cp-ram-logging reservation (already no-map), for the CP
+ *    memory map check only (never mapped, D10).
  * 6.12 additions: samsung,pmu-syscon (read-only discovery), the MIF/INT
  * devfreq phandles (CP DVFS requests and clock table). The owner gate is
  * NOT in this file: modem-m0.dtsi (read only) or modem-m1.dtsi (G-CP).
@@ -22,6 +24,14 @@
 
 &{/reserved-memory/modem-if@f0000000} {
 	compatible = "exynos,modem_if";
+};
+
+/*
+ * The CP memory map's LOG bin lies here (4.9 node cp_ram_logging, same
+ * compatible): shm_ipc records it to check that bin, never maps it (D10).
+ */
+&{/reserved-memory/cp-ram-logging@f9200000} {
+	compatible = "exynos,cp_ram_logging";
 };
 
 / {
