@@ -18,7 +18,8 @@ retry), after earlier kernel init has run. It is the *state at subsys_initcall*.
 attribute that state to the bootloader: a kernel component that ran earlier could have changed a
 domain. The evaluator labels it that way.
 
-**Status.** Code, DT, host tests and the build are done; Sol R1 fix round 1 applied (section 11).
+**Status.** Code, DT, host tests and the build are done; Sol R1 and R2 fix rounds applied (sections 11
+and 12; round 2 changed host tools only).
 Not done yet: the merge onto the UFS query-guard branch (waits for that branch's approval), the pack,
 the pack-stage DT/binding checks (section 6), the next Sol review and the run.
 
@@ -173,25 +174,41 @@ tools/testing/crownlte/mm0a-eval.py <pack-dir>/serial-ready.bin --runner success
 The last line is `mm0a-eval: RESULT=<PASS|INCONCLUSIVE|FAIL>` (exit 0 / 2 / 1). `--runner` is the trial
 runner's status (its confirmed new 4.9 boot and verified RECOVERY restore) and `--runner-version` the
 runner version used; `--static` is the outcome of the forbidden-call grep and the section 6 DT checks.
-Any of them missing means not established, so at best INCONCLUSIVE. The rules below are the fix round 1
-rules (section 11).
+Any of them missing means not established, so at best INCONCLUSIVE. The rules below are the fix round 2
+rules (sections 11 and 12).
 
-**Parsing.** Only sequenced kmsg frames (`^<prio>,<seq>,<us>,[^;]*;message`) are evidence, deduplicated
-by seq, with their kmsg timestamps kept. Console copies, `L;` logcat copies and kmsg dictionary lines
-never count as presence. They and every copy of every frame are still scanned for probe/start/fault
-text, which is a FAIL wherever it appears (the brief's patterns; `DEBUG:` does not match `BUG:`).
-- **Serial splices.** The host reader can merge two lines (seen 8 times in the real r7 capture). A frame
-  copy holding an embedded frame header is spliced. When a seq has several copies, the one clean copy is
-  kept. A survey or vehicle frame (`mmpd-survey:`, `crownlte-diag:`, the UFS device, `scsi host`) whose
-  content cannot be settled that way is counted as **lost**.
-- **Capture loss.** kmsg seq starts at 0, so every seq from 0 to the last one seen that has no frame is
-  a gap. A gap is **accounted for** only if its seqs are exactly the expected survey records missing
-  between the neighbouring present survey records (the kernel prints a fixed sequence: target records,
-  2 parts per sample, summary, two candidates, the change parts, done). Any other gap could conceal a
-  probe, start or fault frame: **INCONCLUSIVE**. So a lost survey sample leaves the six-of-eight rule
-  usable; a lost heartbeat or any lost non-survey frame does not.
+**Parsing.** Only sequenced kmsg frames are evidence:
+`^<prio 1-3 digits>,<seq 1-8 digits>,<usec 1-15 digits>,<flag - c or +>[,<fields>];<message>`, every
+number ASCII-only and bounded (a line that starts like a frame but breaks this is a malformed header,
+INCONCLUSIVE). Frames are deduplicated by seq, kmsg timestamps kept. `/dev/kmsg` escapes every byte
+outside 0x20..0x7e, so a genuine frame body is printable ASCII. `L;` logcat copies, `P;` container lines,
+kmsg dictionary lines and any other unsequenced text never count as presence. They and every copy of
+every frame are still scanned for probe/start, fault and UFS-probe-progress text, which is a FAIL
+wherever it appears (the brief's patterns; `DEBUG:` does not match `BUG:`).
+- **Splices and corrupt copies (S9).** A frame copy is spliced or corrupt if its body holds an embedded
+  frame header, a `L;`/`P;` line start, a kmsg dictionary key (`SUBSYSTEM=`, `DEVICE=`), or a byte outside
+  printable ASCII. A seq is kept only if its content is settled: exactly one clean copy, and every other
+  copy a splice with the same identity (prio, timestamp, flag) whose text before the splice point is a
+  prefix of the clean one. Anything else (a spliced or corrupt single copy, two different clean copies,
+  a different identity) makes the seq **lost**, whatever its text.
+- **Capture loss (S1, S8).** kmsg seq starts at 0, so every seq from 0 to the last one seen without a
+  settled frame is lost; gaps are kept as intervals. **Every gap is INCONCLUSIVE.** Owner and Sol
+  ruling (R2): a gap could be cleared only with independent evidence that every missing seq was a survey
+  record *and* that the transport deletes whole frames only. This capture path also splices frame
+  contents, so nothing is cleared until a clean capture path proves that. Every absent mandatory survey
+  record is INCONCLUSIVE too, including one absent from an interval with no missing seq at all. A
+  diagnostic lists, per absent record, the gap slots its print order and its sample's time window would
+  allow, or "no eligible slot" when capture loss cannot explain it.
 - **Device-side loss.** A heartbeat with `kmsg_lost` or `cache_dropped` nonzero is INCONCLUSIVE, gaps
   or not.
+- **Exact vehicle records.** The held, PID1, snapshot and deadline records must be the exact build-60
+  texts. Every heartbeat must match the full build-60 field grammar (all 35 heartbeats of the real r7
+  capture do). Its constant fields (`USB stage`, `errno`, `udc`, `kernel`, `ufs_stage`, `ufs_errno`,
+  `sleep_ok`) must be identical in every heartbeat of the run. The timer record must full-match, with
+  `errno=0` and `clock_sample_valid=1`. Anything else is malformed: INCONCLUSIVE.
+
+Because every gap or absent record is INCONCLUSIVE, the brief's "at least 6 of 8 periodic samples" rule
+is still checked but cannot by itself make a run with lost samples PASS.
 
 A sample is **observed** only if both its parts are present. Every survey frame is checked against
 section 3: format with bounded numbers (s=0..9, at most 8 changes per line, at most 144 changes in 18
@@ -218,7 +235,7 @@ record per key, all survey records in the kernel's print order.
    snapshot frame, in seq order;
 6. **no probe or start**: no `UFS probe frame accepted` / `ROMRAM start frame accepted` text anywhere;
    no `scsi host`, `ufshcd`, `UFS probe bind` or other `11120000.ufs` frame after the held record;
-   every `crownlte-diag: alive` heartbeat well formed (each key once, numeric) with
+   every `crownlte-diag: alive` heartbeat well formed (the full field grammar, each key once) with
    `probe_req=0 probe_ok=0 start_req=0 container=0` (a duplicated key with any nonzero value is a FAIL);
 7. **held-state evidence through the deadline**: the heartbeats before the deadline records have
    increasing `elapsed_ms` with no hole over 20 s (start, between heartbeats, and to 420000); each
@@ -228,19 +245,21 @@ record per key, all survey records in the kernel's print order.
    clock_sample_valid=1` after the survey's `done`, its elapsed time consistent (5 s) with its kmsg
    timestamp minus the PID1 frame's; then the `diagnostic deadline reached; independent child requesting
    default restart` frame. kmsg timestamps may not step back more than 50 ms along seq;
-9. no capture loss other than accounted-for survey records; no device-side loss;
+9. no capture loss at all (no gap, no lost seq, no absent survey record); no device-side loss;
 10. runner success with a recorded version; static checks passed;
 11. no fault text and no survey frame outside section 3.
 
 **FAIL:** a `rejected` or `final` record; a wrong target node/res; any `ERR` read; probe/start text
-anywhere, a nonzero heartbeat counter or UFS probe progress; fault text anywhere; any malformed,
-out-of-range, duplicate, out-of-order or self-inconsistent survey record, a periodic sample before its
-due time, or completion totals that do not match the path; static checks failed.
+anywhere, a nonzero heartbeat counter or UFS probe progress (text anywhere, or a frame after the held
+record); fault text anywhere; any malformed, out-of-range, duplicate (records or change entries),
+out-of-order or self-inconsistent survey record, a periodic sample with `pidx=-` or before its due
+time, or completion totals that do not match the path; static checks failed.
 
-**INCONCLUSIVE** (not PASS, not FAIL): any missing record or sample needed above; fewer than 6 timed
-periodic samples; no timed sample in the held window; unaccounted capture loss or device-side loss;
-an out-of-order vehicle chain, deadline or READY evidence; clock disagreements; heartbeat holes or
-malformed heartbeats; runner no success, no version, or not given; static checks not given.
+**INCONCLUSIVE** (not PASS, not FAIL): any missing record or sample; any capture gap, lost seq, absent
+survey record or device-side loss; a malformed frame header, vehicle record, timer record or heartbeat;
+heartbeat constant fields that change; fewer than 6 timed periodic samples; no timed sample in the held
+window; an out-of-order vehicle chain, deadline or READY evidence; clock disagreements; heartbeat holes;
+runner no success, no version, or not given; static checks not given.
 
 **Host-computed results** (they feed G-MMPD / G-MMPD-FIRST): for G2D and MFC the verdict counts over
 the observed samples, `stable = yes` iff all observed samples agree, and the number of observed samples
@@ -309,43 +328,64 @@ register_reboot_notifier  regmap_read  snprintf  system_unbound_wq  vscnprintf
 
 ## 6. DT check (brief section 6)
 
-`tools/testing/crownlte/mm0a-dt-check.py`: a raw FDT parse (node set, property names per node,
-memory reservation block, `/model`, the resolved target) plus the phandle-aware `tree()` from
-`/mnt/ssd/int14-tools/i14check.py` as `r4check.py` uses it. Both DTBs were built with
-`/mnt/ssd/int14-tools/romram-src/build-dtb.sh` (`KSRC=/mnt/ssd/mm0a`, `KO=/mnt/ssd/mm0a-out`) at
-`469909120` and rebuilt byte-identical at fix round 1. Each has the same 33 pre-existing dtc warnings as
-the int16 trial DTBs.
+`tools/testing/crownlte/mm0a-dt-check.py`: a bounded raw FDT parse plus the phandle-aware `tree()` from
+`/mnt/ssd/int14-tools/i14check.py` as `r4check.py` uses it.
+- The parse checks every header offset and size against the declared and the actual blob size, and
+  bounds every scan; a malformed DTB is a FAIL, never a hang (S14).
+- The node set must be the reference's plus exactly `/pd-survey`, every property of every common node
+  must be byte-identical except the root `/model` (S11), and the memory reservation block identical.
+
+Both DTBs were built with `/mnt/ssd/int14-tools/romram-src/build-dtb.sh` (`KSRC=/mnt/ssd/mm0a`,
+`KO=/mnt/ssd/mm0a-out`) at `469909120`, and rebuilt byte-identical at fix rounds 1 and 2. Each has the
+same 33 pre-existing dtc warnings as the int16 trial DTBs.
 
 **Two stages.** Without the pack inputs the checker ends in `PARTIAL` (exit 3), never `PASS`. A final
-`PASS` (exit 0) needs, in addition, `--extracted` (the DTB unpacked from the packed recovery.img, item
-2), `--config` (the build dir's `.config`, item 6) and the **pack binding**:
+`PASS` (exit 0) needs `--record <D>/record.json --recovery <pack>/recovery.img` (S10).
 
-```
---tree <merged tree> --build-dir <O> --image <pack Image> --guard-commit <guard sha> --survey-commit <sha>
-```
+1. **Build record**, made on the build host right after the build:
 
-The binding requires:
-- the guard and survey commits to be ancestors of the tree HEAD;
-- no tracked changes in the tree, and `<O>/source` pointing to the tree;
-- `<O>/arch/arm64/boot/Image` to have the pack Image's sha256, and the Image to hold
-  `ufs diag guard self-test:` (`--guard-string`) and `mmpd-survey: pmu-target ok node=`;
-- `--config` to be `<O>/.config`.
+   ```
+   tools/testing/crownlte/mm0a-build-record.py --tree <merged tree> --build-dir <O> --out-dir <D>
+   ```
 
-It prints HEAD, the guard commit and the Image sha256 together. The guard branch keeps the existing
-`CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO` option (`/mnt/ssd/ufsq/drivers/ufs/host/Kconfig:155`), which
-item 6 already requires; the binding is what ties the guard to the pack Image. The first guard commit
-today is `52cf5131c`; use the approved branch's commit.
+   It records the tree HEAD and any tracked changes; the approved guard commit that is an ancestor of
+   HEAD, or null; the survey driver's git blob; the build dir's source; the Image sha256 and size; the
+   config embedded in the Image (IKCONFIG, extracted in Python) and the build `.config`; and both DTBs,
+   rebuilt there from the tree and written to `<D>`. It prints the record's sha256 for the pack
+   PROVENANCE.
+2. **Pinned identities.** `PINNED_GUARDS` (approved guard commit -> marker `ufs diag guard self-test:`)
+   and `PINNED_SURVEY_BLOBS` live in `mm0a-build-record.py`. They change only by a reviewed commit and
+   have no command-line override. `PINNED_GUARDS` is **empty** until `crownlte-ufs-query-guard` is
+   approved, so no pack can pass the binding before then. The pinned survey blob is `45646d26ecbe`, the
+   fix round 1 driver.
+3. **`mm0a-dt-check.py --record ... --recovery ...`** requires:
+   - the record made by this tree's `mm0a-build-record.py` (tool sha256);
+   - its guard commit pinned and its survey blob pinned;
+   - no tracked changes, the build dir's source equal to the tree, and the embedded config equal to the
+     build `.config`;
+   - `--trial`/`--ref` equal to the record's DTBs.
+
+   It then **extracts from the recovery.img itself**: the Android boot header's kernel part (the shim
+   loader), exactly one arm64 Image header in it, and the Image there, with the record's sha256. From that
+   Image it checks the embedded config (the record's sha256 and the required options) and the pinned guard
+   marker and survey marker. It also requires exactly one valid FDT in the loader outside the Image, with
+   the record's trial DTB sha256. That extracted DTB is the one the DT checks compare.
+
+The guard branch keeps the existing `CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO` option
+(`/mnt/ssd/ufsq/drivers/ufs/host/Kconfig:155`), which the required options include. The pinned commit and
+marker are what tie the guard to the packed Image.
 
 | DTB | sha256 |
 |---|---|
 | trial `exynos9810-crownlte-romram-v23a-int16-mm0a.dtb` | `3aeba28fa6e2299dd018d5da1504c4490723ac9564c6ea8d24a3e70c85780491` |
 | reference `exynos9810-crownlte-romram-v23a-int16-mm0a-ref.dtb` (int14 trial + fw-path, never packed) | `227286c65305eb3864ecc4c1f55a3dc4e2428da614b1023fadb94bec29ac3e27` |
 
-Result, build stage (`/mnt/ssd/mm0a-tools/dt-check-r1.log`; abridged):
+Result, build stage (`/mnt/ssd/mm0a-tools/dt-check-r2.log`; abridged: the per-property item 5 and
+item 6 lines are merged, and the reg line is annotated in hex):
 
 ```
 PASS  raw node set: reference + exactly /pd-survey (added ['/pd-survey'], removed [])
-PASS  raw property names identical on every common node
+PASS  every common-node property byte-identical except /model
 PASS  memory reservation block identical
 tree diff (ref -> trial), 6 properties:
    /pd-survey/compatible: None -> "crownlte,exynos9810-pd-survey"
@@ -356,24 +396,28 @@ tree diff (ref -> trial), 6 properties:
    /pd-survey/status: None -> "okay"
 PASS  item 3: only property difference is /pd-survey with exactly its six properties
 PASS  item 4: trial /model is the brief's string
-PASS  item 5: phandle resolves to /soc@0/system-controller@14060000
-PASS  item 5: target compatible = ['samsung,exynos9810-pmu', 'samsung,exynos7-pmu', 'syscon']
-PASS  item 5: target reg = ['0x14060000', '0x10000'] (address-cells 1, size-cells 1) -> 0x14060000+0x10000
-PASS  item 5: target has no clocks / resets / hwlocks / power-domains; status absent
 PASS  raw /pd-survey property set: ['compatible', 'crownlte,survey-count', 'crownlte,survey-first-ms', 'crownlte,survey-period-ms', 'samsung,pmu-syscon', 'status']
-PASS  item 6: UFS node /soc@0/ufs@11120000 has crownlte,read-only-diagnostic
+PASS  item 5: samsung,pmu-syscon resolves to /soc@0/system-controller@14060000
+PASS  item 5: target compatible = ['samsung,exynos9810-pmu', 'samsung,exynos7-pmu', 'syscon']
+PASS  item 5: target reg -> 335937536+65536            (0x14060000 + 0x10000)
+PASS  item 5: target has no clocks / resets / hwlocks / power-domains; status None
+PASS  item 6: UFS node ['/soc@0/ufs@11120000'] has crownlte,read-only-diagnostic
 PASS  item 6: no 'ref_clk' / 'ref-clk-freq' string in the DTB
 PASS  item 6 config: SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO=y, SCSI_UFS_BSG and CHR_DEV_SG not set, EXYNOS9810_PD_SURVEY=y
 PASS  only the mm0a trial DTS includes the survey dtsi
-NOT RUN: item 2 (--extracted); pack binding (--tree, --build-dir, --image, --guard-commit, --survey-commit)
-mm0a-dt-check: PARTIAL (build-stage checks passed; pack-stage checks not run)
+NOT RUN: pack checks (--record, --recovery)
+mm0a-dt-check: PARTIAL (build-stage checks passed; pack checks not run)
 ```
 
-The trial `/model` is exactly the brief's string; the reference keeps int14's. Sol's mutated DTBs FAIL:
-`dt-empty-node` (an extra empty node, which the property-only compare of round 0 missed) on the node
-set, `dt-mutation` on the node set, the memory reservation block and item 3. The binding run against
-this tree (no guard commit yet) FAILs on the guard ancestry and the guard string, as it must. Still
-open, all at the pack: item 2, the binding, and the capture-script check.
+The trial `/model` is exactly the brief's string; the reference keeps int14's. These FAIL:
+- Sol's R1 mutated DTBs: `dt-empty-node` on the node set; `dt-mutation` on the node set, the memory
+  reservation block and item 3;
+- R2 `broken-phy.dtb` (only `/soc@0/phy@11100000:phandle` changed) on the common-node value compare;
+- R2 `bad-reserve-offset.dtb` as malformed, in milliseconds.
+
+This build's own record with its Image and DTB, in a synthetic recovery.img, FAILs on only two checks:
+the guard commit is not pinned (none is yet), and the Image lacks the guard marker. Still open, all at
+the pack: the pack-stage run on the real recovery.img, and the capture-script check.
 
 ## 7. Build
 
@@ -396,8 +440,17 @@ section 7).
 
 ## 8. Host tests
 
-`tools/testing/crownlte/mm0a-survey-test.sh` (from the tree; fix round 1 log
-`/mnt/ssd/mm0a-tools/tests-r1.log`), **PASS**:
+`tools/testing/crownlte/mm0a-survey-test.sh` (from the tree; fix round 2 log
+`/mnt/ssd/mm0a-tools/tests-r2.log`), **PASS**. Fix round 2 counts, which supersede the round 1 counts
+listed below:
+- `mm0a-eval-test.py`: 96 runs, 0 bad. That is 64 synthetic cases and 32 fixture/real runs: Sol R1's 19,
+  Sol R2's 12 evaluator repros, and the real r7 capture;
+- `r2-large-seq` under a 64 MiB limit: INCONCLUSIVE, no MemoryError;
+- `mm0a-eval-fuzz.py`: 4000 mutated captures, 0 violations (section 12);
+- `mm0a-dt-check-test.py`: 19 cases, 0 bad. These are the pack stage on synthetic recovery images, Sol's
+  R2 DTB repros, and this build's own record and Image (FAIL only for the missing approved guard).
+
+Round 1 suite contents, all still run:
 
 - the forbidden-call grep (empty) and the regmap/syscon call set;
 - the real driver in the host harness, 20 scenarios, 0 failed harness checks. The scenarios: normal,
@@ -467,13 +520,17 @@ counters `kmsg_lost=0 cache_dropped=0`) would now make a run INCONCLUSIVE by the
 1. Once `crownlte-ufs-query-guard` is approved, merge these commits onto it and rebuild with the same
    config delta (the guard keeps `CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO`).
 2. Rebuild the two DTBs at the merged commit; rerun `mm0a-survey-test.sh` and the forbidden-call grep.
-3. Sol review, then pack. Run `mm0a-dt-check.py` with every pack-stage argument (section 6): the DTB
-   unpacked from recovery.img, the build `.config`, and the binding to the merged tree, the approved
-   guard commit, the merged survey commit and the pack Image. Only `mm0a-dt-check: PASS` (exit 0) clears
-   the static item; `PARTIAL` does not.
-4. The capture-script check (READY-only: contains `CROWNLTE-UFS-READY-1`, not `CROWNLTE-UFS-PROBE-1` or
-   `CROWNLTE-ROMRAM-START-1`), then `run-trial.sh <pack-dir> 470 <pack-dir>\ready-capture.ps1`.
-5. Judge with `mm0a-eval.py` (section 4), passing the runner status and version.
+3. Pin the approved guard commit in `PINNED_GUARDS` (`mm0a-build-record.py`) by a reviewed commit. If
+   the merge changes the survey driver blob, pin the reviewed blob too. Make the build record from the
+   clean merged tree (`mm0a-build-record.py`, section 6) and record its sha256 in PROVENANCE.
+4. Sol review, then pack. Run `mm0a-dt-check.py --record <D>/record.json --recovery <pack>/recovery.img`
+   with `--trial`/`--ref` from `<D>`. Only `mm0a-dt-check: PASS` (exit 0) clears the static item;
+   `PARTIAL` does not.
+5. The capture-script check (READY-only: contains `CROWNLTE-UFS-READY-1`, not `CROWNLTE-UFS-PROBE-1` or
+   `CROWNLTE-ROMRAM-START-1`), then `run-trial.sh <pack-dir> 470 <pack-dir>\ready-capture.ps1`. With the
+   current serial reader a run with any splice loss is INCONCLUSIVE (section 12); the clean-capture work
+   on the PC serial reader should land first.
+6. Judge with `mm0a-eval.py` (section 4), passing the runner status and version.
 
 ## 11. Fix round 1 (GPT-6.2-Sol R1, high: CHANGES)
 
@@ -508,3 +565,76 @@ INCONCLUSIVE, and the remedy is a cleaner capture (or a rerun), not a looser eva
 **Fix round 1 build.** The Image changed only by S7: `847e3129...` (section 7). The DTBs did not change
 (trial `3aeba28f...`, reference `227286c6...`). The forbidden-call grep is still empty. The imports
 differ from round 0 only by `disable_delayed_work_sync` replacing `cancel_delayed_work_sync`.
+
+(Superseded in round 2: the S1 row's "accounted for" gaps. No gap is cleared any more, so `missing-two`
+is now INCONCLUSIVE; see section 12.)
+
+## 12. Fix round 2 (GPT-6.2-Sol R2, high: CHANGES; host tools only)
+
+Sol confirmed the driver side: `disable_delayed_work_sync` is correct (S7), the forbidden-call scan is
+empty, the config delta is one line, and the hashes match. The driver, the DT and the Image are
+unchanged in round 2 (Image `847e3129...`, DTBs `3aeba28f...`/`227286c6...`, rebuilt byte-identical).
+Every R2 reproduction (`/mnt/ssd/sol-mm0a-r2/`) is a regression case: the 12 evaluator captures as
+`mm0a-fixtures/r2-*.bin.xz` in `mm0a-eval-test.py`, and the DTBs and binding repros in
+`mm0a-dt-check-test.py`.
+
+**Gap ruling (owner and Sol).** Every unexplained gap and every reported device-side loss stays
+INCONCLUSIVE. A gap may be cleared only with independent evidence that every missing seq was a survey
+record *and* that the transport deletes whole frames only. This capture path also splices frame
+contents, so nothing is cleared until proven; the clean-capture work on the PC serial reader is
+separate.
+
+| Item | Finding | Fix | Regression |
+|---|---|---|---|
+| S8 (blocker) | Survey gap accounting cleared unrelated loss: `sample-gap-too-early` gave the missing 30 s sample a gap that an intact 17.194 s heartbeat follows (PASS); `sample-no-gap-elsewhere` passed with a whole sample absent from an interval with no missing seq. | Accounting removed: every gap (intervals from seq 0) is INCONCLUSIVE, and every absent mandatory survey record is INCONCLUSIVE, gap or not. A diagnostic gives each absent record its eligible gap slots by print order and by its sample's time window (the frames around the slot must allow the due time), or "no eligible slot". | `r2-sample-gap-too-early` (p1/3, p2/3: no eligible slot), `r2-sample-no-gap-elsewhere`, `r2-sample-with-no-gap`: INCONCLUSIVE; R1 `missing-two`: INCONCLUSIVE |
+| S9 (blocker) | A visibly spliced frame counted as intact: seq 12 (a truncated `WARN` prefix plus an embedded header) had no clean copy but was kept because its prefix was not survey/vehicle text. | Every unresolved splice or conflict is lost whatever its prefix. A clean copy is accepted only with every other copy a splice of the same identity (prio, timestamp, flag) whose pre-splice text is a prefix of it. Splice markers now also cover `L;`/`P;` line starts, kmsg dictionary keys, and any byte outside printable ASCII (`/dev/kmsg` escapes all of those). | `r2-noncritical-splice`: INCONCLUSIVE (seq 12 lost) |
+| S10 (high) | Pack PASS could clear a guardless Image: the pre-guard Image passed with `--guard-commit e98ad47f0 --guard-string 'mmpd-survey: pmu-target ok node='`. | `--guard-commit`/`--guard-string` removed. Guard commit and marker pinned in `mm0a-build-record.py` (changed only by commit; empty until the guard is approved), and the survey driver blob pinned too. A trusted build record binds source revision, the Image, the Image's embedded config (IKCONFIG) and both built DTBs. The pack check extracts the Image and the DTB from the actual recovery.img and compares them (section 6). | binding-guardless and binding-negative equivalents FAIL, plus 12 more synthetic pack cases (one positive, with a test guard pinned in-process only) and the real build's record (FAIL only for the missing guard) |
+| S11 (high) | Only property names and `tree()` values were compared: a PHY phandle changed 0x10 -> 0x9000 (DWC3 `phys` left dangling) passed. | Every property of every common node compared byte for byte; only the root `/model` is exempt (Sol verified the genuine pair has no other difference). | `broken-phy.dtb`: FAIL (`/soc@0/phy@11100000:phandle`), also when packed |
+| S12 (high) | Malformed input crashed or passed: `pidx=-` on a periodic sample (ValueError); seq 1000000000 (MemoryError under 64 MiB); `cache_dropped=²` and a 4500-digit timer (ValueError); `clock_sample_valid=10` passed. | Every pattern ASCII-only (`re.A`) with bounded field widths; a frame header with out-of-range fields is malformed (INCONCLUSIVE); seq above 10^7 rejected; gaps kept as intervals; an invalid sample stops being processed; the timer record full-matches; heartbeat values ASCII digits only. | `r2-periodic-dash`: FAIL; `r2-large-seq`: INCONCLUSIVE (also under `ulimit -v 65536`); `r2-unicode-heartbeat`, `r2-wide-timer`, `r2-malformed-timer-validity`: INCONCLUSIVE; 2 synthetic cases |
+| S13 (medium) | Two identical `G2D:s0=on->s1=off@2100` entries with `total=2` passed. | Duplicate (domain, from-sample) change entries are FAIL. | `r2-duplicate-transition`: FAIL; 1 synthetic case |
+| S14 (medium) | A DTB with `off_mem_rsvmap` at EOF hung the checker. | Bounded FDT parse: header offsets and sizes checked against the declared and the actual size, every scan bounded, structure tokens and string offsets validated; a malformed DTB is a FAIL. | `bad-reserve-offset.dtb`: FAIL in milliseconds |
+| also | `unsequenced-ufs-progress` (a bare `scsi host0: ufshcd` line) passed; `preheld-seq-gap` (seq 0 missing). | UFS probe progress text in any unsequenced line or frame copy is a FAIL (except the held record); seq-0 loss is a gap. | `r2-unsequenced-ufs-progress`: FAIL; `r2-preheld-seq-gap`: INCONCLUSIVE |
+
+**Further hardening from the fuzz pass.** The fuzzer's first runs found PASSes on altered vehicle frames.
+A heartbeat with a renamed key, or with text cut out of it, passed because only the keys used were
+checked. Junk in the kmsg header flag field also passed. Now:
+- the vehicle records must be their exact build-60 texts;
+- heartbeats must match the full build-60 field grammar (all 35 real r7 heartbeats do), and their
+  constant fields must be identical across the run (true for r7);
+- the header flag must be `-`, `c` or `+` (r7 has `-` and `c`).
+
+**Fuzz pass** (`mm0a-eval-fuzz.py`, in the suite). Each case applies 1 to 3 random mutations to an
+accepted capture: truncate, delete a line, duplicate a line, splice two lines, swap, insert junk
+(NUL, invalid UTF-8, Unicode digits, `;`, `,`, 40 digits, a frame header, `L;`, `WARN`), substitute a
+digit, cut a byte range, move a block, or add a conflicting frame copy. The two bases are Sol's R1
+baseline (subsys path) and a synthetic late-retry capture.
+
+An independent classifier compares each result's sequenced frames to its base:
+
+| Class | Meaning |
+|---|---|
+| identical | the same frames |
+| redundant-splice | extra copies with a splice marker, the same identity and a consistent prefix |
+| digit-substitution | a frame replaced by a same-length one differing only in digits |
+| free-text-edit | an in-place edit of a non-survey, non-vehicle frame |
+| changed | everything else |
+
+Invariants: never PASS on "changed"; no crash; no case over 10 s; a 1 GiB address-space limit.
+
+| Run | Cases | Violations | PASS by class | Other results | Slowest |
+|---|---|---|---|---|---|
+| seed 20261119 (in the suite) | 4000 | 0 | identical 1786, redundant-splice 79, digit-substitution 12 | INCONCLUSIVE 1981, FAIL 142 | 6-7 ms |
+| seeds 1, 2, 3 | 3 x 5000 | 0 | digit-substitution 21 / 26 / 26, redundant-splice 91 / 80 / 89, rest identical | | 8 ms |
+
+There were no crashes and no hangs. The digit-substitution PASSes are well-formed value changes the
+evaluator cannot tell from genuine ones: a kmsg timestamp's or `elapsed_ms`'s low digits within
+tolerance, or the `cache`/`killed` heartbeat counters it does not judge. The USB serial link does not
+flip digits; its observed failure mode is line splicing, which leaves a marker, a conflicting copy or a
+gap. The FAIL results on "identical" frames come from hazard text created in console/logcat copies
+(conservative).
+
+**Residual, stated plainly.** A corruption that rewrites a single-copy non-survey frame in place, keeps
+printable ASCII and leaves no marker, conflicting copy or gap cannot be detected from the capture. No
+such case reached PASS in the 19,000 fuzz cases (free-text-edit PASS: 0), because junk carrying a
+marker or a non-printable byte makes the frame lost. A real splice joins two lines, so it leaves a
+marker or a seq gap.
