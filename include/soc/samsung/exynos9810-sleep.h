@@ -185,30 +185,6 @@ static inline int e9810_display_late_ok(int domain_on, int scanning, int trial)
  * ChgTyp 0 (detection still running, or an unknown source) counts as a
  * host. -1: unknown (no status).
  */
-/*
- * crownlte r9 (owner, 4.9 parity): a USB host session in the 4.9 sense,
- * for the MUIC's "max77705-usb-host" wakeup hold. 4.9 turned the gadget,
- * and with it the "dwc3-otg" wakelock, on for a USB host port (MUIC
- * ATTACHED_DEV_USB_MUIC / CDP_MUIC -> NOTIFY_EVENT_VBUS 1,
- * drivers/usb/notify/usb_notifier.c:443-452) and off at detach and for a
- * charger. Here: VBUS present and BC1.2 CDP, or SDP whose data-contact
- * detect did not time out (DCDTMO: open data lines, 4.9's TIMEOUT_OPEN
- * class, not a host). DCP, type 0 (detecting/unknown) or no VBUS: no
- * session. -1: BC_STATUS unknown.
- */
-#define E9810_BC_DCDTMO		0x04
-static inline int e9810_usb_host_session(int bc)
-{
-	int typ;
-
-	if (bc < 0)
-		return -1;
-	if (!(bc & E9810_BC_VBUSDET))
-		return 0;
-	typ = bc & E9810_BC_CHGTYP_MASK;
-	return typ == 2 || (typ == 1 && !(bc & E9810_BC_DCDTMO));
-}
-
 static inline int e9810_usb_host(int bc)
 {
 	int typ;

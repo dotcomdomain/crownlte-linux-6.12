@@ -152,4 +152,16 @@ static inline int exynos9810_max77705_usbc_register(const struct exynos9810_max7
 static inline void exynos9810_max77705_usbc_unregister(const struct exynos9810_max77705_usbc_consumer *c) { }
 #endif
 
+/*
+ * crownlte r10: host activity for the "max77705-usb-host" hold (4.9 dwc3-otg
+ * parity): @connected true for every control request the gadget receives,
+ * false when it disconnects. Any context (called from the gadget's setup
+ * path with its lock held).
+ */
+#if IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_MUIC)
+void exynos9810_max77705_usb_host_activity(bool connected);
+#else
+static inline void exynos9810_max77705_usb_host_activity(bool connected) { }
+#endif
+
 #endif
