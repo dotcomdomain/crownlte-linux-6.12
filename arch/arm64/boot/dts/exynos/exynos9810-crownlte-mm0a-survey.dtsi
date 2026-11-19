@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * MM0a read-only PMU power-domain survey (trial DTBs only; never in a daily
+ * DTB). Needs CONFIG_EXYNOS9810_PD_SURVEY; Documentation/crownlte/mm0a-survey.md.
+ * The PMU is referenced by path: the flattened romram DTS has no
+ * pmu_system_controller label (same node, /soc@0/system-controller@14060000).
+ */
+/ {
+	pd-survey {
+		compatible = "crownlte,exynos9810-pd-survey";
+		samsung,pmu-syscon = <&{/soc@0/system-controller@14060000}>;
+		crownlte,survey-first-ms = <15000>;
+		crownlte,survey-period-ms = <15000>;
+		crownlte,survey-count = <8>;
+		status = "okay";
+	};
+};

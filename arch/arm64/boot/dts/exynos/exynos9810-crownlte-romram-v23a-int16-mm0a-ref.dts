@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "exynos9810-crownlte-romram-v23a-int14.dts"
+#include "exynos9810-crownlte-int16-fw-path.dtsi"
