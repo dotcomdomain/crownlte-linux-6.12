@@ -59,6 +59,7 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/samsung/s2mps18-irqmask.h>
+#include <linux/crownlte_trial_wakeup.h>
 #include <linux/jiffies.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/samsung/s2mps18-acpm.h>
@@ -476,7 +477,16 @@ static void s2mps18_irq_setup(struct platform_device *pdev,
 		why = "managed mask cleanup could not be installed";
 		goto off;
 	}
-	device_init_wakeup(dev, true);
+	/* r9 (Sol R1-S4): no wake capability = not armed, everything undone */
+	ret = device_init_wakeup(dev, true);
+	if (ret) {
+		devm_release_action(dev, s2mps18_irq_teardown, pmic);	/* masks all */
+		devm_free_irq(dev, irq, pmic);
+		pmic->irq = 0;
+		why = "device_init_wakeup failed";
+		dev_err(dev, "device_init_wakeup failed (%d)\n", ret);
+		goto off;
+	}
 	WRITE_ONCE(pmic->irq_ok, true);
 	dev_info(dev, "PMIC IRQ armed on irq %d (gpa0-1, wake-capable): INT2M 0xfb (RTCA0 only), INTSRC_MASK 0xfe (PMIC source), others 0xff\n",
 		 irq);
@@ -548,6 +558,10 @@ static int s2mps18_acpm_suspend(struct device *dev)
 		} else {
 			pmic->irq_wake_on = true;
 			WRITE_ONCE(pmic->wake_lost, false);
+			/* r9 trial marker (Sol R1-S3): this suspend can be woken by the RTC */
+			if (crownlte_trial_wakeup_names_on())
+				dev_info(dev, "crownlte trial: PMIC IRQ wake armed for this suspend (irq %d, gpa0-1)\n",
+					 pmic->irq);
 		}
 	}
 	mutex_unlock(&pmic->wake_mutex);

@@ -35,6 +35,7 @@ struct s2mps18_rtc {
 	struct s2mps18_acpm *pmic;
 	struct rtc_device *rtc;
 	struct mutex lock;		/* multi-IPC RTC sequences */
+	bool wake_ok;			/* r9: wake alarms wired (device_init_wakeup ok) */
 };
 
 static int s2mps18_rtc_read_time(struct device *dev, struct rtc_time *tm)
@@ -327,7 +328,14 @@ static int s2mps18_rtc_probe(struct platform_device *pdev)
 		ret = devm_add_action_or_reset(dev, s2mps18_rtc_alarm_unhook, info);
 		if (ret)
 			return ret;
-		device_init_wakeup(dev, true);
+		/* r9 (Sol R1-S4): keep the RTC for time reads, never claim wired alarms */
+		ret = device_init_wakeup(dev, true);
+		if (ret) {
+			dev_err(dev, "device_init_wakeup failed (%d): no wake alarms from this RTC\n", ret);
+			info->wake_ok = false;
+		} else {
+			info->wake_ok = true;
+		}
 	} else if (pmic->rtc_wake) {
 		dev_err(dev, "wake alarm opted in but the PMIC interrupt is not armed: alarms are set but not delivered\n");
 	}
@@ -344,7 +352,7 @@ static int s2mps18_rtc_probe(struct platform_device *pdev)
 		 pmic->rtc_latch ? " only, RUDR latch on" :
 		 " only, no writes (buffer not latched)",
 		 !pmic->rtc_write && !pmic->rtc_wake ? "" :
-		 s2mps18_acpm_rtc_alarm_ok(pmic) ?
+		 s2mps18_acpm_rtc_alarm_ok(pmic) && info->wake_ok ?
 		 ", wake alarms through the PMIC interrupt (OWNER GATE S-RTC)" :
 		 ", alarm IRQ NOT wired: alarms are not delivered");
 	return 0;
