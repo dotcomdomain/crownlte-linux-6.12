@@ -63,6 +63,10 @@ MUT=(
 'win-vss-unchecked|s/\tif \(!shm_range_in\(0, t_size, w->cp_size, w->vss_size\)\)\n\t\treturn SHM_WIN_VSS_OUTSIDE;\n//'
 'win-vparam-no-zmb|s/ \+ w->ipc_size \+\n\t\t     w->zmb_size;/ + w->ipc_size;/'
 'win-vparam-size-ignored|s/vparam_off, w->vparam_size\)\)/vparam_off, 0))/'
+# R7 (S18): ZMB right after IPC, in 64-bit arithmetic
+'zmb-after-ipc-dropped|s/\tif \(\(unsigned long long\)w->ipc_off \+ w->ipc_size != w->zmb_off\)\n\t\treturn SHM_WIN_ZMB_NOT_AFTER_IPC;\n//'
+'zmb-after-ipc-32bit|s/if \(\(unsigned long long\)w->ipc_off \+ w->ipc_size != w->zmb_off\)/if (w->ipc_off + w->ipc_size != w->zmb_off)/'
+'zmb-after-ipc-overlap-ok|s/\+ w->ipc_size != w->zmb_off\)/+ w->ipc_size > w->zmb_off + 0x1000ull)/'
 )
 # R6 (Sol R1 S8): a mutant counts as caught only if it builds and the test
 # then fails its checks (exit status 1); a build error is reported, not a kill.

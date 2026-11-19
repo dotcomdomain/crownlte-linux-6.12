@@ -28,6 +28,7 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 #define __packed __attribute__((packed))
 #define SZ_1K 0x400
 #define SZ_64K 0x10000
+#define U16_MAX 0xffff
 #define mif_err(...) do { } while (0)
 EOF
 	# MAX_LINK_CHANNELS, ULDL and RDWR from modem_v1.h, the regions and structs from sbd.h
@@ -36,7 +37,7 @@ EOF
 	perl -ne 'print if /^#define\s+(CMD_DESC_RGN|CTRL_RGN|CMD_RGN|DESC_RGN|BUFF_RGN)_\w+\s/' "$D/include/sbd.h"
 	perl -0ne 'print "$1\n" while /(struct __packed (?:sbd_rb_desc|sbd_rb_channel|sbd_global_desc) \{.*?\n\};)/sg' "$D/include/sbd.h"
 	cat <<'EOF'
-struct sbd_link_attr { unsigned int rb_len[ULDL]; unsigned int buff_size[ULDL]; };
+struct sbd_link_attr { unsigned int rb_len[ULDL]; unsigned int buff_size[ULDL]; bool zerocopy; };
 struct sbd_link_device {
 	u8 *shmem; unsigned int shmem_size;
 	unsigned int desc_alloc_offset, buff_alloc_offset;
@@ -73,7 +74,16 @@ MUT=(
 'check-desc-dropped|s/ \|\| desc_need > DESC_RGN_SIZE \|\|/ ||/'
 'check-buff-dropped|s/ \|\|\n\t    buff_need > sl->shmem_size - BUFF_RGN_OFFSET\)/)/'
 'check-buff-off-by-one|s/buff_need > sl->shmem_size - BUFF_RGN_OFFSET\)/buff_need >= sl->shmem_size - BUFF_RGN_OFFSET)/'
-'check-32bit-product|s/buff_need \+= \(u64\)sl->link_attr\[i\].rb_len\[dir\] \*/buff_need += (u32)(sl->link_attr[i].rb_len[dir] */; s/\t\t\t\t     sl->link_attr\[i\].buff_size\[dir\];/\t\t\t\t     sl->link_attr[i].buff_size[dir]);/'
+# R7: the u16 descriptor rule and the zero-copy DL slot rule (S16). The 32-bit
+# product mutant is gone: with both factors below 2^16 it is equivalent.
+'u16-len-dropped|s/if \(sl->link_attr\[i\].rb_len\[dir\] > U16_MAX \|\|\n\t\t\t    sl->link_attr\[i\].buff_size\[dir\] > U16_MAX\) \{/if (sl->link_attr[i].buff_size[dir] > U16_MAX) {/'
+'u16-size-dropped|s/if \(sl->link_attr\[i\].rb_len\[dir\] > U16_MAX \|\|\n\t\t\t    sl->link_attr\[i\].buff_size\[dir\] > U16_MAX\) \{/if (sl->link_attr[i].rb_len[dir] > U16_MAX) {/'
+'u16-off-by-one|s/buff_size\[dir\] > U16_MAX\) \{/buff_size[dir] >= U16_MAX) {/'
+'zc-rule-dropped|s/sl->link_attr\[i\].buff_size\[dir\] < sizeof\(u64\)\) \{/0) {/'
+'zc-rule-7|s/buff_size\[dir\] < sizeof\(u64\)\) \{/buff_size[dir] < 7) {/'
+'zc-rule-both-dirs|s/if \(dir == DL && sl->link_attr\[i\].zerocopy &&/if (sl->link_attr[i].zerocopy \&\&/'
+'zc-rule-any-ring|s/if \(dir == DL && sl->link_attr\[i\].zerocopy &&/if (dir == DL \&\&/'
+'zc-rule-empty-ring|s/\t\t\t    sl->link_attr\[i\].rb_len\[dir\] &&\n//'
 'check-one-vector|s/desc_need \+= 2ULL \* sizeof/desc_need += 1ULL * sizeof/'
 'check-no-rbps|s/ \+\n\t\t\t\(u64\)sizeof\(u16\) \* ULDL \* RDWR \* sl->num_channels;/;/'
 'check-ul-only|s/for \(dir = 0; dir < ULDL; dir\+\+\)/for (dir = 0; dir < 1; dir++)/'

@@ -10,6 +10,8 @@
  * - the check equals a simulation of the INIT_START allocation sequence
  *   (setup_desc_rgn, then per channel UL and DL buffers and SBD vectors):
  *   it passes exactly when every allocation succeeds inside its region;
+ * - R7 (S16): the u16 ring length and buffer size, 8-byte slots in DL
+ *   zero-copy rings;
  * - exact fits, one byte over, 32-bit products that would wrap, too many
  *   channels; the allocators refuse past their region and never wrap.
  */
@@ -22,7 +24,7 @@ static unsigned long checks, fails;
 
 static u8 shm[0x500000 + 64];
 
-struct ring { unsigned int len[2], size[2]; };
+struct ring { unsigned int len[2], size[2]; bool zc; };
 
 /* the phone's DT iodevs with SBD rings (UL n/size, DL n/size), incl. smd4/ciq0 */
 static const struct ring PHONE[] = {
@@ -34,7 +36,7 @@ static const struct ring PHONE[] = {
 	{ { 16, 16 }, { 2048, 2048 } },		/* umts_router */
 	{ { 16, 128 }, { 2048, 2048 } },	/* umts_dm0 */
 	{ { 256, 256 }, { 2048, 2048 } },	/* multipdp_hiprio */
-	{ { 512, 2048 }, { 2048, 8 } },		/* multipdp (zero-copy DL) */
+	{ { 512, 2048 }, { 2048, 8 }, true },	/* multipdp (zero-copy DL: 8-byte ZMB offsets) */
 	{ { 16, 128 }, { 2048, 2048 } },	/* smd4 (not created: region) */
 	{ { 16, 128 }, { 2048, 2048 } },	/* umts_ciq0 (not created: region) */
 };
@@ -49,6 +51,7 @@ static void setup(struct sbd_link_device *sl, unsigned int size, const struct ri
 		for (int d = 0; d < ULDL; d++) {
 			sl->link_attr[i].rb_len[d] = r[i].len[d];
 			sl->link_attr[i].buff_size[d] = r[i].size[d];
+			sl->link_attr[i].zerocopy = r[i].zc;
 		}
 }
 
@@ -67,6 +70,12 @@ static int simulate(struct sbd_link_device *sl)
 	for (unsigned int i = 0; i < sl->num_channels; i++) {
 		for (int d = 0; d < ULDL; d++) {
 			u32 n = sl->link_attr[i].rb_len[d], s = sl->link_attr[i].buff_size[d];
+
+			/* R7: the u16 descriptor fields; the 8-byte offsets of a DL zero-copy ring */
+			if (n > 0xffff || s > 0xffff)
+				return 0;
+			if (d == DL && sl->link_attr[i].zerocopy && n && s < 8)
+				return 0;
 			u8 *b = buff_alloc(sl, n * s);
 			u8 *a1, *a2;
 
@@ -154,6 +163,34 @@ int main(void)
 		CHECK(sbd_layout_check(&big.sl) == -EINVAL, "too many channels accepted");
 	}
 
+	/* R7 (S16): the u16 ring descriptor fields */
+	setup(&sl, 0x500000, (struct ring[]){ { { 1, 0 }, { 0xffff, 0 } } }, 1);
+	CHECK(sbd_layout_check(&sl) == 0, "buffer size 0xffff refused");
+	setup(&sl, 0x500000, (struct ring[]){ { { 1, 0 }, { 0x10000, 0 } } }, 1);
+	CHECK(sbd_layout_check(&sl) == -EINVAL, "buffer size 0x10000 accepted");
+	setup(&sl, 0x500000, (struct ring[]){ { { 0, 1 }, { 0, 0x10000 } } }, 1);
+	CHECK(sbd_layout_check(&sl) == -EINVAL, "DL buffer size 0x10000 accepted");
+	setup(&sl, 0x500000, (struct ring[]){ { { 0xffff, 0 }, { 1, 0 } } }, 1);
+	CHECK(sbd_layout_check(&sl) == -ENOSPC, "length 0xffff: descriptors, not the u16 rule");
+	setup(&sl, 0x500000, (struct ring[]){ { { 0x10000, 0 }, { 0, 0 } } }, 1);
+	CHECK(sbd_layout_check(&sl) == -EINVAL, "length 0x10000 accepted");
+	setup(&sl, 0x500000, (struct ring[]){ { { 0, 0x10000 }, { 0, 0 } } }, 1);
+	CHECK(sbd_layout_check(&sl) == -EINVAL, "DL length 0x10000 accepted");
+	/* R7 (S16): a DL zero-copy ring needs 8 bytes per slot (the ZMB offset) */
+	setup(&sl, 0x500000, (struct ring[]){ { { 0, 16 }, { 0, 7 }, true } }, 1);
+	CHECK(sbd_layout_check(&sl) == -EINVAL, "zero-copy DL 7-byte slots accepted");
+	setup(&sl, 0x500000, (struct ring[]){ { { 0, 16 }, { 0, 8 }, true } }, 1);
+	CHECK(sbd_layout_check(&sl) == 0, "zero-copy DL 8-byte slots refused");
+	setup(&sl, 0x500000, (struct ring[]){ { { 0, 0 }, { 0, 0 }, true } }, 1);
+	CHECK(sbd_layout_check(&sl) == 0, "empty zero-copy DL ring refused");
+	setup(&sl, 0x500000, (struct ring[]){ { { 16, 0 }, { 4, 0 }, true } }, 1);
+	CHECK(sbd_layout_check(&sl) == 0, "zero-copy UL ring held to the DL rule");
+	setup(&sl, 0x500000, (struct ring[]){ { { 0, 16 }, { 0, 4 }, false } }, 1);
+	CHECK(sbd_layout_check(&sl) == 0, "non-zero-copy DL ring held to the zero-copy rule");
+	setup(&sl, 0x500000, PHONE, 11);
+	sl.link_attr[8].buff_size[DL] = 7;
+	CHECK(sbd_layout_check(&sl) == -EINVAL, "phone multipdp with 7-byte DL slots accepted");
+
 	/* the allocators at their ends */
 	setup(&sl, 0x500000, PHONE, 0);
 	init_desc_alloc(&sl, DESC_RGN_OFFSET);
@@ -181,11 +218,14 @@ int main(void)
 		struct sbd_link_device t;
 		int fits;
 
-		for (unsigned int i = 0; i < n; i++)
+		for (unsigned int i = 0; i < n; i++) {
+			r[i].zc = rnd() % 4 == 0;
 			for (int d = 0; d < ULDL; d++) {
 				r[i].len[d] = rnd() % 5 ? rnd() % 1200 : rnd() % 9000;
-				r[i].size[d] = rnd() % 5 ? 2048 : rnd() % 9000;
+				r[i].size[d] = rnd() % 5 ? 2048 : rnd() % 7 ? rnd() % 9000 :
+					       rnd() % 2 ? rnd() % 12 : 0xfff0 + rnd() % 32;
 			}
+		}
 		setup(&t, size, r, n);
 		fits = simulate(&t);
 		expect("random", size, r, n, fits);

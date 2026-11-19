@@ -96,8 +96,12 @@ for m in "${MUT[@]}"; do
 	perl -0pi -e "$expr" "$W/mut/$f"
 	if cmp -s "$W/base/$f" "$W/mut/$f"; then echo "MUTANT $name: NOT APPLIED"; continue; fi
 	run "$W/mut"; rc=$?
-	if [ $rc -ne 0 ]; then caught=$((caught + 1)); echo "MUTANT $name: caught ($(tail -1 "$W/run.log"))";
-	else echo "MUTANT $name: SURVIVED"; fi
+	# R7 (Sol R2 S17): caught only on the test's own failure (exit 1 and its
+	# FAIL line); an extraction or build error (2) is reported, not counted
+	if [ $rc -eq 1 ] && grep -q "^modem-framing-test: FAIL " "$W/run.log"; then
+		caught=$((caught + 1)); echo "MUTANT $name: caught ($(tail -1 "$W/run.log"))"
+	elif [ $rc -eq 2 ]; then echo "MUTANT $name: DOES NOT BUILD (not counted)"
+	else echo "MUTANT $name: SURVIVED (rc $rc)"; fi
 done
 echo "modem-framing-mutants: $caught/$n caught"
 [ $caught -eq $n ]

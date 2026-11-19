@@ -10,7 +10,8 @@
  * table-to-window extraction and the effective-window check (warm MEM0 as
  * observed, the cold DT fallback, a valid table whose derived VPA window
  * leaves modem_if, an IPC window below the 4 MiB layout, each rule at its
- * boundary, random windows against a model). Synthetic numbers only.
+ * boundary, random windows against a model). R7 (S18): ZMB must start where
+ * IPC ends, in 64-bit arithmetic. Synthetic numbers only.
  * Usage: modem-shm-map-test [random-count]
  */
 #include <arpa/inet.h>
@@ -358,6 +359,8 @@ static enum shm_win_check win_model(const struct shm_windows *w, unsigned long l
 		return SHM_WIN_ZMB_EMPTY;
 	if ((__uint128_t)w->zmb_off + w->zmb_size > T)
 		return SHM_WIN_ZMB_OUTSIDE;
+	if ((__uint128_t)w->ipc_off + w->ipc_size != w->zmb_off)
+		return SHM_WIN_ZMB_NOT_AFTER_IPC;
 	if (w->cp_size > T)
 		return SHM_WIN_CP_OUTSIDE;
 	if ((__uint128_t)w->cp_size + w->vss_size > T)
@@ -477,12 +480,30 @@ static void windows(void)
 	x = w; x.ipc_off = 0; expect_win("ipc_off 0", &x, 0x09200000, SHM_WIN_IPC_EMPTY);
 	x = w; x.ipc_size = 0; expect_win("ipc_size 0", &x, 0x09200000, SHM_WIN_IPC_EMPTY);
 	x = w; x.ipc_size = 0x3FFFFF; expect_win("ipc 4 MiB - 1", &x, 0x09200000, SHM_WIN_IPC_SMALL);
-	x = w; x.ipc_size = 0x400000; expect_win("ipc 4 MiB", &x, 0x09200000, SHM_WIN_OK);
+	x = w; x.ipc_size = 0x400000; x.zmb_off = 0x08400000; x.vparam_size = 0x300000;
+	expect_win("ipc 4 MiB", &x, 0x09200000, SHM_WIN_OK);
 	x = w; x.ipc_off = 0x08E00001; expect_win("ipc 1 byte past", &x, 0x09200000, SHM_WIN_IPC_OUTSIDE);
 	x = w; x.zmb_size = 0; expect_win("zmb 0", &x, 0x09200000, SHM_WIN_ZMB_EMPTY);
 	x = w; x.zmb_off = 0x08700001; expect_win("zmb 1 byte past", &x, 0x09200000, SHM_WIN_ZMB_OUTSIDE);
-	x = w; x.zmb_off = 0x08700000; x.vparam_size = 0;
+	x = w; x.ipc_off = 0x08200000; x.zmb_off = 0x08700000; x.vparam_size = 0;
 	expect_win("zmb exactly to the end", &x, 0x09200000, SHM_WIN_OK);
+	/* R7 (Sol R2 S18): ZMB starts where IPC ends (zero-copy offsets are IPC-relative) */
+	x = w; x.zmb_off = 0x08500000 + 0x1000; x.zmb_size = 0x00A00000;
+	expect_win("zmb a page after IPC", &x, 0x09200000, SHM_WIN_ZMB_NOT_AFTER_IPC);
+	x = w; x.zmb_off = 0x08500000 - 1;
+	expect_win("zmb overlapping IPC by a byte", &x, 0x09200000, SHM_WIN_ZMB_NOT_AFTER_IPC);
+	x = w; x.zmb_off = 0x07400000;
+	expect_win("zmb before IPC", &x, 0x09200000, SHM_WIN_ZMB_NOT_AFTER_IPC);
+	/* only a 64-bit sum sees this: IPC ends at 4 GiB, ZMB at 0 */
+	x = w; x.ipc_off = 0xFFC00000; x.ipc_size = 0x400000; x.zmb_off = 0;
+	x.cp_size = 0; x.vss_size = 0; x.vparam_size = 0;
+	expect_win("ipc end wraps 32 bits onto zmb", &x, 0x200000000ull, SHM_WIN_ZMB_NOT_AFTER_IPC);
+	x.zmb_off = 0x100000000ull & 0xffffffffu;
+	CHECK(shm_check_windows(&x, 0x200000000ull) != SHM_WIN_OK, "32-bit wrap accepted");
+	/* the cold DT layout satisfies it too */
+	memset(&u, 0, sizeof(u));
+	CHECK(probe_like(&u, &mem, &ok, &x) == SHM_WIN_OK && x.ipc_off + x.ipc_size == x.zmb_off,
+	      "cold DT layout: ZMB not right after IPC");
 	x = w; x.vparam_size = 0x200001; expect_win("vparam 1 byte past", &x, 0x09200000, SHM_WIN_VPARAM_OUTSIDE);
 	x = w; x.vss_size = 0xFFFFFFFF; expect_win("vss maximal", &x, 0x09200000, SHM_WIN_VSS_OUTSIDE);
 	x = w; x.cp_size = 0x09200000; x.vss_size = 0; x.vparam_size = 0;

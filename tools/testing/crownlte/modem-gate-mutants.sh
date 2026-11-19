@@ -82,10 +82,14 @@ for m in "${MUT[@]}"; do
 	build_run "$D/.modem_gate_mut.c"
 	rc=$?
 	rm -f "$D/.modem_gate_mut.c"
-	if [ $rc -ne 0 ]; then
+	# R7 (Sol R2 S17): caught only on the test's own failure (exit 1 and its
+	# FAIL line); a build error (2) is reported and not counted
+	if [ $rc -eq 1 ] && grep -q "^modem-gate-test: FAIL " "$W/run.log"; then
 		caught=$((caught + 1)); echo "MUTANT $name: caught ($(tail -1 "$W/run.log" 2>/dev/null))"
+	elif [ $rc -eq 2 ]; then
+		echo "MUTANT $name: DOES NOT BUILD (not counted)"
 	else
-		echo "MUTANT $name: SURVIVED"
+		echo "MUTANT $name: SURVIVED (rc $rc)"
 	fi
 done
 echo "modem-gate-mutants: $caught/$n caught"
