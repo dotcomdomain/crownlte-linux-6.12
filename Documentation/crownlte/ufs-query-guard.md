@@ -211,8 +211,13 @@ needs nothing beyond the four volatile writes.
     the write-function check, allow CLEAR fPermanentWPEn, allow COMMAND UPIUs, and allow reads with
     any function. Result: 5/5 killed.
 - **Existing test.** `ufs-ro-guard-test.sh` (SCSI policy) is unchanged and still passes.
-- **Build:** see the commit messages; `make O=/mnt/ssd/ufsq-out ARCH=arm64 LLVM=-18` with the int16
-  config (sha256 `31502178...`, olddefconfig identical).
+- **Build:** `make O=/mnt/ssd/ufsq-out ARCH=arm64 LLVM=-18` with the int16 config (sha256
+  `31502178...`, olddefconfig identical):
+  - rc 0. The 73 warnings are all the known vendor bcmdhd ones, and none is from the change.
+  - W=1 on `ufshcd.o` and `ufs-sysfs.o` gives 0 warnings.
+  - A re-make compiles nothing.
+  - Image with both commits applied, sha256 `a2a550092cf5443f34a0c98f1fe23c13ad08c60fc4abfc55a954cb7390e8ab1b`
+    (33,677,320 bytes).
 - **Self-test on hardware:** not run. The first trial with this Image should check, in this order:
   1. `ufs diag guard self-test: PASS`;
   2. no `ufs diag guard: refused` line on a UFS 2.1 boot, suspend and resume, because no refused write

@@ -1529,6 +1529,14 @@ static ssize_t max_number_of_rtt_store(struct device *dev,
 	unsigned int rtt;
 	int ret;
 
+	/*
+	 * crownlte: bMaxNumOfRTT is persistent; like the automatic override in
+	 * ufshcd_set_rtt(), writing it makes sense only from UFS 4.0
+	 * (Documentation/crownlte/ufs-query-guard.md section 5).
+	 */
+	if (dev_info->wspecversion < 0x400)
+		return -EOPNOTSUPP;
+
 	if (kstrtouint(buf, 0, &rtt))
 		return -EINVAL;
 
