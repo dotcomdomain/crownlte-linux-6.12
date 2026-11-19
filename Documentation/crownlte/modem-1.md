@@ -7,7 +7,8 @@ fix round 7), the round-7 M0 pack (warm PASS, F1 again just before the teardown;
 and the round-8 M0 pack (warm PASS, NV guard valid: **the M1 qualifier**; round 9 changed only the
 verdict rules, section "M0 r8 hardware run and round 9"; round 10 simplified the M1 verdict, section
 "Round 10"; round 11 fixed the M1 procedure and made the RUN-SHEET checklist the only M1 PASS list,
-section "Round 11"). M1 has not run. The design is `roadmap/modem-design.md` (sha `1757f98f`, cited as
+section "Round 11"; round 12: the agent runs M1 and the owner watches the phone, section
+"Round 12"). M1 has not run. The design is `roadmap/modem-design.md` (sha `1757f98f`, cited as
 DESIGN), the 4.9 reference kernel is `/root/crownlte-hid-kernel` (K49), and the 4.9 boot log is
 LOG49 = PC `C:\Users\Patrick\Downloads\Codex Projects\kernel-upgrade\research\diagnostic-capture\trial-kmsg-20261015\first-return\2-last_kmsg.bin`
 (a NUL-padded kmsg dump; LOG49 line numbers are those of `tr -d '\000'` output).
@@ -124,6 +125,72 @@ Fixed (section 4 "CP memory map", section 8 vehicle):
 - New packs `modem-m0-r5` and `modem-m1-r5` (section 8); `modem-m0`/`modem-m1` superseded. (At the
   time M1 needed an M0 PASS with `modem-m0-r5`; superseded: the qualification is now a warm
   `modem-m0-r8` PASS, round 8, S19.)
+
+**Round 12: the agent runs M1 (Sol 6.2 R7 of round 11; 2026-11-19).** Sol R7 (CHANGES REQUIRED,
+S44-S52) checked the mksh syntax of the remote commands and the mocks, and that
+`rollback/bright-recovery.tar` holds the `8763860c` image. No kernel or ramdisk rebuild, no
+repack. The r8 packs and the `modem-m0-r8` qualification are unchanged. The PC-side wrapper,
+dump script and NCM helper changed; none of them is in the pack's `SHA256SUMS`.
+- **Owner decision:** the owner types no commands in the attended M1. The agent runs window 1
+  (wrapper) and window 2 (dumps). The RUN-SHEET has "M1: agent steps" (exact commands; window 2
+  starts at the `capture 720s + reboot recovery` line) and a short "M1: owner, if the phone hangs"
+  (S44): a bounded wait; the force restart (Power + Volume Down until black); because sboot keeps
+  the recovery flag, Download mode (then Volume Down + Bixby + Power) and Odin3 v3.14.1 with AP =
+  `rollback/bright-recovery.tar`, Auto Reboot off; the agent can drive Odin from the PC.
+  - Restore by hand uses the full `adb.exe` path with `-s`, checks the partition hash first, and
+    rechecks the source before each write.
+  - No restorer runs while window 1 runs. An interruption during flash or reboot leaves RECOVERY
+    possibly armed until a restorer verifies it (S51).
+- **Owner changes, reviewed** (not edited):
+  - `run-trial.sh` (S49) records the 4.9 boot id and exits 4 when the trial did not run, 5 when
+    the capture failed, each after restoring and verifying RECOVERY.
+  - `restore-after-hang.sh` (S52, S44) always names `<SERIAL>`, waits at most 15 min,
+    checks the partition first and the source right before its single write.
+  - Consistency with `modem-m1-run.sh`: the wrapper verifies RECOVERY on every exit; it now
+    reports rc 4 as `M1 DID NOT RUN` and rc 5 as `M1 FAILED`, and its RESULT line carries that
+    status, never rc=0.
+- **S45:**
+  - C1 now uses the literal M1 lines: `discovery (read only): G-CP armed, ...`, `armed (G-CP):
+    writes allowed, irq <N>, wakeup`, `--- G-CP ARMED (trial DTB)`.
+  - C2 holds only the three barrier records, before CP power. The RADIO node line moved to C17.
+  - C16 exempts the defining ONLINE transition.
+  - C21 is anchored to PID1's timer, T_td = T_pid1 + 575 s (qualifying M0 r8: launch 36.024 s,
+    teardown 577.190 s).
+- **S46:** C20 starts at the container launch line, which comes before cbd or rild can run. Any
+  fallback hit in any source is a FAIL. C20-K (cbd, kernel records) can be covered through
+  `container reaped`. C20-L (rild, logcat) cannot be covered after the last forwarded `L;` frame:
+  that tail is lost at the SIGKILL (0.16 s in M0 r8, 0.94 s in r7), and no build-71 capture
+  observes it. The sheet states plainly that C20-L is INCONCLUSIVE in every build-71 run, so a
+  healthy M1 ends INCONCLUSIVE on that item alone unless the owner decides otherwise. Section 10,
+  item 13 has the vehicle change that would make the tail observable.
+- **S47:** every checklist item has independent start and end markers. A same-boot verified dump
+  may extend kernel coverage beyond the last serial record, up to its own last record. A missing
+  C22 marker is INCONCLUSIVE unless the same-boot pstore tail brackets it between the teardown
+  record and `reboot: Restarting system`, the last records of M0 r8's tail.
+- **S48:** C18 now requires:
+  - an actual `mcu_ipc` row in each usable sample;
+  - matching boot ids, increasing uptime and a nondecreasing count;
+  - every interval between consecutive usable ONLINE samples to count; any one at 1000/s or more
+    is a FAIL.
+  `modem-m1-dumps.sh` (rom-ram `e0e85a3`) logs these intervals and the invalid pairs.
+- **S49:** `modem-m1-run.sh` (rom-ram `bebd124`) accepts only the M0-tested capture: the canonical
+  path with sha256 `ca9eeb86`, and no third argument. A frame-name check would accept the names
+  in a comment.
+- **S50:**
+  - window 2 starts at the capture/reboot line;
+  - `romram-adb.ps1` bounds every adb call (`-CallTimeoutSec`, default 30 s; kept compatible for
+    its other callers), and the dump script also bounds the helper as a whole;
+  - `modem-m1-dumps.sh` runs its commands in the background and handles INT/TERM: it stops the
+    running command, disconnects only its own endpoint (taken from the helper's output if
+    discovery was interrupted), writes the partial summary, and exits 130/143.
+- **S52, second half:** `adb root` is sent with `-s <endpoint>`. Because adbd restarts, the binding
+  is the identity re-check immediately after it (the same model, the same boot id, 6.12, uid 0),
+  not `-t`.
+- Tests (section 7):
+  - `modem-m1-run-test.sh` 120 checks, mutants 33/33 caught;
+  - `modem-m1-dumps-test.sh` 82 checks, mutants 44/44 killed;
+  - `romram-adb.ps1` with fake adbs: a hanging call returns `TIMEOUT after 3s`, an answering one
+    returns `device`; with no phone it fails closed (rc 1).
 
 **Round 11: M1 procedure and checklist (Sol 6.2 R6 of round 10; 2026-11-19).** Sol R6 (CHANGES
 REQUIRED) agreed that a framework restart after ONLINE can be "PASS with findings", that the dump
@@ -572,7 +639,11 @@ Sol R1 of round 5 (CHANGES REQUIRED) and the r5 finding, fixed:
 | rom-ram/src | `c49aecf` | modem-m1-run.sh: PROBE/START capture, 720 s, adb pinned to the 4.9 phone (R11) |
 | rom-ram/src | `5ed6149` | modem-m1-dumps.sh: identity before root and in every command, usable samples, budgets (R11) |
 | rom-ram/src | `f694334` | RUN-SHEET: modem M1 checklist and procedure (round 11, no repack) |
-| kernel | (this file) | Documentation: crownlte: modem-1.md round 11 |
+| kernel | `b2a6f1b0e` | Documentation: crownlte: modem-1.md round 11 |
+| rom-ram/src | `bebd124` | modem-m1-run.sh: the M0-tested capture only, rc 4/5 reported (R12) |
+| rom-ram/src | `e0e85a3` | modem-m1-dumps.sh: S48 rate rules, INT/TERM cleanup, bounded helper (R12) |
+| rom-ram/src | `293bf43` | RUN-SHEET: modem M1 run by the agent, owner hang section, checklist fixes (round 12) |
+| kernel | (this file) | Documentation: crownlte: modem-1.md round 12 |
 
 ## 2. What was ported
 
@@ -715,8 +786,8 @@ IPC, ZMB (data) and VSS (voice) windows; the dump paths that read the BOOT/MAIN/
 | `modem-sbd-layout-test.{c,sh}` (R6, S1): `sbd_layout_check`, `desc_alloc` and `buff_alloc` extracted unchanged from `link_device_memory_sbd.c`, with the real `sbd.h` regions and descriptor structs: the phone's rings fit 5 MiB and not 4 MiB, the check equals a simulation of the INIT_START allocations (descriptor region cleared, global descriptor, RBP arrays, per ring buffers and vectors), exact fits, 32-bit product wraps, too many channels, allocators at their ends, 100,000 random layouts | **PASS 855,348 checks**; **13/13 mutants caught**. **R7 (S16): the u16 ring length and buffer size, 8-byte slots in DL zero-copy rings (UL and non-zero-copy rings exempt, empty rings allowed), modelled in the simulation and the random layouts: PASS 855,772 checks, 20/20 mutants** (the 32-bit product mutant dropped: equivalent under u16). **R8 (S24): DL zero-copy rings of 0 and 1 slots refused, 2 accepted, one-slot UL and non-zero-copy rings unaffected: PASS 855,448 checks, 22/22 mutants** |
 | `modem-abi-check.py`: ioctl numbers, `modem_state`, struct layouts compiled from both trees, the trial DTB `mif_pdata` node against the 4.9 DTB (297 properties), node names, sysfs names, `ds_detect` in the built object; **S1: no file/block-device/VFS call, no `panic()`, no payload printer in the driver (it cannot write EFS or RADIO)**; **P1 (R1): every printk-family call of `modem_v1` and `mcu_ipc` (486) parsed: scalar conversions or `%s` on a listed kernel-owned string only, no argument indexing or dereferencing a byte buffer, reading CP memory bytewise or copying from userspace, conversion count = argument count, the forced-crash reason a literal at every call; R2: no userspace-chosen name (task name, file/dentry name, renameable net device name), and `current->comm` is no longer allowed** | **PASS 4,503 checks** (R5: 4,639, 497 log calls; R6: 4,685, 503; R7: 4,712, 506; R8: 4,720, 507); `modem-abi-mutants.sh` **33/33 caught** (27 source incl. 16 P1, 6 DTB) |
 | vehicle `modem-vehicle-check.py` (rom-ram): read-only opens, read-only loops, read-only mounts, RADIO only in M1 at 0440, TEE_T2 exclusion, fatal on failure; no EFS bytes in the M0/M1 ramdisks; R1: V7 the NV guard (M1 fatal before RADIO, M0 log only, read-only, rild's constants), V8 `modem-check.sh` (both EFS aliases one read-only loop, EROFS for file and directory creation, the per-stage values, NV fallback lines counted, nothing printed), V9 the stage and NV-watch wiring in `gen_payload.py` and the built rc; R2: V8 the blind-capture logic (S7), V10 the NV reference barrier (M1 only, read-only, whole-file size and sha256, no hash logged, fatal before RADIO), V11 `modem-m1-run.sh` (M1_GO gate, pack checksum, zero tail, 4.9 only, two equal samples, only size and hash read on the phone and never printed, `run-trial.sh` unchanged, patched copy deleted); R3: V12 the wrapper's RECOVERY handling (`run-trial.sh` and its restore image checked, RECOVERY normal before, armed from `run-trial.sh` on, the only phone write is the `dd` of the checked bright image to RECOVERY on 4.9, independent verification, EXIT/INT/TERM traps, status propagated) | **PASS 122 checks** (100 source + build-66/67; R5: build-55/56; R6: 126 with V13 (the import only after a passing check, the live rule only in the copy check and only for K files) and build-57/58, 78/78 mutants; R7: 131 with V13 the exact live pairs and V14 the once-per-boot checks and probe, and build-68/69, 82/82 mutants; R8: 133 with V13 the canonical-slot rule and V15 the NV watch until the teardown with numbered polls, and build-70/71, 85/85 mutants; R9: 137 with the packed-K-line check (S30), negative-tested on a scratch copy); `modem-vehicle-mutants.sh` **74/74 caught** |
-| vehicle `modem-m1-run-test.sh` (rom-ram, R3 S10): the wrapper against a fake adb (phone state in files) and fake `run-trial.sh` scripts. Cases:<br>- success;<br>- `run-trial.sh` restore failed (the wrapper restores it, or cannot);<br>- the phone never returns;<br>- the phone back on the trial kernel;<br>- `run-trial.sh` exits 0 with RECOVERY armed (restorable or not);<br>- wrong bright image;<br>- SIGTERM and SIGINT during the trial (reaction within 10 s; phone on 4.9 or on the trial kernel);<br>- SIGTERM before arming;<br>- the refusals: no `M1_GO`, unstable NV, RECOVERY not normal before, `run-trial.sh` without the verified restore or with another restore image, tampered pack, non-zero tail.<br>It checks the record in the flashed image, the patched copy deleted, the staged phone copy removed, and no NV hash printed. Runs on gekko and on the PC (Git Bash) ; R4 S11: the final RECOVERY line asserted on every refusal (no M1_GO, pack, tail, capture script, run-trial.sh checks, phone unreachable or not on 4.9, RECOVERY not normal before: refused with no write), on interruptions before arming (before and after the RECOVERY check), and after a trial ; R11 S37: a READY-only capture script and capture-seconds 600, 699, 901 and `abc` refused before any write, 700 accepted, `run-trial.sh` given 720 s and the capture script, every adb call pinned to `<SERIAL>` although the caller set another `ANDROID_SERIAL` | **PASS 112 checks** (gekko); `modem-m1-run-mutants.sh` **31/31 caught** (incl. the R3 behaviour that printed "not armed" without a verification) |
-| vehicle `modem-m1-dumps-test.sh` (rom-ram, R10 S34, R11 S42/S43): `modem-m1-dumps.sh` against a fake NCM helper and a fake adb that executes the real remote commands with the device paths mapped to state files (the phone-side identity guard runs for real; reads are logged only when the payload runs), with `ANDROID_SERIAL=<SERIAL>` set. Cases:<br>- phone absent; the USB serial or another endpoint reported; the IPv4 NCM endpoint;<br>- a 4.9 kernel or the M0 DTB at the endpoint (refused before `adb root`, no read);<br>- no root; identity, `adb root`, then dumps; another boot after `adb root`; adbd already root (no `adb root`);<br>- a normal series: helper without `-Root`, every adb call pinned, identity and boot id, the five-minute sample, usable samples and the interrupt rate, statuses, no kmsg text on the terminal;<br>- kernel, boot id, uid or model changing mid-run (only the reads before the change happen);<br>- `cache_dropped` leads, coverage gaps, a mailbox storm, samples without interrupt rows, with a modem_state error or cut off;<br>- dumps without records, cat failing;<br>- the collection budget, and waits capped to it;<br>- restarted series; bad run directories; a missing helper | **PASS 69 checks** (gekko 27 s; PC Git Bash 155 s); `modem-m1-dumps-mutants.sh` **35/35 killed**; with the real `romram-adb.ps1` and no trial phone: refused, rc 1, no adb command |
+| vehicle `modem-m1-run-test.sh` (rom-ram, R3 S10): the wrapper against a fake adb (phone state in files) and fake `run-trial.sh` scripts. Cases:<br>- success;<br>- `run-trial.sh` restore failed (the wrapper restores it, or cannot);<br>- the phone never returns;<br>- the phone back on the trial kernel;<br>- `run-trial.sh` exits 0 with RECOVERY armed (restorable or not);<br>- wrong bright image;<br>- SIGTERM and SIGINT during the trial (reaction within 10 s; phone on 4.9 or on the trial kernel);<br>- SIGTERM before arming;<br>- the refusals: no `M1_GO`, unstable NV, RECOVERY not normal before, `run-trial.sh` without the verified restore or with another restore image, tampered pack, non-zero tail.<br>It checks the record in the flashed image, the patched copy deleted, the staged phone copy removed, and no NV hash printed. Runs on gekko and on the PC (Git Bash) ; R4 S11: the final RECOVERY line asserted on every refusal (no M1_GO, pack, tail, capture script, run-trial.sh checks, phone unreachable or not on 4.9, RECOVERY not normal before: refused with no write), on interruptions before arming (before and after the RECOVERY check), and after a trial ; R11 S37: a READY-only capture script and capture-seconds 600, 699, 901 and `abc` refused before any write, 700 accepted, `run-trial.sh` given 720 s and the capture script, every adb call pinned to `<SERIAL>` although the caller set another `ANDROID_SERIAL` ; R12 S49: a third argument and a capture with another hash refused, run-trial.sh rc 4 reported as `M1 DID NOT RUN` and rc 5 as `M1 FAILED`, each with RECOVERY verified and never `RESULT: rc=0` | **PASS 120 checks** (gekko, PC); `modem-m1-run-mutants.sh` **33/33 caught** (incl. the R3 behaviour that printed "not armed" without a verification) |
+| vehicle `modem-m1-dumps-test.sh` (rom-ram, R10 S34, R11 S42/S43): `modem-m1-dumps.sh` against a fake NCM helper and a fake adb that executes the real remote commands with the device paths mapped to state files (the phone-side identity guard runs for real; reads are logged only when the payload runs), with `ANDROID_SERIAL=<SERIAL>` set. Cases:<br>- phone absent; the USB serial or another endpoint reported; the IPv4 NCM endpoint;<br>- a 4.9 kernel or the M0 DTB at the endpoint (refused before `adb root`, no read);<br>- no root; identity, `adb root`, then dumps; another boot after `adb root`; adbd already root (no `adb root`);<br>- a normal series: helper without `-Root`, every adb call pinned, identity and boot id, the five-minute sample, usable samples and the interrupt rate, statuses, no kmsg text on the terminal;<br>- kernel, boot id, uid or model changing mid-run (only the reads before the change happen);<br>- `cache_dropped` leads, coverage gaps, a mailbox storm, samples without interrupt rows, with a modem_state error or cut off;<br>- dumps without records, cat failing;<br>- the collection budget, and waits capped to it;<br>- restarted series; bad run directories; a missing helper;<br>- (R12) samples without an mcu_ipc row, a decreasing count (invalid pairs), intervals touching a non-ONLINE sample; TERM and INT while waiting and TERM during discovery (exit within 1 s, only the own endpoint disconnected, partial summary) | **PASS 82 checks** (gekko 30 s; PC Git Bash 174 s); `modem-m1-dumps-mutants.sh` **44/44 killed**; with the real `romram-adb.ps1` and no trial phone: refused, rc 1, no adb command |
 | vehicle `modem-nvcheck-test.c` (rom-ram, R1): the NV guard `romram-nvcheck.h` on synthetic files against an independent reference (lengths 0 to the 1 MiB limit, odd lengths, every bit flip of a small file, 1500 random files, truncations); runs in every MODEM build | **PASS 2,639 checks**; `modem-nvcheck-mutants.sh` **14/14 caught** |
 | vehicle `modem-nvref-test.c` (rom-ram, R2 S6): the NV reference barrier `romram-nvref.h` on synthetic files. It covers every byte of the record (changed or NUL), stray padding bytes, uppercase hex, a leading zero, 13 digits, another version, a one-byte change at 8 positions of a 1 MiB file (first half included), the size ±1, a record one block early, unaligned/tiny partitions, and an all-zero NV that passes rild's checksum but fails the reference. In every MODEM build it also checks that the wrapper's own record is byte-identical | **PASS 444 checks** (447 in the builds); `modem-nvref-mutants.sh` **14/14 caught** |
 
@@ -740,8 +811,8 @@ Build: `make O=/mnt/ssd/modem1-out ARCH=arm64 LLVM=-18`, config `crownlte-modem1
 | pack `modem-m0-r8` manifest.json | `ca8c504ffe220d02b5f1c6be2afb3a1f77f3a847b8b6481238893736a9b534cc` |
 | pack `modem-m1-r8` recovery.img (**do not run until modem-m0-r8 passed (warm, NV guard passing) and Sol approved M1 incl. round 8; only through `modem-m1-run.sh`**) | `e192913111eb47ed65f1e1c9f13110a6d4f80fa4f316791d3c640a94523657a0` |
 | pack `modem-m1-r8` manifest.json | `79616b987a4775634d2a791bf38cf05bd106ab73799b3e533f951ac83d3c7de6` |
-| `modem-m1-r8/modem-m1-run.sh` (round 11, rom-ram `c49aecf`: romram-capture.ps1, 720 s, adb pinned; round 4-10 was `2a54a9ba`, round 3 `7271e002`, round 2 `cef70580`; not in the pack's `SHA256SUMS`) | `51f3fb4e16dbc61adb2ad6e5370935c34314fa477a56437c19176f56377c12b7` |
-| `modem-m1-r8/modem-m1-dumps.sh` (round 11, rom-ram `5ed6149`; RUN-SHEET M1 step 4; not in the pack's `SHA256SUMS`, which covers `recovery.img` and `manifest.json` only) | `5a8f469e6f7f3c7c9ec21d25ac354e59fbdd4b5cdd520a9df9f5b1fd77aeb817` |
+| `modem-m1-r8/modem-m1-run.sh` (round 12, rom-ram `bebd124`: the M0-tested capture only (romram-capture.ps1 sha256 `ca9eeb86`), 720 s, adb pinned, rc 4/5 reported; rounds 4-10 `2a54a9ba`, round 11 `51f3fb4e`; not in the pack's `SHA256SUMS`) | `1d9c288c124131441049213c85ba245c327d8bab216c65a6d7c55e778d79ff6b` |
+| `modem-m1-r8/modem-m1-dumps.sh` (round 12, rom-ram `e0e85a3`; RUN-SHEET M1 agent step 3; round 11 `5a8f469e`; not in the pack's `SHA256SUMS`) | `983e9acf05cde0f8a99bbad748ddf5735558987a439719c5d42a43ff731858c7` |
 | superseded `modem-m0-r7` / `modem-m1-r7` recovery.img (round 7: Image `d0fd3f37`, build-68/69 `6afc61d5`/`19c182d7`; modem-m0-r7 ran on 2026-11-19: warm PASS, F1 at about 574 s) | `eccba0fd...` / `ebf5e474...` |
 | superseded `modem-m0-r6` / `modem-m1-r6` recovery.img (round 6: Image `a32242fa`, build-57/58 `4e87489d`/`63ae585c`; modem-m0-r6 ran on 2026-11-19: warm PASS, F1) | `3b432419...` / `e4635e02...` |
 | superseded `modem-m0-r5` / `modem-m1-r5` recovery.img (round 5: Image `f53199ca`, build-55/56 `326e4ccd`/`88ce8f0a`; modem-m0-r5 ran on 2026-11-19: PASS except #12) | `81152619...` / `d002a292...` |
@@ -915,6 +986,16 @@ The former rows #1-#19 of this section (cited in the round sections above) map t
     importer's strict parse (`sscanf(l, "K %255s %31s%n", ...)` and nothing after it up to the line
     end), so selection and import accept exactly the same lines. Until then the built-ramdisk check
     in `modem-vehicle-check.py` guarantees that no packed list contains a line where they differ.
+13. (R12, S46) Make M1's logcat tail observable at the next vehicle rebuild. Today the logd
+    contents after the last forwarded `L;` frame are lost at the namespace SIGKILL (0.16 s in M0
+    r8, 0.94 s in r7), so checklist item C20-L (rild's NV fallback strings) is INCONCLUSIVE in every
+    build-71 run. The change, before the SIGKILL:
+    - PID1 stops rild and cbd (SIGSTOP, or a cgroup freeze of the container);
+    - it writes a unique tail marker into logcat;
+    - it keeps forwarding until that marker has arrived on the serial link;
+    - then it kills the namespace.
+    The marker's arrival brackets C20-L's end. Until then the owner decides whether an M1 that
+    passes every other item with only C20-L unobserved is acceptable.
 
 ### 10.1 NV, EROFS and RF calibration (Sol R1 question; answered before M1)
 
