@@ -3054,6 +3054,9 @@ static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, const struct scsi_cmnd *
 	       c[4] == UFS_POWERDOWN_PWR_MODE << 4;
 }
 
+/* int16-sleepu-r4: SYNCHRONIZE CACHE commands the guard completed locally */
+static atomic_t ufshcd_crownlte_local_good = ATOMIC_INIT(0);
+
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
  * @host: SCSI host pointer
@@ -3072,16 +3075,29 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	/* Reject host data writes before DMA mapping, keys or submission. */
 	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
 	    of_device_is_compatible(hba->dev->of_node, "samsung,exynos9810-ufs") &&
-	    of_property_read_bool(hba->dev->of_node, "crownlte,read-only-diagnostic") &&
-	    !ufshcd_read_only_command(cmd->cmnd, cmd->cmd_len,
-		cmd->sc_data_direction == DMA_TO_DEVICE ||
-		cmd->sc_data_direction == DMA_BIDIRECTIONAL) &&
-	    !ufshcd_crownlte_pm_ssu(hba, cmd)) {
-		dev_warn_ratelimited(hba->dev, "diagnostic rejects SCSI opcode %02x\n",
-				    cmd->cmnd[0]);
-		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
-		scsi_done(cmd);
-		return 0;
+	    of_property_read_bool(hba->dev->of_node, "crownlte,read-only-diagnostic")) {
+		/* SYNCHRONIZE CACHE as sd sends it: not sent, GOOD (ufshcd-readonly.h) */
+		if (ufshcd_read_only_local_good(cmd->cmnd, cmd->cmd_len,
+				cmd->sc_data_direction == DMA_NONE && !scsi_bufflen(cmd))) {
+			unsigned int n = atomic_inc_return(&ufshcd_crownlte_local_good);
+
+			dev_info_ratelimited(hba->dev,
+				"diagnostic completes SCSI opcode %02x locally with GOOD, not sent to the device (no host write reached it: nothing to flush) #%u\n",
+				cmd->cmnd[0], n);
+			cmd->result = SAM_STAT_GOOD;
+			scsi_done(cmd);
+			return 0;
+		}
+		if (!ufshcd_read_only_command(cmd->cmnd, cmd->cmd_len,
+			cmd->sc_data_direction == DMA_TO_DEVICE ||
+			cmd->sc_data_direction == DMA_BIDIRECTIONAL) &&
+		    !ufshcd_crownlte_pm_ssu(hba, cmd)) {
+			dev_warn_ratelimited(hba->dev, "diagnostic rejects SCSI opcode %02x\n",
+					    cmd->cmnd[0]);
+			scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0);
+			scsi_done(cmd);
+			return 0;
+		}
 	}
 
 	switch (hba->ufshcd_state) {
