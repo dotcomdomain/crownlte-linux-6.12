@@ -365,6 +365,13 @@ static irqreturn_t s2mps18_irq_thread(int irq, void *data)
 	 */
 	unsigned int arm = READ_ONCE(pmic->arm_seq);
 	bool armed = READ_ONCE(pmic->irq_wake_on);
+	/*
+	 * r12 (Sol R4-S23): did that arm's suspend reach its noirq phase
+	 * before this run? Only then can this interrupt be the wake from the
+	 * sleep; a run before it (an interrupt pending at the arm, replayed
+	 * at enable_irq(), or one during the suspend entry) is ambiguous.
+	 */
+	bool slept = arm && READ_ONCE(pmic->noirq_arm) == arm;
 
 	ret = s2mps18_acpm_read(pmic, ACPM_MFD_TYPE_TOP, S2MPS18_TOP_INTSRC, &src);
 	if (!ret && (src & S2MPS18_TOP_INTSRC_PMIC))
@@ -400,8 +407,10 @@ static irqreturn_t s2mps18_irq_thread(int irq, void *data)
 		 * thread may run after "PM: suspend exit".
 		 */
 		if (crownlte_trial_wakeup_names_on())
-			dev_info(pmic->dev, "crownlte trial: RTC alarm 0 interrupt after PMIC wake arm #%u (wake %s)\n",
-				 arm, armed ? "still armed" : "disarmed, after resume");
+			dev_info(pmic->dev, "crownlte trial: RTC alarm 0 interrupt after PMIC wake arm #%u (wake %s; %s)\n",
+				 arm, armed ? "still armed" : "disarmed, after resume",
+				 slept ? "after its noirq suspend" :
+				 "before its noirq suspend: ambiguous");
 		atomic_inc(&pmic->irq_alarms);
 		spin_lock_irqsave(&pmic->cb_lock, flags);
 		cb = pmic->alarm_cb;
@@ -577,10 +586,15 @@ static int s2mps18_acpm_suspend(struct device *dev)
 			/*
 			 * r9 trial marker (Sol R1-S3); r10 (S13): numbered; r11
 			 * (S18): a handler run still going belongs to the
-			 * previous number: let it finish first.
+			 * previous number. r12 (Sol R4-S23): the interrupt is
+			 * quiesced across the drain and the publication
+			 * (disable_irq() waits for a running handler; one that
+			 * arrives meanwhile is replayed at enable_irq() and is
+			 * marked by the handler as before the noirq phase).
 			 */
-			synchronize_irq(pmic->irq);
+			disable_irq(pmic->irq);
 			WRITE_ONCE(pmic->arm_seq, pmic->arm_seq + 1);
+			enable_irq(pmic->irq);
 			if (crownlte_trial_wakeup_names_on())
 				dev_info(dev, "crownlte trial: PMIC IRQ wake armed for this suspend #%u (irq %d, gpa0-1)\n",
 					 pmic->arm_seq, pmic->irq);
@@ -605,8 +619,25 @@ static int s2mps18_acpm_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(s2mps18_acpm_pm_ops, s2mps18_acpm_suspend,
-				s2mps18_acpm_resume);
+/*
+ * r12 (Sol R4-S23): the noirq phase of an armed suspend. It runs after
+ * suspend_device_irqs() has synchronised every handler, so a handler run
+ * that sees this arm number here started after it: the wake interrupt
+ * replayed at resume_device_irqs(). Trial records only.
+ */
+static int s2mps18_acpm_suspend_noirq(struct device *dev)
+{
+	struct s2mps18_acpm *pmic = dev_get_drvdata(dev);
+
+	if (pmic && pmic->irq_wake_on)
+		WRITE_ONCE(pmic->noirq_arm, pmic->arm_seq);
+	return 0;
+}
+
+static const struct dev_pm_ops s2mps18_acpm_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(s2mps18_acpm_suspend, s2mps18_acpm_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(s2mps18_acpm_suspend_noirq, NULL)
+};
 
 /* Leave nothing unmasked behind (4.9 rewrites every mask at its boot). */
 static void s2mps18_acpm_shutdown(struct platform_device *pdev)
