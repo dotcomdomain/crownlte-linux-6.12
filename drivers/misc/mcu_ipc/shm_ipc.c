@@ -23,13 +23,18 @@
  *    reservation is only recorded (base, size, no-map) so that the LOG bin
  *    of the CP memory map table can be checked against it; it is never
  *    mapped, freed or handed to anyone;
- *  - the CP memory map table is checked for where each bin lies
- *    (shm_ipc_map.h), and both reservations must be no-map.
+ *  - the CP memory map table is checked for where each bin lies, and the
+ *    effective windows (table or DT) for where they lie and for an IPC
+ *    window that holds the fixed 4 MiB IPC layout (shm_ipc_map.h); both
+ *    reservations must be single, no-map in DT and absent from the linear
+ *    map.
  */
 
 #define pr_fmt(fmt) "shm_ipc: " fmt
 
 #include <linux/io.h>
+#include <linux/mm.h>
+#include <linux/pfn.h>
 #include <linux/platform_device.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -47,7 +52,9 @@ struct shm_plat_data {
 	void __iomem *v_ipc;
 	void __iomem *v_zmb;
 	void __iomem *v_vss;
-	bool nomap;			/* modem_if is no-map */
+	bool nomap;			/* modem_if is no-map (DT) */
+	bool modem_if_dup;		/* a second modem_if node: refused */
+	bool cplog_dup;			/* a second cp_ram_logging node: unused */
 	phys_addr_t cplog_base;		/* cp_ram_logging, never mapped (D10) */
 	phys_addr_t cplog_size;		/* 0: no such reservation */
 	bool cplog_nomap;
@@ -270,6 +277,13 @@ void shm_release_regions(void)
 
 static int __init modem_if_reserved_mem_setup(struct reserved_mem *remem)
 {
+	/* R6 (Sol R1 S5): a second node must not silently replace the first */
+	if (pdata.p_addr) {
+		pdata.modem_if_dup = true;
+		pr_err("second exynos,modem_if reservation at %pa: shm_ipc refuses to probe\n",
+		       &remem->base);
+		return 0;
+	}
 	pdata.p_addr = remem->base;
 	pdata.t_size = remem->size;
 	pdata.nomap = of_get_flat_dt_prop(remem->fdt_node, "no-map", NULL) != NULL;
@@ -287,6 +301,12 @@ RESERVEDMEM_OF_DECLARE(modem_if, "exynos,modem_if", modem_if_reserved_mem_setup)
  */
 static int __init modem_if_reserved_cplog_setup(struct reserved_mem *remem)
 {
+	if (pdata.cplog_size) {
+		pdata.cplog_dup = true;
+		pr_err("second exynos,cp_ram_logging reservation at %pa: neither is used for the LOG bin\n",
+		       &remem->base);
+		return 0;
+	}
 	pdata.cplog_base = remem->base;
 	pdata.cplog_size = remem->size;
 	pdata.cplog_nomap = of_get_flat_dt_prop(remem->fdt_node, "no-map", NULL) != NULL;
@@ -298,15 +318,34 @@ static int __init modem_if_reserved_cplog_setup(struct reserved_mem *remem)
 RESERVEDMEM_OF_DECLARE(cp_ram_logging, "exynos,cp_ram_logging",
 		       modem_if_reserved_cplog_setup);
 
+/*
+ * R6 (Sol R1 S5): the effective state, not only the DT flag: no page of the
+ * range may be in the kernel's linear map (memblock, kept on arm64).
+ */
+static bool shm_range_unmapped(phys_addr_t base, phys_addr_t size)
+{
+	unsigned long pfn, last;
+
+	if (!size)
+		return false;
+	last = PHYS_PFN(base + size - 1);
+	for (pfn = PHYS_PFN(base); pfn <= last; pfn++)
+		if (pfn_is_map_memory(pfn))
+			return false;
+	return true;
+}
+
 static struct cp_reserved_map_table cp_mem_map;
 
 /*
  * 4.9 verify_cp_memory_map() (count and contiguity, unchanged) plus where
  * each bin may lie (shm_ipc_map.h). A failure names the bin and the check;
- * the tag is never printed (CP memory bytes), only its kind.
+ * the tag is never printed (CP memory bytes), only its kind. @log_usable:
+ * one cp_ram_logging reservation, no-map in DT and not in the linear map.
  */
 static int verify_cp_memory_map(struct device *dev,
-				const struct cp_reserved_map_table *tab)
+				const struct cp_reserved_map_table *tab,
+				bool log_usable)
 {
 	static const char * const names[] = {
 		[SHM_BIN_IPC] = "IPC", [SHM_BIN_VSS] = "VSS",
@@ -317,8 +356,8 @@ static int verify_cp_memory_map(struct device *dev,
 		.modem_base = pdata.p_addr,
 		.modem_size = pdata.t_size,
 		.log_base = pdata.cplog_base,
-		.log_size = pdata.cplog_size,
-		.log_nomap = pdata.cplog_nomap,
+		.log_size = pdata.cplog_dup ? 0 : pdata.cplog_size,
+		.log_nomap = log_usable,
 	};
 	struct shm_map_verdict v;
 	unsigned int addr, size, i;
@@ -345,11 +384,11 @@ static int verify_cp_memory_map(struct device *dev,
 			v.bin, names[i], addr, size, pdata.t_size);
 		break;
 	case SHM_MAP_LOG_NO_RESERVATION:
-		dev_err(dev, "CP memory map: bin %u (LOG) 0x%08X + 0x%08X: no exynos,cp_ram_logging reservation\n",
+		dev_err(dev, "CP memory map: bin %u (LOG) 0x%08X + 0x%08X: no (single) exynos,cp_ram_logging reservation\n",
 			v.bin, addr, size);
 		break;
 	case SHM_MAP_LOG_NOT_NOMAP:
-		dev_err(dev, "CP memory map: bin %u (LOG) 0x%08X + 0x%08X: the cp_ram_logging reservation is not no-map\n",
+		dev_err(dev, "CP memory map: bin %u (LOG) 0x%08X + 0x%08X: the cp_ram_logging reservation is not no-map or is in the linear map\n",
 			v.bin, addr, size);
 		break;
 	case SHM_MAP_LOG_OUTSIDE:
@@ -368,43 +407,63 @@ static int verify_cp_memory_map(struct device *dev,
 	return 0;
 }
 
-static int shm_read_dt(struct device *dev)
+static int shm_read_dt(struct device *dev, struct shm_windows *w)
 {
 	struct device_node *np = dev->of_node;
 
-	if (of_property_read_u32(np, "shmem,ipc_offset", &pdata.ipc_off) ||
-	    of_property_read_u32(np, "shmem,ipc_size", &pdata.ipc_size) ||
-	    of_property_read_u32(np, "shmem,zmb_offset", &pdata.zmb_off) ||
-	    of_property_read_u32(np, "shmem,zmb_size", &pdata.zmb_size)) {
+	if (of_property_read_u32(np, "shmem,ipc_offset", &w->ipc_off) ||
+	    of_property_read_u32(np, "shmem,ipc_size", &w->ipc_size) ||
+	    of_property_read_u32(np, "shmem,zmb_offset", &w->zmb_off) ||
+	    of_property_read_u32(np, "shmem,zmb_size", &w->zmb_size)) {
 		dev_err(dev, "failed to get the ipc/zmb properties\n");
 		return -EINVAL;
 	}
-	if (of_property_read_u32(np, "shmem,cp_size", &pdata.cp_size))
+	if (of_property_read_u32(np, "shmem,cp_size", &w->cp_size))
 		dev_err(dev, "failed to get property, cp_size\n");
-	if (of_property_read_u32(np, "shmem,vss_size", &pdata.vss_size))
+	if (of_property_read_u32(np, "shmem,vss_size", &w->vss_size))
 		dev_err(dev, "failed to get property, vss_size\n");
 	return 0;
 }
 
 static int shm_probe(struct platform_device *pdev)
 {
+	static const char * const names[] = {
+		[SHM_WIN_OK] = "ok",
+		[SHM_WIN_IPC_EMPTY] = "no IPC window",
+		[SHM_WIN_IPC_SMALL] = "IPC window smaller than the 4 MiB IPC layout",
+		[SHM_WIN_IPC_OUTSIDE] = "IPC window outside modem_if",
+		[SHM_WIN_ZMB_EMPTY] = "no ZMB window",
+		[SHM_WIN_ZMB_OUTSIDE] = "ZMB window outside modem_if",
+		[SHM_WIN_CP_OUTSIDE] = "CP DRAM size past modem_if",
+		[SHM_WIN_VSS_OUTSIDE] = "VSS window outside modem_if",
+		[SHM_WIN_VPARAM_OUTSIDE] = "VSS parameter window outside modem_if",
+	};
 	struct device *dev = &pdev->dev;
+	struct shm_windows w = { 0 };
+	enum shm_win_check why;
 	void *cp_mem_base;
-	unsigned int tmp;
-	u64 vparam_off;
+	unsigned int version;
+	bool log_usable;
 	int verify, i, ret;
 
+	BUILD_BUG_ON(SHM_MAP_IPC_MIN_SIZE != SHM_IPC_LEGACY_MAP_SIZE);
 	dev_info(dev, "shmem driver init\n");
 
 	if (!pdata.p_addr || pdata.t_size < SZ_64K) {
 		dev_err(dev, "no exynos,modem_if reserved memory\n");
 		return -ENODEV;
 	}
+	if (pdata.modem_if_dup) {
+		dev_err(dev, "more than one exynos,modem_if reservation: refused\n");
+		return -EINVAL;
+	}
 	/* every window lies inside it: it must not be in the linear map */
-	if (!pdata.nomap) {
+	if (!pdata.nomap || !shm_range_unmapped(pdata.p_addr, pdata.t_size)) {
 		dev_err(dev, "the modem_if reservation is not no-map: refused\n");
 		return -EINVAL;
 	}
+	log_usable = !pdata.cplog_dup && pdata.cplog_nomap &&
+		     shm_range_unmapped(pdata.cplog_base, pdata.cplog_size);
 
 	/*
 	 * 4.9 reads the CP memory map table from the TOC copy in the first
@@ -419,85 +478,81 @@ static int shm_probe(struct platform_device *pdev)
 		      sizeof(cp_mem_map));
 	memunmap(cp_mem_base);
 
-	tmp = ntohl(cp_mem_map.table_id_ver + 0x30);
-	if (strncmp((const char *)&tmp, "MEM", 3) == 0) {
-		verify = verify_cp_memory_map(dev, &cp_mem_map);
+	if (shm_mem_table_id(cp_mem_map.table_id_ver, &version)) {
+		verify = verify_cp_memory_map(dev, &cp_mem_map, log_usable);
 		dev_info(dev, "CP memory map verification: %s\n",
 			 verify == 1 ? "PASS!" : "FAIL!");
 		if (!verify) {
 			dev_err(dev, "cp memory map verification fail\n");
 			return -EINVAL;
 		}
+		shm_map_windows(&cp_mem_map, &w);
 		pdata.use_cp_memory_map = 1;
-		pdata.cp_size = cp_mem_map.dram_size;
 		/* CP memory bytes are never printed as text: the version as a number */
-		dev_info(dev, "table_id_ver: MEM, version byte 0x%02x\n",
-			 (tmp >> 24) & 0xff);
+		dev_info(dev, "table_id_ver: MEM, version byte 0x%02x\n", version);
 		dev_info(dev, "bin_count: %u\n", cp_mem_map.ext_bin_count);
-		dev_info(dev, "cp dram_size: 0x%08X\n", pdata.cp_size);
+		dev_info(dev, "cp dram_size: 0x%08X\n", w.cp_size);
 		dev_info(dev, "ext_mem_size: 0x%08X\n", cp_mem_map.ext_mem_size);
 		for (i = 0; i < cp_mem_map.ext_bin_count; i++) {
-			const char *ptr;
+			const struct extern_mem_bin_info_tag *b = &cp_mem_map.sExtBin[i];
 
-			tmp = ntohl(cp_mem_map.sExtBin[i].ext_bin_tag);
-			ptr = ((const char *)&tmp) + 1;
-			if (strncmp(ptr, "IPC", 3) == 0) {
-				pdata.ipc_off = cp_mem_map.sExtBin[i].ext_bin_addr;
-				pdata.ipc_size = cp_mem_map.sExtBin[i].ext_bin_size;
+			switch (shm_bin_kind(b->ext_bin_tag)) {
+			case SHM_BIN_IPC:
 				dev_info(dev, "IPC: 0x%08x: 0x%08X\n",
-					 pdata.ipc_off, pdata.ipc_size);
-			} else if (strncmp(ptr, "VSS", 3) == 0) {
-				pdata.vss_size = cp_mem_map.sExtBin[i].ext_bin_size;
+					 b->ext_bin_addr, b->ext_bin_size);
+				break;
+			case SHM_BIN_VSS:
 				dev_info(dev, "VSS: 0x%08X: 0x%08X\n",
-					 cp_mem_map.sExtBin[i].ext_bin_addr, pdata.vss_size);
-			} else if (strncmp(ptr, "VPA", 3) == 0) {
-				pdata.vparam_size = cp_mem_map.sExtBin[i].ext_bin_size;
+					 b->ext_bin_addr, b->ext_bin_size);
+				break;
+			case SHM_BIN_VPA:
 				dev_info(dev, "VSS PARAM: 0x%08X: 0x%08X\n",
-					 cp_mem_map.sExtBin[i].ext_bin_addr, pdata.vparam_size);
-			} else if (strncmp(ptr, "ZMC", 3) == 0) {
-				pdata.zmb_off = cp_mem_map.sExtBin[i].ext_bin_addr;
-				pdata.zmb_size = cp_mem_map.sExtBin[i].ext_bin_size;
+					 b->ext_bin_addr, b->ext_bin_size);
+				break;
+			case SHM_BIN_ZMC:
 				dev_info(dev, "ZMC: 0x%08X: 0x%08X\n",
-					 pdata.zmb_off, pdata.zmb_size);
-			} else if (strncmp(ptr, "LOG", 3) == 0) {
+					 b->ext_bin_addr, b->ext_bin_size);
+				break;
+			case SHM_BIN_LOG:
 				dev_info(dev, "LOG: 0x%08X: 0x%08X (in the cp_ram_logging reservation, not mapped: D10)\n",
-					 cp_mem_map.sExtBin[i].ext_bin_addr,
-					 cp_mem_map.sExtBin[i].ext_bin_size);
-			} else {
+					 b->ext_bin_addr, b->ext_bin_size);
+				break;
+			default:
 				/* 4.9 ignored it; verified inside a no-map reservation */
 				dev_info(dev, "bin %d: unknown tag, 0x%08X: 0x%08X, ignored (not mapped)\n",
-					 i, cp_mem_map.sExtBin[i].ext_bin_addr,
-					 cp_mem_map.sExtBin[i].ext_bin_size);
+					 i, b->ext_bin_addr, b->ext_bin_size);
+				break;
 			}
 		}
 	} else {
 		dev_info(dev, "CP memory map: no MEM table (cold boot), DT sizes\n");
-		ret = shm_read_dt(dev);
+		ret = shm_read_dt(dev, &w);
 		if (ret)
 			return ret;
 	}
 
 	/*
-	 * Every window must lie inside the reservation (4.9 trusted the DT and
-	 * the table): IPC, ZMB, the CP DRAM size, VSS at cp_size, and the VSS
-	 * parameter window shm_get_vparam_base() derives (cp + vss + ipc + zmb).
+	 * Every window must lie inside the reservation and the IPC window must
+	 * hold the fixed IPC layout (4.9 trusted the DT and the table):
+	 * shm_check_windows() (shm_ipc_map.h, host-tested).
 	 */
-	vparam_off = (u64)pdata.cp_size + pdata.vss_size + pdata.ipc_size +
-		     pdata.zmb_size;
-	if (!pdata.ipc_off || !pdata.ipc_size || !pdata.zmb_size ||
-	    pdata.ipc_off > pdata.t_size ||
-	    pdata.ipc_size > pdata.t_size - pdata.ipc_off ||
-	    pdata.zmb_off > pdata.t_size ||
-	    pdata.zmb_size > pdata.t_size - pdata.zmb_off ||
-	    pdata.cp_size > pdata.t_size ||
-	    pdata.vss_size > pdata.t_size - pdata.cp_size ||
-	    vparam_off + pdata.vparam_size > pdata.t_size) {
-		dev_err(dev, "windows outside the reservation: ipc %#x+%#x zmb %#x+%#x cp %#x vss %#x vparam %#llx+%#x total %#x\n",
-			pdata.ipc_off, pdata.ipc_size, pdata.zmb_off,
-			pdata.zmb_size, pdata.cp_size, pdata.vss_size,
-			vparam_off, pdata.vparam_size, pdata.t_size);
+	why = shm_check_windows(&w, pdata.t_size);
+	if (why != SHM_WIN_OK) {
+		i = why;
+		dev_err(dev, "windows outside the reservation (%s): ipc %#x+%#x zmb %#x+%#x cp %#x vss %#x vparam %#x total %#x\n",
+			names[i],
+			w.ipc_off, w.ipc_size, w.zmb_off, w.zmb_size, w.cp_size,
+			w.vss_size, w.vparam_size, pdata.t_size);
+		pdata.use_cp_memory_map = 0;
 		return -EINVAL;
 	}
+	pdata.cp_size = w.cp_size;
+	pdata.vss_size = w.vss_size;
+	pdata.vparam_size = w.vparam_size;
+	pdata.ipc_off = w.ipc_off;
+	pdata.ipc_size = w.ipc_size;
+	pdata.zmb_off = w.zmb_off;
+	pdata.zmb_size = w.zmb_size;
 
 	dev_info(dev, "paddr=0x%lX, total_size=0x%08X, ipc_off=0x%08X, ipc_size=0x%08X, cp_size=0x%08X, vss_size=0x%08X\n",
 		 pdata.p_addr, pdata.t_size, pdata.ipc_off, pdata.ipc_size,

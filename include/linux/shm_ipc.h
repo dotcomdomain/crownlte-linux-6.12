@@ -11,6 +11,14 @@
 
 #include <linux/types.h>
 
+/*
+ * The legacy IPC map (modem_v1 struct shmem_4mb_phys_map, which SBD shares)
+ * needs an IPC window of at least this size; shm_ipc refuses smaller ones
+ * (shm_ipc_map.h SHM_MAP_IPC_MIN_SIZE) and link_device_shmem.c checks the
+ * struct against it.
+ */
+#define SHM_IPC_LEGACY_MAP_SIZE	0x400000u
+
 unsigned long shm_get_phys_base(void);
 unsigned int shm_get_phys_size(void);
 unsigned int shm_get_boot_size(void);
