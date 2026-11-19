@@ -9,9 +9,11 @@ Integration 16 does two things:
 - it adds **G-POWEROFF**, an owner gate for 4.9's power-off (chg-49 Sol R7 S3). It is armed in
   trial DTBs only.
 
-**The daily DTB stays exactly int14 r6's** (`exynos9810-crownlte-int14`, `50db2a14...`, rebuilt
-byte-identical from this tree). Every gate of int15, chg-49 and int16 is armed only in the trial
-DTBs (section 5).
+**The daily DTB is int14 r6's plus one bootargs parameter** (`exynos9810-crownlte-int14`,
+`40b0a143...` from `0158130bf`): r6's `50db2a14...` with only `/chosen/bootargs` extended by
+`firmware_class.path=/vendor/firmware`, as on 4.9 (section 10). Up to `6f8054904` it was rebuilt
+byte-identical to r6's. Every gate of int15, chg-49 and int16 is armed only in the trial DTBs
+(section 5).
 
 ## 0. Never ship the int14 r6 daily kernel
 
@@ -241,7 +243,7 @@ All are built with `build-dtb.sh` (`KSRC=/mnt/ssd/int16`, `KO=/mnt/ssd/int16-out
 
 | DTB | sha256 | Content |
 |---|---|---|
-| `exynos9810-crownlte-int14` (daily) | `50db2a14882c1565...` | int14 r6's, byte-identical; gates G-CHG-RESTART, G-NFC-BL (as r6); no int15/chg-49/int16 gate or self-test |
+| `exynos9810-crownlte-int14` (daily) | `50db2a14882c1565...` | int14 r6's, byte-identical; gates G-CHG-RESTART, G-NFC-BL (as r6); no int15/chg-49/int16 gate or self-test. **From `0158130bf`: `40b0a1432365ae9a...`, the same plus `firmware_class.path=/vendor/firmware` in `/chosen/bootargs` (section 10)** |
 | `romram-v23a-int14` (trial base) | `17650d5aba5fb174...` | int14 r6's, byte-identical |
 | `romram-v23a-int15-{gates,haptic,led,sd,otg}` | as int15 | byte-identical to int15's |
 | `romram-v23a-int14-chg49-5v` / `-hv` | `e075f7707f9bbd2b...` / `9e80a0cd629ba143...` | 5v = chg-49 r9's |
@@ -261,6 +263,11 @@ All are built with `build-dtb.sh` (`KSRC=/mnt/ssd/int16`, `KO=/mnt/ssd/int16-out
 dt-bus-check: 5 DTBs, 0 findings.
 
 G-CHG-HV (`g-chg-49-hv.dtsi`) is in no int16 pack.
+
+The hashes above are the DTBs as built at `f0f2e7700` (and `6f8054904`) and as packed in section 6.
+From `0158130bf` the daily and the four int16 trial DTBs also carry
+`firmware_class.path=/vendor/firmware` in `/chosen/bootargs`; their new hashes are in section 10. The
+packs of section 6 keep the DTBs they were built with.
 
 ## 6. Build, tests, packs
 
@@ -421,7 +428,8 @@ The steps fit if the screen goes off by ~200 s. A later screen-off leaves step 2
 - **DT:** `exynos9810-crownlte-trial-sleepu.dtsi`; `romram-v23a-int16-sleepu.dts` is the int14 r6
   rtc-deep trial plus that dtsi.
   - `/mnt/ssd/int16-tools/sucheck.py`:
-    - the daily DTB from this tree is int14 r6's (`50db2a14`);
+    - the daily DTB from this tree is int14 r6's (`50db2a14`; at `6f8054904`; from `0158130bf` it is
+      `40b0a143`, section 10);
     - no daily or other trial DTB has a trial switch;
     - int16-sleepu (`e32b147d...`) is the r6 rtc-deep trial (rebuilt byte-identical, `bf18842a`)
       plus exactly the three properties.
@@ -436,3 +444,106 @@ The steps fit if the screen goes off by ~200 s. A later screen-off leaves step 2
 
 The G-POWEROFF packs of section 6 stay as built from `f0f2e7700`. This Image differs from theirs
 only by the switches, which are off without the trial DTB.
+
+## 10. firmware_class.path=/vendor/firmware (daily and int16 trials; ROM-RAM build-60)
+
+**Finding (int16-sleepu-r2, 2026-11-19).** Android tried to suspend four times (114, 204, 295,
+385 s). Every attempt aborted 3-6 ms into freezing user space: `Freezing user space processes
+aborted ... Abort: Last active Wakeup Source: eventpoll`; suspend_stats `fail=4`, errno -16, step
+freeze, `success=0`. Right after each `PM: suspend entry (s2idle)` the firmware cache
+(`fw_pm_notify()` on PM_SUSPEND_PREPARE -> `device_cache_fw_images()`) requested the Wi-Fi firmware
+again (`nvram.txt_r02b_b2`, `bcmdhd_sta.bin_b2`, `bcmdhd_clm.blob`):
+- the direct load failed with -2;
+- the request fell back to the sysfs user helper, and ueventd served it from /vendor/firmware;
+- the uevent woke an EPOLLWAKEUP listener (healthd's uevent socket in AOSP HealthLoop), so
+  `pm_wakeup_pending()` aborted the freeze.
+
+At boot the Wi-Fi driver (`pcieh 0000:01:00.0`) and the abox audio firmware also went through the
+fallback. **This is a daily bug too:** 4.9 carries `firmware_class.path=/vendor/firmware` in its DT
+`/chosen/bootargs` (sboot appends its own arguments to them; `/proc/cmdline` on 4.9 shows it). 6.12
+had no such parameter.
+
+**Where the 6.12 bootargs come from.** Only from DT `/chosen/bootargs`. The trial shim passes them
+unchanged: the r2 cmdline was exactly the DTB's `panic=30 ro sched_verbose no_console_suspend`.
+- **Daily** (`exynos9810-crownlte-int14`): `panic=30 ro sched_verbose`, from the int10/perf chain.
+- **Trials:** `panic=30 ro sched_verbose no_console_suspend`, from `romram-v23a-int12.dts`.
+
+**Change (`0158130bf`, DT only; the Image is unchanged):**
+- daily: `panic=30 ro sched_verbose firmware_class.path=/vendor/firmware`, inline at the end of
+  `exynos9810-crownlte-int14.dts`;
+- int16 trials `romram-v23a-int16-{sleepu,chg,gates,poweroff}`: they include
+  `exynos9810-crownlte-int16-fw-path.dtsi`, which sets `panic=30 ro sched_verbose no_console_suspend
+  firmware_class.path=/vendor/firmware`.
+
+| DTB | before (`6f8054904`) | from `0158130bf` |
+|---|---|---|
+| `exynos9810-crownlte-int14` (daily) | `50db2a14` (int14 r6's) | `40b0a1432365ae9a797255d87f365f51d0a02cdf98ce9f4a11a67aabac2dcc23` |
+| `romram-v23a-int16-sleepu` | `e32b147d` | `5d2f63d931f0ffce20a097ed0215ccc27deedee4d71a9b77bbc9f2f8b44c4718` |
+| `romram-v23a-int16-chg` | `831ba1f6` | `7a1341a2470fa29a613db15a7b7dcf0d6c672387d20bcbe8368477d815f4fd9c` |
+| `romram-v23a-int16-gates` | `5ad00b31` | `e4a185d515611d0c68e15994a27712f3f438c0f8c96fd09e2cb0c4496d9bdbab` |
+| `romram-v23a-int16-poweroff` | `97c4f96c` | `0648f88eea21020371498b2222a22f006109d2049c54dda0ecbeaf341e883e5e` |
+
+`/mnt/ssd/int16-tools/fwcheck.py` (phandle-aware, like i14check) and a decompiled diff of each pair
+show:
+- the only difference is `/chosen/bootargs`, extended by exactly
+  ` firmware_class.path=/vendor/firmware`;
+- `/model` is unchanged;
+- there is no trial switch in the daily;
+- the old hashes are the references above;
+- dtc warnings are unchanged (33 each).
+**PASS.** The int16-{poweroff,chg,gates} packs of section 6 were built before this change and keep
+their old DTBs. Their build-41 ramdisk masks suspend, so the firmware cache never runs there.
+
+**Where the kernel looks.** `fw_get_filesystem_firmware()` tries each `firmware_class.path` entry,
+then `/lib/firmware*`, through `kernel_read_file_from_path_initns()`:
+- it opens the path relative to **init_task's fs root** (`get_fs_root(init_task.fs)`);
+- it uses kernel credentials (`_request_firmware()` overrides them with
+  `prepare_kernel_cred(&init_task)`);
+- `kernel_init` is started with `CLONE_FS`, so PID1 shares init_task's fs_struct.
+
+On a real boot, Android's first-stage init switches root (MS_MOVE + chroot) in PID1. That moves
+init_task's root too, so `/vendor/firmware` resolves as on 4.9.
+
+In the ROM-in-RAM vehicle, PID1 never chroots or unshares, so the root is the initramfs. Lineage runs
+in a container (CLONE_NEWNS, no CLONE_FS) whose VENDOR mount exists only in its own mount namespace.
+For the kernel, `/vendor/firmware` names nothing there.
+
+**ROM-RAM build-60** (romram-adb-audio-pid1-sleep `200c4f6`, SLEEP_OK ramdisks only): right after
+the container clone, PID1 writes `/vendor/firmware,/proc/<pid>/root/vendor/firmware` (pid = the
+container's outer pid) to `/sys/module/firmware_class/parameters/path`. It reads the value back and
+logs `firmware_class.path := ... errno=0; reads ...: match`.
+- **How the second entry resolves:** in PID1's /proc; the magic link enters the container's root,
+  where ueventd served the files from. PID1 already reads container files this way.
+- **Access:** the kernel credentials pass the link's ptrace-read check. Yama restricts only attach,
+  and ROM-RAM runs SELinux permissive.
+- **Why not a bind mount:** a read-only bind of the firmware directory into PID1's namespace was not
+  chosen. VENDOR exists only in the container's private namespace, so it would need
+  `open_tree(OPEN_TREE_CLONE)` plus fd passing or setns and `move_mount`, or a second VENDOR mount by
+  PID1, which "PID1 never opens a block device" forbids.
+- **Tests:** host-tested with a model of the kernel's parameter set/get (romram-sleep-evidence-test,
+  674 checks).
+
+**Pack `int16-sleepu-r3`:**
+- recovery.img `14e90fe04f34c6e09e53f1f18fd3f8f99d71c44553229806b2df0bafca297c7e`, 68,149,248 bytes;
+- it is r2 with the DTB `5d2f63d9` and ramdisk build-60 `2ff23fe1`;
+- Image `6ad02f3f`, shim `bbea9590`, parent `a8198be0` and restore `8763860c` are unchanged;
+- the unpack-verify and a shim rebuild show that only the DTB and the ramdisk differ;
+- PC copy: `trial-romram-20261104\int16-sleepu-r3\`.
+
+**r2 must not be run** (it cannot suspend). The RUN-SHEET int16-sleepu section has the r3 run and a
+grep that the fix held: PID1's line, no fallback after `PM: suspend entry`, and `suspend_success > 0`
+with the plan lines present.
+
+**Also seen in r2, not a suspend blocker:**
+- **What it is:** `read descriptors` plus the vendor `sys.usb.config=adb && sys.usb.ffs.ready=1`
+  action about once a second for the whole boot (365 times, 14-397 s).
+- **Why:** Lineage's adbd (pid 375) finds `/dev/usb-ffs/adb/ep0` (the vendor usb.rc mounts
+  functionfs), takes its USB path, and gets no FUNCTIONFS_BIND within 1 s, because PID1's ACM+NCM
+  gadget owns the UDC. So it reopens ep0 and writes its descriptors again (`timed out while waiting
+  for FUNCTIONFS_BIND, trying again`). adb itself runs over NCM/TCP.
+- **Effect:** f_fs raises no uevent and holds no wakeup source, and adbd is frozen like any task
+  during a suspend.
+- **Not fixed here:** taking away the functionfs mount would stop adbd's USB path, but also the
+  `sys.usb.state=adb` the ffs-ready action sets. UsbDeviceManager could then cycle `sys.usb.config`
+  and restart adbd, the TCP adb the unattended run's screen-off helper needs. That needs a phone check
+  first.
