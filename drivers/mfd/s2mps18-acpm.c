@@ -58,6 +58,7 @@
 
 #include <linux/delay.h>
 #include <linux/interrupt.h>
+#include <linux/mfd/samsung/s2mps18-irqmask.h>
 #include <linux/jiffies.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/samsung/s2mps18-acpm.h>
@@ -263,7 +264,11 @@ EXPORT_SYMBOL_GPL(s2mps18_acpm_rtc_decode);
  * ---- sleep-1 OWNER GATE S-RTC: the PMIC interrupt (4.9 s2mps18_irq.c) ----
  * Only with samsung,rtc-wake-alarm. Every mask write is one of the exact
  * register/value pairs of acpm_mfd_irq_mask_write_ok() (the transport
- * checks the same list again) and is read back.
+ * checks the same list again) and is read back. r8: the read-back compares
+ * the implemented bits only (INTSRC_MASK 0x07, INT6M 0x7f, the others 0xff;
+ * unimplemented bits must read 0): s2mps18_irqmask_readback_ok(). Before r8
+ * the 0xff writes to INTSRC_MASK and INT6M could never verify, so the
+ * interrupt was never armed and no RTC wake alarm was delivered.
  */
 static int s2mps18_mask_write(struct s2mps18_acpm *pmic, u8 type, u8 reg, u8 val)
 {
@@ -279,11 +284,15 @@ static int s2mps18_mask_write(struct s2mps18_acpm *pmic, u8 type, u8 reg, u8 val
 		ret = exynos_acpm_read_reg(type, reg, &rb);
 	}
 	mutex_unlock(&pmic->io_lock);
-	if (!ret && rb != val)
+	if (!ret && !s2mps18_irqmask_readback_ok(type == ACPM_MFD_TYPE_TOP, reg, val, rb))
 		ret = -EIO;
 	if (ret)
-		dev_err(pmic->dev, "IRQ mask %s[%#04x] <= %#04x failed (%d, read back %#04x)\n",
-			type == ACPM_MFD_TYPE_TOP ? "TOP" : "PMIC", reg, val, ret, rb);
+		dev_err(pmic->dev, "IRQ mask %s[%#04x] <= %#04x failed (%d, read back %#04x, implemented bits %#04x)\n",
+			type == ACPM_MFD_TYPE_TOP ? "TOP" : "PMIC", reg, val, ret, rb,
+			s2mps18_irqmask_bits(type == ACPM_MFD_TYPE_TOP, reg));
+	else
+		dev_dbg(pmic->dev, "IRQ mask %s[%#04x] <= %#04x, read back %#04x\n",
+			type == ACPM_MFD_TYPE_TOP ? "TOP" : "PMIC", reg, val, rb);
 	return ret;
 }
 
