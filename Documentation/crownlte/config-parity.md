@@ -6,7 +6,7 @@ coordinating agent on 2026-11-19 and are quoted, not re-measured here.
 
 Branch `crownlte-config-parity` on int16 `e98ad47f0`. Scope: PARITY-GAPS.md items P2 (USB host
 classes), P3 (containers/root, kernel config part), P4 (security) and P5 (suspend sync). P1
-(multimedia) is out of scope. Section 7 maps the GPT Sol 6.2 review (R1, S1-S10) to the changes.
+(multimedia) is out of scope. Sections 7 and 8 map the GPT Sol 6.2 reviews (R1: S1-S10; R2: S11-S14) to the changes.
 
 ## 1. Method
 
@@ -120,12 +120,23 @@ below: sboot's *physical placement and reservation* (`kaslr_region=`), and Linux
   (format at 0x13a4d0, referenced at 0x8d92c). The trial DTs and the daily int14 DTB (decoded:
   `sboot-kaslr@80001000 { reg = <0x00 0x80001000 0x1000>; no-map; }`) reserve that page. What sboot
   stores there and how the random number is used is not reverse-engineered.
-- [I] So 4.9's virtual KASLR most likely never randomizes on this phone. Read-only check that does
-  not change `kptr_restrict`: `ls /proc/device-tree/chosen/` (no `kaslr-seed` property: a seeded boot
-  would leave the property, zeroed), `cat /proc/cmdline` (the `kaslr_region=` value), and the 4.9
-  boot log's "Virtual kernel memory layout" `.text` line (`arch/arm64/mm/init.c:468-478`, printed
-  with `%p`; [I] unhashed in 4.9) from `dmesg` or the last-kmsg/pstore console if it is still in the
-  buffer. The live offset stays unverified until then.
+- [I] So 4.9's virtual KASLR most likely never randomizes on this phone.
+
+**4.9 baseline checks (read-only, no `kptr_restrict` change; fix round 2, S12).**
+- Seed: `ls /proc/device-tree/chosen/`. A seeded boot leaves a `kaslr-seed` property (zeroed in
+  place); no property means no seed was passed. *Pending (phone read).*
+- Physical reservation: `cat /proc/cmdline` for the `kaslr_region=` value, compared with the DT
+  reservation `0x1000@0x80001000`. *Pending (phone read).*
+- Virtual offset: **INCONCLUSIVE.** [C] The running kernel's source (`8665533d`) prints the
+  "Virtual kernel memory layout" `.text` line with `%p`, which this 4.9 tree hashes
+  (`lib/vsprintf.c:1580-1588` `ptr_to_id()`, `(ptrval)` before the key is ready). The build-matched
+  last_kmsg on gekko (`/mnt/ssd/sleep2/ref-last_kmsg.bin`, `4.9.337-ies-g8665533db42e`) indeed shows
+  `.text : 0x (ptrval)`; it has no "Kernel Offset:" panic line (`setup.c:386-395` notifier) and no
+  command line. `research/diagnostic-capture/` on the PC has no "Kernel Offset:" line either.
+  `/proc/kallsyms` shows zeros at Android's `kptr_restrict=2`, and `/proc/iomem` gives physical
+  addresses only. A future build-matched 4.9 panic log ("Kernel Offset: disabled" or
+  `0x... from 0x...`) would settle it.
+- (These were acceptance item A13 in fix round 1; they belong to the 4.9 baseline, not to 6.12.)
 
 **6.12.**
 - [C] Seed sources (`arch/arm64/kernel/pi/kaslr_early.c:23-54`): `/chosen/kaslr-seed`, else `RNDR`
@@ -165,8 +176,8 @@ paths.
 ### 4.1 Boot memory and image size
 
 Build: `make O=/mnt/ssd/cfgpar-out ARCH=arm64 LLVM=-18` (as int16), rc 0. 73 warnings, all vendor
-bcmdhd and identical to int16's base build; no new warning. A re-make compiles nothing. All 30 kbuild
-DTBs are byte-identical to int16's, and the daily DTB from `build-dtb.sh` is `40b0a1432365ae9a...`
+bcmdhd and identical to int16's base build; no new warning. A re-make compiles nothing. All 31 kbuild
+DTBs (each with its `.dtb.cmd`) are byte-identical to int16's, and the daily DTB from `build-dtb.sh` is `40b0a1432365ae9a...`
 (integration-16.md section 10): the config does not touch DT.
 
 | | int16 `e98ad47f0` | this branch (fix round 1) | delta |
@@ -220,8 +231,24 @@ three options removed in fix round 1 did not cross a section alignment boundary.
 - `checkpoint=disable` (planned for the first rw /data boots, W5): with it, f2fs skips checkpointing
   and its normal `fsync()` recovery and flush path (`fs/f2fs/file.c:300-309`: return right after the
   data write when `SBI_CP_DISABLED`; `402-404`: the flush is never reached; `f2fs_sync_fs()` returns
-  without a checkpoint). Under that mount even `fsync()`ed data rolls back to the last checkpoint by
-  design. It is a safety net for the 4.9 view of /data, not a durability mode.
+  without a checkpoint). It is not a durability mode, and (fix round 2, S11) its rollback is **not
+  complete** either:
+  - Entering the mode writes to /data and commits it: `f2fs_disable_checkpoint()` may run urgent
+    foreground GC and `sync_filesystem()`, then writes a `CP_PAUSE` checkpoint
+    (`fs/f2fs/super.c:2391`). The rollback point is that checkpoint, taken at the 6.12 mount.
+  - Pinned files are updated **in place** even with checkpoints disabled:
+    `f2fs_should_update_inplace()` returns true for a pinned file before the checkpoint-protection
+    rule in `check_inplace_update_policy()` (`fs/f2fs/data.c:2873-2886`), and the pin flag is loaded
+    from disk (`f2fs.h:3390`, `F2FS_PIN_FILE` 0x40 in `i_inline`). Rolling back to the checkpoint
+    then shows the changed contents through the original block mappings.
+  - The same function returns true, also before that rule, for **cold** files (`FADVISE_COLD_BIT`,
+    set at create time when the name matches a cold extension in the superblock extension list,
+    `namei.c:199-219`), unless `FI_OPU_WRITE` is set. Overwriting a cold-extension file (media,
+    archives, depending on the list) has the same effect.
+  - So W5 is **GATED** (`ufs-write-plan.md`, W5): rollback may be relied on only after a verified
+    6.12 -> 4.9 recovery on a disposable copy, including an overwrite of an already-checkpointed
+    pinned file and of a cold-extension file, and after the pinned and cold sets on the owner's
+    /data are known and protected.
 - Trials may write `0` to `/sys/power/sync_on_suspend` at runtime to measure. A faster default is
   reconsidered only after writable-suspend measurements with normal mount options (suspend latency,
   power, sudden-loss recovery). Unverified today: writable suspend, sudden-loss recovery, latency and
@@ -284,7 +311,9 @@ on a loop device (`BLK_DEV_LOOP=y` in both kernels); Tailscale runs (`tailscaled
   Whether the firmware implements the SMCCC TRNG is unknown (4.9 predates it; no trial log has a
   `smccc`/`trng` line). **First trial must observe:** no `smccc_trng` in dmesg, no
   `/sys/bus/platform/devices/smccc_trng`, and `/sys/class/misc/hw_random/rng_current` = `none`. A
-  DT change to PSCI 0.2+ would start SMCCC discovery and needs this re-reviewed.
+  DT matching PSCI 0.2+ (`arm,psci-0.2`/`arm,psci-1.0`) would enter `psci_probe()`; the SMCCC
+  discovery branch there additionally needs the firmware to report PSCI >= 1.0
+  (`psci.c:655-681`). Such a DT change needs this re-reviewed (fix round 2, S14).
 - `HW_RANDOM_EXYNOS` (5250/850 TRNG) is set off explicitly, as the other generic Exynos drivers.
 - The 9810 TRNG: 4.9 used `HW_RANDOM_EXYNOS_SWD` + `EXYRNG_USE_CRYPTOMANAGER`, an SMC interface
   to the secure-world crypto manager. Not ported (secure-world interface; PARITY-GAPS P4). Porting it
@@ -319,27 +348,43 @@ on a loop device (`BLK_DEV_LOOP=y` in both kernels); Tailscale runs (`tailscaled
 - `NTFS3_FS`/`NTFS_FS` are off in both kernels: an optional gap if the owner ever needs NTFS media.
 - Unverified: actual vold mounting, labeling and app access (section 5).
 
-## 5. Daily-use acceptance (runtime checks, S10)
+## 5. Daily-use acceptance (runtime checks, S10; executable form, fix round 2 S13)
 
 The config shows only that the kernel prerequisites exist (for example `POSIX_MQUEUE`, already on in
-int16, and `BLK_DEV_LOOP`). Each item below needs its own check on the parity build before the
-daily switch. None has been run.
+int16, and `BLK_DEV_LOOP`). Each check below has its own boot mode, fixture, procedure, pass and
+fail condition. None has been run.
 
-| # | Check | Pass criterion |
-|---|---|---|
-| A1 | Magisk patches the 6.12 BOOT image and it boots | Magisk app shows installed; `su` works |
-| A2 | Zygisk (Zygisk Next) injects | Zygisk status enabled; a Zygisk module (e.g. playintegrityfix, zygisk_vector) reports loaded |
-| A3 | droidspaces container "t3" starts in host mode | container up from its sparse image on a loop device; network reachable from inside; SysV IPC works inside; device-node access as its policy expects (the container's cgroup v1/v2 use recorded) |
-| A4 | Tailscale reconnects after suspend | `tailscale0` up after boot; after a suspend/resume cycle the tailnet is reachable again without manual action |
-| A5 | zram 4 GiB zstd (`big_zram_4gb`) | `/sys/block/zram0/comp_algorithm` shows `[zstd]`, `disksize` 4 GiB, swap active, no errors under memory pressure |
-| A6 | schedtune with the vendor task profiles | `/dev/stune` mounted with the vendor groups; no libprocessgroup/task-profile errors for `schedtune.*` in logcat; uclamp present |
-| A7 | USB accessories (once G-OTG) | the accessories the owner actually uses enumerate and work: USB-C audio/DAC, gamepad (incl. rumble), keyboard/mouse, USB Ethernet, OTG storage (vold mount, app access, exFAT and FAT) |
-| A8 | Bluetooth HID accessories (once Bluetooth works) | the owner's BT gamepad/keyboard bind a specific HID driver where one exists |
-| A9 | MIDI gadget | selecting MIDI in the USB settings builds the configfs "midi" function and a host enumerates a USB MIDI device |
-| A10 | Netfilter coexistence | netd rules intact (`iptables -S`, `ip6tables -S`); hotspot (`swlan0`), USB tethering (`rndis0`), IPv6 and Tailscale all work with the container running |
-| A11 | Suspend behaviour | `/sys/power/sync_on_suspend` = 1; suspend/resume cycles complete; the measurements of 4.2 before any change of default |
-| A12 | hwrng | the "first trial must observe" items of 4.4 |
-| A13 | KASLR evidence on 4.9 (read-only) | the section 3 checks, without changing `kptr_restrict` |
+**Boot modes.**
+- **RR** = ROM-in-RAM RECOVERY trial of the parity Image (current trial path; storage read-only,
+  /data not the owner's).
+- **DB** = 6.12 daily BOOT, Magisk-patched, with the owner's /data writable. Needs a 6.12 BOOT image
+  and the W5 gate (`ufs-write-plan.md`); until both exist every DB case is **BLOCKED (W5)**.
+- **49** = the owner's running 4.9 (read-only baseline capture, no changes).
+
+**Baselines to capture first on 49 (read-only):** `iptables-save`/`ip6tables-save` for the
+`filter`, `nat`, `mangle` and `raw` tables in three states (hotspot off; hotspot on; USB tethering
+on), counters stripped; `/proc/<pid>/cgroup` and `/dev/stune/{top-app,foreground,background}/
+schedtune.{boost,prefer_idle}` for a foreground and a backgrounded test app; the container's netns
+ID and device list (A3); `/sys/block/zram0/{comp_algorithm,disksize,mm_stat}`.
+
+| ID | Mode | Fixture | Procedure | Pass | Fail | Status |
+|---|---|---|---|---|---|---|
+| A1 Magisk | DB | Magisk 30.7 app; the parity BOOT image | Patch the image in the Magisk app, flash, boot; `su -c id` | boots to Lineage; app shows Magisk installed; `uid=0` | patch error, boot loop (AshLooper trips), or `su` denied | BLOCKED (W5, BOOT image) |
+| A2 Zygisk | DB | injector **Zygisk Next** (`zygisksu`, ptrace-based, `zygiskd64`); Zygisk module **zygisk_vector** (Xposed-compatible framework) on top; a test app in Vector's scope with a trivial hook module | Boot; check Zygisk Next status (its action/WebUI); open Vector manager; launch the test app | Zygisk Next reports zygote64 injected; Vector reports the framework active; the test app shows the hook's effect | injection not reported, Vector inactive, zygote crash/restart loop, or the hook absent | BLOCKED (W5) |
+| A3 Container | DB | droidspaces container `t3`, `net_mode=host`, sparse image on a loop device | Start `t3`; compare `readlink /proc/1/ns/net` (host) with `readlink /proc/<t3 init pid>/ns/net`; inside: reach a named endpoint (`curl -sI https://deb.debian.org/`, and one tailnet peer IP); SysV IPC: `ipcmk -Q`, `ipcs -q`, `ipcrm -q <id>`; device nodes: read `/dev/null`, `/dev/zero`, `/dev/urandom` (allow) and one node the container policy denies, as recorded on 49 | netns IDs equal (host mode); HTTP status line from the endpoint and a reply from the peer; queue created, listed, removed; allow/deny exactly as on 49 | different netns, unreachable endpoint, `ENOSYS`/`EPERM` on IPC, or any allow/deny difference from 49 | BLOCKED (W5) |
+| A4 Tailscale | DB | `tailscaled` running, `tailscale0` up; one named peer | Screen off; let the phone suspend >= 5 min; confirm a real suspend (`/sys/power/wakeup_count` changed and kmsg `PM: suspend exit`); wake; start `tailscale ping -c 1 <peer>` | pong within 60 s of the confirmed resume, without touching Tailscale | no pong within 60 s, `tailscale0` gone, or a manual reconnect needed | BLOCKED (W5) |
+| A5 zram | DB (pre-test on RR) | `big_zram_4gb` module (zram0 4 GiB, zstd) | Check `comp_algorithm` shows `[zstd]`, `disksize` 4294967296, swap on; pressure workload: open a fixed set of 15 of the owner's apps in sequence, then hold a 3 GiB anonymous allocation for 2 min (inside `t3`: `python3 -c "b=bytearray(3<<30); import time; time.sleep(120)"`) | zram0 `mm_stat` grows with a compression ratio > 2; swap stays on; no kernel warning or error from zram/zsmalloc; no kill of `system_server`, the launcher or the foreground app | zram/zsmalloc warnings or allocation failures, swap disabled, OOM of a persistent process, or a watchdog/reset | BLOCKED (W5); RR pre-test possible with a script that sets zram the same way |
+| A6 schedtune | RR, then DB | vendor `task_profiles.json` profiles **MaxPerformance** (JoinCgroup schedtune `top-app`), **HighEnergySaving** (`background`) and **CpuPolicySpread** (SetAttribute `STunePreferIdle`=1); a test app | Bring the test app to the foreground, then to the background; read `/proc/<pid>/cgroup`, `/dev/stune/top-app/tasks`, `/dev/stune/background/tasks`, and `schedtune.boost`/`schedtune.prefer_idle` of those groups; `logcat -d` for libprocessgroup | `/dev/stune` mounted with the vendor groups (incl. `bg_abnormal`, `bg_cached`); the pid moves top-app -> background; attribute values equal the 49 baseline; no libprocessgroup/task-profile errors | missing mount or group, pid not moved, values differ from 49, or profile errors in logcat | READY (RR) |
+| A7 USB accessories | DB | the owner's actual accessories (list to be named by the owner: e.g. USB-C audio adapter/DAC, gamepad, keyboard/mouse, USB Ethernet, OTG stick) | Plug each in; use it (audio playback through the Android USB audio route; gamepad input + rumble in a game or tester; typing/pointing; Ethernet DHCP + browsing; OTG stick: vold mount, volume label, a file opened from an app) | each works as on 49 | no enumeration, no function, or a kernel warning on plug/unplug | BLOCKED (G-OTG, W5) |
+| A7b SD card | DB | one FAT32 and one exFAT SD card with known labels | Insert each; check vold mount, label in Settings/Files, read and write a file from an app | both mount with the right label, files readable and writable by apps | no mount, wrong label, permission errors | BLOCKED (G-SD, W5) |
+| A8 Bluetooth HID | DB | the owner's BT gamepad and keyboard | Pair; use: gamepad buttons/sticks in a tester, rumble if supported; typing | input works (not just binding): every control registers, rumble works where the device has it | pairing works but input missing or wrong, or no rumble | BLOCKED (Bluetooth bring-up, W5) |
+| A9 MIDI gadget | RR | USB cable to a PC with a MIDI tool (e.g. `amidi -l` on Linux) | Select "MIDI" in the USB preferences; read `/config/usb_gadget/g1/functions` and the host side | configfs has the `midi` function bound; the PC lists a USB MIDI device | function missing, bind error, or no device on the host | READY (RR) |
+| A10 Netfilter coexistence | DB | 49 baseline rule dumps; container `t3` running; a hotspot client; a USB-tethered PC; Tailscale | In each of the three states, dump the same tables and compare with the 49 baseline (counters stripped); traffic: hotspot client and tethered PC each fetch an HTTPS URL; IPv6: `ping -6` from the phone and from a client to an IPv6 host (if the carrier/network gives IPv6); `tailscale ping` to a peer | rule sets equal the baseline apart from documented 6.12 differences; all client fetches succeed; IPv6 and Tailscale reach their targets | rule differences not explained, or any client/IPv6/Tailscale failure | BLOCKED (W5) |
+| A11a Suspend, read-only | RR | current sleep trial setup (int16-sleepu style) | Check `/sys/power/sync_on_suspend` = 1; run N >= 10 suspend/resume cycles | every cycle suspends and resumes; the read-only guard completes SYNCHRONIZE CACHE locally as in integration-16.md section 11 | a failed suspend step, a hang, or a missed resume | READY (RR) |
+| A11b Suspend, writable | DB | writable /data | Only after the W5 recovery evidence (`ufs-write-plan.md`, W5 gate): cycles with `sync_on_suspend` = 1; then measure latency and power with 1 and with a runtime 0 | cycles complete; measurements recorded; default changes only after review | any data loss or fsck error after a forced reset during sleep | BLOCKED (W5 gate) |
+| A12 hwrng | RR | parity Image | dmesg, `ls /sys/bus/platform/devices/`, `cat /sys/class/misc/hw_random/rng_current` | no `smccc_trng` line or device; `rng_current` = `none` | an `smccc_trng` device or TRNG SMC activity | READY (RR) |
+
+The former A13 (4.9 KASLR evidence) is part of the 4.9 baseline in section 3.
 
 ## 6. Classification of all 837 options
 
@@ -744,7 +789,7 @@ review statement, the evidence is recorded.
 | S7 | removable storage | yes: config lines 3950, 3965, 5549, 5553, 5555-5556, 5678 | New section 4.5; sdFAT row notes the missing virtual xattr/uevents; NTFS listed as optional; vold/app checks in A7. |
 | S8 | idle cost and hwrng | ipset 2 KiB/netns: yes (`ip_set_core.c:2370-2386`); nftables per-net init: yes; RFKill LED triggers: yes (`rfkill/core.c:204-217,1434`); hwrng buffers: yes. SMCCC TRNG: Sol's "if firmware advertises it, the driver can start the fill thread" is right in general, but on this platform discovery never runs (PSCI 0.1, `psci.c:619,673`), so it cannot bind | 4.1 and 4.4 rewritten: no "allocates nothing" or "no new SMC" claims; first-trial observations for the TRNG listed (A12). |
 | S9 | exact margins | yes: header `image_size` 0x02390000 (first build); decoded DTBs: next fixed reservation 0xa0000000; 192 MiB reusable CMA pool; r12 header body 34,510,864 B against 68,149,248 B | 4.1 labels the fixed-address clearance and the packing estimate separately and requires the packer checks (`pack-rom-ram.py:74,95-101`) on the first parity pack. Numbers updated for the fix-round-1 Image. |
-| S10 | daily-use acceptance | n/a (process) | New section 5 (A1-A13), with the owner's runtime facts. |
+| S10 | daily-use acceptance | n/a (process) | New section 5 (A1-A13), with the owner's runtime facts (made executable in fix round 2). |
 
 **Owner items.**
 - *schedtune.* The ruling said `/dev/stune` "does not exist in 6.12 (uclamp replaces it)". That holds
@@ -758,3 +803,21 @@ review statement, the evidence is recorded.
   cannot bind under PSCI 0.1 (4.4). No 6.12 trial kmsg has an `smccc`/`trng` line; 4.9 has no SMCCC
   TRNG support. Firmware support is unknown; A12 lists what the first trial must observe.
 
+## 8. Fix round 2 (GPT Sol 6.2 high, R2: S11-S14; docs only)
+
+Sol R2 confirmed the config byte for byte (merge_config + olddefconfig reproduce the committed
+config and the Image's embedded config; 414 symbol changes accounted for) and confirmed the
+schedtune and SMCCC/PSCI 0.1 findings. No config change and no rebuild in this round; Image stays
+`3d8b6d861946253c...`.
+
+| S | Sol | Verified | Change |
+|---|---|---|---|
+| S11 (high) | W5 overstates the `checkpoint=disable` rollback | yes: pinned files go in place before the CP-disabled rule (`data.c:2873-2886`), pin flag loaded from disk (`f2fs.h:3390`), `CP_PAUSE` written on entry (`super.c:2391`), preceded by possible urgent GC + `sync_filesystem()`. **Additional finding:** the same function sends **cold-extension** files in place, also before the rule (`FADVISE_COLD_BIT`, `namei.c:199-219`). **Also:** `F2FS_IOC_GET_PIN_FILE` returns `i_gc_failures` (4.9 `file.c:3290-3297`, 6.12 `file.c:3598-3606`), so a pinned file with no GC failures reads 0: the ioctl cannot prove a file is unpinned | 4.2 and `ufs-write-plan.md` W5 state the rollback limits; W5 is now a GATE with a read-only D-step (D-PIN) and a disposable-copy recovery test. Pinners found in the Lineage 23 binaries (`rom-ram/testroot`): `gsid` and `libfs_mgr` (libfiemap: DSU / snapshot images under `/data/gsi`), `uncrypt` (pins the OTA package for block-map install), and f2fs swap files (`f2fs_swap_activate()` sets `FI_PIN_FILE`, `data.c:4416`). apexd and bpf "pinned" strings are BPF/loop, not f2fs pins |
+| S12 (medium) | the 4.9 boot-log check cannot measure the virtual offset | yes: `lib/vsprintf.c:1580-1588` hashes `%p`; the build-matched last_kmsg shows `(ptrval)` | Section 3: seed and physical-reservation checks kept (pending phone reads); virtual offset **INCONCLUSIVE** (no build-matched "Kernel Offset:" line in `ref-last_kmsg.bin` or `research/diagnostic-capture/`; kallsyms is zeroed at `kptr_restrict=2`). A13 moved to section 3 |
+| S13 (medium) | make A1-A13 executable | n/a (process) | Section 5 rewritten: boot mode, fixture, procedure, pass, fail and status per case; hardware-gated cases BLOCKED until their gate (W5, G-OTG, G-SD, Bluetooth). A2 names the injector (Zygisk Next, `zygisksu`) and the framework on top (zygisk_vector); A6 names vendor profiles (MaxPerformance, HighEnergySaving, CpuPolicySpread); A7 split into accessories and a FAT/exFAT SD case; A11 split into read-only trial (RR) and writable daily (gated on W5 evidence) |
+| S14 (low) | 31 DTBs; PSCI >= 1.0 for SMCCC discovery | yes: 31 `.dtb`, 31 `.dtb.cmd`, all identical to int16's; `psci.c:655-681` | 4.1 and 4.4 corrected |
+
+**Recorded, not acted on (config untouched this round).**
+- zram backends: 4.9 offers `lzo lz4 deflate [zstd]` *(owner phone, `mods-raw.txt`)*; 6.12 has
+  lz4, zstd and lzo(-rle), but `ZRAM_BACKEND_DEFLATE` is off. The owner uses zstd. Open parity item,
+  one config line if wanted.
