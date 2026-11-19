@@ -38,42 +38,74 @@ DEADLINE_TOL_MS = 5000
 CLOCK_TOL_MS = 5000         # PID1 elapsed_ms vs kmsg timestamp since the PID1 frame
 HB_PERIOD_MS, HB_TOL_MS = 15000, 5000
 
-FRAME = re.compile(r"^(\d+),(\d+),(\d+),[^;]*;(.*)$")
-SPLICE = re.compile(r"\d+,\d+,\d+,[^;]*;|L;\d\d-\d\d ")
-LOGCAT_KERNEL = re.compile(r"^L;\S+ \S+\s+0\s+0 \S (.*)$")
+MAX_SEQ = 10 ** 7           # far above any real boot; larger is a malformed frame
+
+
+def rx(pattern):
+    """All patterns ASCII-only: \\d is [0-9], never a Unicode digit int() would take."""
+    return re.compile(pattern, re.A)
+
+
+# kmsg header: prio,seq,usec,flag[,fields];  flag is '-', 'c' or '+' (r7: '-' and 'c')
+FRAME = rx(r"^([0-9]{1,3}),([0-9]{1,8}),([0-9]{1,15}),[-c+](?:,[!-:<-~]{1,64})?;(.*)$")
+FRAMEISH = rx(r"^[0-9]+,[0-9]+,")
+# a frame copy carrying another line's start: an embedded frame header, a logcat or
+# container line start, or a kmsg dictionary key
+SPLICE = rx(r"[0-9]+,[0-9]+,[0-9]+,[^;]*;|[LP];[!-~]|\b(?:SUBSYSTEM|DEVICE)=")
+# /dev/kmsg escapes every byte outside 0x20..0x7e, so a genuine frame body is printable ASCII
+PRINTABLE = rx(r"^[\x20-\x7e]*$")
+LOGCAT_KERNEL = rx(r"^L;\S+ \S+\s+0\s+0 \S (.*)$")
 CRITICAL = ("mmpd-survey:", "crownlte-diag:", "exynos9810-ufs 11120000.ufs", "scsi host")
 PFX = "mmpd-survey:"
 REG = r"(?:[0-9a-f]{8}|ERR-?\d{1,4})"
-R_OK = re.compile(r"^mmpd-survey: pmu-target ok node=(\S+) res=(0x[0-9a-f]+)\+(0x[0-9a-f]+) "
+R_OK = rx(r"^mmpd-survey: pmu-target ok node=(\S+) res=(0x[0-9a-f]+)\+(0x[0-9a-f]+) "
                   r"compat=exynos9810-pmu clocks=(no|yes) resets=(no|yes) hwlocks=(no|yes) "
                   r"via=device_node_to_regmap phase=(subsys|late_init)$")
-R_REJ = re.compile(r"^mmpd-survey: pmu-target rejected reason=(compat|res|clocks|resets|hwlocks|phandle) "
+R_REJ = rx(r"^mmpd-survey: pmu-target rejected reason=(compat|res|clocks|resets|hwlocks|phandle) "
                    r"phase=(subsys|late_init)$")
-R_RETRY = re.compile(r"^mmpd-survey: pmu-regmap error=(-\d{1,4}) phase=subsys retry=late_init$")
-R_FINAL = re.compile(r"^mmpd-survey: pmu-regmap error=(-\d{1,4}) phase=late_init final$")
-R_P1 = re.compile(r"^mmpd-survey: s=(\d) part=1/2 t_ms=(\d{1,9}) phase=(subsys|late_init|periodic) "
+R_RETRY = rx(r"^mmpd-survey: pmu-regmap error=(-\d{1,4}) phase=subsys retry=late_init$")
+R_FINAL = rx(r"^mmpd-survey: pmu-regmap error=(-\d{1,4}) phase=late_init final$")
+R_P1 = rx(r"^mmpd-survey: s=(\d) part=1/2 t_ms=(\d{1,9}) phase=(subsys|late_init|periodic) "
                   r"pidx=([0-7]|-) dpu=(on|off|ind) decon_drv=(present|absent|nodev) raw=(.*)$")
-R_RAW = re.compile(r"^([A-Z0-9]+):(%s)/(%s)$" % (REG, REG))
-R_P2 = re.compile(r"^mmpd-survey: s=(\d) part=2/2 verdict((?: [A-Z0-9]+=(?:on|off|ind)!?){16})$")
-R_SUM = re.compile(r"^mmpd-survey: summary samples_logged=(\d{1,2}) first_phase=(subsys|late_init) "
+R_RAW = rx(r"^([A-Z0-9]+):(%s)/(%s)$" % (REG, REG))
+R_P2 = rx(r"^mmpd-survey: s=(\d) part=2/2 verdict((?: [A-Z0-9]+=(?:on|off|ind)!?){16})$")
+R_SUM = rx(r"^mmpd-survey: summary samples_logged=(\d{1,2}) first_phase=(subsys|late_init) "
                    r"periodic=(\d{1,2})$")
-R_CAND = re.compile(r"^mmpd-survey: candidate (G2D|MFC) verdicts=on:(\d{1,2}),off:(\d{1,2}),ind:(\d{1,2}) "
+R_CAND = rx(r"^mmpd-survey: candidate (G2D|MFC) verdicts=on:(\d{1,2}),off:(\d{1,2}),ind:(\d{1,2}) "
                     r"stable=(yes|no) cfgmismatch_samples=(\d{1,2})$")
-R_CHG = re.compile(r"^mmpd-survey: changes part=(\d{1,2})/(\d{1,2}) total=(\d{1,3})( none|(?: \S+){1,8})$")
-R_CHG1 = re.compile(r"^([A-Z0-9]+):s(\d)=(on|off|ind)->s(\d)=(on|off|ind)@(\d{1,9})$")
-R_DONE = re.compile(r"^mmpd-survey: done reads=(\d{1,3}) errors=(\d{1,3})$")
+R_CHG = rx(r"^mmpd-survey: changes part=(\d{1,2})/(\d{1,2}) total=(\d{1,3})( none|(?: \S+){1,8})$")
+R_CHG1 = rx(r"^([A-Z0-9]+):s(\d)=(on|off|ind)->s(\d)=(on|off|ind)@(\d{1,9})$")
+R_DONE = rx(r"^mmpd-survey: done reads=(\d{1,3}) errors=(\d{1,3})$")
 
 M_UFS_HELD = "exynos9810-ufs 11120000.ufs: diagnostic first probe held for USB host"
 M_PID1 = "crownlte-diag: ROMRAM PID1 running; UFS first probe held for host handshake"
 M_SNAP = "crownlte-diag: UFS readiness snapshot complete; probe remains held"
+# the exact texts (int16-sleepu-r7, build-60); a frame with the prefix and any other text is malformed
+EXACT = {
+    M_UFS_HELD: M_UFS_HELD,
+    M_PID1: M_PID1 + "; PID1 never opens block devices",
+    M_SNAP: M_SNAP,
+}
 M_PROBE = "crownlte-diag: UFS probe frame accepted"
 M_START = "crownlte-diag: ROMRAM start frame accepted"
 M_ALIVE = "crownlte-diag: alive "
-M_TIMER = re.compile(r"^crownlte-diag: independent timer event=2 reason=1 errno=(\d+) elapsed_ms=(\d+) "
-                     r"clock_sample_valid=(\d)")
+M_TIMER_PFX = "crownlte-diag: independent timer event=2 "
+M_TIMER = rx(r"^crownlte-diag: independent timer event=2 reason=1 errno=([0-9]{1,6}) elapsed_ms=([0-9]{1,9}) "
+             r"clock_sample_valid=([0-9]{1,3})$")
 M_DEADLINE = "crownlte-diag: diagnostic deadline reached; independent child requesting default restart"
-FAULTS = re.compile(r"Unhandled fault|\bSError|Internal error|\bWARNING:|\bBUG:")
-UFS_PROGRESS = re.compile(r"scsi host\d+: ufshcd|UFS probe bind|ufshcd|11120000\.ufs")
+EXACT[M_DEADLINE] = M_DEADLINE + "; physical fallback may be required"
+# every build-60 heartbeat field, in order (all 35 of int16-sleepu-r7 match)
+HB_STRICT = rx(r"^crownlte-diag: alive elapsed_ms=([0-9]{1,9}) deadline_s=420 USB (stage=[!-~]{1,40} "
+               r"errno=[0-9]{1,6} udc=[!-~]{1,40}) ready=([01]) probe_req=([0-9]{1,6}) probe_ok=([0-9]{1,6}) "
+               r"start_req=([0-9]{1,6}) container=([0-9]{1,9}) reaped=[0-9]{1,9} killed=[0-9]{1,9} "
+               r"cache=[0-9]{1,12} sent=[0-9]{1,12} cache_dropped=([0-9]{1,12}) kmsg_lost=([0-9]{1,12}) "
+               r"(kernel=[!-~]{1,80} ufs_stage=[!-~]{1,40} ufs_errno=-?[0-9]{1,6} sleep_ok=[01])$")
+FAULTS = rx(r"Unhandled fault|\bSError|Internal error|\bWARNING:|\bBUG:")
+UFS_PROGRESS = rx(r"scsi host\d+: ufshcd|UFS probe bind|ufshcd|11120000\.ufs")
+# UFS probe progress in text that cannot be placed against the held record (unsequenced lines,
+# conflicting copies): device-prefixed UFS messages, not kmsg dictionary lines
+UFS_PROGRESS_TEXT = rx(r"scsi host\d+: ufshcd|UFS probe bind|ufshcd|11120000\.ufs: ")
+HB_VAL = rx(r"^[0-9]{1,12}$")
 HB_KEYS = ("elapsed_ms", "ready", "probe_req", "probe_ok", "start_req", "container",
            "cache_dropped", "kmsg_lost")
 HB_ZERO = ("probe_req", "probe_ok", "start_req", "container")
@@ -116,53 +148,87 @@ class Eval:
 
 
 def hazard(text):
-    """Probe/start/fault evidence in any text."""
-    if text.startswith(M_PROBE) or text.startswith(M_START) or M_PROBE in text or M_START in text:
+    """Probe/start/fault/UFS-progress evidence in text that may not be placeable."""
+    if M_PROBE in text or M_START in text:
         return "probe/start"
     if FAULTS.search(text):
         return "fault"
+    if UFS_PROGRESS_TEXT.search(text) and M_UFS_HELD not in text:
+        return "UFS probe progress"
     return None
 
 
 def read_frames(data, ev):
-    """Sequenced frames {seq: (ts_us, msg)}, plus the seqs whose content is unresolved."""
-    variants, ts = {}, {}
+    """Sequenced frames {seq: (ts_us, msg)} and the seqs whose content is lost.
+
+    S9: a seq is kept only if its content is settled: one distinct copy that is not
+    spliced, or one clean copy with every other copy a splice of the same identity
+    (prio, timestamp) whose text before the splice point is a prefix of the clean copy.
+    Anything else (a spliced single copy, two different clean copies, different
+    identity) is lost, whatever the prefix. Every copy is scanned for hazards."""
+    variants = {}
     for raw in data.split(b"\n"):
         line = raw.rstrip(b"\r").decode("utf-8", "replace")
         m = FRAME.match(line)
         if not m:
+            if FRAMEISH.match(line):
+                ev.I("malformed frame header (out-of-range field): %s" % line[:60])
             # console copies, L; logcat copies and splice fragments: hazard scan only
             lc = LOGCAT_KERNEL.match(line)
             text = lc.group(1) if lc else (None if line.startswith("L;") else line)
             if text and hazard(text):
                 ev.F("%s text in an unsequenced line: %s" % (hazard(text), text[:120]))
             continue
-        seq, msg = int(m.group(2)), m.group(4)
-        variants.setdefault(seq, [])
-        if msg not in variants[seq]:
-            variants[seq].append(msg)
-            ts.setdefault(seq, {})[msg] = int(m.group(3))
+        seq = int(m.group(2))
+        v = (m.group(1), int(m.group(3)), m.group(4))
+        if seq > MAX_SEQ:
+            ev.I("frame seq %d beyond %d: malformed" % (seq, MAX_SEQ))
+            continue
+        vs = variants.setdefault(seq, [])
+        if v not in vs:
+            vs.append(v)
     frames, lost = {}, set()
     for seq, vs in variants.items():
-        for v in vs:
-            h = hazard(v)
+        for _, _, txt in vs:
+            h = hazard(txt)
             if h:
                 ev.F("seq %d: %s frame%s: %s" % (seq, h, " (one of %d conflicting copies)" % len(vs)
-                                                  if len(vs) > 1 else "", v[:140]))
-        clean = [v for v in vs if not SPLICE.search(v)]
-        critical = any(v.startswith(CRITICAL) for v in vs)
+                                                  if len(vs) > 1 else "", txt[:140]))
+        clean = [v for v in vs if not SPLICE.search(v[2]) and PRINTABLE.match(v[2])]
+        keep = None
         if len(clean) == 1:
-            frames[seq] = (ts[seq][clean[0]], clean[0])
+            c = clean[0]
+            def cut(t):     # the text before the first splice marker or corrupt byte
+                m1, m2 = SPLICE.search(t), re.search(r"[^\x20-\x7e]", t)
+                return t[:min(x.start() for x in (m1, m2) if x)] if (m1 or m2) else None
+            if all(v[:2] == c[:2] and cut(v[2]) is not None and c[2].startswith(cut(v[2]))
+                   for v in vs if v != c):
+                keep = c
+        if keep is not None:
+            frames[seq] = (keep[1], keep[2])
             if len(vs) > 1:
-                ev.N("seq %d: %d copies, %d spliced; kept the clean one" % (seq, len(vs), len(vs) - 1))
-        elif critical:
-            lost.add(seq)
-            ev.N("seq %d: survey/vehicle frame unresolved (%d copies, %d clean); counted as lost"
-                 % (seq, len(vs), len(clean)))
+                ev.N("seq %d: %d copies; the clean one is consistent with the spliced ones; kept" % (seq, len(vs)))
         else:
-            frames[seq] = (ts[seq][vs[0]], vs[0])
-            ev.N("seq %d: non-survey frame with %d copies (%d clean); first kept" % (seq, len(vs), len(clean)))
+            lost.add(seq)
+            ev.N("seq %d: content unresolved (%d copies, %d clean); counted as lost" % (seq, len(vs), len(clean)))
     return frames, lost
+
+
+def intervals(present, top):
+    """Missing seq intervals in 0..top given the sorted present seqs (no per-seq set)."""
+    out, nxt = [], 0
+    for q in present:
+        if q > nxt:
+            out.append((nxt, q - 1))
+        nxt = q + 1
+    if top >= nxt:
+        out.append((nxt, top))
+    return out
+
+
+def fmt_iv(ivs, limit=20):
+    t = ["%d" % a if a == b else "%d-%d" % (a, b) for a, b in ivs[:limit]]
+    return ", ".join(t) + (" ..." if len(ivs) > limit else "")
 
 
 def evaluate(data, runner=None, runner_version=None, static=None):
@@ -170,13 +236,11 @@ def evaluate(data, runner=None, runner_version=None, static=None):
     frames, lost = read_frames(data, ev)
     seqs = sorted(frames)
     res = {"frames": len(frames)}
-    allseq = sorted(set(seqs) | lost)
-    gaps = set()
-    if allseq:
-        # kmsg seq starts at 0 at boot and PID1 replays from there: frames before the
-        # first one seen are lost too
-        gaps = set(range(0, allseq[-1] + 1)) - set(seqs)
-        allseq = [0] + allseq
+    # kmsg seq starts at 0 at boot and PID1 replays from there: every seq up to the last one
+    # seen without a settled frame is lost (intervals, never a per-seq set)
+    top = max(seqs + sorted(lost)) if (seqs or lost) else -1
+    gap_iv = intervals(seqs, top)
+    nmissing = sum(b - a + 1 for a, b in gap_iv)
     fl = [(s, frames[s][0], frames[s][1]) for s in seqs]
 
     # kmsg timestamps in seq order (S2)
@@ -274,8 +338,13 @@ def evaluate(data, runner=None, runner_version=None, static=None):
                 wp = first_phase if s == 0 else "late_init"
                 if phase != wp or pidx != "-":
                     ev.F("s=%d phase=%s pidx=%s, expected phase=%s pidx=-" % (s, phase, pidx, wp))
+                    continue
             elif phase != "periodic" or pidx != str(s - base):
                 ev.F("s=%d phase=%s pidx=%s, expected periodic pidx=%d" % (s, phase, pidx, s - base))
+                continue
+        elif phase == "periodic" and pidx == "-" or phase != "periodic" and pidx != "-":
+            ev.F("s=%d phase=%s pidx=%s inconsistent" % (s, phase, pidx))
+            continue
         ents = m.group(7).split(" ")
         names, vs, mis, err = [], [], [], False
         for e in ents[:17]:
@@ -335,7 +404,7 @@ def evaluate(data, runner=None, runner_version=None, static=None):
     timed = []
     for s in sorted(obs):
         o = obs[s]
-        if o["phase"] == "periodic":
+        if o["phase"] == "periodic" and o["pidx"] != "-":
             due = FIRST_MS + PERIOD_MS * int(o["pidx"])
             o["due"] = due
             if o["t_ms"] < due - EARLY_TOL_MS:
@@ -397,7 +466,7 @@ def evaluate(data, runner=None, runner_version=None, static=None):
                 if missing:
                     ev.I("changes parts missing: %s of %d" % (missing, p))
                 else:
-                    kernel_changes = []
+                    kernel_changes, seen = [], set()
                     for i in range(1, p + 1):
                         body = rec["chg/%d" % i][1].group(4)
                         if body == " none":
@@ -413,6 +482,10 @@ def evaluate(data, runner=None, runner_version=None, static=None):
                                     or int(r.group(4)) >= nsamp or r.group(3) == r.group(5)):
                                 ev.F("changes entry malformed: %s" % e)
                                 continue
+                            if (r.group(1), r.group(2)) in seen:
+                                ev.F("changes entry duplicated: %s" % e)
+                                continue
+                            seen.add((r.group(1), r.group(2)))
                             kernel_changes.append((r.group(1), int(r.group(2)), r.group(3),
                                                    int(r.group(4)), r.group(5), int(r.group(6))))
                     if len(kernel_changes) != t:
@@ -442,40 +515,58 @@ def evaluate(data, runner=None, runner_version=None, static=None):
         if [x[0] for x in pres] != sorted(x[0] for x in pres):
             ev.F("survey records out of print order: %s" % [k for _, k in sorted(pres)][:24])
 
-    # capture-loss accounting (S1): a gap is accounted for only if its seqs are exactly
-    # the expected survey records missing between the neighbouring present ones
-    unacc = set()
-    if gaps:
-        if not expected or (p is None and any(k.startswith("chg/") for k in expected)
-                            and "done" not in rec):
-            unacc = set(gaps)
-        else:
-            bounds = [allseq[0] - 1]
-            miss_in = [0]
-            for k in expected:
-                if k in rec:
-                    bounds.append(rec[k][0])
-                    miss_in.append(0)
-                else:
-                    miss_in[-1] += 1
-            bounds.append(allseq[-1] + 1)
-            for i in range(len(bounds) - 1):
-                g = {x for x in gaps if bounds[i] < x < bounds[i + 1]}
-                last = i == len(bounds) - 2
-                if len(g) != miss_in[i] and not (last and len(g) <= miss_in[i]):
-                    unacc |= g
-        acc = gaps - unacc
-        if acc:
-            ev.N("capture loss accounted for by missing survey records: seq %s" % ", ".join(ranges(acc)))
-        if unacc:
-            ev.I("unaccounted capture loss, could conceal probe/start/fault evidence: seq %s (%d frames)"
-                 % (", ".join(ranges(unacc)[:20]), len(unacc)))
-    res["gaps"] = ranges(gaps)
-    res["unaccounted_gaps"] = ranges(unacc)
+    # capture loss (S1, S8). Ruling (owner and Sol, R2): every unexplained gap, every lost
+    # frame and every reported device-side loss is INCONCLUSIVE. A gap could be cleared only
+    # with independent evidence that every missing seq was a survey record AND that the
+    # transport deletes whole frames only; this capture path also splices frame contents,
+    # so nothing is cleared. Every absent mandatory survey record is INCONCLUSIVE too, with
+    # a diagnostic of the gap slots its order and time would allow (none = not explainable
+    # by capture loss at all).
+    if gap_iv:
+        ev.I("unexplained capture loss, could conceal probe/start/fault evidence: seq %s (%d frames)"
+             % (fmt_iv(gap_iv), nmissing))
+    absent = [k for k in expected if k not in rec] if expected else []
+    if absent:
+        def window(k):
+            """(lowest, highest) kmsg time in ms the record k could carry."""
+            if k.startswith(("p1/", "p2/")):
+                s_ = int(k[3:])
+                if base is not None and s_ >= base:
+                    due = FIRST_MS + PERIOD_MS * (s_ - base)
+                    return due - EARLY_TOL_MS, due + LATE_TOL_MS
+                return 0, FIRST_MS
+            return None
+        diag = []
+        for k in absent:
+            prv = [rec[x][0] for x in expected[:expected.index(k)] if x in rec]
+            nxt = [rec[x][0] for x in expected[expected.index(k) + 1:] if x in rec]
+            lo, hi = (prv[-1] if prv else -1), (nxt[0] if nxt else top + 1)
+            w = window(k)
+            slots = []
+            for a, b in gap_iv:
+                a, b = max(a, lo + 1), min(b, hi - 1)
+                if a > b:
+                    continue
+                if w is not None:
+                    before = [frames[q][0] // 1000 for q in seqs if q < a][-1:]
+                    after = [frames[q][0] // 1000 for q in seqs if q > b][:1]
+                    if (before and before[0] > w[1]) or (after and after[0] < w[0]):
+                        continue
+                slots.append((a, b))
+            diag.append("%s (%s)" % (k, "fits seq " + fmt_iv(slots, 4) if slots else "no eligible slot"))
+        ev.I("mandatory survey records absent: %s" % "; ".join(diag[:12]) + (" ..." if len(diag) > 12 else ""))
+    res["gaps"] = ["%d" % a if a == b else "%d-%d" % (a, b) for a, b in gap_iv[:50]]
 
     # ---- vehicle records (items 3-6, S1, S2) -------------------------------
     def find(prefix):
-        return [s for s, _, m in fl if m.startswith(prefix)]
+        hits = []
+        for s, _, m in fl:
+            if m.startswith(prefix):
+                if m == EXACT.get(prefix, m):
+                    hits.append(s)
+                else:
+                    ev.I("seq %d: malformed vehicle record: %s" % (s, m[:120]))
+        return hits
 
     held, pid1, snaps = find(M_UFS_HELD), find(M_PID1), find(M_SNAP)
     for name, v in (("UFS held record", held), ("PID1 held record", pid1), ("snapshot-complete record", snaps)):
@@ -497,6 +588,9 @@ def evaluate(data, runner=None, runner_version=None, static=None):
 
     base_ms = frames[pid1][0] / 1000.0 if pid1 is not None else None
     timers = [(s, M_TIMER.match(m)) for s, _, m in fl if M_TIMER.match(m)]
+    for s, _, m in fl:
+        if m.startswith(M_TIMER_PFX) and not M_TIMER.match(m):
+            ev.I("seq %d: malformed timer event=2 record: %s" % (s, m[:100]))
     dls = find(M_DEADLINE)
     tseq = None
     if not timers:
@@ -522,7 +616,7 @@ def evaluate(data, runner=None, runner_version=None, static=None):
         ev.I("restart request (seq %d) before the timer event=2 (seq %d)" % (dls[0], tseq))
     end = tseq if tseq is not None else (dls[0] if dls else None)
 
-    hbs, ready_seq, ready_seen = [], None, False
+    hbs, ready_seq, ready_seen, consts = [], None, False, {}
     for s, t_us, m in fl:
         if not m.startswith(M_ALIVE):
             continue
@@ -535,14 +629,22 @@ def evaluate(data, runner=None, runner_version=None, static=None):
                     dup.add(k)
                 kv.setdefault(k, []).append(v)
         for k in HB_ZERO:
-            if any(v != "0" for v in kv.get(k, [])):
+            if any(v != "0" for v in kv.get(k, [])):  # any other text, digits or not
                 ev.F("seq %d: heartbeat %s=%s" % (s, k, ",".join(kv[k])))
-        bad = [k for k in HB_KEYS if k not in kv or not all(v.isdigit() for v in kv[k])]
+        bad = [k for k in HB_KEYS if k not in kv or not all(HB_VAL.match(v) for v in kv[k])]
         if dup or bad:
             ev.I("seq %d: malformed heartbeat (duplicate keys %s, missing/non-numeric %s)"
                  % (s, sorted(dup), bad))
             continue
-        g = {k: int(kv[k][0]) for k in HB_KEYS}
+        sm = HB_STRICT.match(m)
+        if not sm:
+            ev.I("seq %d: heartbeat does not match the build-60 heartbeat format: %s" % (s, m[:100]))
+            continue
+        gr = sm.groups()
+        # stage/errno/udc and kernel/ufs_stage/ufs_errno/sleep_ok cannot change in a held run
+        consts.setdefault((gr[1], gr[-1]), []).append(s)
+        g = dict(zip(("elapsed_ms", "ready", "probe_req", "probe_ok", "start_req", "container",
+                      "cache_dropped", "kmsg_lost"), map(int, (gr[0],) + gr[2:-1])))
         if g["kmsg_lost"] or g["cache_dropped"]:
             ev.I("seq %d: device-side loss reported: kmsg_lost=%d cache_dropped=%d"
                  % (s, g["kmsg_lost"], g["cache_dropped"]))
@@ -556,6 +658,9 @@ def evaluate(data, runner=None, runner_version=None, static=None):
             ev.I("seq %d: heartbeat elapsed_ms=%d but its frame is %.0f ms after the PID1 frame"
                  % (s, g["elapsed_ms"], t_us / 1000.0 - base_ms))
         hbs.append((s, g["elapsed_ms"]))
+    if len(consts) > 1:
+        ev.I("heartbeat constant fields differ between heartbeats: %s"
+             % "; ".join("%s at seq %s" % (" ".join(k), v[:4]) for k, v in sorted(consts.items(), key=lambda x: x[1])))
     before = [h for h in hbs if end is None or h[0] < end]
     if end is not None and before:
         els = [e for _, e in before]
@@ -669,7 +774,7 @@ def report(res, out=sys.stdout):
     p("s=0 is the %s" % res["s0_label"])
     if res.get("held_window_samples") is not None:
         p("held-window samples (after snapshot-complete): %s" % res["held_window_samples"])
-    p("capture gaps: %s; unaccounted: %s" % (res["gaps"] or "none", res["unaccounted_gaps"] or "none"))
+    p("capture gaps: %s" % (res["gaps"] or "none"))
     p("runner: %s (version %s)" % (res["runner"]["status"], res["runner"]["version"]))
     p("verdicts per observed sample (! = cfgmismatch):")
     for n, vs in res["table"].items():

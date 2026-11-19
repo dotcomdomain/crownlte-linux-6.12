@@ -11,12 +11,16 @@
 #    length, sample count).
 # 4. Each scenario's lines wrapped into a synthetic READY-only capture and
 #    judged by mm0a-eval.py: the expected PASS / INCONCLUSIVE / FAIL.
-# 5. mm0a-eval-test.py: the synthetic evaluator cases, Sol R1's reproduction
+# 5. mm0a-eval-test.py: the synthetic evaluator cases, Sol R1/R2's reproduction
 #    fixtures (mm0a-fixtures/) and the real int16-sleepu-r7 capture if present.
-# 6. The over-range change record under a 64 MiB address-space limit.
-# 7. mm0a-dt-check.py on the committed trial/reference DTBs (PARTIAL without
-#    pack inputs), Sol's mutated DTBs (FAIL) and the pack binding against a
-#    tree without the UFS query guard (FAIL).
+# 6. The over-range change record and the out-of-range seq under a 64 MiB
+#    address-space limit.
+# 7. mm0a-eval-fuzz.py: 4000 mutated captures, no PASS on a changed frame set,
+#    no crash, no hang.
+# 8. mm0a-dt-check.py on the committed trial/reference DTBs (PARTIAL without
+#    pack inputs) and Sol's mutated DTBs (FAIL); mm0a-dt-check-test.py (pack
+#    stage on synthetic recovery images, Sol's DTB repros, and this build's
+#    own record and Image: FAIL only for the missing approved guard).
 # Usage: tools/testing/crownlte/mm0a-survey-test.sh   (from the kernel tree)
 set -eu
 drv=drivers/soc/samsung/exynos9810-pd-survey.c
@@ -94,7 +98,20 @@ rc=0
 tail -1 "$t/mem.log"
 [ "$rc" -eq 1 ] && ! grep -q MemoryError "$t/mem.log" || fail "changes-memory: rc $rc"
 
-echo "== DT check regressions (Sol R1 S4)"
+echo "== malformed seq under a 64 MiB address-space limit (Sol R2 S12)"
+xz -dc "$fx/r2-large-seq.bin.xz" > "$t/large-seq.bin"
+rc=0
+( ulimit -v 65536; python3 "$tt/mm0a-eval.py" "$t/large-seq.bin" --runner success \
+	--runner-version t --static pass > "$t/seq.log" 2>&1 ) || rc=$?
+tail -1 "$t/seq.log"
+[ "$rc" -eq 2 ] && ! grep -q Error "$t/seq.log" || fail "large-seq: rc $rc"
+
+echo "== evaluator fuzz (fix round 2): 4000 mutated captures"
+rc=0; python3 "$tt/mm0a-eval-fuzz.py" --cases 4000 --out "$t/fuzz" > "$t/fuzz.log" || rc=$?
+tail -14 "$t/fuzz.log"
+[ "$rc" -eq 0 ] || fail "fuzz: rc $rc"
+
+echo "== DT and pack checks (Sol R1 S4, R2 S10/S11/S14)"
 dtc=${MM0A_DTC:-/mnt/ssd/mm0a-out/scripts/dtc/dtc}
 i14=${MM0A_I14CHECK:-/mnt/ssd/int14-tools/i14check.py}
 if [ -x "$dtc" ] && [ -f "$i14" ]; then
@@ -102,7 +119,7 @@ if [ -x "$dtc" ] && [ -f "$i14" ]; then
 	for f in $P $P-ref dt-empty-node dt-mutation; do
 		xz -dc "$fx/$f.dtb.xz" > "$t/$f.dtb"
 	done
-	dtck() { python3 "$tt/mm0a-dt-check.py" --i14check "$i14" --dtc "$dtc" --ref "$t/$P-ref.dtb" "$@"; }
+	dtck() { timeout 120 python3 "$tt/mm0a-dt-check.py" --i14check "$i14" --dtc "$dtc" --ref "$t/$P-ref.dtb" "$@"; }
 	rc=0; dtck --trial "$t/$P.dtb" --dts-dir arch/arm64/boot/dts/exynos > "$t/dt1.log" || rc=$?
 	tail -1 "$t/dt1.log"
 	[ "$rc" -eq 3 ] || fail "trial DTB without pack inputs: rc $rc, expected 3 (PARTIAL)"
@@ -111,14 +128,14 @@ if [ -x "$dtc" ] && [ -f "$i14" ]; then
 		grep -E '^FAIL' "$t/$f.log" | head -3
 		[ "$rc" -eq 1 ] || fail "$f: rc $rc, expected 1 (FAIL)"
 	done
-	# the pack binding refuses a tree without the UFS query guard (52cf5131c)
-	if git cat-file -e 52cf5131c^{commit} 2>/dev/null && [ -d /mnt/ssd/mm0a-out ]; then
-		rc=0; dtck --trial "$t/$P.dtb" --extracted "$t/$P.dtb" --config /mnt/ssd/mm0a-out/.config \
-			--tree . --build-dir /mnt/ssd/mm0a-out --image /mnt/ssd/mm0a-out/arch/arm64/boot/Image \
-			--guard-commit 52cf5131c --survey-commit HEAD > "$t/dt2.log" || rc=$?
-		grep -E 'guard' "$t/dt2.log"
-		[ "$rc" -eq 1 ] && grep -q 'FAIL  binding: guard commit' "$t/dt2.log" || fail "binding without guard: rc $rc"
+	set --
+	O=${MM0A_BUILD_DIR:-/mnt/ssd/mm0a-out}
+	if [ -f "$O/arch/arm64/boot/Image" ] && [ -x /mnt/ssd/int14-tools/romram-src/build-dtb.sh ]; then
+		python3 "$tt/mm0a-build-record.py" --tree . --build-dir "$O" --out-dir "$t/record" > "$t/record.log"
+		tail -1 "$t/record.log"
+		set -- --real-record "$t/record/record.json" --real-image "$O/arch/arm64/boot/Image"
 	fi
+	python3 "$tt/mm0a-dt-check-test.py" --dtc "$dtc" --i14check "$i14" "$@"
 else
 	echo "skip: no $dtc or $i14"
 fi

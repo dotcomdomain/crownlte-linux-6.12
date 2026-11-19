@@ -218,9 +218,9 @@ def _():
     return run(build(ev + vehicle_events(), drop=lambda m: "pmu-target ok" in m))
 
 
-@case("capture gap: one part of pidx 3, both parts of pidx 5 lost (loss accounted for)", "PASS",
-      "s=5 missing part=2/2", "periodic observed: 6 of 8", "count cross-check limited",
-      "capture loss accounted for by missing survey records")
+@case("R2 ruling: one part of pidx 3 and both parts of pidx 5 lost: never cleared", "INCONCLUSIVE",
+      "s=5 missing part=2/2", "periodic observed: 6 of 8", "unexplained capture loss",
+      "mandatory survey records absent", "p2/5 (fits seq")
 def _():
     drop = lambda m: m.startswith("mmpd-survey: s=5 part=2/2") or m.startswith("mmpd-survey: s=7 ")
     return run(build(survey_events() + vehicle_events(), drop=drop))
@@ -426,15 +426,14 @@ def maxseq(data):
 
 
 @case("S1: spliced copy of a non-survey frame next to a clean one", "PASS",
-      "seq 0: 2 copies, 1 spliced; kept the clean one")
+      "seq 0: 2 copies; the clean one is consistent with the spliced ones; kept")
 def _():
     return run(build(survey_events() + vehicle_events(),
                      extra_raw=b"6,0,0,-;Booting Linux on 14,3,2,-;tail of another frame\n"))
 
 
-@case("S1: two clean conflicting copies of a survey frame: sample dropped, loss accounted", "PASS",
-      "seq 10: survey/vehicle frame unresolved", "periodic observed: 7 of 8",
-      "capture loss accounted for by missing survey records: seq 10")
+@case("S1/S9: two clean conflicting copies of a survey frame: lost, INCONCLUSIVE", "INCONCLUSIVE",
+      "seq 10: content unresolved", "periodic observed: 7 of 8", "unexplained capture loss")
 def _():
     regs = base_regs()
     regs[NAMES.index("G2D")] = ON
@@ -443,14 +442,14 @@ def _():
 
 
 @case("S1: two copies of a heartbeat disagree: unaccounted loss", "INCONCLUSIVE",
-      "unaccounted capture loss, could conceal probe/start/fault evidence: seq 12")
+      "unexplained capture loss, could conceal probe/start/fault evidence: seq 12")
 def _():
     hb = (ALIVE % (15000, 1, 0)).replace("cache=1000", "cache=999")
     return run(build(survey_events() + vehicle_events(), extra_raw=("14,12,17194000,-;%s\n" % hb).encode()))
 
 
-@case("S1: survey frame spliced by the serial reader: dropped, loss accounted", "PASS",
-      "s=4 missing part=2/2", "capture loss accounted for")
+@case("S1/S9: survey frame spliced by the serial reader: lost, INCONCLUSIVE", "INCONCLUSIVE",
+      "s=4 missing part=2/2", "content unresolved", "p2/4 (fits seq")
 def _():
     mut = lambda m: m[:40] + "14,99,1,-;crownlte-diag: alive" if m.startswith("mmpd-survey: s=4 part=2/2") else m
     return run(build(survey_events() + vehicle_events(), mutate=mut))
@@ -463,14 +462,14 @@ def _():
                      extra_raw=b"xx crownlte-diag: UFS probe frame accepted; read-only guarded probe\n"))
 
 
-@case("S1: capture does not start at seq 0", "INCONCLUSIVE", "unaccounted capture loss, could conceal "
+@case("S1: capture does not start at seq 0", "INCONCLUSIVE", "unexplained capture loss, could conceal "
       "probe/start/fault evidence: seq 0 ")
 def _():
     return run(build(survey_events() + vehicle_events(), drop=lambda m: m.startswith("Booting Linux")))
 
 
 @case("S1: one heartbeat lost (1-frame gap, nothing to account it)", "INCONCLUSIVE",
-      "unaccounted capture loss", "held-state evidence incomplete")
+      "unexplained capture loss", "held-state evidence incomplete")
 def _():
     return run(build(survey_events() + vehicle_events(), drop=lambda m: "elapsed_ms=150000 " in m))
 
@@ -586,6 +585,30 @@ def _():
     return run(build(ev + extra))
 
 
+@case("S12: Unicode digits in a survey record: not a kmsg frame body, lost", "INCONCLUSIVE", "content unresolved")
+def _():
+    ev = [(t, m.replace("t_ms=45000", "t_ms=\u0664\u0665000") if m.startswith("mmpd-survey: s=4 part=1/2") else m)
+          for t, m in survey_events() + vehicle_events()]
+    return run(build(ev))
+
+
+@case("S12: a frame with a seq far beyond any boot", "INCONCLUSIVE", "frame seq 99999999 beyond")
+def _():
+    return run(build(survey_events() + vehicle_events(), extra_raw=b"6,99999999,1,-;x\n"))
+
+
+@case("S13: duplicate change entry (same domain and from-sample)", "FAIL", "changes entry duplicated")
+def _():
+    def regs(s):
+        r = base_regs()
+        if s == 0:
+            r[NAMES.index("G2D")] = ON
+        return r
+    ev = [(t, m.replace("total=1 G2D:s0=on->s1=off@2100", "total=2 G2D:s0=on->s1=off@2100 G2D:s0=on->s1=off@2100"))
+          for t, m in survey_events(regs_fn=regs) + vehicle_events()]
+    return run(build(ev))
+
+
 def _mfc_interval(s):
     r = base_regs()
     if s in (4, 5):
@@ -593,14 +616,14 @@ def _mfc_interval(s):
     return r
 
 
-@case("S6: transition across a missing sample: observation interval, kernel chain consistent", "PASS",
+@case("S6: transition across a missing sample: observation interval, kernel chain consistent", "INCONCLUSIVE",
       "(observation interval s4..s6)", "!CROSS-CHECK MISMATCH")
 def _():
     return run(build(survey_events(regs_fn=_mfc_interval) + vehicle_events(),
                      drop=lambda m: m.startswith("mmpd-survey: s=5 ")))
 
 
-@case("S6: kernel change chain inconsistent with the observations (reported)", "PASS",
+@case("S6: kernel change chain inconsistent with the observations (reported)", "INCONCLUSIVE",
       "CROSS-CHECK MISMATCH: MFC s4->s6: kernel chain broken at s5")
 def _():
     ev = [(t, m.replace("MFC:s5=on->s6=off", "MFC:s5=ind->s6=off"))
@@ -625,11 +648,11 @@ FIXTURES = [
     ("contradictory-duplicate-probe.bin", {}, "FAIL", ["probe/start frame (one of 2 conflicting copies)"]),
     ("deadline-before-survey.bin", {}, "INCONCLUSIVE", ["is not after the survey's done record"]),
     ("early-actual-timer.bin", {}, "INCONCLUSIVE", ["kmsg timestamps go backwards"]),
-    ("hidden-probe-in-gap.bin", {}, "INCONCLUSIVE", ["unaccounted capture loss"]),
+    ("hidden-probe-in-gap.bin", {}, "INCONCLUSIVE", ["unexplained capture loss"]),
     ("last-heartbeats-missing.bin", {}, "INCONCLUSIVE", ["held-state evidence incomplete"]),
     ("lost-counters-detected-no-seq.bin", {}, "INCONCLUSIVE", ["device-side loss reported"]),
     ("missing-three.bin", {}, "INCONCLUSIVE", ["only 5 of 8"]),
-    ("missing-two.bin", {}, "PASS", ["capture loss accounted for by missing survey records"]),
+    ("missing-two.bin", {}, "INCONCLUSIVE", ["unexplained capture loss", "mandatory survey records absent"]),
     ("no-runner-version.bin", {"version": None}, "INCONCLUSIVE", ["runner version not recorded"]),
     ("oversized-changes.bin", {}, "FAIL", ["record outside section 5"]),
     ("periodics-all-at-15s.bin", {}, "FAIL", ["before its due time"]),
@@ -640,9 +663,24 @@ FIXTURES = [
     ("two-errors-actual-negative-metadata.bin", {"runner": "fail", "static": "fail"}, "FAIL",
      ["static checks failed", "runner reported no success"]),
     ("r5-serial-ready.bin", {"runner": None, "static": None}, "INCONCLUSIVE", ["no pmu-target ok record"]),
+    # Sol R2 reproductions (/mnt/ssd/sol-mm0a-r2, repro-eval.py), stored as r2-<name>.bin.xz
+    ("r2-sample-gap-too-early.bin", {}, "INCONCLUSIVE",
+     ["unexplained capture loss", "p1/3 (no eligible slot)", "p2/3 (no eligible slot)"]),
+    ("r2-sample-no-gap-elsewhere.bin", {}, "INCONCLUSIVE", ["p1/3 (no eligible slot)"]),
+    ("r2-sample-with-no-gap.bin", {}, "INCONCLUSIVE", ["p1/3 (no eligible slot)"]),
+    ("r2-noncritical-splice.bin", {}, "INCONCLUSIVE", ["seq 12: content unresolved", "unexplained capture loss"]),
+    ("r2-preheld-seq-gap.bin", {}, "INCONCLUSIVE",
+     ["unexplained capture loss, could conceal probe/start/fault evidence: seq 0 "]),
+    ("r2-unsequenced-ufs-progress.bin", {}, "FAIL", ["UFS probe progress text in an unsequenced line"]),
+    ("r2-periodic-dash.bin", {}, "FAIL", ["s=2 phase=periodic pidx=-, expected periodic pidx=0"]),
+    ("r2-unicode-heartbeat.bin", {}, "INCONCLUSIVE", ["seq 12: content unresolved", "unexplained capture loss"]),
+    ("r2-wide-timer.bin", {}, "INCONCLUSIVE", ["malformed timer event=2 record"]),
+    ("r2-malformed-timer-validity.bin", {}, "INCONCLUSIVE", ["clock_sample_valid=10"]),
+    ("r2-large-seq.bin", {}, "INCONCLUSIVE", ["malformed frame header"]),
+    ("r2-duplicate-transition.bin", {}, "FAIL", ["changes entry duplicated: G2D:s0=on->s1=off@2100"]),
 ]
 R7 = os.environ.get("MM0A_R7", "/mnt/ssd/mm0a-tools/r7-serial-ready.bin")
-R7_WANT = ["UFS probe frame accepted", "unaccounted capture loss", "heartbeat probe_req=1"]
+R7_WANT = ["UFS probe frame accepted", "unexplained capture loss", "heartbeat probe_req=1"]
 
 
 def fixture_runs(d):
