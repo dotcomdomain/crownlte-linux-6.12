@@ -983,3 +983,94 @@ and runs under the irq-safe `s9p_host_lock`. TAKE and RELEASE map to `__pm_stay_
 - only the Image differs from r9 (unpack-verify and shim rebuild).
 
 **r9 must not be run.**
+
+## 18. int16-sleepu-r11: Sol 6.2 R3 on r10
+
+Sol confirmed:
+- the DWC3 setup hook runs in the threaded IRQ path with IRQs off and uses only IRQ-safe locking,
+  wakeup and workqueue calls;
+- S9 and S12 are correct;
+- the daily behaviour is sound.
+
+**S14 (blocker) + S19, owner decision, `c589153ca`:** r10's uevent retry was a use-after-free. Its
+path:
+1. A work is running when `android_device_destroy()` clears `opts->dev`.
+2. `flush_work()` waits for that run.
+3. The run fails a send and requeues itself.
+4. The requeued work then runs on the gadget that `gadgets_drop()` -> `config_item_put()` frees.
+
+The fix:
+- The retry is gone. The reported state still advances only on a successful send. A failure leaves it
+  behind, and the work queued by the next state change sends what is missing.
+- `android_queue_work()` asserts `opts_lock` and queues only while `opts->dev` is set.
+- The teardown clears `opts->dev` under the lock, then calls `cancel_work_sync()`.
+- Pre-existing in the ACK code: `device_destroy()` sleeps, so it now runs after the spinlock is
+  dropped.
+
+Host test:
+- 11,111,110 sequences, with the teardown in the model: 0 violations.
+- The r10 logic leaves work after the teardown in 2,818,838 of them.
+
+**S15, `d79490c37`:**
+- **Generation-tagged reads.** A BC_STATUS read is split into its start (`e9810_hold_sample()`, which
+  returns a generation) and its result (`e9810_hold_poll(h, gen, bc)`). Every setup and every
+  disconnect advances the generation, and a result older than that is dropped. A read started before
+  an attach, or before any later setup (for example a VBUS dip read racing one), never ends the
+  session.
+- **A disconnect drops the cached read.** A new cable never takes from the previous cable's read.
+- **Read requests survive re-arms.** A read the hold asks for (`kick`: activity that cannot take, or
+  the poll turning on) runs at once. `muic_backstop_arm()` keeps delay 0 under the same lock as the
+  activity's own kick, so the periodic re-arm no longer pushes it back.
+- **DCD-timeout ports are not host sessions.** 4.9 parity: `max77705-muic.c:1596-1600`, SDP with a
+  DCD timeout is TIMEOUT_OPEN. This closes the power-only-port swap that dwc3 never reports.
+- **Host test:** a physical model (cables, an unplug dwc3 never sees, separate resets and setups,
+  reads applied after any event):
+  - 183,063,615 sequences, 0 violations;
+  - 12/12 mutants killed;
+  - the surviving mutants found two things: a stale result needs no read request of its own, and
+    every setup, not only the first, must advance the generation.
+- **Remaining corner:** a session can be carried over an unseen swap, within one poll period, to
+  another port with VBUS and data contact but no host. It lasts until the next unplug or charger
+  read.
+
+**S16 + S17 (run sheet, owner decision):**
+- After init, any gap of 3 or more records outside the windows makes the USB verdict INCONCLUSIVE.
+  The suspend count is printed as a diagnostic only.
+- A PASS needs deadline-specific evidence: `reason=deadline` on evidence line 1, `diagnostic deadline
+  reached`, nothing contradicting it (another reason, `independent timer event=2` with a reason other
+  than 1, `restart returned`).
+- An open final window passes only when the serial is gap-free from its entry through those lines.
+  The pmsg alone does not count.
+- Replays: Sol's three R3 traces each PASS with the r10 check and are INCONCLUSIVE with this one. The
+  r7 and r3 logs are INCONCLUSIVE, as before.
+
+**S18, `3606b5f13`:**
+- The IRQ thread takes `arm_seq` and the wake state at entry.
+- The suspend callback calls `synchronize_irq()` before it numbers a new arm.
+- The run sheet rejects a record that appears after a later arm line.
+
+**S20, `d79490c37`:**
+- The probe's first arm and the poll_ms setter's instance pointer are published in one
+  `s9p_muic_global_lock` section.
+- remove and shutdown clear the pointers, turn the hold off, and only then do the rest of the
+  teardown; the work is cancelled last.
+
+**Daily impact:**
+- No use-after-free at gadget teardown.
+- A failed USB_STATE uevent is no longer retried; it is resent at the next USB state change.
+- A PC session is no longer lost to a read that races the host's first request.
+- A power-only port (DCD timeout) never holds the phone awake, even when swapped in quickly after a PC.
+- The suspend callback may wait for a PMIC IRQ handler that is already running.
+
+**Image** `25b316a385f7856f07e6b821508c9ce9a107bea175fc048b0a7369021d751735` (`3606b5f13`).
+- Build rc 0; a re-make compiles nothing.
+- W=1: only the two pre-existing ACK prototype warnings.
+- `e9810-sleep-test` 142, `sleepu-plan-test` PASS, `s2mps18-irqmask-test` 30.
+
+**DTB:** r4's `09d59e45`.
+
+**Pack `int16-sleepu-r11`:**
+- recovery.img `9dc200130045b3284d8a25126c0569ea041619dd4e1bd03fb5a40b97e0c4d1de`;
+- only the Image differs from r10 (unpack-verify and shim rebuild).
+
+**r10 must not be run.**
