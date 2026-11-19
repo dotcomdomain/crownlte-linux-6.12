@@ -30,10 +30,19 @@ static struct android_uevent_opts *android_opts;
  * space is frozen in that window and could not read the uevent anyway.
  * 4.9 never sent one there: its dwc3-otg wakelock kept the system awake while
  * the gadget was on. Outside a suspend the work runs as before.
+ *
+ * r11 (Sol R3-S14/S19): queued only with opts_lock held and opts->dev set.
+ * android_device_destroy() clears opts->dev under the lock and then
+ * cancel_work_sync()s: no work can be queued after that, so none runs on
+ * a freed gadget. The work never queues itself.
  */
+static DEFINE_SPINLOCK(opts_lock);
+
 static void android_queue_work(struct android_uevent_opts *opts)
 {
-	queue_work(system_freezable_wq, &opts->work);
+	lockdep_assert_held(&opts_lock);
+	if (opts->dev)
+		queue_work(system_freezable_wq, &opts->work);
 }
 
 /*
@@ -49,7 +58,6 @@ static void android_trial_mark(const char *what)
 			what, pm_suspend_target_state != PM_SUSPEND_ON ? "yes" : "no");
 }
 
-static DEFINE_SPINLOCK(opts_lock);
 static DEFINE_IDA(android_ida);
 
 static void android_work(struct work_struct *data)
@@ -65,7 +73,6 @@ static void android_work(struct work_struct *data)
 	bool connected = false;
 	bool configured = false;
 	bool uevent_sent = false;
-	bool failed = false, requeue = false;
 	bool new_connected, new_configured;
 	unsigned int ev, last = 0;
 	struct device *dev;
@@ -101,7 +108,9 @@ static void android_work(struct work_struct *data)
 	/*
 	 * r9 (Sol R1-S1): android_configfs_uevent_state.h. r10 (Sol R2-S10):
 	 * planned against copies; what was reported advances per successful
-	 * send (android_uevent_reported()), and a failed send re-runs the work.
+	 * send (android_uevent_reported()). r11 (Sol R3-S14/S19): a failed
+	 * send leaves it where it was, so the work queued by the next state
+	 * change sends again; no retry from here.
 	 */
 	new_connected = opts->sw_connected;
 	new_configured = opts->sw_configured;
@@ -126,7 +135,6 @@ static void android_work(struct work_struct *data)
 		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
 				       connected_strs)) {
 			dev_err(dev, "Failed to send connected uevent\n");
-			failed = true;
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", connected_strs[0]);
 			android_trial_mark(connected_strs[0]);
@@ -139,7 +147,6 @@ static void android_work(struct work_struct *data)
 		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
 					configured_strs)) {
 			dev_err(dev, "Failed to send configured uevent\n");
-			failed = true;
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", configured_strs[0]);
 			android_trial_mark(configured_strs[0]);
@@ -152,7 +159,6 @@ static void android_work(struct work_struct *data)
 		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
 					disconnected_strs)) {
 			dev_err(dev, "Failed to send disconnected uevent\n");
-			failed = true;
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", disconnected_strs[0]);
 			android_trial_mark(disconnected_strs[0]);
@@ -161,23 +167,10 @@ static void android_work(struct work_struct *data)
 		}
 	}
 
-	/* r10 (Sol R2-S10): commit, or retry a bounded number of times */
+	/* r10 (Sol R2-S10): what user space got; r11: nothing more on a failure */
 	spin_lock_irqsave(&opts_lock, flags);
 	android_uevent_reported(last, &opts->sw_connected, &opts->sw_configured);
-	if (!failed) {
-		opts->retries = 0;
-	} else if (opts->retries < ANDROID_UEV_RETRIES) {
-		opts->retries++;
-		requeue = true;
-	} else {
-		opts->retries = 0;	/* the next state change plans again */
-	}
 	spin_unlock_irqrestore(&opts_lock, flags);
-	if (requeue)
-		android_queue_work(opts);
-	else if (failed)
-		dev_err(dev, "USB_STATE uevents failed %u times: state re-sent at the next change\n",
-			ANDROID_UEV_RETRIES + 1);
 
 	if (!uevent_sent) {
 		/*
@@ -270,8 +263,9 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	 * This scheme is used to safely cleanup any remaining work. Once
 	 * opts->dev is set to NULL, any newly scheduled work will return
 	 * after getting the lock and checking for NULL. Any currently
-	 * running work finishes with the flush_work (the worker caches
-	 * opts->dev so it can continue), before we free the device.
+	 * running work finishes with the cancel_work_sync (the worker caches
+	 * opts->dev so it can continue), before we free the device; queueing
+	 * needs opts->dev (android_queue_work()), so nothing is queued after.
 	 *
 	 * Ideally, this cleanup would be handled via reference counting, but
 	 * there are nuances around device destroy (or the fact that we are
@@ -283,7 +277,8 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	opts->dev = NULL;
 	spin_unlock_irqrestore(&opts_lock, flags);
 
-	flush_work(&opts->work);
+	/* r11 (Sol R3-S14): nothing can queue it any more (android_queue_work()) */
+	cancel_work_sync(&opts->work);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	if (opts->device_id >= 0)
@@ -291,8 +286,9 @@ void android_device_destroy(struct android_uevent_opts *opts)
 
 	android_opts = NULL;
 	ida_destroy(&opts->function_ida);
-	device_destroy(dev->class, dev->devt);
 	spin_unlock_irqrestore(&opts_lock, flags);
+	/* r11: device_destroy() sleeps (device_unregister()): not under the spinlock */
+	device_destroy(dev->class, dev->devt);
 }
 
 void __android_set_connected(struct android_uevent_opts *opts,

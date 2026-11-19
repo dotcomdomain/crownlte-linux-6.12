@@ -30,7 +30,6 @@
 #define ANDROID_UEV_CONNECTED		0x1
 #define ANDROID_UEV_CONFIGURED		0x2
 #define ANDROID_UEV_DISCONNECTED	0x4
-#define ANDROID_UEV_RETRIES		3	/* r10: re-runs after a failed send */
 
 /* the events to send for the snapshot; updates what was last reported */
 static inline unsigned int android_uevent_plan(bool connected, bool configured,
@@ -56,7 +55,9 @@ static inline unsigned int android_uevent_plan(bool connected, bool configured,
  * r10 (Sol R2-S10): what user space has seen after a run is what the last
  * successfully sent uevent says (@last: one ANDROID_UEV_* bit, 0 = none was
  * sent). A failed send changes nothing; a later success in the same run
- * still counts. The caller keeps the reported state when @last is 0.
+ * still counts. r11 (Sol R3-S14/S19): no retry; a failure leaves the
+ * reported state behind, and the work queued by the next state change
+ * sends what is missing.
  */
 static inline void android_uevent_reported(unsigned int last, bool *sw_connected,
 					   bool *sw_configured)

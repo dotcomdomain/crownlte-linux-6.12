@@ -17,7 +17,6 @@ struct android_uevent_opts {
 	bool configured;
 	bool sw_connected;
 	bool sw_configured;	/* crownlte r9: last reported CONFIGURED */
-	unsigned int retries;	/* crownlte r10: failed sends in a row */
 	struct work_struct work;
 	struct ida function_ida;
 };
