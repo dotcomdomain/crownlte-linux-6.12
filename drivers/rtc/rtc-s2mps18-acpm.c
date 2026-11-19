@@ -331,7 +331,15 @@ static int s2mps18_rtc_probe(struct platform_device *pdev)
 		/* r9 (Sol R1-S4): keep the RTC for time reads, never claim wired alarms */
 		ret = device_init_wakeup(dev, true);
 		if (ret) {
+			/*
+			 * r10 (Sol R2-S12): no alarm feature, the callback
+			 * unhooked, no wake capability; time reads (and
+			 * opted-in time writes) stay.
+			 */
 			dev_err(dev, "device_init_wakeup failed (%d): no wake alarms from this RTC\n", ret);
+			device_init_wakeup(dev, false);
+			devm_release_action(dev, s2mps18_rtc_alarm_unhook, info);
+			clear_bit(RTC_FEATURE_ALARM, info->rtc->features);
 			info->wake_ok = false;
 		} else {
 			info->wake_ok = true;

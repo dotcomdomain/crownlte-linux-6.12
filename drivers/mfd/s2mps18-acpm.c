@@ -387,6 +387,15 @@ static irqreturn_t s2mps18_irq_thread(int irq, void *data)
 				     src, S2MPS18_PMIC_NR_INT, ints,
 				     ints[1] & S2MPS18_INT2_RTCA0 ? " (RTC alarm 0)" : "");
 	if (ints[1] & S2MPS18_INT2_RTCA0) {
+		/*
+		 * r10 trial record (Sol R2-S13): not rate-limited, and tied to
+		 * the suspend whose arm it follows (#N of the arm line), as this
+		 * thread may run after "PM: suspend exit".
+		 */
+		if (crownlte_trial_wakeup_names_on())
+			dev_info(pmic->dev, "crownlte trial: RTC alarm 0 interrupt after PMIC wake arm #%u (wake %s)\n",
+				 READ_ONCE(pmic->arm_seq),
+				 READ_ONCE(pmic->irq_wake_on) ? "still armed" : "disarmed, after resume");
 		atomic_inc(&pmic->irq_alarms);
 		spin_lock_irqsave(&pmic->cb_lock, flags);
 		cb = pmic->alarm_cb;
@@ -480,6 +489,7 @@ static void s2mps18_irq_setup(struct platform_device *pdev,
 	/* r9 (Sol R1-S4): no wake capability = not armed, everything undone */
 	ret = device_init_wakeup(dev, true);
 	if (ret) {
+		device_init_wakeup(dev, false);	/* r10 (Sol R2-S12) */
 		devm_release_action(dev, s2mps18_irq_teardown, pmic);	/* masks all */
 		devm_free_irq(dev, irq, pmic);
 		pmic->irq = 0;
@@ -558,10 +568,11 @@ static int s2mps18_acpm_suspend(struct device *dev)
 		} else {
 			pmic->irq_wake_on = true;
 			WRITE_ONCE(pmic->wake_lost, false);
-			/* r9 trial marker (Sol R1-S3): this suspend can be woken by the RTC */
+			/* r9 trial marker (Sol R1-S3); r10 (S13): numbered */
+			WRITE_ONCE(pmic->arm_seq, pmic->arm_seq + 1);
 			if (crownlte_trial_wakeup_names_on())
-				dev_info(dev, "crownlte trial: PMIC IRQ wake armed for this suspend (irq %d, gpa0-1)\n",
-					 pmic->irq);
+				dev_info(dev, "crownlte trial: PMIC IRQ wake armed for this suspend #%u (irq %d, gpa0-1)\n",
+					 pmic->arm_seq, pmic->irq);
 		}
 	}
 	mutex_unlock(&pmic->wake_mutex);
