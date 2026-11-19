@@ -1791,6 +1791,7 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 	struct usb_function		*f = NULL;
 	struct usb_function		*iter;
 	u8				endp;
+	bool				configured;
 
 	android_set_connected(&cdev->android_opts);
 
@@ -1927,8 +1928,16 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 		}
 		spin_lock(&cdev->lock);
 		value = set_config(cdev, ctrl, w_value);
+		/*
+		 * crownlte r10 (Sol R2-S9): configured only if a configuration
+		 * is in effect (config 0 or a failed set_config leaves none).
+		 */
+		configured = cdev->config != NULL;
 		spin_unlock(&cdev->lock);
-		android_set_configured(&cdev->android_opts);
+		if (configured)
+			android_set_configured(&cdev->android_opts);
+		else
+			android_set_unconfigured(&cdev->android_opts);
 		break;
 	case USB_REQ_GET_CONFIGURATION:
 		if (ctrl->bRequestType != USB_DIR_IN)

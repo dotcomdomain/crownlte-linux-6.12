@@ -5,6 +5,7 @@
 #include "android_configfs_uevent.h"
 #include "android_configfs_uevent_state.h"
 #include <linux/crownlte_trial_wakeup.h>
+#include <linux/soc/samsung/exynos9810-max77705-muic.h>
 #include <linux/suspend.h>
 #include <linux/device.h>
 #include <linux/device/class.h>
@@ -64,7 +65,9 @@ static void android_work(struct work_struct *data)
 	bool connected = false;
 	bool configured = false;
 	bool uevent_sent = false;
-	unsigned int ev;
+	bool failed = false, requeue = false;
+	bool new_connected, new_configured;
+	unsigned int ev, last = 0;
 	struct device *dev;
 
 	/*
@@ -95,9 +98,15 @@ static void android_work(struct work_struct *data)
 	 */
 	dev = opts->dev;
 
-	/* r9 (Sol R1-S1): android_configfs_uevent_state.h */
+	/*
+	 * r9 (Sol R1-S1): android_configfs_uevent_state.h. r10 (Sol R2-S10):
+	 * planned against copies; what was reported advances per successful
+	 * send (android_uevent_reported()), and a failed send re-runs the work.
+	 */
+	new_connected = opts->sw_connected;
+	new_configured = opts->sw_configured;
 	ev = android_uevent_plan(opts->connected, opts->configured,
-				 &opts->sw_connected, &opts->sw_configured);
+				 &new_connected, &new_configured);
 	connected = ev & ANDROID_UEV_CONNECTED;
 	configured = ev & ANDROID_UEV_CONFIGURED;
 	disconnected = ev & ANDROID_UEV_DISCONNECTED;
@@ -117,9 +126,11 @@ static void android_work(struct work_struct *data)
 		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
 				       connected_strs)) {
 			dev_err(dev, "Failed to send connected uevent\n");
+			failed = true;
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", connected_strs[0]);
 			android_trial_mark(connected_strs[0]);
+			last = ANDROID_UEV_CONNECTED;
 			uevent_sent = true;
 		}
 	}
@@ -128,9 +139,11 @@ static void android_work(struct work_struct *data)
 		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
 					configured_strs)) {
 			dev_err(dev, "Failed to send configured uevent\n");
+			failed = true;
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", configured_strs[0]);
 			android_trial_mark(configured_strs[0]);
+			last = ANDROID_UEV_CONFIGURED;
 			uevent_sent = true;
 		}
 	}
@@ -139,12 +152,32 @@ static void android_work(struct work_struct *data)
 		if (kobject_uevent_env(&dev->kobj, KOBJ_CHANGE,
 					disconnected_strs)) {
 			dev_err(dev, "Failed to send disconnected uevent\n");
+			failed = true;
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", disconnected_strs[0]);
 			android_trial_mark(disconnected_strs[0]);
+			last = ANDROID_UEV_DISCONNECTED;
 			uevent_sent = true;
 		}
 	}
+
+	/* r10 (Sol R2-S10): commit, or retry a bounded number of times */
+	spin_lock_irqsave(&opts_lock, flags);
+	android_uevent_reported(last, &opts->sw_connected, &opts->sw_configured);
+	if (!failed) {
+		opts->retries = 0;
+	} else if (opts->retries < ANDROID_UEV_RETRIES) {
+		opts->retries++;
+		requeue = true;
+	} else {
+		opts->retries = 0;	/* the next state change plans again */
+	}
+	spin_unlock_irqrestore(&opts_lock, flags);
+	if (requeue)
+		android_queue_work(opts);
+	else if (failed)
+		dev_err(dev, "USB_STATE uevents failed %u times: state re-sent at the next change\n",
+			ANDROID_UEV_RETRIES + 1);
 
 	if (!uevent_sent) {
 		/*
@@ -266,6 +299,12 @@ void __android_set_connected(struct android_uevent_opts *opts,
 		bool connected)
 {
 	unsigned long flags;
+
+	/*
+	 * crownlte r10: host activity for the 4.9 dwc3-otg-style wakeup hold:
+	 * every control request (composite_setup()) and every disconnect.
+	 */
+	exynos9810_max77705_usb_host_activity(connected);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	// Don't send the uevent if connected state is not changed
