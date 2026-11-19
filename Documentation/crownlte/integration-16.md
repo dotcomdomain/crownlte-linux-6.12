@@ -696,3 +696,56 @@ judged the UFS local completion sound. The fixes:
 - PC copy: `trial-romram-20261104\int16-sleepu-r5\`.
 
 **r4 must not be run.**
+
+## 13. int16-sleepu-r6: Sol 6.2 R2 on r5
+
+Sol 6.2 R2 on r5: CHANGES REQUIRED. It verified the `"%s"` fix and the `__printf` annotations, the
+bounded IFLA_IFNAME parser, the rate-limit placement, the deferred netlink log and the unchanged local
+SYNCHRONIZE CACHE completion. The fixes:
+- **S7, `076213954`:** portid 0 does not prove that the kernel generated a uevent: the privileged
+  relay (`uevent_net_rcv_skb()` -> `uevent_net_broadcast()`) broadcasts a user payload with portid 0.
+  - `alloc_uevent_skb()` now sets `NETLINK_SKB_CROWNLTE_KUEVENT` (0x40, a kernel-internal value in
+    `enum netlink_skb_flags`) in `NETLINK_CB(skb).flags`, and the relay clears it on its copy.
+  - User sends never carry the bit (`netlink_sendmsg()` assigns flags from scratch). Clones and
+    cross-netns delivery keep the control block.
+  - The trial log shows `action@devpath` only with the mark. The relay's wire-visible portid is
+    unchanged.
+- **S10-S13, `aa2928092`:**
+  - **S10:** the per-source abort lines and the first-read line use `printk_deferred()`. They can run
+    with IRQs off or in the UFS completion IRQ, where a synchronous legacy console must not flush.
+  - **S11:** the read marker needs a transfer (`scsi_bufflen() - scsi_get_resid() > 0`), and the line
+    reports `<done> of <bufflen> bytes`.
+  - **S12:** the trial static key is exported, and the completion path tests it before the atomic,
+    so with the DT property absent the completion path costs only a patched-out branch.
+  - **S13:** `%` and non-printing bytes are filtered from the dentry-derived base of trial names too.
+- **S14:** the abort lines are described (code comment and RUN-SHEET) as a snapshot for
+  counter-triggered aborts.
+- **S8, S9 (RUN-SHEET `7f47c8a`):** the UFS window check:
+  - keeps continuation records (on the r3 log the old filter made 40 of 45 sequence gaps);
+  - anchors the window boundaries to the start of the record text;
+  - needs a continuous sequence from the entry through the qualifying read;
+  - treats a final window without its exit as cut only with restart evidence after its entry;
+  - after the exit, counts only UFS data-I/O failures, and only while no read has been seen.
+
+  Re-validated: r3 -> `UFS verdict: FAIL` (windows 1-3); r2 -> 4x not reached, `INCONCLUSIVE`; 14
+  synthetic logs as expected.
+
+**Image** `c3b36390f500ded642822b4f674e71714ca95496dca2fe80c79c84bb78f26b3e` (33,677,320 bytes,
+`aa2928092`, config unchanged).
+- Build rc 0. The warnings are only the known 73 vendor bcmdhd ones: the `netlink.h` change
+  recompiles most of the tree.
+- A re-make compiles nothing.
+- W=1 on the changed files adds no warning.
+- `wakeup-names-test`: 21,645 checks (9/11 mutants killed, the 2 survivors equivalent).
+
+**DTB:** r4's `09d59e45`, rebuilt byte-identical at `aa2928092`.
+
+**Pack `int16-sleepu-r6`:**
+- recovery.img `a12cdbc271d0d15cd24f90eb9da8ba43d063712ab2be45109c5affd412abfea3`, 68,149,248 bytes;
+- it is r5 with only the Image replaced; DTB, ramdisk build-60, shim `bbea9590`, parent `a8198be0` and
+  restore `8763860c` are unchanged;
+- unpack-verify: outside the blobs the loaders differ only in the build date, and a shim rebuild
+  reproduces both loaders;
+- PC copy: `trial-romram-20261104\int16-sleepu-r6\`.
+
+**r5 must not be run.**
