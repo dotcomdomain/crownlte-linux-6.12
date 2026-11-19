@@ -158,6 +158,8 @@ config SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO
 	help
 	  A DT-marked Exynos9810 host refuses its first probe until explicitly
 	  released through the root-only diagnostic_probe parameter. Its SCSI
-	  queue rejects unknown and mutating commands. This does not prevent
-	  volatile controller setup or UFS initialization queries, and does
-	  not establish that encrypted Android storage is usable.
+	  queue rejects unknown and mutating commands. Its device-management
+	  UPIUs pass a query guard: reads plus the volatile initialization
+	  writes only (Documentation/crownlte/ufs-query-guard.md). This does
+	  not prevent volatile controller setup, and does not establish that
+	  encrypted Android storage is usable.

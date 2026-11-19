@@ -3058,6 +3058,66 @@ static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, const struct scsi_cmnd *
 /* int16-sleepu-r4: SYNCHRONIZE CACHE commands the guard completed locally */
 static atomic_t ufshcd_crownlte_local_good = ATOMIC_INIT(0);
 
+/* The crownlte read-only diagnostic host: SCSI guard and query guard. */
+bool ufshcd_crownlte_diag(struct ufs_hba *hba)
+{
+	return IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
+	       of_device_is_compatible(hba->dev->of_node, "samsung,exynos9810-ufs") &&
+	       of_property_read_bool(hba->dev->of_node, "crownlte,read-only-diagnostic");
+}
+
+/*
+ * Query guard (Documentation/crownlte/ufs-query-guard.md). Every device-
+ * management UPIU (NOP OUT, QUERY REQUEST, advanced RPMB COMMAND), from
+ * ufshcd_exec_dev_cmd(), the raw-UPIU path and the RPMB handler alike, is
+ * sent by ufshcd_issue_dev_cmd(); there the composed request is checked
+ * against ufshcd_read_only_devman() before the doorbell. A refusal returns
+ * -EPERM with nothing sent and is logged once per (opcode, idn); non-query
+ * transactions use opcode slot 15 with the transaction code as the idn.
+ */
+static DECLARE_BITMAP(ufshcd_crownlte_refused_logged, 16 * 256);
+static atomic_t ufshcd_crownlte_refused = ATOMIC_INIT(0);
+
+static int ufshcd_crownlte_devman_guard(struct ufs_hba *hba,
+					const struct ufshcd_lrb *lrbp, bool log)
+{
+	const struct utp_upiu_req *req = lrbp->ucd_req_ptr;
+	u8 tc = req->header.transaction_code;
+	u8 func = req->header.query_function;
+	const struct utp_upiu_query *qr = &req->qr;
+	unsigned int key;
+
+	if (ufshcd_read_only_devman(tc, func, qr->opcode, qr->idn, qr->index,
+				    qr->selector))
+		return 0;
+	if (!log)
+		return -EPERM;
+	atomic_inc(&ufshcd_crownlte_refused);
+	if (tc == UPIU_TRANSACTION_QUERY_REQ) {
+		key = min_t(unsigned int, qr->opcode, 14) << 8 | qr->idn;
+		if (!test_and_set_bit(key, ufshcd_crownlte_refused_logged))
+			dev_warn(hba->dev,
+				 "ufs diag guard: refused query: function %02x opcode %02x idn %02x index %02x selector %02x, not sent (-EPERM, logged once per opcode and idn; %d refused so far)\n",
+				 func, qr->opcode, qr->idn, qr->index,
+				 qr->selector, atomic_read(&ufshcd_crownlte_refused));
+	} else {
+		key = 15 << 8 | tc;
+		if (!test_and_set_bit(key, ufshcd_crownlte_refused_logged))
+			dev_warn(hba->dev,
+				 "ufs diag guard: refused UPIU: transaction %02x, not sent (-EPERM, logged once per transaction code; %d refused so far)\n",
+				 tc, atomic_read(&ufshcd_crownlte_refused));
+	}
+	return -EPERM;
+}
+
+/* The query guard self-test's own task in a dry run: no error lines. */
+static bool ufshcd_crownlte_qst_quiet(struct ufs_hba *hba)
+{
+	return IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
+	       READ_ONCE(hba->crownlte_qst_task) == current &&
+	       READ_ONCE(hba->crownlte_qst_dry_run);
+}
+
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
  * @host: SCSI host pointer
@@ -3074,9 +3134,7 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	struct ufs_hw_queue *hwq = NULL;
 
 	/* Reject host data writes before DMA mapping, keys or submission. */
-	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
-	    of_device_is_compatible(hba->dev->of_node, "samsung,exynos9810-ufs") &&
-	    of_property_read_bool(hba->dev->of_node, "crownlte,read-only-diagnostic")) {
+	if (ufshcd_crownlte_diag(hba)) {
 		/* SYNCHRONIZE CACHE as sd sends it: not sent, GOOD (ufshcd-readonly.h) */
 		if (ufshcd_read_only_local_good(cmd->cmnd, cmd->cmd_len,
 				cmd->sc_data_direction == DMA_NONE && !scsi_bufflen(cmd))) {
@@ -3428,6 +3486,28 @@ static int ufshcd_issue_dev_cmd(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 	DECLARE_COMPLETION_ONSTACK(wait);
 	int err;
 
+	/*
+	 * crownlte query guard (ufs-query-guard.md). The self-test's dry run
+	 * comes first and always returns here: the guard's verdict, or
+	 * -EINPROGRESS for "allowed, would have been sent". It never reaches
+	 * the doorbell below, whatever the guard says.
+	 */
+	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
+	    unlikely(READ_ONCE(hba->crownlte_qst_task) == current) &&
+	    READ_ONCE(hba->crownlte_qst_dry_run)) {
+		err = ufshcd_crownlte_diag(hba) ?
+			ufshcd_crownlte_devman_guard(hba, lrbp, false) : 0;
+		return err ?: -EINPROGRESS;
+	}
+	if (ufshcd_crownlte_diag(hba)) {
+		err = ufshcd_crownlte_devman_guard(hba, lrbp, true);
+		if (err)
+			return err;
+	}
+	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
+	    unlikely(READ_ONCE(hba->crownlte_qst_task) == current))
+		hba->crownlte_qst_sent++;
+
 	hba->dev_cmd.complete = &wait;
 
 	ufshcd_add_query_upiu_trace(hba, UFS_QUERY_SEND, lrbp->ucd_req_ptr);
@@ -3569,9 +3649,10 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 	err = ufshcd_exec_dev_cmd(hba, DEV_CMD_TYPE_QUERY, timeout);
 
 	if (err) {
-		dev_err(hba->dev,
-			"%s: Sending flag query for idn %d failed, err = %d\n",
-			__func__, idn, err);
+		if (!ufshcd_crownlte_qst_quiet(hba))
+			dev_err(hba->dev,
+				"%s: Sending flag query for idn %d failed, err = %d\n",
+				__func__, idn, err);
 		goto out_unlock;
 	}
 
@@ -3634,7 +3715,8 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 	err = ufshcd_exec_dev_cmd(hba, DEV_CMD_TYPE_QUERY, dev_cmd_timeout);
 
 	if (err) {
-		dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
+		if (!ufshcd_crownlte_qst_quiet(hba))
+			dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
 				__func__, opcode, idn, index, err);
 		goto out_unlock;
 	}
@@ -3732,7 +3814,8 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
 	err = ufshcd_exec_dev_cmd(hba, DEV_CMD_TYPE_QUERY, dev_cmd_timeout);
 
 	if (err) {
-		dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
+		if (!ufshcd_crownlte_qst_quiet(hba))
+			dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
 				__func__, opcode, idn, index, err);
 		goto out_unlock;
 	}
@@ -7558,6 +7641,17 @@ static int ufshcd_issue_devman_upiu_cmd(struct ufs_hba *hba,
 	memset(lrbp->ucd_rsp_ptr, 0, sizeof(struct utp_upiu_rsp));
 
 	/*
+	 * crownlte query guard: ufshcd_issue_dev_cmd() refuses the same
+	 * request, but its return value is ignored below, so report the
+	 * refusal to the caller here instead of an empty response.
+	 */
+	if (ufshcd_crownlte_diag(hba)) {
+		err = ufshcd_crownlte_devman_guard(hba, lrbp, true);
+		if (err)
+			return err;
+	}
+
+	/*
 	 * ignore the returning value here - ufshcd_check_query_response is
 	 * bound to fail since dev_cmd.query and dev_cmd.type were left empty.
 	 * read the response directly ignoring all errors.
@@ -9066,9 +9160,14 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
 	 * The RTC update code accesses the hba->ufs_device_wlun->sdev_gendev
 	 * pointer and hence must only be started after the WLUN pointer has
 	 * been initialized by ufshcd_scsi_add_wlus().
+	 *
+	 * crownlte: not on a read-only diagnostic host. Its only write is
+	 * dSecondsPassed (Write only, persistence not stated by UFS 2.1),
+	 * which the query guard refuses (ufs-query-guard.md).
 	 */
-	schedule_delayed_work(&hba->ufs_rtc_update_work,
-			      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
+	if (!ufshcd_crownlte_diag(hba))
+		schedule_delayed_work(&hba->ufs_rtc_update_work,
+				      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
 
 	ufs_bsg_probe(hba);
 	scsi_scan_host(hba->host);
@@ -9320,6 +9419,86 @@ out:
 	return ret;
 }
 
+/*
+ * crownlte query guard self-test (Documentation/crownlte/ufs-query-guard.md),
+ * once after the first successful probe of a read-only diagnostic host.
+ *
+ * It reads bMaxNumOfRTT and bActiveICCLevel for real, then makes four
+ * requests through the same query API every caller uses, in a dry run:
+ * WRITE_ATTR bMaxNumOfRTT (the value just read), TOGGLE_FLAG
+ * fBackgroundOpsEn and WRITE_DESC of the read-only Device descriptor must
+ * be refused (-EPERM); WRITE_ATTR bActiveICCLevel (the value just read) is
+ * allowlisted and must come back -EINPROGRESS ("allowed, not sent").
+ *
+ * Why the dry run cannot reach the device: crownlte_qst_task/_dry_run are
+ * set for this task only, and the first statement of ufshcd_issue_dev_cmd()
+ * - the only place a device-management UPIU is sent - returns for this task
+ * in a dry run, before the guard's own branch and before the doorbell,
+ * whatever the guard decides. A broken guard shows up as -EINPROGRESS for a
+ * refused request, i.e. FAIL, with nothing sent. crownlte_qst_sent counts
+ * every UPIU ufshcd_issue_dev_cmd() really sends for this task: it must be
+ * exactly 2 (the two reads) before and after the dry run. The writes reuse
+ * the values just read, and the refused ones would be refused or a no-op
+ * on the device anyway, as a second line of defence.
+ */
+static void ufshcd_crownlte_query_selftest(struct ufs_hba *hba)
+{
+	u8 desc[QUERY_DESC_MIN_SIZE] = { };
+	int len = sizeof(desc);
+	int r_rtt, r_icc, w_rtt = 1, w_tog, w_desc, w_icc = 1;
+	unsigned int sent_reads, sent;
+	u32 rtt = 0, icc = 0, val;
+	bool pass;
+
+	down(&hba->host_sem);
+	if (!ufshcd_is_user_access_allowed(hba)) {
+		up(&hba->host_sem);
+		dev_err(hba->dev, "ufs diag guard self-test: FAIL (not run: host not operational)\n");
+		return;
+	}
+	ufshcd_rpm_get_sync(hba);
+
+	hba->crownlte_qst_sent = 0;
+	WRITE_ONCE(hba->crownlte_qst_dry_run, false);
+	WRITE_ONCE(hba->crownlte_qst_task, current);
+
+	r_rtt = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_READ_ATTR,
+				  QUERY_ATTR_IDN_MAX_NUM_OF_RTT, 0, 0, &rtt);
+	r_icc = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_READ_ATTR,
+				  QUERY_ATTR_IDN_ACTIVE_ICC_LVL, 0, 0, &icc);
+	sent_reads = hba->crownlte_qst_sent;
+
+	WRITE_ONCE(hba->crownlte_qst_dry_run, true);
+	if (!r_rtt) {
+		val = rtt;
+		w_rtt = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_WRITE_ATTR,
+					  QUERY_ATTR_IDN_MAX_NUM_OF_RTT, 0, 0, &val);
+	}
+	w_tog = ufshcd_query_flag(hba, UPIU_QUERY_OPCODE_TOGGLE_FLAG,
+				  QUERY_FLAG_IDN_BKOPS_EN, 0, NULL);
+	w_desc = __ufshcd_query_descriptor(hba, UPIU_QUERY_OPCODE_WRITE_DESC,
+					   QUERY_DESC_IDN_DEVICE, 0, 0, desc, &len);
+	if (!r_icc) {
+		val = icc;
+		w_icc = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_WRITE_ATTR,
+					  QUERY_ATTR_IDN_ACTIVE_ICC_LVL, 0, 0, &val);
+	}
+	sent = hba->crownlte_qst_sent;
+	WRITE_ONCE(hba->crownlte_qst_task, NULL);
+	WRITE_ONCE(hba->crownlte_qst_dry_run, false);
+
+	ufshcd_rpm_put_sync(hba);
+	up(&hba->host_sem);
+
+	pass = !r_rtt && !r_icc && sent_reads == 2 && sent == 2 &&
+	       w_rtt == -EPERM && w_tog == -EPERM && w_desc == -EPERM &&
+	       w_icc == -EINPROGRESS;
+	dev_printk(pass ? KERN_INFO : KERN_ERR, hba->dev,
+		   "ufs diag guard self-test: %s (dry run: WRITE_ATTR bMaxNumOfRTT=0x%x %d, TOGGLE_FLAG fBackgroundOpsEn %d, WRITE_DESC DEVICE %d, expect %d; allowlisted WRITE_ATTR bActiveICCLevel=0x%x %d, expect %d; reads %d %d; UPIUs sent by the test %u after the reads, %u at the end, expect 2 and 2)\n",
+		   pass ? "PASS" : "FAIL", rtt, w_rtt, w_tog, w_desc, -EPERM,
+		   icc, w_icc, -EINPROGRESS, r_rtt, r_icc, sent_reads, sent);
+}
+
 /**
  * ufshcd_async_scan - asynchronous execution for probing hba
  * @data: data pointer to pass to this function
@@ -9343,6 +9522,11 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 
 	/* Probe and add UFS logical units  */
 	ret = ufshcd_add_lus(hba);
+
+	/* crownlte: query guard self-test on a read-only diagnostic host */
+	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) && !ret &&
+	    ufshcd_crownlte_diag(hba))
+		ufshcd_crownlte_query_selftest(hba);
 
 out:
 	pm_runtime_put_sync(hba->dev);
@@ -10298,8 +10482,10 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		if (ret)
 			goto set_old_link_state;
 		ufshcd_set_timestamp_attr(hba);
-		schedule_delayed_work(&hba->ufs_rtc_update_work,
-				      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
+		/* crownlte: no RTC update on a diagnostic host (ufshcd_add_lus()) */
+		if (!ufshcd_crownlte_diag(hba))
+			schedule_delayed_work(&hba->ufs_rtc_update_work,
+					      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
 	}
 
 	if (ufshcd_keep_autobkops_enabled_except_suspend(hba))

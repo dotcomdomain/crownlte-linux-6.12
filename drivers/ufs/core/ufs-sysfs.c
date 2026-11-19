@@ -343,6 +343,10 @@ static ssize_t rtc_update_ms_store(struct device *dev, struct device_attribute *
 	if (kstrtouint(buf, 0, &ms))
 		return -EINVAL;
 
+	/* crownlte: no RTC update work on a diagnostic host (ufs-query-guard.md) */
+	if (ufshcd_crownlte_diag(hba))
+		return -EPERM;
+
 	if (!hba->dev_info.rtc_update_period && ms > 0)
 		resume_period_update =  true;
 	/* Minimum and maximum update frequency should be synchronized with all UFS vendors */
