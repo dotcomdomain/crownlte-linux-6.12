@@ -3,6 +3,9 @@
  * Copyright 2011-2024 Google LLC
  */
 #include "android_configfs_uevent.h"
+#include "android_configfs_uevent_state.h"
+#include <linux/crownlte_trial_wakeup.h>
+#include <linux/suspend.h>
 #include <linux/device.h>
 #include <linux/device/class.h>
 #include <linux/err.h>
@@ -32,6 +35,19 @@ static void android_queue_work(struct android_uevent_opts *opts)
 	queue_work(system_freezable_wq, &opts->work);
 }
 
+/*
+ * crownlte trial (r9, Sol R1-S2; only with DT /chosen
+ * crownlte,trial-wakeup-names): one line per USB_STATE uevent sent, with
+ * whether a system suspend was in its device phases then. Not behind the
+ * netlink log's shared limit, so the run sheet can count them per window.
+ */
+static void android_trial_mark(const char *what)
+{
+	if (crownlte_trial_wakeup_names_on())
+		pr_info("crownlte trial: android_usb uevent %s sent; during system suspend: %s\n",
+			what, pm_suspend_target_state != PM_SUSPEND_ON ? "yes" : "no");
+}
+
 static DEFINE_SPINLOCK(opts_lock);
 static DEFINE_IDA(android_ida);
 
@@ -48,6 +64,7 @@ static void android_work(struct work_struct *data)
 	bool connected = false;
 	bool configured = false;
 	bool uevent_sent = false;
+	unsigned int ev;
 	struct device *dev;
 
 	/*
@@ -78,15 +95,12 @@ static void android_work(struct work_struct *data)
 	 */
 	dev = opts->dev;
 
-	if (opts->connected != opts->sw_connected) {
-		if (opts->connected)
-			connected = true;
-		else
-			disconnected = true;
-		opts->sw_connected = opts->connected;
-	}
-	if (opts->configured)
-		configured = true;
+	/* r9 (Sol R1-S1): android_configfs_uevent_state.h */
+	ev = android_uevent_plan(opts->connected, opts->configured,
+				 &opts->sw_connected, &opts->sw_configured);
+	connected = ev & ANDROID_UEV_CONNECTED;
+	configured = ev & ANDROID_UEV_CONFIGURED;
+	disconnected = ev & ANDROID_UEV_DISCONNECTED;
 
 	spin_unlock_irqrestore(&opts_lock, flags);
 
@@ -105,6 +119,7 @@ static void android_work(struct work_struct *data)
 			dev_err(dev, "Failed to send connected uevent\n");
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", connected_strs[0]);
+			android_trial_mark(connected_strs[0]);
 			uevent_sent = true;
 		}
 	}
@@ -115,6 +130,7 @@ static void android_work(struct work_struct *data)
 			dev_err(dev, "Failed to send configured uevent\n");
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", configured_strs[0]);
+			android_trial_mark(configured_strs[0]);
 			uevent_sent = true;
 		}
 	}
@@ -125,6 +141,7 @@ static void android_work(struct work_struct *data)
 			dev_err(dev, "Failed to send disconnected uevent\n");
 		} else {
 			dev_dbg(dev, "sent uevent %s\n", disconnected_strs[0]);
+			android_trial_mark(disconnected_strs[0]);
 			uevent_sent = true;
 		}
 	}
