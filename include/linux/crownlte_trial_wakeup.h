@@ -24,7 +24,8 @@
  * Pure (host-tested, tools/testing/crownlte/wakeup-names-test.sh): @buf =
  * "<base>[-<nlproto>]:<comm>:<tgid>[/<gtgid>]" in at most @n bytes, NUL
  * included. <base> is shortened first, so the registrant always shows;
- * <comm> bytes outside 0x21..0x7e become '_' (at most 15 are used).
+ * <comm> bytes outside 0x21..0x7e, and '%', become '_' (at most 15 are
+ * used; the names end up in log text, never use one as a format).
  * @nlproto < 0: not a netlink socket. "/<gtgid>" only when it differs from
  * @tgid (the registrant runs in another PID namespace). @base must not
  * overlap @buf.
@@ -38,7 +39,7 @@ static inline void crownlte_trial_ws_format(char *buf, unsigned long n, const ch
 	if (!buf || !n)
 		return;
 	for (i = 0; comm && comm[i] && i < sizeof(c) - 1; i++)
-		c[i] = (comm[i] > 0x20 && comm[i] < 0x7f) ? comm[i] : '_';
+		c[i] = (comm[i] > 0x20 && comm[i] < 0x7f && comm[i] != '%') ? comm[i] : '_';
 	c[i] = 0;
 	g[0] = 0;
 	if (gtgid != tgid)
@@ -58,6 +59,53 @@ static inline void crownlte_trial_ws_format(char *buf, unsigned long n, const ch
 	if (bl)
 		memcpy(buf, base, bl);
 	memcpy(buf + bl, tail, tl + 1);
+}
+
+/*
+ * Pure (host-tested): the IFLA_IFNAME of an RTM_NEWLINK/RTM_DELLINK message
+ * (struct nlmsghdr 16 bytes, struct ifinfomsg 16 bytes, then rtattrs, all
+ * host-endian). @msg holds the first @len bytes of a buffer of @total bytes
+ * (the skb). nlmsg_len must lie in 32..@total; each attribute needs
+ * rta_len >= 4 and must end within nlmsg_len, and IFLA_IFNAME must end within
+ * @len; at most 64 attributes are looked at. @name gets at most @n - 1 bytes,
+ * bytes outside 0x21..0x7e and '%' as '_'. 0, or -1 (no valid name in the
+ * bytes given). Reads the name from the message, so it works for a device
+ * already unlisted (RTM_DELLINK) and needs no netns lookup.
+ */
+static inline int crownlte_trial_nl_ifname(const unsigned char *msg, unsigned long len,
+					   unsigned long total, char *name, unsigned long n)
+{
+	unsigned int nlmsg_len;
+	unsigned short rlen, rtype;
+	unsigned long off, end, i, k = 0;
+	int steps = 0;
+
+	if (!name || !n)
+		return -1;
+	name[0] = 0;
+	if (!msg || len < 16 || len > total)
+		return -1;
+	memcpy(&nlmsg_len, msg, 4);
+	if (nlmsg_len < 32 || nlmsg_len > total)
+		return -1;
+	end = nlmsg_len < len ? nlmsg_len : len;
+	for (off = 32; off + 4 <= end && steps < 64; steps++) {
+		memcpy(&rlen, msg + off, 2);
+		memcpy(&rtype, msg + off + 2, 2);
+		if (rlen < 4 || off + rlen > nlmsg_len)
+			return -1;
+		if ((rtype & 0x3fff) == 3) {	/* IFLA_IFNAME, NLA_TYPE_MASK */
+			if (off + rlen > len)
+				return -1;
+			for (i = 4; i < rlen && k + 1 < n && msg[off + i]; i++, k++)
+				name[k] = (msg[off + i] > 0x20 && msg[off + i] < 0x7f &&
+					   msg[off + i] != '%') ? (char)msg[off + i] : '_';
+			name[k] = 0;
+			return k ? 0 : -1;
+		}
+		off += ((unsigned long)rlen + 3) & ~3UL;
+	}
+	return -1;
 }
 
 #ifdef __KERNEL__
