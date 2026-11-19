@@ -284,11 +284,19 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	if (opts->device_id >= 0)
 		ida_free(&android_ida, opts->device_id);
 
-	android_opts = NULL;
+	/* r12: only this gadget's own pointer (another gadget may own it) */
+	if (android_opts == opts)
+		android_opts = NULL;
 	ida_destroy(&opts->function_ida);
 	spin_unlock_irqrestore(&opts_lock, flags);
-	/* r11: device_destroy() sleeps (device_unregister()): not under the spinlock */
-	device_destroy(dev->class, dev->devt);
+	/*
+	 * r11: sleeps, so not under the spinlock. r12 (Sol R4-S21): every
+	 * androidN is created with MKDEV(0, 0), so device_destroy() (a lookup
+	 * by devt) could unregister another gadget's device; unregister this
+	 * one directly.
+	 */
+	if (dev)
+		device_unregister(dev);
 }
 
 void __android_set_connected(struct android_uevent_opts *opts,
