@@ -570,7 +570,16 @@ They are never sent: a flush makes the device write.
 - **Code:** `ufshcd_read_only_local_good()` sits in `ufshcd-readonly.h` next to the pass table, and
   `ufshcd_queuecommand()` checks it first, inside the unchanged gate.
 - **Log line** (rate-limited, with a running count): `diagnostic completes SCSI opcode 35 locally
-  with GOOD, not sent to the device (no host write reached it: nothing to flush) #N`.
+  with GOOD, not sent to the device (no host write reached it: nothing to flush) #N`. The count is
+  global: it identifies neither the suspend attempt nor the LUN.
+- **Scope (Sol r4 R1-S6):** the match is on the CDB, not on the caller. Besides sd's suspend and
+  shutdown syncs, it also completes exact block-layer flushes (REQ_OP_FLUSH, built by
+  `sd_setup_flush_cmnd()` in the same all-zero form) and passthrough commands (SG_IO) with exactly
+  that CDB and no data. All of them are equally safe here, for the same reason.
+- **Must stay tied to the write-forbidden policy:** GOOD without a flush is only right while no host
+  write can reach the device. A later write-enable stage (`ufs-write-plan.md`, LBA allowlist) must
+  send SYNCHRONIZE CACHE to the device again (its plan already lists it as a LUN0 write-path
+  command); the local completion must never apply where writes are allowed.
 
 | Policy | Opcodes (control byte 0, no data-out) |
 |---|---|
@@ -587,8 +596,10 @@ They are never sent: a flush makes the device write.
   - The device W-LU suspend sends SSU POWERDOWN `{1b 00 00 00 30 00}`. The system-PM exception passes
     it (`crownlte_sys_pm` is set at `.prepare`, `pm_op_in_progress` during the W-LU suspend;
     spm_lvl 5, link off).
-  - Resume with the link off does a full reset and restore, then SSU ACTIVE (10), which the table
-    passes.
+  - Resume with the link off does a full reset and restore (`ufshcd_reset_and_restore()`). SSU ACTIVE
+    (10) follows only if the device is not already active afterwards
+    (`if (!ufshcd_is_ufs_dev_active(hba))` in `__ufshcd_wl_resume()`); when it is sent, the table
+    passes it.
   - sd runtime PM stays forbidden: there is no `UFSHCD_CAP_RPM_AUTOSUSPEND`, so `rpm_autosuspend` is 0.
     Nothing changes outside system suspend and shutdown (`sd_shutdown()` syncs too).
 - **Never run on hardware:** this device suspend and resume path.
@@ -637,3 +648,51 @@ property (`int16-tools/r4check.py` PASS).
 - no `scsi_bus_suspend returns`;
 - no UFS error after the first suspend;
 - the full `Pending Wakeup Sources:` and `Last active Wakeup Source:` names, and the netlink lines.
+
+## 12. int16-sleepu-r5: Sol 6.2 R1 on r4
+
+Sol 6.2 R1 on r4 (`970a82adb`, `0e751c999`, `c8ed5a9e3`, RUN-SHEET `662aae6`): CHANGES REQUIRED. It
+judged the UFS local completion sound. The fixes:
+- **S1 (blocker), `246f3245e`:** `pm_wakeup_pending()` passed the abort text, which holds
+  wakeup-source names (with the trial names a task's comm), as the format of
+  `log_suspend_abort_reason()`. It is now `log_suspend_abort_reason("%s", ...)`.
+  - A grep of the tree found no other path from a wakeup-source name to a format: the summary
+    builders, `wakeup_reason.c`'s output, sysfs, trace events and the trial lines all use `"%s"`.
+  - `log_suspend_abort_reason()` and `log_abnormal_wakeup_reason()` now carry `__printf(1, 2)`; the
+    full build has 0 warnings.
+  - Trial names and logged interface names and uevent text also map `%` to `_`.
+- **S2, S4, `ff8c163fa`:** the trial netlink log:
+  - checks its rate limit before looking at any payload;
+  - shows a uevent's `action@devpath` only for kernel uevents (`alloc_uevent_skb()` sets portid 0,
+    which a user-space sender cannot have) and metadata otherwise;
+  - reads IFLA_IFNAME from the message with bounds checks (`crownlte_trial_nl_ifname()`, host-tested
+    under ASan) instead of an ifindex lookup that loses unlisted devices or uses the wrong netns;
+  - prints with `printk_deferred()`.
+- **S3, `007758178`:** with the trial diagnostic on, ufshcd logs the W-LU system suspend and resume
+  (result, device power mode, link state) and the first READ that completes GOOD after a successful
+  resume. The RUN-SHEET UFS verdict needs all three: a per-window check on one deduplicated kernel
+  stream, separate from the sleep verdict.
+- **S5, `246f3245e`:** at an abort the trial diagnostic prints every active source on its own line;
+  the summary is cut at 256 bytes.
+- **S6:** the RUN-SHEET has the hang steps, and section 11 above now has the conditional SSU ACTIVE
+  and the scope of the local completion.
+
+**Image** `0994ee651cc40e7b586fac406d6e60447dca4584ae7247475ccedb127a1c5227` (33,677,320 bytes,
+`007758178`, config unchanged).
+- Build rc 0, 0 warnings; a re-make compiles nothing.
+- W=1 on the changed files and every `log_*_reason` caller adds no warning. Pre-existing: the ACK
+  `wakeup_sources_stats_open` prototype and two eventpoll kerneldoc warnings.
+- Host tests: `wakeup-names-test` 21,642 checks (8/10 mutants killed, the 2 survivors equivalent);
+  `ufs-ro-guard-test` unchanged.
+
+**DTB:** r4's `09d59e45`, rebuilt byte-identical at `007758178`.
+
+**Pack `int16-sleepu-r5`:**
+- recovery.img `bdc4477dfcff5abd5de0d9be91ed62d5e381412d0b5cffcef58a8a3e512f163d`, 68,149,248 bytes;
+- it is r4 with only the Image replaced; DTB, ramdisk build-60, shim `bbea9590`, parent `a8198be0` and
+  restore `8763860c` are unchanged;
+- unpack-verify: outside the blobs the loaders differ only in the build date, and a shim rebuild
+  reproduces both loaders;
+- PC copy: `trial-romram-20261104\int16-sleepu-r5\`.
+
+**r4 must not be run.**
