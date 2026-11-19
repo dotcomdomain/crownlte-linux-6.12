@@ -39,6 +39,13 @@
 #include <linux/rculist.h>
 #include <linux/capability.h>
 #include <net/busy_poll.h>
+#include <linux/crownlte_trial_wakeup.h>
+#ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
+#include <linux/net.h>
+#include <linux/of.h>
+#include <linux/socket.h>
+#include <net/sock.h>
+#endif
 
 #include <trace/hooks/fs.h>
 
@@ -1479,6 +1486,49 @@ static int reverse_path_check(void)
 	return 0;
 }
 
+#ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
+/* crownlte trial (int16-sleepu-r4): include/linux/crownlte_trial_wakeup.h */
+DEFINE_STATIC_KEY_FALSE(crownlte_trial_wakeup_names);
+
+static int __init crownlte_trial_wakeup_names_init(void)
+{
+	struct device_node *np = of_find_node_by_path("/chosen");
+	bool on = np && of_property_read_bool(np, "crownlte,trial-wakeup-names");
+
+	of_node_put(np);
+	if (on) {
+		static_branch_enable(&crownlte_trial_wakeup_names);
+		pr_warn("crownlte trial: epoll wakeup sources named <name>[-<netlink protocol>]:<comm>:<tgid>[/<global tgid>]; netlink deliveries logged during suspend (DT /chosen crownlte,trial-wakeup-names; never in a daily DTB)\n");
+	}
+	return 0;
+}
+core_initcall(crownlte_trial_wakeup_names_init);
+
+/* rename @ws_name (holding the default name) after the registering task */
+static void crownlte_trial_ep_ws_name(char *ws_name, size_t n, struct file *file)
+{
+	char base[64], comm[TASK_COMM_LEN];
+	int nlproto = -1;
+
+	if (!crownlte_trial_wakeup_names_on())
+		return;
+	strscpy(base, ws_name, sizeof(base));
+	if (file) {
+		struct socket *sock = sock_from_file(file);
+
+		if (sock && sock->sk && sock->sk->sk_family == AF_NETLINK)
+			nlproto = sock->sk->sk_protocol;
+	}
+	get_task_comm(comm, current);
+	crownlte_trial_ws_format(ws_name, n, base, nlproto, comm,
+				 task_tgid_vnr(current), task_tgid_nr(current));
+}
+#else
+static inline void crownlte_trial_ep_ws_name(char *ws_name, size_t n, struct file *file)
+{
+}
+#endif
+
 static int ep_create_wakeup_source(struct epitem *epi)
 {
 	struct name_snapshot n;
@@ -1487,6 +1537,7 @@ static int ep_create_wakeup_source(struct epitem *epi)
 
 	strscpy(ws_name, "eventpoll", sizeof(ws_name));
 	trace_android_vh_ep_create_wakeup_source(ws_name, sizeof(ws_name));
+	crownlte_trial_ep_ws_name(ws_name, sizeof(ws_name), NULL);
 	if (!epi->ep->ws) {
 		epi->ep->ws = wakeup_source_register(NULL, ws_name);
 		if (!epi->ep->ws)
@@ -1496,6 +1547,7 @@ static int ep_create_wakeup_source(struct epitem *epi)
 	take_dentry_name_snapshot(&n, epi->ffd.file->f_path.dentry);
 	strscpy(ws_name, n.name.name, sizeof(ws_name));
 	trace_android_vh_ep_create_wakeup_source(ws_name, sizeof(ws_name));
+	crownlte_trial_ep_ws_name(ws_name, sizeof(ws_name), epi->ffd.file);
 	ws = wakeup_source_register(NULL, ws_name);
 	release_dentry_name_snapshot(&n);
 

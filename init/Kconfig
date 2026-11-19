@@ -1765,6 +1765,23 @@ config EPOLL
 	  Disabling this option will cause the kernel to be built without
 	  support for epoll family of system calls.
 
+config CROWNLTE_TRIAL_WAKEUP_NAMES
+	bool "crownlte trial: name epoll wakeup sources after their registrant"
+	depends on EPOLL && NET && OF
+	default n
+	help
+	  Trial diagnostic for the Samsung Note9 (crownlte) 6.12 port. Built in,
+	  it does nothing unless the device tree /chosen node has the property
+	  crownlte,trial-wakeup-names, which only trial DTBs carry. Then each
+	  epoll wakeup source is named after the task that registered it:
+	  "eventpoll:<comm>:<tgid>[/<global tgid>]" for the per-epoll source and
+	  "<dentry>[-<netlink protocol>]:<comm>:<tgid>[/<global tgid>]" per item,
+	  and netlink deliveries during a system suspend's device phases are
+	  logged (rate-limited). Without the property the names stay
+	  "eventpoll" and the file's dentry name.
+
+	  If unsure, say N.
+
 config SIGNALFD
 	bool "Enable signalfd() system call" if EXPERT
 	default y

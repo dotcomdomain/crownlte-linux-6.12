@@ -1250,10 +1250,77 @@ int netlink_attachskb(struct sock *sk, struct sk_buff *skb,
 	return 1;
 }
 
+#ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
+#include <linux/crownlte_trial_wakeup.h>
+#include <linux/suspend.h>
+
+/*
+ * crownlte trial (int16-sleepu-r4; acts only with DT /chosen
+ * crownlte,trial-wakeup-names, include/linux/crownlte_trial_wakeup.h): while a
+ * system suspend runs its device phases (pm_suspend_target_state set; user
+ * space is frozen, so every sender is the kernel), log each delivery to a
+ * netlink socket: receiving protocol and portid, sender portid and group,
+ * and what it is (a uevent's first string "action@devpath"; otherwise the
+ * nlmsg type, plus ifindex, name and flags for RTM_NEWLINK/RTM_DELLINK).
+ * An EPOLLWAKEUP listener on such a socket aborts the suspend (r3: "Pending
+ * Wakeup Sources: NETLINK"). At most 32 lines per 5 s.
+ */
+static void crownlte_trial_nl_note(struct sock *sk, const struct sk_buff *skb)
+{
+	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 32);
+	char what[96];
+	struct nlmsghdr nlh;
+	unsigned int i, n;
+
+	if (!crownlte_trial_wakeup_names_on() || pm_suspend_target_state == PM_SUSPEND_ON)
+		return;
+	if (sk->sk_protocol == NETLINK_KOBJECT_UEVENT) {
+		n = min_t(unsigned int, skb->len, 63);
+		if (skb_copy_bits(skb, 0, what, n))
+			n = 0;
+		what[n] = 0;
+		for (i = 0; i < n && what[i]; i++)
+			if (what[i] < 0x20 || what[i] > 0x7e)
+				what[i] = '_';
+	} else if (skb->len >= sizeof(nlh) && !skb_copy_bits(skb, 0, &nlh, sizeof(nlh))) {
+		struct ifinfomsg ifi;
+		int len = scnprintf(what, sizeof(what), "nlmsg type %u flags 0x%x len %u",
+				    nlh.nlmsg_type, nlh.nlmsg_flags, nlh.nlmsg_len);
+
+		if (sk->sk_protocol == NETLINK_ROUTE &&
+		    (nlh.nlmsg_type == RTM_NEWLINK || nlh.nlmsg_type == RTM_DELLINK) &&
+		    skb->len >= NLMSG_HDRLEN + sizeof(ifi) &&
+		    !skb_copy_bits(skb, NLMSG_HDRLEN, &ifi, sizeof(ifi))) {
+			struct net_device *dev;
+			char name[IFNAMSIZ] = "?";
+
+			rcu_read_lock();
+			dev = dev_get_by_index_rcu(sock_net(sk), ifi.ifi_index);
+			if (dev)
+				strscpy(name, dev->name, sizeof(name));
+			rcu_read_unlock();
+			scnprintf(what + len, sizeof(what) - len, " ifindex %d %s flags 0x%x change 0x%x",
+				  ifi.ifi_index, name, ifi.ifi_flags, ifi.ifi_change);
+		}
+	} else {
+		scnprintf(what, sizeof(what), "%u bytes", skb->len);
+	}
+	if (__ratelimit(&rs))
+		pr_info("crownlte trial: netlink during suspend: proto %d to portid %u from portid %u group %u: %s\n",
+			sk->sk_protocol, nlk_sk(sk)->portid, NETLINK_CB(skb).portid,
+			NETLINK_CB(skb).dst_group, what);
+}
+#else
+static inline void crownlte_trial_nl_note(struct sock *sk, const struct sk_buff *skb)
+{
+}
+#endif
+
 static int __netlink_sendskb(struct sock *sk, struct sk_buff *skb)
 {
 	int len = skb->len;
 
+	crownlte_trial_nl_note(sk, skb);
 	netlink_deliver_tap(sock_net(sk), skb);
 
 	skb_queue_tail(&sk->sk_receive_queue, skb);
