@@ -890,3 +890,96 @@ Sol 6.2 R1 on r8 confirmed the approach and asked for:
 - only the Image differs from r8 (unpack-verify and shim rebuild).
 
 **r8 must not be run.**
+
+## 17. int16-sleepu-r10: Sol 6.2 R2 on r9, and the owner's design for the USB host-session hold
+
+**The USB host-session hold (owner design, daily), `8285a3a40` + `75067e5ae`.** It replaces r9's
+poll-only predicate (Sol R2 S7, S8: a BC_STATUS class alone cannot tell a host from a charger that
+looks like one, or a host that never enumerates). The hold is now taken on real host activity, and the
+poll only releases it. The state machine is pure, in `include/soc/samsung/exynos9810-usb-host-hold.h`,
+and runs under the irq-safe `s9p_host_lock`. TAKE and RELEASE map to `__pm_stay_awake()` and
+`__pm_relax()` of `max77705-usb-host`, with one rate-limited line each.
+- **Take:** the gadget reports host activity. `__android_set_connected()`
+  (`android_configfs_uevent.c`), called from `composite_setup()` for every control request, calls
+  `exynos9810_max77705_usb_host_activity(true)`. The hold is taken when the last BC_STATUS read shows
+  VBUS and no charger class. With no usable read yet, the poll is kicked at once, and its read takes
+  the hold. 4.9 records the same point, the first setup / the CONNECTED transition, in
+  `drivers/usb/gadget/configfs.c:1715-1724` (`set_usb_enumeration_state()`).
+- **Never for a charger class** (4.9 `drivers/muic/max77705-muic.c:1595-1612`): CHGTYP DCP, or
+  PRCHGTYP 1-5 (Samsung 2 A, Apple 0.5/1/2 A, 12 W; UNOFFICIAL_CHARGER on 4.9 even with USB/CDP).
+  Such a charger never sends a setup anyway, nor does a powered port with no data or a PC that is off.
+- **Release** happens on any of:
+  - the gadget disconnects (`exynos9810_max77705_usb_host_activity(false)`);
+  - the poll sees no VBUS or a charger class (the session is over; the activity is forgotten);
+  - 5 failed BC_STATUS reads in a row (`E9810_HOLD_FAIL_MAX`; a stale hold is bounded, with a line);
+  - the poll is off: `poll_ms` 0, or stopped at remove/shutdown (`s9p_host_m` is cleared first).
+- **`poll_ms`** is a `module_param_cb` (Sol R2 S11). Writing it re-arms the bound instance at once:
+  0 releases the hold, and a later value > 0 restarts the poll, whose next read takes the hold again
+  if the host session is still there.
+- **Invariant** (host test): held => poll on, the last read valid with VBUS and no charger class, host
+  activity since, fewer than 5 failed reads in a row.
+- **Trial bypass unchanged:** with `samsung,trial-deep-on-usb-host` the source is never registered.
+- **Remaining window: plug-in to the host's first control request.** The phone may suspend in this
+  window. It is acceptable because:
+  - the window is short: once the gadget's pull-up is on, a USB 2.0 host sends its first
+    GET_DESCRIPTOR within about 100-200 ms (attach debounce, then reset);
+  - the hold can be delayed, not missed. A suspend in the window drops the link; after the next wake
+    the host enumerates again, and its first setup takes the hold;
+  - 4.9 also took its wakelock asynchronously, in the OTG state machine's work after the VBUS
+    notifier (`otg.c:67-78` -> `:369`), so it too had a window from the attach (a shorter one);
+  - taking the hold on activity is what keeps chargers, power-only cables and a PC that is off from
+    holding the phone awake. A take at VBUS time cannot tell them apart.
+- **Daily impact:**
+  - On a PC that enumerates the phone, the phone stays awake while the session lasts, as on 4.9.
+  - Wall chargers, Samsung/Apple chargers, power-only cables and a PC that is off take no hold. That
+    is better than r9 and than 4.9's VBUS-based take.
+  - `poll_ms=0` no longer leaves a stale hold.
+
+**Sol 6.2 R2 on r9, the other items:**
+- **S6 (run sheet):** the USB verdict now FAILs on any `during system suspend: yes` line anywhere
+  (serial, logcat copy, pmsg). It is INCONCLUSIVE for:
+  - unpaired boundaries;
+  - a window that a gap could hide. PID1's suspend_stats count must match the entries seen, and the
+    kernel counts every `PM: suspend entry` once in `pm_suspend()`;
+  - a capture that does not end with the deadline restart.
+
+  Sol's two cases (a lost window; a `yes` line whose entry was lost) PASS with the r9 check. With the
+  r10 check they are INCONCLUSIVE and FAIL. Also checked: 32 synthetic logs (11/11 rule mutants caught), and the r7 and r3 logs.
+- **S9 (daily, pre-existing ACK bug), `75067e5ae`:** after SET_CONFIGURATION the android `configured`
+  flag follows `cdev->config != NULL`, read under `cdev->lock` (`composite.c`).
+- **S10 (daily), `75067e5ae`:** the reported USB state advances only on a successful send
+  (`android_uevent_reported()`, per send). A failed send re-runs the work up to `ANDROID_UEV_RETRIES`
+  (3) times, then logs and waits for the next change. The exhaustive test found that committing only
+  when every send in a run succeeded is wrong (a failed CONNECTED, then a delivered CONFIGURED and a
+  racing disconnect).
+- **S12 (daily), `10cc953f2`:** when the RTC child's `device_init_wakeup()` fails:
+  - `device_init_wakeup(false)`;
+  - the alarm callback is unhooked (`devm_release_action()`);
+  - `RTC_FEATURE_ALARM` is cleared;
+  - time reads and opted-in time writes stay.
+
+  The parent's failure path also calls `device_init_wakeup(false)`.
+- **S13 (trial), `10cc953f2`:** the PMIC arm line is numbered (`... for this suspend #N`). Every RTCA0
+  interrupt logs `crownlte trial: RTC alarm 0 interrupt after PMIC wake arm #N (wake still
+  armed|disarmed, after resume)`, not rate-limited. The run sheet ties the record to the window that
+  holds arm #N, wherever the IRQ thread lands. Without that record, the step's s2mps18-irq wake is
+  INCONCLUSIVE.
+
+**Tests:**
+- `usb-host-hold-test`: 280 checks; every sequence of up to 7 of 11 events (21,435,887) plus 2,000,000
+  random sequences, 0 violations; 7/7 mutants killed.
+- `android-uevent-test`: 21 checks; exhaustive 5,380,839 sequences plus 2,000,000 random, 0 violations
+  (the pre-r9 logic: 276,604 violations); 2/2 new mutants killed.
+- `e9810-sleep-test` 142, `sleepu-plan-test` PASS, `s2mps18-irqmask-test` 30.
+
+**Image** `6ce66eca784aa4780c048d1844eadad4822eebdf7657cefab6d16b10029a1d90` (`10cc953f2`).
+- Build rc 0; a re-make compiles nothing.
+- W=1: only the two pre-existing ACK prototype warnings in `android_configfs_uevent.c`.
+
+**DTB:** r4's `09d59e45`.
+
+**Pack `int16-sleepu-r10`:**
+- recovery.img `c6c4bc7cd1a2d806b89faa1fa47b7a05897cd6ce6f1a59d3379dd1864e992e1b`;
+- only the Image differs from r9 (unpack-verify and shim rebuild).
+
+**r9 must not be run.**
