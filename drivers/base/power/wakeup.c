@@ -978,7 +978,15 @@ bool pm_wakeup_pending(void)
 		/* the text holds wakeup-source names: never a format string (Sol r4 R1-S1) */
 		log_suspend_abort_reason("%s", suspend_abort);
 		crownlte_trial_print_pending();
-		pr_info("PM: %s\n", suspend_abort);
+		/*
+		 * crownlte trial (r7, Sol R3-S15): a synchronous printk here would
+		 * flush the deferred per-source lines above through a legacy console
+		 * with IRQs off (s2idle_lock); same text, deferred. Daily path unchanged.
+		 */
+		if (crownlte_trial_wakeup_names_on())
+			printk_deferred(KERN_INFO "PM: PM: %s\n", suspend_abort);
+		else
+			pr_info("PM: %s\n", suspend_abort);
 	}
 
 	return ret || atomic_read(&pm_abort_suspend) > 0;
