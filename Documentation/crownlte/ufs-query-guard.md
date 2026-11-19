@@ -39,14 +39,14 @@ IDN, index, selector), not the caller's intent.
 2. **At the submission boundary.** `ufshcd_issue_dev_cmd()` checks the composed bytes once more
    before `dev_cmd.complete`, the trace point and the doorbell.
 
-**Slot ownership.** If a device-management request times out and clearing it fails,
+**Slot ownership (fence).** If a device-management request times out and clearing it fails,
 `ufshcd_wait_for_dev_cmd()` returns while the slot is still set in `outstanding_reqs` and possibly in
-the doorbell. The controller may still fetch from those descriptors. On a diagnostic host the
-pre-check refuses to compose into the slot (**-EBUSY**, rate-limited line `ufs diag guard:
-device-management slot N still owned by the controller`) until one of two things clears both the
-`outstanding_reqs` bit and the doorbell bit:
-- the completion path;
-- a host reset by the error handler.
+the doorbell. The controller may still fetch from those descriptors. On a diagnostic host that path
+now **fences** the slot and schedules a forced host reset (Fix round 2, section 9). The pre-check
+refuses to compose into a fenced slot with **-EBUSY** (rate-limited line `ufs diag guard:
+device-management slot N fenced`). The fence is released only in two ways:
+- that request's own completion, once it has been fully handled;
+- the host reset, after the controller has been stopped and every completion has run.
 
 MCQ keeps no such record here, so on a diagnostic host every device-management request fails closed
 with -EOPNOTSUPP. ufs-exynos9810 (UFSHCI 2.1) never enables MCQ.
@@ -326,3 +326,154 @@ cycle, so they are recorded as volatile link configuration and not filtered.
   killed); `ufs-ro-guard-test.sh` PASS.
 - **Not covered by a test:** the slot-ownership refusal and the S4/S5 conditions are kernel paths with
   no host model. They were checked by reading the code only.
+
+## 9. Fix round 2 (Sol 6.2 R2 on `7684640f9` + `489262a43`)
+
+The R2 review was cut off by the reviewer platform's content filter. That is not a finding. Before it
+stopped, it reported that both host test suites passed and named two timeout cases in the round-1
+slot-busy logic. Both were verified in the code before fixing.
+
+### T1: wedge (confirmed)
+
+When `ufshcd_clear_cmd()` fails, the SDB timeout branch of `ufshcd_wait_for_dev_cmd()` logs "failed to
+clear tag" and returns -ETIMEDOUT. The slot's bit stays in `outstanding_reqs` and nothing schedules
+recovery: upstream has no error-handler trigger for an uncleared device-management request. The
+round-1 pre-check then refused every later request with -EBUSY, permanently.
+
+**Fix.**
+- **Fence and schedule recovery.** The locked section that sees the bit still pending (and sets
+  `dev_cmd.complete = NULL`) now also sets the fence: `crownlte_slot_fenced`, with
+  `crownlte_fence_gen` set to the generation of that request. After unlocking it calls
+  `ufshcd_force_error_recovery()`, the upstream helper that sets `force_reset` and schedules the
+  error handler (state `EH_SCHEDULED_FATAL`). The error handler then runs
+  `ufshcd_reset_and_restore()`. Log line: `ufs diag guard: device-management slot N fenced (request
+  timed out and could not be cleared); forced host reset scheduled`.
+- **Release by the host reset.** `ufshcd_host_reset_and_restore()` runs `ufshcd_hba_stop()` (doorbell
+  cleared), then `ufshcd_complete_requests(force)`. Release (b) then waits until no completion of the
+  fenced slot is running, and releases the fence if the slot's bit and doorbell are clear. Only after
+  that come `ufshcd_hba_enable()` and `ufshcd_probe_hba()`, which send the recovery traffic: link
+  startup, NOP OUT, fDeviceInit, and the device-parameter and power-mode queries. That is the
+  required order: reset clears the doorbell and state, then the fence is released, then recovery
+  queries. Every reset path goes through `ufshcd_host_reset_and_restore()`: the error handler,
+  `ufshcd_link_recovery()` (error handler during a PM operation), and resume with the link off.
+- **Recovery's own timeouts.** If a recovery query itself times out uncleared, it fences again and
+  re-queues the error handler. `ufshcd_reset_and_restore()` also retries while the state is not
+  OPERATIONAL (the forced schedule sets `EH_SCHEDULED_FATAL`), and the next host reset releases the
+  fence. If every retry fails, the host goes to `UFSHCD_STATE_ERROR` as upstream does. The fence then
+  stays, and requests fail at once with -EBUSY: no hang.
+- **Anomaly.** If the pre-check ever finds the slot's bit or doorbell set without a fence, it fences
+  and schedules recovery itself. This should not happen. It keeps the invariant: busy means recovery
+  is scheduled.
+- **Wait timeout.** If release (b) finds the slot still owned after the stop, or a counted
+  completion does not finish within about 20 ms, the fence is kept (`fence kept`) and that reset's
+  recovery fails closed.
+
+### T2: early release (confirmed)
+
+`ufshcd_poll()` clears the slot's bit under `outstanding_lock`, then calls `ufshcd_compl_one_cqe()`
+outside the lock. That function reads `hba->dev_cmd.complete`. The round-1 check looked only at the bit
+and the doorbell, so a new request could pass it, set `dev_cmd.complete`, and then be woken by the old
+request's completion.
+
+**Fix.** The fence, not the bit, is what the pre-check honours (it checks both).
+- **Claim.** In the locked section where `ufshcd_poll()` (or the LU-reset handler) claims the slot's
+  bit, a claim made *while the slot is fenced* is counted (`crownlte_slot_completing++`) and the
+  generation is snapshotted.
+- **Release (a).** Only after `__ufshcd_transfer_req_compl()`, and so `ufshcd_compl_one_cqe()`, has
+  returned, it takes `outstanding_lock` again, uncounts, and releases the fence if the snapshot
+  equals `crownlte_fence_gen`.
+
+While fenced, nothing is submitted, so `dev_cmd.complete` stays NULL and the old completion wakes
+nobody.
+
+**Two more cases found while modelling (fixed).**
+- **Stale release.** A normal completion could stall after waking its waiter, and later clear a fence
+  that a newer request had set. Fixed: only a claim made while the fence was already set can release
+  it. A fence is only set while the request's bit is pending, and the claim clears that bit under
+  the same lock. The generation compare stays as a second check.
+- **Concurrent completer during the reset.** The error handler's forced completion can find the slot
+  already claimed by a concurrent completer that is still inside `ufshcd_compl_one_cqe()`. On SDB
+  this is the interrupt, or blk-mq polling: the host registers a poll queue,
+  `nr_maps = HCTX_TYPE_POLL + 1`, `.mq_poll = ufshcd_poll`. Release (b) would then see the bit and
+  doorbell clear and release early. Fixed: release (b) waits until `crownlte_slot_completing` is 0.
+  A first version used `synchronize_irq()`, which does not cover polling; the model found the race.
+
+### Lock and ordering rules
+
+All fence state is under `hba->outstanding_lock`, the spinlock that already guards
+`outstanding_reqs`.
+
+| Step | Where | Under `outstanding_lock` |
+|---|---|---|
+| submit | `ufshcd_issue_dev_cmd()`, before `ufshcd_send_command()` | `crownlte_slot_gen++` (diagnostic hosts) |
+| fence | `ufshcd_wait_for_dev_cmd()`, clear failed, bit still pending | `dev_cmd.complete = NULL`, fenced, `fence_gen = slot_gen`; the forced reset is scheduled after unlocking |
+| check | `ufshcd_crownlte_slot_idle()` (pre-check) | refuse while fenced, or while the slot's bit or doorbell bit is set |
+| claim | `ufshcd_poll()`, LU-reset handler | clear the bit; if fenced: `completing++`, snapshot gen |
+| release (a) | after `ufshcd_compl_one_cqe()` returned | `completing--`; unfence if the claim was fenced, the slot was cleared, and gen matches |
+| release (b) | `ufshcd_host_reset_and_restore()`, after stop and forced completion, before enable/probe | wait for `completing == 0`, then unfence if bit and doorbell are clear |
+
+Process context only for the fence and the check (`dev_cmd.lock` held). The claim and release (a)
+also run from the interrupt.
+
+### Suspend, resume and shutdown with a fenced slot
+
+- **System or runtime suspend.** `__ufshcd_wl_suspend()` returns -EBUSY at once while fenced, and
+  forces recovery unless the error handler is already running. This is the same pattern upstream
+  uses when the device or link is not active. `ufshcd_wl_suspend()` releases `host_sem` on failure,
+  so the queued error handler can run. No PM operation waits on the fence.
+- **Resume.** With the link off (spm_lvl 5 on this device), `__ufshcd_wl_resume()` resets the host
+  (`ufshcd_reset_and_restore()`), and release (b) frees the slot before the restore queries. With the
+  link active, its device-management requests fail fast with -EBUSY: `ufshcd_bkops_ctrl()`'s result
+  is ignored there. The queued error handler runs once resume releases `host_sem`. Runtime PM is
+  effectively off on this host (no `UFSHCD_CAP_RPM_AUTOSUSPEND`).
+- **Shutdown.** It goes on. Its device-management requests fail fast; nothing waits on the fence.
+- **Self-test.** It holds `host_sem`, so the error handler waits for it. It stops at the first failed
+  read and releases `host_sem`.
+
+### Host model: `tools/testing/crownlte/ufs-slot-fence-model.py`
+
+A breadth-first search over every interleaving of these actors:
+- the submitter: pre-check, submit, timeout with the clear succeeding or failing;
+- the controller: completes at any time, or never;
+- a concurrent completer: claim, `ufshcd_compl_one_cqe()`, release (a);
+- the error handler: start, stop, forced completion, release (b), recovery query.
+
+Bounds: 3 user submissions, 4 error-handler runs.
+
+It checks four properties:
+- **I1, no early release.** A request is composed only while the doorbell and bit are clear and no
+  completion of the old request is between claim and the end of `ufshcd_compl_one_cqe()`.
+- **I2.** A waiter is woken only by its own request's completion.
+- **I3.** Recovery is never refused by a fence from before the reset.
+- **L, no wedge.** From every fenced state, an unfenced state is reachable without the controller
+  ever completing. A pending error-handler run beyond the model's bound counts as live.
+
+Result: **PASS**, 3,260 states, 0 violations, 0 wedged states. All 7 mutants are caught:
+- the round-1 logic: wedge and I1, which reproduces T1 and T2;
+- no error-handler scheduling: wedge;
+- release by any claim: I1;
+- release at claim time: I1;
+- a pre-check that ignores the fence: I1;
+- release (b) without the bit and doorbell check: I3;
+- release (b) without waiting for a counted completion: I1.
+
+The generation compare alone is redundant given the fenced-at-claim rule; a mutant without it is
+equivalent, as the model's docstring states.
+
+**Limits.**
+- The model is an abstraction of the code paths listed. It does not model OCS or response contents,
+  MCQ (fail-closed), a failing `ufshcd_hba_stop()` (fence kept, argued above), or the LU-reset
+  handler's restore of an uncleared bit (counted, not released, by inspection).
+- It is a model, not the kernel: nothing here has run on the phone.
+
+### Build and tests (Fix round 2)
+
+- **Build:** `make O=/mnt/ssd/ufsq-out ARCH=arm64 LLVM=-18`, int16 config unchanged:
+  - rc 0, 0 warnings;
+  - W=1 on `ufshcd.o` gives 0 warnings;
+  - a re-make compiles nothing.
+- **Image** sha256 `1193ae9eb6c626a36889d427c67bd070c9970605624772efb91b9386a0e7a4a8` (33,677,320 bytes). It replaces `8967a71c...` for the first trial.
+- **Host tests:**
+  - `ufs-query-guard-test.sh` PASS (268,501,009 checks, 5 allowed writes, 5/5 mutants caught);
+  - `ufs-ro-guard-test.sh` PASS;
+  - `ufs-slot-fence-model.py` PASS (7/7 mutants caught).

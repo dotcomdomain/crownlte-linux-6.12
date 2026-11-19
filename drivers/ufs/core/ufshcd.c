@@ -3152,31 +3152,156 @@ static bool ufshcd_crownlte_quiet_err(struct ufs_hba *hba, int err)
 }
 
 /*
- * Fix round 1 S1: the reserved slot must be idle before its DMA descriptors
- * are rewritten. After a timed-out device-management request whose clear
- * failed, ufshcd_wait_for_dev_cmd() returns with the slot still in
- * outstanding_reqs and possibly in the doorbell: the controller may still
- * fetch from those descriptors. They are reused only after the completion
- * path or a host reset (error handler) has released the slot. MCQ has no
- * such per-slot record here; ufs-exynos9810 never enables it, so it fails
- * closed.
+ * Reserved-slot fence (ufs-query-guard.md, Fix round 1 S1 and Fix round 2),
+ * diagnostic hosts, SDB only (ufs-exynos9810 never enables MCQ; MCQ fails
+ * closed). All fence state is under hba->outstanding_lock, the lock that
+ * also guards outstanding_reqs:
+ *
+ * - submit: ufshcd_issue_dev_cmd() increments crownlte_slot_gen before the
+ *   doorbell.
+ * - fence: when a request times out and ufshcd_clear_cmd() fails while its
+ *   bit is still pending, ufshcd_wait_for_dev_cmd() forgets the waiter and
+ *   sets the fence (crownlte_fence_gen = crownlte_slot_gen) in the same
+ *   locked section, then schedules a forced host reset (T1).
+ * - check: ufshcd_crownlte_slot_idle() refuses (-EBUSY) while the fence, the
+ *   slot's outstanding bit or its doorbell bit is set.
+ * - release (a): ufshcd_poll() (and the LU-reset handler), in the locked
+ *   section that claims the slot's bit, note a fenced claim
+ *   (crownlte_slot_completing++, snapshot crownlte_slot_gen); only after
+ *   ufshcd_compl_one_cqe() has returned for it is the fence released, if
+ *   fence_gen equals the snapshot (T2: no new request is composed, and
+ *   dev_cmd.complete stays NULL, until the old completion has finished; a
+ *   late release by an older completion cannot clear a newer fence).
+ * - release (b): ufshcd_host_reset_and_restore(), after ufshcd_hba_stop()
+ *   and ufshcd_complete_requests(), waits until no fenced completion is
+ *   running (crownlte_slot_completing == 0) and releases the fence if the
+ *   slot's bit and doorbell are clear - before the recovery queries.
+ * Model: tools/testing/crownlte/ufs-slot-fence-model.py.
  */
+static void ufshcd_crownlte_fence_recover(struct ufs_hba *hba, const char *why)
+{
+	dev_err(hba->dev, "ufs diag guard: device-management slot %u fenced (%s); forced host reset scheduled\n",
+		hba->reserved_slot, why);
+	ufshcd_force_error_recovery(hba);
+}
+
 static int ufshcd_crownlte_slot_idle(struct ufs_hba *hba)
 {
 	const u32 tag = hba->reserved_slot;
+	bool fenced, anomaly = false;
+	unsigned long flags;
 
 	if (hba->mcq_enabled) {
 		dev_err_once(hba->dev, "ufs diag guard: MCQ is not supported, device-management request refused\n");
 		return -EOPNOTSUPP;
 	}
-	if (test_bit(tag, &hba->outstanding_reqs) ||
-	    (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag))) {
+	spin_lock_irqsave(&hba->outstanding_lock, flags);
+	fenced = hba->crownlte_slot_fenced;
+	if (!fenced && (test_bit(tag, &hba->outstanding_reqs) ||
+			(ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag)))) {
+		/* owned without a fence: should not happen; fence and recover */
+		hba->crownlte_slot_fenced = true;
+		hba->crownlte_fence_gen = hba->crownlte_slot_gen;
+		fenced = anomaly = true;
+	}
+	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+	if (anomaly)
+		ufshcd_crownlte_fence_recover(hba, "slot busy without a fence");
+	if (fenced) {
 		dev_warn_ratelimited(hba->dev,
-				     "ufs diag guard: device-management slot %u still owned by the controller, request not composed (-EBUSY)\n",
+				     "ufs diag guard: device-management slot %u fenced, request not composed (-EBUSY)\n",
 				     tag);
 		return -EBUSY;
 	}
 	return 0;
+}
+
+/*
+ * Called with outstanding_lock held where a completer claims the slot's bit
+ * (ufshcd_poll(), the LU-reset handler): a fenced claim is counted until
+ * ufshcd_crownlte_slot_compl_done().
+ */
+static bool ufshcd_crownlte_slot_claim_locked(struct ufs_hba *hba,
+					      unsigned long claimed,
+					      unsigned long *gen)
+{
+	if (!IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) ||
+	    !(claimed & BIT(hba->reserved_slot)) || !hba->crownlte_slot_fenced)
+		return false;
+	hba->crownlte_slot_completing++;
+	*gen = hba->crownlte_slot_gen;
+	return true;
+}
+
+/*
+ * Release (a), after ufshcd_compl_one_cqe() has returned for the claimed
+ * request: @gen is the generation snapshotted at the claim; @cleared is false
+ * if the slot went back to the controller (failed LU-reset clear).
+ */
+static void ufshcd_crownlte_slot_compl_done(struct ufs_hba *hba,
+					    unsigned long gen, bool cleared)
+{
+	unsigned long flags;
+	bool released = false;
+
+	spin_lock_irqsave(&hba->outstanding_lock, flags);
+	hba->crownlte_slot_completing--;
+	if (cleared && hba->crownlte_slot_fenced &&
+	    hba->crownlte_fence_gen == gen) {
+		hba->crownlte_slot_fenced = false;
+		released = true;
+	}
+	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+	if (released)
+		dev_info(hba->dev, "ufs diag guard: device-management slot %u released by its completion\n",
+			 hba->reserved_slot);
+}
+
+/*
+ * Release (b): the controller was stopped and the forced completion has run.
+ * A completer that claimed the slot concurrently (interrupt, or blk-mq polling
+ * through the SDB poll queue) is waited for: it releases the fence itself, or
+ * once it is done the bit and doorbell are checked here. Bounded wait (about
+ * 20 ms); on timeout the fence is kept and the reset's recovery fails closed.
+ */
+static void ufshcd_crownlte_unfence_reset(struct ufs_hba *hba)
+{
+	const u32 tag = hba->reserved_slot;
+	enum { FENCE_KEPT, FENCE_RELEASED, FENCE_NONE } res = FENCE_KEPT;
+	unsigned long flags;
+	int i;
+
+	for (i = 0; i < 1000; i++) {
+		spin_lock_irqsave(&hba->outstanding_lock, flags);
+		if (!hba->crownlte_slot_fenced) {
+			res = FENCE_NONE;
+		} else if (!hba->crownlte_slot_completing) {
+			if (!test_bit(tag, &hba->outstanding_reqs) &&
+			    !(ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag))) {
+				hba->crownlte_slot_fenced = false;
+				res = FENCE_RELEASED;
+			}
+			spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+		if (res == FENCE_NONE)
+			break;
+		usleep_range(10, 20);
+	}
+	if (res == FENCE_RELEASED)
+		dev_info(hba->dev, "ufs diag guard: device-management slot %u released by the host reset\n",
+			 tag);
+	else if (res == FENCE_KEPT)
+		dev_err(hba->dev, "ufs diag guard: device-management slot %u still owned after the host stop, fence kept\n",
+			tag);
+}
+
+/* Is the slot fenced? (Unlocked read; suspend uses it to refuse early.) */
+static bool ufshcd_crownlte_slot_fenced(struct ufs_hba *hba)
+{
+	return IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
+	       READ_ONCE(hba->crownlte_slot_fenced);
 }
 
 /*
@@ -3528,15 +3653,30 @@ retry:
 				goto retry;
 			}
 		} else {
+			bool diag = ufshcd_crownlte_diag(hba), fence = false;
+
 			dev_err(hba->dev, "%s: failed to clear tag %d\n",
 				__func__, lrbp->task_tag);
 
 			spin_lock_irqsave(&hba->outstanding_lock, flags);
 			pending = test_bit(lrbp->task_tag,
 					   &hba->outstanding_reqs);
-			if (pending)
+			if (pending) {
 				hba->dev_cmd.complete = NULL;
+				/*
+				 * crownlte (Fix round 2 T1): the controller may
+				 * still own the slot; fence it in this locked
+				 * section and schedule a forced host reset.
+				 */
+				if (diag) {
+					hba->crownlte_slot_fenced = true;
+					hba->crownlte_fence_gen = hba->crownlte_slot_gen;
+					fence = true;
+				}
+			}
 			spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+			if (fence)
+				ufshcd_crownlte_fence_recover(hba, "request timed out and could not be cleared");
 
 			if (!pending) {
 				/*
@@ -3591,6 +3731,14 @@ static int ufshcd_issue_dev_cmd(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
 	    unlikely(READ_ONCE(hba->crownlte_qst_task) == current))
 		hba->crownlte_qst_sent++;
+	/* crownlte slot fence: a new generation for this submission */
+	if (ufshcd_crownlte_diag(hba)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&hba->outstanding_lock, flags);
+		hba->crownlte_slot_gen++;
+		spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+	}
 
 	hba->dev_cmd.complete = &wait;
 
@@ -6046,7 +6194,8 @@ static void ufshcd_clear_polled(struct ufs_hba *hba,
 static int ufshcd_poll(struct Scsi_Host *shost, unsigned int queue_num)
 {
 	struct ufs_hba *hba = shost_priv(shost);
-	unsigned long completed_reqs, flags;
+	unsigned long completed_reqs, flags, slot_gen;
+	bool slot_claimed;
 	u32 tr_doorbell;
 	struct ufs_hw_queue *hwq;
 
@@ -6067,10 +6216,21 @@ static int ufshcd_poll(struct Scsi_Host *shost, unsigned int queue_num)
 		ufshcd_clear_polled(hba, &completed_reqs);
 	}
 	hba->outstanding_reqs &= ~completed_reqs;
+	/*
+	 * crownlte slot fence: claim and snapshot under the same lock. A fence
+	 * is only ever set while the slot's bit is pending, so only a fence
+	 * already set here can belong to the request claimed here.
+	 */
+	slot_claimed = ufshcd_crownlte_slot_claim_locked(hba, completed_reqs,
+							 &slot_gen);
 	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
 
 	if (completed_reqs)
 		__ufshcd_transfer_req_compl(hba, completed_reqs);
+
+	/* release (a), only after ufshcd_compl_one_cqe() has returned */
+	if (slot_claimed)
+		ufshcd_crownlte_slot_compl_done(hba, slot_gen, true);
 
 	return completed_reqs != 0;
 }
@@ -7960,7 +8120,8 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
  */
 static int ufshcd_eh_device_reset_handler(struct scsi_cmnd *cmd)
 {
-	unsigned long flags, pending_reqs = 0, not_cleared = 0;
+	unsigned long flags, pending_reqs = 0, not_cleared = 0, slot_gen = 0;
+	bool slot_fenced = false;
 	struct Scsi_Host *host;
 	struct ufs_hba *hba;
 	struct ufs_hw_queue *hwq;
@@ -8000,6 +8161,9 @@ static int ufshcd_eh_device_reset_handler(struct scsi_cmnd *cmd)
 		if (hba->lrb[pos].lun == lun)
 			__set_bit(pos, &pending_reqs);
 	hba->outstanding_reqs &= ~pending_reqs;
+	/* crownlte slot fence: the reserved slot (lun 0) may be claimed here */
+	slot_fenced = ufshcd_crownlte_slot_claim_locked(hba, pending_reqs,
+							&slot_gen);
 	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
 
 	for_each_set_bit(pos, &pending_reqs, hba->nutrs) {
@@ -8016,6 +8180,10 @@ static int ufshcd_eh_device_reset_handler(struct scsi_cmnd *cmd)
 		}
 	}
 	__ufshcd_transfer_req_compl(hba, pending_reqs & ~not_cleared_mask);
+	/* release (a) only if the slot was cleared, after its completion ran */
+	if (slot_fenced)
+		ufshcd_crownlte_slot_compl_done(hba, slot_gen,
+			!(not_cleared_mask & BIT(hba->reserved_slot)));
 
 out:
 	hba->req_abort_count = 0;
@@ -8276,6 +8444,17 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 	hba->silence_err_logs = true;
 	ufshcd_complete_requests(hba, true);
 	hba->silence_err_logs = false;
+
+	/*
+	 * crownlte slot fence, release (b) (ufs-query-guard.md Fix round 2):
+	 * the controller is stopped (doorbell cleared) and the forced
+	 * completion above has run; a completer that claimed the slot
+	 * concurrently (interrupt or blk-mq poll) is waited for. Only then,
+	 * and before the recovery queries below (NOP OUT, fDeviceInit, ...),
+	 * is the fence released.
+	 */
+	if (ufshcd_crownlte_diag(hba))
+		ufshcd_crownlte_unfence_reset(hba);
 
 	/* scale up clocks to max frequency before full reinitialization */
 	if (ufshcd_is_clkscaling_supported(hba))
@@ -10444,6 +10623,20 @@ static int __ufshcd_wl_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 
 	if (ufshcd_is_clkscaling_supported(hba))
 		ufshcd_clk_scaling_suspend(hba, true);
+
+	/*
+	 * crownlte slot fence (ufs-query-guard.md Fix round 2): do not suspend
+	 * with the device-management slot fenced; fail the PM operation
+	 * cleanly and let the (already scheduled) forced reset recover first,
+	 * as upstream does when the device or link is not active below.
+	 * Shutdown goes on: its device-management requests fail fast (-EBUSY).
+	 */
+	if (pm_op != UFS_SHUTDOWN_PM && ufshcd_crownlte_slot_fenced(hba)) {
+		if (!ufshcd_eh_in_progress(hba))
+			ufshcd_force_error_recovery(hba);
+		ret = -EBUSY;
+		goto enable_scaling;
+	}
 
 	if (req_dev_pwr_mode == UFS_ACTIVE_PWR_MODE &&
 			req_link_state == UIC_LINK_ACTIVE_STATE) {
