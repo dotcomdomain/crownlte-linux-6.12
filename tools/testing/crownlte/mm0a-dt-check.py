@@ -6,7 +6,7 @@ Build stage (DTBs only; ends in PARTIAL):
   mm0a-dt-check.py --trial T.dtb --ref R.dtb --i14check /mnt/ssd/int14-tools/i14check.py \\
       --dtc <O>/scripts/dtc/dtc [--config <O>/.config] [--dts-dir <tree>/arch/arm64/boot/dts/exynos]
 Pack stage (the only way to PASS):
-      ... --record <D>/record.json --recovery <pack>/recovery.img
+      ... --record <D>/record.json --recovery <pack>/recovery.img --shim-elf <pack>/shim-out/uniLoader.o
   (T and R are then the DTBs mm0a-build-record.py wrote to <D>.)
 
 DT checks (on a bounded raw FDT parse; a malformed DTB is a FAIL, never a hang):
@@ -23,11 +23,15 @@ Pack checks (S10), against the build record (mm0a-build-record.py) and the recov
   is in PINNED_GUARDS and its survey driver blob in PINNED_SURVEY_BLOBS (pinned in that
   file, changed only by commit, no command-line override); no tracked changes; the build
   dir's source is the tree; the Image's embedded config equals the build .config;
-- from recovery.img: the boot image's kernel part (the shim loader) holds exactly one
-  arm64 Image header; the Image there has the record's sha256; its embedded config
-  (extracted here) has the record's sha256 and the required options; it holds the pinned
-  guard marker and the survey marker; exactly one valid FDT outside the Image, with the
-  record's trial DTB sha256, and that extracted DTB is the one the DT checks compare.
+- from recovery.img, the way sboot and the shim read it (fix round 3 P2): the boot header
+  (page 2048, every part inside the file, id == SHA1 of the parts, SEANDROIDENFORCE then
+  zeros, as pack-rom-ram.py writes it); the kernel part byte-identical to the shim ELF's
+  flat image; the Image and DTB taken at the shim's own linker symbols (kernel/kernel_size,
+  dtb, ramdisk/ramdisk_size), every region inside the image and none overlapping; no other
+  arm64 Image header anywhere in recovery.img and no other valid FDT in the loader outside
+  the Image. That Image must have the record's sha256, its embedded config the record's
+  and the required options, the pinned guard and survey markers; that DTB the record's
+  trial DTB sha256, and it is the one the DT checks compare.
 Last line: PASS (exit 0), PARTIAL (exit 3: no failure, pack checks not run) or FAIL (n) (exit 1).
 """
 import argparse, glob, hashlib, importlib.util, json, os, struct, sys, tempfile
@@ -162,8 +166,172 @@ def find_all(buf, needle, lo=0, hi=None, cap=4096):
     return out
 
 
-def check_pack(record, recovery, trial, ref):
-    """S10. Returns the DTB extracted from recovery.img (bytes) or None."""
+SHIM_SYMS = ("kernel", "dtb", "ramdisk", "kernel_size", "ramdisk_size")
+SHIM_SECTIONS = (".text", ".kernel", ".dtb", ".ramdisk")
+BOOT_PAGE = 2048
+ARM64_MAGIC = b"ARM\x64"
+
+
+class ShimError(Exception):
+    pass
+
+
+def parse_shim_elf(e):
+    """The ROM-RAM shim's own view (fix round 3 P2): uniLoader.o, the ELF the flat loader is
+    objcopied from (pack-rom-ram.py puts shim-out/uniLoader in the boot kernel part). Its
+    _start takes the `kernel`, `dtb` and `ramdisk` section-start symbols (adrp/add) and
+    arch_load_kernel() copies `kernel_size`/`ramdisk_size` bytes, absolute linker symbols
+    (SIZEOF of the sections; shim-src/arch/aarch64/start.S, load-kernel.c, linker.lds.S).
+    Bounded parse; returns the flat image, its base, the sections and the symbols."""
+    if len(e) < 64 or e[:4] != b"\x7fELF" or e[4] != 2 or e[5] != 1:
+        raise ShimError("not a little-endian ELF64")
+    (_etype, mach, _v, _entry, phoff, shoff, _fl, _eh, phes, phn, shes, shn, shstr) = \
+        struct.unpack_from("<HHIQQQIHHHHHH", e, 16)
+    if mach != 183 or phes != 56 or shes != 64 or phn > 16 or shn > 256 or shstr >= shn:
+        raise ShimError("not an AArch64 shim ELF (machine %d)" % mach)
+    if phoff + phn * 56 > len(e) or shoff + shn * 64 > len(e):
+        raise ShimError("program/section header table outside the file")
+    loads = []
+    for i in range(phn):
+        pt, _f, off, va, _pa, fsz, _msz, _al = struct.unpack_from("<IIQQQQQQ", e, phoff + i * 56)
+        if pt == 1 and fsz:
+            loads.append((off, va, fsz))
+    if len(loads) != 1:
+        raise ShimError("%d file-backed PT_LOAD segments, expected 1" % len(loads))
+    off, base, fsz = loads[0]
+    if off + fsz > len(e):
+        raise ShimError("PT_LOAD outside the file")
+    secs = [struct.unpack_from("<IIQQQQIIQQ", e, shoff + i * 64) for i in range(shn)]
+    so, ss = secs[shstr][4], secs[shstr][5]
+    if so + ss > len(e):
+        raise ShimError("section name table outside the file")
+
+    def name(tab_off, tab_size, o):
+        if o >= tab_size:
+            raise ShimError("name offset outside its table")
+        z = e.find(b"\0", tab_off + o, tab_off + tab_size)
+        if z < 0:
+            raise ShimError("unterminated name")
+        return e[tab_off + o:z].decode("ascii", "replace")
+
+    named, symtab = {}, None
+    for s in secs:
+        n = name(so, ss, s[0])
+        if n in SHIM_SECTIONS:
+            if n in named:
+                raise ShimError("section %s twice" % n)
+            named[n] = (s[3], s[5])                     # (addr, size)
+        if s[1] == 2:                                   # SHT_SYMTAB
+            if symtab is not None:
+                raise ShimError("two symbol tables")
+            symtab = s
+    if symtab is None or set(named) != set(SHIM_SECTIONS):
+        raise ShimError("missing sections or symbol table (have %s)" % sorted(named))
+    if symtab[9] != 24 or symtab[4] + symtab[5] > len(e) or symtab[6] >= shn or symtab[5] // 24 > 200000:
+        raise ShimError("bad symbol table")
+    st = secs[symtab[6]]
+    if st[4] + st[5] > len(e):
+        raise ShimError("symbol string table outside the file")
+    syms = {}
+    for i in range(symtab[5] // 24):
+        nm, _info, _o, shndx, val, _sz = struct.unpack_from("<IBBHQQ", e, symtab[4] + i * 24)
+        n = name(st[4], st[5], nm) if nm else ""
+        if n in SHIM_SYMS:
+            if n in syms:
+                raise ShimError("symbol %s twice" % n)
+            syms[n] = (val, shndx)
+    if set(syms) != set(SHIM_SYMS):
+        raise ShimError("missing shim symbols (have %s)" % sorted(syms))
+    return (e[off:off + fsz], base, named, {k: v[0] for k, v in syms.items()},
+            {k: v[1] for k, v in syms.items()})
+
+
+def shim_view(r, elf):
+    """Parse recovery.img as sboot and the shim do; returns (Image, DTB) or (None, None).
+    Every check is reported."""
+    if not report(len(r) >= BOOT_PAGE and r[:8] == b"ANDROID!", "recovery.img is an Android boot image"):
+        return None, None
+    ks, _ka, rs, _ra, ss, _sa, _ta, page, ds = struct.unpack_from("<9I", r, 8)
+    if not report(page == BOOT_PAGE and ks > 0, "boot header: page %d (the packer's %d), kernel part %d bytes"
+                  % (page, BOOT_PAGE, ks)):
+        return None, None
+    al = lambda v: (v + page - 1) // page * page
+    end = page + al(ks) + al(rs) + al(ss) + al(ds)
+    if not report(end + 16 <= len(r), "boot parts (kernel %d, ramdisk %d, second %d, dt %d) end at %d, inside "
+                  "the %d-byte image" % (ks, rs, ss, ds, end, len(r))):
+        return None, None
+    parts, pos = {}, page
+    for n, ln in (("kernel", ks), ("ramdisk", rs), ("second", ss), ("dt", ds)):
+        parts[n] = r[pos:pos + ln]
+        pos += al(ln)
+    h = hashlib.sha1()
+    for n in ("kernel", "ramdisk", "second", "dt"):
+        if n != "dt" or ds:
+            h.update(parts[n])
+            h.update(struct.pack("<I", len(parts[n])))
+    report(r[576:608] == h.digest() + bytes(12), "boot header id == SHA1 of the parts (as the packer sets it)")
+    report(r[end:end + 16] == b"SEANDROIDENFORCE" and not any(r[end + 16:]),
+           "SEANDROIDENFORCE right after the parts, zeros to the end")
+    L = parts["kernel"]
+    try:
+        flat, base, named, sym, ndx = parse_shim_elf(elf)
+    except (ShimError, struct.error) as x:
+        report(False, "shim ELF: %s" % x)
+        return None, None
+    print("shim ELF %s: base 0x%x, flat %d bytes, kernel +0x%x (%d), dtb +0x%x, ramdisk +0x%x (%d)"
+          % (sha(elf)[:16], base, len(flat), sym["kernel"] - base, sym["kernel_size"], sym["dtb"] - base,
+             sym["ramdisk"] - base, sym["ramdisk_size"]))
+    if not report(L == flat, "boot kernel part (%d bytes) == the shim ELF's flat image (%d bytes)"
+                  % (len(L), len(flat))):
+        return None, None
+    ok = report(ndx["kernel_size"] == 0xfff1 and ndx["ramdisk_size"] == 0xfff1,
+                "kernel_size/ramdisk_size are absolute linker symbols")
+    ok &= report(named[".kernel"] == (sym["kernel"], sym["kernel_size"])
+                 and named[".ramdisk"] == (sym["ramdisk"], sym["ramdisk_size"])
+                 and named[".dtb"][0] == sym["dtb"],
+                 "symbols == their sections (.kernel, .dtb, .ramdisk)")
+    reg = {".text": named[".text"], ".kernel": (sym["kernel"], sym["kernel_size"]),
+           ".dtb": named[".dtb"], ".ramdisk": (sym["ramdisk"], sym["ramdisk_size"])}
+    rel = {k: (a - base, a - base + n) for k, (a, n) in reg.items()}
+    ok &= report(all(0 <= lo < hi <= len(flat) for lo, hi in rel.values()),
+                 "every shim region inside the flat image: %s" % {k: "%#x-%#x" % v for k, v in rel.items()})
+    srt = sorted(rel.values())
+    ok &= report(all(a[1] <= b[0] for a, b in zip(srt, srt[1:])), "shim regions do not overlap")
+    if not ok:
+        return None, None
+    k0, k1 = rel[".kernel"]
+    d0, d1 = rel[".dtb"]
+    img, dtb = flat[k0:k1], flat[d0:d1]
+    ok = report(img[0x38:0x3c] == ARM64_MAGIC, "the shim's kernel region starts with an arm64 Image header")
+    tot = struct.unpack_from(">I", dtb, 4)[0] if len(dtb) >= 40 else 0
+    ok &= report(dtb[:4] == b"\xd0\x0d\xfe\xed" and tot == len(dtb),
+                 "the shim's dtb region is one FDT of exactly its size (totalsize %d, region %d)" % (tot, len(dtb)))
+    try:
+        fdt_bytes(dtb)
+    except DTBError as x:
+        ok &= report(False, "the shim's DTB: %s" % x)
+    # every other plausible copy must agree with the shim's view, i.e. there is none
+    imgs = [p - 0x38 for p in find_all(r, ARM64_MAGIC, 0x38)]
+    ok &= report(imgs == [page + k0], "the only arm64 Image header in recovery.img is the shim's at %d (%s)"
+                 % (page + k0, imgs[:4]))
+    fdts = []
+    for p in find_all(flat, b"\xd0\x0d\xfe\xed"):
+        if k0 <= p < k1 or p + 8 > len(flat):
+            continue
+        t = struct.unpack_from(">I", flat, p + 4)[0]
+        if 40 <= t <= FDT_MAX and p + t <= len(flat):
+            try:
+                fdt_bytes(flat[p:p + t])
+                fdts.append(p)
+            except DTBError:
+                pass
+    ok &= report(fdts == [d0], "the only valid FDT in the loader outside the Image is the shim's at %d (%s)"
+                 % (d0, fdts[:4]))
+    return (img, dtb) if ok else (None, None)
+
+
+def check_pack(record, recovery, shim, trial, ref):
+    """S10 (+ R3 P2). Returns the DTB the shim loads from recovery.img (bytes) or None."""
     try:
         rec = json.load(open(record))
     except (OSError, ValueError) as e:
@@ -191,20 +359,11 @@ def check_pack(record, recovery, trial, ref):
 
     r = open(recovery, "rb").read()
     print("recovery %s  %s" % (sha(r), recovery))
-    if not report(len(r) >= 2048 and r[:8] == b"ANDROID!", "recovery.img is an Android boot image"):
+    img, dtb = shim_view(r, open(shim, "rb").read())
+    if img is None:
         return None
-    ks, page = struct.unpack_from("<I", r, 8)[0], struct.unpack_from("<I", r, 36)[0]
-    if not report(page in (2048, 4096) and 0 < ks and page + ks <= len(r),
-                  "kernel part (shim loader) %d bytes at page %d inside the image" % (ks, page)):
-        return None
-    L = r[page:page + ks]
-    hdr = [p - 0x38 for p in find_all(L, b"ARM\x64", 0x38)]
-    if not report(len(hdr) == 1, "exactly one arm64 Image header in the loader (%s)" % hdr[:4]):
-        return None
-    s0, n = hdr[0], rec["image_size"]
-    img = L[s0:s0 + n]
-    report(len(img) == n and sha(img) == rec["image_sha256"],
-           "Image extracted at loader+%d (%d bytes) == record %s" % (s0, n, rec["image_sha256"][:16]))
+    report(len(img) == rec["image_size"] and sha(img) == rec["image_sha256"],
+           "the shim's Image (%d bytes) == record %s" % (len(img), rec["image_sha256"][:16]))
     ik = BR.ikconfig(img)
     report(ik is not None and sha(ik) == rec["ikconfig_sha256"], "extracted Image's embedded config == record")
     lines = (ik or b"").decode("ascii", "replace").splitlines()
@@ -212,24 +371,7 @@ def check_pack(record, recovery, trial, ref):
         report(line in lines, "extracted Image config: %s" % line)
     report(BR.GUARD_MARKER.encode() in img, "extracted Image holds the guard marker %r" % BR.GUARD_MARKER)
     report(BR.SURVEY_MARKER.encode() in img, "extracted Image holds the survey marker %r" % BR.SURVEY_MARKER)
-    found = []
-    for p in find_all(L, b"\xd0\x0d\xfe\xed"):
-        if s0 <= p < s0 + n or p + 40 > len(L):
-            continue
-        tot = struct.unpack_from(">I", L, p + 4)[0]
-        if tot > FDT_MAX or p + tot > len(L):
-            continue
-        try:
-            fdt_bytes(L[p:p + tot])
-            found.append((p, L[p:p + tot]))
-        except DTBError:
-            pass
-    if not report(len(found) == 1, "exactly one valid FDT in the loader outside the Image (%s)"
-                  % [p for p, _ in found][:4]):
-        return None
-    dtb = found[0][1]
-    report(sha(dtb) == rec["trial_dtb_sha256"], "DTB extracted at loader+%d == record trial DTB %s"
-           % (found[0][0], rec["trial_dtb_sha256"][:16]))
+    report(sha(dtb) == rec["trial_dtb_sha256"], "the shim's DTB == record trial DTB %s" % rec["trial_dtb_sha256"][:16])
     print("binding: HEAD %s guard %s survey blob %s Image %s DTB %s"
           % (rec["head"], g, rec["survey_driver_blob"], sha(img), sha(dtb)))
     return dtb
@@ -245,20 +387,21 @@ def main():
     ap.add_argument("--dts-dir")
     ap.add_argument("--record")
     ap.add_argument("--recovery")
+    ap.add_argument("--shim-elf", help="the pack's shim-out/uniLoader.o")
     a = ap.parse_args()
 
     print("trial    %s  %s" % (sha(open(a.trial, "rb").read()), a.trial))
     print("ref      %s  %s" % (sha(open(a.ref, "rb").read()), a.ref))
-    pack = bool(a.record and a.recovery)
+    pack = bool(a.record and a.recovery and a.shim_elf)
     tmp = tempfile.TemporaryDirectory()
     cmp_dtb = a.trial
     if pack:
-        dtb = check_pack(a.record, a.recovery, a.trial, a.ref)
+        dtb = check_pack(a.record, a.recovery, a.shim_elf, a.trial, a.ref)
         if dtb is not None:
             cmp_dtb = os.path.join(tmp.name, "extracted.dtb")
             open(cmp_dtb, "wb").write(dtb)
-    elif a.record or a.recovery:
-        report(False, "--record and --recovery go together")
+    elif a.record or a.recovery or a.shim_elf:
+        report(False, "--record, --recovery and --shim-elf go together")
 
     try:
         tn, tph, rsv_t = fdt_bytes(open(cmp_dtb, "rb").read())
@@ -332,7 +475,7 @@ def main():
         print("mm0a-dt-check: FAIL (%d)" % bad)
         return 1
     if not pack:
-        print("NOT RUN: pack checks (--record, --recovery)")
+        print("NOT RUN: pack checks (--record, --recovery, --shim-elf)")
         print("mm0a-dt-check: PARTIAL (build-stage checks passed; pack checks not run)")
         return 3
     print("mm0a-dt-check: PASS")

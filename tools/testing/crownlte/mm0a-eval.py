@@ -47,7 +47,7 @@ def rx(pattern):
 
 
 # kmsg header: prio,seq,usec,flag[,fields];  flag is '-', 'c' or '+' (r7: '-' and 'c')
-FRAME = rx(r"^([0-9]{1,3}),([0-9]{1,8}),([0-9]{1,15}),[-c+](?:,[!-:<-~]{1,64})?;(.*)$")
+FRAME = rx(r"^([0-9]{1,3}),([0-9]{1,8}),([0-9]{1,15}),([-c+](?:,[!-:<-~]{1,64})?);(.*)$")
 FRAMEISH = rx(r"^[0-9]+,[0-9]+,")
 # a frame copy carrying another line's start: an embedded frame header, a logcat or
 # container line start, or a kmsg dictionary key
@@ -163,7 +163,8 @@ def read_frames(data, ev):
 
     S9: a seq is kept only if its content is settled: one distinct copy that is not
     spliced, or one clean copy with every other copy a splice of the same identity
-    (prio, timestamp) whose text before the splice point is a prefix of the clean copy.
+    (prio, timestamp, flag and any header fields; fix round 3) whose text before the
+    splice point is a prefix of the clean copy.
     Anything else (a spliced single copy, two different clean copies, different
     identity) is lost, whatever the prefix. Every copy is scanned for hazards."""
     variants = {}
@@ -180,7 +181,8 @@ def read_frames(data, ev):
                 ev.F("%s text in an unsequenced line: %s" % (hazard(text), text[:120]))
             continue
         seq = int(m.group(2))
-        v = (m.group(1), int(m.group(3)), m.group(4))
+        # copy identity (R3 P1): every header field, the flag included, then the text
+        v = (m.group(1), int(m.group(3)), m.group(4), m.group(5))
         if seq > MAX_SEQ:
             ev.I("frame seq %d beyond %d: malformed" % (seq, MAX_SEQ))
             continue
@@ -189,23 +191,26 @@ def read_frames(data, ev):
             vs.append(v)
     frames, lost = {}, set()
     for seq, vs in variants.items():
-        for _, _, txt in vs:
+        for *_, txt in vs:
             h = hazard(txt)
             if h:
                 ev.F("seq %d: %s frame%s: %s" % (seq, h, " (one of %d conflicting copies)" % len(vs)
                                                   if len(vs) > 1 else "", txt[:140]))
-        clean = [v for v in vs if not SPLICE.search(v[2]) and PRINTABLE.match(v[2])]
+        # a survey/vehicle record is a complete line: kmsg flag "-" and no extra header fields
+        # (all 126 of int16-sleepu-r7 are); any other header makes that copy unclean
+        clean = [v for v in vs if not SPLICE.search(v[3]) and PRINTABLE.match(v[3])
+                 and (v[2] == "-" or not v[3].startswith(CRITICAL))]
         keep = None
         if len(clean) == 1:
             c = clean[0]
             def cut(t):     # the text before the first splice marker or corrupt byte
                 m1, m2 = SPLICE.search(t), re.search(r"[^\x20-\x7e]", t)
                 return t[:min(x.start() for x in (m1, m2) if x)] if (m1 or m2) else None
-            if all(v[:2] == c[:2] and cut(v[2]) is not None and c[2].startswith(cut(v[2]))
+            if all(v[:3] == c[:3] and cut(v[3]) is not None and c[3].startswith(cut(v[3]))
                    for v in vs if v != c):
                 keep = c
         if keep is not None:
-            frames[seq] = (keep[1], keep[2])
+            frames[seq] = (keep[1], keep[3])
             if len(vs) > 1:
                 ev.N("seq %d: %d copies; the clean one is consistent with the spliced ones; kept" % (seq, len(vs)))
         else:

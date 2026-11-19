@@ -96,7 +96,19 @@ def classify(base, data):
 def mutate(rng, data):
     lines = data.split(b"\n")
     op = rng.choice(["truncate", "delete", "duplicate", "splice", "swap", "junk", "digit", "cut", "move",
-                     "dupframe-conflict"])
+                     "dupframe-conflict", "flag"])
+    if op == "flag":            # fix round 3 P1: the kmsg header flag, in place or on an added copy
+        fl = [k for k, l in enumerate(lines) if FRAME_FULL.match(l)]
+        if fl:
+            k = rng.choice(fl)
+            m = FRAME_FULL.match(lines[k])
+            new = b"%s,%s,%s,%s;%s" % (m.group(1), m.group(2), m.group(3),
+                                       rng.choice([b"-", b"c", b"+", b"-,caller=T1"]), m.group(5))
+            if rng.random() < 0.5:
+                lines[k] = new
+            else:
+                lines.insert(rng.randrange(len(lines) + 1), new)
+        return b"\n".join(lines), op
     n = len(lines)
     i, j = rng.randrange(n), rng.randrange(n)
     if op == "truncate":

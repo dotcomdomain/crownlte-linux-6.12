@@ -678,6 +678,14 @@ FIXTURES = [
     ("r2-malformed-timer-validity.bin", {}, "INCONCLUSIVE", ["clock_sample_valid=10"]),
     ("r2-large-seq.bin", {}, "INCONCLUSIVE", ["malformed frame header"]),
     ("r2-duplicate-transition.bin", {}, "FAIL", ["changes entry duplicated: G2D:s0=on->s1=off@2100"]),
+    # fix round 3 P1: copy identity includes the kmsg flag and every header field
+    ("r3-flag-conflict-survey.bin", {}, "INCONCLUSIVE",
+     ["seq 16: content unresolved (2 copies, 1 clean)", "p1/4 (fits seq 16)"]),
+    ("r3-flag-conflict-heartbeat.bin", {}, "INCONCLUSIVE", ["seq 40: content unresolved", "unexplained capture loss"]),
+    ("r3-flag-splice.bin", {}, "INCONCLUSIVE", ["seq 16: content unresolved"]),
+    ("r3-field-conflict.bin", {}, "INCONCLUSIVE", ["seq 16: content unresolved"]),
+    ("r3-flag-c-on-survey-all-copies.bin", {}, "INCONCLUSIVE", ["seq 16: content unresolved (1 copies, 0 clean)"]),
+    ("r3-flag-consistent-continuation.bin", {}, "PASS", ["capture gaps: none"]),
 ]
 R7 = os.environ.get("MM0A_R7", "/mnt/ssd/mm0a-tools/r7-serial-ready.bin")
 R7_WANT = ["UFS probe frame accepted", "unexplained capture loss", "heartbeat probe_req=1"]

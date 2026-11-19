@@ -19,7 +19,8 @@
 #    no crash, no hang.
 # 8. mm0a-dt-check.py on the committed trial/reference DTBs (PARTIAL without
 #    pack inputs) and Sol's mutated DTBs (FAIL); mm0a-dt-check-test.py (pack
-#    stage on synthetic recovery images, Sol's DTB repros, and this build's
+#    stage through the shim's own view on synthetic shim ELFs and recovery
+#    images, Sol's DTB repros, the shim view of a real pack, and this build's
 #    own record and Image: FAIL only for the missing approved guard).
 # Usage: tools/testing/crownlte/mm0a-survey-test.sh   (from the kernel tree)
 set -eu
