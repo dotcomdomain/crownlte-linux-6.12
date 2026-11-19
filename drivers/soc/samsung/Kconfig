@@ -250,6 +250,15 @@ config EXYNOS9810_ABOX_A2
 	  the guard then requires the CL0 watchdog running with the reset
 	  enabled. See Documentation/crownlte/audio-a2.md.
 
+config EXYNOS9810_PD_SURVEY
+	bool "Exynos9810 read-only PMU power-domain survey (trial diagnostic)"
+	depends on SOC_EXYNOS9810 && MFD_SYSCON && OF
+	default n
+	help
+	  Logs the PMU CONFIGURATION/STATUS of the 16 CAL power domains at
+	  boot and periodically. Reads only; activated by a
+	  crownlte,exynos9810-pd-survey device tree node.
+
 config EXYNOS9810_SLEEP
 	bool "crownlte daily system sleep (deep = SoC SYS_SLEEP, else s2idle)"
 	depends on EXYNOS9810_LEGACY_CAL && OF && ARM64
