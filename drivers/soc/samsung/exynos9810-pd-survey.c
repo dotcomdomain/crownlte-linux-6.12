@@ -325,14 +325,17 @@ static void mmpd_work_fn(struct work_struct *work)
 }
 
 /*
- * Cancels the pending sample; logs nothing. The notifier stays registered
- * after the last sample (unregistering from the work could deadlock with a
- * running reboot notifier chain), cancelling idle work is harmless.
+ * Terminal: disables the work (a later queue_delayed_work() is a no-op, so
+ * the first enqueue in mmpd_late_init() cannot leave a timer pending if a
+ * reboot already ran), cancels a pending sample and waits for a running one;
+ * logs nothing. The notifier stays registered after the last sample
+ * (unregistering from the work could deadlock with a running reboot
+ * notifier chain); disabling idle work is harmless.
  */
 static int mmpd_reboot(struct notifier_block *nb, unsigned long action, void *data)
 {
 	WRITE_ONCE(mmpd.stopping, true);
-	cancel_delayed_work_sync(&mmpd_work);
+	disable_delayed_work_sync(&mmpd_work);
 	return NOTIFY_DONE;
 }
 
