@@ -13,9 +13,14 @@ with no side effects, the PMU state of the 16 CAL power domains from early boot 
 serial-only trial. The main outputs are the verdicts, stability and CONFIG consistency of **G2D** and
 **MFC**; changes in other domains are observations.
 
-**Status.** Code, DT, host tests and the build are done. Not done yet: the merge onto the UFS
-query-guard branch, the pack, the section 6 item 2 check on the packed DTB, the Sol review (brief
-section 9) and the run.
+**What s=0 shows.** The first sample is taken at `subsys_initcall` (or `late_initcall_sync` after a
+retry), after earlier kernel init has run. It is the *state at subsys_initcall*. By itself it does not
+attribute that state to the bootloader: a kernel component that ran earlier could have changed a
+domain. The evaluator labels it that way.
+
+**Status.** Code, DT, host tests and the build are done; Sol R1 fix round 1 applied (section 11).
+Not done yet: the merge onto the UFS query-guard branch (waits for that branch's approval), the pack,
+the pack-stage DT/binding checks (section 6), the next Sol review and the run.
 
 ## 1. Commits
 
@@ -24,7 +29,8 @@ section 9) and the run.
 | `fb97d5df9` | driver | soc: samsung: exynos9810-pd-survey: MM0a read-only PMU power-domain survey |
 | `469909120` | DT | arm64: dts: exynos: crownlte: MM0a survey dtsi, trial and reference DTS |
 | `5772be828` | tests/tools | tools/testing/crownlte: MM0a host tests, serial evaluator and DT check |
-| (this file) | docs | Documentation: crownlte: mm0a-survey.md |
+| `d31d9dc54` | docs | Documentation: crownlte: mm0a-survey.md |
+| fix round 1 | driver, tests/tools, docs | section 11 |
 
 Base: `e98ad47f0` (crownlte-integration-16). The brief asks for a branch off the UFS query-guard base;
 for this delivery the owner chose int16 HEAD, and the commits are merged onto `crownlte-ufs-query-guard`
@@ -98,8 +104,14 @@ no registered handler in this tree.
 
 10 samples (s=0..9) when the map came at subsys, 9 (s=0..8) after a late retry. The due time is
 recomputed from boottime for each sample, so a late timer does not shift the later ones. After the
-last periodic sample come the summary records and `done`. A reboot notifier sets a stop flag and cancels
-the pending work; it logs nothing.
+last periodic sample come the summary records and `done`. A reboot notifier sets a stop flag and
+disables the work with `disable_delayed_work_sync()` (cancel, wait for a running sample, and refuse
+every later enqueue, so a reboot between the notifier's registration and the first enqueue cannot
+leave a timer pending); it logs nothing.
+
+An overdue sample is queued with no delay, so after a long stall (for example a timer delayed across a
+suspend) several samples can come almost together. The evaluator catches this with per-sample time
+windows (section 4).
 
 ## 3. Record formats (brief section 5)
 
@@ -159,57 +171,89 @@ tools/testing/crownlte/mm0a-eval.py <pack-dir>/serial-ready.bin --runner success
 ```
 
 The last line is `mm0a-eval: RESULT=<PASS|INCONCLUSIVE|FAIL>` (exit 0 / 2 / 1). `--runner` is the trial
-runner's status (its confirmed new 4.9 boot and verified RECOVERY restore); `--static` is the outcome of
-the forbidden-call grep and the section 6 DT checks. Either missing means not established, so at best
-INCONCLUSIVE.
+runner's status (its confirmed new 4.9 boot and verified RECOVERY restore) and `--runner-version` the
+runner version used; `--static` is the outcome of the forbidden-call grep and the section 6 DT checks.
+Any of them missing means not established, so at best INCONCLUSIVE. The rules below are the fix round 1
+rules (section 11).
 
-**Parsing.** Only sequenced kmsg frames (`^<prio>,<seq>,<us>,[^;]*;message`), deduplicated by seq.
-Console copies, `L;` logcat copies and kmsg dictionary lines are ignored. A seq seen with two
-different texts is capture corruption (INCONCLUSIVE). kmsg seq gaps are listed. A sample is
-**observed** only if both its parts are present; samples with one part missing are listed.
+**Parsing.** Only sequenced kmsg frames (`^<prio>,<seq>,<us>,[^;]*;message`) are evidence, deduplicated
+by seq, with their kmsg timestamps kept. Console copies, `L;` logcat copies and kmsg dictionary lines
+never count as presence. They and every copy of every frame are still scanned for probe/start/fault
+text, which is a FAIL wherever it appears (the brief's patterns; `DEBUG:` does not match `BUG:`).
+- **Serial splices.** The host reader can merge two lines (seen 8 times in the real r7 capture). A frame
+  copy holding an embedded frame header is spliced. When a seq has several copies, the one clean copy is
+  kept. A survey or vehicle frame (`mmpd-survey:`, `crownlte-diag:`, the UFS device, `scsi host`) whose
+  content cannot be settled that way is counted as **lost**.
+- **Capture loss.** kmsg seq starts at 0, so every seq from 0 to the last one seen that has no frame is
+  a gap. A gap is **accounted for** only if its seqs are exactly the expected survey records missing
+  between the neighbouring present survey records (the kernel prints a fixed sequence: target records,
+  2 parts per sample, summary, two candidates, the change parts, done). Any other gap could conceal a
+  probe, start or fault frame: **INCONCLUSIVE**. So a lost survey sample leaves the six-of-eight rule
+  usable; a lost heartbeat or any lost non-survey frame does not.
+- **Device-side loss.** A heartbeat with `kmsg_lost` or `cache_dropped` nonzero is INCONCLUSIVE, gaps
+  or not.
 
-Every survey frame is checked against section 3: format, the expected phase/pidx for its `s=`, the 16
-domains in table order, `dpu=` and every part=2/2 verdict and `!` recomputed from part=1/2's raw values,
-increasing time and seq, one record per `s=`/part, the change parts consistent and complete, nothing
-after `done`.
+A sample is **observed** only if both its parts are present. Every survey frame is checked against
+section 3: format with bounded numbers (s=0..9, at most 8 changes per line, at most 144 changes in 18
+parts on the subsys path and 128 in 16 after a late retry; anything larger is rejected before it is
+used), `node=/soc@0/system-controller@14060000`, the expected phase/pidx for its `s=`, the 16 domains in
+table order, `dpu=` and every part=2/2 verdict and `!` recomputed from part=1/2's raw values, one
+record per key, all survey records in the kernel's print order.
 
 **PASS** needs all of:
 
-1. exactly one `pmu-target ok` (res 0x14060000+0x10000, clocks/resets/hwlocks no, phase subsys, or
-   late_init after a retry record); no `rejected` or `final`;
-2. s=0 and the late_init sample observed, at least 6 of the 8 periodic samples observed, no `ERR`,
-   `done ... errors=0`;
-3. at least one observed periodic sample with both parts' seq after the PID1 frame
-   `crownlte-diag: UFS readiness snapshot complete; probe remains held` (the last one if repeated);
-4. the held-UFS frames: `exynos9810-ufs 11120000.ufs: diagnostic first probe held for USB host`,
-   `crownlte-diag: ROMRAM PID1 running; UFS first probe held for host handshake`, and item 3's frame;
-5. no `UFS probe frame accepted` or `ROMRAM start frame accepted` frame; every `crownlte-diag: alive`
-   heartbeat with `probe_req=0 probe_ok=0 start_req=0 container=0`, `ready` never back to 0 after 1, at
-   least one heartbeat with `ready=1` and one before the deadline records; no `scsi host`, `ufshcd`,
-   `UFS probe bind` or other `11120000.ufs` frame after the held record;
-6. `crownlte-diag: independent timer event=2 reason=1 ... elapsed_ms=` within 5 s of 420000, and the
-   `diagnostic deadline reached; independent child requesting default restart` frame;
-7. runner success;
-8. no `Unhandled fault`, `SError`, `Internal error`, `WARNING:` or `BUG:` frame (word-bounded, so
-   `DEBUG:` does not count), and no survey frame outside section 3;
-9. static checks passed.
+1. exactly one `pmu-target ok` (node, res 0x14060000+0x10000, clocks/resets/hwlocks no, phase subsys,
+   or late_init after a retry record); no `rejected` or `final`;
+2. s=0 and the late_init sample observed; **completion totals** of the path: subsys
+   `summary samples_logged=10 periodic=8`, `done reads=320`; late retry 9 / 8 / 288; candidate counts
+   adding up to the sample count; `done ... errors=0`; no `ERR`;
+3. **cadence**: at least 6 of the 8 periodic samples observed *and timed*. pidx i is due at boottime
+   15000 + 15000 i ms. More than 20 ms early is a FAIL (the driver cannot do it); more than 2000 ms late
+   does not count as timed. s=0 and the late_init sample come before 15000 ms. Each sample's `t_ms`
+   (boottime) is within 2000 ms of its frame's kmsg timestamp;
+4. **held window**: at least one timed periodic sample with both parts after the (last)
+   `crownlte-diag: UFS readiness snapshot complete; probe remains held` frame;
+5. **ordered vehicle chain**: `exynos9810-ufs 11120000.ufs: diagnostic first probe held for USB host`,
+   then `crownlte-diag: ROMRAM PID1 running; UFS first probe held for host handshake`, then the
+   snapshot frame, in seq order;
+6. **no probe or start**: no `UFS probe frame accepted` / `ROMRAM start frame accepted` text anywhere;
+   no `scsi host`, `ufshcd`, `UFS probe bind` or other `11120000.ufs` frame after the held record;
+   every `crownlte-diag: alive` heartbeat well formed (each key once, numeric) with
+   `probe_req=0 probe_ok=0 start_req=0 container=0` (a duplicated key with any nonzero value is a FAIL);
+7. **held-state evidence through the deadline**: the heartbeats before the deadline records have
+   increasing `elapsed_ms` with no hole over 20 s (start, between heartbeats, and to 420000); each
+   heartbeat's `elapsed_ms` agrees within 5 s with its kmsg timestamp minus the PID1 frame's; the
+   first `ready=1` heartbeat comes before the deadline records and `ready` never goes back to 0;
+8. **deadline**: `crownlte-diag: independent timer event=2 reason=1 errno=0 elapsed_ms=<420000 +- 5000>
+   clock_sample_valid=1` after the survey's `done`, its elapsed time consistent (5 s) with its kmsg
+   timestamp minus the PID1 frame's; then the `diagnostic deadline reached; independent child requesting
+   default restart` frame. kmsg timestamps may not step back more than 50 ms along seq;
+9. no capture loss other than accounted-for survey records; no device-side loss;
+10. runner success with a recorded version; static checks passed;
+11. no fault text and no survey frame outside section 3.
 
-**FAIL:** a `rejected` or `final` record; any `ERR` read; any probe/start frame, nonzero heartbeat
-counter or UFS probe progress; any fault frame; any malformed, duplicate or inconsistent survey record
-(including a kernel verdict that disagrees with its own raw values, or a line over 900 bytes); static
-checks failed.
+**FAIL:** a `rejected` or `final` record; a wrong target node/res; any `ERR` read; probe/start text
+anywhere, a nonzero heartbeat counter or UFS probe progress; fault text anywhere; any malformed,
+out-of-range, duplicate, out-of-order or self-inconsistent survey record, a periodic sample before its
+due time, or completion totals that do not match the path; static checks failed.
 
-**INCONCLUSIVE** (not PASS, not FAIL): target, summary, candidate, change part or `done` record missing;
-s=0 or the late_init sample missing; fewer than 6 periodic samples; no sample in the held window; a
-held-UFS or deadline record missing; heartbeat fields missing or `ready` anomalies; runner no success or
-not given (vehicle check); static checks not given.
+**INCONCLUSIVE** (not PASS, not FAIL): any missing record or sample needed above; fewer than 6 timed
+periodic samples; no timed sample in the held window; unaccounted capture loss or device-side loss;
+an out-of-order vehicle chain, deadline or READY evidence; clock disagreements; heartbeat holes or
+malformed heartbeats; runner no success, no version, or not given; static checks not given.
 
 **Host-computed results** (they feed G-MMPD / G-MMPD-FIRST): for G2D and MFC the verdict counts over
 the observed samples, `stable = yes` iff all observed samples agree, and the number of observed samples
 with `!` (reported even when every STATUS reads `on`); the per-domain verdict table; every change
-between consecutive observed samples with its time. The kernel's candidate lines and change records are
-cross-checked against these; a mismatch is printed as `CROSS-CHECK MISMATCH` and does not change the
-result. With unobserved samples only `stable=` is compared, and a note says so.
+between consecutive observed samples with its time; a change across a missing sample is shown with its
+observation interval (`s4..s6`). The report labels s=0 as the state at subsys_initcall ("What s=0 shows", top).
+
+**Kernel cross-check** (reported as `CROSS-CHECK MISMATCH`, does not change the result): for every pair
+of consecutive observed samples, the kernel's change entries must equal the host's exactly (values and
+`@t_ms`). Across a missing sample, the kernel's entries for that interval must chain from the first
+observed value to the last. Every kernel entry must agree with each observed endpoint. The candidate
+counts are compared when all samples were observed, and a kernel `stable=yes` contradicting the host
+always.
 
 ## 5. Read-only evidence
 
@@ -230,7 +274,7 @@ regmap/syscon calls to be exactly `device_node_to_regmap(` and `regmap_read(`.
 
 ```
 __msecs_to_jiffies  __of_parse_phandle_with_args  __stack_chk_fail  _printk  bus_find_device
-cancel_delayed_work_sync  delayed_work_timer_fn  device_match_name  device_node_to_regmap
+delayed_work_timer_fn  device_match_name  device_node_to_regmap  disable_delayed_work_sync
 ktime_get_with_offset  memset  of_address_to_resource  of_device_is_available
 of_device_is_compatible  of_find_compatible_node  of_find_property
 of_property_read_variable_u32_array  platform_bus_type  put_device  queue_delayed_work_on
@@ -260,25 +304,49 @@ register_reboot_notifier  regmap_read  snprintf  system_unbound_wq  vscnprintf
 - **Host harness proof.** `mm0a-survey-test.c` compiles the unchanged driver against empty
   `<linux/*.h>` shims and declares only the read-side API, with
   `-Werror=implicit-function-declaration`: a call to any write, clock, reset, power or SMC function
-  would not compile. In all 19 scenarios it checks that only the 32 allowlisted offsets are read, each
+  would not compile. In all 20 scenarios it checks that only the 32 allowlisted offsets are read, each
   exactly once per sample.
 
 ## 6. DT check (brief section 6)
 
-`tools/testing/crownlte/mm0a-dt-check.py` (phandle-aware `tree()` from
-`/mnt/ssd/int14-tools/i14check.py`, as `r4check.py` uses it, plus a raw FDT parse for `/model` and the
-resolved target). Both DTBs were built with `/mnt/ssd/int14-tools/romram-src/build-dtb.sh`
-(`KSRC=/mnt/ssd/mm0a`, `KO=/mnt/ssd/mm0a-out`) at `469909120`. Each has the same 33 pre-existing dtc
-warnings as the int16 trial DTBs.
+`tools/testing/crownlte/mm0a-dt-check.py`: a raw FDT parse (node set, property names per node,
+memory reservation block, `/model`, the resolved target) plus the phandle-aware `tree()` from
+`/mnt/ssd/int14-tools/i14check.py` as `r4check.py` uses it. Both DTBs were built with
+`/mnt/ssd/int14-tools/romram-src/build-dtb.sh` (`KSRC=/mnt/ssd/mm0a`, `KO=/mnt/ssd/mm0a-out`) at
+`469909120` and rebuilt byte-identical at fix round 1. Each has the same 33 pre-existing dtc warnings as
+the int16 trial DTBs.
+
+**Two stages.** Without the pack inputs the checker ends in `PARTIAL` (exit 3), never `PASS`. A final
+`PASS` (exit 0) needs, in addition, `--extracted` (the DTB unpacked from the packed recovery.img, item
+2), `--config` (the build dir's `.config`, item 6) and the **pack binding**:
+
+```
+--tree <merged tree> --build-dir <O> --image <pack Image> --guard-commit <guard sha> --survey-commit <sha>
+```
+
+The binding requires:
+- the guard and survey commits to be ancestors of the tree HEAD;
+- no tracked changes in the tree, and `<O>/source` pointing to the tree;
+- `<O>/arch/arm64/boot/Image` to have the pack Image's sha256, and the Image to hold
+  `ufs diag guard self-test:` (`--guard-string`) and `mmpd-survey: pmu-target ok node=`;
+- `--config` to be `<O>/.config`.
+
+It prints HEAD, the guard commit and the Image sha256 together. The guard branch keeps the existing
+`CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO` option (`/mnt/ssd/ufsq/drivers/ufs/host/Kconfig:155`), which
+item 6 already requires; the binding is what ties the guard to the pack Image. The first guard commit
+today is `52cf5131c`; use the approved branch's commit.
 
 | DTB | sha256 |
 |---|---|
 | trial `exynos9810-crownlte-romram-v23a-int16-mm0a.dtb` | `3aeba28fa6e2299dd018d5da1504c4490723ac9564c6ea8d24a3e70c85780491` |
 | reference `exynos9810-crownlte-romram-v23a-int16-mm0a-ref.dtb` (int14 trial + fw-path, never packed) | `227286c65305eb3864ecc4c1f55a3dc4e2428da614b1023fadb94bec29ac3e27` |
 
-Result (`/mnt/ssd/mm0a-tools/dt-check.log`):
+Result, build stage (`/mnt/ssd/mm0a-tools/dt-check-r1.log`; abridged):
 
 ```
+PASS  raw node set: reference + exactly /pd-survey (added ['/pd-survey'], removed [])
+PASS  raw property names identical on every common node
+PASS  memory reservation block identical
 tree diff (ref -> trial), 6 properties:
    /pd-survey/compatible: None -> "crownlte,exynos9810-pd-survey"
    /pd-survey/crownlte,survey-count: None -> <0x08>
@@ -286,24 +354,26 @@ tree diff (ref -> trial), 6 properties:
    /pd-survey/crownlte,survey-period-ms: None -> <0x3a98>
    /pd-survey/samsung,pmu-syscon: None -> </soc@0/system-controller@14060000>
    /pd-survey/status: None -> "okay"
-PASS  item 3: only difference is /pd-survey with exactly its six properties
+PASS  item 3: only property difference is /pd-survey with exactly its six properties
 PASS  item 4: trial /model is the brief's string
 PASS  item 5: phandle resolves to /soc@0/system-controller@14060000
 PASS  item 5: target compatible = ['samsung,exynos9810-pmu', 'samsung,exynos7-pmu', 'syscon']
 PASS  item 5: target reg = ['0x14060000', '0x10000'] (address-cells 1, size-cells 1) -> 0x14060000+0x10000
 PASS  item 5: target has no clocks / resets / hwlocks / power-domains; status absent
-PASS  survey node has no power-domains / wakeup-source / interrupts / clocks / resets
+PASS  raw /pd-survey property set: ['compatible', 'crownlte,survey-count', 'crownlte,survey-first-ms', 'crownlte,survey-period-ms', 'samsung,pmu-syscon', 'status']
 PASS  item 6: UFS node /soc@0/ufs@11120000 has crownlte,read-only-diagnostic
-PASS  item 6: no 'ref_clk' / 'ref-clk-freq' string in the trial DTB
+PASS  item 6: no 'ref_clk' / 'ref-clk-freq' string in the DTB
 PASS  item 6 config: SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO=y, SCSI_UFS_BSG and CHR_DEV_SG not set, EXYNOS9810_PD_SURVEY=y
 PASS  only the mm0a trial DTS includes the survey dtsi
-mm0a-dt-check: PASS
+NOT RUN: item 2 (--extracted); pack binding (--tree, --build-dir, --image, --guard-commit, --survey-commit)
+mm0a-dt-check: PARTIAL (build-stage checks passed; pack-stage checks not run)
 ```
 
-The trial `/model` is exactly the brief's string; the reference keeps int14's. A swapped run (reference
-as trial) FAILs 6 checks. Still open: item 2 (the DTB extracted from the packed recovery.img equals the
-built one; `--extracted`), the query-guard config option, and the capture-script check. All three
-belong to the pack.
+The trial `/model` is exactly the brief's string; the reference keeps int14's. Sol's mutated DTBs FAIL:
+`dt-empty-node` (an extra empty node, which the property-only compare of round 0 missed) on the node
+set, `dt-mutation` on the node set, the memory reservation block and item 3. The binding run against
+this tree (no guard commit yet) FAILs on the guard ancestry and the guard string, as it must. Still
+open, all at the pack: item 2, the binding, and the capture-script check.
 
 ## 7. Build
 
@@ -314,8 +384,11 @@ belong to the pack.
   `=y`).
 - rc 0. 73 warnings, all the pre-existing vendor bcmdhd ones. W=1 on `exynos9810-pd-survey.c`:
   0 warnings. A re-make compiles nothing.
-- Image `63e6c6371d7c1e4d0746208a3cecec035b99ff9647a12a02a52c42ffc7b5751f` (source = `fb97d5df9`;
-  later commits change no kernel source). Image.gz `e1b5132e...`, vmlinux `56e927a4...`.
+- Round 0 Image `63e6c6371d7c1e4d0746208a3cecec035b99ff9647a12a02a52c42ffc7b5751f` (`fb97d5df9`).
+- **Fix round 1 Image `847e31296b935e9d28979973d790368a066cc521399a5352e79dd348c8e0d874`**, Image.gz
+  `bb6a72b44c4aa230a2fbbde6e2166180f4eaf119899b21e4dc5d10bb852959a6` (driver S7 change; incremental
+  build rc 0, 0 warnings; W=1 on the file 0 warnings; a re-make compiles nothing; config unchanged
+  `86caa9c2...`).
 - System.map has `mmpd_subsys_init` (initcall level 4) and `mmpd_late_init` (7s).
 
 This Image is not the pack Image: the pack needs the query-guard branch plus these commits (brief
@@ -323,27 +396,38 @@ section 7).
 
 ## 8. Host tests
 
-`tools/testing/crownlte/mm0a-survey-test.sh` (from the tree; log `/mnt/ssd/mm0a-tools/tests.log`),
-**PASS**:
+`tools/testing/crownlte/mm0a-survey-test.sh` (from the tree; fix round 1 log
+`/mnt/ssd/mm0a-tools/tests-r1.log`), **PASS**:
 
 - the forbidden-call grep (empty) and the regmap/syscon call set;
-- the real driver in the host harness, 19 scenarios, 0 failed harness checks. The scenarios: normal,
+- the real driver in the host harness, 20 scenarios, 0 failed harness checks. The scenarios: normal,
   early lookup error with late retry, final, the six rejections, out-of-range DT config, a failed read,
   every domain toggling (144 changes, 18 lines), partial STATUS, CONFIG/STATUS mismatch, decon
-  absent/unbound, reboot during the periodic phase, no node, disabled node. Each scenario's output,
-  wrapped in a synthetic READY-only capture, gets the expected result from `mm0a-eval.py`;
-- `mm0a-eval-test.py`: 34 synthetic cases, 0 bad. They cover console/logcat copies and replayed frames,
+  absent/unbound, reboot during the periodic phase (then a requeue attempt is refused), **a reboot
+  between notifier registration and the first enqueue** (the enqueue is refused, nothing stays pending),
+  no node, disabled node. Each scenario's output, wrapped in a synthetic READY-only capture, gets the
+  expected result from `mm0a-eval.py`;
+- `mm0a-eval-test.py`: 81 runs, 0 bad. They are 61 synthetic cases, Sol R1's 19 reproduction fixtures
+  (`tools/testing/crownlte/mm0a-fixtures/`, xz) and the real int16-sleepu-r7 capture (`$MM0A_R7`, when
+  present; FAIL for its probe/start). See section 11 for the fixture results;
+- `changes-memory` under a 64 MiB address-space limit: FAIL, no MemoryError;
+- DT regressions on the committed DTBs: PARTIAL for the trial DTB without pack inputs, FAIL for Sol's
+  two mutated DTBs, FAIL for the binding without the guard commit.
+
+The round 0 synthetic cases, all kept, cover console/logcat copies and replayed frames,
   capture gaps (one part / whole samples / truncated capture / lost s=0), the early-lookup error with a
   late retry (success, final, late record lost), CONFIG/STATUS mismatches (reported; kernel verdict or
   `!` disagreeing with raw = FAIL), the 144-change set split into 18 lines, a lost change part, an
   unsplit line over 900 bytes, 9 entries on a line, kernel/host `stable=` disagreement, unknown and
   duplicate records, a wrong pidx, no held-window sample, probe/start frames, nonzero heartbeat
   counters, UFS progress, fault frames (and `DEBUG:` not counted), missing vehicle records,
-  runner/static outcomes, and a seq with two texts.
+  runner/static outcomes.
 
 `mm0a-eval.py` on the real int16-sleepu-r7 capture (a probe+start run, no survey) gives FAIL for the
-probe/start frames and nonzero heartbeat counters, as it should. Its held, snapshot, heartbeat and
-deadline frames parse.
+probe/start frames and nonzero heartbeat counters, as it should. Its held, snapshot, heartbeat,
+timer and deadline frames parse, its kmsg timestamps never step back more than 50 ms, and its PID1
+clocks agree with the kmsg timestamps within a few ms. Its 34 splice-lost frames (5 gaps, device
+counters `kmsg_lost=0 cache_dropped=0`) would now make a run INCONCLUSIVE by themselves.
 
 ## 9. Brief ambiguities and how they were resolved (the more conservative reading)
 
@@ -363,9 +447,9 @@ deadline frames parse.
 6. **Rejection at the late retry:** the brief shows `phase=subsys` for rejections. On the retry the
    driver prints the actual phase (`late_init`). The DT cannot change between the two, so this cannot
    happen. The host FAILs either way.
-7. **Heartbeat scope (item 5):** every heartbeat in the capture is checked, not only those up to the
-   deadline (a superset). Missing counter fields, or `ready` going from 1 back to 0, are INCONCLUSIVE.
-   They are not FAIL because they show no probe.
+7. **Heartbeat scope (item 5):** every heartbeat in the capture is checked for the probe/start
+   counters, not only those up to the deadline (a superset). Malformed heartbeats, or `ready` going from
+   1 back to 0, are INCONCLUSIVE; they are not FAIL because they show no probe.
 8. **"≈420000":** within ±5000 ms; outside that range is INCONCLUSIVE.
 9. **UFS probe progress:** any `scsi host`, `ufshcd`, `UFS probe bind` or `11120000.ufs` frame after
    the held record, other than a repeat of the held record itself.
@@ -373,19 +457,54 @@ deadline frames parse.
     phase/pidx, time or seq going backwards, a duplicate record, a malformed change set) are treated
     as "an `mmpd-survey:` frame outside section 5", that is FAIL.
 11. **The reboot notifier stays registered after the last sample.** Unregistering from the work could
-    deadlock against a reboot chain that is waiting in `cancel_delayed_work_sync()` for that work.
-    Cancelling idle work is harmless.
+    deadlock against a reboot chain that is waiting in `disable_delayed_work_sync()` for that work.
+    Disabling idle work is harmless.
 12. **Header comments** were added to the dtsi (SPDX and a short note); the DTB content is exactly the
     brief's (section 6).
 
 ## 10. Before the run
 
-1. Merge these commits onto `crownlte-ufs-query-guard`, then rebuild with the same config delta plus the
-   guard option.
-2. Rebuild the two DTBs at the merged commit and rerun `mm0a-dt-check.py`. Pack, then pass the DTB
-   unpacked from recovery.img with `--extracted`.
-3. Rerun `mm0a-survey-test.sh` and the forbidden-call grep on the merged tree.
-4. Sol review (brief section 9), then the pack, the capture-script check (READY-only: contains
-   `CROWNLTE-UFS-READY-1`, not `CROWNLTE-UFS-PROBE-1` or `CROWNLTE-ROMRAM-START-1`), and
-   `run-trial.sh <pack-dir> 470 <pack-dir>\ready-capture.ps1`.
-5. Judge with `mm0a-eval.py` (section 4).
+1. Once `crownlte-ufs-query-guard` is approved, merge these commits onto it and rebuild with the same
+   config delta (the guard keeps `CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO`).
+2. Rebuild the two DTBs at the merged commit; rerun `mm0a-survey-test.sh` and the forbidden-call grep.
+3. Sol review, then pack. Run `mm0a-dt-check.py` with every pack-stage argument (section 6): the DTB
+   unpacked from recovery.img, the build `.config`, and the binding to the merged tree, the approved
+   guard commit, the merged survey commit and the pack Image. Only `mm0a-dt-check: PASS` (exit 0) clears
+   the static item; `PARTIAL` does not.
+4. The capture-script check (READY-only: contains `CROWNLTE-UFS-READY-1`, not `CROWNLTE-UFS-PROBE-1` or
+   `CROWNLTE-ROMRAM-START-1`), then `run-trial.sh <pack-dir> 470 <pack-dir>\ready-capture.ps1`.
+5. Judge with `mm0a-eval.py` (section 4), passing the runner status and version.
+
+## 11. Fix round 1 (GPT-6.2-Sol R1, high: CHANGES)
+
+Sol confirmed the driver's hardware access as read-only: the `nm -u` imports, all 32 offsets against
+the CAL tables, the syscon path side-effect free for this DT, the DTBs rebuilt byte-identical, and the
+config delta exactly one line. The blockers were in the host evaluator. Each of Sol's reproduction
+fixtures (`/mnt/ssd/sol-mm0a-r1/`) is now a regression case (`mm0a-fixtures/`, run by
+`mm0a-eval-test.py`).
+
+| Item | Finding | Fix | Regression |
+|---|---|---|---|
+| S1 (blocker) | Capture loss could hide a probe or fault: a removed probe frame (seq gap) and missing heartbeats after 30 s both PASSed; gaps were only notes and `kmsg_lost`/`cache_dropped` were ignored. | Gap accounting from seq 0 (section 4 "Capture loss"): a gap is accounted for only by exactly the missing survey records between the present ones; anything else is INCONCLUSIVE. Device-side loss counters are INCONCLUSIVE. Heartbeat coverage holes over 20 s through the deadline are INCONCLUSIVE. Serial splices: one clean copy kept; an unsettled survey/vehicle frame counts as lost; probe/start/fault text in any copy or unsequenced line is a FAIL. The six-of-eight rule still holds when the loss is only survey records. | `hidden-probe-in-gap`, `last-heartbeats-missing`, `lost-counters-detected-no-seq`: INCONCLUSIVE; `contradictory-duplicate-probe`: FAIL; `missing-two`: PASS (gaps 13-14, 16-17 accounted for); `missing-three`: INCONCLUSIVE; 9 new synthetic S1 cases |
+| S2 (blocker) | READY and deadline evidence could be out of order; the timer payload was trusted and the kmsg timestamp discarded; duplicate heartbeat keys passed. | Ordered held -> PID1 -> snapshot chain; first `ready=1` before the deadline records; timer event=2 (errno 0, clock_sample_valid 1) after the survey's `done`, then the restart request; kmsg timestamps kept and checked along seq (50 ms); timer and heartbeat `elapsed_ms` checked against kmsg time since the PID1 frame (5 s). A heartbeat key twice is malformed (INCONCLUSIVE), and a FAIL if any copy is nonzero. | `ready-only-after-deadline`, `deadline-before-survey`, `early-actual-timer`: INCONCLUSIVE; `ready-counter-duplicate`: FAIL; 7 new synthetic S2 cases |
+| S3 (blocker) | PASS did not establish cadence or that all reads happened: eight periodic samples stamped 15 s, or six samples with `samples_logged=8 periodic=6 reads=256`, passed. | Completion totals per path (10/8/320 or 9/8/288, candidate counts adding up): FAIL otherwise. Per-pidx boottime windows: more than 20 ms early is a FAIL; more than 2 s late is untimed; at least 6 timed periodic samples are needed, and the held-window sample must be timed. Each sample's `t_ms` within 2 s of its kmsg timestamp. This also catches samples clustered after a long stall: the driver queues an overdue sample with no delay. | `periodics-all-at-15s`, `six-samples-only-kernel-summary`: FAIL; 5 new synthetic S3 cases (clustered, one late, early, short totals, short reads) |
+| S4 | The DT checker compared properties only (an extra empty node passed) and said PASS with the pack checks skipped. The guard was not bound to the Image. Runner success without a version was accepted. | Raw node-set, per-node property-name and memreserve comparison; `PARTIAL` (exit 3) unless every pack-stage input is given; pack binding: guard and survey commit ancestry, clean tree, build-dir source, Image sha256, guard and survey strings in the Image, build `.config` (section 6). The evaluator requires `--runner-version` with runner success. | `dt-empty-node`, `dt-mutation`: FAIL; binding without the guard: FAIL; `no-runner-version`: INCONCLUSIVE |
+| S5 | `node=/different` passed; `changes part=1/10000000 total=80000000` raised MemoryError under 64 MiB. | Exact node path required; every number bounded in the regex (s single digit, at most 8 entries a line, part/total limited) and checked against the path maximum (144 in 18, or 128 in 16) before any use. | `bad-target-name`, `changes-memory`, `oversized-changes`: FAIL; `changes-memory` under `ulimit -v 65536`: FAIL, no MemoryError; 4 new synthetic S5 cases |
+| S6 | One missing sample disabled the whole change cross-check. | Per-transition comparison wherever both endpoints are observed; across a missing sample the host shows the observation interval and checks that the kernel's entries chain between the observed values; every kernel entry is checked against the observed endpoints. | 3 new synthetic S6 cases |
+| S7 | A reboot between the notifier's registration and the first enqueue could leave the first timer pending (the stop flag prevented the read, not the timer). | `disable_delayed_work_sync()` in the terminal reboot notifier: a later `queue_delayed_work()` is refused (`kernel/workqueue.c:4567`). | harness scenario `early-reboot` (first enqueue refused, nothing pending, 2 samples); `reboot` also checks that a later requeue is refused |
+| Note | s=0 cannot by itself attribute the state to the bootloader. | Doc ("What s=0 shows") and the evaluator's label: "state at subsys_initcall (after earlier kernel init; not by itself the bootloader hand-off)". | in every report |
+
+Sol's `no-runner-version` and `two-errors-actual-negative-metadata` captures are byte-identical to
+`baseline`; they test the outside-capture metadata. They run with no runner version (INCONCLUSIVE),
+and with `--runner fail --static fail` (FAIL; both problems reported). Sol's `r5`/`r7` logs are the
+round 0 evaluator's output on those real captures. r5 (`r5-serial-ready.bin`, an older vehicle) is
+INCONCLUSIVE and r7 is FAIL, both kept as regression runs.
+
+**Consequence for real runs.** On the real r7 capture the serial reader lost 34 frames in 5 splices,
+while the device counters show no loss. Under S1 such a capture can no longer PASS: an unaccounted
+splice could have swallowed a fault report. A real MM0a run with similar splice loss is therefore
+INCONCLUSIVE, and the remedy is a cleaner capture (or a rerun), not a looser evaluator.
+
+**Fix round 1 build.** The Image changed only by S7: `847e3129...` (section 7). The DTBs did not change
+(trial `3aeba28f...`, reference `227286c6...`). The forbidden-call grep is still empty. The imports
+differ from round 0 only by `disable_delayed_work_sync` replacing `cancel_delayed_work_sync`.
