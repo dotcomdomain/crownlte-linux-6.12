@@ -1162,6 +1162,7 @@ static struct e9s_plan {
 	u32 c_s2idle, c_slept, c_early, c_aborted, c_refused;
 	s64 gap0_ns, expiry_ns;
 	int fired;
+	bool rtc_logged, rtc_seen;
 } e9s_plan;
 
 static const char * const e9s_plan_res_name[] = {
@@ -1243,6 +1244,25 @@ static void e9s_plan_prepare(void)
 	p->c_aborted = e9s.cnt_aborted;
 	p->c_refused = e9s.cnt_refused;
 	mutex_unlock(&e9s.arb_lock);
+	/*
+	 * r8: the probe line runs before the RTC registers (it always read "NOT
+	 * present yet"); say at the first step, and on any change, whether the
+	 * alarmtimer has its wake RTC now, when the step alarm needs it.
+	 */
+	{
+		bool rtc = alarmtimer_get_rtcdev() != NULL;
+
+		if (!p->rtc_logged || p->rtc_seen != rtc) {
+			p->rtc_logged = true;
+			p->rtc_seen = rtc;
+			if (rtc)
+				pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): trial plan: wake alarm RTC present (step %u)\n",
+					p->step + 1);
+			else
+				pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): trial plan: wake alarm RTC NOT present (step %u): the step alarm cannot wake the system\n",
+					p->step + 1);
+		}
+	}
 	ms = e9s.plan_s[p->step] * 1000;
 	WRITE_ONCE(p->fired, 0);
 	p->gap0_ns = e9s_gap_ns();

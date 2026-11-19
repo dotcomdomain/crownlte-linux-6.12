@@ -110,6 +110,7 @@ static void tlog(const char *fmt, ...)
 }
 #define pr_info(...) tlog(__VA_ARGS__)
 #define dev_warn(d, ...) tlog(__VA_ARGS__)
+#define pr_warn(...) tlog(__VA_ARGS__)
 #define dev_err(d, ...) tlog(__VA_ARGS__)
 static int scnprintf(char *b, size_t n, const char *fmt, ...)
 {
