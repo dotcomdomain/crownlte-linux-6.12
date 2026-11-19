@@ -27,3 +27,15 @@
 &{/soc@0/cpuidle@14070000} {
 	samsung,s2idle;
 };
+
+/*
+ * firmware_class.path as on 4.9 (its /chosen bootargs carry
+ * firmware_class.path=/vendor/firmware): the kernel reads firmware such as
+ * the Wi-Fi nvram/firmware/clm files straight from /vendor/firmware instead
+ * of through the sysfs user-helper fallback, whose uevent at each suspend's
+ * firmware cache woke an EPOLLWAKEUP listener and aborted the freeze
+ * (integration-16.md section 10). Everything else is int14 r6's bootargs.
+ */
+&{/chosen} {
+	bootargs = "panic=30 ro sched_verbose firmware_class.path=/vendor/firmware";
+};

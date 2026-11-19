@@ -10,6 +10,7 @@
 
 #include "exynos9810-crownlte-romram-v23a-int14.dts"
 #include "exynos9810-crownlte-g-poweroff.dtsi"
+#include "exynos9810-crownlte-int16-fw-path.dtsi"
 
 &{/} {
 	model = "Samsung Note9 ROM-in-RAM v23a integration 16 trial poweroff (int14 r6 trial + OWNER GATES OPEN FOR TESTING: G-POWEROFF (int16); G-CHG-RESTART open, other owner gates closed; PMIC RTC off)";

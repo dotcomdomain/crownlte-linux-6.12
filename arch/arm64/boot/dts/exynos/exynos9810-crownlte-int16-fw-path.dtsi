@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * int16 trial DTBs: the int14 r6 trial bootargs (romram-v23a-int12.dts:
+ * "panic=30 ro sched_verbose no_console_suspend") plus firmware_class.path as
+ * on 4.9, so firmware is read directly from /vendor/firmware instead of
+ * through the sysfs user-helper fallback (integration-16.md section 10).
+ * The kernel resolves this path in init_task's root (PID1's mount namespace);
+ * the ROM-in-RAM vehicle adds the container's /vendor/firmware for SLEEP_OK
+ * ramdisks (romram build-60). Included last by the int16 trial DTS files.
+ */
+&{/chosen} {
+	bootargs = "panic=30 ro sched_verbose no_console_suspend firmware_class.path=/vendor/firmware";
+};
