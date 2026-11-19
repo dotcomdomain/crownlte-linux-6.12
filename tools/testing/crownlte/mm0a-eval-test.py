@@ -10,6 +10,9 @@
                                           into a synthetic READY-only capture and
                                           require result R (and each text S in the report)
 
+Default mode also runs Sol R1's reproduction fixtures (mm0a-fixtures/*.xz) and, if present,
+the real int16-sleepu-r7 capture ($MM0A_R7). A want text starting with "!" must be absent.
+
 The vehicle records (UFS held, PID1, snapshot, heartbeats, deadline) use the texts of
 the int16-sleepu-r7 capture. Each capture also carries console copies without the
 frame header, L; logcat copies, kmsg dictionary lines and replayed frames with the
@@ -90,8 +93,8 @@ def base_regs():
     return r
 
 
-def survey_events(first="subsys", regs_fn=None, target=None):
-    """(t_ms, msg) list of the kernel's survey records."""
+def survey_events(first="subsys", regs_fn=None, target=None, times=None):
+    """(t_ms, msg) list of the kernel's survey records; times overrides a sample's t_ms."""
     regs_fn = regs_fn or (lambda s: base_regs())
     ev = []
     if target is not None:
@@ -109,30 +112,35 @@ def survey_events(first="subsys", regs_fn=None, target=None):
     plan += [(15000 + 15000 * i, "periodic", str(i)) for i in range(8)]
     samples = []
     for s, (t, ph, px) in enumerate(plan):
+        t = (times or {}).get(s, t)
         regs = regs_fn(s)
         samples.append((t, regs))
         for l in sample_lines(s, t, ph, px, regs):
             ev.append((t, l))
     for l in summary_lines(samples, first):
-        ev.append((120001, l))
+        ev.append((max(120001, samples[-1][0] + 1), l))
     return ev
 
 
-def vehicle_events(snap_ms=2194, deadline=True, probe_req_at=None, extra=()):
+def vehicle_events(snap_ms=2194, deadline=True, probe_req_at=None, extra=(), hb_until=422000,
+                   ready_from=0, hb_mut=None, deadline_at=422286):
     ev = [(0, "Booting Linux on physical CPU 0x0000000000 [0x410fd051]"),
           (2185, HELD), (2188, PID1), (snap_ms, SNAP), (snap_ms, ALIVE % (2, 0, 0))]
     for k in range(1, 28):
         t = snap_ms + 15000 * k
-        if t > 422000:
+        if t > hb_until:
             break
-        ev.append((t, ALIVE % (15000 * k, 1, 1 if probe_req_at and t >= probe_req_at else 0)))
+        hb = ALIVE % (15000 * k, 1 if t >= ready_from else 0, 1 if probe_req_at and t >= probe_req_at else 0)
+        ev.append((t, hb_mut(hb) if hb_mut else hb))
     if deadline:
-        ev += [(422286, TIMER % 420000), (422286, DEAD)]
+        ev += [(deadline_at, TIMER % 420000), (deadline_at, DEAD)]
     return ev + list(extra)
 
 
-def build(events, console=True, logcat=True, replay=True, dict_lines=True, drop=None):
-    """Capture bytes: frames sorted by time, with noise. drop(msg) -> True removes a frame."""
+def build(events, console=True, logcat=True, replay=True, dict_lines=True, drop=None, mutate=None,
+          extra_raw=b""):
+    """Capture bytes: frames sorted by time, with noise. drop(msg) -> True removes a frame;
+    mutate(msg) -> the text the capture shows for that frame (same seq)."""
     evs = sorted(enumerate(events), key=lambda x: (x[1][0], x[0]))
     out, seq, frames = [], 0, []
     for _, (t, msg) in evs:
@@ -140,6 +148,10 @@ def build(events, console=True, logcat=True, replay=True, dict_lines=True, drop=
         f = "%d,%d,%d,-;%s" % (prio, seq, t * 1000, msg)
         seq += 1
         if drop and drop(msg):
+            continue
+        if mutate and mutate(msg) != msg:
+            f = "%d,%d,%d,-;%s" % (prio, seq - 1, t * 1000, mutate(msg))
+            out.append(f)
             continue
         frames.append(f)
         out.append(f)
@@ -151,13 +163,14 @@ def build(events, console=True, logcat=True, replay=True, dict_lines=True, drop=
             out.append("L;11-19 13:37:56.071     0     0 I " + msg)
     if replay:
         out += frames[:40]          # PID1 cache replayed after READY: same seqs again
-    return ("\n".join(out) + "\n").encode()
+    return ("\n".join(out) + "\n").encode() + extra_raw
 
 
 def run(data, **kw):
     kw.setdefault("runner", "success")
     kw.setdefault("static", "pass")
-    res = E.evaluate(data, kw["runner"], "test", kw["static"])
+    kw.setdefault("version", "test")
+    res = E.evaluate(data, kw["runner"], kw["version"], kw["static"])
     buf = io.StringIO()
     E.report(res, buf)
     return res, buf.getvalue()
@@ -186,7 +199,7 @@ def _():
     return run(build(survey_events(first="late_init") + vehicle_events()))
 
 
-@case("early lookup error, late retry final", "FAIL", "pmu-regmap error=-517 final")
+@case("early lookup error, late retry final", "FAIL", "pmu-regmap error=-517 phase=late_init final")
 def _():
     return run(build(survey_events(target=["mmpd-survey: pmu-regmap error=-517 phase=subsys retry=late_init",
                                            "mmpd-survey: pmu-regmap error=-517 phase=late_init final"])
@@ -205,14 +218,15 @@ def _():
     return run(build(ev + vehicle_events(), drop=lambda m: "pmu-target ok" in m))
 
 
-@case("capture gap: one part of pidx 3, both parts of pidx 5 lost", "PASS",
-      "s=5 missing part=2/2", "periodic observed: 6 of 8", "cross-check of counts and changes limited")
+@case("capture gap: one part of pidx 3, both parts of pidx 5 lost (loss accounted for)", "PASS",
+      "s=5 missing part=2/2", "periodic observed: 6 of 8", "count cross-check limited",
+      "capture loss accounted for by missing survey records")
 def _():
     drop = lambda m: m.startswith("mmpd-survey: s=5 part=2/2") or m.startswith("mmpd-survey: s=7 ")
     return run(build(survey_events() + vehicle_events(), drop=drop))
 
 
-@case("capture gap: 3 periodic samples lost", "INCONCLUSIVE", "only 5 of 8 periodic samples observed")
+@case("capture gap: 3 periodic samples lost", "INCONCLUSIVE", "only 5 of 8 periodic samples observed")  # noqa
 def _():
     drop = lambda m: re.match(r"mmpd-survey: s=(3|5|7) part=1/2", m)
     return run(build(survey_events() + vehicle_events(), drop=drop))
@@ -308,7 +322,7 @@ def _():
     return run(build(ev))
 
 
-@case("change set with 9 entries on one line", "FAIL", "changes part=1 has 9 entries")
+@case("change set with 9 entries on one line", "FAIL", "record outside section 5: mmpd-survey: changes part=1/2")
 def _():
     regs = lambda s: [ON if (s + i) % 2 and i < 9 and s < 2 else OFF for i in range(16)]
     ev = survey_events(regs_fn=regs) + vehicle_events()
@@ -334,7 +348,7 @@ def _():
     return run(build(survey_events() + vehicle_events(extra=[(50000, "mmpd-survey: hello")])))
 
 
-@case("duplicate sample record with a new seq", "FAIL", "second record for s=3 part=1/2")
+@case("duplicate sample record with a new seq", "FAIL", "second p1/3 record")
 def _():
     ev = survey_events() + vehicle_events()
     dup = [e for e in ev if e[1].startswith("mmpd-survey: s=3 part=1/2")]
@@ -349,7 +363,7 @@ def _():
 
 
 @case("no periodic sample after the snapshot-complete record", "INCONCLUSIVE",
-      "no observed periodic sample after the snapshot-complete record")
+      "no timed periodic sample after the snapshot-complete record")
 def _():
     return run(build(survey_events() + vehicle_events(snap_ms=130000)))
 
@@ -405,10 +419,244 @@ def _():
     return run(build(survey_events() + vehicle_events()), static="fail")
 
 
-@case("same seq, two different texts (corruption)", "INCONCLUSIVE", "seen with two different messages")
+# ---- fix round 1 (Sol R1 S1-S6) -------------------------------------------
+
+def maxseq(data):
+    return max(int(m.group(1)) for m in re.finditer(rb"^\d+,(\d+),", data, re.M))
+
+
+@case("S1: spliced copy of a non-survey frame next to a clean one", "PASS",
+      "seq 0: 2 copies, 1 spliced; kept the clean one")
+def _():
+    return run(build(survey_events() + vehicle_events(),
+                     extra_raw=b"6,0,0,-;Booting Linux on 14,3,2,-;tail of another frame\n"))
+
+
+@case("S1: two clean conflicting copies of a survey frame: sample dropped, loss accounted", "PASS",
+      "seq 10: survey/vehicle frame unresolved", "periodic observed: 7 of 8",
+      "capture loss accounted for by missing survey records: seq 10")
+def _():
+    regs = base_regs()
+    regs[NAMES.index("G2D")] = ON
+    other = sample_lines(2, 15000, "periodic", "0", regs)[0]
+    return run(build(survey_events() + vehicle_events(), extra_raw=("6,10,15000000,-;%s\n" % other).encode()))
+
+
+@case("S1: two copies of a heartbeat disagree: unaccounted loss", "INCONCLUSIVE",
+      "unaccounted capture loss, could conceal probe/start/fault evidence: seq 12")
+def _():
+    hb = (ALIVE % (15000, 1, 0)).replace("cache=1000", "cache=999")
+    return run(build(survey_events() + vehicle_events(), extra_raw=("14,12,17194000,-;%s\n" % hb).encode()))
+
+
+@case("S1: survey frame spliced by the serial reader: dropped, loss accounted", "PASS",
+      "s=4 missing part=2/2", "capture loss accounted for")
+def _():
+    mut = lambda m: m[:40] + "14,99,1,-;crownlte-diag: alive" if m.startswith("mmpd-survey: s=4 part=2/2") else m
+    return run(build(survey_events() + vehicle_events(), mutate=mut))
+
+
+@case("S1: probe text only in an unsequenced splice fragment", "FAIL",
+      "probe/start text in an unsequenced line")
+def _():
+    return run(build(survey_events() + vehicle_events(),
+                     extra_raw=b"xx crownlte-diag: UFS probe frame accepted; read-only guarded probe\n"))
+
+
+@case("S1: capture does not start at seq 0", "INCONCLUSIVE", "unaccounted capture loss, could conceal "
+      "probe/start/fault evidence: seq 0 ")
+def _():
+    return run(build(survey_events() + vehicle_events(), drop=lambda m: m.startswith("Booting Linux")))
+
+
+@case("S1: one heartbeat lost (1-frame gap, nothing to account it)", "INCONCLUSIVE",
+      "unaccounted capture loss", "held-state evidence incomplete")
+def _():
+    return run(build(survey_events() + vehicle_events(), drop=lambda m: "elapsed_ms=150000 " in m))
+
+
+@case("S1: heartbeats stop at 200 s (no seq gap)", "INCONCLUSIVE", "held-state evidence incomplete",
+      "->deadline")
+def _():
+    return run(build(survey_events() + vehicle_events(hb_until=200000)))
+
+
+@case("S1: device-side kmsg loss counter, no seq gap", "INCONCLUSIVE", "device-side loss reported: kmsg_lost=3")
+def _():
+    return run(build(survey_events() + vehicle_events(hb_mut=lambda h: h.replace("kmsg_lost=0", "kmsg_lost=3"))))
+
+
+@case("S2: heartbeat with a duplicate key (both 0)", "INCONCLUSIVE", "malformed heartbeat (duplicate keys ['probe_ok']")
+def _():
+    return run(build(survey_events() + vehicle_events(
+        hb_mut=lambda h: h.replace("probe_ok=0", "probe_ok=0 probe_ok=0"))))
+
+
+@case("S2: heartbeat with contradictory duplicate key", "FAIL", "heartbeat probe_req=1,0")
+def _():
+    return run(build(survey_events() + vehicle_events(
+        hb_mut=lambda h: h.replace("probe_req=0", "probe_req=1 probe_req=0"))))
+
+
+@case("S2: ready=1 only after the deadline", "INCONCLUSIVE", "is after the deadline records")
+def _():
+    return run(build(survey_events() + vehicle_events(ready_from=10 ** 9,
+                                                      extra=[(423000, ALIVE % (420800, 1, 0))])))
+
+
+@case("S2: deadline records before the survey completes", "INCONCLUSIVE",
+      "is not after the survey's done record", "frame is 97812 ms after the PID1 frame")
+def _():
+    return run(build(survey_events() + vehicle_events(deadline_at=100000)))
+
+
+@case("S2: held -> PID1 -> snapshot out of order", "INCONCLUSIVE", "out of order")
+def _():
+    ev = [(t, m) for t, m in survey_events() + vehicle_events() if m != HELD] + [(2190, HELD)]
+    return run(build(ev))
+
+
+@case("S2: a frame's kmsg timestamp steps back", "INCONCLUSIVE", "kmsg timestamps go backwards")
 def _():
     data = build(survey_events() + vehicle_events())
-    return run(data + b"6,5,1,-;something else\n")
+    return run(data + ("6,%d,1000,-;late frame stamped early\n" % (maxseq(data) + 1)).encode())
+
+
+@case("S2: survey t_ms disagrees with its frame timestamp", "INCONCLUSIVE", "but its frame is stamped")
+def _():
+    mut = lambda m: m.replace("t_ms=45000", "t_ms=48000") if m.startswith("mmpd-survey: s=4 part=1/2") else m
+    ev = survey_events() + vehicle_events()
+    return run(build([(t, mut(m)) for t, m in ev]))
+
+
+@case("S3: periodic samples clustered after a long delay", "INCONCLUSIVE",
+      "only 3 of 8 periodic samples observed within their time windows")
+def _():
+    return run(build(survey_events(times={s: 125000 + s for s in range(5, 10)}) + vehicle_events()))
+
+
+@case("S3: one late periodic sample (7 timed)", "PASS", "not a timed sample")
+def _():
+    return run(build(survey_events(times={5: 63000}) + vehicle_events()))
+
+
+@case("S3: periodic sample before its due time", "FAIL", "before its due time 75000")
+def _():
+    return run(build(survey_events(times={6: 70000}) + vehicle_events()))
+
+
+@case("S3: summary totals short of the subsys path", "FAIL", "summary samples_logged=9 periodic=8")
+def _():
+    ev = [(t, m.replace("samples_logged=10", "samples_logged=9")) for t, m in survey_events() + vehicle_events()]
+    return run(build(ev))
+
+
+@case("S3: done reads short", "FAIL", "done reads=288; the subsys path completes with 320")
+def _():
+    ev = [(t, m.replace("reads=320", "reads=288")) for t, m in survey_events() + vehicle_events()]
+    return run(build(ev))
+
+
+@case("S5: pmu-target ok names another node", "FAIL", "expected /soc@0/system-controller@14060000")
+def _():
+    ev = [(t, m.replace("node=/soc@0/system-controller@14060000", "node=/soc@0/other"))
+          for t, m in survey_events() + vehicle_events()]
+    return run(build(ev))
+
+
+@case("S5: change part count far out of range (rejected unparsed)", "FAIL", "record outside section 5")
+def _():
+    ev = [(t, "mmpd-survey: changes part=1/10000000 total=80000000 none" if m.startswith("mmpd-survey: changes")
+           else m) for t, m in survey_events() + vehicle_events()]
+    return run(build(ev))
+
+
+@case("S5: change total above the late-retry maximum (128 in 16)", "FAIL", "changes part/total out of range")
+def _():
+    regs = lambda s: [ON if (s + i) % 2 else OFF for i in range(16)]
+    ev = [(t, m.replace("/16 total=128", "/17 total=136")) for t, m in
+          survey_events(first="late_init", regs_fn=regs) + vehicle_events()]
+    return run(build(ev))
+
+
+@case("S5: s= beyond the late-retry path", "FAIL", "s=9 beyond the 9 samples")
+def _():
+    ev = survey_events(first="late_init") + vehicle_events()
+    extra = [(t + 1, m.replace("s=8 ", "s=9 ")) for t, m in ev if m.startswith("mmpd-survey: s=8 ")]
+    return run(build(ev + extra))
+
+
+def _mfc_interval(s):
+    r = base_regs()
+    if s in (4, 5):
+        r[NAMES.index("MFC")] = ON
+    return r
+
+
+@case("S6: transition across a missing sample: observation interval, kernel chain consistent", "PASS",
+      "(observation interval s4..s6)", "!CROSS-CHECK MISMATCH")
+def _():
+    return run(build(survey_events(regs_fn=_mfc_interval) + vehicle_events(),
+                     drop=lambda m: m.startswith("mmpd-survey: s=5 ")))
+
+
+@case("S6: kernel change chain inconsistent with the observations (reported)", "PASS",
+      "CROSS-CHECK MISMATCH: MFC s4->s6: kernel chain broken at s5")
+def _():
+    ev = [(t, m.replace("MFC:s5=on->s6=off", "MFC:s5=ind->s6=off"))
+          for t, m in survey_events(regs_fn=_mfc_interval) + vehicle_events()]
+    return run(build(ev, drop=lambda m: m.startswith("mmpd-survey: s=5 ")))
+
+
+@case("S6: kernel change entry contradicts an adjacent observed pair (reported)", "PASS",
+      "CROSS-CHECK MISMATCH: MFC s3->s4")
+def _():
+    ev = [(t, m.replace("MFC:s3=off->s4=on@45000", "MFC:s3=off->s4=on@45001"))
+          for t, m in survey_events(regs_fn=_mfc_interval) + vehicle_events()]
+    return run(build(ev))
+
+
+# Sol R1 reproduction fixtures (/mnt/ssd/sol-mm0a-r1, xz-compressed in mm0a-fixtures/):
+# (file, run() overrides, expected result, texts the report must contain)
+FIXTURES = [
+    ("baseline.bin", {}, "PASS", ["capture gaps: none"]),
+    ("bad-target-name.bin", {}, "FAIL", ["node=/different"]),
+    ("changes-memory.bin", {}, "FAIL", ["record outside section 5"]),
+    ("contradictory-duplicate-probe.bin", {}, "FAIL", ["probe/start frame (one of 2 conflicting copies)"]),
+    ("deadline-before-survey.bin", {}, "INCONCLUSIVE", ["is not after the survey's done record"]),
+    ("early-actual-timer.bin", {}, "INCONCLUSIVE", ["kmsg timestamps go backwards"]),
+    ("hidden-probe-in-gap.bin", {}, "INCONCLUSIVE", ["unaccounted capture loss"]),
+    ("last-heartbeats-missing.bin", {}, "INCONCLUSIVE", ["held-state evidence incomplete"]),
+    ("lost-counters-detected-no-seq.bin", {}, "INCONCLUSIVE", ["device-side loss reported"]),
+    ("missing-three.bin", {}, "INCONCLUSIVE", ["only 5 of 8"]),
+    ("missing-two.bin", {}, "PASS", ["capture loss accounted for by missing survey records"]),
+    ("no-runner-version.bin", {"version": None}, "INCONCLUSIVE", ["runner version not recorded"]),
+    ("oversized-changes.bin", {}, "FAIL", ["record outside section 5"]),
+    ("periodics-all-at-15s.bin", {}, "FAIL", ["before its due time"]),
+    ("ready-counter-duplicate.bin", {}, "FAIL", ["heartbeat probe_req=1,0", "malformed heartbeat"]),
+    ("ready-only-after-deadline.bin", {}, "INCONCLUSIVE", ["is after the deadline records"]),
+    ("six-samples-only-kernel-summary.bin", {}, "FAIL",
+     ["summary samples_logged=8 periodic=6", "done reads=256"]),
+    ("two-errors-actual-negative-metadata.bin", {"runner": "fail", "static": "fail"}, "FAIL",
+     ["static checks failed", "runner reported no success"]),
+    ("r5-serial-ready.bin", {"runner": None, "static": None}, "INCONCLUSIVE", ["no pmu-target ok record"]),
+]
+R7 = os.environ.get("MM0A_R7", "/mnt/ssd/mm0a-tools/r7-serial-ready.bin")
+R7_WANT = ["UFS probe frame accepted", "unaccounted capture loss", "heartbeat probe_req=1"]
+
+
+def fixture_runs(d):
+    import lzma
+    runs = []
+    for f, kw, exp, want in FIXTURES:
+        data = lzma.open(os.path.join(d, f + ".xz")).read()
+        runs.append(("fixture " + f, exp, want, lambda data=data, kw=kw: run(data, **kw)))
+    if os.path.exists(R7):
+        runs.append(("real capture int16-sleepu-r7 (probe+start run)", "FAIL", R7_WANT,
+                     lambda: run(open(R7, "rb").read())))
+    else:
+        print("skip  real capture int16-sleepu-r7: %s not present" % R7)
+    return runs
 
 
 def wrap_kernel(path):
@@ -431,26 +679,30 @@ def main():
     ap.add_argument("--expect")
     ap.add_argument("--want", action="append", default=[])
     ap.add_argument("-v", action="store_true")
+    ap.add_argument("--fixtures", default=os.path.join(HERE, "mm0a-fixtures"))
     a = ap.parse_args()
     if a.kernel:
         res, txt = run(build(wrap_kernel(a.kernel) + vehicle_events()))
-        ok = res["result"] == a.expect and all(w in txt for w in a.want)
+        ok = res["result"] == a.expect and all((w[1:] not in txt) if w.startswith("!") else (w in txt)
+                                               for w in a.want)
         if a.v or not ok:
             sys.stdout.write(txt)
         print("%s  kernel %s: %s (want %s)" % ("ok  " if ok else "BAD ", os.path.basename(a.kernel),
                                               res["result"], a.expect))
         return 0 if ok else 1
     bad = 0
-    for name, expect, want, fn in CASES:
+    runs = CASES + fixture_runs(a.fixtures)
+    for name, expect, want, fn in runs:
         res, txt = fn()
-        miss = [w for w in want if w not in txt]
+        miss = [w for w in want if (w[1:] in txt if w.startswith("!") else w not in txt)]
         ok = res["result"] == expect and not miss
         print("%s  %-80s %s" % ("ok  " if ok else "BAD ", name, res["result"]))
         if not ok or a.v:
             print("      want %s, missing texts %s" % (expect, miss))
             print("      " + txt.replace("\n", "\n      "))
         bad += not ok
-    print("mm0a-eval-test: %d cases, %d bad: %s" % (len(CASES), bad, "PASS" if not bad else "FAIL"))
+    print("mm0a-eval-test: %d cases (%d synthetic, %d fixture/real), %d bad: %s"
+          % (len(runs), len(CASES), len(runs) - len(CASES), bad, "PASS" if not bad else "FAIL"))
     return 1 if bad else 0
 
 

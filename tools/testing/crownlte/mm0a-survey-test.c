@@ -259,35 +259,46 @@ struct delayed_work {
 	struct work_struct work;
 	void (*fn)(struct work_struct *);
 	bool pending;
+	bool disabled;
 	s64 due;
 };
 struct workqueue_struct { int dummy; };
 static struct workqueue_struct unbound;
 static struct workqueue_struct *system_unbound_wq = &unbound;
 #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .fn = f }
+static int queue_refused;
 
+/* as kernel/workqueue.c: a disabled work item is not queued */
 static bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay)
 {
 	CHECK(wq == system_unbound_wq, "work queued elsewhere");
+	if (dw->disabled) {
+		queue_refused++;
+		return false;
+	}
 	CHECK(!dw->pending, "work queued twice");
 	dw->pending = true;
 	dw->due = now_ms + (s64)delay;
 	return true;
 }
 
-static bool cancel_delayed_work_sync(struct delayed_work *dw)
+static bool disable_delayed_work_sync(struct delayed_work *dw)
 {
 	bool p = dw->pending;
 
+	dw->disabled = true;
 	dw->pending = false;
 	return p;
 }
 
 struct notifier_block { int (*notifier_call)(struct notifier_block *, unsigned long, void *); };
 static struct notifier_block *reboot_nb;
+static bool sc_reboot_in_register;	/* reboot runs between registration and the first enqueue */
 static int register_reboot_notifier(struct notifier_block *nb)
 {
 	reboot_nb = nb;
+	if (sc_reboot_in_register)
+		nb->notifier_call(nb, 0, NULL);
 	return 0;
 }
 
@@ -338,6 +349,8 @@ int main(int argc, char **argv)
 		sc_decon = "nodev";
 	else if (!strcmp(sc, "unbound"))
 		sc_decon = "absent";
+	else if (!strcmp(sc, "early-reboot"))
+		sc_reboot_in_register = true;
 	else if (strcmp(sc, "normal"))
 		return fprintf(stderr, "unknown scenario %s\n", sc), 2;
 
@@ -351,6 +364,9 @@ int main(int argc, char **argv)
 		if (periodic == sc_reboot_after) {
 			now_ms += 5000;
 			reboot_nb->notifier_call(reboot_nb, 0, NULL);
+			/* a late requeue attempt after the terminal notifier is refused */
+			mmpd_queue_next();
+			CHECK(!mmpd_work.pending && queue_refused == 1, "requeue after reboot not refused");
 			break;
 		}
 		CHECK(mmpd_work.due == 15000 + 15000LL * periodic, "periodic %d due at %lld", periodic,
@@ -371,6 +387,12 @@ int main(int argc, char **argv)
 		exp_samples = 9;
 	else if (!strcmp(sc, "reboot"))
 		exp_samples = 2 + 3;
+	else if (!strcmp(sc, "early-reboot"))
+		exp_samples = 2;
+	if (!strcmp(sc, "early-reboot"))
+		CHECK(queue_refused == 1 && !mmpd_work.pending && nlines == 1 + 2 * samples,
+		      "early reboot: first enqueue refused %d, pending %d, %d lines",
+		      queue_refused, mmpd_work.pending, nlines);
 	CHECK(samples == exp_samples, "%s: %d samples, expected %d", sc, samples, exp_samples);
 	CHECK(nreads == 32 * samples, "%d reads for %d samples", nreads, samples);
 	for (i = 0; i < 32; i++)

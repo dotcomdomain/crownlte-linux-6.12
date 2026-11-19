@@ -11,7 +11,12 @@
 #    length, sample count).
 # 4. Each scenario's lines wrapped into a synthetic READY-only capture and
 #    judged by mm0a-eval.py: the expected PASS / INCONCLUSIVE / FAIL.
-# 5. mm0a-eval-test.py, the synthetic evaluator cases.
+# 5. mm0a-eval-test.py: the synthetic evaluator cases, Sol R1's reproduction
+#    fixtures (mm0a-fixtures/) and the real int16-sleepu-r7 capture if present.
+# 6. The over-range change record under a 64 MiB address-space limit.
+# 7. mm0a-dt-check.py on the committed trial/reference DTBs (PARTIAL without
+#    pack inputs), Sol's mutated DTBs (FAIL) and the pack binding against a
+#    tree without the UFS query guard (FAIL).
 # Usage: tools/testing/crownlte/mm0a-survey-test.sh   (from the kernel tree)
 set -eu
 drv=drivers/soc/samsung/exynos9810-pd-survey.c
@@ -70,12 +75,51 @@ run cfgmismatch PASS "candidate G2D verdicts=on:10,off:0,ind:0 stable=yes cfgmis
 run nodecon PASS
 run unbound PASS
 run reboot INCONCLUSIVE "summary record missing"
+run early-reboot INCONCLUSIVE "only 0 of 8 periodic samples"
 run nonode INCONCLUSIVE "none of the target records"
 run disabled INCONCLUSIVE "none of the target records"
 n=$(grep -c '^mmpd-survey: changes part=' "$t/toggle.txt")
 [ "$n" -eq 18 ] || fail "toggle: $n change lines, expected 18"
 awk '{ if (length($0) > m) m = length($0) } END { print "longest line:", m, "bytes" }' "$t"/*.txt
 
-echo "== evaluator cases"
+echo "== evaluator cases (synthetic, Sol R1 fixtures, real r7 capture if present)"
 python3 "$tt/mm0a-eval-test.py"
+
+echo "== bounded parsing under a 64 MiB address-space limit (Sol R1 S5)"
+fx=$tt/mm0a-fixtures
+xz -dc "$fx/changes-memory.bin.xz" > "$t/changes-memory.bin"
+rc=0
+( ulimit -v 65536; python3 "$tt/mm0a-eval.py" "$t/changes-memory.bin" --runner success \
+	--runner-version t --static pass > "$t/mem.log" 2>&1 ) || rc=$?
+tail -1 "$t/mem.log"
+[ "$rc" -eq 1 ] && ! grep -q MemoryError "$t/mem.log" || fail "changes-memory: rc $rc"
+
+echo "== DT check regressions (Sol R1 S4)"
+dtc=${MM0A_DTC:-/mnt/ssd/mm0a-out/scripts/dtc/dtc}
+i14=${MM0A_I14CHECK:-/mnt/ssd/int14-tools/i14check.py}
+if [ -x "$dtc" ] && [ -f "$i14" ]; then
+	P=exynos9810-crownlte-romram-v23a-int16-mm0a
+	for f in $P $P-ref dt-empty-node dt-mutation; do
+		xz -dc "$fx/$f.dtb.xz" > "$t/$f.dtb"
+	done
+	dtck() { python3 "$tt/mm0a-dt-check.py" --i14check "$i14" --dtc "$dtc" --ref "$t/$P-ref.dtb" "$@"; }
+	rc=0; dtck --trial "$t/$P.dtb" --dts-dir arch/arm64/boot/dts/exynos > "$t/dt1.log" || rc=$?
+	tail -1 "$t/dt1.log"
+	[ "$rc" -eq 3 ] || fail "trial DTB without pack inputs: rc $rc, expected 3 (PARTIAL)"
+	for f in dt-empty-node dt-mutation; do
+		rc=0; dtck --trial "$t/$f.dtb" > "$t/$f.log" || rc=$?
+		grep -E '^FAIL' "$t/$f.log" | head -3
+		[ "$rc" -eq 1 ] || fail "$f: rc $rc, expected 1 (FAIL)"
+	done
+	# the pack binding refuses a tree without the UFS query guard (52cf5131c)
+	if git cat-file -e 52cf5131c^{commit} 2>/dev/null && [ -d /mnt/ssd/mm0a-out ]; then
+		rc=0; dtck --trial "$t/$P.dtb" --extracted "$t/$P.dtb" --config /mnt/ssd/mm0a-out/.config \
+			--tree . --build-dir /mnt/ssd/mm0a-out --image /mnt/ssd/mm0a-out/arch/arm64/boot/Image \
+			--guard-commit 52cf5131c --survey-commit HEAD > "$t/dt2.log" || rc=$?
+		grep -E 'guard' "$t/dt2.log"
+		[ "$rc" -eq 1 ] && grep -q 'FAIL  binding: guard commit' "$t/dt2.log" || fail "binding without guard: rc $rc"
+	fi
+else
+	echo "skip: no $dtc or $i14"
+fi
 echo "mm0a-survey-test: PASS"
