@@ -749,3 +749,36 @@ SYNCHRONIZE CACHE completion. The fixes:
 - PC copy: `trial-romram-20261104\int16-sleepu-r6\`.
 
 **r5 must not be run.**
+
+## 14. int16-sleepu-r7: Sol 6.2 R3 on r6 (last round for the trial diagnostics)
+
+Sol 6.2 R3 on r6: CHANGES REQUIRED, small. It reproduced the r2/r3 verdicts on 18 synthetic streams and
+verified S7 and S11-S14 in source. This is the owner's last review round for these trial-only
+diagnostics, so the fixes simplify rather than add.
+- **S15, `84cdfb40d`:** on the trial path (static key on) the `Pending Wakeup Sources:` summary in
+  `pm_wakeup_pending()` now goes out with `printk_deferred()` (same text, `PM: PM: ...`). A synchronous
+  `pr_info()` there flushed the deferred per-source lines through the legacy console with IRQs off.
+  The daily path keeps the `pr_info()`.
+- **S16-S18 (RUN-SHEET):** the UFS window check is simplified.
+  - FAIL only on a failure seen directly inside an entry-exit window.
+  - PASS only with both W-LU done lines in the window, the first-read GOOD line before the next entry,
+    and no gap.
+  - Everything else is INCONCLUSIVE, with the lines listed for a human. The post-exit inference is
+    gone.
+  - A later `independent timer restart returned` clears the "ended by the deadline restart" mark.
+
+**Image** `fe55716f37f66bb682dc6522a9f02ef91ea7b7aef792575d2df6fa2a53b45e4c` (33,677,320 bytes,
+`84cdfb40d`, config unchanged).
+- Build rc 0, 0 warnings; a re-make compiles nothing.
+- W=1 on `wakeup.c`: only the pre-existing prototype warning.
+
+**DTB:** r4's `09d59e45`.
+
+**Pack `int16-sleepu-r7`:**
+- recovery.img `ac2c22950ec2b3d46b3aa610fff8dbd2a22f85797e55bc0f52dfa23c54f60c46`, 68,149,248 bytes;
+- it is r6 with only the Image replaced; DTB, ramdisk build-60, shim `bbea9590`, parent `a8198be0` and
+  restore `8763860c` are unchanged;
+- unpack-verify and a shim rebuild: only the Image and the build date differ;
+- PC copy: `trial-romram-20261104\int16-sleepu-r7\`.
+
+**r6 must not be run.**
