@@ -53,6 +53,7 @@ struct shm_plat_data {
 	void __iomem *v_zmb;
 	void __iomem *v_vss;
 	bool nomap;			/* modem_if is no-map (DT) */
+	bool modem_if_seen, cplog_seen;	/* R7 S15: the duplicate sentinels */
 	bool modem_if_dup;		/* a second modem_if node: refused */
 	bool cplog_dup;			/* a second cp_ram_logging node: unused */
 	phys_addr_t cplog_base;		/* cp_ram_logging, never mapped (D10) */
@@ -277,13 +278,17 @@ void shm_release_regions(void)
 
 static int __init modem_if_reserved_mem_setup(struct reserved_mem *remem)
 {
-	/* R6 (Sol R1 S5): a second node must not silently replace the first */
-	if (pdata.p_addr) {
+	/*
+	 * R6 (Sol R1 S5): a second node must not silently replace the first.
+	 * R7 (Sol R2 S15): an explicit flag, not p_addr (a node at 0 is still seen).
+	 */
+	if (pdata.modem_if_seen) {
 		pdata.modem_if_dup = true;
 		pr_err("second exynos,modem_if reservation at %pa: shm_ipc refuses to probe\n",
 		       &remem->base);
 		return 0;
 	}
+	pdata.modem_if_seen = true;
 	pdata.p_addr = remem->base;
 	pdata.t_size = remem->size;
 	pdata.nomap = of_get_flat_dt_prop(remem->fdt_node, "no-map", NULL) != NULL;
@@ -301,12 +306,13 @@ RESERVEDMEM_OF_DECLARE(modem_if, "exynos,modem_if", modem_if_reserved_mem_setup)
  */
 static int __init modem_if_reserved_cplog_setup(struct reserved_mem *remem)
 {
-	if (pdata.cplog_size) {
+	if (pdata.cplog_seen) {
 		pdata.cplog_dup = true;
 		pr_err("second exynos,cp_ram_logging reservation at %pa: neither is used for the LOG bin\n",
 		       &remem->base);
 		return 0;
 	}
+	pdata.cplog_seen = true;
 	pdata.cplog_base = remem->base;
 	pdata.cplog_size = remem->size;
 	pdata.cplog_nomap = of_get_flat_dt_prop(remem->fdt_node, "no-map", NULL) != NULL;
@@ -326,7 +332,12 @@ static bool shm_range_unmapped(phys_addr_t base, phys_addr_t size)
 {
 	unsigned long pfn, last;
 
-	if (!size)
+	/*
+	 * R7 (Sol R2 S14): whole pages only, and an end that does not wrap,
+	 * before the scan (a partial page would share a linear-map page).
+	 */
+	if (!size || !PAGE_ALIGNED(base) || !PAGE_ALIGNED(size) ||
+	    base + size - 1 < base)
 		return false;
 	last = PHYS_PFN(base + size - 1);
 	for (pfn = PHYS_PFN(base); pfn <= last; pfn++)
@@ -434,6 +445,7 @@ static int shm_probe(struct platform_device *pdev)
 		[SHM_WIN_IPC_OUTSIDE] = "IPC window outside modem_if",
 		[SHM_WIN_ZMB_EMPTY] = "no ZMB window",
 		[SHM_WIN_ZMB_OUTSIDE] = "ZMB window outside modem_if",
+		[SHM_WIN_ZMB_NOT_AFTER_IPC] = "ZMB window does not start where IPC ends",
 		[SHM_WIN_CP_OUTSIDE] = "CP DRAM size past modem_if",
 		[SHM_WIN_VSS_OUTSIDE] = "VSS window outside modem_if",
 		[SHM_WIN_VPARAM_OUTSIDE] = "VSS parameter window outside modem_if",
@@ -455,6 +467,12 @@ static int shm_probe(struct platform_device *pdev)
 	}
 	if (pdata.modem_if_dup) {
 		dev_err(dev, "more than one exynos,modem_if reservation: refused\n");
+		return -EINVAL;
+	}
+	/* R7 (Sol R2 S14): whole pages, no wrapping end */
+	if (!PAGE_ALIGNED(pdata.p_addr) || !PAGE_ALIGNED(pdata.t_size) ||
+	    pdata.p_addr + pdata.t_size - 1 < pdata.p_addr) {
+		dev_err(dev, "the modem_if reservation is not whole pages: refused\n");
 		return -EINVAL;
 	}
 	/* every window lies inside it: it must not be in the linear map */

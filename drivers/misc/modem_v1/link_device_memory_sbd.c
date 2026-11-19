@@ -98,6 +98,26 @@ static int sbd_layout_check(struct sbd_link_device *sl)
 	}
 	for (i = 0; i < sl->num_channels; i++) {
 		for (dir = 0; dir < ULDL; dir++) {
+			/*
+			 * R7 (Sol R2 S16): the ring length and the buffer size
+			 * go to the u16 fields of the CP's ring descriptor (and
+			 * of the kernel ring); a DL zero-copy ring gets an
+			 * 8-byte ZMB offset posted into each buffer.
+			 */
+			if (sl->link_attr[i].rb_len[dir] > U16_MAX ||
+			    sl->link_attr[i].buff_size[dir] > U16_MAX) {
+				mif_err("SBD: ring %u dir %u: length %u or buffer size %u does not fit 16 bits\n",
+					i, dir, sl->link_attr[i].rb_len[dir],
+					sl->link_attr[i].buff_size[dir]);
+				return -EINVAL;
+			}
+			if (dir == DL && sl->link_attr[i].zerocopy &&
+			    sl->link_attr[i].rb_len[dir] &&
+			    sl->link_attr[i].buff_size[dir] < sizeof(u64)) {
+				mif_err("SBD: zero-copy ring %u: buffer size %u < %zu (ZMB offset)\n",
+					i, sl->link_attr[i].buff_size[dir], sizeof(u64));
+				return -EINVAL;
+			}
 			desc_need += 2ULL * sizeof(u32) * sl->link_attr[i].rb_len[dir];
 			buff_need += (u64)sl->link_attr[i].rb_len[dir] *
 				     sl->link_attr[i].buff_size[dir];
@@ -623,6 +643,15 @@ static unsigned int init_ctrl_tables(struct sbd_link_device *sl, int num_iodevs,
 					strlen(iodevs[i].option_region)))
 				continue;;
 
+			/*
+			 * R7 (Sol R2 S15): id2ch[] and link_attr[] hold
+			 * MAX_LINK_CHANNELS entries; one more eligible channel
+			 * is not indexed, and the count returned (one past the
+			 * limit) makes sbd_layout_check() refuse the link.
+			 */
+			if (id >= MAX_LINK_CHANNELS)
+				return MAX_LINK_CHANNELS + 1;
+
 			/* Change channel to Qos priority */
 			if (iodevs[i].format == IPC_MULTI_RAW)
 				ch = qos_prio++;
@@ -693,8 +722,10 @@ int create_sbd_link_device(struct link_device *ld, struct sbd_link_device *sl,
 
 	sl->num_channels = init_ctrl_tables(sl, num_iodevs, iodevs);
 	/* R6 (Sol R1 S1): refuse at probe a layout INIT_START could not write */
-	if (sbd_layout_check(sl))
+	if (sbd_layout_check(sl)) {
+		sl->num_channels = 0;	/* R7: nothing iterates a refused table */
 		return -ENOSPC;
+	}
 
 	for (i = 0; i < sl->num_channels; i++)
 		init_ipc_device(sl, i, sbd_id2dev(sl, i));

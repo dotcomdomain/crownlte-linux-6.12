@@ -25,7 +25,8 @@
  * shm_probe() (shm_map_windows) and the check of the effective windows the
  * port maps or derives, for the table and the DT fallback alike
  * (shm_check_windows): IPC at least SHM_MAP_IPC_MIN_SIZE (the legacy 4 MiB
- * IPC map and the SBD layout live there), IPC, ZMB, the CP DRAM size, VSS
+ * IPC map and the SBD layout live there), ZMB starting where IPC ends (R7:
+ * the zero-copy offsets are IPC-relative), IPC, ZMB, the CP DRAM size, VSS
  * at cp_size and the VSS parameter window at cp + vss + ipc + zmb, all
  * inside modem_if.
  */
@@ -251,6 +252,7 @@ enum shm_win_check {
 	SHM_WIN_IPC_OUTSIDE,
 	SHM_WIN_ZMB_EMPTY,
 	SHM_WIN_ZMB_OUTSIDE,
+	SHM_WIN_ZMB_NOT_AFTER_IPC, /* R7 S18: ZMB must start where IPC ends */
 	SHM_WIN_CP_OUTSIDE,	/* CP DRAM size past modem_if */
 	SHM_WIN_VSS_OUTSIDE,	/* cp_size + vss_size */
 	SHM_WIN_VPARAM_OUTSIDE,	/* cp + vss + ipc + zmb + vparam_size */
@@ -271,6 +273,14 @@ static inline enum shm_win_check shm_check_windows(const struct shm_windows *w,
 		return SHM_WIN_ZMB_EMPTY;
 	if (!shm_range_in(0, t_size, w->zmb_off, w->zmb_size))
 		return SHM_WIN_ZMB_OUTSIDE;
+	/*
+	 * R7 (Sol R2 S18): the zero-copy offsets the AP posts and the CP
+	 * returns are relative to the IPC window and continue into ZMB
+	 * (link_device_memory_sbd.c: offset = ZMB position + IPC size), so
+	 * ZMB must start exactly where IPC ends.
+	 */
+	if ((unsigned long long)w->ipc_off + w->ipc_size != w->zmb_off)
+		return SHM_WIN_ZMB_NOT_AFTER_IPC;
 	if (w->cp_size > t_size)
 		return SHM_WIN_CP_OUTSIDE;
 	if (!shm_range_in(0, t_size, w->cp_size, w->vss_size))
