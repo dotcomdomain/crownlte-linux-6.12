@@ -1074,3 +1074,71 @@ Host test:
 - only the Image differs from r10 (unpack-verify and shim rebuild).
 
 **r10 must not be run.**
+
+## 19. int16-sleepu-r12: Sol 6.2 R4 on r11
+
+Sol: converging, no blockers. Verified: S14/S19 single-gadget ordering, S15/S20 locking and no re-arm
+after the halt; all three R3 traces are INCONCLUSIVE.
+
+**S22 (daily), `ee891de08`:** the r11 DCD-timeout veto could deny the hold to a genuine slow host:
+1. It enumerates while BC_STATUS still reads 0x85.
+2. The first read after its setups clears the activity.
+3. A later 0x81 cannot take the hold, because the host sends no more setups once it is on bulk traffic.
+
+4.9 classifies such a port as TIMEOUT_OPEN but keeps the USB path and lets enumeration decide
+(`max77705-muic.c:1401`; `usb_typec_manager_notifier.c:342` `cable_type_check()`, `:824`).
+
+The fix:
+- `h->dcd_host` overrides a DCD-timeout read when setups have been seen and the previous valid read
+  since the last disconnect showed no data contact (none, no VBUS, a charger class, or also a DCD
+  timeout).
+- A power-only port never sends a setup, so it never holds.
+- A read that changes from data contact to a DCD timeout (an attachment dwc3 did not report) still ends
+  the session.
+
+Host test:
+- New cables: a slow host, and an event that settles its detection to 0x81.
+- 435,984,839 sequences, 0 violations; 17/17 mutants killed.
+- The model found that a read without VBUS is an attachment boundary, and that clearing the override at
+  poll off is redundant (removed).
+
+**S21, `37c1f0754` (pre-existing ACK bug):**
+- Every `androidN` device is created with `MKDEV(0, 0)`, so `device_destroy()` could unregister another
+  gadget's device. The teardown now calls `device_unregister()` on its own device.
+- `android_opts` is cleared only by the gadget that owns it.
+
+**S23, `f37b69ccd`:**
+- The arm number is published inside `disable_irq()` / `enable_irq()`.
+- A noirq suspend callback records the arm whose noirq phase ran.
+- The IRQ thread marks its record `after its noirq suspend` (the wake interrupt) or `before its noirq
+  suspend: ambiguous` (an interrupt pending at the arm, replayed at `enable_irq()`, or one during the
+  suspend entry). Only the first kind corroborates a wake in the run sheet.
+
+**S24 (run sheet):**
+- The deadline evidence must come before `diagnostic deadline reached` in the framed serial.
+- Both captures are scanned for any other reason and for every restart return: the child's `restart
+  returned`, and PID1's `independent timer event=3` and `independent restart syscall returned`
+  (`init.c:847-865`).
+- The positive evidence and the open-window tail come only from framed serial.
+- Sol's three R4 cases each PASS with the r11 check and are INCONCLUSIVE with r12.
+- 43 synthetic logs; 20/20 rule mutants caught.
+
+**Daily impact:**
+- A slow PC host whose port first reads a DCD timeout now keeps the phone awake for its session, as on
+  4.9.
+- Power-only ports still never do.
+- Dropping one of two gadgets no longer removes the other's `android_usb` device.
+- Each suspend with a wake arm now briefly disables the PMIC interrupt to publish the arm number.
+
+**Image** `e402489f46843cae26294e159bc9c663102bad77c82ff4b00dc6065217462e1e` (`f37b69ccd`).
+- Build rc 0; a re-make compiles nothing.
+- W=1: only the two pre-existing ACK prototype warnings.
+- `android-uevent-test` 25, `e9810-sleep-test` 142, `sleepu-plan-test` PASS, `s2mps18-irqmask-test` 30.
+
+**DTB:** r4's `09d59e45`.
+
+**Pack `int16-sleepu-r12`:**
+- recovery.img `0d8e9b9d5a6915cc3dded4f8d57da720d5b5cc6464a02f8703df8d82c7569140`;
+- only the Image differs from r11 (unpack-verify and shim rebuild).
+
+**r11 must not be run.**
