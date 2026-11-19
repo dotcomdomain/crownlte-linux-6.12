@@ -906,11 +906,17 @@ EXPORT_SYMBOL_GPL(pm_print_active_wakeup_sources);
 
 #ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
 /*
- * crownlte trial (int16-sleepu-r5; only with DT /chosen
+ * crownlte trial (int16-sleepu-r5, r6; only with DT /chosen
  * crownlte,trial-wakeup-names): at a suspend abort, every active wakeup
  * source on its own line. The "Pending Wakeup Sources:" summary is cut at
  * MAX_SUSPEND_ABORT_LEN (256) bytes and the per-source pm_pr_dbg() lines
  * need pm_debug_messages, so long trial names could hide a source.
+ * A snapshot for counter-triggered aborts only (r6, Sol R2-S14): it runs when
+ * pm_wakeup_pending() finds the wakeup counters changed; an abort through
+ * pm_abort_suspend alone (pm_system_wakeup()) bypasses it, and a source can
+ * relax between that decision and this scan. printk_deferred (Sol R2-S10):
+ * this can run with IRQs off (under s2idle_lock, in syscore suspend), where a
+ * synchronous legacy console (no_console_suspend) must not be flushed.
  */
 static void crownlte_trial_print_pending(void)
 {
@@ -924,15 +930,15 @@ static void crownlte_trial_print_pending(void)
 		if (!ws->active)
 			continue;
 		if (++n > 32) {
-			pr_info("crownlte trial: pending wakeup source: (more not shown)\n");
+			printk_deferred(KERN_INFO "PM: crownlte trial: pending wakeup source: (more not shown)\n");
 			break;
 		}
-		pr_info("crownlte trial: pending wakeup source: %s (event_count %lu active_count %lu)\n",
-			ws->name, ws->event_count, ws->active_count);
+		printk_deferred(KERN_INFO "PM: crownlte trial: pending wakeup source: %s (event_count %lu active_count %lu)\n",
+				ws->name, ws->event_count, ws->active_count);
 	}
 	srcu_read_unlock(&wakeup_srcu, srcuidx);
 	if (!n)
-		pr_info("crownlte trial: pending wakeup source: none active (an event was counted)\n");
+		printk_deferred(KERN_INFO "PM: crownlte trial: pending wakeup source: none active (an event was counted)\n");
 }
 #else
 static inline void crownlte_trial_print_pending(void)

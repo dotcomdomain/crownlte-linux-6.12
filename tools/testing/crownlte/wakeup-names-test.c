@@ -154,6 +154,10 @@ int main(void)
 	T(!strcmp(fmt(64, "x", -1, "a b\tc", 1, 1), "x:a_b_c:1"));
 	T(!strcmp(fmt(64, "x", -1, "%s%n%x", 1, 1), "x:_s_n_x:1"));
 	T(!strchr(fmt(64, "y", 0, "%%%%", 1, 1), '%'));
+	/* r6: the dentry-derived base is filtered too */
+	T(!strcmp(fmt(64, "status%ready", -1, "init", 1, 1), "status_ready:init:1"));
+	T(!strcmp(fmt(64, "a b\tc", 0, "x", 2, 2), "a_b_c-0:x:2"));
+	T(!strcmp(fmt(64, "[timerfd]", -1, "x", 3, 3), "[timerfd]:x:3"));
 	T(!strcmp(fmt(64, "x", -1, "0123456789abcdefXYZ", 2, 2), "x:0123456789abcde:2"));
 	T(!strcmp(fmt(64, "x", -1, "", 3, 3), "x::3"));
 	T(!strcmp(fmt(64, "x", -1, NULL, 3, 3), "x::3"));

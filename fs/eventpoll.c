@@ -1489,6 +1489,8 @@ static int reverse_path_check(void)
 #ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
 /* crownlte trial (int16-sleepu-r4): include/linux/crownlte_trial_wakeup.h */
 DEFINE_STATIC_KEY_FALSE(crownlte_trial_wakeup_names);
+/* used by ufshcd and af_netlink, which may be modules (Sol R2-S12) */
+EXPORT_SYMBOL_GPL(crownlte_trial_wakeup_names);
 
 static int __init crownlte_trial_wakeup_names_init(void)
 {

@@ -5744,20 +5744,26 @@ void ufshcd_release_scsi_cmd(struct ufs_hba *hba,
 }
 
 /*
- * crownlte trial (int16-sleepu-r5; only with the trial suspend diagnostic on,
- * DT /chosen crownlte,trial-wakeup-names): the first READ that completes
- * GOOD after a successful W-LU system resume, as positive evidence that UFS
- * serves reads again (RUN-SHEET UFS verdict). Logged once per resume.
+ * crownlte trial (int16-sleepu-r5, r6; only with the trial suspend diagnostic
+ * on, DT /chosen crownlte,trial-wakeup-names): the first READ that completes
+ * GOOD with data actually transferred (bufflen minus the residual set by
+ * ufshcd_transfer_rsp_status(), > 0; Sol R2-S11) after a successful W-LU
+ * system resume, as positive evidence that UFS serves reads again (RUN-SHEET
+ * UFS verdict). Logged once per resume with printk_deferred (Sol R2-S10: this
+ * runs in the completion IRQ, before scsi_done()).
  */
 static void ufshcd_crownlte_rd_probe(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
 	unsigned char op = cmd->cmnd[0];
+	int done = (int)scsi_bufflen(cmd) - scsi_get_resid(cmd);
 
-	if (cmd->result || !(op == READ_6 || op == READ_10 || op == READ_12 || op == READ_16) ||
+	if (cmd->result || done <= 0 ||
+	    !(op == READ_6 || op == READ_10 || op == READ_12 || op == READ_16) ||
 	    !atomic_xchg(&hba->crownlte_rd_probe, 0))
 		return;
-	dev_info(hba->dev, "crownlte: UFS first read after system resume: LUN %llu opcode %02x %u bytes: GOOD\n",
-		 (unsigned long long)cmd->device->lun, op, scsi_bufflen(cmd));
+	printk_deferred(KERN_INFO "%s %s: crownlte: UFS first read after system resume: LUN %llu opcode %02x %d of %u bytes: GOOD\n",
+			dev_driver_string(hba->dev), dev_name(hba->dev),
+			(unsigned long long)cmd->device->lun, op, done, scsi_bufflen(cmd));
 }
 
 /**
@@ -5785,7 +5791,9 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
 			ufshcd_update_monitor(hba, lrbp);
 		ufshcd_add_command_trace(hba, task_tag, UFS_CMD_COMP);
 		cmd->result = ufshcd_transfer_rsp_status(hba, lrbp, cqe);
-		if (unlikely(atomic_read(&hba->crownlte_rd_probe)))
+		/* static key first: nothing but a patched-out branch when the trial is off */
+		if (crownlte_trial_wakeup_names_on() &&
+		    unlikely(atomic_read(&hba->crownlte_rd_probe)))
 			ufshcd_crownlte_rd_probe(hba, cmd);
 		ufshcd_release_scsi_cmd(hba, lrbp);
 		/* Do not touch lrbp after scsi done */

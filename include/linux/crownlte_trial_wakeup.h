@@ -24,8 +24,9 @@
  * Pure (host-tested, tools/testing/crownlte/wakeup-names-test.sh): @buf =
  * "<base>[-<nlproto>]:<comm>:<tgid>[/<gtgid>]" in at most @n bytes, NUL
  * included. <base> is shortened first, so the registrant always shows;
- * <comm> bytes outside 0x21..0x7e, and '%', become '_' (at most 15 are
- * used; the names end up in log text, never use one as a format).
+ * bytes outside 0x21..0x7e, and '%', become '_' in <comm> (at most 15 are
+ * used) and, r6 (Sol R2-S13), in <base> too (a dentry name such as a FIFO
+ * "status%ready"); the names end up in log text, never use one as a format.
  * @nlproto < 0: not a netlink socket. "/<gtgid>" only when it differs from
  * @tgid (the registrant runs in another PID namespace). @base must not
  * overlap @buf.
@@ -56,8 +57,8 @@ static inline void crownlte_trial_ws_format(char *buf, unsigned long n, const ch
 	bl = base ? strlen(base) : 0;
 	if (bl > n - 1 - tl)
 		bl = n - 1 - tl;
-	if (bl)
-		memcpy(buf, base, bl);
+	for (i = 0; i < bl; i++)
+		buf[i] = (base[i] > 0x20 && base[i] < 0x7f && base[i] != '%') ? base[i] : '_';
 	memcpy(buf + bl, tail, tl + 1);
 }
 
