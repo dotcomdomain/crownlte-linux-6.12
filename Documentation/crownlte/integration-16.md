@@ -547,3 +547,93 @@ with the plan lines present.
   `sys.usb.state=adb` the ffs-ready action sets. UsbDeviceManager could then cycle `sys.usb.config`
   and restart adbd, the TCP adb the unattended run's screen-off helper needs. That needs a phone check
   first.
+
+## 11. int16-sleepu-r4: UFS SYNCHRONIZE CACHE, trial wakeup-source names
+
+**Finding (int16-sleepu-r3, 2026-11-19).** The firmware fix of section 10 held: no fallback in the
+three suspend windows, and freezing completed in 0.011-0.014 s. All three attempts then failed in
+device suspend, the same way each time:
+- **UFS:** sd's suspend sends SYNCHRONIZE CACHE(10), because the UFS LU reports its write cache on.
+  The read-only guard rejected opcode 35 with DATA_PROTECT (four times, with sd's retries).
+  `sd_sync_cache()` forgives only ASC 0x20, 0x3a and 0x74/0x71, so `scsi_bus_suspend` returned -5
+  (`last_failed_dev=0:0:0:0`, step suspend).
+- **NETLINK:** `PM: Pending Wakeup Sources: NETLINK` appeared about 10 ms after dwc3's `crownlte
+  system suspend entry` (cable in, gadget configured). An EPOLLWAKEUP listener on a netlink socket got
+  a message; the name says neither which process nor which protocol.
+
+**UFS guard (`970a82adb`).** SYNCHRONIZE CACHE(10) 0x35 and (16) 0x91 are completed locally with GOOD.
+They are never sent: a flush makes the device write.
+- **Match:** only exactly sd's form (`sd_sync_cache()`, `sd_setup_flush_cmnd()`): every byte after the
+  opcode 0 (whole medium, no IMMED, group 0, control 0), and no data. Any other form stays rejected.
+- **Why GOOD is right:** under the guard no host write ever reached the device, so its cache holds no
+  host data to flush.
+- **Code:** `ufshcd_read_only_local_good()` sits in `ufshcd-readonly.h` next to the pass table, and
+  `ufshcd_queuecommand()` checks it first, inside the unchanged gate.
+- **Log line** (rate-limited, with a running count): `diagnostic completes SCSI opcode 35 locally
+  with GOOD, not sent to the device (no host write reached it: nothing to flush) #N`.
+
+| Policy | Opcodes (control byte 0, no data-out) |
+|---|---|
+| sent (unchanged) | 00, 03, 08, 12, 1a (6 bytes); 25, 28, 5a (10); a0, a8 (12); 88, 9e/10 (16); 1b with byte4 01 or 10 (byte1 0/1); 1b POWERDOWN (30) only through the system-PM exception |
+| completed locally with GOOD (new) | 35 (10 bytes), 91 (16 bytes), all bytes after the opcode 0, no data |
+| rejected, DATA_PROTECT (unchanged) | everything else: other SYNCHRONIZE CACHE forms, every write, UNMAP, WRITE SAME, FORMAT, WRITE BUFFER, SECURITY PROTOCOL, MODE SELECT, 1b STOP/SLEEP/LOEJ outside system PM |
+
+- **Gating** is unchanged: `CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO=y` plus DT
+  `crownlte,read-only-diagnostic`. Every current crownlte DTB has that property, the daily int14 DTB
+  too, because 6.12 still runs storage read-only (`ufs-write-plan.md`). So the change applies exactly
+  where the guard applies; without the property commands reach the device unchanged.
+- **Suspend path, read from the code:**
+  - sd sends only SYNCHRONIZE CACHE. UFS sets no `manage_*_start_stop`, so there is no START STOP.
+  - The device W-LU suspend sends SSU POWERDOWN `{1b 00 00 00 30 00}`. The system-PM exception passes
+    it (`crownlte_sys_pm` is set at `.prepare`, `pm_op_in_progress` during the W-LU suspend;
+    spm_lvl 5, link off).
+  - Resume with the link off does a full reset and restore, then SSU ACTIVE (10), which the table
+    passes.
+  - sd runtime PM stays forbidden: there is no `UFSHCD_CAP_RPM_AUTOSUSPEND`, so `rpm_autosuspend` is 0.
+    Nothing changes outside system suspend and shutdown (`sd_shutdown()` syncs too).
+- **Never run on hardware:** this device suspend and resume path.
+- **Host test** `tools/testing/crownlte/ufs-ro-guard-test.sh`: 3,101,876 checks, 0 failures. It
+  covers every opcode at lengths 1-16, the 1b and 9e rules, every single-bit change of the two local
+  forms, and 3 M random CDBs. 7/7 mutants killed.
+
+**Trial wakeup-source names (`0e751c999`; TEST-ONLY).**
+- **Build and gate:** `CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES` (one line in `crownlte-int14.config`). It
+  acts only with DT `/chosen crownlte,trial-wakeup-names`
+  (`exynos9810-crownlte-trial-wakeup-names.dtsi`), which only `romram-v23a-int16-sleepu` includes.
+  The daily and the other int16 trial DTBs rebuilt at `0e751c999` are byte-identical to section 10's.
+- **Names:** right after the Android vendor hook in `ep_create_wakeup_source()` (64-byte buffer),
+  sources are named after the task that calls `epoll_ctl()`:
+  - `eventpoll:<comm>:<tgid>[/<global tgid>]` for an epoll set's own source;
+  - `<dentry>[-<netlink protocol>]:<comm>:<tgid>[/<global tgid>]` per item, e.g.
+    `NETLINK-15:healthd:412/1735` (15 = NETLINK_KOBJECT_UEVENT, 0 = NETLINK_ROUTE).
+  The tgid is the one the task sees (logcat, Android init); `/<global>` is added only when it differs.
+- **Netlink log:** `net/netlink/af_netlink.c` logs each delivery to a netlink socket while a suspend
+  runs its device phases (`pm_suspend_target_state` set; at most 32 lines per 5 s). Each line gives
+  the receiving protocol and portid, the sender, and the content: a uevent's `action@devpath`, or the
+  nlmsg type plus interface, flags and change for RTM_NEWLINK/RTM_DELLINK.
+- **Not silenced:** r4 is the diagnostic run for NETLINK.
+- **Host test** `wakeup-names-test.sh`: 255 checks; 5/5 mutants killed.
+
+**Build:** Image `4357fabd556638a7267eefb2113cde42e8cea802466c7f962c17ab289434e1e8` (33,677,320
+bytes), config `31502178` = `crownlte-int14.config`.
+- `make` rc 0 with 0 warnings, and a re-make compiles nothing.
+- W=1 on `ufshcd.c`, `eventpoll.c` and `af_netlink.c` adds no warning (only the two upstream
+  kerneldoc warnings of `ep_get_upwards_depth_proc`).
+
+DTB `romram-v23a-int16-sleepu`
+`09d59e45e192a3a19785983a8973ef1400df29e8f57883511118f551697c605e` = section 10's `5d2f63d9` + that one
+property (`int16-tools/r4check.py` PASS).
+
+**Pack `int16-sleepu-r4`:**
+- recovery.img `492003cf4892b7092c76ae58ea278fee9428cb73908c12ecfc2dbdf5aceee9c1`, 68,149,248 bytes;
+- it is r3 with the new Image and DTB; ramdisk build-60, shim `bbea9590`, parent `a8198be0` and
+  restore `8763860c` are unchanged;
+- unpack-verify: outside the blobs the loaders differ only in the build date, and a shim rebuild
+  reproduces both loaders;
+- PC copy: `trial-romram-20261104\int16-sleepu-r4\`.
+
+**r3 must not be run any more.** The RUN-SHEET int16-sleepu section has the greps:
+- the local-completion line;
+- no `scsi_bus_suspend returns`;
+- no UFS error after the first suspend;
+- the full `Pending Wakeup Sources:` and `Last active Wakeup Source:` names, and the netlink lines.
