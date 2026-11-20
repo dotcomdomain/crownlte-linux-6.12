@@ -21,10 +21,16 @@ there is no command-line override.
 """
 import argparse, hashlib, json, os, subprocess, sys, tempfile, time, zlib
 
-# approved UFS query-guard commit -> the marker string its Image must contain.
-# Empty until crownlte-ufs-query-guard is approved: no pack can pass the binding before.
-PINNED_GUARDS = {}
-GUARD_MARKER = "ufs diag guard self-test:"
+# approved UFS query-guard commits -> the marker string their Image must contain, in priority order
+# (the record names the first one that is an ancestor of HEAD). crownlte-ufs-query-guard was approved
+# with HEAD 6f98cf1a5 (Image 2a87dff9...); its kernel code is identical to 19b844229 (later commits are
+# model/docs only). The marker is a guard format string compiled into that Image: the boot-time
+# `ufs diag guard self-test: PASS` line prints only after the UFS probes, never in a held MM0a run.
+GUARD_MARKER = "ufs diag guard: refused query: function"
+PINNED_GUARDS = {
+    "6f98cf1a5c045007e357b375a314b2c6c17d61c2": GUARD_MARKER,    # approved crownlte-ufs-query-guard HEAD
+    "19b844229dc36d5eb1222adfbc0de8ba448f45c4": GUARD_MARKER,    # its kernel code commit
+}
 # reviewed exynos9810-pd-survey.c blobs (git rev-parse <commit>:drivers/soc/samsung/exynos9810-pd-survey.c)
 PINNED_SURVEY_BLOBS = {
     "45646d26ecbe7226a4245ab03bd50b689131be75": "fix round 1 (40985447b, disable_delayed_work_sync)",
@@ -32,8 +38,18 @@ PINNED_SURVEY_BLOBS = {
 SURVEY_MARKER = "mmpd-survey: pmu-target ok node="
 # reviewed ROM-RAM shim builds for the MM0a pack (R4 S15): sha256 of the flat loadable image (the boot
 # kernel part) -> {"elf": sha256 of shim-out/uniLoader.o, "config": sha256 of shim-out/.config}.
-# Empty until the MM0a pack's shim is built and reviewed; no pack passes before.
+# Empty until the MM0a pack's shim is built and reviewed; no pack passes before. It cannot be
+# filled earlier: every loader build embeds its build date (shim Makefile: VER_TAG = git short hash
+# + BUILD_DATE, and pack-rom-ram.py does not set BUILD_DATE), so only the pack's own loader can be
+# pinned.
 PINNED_SHIMS = {}
+# the approved shim source (brief section 7 and pack-rom-ram.py): the shim commit -> the sha256 of
+# the shim config the packer copies to shim-out/.config. Checked against the pack's shim-src git
+# HEAD and shim-out/.config.
+PINNED_SHIM_SOURCES = {
+    "bbea9590ba9bf57c673cee723e4e6817c08cdea7":
+        {"config_sha256": "f2b33db7002e1ec28417ec5b9e12a839c61fac0b2e5d0391f7fe12b1cc9cd4e9"},
+}
 # approved initramfs images (R4 S16): sha256 -> (size, name)
 PINNED_RAMDISKS = {
     "2ff23fe1a0b7983ebd17c5b71cbd54d76b655937f75928f7c0cf86aa26a80a37": (404127, "rom-ram build-60"),
@@ -142,7 +158,7 @@ def main():
     tree, bd = os.path.realpath(a.tree), os.path.realpath(a.build_dir)
     head = git(tree, "rev-parse", "HEAD").stdout.strip()
     st = git(tree, "status", "--porcelain", "--untracked-files=no")
-    guard = next((c for c in sorted(PINNED_GUARDS)
+    guard = next((c for c in PINNED_GUARDS
                   if git(tree, "merge-base", "--is-ancestor", c, "HEAD").returncode == 0), None)
     blob = git(tree, "rev-parse", "HEAD:" + SURVEY_FILE).stdout.strip()
     img = open(os.path.join(bd, "arch/arm64/boot/Image"), "rb").read()
