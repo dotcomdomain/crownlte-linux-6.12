@@ -18,8 +18,8 @@ retry), after earlier kernel init has run. It is the *state at subsys_initcall*.
 attribute that state to the bootloader: a kernel component that ran earlier could have changed a
 domain. The evaluator labels it that way.
 
-**Status.** Code, DT, host tests and the build are done; Sol R1, R2 and R3 fix rounds applied (sections
-11-13; rounds 2 and 3 changed host tools only).
+**Status.** Code, DT, host tests and the build are done; Sol R1-R4 fix rounds applied (sections 11-14;
+rounds 2-4 changed host tools only).
 Not done yet: the merge onto the UFS query-guard branch (waits for that branch's approval), the pack,
 the pack-stage DT/binding checks (section 6), the next Sol review and the run.
 
@@ -168,7 +168,7 @@ mmpd-survey: candidate G2D verdicts=on:10,off:0,ind:0 stable=yes cfgmismatch_sam
 
 ```
 tools/testing/crownlte/mm0a-eval.py <pack-dir>/serial-ready.bin --runner success|fail \
-    --runner-version <v> --static pass|fail [--json out.json]
+    --runner-version <v> --static pass|fail --capture-log <pack-dir>/capture.log [--json out.json]
 ```
 
 The last line is `mm0a-eval: RESULT=<PASS|INCONCLUSIVE|FAIL>` (exit 0 / 2 / 1). `--runner` is the trial
@@ -206,6 +206,31 @@ wherever it appears (the brief's patterns; `DEBUG:` does not match `BUG:`).
   capture do). Its constant fields (`USB stage`, `errno`, `udc`, `kernel`, `ufs_stage`, `ufs_errno`,
   `sleep_ok`) must be identical in every heartbeat of the run. The timer record must full-match, with
   `errno=0` and `clock_sample_valid=1`. Anything else is malformed: INCONCLUSIVE.
+
+**Fix round 4 rules** (section 14), all INCONCLUSIVE unless stated:
+- **End of capture.** `--capture-log` (the READY-only script's `capture.log`) must show:
+  - exactly one port open, from 0 bytes;
+  - `READY sent`;
+  - exactly one drop whose running total equals the file size;
+  - the port gone after the drop;
+  - `done bytes=` equal to the file size, as the last line.
+
+  That is, the stream ended because the phone restarted, and the file holds every byte received.
+  `PROBE`/`START` in the log is a FAIL. Without a log the end of the capture is not established.
+- **Vehicle records.**
+  - Heartbeat k must exist with `elapsed_ms` in [15000 k, 15000 k + 2000] for every k up to the
+    deadline (build-60 writes 28). Heartbeat 0 must be `ready=0` and the frame right after the
+    snapshot.
+  - `crownlte-diag:`/`mmpd-survey:` text anywhere but the start of a record is malformed.
+  - Every timer event record must be well formed with `reason=1 errno=0 clock_sample_valid=1`; only
+    events 1 and 2, each at most once.
+  - The deadline record at most once.
+  - Any build-60 restart-path record (`independent restart syscall returned`, `... timer restart
+    returned`, `early restart returned`, timer child reaped/creation failed/waitpid failed, `host DONE
+    frame accepted`, stage disabled) makes the run INCONCLUSIVE, whatever the runner says.
+- **Kernel summary.** Any CROSS-CHECK MISMATCH is INCONCLUSIVE.
+- **Frame headers.** Canonical decimal only: a leading zero, or a line over 4096 bytes, is a malformed
+  header. Copy identity keeps every header field as spelled.
 
 Because every gap or absent record is INCONCLUSIVE, the brief's "at least 6 of 8 periodic samples" rule
 is still checked but cannot by itself make a run with lost samples PASS.
@@ -267,7 +292,8 @@ with `!` (reported even when every STATUS reads `on`); the per-domain verdict ta
 between consecutive observed samples with its time; a change across a missing sample is shown with its
 observation interval (`s4..s6`). The report labels s=0 as the state at subsys_initcall ("What s=0 shows", top).
 
-**Kernel cross-check** (reported as `CROSS-CHECK MISMATCH`, does not change the result): for every pair
+**Kernel cross-check** (reported as `CROSS-CHECK MISMATCH`; since fix round 4 any mismatch makes the run
+INCONCLUSIVE, section 14): for every pair
 of consecutive observed samples, the kernel's change entries must equal the host's exactly (values and
 `@t_ms`). Across a missing sample, the kernel's entries for that interval must chain from the first
 observed value to the last. Every kernel entry must agree with each observed endpoint. The candidate
@@ -379,6 +405,23 @@ same 33 pre-existing dtc warnings as the int16 trial DTBs.
    That Image must have the record's sha256; its embedded config the record's sha256 and the required
    options; and it must hold the pinned guard marker and the survey marker. That DTB must have the
    record's trial DTB sha256, and it is the one the DT checks compare.
+
+   Fix round 4 adds (section 14), all needed for PASS (`--parent` is now required):
+   - **pinned shim** (S15): the flat loadable image, `uniLoader.o` and `shim-out/.config` must match
+     `PINNED_SHIMS`. `arch_load_kernel`'s GOT copy-length operands (decoded adrp + ldr) must equal the
+     ELF's `kernel_size` and `ramdisk_size`, and every GOT word must be 0 or a linker symbol value;
+   - **pinned parent** (S20): the recovery.img is the parent's size; its header differs from the parent
+     only in the kernel size and the id; its ramdisk/second/dt parts are the parent's; every part's
+     padding is zero;
+   - **ramdisk and handoff FDT** (S16): the shim's ramdisk must be a pinned one (`PINNED_RAMDISKS`,
+     build-60 `2ff23fe1`, 404127 bytes) and the record's. The handoff FDT is then computed by compiling
+     the shim's `ramdisk_handler_patch_dtb()` sequence on the shim's own libfdt sources
+     (`fdt_open_into` into a zeroed `fdt_buf`; size from the ELF symbol, cross-checked against
+     `CONFIG_FDT_BUF_SIZE`; then `/chosen` `linux,initrd-start`/`-end`). The patch must succeed, the
+     handoff FDT must equal the embedded DTB plus exactly those two properties with the expected
+     values, and both digests are reported;
+   - **record types and dtc** (S19): every record field is type-checked before use; dtc runs under a
+     timeout and its failure is a controlled FAIL.
 
 The guard branch keeps the existing `CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO` option
 (`/mnt/ssd/ufsq/drivers/ufs/host/Kconfig:155`), which the required options include. The pinned commit and
@@ -532,14 +575,23 @@ counters `kmsg_lost=0 cache_dropped=0`) would now make a run INCONCLUSIVE by the
 3. Pin the approved guard commit in `PINNED_GUARDS` (`mm0a-build-record.py`) by a reviewed commit. If
    the merge changes the survey driver blob, pin the reviewed blob too. Make the build record from the
    clean merged tree (`mm0a-build-record.py`, section 6) and record its sha256 in PROVENANCE.
-4. Sol review, then pack. Run `mm0a-dt-check.py --record <D>/record.json --recovery <pack>/recovery.img
-   --shim-elf <pack>/shim-out/uniLoader.o` with `--trial`/`--ref` from `<D>`. Only `mm0a-dt-check: PASS` (exit 0) clears the static item;
-   `PARTIAL` does not.
+4. Sol review, then pack (`pack-rom-ram.py`, build-60 ramdisk, the pinned parent). Review the pack's shim
+   build and pin it (`PINNED_SHIMS` in `mm0a-build-record.py`: the flat image sha256 -> `uniLoader.o` and
+   `shim-out/.config` sha256) by a reviewed commit. Then run:
+
+   ```
+   mm0a-dt-check.py --record <D>/record.json --recovery <pack>/recovery.img
+       --shim-elf <pack>/shim-out/uniLoader.o --parent <packer parent> [--shim-src <pack>/shim-src]
+   ```
+
+   with `--trial`/`--ref` from `<D>`. Only `mm0a-dt-check: PASS` (exit 0) clears the static item;
+   `PARTIAL` does not. Record the reported handoff FDT sha256 in PROVENANCE.
 5. The capture-script check (READY-only: contains `CROWNLTE-UFS-READY-1`, not `CROWNLTE-UFS-PROBE-1` or
-   `CROWNLTE-ROMRAM-START-1`), then `run-trial.sh <pack-dir> 470 <pack-dir>\ready-capture.ps1`. With the
+   `CROWNLTE-ROMRAM-START-1`; it must keep the s1b-r5 `capture.log` lines `open`, `READY sent`, `drop ...
+   (total N)`, `done bytes=`), then `run-trial.sh <pack-dir> 470 <pack-dir>\ready-capture.ps1`. With the
    current serial reader a run with any splice loss is INCONCLUSIVE (section 12); the clean-capture work
    on the PC serial reader should land first.
-6. Judge with `mm0a-eval.py` (section 4), passing the runner status and version.
+6. Judge with `mm0a-eval.py` (section 4), passing the runner status and version and `--capture-log`.
 
 ## 11. Fix round 1 (GPT-6.2-Sol R1, high: CHANGES)
 
@@ -672,3 +724,44 @@ and `227286c6...`).
 
 No fuzz run crashed or hung, and the slowest case took 6 ms. This build's own record and Image, in a
 synthetic shim and recovery.img, still FAIL only for the missing approved guard.
+
+## 14. Fix round 4 (GPT-6.2-Sol R4: CHANGES; host tools only)
+
+Sol resolved R3 P1 (flag and extra-field conflicts) and P2 (payload location in the genuine r12 shim; Sol
+read `pack-rom-ram.py`, `start.S`, `load-kernel.c`, `linker.lds.S` and the linked instructions: Image at
++0xb000, input DTB at +0x202a000; hashes match). The driver, the DT and the Image are unchanged
+(`847e3129...`; DTBs `3aeba28f...`/`227286c6...`). Sol's reproductions (`/mnt/ssd/sol-mm0a-r4/`) are
+regression cases: the captures as `mm0a-fixtures/r4-*.bin.xz` in `mm0a-eval-test.py`, and the shim, header
+and record repros in `mm0a-dt-check-test.py`, on synthetic packs and on the real r12 pack bytes.
+
+| Item | Finding | Fix (ruling) | Regression |
+|---|---|---|---|
+| S15 (high) | The linked r12 `arch_load_kernel()` takes its copy length from a GOT word. Shortening that word by 4096 (both loader copies, id recomputed) passed with the original Image/DTB, because the ELF metadata decided the extracted bytes. | **Pinned shim** (ruling): `PINNED_SHIMS` maps the reviewed MM0a pack's flat-image sha256 to its `uniLoader.o` and `.config` sha256 (empty until that shim is built and reviewed, so no pack passes before). The pack's kernel part must equal the pinned flat image byte for byte. **Plus** a decoder for `arch_load_kernel`'s adrp + ldr GOT loads: the loaded copy-length operands must be exactly {`kernel_size`, `ramdisk_size`} of the ELF, and every GOT word must be 0 or a linker symbol value. On the real r12 shim the decoder finds the `kernel_size` slot loaded twice (copy and cache clean) and the `ramdisk_size` slot twice. | real r12 with the GOT copy length 4096 short: FAIL (stray GOT word, operands); synthetic: shim not pinned, GOT length short with the shim pinned to it, GOT length swapped to another symbol: FAIL |
+| S16 (high) | The handoff DTB was unbound: the shim patches the FDT (`main/boot.c`, `boot-fdt.c`, `drivers/ramdisk-handler.c`: `/chosen` `linux,initrd-end` from the embedded ramdisk size). | **Ramdisk bound** (ruling): `PINNED_RAMDISKS` (build-60 `2ff23fe1`, 404127 bytes). The build record now carries `ramdisk_sha256`/`ramdisk_size` (`--ramdisk`, default build-60), and the shim's ramdisk must equal both. **Handoff FDT computed and reported**: the shim's sequence compiled on the shim's own libfdt sources. The `fdt_buf` size comes from the ELF symbol and must equal `CONFIG_FDT_BUF_SIZE`; `CONFIG_RAMDISK_ENTRY` comes from the pinned `.config`. The patch must succeed, the result must be the embedded DTB plus exactly `linux,initrd-start`/`-end` with the expected u64 values, and the initramfs must lie below the loader and the kernel. Both digests are printed. **Cross-validated**: for r12 the model gives `c64bc54e...` (ramdisk 404127) and `59f1704a...` (404191), the two digests Sol computed independently. | real r12: handoff FDT `c64bc54e...` reported and checked; synthetic: unpinned ramdisk, record naming another ramdisk, `fdt_buf` too small (patch fails), `.config` FDT_BUF_SIZE != linked `fdt_buf`: FAIL |
+| S17 (medium) | Altered vehicle records vanished from the evidence: a changed initial heartbeat prefix (28 -> 27 heartbeats) still passed; a second event-2 timer with `errno=5 clock_sample_valid=0` passed (only the first was validated); build-60's event-3 and restart-returned records passed with runner success. | Exact heartbeat cadence (heartbeat k at 15 s x k, all 28 up to the deadline; heartbeat 0 `ready=0` right after the snapshot); a `crownlte-diag:`/`mmpd-survey:` prefix not at the record start is malformed; every timer event validated, only events 1 and 2, each at most once; the deadline record at most once; any build-60 restart-path record is INCONCLUSIVE. **End-of-capture boundary**: `--capture-log`, the READY-only script's own `capture.log` (section 4), required for PASS. The real s1b-r5 `capture.log` satisfies it: one open, drop total 349437 == file, port gone, done. | `r4-initial-heartbeat-prefix-altered`, `-whitespace-prefixed`, `r4-duplicate-invalid-deadline-timer`, `r4-restart-returned`: INCONCLUSIVE. `r4-truncated-trailing-timer`: INCONCLUSIVE without a log, or with a log whose total exceeds the file. Synthetic: no log, two opens, timer-ended capture, port not gone, PROBE in the log (FAIL), a middle heartbeat altered, initial heartbeat displaced, event 3 + restart returned, deadline twice. Real s1b-r5 capture + log: boundary accepted |
+| S18 (medium) | A detected contradiction still PASSed (`stable=yes` -> `no` gave CROSS-CHECK MISMATCH and exit 0); a zero-prefixed duplicate timestamp collapsed into the original. | Any contradiction between the observed samples and the kernel summary is INCONCLUSIVE. Copy identity keeps every header field as spelled, and a leading zero is a malformed header (kmsg never prints one). | `r4-candidate-stable-altered`, `r4-timestamp-zero-prefixed-copy`: INCONCLUSIVE; 2 synthetic cases changed from PASS to INCONCLUSIVE |
+| S19 (medium) | A 180 KB sequenced digit line timed out (unbounded splice search); a record with `guard_commit: []` raised TypeError. | Frame lines over 4096 bytes are malformed before any regex; the splice pattern uses bounded quantifiers (linear); record field types are validated before use (`record_type_errors`); dtc runs under a timeout and a dtc failure is a controlled FAIL. | `r4-long-record`: INCONCLUSIVE in milliseconds (synthetic: asserted < 5 s); `guard_commit` list and `image_size` string records: FAIL without a traceback; a failing dtc: FAIL |
+| S20 (medium) | Header validation was partial: a zeroed `kernel_addr` and nonzero kernel page padding passed. | **Pinned parent** (`PINNED_PARENTS`: `a8198be0`, the packer's `acpm-q-parent-delayed-ufs-recovery.img`; `--parent` required). The recovery.img is the parent's size; its header differs only in the kernel size (8..11) and the id (576..607); its ramdisk/second/dt parts are the parent's; all part padding is zero (`pack-rom-ram.py:88-111`). | real r12 with `kernel_addr` zeroed and nonzero kernel padding: FAIL; real r12 unchanged vs the real parent: every check passes; synthetic: `kernel_addr`, kernel padding, unpinned parent, dt part != parent's: FAIL |
+
+**Documented residual (S18).** A valid-looking single-copy value change can still PASS, for example bits
+31..4 of a raw register (Sol's `sample-raw-upper-nibble-altered`, kept as a PASS regression) or the low
+digits of a timestamp. Nothing in the capture can tell it from the genuine value. Excluding it needs
+independent capture-integrity evidence, such as the clean-capture work on the PC serial reader, not more
+evaluator rules.
+
+**Results.**
+
+| Run | Result |
+|---|---|
+| `mm0a-survey-test.sh` (`/mnt/ssd/mm0a-tools/tests-r4.log`) | PASS |
+| `mm0a-eval-test.py` | 125 runs, 0 bad (76 synthetic, 49 fixture/real) |
+| `mm0a-dt-check-test.py` | 47 cases, 0 bad, including the real r12 pack positive and Sol's two real-byte repros |
+| Fuzz, seed 20261119, with a new `vehicle` mutation class | 4000 cases, 0 violations |
+| Fuzz, seeds 1, 2, 3 | 3 x 5000 cases, 0 violations |
+
+The `vehicle` mutations alter heartbeat prefixes, shift a prefix, add invalid duplicate timers or a
+restart-returned record, add zero-prefixed timestamp copies, and flip a kernel `stable=`. No fuzz run
+crashed or hung; the slowest case took 6 ms.
+
+This build's record and Image, in a synthetic shim and pack from a synthetic parent, FAIL only for the
+missing approved guard (2 checks) and the unpinned shim.
