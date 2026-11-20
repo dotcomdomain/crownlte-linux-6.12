@@ -37,6 +37,7 @@ R12 = "/mnt/ssd/host-builds/kernel-upgrade/rom-ram/pack-romram-int16-sleepu-r12"
 PARENT = "/mnt/ssd/host-builds/kernel-upgrade/acpm-q-parent-delayed-ufs-recovery.img"
 SOL_R12_HANDOFF = "c64bc54e354295e29089c149c4a140df0eb7a8465bbb21f3261e2c43ec35aec0"
 sha = lambda b: hashlib.sha256(b).hexdigest()
+SHIM_HEAD = None
 
 
 def load():
@@ -229,6 +230,12 @@ def main():
     parent = make_parent(ref)
     open(f("parent.img"), "wb").write(parent)
     have_src = os.path.exists(os.path.join(a.shim_src, "lib", "libfdt", "fdt_rw.c"))
+    global SHIM_HEAD
+    try:
+        SHIM_HEAD = __import__("subprocess").run(["git", "-C", a.shim_src, "rev-parse", "HEAD"], capture_output=True,
+                                                 text=True, timeout=60).stdout.strip() or None
+    except OSError:
+        SHIM_HEAD = None
     cases = []
 
     def pack(name, img, dtb, rec, expect_rc, want, pins="all", trial_file=P + ".dtb", sk=None, rk=None,
@@ -249,8 +256,10 @@ def main():
             open(f(name + ".img"), "wb").write(pack_like_packer(parent, flat, **kw))
             if rec_file is None:
                 json.dump(rec, open(f(name + ".json"), "w"))
-            pn = {"PINNED_GUARDS": {"testguard": "test"}, "PINNED_RAMDISKS": {sha(RAMDISK): (len(RAMDISK), "test")},
-                  "PINNED_PARENTS": {sha(par): "test parent"}}
+            pn = {"PINNED_GUARDS": {"testguard": BR0.GUARD_MARKER},
+                  "PINNED_RAMDISKS": {sha(RAMDISK): (len(RAMDISK), "test")},
+                  "PINNED_PARENTS": {sha(par): "test parent"},
+                  "PINNED_SHIM_SOURCES": {SHIM_HEAD: {"config_sha256": sha(cfg.encode())}}}
             if pin_shim:
                 pn["PINNED_SHIMS"] = {sha(shim(img, dtb, **(sk or {}))[1]): {"elf": sha(elf), "config": sha(cfg.encode())}}
             if isinstance(pins, dict):
@@ -394,6 +403,7 @@ def main():
         with contextlib.redirect_stdout(out), tempfile.TemporaryDirectory() as tt:
             sv = m.shim_view(r, elf)
             m.parent_check(r, open(a.real_parent, "rb").read())
+            m.check_shim_source(os.path.join(a.real_pack, "shim-src"), os.path.join(a.real_pack, "shim-out", ".config"))
             if sv is not None:
                 m.check_handoff(sv, os.path.join(a.real_pack, "shim-out", ".config"),
                                 os.path.join(a.real_pack, "shim-src"), tt, None)
@@ -435,6 +445,7 @@ def main():
     if real_ok:
         cases.append(("R4: real r12 pack: shim, GOT, parent and handoff checks pass; Image/DTB == manifest", 0,
                       ["PASS  arch_load_kernel's GOT copy-length operands", "handoff FDT   " + SOL_R12_HANDOFF,
+                       "PASS  shim source commit bbea9590", "PASS  shim config f2b33db7002e1ec2 is the pinned",
                        "PASS  header: only the kernel size and the id", "Image/DTB == manifest True"],
                       lambda: (lambda b, s_, o: (0 if b == 0 and s_ else 1, o))(*real_view())))
         cases.append(("R4 S15: real r12 with the GOT copy length 4096 short (Sol's repro)", 1,
@@ -459,7 +470,8 @@ def main():
             sd = f("real-shim-out")
             os.makedirs(sd, exist_ok=True)
             open(os.path.join(sd, "uniLoader.o"), "wb").write(elf)
-            open(os.path.join(sd, ".config"), "w").write(SHIM_CFG)
+            rcfg = os.path.join(a.real_pack, "shim-out", ".config")
+            open(os.path.join(sd, ".config"), "w").write(open(rcfg).read() if os.path.exists(rcfg) else SHIM_CFG)
             par = make_parent(rr, size=alp(len(flat)) + (4 << 20))
             open(f("real.parent"), "wb").write(par)
             open(f("real.img"), "wb").write(pack_like_packer(par, flat))
@@ -469,15 +481,19 @@ def main():
                            "--parent", f("real.parent"), "--shim-src", a.shim_src],
                           {"PINNED_PARENTS": {sha(par): "synthetic parent"}})
             fails = [l for l in out.splitlines() if l.startswith("FAIL")]
-            allowed = ["FAIL  guard commit None is a pinned approved guard", "FAIL  extracted Image holds the guard marker",
-                       "FAIL  shim pinned"]
+            allowed = ["FAIL  shim pinned"]
+            if rec["guard_commit"] not in BR0.PINNED_GUARDS:   # a tree without the approved guard
+                allowed += ["FAIL  guard commit None is a pinned approved guard",
+                            "FAIL  extracted Image holds the guard marker"]
             if rec["tracked_changes"]:      # a record made from a dirty tree (during development)
                 allowed.append("FAIL  tree had no tracked changes")
                 out += "\nnote: the record was made with tracked changes; that FAIL is expected here\n"
             extra = [l for l in fails if not l.startswith(tuple(allowed))]
             return (rc if not extra and len(fails) == len(allowed) else 99), out
-        cases.append(("pack: the real build's record and Image (fails only for the missing guard and shim pin)", 1,
-                      ["guard commit None", "PASS  the shim's ramdisk == the record's ramdisk"], real))
+        cases.append(("pack: the real build's record and Image (fails only for the shim pin%s)"
+                      % ("" if json.load(open(a.real_record))["guard_commit"] in BR0.PINNED_GUARDS
+                         else " and the missing guard"), 1,
+                      ["PASS  the shim's ramdisk == the record's ramdisk", "PASS  shim source commit"], real))
 
     bad = 0
     for name, exp, want, go in cases:

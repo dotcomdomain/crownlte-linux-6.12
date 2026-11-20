@@ -452,6 +452,25 @@ def handoff_model(dtb, buf_size, entry, rd_size, shim_src, tmp):
     return cp.returncode, cp.stdout.strip(), (open(o, "rb").read() if cp.returncode == 0 else None)
 
 
+def check_shim_source(shim_src, cfgp):
+    """The approved shim source: the pack's shim-src is a git worktree at a pinned shim commit with
+    no tracked changes, and shim-out/.config is that commit's pinned config."""
+    try:
+        h = subprocess.run(["git", "-C", shim_src, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60)
+        st = subprocess.run(["git", "-C", shim_src, "status", "--porcelain", "--untracked-files=no"],
+                            capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as x:
+        return report(False, "shim source: %s" % x)
+    c = h.stdout.strip() if h.returncode == 0 else None
+    pin = BR.PINNED_SHIM_SOURCES.get(c)
+    report(pin is not None, "shim source commit %s is a pinned approved shim (%s)"
+           % (c, ", ".join(x[:9] for x in BR.PINNED_SHIM_SOURCES)))
+    report(st.returncode == 0 and not st.stdout.strip(), "shim source has no tracked changes")
+    cs = sha(open(cfgp, "rb").read()) if os.path.exists(cfgp) else None
+    return report(pin is not None and cs == pin["config_sha256"], "shim config %s is the pinned approved config"
+                  % (cs or "missing")[:16])
+
+
 def check_handoff(sv, cfgp, shim_src, tmp, rec_rd):
     """R4 S16: report the embedded DTB and the handoff FDT, verify the patch succeeds and changes
     only /chosen linux,initrd-start/-end, with the pinned ramdisk."""
@@ -551,6 +570,7 @@ def check_pack(record, recovery, shim, trial, ref, parent, shim_src, tmp):
     if p is not None:
         report(sha(p) in BR.PINNED_PARENTS, "parent %s is the pinned packer parent" % sha(p)[:16])
         parent_check(r, p)
+    check_shim_source(shim_src, cfgp)
     check_handoff(sv, cfgp, shim_src, tmp, (rec["ramdisk_sha256"], rec["ramdisk_size"]))
     img, dtb = sv["image"], sv["dtb"]
     report(len(img) == rec["image_size"] and sha(img) == rec["image_sha256"],
@@ -560,7 +580,9 @@ def check_pack(record, recovery, shim, trial, ref, parent, shim_src, tmp):
     lines = (ik or b"").decode("ascii", "replace").splitlines()
     for line in BR.REQUIRED_CONFIG:
         report(line in lines, "extracted Image config: %s" % line)
-    report(BR.GUARD_MARKER.encode() in img, "extracted Image holds the guard marker %r" % BR.GUARD_MARKER)
+    gm = BR.PINNED_GUARDS.get(g) if isinstance(g, str) else None
+    gm = gm or BR.GUARD_MARKER
+    report(gm.encode() in img, "extracted Image holds the guard marker %r" % gm)
     report(BR.SURVEY_MARKER.encode() in img, "extracted Image holds the survey marker %r" % BR.SURVEY_MARKER)
     report(sha(dtb) == rec["trial_dtb_sha256"], "the shim's DTB == record trial DTB %s" % rec["trial_dtb_sha256"][:16])
     print("binding: HEAD %s guard %s survey blob %s Image %s DTB %s shim %s"
