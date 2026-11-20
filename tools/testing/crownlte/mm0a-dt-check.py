@@ -7,6 +7,7 @@ Build stage (DTBs only; ends in PARTIAL):
       --dtc <O>/scripts/dtc/dtc [--config <O>/.config] [--dts-dir <tree>/arch/arm64/boot/dts/exynos]
 Pack stage (the only way to PASS):
       ... --record <D>/record.json --recovery <pack>/recovery.img --shim-elf <pack>/shim-out/uniLoader.o
+          --parent <packer parent recovery.img> [--shim-src <pack>/shim-src]
   (T and R are then the DTBs mm0a-build-record.py wrote to <D>.)
 
 DT checks (on a bounded raw FDT parse; a malformed DTB is a FAIL, never a hang):
@@ -32,9 +33,15 @@ Pack checks (S10), against the build record (mm0a-build-record.py) and the recov
   the Image. That Image must have the record's sha256, its embedded config the record's
   and the required options, the pinned guard and survey markers; that DTB the record's
   trial DTB sha256, and it is the one the DT checks compare.
+- fix round 4: the shim is a pinned reviewed build (flat image, uniLoader.o, .config: S15) and
+  arch_load_kernel's GOT copy-length operands equal the ELF's kernel_size/ramdisk_size; the
+  recovery.img keeps the pinned parent's header and parts, zero padding (S20); the shim's
+  ramdisk is a pinned one (build-60) equal to the record's, and the handoff FDT the shim builds
+  (its libfdt: embedded DTB + /chosen linux,initrd-start/-end) is computed, reported and checked
+  (S16); record field types are validated and dtc runs under a timeout (S19).
 Last line: PASS (exit 0), PARTIAL (exit 3: no failure, pack checks not run) or FAIL (n) (exit 1).
 """
-import argparse, glob, hashlib, importlib.util, json, os, struct, sys, tempfile
+import argparse, glob, hashlib, importlib.util, json, os, struct, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True
 
@@ -51,6 +58,7 @@ SURVEY_TREE = {
 }
 SURVEY_PROPS = sorted(k.rsplit("/", 1)[1] for k in SURVEY_TREE)
 FDT_MAX = 2 << 20
+DTC_TIMEOUT = int(os.environ.get("MM0A_DTC_TIMEOUT", "120"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 BR_PATH = os.path.join(HERE, "mm0a-build-record.py")
 _spec = importlib.util.spec_from_file_location("mm0a_build_record", BR_PATH)
@@ -166,10 +174,11 @@ def find_all(buf, needle, lo=0, hi=None, cap=4096):
     return out
 
 
-SHIM_SYMS = ("kernel", "dtb", "ramdisk", "kernel_size", "ramdisk_size")
-SHIM_SECTIONS = (".text", ".kernel", ".dtb", ".ramdisk")
+SHIM_SYMS = ("kernel", "dtb", "ramdisk", "kernel_size", "ramdisk_size", "arch_load_kernel", "fdt_buf")
+SHIM_SECTIONS = (".text", ".kernel", ".dtb", ".ramdisk", ".got")
 BOOT_PAGE = 2048
 ARM64_MAGIC = b"ARM\x64"
+SHIM_CONFIG = ("CONFIG_FDT_BUF_SIZE", "CONFIG_RAMDISK_ENTRY", "CONFIG_PAYLOAD_ENTRY", "CONFIG_TEXT_BASE")
 
 
 class ShimError(Exception):
@@ -181,8 +190,9 @@ def parse_shim_elf(e):
     objcopied from (pack-rom-ram.py puts shim-out/uniLoader in the boot kernel part). Its
     _start takes the `kernel`, `dtb` and `ramdisk` section-start symbols (adrp/add) and
     arch_load_kernel() copies `kernel_size`/`ramdisk_size` bytes, absolute linker symbols
-    (SIZEOF of the sections; shim-src/arch/aarch64/start.S, load-kernel.c, linker.lds.S).
-    Bounded parse; returns the flat image, its base, the sections and the symbols."""
+    loaded through the GOT (shim-src/arch/aarch64/start.S, load-kernel.c, linker.lds.S).
+    Bounded parse; returns a dict: flat image, base, sections {name: (addr, size)}, the shim
+    symbols {name: (value, size, shndx)}, and the set of every symbol value."""
     if len(e) < 64 or e[:4] != b"\x7fELF" or e[4] != 2 or e[5] != 1:
         raise ShimError("not a little-endian ELF64")
     (_etype, mach, _v, _entry, phoff, shoff, _fl, _eh, phes, phn, shes, shn, shstr) = \
@@ -232,34 +242,63 @@ def parse_shim_elf(e):
     st = secs[symtab[6]]
     if st[4] + st[5] > len(e):
         raise ShimError("symbol string table outside the file")
-    syms = {}
+    syms, values = {}, set()
     for i in range(symtab[5] // 24):
-        nm, _info, _o, shndx, val, _sz = struct.unpack_from("<IBBHQQ", e, symtab[4] + i * 24)
+        nm, _info, _o, shndx, val, sz = struct.unpack_from("<IBBHQQ", e, symtab[4] + i * 24)
         n = name(st[4], st[5], nm) if nm else ""
+        if n:
+            values.add(val)
         if n in SHIM_SYMS:
             if n in syms:
                 raise ShimError("symbol %s twice" % n)
-            syms[n] = (val, shndx)
+            syms[n] = (val, sz, shndx)
     if set(syms) != set(SHIM_SYMS):
         raise ShimError("missing shim symbols (have %s)" % sorted(syms))
-    return (e[off:off + fsz], base, named, {k: v[0] for k, v in syms.items()},
-            {k: v[1] for k, v in syms.items()})
+    return {"flat": e[off:off + fsz], "base": base, "named": named, "syms": syms, "values": values}
+
+
+def got_loads(flat, base, named, fn):
+    """R4 S15: the GOT slots the linked function `fn` = (addr, size) reads with the
+    adrp + ldr (64-bit, unsigned offset) pairs of AArch64 GOT access; [(pc, slot, value)]."""
+    a, n = fn
+    ga, gs = named[".got"]
+    if not (base <= a and a + n <= base + len(flat) and base <= ga and ga + gs <= base + len(flat) and n <= 65536):
+        raise ShimError("function or .got outside the flat image")
+    regs, out = {}, []
+    for i in range(0, n - n % 4, 4):
+        pc = a + i
+        ins, = struct.unpack_from("<I", flat, pc - base)
+        if ins & 0x9f000000 == 0x90000000:                      # ADRP
+            imm = (((ins >> 5) & 0x7ffff) << 2) | ((ins >> 29) & 3)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            regs[ins & 31] = (pc & ~0xfff) + (imm << 12)
+        elif ins & 0xffc00000 == 0xf9400000:                    # LDR Xt, [Xn, #imm*8]
+            rn = (ins >> 5) & 31
+            if rn in regs:
+                slot = regs[rn] + ((ins >> 10) & 0xfff) * 8
+                if ga <= slot and slot + 8 <= ga + gs:
+                    out.append((pc, slot, struct.unpack_from("<Q", flat, slot - base)[0]))
+            regs.pop(ins & 31, None)
+        elif ins & 0x1f000000 == 0x11000000 or ins & 0x7f800000 == 0x52800000:
+            regs.pop(ins & 31, None)                            # ADD/MOV immediates overwrite Rd
+    return out
 
 
 def shim_view(r, elf):
-    """Parse recovery.img as sboot and the shim do; returns (Image, DTB) or (None, None).
-    Every check is reported."""
+    """Parse recovery.img as sboot and the shim do. Returns a dict (image, dtb, ramdisk, shim info)
+    or None; every check is reported."""
     if not report(len(r) >= BOOT_PAGE and r[:8] == b"ANDROID!", "recovery.img is an Android boot image"):
-        return None, None
+        return None
     ks, _ka, rs, _ra, ss, _sa, _ta, page, ds = struct.unpack_from("<9I", r, 8)
     if not report(page == BOOT_PAGE and ks > 0, "boot header: page %d (the packer's %d), kernel part %d bytes"
                   % (page, BOOT_PAGE, ks)):
-        return None, None
+        return None
     al = lambda v: (v + page - 1) // page * page
     end = page + al(ks) + al(rs) + al(ss) + al(ds)
     if not report(end + 16 <= len(r), "boot parts (kernel %d, ramdisk %d, second %d, dt %d) end at %d, inside "
                   "the %d-byte image" % (ks, rs, ss, ds, end, len(r))):
-        return None, None
+        return None
     parts, pos = {}, page
     for n, ln in (("kernel", ks), ("ramdisk", rs), ("second", ss), ("dt", ds)):
         parts[n] = r[pos:pos + ln]
@@ -274,35 +313,52 @@ def shim_view(r, elf):
            "SEANDROIDENFORCE right after the parts, zeros to the end")
     L = parts["kernel"]
     try:
-        flat, base, named, sym, ndx = parse_shim_elf(elf)
+        info = parse_shim_elf(elf)
     except (ShimError, struct.error) as x:
         report(False, "shim ELF: %s" % x)
-        return None, None
+        return None
+    flat, base, named, S = info["flat"], info["base"], info["named"], info["syms"]
+    val = {k: v[0] for k, v in S.items()}
     print("shim ELF %s: base 0x%x, flat %d bytes, kernel +0x%x (%d), dtb +0x%x, ramdisk +0x%x (%d)"
-          % (sha(elf)[:16], base, len(flat), sym["kernel"] - base, sym["kernel_size"], sym["dtb"] - base,
-             sym["ramdisk"] - base, sym["ramdisk_size"]))
+          % (sha(elf)[:16], base, len(flat), val["kernel"] - base, val["kernel_size"], val["dtb"] - base,
+             val["ramdisk"] - base, val["ramdisk_size"]))
     if not report(L == flat, "boot kernel part (%d bytes) == the shim ELF's flat image (%d bytes)"
                   % (len(L), len(flat))):
-        return None, None
-    ok = report(ndx["kernel_size"] == 0xfff1 and ndx["ramdisk_size"] == 0xfff1,
+        return None
+    ok = report(S["kernel_size"][2] == 0xfff1 and S["ramdisk_size"][2] == 0xfff1,
                 "kernel_size/ramdisk_size are absolute linker symbols")
-    ok &= report(named[".kernel"] == (sym["kernel"], sym["kernel_size"])
-                 and named[".ramdisk"] == (sym["ramdisk"], sym["ramdisk_size"])
-                 and named[".dtb"][0] == sym["dtb"],
+    ok &= report(named[".kernel"] == (val["kernel"], val["kernel_size"])
+                 and named[".ramdisk"] == (val["ramdisk"], val["ramdisk_size"])
+                 and named[".dtb"][0] == val["dtb"],
                  "symbols == their sections (.kernel, .dtb, .ramdisk)")
-    reg = {".text": named[".text"], ".kernel": (sym["kernel"], sym["kernel_size"]),
-           ".dtb": named[".dtb"], ".ramdisk": (sym["ramdisk"], sym["ramdisk_size"])}
+    reg = {".text": named[".text"], ".kernel": (val["kernel"], val["kernel_size"]),
+           ".dtb": named[".dtb"], ".ramdisk": (val["ramdisk"], val["ramdisk_size"]), ".got": named[".got"]}
     rel = {k: (a - base, a - base + n) for k, (a, n) in reg.items()}
     ok &= report(all(0 <= lo < hi <= len(flat) for lo, hi in rel.values()),
                  "every shim region inside the flat image: %s" % {k: "%#x-%#x" % v for k, v in rel.items()})
     srt = sorted(rel.values())
     ok &= report(all(a[1] <= b[0] for a, b in zip(srt, srt[1:])), "shim regions do not overlap")
     if not ok:
-        return None, None
+        return None
+    # R4 S15: the copy lengths the linked code really uses agree with the ELF size metadata
+    g0, g1 = rel[".got"]
+    words = struct.unpack_from("<%dQ" % ((g1 - g0) // 8), flat, g0)
+    stray = [w for w in words if w and w not in info["values"]]
+    ok &= report(not stray, "every GOT word is 0 or a linker symbol value (stray: %s)" % [hex(w) for w in stray[:4]])
+    try:
+        loads = got_loads(flat, base, named, S["arch_load_kernel"][:2])
+    except (ShimError, struct.error) as x:
+        loads = []
+        ok &= report(False, "arch_load_kernel: %s" % x)
+    lv = sorted({v for _, _, v in loads})
+    ok &= report(lv == sorted({val["kernel_size"], val["ramdisk_size"]}),
+                 "arch_load_kernel's GOT copy-length operands %s == kernel_size %d and ramdisk_size %d"
+                 % (lv, val["kernel_size"], val["ramdisk_size"]))
     k0, k1 = rel[".kernel"]
     d0, d1 = rel[".dtb"]
-    img, dtb = flat[k0:k1], flat[d0:d1]
-    ok = report(img[0x38:0x3c] == ARM64_MAGIC, "the shim's kernel region starts with an arm64 Image header")
+    r0, r1 = rel[".ramdisk"]
+    img, dtb, rd = flat[k0:k1], flat[d0:d1], flat[r0:r1]
+    ok &= report(img[0x38:0x3c] == ARM64_MAGIC, "the shim's kernel region starts with an arm64 Image header")
     tot = struct.unpack_from(">I", dtb, 4)[0] if len(dtb) >= 40 else 0
     ok &= report(dtb[:4] == b"\xd0\x0d\xfe\xed" and tot == len(dtb),
                  "the shim's dtb region is one FDT of exactly its size (totalsize %d, region %d)" % (tot, len(dtb)))
@@ -327,20 +383,134 @@ def shim_view(r, elf):
                 pass
     ok &= report(fdts == [d0], "the only valid FDT in the loader outside the Image is the shim's at %d (%s)"
                  % (d0, fdts[:4]))
-    return (img, dtb) if ok else (None, None)
+    if not ok:
+        return None
+    return {"image": img, "dtb": dtb, "ramdisk": rd, "flat": flat, "fdt_buf": S["fdt_buf"][1], "base": base,
+            "elf_sha256": sha(elf), "flat_sha256": sha(flat), "page": page}
 
 
-def check_pack(record, recovery, shim, trial, ref):
-    """S10 (+ R3 P2). Returns the DTB the shim loads from recovery.img (bytes) or None."""
+def parent_check(r, p):
+    """R4 S20: pack-rom-ram.py keeps the parent's header except the kernel size (8..11) and the
+    id (576..607), copies the ramdisk/second/dt parts, zero-pads every part and the image to the
+    parent's size."""
+    page = BOOT_PAGE
+    ok = report(len(r) == len(p) and len(p) >= page and p[:8] == b"ANDROID!",
+                "recovery.img size %d == parent size %d" % (len(r), len(p)))
+    if not ok:
+        return False
+    diff = [i for i in range(page) if r[i] != p[i]]
+    ok &= report(all(8 <= i < 12 or 576 <= i < 608 for i in diff),
+                 "header: only the kernel size and the id differ from the parent (bytes %s)"
+                 % [i for i in diff if not (8 <= i < 12 or 576 <= i < 608)][:8])
+    al = lambda v: (v + page - 1) // page * page
+    pr, pp, posr, posp = {}, {}, page, page
+    for n, f in (("kernel", 8), ("ramdisk", 16), ("second", 24), ("dt", 40)):
+        lr, lp = struct.unpack_from("<I", r, f)[0], struct.unpack_from("<I", p, f)[0]
+        if posr + al(lr) > len(r) or posp + al(lp) > len(p):
+            return report(False, "%s part outside the image" % n)
+        pr[n], pp[n] = r[posr:posr + lr], p[posp:posp + lp]
+        ok &= report(not any(r[posr + lr:posr + al(lr)]), "%s part padding is zero" % n)
+        posr += al(lr)
+        posp += al(lp)
+    for n in ("ramdisk", "second", "dt"):
+        ok &= report(pr[n] == pp[n], "boot %s part identical to the parent's (%d bytes)" % (n, len(pr[n])))
+    return ok
+
+
+def shim_config(path):
+    cfg = {}
+    for line in open(path, errors="replace"):
+        k, _, v = line.strip().partition("=")
+        if k in SHIM_CONFIG:
+            cfg[k] = int(v, 0)
+    return cfg
+
+
+def handoff_model(dtb, buf_size, entry, rd_size, shim_src, tmp):
+    """R4 S16: the FDT the shim hands to the kernel. ramdisk_handler_patch_dtb() (drivers/
+    ramdisk-handler.c) run on the shim's own libfdt sources: fdt_open_into(dtb, fdt_buf zeroed,
+    sizeof fdt_buf), /chosen linux,initrd-start = RAMDISK_ENTRY, linux,initrd-end = RAMDISK_ENTRY +
+    ramdisk_size (u64). Returns (rc, message, fdt bytes or None)."""
+    lib = os.path.join(shim_src, "lib", "libfdt")
+    srcs = [os.path.join(lib, f) for f in ("fdt.c", "fdt_ro.c", "fdt_rw.c", "fdt_strerror.c", "fdt_wip.c")]
+    if not all(os.path.exists(f) for f in srcs):
+        return 1, "shim libfdt sources missing under %s" % lib, None
+    c = os.path.join(tmp, "handoff.c")
+    open(c, "w").write(BR.HANDOFF_C)
+    exe = os.path.join(tmp, "handoff")
+    try:
+        cp = subprocess.run(["gcc", "-O2", "-w", "-DS32_MAX=0x7fffffff", "-I" + os.path.join(shim_src, "include",
+                             "lib", "libfdt"), "-o", exe, c] + srcs, capture_output=True, text=True, timeout=120)
+        if cp.returncode:
+            return 1, "model build failed: %s" % cp.stderr[-300:], None
+        i, o = os.path.join(tmp, "in.dtb"), os.path.join(tmp, "out.fdt")
+        open(i, "wb").write(dtb)
+        cp = subprocess.run([exe, i, o, str(buf_size), str(entry), str(rd_size)], capture_output=True, text=True,
+                            timeout=60)
+    except (OSError, subprocess.SubprocessError) as x:
+        return 1, "model: %s" % x, None
+    return cp.returncode, cp.stdout.strip(), (open(o, "rb").read() if cp.returncode == 0 else None)
+
+
+def check_handoff(sv, cfgp, shim_src, tmp, rec_rd):
+    """R4 S16: report the embedded DTB and the handoff FDT, verify the patch succeeds and changes
+    only /chosen linux,initrd-start/-end, with the pinned ramdisk."""
+    rd = sv["ramdisk"]
+    pin = BR.PINNED_RAMDISKS.get(sha(rd))
+    report(pin is not None and pin[0] == len(rd), "the shim's ramdisk (%d bytes, %s) is a pinned ramdisk %s"
+           % (len(rd), sha(rd)[:16], pin and pin[1]))
+    if rec_rd is not None:
+        report(rec_rd == (sha(rd), len(rd)), "the shim's ramdisk == the record's ramdisk")
+    try:
+        cfg = shim_config(cfgp)
+    except OSError as x:
+        return report(False, "shim config: %s" % x)
+    if not report(set(cfg) == set(SHIM_CONFIG), "shim config has %s" % ", ".join(SHIM_CONFIG)):
+        return False
+    report(cfg["CONFIG_FDT_BUF_SIZE"] == sv["fdt_buf"], "fdt_buf (%d bytes in the ELF) == CONFIG_FDT_BUF_SIZE %d"
+           % (sv["fdt_buf"], cfg["CONFIG_FDT_BUF_SIZE"]))
+    report(cfg["CONFIG_TEXT_BASE"] == sv["base"], "shim linked at CONFIG_TEXT_BASE 0x%x" % cfg["CONFIG_TEXT_BASE"])
+    e, n = cfg["CONFIG_RAMDISK_ENTRY"], len(rd)
+    report(e + n <= cfg["CONFIG_TEXT_BASE"] and e + n <= cfg["CONFIG_PAYLOAD_ENTRY"],
+           "initramfs 0x%x..0x%x below the loader (0x%x) and the kernel (0x%x)"
+           % (e, e + n, cfg["CONFIG_TEXT_BASE"], cfg["CONFIG_PAYLOAD_ENTRY"]))
+    rc, msg, fdt = handoff_model(sv["dtb"], sv["fdt_buf"], e, n, shim_src, tmp)
+    if not report(rc == 0 and fdt is not None, "handoff model (shim libfdt): %s" % msg):
+        return False
+    print("embedded DTB  %s (%d bytes)" % (sha(sv["dtb"]), len(sv["dtb"])))
+    print("handoff FDT   %s (%d-byte fdt_buf; initrd 0x%x..0x%x)" % (sha(fdt), len(fdt), e, e + n))
+    try:
+        hn, _h, hr = fdt_bytes(fdt)
+        en, _e, er = fdt_bytes(sv["dtb"])
+    except DTBError as x:
+        return report(False, "handoff FDT: %s" % x)
+    want = {"linux,initrd-start": struct.pack(">Q", e), "linux,initrd-end": struct.pack(">Q", e + n)}
+    diff = sorted("%s:%s" % (nd, pr) for nd in set(hn) | set(en)
+                  for pr in set(hn.get(nd, {})) | set(en.get(nd, {}))
+                  if hn.get(nd, {}).get(pr) != en.get(nd, {}).get(pr)
+                  and not (nd == "/chosen" and pr in want and hn[nd].get(pr) == want[pr]))
+    report(set(hn) == set(en) and hr == er and not diff and all(hn.get("/chosen", {}).get(k) == v
+                                                                for k, v in want.items()),
+           "handoff FDT == embedded DTB + /chosen linux,initrd-start/-end only%s" % (" (differ %s)" % diff[:6] if diff else ""))
+    return True
+
+
+RECORD_NEED = ("tool", "tool_sha256", "head", "tracked_changes", "guard_commit", "survey_driver_blob",
+               "tree", "build_dir_source", "image_sha256", "image_size", "ikconfig_sha256",
+               "config_sha256", "trial_dtb_sha256", "ref_dtb_sha256", "ramdisk_sha256", "ramdisk_size")
+
+
+def check_pack(record, recovery, shim, trial, ref, parent, shim_src, tmp):
+    """S10, R3 P2, R4 S15/S16/S19/S20. Returns the DTB the shim loads from recovery.img or None."""
     try:
         rec = json.load(open(record))
     except (OSError, ValueError) as e:
         report(False, "record %s unreadable: %s" % (record, e))
         return None
-    need = ("tool", "tool_sha256", "head", "tracked_changes", "guard_commit", "survey_driver_blob",
-            "tree", "build_dir_source", "image_sha256", "image_size", "ikconfig_sha256",
-            "config_sha256", "trial_dtb_sha256", "ref_dtb_sha256")
-    if not report(isinstance(rec, dict) and all(k in rec for k in need), "record has every field"):
+    if not report(isinstance(rec, dict) and all(k in rec for k in RECORD_NEED), "record has every field"):
+        return None
+    terr = BR.record_type_errors(rec)
+    if not report(not terr, "record field types (%s)" % (", ".join(terr[:6]) or "ok")):
         return None
     print("record %s  %s (HEAD %s)" % (sha(open(record, "rb").read()), record, rec["head"]))
     report(rec["tool"] == "mm0a-build-record" and rec["tool_sha256"] == sha(open(BR_PATH, "rb").read()),
@@ -359,9 +529,26 @@ def check_pack(record, recovery, shim, trial, ref):
 
     r = open(recovery, "rb").read()
     print("recovery %s  %s" % (sha(r), recovery))
-    img, dtb = shim_view(r, open(shim, "rb").read())
-    if img is None:
+    elf = open(shim, "rb").read()
+    sv = shim_view(r, elf)
+    if sv is None:
         return None
+    cfgp = os.path.join(os.path.dirname(os.path.abspath(shim)), ".config")
+    cfg_sha = sha(open(cfgp, "rb").read()) if os.path.exists(cfgp) else None
+    pin = BR.PINNED_SHIMS.get(sv["flat_sha256"])
+    report(pin is not None and pin == {"elf": sv["elf_sha256"], "config": cfg_sha},
+           "shim pinned: flat %s, uniLoader.o %s, .config %s (pinned shims: %d)"
+           % (sv["flat_sha256"][:16], sv["elf_sha256"][:16], (cfg_sha or "missing")[:16], len(BR.PINNED_SHIMS)))
+    try:
+        p = open(parent, "rb").read()
+    except OSError as x:
+        report(False, "parent: %s" % x)
+        p = None
+    if p is not None:
+        report(sha(p) in BR.PINNED_PARENTS, "parent %s is the pinned packer parent" % sha(p)[:16])
+        parent_check(r, p)
+    check_handoff(sv, cfgp, shim_src, tmp, (rec["ramdisk_sha256"], rec["ramdisk_size"]))
+    img, dtb = sv["image"], sv["dtb"]
     report(len(img) == rec["image_size"] and sha(img) == rec["image_sha256"],
            "the shim's Image (%d bytes) == record %s" % (len(img), rec["image_sha256"][:16]))
     ik = BR.ikconfig(img)
@@ -372,9 +559,18 @@ def check_pack(record, recovery, shim, trial, ref):
     report(BR.GUARD_MARKER.encode() in img, "extracted Image holds the guard marker %r" % BR.GUARD_MARKER)
     report(BR.SURVEY_MARKER.encode() in img, "extracted Image holds the survey marker %r" % BR.SURVEY_MARKER)
     report(sha(dtb) == rec["trial_dtb_sha256"], "the shim's DTB == record trial DTB %s" % rec["trial_dtb_sha256"][:16])
-    print("binding: HEAD %s guard %s survey blob %s Image %s DTB %s"
-          % (rec["head"], g, rec["survey_driver_blob"], sha(img), sha(dtb)))
+    print("binding: HEAD %s guard %s survey blob %s Image %s DTB %s shim %s"
+          % (rec["head"], g, rec["survey_driver_blob"], sha(img), sha(dtb), sv["flat_sha256"]))
     return dtb
+
+
+class _TimedSubprocess:
+    """i14check.py's tree() runs dtc through `subprocess`; this gives it a timeout (R4 S19)."""
+    CalledProcessError = subprocess.CalledProcessError
+
+    def check_output(self, *a, **k):
+        k.setdefault("timeout", DTC_TIMEOUT)
+        return subprocess.check_output(*a, **k)
 
 
 def main():
@@ -387,21 +583,24 @@ def main():
     ap.add_argument("--dts-dir")
     ap.add_argument("--record")
     ap.add_argument("--recovery")
-    ap.add_argument("--shim-elf", help="the pack's shim-out/uniLoader.o")
+    ap.add_argument("--shim-elf", help="the pack's shim-out/uniLoader.o (its .config next to it)")
+    ap.add_argument("--shim-src", help="the pack's shim-src (default: ../shim-src from --shim-elf)")
+    ap.add_argument("--parent", help="the packer's parent recovery image (pinned)")
     a = ap.parse_args()
 
     print("trial    %s  %s" % (sha(open(a.trial, "rb").read()), a.trial))
     print("ref      %s  %s" % (sha(open(a.ref, "rb").read()), a.ref))
-    pack = bool(a.record and a.recovery and a.shim_elf)
+    pack = bool(a.record and a.recovery and a.shim_elf and a.parent)
     tmp = tempfile.TemporaryDirectory()
     cmp_dtb = a.trial
     if pack:
-        dtb = check_pack(a.record, a.recovery, a.shim_elf, a.trial, a.ref)
+        src = a.shim_src or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(a.shim_elf))), "shim-src")
+        dtb = check_pack(a.record, a.recovery, a.shim_elf, a.trial, a.ref, a.parent, src, tmp.name)
         if dtb is not None:
             cmp_dtb = os.path.join(tmp.name, "extracted.dtb")
             open(cmp_dtb, "wb").write(dtb)
-    elif a.record or a.recovery or a.shim_elf:
-        report(False, "--record, --recovery and --shim-elf go together")
+    elif a.record or a.recovery or a.shim_elf or a.parent:
+        report(False, "--record, --recovery, --shim-elf and --parent go together")
 
     try:
         tn, tph, rsv_t = fdt_bytes(open(cmp_dtb, "rb").read())
@@ -422,8 +621,13 @@ def main():
 
     ns = {}
     exec(compile(open(a.i14check).read().split("\nP = ")[0], a.i14check, "exec"), ns)
-    ns["B"], ns["DTC"] = "", a.dtc
-    t, r = ns["tree"](cmp_dtb[:-4]), ns["tree"](a.ref[:-4])
+    ns["B"], ns["DTC"], ns["subprocess"] = "", a.dtc, _TimedSubprocess()
+    try:
+        t, r = ns["tree"](cmp_dtb[:-4]), ns["tree"](a.ref[:-4])
+    except (subprocess.SubprocessError, OSError) as e:
+        report(False, "dtc (tree compare) failed: %s" % str(e)[:200])
+        print("mm0a-dt-check: FAIL (%d)" % bad)
+        return 1
     d = {k: (r.get(k), t.get(k)) for k in set(t) | set(r) if t.get(k) != r.get(k)}
     print("tree diff (ref -> trial), %d properties:" % len(d))
     for k in sorted(d):
@@ -475,7 +679,7 @@ def main():
         print("mm0a-dt-check: FAIL (%d)" % bad)
         return 1
     if not pack:
-        print("NOT RUN: pack checks (--record, --recovery, --shim-elf)")
+        print("NOT RUN: pack checks (--record, --recovery, --shim-elf, --parent)")
         print("mm0a-dt-check: PARTIAL (build-stage checks passed; pack checks not run)")
         return 3
     print("mm0a-dt-check: PASS")

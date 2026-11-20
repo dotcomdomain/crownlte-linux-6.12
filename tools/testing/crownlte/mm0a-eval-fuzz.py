@@ -96,7 +96,38 @@ def classify(base, data):
 def mutate(rng, data):
     lines = data.split(b"\n")
     op = rng.choice(["truncate", "delete", "duplicate", "splice", "swap", "junk", "digit", "cut", "move",
-                     "dupframe-conflict", "flag"])
+                     "dupframe-conflict", "flag", "vehicle"])
+    if op == "vehicle":         # fix round 4 S17/S18: altered or added vehicle and summary records
+        fl = [k for k, l in enumerate(lines) if FRAME_FULL.match(l)]
+        top = max(int(FRAME_FULL.match(lines[k]).group(2)) for k in fl) if fl else 0
+        kind = rng.choice(["hb-prefix", "space-prefix", "dup-timer", "restart-returned", "zero-ts", "stable-flip"])
+        if kind == "hb-prefix":
+            hb = [k for k in fl if b";crownlte-diag: alive " in lines[k]]
+            if hb:
+                k = rng.choice(hb)
+                lines[k] = lines[k].replace(b"crownlte-diag: alive", rng.choice([b"crownlte-diag: livE",
+                                                                               b"crownlte-diag: Alive"]))
+        elif kind == "space-prefix":
+            cd = [k for k in fl if b";crownlte-diag: " in lines[k]]
+            if cd:
+                k = rng.choice(cd)
+                lines[k] = lines[k].replace(b";crownlte-diag: ", b"; crownlte-diag: ", 1)
+        elif kind == "dup-timer":
+            lines.append(b"14,%d,422287000,-;crownlte-diag: independent timer event=2 reason=1 errno=%d "
+                         b"elapsed_ms=420000 clock_sample_valid=%d" % (top + 1, rng.choice([0, 5]), rng.choice([0, 1])))
+        elif kind == "restart-returned":
+            lines.append(b"14,%d,422287000,-;crownlte-diag: independent restart syscall returned errno=5; "
+                         b"use physical fallback" % (top + 1))
+        elif kind == "zero-ts" and fl:
+            m = FRAME_FULL.match(lines[rng.choice(fl)])
+            lines.append(b"%s,%s,0%s,%s;%s" % (m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)))
+        elif kind == "stable-flip":
+            cand = [k for k in fl if b"mmpd-survey: candidate " in lines[k]]
+            if cand:
+                k = rng.choice(cand)
+                l = lines[k]
+                lines[k] = l.replace(b"stable=yes", b"stable=no") if b"stable=yes" in l else l.replace(b"stable=no", b"stable=yes")
+        return b"\n".join(lines), op
     if op == "flag":            # fix round 3 P1: the kmsg header flag, in place or on an added copy
         fl = [k for k, l in enumerate(lines) if FRAME_FULL.match(l)]
         if fl:
@@ -173,7 +204,7 @@ def main():
         "late-retry": T.build(T.survey_events(first="late_init") + T.vehicle_events()),
     }
     for name, b in bases.items():
-        r = E.evaluate(b, "success", "fuzz", "pass")["result"]
+        r = E.evaluate(b, "success", "fuzz", "pass", T.make_log(len(b)))["result"]
         if r != "PASS":
             sys.exit("base %s does not PASS (%s)" % (name, r))
     rng = random.Random(a.seed)
@@ -191,7 +222,7 @@ def main():
         t0 = time.time()
         signal.alarm(10)
         try:
-            res = E.evaluate(data, "success", "fuzz", "pass")["result"]
+            res = E.evaluate(data, "success", "fuzz", "pass", T.make_log(len(data)))["result"]
         except Timeout:
             res = "HANG"
         except Exception as e:      # any crash is a violation

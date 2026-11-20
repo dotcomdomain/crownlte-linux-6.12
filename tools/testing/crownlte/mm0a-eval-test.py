@@ -166,11 +166,35 @@ def build(events, console=True, logcat=True, replay=True, dict_lines=True, drop=
     return ("\n".join(out) + "\n").encode() + extra_raw
 
 
+def make_log(n, total=None, opens=1, probe=False, drop=True, gone=True, done=None):
+    """A capture.log as ready-capture.ps1 writes it (s1b-r5 format): one open from 0 bytes,
+    READY, one drop at the phone's restart with the running total, the port gone, done."""
+    total = n if total is None else total
+    L = ["port COM4 at 1.4s",
+         "port: Exception calling \"Open\" with \"0\" argument(s): \"The port 'COM4' does not exist.\" x30 (1.6s..33.3s)"]
+    for i in range(opens):
+        L.append("open COM4 at %.1fs (bytes so far %d)" % (33.3 + i, 0 if i == 0 else total // 2))
+    L.append("READY sent at 33.3s")
+    if probe:
+        L.append("PROBE + ROMRAM-START sent at 33.8s")
+    if drop:
+        L += ["drop at 462.5s after %d bytes on this open (total %d): Exception calling \"Read\" with \"3\" "
+              "argument(s): \"The I/O operation has been aborted because of either a thread exit or an "
+              "application request." % (total, total), "\""]
+    if gone:
+        L.append("port: Exception calling \"Open\" with \"0\" argument(s): \"The port 'COM4' does not exist.\" "
+                 "x44 (463.9s..470.0s)")
+    L.append("done bytes=%d" % (total if done is None else done))
+    return "\n".join(L) + "\n"
+
+
 def run(data, **kw):
     kw.setdefault("runner", "success")
     kw.setdefault("static", "pass")
     kw.setdefault("version", "test")
-    res = E.evaluate(data, kw["runner"], kw["version"], kw["static"])
+    log = kw.get("log", "default")
+    log = make_log(len(data)) if log == "default" else log
+    res = E.evaluate(data, kw["runner"], kw["version"], kw["static"], log)
     buf = io.StringIO()
     E.report(res, buf)
     return res, buf.getvalue()
@@ -336,7 +360,8 @@ def _():
     return run(build(ev))
 
 
-@case("kernel stable= disagrees with the host (reported)", "PASS", "CROSS-CHECK MISMATCH: G2D: kernel stable=no")
+@case("kernel stable= disagrees with the host (R4 S18: INCONCLUSIVE)", "INCONCLUSIVE",
+      "CROSS-CHECK MISMATCH: G2D: kernel stable=no", "kernel summary contradicts the observed samples")
 def _():
     ev = survey_events() + vehicle_events()
     ev = [(t, m.replace("stable=yes", "stable=no")) for t, m in ev]
@@ -609,6 +634,87 @@ def _():
     return run(build(ev))
 
 
+# ---- fix round 4 (Sol R4 S17, S18, S19) -------------------------------------------------------
+
+@case("S17: no capture log: the end of the capture is not established", "INCONCLUSIVE", "capture log not given")
+def _():
+    return run(build(survey_events() + vehicle_events()), log=None)
+
+
+@case("S17: capture log total larger than the file (file truncated after the capture)", "INCONCLUSIVE",
+      "the file is not the whole stream")
+def _():
+    d = build(survey_events() + vehicle_events())
+    return run(d, log=make_log(len(d), total=len(d) + 4096))
+
+
+@case("S17: capture log with two opens (reconnect mid-run)", "INCONCLUSIVE", "2 port opens")
+def _():
+    d = build(survey_events() + vehicle_events())
+    return run(d, log=make_log(len(d), opens=2))
+
+
+@case("S17: capture log ends by the capture timer (no drop)", "INCONCLUSIVE", "0 drops")
+def _():
+    d = build(survey_events() + vehicle_events())
+    return run(d, log=make_log(len(d), drop=False))
+
+
+@case("S17: capture log: the port did not go away", "INCONCLUSIVE", "no sign that the port went away")
+def _():
+    d = build(survey_events() + vehicle_events())
+    return run(d, log=make_log(len(d), gone=False))
+
+
+@case("S17: capture log shows PROBE sent", "FAIL", "the capture script sent PROBE/START")
+def _():
+    d = build(survey_events() + vehicle_events())
+    return run(d, log=make_log(len(d), probe=True))
+
+
+@case("S17: a middle heartbeat altered (alive -> alivE)", "INCONCLUSIVE", "heartbeat cadence")
+def _():
+    return run(build(survey_events() + vehicle_events(),
+                     mutate=lambda m: m.replace("alive", "alivE") if "elapsed_ms=150000 " in m else m))
+
+
+@case("S17: initial heartbeat missing its place right after the snapshot", "INCONCLUSIVE", "initial heartbeat")
+def _():
+    ev = [(t, m) for t, m in survey_events() + vehicle_events()] + [(2194, "something between")]
+    ev.sort(key=lambda x: x[0])
+    v = [e for e in ev if e[1] != "something between"]
+    i = [k for k, e in enumerate(v) if e[1] == SNAP][0]
+    v.insert(i + 1, (2194, "something between"))
+    return run(build(v))
+
+
+@case("S17: timer event=3 and a restart-returned record", "INCONCLUSIVE", "unexpected timer event=3",
+      "restart-path record")
+def _():
+    return run(build(survey_events() + vehicle_events(extra=[
+        (422287, "crownlte-diag: independent timer event=3 reason=1 errno=5 elapsed_ms=420001 clock_sample_valid=1"),
+        (422287, "crownlte-diag: independent restart syscall returned errno=5; use physical fallback")])))
+
+
+@case("S17: deadline-reached record twice", "INCONCLUSIVE", "deadline-reached record 2 times")
+def _():
+    return run(build(survey_events() + vehicle_events(extra=[(422290, DEAD)])))
+
+
+@case("S19: a 180 KB sequenced digit line is rejected quickly", "INCONCLUSIVE", "frame line of")
+def _():
+    import time
+    t0 = time.time()
+    r = run(build(survey_events() + vehicle_events(), extra_raw=b"6,0,0,-;" + b"9" * 180000 + b"\n"))
+    assert time.time() - t0 < 5, time.time() - t0
+    return r
+
+
+@case("S18: a zero-prefixed timestamp copy is a malformed header", "INCONCLUSIVE", "malformed frame header")
+def _():
+    return run(build(survey_events() + vehicle_events(), extra_raw=b"6,0,00,-;Booting Linux\n"))
+
+
 def _mfc_interval(s):
     r = base_regs()
     if s in (4, 5):
@@ -631,7 +737,7 @@ def _():
     return run(build(ev, drop=lambda m: m.startswith("mmpd-survey: s=5 ")))
 
 
-@case("S6: kernel change entry contradicts an adjacent observed pair (reported)", "PASS",
+@case("S6: kernel change entry contradicts an adjacent observed pair (R4 S18: INCONCLUSIVE)", "INCONCLUSIVE",
       "CROSS-CHECK MISMATCH: MFC s3->s4")
 def _():
     ev = [(t, m.replace("MFC:s3=off->s4=on@45000", "MFC:s3=off->s4=on@45001"))
@@ -674,7 +780,7 @@ FIXTURES = [
     ("r2-unsequenced-ufs-progress.bin", {}, "FAIL", ["UFS probe progress text in an unsequenced line"]),
     ("r2-periodic-dash.bin", {}, "FAIL", ["s=2 phase=periodic pidx=-, expected periodic pidx=0"]),
     ("r2-unicode-heartbeat.bin", {}, "INCONCLUSIVE", ["seq 12: content unresolved", "unexplained capture loss"]),
-    ("r2-wide-timer.bin", {}, "INCONCLUSIVE", ["malformed timer event=2 record"]),
+    ("r2-wide-timer.bin", {}, "INCONCLUSIVE", ["frame line of 4608 bytes", "independent timer event=2 record missing"]),
     ("r2-malformed-timer-validity.bin", {}, "INCONCLUSIVE", ["clock_sample_valid=10"]),
     ("r2-large-seq.bin", {}, "INCONCLUSIVE", ["malformed frame header"]),
     ("r2-duplicate-transition.bin", {}, "FAIL", ["changes entry duplicated: G2D:s0=on->s1=off@2100"]),
@@ -686,9 +792,30 @@ FIXTURES = [
     ("r3-field-conflict.bin", {}, "INCONCLUSIVE", ["seq 16: content unresolved"]),
     ("r3-flag-c-on-survey-all-copies.bin", {}, "INCONCLUSIVE", ["seq 16: content unresolved (1 copies, 0 clean)"]),
     ("r3-flag-consistent-continuation.bin", {}, "PASS", ["capture gaps: none"]),
+    # Sol R4 reproductions (/mnt/ssd/sol-mm0a-r4), as r4-<name>.bin.xz
+    ("r4-initial-heartbeat-prefix-altered.bin", {}, "INCONCLUSIVE", ["heartbeat cadence", "initial heartbeat"]),
+    ("r4-initial-heartbeat-whitespace-prefixed.bin", {}, "INCONCLUSIVE", ["text not at the start of the record"]),
+    ("r4-duplicate-invalid-deadline-timer.bin", {}, "INCONCLUSIVE",
+     ["timer event=2 recorded 2 times", "errno=5 clock_sample_valid=0"]),
+    ("r4-restart-returned.bin", {}, "INCONCLUSIVE", ["restart-path record", "unexpected timer event=3"]),
+    ("r4-candidate-stable-altered.bin", {}, "INCONCLUSIVE", ["kernel summary contradicts the observed samples"]),
+    ("r4-timestamp-zero-prefixed-copy.bin", {}, "INCONCLUSIVE", ["malformed frame header"]),
+    ("r4-long-record.bin", {}, "INCONCLUSIVE", ["frame line of 180008 bytes"]),
+    ("r4-truncated-trailing-timer.bin", {"log": None}, "INCONCLUSIVE", ["capture log not given"]),
+    ("r4-truncated-trailing-timer.bin", {"log": "bigger"}, "INCONCLUSIVE", ["the file is not the whole stream"]),
+    # documented residual: a valid-looking single-copy value change (bits 31..4 of a raw register) is
+    # not detectable from the capture alone; it needs independent capture-integrity evidence
+    ("r4-sample-raw-upper-nibble-altered.bin", {}, "PASS", ["capture gaps: none"]),
+    # the real s1b-r5 capture with its own capture.log: the boundary rules accept a real log
+    ("r5-serial-ready.bin", {"runner": None, "static": None, "log": "r5-capture.log"}, "INCONCLUSIVE",
+     ["no pmu-target ok record", "!capture log"]),
 ]
 R7 = os.environ.get("MM0A_R7", "/mnt/ssd/mm0a-tools/r7-serial-ready.bin")
 R7_WANT = ["UFS probe frame accepted", "unexplained capture loss", "heartbeat probe_req=1"]
+
+
+def kw_name(kw):
+    return ", ".join("%s=%s" % (k, "<log>" if k == "log" and v else v) for k, v in sorted(kw.items()))
 
 
 def fixture_runs(d):
@@ -696,7 +823,13 @@ def fixture_runs(d):
     runs = []
     for f, kw, exp, want in FIXTURES:
         data = lzma.open(os.path.join(d, f + ".xz")).read()
-        runs.append(("fixture " + f, exp, want, lambda data=data, kw=kw: run(data, **kw)))
+        kw = dict(kw)
+        if kw.get("log") == "bigger":
+            kw["log"] = make_log(len(data), total=len(data) + 4096)
+        elif kw.get("log", "default") not in ("default", None):
+            kw["log"] = lzma.open(os.path.join(d, kw["log"] + ".xz")).read().decode("utf-8", "replace")
+        runs.append(("fixture " + f + (" (%s)" % kw_name(kw) if kw else ""), exp, want,
+                     lambda data=data, kw=kw: run(data, **kw)))
     if os.path.exists(R7):
         runs.append(("real capture int16-sleepu-r7 (probe+start run)", "FAIL", R7_WANT,
                      lambda: run(open(R7, "rb").read())))

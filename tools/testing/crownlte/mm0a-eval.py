@@ -4,7 +4,7 @@
 
 Usage:
   mm0a-eval.py serial-ready.bin --runner success|fail --runner-version V
-               --static pass|fail [--json OUT]
+               --static pass|fail --capture-log capture.log [--json OUT]
 
 Only sequenced kmsg frames count: lines matching ^<prio>,<seq>,<us>,[^;]*; then the
 message, deduplicated by seq. Console copies and L; logcat copies never count as
@@ -47,11 +47,14 @@ def rx(pattern):
 
 
 # kmsg header: prio,seq,usec,flag[,fields];  flag is '-', 'c' or '+' (r7: '-' and 'c')
-FRAME = rx(r"^([0-9]{1,3}),([0-9]{1,8}),([0-9]{1,15}),([-c+](?:,[!-:<-~]{1,64})?);(.*)$")
+# canonical decimal (no leading zeros: kmsg never prints them; R4 S18), bounded widths
+FRAME = rx(r"^(0|[1-9][0-9]{0,2}),(0|[1-9][0-9]{0,7}),(0|[1-9][0-9]{0,14}),([-c+](?:,[!-:<-~]{1,64})?);(.*)$")
+MAX_LINE = 4096             # a frame line is at most this long (kmsg records are ~1 KiB); R4 S19
 FRAMEISH = rx(r"^[0-9]+,[0-9]+,")
 # a frame copy carrying another line's start: an embedded frame header, a logcat or
 # container line start, or a kmsg dictionary key
-SPLICE = rx(r"[0-9]+,[0-9]+,[0-9]+,[^;]*;|[LP];[!-~]|\b(?:SUBSYSTEM|DEVICE)=")
+# bounded quantifiers: linear in the line length (R4 S19)
+SPLICE = rx(r"[0-9]{1,3},[0-9]{1,8},[0-9]{1,15},[^;]{0,64};|[LP];[!-~]|\b(?:SUBSYSTEM|DEVICE)=")
 # /dev/kmsg escapes every byte outside 0x20..0x7e, so a genuine frame body is printable ASCII
 PRINTABLE = rx(r"^[\x20-\x7e]*$")
 LOGCAT_KERNEL = rx(r"^L;\S+ \S+\s+0\s+0 \S (.*)$")
@@ -90,6 +93,23 @@ M_PROBE = "crownlte-diag: UFS probe frame accepted"
 M_START = "crownlte-diag: ROMRAM start frame accepted"
 M_ALIVE = "crownlte-diag: alive "
 M_TIMER_PFX = "crownlte-diag: independent timer event=2 "
+M_TIMER_ANY_PFX = "crownlte-diag: independent timer event="
+M_TIMER_ANY = rx(r"^crownlte-diag: independent timer event=([0-9]{1,3}) reason=([0-9]{1,3}) errno=([0-9]{1,6}) "
+                 r"elapsed_ms=([0-9]{1,9}) clock_sample_valid=([0-9]{1,3})$")
+# build-60 records that mean the restart path did not go as planned (init.c); any of them makes
+# the run INCONCLUSIVE whatever the runner says (R4 S17)
+RESTART_ANOMALY = ("crownlte-diag: independent restart syscall returned",
+                   "crownlte-diag: independent timer restart returned",
+                   "crownlte-diag: early restart returned",
+                   "crownlte-diag: independent timer child reaped",
+                   "crownlte-diag: independent timer creation failed",
+                   "crownlte-diag: independent timer child cannot be waited",
+                   "crownlte-diag: independent timer waitpid failed",
+                   "crownlte-diag: host DONE frame accepted",
+                   "crownlte-diag: UFS/ROM stage disabled",
+                   "crownlte-diag: UFS host ready while the stage is disabled")
+HB_DRIFT_MS = 2000          # heartbeat k carries elapsed_ms in [15000 k, 15000 k + 2000] (r7: <= 601)
+HB_INITIAL_MS = 1000        # heartbeat 0: ready=0, elapsed_ms <= 1000, the frame right after the snapshot
 M_TIMER = rx(r"^crownlte-diag: independent timer event=2 reason=1 errno=([0-9]{1,6}) elapsed_ms=([0-9]{1,9}) "
              r"clock_sample_valid=([0-9]{1,3})$")
 M_DEADLINE = "crownlte-diag: diagnostic deadline reached; independent child requesting default restart"
@@ -170,8 +190,10 @@ def read_frames(data, ev):
     variants = {}
     for raw in data.split(b"\n"):
         line = raw.rstrip(b"\r").decode("utf-8", "replace")
-        m = FRAME.match(line)
+        m = FRAME.match(line) if len(line) <= MAX_LINE else None
         if not m:
+            if len(line) > MAX_LINE and FRAMEISH.match(line[:40]):
+                ev.I("frame line of %d bytes (> %d): malformed" % (len(line), MAX_LINE))
             if FRAMEISH.match(line):
                 ev.I("malformed frame header (out-of-range field): %s" % line[:60])
             # console copies, L; logcat copies and splice fragments: hazard scan only
@@ -181,8 +203,8 @@ def read_frames(data, ev):
                 ev.F("%s text in an unsequenced line: %s" % (hazard(text), text[:120]))
             continue
         seq = int(m.group(2))
-        # copy identity (R3 P1): every header field, the flag included, then the text
-        v = (m.group(1), int(m.group(3)), m.group(4), m.group(5))
+        # copy identity (R3 P1): every header field as spelled (R4 S18), the flag included, then the text
+        v = (m.group(1), m.group(3), m.group(4), m.group(5))
         if seq > MAX_SEQ:
             ev.I("frame seq %d beyond %d: malformed" % (seq, MAX_SEQ))
             continue
@@ -210,7 +232,7 @@ def read_frames(data, ev):
                    for v in vs if v != c):
                 keep = c
         if keep is not None:
-            frames[seq] = (keep[1], keep[3])
+            frames[seq] = (int(keep[1]), keep[3])
             if len(vs) > 1:
                 ev.N("seq %d: %d copies; the clean one is consistent with the spliced ones; kept" % (seq, len(vs)))
         else:
@@ -236,8 +258,55 @@ def fmt_iv(ivs, limit=20):
     return ", ".join(t) + (" ..." if len(ivs) > limit else "")
 
 
-def evaluate(data, runner=None, runner_version=None, static=None):
+CL_OPEN = rx(r"^open (COM[0-9]{1,3}) at ([0-9]{1,6}\.[0-9])s \(bytes so far ([0-9]{1,12})\)$")
+CL_DROP = rx(r"^drop at ([0-9]{1,6}\.[0-9])s after ([0-9]{1,12}) bytes on this open \(total ([0-9]{1,12})\): (.*)$")
+CL_DONE = rx(r"^done bytes=([0-9]{1,12})$")
+
+
+def capture_boundary(log, size, ev):
+    """R4 S17: the capture is complete through its tail only if the READY-only capture script's
+    own log (ready-capture.ps1) shows one open from 0 bytes, READY sent, no PROBE/START, exactly
+    one drop whose running total equals the file, the port gone after it, no reopen, and a last
+    line `done bytes=` equal to the file. That is: the stream ended because the phone went away,
+    and the file holds every byte received."""
+    if log is None:
+        ev.I("capture log not given: the end of the capture is not established")
+        return
+    lines = [l.rstrip("\r") for l in log.splitlines() if l.strip()]
+    if any("PROBE" in l or "ROMRAM-START" in l or "START sent" in l for l in lines):
+        ev.F("capture log: the capture script sent PROBE/START (not READY-only)")
+    opens = [(i, CL_OPEN.match(l)) for i, l in enumerate(lines) if CL_OPEN.match(l)]
+    drops = [(i, CL_DROP.match(l)) for i, l in enumerate(lines) if CL_DROP.match(l)]
+    dones = [(i, CL_DONE.match(l)) for i, l in enumerate(lines) if CL_DONE.match(l)]
+    ok = True
+    if len(opens) != 1 or opens[0][1].group(3) != "0":
+        ev.I("capture log: %d port opens (expected exactly one, from 0 bytes)" % len(opens))
+        ok = False
+    if not any(l.startswith("READY sent at ") for l in lines):
+        ev.I("capture log: no READY sent")
+        ok = False
+    if len(drops) != 1 or (opens and drops[0][0] < opens[0][0]):
+        ev.I("capture log: %d drops (expected exactly one, after the open: the phone restarting)" % len(drops))
+        ok = False
+    if len(dones) != 1 or dones[0][0] != len(lines) - 1:
+        ev.I("capture log: `done bytes=` is not the single last line")
+        ok = False
+    if not ok:
+        return
+    di, dm = drops[0]
+    total, done = int(dm.group(3)), int(dones[0][1].group(1))
+    if not total == done == size:
+        ev.I("capture log: total at the drop %d, done %d, file %d bytes: the file is not the whole stream"
+             % (total, done, size))
+    if int(dm.group(2)) != total:
+        ev.I("capture log: bytes on the only open (%s) differ from the total (%d)" % (dm.group(2), total))
+    if not any("does not exist" in l for l in lines[di + 1:]):
+        ev.I("capture log: no sign that the port went away after the drop")
+
+
+def evaluate(data, runner=None, runner_version=None, static=None, capture_log=None):
     ev = Eval()
+    capture_boundary(capture_log, len(data), ev)
     frames, lost = read_frames(data, ev)
     seqs = sorted(frames)
     res = {"frames": len(frames)}
@@ -592,11 +661,35 @@ def evaluate(data, runner=None, runner_version=None, static=None):
                 ev.F("seq %d: UFS probe progress after the held record: %s" % (s, m[:120]))
 
     base_ms = frames[pid1][0] / 1000.0 if pid1 is not None else None
-    timers = [(s, M_TIMER.match(m)) for s, _, m in fl if M_TIMER.match(m)]
+    # every PID1/survey prefix must start the text (an altered or shifted prefix hides a record)
     for s, _, m in fl:
-        if m.startswith(M_TIMER_PFX) and not M_TIMER.match(m):
-            ev.I("seq %d: malformed timer event=2 record: %s" % (s, m[:100]))
+        for pfx in ("crownlte-diag:", "mmpd-survey:"):
+            if pfx in m and not m.startswith(pfx + " "):
+                ev.I("seq %d: %s text not at the start of the record: %s" % (s, pfx, m[:100]))
+        if m.startswith(RESTART_ANOMALY):
+            ev.I("seq %d: restart-path record (the planned restart did not happen as designed): %s" % (s, m[:120]))
+    # every deadline timer event, not only the first (R4 S17)
+    events = {}
+    for s, _, m in fl:
+        if m.startswith(M_TIMER_ANY_PFX):
+            tm_ = M_TIMER_ANY.match(m)
+            if not tm_:
+                ev.I("seq %d: malformed timer event record: %s" % (s, m[:100]))
+                continue
+            events.setdefault(int(tm_.group(1)), []).append((s, tm_))
+    for e_, lst in sorted(events.items()):
+        if e_ not in (1, 2):
+            ev.I("unexpected timer event=%d at seq %s" % (e_, [x[0] for x in lst]))
+        if len(lst) > 1:
+            ev.I("timer event=%d recorded %d times (seq %s): contradictory or duplicate" % (e_, len(lst), [x[0] for x in lst]))
+        for s, tm_ in lst:
+            if tm_.group(2) != "1" or tm_.group(3) != "0" or tm_.group(5) != "1":
+                ev.I("seq %d: timer event=%d reason=%s errno=%s clock_sample_valid=%s"
+                     % (s, e_, tm_.group(2), tm_.group(3), tm_.group(5)))
+    timers = [(s, M_TIMER.match(m)) for s, _, m in fl if M_TIMER.match(m)]
     dls = find(M_DEADLINE)
+    if len(dls) > 1:
+        ev.I("deadline-reached record %d times (seq %s)" % (len(dls), dls))
     tseq = None
     if not timers:
         ev.I("independent timer event=2 record missing")
@@ -621,7 +714,7 @@ def evaluate(data, runner=None, runner_version=None, static=None):
         ev.I("restart request (seq %d) before the timer event=2 (seq %d)" % (dls[0], tseq))
     end = tseq if tseq is not None else (dls[0] if dls else None)
 
-    hbs, ready_seq, ready_seen, consts = [], None, False, {}
+    hbs, ready_seq, ready_seen, consts, ready_after = [], None, False, {}, set()
     for s, t_us, m in fl:
         if not m.startswith(M_ALIVE):
             continue
@@ -654,6 +747,7 @@ def evaluate(data, runner=None, runner_version=None, static=None):
             ev.I("seq %d: device-side loss reported: kmsg_lost=%d cache_dropped=%d"
                  % (s, g["kmsg_lost"], g["cache_dropped"]))
         if g["ready"] == 1:
+            ready_after.add(s)
             if ready_seq is None:
                 ready_seq = s
             ready_seen = True
@@ -677,6 +771,17 @@ def evaluate(data, runner=None, runner_version=None, static=None):
             holes.append("%d->deadline" % els[-1])
         if holes:
             ev.I("held-state evidence incomplete: heartbeat elapsed_ms holes %s" % ", ".join(holes[:10]))
+        # R4 S17: the exact build-60 cadence, heartbeat k at 15 s x k, every k up to the deadline,
+        # so an altered or removed heartbeat leaves a hole even where the old 20 s rule did not
+        want = (DEADLINE_MS - 1) // HB_PERIOD_MS + 1
+        bad_k = [k for k, e in enumerate(els) if not HB_PERIOD_MS * k <= e <= HB_PERIOD_MS * k + HB_DRIFT_MS]
+        if len(els) != want or bad_k:
+            ev.I("heartbeat cadence: %d heartbeats before the deadline (build-60 writes %d, one per 15 s); "
+                 "off-cadence at k=%s" % (len(els), want, bad_k[:6]))
+        s0, e0 = before[0]
+        if e0 > HB_INITIAL_MS or snap is None or s0 != snap + 1 or s0 in ready_after:
+            ev.I("initial heartbeat (elapsed_ms=%d at seq %d) is not the ready=0 heartbeat right after the "
+                 "snapshot (seq %s)" % (e0, s0, snap))
     elif end is not None:
         ev.I("no heartbeat before the deadline records")
     if ready_seq is None:
@@ -719,7 +824,7 @@ def evaluate(data, runner=None, runner_version=None, static=None):
     res["s0_label"] = ("state at %s (after earlier kernel init; not by itself the bootloader hand-off)"
                        % ("subsys_initcall" if first_phase == "subsys" else "late_initcall_sync"))
 
-    # cross-check with the kernel's own summary (S6; reported, does not change the result)
+    # cross-check with the kernel's own summary (S6; any mismatch is INCONCLUSIVE since R4 S18)
     xc = []
     complete = tot is not None and order_s == list(range(tot[0]))
     for c in CANDIDATES:
@@ -765,6 +870,8 @@ def evaluate(data, runner=None, runner_version=None, static=None):
     if not complete:
         ev.N("kernel/host count cross-check limited to stable=yes claims: observed samples %s" % order_s)
     res["crosscheck_mismatches"] = sorted(set(xc))
+    if xc:
+        ev.I("kernel summary contradicts the observed samples (%d mismatches; see CROSS-CHECK MISMATCH)" % len(set(xc)))
 
     result = "FAIL" if ev.fail else "INCONCLUSIVE" if ev.inc else "PASS"
     res.update(result=result, fail=ev.fail, inconclusive=ev.inc, notes=ev.notes)
@@ -809,9 +916,11 @@ def main():
     ap.add_argument("--runner", choices=("success", "fail"))
     ap.add_argument("--runner-version")
     ap.add_argument("--static", choices=("pass", "fail"))
+    ap.add_argument("--capture-log", help="the READY-only capture script's capture.log")
     ap.add_argument("--json")
     a = ap.parse_args()
-    res = evaluate(open(a.capture, "rb").read(), a.runner, a.runner_version, a.static)
+    log = open(a.capture_log, encoding="utf-8", errors="replace").read() if a.capture_log else None
+    res = evaluate(open(a.capture, "rb").read(), a.runner, a.runner_version, a.static, log)
     report(res)
     if a.json:
         with open(a.json, "w") as f:
