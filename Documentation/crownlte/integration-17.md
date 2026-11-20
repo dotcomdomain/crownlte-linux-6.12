@@ -206,12 +206,16 @@ Nothing in int17 has run on the phone. In particular:
 - **Config parity:** none of acceptance checks A1-A12 has run (Magisk, Zygisk, container, suspend,
   zram, USB accessories, MIDI, netfilter). DB-mode checks stay BLOCKED on W5 (`ufs-write-plan.md`).
 - **UFS query guard:** never run. The boot self-test PASS line, the absence of `refused` lines on boot,
-  suspend and resume, and `specification_version` 0x0210 are unchecked (`ufs-query-guard.md` 13,
-  "Before the first trial"). The fail-stop panic path is model-checked only.
+  suspend and resume, the absence of the fail-stop emergency line `ufs diag: device-management slot`
+  (emitted on the panic path separately from `refused`, `ufshcd.c:3160`), and `specification_version`
+  0x0210 are unchecked (`ufs-query-guard.md` 13, "Before the first trial"). The fail-stop panic path is
+  model-checked only.
 - **MM0a:** off in this build; never run anywhere. Its trial needs the `crownlte-mm0a-pack` build with
   the survey on.
-- **S25** (`e98ad47f0`, the host-hold poll fix) reaches an Image here for the first time (int16 section
-  19); still unrun.
+- **S25** (`e98ad47f0`, the host-hold poll fix) is already in int16's last Image (`403df590`, int16
+  section 19); the r12 sleep pack predates it, so no pack with S25 has run on the phone yet. Still unrun.
+  (Corrected after Sol int17 review R1; the first version of this section said int17 was the first
+  Image with S25.)
 
 ## 8. Open points
 
