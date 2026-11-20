@@ -341,6 +341,12 @@ def main():
          ["FAIL  record field types (guard_commit is list)"])
     pack("R4 S19: image_size is a string", img, trial, record(img, trial, ref, image_size="12"), 1,
          ["FAIL  record field types (image_size is str)"])
+    cases.append(("R4 S19: missing shim ELF and recovery.img: a controlled FAIL, no traceback", 1,
+                  ["FAIL  pack input unreadable"],
+                  lambda: (json.dump(R, open(f("missing.json"), "w")),
+                           run(common + ["--trial", f(P + ".dtb"), "--record", f("missing.json"),
+                                         "--recovery", f("no-such.img"), "--shim-elf", f("no-such.o"),
+                                         "--parent", f("parent.img")]))[1]))
     pack("pack: Image config lacks the survey option", image(config=CONFIG.replace(
         "CONFIG_EXYNOS9810_PD_SURVEY=y", "# CONFIG_EXYNOS9810_PD_SURVEY is not set")), trial,
          record(image(config=CONFIG.replace("CONFIG_EXYNOS9810_PD_SURVEY=y", "# CONFIG_EXYNOS9810_PD_SURVEY is not set")),

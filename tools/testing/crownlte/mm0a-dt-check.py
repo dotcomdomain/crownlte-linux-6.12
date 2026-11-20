@@ -527,9 +527,13 @@ def check_pack(record, recovery, shim, trial, ref, parent, shim_src, tmp):
     report(sha(open(trial, "rb").read()) == rec["trial_dtb_sha256"], "--trial is the record's trial DTB")
     report(sha(open(ref, "rb").read()) == rec["ref_dtb_sha256"], "--ref is the record's reference DTB")
 
-    r = open(recovery, "rb").read()
+    try:
+        r = open(recovery, "rb").read()
+        elf = open(shim, "rb").read()
+    except OSError as x:                    # a controlled FAIL, not a traceback (R4 S19)
+        report(False, "pack input unreadable: %s" % x)
+        return None
     print("recovery %s  %s" % (sha(r), recovery))
-    elf = open(shim, "rb").read()
     sv = shim_view(r, elf)
     if sv is None:
         return None
