@@ -48,6 +48,9 @@ static inline void ufs_hwmon_remove(struct ufs_hba *hba) {}
 static inline void ufs_hwmon_notify_event(struct ufs_hba *hba, u8 ee_mask) {}
 #endif
 
+/* crownlte read-only diagnostic host (ufs-query-guard.md) */
+bool ufshcd_crownlte_diag(struct ufs_hba *hba);
+
 int ufshcd_query_descriptor_retry(struct ufs_hba *hba,
 				  enum query_opcode opcode,
 				  enum desc_idn idn, u8 index,

@@ -61,4 +61,53 @@ static inline int ufshcd_read_only_local_good(const unsigned char *cdb,
 			return 0;
 	return 1;
 }
+
+/*
+ * Query guard (Documentation/crownlte/ufs-query-guard.md): the device-
+ * management UPIU policy, applied to the bytes ufshcd_issue_dev_cmd() is
+ * about to send. Allowed: NOP OUT; QUERY REQUEST standard reads (READ
+ * DESCRIPTOR/ATTRIBUTE/FLAG); and four volatile writes the stock 4.9 kernel
+ * also sends on every init, device level only (index 0, selector 0):
+ *   WRITE ATTRIBUTE bActiveICCLevel (03h)        Read / Volatile
+ *   WRITE ATTRIBUTE wExceptionEventControl (0Dh) Read / Volatile
+ *   SET FLAG fDeviceInit (01h)                   Read / Set only
+ *   SET or CLEAR FLAG fBackgroundOpsEn (04h)     Read / Volatile
+ * (UFS 2.1 access properties, see the doc). Everything else is refused:
+ * every WRITE DESCRIPTOR, every other attribute write (bMaxNumOfRTT 0Ch,
+ * bRefClkFreq 0Ah, dSecondsPassed 0Fh, bConfigDescrLock 0Bh, bBootLunEn 00h,
+ * ...), every other flag (fPermanentWPEn, fPowerOnWPEn, fPurgeEnable, ...),
+ * TOGGLE FLAG, query NOP, a read opcode with a write function or the
+ * reverse, vendor query functions, and any other transaction (COMMAND UPIUs
+ * such as advanced RPMB). Unknowns fail. Returns 1 when the UPIU may be sent.
+ */
+static inline int ufshcd_read_only_devman(unsigned int transaction,
+					  unsigned int function,
+					  unsigned int opcode, unsigned int idn,
+					  unsigned int index, unsigned int selector)
+{
+	if (transaction == 0x00)	/* NOP OUT */
+		return 1;
+	if (transaction != 0x16)	/* QUERY REQUEST */
+		return 0;
+	switch (opcode) {
+	case 0x01: /* READ DESCRIPTOR */
+	case 0x03: /* READ ATTRIBUTE */
+	case 0x05: /* READ FLAG */
+		return function == 0x01;	/* standard read request */
+	case 0x04: /* WRITE ATTRIBUTE */
+		if (function != 0x81 || index || selector)
+			return 0;
+		return idn == 0x03 || idn == 0x0d;
+	case 0x06: /* SET FLAG */
+		if (function != 0x81 || index || selector)
+			return 0;
+		return idn == 0x01 || idn == 0x04;
+	case 0x07: /* CLEAR FLAG */
+		if (function != 0x81 || index || selector)
+			return 0;
+		return idn == 0x04;
+	default: /* NOP, WRITE DESCRIPTOR, TOGGLE FLAG, reserved, vendor */
+		return 0;
+	}
+}
 #endif

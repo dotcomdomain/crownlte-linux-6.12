@@ -2865,6 +2865,37 @@ void ufshcd_prepare_utp_scsi_cmd_upiu(struct ufshcd_lrb *lrbp, u8 upiu_flags)
 	memset(lrbp->ucd_rsp_ptr, 0, sizeof(struct utp_upiu_rsp));
 }
 
+/*
+ * Query request header and transaction specific fields from hba->dev_cmd.query
+ * into @req. crownlte: also used to build the CPU-only copy the query guard
+ * checks before anything is written to the reserved slot (ufs-query-guard.md).
+ */
+static void ufshcd_fill_query_req_upiu(struct ufs_hba *hba,
+				       struct utp_upiu_req *req, u8 upiu_flags,
+				       u8 lun, u8 task_tag)
+{
+	struct ufs_query *query = &hba->dev_cmd.query;
+	u16 len = be16_to_cpu(query->request.upiu_req.length);
+
+	/* Query request header */
+	req->header = (struct utp_upiu_header){
+		.transaction_code = UPIU_TRANSACTION_QUERY_REQ,
+		.flags = upiu_flags,
+		.lun = lun,
+		.task_tag = task_tag,
+		.query_function = query->request.query_func,
+		/* Data segment length only need for WRITE_DESC */
+		.data_segment_length =
+			query->request.upiu_req.opcode ==
+					UPIU_QUERY_OPCODE_WRITE_DESC ?
+				cpu_to_be16(len) :
+				0,
+	};
+
+	/* Copy the Query Request buffer as is */
+	memcpy(&req->qr, &query->request.upiu_req, QUERY_OSF_SIZE);
+}
+
 /**
  * ufshcd_prepare_utp_query_req_upiu() - fill the utp_transfer_req_desc for query request
  * @hba: UFS hba
@@ -2878,24 +2909,8 @@ static void ufshcd_prepare_utp_query_req_upiu(struct ufs_hba *hba,
 	struct ufs_query *query = &hba->dev_cmd.query;
 	u16 len = be16_to_cpu(query->request.upiu_req.length);
 
-	/* Query request header */
-	ucd_req_ptr->header = (struct utp_upiu_header){
-		.transaction_code = UPIU_TRANSACTION_QUERY_REQ,
-		.flags = upiu_flags,
-		.lun = lrbp->lun,
-		.task_tag = lrbp->task_tag,
-		.query_function = query->request.query_func,
-		/* Data segment length only need for WRITE_DESC */
-		.data_segment_length =
-			query->request.upiu_req.opcode ==
-					UPIU_QUERY_OPCODE_WRITE_DESC ?
-				cpu_to_be16(len) :
-				0,
-	};
-
-	/* Copy the Query Request buffer as is */
-	memcpy(&ucd_req_ptr->qr, &query->request.upiu_req,
-			QUERY_OSF_SIZE);
+	ufshcd_fill_query_req_upiu(hba, ucd_req_ptr, upiu_flags, lrbp->lun,
+				   lrbp->task_tag);
 
 	/* Copy the Descriptor */
 	if (query->request.upiu_req.opcode == UPIU_QUERY_OPCODE_WRITE_DESC)
@@ -3044,12 +3059,17 @@ static void ufshcd_init_lrb(struct ufs_hba *hba, struct ufshcd_lrb *lrb, int i)
  * 5, Sol R1-S1): no IMMED, no LOEJ/START, power condition only, no data.
  * It writes no data; resume sends ACTIVE (0x10), which the guard always
  * allowed.
+ * ufs-query-guard.md Fix round 1 S4: only to the UFS device W-LU and only as
+ * a PM request (RQF_PM), exactly as ufshcd_execute_start_stop() builds it
+ * (sdev = hba->ufs_device_wlun, BLK_MQ_REQ_PM).
  */
-static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, const struct scsi_cmnd *cmd)
+static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
 	const unsigned char *c = cmd->cmnd;
 
 	return READ_ONCE(hba->crownlte_sys_pm) && hba->pm_op_in_progress &&
+	       cmd->device == READ_ONCE(hba->ufs_device_wlun) &&
+	       (scsi_cmd_to_rq(cmd)->rq_flags & RQF_PM) &&
 	       cmd->cmd_len == 6 && c[0] == START_STOP && !c[1] && !c[2] &&
 	       !c[3] && !c[5] && cmd->sc_data_direction == DMA_NONE &&
 	       c[4] == UFS_POWERDOWN_PWR_MODE << 4;
@@ -3057,6 +3077,182 @@ static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, const struct scsi_cmnd *
 
 /* int16-sleepu-r4: SYNCHRONIZE CACHE commands the guard completed locally */
 static atomic_t ufshcd_crownlte_local_good = ATOMIC_INIT(0);
+
+/* The crownlte read-only diagnostic host: SCSI guard and query guard. */
+bool ufshcd_crownlte_diag(struct ufs_hba *hba)
+{
+	return IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
+	       of_device_is_compatible(hba->dev->of_node, "samsung,exynos9810-ufs") &&
+	       of_property_read_bool(hba->dev->of_node, "crownlte,read-only-diagnostic");
+}
+
+/*
+ * Query guard (Documentation/crownlte/ufs-query-guard.md). Every device-
+ * management UPIU (NOP OUT, QUERY REQUEST, advanced RPMB COMMAND) enters
+ * through ufshcd_exec_dev_cmd(), ufshcd_issue_devman_upiu_cmd() or
+ * ufshcd_advanced_rpmb_req_handler() and is sent by ufshcd_issue_dev_cmd().
+ * On a diagnostic host each entry point first runs
+ * ufshcd_crownlte_devman_precheck() on a CPU-only copy of the request, before
+ * anything is written to the reserved slot's DMA descriptors; then
+ * ufshcd_issue_dev_cmd() checks the composed bytes again before the doorbell.
+ * A refusal returns -EPERM and is logged once per (opcode, idn), or once per
+ * transaction code for a non-query UPIU.
+ */
+static DECLARE_BITMAP(ufshcd_crownlte_refused_query, 256 * 256);
+static DECLARE_BITMAP(ufshcd_crownlte_refused_upiu, 256);
+static atomic_t ufshcd_crownlte_refused = ATOMIC_INIT(0);
+
+static int ufshcd_crownlte_devman_guard(struct ufs_hba *hba,
+					const struct utp_upiu_req *req, bool log)
+{
+	u8 tc = req->header.transaction_code;
+	u8 func = req->header.query_function;
+	const struct utp_upiu_query *qr = &req->qr;
+
+	if (ufshcd_read_only_devman(tc, func, qr->opcode, qr->idn, qr->index,
+				    qr->selector))
+		return 0;
+	if (!log)
+		return -EPERM;
+	atomic_inc(&ufshcd_crownlte_refused);
+	if (tc == UPIU_TRANSACTION_QUERY_REQ) {
+		if (!test_and_set_bit(qr->opcode << 8 | qr->idn,
+				      ufshcd_crownlte_refused_query))
+			dev_warn(hba->dev,
+				 "ufs diag guard: refused query: function %02x opcode %02x idn %02x index %02x selector %02x, not sent (-EPERM, logged once per opcode and idn; %d refused so far)\n",
+				 func, qr->opcode, qr->idn, qr->index,
+				 qr->selector, atomic_read(&ufshcd_crownlte_refused));
+	} else {
+		if (!test_and_set_bit(tc, ufshcd_crownlte_refused_upiu))
+			dev_warn(hba->dev,
+				 "ufs diag guard: refused UPIU: transaction %02x, not sent (-EPERM, logged once per transaction code; %d refused so far)\n",
+				 tc, atomic_read(&ufshcd_crownlte_refused));
+	}
+	return -EPERM;
+}
+
+/* The query guard self-test's own task while it runs its dry run. */
+static bool ufshcd_crownlte_qst_dry(struct ufs_hba *hba)
+{
+	return IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
+	       READ_ONCE(hba->crownlte_qst_task) == current &&
+	       READ_ONCE(hba->crownlte_qst_dry_run);
+}
+
+/*
+ * Fix rounds 4-5 (ufs-query-guard.md sections 11-12): fail-stop, diagnostic
+ * hosts only. If the reserved device-management slot may still be owned by
+ * the controller, the kernel panics on the spot (a halted kernel; the board
+ * resets only if a watchdog is armed - section 12):
+ * - ufshcd_wait_for_dev_cmd(): a timed-out request whose clear failed, its bit
+ *   still pending and its doorbell bit still set when re-read under
+ *   outstanding_lock (a doorbell already cleared is a late completion,
+ *   claimed and delivered through the normal completion path); the waiter
+ *   still holds dev_cmd.lock, so no other request can be composed first;
+ * - the slot's outstanding or doorbell bit found set before composing (no
+ *   path leaves it set; checked as an invariant).
+ * Round 5 removed the ufshcd_hba_stop() check (S25): the reserved doorbell
+ * is only ever set by a waiter that holds dev_cmd.lock until its bit is
+ * claimed with the doorbell clear, or until this decision, so a set doorbell
+ * at a stop always has a live waiter whose own decision covers it.
+ * There is no latch and no recovery path of our own.
+ */
+static void __noreturn ufshcd_crownlte_slot_lost(struct ufs_hba *hba,
+						 const char *why)
+{
+	dev_emerg(hba->dev, "ufs diag: device-management slot %u may still be owned by the controller (%s)\n",
+		  hba->reserved_slot, why);
+	panic("ufs diag: device-management slot lost");
+}
+
+/*
+ * No query helper error line and no retry for a guard refusal (the guard
+ * logged it once) or for a dry-run request of the self-test. On a diagnostic
+ * host -EPERM is terminal; a device Reject UPIU, the only other source of
+ * -EPERM here, logs its own line in ufshcd_dev_cmd_completion().
+ */
+static bool ufshcd_crownlte_terminal_err(struct ufs_hba *hba, int err)
+{
+	return err == -EPERM && ufshcd_crownlte_diag(hba);
+}
+
+static bool ufshcd_crownlte_quiet_err(struct ufs_hba *hba, int err)
+{
+	return ufshcd_crownlte_qst_dry(hba) ||
+	       ufshcd_crownlte_terminal_err(hba, err);
+}
+
+/*
+ * Before anything is written to the reserved slot (caller holds
+ * dev_cmd.lock): the slot's outstanding and doorbell bits must be clear.
+ * Fail-stop never leaves them set, so finding one set means the controller
+ * may own the slot with nobody waiting: panic. MCQ has no such per-slot
+ * record here; ufs-exynos9810 never enables it, so it fails closed.
+ */
+static int ufshcd_crownlte_slot_idle(struct ufs_hba *hba)
+{
+	const u32 tag = hba->reserved_slot;
+	unsigned long flags;
+	bool owned;
+
+	if (hba->mcq_enabled) {
+		dev_err_once(hba->dev, "ufs diag guard: MCQ is not supported, device-management request refused\n");
+		return -EOPNOTSUPP;
+	}
+	spin_lock_irqsave(&hba->outstanding_lock, flags);
+	owned = test_bit(tag, &hba->outstanding_reqs) ||
+		(ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag));
+	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+	if (owned)
+		ufshcd_crownlte_slot_lost(hba, "slot found owned before composing");
+	return 0;
+}
+
+/*
+ * The submission boundary check, on the composed bytes, before the doorbell:
+ * the guard (diagnostic hosts), then the self-test's dry-run stop whatever the
+ * verdict. ufshcd_issue_dev_cmd() runs it; the raw-UPIU path also runs it
+ * itself, because it ignores ufshcd_issue_dev_cmd()'s result by design.
+ */
+static int ufshcd_crownlte_submit_check(struct ufs_hba *hba,
+					struct ufshcd_lrb *lrbp)
+{
+	int err;
+
+	if (ufshcd_crownlte_diag(hba)) {
+		err = ufshcd_crownlte_devman_guard(hba, lrbp->ucd_req_ptr, true);
+		if (err)
+			return err;
+	}
+	if (unlikely(ufshcd_crownlte_qst_dry(hba)))
+		return -EINPROGRESS;
+	return 0;
+}
+
+/*
+ * Run on a diagnostic host by every device-management entry point, holding
+ * hba->dev_cmd.lock, before anything is written to the reserved slot. @req
+ * is CPU-only memory. Order (Fix round 1 S2): slot ownership, then the
+ * production refusal every caller gets, then - for the self-test's dry run
+ * only, and whatever the verdict - the stop: -EINPROGRESS, "allowed, not
+ * composed, not sent".
+ */
+static int ufshcd_crownlte_devman_precheck(struct ufs_hba *hba,
+					   const struct utp_upiu_req *req)
+{
+	bool dry = ufshcd_crownlte_qst_dry(hba);
+	int err;
+
+	err = ufshcd_crownlte_slot_idle(hba);
+	if (err)
+		return err;
+	err = ufshcd_crownlte_devman_guard(hba, req, !dry);
+	if (err)
+		return err;
+	if (dry)
+		return -EINPROGRESS;
+	return 0;
+}
 
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
@@ -3074,9 +3270,7 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	struct ufs_hw_queue *hwq = NULL;
 
 	/* Reject host data writes before DMA mapping, keys or submission. */
-	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
-	    of_device_is_compatible(hba->dev->of_node, "samsung,exynos9810-ufs") &&
-	    of_property_read_bool(hba->dev->of_node, "crownlte,read-only-diagnostic")) {
+	if (ufshcd_crownlte_diag(hba)) {
 		/* SYNCHRONIZE CACHE as sd sends it: not sent, GOOD (ufshcd-readonly.h) */
 		if (ufshcd_read_only_local_good(cmd->cmnd, cmd->cmd_len,
 				cmd->sc_data_direction == DMA_NONE && !scsi_bufflen(cmd))) {
@@ -3384,15 +3578,55 @@ retry:
 				goto retry;
 			}
 		} else {
-			dev_err(hba->dev, "%s: failed to clear tag %d\n",
-				__func__, lrbp->task_tag);
+			bool diag = ufshcd_crownlte_diag(hba);
+			bool late = false, lost = false;
+
+			/* mode off: logged here as upstream; diagnostic: below */
+			if (!diag)
+				dev_err(hba->dev, "%s: failed to clear tag %d\n",
+					__func__, lrbp->task_tag);
 
 			spin_lock_irqsave(&hba->outstanding_lock, flags);
 			pending = test_bit(lrbp->task_tag,
 					   &hba->outstanding_reqs);
-			if (pending)
-				hba->dev_cmd.complete = NULL;
+			if (pending) {
+				/*
+				 * crownlte (Fix rounds 4-5, fail-stop; S18, S28):
+				 * re-read the doorbell under the same lock. Still
+				 * set: the controller may own the slot - panic,
+				 * with dev_cmd.lock still held by this waiter.
+				 * Cleared since the clear's last poll: a late
+				 * completion no completer has claimed yet - claim
+				 * it here as ufshcd_poll() does, keep the waiter
+				 * published, run ufshcd_compl_one_cqe() outside
+				 * the lock and consume it through the normal
+				 * wait path below.
+				 */
+				if (!diag) {
+					hba->dev_cmd.complete = NULL;
+				} else if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) &
+					   BIT(lrbp->task_tag)) {
+					hba->dev_cmd.complete = NULL;
+					lost = true;
+				} else {
+					__clear_bit(lrbp->task_tag,
+						    &hba->outstanding_reqs);
+					late = true;
+				}
+			}
 			spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+			if (lost) {
+				dev_err(hba->dev, "%s: failed to clear tag %d\n",
+					__func__, lrbp->task_tag);
+				ufshcd_crownlte_slot_lost(hba, "request timed out, clear failed, doorbell still set");
+			}
+			if (late) {
+				dev_warn(hba->dev, "ufs diag: device-management request %d completed after its clear attempt; delivered through the normal completion path\n",
+					 lrbp->task_tag);
+				ufshcd_compl_one_cqe(hba, lrbp->task_tag, NULL);
+				time_left = 1;
+				goto retry;
+			}
 
 			if (!pending) {
 				/*
@@ -3428,6 +3662,22 @@ static int ufshcd_issue_dev_cmd(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 	DECLARE_COMPLETION_ONSTACK(wait);
 	int err;
 
+	/*
+	 * crownlte query guard (ufs-query-guard.md), the submission boundary.
+	 * Every entry point already ran ufshcd_crownlte_devman_precheck() on
+	 * a CPU-only copy; this checks the composed bytes once more. Then a
+	 * dry-run request of the self-test is stopped here unconditionally,
+	 * whatever the verdict (it is normally stopped earlier, before
+	 * composition). crownlte_qst_sent counts the self-test task's calls
+	 * that are about to ring the doorbell.
+	 */
+	err = ufshcd_crownlte_submit_check(hba, lrbp);
+	if (err)
+		return err;
+	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) &&
+	    unlikely(READ_ONCE(hba->crownlte_qst_task) == current))
+		hba->crownlte_qst_sent++;
+
 	hba->dev_cmd.complete = &wait;
 
 	ufshcd_add_query_upiu_trace(hba, UFS_QUERY_SEND, lrbp->ucd_req_ptr);
@@ -3461,6 +3711,27 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 
 	/* Protects use of hba->reserved_slot. */
 	lockdep_assert_held(&hba->dev_cmd.lock);
+
+	/*
+	 * crownlte query guard: check a CPU-only copy built by the same code
+	 * as the composition (header and transaction specific fields; lun 0
+	 * and the task tag as ufshcd_setup_dev_cmd() sets them) before the
+	 * slot's DMA descriptors are touched.
+	 */
+	if (ufshcd_crownlte_diag(hba)) {
+		struct utp_upiu_req shadow = { };
+
+		if (cmd_type == DEV_CMD_TYPE_QUERY)
+			ufshcd_fill_query_req_upiu(hba, &shadow,
+						   UPIU_CMD_FLAGS_NONE, 0, tag);
+		else if (cmd_type == DEV_CMD_TYPE_NOP)
+			shadow.header.transaction_code = UPIU_TRANSACTION_NOP_OUT;
+		else
+			shadow.header.transaction_code = 0xff; /* refused */
+		err = ufshcd_crownlte_devman_precheck(hba, &shadow);
+		if (err)
+			return err;
+	}
 
 	err = ufshcd_compose_dev_cmd(hba, lrbp, cmd_type, tag);
 	if (unlikely(err))
@@ -3501,6 +3772,9 @@ int ufshcd_query_flag_retry(struct ufs_hba *hba,
 
 	for (retries = 0; retries < QUERY_REQ_RETRIES; retries++) {
 		ret = ufshcd_query_flag(hba, opcode, idn, index, flag_res);
+		/* crownlte: a guard refusal is terminal (ufs-query-guard.md) */
+		if (ufshcd_crownlte_terminal_err(hba, ret))
+			break;
 		if (ret)
 			dev_dbg(hba->dev,
 				"%s: failed with error %d, retries %d\n",
@@ -3509,7 +3783,7 @@ int ufshcd_query_flag_retry(struct ufs_hba *hba,
 			break;
 	}
 
-	if (ret)
+	if (ret && !ufshcd_crownlte_quiet_err(hba, ret))
 		dev_err(hba->dev,
 			"%s: query flag, opcode %d, idn %d, failed with error %d after %d retries\n",
 			__func__, opcode, idn, ret, retries);
@@ -3569,9 +3843,10 @@ int ufshcd_query_flag(struct ufs_hba *hba, enum query_opcode opcode,
 	err = ufshcd_exec_dev_cmd(hba, DEV_CMD_TYPE_QUERY, timeout);
 
 	if (err) {
-		dev_err(hba->dev,
-			"%s: Sending flag query for idn %d failed, err = %d\n",
-			__func__, idn, err);
+		if (!ufshcd_crownlte_quiet_err(hba, err))
+			dev_err(hba->dev,
+				"%s: Sending flag query for idn %d failed, err = %d\n",
+				__func__, idn, err);
 		goto out_unlock;
 	}
 
@@ -3634,7 +3909,8 @@ int ufshcd_query_attr(struct ufs_hba *hba, enum query_opcode opcode,
 	err = ufshcd_exec_dev_cmd(hba, DEV_CMD_TYPE_QUERY, dev_cmd_timeout);
 
 	if (err) {
-		dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
+		if (!ufshcd_crownlte_quiet_err(hba, err))
+			dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
 				__func__, opcode, idn, index, err);
 		goto out_unlock;
 	}
@@ -3670,6 +3946,9 @@ int ufshcd_query_attr_retry(struct ufs_hba *hba,
 	for (retries = QUERY_REQ_RETRIES; retries > 0; retries--) {
 		ret = ufshcd_query_attr(hba, opcode, idn, index,
 						selector, attr_val);
+		/* crownlte: a guard refusal is terminal (ufs-query-guard.md) */
+		if (ufshcd_crownlte_terminal_err(hba, ret))
+			break;
 		if (ret)
 			dev_dbg(hba->dev, "%s: failed with error %d, retries %d\n",
 				__func__, ret, retries);
@@ -3677,7 +3956,7 @@ int ufshcd_query_attr_retry(struct ufs_hba *hba,
 			break;
 	}
 
-	if (ret)
+	if (ret && !ufshcd_crownlte_quiet_err(hba, ret))
 		dev_err(hba->dev,
 			"%s: query attribute, idn %d, failed with error %d after %d retries\n",
 			__func__, idn, ret, QUERY_REQ_RETRIES);
@@ -3732,7 +4011,8 @@ static int __ufshcd_query_descriptor(struct ufs_hba *hba,
 	err = ufshcd_exec_dev_cmd(hba, DEV_CMD_TYPE_QUERY, dev_cmd_timeout);
 
 	if (err) {
-		dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
+		if (!ufshcd_crownlte_quiet_err(hba, err))
+			dev_err(hba->dev, "%s: opcode 0x%.2x for idn %d failed, index %d, err = %d\n",
 				__func__, opcode, idn, index, err);
 		goto out_unlock;
 	}
@@ -3773,6 +4053,9 @@ int ufshcd_query_descriptor_retry(struct ufs_hba *hba,
 		err = __ufshcd_query_descriptor(hba, opcode, idn, index,
 						selector, desc_buf, buf_len);
 		if (!err || err == -EINVAL)
+			break;
+		/* crownlte: a guard refusal is terminal (ufs-query-guard.md) */
+		if (ufshcd_crownlte_terminal_err(hba, err))
 			break;
 	}
 
@@ -7537,6 +7820,18 @@ static int ufshcd_issue_devman_upiu_cmd(struct ufs_hba *hba,
 	/* Protects use of hba->reserved_slot. */
 	lockdep_assert_held(&hba->dev_cmd.lock);
 
+	/*
+	 * crownlte query guard: check the caller's request (CPU memory)
+	 * before the slot is touched. ufshcd_issue_dev_cmd() refuses it too,
+	 * but its return value is ignored below, so report the refusal here
+	 * instead of an empty response.
+	 */
+	if (ufshcd_crownlte_diag(hba)) {
+		err = ufshcd_crownlte_devman_precheck(hba, req_upiu);
+		if (err)
+			return err;
+	}
+
 	ufshcd_setup_dev_cmd(hba, lrbp, cmd_type, 0, tag);
 
 	ufshcd_prepare_req_desc_hdr(hba, lrbp, &upiu_flags, DMA_NONE, 0);
@@ -7556,6 +7851,15 @@ static int ufshcd_issue_devman_upiu_cmd(struct ufs_hba *hba,
 	}
 
 	memset(lrbp->ucd_rsp_ptr, 0, sizeof(struct utp_upiu_rsp));
+
+	/*
+	 * crownlte (Fix round 4, S23): a submission refusal (guard, dry run)
+	 * is returned to the caller before any response is copied, since the
+	 * result of ufshcd_issue_dev_cmd() is ignored below by design.
+	 */
+	err = ufshcd_crownlte_submit_check(hba, lrbp);
+	if (err)
+		return err;
 
 	/*
 	 * ignore the returning value here - ufshcd_check_query_response is
@@ -7683,6 +7987,16 @@ int ufshcd_advanced_rpmb_req_handler(struct ufs_hba *hba, struct utp_upiu_req *r
 	u8 *ehs_data;
 	u16 ehs_len;
 	int ehs = (hba->capabilities & MASK_EHSLUTRD_SUPPORTED) ? 2 : 0;
+
+	/*
+	 * crownlte (Fix round 4, S23): advanced RPMB is refused outright on a
+	 * diagnostic host, before the supplied UPIU is looked at, before any
+	 * lock and before the slot is touched.
+	 */
+	if (ufshcd_crownlte_diag(hba)) {
+		dev_warn_once(hba->dev, "ufs diag guard: refused advanced RPMB request (-EPERM)\n");
+		return -EPERM;
+	}
 
 	/* Protects use of hba->reserved_slot. */
 	ufshcd_dev_man_lock(hba);
@@ -9066,11 +9380,31 @@ static int ufshcd_add_lus(struct ufs_hba *hba)
 	 * The RTC update code accesses the hba->ufs_device_wlun->sdev_gendev
 	 * pointer and hence must only be started after the WLUN pointer has
 	 * been initialized by ufshcd_scsi_add_wlus().
+	 *
+	 * crownlte: not on a read-only diagnostic host. Its only write is
+	 * dSecondsPassed (Write only, persistence not stated by UFS 2.1),
+	 * which the query guard refuses (ufs-query-guard.md).
 	 */
-	schedule_delayed_work(&hba->ufs_rtc_update_work,
-			      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
+	if (!ufshcd_crownlte_diag(hba))
+		schedule_delayed_work(&hba->ufs_rtc_update_work,
+				      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
 
-	ufs_bsg_probe(hba);
+	/*
+	 * crownlte (ufs-query-guard.md, Fix round 1 S3): no UFS BSG node on a
+	 * read-only diagnostic host, even if CONFIG_SCSI_UFS_BSG is enabled
+	 * later. Besides query and NOP UPIUs (guarded), UFS BSG passes raw UIC
+	 * commands straight to the UIC dispatcher (ufshcd_send_bsg_uic_cmd())
+	 * and raw task-management UPIUs into a UTMR descriptor without checking
+	 * their type; neither goes through ufshcd_issue_dev_cmd(). The kernel's
+	 * own UIC (link startup, power mode, hibern8, the host driver's DME
+	 * settings) and task management (abort, LU reset from the SCSI error
+	 * handler) set volatile link or command state only and stay unfiltered.
+	 * ufs_bsg_remove() handles the missing node.
+	 */
+	if (!ufshcd_crownlte_diag(hba))
+		ufs_bsg_probe(hba);
+	else if (IS_ENABLED(CONFIG_SCSI_UFS_BSG))
+		dev_info(hba->dev, "ufs diag guard: UFS BSG not registered on a read-only diagnostic host\n");
 	scsi_scan_host(hba->host);
 
 out:
@@ -9320,6 +9654,123 @@ out:
 	return ret;
 }
 
+/*
+ * crownlte query guard self-test (Documentation/crownlte/ufs-query-guard.md),
+ * once after the first successful probe of a read-only diagnostic host.
+ *
+ * It reads bMaxNumOfRTT and bActiveICCLevel for real and stops at the first
+ * failed read. Then it makes four requests through the same query API every
+ * caller uses, in a dry run: WRITE_ATTR bMaxNumOfRTT (the value just read),
+ * TOGGLE_FLAG fBackgroundOpsEn and WRITE_DESC of the read-only Device
+ * descriptor must be refused (-EPERM); WRITE_ATTR bActiveICCLevel (the value
+ * just read) is allowlisted and must come back -EINPROGRESS ("allowed, not
+ * composed, not sent").
+ *
+ * Why the dry run cannot reach the device (Fix round 1 S1/S2):
+ * crownlte_qst_task/_dry_run are set for this task only. Every dry-run
+ * request goes through ufshcd_crownlte_devman_precheck() on a CPU-only copy,
+ * before the reserved slot's DMA descriptors are written: the slot must be
+ * idle, then the production refusal (the same branch every caller gets)
+ * returns -EPERM, then the dry-run stop returns -EINPROGRESS whatever the
+ * verdict. So a dry-run request never writes the slot's descriptors, never
+ * reaches the doorbell, and a missing production refusal shows up as
+ * -EINPROGRESS for a refused request, i.e. FAIL. ufshcd_issue_dev_cmd()
+ * stops a dry-run request again, unconditionally, before the doorbell.
+ * crownlte_qst_sent counts this task's calls about to ring the doorbell:
+ * 2 after the reads (their successful completion is the evidence they were
+ * sent), still 2 at the end. The writes reuse the values just read, and the
+ * refused ones would be refused or a no-op on the device anyway.
+ *
+ * Fix round 1 S5: it holds a reference to the device W-LU and a runtime-PM
+ * reference on that same device for the whole test, and runs only if the
+ * resume succeeded and the host is operational.
+ */
+static void ufshcd_crownlte_query_selftest(struct ufs_hba *hba)
+{
+	u8 desc[QUERY_DESC_MIN_SIZE] = { };
+	int len = sizeof(desc);
+	int r_rtt = 1, r_icc = 1, w_rtt = 1, w_tog = 1, w_desc = 1, w_icc = 1;
+	unsigned int sent_reads = 0, sent = 0;
+	u32 rtt = 0, icc = 0, val;
+	struct scsi_device *wlun;
+	unsigned long flags;
+	bool pass;
+	int ret;
+
+	spin_lock_irqsave(hba->host->host_lock, flags);
+	wlun = hba->ufs_device_wlun;
+	if (wlun && scsi_device_online(wlun))
+		ret = scsi_device_get(wlun);
+	else
+		ret = -ENODEV;
+	spin_unlock_irqrestore(hba->host->host_lock, flags);
+	if (ret) {
+		dev_err(hba->dev, "ufs diag guard self-test: FAIL (not run: no device W-LU, %d)\n", ret);
+		return;
+	}
+
+	down(&hba->host_sem);
+	ret = pm_runtime_resume_and_get(&wlun->sdev_gendev);
+	if (ret < 0) {
+		up(&hba->host_sem);
+		scsi_device_put(wlun);
+		dev_err(hba->dev, "ufs diag guard self-test: FAIL (not run: device W-LU runtime resume %d)\n", ret);
+		return;
+	}
+	if (!ufshcd_is_user_access_allowed(hba) ||
+	    hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL) {
+		ret = hba->ufshcd_state;
+		pm_runtime_put_sync(&wlun->sdev_gendev);
+		up(&hba->host_sem);
+		scsi_device_put(wlun);
+		dev_err(hba->dev, "ufs diag guard self-test: FAIL (not run: host state %d, shutting down %d)\n",
+			ret, hba->shutting_down);
+		return;
+	}
+
+	hba->crownlte_qst_sent = 0;
+	WRITE_ONCE(hba->crownlte_qst_dry_run, false);
+	WRITE_ONCE(hba->crownlte_qst_task, current);
+
+	r_rtt = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_READ_ATTR,
+				  QUERY_ATTR_IDN_MAX_NUM_OF_RTT, 0, 0, &rtt);
+	if (r_rtt)
+		goto out;
+	r_icc = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_READ_ATTR,
+				  QUERY_ATTR_IDN_ACTIVE_ICC_LVL, 0, 0, &icc);
+	if (r_icc)
+		goto out;
+	sent_reads = hba->crownlte_qst_sent;
+
+	WRITE_ONCE(hba->crownlte_qst_dry_run, true);
+	val = rtt;
+	w_rtt = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_WRITE_ATTR,
+				  QUERY_ATTR_IDN_MAX_NUM_OF_RTT, 0, 0, &val);
+	w_tog = ufshcd_query_flag(hba, UPIU_QUERY_OPCODE_TOGGLE_FLAG,
+				  QUERY_FLAG_IDN_BKOPS_EN, 0, NULL);
+	w_desc = __ufshcd_query_descriptor(hba, UPIU_QUERY_OPCODE_WRITE_DESC,
+					   QUERY_DESC_IDN_DEVICE, 0, 0, desc, &len);
+	val = icc;
+	w_icc = ufshcd_query_attr(hba, UPIU_QUERY_OPCODE_WRITE_ATTR,
+				  QUERY_ATTR_IDN_ACTIVE_ICC_LVL, 0, 0, &val);
+out:
+	sent = hba->crownlte_qst_sent;
+	WRITE_ONCE(hba->crownlte_qst_task, NULL);
+	WRITE_ONCE(hba->crownlte_qst_dry_run, false);
+
+	pm_runtime_put_sync(&wlun->sdev_gendev);
+	up(&hba->host_sem);
+	scsi_device_put(wlun);
+
+	pass = !r_rtt && !r_icc && sent_reads == 2 && sent == 2 &&
+	       w_rtt == -EPERM && w_tog == -EPERM && w_desc == -EPERM &&
+	       w_icc == -EINPROGRESS;
+	dev_printk(pass ? KERN_INFO : KERN_ERR, hba->dev,
+		   "ufs diag guard self-test: %s (dry run: WRITE_ATTR bMaxNumOfRTT=0x%x %d, TOGGLE_FLAG fBackgroundOpsEn %d, WRITE_DESC DEVICE %d, expect %d; allowlisted WRITE_ATTR bActiveICCLevel=0x%x %d, expect %d; reads %d %d; UPIUs sent by the test %u after the reads, %u at the end, expect 2 and 2)\n",
+		   pass ? "PASS" : "FAIL", rtt, w_rtt, w_tog, w_desc, -EPERM,
+		   icc, w_icc, -EINPROGRESS, r_rtt, r_icc, sent_reads, sent);
+}
+
 /**
  * ufshcd_async_scan - asynchronous execution for probing hba
  * @data: data pointer to pass to this function
@@ -9343,6 +9794,11 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 
 	/* Probe and add UFS logical units  */
 	ret = ufshcd_add_lus(hba);
+
+	/* crownlte: query guard self-test on a read-only diagnostic host */
+	if (IS_ENABLED(CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO) && !ret &&
+	    ufshcd_crownlte_diag(hba))
+		ufshcd_crownlte_query_selftest(hba);
 
 out:
 	pm_runtime_put_sync(hba->dev);
@@ -10298,8 +10754,10 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		if (ret)
 			goto set_old_link_state;
 		ufshcd_set_timestamp_attr(hba);
-		schedule_delayed_work(&hba->ufs_rtc_update_work,
-				      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
+		/* crownlte: no RTC update on a diagnostic host (ufshcd_add_lus()) */
+		if (!ufshcd_crownlte_diag(hba))
+			schedule_delayed_work(&hba->ufs_rtc_update_work,
+					      msecs_to_jiffies(UFS_RTC_UPDATE_INTERVAL_MS));
 	}
 
 	if (ufshcd_keep_autobkops_enabled_except_suspend(hba))

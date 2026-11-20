@@ -343,6 +343,10 @@ static ssize_t rtc_update_ms_store(struct device *dev, struct device_attribute *
 	if (kstrtouint(buf, 0, &ms))
 		return -EINVAL;
 
+	/* crownlte: no RTC update work on a diagnostic host (ufs-query-guard.md) */
+	if (ufshcd_crownlte_diag(hba))
+		return -EPERM;
+
 	if (!hba->dev_info.rtc_update_period && ms > 0)
 		resume_period_update =  true;
 	/* Minimum and maximum update frequency should be synchronized with all UFS vendors */
@@ -1524,6 +1528,14 @@ static ssize_t max_number_of_rtt_store(struct device *dev,
 	struct scsi_device *sdev;
 	unsigned int rtt;
 	int ret;
+
+	/*
+	 * crownlte: bMaxNumOfRTT is persistent; like the automatic override in
+	 * ufshcd_set_rtt(), writing it makes sense only from UFS 4.0
+	 * (Documentation/crownlte/ufs-query-guard.md section 5).
+	 */
+	if (dev_info->wspecversion < 0x400)
+		return -EOPNOTSUPP;
 
 	if (kstrtouint(buf, 0, &rtt))
 		return -EINVAL;
