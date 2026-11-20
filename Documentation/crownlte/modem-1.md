@@ -13,7 +13,9 @@ round 14: phone-side journaled RECOVERY writes, section "Round 14"; round 15: jo
 under a phone-side lock and no same-boot override of a pending reboot, section "Round 15"; round 16:
 a capture supervisor and the expected image digest in run-trial.sh, section "Round 16"; round 17:
 one device-side authority over RECOVERY writes and reboots, a strict journal, section "Round 17";
-sleep trials and M1 on hold until the round-17 rehearsal). M1 has
+round 17b: a fenced verification, signals after the reboot request, a reboot command that may
+have queued the reboot, the capture's Windows process tree, liveness and the durability facts,
+section "Round 17b"; sleep trials and M1 on hold until the rehearsal). M1 has
 not run. The design is `roadmap/modem-design.md` (sha `1757f98f`, cited as
 DESIGN), the 4.9 reference kernel is `/root/crownlte-hid-kernel` (K49), and the 4.9 boot log is
 LOG49 = PC `C:\Users\Patrick\Downloads\Codex Projects\kernel-upgrade\research\diagnostic-capture\trial-kmsg-20261015\first-return\2-last_kmsg.bin`
@@ -131,6 +133,177 @@ Fixed (section 4 "CP memory map", section 8 vehicle):
 - New packs `modem-m0-r5` and `modem-m1-r5` (section 8); `modem-m0`/`modem-m1` superseded. (At the
   time M1 needed an M0 PASS with `modem-m0-r5`; superseded: the qualification is now a warm
   `modem-m0-r8` PASS, round 8, S19.)
+
+**Round 17b: a fenced verification, the return path after a signal, a reboot that may happen once
+its command started, the capture's whole Windows process tree, a lock that is tried again, and
+the durability facts (Sol R11 and R11c, both partial, on round 17; rehearsal A2; 2026-11-20; for
+Sol review).** Sol R11 and its third attempt R11c were both stopped by the provider's content
+filter partway through. R11 reproduced (a) and (b) with targeted mocks; R11c confirmed them and
+reproduced (e) and (f). The real-device rehearsal (`REHEARSAL-r17.md`, parts A0-A2
+on 2026-11-20, logs in `trial-romram-20261104/rehearsal-20261120/`) passed A0 and A1 and stopped
+at A2 on a liveness defect, (c). The owner asked for (d). No kernel or ramdisk change; the r8
+packs and the `modem-m0-r8` qualification are unchanged. Sleep trials and M1 stay on hold.
+- **(a) R11 #1: a verification beside a competing write.**
+  - Before, `rtj_final` read the journal, then RECOVERY, with nothing between them. A flash
+    dispatched or in flight at that read was not seen.
+  - The mocks reproduced it:
+    - `restore-after-hang.sh` said `RECOVERY already the normal image` and the flash landed after;
+    - the wrapper said `RECOVERY not armed (verified normal in this run)` while RECOVERY became the
+      other image;
+    - its preflight passed beside a flash in flight;
+    - a trial rebooted into a competing flash's image.
+  - Now `rt-op.sh verify <boot> <sha256>` reads RECOVERY under the same lock as every write. It
+    is refused unless the journal is valid and clear, so nothing is dispatched or open. It prints
+    the journal's generation (line count and last line) and writes no journal line.
+  - `rtj_verify` runs it twice, with the PC's own read-back between the two. Both checks must
+    pass with the same generation, so no op was dispatched, started or ended around the PC's
+    read.
+  - It serves every verification: `rtj_final`, every `done`, the `run-trial.sh` and wrapper
+    preflights, the wrapper's final check and `restore-after-hang.sh --status`. Only
+    `--init-journal` is left out: before the journal exists no op can be admitted.
+  - A `done` that is answered as not verified is a definite failure (`unverified`). For the
+    flash that is rc 1, with RECOVERY restored and verified and no reboot. A verification with no
+    checked answer stays uncertain.
+- **(b) R11 #2: a TERM while the reboot was pending.**
+  - Before, `run-trial.sh` ended at the signal. The phone then rebooted into the trial and came
+    back with the trial image still in RECOVERY. The exit restore had been fenced by the pending
+    request, which was right, but nothing followed the phone.
+  - Now, once the reboot op is launched, the first signal is deferred through the return. The
+    capture is stopped, the phone is followed through its reboot and return, and RECOVERY is
+    restored and verified. Then the exit status is 129/130/143; 2, 3 and 6 keep their meaning.
+  - A second signal stops at once. The exit restore acts only where the journal allows it,
+    never under a pending request. Unless RECOVERY is then verified, the exit status is 3 and
+    the log says `RECOVERY MAY BE ARMED: ...`. That line names the run sheet step ("Interrupted
+    after the reboot request") and `--reboot-first <id>`.
+  - A capture supervisor stopped by a TERM that reached it is logged as stopped, not as a
+    timeout.
+- **(e) R11c: a reboot command that queued the reboot and then failed or was killed.**
+  - Before, `rt-op.sh` journaled `failed reboot-cmd` for a non-zero exit, which closed the
+    request. `run-trial.sh` then took it as a definite refusal (rc 4) and restored, writing
+    RECOVERY on a boot whose reboot was still queued. The mocks reproduced it, with a reboot
+    command that queues and then fails, or is killed.
+  - Now, once `requested` is journaled, the reboot command is started, and only then, the reboot
+    may happen whatever the command's exit status. A non-zero status adds only the informational
+    `rejected <op> <pid> reboot-cmd`, which closes nothing, and the validator reads a `failed`
+    after `requested` as damage.
+  - No write is admitted on that boot until a confirmed different boot; the admission rule was
+    already `reboot-pending`. `run-trial.sh` then gives TRIAL INDETERMINATE, rc 3, with
+    `--reboot-first <id>`. rc 4 is now only a refusal before the command started.
+  - "Launched at all" is covered without a new rule:
+    - the reboot command runs only after `requested` has been journaled and read back;
+    - a reboot op that started but has not journaled `requested` holds the lock (`open-op`), or
+      is dead and never ran the command;
+    - a dispatched reboot op that has not started is cancelled, under the lock, by any restore,
+      and its late launch then refuses (`not-dispatched`, mock `reboot-late-launch`).
+- **(f) R11c: the capture's whole Windows process tree.**
+  - Before, the supervisor recorded success when the capture's MSYS process exited, although a
+    native (non-MSYS) child of it was still running. MSYS's `/proc` does not show such a child.
+  - Now the supervisor follows the tree by Windows pid:
+    - from `Get-CimInstance Win32_Process` (ProcessId, ParentProcessId, CreationDate);
+    - each child no older than its parent, so a reused pid is not followed;
+    - snapshotted every 10 s while the capture runs (a child that ends early keeps its children
+      linked), and again at the end.
+  - A member still running when the capture exits:
+    - is recorded (`tree <windows pids>`) and terminated by its own Windows pid
+      (`taskkill /PID <pid> /T /F`);
+    - is reported if it survives the grace (`survivor - windows <pids>`);
+    - makes the capture a failure (rc 5, output judged from the `*.at-stop.*` snapshot).
+  - A tree that cannot be checked (no Windows pid, or a failed query) is also a failure, never a
+    success.
+  - The deadline stop does the same for native members that `taskkill /T` can no longer reach.
+  - Residual: a native grandchild whose parent started and ended between two snapshots is not
+    linked to the tree; the snapshot interval is `CAP_SNAP`. On the PC the query's cost is to be
+    timed in rehearsal B1.
+- **(c) Rehearsal A2: liveness.**
+  - On the phone, the newer of two racing restores sometimes gave up (`rejected ... busy`) in 6
+    of 10 rounds. The older one held the lock only to refuse itself, so nothing ran.
+  - The mock's racing check had allowed zero starts.
+  - Now `rt-op.sh` tries a busy lock again once a second for 10 s (`TAKEWAIT`), well under the
+    PC's op wait.
+  - The PC sees a refused worker through `state` (`rejected=<n> last=<reason>` on a dispatch that
+    has not started) and reacts at once, not after 240 s:
+    - a restore is dispatched again with a new nonce;
+    - a flash fails clearly (`rejected-busy`, rc 1, RECOVERY restored);
+    - a reboot is a definite refusal (rc 4).
+  - The racing check now requires exactly one start, the newer op's. The rehearsal's own
+    reproduction (`phone/a2.sh`) is a mock case.
+- **(d) Durability with `/data` mounted `fsync_mode=nobarrier`.** The facts come from the 4.9
+  source at gekko `/root/crownlte-hid-kernel` (`8665533d`), toybox `dd`, and the mount line
+  recorded in the rehearsal (`00-state.log`). That line has `flush_merge` and
+  `fsync_mode=nobarrier`, but not the `nobarrier` mount option.
+  - **The RECOVERY write is flushed, whatever /data's options are.**
+    - `rt-op.sh` writes with `dd ... of=/dev/block/by-name/RECOVERY conv=fsync`. Toybox `dd`
+      calls `fsync()` on the output after the copy; if that fails it exits non-zero (`perror_exit`,
+      in 0.8.4 and current). A failed write exits non-zero too.
+    - On a block device, `fsync()` is `blkdev_fsync` (`fs/block_dev.c:377`). It runs
+      `filemap_write_and_wait_range`, then `blkdev_issue_flush` (an empty `REQ_PREFLUSH` bio,
+      waited for). Only `-EOPNOTSUPP` is ignored; any other error fails the fsync, so `dd` fails
+      and the op ends `failed dd`, never `done`.
+    - The flush is dropped only if the queue reports no volatile write cache
+      (`generic_make_request_checks`, `block/blk-core.c:2003`; `QUEUE_FLAG_WC` comes from the
+      disk's WCE bit, `drivers/scsi/sd.c:156`). Then the device itself declares completed writes
+      durable.
+    - The mount options of /data play no part in this. Still to read on the phone (read-only,
+      at the next approved session): `/sys/block/sda/queue/write_cache`. It does not change the
+      conclusion.
+  - **Journal appends are flushed by `sync`, not by fsync.**
+    - `jput` appends, runs `sync` (toybox: `sync(2)`) and reads the tail back.
+      `fsync_mode=nobarrier` only drops the flush inside f2fs's fsync (`fs/f2fs/file.c:367`), which
+      the journal never uses.
+    - `sync(2)` (`fs/sync.c:357`) calls `sync_fs(wait=1)`, that is `f2fs_sync_fs` →
+      `f2fs_write_checkpoint` (CP_SYNC). The checkpoint's last page goes as META_FLUSH with
+      `REQ_PREFLUSH`, plus `REQ_FUA` because the `nobarrier` mount option is absent
+      (`fs/f2fs/data.c:679-681`).
+    - Residual: `sync(2)` returns 0 even when f2fs has stopped checkpointing (`f2fs_cp_error`,
+      `SBI_CP_DISABLED`). So the journal's durability is assumed, not proven, and loss is
+      analysed below.
+  - **Every loss fails closed.** A power cut can drop the lines appended since the last
+    checkpoint, tear the last line, or leave zeroed blocks. It cannot add a line. On the next
+    boot each case reads as follows:
+    - a torn last line is `unterminated` or `malformed`: **damaged**;
+    - zeros with their newline are malformed: **damaged**. If the newline is zeroed too, the
+      reader drops the NUL bytes (bash; mksh to be checked) and the case equals a lost line;
+    - a lost close (`done`, `failed`, `abandoned`) leaves the write started on an earlier boot:
+      **unfinished**, fenced until review;
+    - a lost `start` before a kept `done`, or a lost `dispatched` before a kept `start`, is
+      **damaged**;
+    - a lost `requested` leaves the reboot op dead on an earlier boot, closed as abandoned. A lost
+      `confirmed` is reboot-happened and is confirmed again. A lost `cancelled` leaves a dispatch
+      of an earlier boot that can never run (stale-boot);
+    - a lost journal is **damaged** (missing after init) or, without its marker, uninitialized.
+      `--init-journal` then requires a verified normal RECOVERY.
+  - **What a loss can do, and why it is harmless.**
+    - A loss can make the journal look clear while RECOVERY holds an image, for example when a
+      flash's dispatch, start and done are all lost.
+    - That never reads as "RECOVERY normal": no tool infers RECOVERY's content from the journal.
+      Every success verdict reads RECOVERY itself, fenced, on the current boot, and after a power
+      cut that read comes from the device, not a cache.
+    - An old `done` is never trusted: `rtj_dispatch` accepts only its own op's `done`, on the
+      same boot, after a fenced read-back. So the journal-based check the owner suggested (read
+      RECOVERY after a reboot before trusting an old `done`) is already the rule everywhere.
+    - The fence's other job, stopping a late write, needs no durability across a power cut:
+      every op is bound to the boot it was dispatched on (`stale-boot`), and every writer dies
+      with the boot.
+  - **Result: no fail-open path, no code change for (d).**
+    - A new mock sweep covers it: a trial's journal (flash done, reboot requested) kept to every
+      line count, torn in every line and with every line zeroed, the phone on a new boot and
+      RECOVERY holding the trial image.
+    - `--status` is never 0, and the restorer either restores and verifies or refuses (21
+      cases). The mutant `rah-status-trusts-journal` is caught.
+- **Tests.** `run-trial-test.sh` **255 checks** and `modem-m1-run-test.sh` **135 checks**, on
+  gekko and the PC (Git Bash).
+  - Run against the round-17 scripts: in `run-trial-test.sh` 47 of 255 of the checks fail, and
+    the two new wrapper races fail. Run against 17b before (e) and (f): 16 of 255 fail, among
+    them every (e) and (f) case.
+  - Mutants: `run-trial-mutants.sh` **107/107 killed** and `modem-m1-run-mutants.sh` **41/41
+    caught**.
+- **Rehearsal.**
+  - With 17b installed, A2-A7 and part B can resume on the phone from A0, once the owner says
+    so. A2 now expects exactly the newer op to start. New: A2b (the fenced verification), A2c (a
+    reboot command that fails after the request), the native-child case of B1, and C5 (a TERM
+    after the reboot request).
+  - Also to record at that session, read-only: the queue's `write_cache`, and mksh's handling of
+    NUL bytes.
 
 **Round 17: one device-side authority (Sol 6.2 R10c on rounds 14-16: CHANGES, hold sleep and M1;
 2026-11-20; for Sol review).** Sol confirmed several points:
@@ -1007,7 +1180,11 @@ Sol R1 of round 5 (CHANGES REQUIRED) and the r5 finding, fixed:
 | rom-ram/src | `8e0b0d4` | modem-m1-run.sh: exit status from the final verification, bounded child wait, digests passed (R17) |
 | rom-ram/src | `7497da7` | modem-m1-dumps.sh: hard escalation and bounded process-tree cleanup (R17 S80) |
 | rom-ram/src | `75620a9` | RUN-SHEET and REHEARSAL-r17.md: round 17 (hold until the rehearsal) |
-| kernel | (this file) | Documentation: crownlte: modem-1.md round 17 |
+| kernel | `a8cecfd3c` | Documentation: crownlte: modem-1.md round 17 |
+| rom-ram/src | `1fc91f9` | rt-op.sh, rt-journal.sh, run-trial.sh, restore-after-hang.sh: fenced verification, signals, reboot-cmd, Windows tree (R17b) |
+| rom-ram/src | `18a8a1a` | modem-m1-run.sh: fenced RECOVERY verification (R17b) |
+| rom-ram/src | `2962ec3` | RUN-SHEET and REHEARSAL-r17.md: round 17b |
+| kernel | (this file) | Documentation: crownlte: modem-1.md round 17b |
 
 ## 2. What was ported
 
@@ -1150,8 +1327,8 @@ IPC, ZMB (data) and VSS (voice) windows; the dump paths that read the BOOT/MAIN/
 | `modem-sbd-layout-test.{c,sh}` (R6, S1): `sbd_layout_check`, `desc_alloc` and `buff_alloc` extracted unchanged from `link_device_memory_sbd.c`, with the real `sbd.h` regions and descriptor structs: the phone's rings fit 5 MiB and not 4 MiB, the check equals a simulation of the INIT_START allocations (descriptor region cleared, global descriptor, RBP arrays, per ring buffers and vectors), exact fits, 32-bit product wraps, too many channels, allocators at their ends, 100,000 random layouts | **PASS 855,348 checks**; **13/13 mutants caught**. **R7 (S16): the u16 ring length and buffer size, 8-byte slots in DL zero-copy rings (UL and non-zero-copy rings exempt, empty rings allowed), modelled in the simulation and the random layouts: PASS 855,772 checks, 20/20 mutants** (the 32-bit product mutant dropped: equivalent under u16). **R8 (S24): DL zero-copy rings of 0 and 1 slots refused, 2 accepted, one-slot UL and non-zero-copy rings unaffected: PASS 855,448 checks, 22/22 mutants** |
 | `modem-abi-check.py`: ioctl numbers, `modem_state`, struct layouts compiled from both trees, the trial DTB `mif_pdata` node against the 4.9 DTB (297 properties), node names, sysfs names, `ds_detect` in the built object; **S1: no file/block-device/VFS call, no `panic()`, no payload printer in the driver (it cannot write EFS or RADIO)**; **P1 (R1): every printk-family call of `modem_v1` and `mcu_ipc` (486) parsed: scalar conversions or `%s` on a listed kernel-owned string only, no argument indexing or dereferencing a byte buffer, reading CP memory bytewise or copying from userspace, conversion count = argument count, the forced-crash reason a literal at every call; R2: no userspace-chosen name (task name, file/dentry name, renameable net device name), and `current->comm` is no longer allowed** | **PASS 4,503 checks** (R5: 4,639, 497 log calls; R6: 4,685, 503; R7: 4,712, 506; R8: 4,720, 507); `modem-abi-mutants.sh` **33/33 caught** (27 source incl. 16 P1, 6 DTB) |
 | vehicle `modem-vehicle-check.py` (rom-ram): read-only opens, read-only loops, read-only mounts, RADIO only in M1 at 0440, TEE_T2 exclusion, fatal on failure; no EFS bytes in the M0/M1 ramdisks; R1: V7 the NV guard (M1 fatal before RADIO, M0 log only, read-only, rild's constants), V8 `modem-check.sh` (both EFS aliases one read-only loop, EROFS for file and directory creation, the per-stage values, NV fallback lines counted, nothing printed), V9 the stage and NV-watch wiring in `gen_payload.py` and the built rc; R2: V8 the blind-capture logic (S7), V10 the NV reference barrier (M1 only, read-only, whole-file size and sha256, no hash logged, fatal before RADIO), V11 `modem-m1-run.sh` (M1_GO gate, pack checksum, zero tail, 4.9 only, two equal samples, only size and hash read on the phone and never printed, `run-trial.sh` unchanged, patched copy deleted); R3: V12 the wrapper's RECOVERY handling (`run-trial.sh` and its restore image checked, RECOVERY normal before, armed from `run-trial.sh` on, the only phone write is the `dd` of the checked bright image to RECOVERY on 4.9, independent verification, EXIT/INT/TERM traps, status propagated) | **PASS 122 checks** (100 source + build-66/67; R5: build-55/56; R6: 126 with V13 (the import only after a passing check, the live rule only in the copy check and only for K files) and build-57/58, 78/78 mutants; R7: 131 with V13 the exact live pairs and V14 the once-per-boot checks and probe, and build-68/69, 82/82 mutants; R8: 133 with V13 the canonical-slot rule and V15 the NV watch until the teardown with numbered polls, and build-70/71, 85/85 mutants; R9: 137 with the packed-K-line check (S30), negative-tested on a scratch copy); `modem-vehicle-mutants.sh` **74/74 caught** |
-| vehicle `modem-m1-run-test.sh` (rom-ram, R3 S10): the wrapper against a fake adb (phone state in files) and fake `run-trial.sh` scripts. Cases:<br>- success;<br>- `run-trial.sh` restore failed (the wrapper restores it, or cannot);<br>- the phone never returns;<br>- the phone back on the trial kernel;<br>- `run-trial.sh` exits 0 with RECOVERY armed (restorable or not);<br>- wrong bright image;<br>- SIGTERM and SIGINT during the trial (reaction within 10 s; phone on 4.9 or on the trial kernel);<br>- SIGTERM before arming;<br>- the refusals: no `M1_GO`, unstable NV, RECOVERY not normal before, `run-trial.sh` without the verified restore or with another restore image, tampered pack, non-zero tail.<br>It checks the record in the flashed image, the patched copy deleted, the staged phone copy removed, and no NV hash printed. Runs on gekko and on the PC (Git Bash) ; R4 S11: the final RECOVERY line asserted on every refusal (no M1_GO, pack, tail, capture script, run-trial.sh checks, phone unreachable or not on 4.9, RECOVERY not normal before: refused with no write), on interruptions before arming (before and after the RECOVERY check), and after a trial ; R11 S37: a READY-only capture script and capture-seconds 600, 699, 901 and `abc` refused before any write, 700 accepted, `run-trial.sh` given 720 s and the capture script, every adb call pinned to `<SERIAL>` although the caller set another `ANDROID_SERIAL` ; R12 S49: a third argument and a capture with another hash refused, run-trial.sh rc 4 reported as `M1 DID NOT RUN` and rc 5 as `M1 FAILED`, each with RECOVERY verified and never `RESULT: rc=0` ; R13 S53/S55: run-trial.sh stopping with a write in flight (`flash-start` last) or uncertain (`flash-uncertain`): RECOVERY not read, possibly armed; rc 6 reported as INDETERMINATE; rc 0 without `PROBE + ROMRAM-START sent` turned into rc 5 ; R14: the fake phone journal and the journaled restore; a flash still running when run-trial.sh died is awaited and the restore follows its end; a write that never ends and a pending reboot fence the restore (MAY STILL BE ARMED, nothing written); a hanging adb call is bounded; a missing journal library refuses; R15: an open dispatch with RECOVERY normal is restored over (the fake restore cancels it), not verified; R17: the fake phone runs the real round-17 `rt-op.sh`; S78 (rc 4 with RECOVERY left armed is 3), S79 (the image and capture digests passed), S80 (a child that ignores TERM: bounded, never verified beside it); TERM with the phone on the trial kernel is now 3 | **PASS 133 checks** (gekko, PC); `modem-m1-run-mutants.sh` **39/39 caught** (incl. the R3 behaviour that printed "not armed" without a verification) |
-| PC `run-trial.sh`, `restore-after-hang.sh`, `rt-journal.sh`, `rt-op.sh` (rom-ram, R13-R17): `run-trial-test.sh` with a fake adb that runs the REAL `rt-op.sh` detached, with the phone paths mapped to state files (images hold their own hash; a fake sha256sum/dd, optionally slow), a fake capture and an identity cygpath. Cases:<br>- the normal run (journal lines and order, the reboot with the trial image, every call pinned), a preset ANDROID_SERIAL, a READY-only capture, archiving;<br>- refusals before arming (not 4.9, RECOVERY, source, boot id, unwritable or unreadable journal, an unfinished write from another boot, a reboot pending on this boot) and an earlier pending reboot confirmed;<br>- **Sol R9:** HUP/TERM/INT mid-flash (no restore over the live flash), the adb client failing while the remote write finishes later, a write that never ends (uncertain), **a late reboot acceptance** (INDETERMINATE, no restore, the later reboot with the trial image, then restore-after-hang restores), **transient offline/unauthorized and a single none**, a definite refusal (rc 4), a non-definite reboot error (accepted), **SIGKILL of run-trial.sh mid-flash** (the phone write finishes, the restorer waits for it), **SIGKILL of the phone-side writer** (its dd goes on: no write until it ends, then closed abandoned), rt-op.sh busy and bad-source refusals;<br>- an empty boot id after the return (rc 6, no restore, also with a failed capture), the same boot after the return (rc 3, no restore);<br>- launch evidence: done bytes=0, probeSent=False, no done line, a failed capture, a good line with exit 1, **no container record** (rc 5);<br>- no return (rc 2), a failing restore (rc 3), TERM during the capture and mid-reboot, the sleep-trial call;<br>- restore-after-hang: already normal, restore, bad source, no adb, not 4.9, a pending reboot and an unfinished write (refused; --accept-unfinished with a wrong and the right id), a run-trial.sh running;<br>- **R15 (Sol R10):** the phone-side journal, lock and liveness commands run for real on the mapped files; **B1** a dispatched flash whose launch arrives after the restorer started (the restorer cancels it; the late launch refuses; RECOVERY stays normal), the same inside run-trial.sh (a flash that has not started is cancelled by the exit restore, rc 1), an open dispatch fencing a new trial, a dispatch of another boot not fencing, a dispatch that could not be journaled never launched; rt-op.sh under its lock (superseded, cancelled, conflicting, duplicate, stale-boot and undispatched ops refuse; live, ownerless and group-alive locks are busy; a dead holder's and another boot's lock are broken; racing restores never both write); **B2** the same-boot override refused and no restore under the late reboot, --reboot-first (wrong id, the normal reboot confirmed by a new boot id, a reboot that does not happen, nothing pending); journal failures (unreadable, missing, sync failing, appends lost, unwritable after the flash: never rc 0/4; an open entry beyond the last 80 lines; rt-op.sh with a failing sync or read-back writes nothing); an unknown liveness; --status;<br>- **R16:** the capture supervisor (stubs whose write or close never returns, with a child, ignoring termination; a TERM meanwhile: rc 5, the timeout within the deadline, the stop within the grace, one tree termination, the RECOVERY steps as usual) and the expected image/capture-script digests (matching, different, conflicting, invalid, a staged copy differing, changed before the flash);<br>- **R17 (Sol R10c):** rewritten for the device authority: the fake adb runs the real `rt-op.sh` for every subcommand and launch (late, twice), and its reboot op through a fake `reboot` on a restricted PATH; the S72-S79 reproductions (a duplicate launch, a reboot op of an earlier boot during a restore, journal damage of ten kinds, an adb hash answer with rc 124, corruption after the read-back, a slow reboot step and a capture that ends after its deadline, octal seconds, a survivor and a surviving child by Windows pid, no Windows pid, TERM during the restore, a staged image replaced after the hash, a capture script changed during the flash); the lock (live, dead, garbage, group alive, another boot, a stale break lock, racing restores, ln -s exclusivity); admission (superseded, cancelled, conflict, undispatched, duplicate, stale boot, reboot-pending rules); --init-journal and --status | **PASS 194 checks** (gekko, PC Git Bash); `run-trial-mutants.sh` **81/81 killed** (with a baseline run first; run in parallel) |
+| vehicle `modem-m1-run-test.sh` (rom-ram, R3 S10): the wrapper against a fake adb (phone state in files) and fake `run-trial.sh` scripts. Cases:<br>- success;<br>- `run-trial.sh` restore failed (the wrapper restores it, or cannot);<br>- the phone never returns;<br>- the phone back on the trial kernel;<br>- `run-trial.sh` exits 0 with RECOVERY armed (restorable or not);<br>- wrong bright image;<br>- SIGTERM and SIGINT during the trial (reaction within 10 s; phone on 4.9 or on the trial kernel);<br>- SIGTERM before arming;<br>- the refusals: no `M1_GO`, unstable NV, RECOVERY not normal before, `run-trial.sh` without the verified restore or with another restore image, tampered pack, non-zero tail.<br>It checks the record in the flashed image, the patched copy deleted, the staged phone copy removed, and no NV hash printed. Runs on gekko and on the PC (Git Bash) ; R4 S11: the final RECOVERY line asserted on every refusal (no M1_GO, pack, tail, capture script, run-trial.sh checks, phone unreachable or not on 4.9, RECOVERY not normal before: refused with no write), on interruptions before arming (before and after the RECOVERY check), and after a trial ; R11 S37: a READY-only capture script and capture-seconds 600, 699, 901 and `abc` refused before any write, 700 accepted, `run-trial.sh` given 720 s and the capture script, every adb call pinned to `<SERIAL>` although the caller set another `ANDROID_SERIAL` ; R12 S49: a third argument and a capture with another hash refused, run-trial.sh rc 4 reported as `M1 DID NOT RUN` and rc 5 as `M1 FAILED`, each with RECOVERY verified and never `RESULT: rc=0` ; R13 S53/S55: run-trial.sh stopping with a write in flight (`flash-start` last) or uncertain (`flash-uncertain`): RECOVERY not read, possibly armed; rc 6 reported as INDETERMINATE; rc 0 without `PROBE + ROMRAM-START sent` turned into rc 5 ; R14: the fake phone journal and the journaled restore; a flash still running when run-trial.sh died is awaited and the restore follows its end; a write that never ends and a pending reboot fence the restore (MAY STILL BE ARMED, nothing written); a hanging adb call is bounded; a missing journal library refuses; R15: an open dispatch with RECOVERY normal is restored over (the fake restore cancels it), not verified; R17: the fake phone runs the real round-17 `rt-op.sh`; S78 (rc 4 with RECOVERY left armed is 3), S79 (the image and capture digests passed), S80 (a child that ignores TERM: bounded, never verified beside it); TERM with the phone on the trial kernel is now 3 | **PASS 133 checks** (gekko, PC); `modem-m1-run-mutants.sh` **39/39 caught**. **R17b (Sol R11 #1): a competing flash in flight at the final read and at the preflight read: PASS 135 checks (gekko, PC), 41/41 mutants caught** (incl. the R3 behaviour that printed "not armed" without a verification) |
+| PC `run-trial.sh`, `restore-after-hang.sh`, `rt-journal.sh`, `rt-op.sh` (rom-ram, R13-R17): `run-trial-test.sh` with a fake adb that runs the REAL `rt-op.sh` detached, with the phone paths mapped to state files (images hold their own hash; a fake sha256sum/dd, optionally slow), a fake capture and an identity cygpath. Cases:<br>- the normal run (journal lines and order, the reboot with the trial image, every call pinned), a preset ANDROID_SERIAL, a READY-only capture, archiving;<br>- refusals before arming (not 4.9, RECOVERY, source, boot id, unwritable or unreadable journal, an unfinished write from another boot, a reboot pending on this boot) and an earlier pending reboot confirmed;<br>- **Sol R9:** HUP/TERM/INT mid-flash (no restore over the live flash), the adb client failing while the remote write finishes later, a write that never ends (uncertain), **a late reboot acceptance** (INDETERMINATE, no restore, the later reboot with the trial image, then restore-after-hang restores), **transient offline/unauthorized and a single none**, a definite refusal (rc 4), a non-definite reboot error (accepted), **SIGKILL of run-trial.sh mid-flash** (the phone write finishes, the restorer waits for it), **SIGKILL of the phone-side writer** (its dd goes on: no write until it ends, then closed abandoned), rt-op.sh busy and bad-source refusals;<br>- an empty boot id after the return (rc 6, no restore, also with a failed capture), the same boot after the return (rc 3, no restore);<br>- launch evidence: done bytes=0, probeSent=False, no done line, a failed capture, a good line with exit 1, **no container record** (rc 5);<br>- no return (rc 2), a failing restore (rc 3), TERM during the capture and mid-reboot, the sleep-trial call;<br>- restore-after-hang: already normal, restore, bad source, no adb, not 4.9, a pending reboot and an unfinished write (refused; --accept-unfinished with a wrong and the right id), a run-trial.sh running;<br>- **R15 (Sol R10):** the phone-side journal, lock and liveness commands run for real on the mapped files; **B1** a dispatched flash whose launch arrives after the restorer started (the restorer cancels it; the late launch refuses; RECOVERY stays normal), the same inside run-trial.sh (a flash that has not started is cancelled by the exit restore, rc 1), an open dispatch fencing a new trial, a dispatch of another boot not fencing, a dispatch that could not be journaled never launched; rt-op.sh under its lock (superseded, cancelled, conflicting, duplicate, stale-boot and undispatched ops refuse; live, ownerless and group-alive locks are busy; a dead holder's and another boot's lock are broken; racing restores never both write); **B2** the same-boot override refused and no restore under the late reboot, --reboot-first (wrong id, the normal reboot confirmed by a new boot id, a reboot that does not happen, nothing pending); journal failures (unreadable, missing, sync failing, appends lost, unwritable after the flash: never rc 0/4; an open entry beyond the last 80 lines; rt-op.sh with a failing sync or read-back writes nothing); an unknown liveness; --status;<br>- **R16:** the capture supervisor (stubs whose write or close never returns, with a child, ignoring termination; a TERM meanwhile: rc 5, the timeout within the deadline, the stop within the grace, one tree termination, the RECOVERY steps as usual) and the expected image/capture-script digests (matching, different, conflicting, invalid, a staged copy differing, changed before the flash);<br>- **R17 (Sol R10c):** rewritten for the device authority: the fake adb runs the real `rt-op.sh` for every subcommand and launch (late, twice), and its reboot op through a fake `reboot` on a restricted PATH; the S72-S79 reproductions (a duplicate launch, a reboot op of an earlier boot during a restore, journal damage of ten kinds, an adb hash answer with rc 124, corruption after the read-back, a slow reboot step and a capture that ends after its deadline, octal seconds, a survivor and a surviving child by Windows pid, no Windows pid, TERM during the restore, a staged image replaced after the hash, a capture script changed during the flash); the lock (live, dead, garbage, group alive, another boot, a stale break lock, racing restores, ln -s exclusivity); admission (superseded, cancelled, conflict, undispatched, duplicate, stale boot, reboot-pending rules); --init-journal and --status | **PASS 194 checks** (gekko, PC Git Bash); `run-trial-mutants.sh` **81/81 killed**. **R17b (Sol R11, R11c, rehearsal A2, durability): the fenced verification (rt-op.sh verify; a competing flash in flight or dispatched at the restorer's, the preflight's and the read-back's own read; a lying device read), TERM after the reboot request (once, to every process, before the request, twice), a reboot command that queues and fails or is killed, native Windows children of the capture (left running, ended first, surviving the deadline stop, a failed query, no Windows pid), phone/a2.sh and refused workers (restore, flash, reboot), a power-cut sweep of the journal (21 cases): PASS 255 checks (gekko, PC Git Bash); `run-trial-mutants.sh` 107/107 killed** (each stops at its first failing check) (with a baseline run first; run in parallel) |
 | vehicle `modem-m1-dumps-test.sh` (rom-ram, R10 S34, R11 S42/S43): `modem-m1-dumps.sh` against a fake NCM helper and a fake adb that executes the real remote commands with the device paths mapped to state files (the phone-side identity guard runs for real; reads are logged only when the payload runs), with `ANDROID_SERIAL=<SERIAL>` set. Cases:<br>- phone absent; the USB serial or another endpoint reported; the IPv4 NCM endpoint;<br>- a 4.9 kernel or the M0 DTB at the endpoint (refused before `adb root`, no read);<br>- no root; identity, `adb root`, then dumps; another boot after `adb root`; adbd already root (no `adb root`);<br>- a normal series: helper without `-Root`, every adb call pinned, identity and boot id, the five-minute sample, usable samples and the interrupt rate, statuses, no kmsg text on the terminal;<br>- kernel, boot id, uid or model changing mid-run (only the reads before the change happen);<br>- `cache_dropped` leads, coverage gaps, a mailbox storm, samples without interrupt rows, with a modem_state error or cut off;<br>- dumps without records, cat failing;<br>- the collection budget, and waits capped to it;<br>- restarted series; bad run directories; a missing helper;<br>- (R12) samples without an mcu_ipc row, a decreasing count (invalid pairs), intervals touching a non-ONLINE sample; TERM and INT while waiting and TERM during discovery (exit within 1 s, only the own endpoint disconnected, partial summary) ; R13: identity and `adb root` on `-t 5`, the post-root check on the reacquired `-t 6`, no transport id refused, a helper that connected and then failed (its endpoint disconnected and logged), exactly 1000/s warned and 999.98/s not ; R14: TERM during the post-root reconnect (it settles before the disconnect; the messages still reach the terminal); R17 S80: a helper that ignores TERM past a 2 s discovery deadline, a TERM to the collector with such a child, a helper with a child: hard escalation and the whole tree cleaned up within bounds | **PASS 113 checks** (gekko, PC Git Bash); `modem-m1-dumps-mutants.sh` **68/68 killed (Linux), 69/69 (Windows)**; with the real `romram-adb.ps1` and no trial phone: refused, rc 1, no adb command |
 | vehicle `modem-nvcheck-test.c` (rom-ram, R1): the NV guard `romram-nvcheck.h` on synthetic files against an independent reference (lengths 0 to the 1 MiB limit, odd lengths, every bit flip of a small file, 1500 random files, truncations); runs in every MODEM build | **PASS 2,639 checks**; `modem-nvcheck-mutants.sh` **14/14 caught** |
 | vehicle `modem-nvref-test.c` (rom-ram, R2 S6): the NV reference barrier `romram-nvref.h` on synthetic files. It covers every byte of the record (changed or NUL), stray padding bytes, uppercase hex, a leading zero, 13 digits, another version, a one-byte change at 8 positions of a 1 MiB file (first half included), the size ±1, a record one block early, unaligned/tiny partitions, and an all-zero NV that passes rild's checksum but fails the reference. In every MODEM build it also checks that the wrapper's own record is byte-identical | **PASS 444 checks** (447 in the builds); `modem-nvref-mutants.sh` **14/14 caught** |
@@ -1176,12 +1353,12 @@ Build: `make O=/mnt/ssd/modem1-out ARCH=arm64 LLVM=-18`, config `crownlte-modem1
 | pack `modem-m0-r8` manifest.json | `ca8c504ffe220d02b5f1c6be2afb3a1f77f3a847b8b6481238893736a9b534cc` |
 | pack `modem-m1-r8` recovery.img (**do not run until modem-m0-r8 passed (warm, NV guard passing) and Sol approved M1 incl. round 8; only through `modem-m1-run.sh`**) | `e192913111eb47ed65f1e1c9f13110a6d4f80fa4f316791d3c640a94523657a0` |
 | pack `modem-m1-r8` manifest.json | `79616b987a4775634d2a791bf38cf05bd106ab73799b3e533f951ac83d3c7de6` |
-| `modem-m1-r8/modem-m1-run.sh` (round 17, rom-ram `8e0b0d4`; round 14 `658f29ce` kept as `modem-m1-run.sh.r16`; not in the pack's `SHA256SUMS`) | `69be87273be5b8fd3e4756c96b94b18ba297a72a689b51d7405613cb7e5f9fc7` |
+| `modem-m1-r8/modem-m1-run.sh` (round 17b, rom-ram `18a8a1a`; round 17 `69be8727` kept as `modem-m1-run.sh.r17`, round 14 `658f29ce` as `modem-m1-run.sh.r16`; not in the pack's `SHA256SUMS`) | `7bf6f5aba4e9d57acd34fc994bd71fa878308d62d77822f9b931f121b47f9258` |
 | `modem-m1-r8/modem-m1-dumps.sh` (round 17, rom-ram `7497da7`; round 14 `72ce9a08` kept as `modem-m1-dumps.sh.r16`; not in the pack's `SHA256SUMS`) | `d19f62f4aa2cc3fa584ad6368fb24945f4c2f56af27e67f67f9fba70527779e5` |
-| PC `C:\Users\Patrick\tools\run-trial.sh` (round 17, rom-ram `0380746`; round 16 `9e45af2b` kept as `run-trial.sh.bak-20261120-r17`; earlier rounds as `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `3cdb00d4616c79c9c1c425248f49bd8970cbf19424fe2e041497a912bc7a2409` |
-| PC `C:\Users\Patrick\tools\restore-after-hang.sh` (round 17, rom-ram `0380746`; round 16 `22ef3f59` kept as `restore-after-hang.sh.bak-20261120-r17`; earlier rounds as `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `5c94eda779689ca8c8e1395746755c08da7ec7dabd082c3000da58e286d81630` |
-| PC `C:\Users\Patrick\tools\rt-journal.sh` (round 17, rom-ram `0380746`; round 16 `cda2f691` kept as `rt-journal.sh.bak-20261120-r17`; earlier rounds as `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `5d46f81f62c15d4bc02f3a24dffc7195197a5e9b832492ffe8d9745dc2f5dcfb` |
-| PC `C:\Users\Patrick\tools\rt-op.sh` (round 17, rom-ram `0380746`; round 16 `7300b26c` kept as `rt-op.sh.bak-20261120-r17`; earlier rounds as `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `66342c5268353d48a25afde32d8a1e28b00fa10be44a5bd99992d02fad140448` |
+| PC `C:\Users\Patrick\tools\run-trial.sh` (round 17b, rom-ram `1fc91f9`; round 17 `3cdb00d4` kept as `run-trial.sh.bak-20261120-r17b`; earlier rounds as `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `2304b11ad4f114c2cd71aa750a8e53fd676ad0975af056f82e64ba1624712a97` |
+| PC `C:\Users\Patrick\tools\restore-after-hang.sh` (round 17b, rom-ram `1fc91f9`; round 17 `5c94eda7` kept as `restore-after-hang.sh.bak-20261120-r17b`; earlier rounds as `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `0c29757bf33bcb2058c6a0ff4f033242c1da8a2e3814ef6d5e68b9ca3abceb5f` |
+| PC `C:\Users\Patrick\tools\rt-journal.sh` (round 17b, rom-ram `1fc91f9`; round 17 `5d46f81f` kept as `rt-journal.sh.bak-20261120-r17b`; earlier rounds as `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `1c0ed3ab515b3d7c236b7c2def65f20c41cde13c5e0da02f7e0e2495a4801aa8` |
+| PC `C:\Users\Patrick\tools\rt-op.sh` (round 17b, rom-ram `1fc91f9`; round 17 `66342c52` kept as `rt-op.sh.bak-20261120-r17b`; earlier rounds as `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `8aab4da556ee53f0ca0844c042d39b2fd1bca76bef5f7e5fb61c9355c55f131a` |
 | superseded `modem-m0-r7` / `modem-m1-r7` recovery.img (round 7: Image `d0fd3f37`, build-68/69 `6afc61d5`/`19c182d7`; modem-m0-r7 ran on 2026-11-19: warm PASS, F1 at about 574 s) | `eccba0fd...` / `ebf5e474...` |
 | superseded `modem-m0-r6` / `modem-m1-r6` recovery.img (round 6: Image `a32242fa`, build-57/58 `4e87489d`/`63ae585c`; modem-m0-r6 ran on 2026-11-19: warm PASS, F1) | `3b432419...` / `e4635e02...` |
 | superseded `modem-m0-r5` / `modem-m1-r5` recovery.img (round 5: Image `f53199ca`, build-55/56 `326e4ccd`/`88ce8f0a`; modem-m0-r5 ran on 2026-11-19: PASS except #12) | `81152619...` / `d002a292...` |
