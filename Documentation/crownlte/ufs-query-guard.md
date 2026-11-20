@@ -640,14 +640,15 @@ On a diagnostic host, if the reserved device-management slot may still be owned 
 
 **Timed-out request whose clear failed** (`ufshcd_wait_for_dev_cmd()`, SDB):
 - **Bit already claimed** by a completer: wait again for the delivery, as upstream does.
-- **Bit pending:** `dev_cmd.complete = NULL`, and the slot's doorbell bit is **re-read under the same
-  `outstanding_lock`** (S18).
-  - *Still set:* panic.
+- **Bit pending:** the slot's doorbell bit is **re-read under the same `outstanding_lock`** (S18).
+  - *Still set:* `dev_cmd.complete = NULL`, "failed to clear tag", panic.
   - *Cleared:* the controller finished after the clear's last poll and no completer has claimed it
     yet. This is a **late completion**. It is claimed here exactly as `ufshcd_poll()` claims (clear
     the bit under the lock; the completers only take bits whose doorbell is clear and whose bit is
-    set, so they cannot claim it again). It is then delivered like a normal completion (OCS, then
-    `ufshcd_dev_cmd_completion()`), with one warning line. It never panics.
+    set, so they cannot claim it again).
+  - *As of round 5 (S28):* `dev_cmd.complete` stays published on this branch.
+    `ufshcd_compl_one_cqe()` runs outside the lock, and the waiter consumes the completion through
+    the regular wait path. One warning line; it never panics.
 - **Who holds `dev_cmd.lock`.** The waiter holds it across the wait, so nothing else can be composed
   before the panic. Every path into `ufshcd_issue_dev_cmd()` takes it:
   - `ufshcd_query_flag()`, `ufshcd_query_attr()`, `__ufshcd_query_descriptor()`,
@@ -807,6 +808,15 @@ board, but its arm can be refused at boot, and the driver stops it for s2idle.
   in a halted kernel issues UFS commands.
 - This is acceptable **only as a double-fault outcome**: an uncleared device-management request means
   the link has already failed.
+- **Scope of that statement** (Fix round 6, S31): it is about this reserved-slot guard only. It is not
+  a claim about every panic on a trial. The pre-existing Exynos9810 `panic_on_fatal` module parameter
+  (`ufs-exynos9810.c:1132`, default `true`) panics on the first `UFS_EVT_FATAL_ERR` event
+  (`exynos_ufs_event_notify()`, raised from the fatal-interrupt path, `ufshcd_check_errors()`). That
+  can happen before any device-management waiter reaches its timeout decision, on a single fault.
+- **Effective trial setting unverified.** The trial DTB bootargs (`09d59e45`: `panic=30 ro
+  sched_verbose no_console_suspend firmware_class.path=/vendor/firmware`) carry no `panic_on_fatal`
+  override, so the compiled default applies at boot. Whether the trial PID1 or ramdisk changes the
+  0644 parameter at runtime has not been checked. The restart caveats above apply to that panic too.
 
 A panic-safe restart path for all trial kernels is a separate investigation. Sections 1 and 11 are
 corrected.
@@ -862,3 +872,71 @@ Logging:
   - `ufs-query-guard-test.sh` PASS (268,501,009 checks, 5 allowed writes, 5/5 mutants caught);
   - `ufs-ro-guard-test.sh` PASS (3,101,876 checks);
   - `ufs-devcmd-failstop-model.py` PASS (9,065 states, 6/6 mutants, each by its intended property).
+
+## 13. Fix round 6, final (Sol 6.2 R5 on `19b844229`): model and docs only
+
+R5 verified in the source:
+- **S25 ownership and return paths:** the sole doorbell writer, every device-management call site,
+  the LU-reset claim and put-back, that SCSI abort cannot reach the reserved tag, the waiter's return
+  paths, failed clear with the doorbell set leading to panic, and no reuse afterwards;
+- **S28 delivery:** no double delivery, no lost wakeup, no lock cycle;
+- **MCQ** is unreachable on this host and refused by the pre-check;
+- with the property absent, behaviour is identical to `e98ad47f0` apart from the RTT gate.
+
+In R5's words: "I found no remaining software path that reuses an owned reserved slot." The owner
+accepts the branch with the fixes below. **No kernel code changes in this round**, so the Image is
+unchanged.
+
+### S29: signalling and return are separate model steps
+
+`ufs-devcmd-failstop-model.py` changes:
+- **Signal only.** A completion step (IRQ, poll, LU reset, or the waiter's own late
+  `ufshcd_compl_one_cqe()`) now only signals: `complete()` on the still-published
+  `dev_cmd.complete`.
+- **Consume and return separately.** The waiter then consumes it (`dev_cmd.complete = NULL`, OCS,
+  response) and returns in its own step. It holds `dev_cmd.lock` until that return.
+- **Signal during the clear.** A completion can be signalled while the timed-out waiter is still
+  inside `ufshcd_clear_cmd()`. The waiter then sees its bit claimed, waits again, and consumes the
+  completion at once (as `wait_for_completion_timeout()` returns at once).
+- **Every return goes through P7:** consume, -EAGAIN, and any mutant's return.
+- **P1 extended:** it also covers a signalled but not yet consumed completion.
+
+### S30: reporting and acceptance
+
+- **Reporting.** Each mutant line now lists every property it hits. Acceptance is "the model has no
+  violation, and each mutant hits its intended property".
+- **T** is documented as a **dead-end check**: every reachable state that is neither final nor
+  panicked has a step. It is not a liveness or fairness proof.
+
+| Mutant | Intended | Properties hit |
+|---|---|---|
+| noreread | P2 | P2 |
+| nopanic | P4 | P0, P1, P3, P4, P7, T |
+| noclaim | P3 | P0, P1, P3, P7, T |
+| split | P3 | P1, P3, P7, T |
+| stalestop | P2 | P2 |
+| earlyreturn | P7 | P0, P1, P3, P7, T |
+
+Result: **PASS**, 10,325 states, 0 violations; 6/6 mutants hit their intended property.
+
+### S31: documentation
+
+- Section 11's description of the pending branch is updated for S28: `dev_cmd.complete` stays
+  published on the late branch and is cleared only on the panic branch.
+- Section 12's double-fault statement is scoped to the reserved-slot guard. The pre-existing
+  `panic_on_fatal` panic is noted, and its effective trial value is marked unverified.
+
+### Final state
+
+- **Kernel code:** unchanged since `19b844229`.
+- **Image** sha256 `2a87dff95d6067d2286812d5d79d0379f9c922ecf3d77d97afa4d17ebc6c9c6d`
+  (33,677,320 bytes), confirmed by a re-make after this commit.
+- **Host tests:**
+  - `ufs-query-guard-test.sh` PASS (268,501,009 checks, 5/5 mutants);
+  - `ufs-ro-guard-test.sh` PASS (3,101,876 checks);
+  - `ufs-devcmd-failstop-model.py` PASS (10,325 states, 6/6).
+- **Before the first trial**, check:
+  - the self-test PASS line;
+  - no `ufs diag: device-management slot` emergency line;
+  - no `ufs diag guard: refused` line on boot, suspend and resume;
+  - `specification_version` reads `0x0210`.
