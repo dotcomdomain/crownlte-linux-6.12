@@ -219,14 +219,99 @@ All writes here are ordinary 4.9 /data writes. As root (su):
 | W2 | none | FMP KAT K1-K3 | C49 == software reference; K3a/b/c PASS; PRDT counter > 0 |
 | W3 | 1 MiB CACHE window | K4 | Ciphertext on media == software, 4.9 agrees; nothing outside the window changed (CACHE before/after hash outside window) |
 | W4 | CACHE | /cache ext4 rw on 6.12 | 4.9 `e2fsck -n` clean afterwards |
-| W5 | USERDATA | /data rw | Needs TEE plan T2-T4 (keymaster) and the explicit user go from that plan |
+| W5 | USERDATA | /data rw | **Prerequisite to any owner USERDATA write:** the W5 design (requirements R1-R6 below) completed and reviewed, D-PIN done, the R4 rehearsal passed through the real 4.9 path; plus TEE plan T2-T4 (keymaster) and the explicit user go from that plan |
 | W6 | PERSISTENT, MISC | Android services (FRP, BCB) | Backups first; only if needed |
 
-### First /data write (W5)
+### First /data write (W5): requirements list
 
-Mount f2fs with `checkpoint=disable` for the first rw boots: f2fs writes out of place and does not commit a checkpoint. A later 4.9 mount rolls back to the last checkpoint, so the 4.9-visible /data state survives a bad 6.12 session.
+**Status: the W5 design is to be completed and reviewed before any USERDATA write. The text below is
+the requirements list collected so far (config-parity.md fix rounds 1-3), not the design.** W5 is
+complete, and owner USERDATA writes may start, only when every requirement below has a reviewed
+design and its evidence.
 
-This does **not** protect keystore or keymaster state in the TEE. A KEY UPGRADE is irreversible: see the TEE hard rules (`trustonic-tee.md`).
+**R1. What `checkpoint=disable` does and does not give** (verified in this 6.12 tree and the 4.9
+source at `8665533d`):
+- Entering the mode writes and commits: `f2fs_disable_checkpoint()` may run urgent foreground GC and
+  `sync_filesystem()`, then writes a `CP_PAUSE` checkpoint (`fs/f2fs/super.c:2391`). The rollback
+  point is that checkpoint at the 6.12 mount, not 4.9's last state.
+- During the session, an **unpinned** block that is already checkpointed is always written out of
+  place: `need_inplace_update()` calls `f2fs_should_update_outplace()` first, which returns true for
+  `SBI_CP_DISABLED` + checkpointed old block (`fs/f2fs/data.c:2889-2927,2929-2936`); an invalid old
+  address counts as checkpointed (`segment.c:2665-2666`), which also covers the extent-cache
+  shortcut. No IPU/SSR/fsync policy overrides this. Cold-extension files are protected the same way
+  unless pinned.
+- **Pinned files are the exception**: `f2fs_should_update_outplace()` returns false for them, so
+  `f2fs_should_update_inplace()` overwrites them in place (`data.c:2873-2886`). The pin flag comes
+  from disk (`f2fs.h:3390`). After rollback the original block mapping shows the new contents.
+- `fsync()` gives no normal durability guarantee in this mode: `f2fs_do_sync_file()` returns right
+  after writing the data pages (`fs/f2fs/file.c:300-309`), no flush is issued (`402-404`), and
+  `f2fs_sync_fs()` writes no checkpoint (`super.c:1803-1823`). After a crash, ordinary data returns
+  to the `CP_PAUSE` state, while pinned data written in place can persist.
+- On the next normal writable mount, 4.9 recognizes `CP_DISABLED_FLAG`, skips fsync roll-forward
+  (`4.9 fs/f2fs/super.c:3734`) and re-enables checkpointing (`super.c:3786`). The vendor fstab mounts
+  USERDATA with `check`, so Lineage fs_mgr may run `fsck.f2fs` before that mount.
+
+**R2. D-PIN: read-only pinned/cold inventory on 4.9** (its own owner-approved step; no writes).
+1. Conclusive live pin test: on this 4.9 build `f2fs_ioc_getflags()` sets `FS_NOCOW_FL` exactly when
+   `FI_PIN_FILE` is set (`4.9 fs/f2fs/file.c:1972-1973`). (`F2FS_IOC_GET_PIN_FILE` is not usable: it
+   returns `i_gc_failures`, 0 for a pinned file without GC failures.)
+2. Walker: a small static binary run as root over `/data` (one filesystem, `-xdev` semantics): for
+   every regular file `open(O_RDONLY|O_NOATIME|O_NOFOLLOW|O_NONBLOCK)`, `ioctl(FS_IOC_GETFLAGS)`,
+   record `FS_NOCOW_FL`; optionally `getxattr("system.advise")` and test `& 0x01` for the cold hint
+   (`4.9 xattr.c:99-103`; the hint can be set by name extension at create or by `system.advise`).
+   Deduplicate by `st_dev` + `st_ino`. Entries that cannot be opened (`EACCES`, `EPERM`, locked or
+   raced: `ENOENT` after readdir) are reported as **unknown**, never as unpinned. Output: pinned list,
+   unknown list, counts, coverage (files seen / files classified).
+3. Quiesce the known writers first (no OTA download/install, no DSU, no new swap file), then take
+   the final inventory, and record the time and the writer state.
+4. Context reads: `cat /proc/swaps` (file-backed swap on /data = pinned), `ls -laR` of the libfiemap
+   and OTA paths (`/data/gsi`, `/data/lineageos_updates`, `/data/ota_package`), and
+   `cat /sys/fs/f2fs/<userdata dev>/extension_list`.
+5. Offline corroboration (`i_inline & 0x40`, `i_advise & 0x01`) only from a coherent, immutable
+   snapshot: Android 16 f2fs-tools open devices `O_RDWR` even for `dump.f2fs`, so `dump`/`fsck` run
+   only on an enforced read-only copy, never on the live device.
+
+**R3. Writers outside the f2fs rollback** that the design must account for (inactive, or backed up
+with a verified restore path):
+- pinning and swap activation after the inventory (`f2fs_swap_activate()` pins, `data.c:4416`);
+- swap writes and writable device-mapper/loop mappings over file extents, which bypass f2fs
+  writeback (and any such mapping already active at mount);
+- Lineage 23 `uncrypt`: it pins the OTA package and, when its encryption check succeeds, writes via
+  the underlying block device (`/cache/recovery/block.map` flow);
+- f2fs superblock commits outside the checkpoint: `extension_list` changes through sysfs
+  (`f2fs_update_extension_list()` + `f2fs_commit_super()`, `fs/f2fs/sysfs.c:490-520`) and superblock
+  repair;
+- remounts that re-enable checkpoints (`super.c:2700-2716`).
+The first trial excludes raw USERDATA writes, trim (the vendor fstab has `discard`; `fstrim` and
+idle-maintenance trim must not run), superblock-changing operations and checkpoint-re-enabling
+remounts. Backups recover data; preventing an overwrite requires controlling the writer.
+
+**R4. Recovery rehearsal on disposable media, through the real 4.9 path.**
+- Media: a disposable f2fs volume with the owner's mkfs features and extension list.
+- Record the `CP_PAUSE` checkpoint version after the 6.12 `checkpoint=disable` mount and verify it
+  does not advance during the session.
+- Workload: an ordinary file, an **unpinned cold-extension file** (negative control: expected to
+  recover its original bytes), files created after the checkpoint, and an **already-checkpointed
+  pinned file** overwritten with persistence confirmed below f2fs (positive control: expected to
+  stay changed).
+- Crash mechanism: specified in advance (for example a forced reset or power cut during the
+  session, never a clean unmount).
+- Then the build-matched 4.9 kernel and the Lineage `check` sequence (fs_mgr `fsck.f2fs` before the
+  mount) run against it. Record the checker's result **before** any repair can mask a failure.
+- Pass: ordinary and unpinned cold files recover their original checksums; post-checkpoint files are
+  gone; the pinned overwrite remains visible, as predicted; the checker reports no corruption.
+- If only a 6.12 host rehearsal is available, W5 stays blocked.
+
+**R5. Flush and suspend.** The writable path forwards real flushes (sd's SYNCHRONIZE CACHE on
+suspend and every explicit filesystem flush); the read-only guard's local GOOD completion
+(integration-16.md section 11) never applies where writes are allowed. The daily config keeps
+`/sys/power/sync_on_suspend` = 1 (config-parity.md 4.2). The vendor `fsync_mode=nobarrier` suppresses
+the non-atomic fsync flush even with checkpoints enabled (`file.c:402`); the W5 design decides that
+option for 6.12 explicitly.
+
+**R6. TEE.** None of this protects keystore or keymaster state in the TEE. A KEY UPGRADE is
+irreversible: see the TEE hard rules (`trustonic-tee.md`). W5 also needs TEE plan T2-T4 and the
+owner's explicit go from that plan.
 
 ## 5. Risks
 
