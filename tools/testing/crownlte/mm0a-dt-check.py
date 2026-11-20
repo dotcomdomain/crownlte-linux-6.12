@@ -64,6 +64,11 @@ BR_PATH = os.path.join(HERE, "mm0a-build-record.py")
 _spec = importlib.util.spec_from_file_location("mm0a_build_record", BR_PATH)
 BR = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(BR)
+# pack-time pins (final fix round S21): not part of the build record, reported with every pack check
+PP_PATH = os.path.join(HERE, "mm0a-pack-policy.py")
+_spec = importlib.util.spec_from_file_location("mm0a_pack_policy", PP_PATH)
+PP = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(PP)
 
 bad = 0
 
@@ -417,11 +422,14 @@ def parent_check(r, p):
     return ok
 
 
-def shim_config(path):
+def parse_shim_config(data):
+    """The four shim config values; ValueError on anything unparsable (S25)."""
     cfg = {}
-    for line in open(path, errors="replace"):
+    for line in data.decode("ascii", "replace").splitlines():
         k, _, v = line.strip().partition("=")
         if k in SHIM_CONFIG:
+            if k in cfg:
+                raise ValueError("%s twice" % k)
             cfg[k] = int(v, 0)
     return cfg
 
@@ -452,9 +460,10 @@ def handoff_model(dtb, buf_size, entry, rd_size, shim_src, tmp):
     return cp.returncode, cp.stdout.strip(), (open(o, "rb").read() if cp.returncode == 0 else None)
 
 
-def check_shim_source(shim_src, cfgp):
+def check_shim_source(shim_src, cs):
     """The approved shim source: the pack's shim-src is a git worktree at a pinned shim commit with
-    no tracked changes, and shim-out/.config is that commit's pinned config."""
+    no tracked changes, and shim-out/.config (sha256 cs, read once by the caller) is that commit's
+    pinned config. True only if all of that holds."""
     try:
         h = subprocess.run(["git", "-C", shim_src, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60)
         st = subprocess.run(["git", "-C", shim_src, "status", "--porcelain", "--untracked-files=no"],
@@ -462,28 +471,34 @@ def check_shim_source(shim_src, cfgp):
     except (OSError, subprocess.SubprocessError) as x:
         return report(False, "shim source: %s" % x)
     c = h.stdout.strip() if h.returncode == 0 else None
-    pin = BR.PINNED_SHIM_SOURCES.get(c)
-    report(pin is not None, "shim source commit %s is a pinned approved shim (%s)"
-           % (c, ", ".join(x[:9] for x in BR.PINNED_SHIM_SOURCES)))
-    report(st.returncode == 0 and not st.stdout.strip(), "shim source has no tracked changes")
-    cs = sha(open(cfgp, "rb").read()) if os.path.exists(cfgp) else None
-    return report(pin is not None and cs == pin["config_sha256"], "shim config %s is the pinned approved config"
-                  % (cs or "missing")[:16])
+    pin = PP.PINNED_SHIM_SOURCES.get(c)
+    ok = report(pin is not None, "shim source commit %s is a pinned approved shim (%s)"
+                % (c, ", ".join(x[:9] for x in PP.PINNED_SHIM_SOURCES)))
+    ok &= report(st.returncode == 0 and not st.stdout.strip(), "shim source has no tracked changes")
+    ok &= report(pin is not None and cs == pin["config_sha256"], "shim config %s is the pinned approved config"
+                 % (cs or "missing")[:16])
+    return ok
 
 
-def check_handoff(sv, cfgp, shim_src, tmp, rec_rd):
-    """R4 S16: report the embedded DTB and the handoff FDT, verify the patch succeeds and changes
-    only /chosen linux,initrd-start/-end, with the pinned ramdisk."""
+def check_ramdisk(sv, rec_rd):
+    """R4 S16: the shim's ramdisk is a pinned one and the record's."""
     rd = sv["ramdisk"]
     pin = BR.PINNED_RAMDISKS.get(sha(rd))
     report(pin is not None and pin[0] == len(rd), "the shim's ramdisk (%d bytes, %s) is a pinned ramdisk %s"
            % (len(rd), sha(rd)[:16], pin and pin[1]))
     if rec_rd is not None:
         report(rec_rd == (sha(rd), len(rd)), "the shim's ramdisk == the record's ramdisk")
+
+
+def check_handoff(sv, cfg_bytes, shim_src, tmp):
+    """R4 S16: report the embedded DTB and the handoff FDT, verify the patch succeeds and changes
+    only /chosen linux,initrd-start/-end. cfg_bytes: shim-out/.config, read once by the caller and
+    already matched to its pin (S25)."""
+    rd = sv["ramdisk"]
     try:
-        cfg = shim_config(cfgp)
-    except OSError as x:
-        return report(False, "shim config: %s" % x)
+        cfg = parse_shim_config(cfg_bytes)
+    except ValueError as x:
+        return report(False, "shim config unparsable: %s" % x)
     if not report(set(cfg) == set(SHIM_CONFIG), "shim config has %s" % ", ".join(SHIM_CONFIG)):
         return False
     report(cfg["CONFIG_FDT_BUF_SIZE"] == sv["fdt_buf"], "fdt_buf (%d bytes in the ELF) == CONFIG_FDT_BUF_SIZE %d"
@@ -556,22 +571,31 @@ def check_pack(record, recovery, shim, trial, ref, parent, shim_src, tmp):
     sv = shim_view(r, elf)
     if sv is None:
         return None
+    print("pack policy %s  %s (not part of the build record)" % (sha(open(PP_PATH, "rb").read()), PP_PATH))
     cfgp = os.path.join(os.path.dirname(os.path.abspath(shim)), ".config")
-    cfg_sha = sha(open(cfgp, "rb").read()) if os.path.exists(cfgp) else None
-    pin = BR.PINNED_SHIMS.get(sv["flat_sha256"])
+    try:                                    # S25: read and hash the shim config once
+        cfg_bytes = open(cfgp, "rb").read()
+    except OSError as x:
+        cfg_bytes = None
+        report(False, "shim config unreadable: %s" % x)
+    cfg_sha = sha(cfg_bytes) if cfg_bytes is not None else None
+    pin = PP.PINNED_SHIMS.get(sv["flat_sha256"])
     report(pin is not None and pin == {"elf": sv["elf_sha256"], "config": cfg_sha},
            "shim pinned: flat %s, uniLoader.o %s, .config %s (pinned shims: %d)"
-           % (sv["flat_sha256"][:16], sv["elf_sha256"][:16], (cfg_sha or "missing")[:16], len(BR.PINNED_SHIMS)))
+           % (sv["flat_sha256"][:16], sv["elf_sha256"][:16], (cfg_sha or "missing")[:16], len(PP.PINNED_SHIMS)))
     try:
         p = open(parent, "rb").read()
     except OSError as x:
         report(False, "parent: %s" % x)
         p = None
     if p is not None:
-        report(sha(p) in BR.PINNED_PARENTS, "parent %s is the pinned packer parent" % sha(p)[:16])
+        report(sha(p) in PP.PINNED_PARENTS, "parent %s is the pinned packer parent" % sha(p)[:16])
         parent_check(r, p)
-    check_shim_source(shim_src, cfgp)
-    check_handoff(sv, cfgp, shim_src, tmp, (rec["ramdisk_sha256"], rec["ramdisk_size"]))
+    check_ramdisk(sv, (rec["ramdisk_sha256"], rec["ramdisk_size"]))
+    if check_shim_source(shim_src, cfg_sha) and cfg_bytes is not None:
+        check_handoff(sv, cfg_bytes, shim_src, tmp)
+    else:                                   # S25: no handoff model on an unpinned config
+        print("NOTE  handoff FDT not computed: the shim source or config pin failed")
     img, dtb = sv["image"], sv["dtb"]
     report(len(img) == rec["image_size"] and sha(img) == rec["image_sha256"],
            "the shim's Image (%d bytes) == record %s" % (len(img), rec["image_sha256"][:16]))

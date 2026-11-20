@@ -36,27 +36,11 @@ PINNED_SURVEY_BLOBS = {
     "45646d26ecbe7226a4245ab03bd50b689131be75": "fix round 1 (40985447b, disable_delayed_work_sync)",
 }
 SURVEY_MARKER = "mmpd-survey: pmu-target ok node="
-# reviewed ROM-RAM shim builds for the MM0a pack (R4 S15): sha256 of the flat loadable image (the boot
-# kernel part) -> {"elf": sha256 of shim-out/uniLoader.o, "config": sha256 of shim-out/.config}.
-# Empty until the MM0a pack's shim is built and reviewed; no pack passes before. It cannot be
-# filled earlier: every loader build embeds its build date (shim Makefile: VER_TAG = git short hash
-# + BUILD_DATE, and pack-rom-ram.py does not set BUILD_DATE), so only the pack's own loader can be
-# pinned.
-PINNED_SHIMS = {}
-# the approved shim source (brief section 7 and pack-rom-ram.py): the shim commit -> the sha256 of
-# the shim config the packer copies to shim-out/.config. Checked against the pack's shim-src git
-# HEAD and shim-out/.config.
-PINNED_SHIM_SOURCES = {
-    "bbea9590ba9bf57c673cee723e4e6817c08cdea7":
-        {"config_sha256": "f2b33db7002e1ec28417ec5b9e12a839c61fac0b2e5d0391f7fe12b1cc9cd4e9"},
-}
+# pack-time pins (the reviewed loader, the shim source, the packer parent) live in
+# mm0a-pack-policy.py (final fix round S21): this file's sha256 is in every build record.
 # approved initramfs images (R4 S16): sha256 -> (size, name)
 PINNED_RAMDISKS = {
     "2ff23fe1a0b7983ebd17c5b71cbd54d76b655937f75928f7c0cf86aa26a80a37": (404127, "rom-ram build-60"),
-}
-# the packer's parent recovery image (pack-rom-ram.py PARENT; R4 S20): sha256 -> name
-PINNED_PARENTS = {
-    "a8198be0edb624a1a609538d4dab6e67ca47ca702dedf3e455e16ba5b009d8da": "acpm-q-parent-delayed-ufs-recovery.img",
 }
 RAMDISK_DEFAULT = "/mnt/ssd/host-builds/kernel-upgrade/rom-ram/build-60/diagnostic-initramfs.cpio.gz"
 RECORD_TYPES = {

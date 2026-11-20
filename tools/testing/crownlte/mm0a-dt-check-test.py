@@ -53,7 +53,7 @@ BR0 = load().BR
 def run(argv, pins=None):
     m = load()
     for k, v in (pins or {}).items():
-        setattr(m.BR, k, dict(v))
+        setattr(m.PP if hasattr(m.PP, k) else m.BR, k, dict(v))
     out = io.StringIO()
     sys.argv = ["mm0a-dt-check.py"] + argv
     with contextlib.redirect_stdout(out):
@@ -209,6 +209,61 @@ def record(img, trial, ref, config=CONFIG, ramdisk=RAMDISK, **over):
     return rec
 
 
+def pin_transition(a, tmp, img, trial, ref, parent):
+    """S21 regression: copy the tools, make a record with the copied recorder, check a pack whose
+    loader is not pinned (exactly one FAIL: the shim pin), then add the loader pin to the copied
+    pack policy by text, as a reviewed commit would, and check the same pack with the same record:
+    PASS. Test-only pins (guard, ramdisk, parent, shim source) are written into the copies first."""
+    import shutil, subprocess
+    d = os.path.join(tmp, "s21-tools")
+    os.makedirs(d, exist_ok=True)
+    for n in ("mm0a-dt-check.py", "mm0a-build-record.py", "mm0a-pack-policy.py"):
+        shutil.copy(os.path.join(HERE, n), d)
+    elf, flat = shim(img, trial)
+    sd = os.path.join(d, "shim-out")
+    os.makedirs(sd, exist_ok=True)
+    open(os.path.join(sd, "uniLoader.o"), "wb").write(elf)
+    open(os.path.join(sd, ".config"), "w").write(SHIM_CFG)
+    open(os.path.join(d, "recovery.img"), "wb").write(pack_like_packer(parent, flat))
+    open(os.path.join(d, "parent.img"), "wb").write(parent)
+    br = os.path.join(d, "mm0a-build-record.py")
+    s = open(br).read()
+    # test-only pins appended as assignments, so they win over an existing entry for the same key
+    s += "\nPINNED_GUARDS[\"testguard\"] = GUARD_MARKER\nPINNED_RAMDISKS[%r] = (%d, \"test\")\n" % (
+        sha(RAMDISK), len(RAMDISK))
+    open(br, "w").write(s)
+    pp = os.path.join(d, "mm0a-pack-policy.py")
+    s = open(pp).read()
+    s += "\nPINNED_SHIM_SOURCES[%r] = {\"config_sha256\": %r}\nPINNED_PARENTS[%r] = \"test parent\"\n" % (
+        SHIM_HEAD, sha(SHIM_CFG.encode()), sha(parent))
+    open(pp, "w").write(s)
+    rec = record(img, trial, ref)
+    rec["tool_sha256"] = sha(open(br, "rb").read())
+    rp = os.path.join(d, "record.json")
+    json.dump(rec, open(rp, "w"))
+    rsha = sha(open(rp, "rb").read())
+    for n, b in ((P + ".dtb", trial), (P + "-ref.dtb", ref)):
+        open(os.path.join(d, n), "wb").write(b)
+    argv = [sys.executable, os.path.join(d, "mm0a-dt-check.py"), "--i14check", a.i14check, "--dtc", a.dtc,
+            "--trial", os.path.join(d, P + ".dtb"), "--ref", os.path.join(d, P + "-ref.dtb"), "--record", rp,
+            "--recovery", os.path.join(d, "recovery.img"), "--shim-elf", os.path.join(sd, "uniLoader.o"),
+            "--parent", os.path.join(d, "parent.img"), "--shim-src", a.shim_src]
+    r1 = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+    f1 = [l for l in r1.stdout.splitlines() if l.startswith("FAIL")]
+    s = open(pp).read()
+    s += "PINNED_SHIMS[%r] = {\"elf\": %r, \"config\": %r}   # the reviewed loader, pinned after the record\n" % (
+        sha(flat), sha(elf), sha(SHIM_CFG.encode()))
+    open(pp, "w").write(s)
+    r2 = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+    f2 = [l for l in r2.stdout.splitlines() if l.startswith("FAIL")]
+    same = sha(open(rp, "rb").read()) == rsha
+    out = "pre-pin: rc %d, FAIL lines %s\npost-pin: rc %d, FAIL lines %s\n%s\n" % (
+        r1.returncode, f1, r2.returncode, f2, "same record" if same else "RECORD CHANGED")
+    ok = (r1.returncode == 1 and len(f1) == 1 and f1[0].startswith("FAIL  shim pinned") and r2.returncode == 0
+          and not f2 and same)
+    return (0 if ok else 1), out + ("" if ok else r1.stdout[-3000:] + r2.stdout[-3000:])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dtc", required=True)
@@ -356,6 +411,18 @@ def main():
                            run(common + ["--trial", f(P + ".dtb"), "--record", f("missing.json"),
                                          "--recovery", f("no-such.img"), "--shim-elf", f("no-such.o"),
                                          "--parent", f("parent.img")]))[1]))
+    # S25: an unparsable shim config is a controlled FAIL; with an unpinned config no handoff model runs
+    bad_cfg = SHIM_CFG.replace("CONFIG_FDT_BUF_SIZE=500000", "CONFIG_FDT_BUF_SIZE=invalid")
+    if have_src:
+        pack("S25: CONFIG_FDT_BUF_SIZE=invalid, config pinned: unparsable, no traceback", img, trial, R, 1,
+             ["FAIL  shim config unparsable"], cfg=bad_cfg, pin_shim=False)
+    pack("S25: CONFIG_FDT_BUF_SIZE=invalid, config not pinned: handoff validation stops", img, trial, R, 1,
+         ["FAIL  shim config", "NOTE  handoff FDT not computed"], cfg=bad_cfg,
+         pins={"PINNED_SHIM_SOURCES": {SHIM_HEAD: {"config_sha256": "0" * 64}}})
+    if have_src:
+        cases.append(("S21: adding the loader pin after the record: same record, pre-pin FAIL -> post-pin PASS", 0,
+                      ["pre-pin: rc 1, FAIL lines ['FAIL  shim pinned", "post-pin: rc 0", "same record"],
+                      lambda: pin_transition(a, t.name, img, trial, ref, parent)))
     pack("pack: Image config lacks the survey option", image(config=CONFIG.replace(
         "CONFIG_EXYNOS9810_PD_SURVEY=y", "# CONFIG_EXYNOS9810_PD_SURVEY is not set")), trial,
          record(image(config=CONFIG.replace("CONFIG_EXYNOS9810_PD_SURVEY=y", "# CONFIG_EXYNOS9810_PD_SURVEY is not set")),
@@ -403,10 +470,12 @@ def main():
         with contextlib.redirect_stdout(out), tempfile.TemporaryDirectory() as tt:
             sv = m.shim_view(r, elf)
             m.parent_check(r, open(a.real_parent, "rb").read())
-            m.check_shim_source(os.path.join(a.real_pack, "shim-src"), os.path.join(a.real_pack, "shim-out", ".config"))
+            cfgb = open(os.path.join(a.real_pack, "shim-out", ".config"), "rb").read()
+            src_ok = m.check_shim_source(os.path.join(a.real_pack, "shim-src"), sha(cfgb))
             if sv is not None:
-                m.check_handoff(sv, os.path.join(a.real_pack, "shim-out", ".config"),
-                                os.path.join(a.real_pack, "shim-src"), tt, None)
+                m.check_ramdisk(sv, None)
+                if src_ok:
+                    m.check_handoff(sv, cfgb, os.path.join(a.real_pack, "shim-src"), tt)
         man = json.load(open(os.path.join(a.real_pack, "manifest.json")))
         o = out.getvalue()
         same = sv is not None and sha(sv["image"]) == man["Image_sha256"] and sha(sv["dtb"]) == man["dtb_sha256"]
