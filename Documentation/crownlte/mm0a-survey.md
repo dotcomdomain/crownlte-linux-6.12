@@ -863,7 +863,7 @@ both branches. (Section 15, the pack preparation, is on `crownlte-mm0a-pack`.)
 | Item | Finding | Fix | Regression |
 |---|---|---|---|
 | S21 (high) | Adding the loader pin invalidated the build record: `PINNED_SHIMS` lived in `mm0a-build-record.py`, whose sha256 the record carries. | Pack-time pins (`PINNED_SHIMS`, `PINNED_SHIM_SOURCES`, `PINNED_PARENTS`) moved to a new **`mm0a-pack-policy.py`**. Its sha256 is not part of the build record, but `mm0a-dt-check.py` prints it with every pack check, and it changes only by a reviewed commit (no command-line override). Build-time pins (guard, survey driver, initramfs) stay in the recorder and in the record. | `mm0a-dt-check-test.py`: copies of the tools, one record; before the loader pin, exactly one FAIL (the shim pin); the loader pin added to the copied policy file; the same record now gives PASS |
-| S22 | The READY-only capture patch (capture agent) breaks the evaluator's `open` line contract. | The evaluator's grammar is unchanged. A placeholder test runs a `capture.log` and its serial capture from the patched script (`mm0a-fixtures/patched-capture.log.xz`, `patched-serial-ready.bin.xz`) through the evaluator once they exist, and requires no `capture log:` finding. Until then it is skipped with a message. | skipped: waiting for the patch |
+| S22 | The READY-only capture patch (capture agent) breaks the evaluator's `open` line contract. | The evaluator's grammar is unchanged. A placeholder test runs a `capture.log` and its serial capture from the patched script (`mm0a-fixtures/patched-capture.log.xz`, `patched-serial-ready.bin.xz`) through the evaluator once they exist, and requires no `capture log:` finding. Until then it is skipped with a message. | skipped: waiting for the patch (enabled since; section 17) |
 | S23 (high) | A partial serial tail still PASSed with matching byte totals (`6,60`, or `...independent restart syscall retu` appended). | Any nonempty unterminated tail is INCONCLUSIVE before frame parsing. It is never parsed as a frame (still hazard-scanned). Both real captures, r7 and s1b-r5, end with a newline. | two synthetic cases (both of Sol's tails); the R3 flag fixtures regenerated with their final newline |
 | S24 (medium) | The capture-log parser accepted unrelated evidence (READY after the drop; `capture state file does not exist` as the only post-drop evidence) and turned an additive `PROBE=0` diagnostic into a FAIL. | READY must lie between the successful open and the drop. The disappearance must name the opened COM port. PROBE/START is classified only from explicit send records (`<NAME>[ + <NAME>] sent at <t>s`). | READY after the drop, unrelated "does not exist", another COM port: INCONCLUSIVE; `PROBE=0` diagnostic: PASS; explicit `PROBE + ROMRAM-START sent`: FAIL |
 | S25 (low) | `CONFIG_FDT_BUF_SIZE=invalid` raised ValueError after the pin check had rejected the config. | The shim config is read and hashed once. Handoff validation stops when the shim source/config pin fails (a NOTE says so). Config I/O or parse errors are a controlled FAIL. | invalid value with the config pinned: "shim config unparsable" FAIL; with the config unpinned: pin FAIL, no handoff model, no traceback |
@@ -874,3 +874,29 @@ complete line. Build-60's independent timer requests the reboot immediately afte
 a successful reboot (the runner's success and the port disappearing) cannot by itself establish that
 the deadline records were delivered. They count only as complete sequenced frames in the capture,
 and a capture that ends inside a line is INCONCLUSIVE.
+
+## 17. S22 fixtures (patched READY-only capture script)
+
+The capture agent supplied the S22 pair from revision 2 of the READY-only capture patch
+(`capture-loss-ready-capture.patch`). It comes from a fake-port run shaped like s1b-r5 and uses
+`baseline.bin` as the stream (60,086 bytes). The files were checked against the capture agent's
+`SHA256SUMS` and `SHA256SUMS.uncompressed`:
+
+| File | sha256 (xz) | sha256 (uncompressed) |
+|---|---|---|
+| `mm0a-fixtures/patched-capture.log.xz` | `26985f601d44f2b4…` | `0ed7af6671ffb78f…` (612 bytes) |
+| `mm0a-fixtures/patched-serial-ready.bin.xz` | `346d3f6b85829b82…` (= `baseline.bin.xz`) | `e8987e30337c9d9d…` (60,086 bytes) |
+
+The patch adds only `capx: ` lines. The evaluator's grammar is unchanged and ignores them. The S22
+test is now enabled and needs these files: if they are missing, the suite FAILs instead of skipping.
+Cases:
+
+- the serial capture is `baseline.bin` byte for byte;
+- the pair: PASS, `capture gaps: none`, no `capture log:` finding;
+- the `capx:` lines removed: PASS (they are neither required nor interpreted);
+- a `PROBE sent` record added after READY: FAIL;
+- READY moved after the drop: INCONCLUSIVE;
+- a different port missing after the drop: INCONCLUSIVE.
+
+The capture patch itself is still under review (Sol R3) and is not installed. If that review changes
+the log format, the capture agent regenerates the pair and these cases are rerun.

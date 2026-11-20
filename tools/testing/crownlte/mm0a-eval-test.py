@@ -868,9 +868,62 @@ def kw_name(kw):
     return ", ".join("%s=%s" % (k, "<log>" if k == "log" and v else v) for k, v in sorted(kw.items()))
 
 
-# S22: the READY-only capture patch (capture agent) changes the open line; once it lands, a log and
-# its serial capture from the patched script go here and must pass the evaluator's unchanged grammar.
+# S22: a capture.log and its serial capture from the patched READY-only capture script (capture
+# agent, capture-loss-ready-capture.patch revision 2; fake-port run shaped like s1b-r5, the stream is
+# baseline.bin). The evaluator's grammar is unchanged: the patch adds only "capx: " lines, which the
+# capture-log parser ignores. Required fixtures: a missing pair is a failure, not a skip. If the
+# patch's log format changes in review, the capture agent regenerates the pair.
 PATCHED_LOG, PATCHED_BIN = "patched-capture.log.xz", "patched-serial-ready.bin.xz"
+
+
+def patched_runs(d):
+    import lzma
+    lp, bp = os.path.join(d, PATCHED_LOG), os.path.join(d, PATCHED_BIN)
+    if not (os.path.exists(lp) and os.path.exists(bp)):
+        miss = "S22 fixtures missing in %s (%s, %s)" % (d, PATCHED_LOG, PATCHED_BIN)
+        return [("S22: patched READY-only capture.log fixtures present", "PRESENT", [],
+                 lambda: ({"result": "MISSING"}, miss + "\n"))]
+    pl = lzma.open(lp).read().decode("utf-8", "replace")
+    pb = lzma.open(bp).read()
+    base = lzma.open(os.path.join(d, "baseline.bin.xz")).read()
+    lines = pl.splitlines(True)
+    ready = [i for i, l in enumerate(lines) if l.startswith("READY sent at ")]
+    drop = [i for i, l in enumerate(lines) if l.startswith("drop at ")]
+
+    def edit(f):
+        return lambda: run(pb, log="".join(f(list(lines))))
+
+    def no_capx(L):
+        return [l for l in L if not l.startswith("capx: ")]
+
+    def add_probe(L):
+        return L[:ready[0] + 1] + ["PROBE sent at 1.8s\n"] + L[ready[0] + 1:]
+
+    def ready_after_drop(L):
+        r = L.pop(ready[0])
+        return L[:drop[0]] + [r] + L[drop[0]:]   # drop index shifts down by one after the pop
+
+    def other_port_gone(L):
+        return [l.replace("The port 'COM4'", "The port 'COM5'") if i > drop[0] else l for i, l in enumerate(L)]
+
+    def stream_same():
+        same = pb == base
+        return ({"result": "SAME" if same else "DIFFERENT"},
+                "patched serial capture %d bytes, baseline.bin %d bytes\n" % (len(pb), len(base)))
+
+    return [
+        ("S22: patched serial capture is baseline.bin byte for byte", "SAME", [], stream_same),
+        ("S22: patched READY-only capture.log + its serial capture", "PASS",
+         ["capture gaps: none", "!capture log:", "!capture log not given"], lambda: run(pb, log=pl)),
+        ("S22: same, its capx: diagnostic lines removed", "PASS",
+         ["capture gaps: none", "!capture log:"], edit(no_capx)),
+        ("S22: same, a PROBE send record added after READY", "FAIL",
+         ["capture log: the capture script sent PROBE/START"], edit(add_probe)),
+        ("S22: same, READY moved after the drop", "INCONCLUSIVE",
+         ["capture log: no READY sent between the open and the drop"], edit(ready_after_drop)),
+        ("S22: same, a different port missing after the drop", "INCONCLUSIVE",
+         ["capture log: no sign that COM4 went away after the drop"], edit(other_port_gone)),
+    ]
 
 
 def fixture_runs(d):
@@ -885,14 +938,7 @@ def fixture_runs(d):
             kw["log"] = lzma.open(os.path.join(d, kw["log"] + ".xz")).read().decode("utf-8", "replace")
         runs.append(("fixture " + f + (" (%s)" % kw_name(kw) if kw else ""), exp, want,
                      lambda data=data, kw=kw: run(data, **kw)))
-    if os.path.exists(os.path.join(d, PATCHED_LOG)) and os.path.exists(os.path.join(d, PATCHED_BIN)):
-        pl = lzma.open(os.path.join(d, PATCHED_LOG)).read().decode("utf-8", "replace")
-        pb = lzma.open(os.path.join(d, PATCHED_BIN)).read()
-        runs.append(("S22: capture.log from the patched READY-only script through the evaluator", "ANY",
-                     ["!capture log:"], lambda: run(pb, log=pl)))
-    else:
-        print("skip  S22: no capture.log from the patched READY-only capture script yet (%s, %s in mm0a-fixtures/):"
-              " waiting for the capture agent's patch; the evaluator's grammar is unchanged" % (PATCHED_LOG, PATCHED_BIN))
+    runs += patched_runs(d)
     if os.path.exists(R7):
         runs.append(("real capture int16-sleepu-r7 (probe+start run)", "FAIL", R7_WANT,
                      lambda: run(open(R7, "rb").read())))
