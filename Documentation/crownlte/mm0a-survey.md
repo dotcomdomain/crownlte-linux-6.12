@@ -765,3 +765,83 @@ crashed or hung; the slowest case took 6 ms.
 
 This build's record and Image, in a synthetic shim and pack from a synthetic parent, FAIL only for the
 missing approved guard (2 checks) and the unpinned shim.
+
+## 15. Pack preparation: merged onto the approved UFS query guard (branch crownlte-mm0a-pack)
+
+`crownlte-ufs-query-guard` was approved at HEAD `6f98cf1a5` (kernel code identical to `19b844229`; later
+commits are model/docs only; Image `2a87dff9...`). Branch `crownlte-mm0a-pack` (worktree
+`/mnt/ssd/mm0a-pack`, build dir `/mnt/ssd/mm0a-pack-out`) starts at `6f98cf1a5` and merges
+`crownlte-mm0a-survey` (merge `af2a9abcc`; no conflicts; the MM0a files are byte-identical to the survey
+branch and no UFS code differs from the guard HEAD).
+
+| Commit | Content |
+|---|---|
+| `af2a9abcc` | merge of crownlte-mm0a-survey (through fix round 4, `12cf77464`) |
+| `dd78dabb4` | pins: `PINNED_GUARDS` = `6f98cf1a5` (approved HEAD, named in the record) and `19b844229` (its kernel code); `PINNED_SHIM_SOURCES` = shim commit `bbea9590` with the packer's shim config `f2b33db7` |
+| `f7e395b32`, `00be55239` | survey-branch fix (an unreadable recovery.img or shim ELF is a controlled FAIL) and its merge |
+| (this section) | docs |
+
+**Guard marker.** The pinned guard marker is `ufs diag guard: refused query: function`, a guard
+format string compiled into the Image. The boot-time `ufs diag guard self-test: PASS` line prints only
+after the UFS probes, so it never appears in a held MM0a run.
+
+**Build** (`make O=/mnt/ssd/mm0a-pack-out ARCH=arm64 LLVM=-18`):
+- **Config:** int16's `31502178` plus `CONFIG_EXYNOS9810_PD_SURVEY=y`, giving `86caa9c2`, the same as the
+  survey branch. The guard uses the existing `CONFIG_SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO=y`; its build
+  config equals int16's.
+- **Result:** rc 0 with the 73 pre-existing bcmdhd warnings only. W=1 on the survey driver gives 0
+  warnings, and a re-make compiles nothing.
+- **Image** `77371266fa0a36be64d0b6bf710539790874fa9542328b29f51e2fb220f7f875`; Image.gz
+  `ac453feb845b530294febe5b6e7f0a5b78371a573aa17b55f14878297a27f548`.
+- **Contents:** the embedded config equals `.config`. The Image holds the guard marker and the survey
+  marker. The survey object is byte-identical to the survey branch build, and its imports are unchanged
+  (`regmap_read` is the only hardware access). The forbidden-call grep is empty.
+- **DTBs** (rebuilt by the build record against the merged tree, byte-identical to the survey branch):
+  trial `3aeba28fa6e2299dd018d5da1504c4490723ac9564c6ea8d24a3e70c85780491`, reference
+  `227286c65305eb3864ecc4c1f55a3dc4e2428da614b1023fadb94bec29ac3e27`.
+
+**Tests on the merged tree.**
+- **MM0a:** `mm0a-survey-test.sh` with `MM0A_DTC`/`MM0A_BUILD_DIR` set to the merged build: PASS (log
+  `/mnt/ssd/mm0a-tools/pack-tests.log`).
+  - The forbidden-call grep is empty, and all 20 harness scenarios pass.
+  - The evaluator, the fuzzer (4000 cases, 0 violations) and the DT/pack tests (48 cases) pass.
+  - The merged build's own record and Image, in a synthetic shim pack, FAIL only for the unpinned shim.
+- **Guard host tests:**
+  - `ufs-query-guard-test.sh` PASS: 268,501,009 checks, 5 allowed writes, 5/5 mutants killed;
+  - `ufs-ro-guard-test.sh` PASS: 3,101,876 checks;
+  - `ufs-devcmd-failstop-model.py` PASS: 10,325 states, 6/6 mutants.
+
+  These match the approved guard's numbers (log `/mnt/ssd/mm0a-tools/pack-guard-tests.log`).
+
+**Build record** (`/mnt/ssd/mm0a-tools/pack-record/record.json`, made from the clean HEAD `00be55239`):
+- `guard_commit` `6f98cf1a5`, `tracked_changes` [], survey driver blob `45646d26`;
+- Image `77371266...`, embedded config == build config `86caa9c2`;
+- ramdisk build-60 `2ff23fe1`, 404127 bytes.
+
+**DT/pack static check, up to the recovery.img.**
+- **Build stage:** 22 checks pass, ending `mm0a-dt-check: PARTIAL`.
+- **Record stage** (`check_pack` with the record and the pinned parent): every record check passes:
+  - field types;
+  - the record tool's sha256;
+  - the pinned guard `6f98cf1a5`;
+  - the pinned survey blob;
+  - no tracked changes;
+  - build-dir source;
+  - embedded config;
+  - trial/ref equal to the record.
+
+  The first FAIL is the missing recovery.img ("pack input unreadable"), as expected.
+
+The build-60 ramdisk and the parent `a8198be0` are pinned.
+
+**Pending: the pack.** It waits for the new trial harness and the capture-script fix, both still in
+review. At the pack step:
+1. Build the pack with `pack-rom-ram.py` (shim `bbea9590`, its config, build-60, parent `a8198be0`,
+   kernel from `/mnt/ssd/mm0a-pack-out`, DTB from the record).
+2. Review the pack's shim build and pin it in `PINNED_SHIMS`: the flat image -> `uniLoader.o` and
+   `.config` sha256. This cannot be done earlier, because every loader build embeds its build date in
+   `VER_TAG`.
+3. Run `mm0a-dt-check.py` with `--record`, `--recovery`, `--shim-elf` and `--parent`, and record the
+   handoff FDT sha256.
+4. Run the trial with the fixed READY-only capture script, and judge it with `mm0a-eval.py
+   --capture-log`.
