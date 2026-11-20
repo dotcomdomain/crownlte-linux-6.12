@@ -765,3 +765,32 @@ crashed or hung; the slowest case took 6 ms.
 
 This build's record and Image, in a synthetic shim and pack from a synthetic parent, FAIL only for the
 missing approved guard (2 checks) and the unpinned shim.
+
+## 16. Final fix round (GPT-6.2-Sol pre-pack review on crownlte-mm0a-pack 607e4677d; host tools only)
+
+Sol verified the merged pack branch:
+- the merge is clean and the survey files are byte-identical;
+- the UFS code equals `6f98cf1a5` = `19b844229`'s, and the config delta is exactly the survey option;
+- IKCONFIG = `.config`, the survey objects are byte-identical, the markers are present, and the record
+  hashes match;
+- every pin; the suites (125 eval, 48 DT/pack, 19,000 fuzz); all R4 repros rejected; the handoff model
+  reproducing both digests.
+
+Fixed on `crownlte-mm0a-survey` and merged into `crownlte-mm0a-pack`. The pin commit `dd78dabb4` was
+first cherry-picked onto the survey branch (`7ae45a3ec`) so that the fixes apply to the same files on
+both branches. (Section 15, the pack preparation, is on `crownlte-mm0a-pack`.)
+
+| Item | Finding | Fix | Regression |
+|---|---|---|---|
+| S21 (high) | Adding the loader pin invalidated the build record: `PINNED_SHIMS` lived in `mm0a-build-record.py`, whose sha256 the record carries. | Pack-time pins (`PINNED_SHIMS`, `PINNED_SHIM_SOURCES`, `PINNED_PARENTS`) moved to a new **`mm0a-pack-policy.py`**. Its sha256 is not part of the build record, but `mm0a-dt-check.py` prints it with every pack check, and it changes only by a reviewed commit (no command-line override). Build-time pins (guard, survey driver, initramfs) stay in the recorder and in the record. | `mm0a-dt-check-test.py`: copies of the tools, one record; before the loader pin, exactly one FAIL (the shim pin); the loader pin added to the copied policy file; the same record now gives PASS |
+| S22 | The READY-only capture patch (capture agent) breaks the evaluator's `open` line contract. | The evaluator's grammar is unchanged. A placeholder test runs a `capture.log` and its serial capture from the patched script (`mm0a-fixtures/patched-capture.log.xz`, `patched-serial-ready.bin.xz`) through the evaluator once they exist, and requires no `capture log:` finding. Until then it is skipped with a message. | skipped: waiting for the patch |
+| S23 (high) | A partial serial tail still PASSed with matching byte totals (`6,60`, or `...independent restart syscall retu` appended). | Any nonempty unterminated tail is INCONCLUSIVE before frame parsing. It is never parsed as a frame (still hazard-scanned). Both real captures, r7 and s1b-r5, end with a newline. | two synthetic cases (both of Sol's tails); the R3 flag fixtures regenerated with their final newline |
+| S24 (medium) | The capture-log parser accepted unrelated evidence (READY after the drop; `capture state file does not exist` as the only post-drop evidence) and turned an additive `PROBE=0` diagnostic into a FAIL. | READY must lie between the successful open and the drop. The disappearance must name the opened COM port. PROBE/START is classified only from explicit send records (`<NAME>[ + <NAME>] sent at <t>s`). | READY after the drop, unrelated "does not exist", another COM port: INCONCLUSIVE; `PROBE=0` diagnostic: PASS; explicit `PROBE + ROMRAM-START sent`: FAIL |
+| S25 (low) | `CONFIG_FDT_BUF_SIZE=invalid` raised ValueError after the pin check had rejected the config. | The shim config is read and hashed once. Handoff validation stops when the shim source/config pin fails (a NOTE says so). Config I/O or parse errors are a controlled FAIL. | invalid value with the config pinned: "shim config unparsable" FAIL; with the config unpinned: pin FAIL, no handoff model, no traceback |
+
+**What equal byte counts prove (S23).** `total == done == file size` in `capture.log` proves only that
+the host saved every byte it received; it says nothing about what the phone sent after the last
+complete line. Build-60's independent timer requests the reboot immediately after notifying PID1. So
+a successful reboot (the runner's success and the port disappearing) cannot by itself establish that
+the deadline records were delivered. They count only as complete sequenced frames in the capture,
+and a capture that ends inside a line is INCONCLUSIVE.
