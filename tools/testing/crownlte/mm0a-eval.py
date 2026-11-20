@@ -188,6 +188,16 @@ def read_frames(data, ev):
     Anything else (a spliced single copy, two different clean copies, different
     identity) is lost, whatever the prefix. Every copy is scanned for hazards."""
     variants = {}
+    # S23: a nonempty tail without its newline is a partial record: the capture ended inside a line.
+    # It is never parsed as a frame (still scanned for hazards), and the run is not complete.
+    nl = data.rfind(b"\n")
+    tail = data[nl + 1:]
+    if tail:
+        text = tail.decode("utf-8", "replace")
+        ev.I("unterminated tail of %d bytes (the capture ends inside a line): %r" % (len(tail), text[:80]))
+        if hazard(text):
+            ev.F("%s text in the unterminated tail: %s" % (hazard(text), text[:120]))
+        data = data[:nl + 1]
     for raw in data.split(b"\n"):
         line = raw.rstrip(b"\r").decode("utf-8", "replace")
         m = FRAME.match(line) if len(line) <= MAX_LINE else None
@@ -261,6 +271,8 @@ def fmt_iv(ivs, limit=20):
 CL_OPEN = rx(r"^open (COM[0-9]{1,3}) at ([0-9]{1,6}\.[0-9])s \(bytes so far ([0-9]{1,12})\)$")
 CL_DROP = rx(r"^drop at ([0-9]{1,6}\.[0-9])s after ([0-9]{1,12}) bytes on this open \(total ([0-9]{1,12})\): (.*)$")
 CL_DONE = rx(r"^done bytes=([0-9]{1,12})$")
+# explicit send records of the capture script ("READY sent at 33.3s", "PROBE + ROMRAM-START sent at 26.9s")
+CL_SEND = rx(r"^([A-Z][A-Z0-9-]{0,40}(?: \+ [A-Z][A-Z0-9-]{0,40}){0,4}) sent at [0-9]{1,6}\.[0-9]s$")
 
 
 def capture_boundary(log, size, ev):
@@ -273,7 +285,9 @@ def capture_boundary(log, size, ev):
         ev.I("capture log not given: the end of the capture is not established")
         return
     lines = [l.rstrip("\r") for l in log.splitlines() if l.strip()]
-    if any("PROBE" in l or "ROMRAM-START" in l or "START sent" in l for l in lines):
+    # S24: PROBE/START only from an explicit send record, not from any diagnostic text
+    sends = [(i, CL_SEND.match(l).group(1).split(" + ")) for i, l in enumerate(lines) if CL_SEND.match(l)]
+    if any("PROBE" in t or "START" in t for _, ts in sends for t in ts):
         ev.F("capture log: the capture script sent PROBE/START (not READY-only)")
     opens = [(i, CL_OPEN.match(l)) for i, l in enumerate(lines) if CL_OPEN.match(l)]
     drops = [(i, CL_DROP.match(l)) for i, l in enumerate(lines) if CL_DROP.match(l)]
@@ -282,9 +296,7 @@ def capture_boundary(log, size, ev):
     if len(opens) != 1 or opens[0][1].group(3) != "0":
         ev.I("capture log: %d port opens (expected exactly one, from 0 bytes)" % len(opens))
         ok = False
-    if not any(l.startswith("READY sent at ") for l in lines):
-        ev.I("capture log: no READY sent")
-        ok = False
+
     if len(drops) != 1 or (opens and drops[0][0] < opens[0][0]):
         ev.I("capture log: %d drops (expected exactly one, after the open: the phone restarting)" % len(drops))
         ok = False
@@ -294,14 +306,20 @@ def capture_boundary(log, size, ev):
     if not ok:
         return
     di, dm = drops[0]
+    oi, om = opens[0]
+    # S24: READY between the successful open and the drop
+    if not any(oi < i < di and ts == ["READY"] for i, ts in sends):
+        ev.I("capture log: no READY sent between the open and the drop")
     total, done = int(dm.group(3)), int(dones[0][1].group(1))
     if not total == done == size:
         ev.I("capture log: total at the drop %d, done %d, file %d bytes: the file is not the whole stream"
              % (total, done, size))
     if int(dm.group(2)) != total:
         ev.I("capture log: bytes on the only open (%s) differ from the total (%d)" % (dm.group(2), total))
-    if not any("does not exist" in l for l in lines[di + 1:]):
-        ev.I("capture log: no sign that the port went away after the drop")
+    # S24: the port that was opened is the one that went away
+    gone = "The port '%s' does not exist" % om.group(1)
+    if not any(gone in l for l in lines[di + 1:]):
+        ev.I("capture log: no sign that %s went away after the drop" % om.group(1))
 
 
 def evaluate(data, runner=None, runner_version=None, static=None, capture_log=None):

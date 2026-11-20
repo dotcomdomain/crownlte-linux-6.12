@@ -660,7 +660,7 @@ def _():
     return run(d, log=make_log(len(d), drop=False))
 
 
-@case("S17: capture log: the port did not go away", "INCONCLUSIVE", "no sign that the port went away")
+@case("S17: capture log: the port did not go away", "INCONCLUSIVE", "no sign that COM4 went away")
 def _():
     d = build(survey_events() + vehicle_events())
     return run(d, log=make_log(len(d), gone=False))
@@ -699,6 +699,56 @@ def _():
 @case("S17: deadline-reached record twice", "INCONCLUSIVE", "deadline-reached record 2 times")
 def _():
     return run(build(survey_events() + vehicle_events(extra=[(422290, DEAD)])))
+
+
+@case("S23: unterminated tail '6,60' after a complete capture", "INCONCLUSIVE", "unterminated tail of 4 bytes")
+def _():
+    d = build(survey_events() + vehicle_events(), replay=False, console=False, logcat=False)
+    return run(d + b"6,60")
+
+
+@case("S23: unterminated sequenced record '... independent restart syscall retu'", "INCONCLUSIVE",
+      "unterminated tail of")
+def _():
+    d = build(survey_events() + vehicle_events(), replay=False, console=False, logcat=False)
+    return run(d + b"14,60,422296000,-;crownlte-diag: independent restart syscall retu")
+
+
+@case("S24: READY sent after the drop", "INCONCLUSIVE", "no READY sent between the open and the drop")
+def _():
+    d = build(survey_events() + vehicle_events())
+    L = make_log(len(d)).splitlines()
+    L.remove("READY sent at 33.3s")
+    L.insert(-1, "READY sent at 470.1s")
+    return run(d, log="\n".join(L) + "\n")
+
+
+@case("S24: only unrelated 'does not exist' text after the drop", "INCONCLUSIVE", "no sign that COM4 went away")
+def _():
+    d = build(survey_events() + vehicle_events())
+    L = [l for l in make_log(len(d)).splitlines() if "x44" not in l]
+    L.insert(-1, "capture state file does not exist")
+    return run(d, log="\n".join(L) + "\n")
+
+
+@case("S24: a different COM port went away", "INCONCLUSIVE", "no sign that COM4 went away")
+def _():
+    d = build(survey_events() + vehicle_events())
+    return run(d, log=make_log(len(d)).replace("'COM4' does not exist.\" x44", "'COM9' does not exist.\" x44"))
+
+
+@case("S24: an additive PROBE=0 diagnostic is not a PROBE send", "PASS", "!sent PROBE/START")
+def _():
+    d = build(survey_events() + vehicle_events())
+    L = make_log(len(d)).splitlines()
+    L.insert(4, "diag: PROBE=0 START=0 (READY-only)")
+    return run(d, log="\n".join(L) + "\n")
+
+
+@case("S24: an explicit PROBE send record", "FAIL", "the capture script sent PROBE/START")
+def _():
+    d = build(survey_events() + vehicle_events())
+    return run(d, log=make_log(len(d), probe=True))
 
 
 @case("S19: a 180 KB sequenced digit line is rejected quickly", "INCONCLUSIVE", "frame line of")
@@ -818,6 +868,11 @@ def kw_name(kw):
     return ", ".join("%s=%s" % (k, "<log>" if k == "log" and v else v) for k, v in sorted(kw.items()))
 
 
+# S22: the READY-only capture patch (capture agent) changes the open line; once it lands, a log and
+# its serial capture from the patched script go here and must pass the evaluator's unchanged grammar.
+PATCHED_LOG, PATCHED_BIN = "patched-capture.log.xz", "patched-serial-ready.bin.xz"
+
+
 def fixture_runs(d):
     import lzma
     runs = []
@@ -830,6 +885,14 @@ def fixture_runs(d):
             kw["log"] = lzma.open(os.path.join(d, kw["log"] + ".xz")).read().decode("utf-8", "replace")
         runs.append(("fixture " + f + (" (%s)" % kw_name(kw) if kw else ""), exp, want,
                      lambda data=data, kw=kw: run(data, **kw)))
+    if os.path.exists(os.path.join(d, PATCHED_LOG)) and os.path.exists(os.path.join(d, PATCHED_BIN)):
+        pl = lzma.open(os.path.join(d, PATCHED_LOG)).read().decode("utf-8", "replace")
+        pb = lzma.open(os.path.join(d, PATCHED_BIN)).read()
+        runs.append(("S22: capture.log from the patched READY-only script through the evaluator", "ANY",
+                     ["!capture log:"], lambda: run(pb, log=pl)))
+    else:
+        print("skip  S22: no capture.log from the patched READY-only capture script yet (%s, %s in mm0a-fixtures/):"
+              " waiting for the capture agent's patch; the evaluator's grammar is unchanged" % (PATCHED_LOG, PATCHED_BIN))
     if os.path.exists(R7):
         runs.append(("real capture int16-sleepu-r7 (probe+start run)", "FAIL", R7_WANT,
                      lambda: run(open(R7, "rb").read())))
@@ -874,7 +937,7 @@ def main():
     for name, expect, want, fn in runs:
         res, txt = fn()
         miss = [w for w in want if (w[1:] in txt if w.startswith("!") else w not in txt)]
-        ok = res["result"] == expect and not miss
+        ok = expect in ("ANY", res["result"]) and not miss
         print("%s  %-80s %s" % ("ok  " if ok else "BAD ", name, res["result"]))
         if not ok or a.v:
             print("      want %s, missing texts %s" % (expect, miss))
