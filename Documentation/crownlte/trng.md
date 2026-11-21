@@ -59,10 +59,11 @@ attempts avoids spinning on secure-world calls and gives firmware time
 to make progress. A 50 ms window tolerates boot-time delays beyond the
 earlier roughly 2 ms window while keeping each operation far below the
 stock million-retry limit. It is an initial budget to measure on the
-phone. Each retry checks the deadline before entering firmware, so a
-scheduler delay can extend the read without triggering another SMC past
-the deadline. This is a deadline per operation, and a read can contain
-several operations.
+phone. A retry checks the deadline and stop conditions before backoff
+and again before entering firmware. A late RETRY reply skips the sleep.
+A scheduler delay can extend the read without triggering another SMC
+past the deadline. This is a deadline per operation, and a read can
+contain several operations.
 
 The actual SMC runs with local IRQs disabled, as in the stock read path.
 IRQs are restored before retry backoff. If a call stalls in secure world,
@@ -105,17 +106,33 @@ firmware operation, without a sleep. The callback returns the following values.
 A nonblocking EXIT that requests RETRY leaves a close pending for the next
 usable read or suspend. It returns no data from that transaction.
 
-Suspend publishes a pending flag before waiting for the transaction
-mutex. A reader checks it before each SMC, including each retry. If
-the reader stops with an active session, suspend makes one EXIT attempt
-under the mutex, as stock did. A failed EXIT logs and counts toward the
-failure streak and leaves INIT for the next read. System sleep can proceed.
-A read that reaches the suspend gate returns `-EBUSY` in blocking mode and
-`0` in nonblocking mode. In-flight reads can report a firmware error they
-already observed. After suspend completes, the driver issues no SMCs. Resume clears the pending flag. The next read starts a new session.
-The platform shutdown hook sets a permanent stop flag, waits for the
-running transaction to leave the lock, and issues no SMC of its own.
-Queued callbacks cannot issue further SMCs.
+The PM notifier sets a gate at `PM_SUSPEND_PREPARE`, before the kernel
+freezes userspace (`kernel/power/suspend.c:408-425`). A reader already
+in a RETRY loop checks this gate at its next step and releases its
+locks. Userspace readers can then reach the normal syscall and freezer
+boundary. The driver does not enter the freezer from its read callback
+because it runs under the hwrng core's reading mutex and can also
+hold the firmware transaction mutex. The core's hwrng fill thread is
+non-freezable. Its read callbacks observe the same gates and return
+without calling firmware while sleep is pending or in progress.
+
+The device suspend callback publishes its own gate and takes the
+transaction mutex as the final fence. If a reader left a session open,
+suspend makes one EXIT attempt, as stock did. A failed EXIT logs and
+counts toward the failure streak, clears the local session state and
+leaves INIT for the next read. System sleep can proceed. A read that
+reaches either gate returns `-EBUSY` in blocking mode and `0` in
+nonblocking mode. In-flight reads can report a firmware error they
+already observed. Device resume clears its own gate, and
+`PM_POST_SUSPEND` clears the earlier gate, including on suspend abort.
+The notifier applies the same sequencing to hibernation and restore.
+
+Shutdown and device removal first cancel in-flight retries and wait for
+the transaction mutex. With a pending close, they make one EXIT attempt
+before setting the permanent stop flag. If EXIT fails, the driver logs
+the status, drops local session state and continues teardown without
+another SMC. The secure-world session can still be open. A new binding
+would start with a fresh INIT.
 
 ## Entropy credit
 
@@ -203,10 +220,11 @@ tools/testing/crownlte/trng-mutants.py \
 The suite checks register mapping, timed retries and recovery, OF
 registration without a probe-time SMC, failure threshold and reset,
 and EXIT recovery. It also checks nonblocking, suspended and shutdown
-reads. The concurrent case stops the mocked reader on a retry,
-starts a suspend thread, and verifies the reader abandons the retry
-once suspend is pending. The mock clock makes retry deadlines
-deterministic. The mutant runner temporarily modifies this worktree's
+reads. One concurrent case starts device suspend while the mocked reader
+is retrying. Another runs the prepare notifier while a reader is retrying
+and checks that it returns before the device callback, skips the backoff
+and stays gated until the post notifier. The mock clock and backoff
+counter make retry deadlines and skipped sleeps deterministic. The mutant runner temporarily modifies this worktree's
 driver and verifies a specific KUnit failure for each regression. Run it
 without any other builds using this source tree.
 
