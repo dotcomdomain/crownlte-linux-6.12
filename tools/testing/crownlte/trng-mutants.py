@@ -35,8 +35,35 @@ MUTANTS = [
      '''	if (!of_match_device(exyswd_of_match, dev) || !of_device_is_available(dev->of_node))
 		dev_dbg(dev, "allowing platform fallback");'''),
     ('retry-during-suspend', 'exyswd_suspend_race_test',
-     'if (!draining && READ_ONCE(trng->suspend_pending))',
-     'if (!draining && !retry && READ_ONCE(trng->suspend_pending))'),
+     '''		ret = exyswd_check(trng, draining, retry ? deadline : 0);
+		if (ret)
+			return ret;
+		if (retry) {
+			exyswd_backoff(trng);
+			ret = exyswd_check(trng, draining, deadline);''',
+     '''		ret = exyswd_check(trng, draining || retry, retry ? deadline : 0);
+		if (ret)
+			return ret;
+		if (retry) {
+			exyswd_backoff(trng);
+			ret = exyswd_check(trng, true, deadline);'''),
+    ('ignore-prepare', 'exyswd_pm_notifier_test',
+     '\tcase PM_SUSPEND_PREPARE:\n', ''),
+    ('backoff-before-check', 'exyswd_retry_limit_test',
+     '''		ret = exyswd_check(trng, draining, retry ? deadline : 0);
+		if (ret)
+			return ret;
+		if (retry) {
+			exyswd_backoff(trng);
+			ret = exyswd_check(trng, draining, deadline);
+			if (ret)
+				return ret;
+		}''',
+     '''		if (retry)
+			exyswd_backoff(trng);
+		ret = exyswd_check(trng, draining, retry ? deadline : 0);
+		if (ret)
+			return ret;'''),
     ('ignore-suspend', 'exyswd_sleep_test',
      'WRITE_ONCE(trng->suspend_pending, true);',
      'WRITE_ONCE(trng->suspend_pending, false);'),
@@ -54,7 +81,10 @@ MUTANTS = [
 			deadline = ktime_add_ms(exyswd_now(trng), EXYSWD_TIMEOUT_MS);
 		}'''),
     ('ignore-shutdown', 'exyswd_shutdown_test',
-     'WRITE_ONCE(trng->stopped, true);', 'WRITE_ONCE(trng->stopped, false);'),
+     'if (trng->stopped || (!draining && READ_ONCE(trng->stop_pending)))',
+     'if (false)'),
+    ('skip-final-exit', 'exyswd_shutdown_test',
+     '\texyswd_drain(trng);\n\ttrng->stopped = true;', '\ttrng->stopped = true;'),
 ]
 
 

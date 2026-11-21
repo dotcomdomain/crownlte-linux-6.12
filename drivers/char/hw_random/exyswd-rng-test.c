@@ -19,6 +19,7 @@ struct exyswd_mock {
 	size_t next;
 	ktime_t now;
 	unsigned int step_ms;
+	unsigned int backoffs;
 	size_t pause_after;
 	struct completion in_retry;
 	struct completion release_retry;
@@ -34,7 +35,8 @@ static void exyswd_mock_smc(struct exyswd_rng *trng, u32 fid, u32 cmd, u32 arg2,
 
 	KUNIT_EXPECT_TRUE(test, mutex_is_locked(&trng->lock));
 	KUNIT_EXPECT_FALSE(test, READ_ONCE(trng->stopped));
-	if (READ_ONCE(trng->suspend_pending))
+	if (READ_ONCE(trng->pm_preparing) || READ_ONCE(trng->suspend_pending) ||
+	    READ_ONCE(trng->stop_pending))
 		KUNIT_EXPECT_EQ(test, cmd, 1);
 	KUNIT_EXPECT_EQ(test, fid, 0x82001012);
 	KUNIT_EXPECT_EQ(test, arg2, 0);
@@ -65,6 +67,13 @@ static ktime_t exyswd_mock_now(struct exyswd_rng *trng)
 	struct exyswd_mock *mock = container_of(trng, struct exyswd_mock, trng);
 
 	return mock->now;
+}
+
+static void exyswd_mock_backoff(struct exyswd_rng *trng)
+{
+	struct exyswd_mock *mock = container_of(trng, struct exyswd_mock, trng);
+
+	mock->backoffs++;
 }
 
 static int exyswd_mock_register(struct device *dev, struct hwrng *rng)
@@ -104,6 +113,8 @@ static int exyswd_test_init(struct kunit *test)
 	mock->test = test;
 	mock->trng.smc = exyswd_mock_smc;
 	mock->trng.test_now = exyswd_mock_now;
+	mock->trng.test_backoff = exyswd_mock_backoff;
+	mock->trng.pm_notifier.notifier_call = exyswd_pm_notify;
 	mock->trng.rng.read = exyswd_read;
 	mutex_init(&mock->trng.lock);
 	init_completion(&mock->in_retry);
@@ -171,6 +182,7 @@ static void exyswd_retry_limit_test(struct kunit *test)
 	exyswd_script(test, steps, ARRAY_SIZE(steps));
 	KUNIT_EXPECT_EQ(test, rng->read(rng, buf, sizeof(buf), true), -ETIMEDOUT);
 	KUNIT_EXPECT_EQ(test, mock->next, 50);
+	KUNIT_EXPECT_EQ(test, mock->backoffs, 49);
 	KUNIT_EXPECT_EQ(test, mock->trng.failures, 0);
 	KUNIT_EXPECT_EQ(test, rng->read(rng, buf, sizeof(buf), true), sizeof(buf));
 }
@@ -387,10 +399,52 @@ release:
 	KUNIT_EXPECT_EQ(test, mock->trng.failures, 0);
 }
 
+static void exyswd_pm_notifier_test(struct kunit *test)
+{
+	static const struct exyswd_step steps[] = {
+		{ 0, 0 }, { 2, 2 }, { 2, 2 }, { 1, 0 },
+		{ 0, 0 }, { 2, 0 }, { 1, 0 },
+	};
+	struct exyswd_mock *mock = test->priv;
+	struct notifier_block *nb = &mock->trng.pm_notifier;
+	struct hwrng *rng = &mock->trng.rng;
+	struct task_struct *reader;
+	u8 buf[8];
+	int ret;
+
+	mock->pause_after = 3;
+	exyswd_script(test, steps, ARRAY_SIZE(steps));
+	reader = kthread_create(exyswd_read_thread, mock, "exyswd-test-reader");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, reader);
+	get_task_struct(reader);
+	wake_up_process(reader);
+	KUNIT_EXPECT_NE(test, wait_for_completion_timeout(&mock->in_retry, HZ), 0);
+
+	KUNIT_EXPECT_EQ(test, nb->notifier_call(nb, PM_SUSPEND_PREPARE, NULL), NOTIFY_OK);
+	complete(&mock->release_retry);
+	ret = kthread_stop(reader);
+	put_task_struct(reader);
+
+	/* The freezer can start here, before any device suspend callback. */
+	KUNIT_EXPECT_EQ(test, ret, -EBUSY);
+	KUNIT_EXPECT_EQ(test, mock->backoffs, 1);
+	KUNIT_EXPECT_EQ(test, rng->read(rng, buf, sizeof(buf), true), -EBUSY);
+	KUNIT_EXPECT_EQ(test, mock->next, 3);
+	KUNIT_EXPECT_TRUE(test, mock->trng.active);
+
+	exyswd_suspend(&mock->trng);
+	KUNIT_EXPECT_EQ(test, mock->next, 4);
+	exyswd_resume(&mock->trng);
+	KUNIT_EXPECT_EQ(test, rng->read(rng, buf, sizeof(buf), false), 0);
+	KUNIT_EXPECT_EQ(test, mock->next, 4);
+	KUNIT_EXPECT_EQ(test, nb->notifier_call(nb, PM_POST_SUSPEND, NULL), NOTIFY_OK);
+	KUNIT_EXPECT_EQ(test, rng->read(rng, buf, sizeof(buf), true), sizeof(buf));
+}
+
 static void exyswd_shutdown_test(struct kunit *test)
 {
 	static const struct exyswd_step steps[] = {
-		{ 0, 0 }, { 2, 0 }, { 1, 2 },
+		{ 0, 0 }, { 2, 0 }, { 1, 2 }, { 1, 2 },
 	};
 	struct exyswd_mock *mock = test->priv;
 	struct hwrng *rng = &mock->trng.rng;
@@ -398,7 +452,11 @@ static void exyswd_shutdown_test(struct kunit *test)
 
 	exyswd_script(test, steps, ARRAY_SIZE(steps));
 	KUNIT_EXPECT_EQ(test, rng->read(rng, buf, sizeof(buf), false), 0);
-	exyswd_shutdown(&mock->trng);
+	exyswd_stop(&mock->trng);
+	KUNIT_EXPECT_FALSE(test, mock->trng.active);
+	KUNIT_EXPECT_EQ(test, mock->trng.failures, 1);
+	KUNIT_EXPECT_EQ(test, mock->backoffs, 0);
+	exyswd_stop(&mock->trng);
 	exyswd_suspend(&mock->trng);
 	exyswd_resume(&mock->trng);
 	KUNIT_EXPECT_EQ(test, rng->read(rng, buf, sizeof(buf), true), -ESHUTDOWN);
@@ -440,6 +498,7 @@ static struct kunit_case exyswd_test_cases[] = {
 	KUNIT_CASE(exyswd_exit_failure_test),
 	KUNIT_CASE(exyswd_sleep_test),
 	KUNIT_CASE(exyswd_suspend_race_test),
+	KUNIT_CASE(exyswd_pm_notifier_test),
 	KUNIT_CASE(exyswd_shutdown_test),
 	KUNIT_CASE(exyswd_nonblocking_test),
 	{}
