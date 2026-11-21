@@ -15,7 +15,9 @@ a capture supervisor and the expected image digest in run-trial.sh, section "Rou
 one device-side authority over RECOVERY writes and reboots, a strict journal, section "Round 17";
 round 17b: a fenced verification, signals after the reboot request, a reboot command that may
 have queued the reboot, the capture's Windows process tree, liveness and the durability facts,
-section "Round 17b"; sleep trials and M1 on hold until the rehearsal). M1 has
+section "Round 17b"; round 18: a kernel lock and an exact journal on the phone, one owner and one
+final verdict on the PC, and the capture in a Windows job object, section "Round 18"; sleep trials
+and M1 on hold until the rehearsal). M1 has
 not run. The design is `roadmap/modem-design.md` (sha `1757f98f`, cited as
 DESIGN), the 4.9 reference kernel is `/root/crownlte-hid-kernel` (K49), and the 4.9 boot log is
 LOG49 = PC `C:\Users\Patrick\Downloads\Codex Projects\kernel-upgrade\research\diagnostic-capture\trial-kmsg-20261015\first-return\2-last_kmsg.bin`
@@ -133,6 +135,117 @@ Fixed (section 4 "CP memory map", section 8 vehicle):
 - New packs `modem-m0-r5` and `modem-m1-r5` (section 8); `modem-m0`/`modem-m1` superseded. (At the
   time M1 needed an M0 PASS with `modem-m0-r5`; superseded: the qualification is now a warm
   `modem-m0-r8` PASS, round 8, S19.)
+
+**Round 18: a kernel lock, an exact journal, one owner, one final verdict, and the capture in a
+Windows job object (Sol R12d on the device side and R12-P on the PC side of 17b: CHANGES;
+2026-11-20; for Sol review).** Sol reproduced every item in its mocks: S81-S91 (device) and
+S101-S110 (PC). The owner chose to simplify again. Only PC tools, the phone-side `rt-op.sh` and the
+run sheets changed: no kernel or ramdisk rebuild, no repack; the r8 packs and the `modem-m0-r8`
+qualification are unchanged. Sleep trials and M1 stay on hold until the rehearsal has run again
+with the round-18 changes (`REHEARSAL-r17.md`, its round-18 list).
+- **Device side (rom-ram `f815f90`).**
+  - **A kernel lock (S83, S86, S89).** Every participant takes `flock -x` on fd 9 of
+    `/data/local/tmp/rt-lock` (a regular file; a directory or a symlink there is refused), retried
+    for 10 s. The lock lives as long as any process holds that fd, so a killed `rt-op.sh` whose
+    `dd`, `sync` or `reboot` still runs keeps it, and nothing can break it. The symlink lock,
+    `.brk`, the release step and the pid checks are gone. On the phone, toybox 0.8.12 `flock` and
+    mksh were measured on 2026-11-20 (scratch dir only): mksh closes `exec 9>>` descriptors on exec,
+    so every subcommand runs as `c_<sub> 9>>"$LF"`. The PC retries an admin call (dispatch,
+    abandon, withdraw, confirm, verify) that found the lock busy for up to 200 s, longer than the
+    reboot op's 120 s hold.
+  - **One journal writer (S84).** Only the lock holder appends, and every append is read back as
+    the journal's exact last line (`tail -n 1`) after `sync`. A refused worker writes to the
+    non-authoritative `/data/local/tmp/rt-diag.log`, never the journal.
+  - **Init under the lock (S81, S87).** `init` refuses while the journal or its marker exists; a
+    lone marker or a lone journal is damaged (run sheet: the manual repair).
+  - **A write stays unresolved until proven (S82).** After `start`, any end but `done` (dd, sync
+    or read-back failed, an abandoned op) leaves the slot `unresolved`: a flash or a trial reboot is
+    refused on it, and only a `done` restore or a fenced `verify <boot> 8763860c… <id>` that reads
+    the original (journaled `verified`) resolves it. A restore checks its source before it
+    cancels anything; the cancellations are recorded in its one `start` line (S90).
+  - **An exact validator (S85).** The journal is copied with a checked `cat`; NUL bytes, a missing
+    final newline and every transition outside the grammar are damage (init first and unique,
+    positive pids, canonical boot ids, no `done` after a newer boot, cancellations only of older
+    same-boot dispatches).
+  - **Pinned digests (S88).** A restore writes only the original image; `start` carries the
+    digest; the `sync` status is checked; hashes are parsed whole (no `| cut`).
+  - **Liveness (S89).** A refused worker is launched again (twice) or its dispatch is withdrawn
+    under the lock (`withdrawn`, it can never run). The PC's readiness rules equal the device's
+    admission.
+  - **The boot id is read after the lock (S91).**
+- **PC side (rom-ram `f815f90`, `5f28c1d`; run sheets `61b1205`).**
+  - **One owner per phone (A, S101).** The outermost tool (`modem-m1-run.sh`, `run-trial.sh` or
+    `restore-after-hang.sh`) takes an exclusive `flock` on
+    `C:\Users\Patrick\tools\.rt-owner-<SERIAL>.lock` before it touches the phone, and
+    holds it until its final verdict is printed. On Git Bash (Cygwin) a `flock(2)` left on an
+    inherited descriptor was lost once another process locked that descriptor and exited (measured
+    on this PC; on Linux it stays with the descriptor), so the lock is held by a keeper: a small
+    perl process that takes it, is never locked through by anything else, and lives as long as any
+    registered owner process (the outermost tool and the children that inherited the
+    ownership), ignoring terminal signals; a new owner tries for 3 s, so that the keeper of an
+    owner that has just ended has let go. `run-trial.sh` inherits the ownership from the wrapper
+    only with the owner's token (`RT_OWNER_TOKEN`), while the lock is held, and when its parent is
+    a registered owner; any other tool refuses and touches nothing. `restore-after-hang.sh`'s
+    process scan is gone.
+  - **One final verdict (C, S101, S108, S109).** `rtj_verdict` runs at the end of every entry point
+    (run-trial, the wrapper, restore-after-hang including `--init-journal`), after every cleanup:
+    the fenced verification on the current boot, printed last: `RECOVERY restored (verified
+    8763860c…)`, or `RECOVERY MAY BE ARMED: <why> (...)` with exit 3. A trial's own failure is
+    printed separately and never changes that rule. rc 2 and 6 are gone. The wrapper's preflight
+    check is never reused; its RESULT line comes just before its own fresh verdict. rc 4 only for a
+    definite refusal before the reboot command started: refused by `rt-op.sh`, or not started
+    within the wait and withdrawn under the phone's lock (S102). `--make-record` moved to
+    `modem-m1-make-record.sh`.
+  - **The capture in a Windows job object (B, S105-S107).** `capture-launcher.ps1` (pinned sha256
+    `08128e0e…`, a private read-only copy runs) creates a job with KILL_ON_JOB_CLOSE (no breakaway),
+    assigns itself to it (`AssignProcessToJobObject(GetCurrentProcess())`), writes `<its Windows
+    pid> job`, and runs the pinned capture in its own process. The supervisor's deadline is a
+    monotonic loop that never waits on a query; the capture has ended when the launcher has exited
+    with its job in place; to stop it, the supervisor creates the launcher's stop file, and only
+    if the launcher is still alive 5 s later, `taskkill /PID <its self-reported pid> /F`. CIM is
+    gone. A launcher without its job (exit 97, or no `job` in its report), a timeout, or a
+    survivor is rc 5.
+  - **Signals (D, S102-S104).** From the reboot handoff to the exit, a second signal escalates at
+    once: the capture's stop file is created (not waited for), the handoff is printed, exit 3, no
+    restore and no more waiting. The wrapper keeps its traps, forwards the second TERM and stops
+    too. A signal after a dispatch is journaled launches nothing (the exit restore cancels the
+    open dispatch); a signal between starting `run-trial.sh` and recording its pid is deferred.
+    One absolute deadline (`RTJ_DEADLINE`) bounds the library's waits during the wrapper's exit;
+    `run-trial.sh` as a whole is bounded (2 h); readiness checks its deadline in every state.
+    Every adb call runs in the background and is waited for interruptibly (`rtj_wait`, `rtj_q`),
+    and `log` writes to the tools' saved stdout (fd 5), so a message from a signal handler is never
+    lost into an adb answer being parsed (found while testing this round).
+- **Reproduced first.** Device side: against 17b, the new device cases fail (`run-trial-test.sh`
+  55 of 289 checks fail, every new S81-S91 case among them). PC side: the round-18 test with 17b-compatible capture mocks, against the installed 17b
+  scripts: 178 of 308 checks fail, every S101-S109 case among them (except the late-exit case of S105: 17b too stopped that capture at its deadline); the wrapper test against the 17b wrapper: 56 of 142 checks fail, among them the owner, NV-sampling race, verdict race, second TERM, outer deadline and `--make-record` cases.
+- **Tests.** `run-trial-test.sh` **322 checks** and `modem-m1-run-test.sh` **143 checks**
+  (gekko; the wrapper suite also on the PC); on the PC (real Windows): `capture-launcher-test.sh`
+  **4 checks** (a capture's `ping -t` child and `cmd /c ping -t` grandchild die with the launcher:
+  stop file, `taskkill /F` without `/T`, the capture's own exit) and `capture-supervisor-wintest.sh`
+  **6 checks** (`run-trial.sh`'s supervisor code, unchanged, with the real launcher, PowerShell and
+  `taskkill`: a capture that exits, one past its deadline, one stopped early).
+  - Mutants: `run-trial-mutants.sh` ****150/150 killed** (149 by an assertion, 1 by the watchdog)** and `modem-m1-run-mutants.sh` ****42/42 caught** (all by an assertion)**. (S110) Each
+    result is classified: killed by an assertion, killed by the watchdog, survived, or a harness
+    error (no failed check); a mutant that does not change its file or does not parse fails the
+    run.
+  - Not covered by a mutant (no test can schedule it): the deferral between starting
+    `run-trial.sh` and recording its pid, the capture's post-deadline exit check (the supervisor
+    stops it at the deadline first), and the outer deadline on the wrapper's restore step.
+  - The first full mutation run found 8 survivors and 10 mutants whose only kill was a timing
+    check that flaked under 10 parallel jobs (S73's refusal record, S72's restore wait, a stop
+    bound). The timing checks were made load-independent, and new cases kill the rest: a NUL inside
+    an otherwise valid line, a start after its dispatch had failed, a competing flash that ends
+    honestly between the two checks of a verification (the generation), a clear journal with a lying
+    device read (the PC's own read-back), a verify without an id on an unresolved slot, a dead
+    keeper (the lock free, the parent registered), a hanging `get-state` during the second TERM, the
+    promptness of the second TERM, a TERM during the flash (no capture after it) and a TERM after
+    the reboot step had returned. Two retargeted mutants replaced two that had become equivalent;
+    one wrapper mutant (the ESC guard of `on_exit`) is equivalent and documented. Every changed
+    mutant and every mutant first killed by a changed check was run again on the final tests.
+  - On the PC (Git Bash) the suites pass except timing bounds tuned on gekko: the PC is slower,
+    and those bounds were widened (each of those runs ended safely: INDETERMINATE or a refusal,
+    never a false verdict). (One PC run also hit a Windows file-handling failure in the mock
+    phone's private-copy step, handled fail-closed.)
 
 **Round 17b: a fenced verification, the return path after a signal, a reboot that may happen once
 its command started, the capture's whole Windows process tree, a lock that is tried again, and
@@ -1184,7 +1297,11 @@ Sol R1 of round 5 (CHANGES REQUIRED) and the r5 finding, fixed:
 | rom-ram/src | `1fc91f9` | rt-op.sh, rt-journal.sh, run-trial.sh, restore-after-hang.sh: fenced verification, signals, reboot-cmd, Windows tree (R17b) |
 | rom-ram/src | `18a8a1a` | modem-m1-run.sh: fenced RECOVERY verification (R17b) |
 | rom-ram/src | `2962ec3` | RUN-SHEET and REHEARSAL-r17.md: round 17b |
-| kernel | (this file) | Documentation: crownlte: modem-1.md round 17b |
+| kernel | `c8701bd36` | Documentation: crownlte: modem-1.md round 17b |
+| rom-ram/src | `f815f90` | rt-op.sh, rt-journal.sh, run-trial.sh, restore-after-hang.sh, capture-launcher.ps1: kernel lock, exact journal, one owner, one final verdict, job-object capture (R18) |
+| rom-ram/src | `5f28c1d` | modem-m1-run.sh: one owner, a fresh final verdict printed last, the second TERM forwarded; modem-m1-make-record.sh (R18) |
+| rom-ram/src | `61b1205` | RUN-SHEET and REHEARSAL-r17.md: round 18 |
+| kernel | (this file) | Documentation: crownlte: modem-1.md round 18 |
 
 ## 2. What was ported
 
@@ -1353,12 +1470,14 @@ Build: `make O=/mnt/ssd/modem1-out ARCH=arm64 LLVM=-18`, config `crownlte-modem1
 | pack `modem-m0-r8` manifest.json | `ca8c504ffe220d02b5f1c6be2afb3a1f77f3a847b8b6481238893736a9b534cc` |
 | pack `modem-m1-r8` recovery.img (**do not run until modem-m0-r8 passed (warm, NV guard passing) and Sol approved M1 incl. round 8; only through `modem-m1-run.sh`**) | `e192913111eb47ed65f1e1c9f13110a6d4f80fa4f316791d3c640a94523657a0` |
 | pack `modem-m1-r8` manifest.json | `79616b987a4775634d2a791bf38cf05bd106ab73799b3e533f951ac83d3c7de6` |
-| `modem-m1-r8/modem-m1-run.sh` (round 17b, rom-ram `18a8a1a`; round 17 `69be8727` kept as `modem-m1-run.sh.r17`, round 14 `658f29ce` as `modem-m1-run.sh.r16`; not in the pack's `SHA256SUMS`) | `7bf6f5aba4e9d57acd34fc994bd71fa878308d62d77822f9b931f121b47f9258` |
+| `modem-m1-r8/modem-m1-run.sh` (round 18, rom-ram `5f28c1d`; round 17b `7bf6f5ab` kept as `modem-m1-run.sh.r17b`, round 17 `69be8727` as `modem-m1-run.sh.r17`, round 14 `658f29ce` as `modem-m1-run.sh.r16`; not in the pack's `SHA256SUMS`) | `8735ca5a36951455af75cc6c72765664064b83768be518a3516a69d3b74056b0` |
+| `modem-m1-r8/modem-m1-make-record.sh` (round 18, rom-ram `5f28c1d`; the record writer for tests, not an operational tool) | `1c3e8210799fbc143e26ea6bbe710081ab1b03e399d5afe65d8bafb17b87532b` |
 | `modem-m1-r8/modem-m1-dumps.sh` (round 17, rom-ram `7497da7`; round 14 `72ce9a08` kept as `modem-m1-dumps.sh.r16`; not in the pack's `SHA256SUMS`) | `d19f62f4aa2cc3fa584ad6368fb24945f4c2f56af27e67f67f9fba70527779e5` |
-| PC `C:\Users\Patrick\tools\run-trial.sh` (round 17b, rom-ram `1fc91f9`; round 17 `3cdb00d4` kept as `run-trial.sh.bak-20261120-r17b`; earlier rounds as `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `2304b11ad4f114c2cd71aa750a8e53fd676ad0975af056f82e64ba1624712a97` |
-| PC `C:\Users\Patrick\tools\restore-after-hang.sh` (round 17b, rom-ram `1fc91f9`; round 17 `5c94eda7` kept as `restore-after-hang.sh.bak-20261120-r17b`; earlier rounds as `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `0c29757bf33bcb2058c6a0ff4f033242c1da8a2e3814ef6d5e68b9ca3abceb5f` |
-| PC `C:\Users\Patrick\tools\rt-journal.sh` (round 17b, rom-ram `1fc91f9`; round 17 `5d46f81f` kept as `rt-journal.sh.bak-20261120-r17b`; earlier rounds as `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `1c0ed3ab515b3d7c236b7c2def65f20c41cde13c5e0da02f7e0e2495a4801aa8` |
-| PC `C:\Users\Patrick\tools\rt-op.sh` (round 17b, rom-ram `1fc91f9`; round 17 `66342c52` kept as `rt-op.sh.bak-20261120-r17b`; earlier rounds as `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `8aab4da556ee53f0ca0844c042d39b2fd1bca76bef5f7e5fb61c9355c55f131a` |
+| PC `C:\Users\Patrick\tools\run-trial.sh` (round 18, rom-ram `f815f90`; round 17b `2304b11a` kept as `run-trial.sh.bak-20261120-r18`; earlier rounds as `.bak-20261120-r17b` / `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `5dd1eea136972093a03f39db67a4f03fa4844f6b5dec6172f2397acf6949ab8f` |
+| PC `C:\Users\Patrick\tools\restore-after-hang.sh` (round 18, rom-ram `f815f90`; round 17b `0c29757b` kept as `restore-after-hang.sh.bak-20261120-r18`; earlier rounds as `.bak-20261120-r17b` / `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `9e613971e8ed690fc9068ed891b7747aa6a86109f043f61e4acc7ba413b0b538` |
+| PC `C:\Users\Patrick\tools\rt-journal.sh` (round 18, rom-ram `f815f90`; round 17b `1c0ed3ab` kept as `rt-journal.sh.bak-20261120-r18`; earlier rounds as `.bak-20261120-r17b` / `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `d08d57e6e94b66feca295ae4429c47bfabba8fec6ea1984d0b8e460d16b9bea5` |
+| PC `C:\Users\Patrick\tools\rt-op.sh` (round 18, rom-ram `f815f90`; round 17b `8aab4da5` kept as `rt-op.sh.bak-20261120-r18`; earlier rounds as `.bak-20261120-r17b` / `.bak-20261120-r17` / `.bak-20261120-r16` / `.bak-20261119-r15` / `.bak-20261119-r14`) | `86d3d070b86cecc7b24036a8dfa8b3cedc19ea61121ea1b1b506ed72bc1d1e83` |
+| PC `C:\Users\Patrick\tools\capture-launcher.ps1` (round 18, rom-ram `f815f90`; new; pinned in run-trial.sh) | `08128e0ea39c2b0e261c6ba6f89a1a9bf42def644b2f9645ac9ef1dfc93846e6` |
 | superseded `modem-m0-r7` / `modem-m1-r7` recovery.img (round 7: Image `d0fd3f37`, build-68/69 `6afc61d5`/`19c182d7`; modem-m0-r7 ran on 2026-11-19: warm PASS, F1 at about 574 s) | `eccba0fd...` / `ebf5e474...` |
 | superseded `modem-m0-r6` / `modem-m1-r6` recovery.img (round 6: Image `a32242fa`, build-57/58 `4e87489d`/`63ae585c`; modem-m0-r6 ran on 2026-11-19: warm PASS, F1) | `3b432419...` / `e4635e02...` |
 | superseded `modem-m0-r5` / `modem-m1-r5` recovery.img (round 5: Image `f53199ca`, build-55/56 `326e4ccd`/`88ce8f0a`; modem-m0-r5 ran on 2026-11-19: PASS except #12) | `81152619...` / `d002a292...` |
