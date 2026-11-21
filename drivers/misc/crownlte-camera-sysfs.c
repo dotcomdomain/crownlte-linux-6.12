@@ -9,7 +9,8 @@
  * "camera" with the devices rear, front, flash and secure, all without a
  * parent, so they live in /sys/devices/virtual/camera (the path the vendor
  * SELinux policy labels sysfs_camera), with the files the HAL uses. The
- * sensor IDs come from the device tree node that this driver binds to.
+ * sensor IDs come from the samsung,crownlte-camera-sysfs device tree node;
+ * the driver binds to nothing else.
  *
  * Nothing here touches hardware: no register, bus, GPIO, regulator, clock,
  * pinctrl, SMC, firmware or file access. The two writable files validate and
@@ -26,20 +27,17 @@
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
 #include <linux/limits.h>
-#include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/of.h>
+#include <linux/of_device.h>
 #include <linux/pid.h>
 #include <linux/platform_device.h>
 #include <linux/printk.h>
-#include <linux/property.h>
 #include <linux/sched.h>
 #include <linux/sysfs.h>
 
 #define CAM_DRV_NAME		"crownlte-camera-sysfs"
-
-/* Longest part of a written value that the first-write log line shows. */
-#define CAM_LOG_WRITE_MAX	64
 
 enum cam_id_slot {
 	CAM_ID_REAR,
@@ -50,10 +48,10 @@ enum cam_id_slot {
 };
 
 static const char * const cam_id_props[CAM_ID_NUM] = {
-	[CAM_ID_REAR]	= "crownlte,rear-sensor-id",
-	[CAM_ID_FRONT]	= "crownlte,front-sensor-id",
-	[CAM_ID_REAR2]	= "crownlte,rear2-sensor-id",
-	[CAM_ID_SECURE]	= "crownlte,secure-sensor-id",
+	[CAM_ID_REAR]	= "samsung,rear-sensor-id",
+	[CAM_ID_FRONT]	= "samsung,front-sensor-id",
+	[CAM_ID_REAR2]	= "samsung,rear2-sensor-id",
+	[CAM_ID_SECURE]	= "samsung,secure-sensor-id",
 };
 
 enum cam_attr_index {
@@ -85,12 +83,12 @@ struct cam_attr {
  * struct crownlte_cam - per-instance state
  * @id: sensor IDs from the device tree, each in 1..INT_MAX
  * @read_logged: attributes whose first read has been logged
- * @write_logged: attributes whose first write has been logged
+ * @log_lines: lines printed by cam_log_first_read() (KUnit counts them)
  */
 struct crownlte_cam {
 	u32 id[CAM_ID_NUM];
 	DECLARE_BITMAP(read_logged, CA_NUM);
-	DECLARE_BITMAP(write_logged, CA_NUM);
+	atomic_t log_lines;
 };
 
 /*
@@ -131,7 +129,10 @@ static ssize_t rear_flash_store(struct device *dev,
  */
 #define CAM_REAR_CAMFW_NG	"NULL NG_FWCDFW1CD1CD4\n"
 #define CAM_FRONT_CAMFW_NG	"NULL NG_CD3\n"
-/* rear_flash read: 4.9 leds-s2mpb02.c prints S2MPB02_TORCH_OUT_I_MAX - 1. */
+/*
+ * rear_flash read: 4.9 leds-s2mpb02.c prints S2MPB02_TORCH_OUT_I_MAX - 1.
+ * Nothing in the vendor partition reads it (camera-m0.md section 2.1).
+ */
 #define CAM_REAR_FLASH_SHOW	"15\n"
 
 static struct cam_attr cam_attrs[CA_NUM] = {
@@ -196,10 +197,21 @@ static unsigned int cam_attr_index(const struct device_attribute *da)
 	return container_of(da, struct cam_attr, dattr) - cam_attrs;
 }
 
-/* True exactly once per attribute and bitmap: the caller then logs. */
+/* True exactly once per attribute: the caller then logs. */
 static bool cam_first(unsigned long *logged, unsigned int idx)
 {
 	return !test_and_set_bit(idx, logged);
+}
+
+/* The one place that prints the first-read line; it counts what it prints. */
+static void cam_log_first_read(struct crownlte_cam *cam, struct device *dev,
+			       struct device_attribute *da, const char *buf,
+			       ssize_t len)
+{
+	atomic_inc(&cam->log_lines);
+	pr_info(CAM_DRV_NAME ": first read %s/%s by %s[%d]: \"%*pE\"\n",
+		dev_name(dev), da->attr.name, current->comm,
+		task_pid_nr(current), (int)len, buf);
 }
 
 static ssize_t cam_show(struct device *dev, struct device_attribute *da,
@@ -215,24 +227,8 @@ static ssize_t cam_show(struct device *dev, struct device_attribute *da,
 		len = sysfs_emit(buf, "%s", ca->text);
 
 	if (cam_first(cam->read_logged, cam_attr_index(da)))
-		pr_info(CAM_DRV_NAME ": first read %s/%s by %s[%d]: \"%*pE\"\n",
-			dev_name(dev), da->attr.name, current->comm,
-			task_pid_nr(current), (int)len, buf);
+		cam_log_first_read(cam, dev, da, buf, len);
 	return len;
-}
-
-static void cam_log_first_write(struct device *dev,
-				struct device_attribute *da,
-				const char *buf, size_t count, ssize_t ret)
-{
-	struct crownlte_cam *cam = dev_get_drvdata(dev);
-
-	if (cam_first(cam->write_logged, cam_attr_index(da)))
-		pr_info(CAM_DRV_NAME ": first write %s/%s by %s[%d]: \"%*pE\"%s -> %zd\n",
-			dev_name(dev), da->attr.name, current->comm,
-			task_pid_nr(current),
-			(int)min_t(size_t, count, CAM_LOG_WRITE_MAX), buf,
-			count > CAM_LOG_WRITE_MAX ? "..." : "", ret);
 }
 
 /*
@@ -245,7 +241,6 @@ static ssize_t ssrm_camera_info_store(struct device *dev,
 				      struct device_attribute *da,
 				      const char *buf, size_t count)
 {
-	cam_log_first_write(dev, da, buf, count, count);
 	return count;
 }
 
@@ -260,17 +255,12 @@ static ssize_t rear_flash_store(struct device *dev,
 				const char *buf, size_t count)
 {
 	unsigned int val;
-	ssize_t ret;
 
 	if (kstrtouint(buf, 10, &val))
-		ret = -EINVAL;
-	else if (val)
-		ret = -EOPNOTSUPP;
-	else
-		ret = count;
-
-	cam_log_first_write(dev, da, buf, count, ret);
-	return ret;
+		return -EINVAL;
+	if (val)
+		return -EOPNOTSUPP;
+	return count;
 }
 
 static int cam_read_ids(struct device *dev, struct crownlte_cam *cam)
@@ -279,8 +269,8 @@ static int cam_read_ids(struct device *dev, struct crownlte_cam *cam)
 	int ret;
 
 	for (i = 0; i < CAM_ID_NUM; i++) {
-		ret = device_property_read_u32(dev, cam_id_props[i],
-					       &cam->id[i]);
+		ret = of_property_read_u32(dev->of_node, cam_id_props[i],
+					   &cam->id[i]);
 		if (ret) {
 			dev_err(dev, "%s: missing or invalid (%d)\n",
 				cam_id_props[i], ret);
@@ -314,6 +304,12 @@ static void cam_device_unregister(void *cdev)
 	device_unregister(cdev);
 }
 
+static const struct of_device_id crownlte_cam_of_match[] = {
+	{ .compatible = "samsung,crownlte-camera-sysfs" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, crownlte_cam_of_match);
+
 static int crownlte_cam_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -321,6 +317,15 @@ static int crownlte_cam_probe(struct platform_device *pdev)
 	struct device *cdev;
 	unsigned int i;
 	int ret;
+
+	/*
+	 * DT only: refuse a device that matched by platform name (no OF node,
+	 * or software-node properties) or through anything but our compatible.
+	 */
+	if (!dev->of_node || !of_match_device(crownlte_cam_of_match, dev)) {
+		dev_err(dev, "binds only to a samsung,crownlte-camera-sysfs DT node\n");
+		return -ENODEV;
+	}
 
 	if (atomic_cmpxchg(&cam_claimed, 0, 1)) {
 		dev_err(dev, "another instance owns class camera\n");
@@ -367,12 +372,6 @@ static int crownlte_cam_probe(struct platform_device *pdev)
 		 cam->id[CAM_ID_REAR2], cam->id[CAM_ID_SECURE]);
 	return 0;
 }
-
-static const struct of_device_id crownlte_cam_of_match[] = {
-	{ .compatible = "crownlte,camera-sysfs" },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, crownlte_cam_of_match);
 
 static struct platform_driver crownlte_cam_driver = {
 	.probe = crownlte_cam_probe,

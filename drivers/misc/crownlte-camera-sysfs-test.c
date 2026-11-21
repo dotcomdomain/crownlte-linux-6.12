@@ -2,22 +2,31 @@
 /*
  * KUnit tests for crownlte-camera-sysfs (camera M0). Included at the end of
  * crownlte-camera-sysfs.c, so the tests see the driver's statics. The device
- * tree node comes from overlays (crownlte-camera-sysfs-test*.dtso), applied
- * to the live tree and removed again after each case.
+ * tree nodes come from overlays (crownlte-camera-sysfs-test*.dtso) that add
+ * nodes under their own names (/kunit-crownlte-camera-sysfs*), never a real
+ * /camera-sysfs node, and are removed again after each case. Every case
+ * skips when the live tree already has a samsung,crownlte-camera-sysfs node
+ * or an instance owns class "camera" (a KUNIT_ALL_TESTS build on the phone
+ * DTB), so the tests never disturb a real instance.
  *
  * The table below restates the file list of Documentation/crownlte/camera-m0.md
  * independently of the driver's table; the host check
- * (tools/crownlte/camera-m0-check.py) compares the three.
+ * (tools/testing/crownlte/camera-m0-check.py) compares them.
  */
 
 #include <linux/kdev_t.h>
 #include <linux/kernfs.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 
 #include <kunit/of.h>
 #include <kunit/test.h>
+
+#define CAM_TEST_NODE	"/kunit-crownlte-camera-sysfs"
+#define CAM_TEST_NODE2	"/kunit-crownlte-camera-sysfs-2"
+#define CAM_COMPATIBLE	"samsung,crownlte-camera-sysfs"
 
 struct cam_expect {
 	const char *dev;
@@ -67,6 +76,31 @@ static const struct {
 	{ "flash", "front_flash" },
 	{ "flash", "irled_torch" },
 };
+
+/* Why the tests must not run now, or NULL. */
+static const char *cam_test_live_instance(void)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL,
+							 CAM_COMPATIBLE);
+
+	of_node_put(np);
+	if (np)
+		return "live DT has a " CAM_COMPATIBLE " node";
+	if (atomic_read(&cam_claimed) ||
+	    class_is_registered(&crownlte_camera_class))
+		return "a non-test instance owns class camera";
+	return NULL;
+}
+
+/* Skip (not fail) when a real node or instance exists: never touch it. */
+static int cam_test_init(struct kunit *test)
+{
+	const char *why = cam_test_live_instance();
+
+	if (why)
+		kunit_skip(test, "%s", why);
+	return 0;
+}
 
 static int cam_test_count_dev(struct device *dev, void *data)
 {
@@ -161,7 +195,7 @@ static void cam_test_good(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, 0,
 			of_overlay_apply_kunit(test,
 					       crownlte_camera_sysfs_test));
-	pdev = cam_test_pdev(test, "/camera-sysfs");
+	pdev = cam_test_pdev(test, CAM_TEST_NODE);
 	KUNIT_ASSERT_TRUE(test, cam_test_bound(pdev));
 	put_device(&pdev->dev);
 }
@@ -169,11 +203,6 @@ static void cam_test_good(struct kunit *test)
 /* No node: no class, nothing under /sys/class/camera. */
 static void cam_test_no_node(struct kunit *test)
 {
-	struct device_node *np = of_find_compatible_node(NULL, NULL,
-							 "crownlte,camera-sysfs");
-
-	of_node_put(np);
-	KUNIT_ASSERT_NULL(test, np);
 	KUNIT_EXPECT_FALSE(test, class_is_registered(&crownlte_camera_class));
 	KUNIT_EXPECT_EQ(test, 0, atomic_read(&cam_claimed));
 }
@@ -238,11 +267,10 @@ static void cam_test_layout(struct kunit *test)
 		len = da->show(d, da, buf);
 		KUNIT_EXPECT_EQ_MSG(test, (ssize_t)strlen(e->show), len,
 				    "%s/%s", e->dev, e->file);
-		if (len >= 0 && len < PAGE_SIZE) {
-			buf[len] = '\0';
-			KUNIT_EXPECT_STREQ_MSG(test, e->show, buf, "%s/%s",
-					       e->dev, e->file);
-		}
+		/* Exact bytes, trailing newline included. */
+		if (len >= 0 && len < PAGE_SIZE)
+			KUNIT_EXPECT_MEMEQ_MSG(test, e->show, buf, len,
+					       "%s/%s", e->dev, e->file);
 		put_device(d);
 	}
 
@@ -278,6 +306,19 @@ static ssize_t cam_test_store(struct kunit *test, const char *dev,
 	return ret;
 }
 
+static ssize_t cam_test_show(struct kunit *test, const char *dev,
+			     const char *file, char *buf)
+{
+	struct device *d = cam_test_cdev(test, dev);
+	struct device_attribute *da = cam_test_find_attr(d, file);
+	ssize_t ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, da);
+	ret = da->show(d, da, buf);
+	put_device(d);
+	return ret;
+}
+
 /* Store behaviour of the two writable files. */
 static void cam_test_writes(struct kunit *test)
 {
@@ -299,8 +340,6 @@ static void cam_test_writes(struct kunit *test)
 	};
 	char *big = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
 	char *buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
-	struct device_attribute *da;
-	struct device *d;
 	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, big);
@@ -320,62 +359,63 @@ static void cam_test_writes(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, (ssize_t)strlen(ssrm[i]),
 				cam_test_store(test, "rear", "ssrm_camera_info",
 					       ssrm[i]));
-	/* A long write is accepted whole; the log line shows 64 bytes. */
+	/* A long write is accepted whole. */
 	memset(big, 'x', PAGE_SIZE - 1);
 	KUNIT_EXPECT_EQ(test, (ssize_t)(PAGE_SIZE - 1),
 			cam_test_store(test, "rear", "ssrm_camera_info", big));
 
 	/* Reads are unchanged by writes. */
-	d = cam_test_cdev(test, "rear");
-	da = cam_test_find_attr(d, "ssrm_camera_info");
-	KUNIT_ASSERT_NOT_NULL(test, da);
-	KUNIT_EXPECT_EQ(test, 0, da->show(d, da, buf));
-	put_device(d);
-	d = cam_test_cdev(test, "flash");
-	da = cam_test_find_attr(d, "rear_flash");
-	KUNIT_ASSERT_NOT_NULL(test, da);
-	KUNIT_EXPECT_EQ(test, 3, da->show(d, da, buf));
-	put_device(d);
+	KUNIT_EXPECT_EQ(test, 0,
+			cam_test_show(test, "rear", "ssrm_camera_info", buf));
+	KUNIT_EXPECT_EQ(test, 3, cam_test_show(test, "flash", "rear_flash", buf));
+	KUNIT_EXPECT_MEMEQ(test, "15\n", buf, 3);
 }
 
-/* Each attribute logs its first read (and first write) once. */
+/*
+ * Each attribute prints its first-read line exactly once: count the lines
+ * the print path itself counts, over repeated reads and writes.
+ */
 static void cam_test_log_once(struct kunit *test)
 {
 	char *buf = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
-	struct device_attribute *da;
 	struct crownlte_cam *cam;
 	struct device *d;
-	unsigned int idx;
+	unsigned int i;
 
 	KUNIT_ASSERT_NOT_NULL(test, buf);
 	cam_test_good(test);
 	d = cam_test_cdev(test, "rear");
 	cam = dev_get_drvdata(d);
-	KUNIT_ASSERT_NOT_NULL(test, cam);
-	KUNIT_EXPECT_TRUE(test, bitmap_empty(cam->read_logged, CA_NUM));
-	KUNIT_EXPECT_TRUE(test, bitmap_empty(cam->write_logged, CA_NUM));
-
-	da = cam_test_find_attr(d, "rear_sensorid");
-	KUNIT_ASSERT_NOT_NULL(test, da);
-	idx = cam_attr_index(da);
-	KUNIT_EXPECT_EQ(test, (unsigned int)CA_REAR_SENSORID, idx);
-	da->show(d, da, buf);
-	KUNIT_EXPECT_TRUE(test, test_bit(idx, cam->read_logged));
-	KUNIT_EXPECT_EQ(test, 1U, bitmap_weight(cam->read_logged, CA_NUM));
-	da->show(d, da, buf);
-	KUNIT_EXPECT_EQ(test, 1U, bitmap_weight(cam->read_logged, CA_NUM));
 	put_device(d);
+	KUNIT_ASSERT_NOT_NULL(test, cam);
+	KUNIT_EXPECT_EQ(test, 0, atomic_read(&cam->log_lines));
 
-	/* The once-helper itself. */
-	KUNIT_EXPECT_TRUE(test, cam_first(cam->write_logged, CA_REAR_FLASH));
-	KUNIT_EXPECT_FALSE(test, cam_first(cam->write_logged, CA_REAR_FLASH));
-	KUNIT_EXPECT_EQ(test, 1U, bitmap_weight(cam->write_logged, CA_NUM));
-}
+	for (i = 0; i < 3; i++)
+		cam_test_show(test, "rear", "rear_sensorid", buf);
+	KUNIT_EXPECT_EQ(test, 1, atomic_read(&cam->log_lines));
 
-/* Still nothing after the overlays of the cases above are gone. */
-static void cam_test_no_node_after(struct kunit *test)
-{
-	cam_test_no_node(test);
+	for (i = 0; i < 2; i++)
+		cam_test_show(test, "rear", "rear_camfw", buf);
+	KUNIT_EXPECT_EQ(test, 2, atomic_read(&cam->log_lines));
+
+	/* Writes print nothing; a read after them prints once. */
+	cam_test_store(test, "flash", "rear_flash", "0");
+	cam_test_store(test, "flash", "rear_flash", "1");
+	cam_test_store(test, "rear", "ssrm_camera_info", "0 0");
+	KUNIT_EXPECT_EQ(test, 2, atomic_read(&cam->log_lines));
+	for (i = 0; i < 2; i++)
+		cam_test_show(test, "flash", "rear_flash", buf);
+	KUNIT_EXPECT_EQ(test, 3, atomic_read(&cam->log_lines));
+
+	/* Every file once more: only the six not yet read print. */
+	for (i = 0; i < ARRAY_SIZE(cam_expected); i++) {
+		cam_test_show(test, cam_expected[i].dev, cam_expected[i].file,
+			      buf);
+		cam_test_show(test, cam_expected[i].dev, cam_expected[i].file,
+			      buf);
+	}
+	KUNIT_EXPECT_EQ(test, (int)ARRAY_SIZE(cam_expected),
+			atomic_read(&cam->log_lines));
 }
 
 /* The overlay removal unbinds: class and claim go away. */
@@ -398,7 +438,7 @@ static void cam_test_remove(struct kunit *test)
 /* A bad node must not bind and must leave nothing behind. */
 static void cam_test_expect_unbound(struct kunit *test)
 {
-	struct platform_device *pdev = cam_test_pdev(test, "/camera-sysfs");
+	struct platform_device *pdev = cam_test_pdev(test, CAM_TEST_NODE);
 
 	KUNIT_EXPECT_FALSE(test, cam_test_bound(pdev));
 	put_device(&pdev->dev);
@@ -430,6 +470,35 @@ static void cam_test_id_too_big(struct kunit *test)
 	cam_test_expect_unbound(test);
 }
 
+/*
+ * DT gate: a platform device named like the driver, with the same IDs as
+ * software-node properties and no OF node, matches by name but must not
+ * bind.
+ */
+static void cam_test_swnode_refused(struct kunit *test)
+{
+	static const struct property_entry props[] = {
+		PROPERTY_ENTRY_U32("samsung,rear-sensor-id", 36),
+		PROPERTY_ENTRY_U32("samsung,front-sensor-id", 31),
+		PROPERTY_ENTRY_U32("samsung,rear2-sensor-id", 33),
+		PROPERTY_ENTRY_U32("samsung,secure-sensor-id", 306),
+		{ }
+	};
+	const struct platform_device_info info = {
+		.name = CAM_DRV_NAME,
+		.id = PLATFORM_DEVID_NONE,
+		.properties = props,
+	};
+	struct platform_device *pdev = platform_device_register_full(&info);
+
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, pdev);
+	KUNIT_EXPECT_NULL(test, pdev->dev.of_node);
+	KUNIT_EXPECT_FALSE(test, cam_test_bound(pdev));
+	KUNIT_EXPECT_FALSE(test, class_is_registered(&crownlte_camera_class));
+	KUNIT_EXPECT_EQ(test, 0, atomic_read(&cam_claimed));
+	platform_device_unregister(pdev);
+}
+
 /* Two nodes: one binds, the other fails with -EBUSY; 4 devices. */
 static void cam_test_two_nodes(struct kunit *test)
 {
@@ -438,13 +507,28 @@ static void cam_test_two_nodes(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, 0,
 			of_overlay_apply_kunit(test,
 					       crownlte_camera_sysfs_test_two));
-	a = cam_test_pdev(test, "/camera-sysfs");
-	b = cam_test_pdev(test, "/camera-sysfs-2");
+	a = cam_test_pdev(test, CAM_TEST_NODE);
+	b = cam_test_pdev(test, CAM_TEST_NODE2);
 	KUNIT_EXPECT_EQ(test, 1, cam_test_bound(a) + cam_test_bound(b));
 	put_device(&a->dev);
 	put_device(&b->dev);
 	KUNIT_EXPECT_EQ(test, ARRAY_SIZE(cam_expected_devs),
 			cam_test_class_devices());
+}
+
+/* The skip check sees a bound instance (here: the test's own). */
+static void cam_test_skip_check(struct kunit *test)
+{
+	KUNIT_EXPECT_NULL(test, cam_test_live_instance());
+	cam_test_good(test);
+	KUNIT_EXPECT_NOT_NULL(test, cam_test_live_instance());
+}
+
+/* Still nothing after the overlays of the cases above are gone. */
+static void cam_test_no_node_after(struct kunit *test)
+{
+	cam_test_no_node(test);
+	KUNIT_EXPECT_NULL(test, of_find_node_by_path(CAM_TEST_NODE));
 }
 
 static struct kunit_case crownlte_cam_test_cases[] = {
@@ -456,13 +540,16 @@ static struct kunit_case crownlte_cam_test_cases[] = {
 	KUNIT_CASE(cam_test_id_zero),
 	KUNIT_CASE(cam_test_id_missing),
 	KUNIT_CASE(cam_test_id_too_big),
+	KUNIT_CASE(cam_test_swnode_refused),
 	KUNIT_CASE(cam_test_two_nodes),
+	KUNIT_CASE(cam_test_skip_check),
 	KUNIT_CASE(cam_test_no_node_after),
 	{}
 };
 
 static struct kunit_suite crownlte_cam_test_suite = {
 	.name = "crownlte-camera-sysfs",
+	.init = cam_test_init,
 	.test_cases = crownlte_cam_test_cases,
 };
 

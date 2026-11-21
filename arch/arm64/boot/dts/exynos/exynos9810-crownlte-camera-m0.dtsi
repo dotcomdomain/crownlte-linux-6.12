@@ -7,14 +7,15 @@
  * (exynos9810-crownlte_eur_open_26.dts: rear_sensor_id, front_sensor_id,
  * rear_second_sensor_id, secure_sensor_id): S5K2L3 36, S5K3H1 31,
  * S5K3M3 33, S5K5F1 306. Never 0: the HAL asserts on it.
+ * Binding: misc/samsung,crownlte-camera-sysfs.yaml.
  * Documentation/crownlte/camera-m0.md.
  */
 / {
 	camera-sysfs {
-		compatible = "crownlte,camera-sysfs";
-		crownlte,rear-sensor-id = <36>;
-		crownlte,front-sensor-id = <31>;
-		crownlte,rear2-sensor-id = <33>;
-		crownlte,secure-sensor-id = <306>;
+		compatible = "samsung,crownlte-camera-sysfs";
+		samsung,rear-sensor-id = <36>;
+		samsung,front-sensor-id = <31>;
+		samsung,rear2-sensor-id = <33>;
+		samsung,secure-sensor-id = <306>;
 	};
 };
