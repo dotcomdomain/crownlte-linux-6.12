@@ -679,4 +679,17 @@ config CROWNLTE_S2DOS05_DIAG
 	  Requires the samsung,crownlte-s2dos05-diag compatible on the
 	  dedicated display PMIC bus. Say N unless diagnosing panel power.
 
+config CROWNLTE_CAMERA_SYSFS
+	bool "crownlte camera sysfs stub (camera M0, no hardware access)"
+	depends on OF
+	help
+	  Creates /sys/class/camera/{rear,front,secure,flash} (no parent, so
+	  /sys/devices/virtual/camera) with the sensor ID, firmware-info,
+	  rear_flash and ssrm_camera_info files the Samsung camera HAL of the
+	  Galaxy Note9 (crownlte) reads, so the camera provider can build its
+	  static camera info instead of crashing in a loop. The sensor IDs
+	  come from a crownlte,camera-sysfs device tree node; without that
+	  node nothing is created. Touches no hardware: no torch, no sensor
+	  power, no firmware. Documentation/crownlte/camera-m0.md.
+
 endmenu
