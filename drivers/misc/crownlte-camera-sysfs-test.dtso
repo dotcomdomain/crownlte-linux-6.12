@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0
+/* KUnit: the camera M0 node as in exynos9810-crownlte-camera-m0.dtsi. */
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	camera-sysfs {
+		compatible = "crownlte,camera-sysfs";
+		crownlte,rear-sensor-id = <36>;
+		crownlte,front-sensor-id = <31>;
+		crownlte,rear2-sensor-id = <33>;
+		crownlte,secure-sensor-id = <306>;
+	};
+};

@@ -78,3 +78,9 @@ obj-$(CONFIG_CROWNLTE_S2DOS05_DIAG) += crownlte-s2dos05-diag.o
 obj-$(CONFIG_SAMSUNG_BCM43XX_BT)	+= samsung-bcm43xx-bt.o
 obj-$(CONFIG_CROWNLTE_SEC_NFC)	+= crownlte-sec-nfc.o
 obj-$(CONFIG_CROWNLTE_CAMERA_SYSFS)	+= crownlte-camera-sysfs.o
+obj-$(CONFIG_CROWNLTE_CAMERA_SYSFS_KUNIT_TEST) += \
+	crownlte-camera-sysfs-test.dtbo.o \
+	crownlte-camera-sysfs-test-zero.dtbo.o \
+	crownlte-camera-sysfs-test-missing.dtbo.o \
+	crownlte-camera-sysfs-test-big.dtbo.o \
+	crownlte-camera-sysfs-test-two.dtbo.o

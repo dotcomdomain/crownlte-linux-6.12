@@ -384,5 +384,9 @@ static struct platform_driver crownlte_cam_driver = {
 };
 module_platform_driver(crownlte_cam_driver);
 
+#if IS_ENABLED(CONFIG_CROWNLTE_CAMERA_SYSFS_KUNIT_TEST)
+#include "crownlte-camera-sysfs-test.c"
+#endif
+
 MODULE_DESCRIPTION("crownlte camera sysfs stub (M0, no hardware access)");
 MODULE_LICENSE("GPL");

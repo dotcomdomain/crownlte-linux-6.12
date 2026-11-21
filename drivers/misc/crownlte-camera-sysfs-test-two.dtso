@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0
+/* KUnit: two matching nodes: exactly one may own class "camera". */
+/dts-v1/;
+/plugin/;
+
+&{/} {
+	camera-sysfs {
+		compatible = "crownlte,camera-sysfs";
+		crownlte,rear-sensor-id = <36>;
+		crownlte,front-sensor-id = <31>;
+		crownlte,rear2-sensor-id = <33>;
+		crownlte,secure-sensor-id = <306>;
+	};
+
+	camera-sysfs-2 {
+		compatible = "crownlte,camera-sysfs";
+		crownlte,rear-sensor-id = <36>;
+		crownlte,front-sensor-id = <31>;
+		crownlte,rear2-sensor-id = <33>;
+		crownlte,secure-sensor-id = <306>;
+	};
+};

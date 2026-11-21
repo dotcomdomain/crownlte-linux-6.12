@@ -692,4 +692,15 @@ config CROWNLTE_CAMERA_SYSFS
 	  node nothing is created. Touches no hardware: no torch, no sensor
 	  power, no firmware. Documentation/crownlte/camera-m0.md.
 
+config CROWNLTE_CAMERA_SYSFS_KUNIT_TEST
+	bool "KUnit tests for the crownlte camera sysfs stub" if !KUNIT_ALL_TESTS
+	depends on CROWNLTE_CAMERA_SYSFS && KUNIT=y && OF_OVERLAY
+	default KUNIT_ALL_TESTS
+	help
+	  Applies device tree overlays with the camera M0 node (good and bad
+	  ones) and checks the class devices, file set, modes, contents,
+	  store results and teardown. Needs OF_OVERLAY and KUNIT=y; meant
+	  for UML (tools/testing/crownlte/camera-m0.kunitconfig), not for
+	  the phone.
+
 endmenu
