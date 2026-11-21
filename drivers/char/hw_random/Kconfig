@@ -159,17 +159,17 @@ config HW_RANDOM_EXYNOS_SWD
 	  Enable the CryptoManager DTRNG firmware interface on the Exynos
 	  Samsung Galaxy Note9 (crownlte). The hwrng core makes the data
 	  available through /dev/hwrng and uses it to seed the kernel RNG.
-	  Only enable this for images using the crownlte firmware ABI.
+	  The board DT must explicitly opt in to the firmware interface.
 
 config HW_RANDOM_EXYNOS_SWD_KUNIT_TEST
 	bool "KUnit tests for the Exynos secure-world RNG" if !KUNIT_ALL_TESTS
-	depends on KUNIT=y && HW_RANDOM=y
+	depends on KUNIT=y && HW_RANDOM=y && OF
 	depends on HW_RANDOM_EXYNOS_SWD || (UML && 64BIT)
 	default KUNIT_ALL_TESTS
 	help
 	  Test the RNG driver with a mock firmware backend. The suite
-	  checks reads, retry and failure handling, the startup transaction
-	  and system sleep. The mock supplies the firmware return registers
+	  checks reads, retry and failure handling, DT gating, system sleep
+	  and shutdown. The mock supplies the firmware return registers
 	  and records the command sequence. The suite can run on 64-bit UML
 	  without access to Exynos hardware.
 

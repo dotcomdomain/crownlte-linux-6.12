@@ -11,8 +11,10 @@
 #include <linux/device.h>
 #include <linux/hw_random.h>
 #include <linux/irqflags.h>
+#include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/string.h>
@@ -28,75 +30,100 @@
 
 #define EXYSWD_RETRY		2
 #define EXYSWD_HEALTH_FAILURE	4
-#define EXYSWD_MAX_TRIES	20
+#define EXYSWD_TIMEOUT_MS	50
+#define EXYSWD_MAX_FAILURES	25
 
 struct exyswd_rng {
 	struct hwrng rng;
 	struct device *dev;
 	void (*smc)(struct exyswd_rng *trng, u32 fid, u32 cmd, u32 arg2, u32 arg3,
 		    struct arm_smccc_res *res);
+#if IS_ENABLED(CONFIG_HW_RANDOM_EXYNOS_SWD_KUNIT_TEST)
+	ktime_t (*test_now)(struct exyswd_rng *trng);
+#endif
 	/* Serializes whole firmware transactions and system sleep. */
 	struct mutex lock;
+	/* Published before taking lock so a reader can stop retrying. */
+	bool suspend_pending;
+	bool stopped;
 	bool active;
-	bool suspended;
-	bool disabled;
+	unsigned int failures;
 };
 
-static void exyswd_disable(struct exyswd_rng *trng, u32 cmd, int status)
+static const struct of_device_id exyswd_of_match[] = {
+	{ .compatible = "samsung,exynos9810-cryptomanager-trng" },
+	{}
+};
+
+static void exyswd_failure(struct exyswd_rng *trng, u32 cmd, int status)
 {
-	if (!trng->disabled)
-		dev_err(trng->dev, "ExyRNG disabled: SMC command %u status %d\n",
-			cmd, status);
-	trng->disabled = true;
+	if (trng->failures == EXYSWD_MAX_FAILURES)
+		return;
+
+	if (++trng->failures == EXYSWD_MAX_FAILURES)
+		dev_err(trng->dev, "ExyRNG disabled after %u failures: SMC command %u status %d\n",
+			trng->failures, cmd, status);
+	else
+		dev_warn_ratelimited(trng->dev, "ExyRNG SMC command %u failed: status %d\n",
+				     cmd, status);
+}
+
+static ktime_t exyswd_now(struct exyswd_rng *trng)
+{
+#if IS_ENABLED(CONFIG_HW_RANDOM_EXYNOS_SWD_KUNIT_TEST)
+	if (trng->test_now)
+		return trng->test_now(trng);
+#endif
+	return ktime_get();
 }
 
 static int exyswd_call(struct exyswd_rng *trng, u32 cmd,
-		       struct arm_smccc_res *res, bool wait)
+		       struct arm_smccc_res *res, bool wait, bool draining)
 {
-	int status, tries;
+	ktime_t deadline = wait ? ktime_add_ms(exyswd_now(trng), EXYSWD_TIMEOUT_MS) : 0;
+	bool retry = false;
+	int status;
 
 	lockdep_assert_held(&trng->lock);
-	for (tries = 0; tries < EXYSWD_MAX_TRIES; tries++) {
-		if (tries)
-			usleep_range(50, 100);
+	for (;;) {
+		if (READ_ONCE(trng->stopped))
+			return -ESHUTDOWN;
+		if (!draining && READ_ONCE(trng->suspend_pending))
+			return -EBUSY;
+		if (retry && !ktime_before(exyswd_now(trng), deadline))
+			return -ETIMEDOUT;
 
 		trng->smc(trng, EXYSWD_SMC_RANDOM, cmd, 0, 0, res);
 		status = (s32)res->a0;
-		if (!status)
-			return 0;
-		if (status != EXYSWD_RETRY) {
-			exyswd_disable(trng, cmd, status);
-			return -EIO;
-		}
+		if (status != EXYSWD_RETRY)
+			return status ? -EIO : 0;
 		if (!wait)
 			return -EAGAIN;
-	}
 
-	if (cmd == EXYSWD_EXIT)
-		exyswd_disable(trng, cmd, status);
-	else
-		dev_warn_ratelimited(trng->dev, "ExyRNG SMC command %u timed out\n", cmd);
-	return -ETIMEDOUT;
+		retry = true;
+		usleep_range(100, 200);
+	}
 }
 
-static int exyswd_close(struct exyswd_rng *trng, bool wait)
+static int exyswd_close(struct exyswd_rng *trng, struct arm_smccc_res *res,
+			bool wait, bool draining)
 {
-	struct arm_smccc_res res;
 	int ret;
 
 	if (!trng->active)
 		return 0;
 
-	ret = exyswd_call(trng, EXYSWD_EXIT, &res, wait);
-	/* Leave a nonblocking EXIT that needs a retry for the next read or suspend. */
-	trng->active = ret == -EAGAIN;
+	ret = exyswd_call(trng, EXYSWD_EXIT, res, wait, draining);
+	/* Hand off a cancelled EXIT to suspend or a deferred EXIT to the next read. */
+	trng->active = !draining && (ret == -EAGAIN || ret == -EBUSY);
 	return ret;
 }
 
 static int exyswd_read(struct hwrng *rng, void *data, size_t max, bool wait)
 {
 	struct exyswd_rng *trng = container_of(rng, struct exyswd_rng, rng);
-	struct arm_smccc_res res;
+	struct arm_smccc_res res = {}, exit_res = {};
+	u32 cmd = EXYSWD_EXIT;
 	size_t done = 0;
 	int ret, close_ret;
 
@@ -108,30 +135,36 @@ static int exyswd_read(struct hwrng *rng, void *data, size_t max, bool wait)
 	else if (!mutex_trylock(&trng->lock))
 		return 0;
 
-	if (trng->disabled) {
+	if (READ_ONCE(trng->stopped)) {
+		ret = -ESHUTDOWN;
+		goto unlock;
+	}
+	if (READ_ONCE(trng->suspend_pending)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	if (trng->failures >= EXYSWD_MAX_FAILURES) {
 		ret = -EIO;
 		goto unlock;
 	}
-	if (trng->suspended) {
-		ret = wait ? -EBUSY : 0;
-		goto unlock;
-	}
 
-	ret = exyswd_close(trng, wait);
+	ret = exyswd_close(trng, &res, wait, false);
 	if (ret)
-		goto unlock;
+		goto result;
 
-	ret = exyswd_call(trng, EXYSWD_INIT, &res, wait);
+	cmd = EXYSWD_INIT;
+	ret = exyswd_call(trng, cmd, &res, wait, false);
 	/* Stock firmware may need EXIT even if INIT reports a health failure. */
-	trng->active = !ret || (s32)res.a0 == EXYSWD_HEALTH_FAILURE;
+	trng->active = !ret || (ret == -EIO && (s32)res.a0 == EXYSWD_HEALTH_FAILURE);
 	if (ret)
 		goto close;
 
+	cmd = EXYSWD_GET_DATA;
 	while (done < max) {
 		u32 words[2];
 		size_t len;
 
-		ret = exyswd_call(trng, EXYSWD_GET_DATA, &res, wait);
+		ret = exyswd_call(trng, cmd, &res, wait, false);
 		if (ret)
 			break;
 
@@ -143,37 +176,47 @@ static int exyswd_read(struct hwrng *rng, void *data, size_t max, bool wait)
 	}
 
 close:
-	close_ret = exyswd_close(trng, wait);
-	if (close_ret == -EAGAIN)
+	close_ret = exyswd_close(trng, &exit_res, wait, false);
+	if (close_ret) {
 		done = 0;
-	else if (close_ret)
-		ret = close_ret;
+		if (ret != -EIO || close_ret == -EIO || close_ret == -ETIMEDOUT) {
+			ret = close_ret;
+			cmd = EXYSWD_EXIT;
+			res.a0 = exit_res.a0;
+		}
+	}
 
+result:
+	if (ret == -EIO || (cmd == EXYSWD_EXIT && ret == -ETIMEDOUT)) {
+		exyswd_failure(trng, cmd, (s32)res.a0);
+		if (cmd != EXYSWD_EXIT && (s32)res.a0 == EXYSWD_HEALTH_FAILURE) {
+			ret = -EAGAIN;
+			goto unlock;
+		}
+	} else if (ret == -ETIMEDOUT) {
+		dev_warn_ratelimited(trng->dev, "ExyRNG SMC command %u timed out\n", cmd);
+	} else if (!ret || (ret == -EAGAIN && done)) {
+		trng->failures = 0;
+	}
+
+	if (ret == -EAGAIN || !ret)
+		ret = done;
 unlock:
 	mutex_unlock(&trng->lock);
-	if (ret == -EAGAIN)
-		return done;
-	return ret ? ret : (int)done;
-}
-
-/* Exercise the ordinary transaction once before letting the core credit data. */
-static int exyswd_startup_check(struct exyswd_rng *trng)
-{
-	u32 sample[2];
-	int ret;
-
-	ret = exyswd_read(&trng->rng, sample, sizeof(sample), true);
-	memzero_explicit(sample, sizeof(sample));
-	if (ret < 0)
-		return ret;
-	return ret == sizeof(sample) ? 0 : -EIO;
+	return ret == -EBUSY && !wait ? 0 : ret;
 }
 
 static void exyswd_suspend(struct exyswd_rng *trng)
 {
+	struct arm_smccc_res res;
+	int ret;
+
+	WRITE_ONCE(trng->suspend_pending, true);
 	mutex_lock(&trng->lock);
-	exyswd_close(trng, true);
-	trng->suspended = true;
+	/* Match stock suspend: at most one EXIT attempt before completing. */
+	ret = exyswd_close(trng, &res, false, true);
+	if (ret == -EIO || ret == -EAGAIN)
+		exyswd_failure(trng, EXYSWD_EXIT, (s32)res.a0);
 	mutex_unlock(&trng->lock);
 }
 
@@ -181,8 +224,31 @@ static void exyswd_resume(struct exyswd_rng *trng)
 {
 	mutex_lock(&trng->lock);
 	/* The next read opens a fresh firmware session. */
-	trng->suspended = false;
+	WRITE_ONCE(trng->suspend_pending, false);
 	mutex_unlock(&trng->lock);
+}
+
+static void exyswd_shutdown(struct exyswd_rng *trng)
+{
+	WRITE_ONCE(trng->stopped, true);
+	mutex_lock(&trng->lock);
+	trng->active = false;
+	mutex_unlock(&trng->lock);
+}
+
+static int exyswd_register(struct exyswd_rng *trng,
+			   int (*register_rng)(struct device *dev, struct hwrng *rng))
+{
+	struct device *dev = trng->dev;
+
+	if (!of_match_device(exyswd_of_match, dev) || !of_device_is_available(dev->of_node))
+		return -ENODEV;
+
+	trng->rng.name = "exyswd_rng";
+	trng->rng.read = exyswd_read;
+	trng->rng.quality = 500;
+
+	return register_rng(dev, &trng->rng);
 }
 
 #if IS_ENABLED(CONFIG_HW_RANDOM_EXYNOS_SWD)
@@ -210,16 +276,9 @@ static int exyswd_rng_probe(struct platform_device *pdev)
 	mutex_init(&trng->lock);
 	trng->dev = dev;
 	trng->smc = exyswd_smc;
-	trng->rng.name = "exyswd_rng";
-	trng->rng.read = exyswd_read;
-	trng->rng.quality = 500;
 	platform_set_drvdata(pdev, trng);
 
-	ret = exyswd_startup_check(trng);
-	if (ret)
-		return dev_err_probe(dev, ret, "ExyRNG startup transaction failed\n");
-
-	ret = devm_hwrng_register(dev, &trng->rng);
+	ret = exyswd_register(trng, devm_hwrng_register);
 	if (ret)
 		return ret;
 
@@ -239,38 +298,24 @@ static int exyswd_rng_resume(struct device *dev)
 	return 0;
 }
 
+static void exyswd_rng_shutdown(struct platform_device *pdev)
+{
+	exyswd_shutdown(platform_get_drvdata(pdev));
+}
+
 static DEFINE_SIMPLE_DEV_PM_OPS(exyswd_rng_pm_ops, exyswd_rng_suspend, exyswd_rng_resume);
 
 static struct platform_driver exyswd_rng_driver = {
 	.probe = exyswd_rng_probe,
+	.shutdown = exyswd_rng_shutdown,
 	.driver = {
 		.name = "exyswd_rng",
+		.of_match_table = exyswd_of_match,
 		.pm = pm_sleep_ptr(&exyswd_rng_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };
-
-static int __init exyswd_rng_init(void)
-{
-	struct platform_device *pdev;
-	int ret;
-
-	if (!of_machine_is_compatible("samsung,crownlte"))
-		return 0;
-
-	ret = platform_driver_register(&exyswd_rng_driver);
-	if (ret)
-		return ret;
-
-	pdev = platform_device_register_simple("exyswd_rng", PLATFORM_DEVID_NONE, NULL, 0);
-	if (IS_ERR(pdev)) {
-		platform_driver_unregister(&exyswd_rng_driver);
-		return PTR_ERR(pdev);
-	}
-
-	return 0;
-}
-device_initcall(exyswd_rng_init);
+builtin_platform_driver(exyswd_rng_driver);
 #endif
 
 #if IS_ENABLED(CONFIG_HW_RANDOM_EXYNOS_SWD_KUNIT_TEST)

@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+
+/ {
+	firmware {
+		rng {
+			compatible = "samsung,exynos9810-cryptomanager-trng";
+		};
+	};
+};
