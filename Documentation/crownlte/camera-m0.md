@@ -27,8 +27,11 @@ or SMC access, loads no firmware and does no file I/O. Its only inputs are four 
 writes, which are validated and discarded. No owner gate is involved (G-CAMPMIC, G-FLASH and G-IRIS-LED
 stay closed).
 
-The driver binds only to a `crownlte,camera-sysfs` node. A DTB without the node gets nothing: no class,
-no files (as today).
+The driver binds only to a `samsung,crownlte-camera-sysfs` DT node (binding
+`Documentation/devicetree/bindings/misc/samsung,crownlte-camera-sysfs.yaml`). The probe refuses any
+device without an OF node or without that compatible, so a platform device that matches by driver name
+(for example one with software-node properties) gets nothing; the IDs are read with
+`of_property_read_u32` only. A DTB without the node gets nothing: no class, no files (as today).
 
 ## 2. Files
 
@@ -64,11 +67,30 @@ function, but with mode 0444 (only root could reach it, and it did nothing usefu
   No value reaches hardware; M1 will drive the S2MPB02 torch behind this file.
 - **`rear/ssrm_camera_info`:** every write is accepted (returns the byte count) and discarded; a read is
   empty. 4.9 kept a table for Samsung's SSRM power manager; Lineage has no SSRM, and the HAL only writes.
-- Each attribute logs its **first read** and its **first write** once per boot (per bound instance), e.g.
-  `crownlte-camera-sysfs: first read rear/rear_sensorid by <comm>[<pid>]: "36\n"` and
-  `crownlte-camera-sysfs: first write flash/rear_flash by <comm>[<pid>]: "1" -> -95`. Later reads and
-  writes are silent. A written value is shown escaped and cut at 64 bytes. Probe logs one line:
+- Each attribute logs its **first read** once per boot (per bound instance), e.g.
+  `crownlte-camera-sysfs: first read rear/rear_sensorid by <comm>[<pid>]: "36\n"`. Later reads are
+  silent; writes are never logged (the HAL already logs its torch writes with path and strength,
+  `flashFilePath(%s) strenght(%d)`, and `ssrm_camera_info` is only written once a camera streams). The
+  one print function counts the lines it prints (`log_lines`), so KUnit checks the number of printed
+  lines, not only the guard state. Probe logs one line:
   `M0 sysfs stub: rear 36, front 31, rear2 33, secure 306; no hardware access, torch unsupported`.
+
+### 2.1a `rear_flash` read value: "15\n" (trade-off)
+
+4.9 `s2mpb02_show` returns `S2MPB02_TORCH_OUT_I_MAX - 1` = 15, the highest torch current step of the
+S2MPB02. M0 keeps "15\n" for 4.9 parity, although every torch-on write fails, so the file then reports
+a capability that M0 does not deliver. Why that is acceptable: **nothing on the phone reads this file.**
+In the vendor image only `init.samsungexynos9810.rc` (chown), `vendor_file_contexts` (label) and the two
+`camera.exynos9810.so` copies (`lib/hw` and `lib64/hw`) contain the path. In the HAL the two users,
+`control_torch_flash` and `HAL3_camera_device_open`, open it with `fopen(path, "w+")` and only write
+(`fwrite`, `fflush`, `fclose`); `libexynoscamera3.so` and the provider binary do not name it, and
+`SYSTEM.img` (ext4, searched raw; compressed APK/JAR entries not covered) has no `rear_flash` string. So
+no torch step count is derived from this file: `control_torch_flash(type, on, level)` writes `"0"` for
+off, `"1001"`, `"1002"`, `"1004"`, `"1006"`, `"1009"` for levels 1-5 and `"1"` otherwise, with the
+level coming from its caller, never from a read. The alternative, "0\n",
+would match M0's behaviour but differ from 4.9 for a reader that does not exist, and M1 makes "15" true
+again. First-run check: section 7 item 6 (`cat` gives `15`; no `first read flash/rear_flash` line
+during normal use means nothing read it).
 
 ### 2.2 Files and devices left out
 
@@ -135,12 +157,13 @@ disassembly in `/mnt/ssd/camstub-opus-tools/vendor`, scripts `xref.py`, `xref2.p
   `CONFIG_CAMERA_EEPROM_SUPPORT_FRONT`). That is a real 4.9 output, it states truthfully that no ROM was
   read, and it fits the 25-byte buffer. No invented version string.
 - **Torch.** `camera.exynos9810.so` `control_torch_flash` opens `flash/rear_flash` (or `front_flash`,
-  `rear_flash2`, `rear_flash3` by flash type) with stdio, writes `"0"` (off) or `"1"`/`"1001"`..`"1009"`,
+  `rear_flash2`, `rear_flash3` by flash type) with stdio (`"w+"`), writes `"0"` (off) or
+  `"1"`/`"1001"`..`"1009"`,
   `fflush`, `fclose`; it returns `fclose()`'s result (EOF on a failed write) or -ENOSYS when `fopen`
   fails. Its only caller, `set_torch_mode_common_internal`, **ignores that return value**: it stores the
   new state, calls the framework's `torch_mode_status_change` callback and returns success either way.
   So the kernel error code never reaches cameraserver; it only produces the HAL's own
-  `control_torch_flash` error line in logcat (and the kernel's first-write line). Choosing -EOPNOTSUPP
+  `control_torch_flash` error line in logcat. Choosing -EOPNOTSUPP
   over silent success makes a torch-on attempt visible in the logs; choosing it over -EIO says "not
   implemented" rather than "hardware failed". The provider's `Module 2.4 device must support set torch
   API!` check is about the HAL's function table, not the file. Before a camera open,
@@ -158,13 +181,17 @@ disassembly in `/mnt/ssd/camstub-opus-tools/vendor`, scripts `xref.py`, `xref2.p
 
 ```
 camera-sysfs {
-	compatible = "crownlte,camera-sysfs";
-	crownlte,rear-sensor-id = <36>;
-	crownlte,front-sensor-id = <31>;
-	crownlte,rear2-sensor-id = <33>;
-	crownlte,secure-sensor-id = <306>;
+	compatible = "samsung,crownlte-camera-sysfs";
+	samsung,rear-sensor-id = <36>;
+	samsung,front-sensor-id = <31>;
+	samsung,rear2-sensor-id = <33>;
+	samsung,secure-sensor-id = <306>;
 };
 ```
+
+The compatible follows the repo's `samsung,crownlte-*` convention (`samsung` is a registered vendor
+prefix, `crownlte` is not). The YAML binding requires all four IDs as uint32 in 1..2147483647 and allows
+no other property.
 
 It is included by the daily DTS and the four int16 trial DTS files that int17 lists (integration-17.md
 section 5), before `int16-fw-path.dtsi` in the trial files. No other DTS includes these five files.
@@ -172,26 +199,47 @@ Built with `build-dtb.sh` (`KSRC=/mnt/ssd/camstub-opus`, `KO=/mnt/ssd/camstub-op
 
 | DTB | old sha256 (= int17) | new sha256 |
 |---|---|---|
-| `exynos9810-crownlte-int14` (daily) | `40b0a1432365ae9a797255d87f365f51d0a02cdf98ce9f4a11a67aabac2dcc23` | `7c560be8066a43e4664cbc6f974e1720750023e611ab8c27291168e81991b464` |
-| `romram-v23a-int16-sleepu` | `09d59e45e192a3a19785983a8973ef1400df29e8f57883511118f551697c605e` | `74070e342075ad9d5bff2306c5bb6eef613e098cef6e448ec3c9286c9af777e6` |
-| `romram-v23a-int16-chg` | `7a1341a2470fa29a613db15a7b7dcf0d6c672387d20bcbe8368477d815f4fd9c` | `0acee25ef56b37a65a8ccb99369393355fa970369e72dabc6a671fd8eaa2f5ea` |
-| `romram-v23a-int16-gates` | `e4a185d515611d0c68e15994a27712f3f438c0f8c96fd09e2cb0c4496d9bdbab` | `abb30e02fd56990d4f9894aaa7f3ebffeec902616f2b1989de8c21aa624a839a` |
-| `romram-v23a-int16-poweroff` | `0648f88eea21020371498b2222a22f006109d2049c54dda0ecbeaf341e883e5e` | `04739618fe038957df5fdae93d5eb1fe56da5359d8d2a2f8b0743441b10239c6` |
+| `exynos9810-crownlte-int14` (daily) | `40b0a1432365ae9a797255d87f365f51d0a02cdf98ce9f4a11a67aabac2dcc23` | `41f262cd5b7b565c8eaaeec6691f38f972fe5a28781d3e8eb10f2c2d5b8dcb0e` |
+| `romram-v23a-int16-sleepu` | `09d59e45e192a3a19785983a8973ef1400df29e8f57883511118f551697c605e` | `ef42defa252f066d6243704b0f2267748eca8588fa6e6a3846b465ea6e78db85` |
+| `romram-v23a-int16-chg` | `7a1341a2470fa29a613db15a7b7dcf0d6c672387d20bcbe8368477d815f4fd9c` | `e9666317ca21b5a7ee3b3039230ff18f44615d4e7eb081774327caeda1631edb` |
+| `romram-v23a-int16-gates` | `e4a185d515611d0c68e15994a27712f3f438c0f8c96fd09e2cb0c4496d9bdbab` | `1915f467377ba6f5b277819d16d7d33b7c28e427ec474a48beed2e7def72563c` |
+| `romram-v23a-int16-poweroff` | `0648f88eea21020371498b2222a22f006109d2049c54dda0ecbeaf341e883e5e` | `d35230b01c7d4036c7fc667340efc176ccf11a2223a8b51ae751498722d68dd0` |
 | `romram-v23a-int16-mm0a` | `3aeba28fa6e2299dd018d5da1504c4490723ac9564c6ea8d24a3e70c85780491` | unchanged |
 | `romram-v23a-int16-mm0a-ref` | `227286c65305eb3864ecc4c1f55a3dc4e2428da614b1023fadb94bec29ac3e27` | unchanged |
 
-- The old column was rebuilt from this branch before the DT commit and equals int17's table.
+- The old column was rebuilt from this branch before the DT commit and equals int17's table. (The
+  hashes of the first camera round, with the `crownlte,` names, are superseded.)
 - `dtc -I dtb -O dts` old vs new: the only difference in each changed DTB is the `camera-sysfs` node
   (values `0x24 0x1f 0x21 0x132`). The 33 dtc warnings are unchanged in count and text.
-- **mm0a and mm0a-ref are deliberately unchanged:** they are compared byte for byte with the committed
-  `mm0a-fixtures`, and an MM0a trial is packed from `crownlte-mm0a-pack`, not from this branch.
 - Older trial DTBs (int14, int15 and earlier) are not changed; they are not built for int17 packs.
+
+**Why the MM0a DTBs stay unchanged.** `romram-v23a-int16-mm0a` and `-mm0a-ref` are not the DTBs of an
+MM0a trial from this branch: an MM0a trial is packed from `crownlte-mm0a-pack`, whose pack check
+compares these DTBs byte for byte with the committed `tools/testing/crownlte/mm0a-fixtures`. Adding the
+camera node here would break that comparison without helping any trial. Without the node an MM0a trial
+keeps the provider crash loop it has always had; that is pre-existing, not a regression from this
+branch, and it does not affect the PMU survey. When MM0a merges forward (or the next integration makes a
+new MM0a pack), include `exynos9810-crownlte-camera-m0.dtsi` in both MM0a DTS files in that pack branch,
+regenerate the fixtures there, and add both names to `WITH` in `camera-m0-check.py`.
+
+**Validation against the binding.** `make dt_binding_check
+DT_SCHEMA_FILES=misc/samsung,crownlte-camera-sysfs.yaml` passes (dtschema 2026.9 and yamllint in a venv
+under `/mnt/ssd/camstub-opus-tools/venv-dtschema`; gekko has neither installed, and no system package
+was installed). `dt-validate` with the processed schema on the five changed DTBs reports nothing for
+`/camera-sysfs`; the other messages (828 for the daily DTB) are pre-existing vendor nodes and identical
+for the old and new daily DTB. Negative check: the same DTB with `samsung,secure-sensor-id = <0>`, or
+with an extra property and a missing ID, is rejected by the schema (`0 is less than the minimum of 1`,
+`'samsung,bogus' does not match`, `'samsung,front-sensor-id' is a required property`).
 
 ## 5. Config
 
+`CONFIG_CROWNLTE_CAMERA_SYSFS` depends on `OF && SYSFS` and on `ARCH_EXYNOS || COMPILE_TEST`.
 `crownlte-int14.config` gains `CONFIG_CROWNLTE_CAMERA_SYSFS=y` at the position olddefconfig puts it, so
-the committed file is again identical to its olddefconfig output. `CONFIG_CROWNLTE_CAMERA_SYSFS_KUNIT_TEST`
-depends on `KUNIT=y` and does not appear (KUnit is off on the phone).
+the committed file is again identical to its olddefconfig output (rechecked after the dependency change:
+byte-identical; `savedefconfig` puts the line right after `CONFIG_CROWNLTE_S2DOS05_DIAG=y`, the same
+order). `CONFIG_CROWNLTE_CAMERA_SYSFS_KUNIT_TEST` depends on `KUNIT=y` and does not appear (KUnit is off
+on the phone). The KUnit config sets `COMPILE_TEST=y` (UML has no `ARCH_EXYNOS`; kunit.py's UML config
+enables virtio PCI, which provides the `HAS_IOMEM` that `COMPILE_TEST` needs).
 
 ## 6. Build and tests
 
@@ -202,39 +250,51 @@ directory copied from `int17-out`):
 - Baseline (this tree before any change, `build-base.log`): rc 0, a full recompile because the source
   path differs from int17's; 73 warnings, the same set as int17's `build.log` (all vendor bcmdhd); Image
   35,725,320 bytes as int17.
-- With `CONFIG_CROWNLTE_CAMERA_SYSFS=y` (`build-m0b.log`): rc 0, compiles only
-  `drivers/misc/crownlte-camera-sysfs.o` (plus `kernel/configs.o` for the config change and the
-  version stamp), **0 new warnings**. A re-make compiles nothing.
-- `W=1` on `drivers/misc/crownlte-camera-sysfs.o` (`w1b.log`): 0 warnings; the object was then rebuilt
+- With `CONFIG_CROWNLTE_CAMERA_SYSFS=y` (first round `build-m0b.log`, fix round 1 `build-r1.log`):
+  rc 0, the fix round compiles only `drivers/misc/crownlte-camera-sysfs.o` and the version stamp,
+  **0 new warnings**. A re-make compiles nothing; the build leaves `.config` equal to the committed config.
+- `W=1` on `drivers/misc/crownlte-camera-sysfs.o` (`w1-r1.log`): 0 warnings; the object was then rebuilt
   with normal flags. (`W=12` stops in core headers, `local_lock.h` `-Wshadow` and `asm-offsets.c`
   `-Wunused-macros`, before reaching any driver; not from this change.)
-- **Image** `53a11b51e146f3c3958cc101e3c40a0ebaecfabb1426f6c26f31530f6e7dc9a6`, 35,725,320 bytes, header
+- **Image** `3536341f675ca8a78d2fb86832b8682ce1a34beb3f97034f52a12de0a3dff2d4`, 35,725,320 bytes, header
   `image_size` 0x02390000 (both as int17: the driver did not cross a section alignment boundary);
-  Image.gz `a8bacffa60e7eeb18240ce15c839762d7307b4b5907cc759658efb026df5dfb2`. The hash depends on the
+  Image.gz `bb1023a4b91c4339d20dcbb0d15fdd0a72e2a9b4fa8a097a704ab789971ee4a4`. The hash depends on the
   link time stamp.
-- Image content: IKCONFIG equals `.config` (sha256 `c71b9861...`); System.map has `crownlte_cam_probe`
-  and `crownlte_camera_class` and no KUnit symbol; the compatible string occurs once.
+- Image content: IKCONFIG equals `.config`; System.map has `crownlte_cam_probe` and
+  `crownlte_camera_class` and no KUnit symbol; the compatible string occurs twice (match table and the
+  refusal message).
 - **No hardware access, checked on the object:** its undefined symbols are only `__devm_add_action
   __platform_driver_register __stack_chk_fail _dev_err _dev_info _printk class_register
-  class_unregister dev_err_probe device_create_with_groups device_property_read_u32_array
-  device_unregister devm_kmalloc kstrtouint platform_driver_unregister sysfs_emit`.
+  class_unregister dev_err_probe device_create_with_groups device_unregister devm_kmalloc kstrtouint
+  of_match_device of_property_read_variable_u32_array platform_driver_unregister sysfs_emit`.
 
 **Tests:**
 
 | Test | Command | Result |
 |---|---|---|
-| checkpatch | `scripts/checkpatch.pl --no-tree --strict -f` on the driver, test, overlays, dtsi, check script | 0 errors, 0 warnings, 0 checks. Per commit (`git format-patch -1 --stdout | checkpatch.pl --strict -`) only process findings remain: no `Signed-off-by` (this repo's commits carry none), `Co-Authored-By` spelling (project rule), "does MAINTAINERS need updating?" |
-| KUnit (UML, gcc) | `tools/testing/kunit/kunit.py run --kunitconfig=tools/testing/crownlte/camera-m0.kunitconfig --build_dir=/mnt/ssd/camstub-opus-tools/kunit-uml` | 10/10 pass, 0 build warnings (`kunit-final.log`; kernel log `kunit-uml/test.log` shows the probe line, the nine first-read lines with the expected contents, the two first-write lines, and the three bad-DT and the `-EBUSY` refusals) |
-| KUnit mutants | 3 driver mutants (`front_camfw` text, `"0"` rejected, `secure` renamed) | each run fails (`kunit-mutant*.log`), driver restored byte for byte |
-| host consistency | `tools/testing/crownlte/camera-m0-check.py --selftest` | PASS: 9 files on 4 devices and 18 absent files agree across driver, KUnit, this doc and the DT; 11/11 mutations detected |
-| DT | `build-dtb.sh` old/new, `dtc -I dtb -O dts` diff, rebuild from HEAD | section 4: only the new node, values 36/31/33/306, warnings unchanged, HEAD rebuild byte-identical |
+| checkpatch (with the tree) | `scripts/checkpatch.pl --strict -f` on the driver, test, overlays, dtsi, binding, check script | 0 errors, 0 warnings, 0 checks. With the tree checkpatch also checks DT compatibles against the bindings and vendor prefixes; on the first-round driver it reports `"crownlte,camera-sysfs" appears un-documented` and `vendor "crownlte" appears un-documented`, now nothing. Per commit only process findings remain: no `Signed-off-by` (this repo's commits carry none), `Co-Authored-By` spelling (project rule), "does MAINTAINERS need updating?" |
+| dt_binding_check | `make dt_binding_check DT_SCHEMA_FILES=misc/samsung,crownlte-camera-sysfs.yaml` (venv tools) | rc 0, no message for the new binding (`dt_binding_check.log`) |
+| dt-validate | processed schema on the 5 changed DTBs and on 2 broken variants | section 4: nothing for `/camera-sysfs`, same messages as the old DTB; the broken variants are rejected |
+| KUnit (UML, gcc) | `tools/testing/kunit/kunit.py run --kunitconfig=tools/testing/crownlte/camera-m0.kunitconfig --build_dir=/mnt/ssd/camstub-opus-tools/kunit-uml` | 12/12 pass, 0 build warnings (`kunit-r1.log`; `kunit-uml/test.log` shows the probe line, the first-read lines, the three bad-DT refusals, the software-node refusal `binds only to a samsung,crownlte-camera-sysfs DT node` and the `-EBUSY` refusal) |
+| KUnit, live node | the same, booted with `--kernel_args dtb=live.dtb` (a DTB with a real `/camera-sysfs` node) | the real node binds at boot; all 12 cases **skip** (`live DT has a samsung,crownlte-camera-sysfs node`), no test overlay is applied (`kunit-live.log`) |
+| KUnit mutants | `mutants.py`: `front_camfw` text, `"0"` rejected, `secure` renamed, **log call moved outside the once-guard**, **no DT gate + `device_property_read_u32`** | all 5 killed, each by the intended case (`layout`; `writes`; `layout`,`log_once`; `log_once`; `swnode_refused`), driver restored byte for byte |
+| host consistency | `tools/testing/crownlte/camera-m0-check.py --selftest --dtb-dir <built DTBs>` | PASS: 9 files on 4 devices, 18 absent files and 7 built DTBs agree (driver, KUnit, overlays, doc, binding, DT); 19/19 mutations detected; the first-round DTBs fail it |
+| DT | `build-dtb.sh` old/new, `dtc -I dtb -O dts` diff | section 4: only the new node, values 36/31/33/306, warnings unchanged |
+
+The host check reads the **built** DTBs with its own flattened-tree parser and compares exact property
+bytes: `/camera-sysfs` must be the only node with the compatible, with exactly `compatible` and the four
+IDs as 4-byte big-endian values; the MM0a DTBs must have no such node. From each built DTB's IDs it
+derives the bytes the driver prints (`"%d\n"`) and compares them, trailing newline included, with the
+doc table; KUnit compares the show output with `memcmp` over the returned length.
 
 What the tests prove: the driver creates exactly the files of section 2 under
 `/devices/virtual/camera/<dev>` with no parent and no `dev_t`, with the listed modes and contents; the
-store rules; the once-only logging; that a missing, zero or too large ID, or a second node, creates
-nothing extra; that the overlay removal tears everything down; that the arm64 build is clean and calls
-nothing but driver-core/sysfs functions. The KUnit run is UML on x86 with gcc, not the arm64 clang
-binary (that one is only built and inspected).
+store rules; that each first-read line is printed once; that a missing, zero or too large ID, a second
+node, or a name-matched device without a DT node creates nothing; that the tests never touch a real
+node; that the overlay removal tears everything down; that the built DTBs carry exactly the intended
+bytes and match the binding; that the arm64 build is clean and calls nothing but driver-core, OF
+property and sysfs functions. The KUnit run is UML on x86 with gcc, not the arm64 clang binary (that one
+is only built and inspected).
 
 What they do not prove: anything about the HAL at run time. Whether the provider stays up, which files
 it reads, ueventd/`restorecon` labelling, the vendor `chown` result and SELinux access are only checked
@@ -255,19 +315,22 @@ as a normal trial, then check:
 3. **Kernel lines.** `dmesg`/the serial log has the probe line
    `crownlte-camera-sysfs camera-sysfs: M0 sysfs stub: rear 36, front 31, rear2 33, secure 306; ...` and
    `first read` lines; expected at least `rear/rear_sensorid`, `front/front_sensorid`,
-   `rear/rear2_sensorid` by the provider process. Record every `first read`/`first write` line: it is
-   the list of files the HAL actually uses on this ROM.
+   `rear/rear2_sensorid` by the provider process. Record every `first read` line: it is the list of
+   files the HAL actually reads on this ROM.
 4. **Files and labels.** `ls -lZ /sys/class/camera/*/` shows the nine files with the modes and owners of
    section 2 and the contexts `sysfs_camera` / `sysfs_camera_writable`; `cat` of each gives the table
    contents. No `avc: denied` for `sysfs_camera*`.
 5. **HAL lines.** `ExynosCameraSensorInfo`/`getSensorId` lines show IDs 36/31/33; the remaining expected
    noise is `init_func: module init file open fail` and the DEBUG `getAWBCalibrationGain: failed to open
    sysfs entry`.
-6. Optional, attended only: tap the Quick Settings flashlight. Expected: no light, the tile may show "on"
-   (the HAL reports success regardless, section 3), one `first write flash/rear_flash ... -> -95` kernel
-   line and a HAL `control_torch_flash` error line; tapping again writes `"0"` (success). No crash.
-   Opening the Camera app is expected to fail cleanly (no V4L2 nodes); note what the app and the provider
-   log, and check the provider is still up afterwards.
+6. **`rear_flash` reads.** Before anything else touches it, check that the serial/dmesg log has **no**
+   `first read flash/rear_flash` line: then nothing on this ROM reads the "15" (section 2.1a). Then
+   `cat /sys/class/camera/flash/rear_flash` gives `15` (and produces that line once).
+7. Optional, attended only: tap the Quick Settings flashlight. Expected: no light, the tile may show "on"
+   (the HAL reports success regardless, section 3), HAL lines `flashFilePath(/sys/class/camera/flash/rear_flash)
+   strenght(...)` and a `control_torch_flash` error for the failed write; tapping again writes `"0"`
+   (success, no error line). No crash. Opening the Camera app is expected to fail cleanly (no V4L2
+   nodes); note what the app and the provider log, and check the provider is still up afterwards.
 
 Any `avc: denied`, a provider restart or an abort in `getSensorId` is a failure to report with logs.
 
@@ -286,5 +349,6 @@ Any `avc: denied`, a provider restart or an abort in `getSensorId` is a failure 
   (static info for 3 cameras once). Expected cost is small; compare CPU and wakeups with the previous run.
 - **Iris (`secure_sensorid` = 306)**: the HAL only reads it for camera id 10 (iris), which Lineage does
   not expose; it is there for parity with 4.9 and the requested device list.
-- `ssrm_camera_info` and `rear_flash` reads return 4.9 constants (empty, `15`); nothing in Lineage reads
-  them.
+- `ssrm_camera_info` and `rear_flash` reads return 4.9 constants (empty, `15`); nothing found in the
+  vendor or (uncompressed) system image reads them. `15` advertises torch steps M0 does not have
+  (section 2.1a); checked on the first run (section 7 item 6).
