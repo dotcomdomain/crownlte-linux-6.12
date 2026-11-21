@@ -272,3 +272,7 @@ static int __init exyswd_rng_init(void)
 }
 device_initcall(exyswd_rng_init);
 #endif
+
+#if IS_ENABLED(CONFIG_HW_RANDOM_EXYNOS_SWD_KUNIT_TEST)
+#include "exyswd-rng-test.c"
+#endif

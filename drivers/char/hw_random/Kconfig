@@ -161,6 +161,18 @@ config HW_RANDOM_EXYNOS_SWD
 	  available through /dev/hwrng and uses it to seed the kernel RNG.
 	  Only enable this for images using the crownlte firmware ABI.
 
+config HW_RANDOM_EXYNOS_SWD_KUNIT_TEST
+	bool "KUnit tests for the Exynos secure-world RNG" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && HW_RANDOM=y
+	depends on HW_RANDOM_EXYNOS_SWD || (UML && 64BIT)
+	default KUNIT_ALL_TESTS
+	help
+	  Test the RNG driver with a mock firmware backend. The suite
+	  checks reads, retry and failure handling, the startup transaction
+	  and system sleep. The mock supplies the firmware return registers
+	  and records the command sequence. The suite can run on 64-bit UML
+	  without access to Exynos hardware.
+
 config HW_RANDOM_IXP4XX
 	tristate "Intel IXP4xx NPU HW Pseudo-Random Number Generator support"
 	depends on ARCH_IXP4XX || COMPILE_TEST
