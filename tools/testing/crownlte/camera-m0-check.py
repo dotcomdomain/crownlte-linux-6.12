@@ -154,10 +154,16 @@ def driver_layout(src, ids):
              re.finditer(r'\[(CAM_ID_\w+)\]\s*=\s*"([^"]+)"', flat)}
     if set(props.values()) != set(WANT_IDS):
         raise CheckError('driver properties %s' % sorted(props.values()))
+    m = re.search(r'sysfs_emit\(buf, ("(?:[^"\\]|\\.)*"), \(int\)cam->id\[', flat)
+    if not m:
+        raise CheckError('driver sensor-ID sysfs_emit format not found')
+    idfmt = cstr(m.group(1))
+    if idfmt != b'%d\n':
+        raise CheckError('driver sensor-ID format %r, want %r (4.9)' % (idfmt, b'%d\n'))
     attrs = {}
     for m in re.finditer(r'\[(CA_\w+)\] = CAM_ID_ATTR\((\w+), (CAM_ID_\w+)\)', flat):
         val = ids[props[m.group(3)]]
-        attrs[m.group(1)] = (m.group(2), 0o444, b'%d\n' % val, False)
+        attrs[m.group(1)] = (m.group(2), 0o444, idfmt % val, False)
     for m in re.finditer(r'\[(CA_\w+)\] = CAM_TEXT_ATTR\((\w+), (0[0-7]+), (\w+), (\w+|"(?:[^"\\]|\\.)*")\)', flat):
         t = cstr(m.group(5)) if m.group(5).startswith('"') else defines[m.group(5)]
         attrs[m.group(1)] = (m.group(2), int(m.group(3), 8), t, m.group(4) != 'NULL')
@@ -296,6 +302,7 @@ def selftest(root, dtb_dir):
 
     muts = [
         (DRIVER, 'rear_flash, 0664', 'rear_flash, 0644'),
+        (DRIVER, 'sysfs_emit(buf, "%d\\n", (int)cam->id', 'sysfs_emit(buf, "%d", (int)cam->id'),
         (DRIVER, '"NULL NG_CD3\\n"', '"NULL NG_CD3"'),
         (DRIVER, '\t&cam_attrs[CA_REAR2_CAMFW].dattr.attr,\n', ''),
         (DRIVER, '{ "secure",\tcam_secure_groups },', ''),

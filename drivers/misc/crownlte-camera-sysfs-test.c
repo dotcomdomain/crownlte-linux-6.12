@@ -268,7 +268,7 @@ static void cam_test_layout(struct kunit *test)
 		KUNIT_EXPECT_EQ_MSG(test, (ssize_t)strlen(e->show), len,
 				    "%s/%s", e->dev, e->file);
 		/* Exact bytes, trailing newline included. */
-		if (len >= 0 && len < PAGE_SIZE)
+		if (len == (ssize_t)strlen(e->show))
 			KUNIT_EXPECT_MEMEQ_MSG(test, e->show, buf, len,
 					       "%s/%s", e->dev, e->file);
 		put_device(d);

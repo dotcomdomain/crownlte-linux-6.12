@@ -203,15 +203,18 @@ static bool cam_first(unsigned long *logged, unsigned int idx)
 	return !test_and_set_bit(idx, logged);
 }
 
-/* The one place that prints the first-read line; it counts what it prints. */
+/*
+ * The one place that prints the first-read line. The KUnit counter goes up
+ * only when printk reports that it emitted the line.
+ */
 static void cam_log_first_read(struct crownlte_cam *cam, struct device *dev,
 			       struct device_attribute *da, const char *buf,
 			       ssize_t len)
 {
-	atomic_inc(&cam->log_lines);
-	pr_info(CAM_DRV_NAME ": first read %s/%s by %s[%d]: \"%*pE\"\n",
-		dev_name(dev), da->attr.name, current->comm,
-		task_pid_nr(current), (int)len, buf);
+	if (pr_info(CAM_DRV_NAME ": first read %s/%s by %s[%d]: \"%*pE\"\n",
+		    dev_name(dev), da->attr.name, current->comm,
+		    task_pid_nr(current), (int)len, buf) > 0)
+		atomic_inc(&cam->log_lines);
 }
 
 static ssize_t cam_show(struct device *dev, struct device_attribute *da,
