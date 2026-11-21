@@ -152,6 +152,15 @@ config HW_RANDOM_VIA
 
 	  If unsure, say Y.
 
+config HW_RANDOM_EXYNOS_SWD
+	bool "Samsung Galaxy Note9 secure-world hardware RNG"
+	depends on HW_RANDOM=y && ARM64 && SOC_EXYNOS9810
+	help
+	  Enable the CryptoManager DTRNG firmware interface on the Exynos
+	  Samsung Galaxy Note9 (crownlte). The hwrng core makes the data
+	  available through /dev/hwrng and uses it to seed the kernel RNG.
+	  Only enable this for images using the crownlte firmware ABI.
+
 config HW_RANDOM_IXP4XX
 	tristate "Intel IXP4xx NPU HW Pseudo-Random Number Generator support"
 	depends on ARCH_IXP4XX || COMPILE_TEST
