@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/samsung,crownlte-camera-sysfs.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Galaxy Note9 (crownlte) camera sysfs stub
+
+maintainers:
+  - dotcomdomain <317692994+dotcomdomain@users.noreply.github.com>
+
+description: |
+  Software-only node for the crownlte camera milestone M0. It carries the
+  camera sensor IDs that the vendor camera HAL reads from
+  /sys/class/camera/{rear,front,secure}/*_sensorid. The bound driver
+  (CONFIG_CROWNLTE_CAMERA_SYSFS) creates those sysfs files and touches no
+  hardware. The values are the 4.9 kernel's sensor enum values (S5K2L3 36,
+  S5K3H1 31, S5K3M3 33, S5K5F1 306). 0 (SENSOR_NAME_NOTHING) is invalid:
+  the HAL aborts on it.
+
+properties:
+  compatible:
+    const: samsung,crownlte-camera-sysfs
+
+  samsung,rear-sensor-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 2147483647
+    description: Sensor ID of the rear wide camera (camera 0).
+
+  samsung,front-sensor-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 2147483647
+    description: Sensor ID of the front camera (camera 1).
+
+  samsung,rear2-sensor-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 2147483647
+    description: Sensor ID of the rear tele camera (camera 2).
+
+  samsung,secure-sensor-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 2147483647
+    description: Sensor ID of the secure (iris) camera.
+
+required:
+  - compatible
+  - samsung,rear-sensor-id
+  - samsung,front-sensor-id
+  - samsung,rear2-sensor-id
+  - samsung,secure-sensor-id
+
+additionalProperties: false
+
+examples:
+  - |
+    camera-sysfs {
+        compatible = "samsung,crownlte-camera-sysfs";
+        samsung,rear-sensor-id = <36>;
+        samsung,front-sensor-id = <31>;
+        samsung,rear2-sensor-id = <33>;
+        samsung,secure-sensor-id = <306>;
+    };
