@@ -41,142 +41,198 @@ four-argument interface. In the 6.12 tree the helper passes x0–x7 to
 and then `.a3` on successful data calls. The direct helper needs no PSCI
 SMCCC-version discovery.
 
-## Startup, failure and suspend
+## Registration, retries and failures
 
-The optional 4.9 startup test requests up to 129 `GET_DATA` operations with
-x2 set to 1 and accepts status 5 as already tested. CryptoManager retries
-status 2, while a health or KAT error takes the failure path
-(`exyswd-rng.c:67-126`). The stock crownlte config skips that test and
-the `HWRNG_RESUME` subcommand (`exyswd-rng.c:183-190,255-266,301-319`).
-The port checks one ordinary INIT/GET_DATA/EXIT transaction at probe and
-discards the sample before registering. This exercises the active ABI,
-including its firmware health status, without invoking the FIPS-only calls.
+The optional 4.9 FIPS startup test requests up to 129 `GET_DATA` operations
+with x2 set to 1 and accepts status 5 as already tested. The stock crownlte
+config skips this test and the `HWRNG_RESUME` subcommand
+(`exyswd-rng.c:67-126,183-190,255-266,301-319`). The port registers the
+hwrng without a synchronous startup transaction. The first read exercises
+the ordinary INIT/GET_DATA/EXIT path and exposes bytes only after a
+successful EXIT. A firmware that is slow to become ready can recover on
+a later read. The hwrng fill thread waits up to 10 seconds after a failed
+read before trying again (`drivers/char/hw_random/core.c:488-504`).
 
-The 4.9 fail-policy choice depends on FIPS mode
-(`drivers/char/hw_random/Kconfig:439-455`). With it off, neither policy
-symbol is selected, so the optional startup failure helper compiles the
-fallback panic branch, and the configured driver never calls it
-(`exyswd-rng.c:41-65,89-103,263-266`). The live stock path exits on
-status 4 after INIT or GET_DATA and returns `-EAGAIN`
-(`exyswd-rng.c:162-180,214-250`).
+Blocking reads retry firmware status 2 within a 50 ms monotonic-time
+budget for each INIT, GET_DATA or EXIT. The 100–200 µs sleep between
+attempts avoids spinning on secure-world calls and gives firmware time
+to make progress. A 50 ms window tolerates boot-time delays beyond the
+earlier roughly 2 ms window while keeping each operation far below the
+stock million-retry limit. It is an initial budget to measure on the
+phone. Each retry checks the deadline before entering firmware, so a
+scheduler delay can extend the read without triggering another SMC past
+the deadline. This is a deadline per operation, and a read can contain
+several operations.
 
-The port logs the failing command and firmware status, and disables the
-source for the rest of the boot on a terminal SMC error, including health
-and KAT failures. A failed startup transaction prevents registration. An
-already registered source returns `-EIO` on subsequent reads. A failed
-data transaction yields an error even if it had collected some data.
-The driver still attempts EXIT after a successful INIT or the stock
-INIT health error. This keeps a failure local to the hwrng source.
+The actual SMC runs with local IRQs disabled, as in the stock read path.
+IRQs are restored before retry backoff. If a call stalls in secure world,
+the calling CPU cannot service local interrupts while it is there, the
+transaction mutex stays held, and suspend or shutdown can wait behind it.
+The deadline cannot preempt a single SMC.
 
-Blocking transactions retry firmware status 2 up to 20 total attempts
-per operation with 50–100 µs sleeps between attempts. This replaces the
-stock million-retry limit. INIT and GET_DATA timeout returns
-`-ETIMEDOUT`, allowing later reads to retry. EXIT timeout disables the
-source because the session state is unknown. A nonblocking read uses a
-trylock and makes one attempt at each operation. A GET_DATA retry can
-return bytes already collected after a successful EXIT. An EXIT retry
-returns no bytes and leaves that close pending for the next usable read
-or suspend.
+With FIPS off, neither 4.9 fail-policy symbol is selected. The fallback
+panic helper compiles but the configured driver never calls it. The live
+path attempts EXIT after INIT or GET_DATA returns TEST_ERROR (status 4)
+and reports `-EAGAIN` (`drivers/char/hw_random/Kconfig:439-455` and
+`exyswd-rng.c:41-65,89-103,162-180,214-250,263-266`).
 
-The transaction mutex also guards system sleep. Suspend drains any
-pending EXIT and marks the source suspended under the same lock. Reads
-make zero SMCs while suspended. On resume the next read issues INIT and
-starts a fresh transaction. Stock immediately issued INIT on resume
-only when a read's session had been interrupted by suspend
-(`exyswd-rng.c:285-319`). With whole transactions serialized, a reader
-cannot span the sleep boundary. A terminal EXIT failure during suspend
-disables the source, logs the error and lets system sleep proceed.
+The port retains `-EAGAIN` for INIT and GET_DATA health errors. It counts
+terminal transaction errors and failed or timed-out EXITs toward 25
+consecutive failures, using the value of stock `EXYRNG_MAX_FAILURES`.
+A successful transaction that delivers bytes resets the streak. INIT
+or GET_DATA timeout reports `-ETIMEDOUT` without advancing the streak,
+so firmware readiness can recover. Each such read returns an error for
+any data collected before the failed step. Hard EXIT failures, including
+timeout, discard the sample and forget the current session. The next read
+starts with INIT. A suspended or busy callback leaves the streak alone.
+The driver logs failure statuses and, at 25, disables reads for the rest
+of the boot. Disabled reads return `-EIO`. There is no kernel panic or
+reset path in the driver.
 
-## Entropy credit and gating
+## Nonblocking reads, system sleep and shutdown
 
-The vendor driver sets `quality = 500` (`exyswd-rng.c:259-261`).
-4.9 mixes its early 16-byte read without credit through
-`add_device_randomness()`, then credits the fill thread at
-`bytes * 8 * 500 / 1024` bits, rounded down
-(`drivers/char/hw_random/core.c:64-74,141-169,394-416`).
-The port keeps 500 estimated entropy bits per 1024 input bits to match
-the stock credit on this firmware. In 6.12 the fill thread can contribute
-to CRNG initialization as soon as the source registers. See
-`drivers/char/hw_random/core.c:77-96,475-513,523-552` and
-`drivers/char/random.c:948-962`. Zero would select the 6.12 default,
-which is 1024 at stock settings. The value 500 is the vendor estimate
-and requires on-device review alongside the firmware ABI.
+A nonblocking callback uses a trylock and makes one attempt at each
+firmware operation, without a sleep. The callback returns the following values.
 
-`HW_RANDOM_EXYNOS_SWD` defaults off and requires the built-in hwrng core,
-arm64 and Exynos 9810 support. The crownlte config enables it. As in 4.9,
-the driver registers its own platform device, with an additional
-`samsung,crownlte` root-compatible check before either platform
-registration. This uses the existing board identity for a firmware-only
-service and avoids a new DT ABI. It applies to crownlte DTBs used with the
-enabled Image. The daily and int16 DTBs rebuilt byte-for-byte against
-int17. Both MM0a binaries also match the decompressed committed fixtures.
+- `0` for an empty request, lock contention, suspend pending or suspended,
+  INIT RETRY, GET_DATA RETRY before collecting data, or a deferred EXIT.
+- A positive byte count on success. A GET_DATA RETRY can return a short
+  count of already collected bytes if EXIT succeeds.
+- `-EAGAIN` for an INIT or GET_DATA health error, `-EIO` for other
+  terminal errors or a disabled source, and `-ESHUTDOWN` once shutdown
+  has started and the callback can acquire the lock.
+
+A nonblocking EXIT that requests RETRY leaves a close pending for the next
+usable read or suspend. It returns no data from that transaction.
+
+Suspend publishes a pending flag before waiting for the transaction
+mutex. A reader checks it before each SMC, including each retry. If
+the reader stops with an active session, suspend makes one EXIT attempt
+under the mutex, as stock did. A failed EXIT logs and counts toward the
+failure streak and leaves INIT for the next read. System sleep can proceed.
+A read that reaches the suspend gate returns `-EBUSY` in blocking mode and
+`0` in nonblocking mode. In-flight reads can report a firmware error they
+already observed. After suspend completes, the driver issues no SMCs. Resume clears the pending flag. The next read starts a new session.
+The platform shutdown hook sets a permanent stop flag, waits for the
+running transaction to leave the lock, and issues no SMC of its own.
+Queued callbacks cannot issue further SMCs.
+
+## Entropy credit
+
+The vendor driver sets `quality = 500` (`exyswd-rng.c:259-261`). The
+4.9 arm64 cache line is 128 bytes, so the fill thread requests 128 bytes
+per read. The 4.9 core also makes a separate early 16-byte read and mixes
+it without credit through `add_device_randomness()`
+(`arch/arm64/include/asm/cache.h` and
+`drivers/char/hw_random/core.c:59-74,141-169,394-416`).
+
+This port keeps the stock quality of 500 estimated entropy bits per 1024
+input bits. The 6.12 arm64 fill buffer is 64 bytes, so the core credits
+`64 * 8 * 500 / 1024 = 250` bits for each full read. CRNG initialization
+needs 256 bits. This hwrng alone therefore needs two successful fill
+reads. If other sources have already supplied at least six bits, one
+fill read can suffice. Expect the enabled source to move `crng init done`
+earlier when it contributes before the baseline CRNG is ready. Other
+sources, firmware readiness, and fill-thread scheduling can make
+the timestamps coincide. See `arch/arm64/include/asm/cache.h`,
+`drivers/char/hw_random/core.c:31,475-513,523-552` and
+`drivers/char/random.c:622-624,715-744,948-962` in 6.12.
+
+To keep the hwrng available with zero entropy credit, add
+`rng_core.default_quality=0` to the kernel command line. The core
+declares `module_param(default_quality, ushort, 0644)` and uses it to
+cap `rng->quality` at registration (`drivers/char/hw_random/core.c:46-53,
+540-541`). Kbuild links the core as `rng-core.o` in
+`drivers/char/hw_random/Makefile`, giving the built-in parameter its
+`rng_core.` prefix. A zero credit setting still allows SMCs when the
+DTB opts in.
+
+## Per-DTB opt-in
+
+`HW_RANDOM_EXYNOS_SWD` defaults off and remains built into the crownlte
+config. The driver requires an enabled OF node matching
+`samsung,exynos9810-cryptomanager-trng`. The arm64 OF platform code
+populates the children of `/firmware`
+(`drivers/of/platform.c:551-597`). A platform name match alone is
+refused. The existing daily, trial and MM0a DTBs contain no opt-in node
+and do not enable this driver.
+
+**Complete the project's TEE/secure-world review before creating or
+booting an opt-in trial image.** The review must cover the shipping
+firmware version, this SMC ABI and session behavior across sleep.
+
+After review, use the following wrapper as the DTS input to the trial
+packer. This example opts in the int16 sleepu trial. For a different
+reviewed trial, replace only the first include with its base DTS. Place
+the wrapper and new output in the trial scratch directory. Set `KSRC`
+and `KO` to the kernel source and its output directory before invoking
+the project helper, which adds the Exynos DTS directory to the include
+path.
+
+```dts
+#include "exynos9810-crownlte-romram-v23a-int16-sleepu.dts"
+#include "exynos9810-crownlte-cryptomanager-trng.dtsi"
+```
+
+```sh
+KSRC=/mnt/ssd/trng-sol KO=/mnt/ssd/trng-sol-out \
+  /mnt/ssd/int14-tools/romram-src/build-dtb.sh \
+  "$trial_dir/trng-optin.dts" "$trial_dir/trng-optin.dtb"
+```
+
+Verify the resulting DTB has `/firmware/rng` with
+`compatible = "samsung,exynos9810-cryptomanager-trng"`. Give only this
+new DTB to the reviewed trial pack job. The stock inputs and the MM0a
+fixtures continue to use their original DTBs.
 
 ## Build-host tests
 
-Run the mock suite from the kernel root (set `TMPDIR` to an executable
-location for UML).
+From the kernel root, run the shared driver logic against a mock backend.
+Use an executable `TMPDIR` for UML.
 
 ```sh
 TMPDIR=/mnt/ssd/trng-sol-tools tools/testing/kunit/kunit.py run \
   --build_dir=/mnt/ssd/trng-sol-tools/uml \
   --kunitconfig=drivers/char/hw_random/exyswd-rng.kunitconfig \
   --jobs=2 'exyswd-rng*'
+tools/testing/crownlte/trng-mutants.py \
+  --build-dir /mnt/ssd/trng-sol-tools/uml \
+  --log-dir /mnt/ssd/trng-sol-tools/fix1-mutants --jobs 2
 ```
 
-Each scripted call checks the function ID, arguments, expected command,
-the held transaction mutex and the suspended flag. The suite covers the
-following behavior.
+The suite checks register mapping, timed retries and recovery, OF
+registration without a probe-time SMC, failure threshold and reset,
+and EXIT recovery. It also checks nonblocking, suspended and shutdown
+reads. The concurrent case stops the mocked reader on a retry,
+starts a suspend thread, and verifies the reader abandons the retry
+once suspend is pending. The mock clock makes retry deadlines
+deterministic. The mutant runner temporarily modifies this worktree's
+driver and verifies a specific KUnit failure for each regression. Run it
+without any other builds using this source tree.
 
-| Case | Checks |
-| --- | --- |
-| Read | INIT/GET_DATA/EXIT, register word order and truncation, empty read, and a final partial word pair with buffer guards |
-| Retry | Retry status 2 at INIT, GET_DATA and EXIT |
-| Retry limit | Exactly 20 failed INIT attempts, followed by a successful later transaction |
-| Startup | Successful ordinary startup transaction after a retry and no remaining open session |
-| Startup failure | Rejected KAT status, session close and subsequent disabled read |
-| INIT health failure | EXIT is still attempted and the source stays disabled |
-| Data health failure | An error after some good data, EXIT, and sticky disable across sleep |
-| EXIT failure | A terminal EXIT error rejects the sample and disables the source |
-| Sleep | A pending EXIT is retried before suspend, both read modes issue zero SMCs during sleep, and the first post-resume read opens a new session |
-| Nonblocking | Lock contention, INIT retry without a second call, a short read on GET_DATA retry, and normal nonblocking success |
-
-Four one-at-a-time changes to the driver were rejected by the same suite.
-
-| Deliberate change | Test that catches it |
-| --- | --- |
-| Swap the x2 and x3 words | Read |
-| Skip latching disabled after a terminal status | Data health failure |
-| Skip the suspended check in the read path | Sleep |
-| Retry GET_DATA and EXIT in nonblocking mode | Nonblocking and sleep |
-
-The unchanged driver passed all ten cases after restoring the source.
-
-The arm64 build checks compilation and linkage of the production SMC and
-platform-device paths. UML exercises the shared driver logic against
-scripted results. It cannot validate secure-world behavior, sample entropy,
-actual sleep timing or the arm64 register path at runtime.
+The arm64 build checks the production SMC and platform-device linkage.
+UML checks the shared logic using scripted results, and schema tests
+validate the example and the opt-in DTB. Hardware timing, entropy and
+secure-world behavior still need an on-phone run.
 
 ## First phone run
 
-**Complete review on the project's TEE/secure-world track before
-booting this build on the phone.** The driver makes a vendor SMC starting
-at probe. Review the exact firmware version, expected services and
-sleep behavior against the 4.9 evidence.
+1. Verify the control boot with the untouched DTB does not register
+   ExyRNG. On the reviewed trial DTB, look for
+   `ExyRNG: hwrng registered` and check ExyRNG and secure-world logs for
+   SMC errors and timeouts.
+2. Check `/sys/class/misc/hw_random/rng_current` for `exyswd_rng` and
+   verify that `dd if=/dev/hwrng of=/dev/null bs=32 count=1` completes.
+3. Compare the monotonic `crng init done` timestamp over several cold
+   boots of the same Image with and without the opt-in DTB. Keep the boot
+   path, command line and userspace fixed for that comparison. Record
+   the probe timestamp and any retry or timeout messages. An additional
+   opt-in run with `rng_core.default_quality=0` can isolate the effect
+   of entropy credit while leaving the firmware read path active.
+4. Run several s2idle cycles, including one with a read active around
+   suspend. Verify a successful read after each resume and check for
+   SMC errors and source disable. Check reboot and power-off as well.
 
-1. Confirm the boot log has `ExyRNG: hwrng registered` and inspect all
-   ExyRNG/secure-world messages for SMC errors and retries.
-2. Confirm `/sys/class/misc/hw_random/rng_current` contains `exyswd_rng`.
-   Read a small block from `/dev/hwrng`, for example
-   `dd if=/dev/hwrng of=/dev/null bs=32 count=1`, and verify it completes.
-3. Compare the monotonic timestamp of `crng init done` with one from the
-   same boot path and userspace using an Image without the driver.
-4. Run several s2idle suspend/resume cycles, including one with a reader
-   active around suspend. Recheck `rng_current`, read again after every
-   resume and check the logs for any SMC error, timeout or source disable.
-
-A single SMC can still stall or fault inside firmware. The Linux retry
-bound starts applying only after the firmware returns. Early probe
-readiness, the secure session lifetime across s2idle and the credited
-entropy rate need hardware validation. Read success alone says little
-about entropy. Use the build without this driver if the firmware
-misbehaves or the source interferes with sleep.
+Watch for delays at firmware readiness, session close across system
+sleep and any stall inside a call. A successful read cannot establish
+the amount of entropy the hardware provides.
