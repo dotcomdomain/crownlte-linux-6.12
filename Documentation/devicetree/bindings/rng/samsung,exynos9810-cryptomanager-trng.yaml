@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/rng/samsung,exynos9810-cryptomanager-trng.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos 9810 CryptoManager firmware random number generator
+
+maintainers:
+  - dotcomdomain <317692994+dotcomdomain@users.noreply.github.com>
+
+description:
+  Secure firmware on the Samsung Galaxy Note9 exposes the Exynos 9810
+  hardware random number generator through the CryptoManager SMC interface.
+  Describe the service under /firmware on boards where that interface has
+  been verified with the installed firmware.
+
+properties:
+  $nodename:
+    const: rng
+
+  compatible:
+    const: samsung,exynos9810-cryptomanager-trng
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    firmware {
+        rng {
+            compatible = "samsung,exynos9810-cryptomanager-trng";
+        };
+    };
