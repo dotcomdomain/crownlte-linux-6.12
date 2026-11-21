@@ -8,6 +8,7 @@
 
 #include "exynos9810-crownlte-romram-v23a-int14-rtc-deep.dts"
 #include "exynos9810-crownlte-trial-sleepu.dtsi"
+#include "exynos9810-crownlte-camera-m0.dtsi"
 #include "exynos9810-crownlte-int16-fw-path.dtsi"
 #include "exynos9810-crownlte-trial-wakeup-names.dtsi"
 

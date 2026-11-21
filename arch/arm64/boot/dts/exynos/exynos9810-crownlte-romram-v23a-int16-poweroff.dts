@@ -10,6 +10,7 @@
 
 #include "exynos9810-crownlte-romram-v23a-int14.dts"
 #include "exynos9810-crownlte-g-poweroff.dtsi"
+#include "exynos9810-crownlte-camera-m0.dtsi"
 #include "exynos9810-crownlte-int16-fw-path.dtsi"
 
 &{/} {

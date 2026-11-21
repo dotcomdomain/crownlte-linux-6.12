@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Camera M0: sysfs-only camera stub (CONFIG_CROWNLTE_CAMERA_SYSFS). Creates
+ * /sys/class/camera/{rear,front,secure,flash} with the sensor IDs the vendor
+ * camera HAL reads. Touches no hardware (no torch, no sensor power, no
+ * firmware). IDs as the 4.9 fimc_is "vender" node
+ * (exynos9810-crownlte_eur_open_26.dts: rear_sensor_id, front_sensor_id,
+ * rear_second_sensor_id, secure_sensor_id): S5K2L3 36, S5K3H1 31,
+ * S5K3M3 33, S5K5F1 306. Never 0: the HAL asserts on it.
+ * Documentation/crownlte/camera-m0.md.
+ */
+/ {
+	camera-sysfs {
+		compatible = "crownlte,camera-sysfs";
+		crownlte,rear-sensor-id = <36>;
+		crownlte,front-sensor-id = <31>;
+		crownlte,rear2-sensor-id = <33>;
+		crownlte,secure-sensor-id = <306>;
+	};
+};

@@ -19,6 +19,7 @@
 #include "exynos9810-crownlte-int15-otg-selftest.dtsi"
 #include "exynos9810-crownlte-g-chg-49.dtsi"
 #include "exynos9810-crownlte-g-poweroff.dtsi"
+#include "exynos9810-crownlte-camera-m0.dtsi"
 #include "exynos9810-crownlte-int16-fw-path.dtsi"
 
 &{/} {

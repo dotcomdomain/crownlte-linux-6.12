@@ -10,7 +10,8 @@
  * rule holds: chip firmware 45.00.51 = the vendor image, the HAL sends only
  * command 1; the -nfcbl trial passed attended 2026-11-16). G-NFC-FW,
  * G-NFC-PWR and the other owner gates closed; no trials
- * (Documentation/crownlte/integration-14.md).
+ * (Documentation/crownlte/integration-14.md). Camera M0 (camera-m0.dtsi):
+ * sysfs-only camera stub, no hardware access (Documentation/crownlte/camera-m0.md).
  */
 
 #include "exynos9810-crownlte-int13.dts"
@@ -18,6 +19,7 @@
 #include "exynos9810-crownlte-sleep3.dtsi"
 #include "exynos9810-crownlte-g-chg-restart.dtsi"
 #include "exynos9810-crownlte-hw5-nfc-bl.dtsi"
+#include "exynos9810-crownlte-camera-m0.dtsi"
 
 &{/} {
 	model = "Samsung Note9 integration 14 (int13 daily + eff-2 s2idle + hw-6 touch LP + sleep-3 display; G-CHG-RESTART and G-NFC-BL open, other owner gates closed; no trials)";
