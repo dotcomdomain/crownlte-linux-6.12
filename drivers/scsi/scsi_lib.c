@@ -17,6 +17,7 @@
 #include <linux/export.h>
 #include <linux/init.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/delay.h>
 #include <linux/hardirq.h>
 #include <linux/scatterlist.h>
@@ -2577,6 +2578,20 @@ scsi_device_set_state(struct scsi_device *sdev, enum scsi_device_state state)
 }
 EXPORT_SYMBOL(scsi_device_set_state);
 
+static void scsi_evt_rescan(struct scsi_device *sdev)
+{
+	struct device *dev = &sdev->sdev_gendev;
+
+	/* An asynchronous runtime resume could be frozen behind this work. */
+	if (sdev->event_work_freezable && pm_runtime_resume_and_get(dev) < 0)
+		return;
+
+	scsi_rescan_device(sdev);
+
+	if (sdev->event_work_freezable)
+		pm_runtime_put(dev);
+}
+
 /**
  *	scsi_evt_emit - emit a single SCSI device uevent
  *	@sdev: associated SCSI device
@@ -2594,7 +2609,7 @@ static void scsi_evt_emit(struct scsi_device *sdev, struct scsi_event *evt)
 		envp[idx++] = "SDEV_MEDIA_CHANGE=1";
 		break;
 	case SDEV_EVT_INQUIRY_CHANGE_REPORTED:
-		scsi_rescan_device(sdev);
+		scsi_evt_rescan(sdev);
 		envp[idx++] = "SDEV_UA=INQUIRY_DATA_HAS_CHANGED";
 		break;
 	case SDEV_EVT_CAPACITY_CHANGE_REPORTED:

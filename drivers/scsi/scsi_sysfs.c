@@ -1436,6 +1436,8 @@ int scsi_sysfs_add_sdev(struct scsi_device *sdev)
 	if (error) {
 		sdev_printk(KERN_INFO, sdev,
 				"failed to add class device: %d\n", error);
+		if (sdev->event_work_freezable)
+			disable_work_sync(&sdev->event_work);
 		device_del(&sdev->sdev_gendev);
 		return error;
 	}
@@ -1491,6 +1493,10 @@ void __scsi_remove_device(struct scsi_device *sdev)
 
 		if (res != 0)
 			return;
+
+		/* Cancel queued work and prevent racing producers from requeuing it. */
+		if (sdev->event_work_freezable)
+			disable_work_sync(&sdev->event_work);
 
 		if (IS_ENABLED(CONFIG_BLK_DEV_BSG) && sdev->bsg_dev)
 			bsg_unregister_queue(sdev->bsg_dev);
