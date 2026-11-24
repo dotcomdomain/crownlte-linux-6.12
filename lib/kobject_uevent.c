@@ -25,6 +25,8 @@
 #include <linux/uidgid.h>
 #include <linux/uuid.h>
 #include <linux/ctype.h>
+#include <linux/crownlte_trial_wakeup.h>
+#include <linux/ratelimit.h>
 #include <net/sock.h>
 #include <net/netlink.h>
 #include <net/net_namespace.h>
@@ -464,6 +466,29 @@ static void zap_modalias_env(struct kobj_uevent_env *env)
 	}
 }
 
+static void crownlte_trial_ufs_change(const char *devpath, const char *subsystem,
+				     const struct kobj_uevent_env *env)
+{
+	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+				      DEFAULT_RATELIMIT_BURST);
+	const char *ua = "-", *media = "-";
+	int i;
+
+	if (!strstr(devpath, "/11120000.ufs/host") || !__ratelimit(&rs))
+		return;
+
+	for (i = 0; i < env->envp_idx; i++) {
+		if (strstarts(env->envp[i], "SDEV_UA="))
+			ua = env->envp[i] + sizeof("SDEV_UA=") - 1;
+		if (strstarts(env->envp[i], "SDEV_MEDIA_CHANGE="))
+			media = env->envp[i] + sizeof("SDEV_MEDIA_CHANGE=") - 1;
+	}
+
+	printk_deferred(KERN_INFO
+			"crownlte trial: UFS change devpath=%s subsystem=%s SDEV_UA=%.64s SDEV_MEDIA_CHANGE=%.64s\n",
+			devpath, subsystem, ua, media);
+}
+
 /**
  * kobject_uevent_env - send an uevent with environmental data
  *
@@ -608,6 +633,9 @@ int kobject_uevent_env(struct kobject *kobj, enum kobject_action action,
 				atomic64_inc_return(&uevent_seqnum));
 	if (retval)
 		goto exit;
+
+	if (action == KOBJ_CHANGE && crownlte_trial_wakeup_names_on())
+		crownlte_trial_ufs_change(devpath, subsystem, env);
 
 	retval = kobject_uevent_net_broadcast(kobj, env, action_string,
 					      devpath);

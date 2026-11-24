@@ -27,6 +27,9 @@
 #include <linux/blkdev.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
+#include <linux/crownlte_trial_wakeup.h>
+#include <linux/ratelimit.h>
+#include <linux/suspend.h>
 
 #include <scsi/scsi.h>
 #include <scsi/scsi_cmnd.h>
@@ -463,12 +466,13 @@ static void scsi_report_lun_change(struct scsi_device *sdev)
 /**
  * scsi_report_sense - Examine scsi sense information and log messages for
  *		       certain conditions, also issue uevents for some of them.
- * @sdev:	Device reporting the sense code
+ * @scmd:	Command reporting the sense code
  * @sshdr:	sshdr to be examined
  */
-static void scsi_report_sense(struct scsi_device *sdev,
+static void scsi_report_sense(struct scsi_cmnd *scmd,
 			      struct scsi_sense_hdr *sshdr)
 {
+	struct scsi_device *sdev = scmd->device;
 	enum scsi_device_event evt_type = SDEV_EVT_MAXBITS;	/* i.e. none */
 
 	if (sshdr->sense_key == UNIT_ATTENTION) {
@@ -526,6 +530,19 @@ static void scsi_report_sense(struct scsi_device *sdev,
 	}
 
 	if (evt_type != SDEV_EVT_MAXBITS) {
+		static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
+					      DEFAULT_RATELIMIT_BURST);
+		struct device *host_parent = sdev->host->shost_gendev.parent;
+
+		if (crownlte_trial_wakeup_names_on() && host_parent &&
+		    !strcmp(dev_name(host_parent), "11120000.ufs") &&
+		    __ratelimit(&rs))
+			printk_deferred(KERN_INFO
+					"crownlte trial: UFS sense event %u:%u:%u:%llu CDB=%02x sense=%02x/%02x/%02x suspend=%u\n",
+					sdev->host->host_no, sdev->channel, sdev->id,
+					sdev->lun, scmd->cmnd[0], sshdr->sense_key,
+					sshdr->asc, sshdr->ascq,
+					pm_suspend_target_state != PM_SUSPEND_ON);
 		set_bit(evt_type, sdev->pending_events);
 		schedule_work(&sdev->event_work);
 	}
@@ -556,7 +573,7 @@ enum scsi_disposition scsi_check_sense(struct scsi_cmnd *scmd)
 	if (! scsi_command_normalize_sense(scmd, &sshdr))
 		return FAILED;	/* no valid sense data */
 
-	scsi_report_sense(sdev, &sshdr);
+	scsi_report_sense(scmd, &sshdr);
 
 	if (scsi_sense_is_deferred(&sshdr))
 		return NEEDS_RETRY;
