@@ -969,15 +969,30 @@ Fixup:
 	return 0;
 }
 
+static int pci_pm_prepare_resume(struct pci_dev *pdev)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+
+	if (bridge->prepare_resume)
+		return bridge->prepare_resume(bridge, pdev);
+
+	return 0;
+}
+
 static int pci_pm_resume_noirq(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	pci_power_t prev_state = pci_dev->current_state;
 	bool skip_bus_pm = pci_dev->skip_bus_pm;
+	int error;
 
 	if (dev_pm_skip_resume(dev))
 		return 0;
+
+	error = pci_pm_prepare_resume(pci_dev);
+	if (error)
+		return error;
 
 	/*
 	 * In the suspend-to-idle case, devices left in D0 during suspend will
@@ -1015,6 +1030,11 @@ static int pci_pm_resume(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+	int error;
+
+	error = pci_pm_prepare_resume(pci_dev);
+	if (error)
+		return error;
 
 	/*
 	 * This is necessary for the suspend error path in which resume is
