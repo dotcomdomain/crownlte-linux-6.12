@@ -639,6 +639,34 @@ dhd_bus_aer_config(dhd_bus_t *bus)
 	}
 }
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+static DEFINE_MUTEX(dhdpcie_radio_mutex);
+
+int dhdpcie_radio_begin(dhd_pub_t *dhd)
+{
+	mutex_lock(&dhdpcie_radio_mutex);
+	if (dhd && dhd->bus && dhd->bus->system_sleep) {
+		mutex_unlock(&dhdpcie_radio_mutex);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+void dhdpcie_radio_end(void)
+{
+	mutex_unlock(&dhdpcie_radio_mutex);
+}
+
+#ifndef DHD_PCIE_RUNTIMEPM
+static void dhdpcie_end_system_sleep(dhd_bus_t *bus)
+{
+	mutex_lock(&dhdpcie_radio_mutex);
+	bus->system_sleep = false;
+	mutex_unlock(&dhdpcie_radio_mutex);
+}
+#endif
+#endif
+
 #ifdef DHD_PCIE_RUNTIMEPM
 static int dhdpcie_pm_suspend(struct device *dev)
 {
@@ -758,7 +786,19 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 	if (pch) {
 		bus = pch->bus;
 	}
-	if (!bus || bus->dhd->dongle_reset)
+	if (!bus)
+		return 0;
+
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	if (state.event == PM_EVENT_SUSPEND) {
+		/* A radio transition already in flight must finish before sleep. */
+		if (!mutex_trylock(&dhdpcie_radio_mutex))
+			return -EBUSY;
+		bus->system_sleep = true;
+		mutex_unlock(&dhdpcie_radio_mutex);
+	}
+#endif
+	if (bus->dhd->dongle_reset)
 		return 0;
 
 	/* Radio-off suspend belongs to the next Wi-Fi on, across system sleep. */
@@ -793,7 +833,8 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 			DHD_ERROR(("%s: Bus not IDLE!! Failed after %d ms, "
 				"dhd_bus_busy_state = 0x%x\n",
 				__FUNCTION__, i, bus->dhd->dhd_bus_busy_state));
-			return -EBUSY;
+			ret = -EBUSY;
+			goto out;
 		}
 	}
 	DHD_BUS_BUSY_SET_SUSPEND_IN_PROGRESS(bus->dhd);
@@ -820,6 +861,11 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 	dhd_os_busbusy_wake(bus->dhd);
 	DHD_GENERAL_UNLOCK(bus->dhd, flags);
 
+out:
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	if (ret && state.event == PM_EVENT_SUSPEND)
+		dhdpcie_end_system_sleep(bus);
+#endif
 	return ret;
 }
 
@@ -833,8 +879,10 @@ static int dhdpcie_pci_resume(struct pci_dev *pdev)
 	if (pch) {
 		bus = pch->bus;
 	}
-	if (!bus || bus->pci_sleep == DHD_PCIE_SLEEP_NONE)
+	if (!bus)
 		return 0;
+	if (bus->pci_sleep == DHD_PCIE_SLEEP_NONE)
+		goto out;
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	DHD_BUS_BUSY_SET_RESUME_IN_PROGRESS(bus->dhd);
@@ -852,6 +900,10 @@ static int dhdpcie_pci_resume(struct pci_dev *pdev)
 	if (!ret)
 		dhd_cfg80211_resume(bus->dhd);
 #endif /* DHD_CFG80211_SUSPEND_RESUME */
+out:
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	dhdpcie_end_system_sleep(bus);
+#endif
 	return ret;
 }
 
@@ -1039,6 +1091,21 @@ dhdpcie_suspend_dump_cfgregs(struct dhd_bus *bus, char *suspend_state)
 			PCI_BAR1_WIN, sizeof(uint32))));
 }
 
+static int dhdpcie_verify_power_state(struct pci_dev *dev, pci_power_t state)
+{
+	u16 pmcsr;
+
+	if (!dev->pm_cap ||
+	    pci_read_config_word(dev, dev->pm_cap + PCI_PM_CTRL, &pmcsr) ||
+	    PCI_POSSIBLE_ERROR(pmcsr))
+		return -EIO;
+	if ((pmcsr & PCI_PM_CTRL_STATE_MASK) != state) {
+		pci_err(dev, "PMCSR %#x did not reach D%d\n", pmcsr, state);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int dhdpcie_suspend_dev(struct pci_dev *dev)
 {
 	bool enabled = pci_is_enabled(dev);
@@ -1082,8 +1149,10 @@ static int dhdpcie_suspend_dev(struct pci_dev *dev)
 		pci_disable_device(dev);
 
 	ret = pci_set_power_state(dev, PCI_D3hot);
+	if (!ret)
+		ret = dhdpcie_verify_power_state(dev, PCI_D3hot);
 	if (ret) {
-		DHD_ERROR(("%s: pci_set_power_state error %d\n",
+		DHD_ERROR(("%s: endpoint D3hot transition failed: %d\n",
 			__FUNCTION__, ret));
 		if (dhdpcie_resume_dev(dev, enabled))
 			bus->is_linkdown = 1;
@@ -1136,17 +1205,36 @@ bcmpcie_get_edl_wake(struct dhd_bus *bus)
 #endif /* EWP_EDL */
 #endif /* DHD_WAKE_STATUS */
 
+static int dhdpcie_verify_config(struct pci_dev *dev, int reg, u32 expected)
+{
+	u32 val = U32_MAX;
+
+	if (pci_read_config_dword(dev, reg, &val) || PCI_POSSIBLE_ERROR(val) ||
+	    val != expected) {
+		pci_err(dev, "config %#x read %#x, expected %#x\n", reg, val, expected);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int dhdpcie_resume_dev(struct pci_dev *dev, bool enable)
 {
-	int err = 0;
+	int err, reg;
 	dhdpcie_info_t *pch = pci_get_drvdata(dev);
+	u32 bar1_win = pch->bus->curr_bar1_win;
+
 	if (!pci_device_is_present(dev))
 		return -ENOLINK;
 
 	err = pci_set_power_state(dev, PCI_D0);
 	if (err)
 		return err;
+	err = dhdpcie_verify_power_state(dev, PCI_D0);
+	if (err)
+		return err;
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0))
+	if (!pch->state)
+		return -ENODATA;
 	err = pci_load_and_free_saved_state(dev, &pch->state);
 	if (err)
 		return err;
@@ -1161,8 +1249,19 @@ static int dhdpcie_resume_dev(struct pci_dev *dev, bool enable)
 	dev->state_saved = TRUE;
 	pci_restore_state(dev);
 
-	/* Resture back current bar1 window */
-	OSL_PCI_WRITE_CONFIG(pch->bus->osh, PCI_BAR1_WIN, 4, pch->bus->curr_bar1_win);
+	/* Include the upper dwords of any 64-bit BARs. */
+	for (reg = PCI_BASE_ADDRESS_0; reg <= PCI_BASE_ADDRESS_5; reg += 4) {
+		err = dhdpcie_verify_config(dev, reg, dev->saved_config_space[reg / 4]);
+		if (err)
+			return err;
+	}
+
+	err = pci_write_config_dword(dev, PCI_BAR1_WIN, bar1_win);
+	if (err)
+		return pcibios_err_to_errno(err);
+	err = dhdpcie_verify_config(dev, PCI_BAR1_WIN, bar1_win);
+	if (err)
+		return err;
 
 #ifdef FORCE_TPOWERON
 	if (dhdpcie_chip_req_forced_tpoweron(pch->bus)) {

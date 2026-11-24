@@ -163,6 +163,7 @@ struct exynos9810_pcie {
 	bool cfg_refused;
 	bool host_registered;
 	bool suspend_requested;
+	bool resume_poweron;
 	int resume_error;
 	ktime_t reset_released;
 	struct dev_pm_domain root_pm;
@@ -494,9 +495,47 @@ static int ex_root_suspend_noirq(struct device *dev)
 	return ex_root_pm_if_powered(dev, dev->bus->pm->suspend_noirq);
 }
 
+static int ex_verify_root(struct exynos9810_pcie *ex, struct pci_dev *rp)
+{
+	if (dw_pcie_readl_dbi(&ex->pci, PCI_PRIMARY_BUS) !=
+	    rp->saved_config_space[PCI_PRIMARY_BUS / 4] ||
+	    dw_pcie_readl_dbi(&ex->pci, PCI_MEMORY_BASE) !=
+	    rp->saved_config_space[PCI_MEMORY_BASE / 4] ||
+	    ((dw_pcie_readw_dbi(&ex->pci, PCI_COMMAND) ^
+	      rp->saved_config_space[PCI_COMMAND / 4]) & PCI_COMMAND_MEMORY))
+		return -EIO;
+	return 0;
+}
+
+static void ex_poweroff_locked(struct exynos9810_pcie *ex);
+
 static int ex_root_resume_noirq(struct device *dev)
 {
-	return ex_root_pm_if_powered(dev, dev->bus->pm->resume_noirq);
+	struct pci_dev *rp = to_pci_dev(dev);
+	struct exynos9810_pcie *ex = to_ex(to_dw_pcie_from_pp(rp->bus->sysdata));
+	int ret = 0;
+
+	mutex_lock(&ex->lock);
+	if (READ_ONCE(ex->state) != EX_LINK_UP)
+		goto out;
+
+	ret = dev->bus->pm->resume_noirq(dev);
+	if (!ex->resume_poweron)
+		goto out;
+
+	/* Verify PCI core's restore before any endpoint resume callbacks. */
+	if (!ret)
+		ret = ex_verify_root(ex, rp);
+	if (ret) {
+		dev_err(ex->dev, "root port system restore failed: %d\n", ret);
+		ex->resume_error = ret;
+		ex_poweroff_locked(ex);
+	}
+
+out:
+	ex->resume_poweron = false;
+	mutex_unlock(&ex->lock);
+	return ret;
 }
 
 static int ex_root_resume(struct device *dev)
@@ -524,8 +563,9 @@ static int ex_child_add_bus(struct pci_bus *bus)
 		return 0;
 
 	dev = &bus->self->dev;
+	device_lock(dev);
 	if (!dev->bus->pm || dev->pm_domain)
-		return 0;
+		goto unlock;
 
 	ex->root_pm.ops = *dev->bus->pm;
 	ex->root_pm.ops.suspend_noirq = pm_sleep_ptr(ex_root_suspend_noirq);
@@ -534,6 +574,8 @@ static int ex_child_add_bus(struct pci_bus *bus)
 	ex->root_pm.ops.runtime_suspend = pm_ptr(ex_root_runtime_suspend);
 	ex->root_pm.ops.runtime_resume = pm_ptr(ex_root_runtime_resume);
 	dev_pm_domain_set(dev, &ex->root_pm);
+unlock:
+	device_unlock(dev);
 	return 0;
 }
 
@@ -608,14 +650,20 @@ static int ex_start_link(struct dw_pcie *pci)
 			break;
 		}
 
-		vendor = lower_16_bits(readl(pp->va_cfg0_base + PCI_VENDOR_ID));
-		if (vendor && vendor != U16_MAX && vendor != 1)
-			break;
-		if (rrs && vendor == 1)
-			deadline = ktime_add_ms(ex->reset_released, EX_RRS_TIMEOUT_MS);
 		if (ktime_compare(ktime_get(), deadline) >= 0) {
 			ret = -ETIMEDOUT;
 			break;
+		}
+		vendor = lower_16_bits(readl(pp->va_cfg0_base + PCI_VENDOR_ID));
+		if (ktime_compare(ktime_get(), deadline) >= 0) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		if (vendor && vendor != U16_MAX && vendor != 1)
+			break;
+		if (rrs && vendor == 1) {
+			deadline = ktime_add_ms(ex->reset_released, EX_RRS_TIMEOUT_MS);
+			rrs = false;
 		}
 		msleep(20);
 	}
@@ -989,7 +1037,6 @@ static void ex_poweroff_locked(struct exynos9810_pcie *ex)
 static int ex_register_host(struct exynos9810_pcie *ex)
 {
 	struct dw_pcie_rp *pp = &ex->pci.pp;
-	struct pci_dev *rp;
 	int ret;
 
 	/*
@@ -1009,18 +1056,42 @@ static int ex_register_host(struct exynos9810_pcie *ex)
 	}
 
 	ex->host_registered = true;
-	rp = pci_get_slot(pp->bridge->bus, PCI_DEVFN(0, 0));
-	if (!rp)
-		return -ENODEV;
+	return 0;
+}
 
-	ex->root_port = rp;
+static int ex_save_root(struct exynos9810_pcie *ex, bool rebuild)
+{
+	struct pci_dev *rp = ex->root_port;
+	int ret;
+
+	if (!rp) {
+		rp = pci_get_slot(ex->pci.pp.bridge->bus, PCI_DEVFN(0, 0));
+		if (!rp)
+			return -ENODEV;
+		ex->root_port = rp;
+	}
+
+	if (rebuild) {
+		struct pci_bus *bus = rp->subordinate;
+
+		if (!bus)
+			return -ENODEV;
+		/* Recover the enumerated windows before retrying the snapshot. */
+		ex_set_state(ex, EX_LINK_RESTORE);
+		ret = pci_write_config_byte(rp, PCI_SUBORDINATE_BUS, bus->busn_res.end);
+		if (ret)
+			return pcibios_err_to_errno(ret);
+		pci_setup_bridge(bus);
+	}
+
 	ret = pci_save_state(rp);
-	if (ret)
-		return ret;
-
-	ex->rp_saved = pci_store_saved_state(rp);
+	if (!ret) {
+		ex->rp_saved = pci_store_saved_state(rp);
+		if (!ex->rp_saved)
+			ret = -ENOMEM;
+	}
 	rp->state_saved = false;
-	return ex->rp_saved ? 0 : -ENOMEM;
+	return ret;
 }
 
 static int ex_restore_root(struct exynos9810_pcie *ex)
@@ -1037,14 +1108,7 @@ static int ex_restore_root(struct exynos9810_pcie *ex)
 	if (ret)
 		return ret;
 	pci_restore_state(rp);
-	if (dw_pcie_readl_dbi(&ex->pci, PCI_PRIMARY_BUS) !=
-	    rp->saved_config_space[PCI_PRIMARY_BUS / 4] ||
-	    dw_pcie_readl_dbi(&ex->pci, PCI_MEMORY_BASE) !=
-	    rp->saved_config_space[PCI_MEMORY_BASE / 4] ||
-	    ((dw_pcie_readw_dbi(&ex->pci, PCI_COMMAND) ^
-	      rp->saved_config_space[PCI_COMMAND / 4]) & PCI_COMMAND_MEMORY))
-		return -EIO;
-	return 0;
+	return ex_verify_root(ex, rp);
 }
 
 /* 4.9 exynos_pcie_poweron(), caller holds ex->lock */
@@ -1084,13 +1148,18 @@ static int ex_poweron_locked(struct exynos9810_pcie *ex, bool system_resume)
 	ex_elbi_wr(ex, 0, ELBI_L12ERR_CTRL);
 	if (!ex->host_registered) {
 		ret = ex_register_host(ex);
+		if (!ret)
+			ret = ex_save_root(ex, false);
 		if (ret)
 			goto fail;
 	} else {
 		if (!system_resume) {
-			ret = ex_restore_root(ex);
+			if (!ex->rp_saved)
+				ret = ex_save_root(ex, true);
+			else
+				ret = ex_restore_root(ex);
 			if (ret) {
-				dev_err(ex->dev, "root port state restore failed: %d\n", ret);
+				dev_err(ex->dev, "root port state setup failed: %d\n", ret);
 				goto fail;
 			}
 		}
@@ -1447,14 +1516,15 @@ static int ex_suspend_noirq(struct device *dev)
 	struct exynos9810_pcie *ex = dev_get_drvdata(dev);
 
 	mutex_lock(&ex->lock);
-	if (READ_ONCE(ex->state) == EX_LINK_DOWN) {
-		dev_info(dev, "RC%u already off at suspend-noirq\n", ex->ch);
-		ex->suspend_requested = false;
-	} else if (ex->suspend_requested) {
-		dev_info(dev, "RC%u suspend-noirq power-off requested by DHD\n",
-			 ex->ch);
+	ex->resume_poweron = READ_ONCE(ex->state) != EX_LINK_DOWN;
+	if (ex->resume_poweron) {
+		dev_info(dev, "RC%u suspend-noirq power-off (DHD request %d)\n",
+			 ex->ch, ex->suspend_requested);
 		ex_poweroff_locked(ex);
+	} else {
+		dev_info(dev, "RC%u already off at suspend-noirq\n", ex->ch);
 	}
+	ex->suspend_requested = false;
 	mutex_unlock(&ex->lock);
 	return 0;
 }
@@ -1468,8 +1538,7 @@ static int ex_resume_noirq(struct device *dev)
 	/* Deep sleep can reset the clock gate, including when Wi-Fi is off. */
 	if (READ_ONCE(ex->state) == EX_LINK_DOWN)
 		ex_elbi_wr(ex, NCLK_OFF, ELBI_L12ERR_CTRL);
-	if (ex->suspend_requested) {
-		ex->suspend_requested = false;
+	if (ex->resume_poweron) {
 		dev_info(dev, "RC%u resume-noirq power-on\n", ex->ch);
 		ret = ex_poweron_locked(ex, true);
 		/* DHD handles the failure in its ordinary PCI resume callback. */

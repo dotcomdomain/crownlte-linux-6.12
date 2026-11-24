@@ -369,6 +369,7 @@ typedef struct dhd_bus {
 	raw_spinlock_t irq_lock;
 	bool irq_disabled;
 	enum dhd_pcie_sleep pci_sleep;
+	bool system_sleep;
 	bool	d2h_intr_method;
 #ifdef SUPPORT_LINKDOWN_RECOVERY
 #if defined(CONFIG_ARCH_MSM) || (defined(CONFIG_ARCH_EXYNOS) && \

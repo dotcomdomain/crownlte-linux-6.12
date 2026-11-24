@@ -4763,6 +4763,25 @@ static int wl_android_get_factory_mac_addr(struct net_device *ndev, char *comman
 	return ret;
 }
 
+static int wl_android_radio_begin(struct net_device *dev)
+{
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
+	return dhdpcie_radio_begin(wl_cfg80211_get_dhdp(dev));
+#else
+	return 0;
+#endif
+}
+
+static void wl_android_radio_end(void)
+{
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
+	dhdpcie_radio_end();
+#endif
+}
+
+static int wl_android_wifi_power_on(struct net_device *dev);
+static int wl_android_wifi_power_off(struct net_device *dev, bool force_off);
+
 #if defined(WLAN_ACCEL_BOOT)
 bool g_wifi_accel_on = FALSE;
 int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
@@ -4776,6 +4795,10 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 		return -EINVAL;
 	}
 
+	ret = wl_android_radio_begin(dev);
+	if (ret)
+		return ret;
+
 	if (force_reg_on) {
 		if (g_wifi_accel_on) {
 			/* First resume the bus if it is in suspended state */
@@ -4784,12 +4807,12 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 				DHD_ERROR(("%s: dhd_net_bus_resume failed\n", __FUNCTION__));
 			}
 			/* Toggle wl_reg_on */
-			ret = wl_android_wifi_off(dev, TRUE);
+			ret = wl_android_wifi_power_off(dev, TRUE);
 			if (ret) {
 				DHD_ERROR(("%s: wl_android_wifi_off failed\n", __FUNCTION__));
 			}
 		}
-		ret = wl_android_wifi_on(dev);
+		ret = wl_android_wifi_power_on(dev);
 		if (ret) {
 			DHD_ERROR(("%s: wl_android_wifi_on failed\n", __FUNCTION__));
 		}
@@ -4798,6 +4821,7 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 		ret = dhd_net_bus_resume(dev, 0);
 	}
 
+	wl_android_radio_end();
 	return ret;
 }
 
@@ -4812,13 +4836,18 @@ int wl_android_wifi_accel_off(struct net_device *dev, bool force_reg_on)
 		return -EINVAL;
 	}
 
+	ret = wl_android_radio_begin(dev);
+	if (ret)
+		return ret;
+
 	if (force_reg_on) {
-		ret = wl_android_wifi_off(dev, TRUE);
+		ret = wl_android_wifi_power_off(dev, TRUE);
 		g_wifi_accel_on = FALSE;
 	} else {
 		ret = dhd_net_bus_suspend(dev);
 	}
 
+	wl_android_radio_end();
 	return ret;
 }
 #endif /* WLAN_ACCEL_BOOT */
@@ -4831,7 +4860,7 @@ extern int wbrc_wl2bt_reset(void);
  * Global function definitions (declared in wl_android.h)
  */
 
-int wl_android_wifi_on(struct net_device *dev)
+static int wl_android_wifi_power_on(struct net_device *dev)
 {
 	int ret = 0;
 	int retry = POWERUP_MAX_RETRY;
@@ -4915,7 +4944,7 @@ exit:
 	return ret;
 }
 
-int wl_android_wifi_off(struct net_device *dev, bool force_off)
+static int wl_android_wifi_power_off(struct net_device *dev, bool force_off)
 {
 	int ret = 0;
 
@@ -4945,6 +4974,34 @@ int wl_android_wifi_off(struct net_device *dev, bool force_off)
 	}
 	dhd_net_if_unlock(dev);
 
+	return ret;
+}
+
+int wl_android_wifi_on(struct net_device *dev)
+{
+	int ret;
+
+	if (!dev)
+		return -EINVAL;
+	ret = wl_android_radio_begin(dev);
+	if (ret)
+		return ret;
+	ret = wl_android_wifi_power_on(dev);
+	wl_android_radio_end();
+	return ret;
+}
+
+int wl_android_wifi_off(struct net_device *dev, bool force_off)
+{
+	int ret;
+
+	if (!dev)
+		return -EINVAL;
+	ret = wl_android_radio_begin(dev);
+	if (ret)
+		return ret;
+	ret = wl_android_wifi_power_off(dev, force_off);
+	wl_android_radio_end();
 	return ret;
 }
 
