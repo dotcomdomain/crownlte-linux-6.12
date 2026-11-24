@@ -623,9 +623,7 @@ struct pci_host_bridge {
 			resource_size_t size,
 			resource_size_t align);
 
-	/* Optional system-resume hook before restoring a device's config. */
-	ANDROID_BACKPORT_USE(1, int (*prepare_resume)(struct pci_host_bridge *,
-						     struct pci_dev *));
+	ANDROID_BACKPORT_RESERVE(1);
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 

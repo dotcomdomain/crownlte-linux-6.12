@@ -682,11 +682,11 @@ extern void dhdpcie_dongle_reset(dhd_bus_t *bus);
 extern int dhd_bus_cfg_sprom_ctrl_bp_reset(struct dhd_bus *bus);
 extern int dhd_bus_cfg_ss_ctrl_bp_reset(struct dhd_bus *bus);
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-extern int dhdpcie_bus_suspend(struct  dhd_bus *bus, bool state, bool byint);
+int dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool byint, bool system_sleep);
 #else
-extern int dhdpcie_bus_suspend(struct  dhd_bus *bus, bool state);
+int dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep);
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
-extern int dhdpcie_pci_suspend_resume(struct  dhd_bus *bus, bool state);
+int dhdpcie_pci_suspend_resume(struct dhd_bus *bus, bool state, bool system_sleep);
 extern uint32 dhdpcie_force_alp(struct dhd_bus *bus, bool enable);
 extern uint32 dhdpcie_set_l1_entry_time(struct dhd_bus *bus, int force_l1_entry_time);
 extern bool dhdpcie_tcm_valid(dhd_bus_t *bus);

@@ -35,8 +35,8 @@
 #include <linux/pci.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/regmap.h>
-#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #include "../../pci.h"
@@ -45,6 +45,8 @@
 #define EX_MAX_CH			2
 #define EX_TRAIN_POLLS			2000	/* x 10 us, 4.9 MAX_TIMEOUT */
 #define EX_TRAIN_TRIES			10	/* 4.9 retry count */
+#define EX_READY_DELAY_MS		100
+#define EX_READY_RETRIES		10
 
 /* ELBI (4.9 pci-exynos.h) */
 #define ELBI_IRQ_PULSE			0x000
@@ -96,7 +98,6 @@
 #define LTSSM_MASK			0x1f
 #define LTSSM_L0_FIRST			0x0d
 #define LTSSM_L0_LAST			0x14	/* establish_link window */
-#define LTSSM_UP_LAST			0x15	/* link_up window (incl. L2/3 ready) */
 #define LTSSM_L23_READY			0x15
 
 /* PCS (4.9 cal) */
@@ -154,11 +155,18 @@ struct exynos9810_pcie {
 	bool use_ia;
 
 	struct mutex lock;		/* power on/off, host registration */
-	spinlock_t reg_lock;		/* DBI access and clock gating */
+	raw_spinlock_t cfg_lock;	/* external config transactions and state */
+	raw_spinlock_t reg_lock;	/* DBI access and clock gating */
 	enum ex_state state;
+	bool cfg_blocked;
 	bool host_registered;
+	bool suspend_requested;
 	bool resume_link;
-	bool logged_off_cfg;
+	int resume_error;
+	unsigned long cfg_log;
+	struct dev_pm_domain root_pm;
+	const struct pci_ops *dw_child_ops;
+	struct pci_ops child_ops;
 	struct pci_dev *root_port;
 	struct pci_saved_state *rp_saved;
 
@@ -357,21 +365,16 @@ static void ex_assert_phy_reset(struct exynos9810_pcie *ex)
 /* ---- DBI access: 4.9 rd/wr_own_conf wrapping while the link is not up ---- */
 
 static int ex_dbi_access(struct dw_pcie *pci, void __iomem *base, u32 reg,
-			 size_t size, u32 *val, bool write, bool root_cfg)
+			 size_t size, u32 *val, bool write)
 {
 	struct exynos9810_pcie *ex = to_ex(pci);
 	unsigned long flags;
-	bool wrap, idle = false, log = false;
+	bool wrap, idle = false;
 	u32 l12err = 0;
 	int ret;
 
-	spin_lock_irqsave(&ex->reg_lock, flags);
-	if (root_cfg && ex->state == EX_LINK_DOWN && !ex->logged_off_cfg &&
-	    pm_suspend_target_state != PM_SUSPEND_ON) {
-		ex->logged_off_cfg = true;
-		log = true;
-	}
-	wrap = ex->state != EX_LINK_UP;
+	raw_spin_lock_irqsave(&ex->reg_lock, flags);
+	wrap = READ_ONCE(ex->state) != EX_LINK_UP;
 	if (wrap) {
 		l12err = ex_elbi_rd(ex, ELBI_L12ERR_CTRL);
 		ex_elbi_wr(ex, l12err & ~NCLK_OFF, ELBI_L12ERR_CTRL);
@@ -387,10 +390,7 @@ static int ex_dbi_access(struct dw_pcie *pci, void __iomem *base, u32 reg,
 		ex_phy_rx_elecidle(ex, idle);
 		ex_elbi_wr(ex, l12err, ELBI_L12ERR_CTRL);
 	}
-	spin_unlock_irqrestore(&ex->reg_lock, flags);
-
-	if (log)
-		dev_info(ex->dev, "RC%u root port config accessed while off\n", ex->ch);
+	raw_spin_unlock_irqrestore(&ex->reg_lock, flags);
 	return ret;
 }
 
@@ -399,33 +399,52 @@ static u32 ex_read_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg,
 {
 	u32 val;
 
-	ex_dbi_access(pci, base, reg, size, &val, false, false);
+	ex_dbi_access(pci, base, reg, size, &val, false);
 	return val;
 }
 
 static void ex_write_dbi(struct dw_pcie *pci, void __iomem *base, u32 reg,
 			 size_t size, u32 val)
 {
-	ex_dbi_access(pci, base, reg, size, &val, true, false);
+	ex_dbi_access(pci, base, reg, size, &val, true);
+}
+
+static void ex_log_blocked_config(struct exynos9810_pcie *ex, const char *target)
+{
+	if (!test_and_set_bit(0, &ex->cfg_log))
+		dev_info(ex->dev, "RC%u refused %s config access (state %d)\n",
+			 ex->ch, target, READ_ONCE(ex->state));
 }
 
 static int ex_root_conf(struct pci_bus *bus, unsigned int devfn, int where,
 			int size, u32 *val, bool write)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(bus->sysdata);
+	struct exynos9810_pcie *ex = to_ex(pci);
+	unsigned long flags;
+	int ret;
 
-	if (!pci_is_root_bus(bus) || devfn) {
-		if (!write)
-			PCI_SET_ERROR_RESPONSE(val);
+	if (!write)
+		PCI_SET_ERROR_RESPONSE(val);
+
+	if (!pci_is_root_bus(bus) || devfn)
 		return PCIBIOS_DEVICE_NOT_FOUND;
-	}
 
 	if ((size != 1 && size != 2 && size != 4) ||
 	    where < 0 || where > PCI_CFG_SPACE_EXP_SIZE - size ||
 	    !IS_ALIGNED(where, size))
 		return PCIBIOS_BAD_REGISTER_NUMBER;
 
-	return ex_dbi_access(pci, pci->dbi_base, where, size, val, write, true);
+	raw_spin_lock_irqsave(&ex->cfg_lock, flags);
+	if (!ex->cfg_blocked) {
+		ret = ex_dbi_access(pci, pci->dbi_base, where, size, val, write);
+	} else {
+		ex_log_blocked_config(ex, "root port");
+		ret = PCIBIOS_DEVICE_NOT_FOUND;
+	}
+	raw_spin_unlock_irqrestore(&ex->cfg_lock, flags);
+
+	return ret;
 }
 
 static int ex_root_read(struct pci_bus *bus, unsigned int devfn, int where,
@@ -445,15 +464,133 @@ static struct pci_ops ex_root_ops = {
 	.write = ex_root_write,
 };
 
+/*
+ * The unbound port still gets PCI bus PM callbacks when Wi-Fi has
+ * already powered off the RC. Keep the PCI PM methods for the powered
+ * port, and exclude runtime shutdown across any root state save/restore.
+ */
+static int ex_root_pm_if_powered(struct device *dev, int (*cb)(struct device *))
+{
+	struct dw_pcie *pci = to_dw_pcie_from_pp(to_pci_dev(dev)->bus->sysdata);
+	struct exynos9810_pcie *ex = to_ex(pci);
+	int ret = 0;
+
+	mutex_lock(&ex->lock);
+	if (!ex->cfg_blocked)
+		ret = cb(dev);
+	mutex_unlock(&ex->lock);
+	return ret;
+}
+
+static int ex_root_suspend_noirq(struct device *dev)
+{
+	return ex_root_pm_if_powered(dev, dev->bus->pm->suspend_noirq);
+}
+
+static int ex_root_resume_noirq(struct device *dev)
+{
+	return ex_root_pm_if_powered(dev, dev->bus->pm->resume_noirq);
+}
+
+static int ex_root_resume(struct device *dev)
+{
+	return ex_root_pm_if_powered(dev, dev->bus->pm->resume);
+}
+
+static int ex_root_freeze_noirq(struct device *dev)
+{
+	return ex_root_pm_if_powered(dev, dev->bus->pm->freeze_noirq);
+}
+
+static int ex_root_runtime_suspend(struct device *dev)
+{
+	return ex_root_pm_if_powered(dev, dev->bus->pm->runtime_suspend);
+}
+
+static int ex_root_runtime_resume(struct device *dev)
+{
+	return ex_root_pm_if_powered(dev, dev->bus->pm->runtime_resume);
+}
+
+static int ex_child_add_bus(struct pci_bus *bus)
+{
+	struct exynos9810_pcie *ex = to_ex(to_dw_pcie_from_pp(bus->sysdata));
+	struct device *dev;
+
+	/* Attach before PCI makes the port available to drivers. */
+	if (!bus->self || !pci_is_root_bus(bus->parent))
+		return 0;
+
+	dev = &bus->self->dev;
+	if (!dev->bus->pm || dev->pm_domain)
+		return 0;
+
+	ex->root_pm.ops = *dev->bus->pm;
+	ex->root_pm.ops.suspend_noirq = pm_sleep_ptr(ex_root_suspend_noirq);
+	ex->root_pm.ops.resume_noirq = pm_sleep_ptr(ex_root_resume_noirq);
+	ex->root_pm.ops.resume = pm_sleep_ptr(ex_root_resume);
+	if (dev->bus->pm->freeze_noirq)
+		ex->root_pm.ops.freeze_noirq = ex_root_freeze_noirq;
+	ex->root_pm.ops.runtime_suspend = pm_ptr(ex_root_runtime_suspend);
+	ex->root_pm.ops.runtime_resume = pm_ptr(ex_root_runtime_resume);
+	dev_pm_domain_set(dev, &ex->root_pm);
+	return 0;
+}
+
+static int ex_child_conf(struct pci_bus *bus, unsigned int devfn, int where,
+			 int size, u32 *val, bool write)
+{
+	struct exynos9810_pcie *ex = to_ex(to_dw_pcie_from_pp(bus->sysdata));
+	unsigned long flags;
+	int ret;
+
+	/* Cover the DWC link check, iATU setup, config MMIO and I/O restore. */
+	raw_spin_lock_irqsave(&ex->cfg_lock, flags);
+	if (write)
+		ret = ex->dw_child_ops->write(bus, devfn, where, size, *val);
+	else
+		ret = ex->dw_child_ops->read(bus, devfn, where, size, val);
+	raw_spin_unlock_irqrestore(&ex->cfg_lock, flags);
+
+	if (!write && ret != PCIBIOS_SUCCESSFUL)
+		PCI_SET_ERROR_RESPONSE(val);
+	return ret;
+}
+
+static int ex_child_read(struct pci_bus *bus, unsigned int devfn, int where,
+			 int size, u32 *val)
+{
+	return ex_child_conf(bus, devfn, where, size, val, false);
+}
+
+static int ex_child_write(struct pci_bus *bus, unsigned int devfn, int where,
+			  int size, u32 val)
+{
+	return ex_child_conf(bus, devfn, where, size, &val, true);
+}
+
+static bool ex_link_active(struct exynos9810_pcie *ex)
+{
+	u32 ltssm = ex_ltssm(ex);
+
+	return ltssm >= LTSSM_L0_FIRST && ltssm <= LTSSM_L0_LAST;
+}
+
+static bool ex_link_ready(struct exynos9810_pcie *ex)
+{
+	return READ_ONCE(ex->state) == EX_LINK_UP && ex_link_active(ex);
+}
+
 static int ex_link_up(struct dw_pcie *pci)
 {
 	struct exynos9810_pcie *ex = to_ex(pci);
-	u32 l;
 
-	if (ex->state != EX_LINK_UP)
+	if (!ex_link_ready(ex)) {
+		ex_log_blocked_config(ex, "downstream");
 		return 0;
-	l = ex_ltssm(ex);
-	return l >= LTSSM_L0_FIRST && l <= LTSSM_UP_LAST;
+	}
+
+	return 1;
 }
 
 static const struct dw_pcie_ops ex_dw_ops = {
@@ -462,13 +599,99 @@ static const struct dw_pcie_ops ex_dw_ops = {
 	.link_up = ex_link_up,
 };
 
-static int ex_pci_resume(struct pci_host_bridge *bridge, struct pci_dev *pdev);
+/*
+ * 00:01:00.0 is directly attached. Probe it through CFG0 while bus ops
+ * are still gated. The power mutex excludes reset throughout this wait.
+ */
+static int ex_wait_endpoint(struct dw_pcie_rp *pp)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+	struct exynos9810_pcie *ex = to_ex(pci);
+	struct dw_pcie_ob_atu_cfg atu = { 0 };
+	unsigned long flags;
+	u32 id;
+	u16 ctl;
+	int i, ret;
+
+	/* PCIe r5.0 6.6.1: wait at least 100 ms after the link comes up. */
+	msleep(EX_READY_DELAY_MS);
+	if (!ex_link_active(ex)) {
+		ret = -ENOLINK;
+		goto out;
+	}
+
+	/* Make Configuration Request Retry Status visible when supported. */
+	if (dw_pcie_readw_dbi(pci, DBI_EXP_CAP + PCI_EXP_RTCAP) &
+	    PCI_EXP_RTCAP_RRS_SV) {
+		ctl = dw_pcie_readw_dbi(pci, DBI_EXP_CAP + PCI_EXP_RTCTL);
+		dw_pcie_writew_dbi(pci, DBI_EXP_CAP + PCI_EXP_RTCTL,
+				  ctl | PCI_EXP_RTCTL_RRS_SVE);
+	}
+
+	atu.type = PCIE_ATU_TYPE_CFG0;
+	atu.cpu_addr = pp->cfg0_base;
+	atu.pci_addr = PCIE_ATU_BUS(dw_pcie_readb_dbi(pci, PCI_SECONDARY_BUS));
+	atu.size = pp->cfg0_size;
+	ret = dw_pcie_prog_outbound_atu(pci, &atu);
+	if (ret)
+		goto out;
+
+	for (i = 0; i < EX_READY_RETRIES; i++) {
+		if (!ex_link_active(ex)) {
+			ret = -ENOLINK;
+			break;
+		}
+
+		id = readl(pp->va_cfg0_base + PCI_VENDOR_ID);
+		if (lower_16_bits(id) && lower_16_bits(id) != U16_MAX &&
+		    !pci_bus_rrs_vendor_id(id))
+			break;
+
+		if (i + 1 == EX_READY_RETRIES)
+			ret = -ETIMEDOUT;
+		else
+			msleep(20);
+	}
+
+	if (pp->cfg0_io_shared) {
+		atu.type = PCIE_ATU_TYPE_IO;
+		atu.cpu_addr = pp->io_base;
+		atu.pci_addr = pp->io_bus_addr;
+		atu.size = pp->io_size;
+		i = dw_pcie_prog_outbound_atu(pci, &atu);
+		if (!ret)
+			ret = i;
+	}
+
+	if (!ret) {
+		raw_spin_lock_irqsave(&ex->cfg_lock, flags);
+		if (ex_link_active(ex)) {
+			WRITE_ONCE(ex->state, EX_LINK_UP);
+			ex->cfg_blocked = false;
+		} else {
+			ret = -ENOLINK;
+		}
+		raw_spin_unlock_irqrestore(&ex->cfg_lock, flags);
+	}
+
+out:
+	dev_info(ex->dev, "RC%u endpoint readiness wait (%d ms minimum): %d (LTSSM %#x)\n",
+		 ex->ch, EX_READY_DELAY_MS, ret, ex_ltssm(ex));
+	return ret;
+}
 
 /* The link is already trained when dw_pcie_host_init() runs. */
 static int ex_host_init(struct dw_pcie_rp *pp)
 {
+	struct exynos9810_pcie *ex = to_ex(to_dw_pcie_from_pp(pp));
+
 	pp->bridge->ops = &ex_root_ops;
-	pp->bridge->prepare_resume = pm_sleep_ptr(ex_pci_resume);
+	ex->dw_child_ops = pp->bridge->child_ops;
+	ex->child_ops = *ex->dw_child_ops;
+	ex->child_ops.read = ex_child_read;
+	ex->child_ops.write = ex_child_write;
+	ex->child_ops.add_bus = ex_child_add_bus;
+	pp->bridge->child_ops = &ex->child_ops;
 	return 0;
 }
 
@@ -480,6 +703,7 @@ static int ex_msi_init(struct dw_pcie_rp *pp)
 
 static const struct dw_pcie_host_ops ex_host_ops = {
 	.init = ex_host_init,
+	.pre_scan = ex_wait_endpoint,
 	.msi_init = ex_msi_init,
 };
 
@@ -699,7 +923,7 @@ static void ex_linkdown_work(struct work_struct *work)
 	struct exynos9810_pcie *ex =
 		container_of(work, struct exynos9810_pcie, linkdown_work);
 
-	if (ex->state == EX_LINK_DOWN)
+	if (READ_ONCE(ex->state) == EX_LINK_DOWN)
 		return;
 	ex_print_history(ex);
 	ex_notify(ex, EXYNOS_PCIE_EVENT_LINKDOWN);
@@ -712,11 +936,21 @@ static irqreturn_t ex_irq(int irq, void *arg)
 
 	v = ex_elbi_rd(ex, ELBI_IRQ_PULSE);
 	ex_elbi_wr(ex, v, ELBI_IRQ_PULSE);
-	if ((v & IRQ_LINK_DOWN) && ex->state == EX_LINK_UP) {
-		dev_info(ex->dev, "!!!PCIE LINK DOWN (state : 0x%x)!!!\n", v);
-		ex->state = EX_LINK_DOWN_TRY;
-		ex->linkdown_irqs++;
-		schedule_work(&ex->linkdown_work);
+	if (v & IRQ_LINK_DOWN) {
+		unsigned long flags;
+		bool notify = false;
+
+		raw_spin_lock_irqsave(&ex->cfg_lock, flags);
+		if (ex->state == EX_LINK_UP) {
+			WRITE_ONCE(ex->state, EX_LINK_DOWN_TRY);
+			ex->linkdown_irqs++;
+			notify = true;
+		}
+		raw_spin_unlock_irqrestore(&ex->cfg_lock, flags);
+		if (notify) {
+			dev_info(ex->dev, "!!!PCIE LINK DOWN (state : 0x%x)!!!\n", v);
+			schedule_work(&ex->linkdown_work);
+		}
 	}
 
 	v = ex_elbi_rd(ex, ELBI_IRQ_LEVEL);
@@ -727,13 +961,14 @@ static irqreturn_t ex_irq(int irq, void *arg)
 	return IRQ_HANDLED;
 }
 
-static void ex_set_state(struct exynos9810_pcie *ex, enum ex_state s)
+static void ex_set_blocked_state(struct exynos9810_pcie *ex, enum ex_state s)
 {
 	unsigned long flags;
 
-	spin_lock_irqsave(&ex->reg_lock, flags);
-	ex->state = s;
-	spin_unlock_irqrestore(&ex->reg_lock, flags);
+	raw_spin_lock_irqsave(&ex->cfg_lock, flags);
+	WRITE_ONCE(ex->state, s);
+	ex->cfg_blocked = true;
+	raw_spin_unlock_irqrestore(&ex->cfg_lock, flags);
 }
 
 /* 4.9 exynos_pcie_poweroff(), caller holds ex->lock */
@@ -742,8 +977,9 @@ static void ex_poweroff_locked(struct exynos9810_pcie *ex)
 	unsigned long flags;
 	u32 v;
 
-	if (ex->state == EX_LINK_UP || ex->state == EX_LINK_DOWN_TRY) {
-		ex_set_state(ex, EX_LINK_DOWN_TRY);
+	if (READ_ONCE(ex->state) != EX_LINK_DOWN) {
+		/* Drain both root DBI and downstream config before shutdown. */
+		ex_set_blocked_state(ex, EX_LINK_DOWN_TRY);
 		ex_irq_enable(ex, false);
 
 		v = ex_elbi_rd(ex, ELBI_IRQ_EN_PULSE);
@@ -758,12 +994,12 @@ static void ex_poweroff_locked(struct exynos9810_pcie *ex)
 
 		gpiod_set_value_cansleep(ex->perst, 0);
 
-		spin_lock_irqsave(&ex->reg_lock, flags);
+		raw_spin_lock_irqsave(&ex->reg_lock, flags);
 		ex_elbi_wr(ex, 0, ELBI_APP_LTSSM_ENABLE);
 		ex_phy_all_pwrdn(ex);
 		ex_elbi_wr(ex, NCLK_OFF, ELBI_L12ERR_CTRL);
-		ex->state = EX_LINK_DOWN;
-		spin_unlock_irqrestore(&ex->reg_lock, flags);
+		raw_spin_unlock_irqrestore(&ex->reg_lock, flags);
+		ex_set_blocked_state(ex, EX_LINK_DOWN);
 
 		if (!IS_ERR_OR_NULL(ex->pin_idle))
 			pinctrl_select_state(ex->pinctrl, ex->pin_idle);
@@ -792,9 +1028,6 @@ static int ex_register_host(struct exynos9810_pcie *ex)
 		return -ENODEV;
 	}
 
-	/* PCIe r5.0 6.6.1: 100 ms after link-up before configuration requests */
-	msleep(100);
-
 	ret = dw_pcie_host_init(pp);
 	if (ret) {
 		dev_err(ex->dev, "host init failed: %d\n", ret);
@@ -806,8 +1039,11 @@ static int ex_register_host(struct exynos9810_pcie *ex)
 		dev_err(ex->dev, "root port not found after enumeration\n");
 		return 0;	/* bridge is registered; nothing to restore later */
 	}
-	pci_save_state(rp);
-	ex->rp_saved = pci_store_saved_state(rp);
+	/* Runtime radio power cycles retain the enumeration snapshot. */
+	if (ex_link_ready(ex) && !pci_save_state(rp)) {
+		ex->rp_saved = pci_store_saved_state(rp);
+		rp->state_saved = false;
+	}
 	ex->root_port = rp;
 	return 0;
 }
@@ -815,21 +1051,21 @@ static int ex_register_host(struct exynos9810_pcie *ex)
 /* 4.9 exynos_pcie_poweron(), caller holds ex->lock */
 static int ex_poweron_locked(struct exynos9810_pcie *ex, bool system_resume)
 {
-	unsigned long flags;
 	int ret;
 
-	dev_info(ex->dev, "poweron start, state %d\n", ex->state);
-	if (ex->state != EX_LINK_DOWN)
+	dev_info(ex->dev, "poweron start, state %d\n", READ_ONCE(ex->state));
+	if (ex_link_ready(ex))
 		return 0;
+	if (READ_ONCE(ex->state) != EX_LINK_DOWN)
+		ex_poweroff_locked(ex);
 
+	ex_set_blocked_state(ex, EX_LINK_UP_TRY);
 	regmap_update_bits(ex->pmu, PMU_WAKEUP_MASK,
 			   BIT(WAKEUP_MASK_PCIE_WIFI + ex->ch), 0);
 	if (!IS_ERR_OR_NULL(ex->pin_default))
 		pinctrl_select_state(ex->pinctrl, ex->pin_default);
 	regmap_update_bits(ex->pmu, PMU_PCIE_PHY_CONTROL + ex->ch * 4, 1, 1);
 	ex_phy_all_pwrdn_clear(ex);
-
-	ex_set_state(ex, EX_LINK_UP_TRY);
 
 	ex_elbi_wr(ex, 0, ELBI_STATE_HISTORY_CHECK);
 	ex_elbi_wr(ex, HISTORY_BUFFER_ENABLE, ELBI_STATE_HISTORY_CHECK);
@@ -843,34 +1079,40 @@ static int ex_poweron_locked(struct exynos9810_pcie *ex, bool system_resume)
 	if (ret)
 		goto fail;
 
-	spin_lock_irqsave(&ex->reg_lock, flags);
 	ex_elbi_wr(ex, 0, ELBI_L12ERR_CTRL);
-	ex->state = EX_LINK_UP;
-	spin_unlock_irqrestore(&ex->reg_lock, flags);
-
 	if (!ex->host_registered) {
 		ret = ex_register_host(ex);
 		if (ret)
 			goto fail;
 		ex->host_registered = true;
-	} else if (!system_resume && ex->root_port && ex->rp_saved) {
-		ret = pci_load_saved_state(ex->root_port, ex->rp_saved);
-		if (!ret)
-			pci_restore_state(ex->root_port);
-		else
-			dev_err(ex->dev, "root port state restore failed: %d\n", ret);
+	} else {
+		ret = ex_wait_endpoint(&ex->pci.pp);
+		if (ret)
+			goto fail;
+
+		if (!system_resume && ex->rp_saved) {
+			ret = pci_load_saved_state(ex->root_port, ex->rp_saved);
+			if (!ret)
+				pci_restore_state(ex->root_port);
+			else
+				dev_err(ex->dev, "root port state restore failed: %d\n", ret);
+		}
+	}
+
+	if (!ex_link_ready(ex)) {
+		ret = -ENOLINK;
+		goto fail;
 	}
 
 	ex->poweron_ok++;
-	dev_info(ex->dev, "poweron done, state %d\n", ex->state);
+	dev_info(ex->dev, "poweron done, state %d\n", READ_ONCE(ex->state));
 	return 0;
 
 fail:
 	ex->poweron_fail++;
 	dev_err(ex->dev, "poweron failed: %d\n", ret);
-	ex_set_state(ex, EX_LINK_DOWN_TRY);
 	ex_poweroff_locked(ex);
-	return -EPIPE;
+	return ret;
 }
 
 static struct exynos9810_pcie *ex_get(int ch)
@@ -907,20 +1149,45 @@ void exynos_pcie_pm_suspend(int ch_num)
 	if (!ex)
 		return;
 	mutex_lock(&ex->lock);
-	if (ex->state == EX_LINK_DOWN) {
-		dev_info(ex->dev, "RC%d already off\n", ex->ch);
-	} else {
-		if (pm_suspend_target_state != PM_SUSPEND_ON) {
-			/* Early unwind can bypass the PCI core's noirq save. */
-			if (ex->root_port)
-				pci_save_state(ex->root_port);
-			ex->resume_link = true;
-		}
-	}
+	if (READ_ONCE(ex->state) != EX_LINK_DOWN)
+		clear_bit(0, &ex->cfg_log);
 	ex_poweroff_locked(ex);
 	mutex_unlock(&ex->lock);
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_pm_suspend);
+
+void exynos_pcie_request_suspend(int ch_num)
+{
+	struct exynos9810_pcie *ex = ex_get(ch_num);
+
+	if (!ex)
+		return;
+
+	mutex_lock(&ex->lock);
+	ex->suspend_requested = true;
+	mutex_unlock(&ex->lock);
+}
+EXPORT_SYMBOL_GPL(exynos_pcie_request_suspend);
+
+int exynos_pcie_system_resume(int ch_num)
+{
+	struct exynos9810_pcie *ex = ex_get(ch_num);
+	int ret;
+
+	if (!ex)
+		return -ENODEV;
+
+	mutex_lock(&ex->lock);
+	ret = ex->resume_error;
+	if (!ret && !ex_link_ready(ex))
+		ret = -ENOLINK;
+	if (ret)
+		dev_err(ex->dev, "RC%u resume link failure handed to DHD: %d\n",
+			ex->ch, ret);
+	mutex_unlock(&ex->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos_pcie_system_resume);
 
 /* L1 substates are not enabled in stage 1; keep the 4.9 API for DHD. */
 int exynos_pcie_l1ss_ctrl(int enable, int id)
@@ -1082,9 +1349,11 @@ static int exynos9810_pcie_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EINVAL, "only channel 0 is supported\n");
 
 	mutex_init(&ex->lock);
-	spin_lock_init(&ex->reg_lock);
+	raw_spin_lock_init(&ex->cfg_lock);
+	raw_spin_lock_init(&ex->reg_lock);
 	INIT_WORK(&ex->linkdown_work, ex_linkdown_work);
 	ex->state = EX_LINK_DOWN;
+	ex->cfg_blocked = true;
 
 	ex->elbi = devm_platform_ioremap_resource_byname(pdev, "elbi");
 	if (IS_ERR(ex->elbi))
@@ -1178,13 +1447,12 @@ static int exynos9810_pcie_probe(struct platform_device *pdev)
 static int ex_prepare(struct device *dev)
 {
 	struct exynos9810_pcie *ex = dev_get_drvdata(dev);
-	unsigned long flags;
 
 	mutex_lock(&ex->lock);
+	ex->suspend_requested = false;
 	ex->resume_link = false;
-	spin_lock_irqsave(&ex->reg_lock, flags);
-	ex->logged_off_cfg = false;
-	spin_unlock_irqrestore(&ex->reg_lock, flags);
+	ex->resume_error = 0;
+	clear_bit(0, &ex->cfg_log);
 	mutex_unlock(&ex->lock);
 	return 0;
 }
@@ -1194,74 +1462,39 @@ static int ex_suspend_noirq(struct device *dev)
 	struct exynos9810_pcie *ex = dev_get_drvdata(dev);
 
 	mutex_lock(&ex->lock);
-	if (ex->state == EX_LINK_DOWN) {
+	if (READ_ONCE(ex->state) == EX_LINK_DOWN) {
 		dev_info(dev, "RC%u already off at suspend-noirq\n", ex->ch);
-	} else {
-		dev_warn(dev, "link still up at suspend, powering off\n");
-		ex->resume_link = true;
+	} else if (ex->suspend_requested) {
+		dev_info(dev, "RC%u suspend-noirq power-off requested by DHD\n",
+			 ex->ch);
 		ex_poweroff_locked(ex);
+		ex->resume_link = true;
 	}
 	mutex_unlock(&ex->lock);
-	return 0;
-}
-
-/* Keep the PCI core's current snapshot through link setup. */
-static int ex_resume_link_locked(struct exynos9810_pcie *ex, const char *phase)
-{
-	int ret;
-
-	if (!ex->resume_link)
-		return 0;
-
-	if (ex->state == EX_LINK_DOWN) {
-		ret = ex_poweron_locked(ex, true);
-		if (ret)
-			return ret;
-		dev_info(ex->dev, "RC%u powered on, link up at %s (LTSSM %#x)\n",
-			 ex->ch, phase, ex_ltssm(ex));
-	}
-	ex->resume_link = false;
 	return 0;
 }
 
 static int ex_resume_noirq(struct device *dev)
 {
 	struct exynos9810_pcie *ex = dev_get_drvdata(dev);
-	unsigned long flags;
-	int ret;
-
-	mutex_lock(&ex->lock);
-	if (ex->state == EX_LINK_DOWN) {
-		spin_lock_irqsave(&ex->reg_lock, flags);
-		ex_elbi_wr(ex, NCLK_OFF, ELBI_L12ERR_CTRL);
-		spin_unlock_irqrestore(&ex->reg_lock, flags);
-		regmap_update_bits(ex->pmu, PMU_PCIE_PHY_CONTROL + ex->ch * 4, 1, 1);
-	}
-	ret = ex_resume_link_locked(ex, "resume-noirq");
-	mutex_unlock(&ex->lock);
-	return ret;
-}
-
-/* A partial suspend can unwind PCI children without resuming their parent. */
-static int ex_pci_resume(struct pci_host_bridge *bridge, struct pci_dev *pdev)
-{
-	struct dw_pcie_rp *pp = bridge->sysdata;
-	struct exynos9810_pcie *ex = to_ex(to_dw_pcie_from_pp(pp));
-	struct pci_dev *rp;
 	int ret = 0;
 
 	mutex_lock(&ex->lock);
-	rp = ex->root_port;
-	if (!ex->resume_link)
-		goto out;
-
-	ret = ex_resume_link_locked(ex, "PCI resume unwind");
-	if (!ret && rp && rp != pdev && rp->state_saved) {
-		/* The root port may be absent from this phase's resume list. */
-		pci_restore_state(rp);
-		rp->state_saved = true;
+	if (ex->resume_link) {
+		dev_info(dev, "RC%u resume-noirq power-on\n", ex->ch);
+		/* Deep sleep can reset ELBI while the RC is off. */
+		ex_elbi_wr(ex, NCLK_OFF, ELBI_L12ERR_CTRL);
+		ret = ex_poweron_locked(ex, true);
+		if (!ret && !ex_link_ready(ex))
+			ret = -ENOLINK;
+		/* DHD handles the failure in its ordinary PCI resume callback. */
+		ex->resume_error = ret;
+		if (!ret) {
+			ex->resume_link = false;
+			dev_info(dev, "RC%u resume-noirq link up (LTSSM %#x)\n",
+				 ex->ch, ex_ltssm(ex));
+		}
 	}
-out:
 	mutex_unlock(&ex->lock);
 	return ret;
 }

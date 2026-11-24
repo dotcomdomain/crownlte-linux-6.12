@@ -40,6 +40,9 @@ struct exynos_pcie_status {
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
 int exynos_pcie_pm_resume(int ch_num);
 void exynos_pcie_pm_suspend(int ch_num);
+/* System sleep: queue shutdown for the parent and obtain its resume result. */
+void exynos_pcie_request_suspend(int ch_num);
+int exynos_pcie_system_resume(int ch_num);
 int exynos_pcie_l1ss_ctrl(int enable, int id);
 int exynos_pcie_l1_exit(int ch_num);
 int exynos_pcie_get_status(int ch_num, struct exynos_pcie_status *st);

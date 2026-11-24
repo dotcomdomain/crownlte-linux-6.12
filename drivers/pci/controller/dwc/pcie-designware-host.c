@@ -525,6 +525,12 @@ int dw_pcie_host_init(struct dw_pcie_rp *pp)
 	if (ret)
 		goto err_remove_edma;
 
+	if (pp->ops->pre_scan) {
+		ret = pp->ops->pre_scan(pp);
+		if (ret)
+			goto err_remove_edma;
+	}
+
 	if (!dw_pcie_link_up(pci)) {
 		ret = dw_pcie_start_link(pci);
 		if (ret)
@@ -601,9 +607,8 @@ static void __iomem *dw_pcie_other_conf_map_bus(struct pci_bus *bus,
 	 * Checking whether the link is up here is a last line of defense
 	 * against platforms that forward errors on the system bus as
 	 * SError upon PCI configuration transactions issued when the link
-	 * is down. This check is racy by definition and does not stop
-	 * the system from triggering an SError if the link goes down
-	 * after this check is performed.
+	 * is down. A platform can serialize software shutdown around the
+	 * whole transaction, but the physical link can still fail here.
 	 */
 	if (!dw_pcie_link_up(pci))
 		return NULL;
@@ -869,9 +874,11 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 	/*
 	 * If the platform provides its own child bus config accesses, it means
 	 * the platform uses its own address translation component rather than
-	 * ATU, so we should not program the ATU here.
+	 * ATU, so we should not program the ATU here. A platform may wrap
+	 * the default operations and still use their address translation.
 	 */
-	if (pp->bridge->child_ops == &dw_child_pcie_ops) {
+	if (pp->bridge->child_ops &&
+	    pp->bridge->child_ops->map_bus == dw_pcie_other_conf_map_bus) {
 		ret = dw_pcie_iatu_setup(pp);
 		if (ret)
 			return ret;

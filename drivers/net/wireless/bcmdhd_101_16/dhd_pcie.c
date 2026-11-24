@@ -6207,9 +6207,9 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 			DHD_BUS_BUSY_SET_SUSPEND_IN_PROGRESS(bus->dhd);
 			DHD_GENERAL_UNLOCK(bus->dhd, flags);
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-			dhdpcie_bus_suspend(bus, TRUE, TRUE);
+			dhdpcie_bus_suspend(bus, TRUE, TRUE, false);
 #else
-			dhdpcie_bus_suspend(bus, TRUE);
+			dhdpcie_bus_suspend(bus, TRUE, false);
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 
 			DHD_GENERAL_LOCK(bus->dhd, flags);
@@ -6222,7 +6222,11 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 			DHD_BUS_BUSY_SET_RESUME_IN_PROGRESS(bus->dhd);
 			DHD_GENERAL_UNLOCK(bus->dhd, flags);
 
-			dhdpcie_bus_suspend(bus, FALSE);
+#ifdef DHD_PCIE_NATIVE_RUNTIMEPM
+			dhdpcie_bus_suspend(bus, FALSE, TRUE, false);
+#else
+			dhdpcie_bus_suspend(bus, FALSE, false);
+#endif
 
 			DHD_GENERAL_LOCK(bus->dhd, flags);
 			DHD_BUS_BUSY_CLEAR_RESUME_IN_PROGRESS(bus->dhd);
@@ -6938,9 +6942,9 @@ dhdpcie_bus_clear_intstatus(struct dhd_bus *bus)
 
 int
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool byint)
+dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool byint, bool system_sleep)
 #else
-dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
+dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 {
 	int timeleft;
@@ -6962,6 +6966,10 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 	}
 
 	if (dhd_query_bus_erros(bus->dhd)) {
+#if defined(BCMPCIE_OOB_HOST_WAKE)
+		if (system_sleep && !state && bus->dhd->busstate == DHD_BUS_SUSPEND)
+			DHD_OS_OOB_IRQ_WAKE_UNLOCK(bus->dhd);
+#endif
 		return BCME_ERROR;
 	}
 
@@ -7257,7 +7265,7 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 				bus->dhd->busstate = DHD_BUS_SUSPEND;
 				DHD_GENERAL_UNLOCK(bus->dhd, flags);
 				dhdpcie_dump_resource(bus);
-				rc = dhdpcie_pci_suspend_resume(bus, state);
+				rc = dhdpcie_pci_suspend_resume(bus, state, system_sleep);
 				if (!rc) {
 					bus->last_suspend_end_time = OSL_LOCALTIME_NS();
 				}
@@ -7385,7 +7393,7 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 		}
 		bus->skip_ds_ack = FALSE;
 #endif /* PCIE_INB_DW */
-		rc = dhdpcie_pci_suspend_resume(bus, state);
+		rc = dhdpcie_pci_suspend_resume(bus, state, system_sleep);
 		dhdpcie_dump_resource(bus);
 
 		/* set bus_low_power_state to DHD_BUS_NO_LOW_POWER_STATE */
@@ -7435,8 +7443,9 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 
 		bus->last_resume_end_time = OSL_LOCALTIME_NS();
 
-		/* Update TCM rd index for EDL ring */
-		DHD_EDL_RING_TCM_RD_UPDATE(bus->dhd);
+		/* The RC failure path can leave the endpoint powered off. */
+		if (!system_sleep || !bus->is_linkdown)
+			DHD_EDL_RING_TCM_RD_UPDATE(bus->dhd);
 
 	}
 	return rc;
@@ -7449,9 +7458,9 @@ int dhd_bus_suspend(dhd_pub_t *dhd)
 	int ret;
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
 	/* TODO: Check whether the arguments are correct */
-	ret = dhdpcie_bus_suspend(dhd->bus, TRUE, BUS_SUSPEND);
+	ret = dhdpcie_bus_suspend(dhd->bus, TRUE, BUS_SUSPEND, false);
 #else
-	ret = dhdpcie_bus_suspend(dhd->bus, BUS_SUSPEND);
+	ret = dhdpcie_bus_suspend(dhd->bus, BUS_SUSPEND, false);
 #endif
 	return ret;
 }
@@ -7463,9 +7472,9 @@ int dhd_bus_resume(dhd_pub_t *dhd, int stage)
 
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
 	/* TODO: Check whether the arguments are correct */
-	ret = dhdpcie_bus_suspend(dhd->bus, FALSE, BUS_RESUME);
+	ret = dhdpcie_bus_suspend(dhd->bus, FALSE, BUS_RESUME, false);
 #else
-	ret = dhdpcie_bus_suspend(dhd->bus, BUS_RESUME);
+	ret = dhdpcie_bus_suspend(dhd->bus, BUS_RESUME, false);
 #endif
 	return ret;
 }

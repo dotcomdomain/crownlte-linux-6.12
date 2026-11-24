@@ -47,6 +47,7 @@
 #include <pcicfg.h>
 #include <dhd_pcie.h>
 #include <dhd_linux.h>
+#include <linux/suspend.h>
 #ifdef CONFIG_ARCH_MSM
 #if IS_ENABLED(CONFIG_PCI_MSM) || defined(CONFIG_ARCH_MSM8996)
 #include <linux/msm_pcie.h>
@@ -173,12 +174,13 @@ static irqreturn_t dhdpcie_isr(int irq, void *arg);
 /* OS Routine functions for PCI suspend/resume */
 
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-static int dhdpcie_set_suspend_resume(struct pci_dev *dev, bool state, bool byint);
+static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state, bool byint,
+				      bool system_sleep);
 #else
-static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state);
+static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state, bool system_sleep);
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
-static int dhdpcie_resume_host_dev(dhd_bus_t *bus);
-static int dhdpcie_suspend_host_dev(dhd_bus_t *bus);
+static int dhdpcie_resume_host_dev(dhd_bus_t *bus, bool system_sleep);
+static int dhdpcie_suspend_host_dev(dhd_bus_t *bus, bool system_sleep);
 static int dhdpcie_resume_dev(struct pci_dev *dev);
 static int dhdpcie_suspend_dev(struct pci_dev *dev);
 #ifdef DHD_PCIE_RUNTIMEPM
@@ -667,7 +669,7 @@ static int dhdpcie_pm_suspend(struct device *dev)
 	DHD_GENERAL_UNLOCK(bus->dhd, flags);
 
 	if (bus->dhd->up)
-		ret = dhdpcie_set_suspend_resume(bus, TRUE);
+		ret = dhdpcie_set_suspend_resume(bus, TRUE, false);
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	DHD_BUS_BUSY_CLEAR_SUSPEND_IN_PROGRESS(bus->dhd);
@@ -718,7 +720,7 @@ static int dhdpcie_pm_resume(struct device *dev)
 	DHD_GENERAL_UNLOCK(bus->dhd, flags);
 
 	if (bus->dhd->up)
-		ret = dhdpcie_set_suspend_resume(bus, FALSE);
+		ret = dhdpcie_set_suspend_resume(bus, FALSE, false);
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	DHD_BUS_BUSY_CLEAR_RESUME_IN_PROGRESS(bus->dhd);
@@ -750,6 +752,8 @@ static void dhdpcie_pm_complete(struct device *dev)
 #else
 static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 {
+	bool system_sleep = IS_ENABLED(CONFIG_PCIE_EXYNOS9810) &&
+		state.event == PM_EVENT_SUSPEND;
 	int ret = 0;
 	dhdpcie_info_t *pch = pci_get_drvdata(pdev);
 	dhd_bus_t *bus = NULL;
@@ -762,8 +766,6 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 	if (!bus) {
 		return ret;
 	}
-
-	BCM_REFERENCE(state);
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	if (!DHD_BUS_BUSY_CHECK_IDLE(bus->dhd)) {
@@ -803,7 +805,7 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 #endif /* DHD_CFG80211_SUSPEND_RESUME */
 
 	if (!bus->dhd->dongle_reset)
-		ret = dhdpcie_set_suspend_resume(bus, TRUE);
+		ret = dhdpcie_set_suspend_resume(bus, TRUE, system_sleep);
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	DHD_BUS_BUSY_CLEAR_SUSPEND_IN_PROGRESS(bus->dhd);
@@ -815,6 +817,8 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 
 static int dhdpcie_pci_resume(struct pci_dev *pdev)
 {
+	bool system_sleep = IS_ENABLED(CONFIG_PCIE_EXYNOS9810) &&
+		pm_suspend_target_state != PM_SUSPEND_ON;
 	int ret = 0;
 	dhdpcie_info_t *pch = pci_get_drvdata(pdev);
 	dhd_bus_t *bus = NULL;
@@ -832,7 +836,7 @@ static int dhdpcie_pci_resume(struct pci_dev *pdev)
 	DHD_GENERAL_UNLOCK(bus->dhd, flags);
 
 	if (!bus->dhd->dongle_reset)
-		ret = dhdpcie_set_suspend_resume(bus, FALSE);
+		ret = dhdpcie_set_suspend_resume(bus, FALSE, system_sleep);
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	DHD_BUS_BUSY_CLEAR_RESUME_IN_PROGRESS(bus->dhd);
@@ -847,9 +851,10 @@ static int dhdpcie_pci_resume(struct pci_dev *pdev)
 
 #endif /* DHD_PCIE_RUNTIMEPM */
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state, bool byint)
+static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state, bool byint,
+				      bool system_sleep)
 #else
-static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state)
+static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state, bool system_sleep)
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 {
 	int ret = 0;
@@ -867,16 +872,16 @@ static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state)
 	/* When firmware is not loaded do the PCI bus */
 	/* suspend/resume only */
 	if (bus->dhd->busstate == DHD_BUS_DOWN) {
-		ret = dhdpcie_pci_suspend_resume(bus, state);
+		ret = dhdpcie_pci_suspend_resume(bus, state, system_sleep);
 #ifdef DHD_PCIE_RUNTIMEPM
 		mutex_unlock(&bus->pm_lock);
 #endif /* DHD_PCIE_RUNTIMEPM */
 		return ret;
 	}
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-	ret = dhdpcie_bus_suspend(bus, state, byint);
+	ret = dhdpcie_bus_suspend(bus, state, byint, system_sleep);
 #else
-	ret = dhdpcie_bus_suspend(bus, state);
+	ret = dhdpcie_bus_suspend(bus, state, system_sleep);
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && defined(DHD_TCP_LIMIT_OUTPUT)
@@ -921,7 +926,7 @@ static int dhdpcie_pm_runtime_suspend(struct device * dev)
 	dhd_netif_stop_queue(bus);
 	atomic_set(&bus->dhd->block_bus, TRUE);
 
-	if (dhdpcie_set_suspend_resume(pdev, TRUE, TRUE)) {
+	if (dhdpcie_set_suspend_resume(bus, TRUE, TRUE, false)) {
 		pm_runtime_mark_last_busy(dev);
 		ret = -EAGAIN;
 	}
@@ -943,7 +948,7 @@ static int dhdpcie_pm_runtime_resume(struct device * dev)
 	if (atomic_read(&bus->dhd->block_bus))
 		return -EHOSTDOWN;
 
-	if (dhdpcie_set_suspend_resume(pdev, FALSE, TRUE))
+	if (dhdpcie_set_suspend_resume(bus, FALSE, TRUE, false))
 		return -EAGAIN;
 
 	return 0;
@@ -969,7 +974,7 @@ static int dhdpcie_pm_system_suspend_noirq(struct device * dev)
 	dhd_netif_stop_queue(bus);
 	atomic_set(&bus->dhd->block_bus, TRUE);
 
-	ret = dhdpcie_set_suspend_resume(pdev, TRUE, FALSE);
+	ret = dhdpcie_set_suspend_resume(bus, TRUE, FALSE, false);
 
 	if (ret) {
 		dhd_bus_start_queue(bus);
@@ -993,7 +998,7 @@ static int dhdpcie_pm_system_resume_noirq(struct device * dev)
 
 	DHD_RPM(("%s Enter\n", __FUNCTION__));
 
-	ret = dhdpcie_set_suspend_resume(pdev, FALSE, FALSE);
+	ret = dhdpcie_set_suspend_resume(bus, FALSE, FALSE, false);
 
 	atomic_set(&bus->dhd->block_bus, FALSE);
 	dhd_bus_start_queue(bus);
@@ -1169,11 +1174,16 @@ out:
 	return err;
 }
 
-static int dhdpcie_resume_host_dev(dhd_bus_t *bus)
+static int dhdpcie_resume_host_dev(dhd_bus_t *bus, bool system_sleep)
 {
 	int bcmerror = 0;
 
-	bcmerror = dhdpcie_start_host_dev(bus);
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	if (system_sleep)
+		bcmerror = exynos_pcie_system_resume(EXYNOS_PCIE_CH_NUM);
+	else
+#endif
+		bcmerror = dhdpcie_start_host_dev(bus);
 	if (bcmerror < 0) {
 		DHD_ERROR(("%s: PCIe RC resume failed!!! (%d)\n",
 			__FUNCTION__, bcmerror));
@@ -1188,10 +1198,15 @@ static int dhdpcie_resume_host_dev(dhd_bus_t *bus)
 	return bcmerror;
 }
 
-static int dhdpcie_suspend_host_dev(dhd_bus_t *bus)
+static int dhdpcie_suspend_host_dev(dhd_bus_t *bus, bool system_sleep)
 {
 	int bcmerror = 0;
-#ifdef CONFIG_ARCH_EXYNOS
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	if (system_sleep) {
+		exynos_pcie_request_suspend(EXYNOS_PCIE_CH_NUM);
+		return 0;
+	}
+#elif defined(CONFIG_ARCH_EXYNOS)
 	/*
 	 * XXX : SWWLAN-82173, SWWLAN-82183 WAR for SS PCIe RC
 	 * SS PCIe RC/EP is 1 to 1 mapping using different channel
@@ -1356,7 +1371,7 @@ static void dhdpcie_config_save_restore_coherent(dhd_bus_t *bus, bool state)
 	}
 }
 
-int dhdpcie_pci_suspend_resume(dhd_bus_t *bus, bool state)
+int dhdpcie_pci_suspend_resume(dhd_bus_t *bus, bool state, bool system_sleep)
 {
 	int rc;
 
@@ -1369,10 +1384,10 @@ int dhdpcie_pci_suspend_resume(dhd_bus_t *bus, bool state)
 #endif
 		rc = dhdpcie_suspend_dev(dev);
 		if (!rc) {
-			dhdpcie_suspend_host_dev(bus);
+			dhdpcie_suspend_host_dev(bus, system_sleep);
 		}
 	} else {
-		rc = dhdpcie_resume_host_dev(bus);
+		rc = dhdpcie_resume_host_dev(bus, system_sleep);
 		if (!rc) {
 			rc = dhdpcie_resume_dev(dev);
 			if (PCIECTO_ENAB(bus)) {
@@ -2947,7 +2962,7 @@ bool dhd_runtimepm_state(dhd_pub_t *dhd)
 			dhd_bus_stop_queue(bus);
 			DHD_GENERAL_UNLOCK(dhd, flags);
 			/* RPM suspend is failed, return FALSE then re-trying */
-			if (dhdpcie_set_suspend_resume(bus, TRUE)) {
+			if (dhdpcie_set_suspend_resume(bus, TRUE, false)) {
 				DHD_ERROR(("%s: exit with wakelock \n", __FUNCTION__));
 				DHD_GENERAL_LOCK(dhd, flags);
 				DHD_BUS_BUSY_CLEAR_RPM_SUSPEND_IN_PROGRESS(dhd);
@@ -3021,7 +3036,7 @@ bool dhd_runtimepm_state(dhd_pub_t *dhd)
 			DHD_BUS_BUSY_SET_RPM_RESUME_IN_PROGRESS(dhd);
 			DHD_GENERAL_UNLOCK(dhd, flags);
 
-			dhdpcie_set_suspend_resume(bus, FALSE);
+			dhdpcie_set_suspend_resume(bus, FALSE, false);
 
 			DHD_GENERAL_LOCK(dhd, flags);
 			DHD_BUS_BUSY_CLEAR_RPM_RESUME_IN_PROGRESS(dhd);
