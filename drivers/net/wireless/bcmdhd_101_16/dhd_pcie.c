@@ -786,6 +786,7 @@ int dhdpcie_bus_attach(osl_t *osh, dhd_bus_t **bus_ptr,
 			break;
 		}
 
+		raw_spin_lock_init(&bus->irq_lock);
 		bus->regs = regs;
 		bus->tcm = tcm;
 		bus->osh = osh;
@@ -6207,9 +6208,9 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 			DHD_BUS_BUSY_SET_SUSPEND_IN_PROGRESS(bus->dhd);
 			DHD_GENERAL_UNLOCK(bus->dhd, flags);
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-			dhdpcie_bus_suspend(bus, TRUE, TRUE, false);
+			dhdpcie_bus_suspend(bus, TRUE, TRUE);
 #else
-			dhdpcie_bus_suspend(bus, TRUE, false);
+			dhdpcie_bus_suspend(bus, TRUE);
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 
 			DHD_GENERAL_LOCK(bus->dhd, flags);
@@ -6222,11 +6223,7 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 			DHD_BUS_BUSY_SET_RESUME_IN_PROGRESS(bus->dhd);
 			DHD_GENERAL_UNLOCK(bus->dhd, flags);
 
-#ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-			dhdpcie_bus_suspend(bus, FALSE, TRUE, false);
-#else
-			dhdpcie_bus_suspend(bus, FALSE, false);
-#endif
+			dhdpcie_bus_suspend(bus, FALSE);
 
 			DHD_GENERAL_LOCK(bus->dhd, flags);
 			DHD_BUS_BUSY_CLEAR_RESUME_IN_PROGRESS(bus->dhd);
@@ -6942,9 +6939,9 @@ dhdpcie_bus_clear_intstatus(struct dhd_bus *bus)
 
 int
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool byint, bool system_sleep)
+dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool byint)
 #else
-dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
+dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 {
 	int timeleft;
@@ -6965,11 +6962,7 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 		return BCME_ERROR;
 	}
 
-	if (dhd_query_bus_erros(bus->dhd)) {
-#if defined(BCMPCIE_OOB_HOST_WAKE)
-		if (system_sleep && !state && bus->dhd->busstate == DHD_BUS_SUSPEND)
-			DHD_OS_OOB_IRQ_WAKE_UNLOCK(bus->dhd);
-#endif
+	if (state && dhd_query_bus_erros(bus->dhd)) {
 		return BCME_ERROR;
 	}
 
@@ -7010,13 +7003,6 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 		/* Suspend */
 		DHD_ERROR(("%s: Entering suspend state\n", __FUNCTION__));
 
-		bus->dhd->dhd_watchdog_ms_backup = dhd_watchdog_ms;
-		if (bus->dhd->dhd_watchdog_ms_backup) {
-			DHD_ERROR(("%s: Disabling wdtick before going to suspend\n",
-				__FUNCTION__));
-			dhd_os_wd_timer(bus->dhd, 0);
-		}
-
 		DHD_GENERAL_LOCK(bus->dhd, flags);
 		if (DHD_BUS_BUSY_CHECK_IN_TX(bus->dhd)) {
 			DHD_ERROR(("Tx Request is not ended\n"));
@@ -7030,6 +7016,12 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 		/* stop all interface network queue. */
 		dhd_bus_stop_queue(bus);
 		DHD_GENERAL_UNLOCK(bus->dhd, flags);
+		bus->dhd->dhd_watchdog_ms_backup = dhd_watchdog_ms;
+		if (bus->dhd->dhd_watchdog_ms_backup) {
+			DHD_ERROR(("%s: Disabling wdtick before going to suspend\n",
+				__FUNCTION__));
+			dhd_os_wd_timer(bus->dhd, 0);
+		}
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
 		if (byint) {
 			DHD_OS_WAKE_LOCK_WAIVE(bus->dhd);
@@ -7144,75 +7136,8 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 				DHD_ERROR(("%s():Suspend failed because of wakelock"
 					"restoring Dongle to D0\n", __FUNCTION__));
 
-				if (bus->dhd->dhd_watchdog_ms_backup) {
-					DHD_ERROR(("%s: Enabling wdtick due to wakelock active\n",
-						__FUNCTION__));
-					dhd_os_wd_timer(bus->dhd,
-						bus->dhd->dhd_watchdog_ms_backup);
-				}
-
-				/*
-				 * Dongle still thinks that it has to be in D3 state until
-				 * it gets a D0 Inform, but we are backing off from suspend.
-				 * Ensure that Dongle is brought back to D0.
-				 *
-				 * Bringing back Dongle from D3 Ack state to D0 state is a
-				 * 2 step process. Dongle would want to know that D0 Inform
-				 * would be sent as a MB interrupt to bring it out of D3 Ack
-				 * state to D0 state. So we have to send both this message.
-				 */
-
-				/* Clear wait_for_d3_ack to send D0_INFORM or host_ready */
-				bus->wait_for_d3_ack = 0;
-
-				DHD_SET_BUS_NOT_IN_LPS(bus);
-#ifdef PCIE_INB_DW
-				if (INBAND_DW_ENAB(bus)) {
-					DHD_BUS_INB_DW_LOCK(bus->inb_lock, flags);
-					/* Since suspend has failed due to wakelock is held,
-					 * update the DS state to DW_DEVICE_HOST_WAKE_WAIT.
-					 * So that host sends the DS-ACK for DS-REQ.
-					 */
-					DHD_ERROR(("Suspend failed due to wakelock is held, "
-					 "set inband dw state to DW_DEVICE_HOST_WAKE_WAIT\n"));
-					dhdpcie_bus_set_pcie_inband_dw_state(bus,
-						DW_DEVICE_HOST_WAKE_WAIT);
-					dhd_bus_ds_trace(bus, 0, TRUE,
-						dhdpcie_bus_get_pcie_inband_dw_state(bus));
-					DHD_BUS_INB_DW_UNLOCK(bus->inb_lock, flags);
-				}
-				bus->skip_ds_ack = FALSE;
-#endif /* PCIE_INB_DW */
-				/* For Linux, Macos etc (otherthan NDIS) enable back the dongle
-				 * interrupts using intmask and host interrupts
-				 * which were disabled in the dhdpcie_bus_isr()->
-				 * dhd_bus_handle_d3_ack().
-				 */
-				/* Enable back interrupt using Intmask!! */
-				dhdpcie_bus_intr_enable(bus);
-				/* Defer enabling host irq after RPM suspend failure */
-				if (!DHD_BUS_BUSY_CHECK_RPM_SUSPEND_IN_PROGRESS(bus->dhd)) {
-					/* Enable back interrupt from Host side!! */
-					if (dhdpcie_irq_disabled(bus)) {
-						dhdpcie_enable_irq(bus);
-						bus->resume_intr_enable_count++;
-					}
-				}
-				if (bus->use_d0_inform) {
-					DHD_OS_WAKE_LOCK_WAIVE(bus->dhd);
-					dhdpcie_send_mb_data(bus,
-						(H2D_HOST_D0_INFORM_IN_USE | H2D_HOST_D0_INFORM));
-					DHD_OS_WAKE_LOCK_RESTORE(bus->dhd);
-				}
-				/* ring doorbell 1 (hostready) */
-				dhd_bus_hostready(bus);
-
-				DHD_GENERAL_LOCK(bus->dhd, flags);
-				bus->dhd->busstate = DHD_BUS_DATA;
-				/* resume all interface network queue. */
-				dhd_bus_start_queue(bus);
-				DHD_GENERAL_UNLOCK(bus->dhd, flags);
 				rc = BCME_ERROR;
+				goto resume_bus;
 			} else {
 				/* Actual Suspend after no wakelock */
 				/* At this time bus->bus_low_power_state will be
@@ -7265,10 +7190,11 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 				bus->dhd->busstate = DHD_BUS_SUSPEND;
 				DHD_GENERAL_UNLOCK(bus->dhd, flags);
 				dhdpcie_dump_resource(bus);
-				rc = dhdpcie_pci_suspend_resume(bus, state, system_sleep);
-				if (!rc) {
+				rc = dhdpcie_pci_suspend_resume(bus, state);
+				if (rc && !bus->is_linkdown)
+					goto resume_bus;
+				if (!rc)
 					bus->last_suspend_end_time = OSL_LOCALTIME_NS();
-				}
 			}
 		} else if (timeleft == 0) { /* D3 ACK Timeout */
 #ifdef DHD_FW_COREDUMP
@@ -7359,11 +7285,10 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 			rc = -ETIMEDOUT;
 		}
 	} else {
-		/* Resume */
 		DHD_ERROR(("%s: Entering resume state\n", __FUNCTION__));
 		bus->last_resume_start_time = OSL_LOCALTIME_NS();
 
-		/**
+		/*
 		 * PCIE2_BAR0_CORE2_WIN gets reset after D3 cold.
 		 * si_backplane_access(function to read/write backplane)
 		 * updates the window(PCIE2_BAR0_CORE2_WIN) only if
@@ -7374,13 +7299,19 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 		 * PCIE2_BAR0_CORE2_WIN with right window.
 		 */
 		si_invalidate_second_bar0win(bus->sih);
-#if defined(BCMPCIE_OOB_HOST_WAKE)
-		DHD_OS_OOB_IRQ_WAKE_UNLOCK(bus->dhd);
-#endif /* BCMPCIE_OOB_HOST_WAKE */
+		rc = dhdpcie_pci_suspend_resume(bus, FALSE);
+		if (rc)
+			return rc;
+		dhdpcie_dump_resource(bus);
+
+resume_bus:
+		bus->wait_for_d3_ack = 0;
+
 #ifdef PCIE_INB_DW
 		if (INBAND_DW_ENAB(bus)) {
 			DHD_BUS_INB_DW_LOCK(bus->inb_lock, flags);
-			if (dhdpcie_bus_get_pcie_inband_dw_state(bus) == DW_DEVICE_HOST_SLEEP) {
+			if (state ||
+			    dhdpcie_bus_get_pcie_inband_dw_state(bus) == DW_DEVICE_HOST_SLEEP) {
 				dhdpcie_bus_set_pcie_inband_dw_state(bus, DW_DEVICE_HOST_WAKE_WAIT);
 #ifdef PCIE_INB_DW
 				dhd_bus_ds_trace(bus, 0, TRUE,
@@ -7393,21 +7324,17 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 		}
 		bus->skip_ds_ack = FALSE;
 #endif /* PCIE_INB_DW */
-		rc = dhdpcie_pci_suspend_resume(bus, state, system_sleep);
-		dhdpcie_dump_resource(bus);
-
 		/* set bus_low_power_state to DHD_BUS_NO_LOW_POWER_STATE */
 		DHD_SET_BUS_NOT_IN_LPS(bus);
 
-		if (!rc && bus->dhd->busstate == DHD_BUS_SUSPEND) {
-			if (bus->use_d0_inform) {
-				DHD_OS_WAKE_LOCK_WAIVE(bus->dhd);
-				dhdpcie_send_mb_data(bus, (H2D_HOST_D0_INFORM));
-				DHD_OS_WAKE_LOCK_RESTORE(bus->dhd);
-			}
-			/* ring doorbell 1 (hostready) */
-			dhd_bus_hostready(bus);
+		if (bus->use_d0_inform) {
+			DHD_OS_WAKE_LOCK_WAIVE(bus->dhd);
+			dhdpcie_send_mb_data(bus, H2D_HOST_D0_INFORM |
+					    (state ? H2D_HOST_D0_INFORM_IN_USE : 0));
+			DHD_OS_WAKE_LOCK_RESTORE(bus->dhd);
 		}
+		dhd_bus_hostready(bus);
+
 		DHD_GENERAL_LOCK(bus->dhd, flags);
 		bus->dhd->busstate = DHD_BUS_DATA;
 #ifdef DHD_PCIE_RUNTIMEPM
@@ -7426,11 +7353,11 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 		 */
 		dhdpcie_bus_intr_enable(bus); /* Enable back interrupt using Intmask!! */
 		/* Defer enabling host interrupt until RPM resume done */
-		if (!DHD_BUS_BUSY_CHECK_RPM_RESUME_IN_PROGRESS(bus->dhd)) {
-			if (dhdpcie_irq_disabled(bus)) {
-				dhdpcie_enable_irq(bus);
-				bus->resume_intr_enable_count++;
-			}
+		if (!DHD_BUS_BUSY_CHECK_RPM_RESUME_IN_PROGRESS(bus->dhd) &&
+		    !DHD_BUS_BUSY_CHECK_RPM_SUSPEND_IN_PROGRESS(bus->dhd) &&
+		    dhdpcie_irq_disabled(bus)) {
+			dhdpcie_enable_irq(bus);
+			bus->resume_intr_enable_count++;
 		}
 
 		DHD_GENERAL_UNLOCK(bus->dhd, flags);
@@ -7441,12 +7368,10 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep)
 			dhd_os_wd_timer(bus->dhd, bus->dhd->dhd_watchdog_ms_backup);
 		}
 
-		bus->last_resume_end_time = OSL_LOCALTIME_NS();
-
-		/* The RC failure path can leave the endpoint powered off. */
-		if (!system_sleep || !bus->is_linkdown)
+		if (!state) {
+			bus->last_resume_end_time = OSL_LOCALTIME_NS();
 			DHD_EDL_RING_TCM_RD_UPDATE(bus->dhd);
-
+		}
 	}
 	return rc;
 }
@@ -7458,9 +7383,9 @@ int dhd_bus_suspend(dhd_pub_t *dhd)
 	int ret;
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
 	/* TODO: Check whether the arguments are correct */
-	ret = dhdpcie_bus_suspend(dhd->bus, TRUE, BUS_SUSPEND, false);
+	ret = dhdpcie_bus_suspend(dhd->bus, TRUE, BUS_SUSPEND);
 #else
-	ret = dhdpcie_bus_suspend(dhd->bus, BUS_SUSPEND, false);
+	ret = dhdpcie_bus_suspend(dhd->bus, BUS_SUSPEND);
 #endif
 	return ret;
 }
@@ -7472,9 +7397,9 @@ int dhd_bus_resume(dhd_pub_t *dhd, int stage)
 
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
 	/* TODO: Check whether the arguments are correct */
-	ret = dhdpcie_bus_suspend(dhd->bus, FALSE, BUS_RESUME, false);
+	ret = dhdpcie_bus_suspend(dhd->bus, FALSE, BUS_RESUME);
 #else
-	ret = dhdpcie_bus_suspend(dhd->bus, BUS_RESUME, false);
+	ret = dhdpcie_bus_suspend(dhd->bus, BUS_RESUME);
 #endif
 	return ret;
 }
@@ -9717,7 +9642,8 @@ BCMFASTPATH(dhd_bus_dpc)(struct dhd_bus *bus)
 		/* For Linux, Macos etc (otherthan NDIS) enable back the host interrupts
 		 * which has been disabled in the dhdpcie_bus_isr()
 		 */
-		if ((dhdpcie_irq_disabled(bus)) && (!dhd_query_bus_erros(bus->dhd))) {
+		if (dhdpcie_irq_disabled(bus) && !DHD_CHK_BUS_LPS_D3_ACKED(bus) &&
+		    !dhd_query_bus_erros(bus->dhd)) {
 			dhdpcie_enable_irq(bus); /* Enable back interrupt!! */
 			bus->dpc_intr_enable_count++;
 		}

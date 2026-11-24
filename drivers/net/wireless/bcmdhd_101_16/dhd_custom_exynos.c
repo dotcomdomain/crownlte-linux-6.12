@@ -126,8 +126,7 @@ dhd_wlan_set_carddetect(int val)
 		exynos_pcie_pm_suspend(CROWNLTE_PCIE_CH);
 		crownlte_wlan.last_card_ret = 0;
 	}
-	/* 4.9 ignored the RC result here as well */
-	return 0;
+	return crownlte_wlan.last_card_ret;
 }
 
 #if defined(CONFIG_BCMDHD_OOB_HOST_WAKE) && defined(CONFIG_BCMDHD_GET_OOB_STATE)

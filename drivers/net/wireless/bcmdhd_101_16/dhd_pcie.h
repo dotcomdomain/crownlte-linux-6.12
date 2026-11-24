@@ -28,6 +28,7 @@
 
 #include <bcmpcie.h>
 #include <hnd_cons.h>
+#include <linux/spinlock.h>
 #ifdef SUPPORT_LINKDOWN_RECOVERY
 #ifdef CONFIG_ARCH_MSM
 #if IS_ENABLED(CONFIG_PCI_MSM)
@@ -256,6 +257,12 @@ typedef struct _dhd_flow_ring_status_trace_t {
 } dhd_frs_trace_t;
 #endif /* DHD_FLOW_RING_STATUS_TRACE */
 
+enum dhd_pcie_sleep {
+	DHD_PCIE_SLEEP_NONE,
+	DHD_PCIE_SLEEP_LEGACY,
+	DHD_PCIE_SLEEP_SYSTEM,
+};
+
 /** Instantiated once for each hardware (dongle) instance that this DHD manages */
 typedef struct dhd_bus {
 	dhd_pub_t	*dhd;	/**< pointer to per hardware (dongle) unique instance */
@@ -359,6 +366,9 @@ typedef struct dhd_bus {
 	dhd_timeout_t doorbell_timer;
 	bool	device_wake_state;
 	bool	irq_registered;
+	raw_spinlock_t irq_lock;
+	bool irq_disabled;
+	enum dhd_pcie_sleep pci_sleep;
 	bool	d2h_intr_method;
 #ifdef SUPPORT_LINKDOWN_RECOVERY
 #if defined(CONFIG_ARCH_MSM) || (defined(CONFIG_ARCH_EXYNOS) && \
@@ -682,11 +692,11 @@ extern void dhdpcie_dongle_reset(dhd_bus_t *bus);
 extern int dhd_bus_cfg_sprom_ctrl_bp_reset(struct dhd_bus *bus);
 extern int dhd_bus_cfg_ss_ctrl_bp_reset(struct dhd_bus *bus);
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
-int dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool byint, bool system_sleep);
+extern int dhdpcie_bus_suspend(struct  dhd_bus *bus, bool state, bool byint);
 #else
-int dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool system_sleep);
+extern int dhdpcie_bus_suspend(struct  dhd_bus *bus, bool state);
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
-int dhdpcie_pci_suspend_resume(struct dhd_bus *bus, bool state, bool system_sleep);
+extern int dhdpcie_pci_suspend_resume(struct  dhd_bus *bus, bool state);
 extern uint32 dhdpcie_force_alp(struct dhd_bus *bus, bool enable);
 extern uint32 dhdpcie_set_l1_entry_time(struct dhd_bus *bus, int force_l1_entry_time);
 extern bool dhdpcie_tcm_valid(dhd_bus_t *bus);
