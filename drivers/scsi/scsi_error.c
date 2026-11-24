@@ -544,7 +544,7 @@ static void scsi_report_sense(struct scsi_cmnd *scmd,
 					sshdr->asc, sshdr->ascq,
 					pm_suspend_target_state != PM_SUSPEND_ON);
 		set_bit(evt_type, sdev->pending_events);
-		schedule_work(&sdev->event_work);
+		scsi_queue_event_work(sdev);
 	}
 }
 

@@ -5,6 +5,7 @@
 #include <linux/device.h>
 #include <scsi/scsi_device.h>
 #include <linux/sbitmap.h>
+#include <linux/workqueue.h>
 
 struct bsg_device;
 struct request_queue;
@@ -113,6 +114,12 @@ extern int scsi_mq_setup_tags(struct Scsi_Host *shost);
 extern void scsi_mq_free_tags(struct kref *kref);
 extern void scsi_exit_queue(void);
 extern void scsi_evt_thread(struct work_struct *work);
+
+static inline void scsi_queue_event_work(struct scsi_device *sdev)
+{
+	queue_work(sdev->event_work_freezable ? system_freezable_wq : system_wq,
+		   &sdev->event_work);
+}
 
 /* scsi_proc.c */
 #ifdef CONFIG_SCSI_PROC_FS

@@ -247,6 +247,7 @@ struct scsi_device {
 
 	unsigned int queue_stopped;	/* request queue is quiesced */
 	bool offline_already;		/* Device offline message logged */
+	bool event_work_freezable;	/* Set before the first command */
 
 	atomic_t disk_events_disable_depth; /* disable depth for disk events */
 

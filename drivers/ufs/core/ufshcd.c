@@ -5672,6 +5672,9 @@ static int ufshcd_slave_alloc(struct scsi_device *sdev)
 
 	hba = shost_priv(sdev->host);
 
+	/* Reset-related uevents can wake userspace listeners during suspend. */
+	sdev->event_work_freezable = true;
+
 	/* Mode sense(6) is not supported by UFS, so use Mode sense(10) */
 	sdev->use_10_for_ms = 1;
 
