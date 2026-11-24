@@ -34,6 +34,16 @@ static inline int ufshcd_read_only_command(const unsigned char *cdb,
 	}
 }
 
+/* System suspend sends the six-byte, no-data POWERDOWN form. */
+static inline int ufshcd_read_only_pm_powerdown(const unsigned char *cdb,
+					       unsigned int length, int system_pm,
+					       int device_wlun, int pm_req, int no_data)
+{
+	return system_pm && device_wlun && pm_req && no_data &&
+	       length == 6 && cdb[0] == 0x1b && !cdb[1] && !cdb[2] &&
+	       !cdb[3] && cdb[4] == 0x30 && !cdb[5];
+}
+
 /*
  * int16-sleepu-r4: SYNCHRONIZE CACHE(10) 0x35 and SYNCHRONIZE CACHE(16) 0x91
  * exactly as sd builds them (sd_sync_cache() and sd_setup_flush_cmnd(): every

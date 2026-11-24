@@ -5,8 +5,8 @@
  *   PASS  - ufshcd_read_only_command(): sent to the device,
  *   LOCAL - ufshcd_read_only_local_good(): completed here with GOOD, not sent,
  *   REJECT - DATA_PROTECT, not sent,
- * in that queuecommand order (LOCAL first). The system-PM SSU POWERDOWN
- * exception (ufshcd_crownlte_pm_ssu(), needs hba state) is not modelled here.
+ * in that queuecommand order (LOCAL first). The separate system-PM SSU
+ * POWERDOWN policy gets the caller's PM, W-LUN and no-data predicates.
  * Checks: the exact PASS set (unchanged from before r4), the exact LOCAL set
  * (SYNCHRONIZE CACHE 10/16 in sd's all-zero form, no data), PASS and LOCAL
  * disjoint, every single-bit change of a LOCAL CDB rejected, data or a
@@ -41,6 +41,28 @@ static unsigned int pass_len(unsigned char op)
 	case 0xa0: case 0xa8: return 12;
 	case 0x88: return 16;
 	default: return 0;
+	}
+}
+
+static void test_pm_powerdown(void)
+{
+	unsigned char cdb[] = { 0x1b, 0, 0, 0, 0x30, 0 };
+	unsigned int mask, len, i, bit;
+
+	for (mask = 0; mask < 16; mask++)
+		T(ufshcd_read_only_pm_powerdown(cdb, sizeof(cdb),
+				mask & 1, mask & 2, mask & 4, mask & 8) == (mask == 15));
+	for (len = 0; len <= 16; len++)
+		if (len != sizeof(cdb))
+			T(!ufshcd_read_only_pm_powerdown(cdb, len, 1, 1, 1, 1));
+
+	/* Reject every single-bit change, including IMMED, START and LOEJ. */
+	for (i = 0; i < sizeof(cdb); i++) {
+		for (bit = 0; bit < 8; bit++) {
+			cdb[i] ^= 1U << bit;
+			T(!ufshcd_read_only_pm_powerdown(cdb, sizeof(cdb), 1, 1, 1, 1));
+			cdb[i] ^= 1U << bit;
+		}
 	}
 }
 
@@ -90,6 +112,7 @@ int main(void)
 	T(classify(cdb, 6, 0, 1) == REJECT);	/* STOP */
 	cdb[4] = 0x02;
 	T(classify(cdb, 6, 0, 1) == REJECT);	/* LOEJ */
+	test_pm_powerdown();
 	/* SERVICE ACTION IN(16) 9e: READ CAPACITY(16) only */
 	for (b = 0; b < 256; b++) {
 		memset(cdb, 0, sizeof(cdb));

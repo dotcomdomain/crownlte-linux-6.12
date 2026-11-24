@@ -3065,14 +3065,14 @@ static void ufshcd_init_lrb(struct ufs_hba *hba, struct ufshcd_lrb *lrb, int i)
  */
 static bool ufshcd_crownlte_pm_ssu(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 {
-	const unsigned char *c = cmd->cmnd;
+	struct request *rq = scsi_cmd_to_rq(cmd);
 
-	return READ_ONCE(hba->crownlte_sys_pm) && hba->pm_op_in_progress &&
-	       cmd->device == READ_ONCE(hba->ufs_device_wlun) &&
-	       (scsi_cmd_to_rq(cmd)->rq_flags & RQF_PM) &&
-	       cmd->cmd_len == 6 && c[0] == START_STOP && !c[1] && !c[2] &&
-	       !c[3] && !c[5] && cmd->sc_data_direction == DMA_NONE &&
-	       c[4] == UFS_POWERDOWN_PWR_MODE << 4;
+	return ufshcd_read_only_pm_powerdown(cmd->cmnd, cmd->cmd_len,
+			READ_ONCE(hba->crownlte_sys_pm) && hba->pm_op_in_progress,
+			cmd->device == READ_ONCE(hba->ufs_device_wlun),
+			!!(rq->rq_flags & RQF_PM),
+			cmd->sc_data_direction == DMA_NONE && !scsi_bufflen(cmd) &&
+			!blk_rq_bytes(rq));
 }
 
 /* int16-sleepu-r4: SYNCHRONIZE CACHE commands the guard completed locally */
