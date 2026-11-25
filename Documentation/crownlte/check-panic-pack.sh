@@ -8,8 +8,20 @@
 #   check-panic-pack.sh --mode trial|daily --config .config --image Image
 #       --dtb file.dtb --src <kernel git tree> [--commit REV]
 #       [--vmlinux <build>/vmlinux] [--waive PATH:NOTIFIER]...
-#       [--ledger-dir DIR]
+#       [--ledger-dir DIR] [--base-dtb r13.dtb] [--ref-recovery r15/recovery.img]
 #       [--pack DIR --expect-recovery-sha256 HEX [--allow-build-dirs]]
+#
+# Two references are pinned by sha256 here, read from the paths given
+# (defaults: their gekko locations): the validated base trial DTB
+# (int16-tools/ko-sleepu-r13/.../exynos9810-crownlte-romram-v23a-int16-
+# sleepu.dtb, 09d59e45..., r13/r14/r15) and the validated r15
+# recovery.img (pack-romram-int16-sleepu-r15, 4d2ec529..., shim bbea9590).
+# If a later pack legitimately needs another DT change or another shim,
+# BASE_DTB_SHA256 or SHIM_COMMIT/REF_* are updated deliberately, in their
+# own commit that says why; the checker never accepts a second base.
+#
+# DTBs are parsed as the kernel unflattens them; a property name twice in
+# one node fails (the kernel reads the first; so does this check).
 #
 # Inputs (--config, --image, --dtb, --vmlinux) must be regular files; the
 # pack's entries are checked by type (lstat) before anything in the pack is
@@ -42,7 +54,20 @@
 #    The DT-only mmc-pwrseq-emmc handler counts only if the DTB has an
 #    available node for it; --waive accepts a reviewed handler and prints it.
 #    The DTB's /psci compatible is printed and must equal the manifest's.
-# S2 (trial): any samsung,trial-panic-reset property => CONFIG_CROWNLTE_
+# S2 (trial): the gate is a golden diff: the DTB is structurally identical
+#    to the base trial DTB (header version/boot cpu, /memreserve/, every
+#    node by path and order, every property by name, value bytes and order,
+#    no duplicate) except exactly the empty samsung,trial-panic-reset on
+#    the base's selected diagnostic-restart node and a 16-hex
+#    /chosen crownlte,panic-test-nonce; every other difference fails and
+#    is printed. The specific checks below stay as explanation lines.
+#    Command line: early_init_dt_scan_chosen() is modelled (the first
+#    bootargs, cut to COMMAND_LINE_SIZE, CONFIG_CMDLINE only when bootargs
+#    is empty); CONFIG_CMDLINE_FORCE, CONFIG_CMDLINE_EXTEND or
+#    CONFIG_BOOT_CONFIG =y fail (not modelled); parameters after "--" are
+#    init's, not the kernel's (parse_args()), so no_console_suspend must
+#    come before it.
+#    Any samsung,trial-panic-reset property => CONFIG_CROWNLTE_
 #    TRIAL_PANIC_RESET=y; the property only on the selected, available
 #    diagnostic node, empty, never as a node compatible; reg as above when
 #    set; crownlte,panic-test-nonce only in /chosen; a nonce =>
@@ -85,7 +110,17 @@
 #    size exactly the partition length 68149248); manifest
 #    parent_recovery_sha256 and recovery_bytes say the same; its kernel part (the shim
 #    loader) carries the exact bytes of the given Image and of the given
-#    DTB, each exactly once (as the verify-su-r*.py scripts locate them).
+#    DTB, each exactly once (as the verify-su-r*.py scripts locate them);
+#    manifest shim_commit is bbea9590 (the bounce back to BOOT; the
+#    packer's default SHIM is older) and the loader is that shim's build:
+#    it equals the r15 loader except the blobs in their linker-script
+#    slots (.kernel/.dtb/.ramdisk ALIGN(4096), zero gaps), the u64 address
+#    words relocated region by region (text, blobs, data, .bss, .stack),
+#    the kernel/ramdisk/file length words, the ADRP + ADD/LDR/STR
+#    immediates whose relocated targets match, the build date and the
+#    8- or 16-byte .reloc_pad; anything else fails (an older shim, a
+#    patched instruction, a string, an unrelocated pointer); manifest
+#    ramdisk_sha256 = the loader's ramdisk slot.
 #
 # Prints one PASS/FAIL/INFO/WAIVED line per assertion and a RESULT line.
 # Exit 0: all pass. 1: an assertion failed. 2: usage or input error.
@@ -105,6 +140,10 @@ ap.add_argument("--ledger-dir")
 ap.add_argument("--pack")
 ap.add_argument("--expect-recovery-sha256")
 ap.add_argument("--allow-build-dirs", action="store_true")
+ap.add_argument("--base-dtb", default="/mnt/ssd/int16-tools/ko-sleepu-r13/arch/arm64/boot/dts/"
+                "exynos/exynos9810-crownlte-romram-v23a-int16-sleepu.dtb")
+ap.add_argument("--ref-recovery", default="/mnt/ssd/host-builds/kernel-upgrade/rom-ram/"
+                "pack-romram-int16-sleepu-r15/recovery.img")
 a = ap.parse_args(sys.argv[1:])
 
 results = []
@@ -135,6 +174,25 @@ RAMOOPS_R13 = (("reg", struct.pack(">3I", 0, 0xfed10000, 0x8000)),
                ("pmsg-size", struct.pack(">I", 0)),
                ("ftrace-size", struct.pack(">I", 0)),
                ("ecc-size", struct.pack(">I", 0)))
+# The golden trial DTB (r13/r14/r15 sleepu); a trial DTB differs from it
+# only by the marker and the nonce. A pack that needs another DT change
+# updates this hash deliberately (and says why in the commit).
+BASE_DTB_SHA256 = "09d59e45e192a3a19785983a8973ef1400df29e8f57883511118f551697c605e"
+# The shim with the force-reset bounce back to BOOT (pack-rom-ram.py's
+# default SHIM is an older build without it) and the validated r15 pack
+# built from it: its loader is the reference the checked loader is
+# compared with (laid out by uniLoader's linker script: .text, then
+# .kernel, .dtb, .ramdisk each ALIGN(4096), then .rodata, drivers, .data,
+# .got, .reloc_pad from ALIGN(8); linked at TEXT_BASE).
+SHIM_COMMIT = "bbea9590ba9bf57c673cee723e4e6817c08cdea7"
+REF_RECOVERY_SHA256 = "4d2ec529be1f0338853be3215d1002be2794110c94270b40264657689c856f12"
+# (r15's uniLoader.o: .rodata at +34196128, .rodata+.data+.got 2448 bytes,
+# .reloc_pad 16, .bss 0x7a238 from the file end, .stack at +34701312.)
+REF = {"text": 45056, "kernel": (45056, 33677320), "dtb": (33726464, 61536),
+       "ramdisk": (33792000, 404127), "tail": 34196128, "data": 2448, "size": 34198592,
+       "bss": 0x7a238, "stack": 34701312}
+TEXT_BASE = 0x87000000
+COMMAND_LINE_SIZE = 2048		# arm64
 
 def kernel_params(s):
     """(name, value or None) per parameter, split as kernel/params.c
@@ -168,6 +226,8 @@ def kernel_params(s):
                 name = name[:-1]
             elif not s[eq + 1:j].startswith('"'):
                 val = val[:-1]
+        if name == "--" and val is None:
+            return out			# parse_args(): the rest is for init
         out.append((name, val))
         i = j + 1
 
@@ -205,43 +265,76 @@ for l in cfg_lines:
     if m:
         notset.add(m.group(1))
 
-def parse_fdt(d):
-    if len(d) < 40 or struct.unpack(">I", d[:4])[0] != 0xd00dfeed:
-        die("%s: not a flattened device tree" % a.dtb)
-    (_, total, off_st, off_str, _, ver, _, _, sz_str, sz_st) = struct.unpack(">10I", d[:40])
-    if total > len(d):
-        die("%s: truncated" % a.dtb)
-    nodes, order, stack, p = {}, [], [], off_st
-    def cstr(o):
-        return d[o:d.index(b"\0", o)].decode("ascii", "replace")
-    while True:
-        tag = struct.unpack(">I", d[p:p + 4])[0]
-        p += 4
-        if tag == 1:
-            name = cstr(p)
-            p = (p + len(name) + 1 + 3) & ~3
-            path = "/" if not stack else (stack[-1].rstrip("/") + "/" + name)
-            if path in nodes:
-                die("%s: duplicate node %s" % (a.dtb, path))
-            stack.append(path)
-            nodes[path] = {}
-            order.append(path)		# pre-order = the kernel's allnodes order
-        elif tag == 2:
-            stack.pop()
-        elif tag == 3:
-            ln, no = struct.unpack(">II", d[p:p + 8])
-            p += 8
-            nodes[stack[-1]][cstr(off_str + no)] = d[p:p + ln]
-            p = (p + ln + 3) & ~3
-        elif tag == 4:
-            pass
-        elif tag == 9:
-            break
-        else:
-            die("%s: bad FDT tag %#x" % (a.dtb, tag))
-    return nodes, order
+class FDT:
+    """A flattened device tree as the kernel unflattens it: nodes in
+    pre-order (the allnodes order), each with its properties in blob order
+    (props, duplicates kept), the first value of each name (nodes: what
+    of_find_property() returns), the duplicate names, the header fields
+    and the /memreserve/ entries."""
+    def __init__(self, d, what):
+        try:
+            self._parse(d, what)
+        except (struct.error, ValueError, IndexError, UnicodeError) as e:
+            die("%s: malformed flattened device tree (%s)" % (what, e))
 
-nodes, order = parse_fdt(dtb)
+    def _parse(self, d, what):
+        if len(d) < 40 or struct.unpack(">I", d[:4])[0] != 0xd00dfeed:
+            die("%s: not a flattened device tree" % what)
+        (_, total, off_st, off_str, off_rsv, ver, lcv, cpu, sz_str, sz_st) = struct.unpack(">10I", d[:40])
+        if total > len(d) or off_st + sz_st > total or off_str + sz_str > total:
+            die("%s: truncated" % what)
+        self.header = (("version", ver), ("last_comp_version", lcv), ("boot_cpuid_phys", cpu))
+        self.memreserve, p = [], off_rsv
+        while True:
+            e = struct.unpack(">QQ", d[p:p + 16])
+            p += 16
+            if e == (0, 0):
+                break
+            self.memreserve.append(e)
+        self.nodes, self.props, self.order, self.dups = {}, {}, [], []
+        stack, p, end = [], off_st, off_st + sz_st
+        def cstr(o, lim):
+            z = d.index(b"\0", o, lim)
+            return d[o:z].decode("ascii")
+        while True:
+            if p + 4 > end:
+                die("%s: structure block has no FDT_END" % what)
+            tag = struct.unpack(">I", d[p:p + 4])[0]
+            p += 4
+            if tag == 1:
+                name = cstr(p, end)
+                p = (p + len(name) + 1 + 3) & ~3
+                path = "/" if not stack else (stack[-1].rstrip("/") + "/" + name)
+                if path in self.nodes:
+                    die("%s: duplicate node %s" % (what, path))
+                stack.append(path)
+                self.nodes[path], self.props[path] = {}, []
+                self.order.append(path)		# pre-order = the kernel's allnodes order
+            elif tag == 2:
+                stack.pop()
+            elif tag == 3:
+                ln, no = struct.unpack(">II", d[p:p + 8])
+                p += 8
+                if not stack or p + ln > end or no >= sz_str:
+                    die("%s: bad property record" % what)
+                name, val = cstr(off_str + no, off_str + sz_str), d[p:p + ln]
+                if name in self.nodes[stack[-1]]:
+                    self.dups.append("%s:%s" % (stack[-1], name))
+                else:
+                    self.nodes[stack[-1]][name] = val	# the first one, as the kernel finds it
+                self.props[stack[-1]].append((name, val))
+                p = (p + ln + 3) & ~3
+            elif tag == 4:
+                pass
+            elif tag == 9:
+                if stack:
+                    die("%s: FDT_END inside a node" % what)
+                break
+            else:
+                die("%s: bad FDT tag %#x" % (what, tag))
+
+fdt = FDT(dtb, a.dtb)
+nodes, order = fdt.nodes, fdt.order
 
 def strlist(v):
     return [s.decode("ascii", "replace") for s in v.split(b"\0")[:-1]] if v else []
@@ -330,6 +423,64 @@ def reg0(path):
         return None
     w = struct.unpack(">%dI" % (ac + sc), v[:4 * (ac + sc)])
     return number(w[:ac]), number(w[ac:])
+
+def golden_diff(t, b):
+    """every difference of the trial DTB t from the base DTB b but the
+    marker (empty) on b's selected diagnostic-restart node and the nonce
+    (16 lowercase hex) in /chosen; and that node's path"""
+    out = []
+    bdiag = next((n for n in b.order if any(s.lower() == DIAG_COMPAT for s in
+                                            strlist(b.nodes[n].get("compatible")))), None)
+    for (k, tv), (_, bv) in zip(t.header, b.header):
+        if tv != bv:
+            out.append("header %s %#x, base %#x" % (k, tv, bv))
+    if t.memreserve != b.memreserve:
+        out.append("/memreserve/ %s, base %s" % (["%#x/%#x" % e for e in t.memreserve],
+                                                 ["%#x/%#x" % e for e in b.memreserve]))
+    for x in t.dups:
+        out.append("duplicate property %s" % x)
+    tset, bset = set(t.order), set(b.order)
+    for n in t.order:
+        if n not in bset:
+            out.append("extra node %s" % n)
+    for n in b.order:
+        if n not in tset:
+            out.append("missing node %s" % n)
+    common_t = [n for n in t.order if n in bset]
+    common_b = [n for n in b.order if n in tset]
+    if common_t != common_b:
+        i = next(i for i, (x, y) in enumerate(zip(common_t, common_b)) if x != y)
+        out.append("node order differs from %s (base has %s there)" % (common_t[i], common_b[i]))
+    def show(v):
+        return v.hex() if len(v) <= 24 else "%s... (%d bytes)" % (v[:24].hex(), len(v))
+    for n in common_b:
+        tp = []
+        for nm, v in t.props[n]:
+            if n == bdiag and nm == MARKER:
+                if v != b"":
+                    out.append("%s:%s not empty (%s)" % (n, nm, show(v)))
+                continue
+            if n == "/chosen" and nm == NONCE:
+                if not (len(v) == 17 and v[16:] == b"\0" and HEX16.fullmatch(v[:16].decode("ascii", "replace"))):
+                    out.append("%s:%s not 16 lowercase hex (%r)" % (n, nm, v))
+                continue
+            tp.append((nm, v))
+        bp = b.props[n]
+        if tp == bp:
+            continue
+        tn, bn = [x for x, _ in tp], [x for x, _ in bp]
+        td, bdd = dict(reversed(tp)), dict(reversed(bp))
+        for nm in tn:
+            if nm not in bdd:
+                out.append("%s: extra property %s = %s" % (n, nm, show(td[nm])))
+        for nm in bn:
+            if nm not in td:
+                out.append("%s: missing property %s (base %s)" % (n, nm, show(bdd[nm])))
+            elif td[nm] != bdd[nm]:
+                out.append("%s: %s = %s, base %s" % (n, nm, show(td[nm]), show(bdd[nm])))
+        if [x for x in tn if x in bdd] != [x for x in bn if x in td]:
+            out.append("%s: property order differs from the base" % n)
+    return out, bdiag
 
 # the guard's node: of_find_compatible_node() = the first in DT order
 diag = next((n for n in order if compatible(n, DIAG_COMPAT)), None)
@@ -674,11 +825,38 @@ has_pt_str = b"panic-test:" in image
 rep(None, "S2" if a.mode == "trial" else "S3", "diagnostic-restart node (kernel selection): %s, %s; "
     "marker %s" % (diag or "none", "available" if diag_on else "not available",
                    "on" if marker_on else "off"))
+rep(not fdt.dups, "S2" if a.mode == "trial" else "S3", "DTB: no property name twice in a node (the kernel "
+    "reads the first; this check reads the first too)%s" %
+    (" (" + ", ".join(fdt.dups[:6]) + ")" if fdt.dups else ""))
 if a.mode == "trial":
     S = "S2"
     rep(not marker_props or cfg.get("CROWNLTE_TRIAL_PANIC_RESET") == "y", S,
         "%s in DTB (%s) => CONFIG_CROWNLTE_TRIAL_PANIC_RESET=y (%s)" %
         (MARKER, ", ".join(marker_props) or "none", cfg.get("CROWNLTE_TRIAL_PANIC_RESET", "not set")))
+    # the gate: the validated base trial DTB plus the marker and the nonce
+    base = None
+    bk = lkind(a.base_dtb)
+    if bk != "regular file":
+        rep(False, S, "base trial DTB --base-dtb %s is a regular file (%s): golden diff not run" % (a.base_dtb, bk))
+    else:
+        try:
+            bd = open(a.base_dtb, "rb").read()
+        except OSError as e:
+            die(str(e))
+        ok = hashlib.sha256(bd).hexdigest() == BASE_DTB_SHA256
+        rep(ok, S, "base trial DTB %s is the validated r13/r14/r15 DTB (sha256 %s)" %
+            (a.base_dtb, BASE_DTB_SHA256[:16] if ok else hashlib.sha256(bd).hexdigest() + " != " + BASE_DTB_SHA256))
+        base = FDT(bd, a.base_dtb) if ok else None
+    if base is not None:
+        gd, base_diag = golden_diff(fdt, base)
+        for x in gd[:40]:
+            rep(False, S, "golden: %s" % x)
+        if len(gd) > 40:
+            rep(False, S, "golden: ... and %d more differences" % (len(gd) - 40))
+        rep(not gd, S, "DTB structurally identical to the base trial DTB %s (header, /memreserve/, every "
+            "node in order, every property: name, value, order, no duplicate) except %s:%s (empty) "
+            "and /chosen:%s (16 hex)%s" % (BASE_DTB_SHA256[:16], base_diag, MARKER, NONCE,
+                                           "" if not gd else ": %d differences" % len(gd)))
     rep(diag_on, S, "the guard's diagnostic-restart node is available (%s)" % (diag or "none"))
     rep(not stray, S, "%s only on the guard's available diagnostic-restart node%s" %
         (MARKER, " (also on: " + ", ".join(stray) + ")" if stray else ""))
@@ -734,13 +912,24 @@ if a.mode == "trial":
         rep(isinstance(d, str) and bool(HEX64.fullmatch(d)), S, "manifest daily_boot_sha256 is 64 lowercase hex (%r)" % (d,))
     else:
         rep(False, S, "manifest checks: no --pack given")
-    args_ = strlist(chosen.get("bootargs"))
-    toks = kernel_params(args_[0]) if args_ else []
-    rep(("no_console_suspend", None) in toks, S, "/chosen bootargs has no_console_suspend")
-    # the built-in command line is parsed with the bootargs
+    # early_init_dt_scan_chosen(): the first bootargs, strscpy()'d into
+    # COMMAND_LINE_SIZE; CONFIG_CMDLINE only when bootargs is empty
+    # (CMDLINE_FROM_BOOTLOADER). FORCE and EXTEND change that and are not
+    # modelled; nor is bootconfig. parse_args() stops at "--".
+    for o, why in (("CMDLINE_FORCE", "CONFIG_CMDLINE replaces the bootargs"),
+                   ("CMDLINE_EXTEND", "CONFIG_CMDLINE is appended, not modelled"),
+                   ("BOOT_CONFIG", "bootconfig can add kernel parameters, not modelled")):
+        rep(cfg.get(o) != "y", S, "config: CONFIG_%s not =y (%s) (%s)" % (o, why, cfg.get(o, "not set")))
+    ba = chosen.get("bootargs")
+    ba = ba[:min(len(ba), COMMAND_LINE_SIZE) - 1].split(b"\0")[0].decode("ascii", "replace") if ba else ""
     c = cfg.get("CMDLINE", "")
     if len(c) >= 2 and c[0] == c[-1] == '"':	# a Kconfig string, escaped
         c = re.sub(r'\\(.)', r"\1", c[1:-1])
+    eff = ba if ba else c
+    toks = kernel_params(eff)
+    rep(("no_console_suspend", None) in toks, S, "kernel command line (/chosen bootargs%s) has "
+        "no_console_suspend before any \"--\"" % ("" if ba else ", empty: CONFIG_CMDLINE"))
+    # any built-in command line counts too (conservative)
     toks += kernel_params(c)
     # parameq(): '-' and '_' are the same in parameter names; no ramoops.*
     # (a parameter instance probes before the DT node, or moves it),
@@ -882,6 +1071,194 @@ def boot_loader(d):
     return parts["kernel"], "Samsung v0, page %d, %s, trailer at %d, zero to %d, id ok" % \
         (page, ", ".join(lay), pos, len(d))
 
+# ---- the loader against the r15 build of shim bbea9590 --------------------
+# The same shim build with other blobs differs only where the linker
+# script moves things: the blobs themselves, the u64 words that hold an
+# address (TEXT_BASE + offset, relocated region by region) or a blob or
+# file length (kernel_size, ramdisk_size, the header's size), the
+# ADRP + ADD/LDR immediates of the code's address references (each pair's
+# target relocated), and the build-date string. Anything else, a changed
+# instruction or opcode, a string, a table, a shifted layout, is another
+# build and fails.
+def align(v, n):
+    return (v + n - 1) // n * n
+
+def is_adrp(w):
+    return (w & 0x9f000000) == 0x90000000
+
+def adrp_off(w):
+    imm = ((w >> 29) & 3) | (((w >> 5) & 0x7ffff) << 2)
+    return (imm - (1 << 21) if imm & (1 << 20) else imm) << 12
+
+def lo12(w):
+    """ADD Xd, Xn, #imm12 or LDR/STR (unsigned offset): (Rn, Rd/Rt,
+    byte offset, writes Rd/Rt, immediate-field mask), else None"""
+    if (w & 0xffc00000) == 0x91000000:
+        return (w >> 5) & 31, w & 31, (w >> 10) & 0xfff, True, 0xffc003ff
+    if (w & 0x3b000000) == 0x39000000:
+        size, v, opc = w >> 30, (w >> 26) & 1, (w >> 22) & 3
+        scale = 4 if v and size == 0 and opc & 2 else size
+        return (w >> 5) & 31, w & 31, ((w >> 10) & 0xfff) << scale, (not v) and opc != 0, 0xffc003ff
+    return None
+
+def ends_block(w, r):
+    """a branch, or an instruction that (re)writes r: the ADRP's value ends"""
+    if (w & 0x7c000000) == 0x14000000 or (w & 0xff000010) == 0x54000000 or \
+            (w & 0x7c000000) == 0x34000000 or (w & 0xfe000000) == 0xd6000000:
+        return True
+    if (w >> 26) & 7 == 4 or (w >> 25) & 7 == 5:	# data processing: Rd
+        return w & 31 == r
+    if (w >> 25) & 5 == 4 and (w >> 22) & 1:	# a load: Rt (and Rt2)
+        return w & 31 == r or ((w >> 27) & 7 == 5 and (w >> 10) & 31 == r)
+    return False
+
+def adrp_pairs(words):
+    """(i, j): ADRP at word i, an ADD/LDR/STR at j whose base is its
+    register, before a branch or a rewrite of that register (16 words)"""
+    out = []
+    for i, w in enumerate(words):
+        if not is_adrp(w):
+            continue
+        r = w & 31
+        for j in range(i + 1, min(i + 17, len(words))):
+            x = words[j]
+            u = lo12(x)
+            if u and u[0] == r:
+                out.append((i, j))
+                if u[3] and u[1] == r:
+                    break
+                continue
+            if (is_adrp(x) and x & 31 == r) or ends_block(x, r):
+                break
+    return out
+
+def loader_vs_ref(L, R, image, dtb):
+    """(failures, layout text, ramdisk slot) for the loader L against the
+    r15 loader R"""
+    T, DL = REF["text"], REF["data"]
+    tail_r = REF["tail"]
+    bad = []
+    k0, k1 = T, T + len(image)
+    d0 = align(k1, 4096)
+    d1 = d0 + len(dtb)
+    r0 = align(d1, 4096)
+    if len(L) < r0 + DL + 8:
+        return ["loader of %d bytes is too short for the Image, the DTB and the r15 data" % len(L)], "-", None
+    # the length words of the reference (u64 outside the blobs)
+    lens_ref = {REF["kernel"][1]: "kernel", REF["ramdisk"][1]: "ramdisk", REF["dtb"][1]: "dtb",
+                REF["size"]: "size"}
+    spans_r = ((0, T), (tail_r, tail_r + DL))
+    len_pos = {}
+    for lo, hi in spans_r:
+        for p in range(lo, hi - 7, 8):
+            v = struct.unpack_from("<Q", R, p)[0]
+            if v in lens_ref:
+                len_pos[p] = lens_ref[v]
+    # .reloc_pad is BYTE(0) + ALIGN(16): the data starts 16 + DL or 8 + DL
+    # before the end; take the one whose ramdisk_size word ends the ramdisk there
+    cands = []
+    for pad in (16, 8):
+        tail = len(L) - DL - pad
+        rdl = set(struct.unpack_from("<Q", L, tail + p - tail_r)[0] for p, k in len_pos.items()
+                  if k == "ramdisk")
+        if len(rdl) == 1:
+            rl = rdl.pop()
+            cands.append((align(r0 + rl, 8) != tail or (tail + DL) % 16 != 16 - pad, tail, rl, pad))
+    if not cands:
+        return ["no ramdisk_size word where the r15 loader has it"], "-", None
+    _, tail, rl, pad = min(cands)
+    r1 = r0 + rl
+    lens_new = {"kernel": len(image), "ramdisk": rl, "dtb": len(dtb), "size": len(L)}
+    for nm, s, e, blob in (("Image", k0, k1, image), ("DTB", d0, d1, dtb)):
+        if L[s:e] != blob:
+            bad.append("%s slot %d..%d does not hold the checked %s" % (nm, s, e, nm))
+    for s, e in ((k1, d0), (d1, r0), (r1, tail), (tail + DL, len(L))):
+        if s > e or any(L[s:e]):
+            bad.append("gap %d..%d (alignment or .reloc_pad) not zero or negative" % (s, e))
+    if align(r1, 8) != tail:
+        bad.append("ramdisk end %d + ALIGN(8) is not the data start %d" % (r1, tail))
+    stack_n = align(len(L) + REF["bss"], 4096)
+    blobs = ((REF["kernel"], (k0, len(image))), (REF["dtb"], (d0, len(dtb))), (REF["ramdisk"], (r0, rl)))
+    def remap(off):
+        """the new offset of r15 loader offset off (text, blobs, data,
+        .bss from the file end, .stack ALIGN(4096) after .bss)"""
+        if 0 <= off < T:
+            return off
+        for (rs, rl_), (ns, nl) in blobs:
+            if rs <= off <= rs + rl_:
+                if off == rs + rl_:
+                    return ns + nl
+                return ns + off - rs if off - rs < nl else None
+        if tail_r <= off <= tail_r + DL:
+            return tail + off - tail_r
+        if REF["size"] <= off <= REF["size"] + REF["bss"]:
+            return len(L) + off - REF["size"]
+        if REF["stack"] <= off <= REF["stack"] + 4096:
+            return stack_n + off - REF["stack"]
+        return None
+    expl = set()
+    naddr = nlen = 0
+    for (lo, hi), shift in ((spans_r[0], 0), (spans_r[1], tail - tail_r)):
+        for p in range(lo, hi - 7, 8):
+            v = struct.unpack_from("<Q", R, p)[0]
+            w = struct.unpack_from("<Q", L, p + shift)[0]
+            if p in len_pos:
+                want, kind = lens_new[len_pos[p]], "%s length" % len_pos[p]
+                nlen += 1
+            elif TEXT_BASE <= v < TEXT_BASE + 0x8000000:
+                m = remap(v - TEXT_BASE)
+                want, kind = None if m is None else TEXT_BASE + m, "address %#x" % v
+                naddr += v != w
+            else:
+                continue
+            if w == want:
+                expl.update(range(p + shift, p + shift + 8))
+            else:
+                bad.append("u64 at %d (%s in r15) is %#x, the relocated value is %s" %
+                           (p + shift, kind, w, "unmappable" if want is None else "%#x" % want))
+    # the build date (lib/console banner "... - date YYYY-MM-DD HH:MM:SS")
+    ndate = 0
+    m = re.search(rb"date (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\0", R[tail_r:tail_r + DL])
+    if m:
+        s = tail + m.start(1)
+        if re.fullmatch(rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", L[s:s + 19]):
+            expl.update(range(s, s + 19))
+            ndate = 1
+    rw = struct.unpack("<%dI" % (T // 4), R[:T])
+    lw = struct.unpack("<%dI" % (T // 4), L[:T])
+    npair = 0
+    for i, j in adrp_pairs(rw):
+        u, v = lo12(rw[j]), lo12(lw[j])
+        if (lw[i] & 0x9f00001f) != (rw[i] & 0x9f00001f) or v is None or (lw[j] & u[4]) != (rw[j] & u[4]):
+            bad.append("ADRP pair at %d/%d: not the r15 instructions with other immediates" % (i * 4, j * 4))
+            continue
+        tr = ((i * 4) & ~0xfff) + adrp_off(rw[i]) + u[2]
+        tn = ((i * 4) & ~0xfff) + adrp_off(lw[i]) + v[2]
+        want = remap(tr)
+        if (lw[i], lw[j]) == (rw[i], rw[j]) and want is None:
+            continue			# unchanged, target in no mapped region
+        if tn != want:
+            bad.append("ADRP pair at %d/%d targets %d, r15's target %d relocates to %s" %
+                       (i * 4, j * 4, tn, tr, want))
+        elif (lw[i], lw[j]) != (rw[i], rw[j]):
+            npair += 1
+            expl.update(range(i * 4, i * 4 + 4))
+            expl.update(range(j * 4, j * 4 + 4))
+    diff = [p for p in range(T) if L[p] != R[p] and p not in expl]
+    diff += [tail + p for p in range(DL) if L[tail + p] != R[tail_r + p] and tail + p not in expl]
+    for p in diff[:8]:
+        if p < T:
+            w = p // 4 * 4
+            bad.append("text byte %d is %02x, r15 %02x (word %08x, r15 %08x)" %
+                       (p, L[p], R[p], struct.unpack_from("<I", L, w)[0], struct.unpack_from("<I", R, w)[0]))
+        else:
+            bad.append("data byte +%d is %02x, r15 %02x" % (p - tail, L[p], R[p - tail + tail_r]))
+    if len(diff) > 8:
+        bad.append("... %d differing bytes outside the blobs not explained" % len(diff))
+    return bad, "Image %d@%d, DTB %d@%d, ramdisk %d@%d, data %d@%d, .reloc_pad %d; changed and " \
+        "relocated: %d address words, %d ADRP pairs, %d date string; %d length words" % \
+        (len(image), k0, len(dtb), d0, rl, r0, DL, tail, pad, naddr, npair, ndate, nlen), L[r0:r1]
+
 if a.pack and pack_kind["."] != "directory":
     rep(False, "S4", "--pack %s is a real directory (%s): nothing in it read" % (a.pack, pack_kind["."]))
 elif a.pack:
@@ -943,6 +1320,36 @@ elif a.pack:
         rep(at >= 0 and again < 0, S, "recovery.img loader carries the checked %s exactly once (%s)" %
             (nm, "not checked: no valid boot image" if loader is None else
              "not found" if at < 0 else "at %d" % at if again < 0 else "at %d and %d" % (at, again)))
+    rep(mget("shim_commit") == SHIM_COMMIT, S, "manifest shim_commit is %s, the shim with the "
+        "force-reset bounce to BOOT (%r)" % (SHIM_COMMIT[:12], mget("shim_commit")))
+    rk = lkind(a.ref_recovery)
+    ref_loader = None
+    if rk != "regular file":
+        rep(False, S, "reference r15 recovery.img --ref-recovery %s is a regular file (%s)" % (a.ref_recovery, rk))
+    else:
+        try:
+            with open(a.ref_recovery, "rb") as f:
+                rr = f.read()
+        except OSError as e:
+            die(str(e))
+        rrh = hashlib.sha256(rr).hexdigest()
+        rep(rrh == REF_RECOVERY_SHA256, S, "reference %s is the validated r15 recovery.img %s (%s)" %
+            (a.ref_recovery, REF_RECOVERY_SHA256[:16], rrh[:16]))
+        if rrh == REF_RECOVERY_SHA256:
+            ref_loader = boot_loader(rr)[0]
+        del rr
+    if loader is None or ref_loader is None:
+        rep(False, S, "recovery.img loader is the shim %s build (r15's loader relocated to these blobs): "
+            "not checked (%s)" % (SHIM_COMMIT[:12], "no valid boot image" if loader is None else "no reference"))
+    else:
+        bad, lay, rdslot = loader_vs_ref(loader, ref_loader, image, dtb)
+        for x in bad:
+            rep(False, S, "loader not the r15 shim build: " + x)
+        rep(not bad, S, "recovery.img loader is the shim %s build: the r15 loader with only the blobs, "
+            "their relocations and the date changed (%s)" % (SHIM_COMMIT[:12], lay))
+        rh_ = hashlib.sha256(rdslot).hexdigest() if rdslot is not None else None
+        rep(rh_ is not None and mget("ramdisk_sha256") == rh_, S, "manifest ramdisk_sha256 %r = the loader's "
+            "ramdisk slot (%s)" % (mget("ramdisk_sha256"), rh_))
     ms = mget("recovery_sha256")
     rep(rh is not None and ms == rh, S, "manifest recovery_sha256 %s = sha256(recovery.img) %s" % (ms, rh))
     exp = a.expect_recovery_sha256
