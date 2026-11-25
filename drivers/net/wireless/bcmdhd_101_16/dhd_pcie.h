@@ -372,8 +372,18 @@ typedef struct dhd_bus {
 	/* System sleep resumed the endpoint but left the datapath to an owed Wi-Fi off. */
 	bool datapath_held;
 	bool datapath_held_state;	/* the dhdpcie_bus_suspend() state it held */
-	/* A drain before an RC cut timed out: no cut until the next power-on. */
+	/*
+	 * The last drain of the bus busy contexts timed out: one may still be
+	 * inside the BARs. No RC cut on any path (mirrored to the RC driver)
+	 * and no BAR unmap until a drain completes.
+	 */
 	bool rc_cut_blocked;
+	/* MASTER not confirmed clear with the link up and the RC kept on. */
+	bool ep_dma_live;
+	/* An off kept the DMA rings (ep_dma_live): freed before the next on. */
+	bool prot_reset_owed;
+	/* An off kept the BARs mapped (rc_cut_blocked): unmapped before the next on. */
+	bool bars_kept;
 	bool	d2h_intr_method;
 #ifdef SUPPORT_LINKDOWN_RECOVERY
 #if defined(CONFIG_ARCH_MSM) || (defined(CONFIG_ARCH_EXYNOS) && \
@@ -727,6 +737,8 @@ extern int dhdpcie_start_host_dev(dhd_bus_t *bus);
 extern int dhdpcie_stop_host_dev(dhd_bus_t *bus);
 extern int dhdpcie_disable_device(dhd_bus_t *bus);
 extern bool dhdpcie_bus_quiesce_for_rc_off(dhd_bus_t *bus);
+extern bool dhdpcie_bus_redrain(dhd_bus_t *bus);
+extern void dhdpcie_bus_set_cut_blocked(dhd_bus_t *bus, bool blocked);
 extern bool dhdpcie_bus_rc_up(dhd_bus_t *bus);
 extern int dhdpcie_alloc_resource(dhd_bus_t *bus);
 extern void dhdpcie_free_resource(dhd_bus_t *bus);

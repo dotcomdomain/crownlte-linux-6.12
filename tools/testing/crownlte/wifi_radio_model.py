@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0
 """
 Host-side model of the crownlte Wi-Fi radio on/off state machine
-(BCM4361 behind the Exynos 9810 PCIe RC, bcmdhd_101_16, sleep-r14 round 12).
+(BCM4361 behind the Exynos 9810 PCIe RC, bcmdhd_101_16, sleep-r14 round 13).
 
 Every reachable state is enumerated (breadth-first to a fixpoint, so every
 operation sequence of any length is covered) and checked for:
 
   liveness  From any reachable state, once the hardware works again (REG_ON
-            writes and link training succeed), one HAL restart (close swlan0
+            writes and link training succeed, and no bus busy context is
+            stuck: every drain completes), one HAL restart (close swlan0
             and wlan0 if up, then open wlan0) brings Wi-Fi up: wlan0 open,
             bus DATA, RC up, REG_ON high, no link-down mark.
   cfg       DHD never reads endpoint config space while the RC is not up.
@@ -16,28 +17,47 @@ operation sequence of any length is covered) and checked for:
             is not marked link-down.
   cut       The RC is never cut under live datapath users (wlan0/swlan0
             traffic, DPC, IRQ) before is_linkdown is published and they
-            are stopped, nor after a drain of the bus busy contexts timed
-            out (publishing does not finish a context already past its check).
+            are stopped, nor while a bus busy context outlived a drain
+            (publishing does not finish a context already past its check),
+            on any cut path: the Wi-Fi off, the power-on cycle of a lost
+            link, and system sleep (the RC's suspend_noirq).
+  unmap     The BARs are never unmapped while such a context may be inside.
+  dma       The DMA rings are never freed while the endpoint may still
+            master DMA (MASTER not confirmed clear, link up, RC on, REG_ON
+            high).
   cto       A CTO recovery queued in one radio power session never runs in
             a later one.
-  enable    An open (wlan0 or swlan0) that collides with system sleep ends
-            in the same state as the same open made after the resume.
+  enable    An open (wlan0 or swlan0) that meets system sleep wins over it:
+            every outcome of the plain open is possible, and the only other
+            outcome is a visible failure that changes nothing. No interface
+            ever comes up without an open by its user.
   inv       Internal invariants (RC up implies REG_ON high; g_wifi_on false
-            implies DHD_BUS_DOWN).
+            implies DHD_BUS_DOWN; rc_cut_blocked implies DHD_BUS_DOWN).
 
 A second, separate check (LOCK_PATHS) builds the wait-for graph of RTNL,
-dhd_net_if_mutex, the wiphy lock and the DHD deferred work (a flush or
-cancel_work_sync() waits for it like a lock) over the paths that take them,
-and requires it free of cycles not serialized by a common outer lock.
+dhd_net_if_mutex, the wiphy lock and the DHD works (a flush or
+cancel_work_sync() waits for a work like a lock) over the paths that take
+them, and requires it free of cycles not serialized by a common outer lock.
+Each rtnl_unlock() after a netdev unregister includes netdev_run_todo(): it
+takes RTNL again and waits for the netdev's references, which RTNL holders
+may need to drop.
+
+Drains are nondeterministic everywhere (Wi-Fi off, its MASTER fallback, the
+power-on and system-sleep redrains, PCI remove): each either completes or
+leaves a busy context behind. 'busy' is that truth, 'blocked' what the
+driver believes (rc_cut_blocked). PCI remove ends the instance: contexts
+that outlive its drain are not modelled past dhd_detach().
 
 The model mirrors the decisions of the real code; each function names the
 kernel function it stands for. Not modelled: the sleep reservation and the
 owed-off machinery (dhd_pcie_linux.c radio gate; covered by earlier rounds)
-except an open colliding with it, dynamic P2P/AP vifs beyond the stale
-firmware vif, and SDIO.
+except an open meeting it and a system sleep with Wi-Fi off (the healthy
+s2idle with Wi-Fi up is unchanged and not modelled), the time an open
+waits, dynamic P2P/AP vifs beyond the stale firmware vif, and SDIO.
 
 Mutants re-introduce one HEAD (596e5aff6 for round 11, 7324f8757 for round
-12) decision each; "head" and "head12" combine them.
+12, 162eb5691 for round 13) decision each; "head", "head12" and "head13"
+combine them.
 Run: python3 wifi_radio_model.py [-v]
 """
 
@@ -64,7 +84,12 @@ FIELDS = (
     'hang',       # hang_was_sent
     'hw_fail',    # environment: WLAN_REG_ON low writes fail (transient)
     'train_fail', # environment: RC link training fails (transient)
-    'blocked',    # dhd_bus_t.rc_cut_blocked: a busy context outlived a drain
+    'blocked',    # dhd_bus_t.rc_cut_blocked (driver belief, mirrored to the RC)
+    'busy',       # truth: a bus busy context outlived the last drain
+    'ep_dma',     # endpoint may master DMA (MASTER unconfirmed, link up, RC on)
+    'prot_owed',  # dhd_bus_t.prot_reset_owed: an off kept the DMA rings
+    'bars_kept',  # dhd_bus_t.bars_kept: an off kept the BARs mapped
+    'open_owed',  # round 12 only: an open redone by the radio work
     'bound',      # DHD bound to the endpoint (a failed probe leaves it unbound)
     'saved_bad',  # pci_dev saved header all-ones (PCI core PM while unbound)
     'cto_en',     # dhd_bus_t.cto_enable (reset by every dongle attach)
@@ -102,12 +127,34 @@ MUTANTS = {
     'cto_runtime_enable':
         'the cto_prevention IOVAR enables CTO at runtime; its recovery work '
         'is not ordered against power cycles (R12-4)',
-    'no_open_retry':
-        'an open that collides with system sleep returns -EBUSY and nothing '
-        'redoes it (R12-5)',
+    'open_no_abort':
+        'an open that meets system sleep waits for it and returns -EBUSY; it '
+        'does not abort the sleep (R12-5, R13-2)',
     'failed_retrain_keeps_data':
         'model gap of round 11: a failed retrain leaves the bus in DATA '
         '(the code leaves DHD_BUS_SUSPEND); not a code mutant',
+    # Round 13 (162eb5691 decisions).
+    'owed_open_retry':
+        'an open that gave up on system sleep is owed and redone by the radio '
+        'work after the sleep; a DOWN of the down netdev does not cancel it (R13-2)',
+    'drain1_ignored':
+        'the first drain of the Wi-Fi off does not decide rc_cut_blocked: only '
+        'the MASTER fallback\'s drain does (R13-3)',
+    'unmap_before_master':
+        'the Wi-Fi off unmaps the BARs before the MASTER check, whatever the '
+        'drain left (R13-3)',
+    'free_rings_dma_live':
+        'the Wi-Fi off frees the DMA rings with MASTER unconfirmed, the link '
+        'up and the RC kept on, before REG_ON low (R13-3)',
+    'poweron_cycles_blocked':
+        'a power-on clears rc_cut_blocked and cycles an RC with its link lost '
+        'without a redrain (R13-3)',
+    'sleep_ignores_block':
+        'system sleep with Wi-Fi off skips DHD\'s checks and the RC\'s '
+        'suspend_noirq cuts an RC the drain kept on (R13-4)',
+    'remove_frees_dma_live':
+        'PCI remove frees the DMA rings although the endpoint may still master '
+        'DMA (REG_ON low failed)',
 }
 # Single mutants the fixed design masks with a second, independent layer
 # (each is caught together with that layer's mutant, see COMBOS).
@@ -116,7 +163,6 @@ EQUIVALENT = {
     'off_keeps_linkdown': 'the next power-on clears is_linkdown',
     'global_accel': 'a confirmed REG_ON low clears the accel state anyway',
     'remove_closes_wlan0_only': 'the fallback cut quiesces the datapath first',
-    'cut_before_publish': 'remove closed every DHD netdev before the fallback',
     'failed_retrain_keeps_data': 'the off handles SUSPEND and DATA alike',
 }
 COMBOS = {
@@ -125,15 +171,20 @@ COMBOS = {
     'head': ('off_fails_on_old_error', 'no_rc_check', 'global_accel',
              'remove_closes_wlan0_only', 'cut_before_publish'),
     'head12': ('cut_after_failed_drain', 'bar_check_saved_header',
-               'cto_runtime_enable', 'no_open_retry'),
+               'cto_runtime_enable', 'open_no_abort'),
+    'head13': ('open_no_abort', 'owed_open_retry', 'drain1_ignored',
+               'unmap_before_master', 'free_rings_dma_live',
+               'poweron_cycles_blocked', 'sleep_ignores_block',
+               'remove_frees_dma_live'),
 }
 
 
 class Ctx:
     """One run of one operation along one choice sequence."""
 
-    def __init__(self, state, mut, choices):
+    def __init__(self, state, mut, choices, heal=False):
         self.s = dict(zip(FIELDS, state))
+        self.heal = heal                # liveness: every drain completes
         self.mut = mut
         self.viol = []
         self.choices = choices
@@ -180,13 +231,40 @@ def send_hang(c):
 
 # --- PCIe glue (dhd_pcie_linux.c, dhd_pcie.c) ---------------------------
 
+def drain(c, decides=True):
+    """dhdpcie_advertise_bus_cleanup() / dhdpcie_bus_redrain(): every bus busy
+    context finishes, or one outlives the wait. The result decides
+    rc_cut_blocked (dhdpcie_bus_set_cut_blocked(), mirrored to the RC)."""
+    s = c.s
+    done = True if c.heal else c.choose(2) == 0
+    s['busy'] = not done
+    if decides:
+        s['blocked'] = not done
+    return done
+
+
 def rc_cut(c, users_live, published):
-    """exynos_pcie_pm_suspend(), the RC power-off itself"""
+    """ex_poweroff_locked(), the RC power-off itself (PERST resets the endpoint)"""
     if users_live and not published:
         c.bad('cut', 'RC cut under live datapath, is_linkdown not yet published')
-    if c.s['blocked']:
+    if c.s['busy']:
         c.bad('cut', 'RC cut while a busy context outlived the drain')
+    c.s['ep_dma'] = False
     c.s['rc'] = OFF
+
+
+def unmap(c):
+    """dhdpcie_bus_free_resource()"""
+    if c.s['busy']:
+        c.bad('unmap', 'BARs unmapped while a busy context may be inside')
+    c.s['bars_kept'] = False
+
+
+def prot_reset(c):
+    """dhd_prot_reset(), dhd_clear(): the DMA rings are freed"""
+    if c.s['ep_dma']:
+        c.bad('dma', 'DMA rings freed while the endpoint may master DMA')
+    c.s['prot_owed'] = False
 
 
 def stop_host(c):
@@ -197,8 +275,11 @@ def stop_host(c):
 
 
 def disable_device(c, users_live):
-    """dhdpcie_disable_device(): RC check, MASTER readback, fallback cut."""
+    """dhdpcie_disable_device(): RC check, MASTER readback, fallback cut.
+    Leaves ep_dma set when MASTER was not confirmed clear with the link up
+    and a timed-out drain kept the RC on."""
     s = c.s
+    s['ep_dma'] = False
     if c.m('no_rc_check'):
         c.cfg_read('MASTER readback')
         if s['rc'] == UP and c.choose(2) == 0:
@@ -218,28 +299,70 @@ def disable_device(c, users_live):
         s['linkdown'] = True
         return
     # dhdpcie_bus_quiesce_for_rc_off(): publish, stop TX, drain busy contexts.
+    rc = s['rc']
     s['linkdown'] = True
-    if c.choose(2) == 1:                # the drain timed out
+    if not drain(c):                    # the drain timed out
         if c.m('cut_after_failed_drain'):
-            s['blocked'] = True         # the context is still there
             rc_cut(c, users_live, published=True)
             s['blocked'] = False        # (HEAD has no such flag)
             return
-        s['blocked'] = True             # RC kept on, logged
+        if rc == UP:                    # RC kept on, link up, MASTER unknown
+            s['ep_dma'] = True
         return
-    s['blocked'] = False                # the bus is idle now
     rc_cut(c, users_live, published=True)   # IRQ and DPC stopped, then cut
 
 
 def start_host(c):
     """dhdpcie_start_host_dev() -> exynos_pcie_pm_resume() (ex_poweron_locked):
-    clears rc_cut_blocked; a link found lost is power-cycled first."""
+    an RC up with its link is left alone; a lost link is power-cycled first,
+    which the RC refuses while the cut is held."""
     s = c.s
-    s['blocked'] = False
+    if c.m('poweron_cycles_blocked'):
+        s['blocked'] = False            # round 12: cleared at every power-on
+    if s['rc'] == UP:
+        return 0
+    if s['rc'] == PARTIAL:
+        if s['blocked']:
+            return ERR                  # -EBUSY: power-on needs a cycle, held
+        rc_cut(c, False, True)
     if s['train_fail'] or not s['reg_on']:
         s['rc'] = OFF                   # a failed power-on powers the RC off
         return ERR
     s['rc'] = UP
+    return 0
+
+
+def unmap_bars(c):
+    """dhdpcie_bus_unmap_bars(): no unmap while a context may be inside."""
+    if c.s['blocked']:
+        c.s['bars_kept'] = True
+        return
+    unmap(c)
+
+
+def prot_teardown(c):
+    """dhdpcie_bus_prot_teardown(): REG_ON low before freeing the rings under
+    an endpoint that may master DMA; keep them if that fails."""
+    s = c.s
+    if s['ep_dma'] and not c.m('free_rings_dma_live'):
+        set_power_low(c)
+        if s['ep_dma']:
+            s['prot_owed'] = True
+            return
+    prot_reset(c)
+
+
+def power_on_prep(c):
+    """dhdpcie_bus_power_on_prep(): redrain a held cut, then free what the
+    last off kept (rings after an RC cut, BARs)."""
+    s = c.s
+    if s['blocked'] and not c.m('poweron_cycles_blocked') and not drain(c):
+        return ERR                      # BCME_BUSY: power-on refused
+    if s['prot_owed']:
+        stop_host(c)                    # PERST: the endpoint stops mastering
+        prot_reset(c)
+    if s['bars_kept']:
+        unmap(c)
     return 0
 
 
@@ -248,14 +371,18 @@ def devreset_off(c):
     s = c.s
     if not c.m('no_rc_check') and s['rc'] != UP:
         s['linkdown'] = True            # idempotent off: teardown off the BARs
+    drain(c, decides=not c.m('drain1_ignored'))   # dhdpcie_advertise_bus_cleanup()
     if s['bus'] != DOWN:
         c.mmio('dhd_bus_stop/intr disable/release')
-        disable_device(c, users_live=False)   # datapath stopped by advertise_bus_cleanup
-        stop_host(c)                    # dhdpcie_bus_stop_host_dev()
-        s['bus'] = DOWN
-    else:
+    if c.m('unmap_before_master'):
+        unmap(c)
         disable_device(c, users_live=False)
-        stop_host(c)
+    else:
+        disable_device(c, users_live=False)   # datapath stopped by the drain
+        unmap_bars(c)
+    prot_teardown(c)
+    stop_host(c)                        # dhdpcie_bus_stop_host_dev()
+    s['bus'] = DOWN
     ret = ERR if c.errors() else 0      # wrapper: "retrun error due to query errors"
     s['iface_err'] = False              # wrapper clears the recovery flags (flag TRUE)
     return ret
@@ -265,7 +392,7 @@ def devreset_on(c):
     """dhd_net_bus_devreset(FALSE) -> dhd_bus_devreset(FALSE)"""
     s = c.s
     if s['bus'] == DOWN:
-        if start_host(c):
+        if power_on_prep(c) or start_host(c):
             ret = ERR
         else:
             if not c.m('on_keeps_linkdown'):
@@ -326,6 +453,7 @@ def set_power_low(c):
     if s['hw_fail']:
         return ERR
     s['reg_on'] = False
+    s['ep_dma'] = False                 # the endpoint is reset
     s['fw_vif'] = False                 # chip off: firmware interfaces gone
     if s['rc'] == UP:
         s['rc'] = PARTIAL               # an RC kept on loses the link
@@ -450,6 +578,8 @@ def dhd_open_primary(c):
 def op_open_wlan0(c):
     if not c.s['wlan0'] and dhd_open_primary(c) == 0:
         c.s['wlan0'] = True
+        if c.s['open_owed'] == 'wlan0':
+            c.s['open_owed'] = None
 
 
 def op_close_wlan0(c):
@@ -475,6 +605,8 @@ def op_open_swlan0(c):
         return
     if if_add(c) == 0:
         s['swlan0'] = True
+        if s['open_owed'] == 'swlan0':
+            s['open_owed'] = None
 
 
 def op_close_swlan0(c):
@@ -525,6 +657,7 @@ def op_link_down(c):
     s = c.s
     if s['bus'] == DATA and s['rc'] == UP:
         s['rc'] = PARTIAL
+        s['ep_dma'] = False             # DL_Down resets the endpoint
         s['linkdown'] = True
         send_hang(c)
 
@@ -545,11 +678,18 @@ def remove(c):
     op_close_wlan0(c)                   # dhd_radio_close_for_remove()
     users_live = s['bus'] == DATA and (s['swlan0'] or s['wlan0'] or s['up'])
     disable_device(c, users_live)
+    if s['ep_dma']:
+        set_power_low(c)                # WLAN_REG_ON low stops the DMA
     if c.m('no_rc_check'):
         c.cfg_read('remove presence check')
     if s['bus'] != DOWN:
         c.mmio('dhd_detach teardown')
     op_close_swlan0(c)                  # unregister_netdev() closes what is left
+    # dhd_detach(): the rings are freed unless the DMA may be live (leaked).
+    if not s['ep_dma'] or c.m('remove_frees_dma_live'):
+        prot_reset(c)
+    # The instance ends (its contexts with dhd_detach()), and its RC hold.
+    s.update(busy=False, blocked=False, bars_kept=False, prot_owed=False)
 
 
 def probe(c):
@@ -558,7 +698,8 @@ def probe(c):
     recovery) new."""
     s = c.s
     s.update(force=False, linkdown=False, iface_err=False, bus=DOWN, up=False,
-             wlan0=False, swlan0=False, hang=False, blocked=False,
+             wlan0=False, swlan0=False, hang=False, blocked=False, busy=False,
+             ep_dma=False, prot_owed=False, bars_kept=False, open_owed=None,
              cto_en=False, cto_work=NOWORK)
     if not c.m('global_accel'):
         s['accel'] = False              # per instance
@@ -651,20 +792,60 @@ def op_cto_work(c):
 
 # --- opens colliding with system sleep (dhd_open_gated(), radio_close_work) ---
 
-def op_open_in_sleep(c):
-    """wlan0 ndo_open while system sleep holds the radio: -EBUSY; the open is
-    owed and the work opens wlan0 once the sleep (a successful round trip)
-    has ended, unless it came up meanwhile."""
-    if c.s['wlan0'] or c.m('no_open_retry'):
+def open_in_sleep(c, name, plain):
+    """ndo_open while system sleep holds the radio (dhdpcie_netdev_op_begin()):
+    the open aborts the sleep (pm_system_wakeup()) and either gets the radio
+    once the resume or rollback releases it (choice 0), then opens as usual,
+    or gives up after DHDPCIE_OPEN_WAIT_MS (choice 1): -EBUSY, nothing owed."""
+    s = c.s
+    if s[name]:
         return
-    op_open_wlan0(c)                    # dev_open() from dhd_radio_close_work()
+    if c.m('open_no_abort'):
+        released = False                # waits out a sleep nobody ends
+    else:
+        released = c.choose(2) == 0
+    if released:
+        plain(c)
+    elif c.m('owed_open_retry'):
+        s['open_owed'] = name           # round 12: redone after the sleep
+
+
+def op_open_in_sleep(c):
+    open_in_sleep(c, 'wlan0', op_open_wlan0)
 
 
 def op_hotspot_in_sleep(c):
     """The same for swlan0 (dhd_static_if_open())."""
-    if c.s['swlan0'] or c.m('no_open_retry'):
+    open_in_sleep(c, 'swlan0', op_open_swlan0)
+
+
+def op_radio_work(c):
+    """dhd_radio_close_work() after a sleep: the owed off (not modelled here);
+    round 12 also opened what was owed, unless it was opened meanwhile (a
+    DOWN of the down netdev never reaches ndo_stop and left it owed)."""
+    s = c.s
+    owed, s['open_owed'] = s['open_owed'], None
+    if owed == 'wlan0' and not s['wlan0']:
+        op_open_wlan0(c)
+    elif owed == 'swlan0' and not s['swlan0']:
+        op_open_swlan0(c)
+
+
+def op_sleep_wifi_off(c):
+    """System sleep with Wi-Fi off (dongle_reset): dhdpcie_pci_suspend()
+    redrains a held cut and refuses the sleep if a context is still there;
+    the RC's suspend_noirq powers off an RC left on (refused while held),
+    and resume_noirq powers it on again (no link with REG_ON low)."""
+    s = c.s
+    if s['bus'] != DOWN:
         return
-    op_open_swlan0(c)
+    if not c.m('sleep_ignores_block'):
+        if s['blocked'] and not drain(c):
+            return                      # -EBUSY: sleep refused
+    if s['rc'] == OFF:
+        return
+    rc_cut(c, False, True)              # ex_suspend_noirq()
+    s['rc'] = UP if s['reg_on'] and not s['train_fail'] else OFF
 
 
 def bound_only(fn):
@@ -693,18 +874,23 @@ OPS = [
     ('cto_work', bound_only(op_cto_work)),
     ('open_in_sleep', bound_only(op_open_in_sleep)),
     ('hotspot_in_sleep', bound_only(op_hotspot_in_sleep)),
+    ('radio_work', bound_only(op_radio_work)),
+    ('sleep_wifi_off', bound_only(op_sleep_wifi_off)),
 ]
+# Only these bring an interface up ('enable': no interface up behind its user).
+OPENING_OPS = {'open', 'hotspot_on', 'open_in_sleep', 'hotspot_in_sleep',
+               'hal_restart'}
 # The 'enable' property: each colliding open against the plain open.
 ENABLE_PAIRS = [('open_in_sleep', 'open'), ('hotspot_in_sleep', 'hotspot_on')]
 
 
-def run_all(state, fn, mut):
+def run_all(state, fn, mut, heal=False):
     """All outcomes of fn on state over its internal choices."""
     out = []
     stack = [()]
     while stack:
         prefix = stack.pop()
-        c = Ctx(state, mut, prefix)
+        c = Ctx(state, mut, prefix, heal)
         fn(c)
         out.append((c.state(), c.viol))
         for i in range(len(prefix), len(c.arity)):
@@ -721,6 +907,8 @@ def invariants(st):
         v.append(('inv', 'RC up with REG_ON low'))
     if not s['wifi_on'] and s['bus'] != DOWN:
         v.append(('inv', 'g_wifi_on false with bus %s' % s['bus']))
+    if s['blocked'] and s['bus'] != DOWN:
+        v.append(('inv', 'rc_cut_blocked with bus %s' % s['bus']))
     return v
 
 
@@ -734,8 +922,9 @@ def initial(mut):
     base = dict(reg_on=True, rc=UP, bus=DOWN, linkdown=False, iface_err=False,
                 force=False, accel=False, wifi_on=True, up=False, wlan0=False,
                 swlan0=False, fw_vif=False, hang=False, hw_fail=False,
-                train_fail=False, blocked=False, bound=True, saved_bad=False,
-                cto_en=False, cto_work=NOWORK)
+                train_fail=False, blocked=False, busy=False, ep_dma=False,
+                prot_owed=False, bars_kept=False, open_owed=None, bound=True,
+                saved_bad=False, cto_en=False, cto_work=NOWORK)
     st = tuple(base[f] for f in FIELDS)
     # Boot: the platform probe powered the radio and trained the link; the
     # registration off finds MASTER clear (first choice).
@@ -773,20 +962,29 @@ def check(mut, verbose=False):
         results = {}
         for name, fn in OPS:
             results[name] = run_all(st, fn, mut)
+            up0 = dict(zip(FIELDS, st))
             for nst, viol in results[name]:
                 transitions += 1
                 for kind, what in viol:
                     note(kind, what, st, [name])
+                up1 = dict(zip(FIELDS, nst))
+                if name not in OPENING_OPS and any(
+                        up1[i] and not up0[i] for i in ('wlan0', 'swlan0')):
+                    note('enable', 'an interface came up without an open by its '
+                         'user', st, [name])
                 if nst not in parent:
                     parent[nst] = (st, name)
                     depth[nst] = depth[st] + 1
                     q.append(nst)
-        # enable: an open that collided with sleep ends like a plain open.
+        # enable: an open that meets sleep wins over it, or fails visibly.
         for slept, plain in ENABLE_PAIRS:
             a = {nst for nst, _ in results[slept]}
             b = {nst for nst, _ in results[plain]}
-            if a != b:
-                note('enable', '%s does not end like %s' % (slept, plain), st, [slept])
+            if not b <= a:
+                note('enable', '%s cannot end like %s' % (slept, plain), st, [slept])
+            if not a <= b | {st}:
+                note('enable', '%s leaves state behind when it fails' % slept,
+                     st, [slept])
 
     # Liveness: hardware works again, then (bind if unbound and) one HAL restart.
     live_fail = 0
@@ -794,7 +992,7 @@ def check(mut, verbose=False):
         s = dict(zip(FIELDS, st))
         s.update(hw_fail=False, train_fail=False)
         healed = tuple(s[f] for f in FIELDS)
-        for nst, viol in run_all(healed, op_recover, mut):
+        for nst, viol in run_all(healed, op_recover, mut, heal=True):
             if viol or not wifi_up(nst):
                 live_fail += 1
                 note('liveness', 'HAL restart leaves Wi-Fi %s' %
@@ -817,8 +1015,8 @@ def check(mut, verbose=False):
 
 
 # Review traces: (op, choices) steps, and the HEAD combination they break.
-# In disable_device: choice 1 at the MASTER readback = not confirmed clear;
-# at the fallback = the drain timed out.
+# In a Wi-Fi off: the first drain, then in disable_device the MASTER
+# readback (1 = not confirmed clear), then the fallback's drain (1 = timed out).
 SCENARIOS = {
     'R11-1 IF_DEL in sleep, IF_ADD collision, HAL restart':
         ([('open', ()), ('if_del_fail_sleep', ()), ('if_add', ()),
@@ -833,80 +1031,118 @@ SCENARIOS = {
         ([('open', ()), ('close', ()), ('unbind_sleep_rebind', ()),
           ('hal_restart', ())], 'head12'),
     'R12-3 link lost, HAL restart whose drain times out':
-        ([('open', ()), ('link_down', ()), ('hal_restart', (1,))], 'head12'),
+        ([('open', ()), ('link_down', ()), ('hal_restart', (0, 1))], 'head12'),
     'R12-4 CTO on at runtime, CTO, forced off, on, recovery runs':
         ([('open', ()), ('cto_enable', ()), ('cto_irq', ()),
           ('if_del_fail_sleep', ()), ('close', ()), ('open', ()),
           ('cto_work', ())], 'head12'),
     'R12-5 Wi-Fi on collides with system sleep':
         ([('open_in_sleep', ())], 'head12'),
+    # close choices: first drain, MASTER readback, fallback drain (1 = bad).
+    'R13-2 Wi-Fi on gives up on sleep, user DOWN, radio work (stays down)':
+        ([('open_in_sleep', (1,)), ('close', ()), ('radio_work', ())], 'head13', False),
+    'R13-3 forced off, first drain times out, MASTER confirmed, restart':
+        ([('open', ()), ('if_del_fail_sleep', ()), ('close', (1, 0)),
+          ('hal_restart', ())], 'head13'),
+    'R13-3 forced off, MASTER unconfirmed, fallback drain times out, restart':
+        ([('open', ()), ('if_del_fail_sleep', ()), ('close', (0, 1, 1)),
+          ('hal_restart', ())], 'head13'),
+    'R13-4 off with the RC held, system sleep (context still there), restart':
+        ([('open', ()), ('if_del_fail_sleep', ()), ('close', (1, 0)),
+          ('sleep_wifi_off', (1,)), ('hal_restart', ())], 'head13'),
 }
 
 
-def scenario(steps, mut):
+def scenario(steps, mut, want_up=True):
     st = initial(mut)
     ops = dict(OPS)
     viol = []
     for name, choices in steps:
         c = Ctx(st, mut, choices)
+        before = dict(zip(FIELDS, st))
         ops[name](c)
         viol += c.viol
         st = c.state()
+        after = dict(zip(FIELDS, st))
+        if name not in OPENING_OPS and any(after[i] and not before[i]
+                                           for i in ('wlan0', 'swlan0')):
+            viol.append(('enable', 'an interface came up without an open by its user'))
     # A second HAL restart shows whether the failure is a loop.
     c = Ctx(st, mut, ())
     op_recover(c)
-    return wifi_up(st) and not viol, viol, wifi_up(c.state())
+    return (wifi_up(st) or not want_up) and not viol, viol, wifi_up(c.state())
 
 
-# --- lock wait-for graph (finding R12-2) ------------------------------------
+# --- lock wait-for graph (findings R12-2, R13-1) ------------------------------
 #
 # Each path is a list of steps: ('lock', L) blocks until L is free, ('unlock',
 # L), ('wait', L) blocks until whoever holds L releases it without taking it
-# (cancel_work_sync()/flush of the deferred work, held by its handler), and
-# ('try', L, X) polls L but gives up while L's holder waits for X
-# (dhd_deferred_rtnl_lock(): a close holding RTNL waits for the work).
+# (cancel_work_sync()/flush of a work, held by its handler; or the netdev
+# reference wait, see TODO), and ('try', L, X) polls L but gives up while L's
+# holder waits for X (round 12's dhd_deferred_rtnl_lock()).
 # Locks: rtnl, net_if (dhd_net_if_mutex), wiphy (cfg80211 wiphy mutex, taken
-# by the netdev notifier on register/unregister), work (the DHD deferred
-# work: held by the running handler).
+# by the netdev notifier on register/unregister), work (the shared DHD
+# deferred work), ifev (the IF event work), radio (the radio close work).
+#
+# TODO: the rtnl_unlock() after an unregister_netdevice() runs
+# netdev_run_todo(): netdev_wait_allrefs_any() takes RTNL again (rebroadcast,
+# linkwatch) and waits for the netdev's references, which holders of RTNL
+# (linkwatch, notifiers) may need to drop: a wait on whoever holds RTNL.
 
-def lock_paths(mut):
+TODO = [('lock', 'rtnl'), ('unlock', 'rtnl'), ('wait', 'rtnl')]
+
+
+def lock_paths(mut, todo=True):
     m = mut.__contains__
-    worker_rtnl = ('lock', 'rtnl') if m('worker_blocks_on_rtnl') else ('try', 'rtnl', 'work')
-    if m('worker_mutex_before_rtnl'):
-        # HEAD: net_if, then register_netdev()/unregister_netdev() take RTNL.
-        ifdel = [('lock', 'work'), ('lock', 'net_if'), ('lock', 'rtnl'),
-                 ('lock', 'wiphy'), ('unlock', 'wiphy'), ('unlock', 'rtnl'),
-                 ('unlock', 'net_if'), ('unlock', 'work')]
+    t = TODO if todo else []
+    if m('if_events_on_deferred_work'):
+        # Round 12 (162eb5691): IF_ADD/IF_DEL on the shared deferred work,
+        # polling RTNL until a close waits for the work.
+        ifev = [('lock', 'work'), ('try', 'rtnl', 'work'), ('lock', 'net_if'),
+                ('lock', 'wiphy'), ('unlock', 'wiphy'), ('unlock', 'net_if'),
+                ('unlock', 'rtnl')] + t + [('unlock', 'work')]
+    elif m('worker_mutex_before_rtnl'):
+        ifev = [('lock', 'ifev'), ('lock', 'net_if'), ('lock', 'rtnl'),
+                ('lock', 'wiphy'), ('unlock', 'wiphy'), ('unlock', 'rtnl')] + t + \
+               [('unlock', 'net_if'), ('unlock', 'ifev')]
     else:
-        ifdel = [('lock', 'work'), worker_rtnl, ('lock', 'net_if'),
-                 ('lock', 'wiphy'), ('unlock', 'wiphy'), ('unlock', 'net_if'),
-                 ('unlock', 'rtnl'), ('unlock', 'work')]
+        # dhd_if_event_work(): RTNL, then net_if; the todo runs with no lock.
+        ifev = [('lock', 'ifev'), ('lock', 'rtnl'), ('lock', 'net_if'),
+                ('lock', 'wiphy'), ('unlock', 'wiphy'), ('unlock', 'net_if'),
+                ('unlock', 'rtnl')] + t + [('unlock', 'ifev')]
     if m('detach_mutex_before_rtnl'):
         detach = [('lock', 'net_if'), ('lock', 'rtnl'), ('lock', 'wiphy'),
-                  ('unlock', 'wiphy'), ('unlock', 'rtnl'), ('unlock', 'net_if')]
+                  ('unlock', 'wiphy'), ('unlock', 'rtnl')] + t + [('unlock', 'net_if')]
     else:
         detach = [('lock', 'rtnl'), ('lock', 'net_if'), ('lock', 'wiphy'),
-                  ('unlock', 'wiphy'), ('unlock', 'net_if'), ('unlock', 'rtnl')]
+                  ('unlock', 'wiphy'), ('unlock', 'net_if'), ('unlock', 'rtnl')] + t
+    # __dhd_stop() of the primary (ndo_stop, the owed close, remove's close):
+    # removes the vifs under net_if, drops the queued IF events, waits for
+    # the deferred work; its caller's rtnl_unlock() runs the todo.
+    close = [('lock', 'rtnl'), ('lock', 'net_if'), ('lock', 'wiphy'),
+             ('unlock', 'wiphy'), ('unlock', 'net_if')]
+    if m('close_waits_if_work'):
+        close.append(('wait', 'ifev'))
+    close += [('wait', 'work'), ('unlock', 'rtnl')] + t
     return {
-        # __dhd_stop() of the primary (ndo_stop, the owed close work, remove):
-        # removes the vifs under net_if, then waits for the deferred work.
-        'close': [('lock', 'rtnl'), ('lock', 'net_if'), ('lock', 'wiphy'),
-                  ('unlock', 'wiphy'), ('unlock', 'net_if'), ('wait', 'work'),
-                  ('unlock', 'rtnl')],
-        'deferred IF_DEL/IF_ADD': ifdel,
+        'close': close,
+        'IF_ADD/IF_DEL': ifev,
         'deferred set_mac/mcast': [('lock', 'work'), ('lock', 'net_if'),
                                    ('unlock', 'net_if'), ('unlock', 'work')],
         # nl80211 del_interface -> P2P discovery delete (wl_cfg80211.c).
         'p2p delete': [('lock', 'rtnl'), ('lock', 'wiphy'), ('lock', 'net_if'),
-                       ('unlock', 'net_if'), ('unlock', 'wiphy'), ('unlock', 'rtnl')],
+                       ('unlock', 'net_if'), ('unlock', 'wiphy'), ('unlock', 'rtnl')] + t,
         # Private ioctl / ndo_open: wl_android_wifi_on/off.
         'wifi on/off': [('lock', 'rtnl'), ('lock', 'net_if'), ('unlock', 'net_if'),
                         ('unlock', 'rtnl')],
         'detach vif cleanup': detach,
+        # dhd_radio_close_cancel() (remove, detach): no lock held.
+        'remove/detach work cancel': [('wait', 'radio'), ('wait', 'ifev')],
         'detach deferred deinit': [('wait', 'work')],
-        # dhd_radio_close_work(): owed off and deferred opens under RTNL.
-        'radio work': [('lock', 'rtnl'), ('lock', 'net_if'), ('unlock', 'net_if'),
-                       ('wait', 'work'), ('unlock', 'rtnl')],
+        # dhd_radio_close_work(): the owed off under RTNL (a close).
+        'radio work': [('lock', 'radio'), ('lock', 'rtnl'), ('lock', 'net_if'),
+                       ('unlock', 'net_if'), ('wait', 'work'), ('unlock', 'rtnl')] +
+                      t + [('unlock', 'radio')],
     }
 
 
@@ -929,11 +1165,11 @@ def lock_edges(paths):
     return edges
 
 
-def lock_cycles(mut):
+def lock_cycles(mut, todo=True):
     """Cycles of the wait-for graph that are real deadlocks: no lock held
     across every edge (a common outer lock serializes them), and no 'try'
     edge whose holder waits for the resource that makes it give up."""
-    edges = lock_edges(lock_paths(mut))
+    edges = lock_edges(lock_paths(mut, todo))
     bad = []
 
     def walk(start, node, path, seen):
@@ -957,34 +1193,52 @@ def lock_cycles(mut):
 
 
 LOCK_MUTANTS = {
-    'worker_mutex_before_rtnl': 'IF_ADD/IF_DEL take net_if, then RTNL (HEAD)',
-    'worker_blocks_on_rtnl': 'IF_ADD/IF_DEL block on RTNL (rtnl_lock())',
-    'detach_mutex_before_rtnl': 'detach removes vifs under net_if, then RTNL (HEAD)',
+    'if_events_on_deferred_work':
+        'IF_ADD/IF_DEL on the deferred work a close waits for, polling RTNL '
+        '(round 12)',
+    'close_waits_if_work': 'the close waits for the IF event work under RTNL',
+    'worker_mutex_before_rtnl': 'IF_ADD/IF_DEL take net_if, then RTNL (round 11)',
+    'detach_mutex_before_rtnl': 'detach removes vifs under net_if, then RTNL (round 11)',
 }
+LOCK_COMBOS = {
+    'head12': ('worker_mutex_before_rtnl', 'detach_mutex_before_rtnl'),
+    'head13': ('if_events_on_deferred_work',),
+}
+
+
+def lock_report(name, mut, todo=True):
+    cyc = lock_cycles(set(mut), todo)
+    if cyc:
+        p = cyc[0]
+        return cyc, 'CAUGHT: deadlock %s' % ' | '.join(
+            '%s: holds %s, waits %s' % (e[3], e[0], e[1]) for e in p)
+    return cyc, 'PASS'
 
 
 def main():
     verbose = '-v' in sys.argv
     rc = 0
     for name, mut in [('fixed', ())] + [(k, (k,)) for k in LOCK_MUTANTS] + \
-            [('head12', tuple(LOCK_MUTANTS))]:
-        cyc = lock_cycles(set(mut))
-        if cyc:
-            p = cyc[0]
-            verdict = 'CAUGHT: deadlock %s' % ' | '.join(
-                '%s: holds %s, waits %s' % (e[3], e[0], e[1]) for e in p)
-        else:
-            verdict = 'PASS'
-        print('locks %-24s %s' % (name, verdict))
+            list(LOCK_COMBOS.items()):
+        cyc, verdict = lock_report(name, mut)
+        print('locks %-28s %s' % (name, verdict))
         if bool(cyc) != (name != 'fixed'):
             rc = 1
             print('    UNEXPECTED')
-    for title, (steps, head) in SCENARIOS.items():
+    # The round-12 graph had no netdev todo: the round-12 code passed it.
+    cyc, verdict = lock_report('head13', LOCK_COMBOS['head13'], todo=False)
+    print('locks %-28s %s' % ('head13 without the todo', verdict))
+    if cyc:
+        rc = 1
+        print('    UNEXPECTED')
+    for title, spec in SCENARIOS.items():
+        steps, head = spec[0], spec[1]
+        want_up = spec[2] if len(spec) > 2 else True
         res = []
         for name, mut in (('fixed', ()), (head, COMBOS[head])):
-            ok, viol, again = scenario(steps, set(mut))
+            ok, viol, again = scenario(steps, set(mut), want_up)
             if ok:
-                res.append(name + ' up')
+                res.append(name + (' up' if want_up else ' ok'))
             else:
                 res.append('%s FAILS: %s; %s' % (
                     name, viol[0][1] if viol else 'Wi-Fi down',

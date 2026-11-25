@@ -2147,6 +2147,11 @@ dhdpcie_advertise_bus_cleanup(dhd_pub_t *dhdp)
 		ASSERT(0);
 	}
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	/* Every drain decides whether the RC may be cut (all cut paths obey). */
+	if (dhdp->bus)
+		dhdpcie_bus_set_cut_blocked(dhdp->bus, timeleft == 0);
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 	return timeleft != 0;
 }
 
@@ -2160,13 +2165,10 @@ dhdpcie_advertise_bus_cleanup(dhd_pub_t *dhdp)
  *
  * Publishing does not finish a context already past its check. If the wait
  * times out, one may still be inside the BARs, and cutting the RC under it
- * aborts the CPU. This fallback only runs with the link lost or with the
- * endpoint not answering config reads, where endpoint DMA is not expected
- * to cross the link: keep the RC on (rc_cut_blocked, also for the RC off
- * later in the same Wi-Fi off) and return false. The REG_ON low that follows
- * resets the endpoint, and the next power-on cycles the RC
- * (ex_poweron_locked() finds the link lost). A later drain that completes
- * clears the block.
+ * aborts the CPU: the drain holds every RC cut (rc_cut_blocked, see
+ * dhdpcie_bus_set_cut_blocked()) and this returns false. The caller then
+ * keeps the endpoint from mastering DMA by other means (dhd_bus_devreset():
+ * WLAN_REG_ON low before the DMA rings are freed).
  */
 bool
 dhdpcie_bus_quiesce_for_rc_off(dhd_bus_t *bus)
@@ -2177,15 +2179,114 @@ dhdpcie_bus_quiesce_for_rc_off(dhd_bus_t *bus)
 	if (!dhdpcie_advertise_bus_cleanup(bus->dhd)) {
 		DHD_ERROR(("%s: bus busy 0x%x after the drain, RC kept on\n",
 			__FUNCTION__, bus->dhd->dhd_bus_busy_state));
-		bus->rc_cut_blocked = TRUE;
 		/* The DPC may be the busy context: do not wait for it. */
 		dhdpcie_disable_irq_nosync(bus);
 		return false;
 	}
-	/* The bus is idle now, also if an earlier drain had timed out. */
-	bus->rc_cut_blocked = FALSE;
 	dhdpcie_disable_irq(bus);
 	dhd_dpc_kill(bus->dhd);
+	return true;
+}
+
+/*
+ * A drain timed out earlier (rc_cut_blocked): wait for the bus busy contexts
+ * again. True once they are gone, which allows RC cuts again.
+ */
+bool
+dhdpcie_bus_redrain(dhd_bus_t *bus)
+{
+	int timeleft;
+
+	if (!READ_ONCE(bus->rc_cut_blocked))
+		return true;
+	timeleft = dhd_os_busbusy_wait_negation(bus->dhd, &bus->dhd->dhd_bus_busy_state);
+	dhdpcie_bus_set_cut_blocked(bus, timeleft == 0);
+	if (!timeleft)
+		DHD_ERROR(("%s: bus still busy 0x%x\n", __FUNCTION__,
+			bus->dhd->dhd_bus_busy_state));
+	return timeleft != 0;
+}
+
+/* PCI remove could not stop the endpoint's DMA: dhd_detach() keeps the rings. */
+bool
+dhdpcie_bus_dma_live(dhd_bus_t *bus)
+{
+	return bus->ep_dma_live;
+}
+
+/* A Wi-Fi off unmaps the BARs only once no busy context can be inside them. */
+static void
+dhdpcie_bus_unmap_bars(dhd_bus_t *bus)
+{
+	if (bus->rc_cut_blocked) {
+		DHD_ERROR(("%s: busy context left, BARs kept mapped\n", __FUNCTION__));
+		bus->bars_kept = TRUE;
+		return;
+	}
+	bus->bars_kept = FALSE;
+	dhdpcie_bus_free_resource(bus);
+}
+
+/*
+ * After dhdpcie_bus_disable_device() in a Wi-Fi off: free the DMA rings only
+ * once the endpoint can no longer master DMA. disable_device() sets
+ * ep_dma_live when MASTER was not confirmed clear with the link up and a
+ * timed-out drain kept the RC on. WLAN_REG_ON low resets the endpoint first
+ * (the RC, kept on, then loses the link); if that write fails the rings stay
+ * allocated, and a later off that confirms MASTER clear or cuts the RC, or
+ * the next power-on after its RC cut (PERST), frees them.
+ */
+static void
+dhdpcie_bus_prot_teardown(dhd_bus_t *bus)
+{
+	dhd_pub_t *dhdp = bus->dhd;
+
+	if (bus->ep_dma_live) {
+		DHD_ERROR(("%s: endpoint may still master DMA, WLAN_REG_ON low first\n",
+			__FUNCTION__));
+		if (!dhd_wifi_platform_set_power(dhdp, FALSE))
+			bus->ep_dma_live = FALSE;
+	}
+	if (bus->ep_dma_live) {
+		DHD_ERROR(("%s: WLAN_REG_ON low failed, DMA rings kept\n", __FUNCTION__));
+		bus->prot_reset_owed = TRUE;
+		return;
+	}
+	bus->prot_reset_owed = FALSE;
+	dhd_prot_reset(dhdp);
+	/* XXX Reset dhd_pub_t instance to initial status
+	 * for built-in type driver
+	 */
+	dhd_clear(dhdp);
+}
+
+/*
+ * Before a Wi-Fi power-on: a context that outlived an earlier drain must be
+ * gone, as the power-on may cycle the RC (the RC refuses that while the cut
+ * is held). Then finish what that off left: DMA rings it kept are freed once
+ * an RC cut (PERST) has reset the endpoint, and BARs it kept mapped are
+ * unmapped before they are mapped again.
+ */
+static bool
+dhdpcie_bus_power_on_prep(dhd_bus_t *bus)
+{
+	if (!dhdpcie_bus_redrain(bus)) {
+		DHD_ERROR(("%s: busy context left by an earlier Wi-Fi off, power-on refused\n",
+			__FUNCTION__));
+		return false;
+	}
+	if (bus->prot_reset_owed) {
+		DHD_ERROR(("%s: freeing the DMA rings kept by the last off\n", __FUNCTION__));
+		dhdpcie_bus_stop_host_dev(bus);
+		bus->ep_dma_live = FALSE;
+		bus->prot_reset_owed = FALSE;
+		dhd_prot_reset(bus->dhd);
+		dhd_clear(bus->dhd);
+	}
+	if (bus->bars_kept) {
+		bus->bars_kept = FALSE;
+		dhdpcie_bus_free_resource(bus);
+	}
 	return true;
 }
 #endif /* CONFIG_PCIE_EXYNOS9810 */
@@ -5808,8 +5909,14 @@ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
 			dhd_deinit_dongle_ds_lock(bus);
 #endif /* PCIE_INB_DW */
 			dhd_bus_release_dongle(bus);
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+			/* MASTER first; no BAR unmap under a context the drain left. */
+			bcmerror = dhdpcie_bus_disable_device(bus);
+			dhdpcie_bus_unmap_bars(bus);
+#else
 			dhdpcie_bus_free_resource(bus);
 			bcmerror = dhdpcie_bus_disable_device(bus);
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 			if (bcmerror) {
 				DHD_ERROR(("%s: dhdpcie_bus_disable_device: %d\n",
 					__FUNCTION__, bcmerror));
@@ -5828,11 +5935,15 @@ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
 			 * For this reason, the dhd_prot_reset() and dhd_clear() functions
 			 * should be located after the dhdpcie_bus_disable_device().
 			 */
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+			dhdpcie_bus_prot_teardown(bus);
+#else
 			dhd_prot_reset(dhdp);
 			/* XXX Reset dhd_pub_t instance to initial status
 			 * for built-in type driver
 			 */
 			dhd_clear(dhdp);
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 
 			bcmerror = dhdpcie_bus_stop_host_dev(bus);
 			if (bcmerror) {
@@ -5863,8 +5974,13 @@ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
 			dhd_dpc_kill(bus->dhd);
 			if (!bus->no_bus_init) {
 				dhd_bus_release_dongle(bus);
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+				bcmerror = dhdpcie_bus_disable_device(bus);
+				dhdpcie_bus_unmap_bars(bus);
+#else
 				dhdpcie_bus_free_resource(bus);
 				bcmerror = dhdpcie_bus_disable_device(bus);
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 				if (bcmerror) {
 					DHD_ERROR(("%s: dhdpcie_bus_disable_device: %d\n",
 						__FUNCTION__, bcmerror));
@@ -5882,11 +5998,15 @@ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
 				 * For this reason, the dhd_prot_reset() and dhd_clear() functions
 				 * should be located after the dhdpcie_bus_disable_device().
 				 */
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+				dhdpcie_bus_prot_teardown(bus);
+#else
 				dhd_prot_reset(dhdp);
 				/* XXX Reset dhd_pub_t instance to initial status
 				 * for built-in type driver
 				 */
 				dhd_clear(dhdp);
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 			} else {
 				bus->no_bus_init = FALSE;
 			}
@@ -5906,6 +6026,12 @@ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
 		if (bus->dhd->busstate == DHD_BUS_DOWN) {
 			/* Powering On */
 			DHD_ERROR(("%s: == Power ON ==\n", __FUNCTION__));
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+			if (!dhdpcie_bus_power_on_prep(bus)) {
+				bcmerror = BCME_BUSY;
+				goto done;
+			}
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 			/* PCIe RC Turn on */
 			do {
 				bcmerror = dhdpcie_bus_start_host_dev(bus);

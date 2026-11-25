@@ -59,6 +59,10 @@
 #include <linux/pm_runtime.h>
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+#include <linux/suspend.h>
+#endif
+
 #if defined(CONFIG_SOC_EXYNOS9810) || defined(CONFIG_SOC_EXYNOS9820) || \
 	defined(CONFIG_SOC_EXYNOS9830) || defined(CONFIG_SOC_EXYNOS2100) || \
 	defined(CONFIG_SOC_EXYNOS1000)
@@ -657,8 +661,19 @@ dhd_bus_aer_config(dhd_bus_t *bus)
  * redone from a work item after resume (dhd_linux.c). Such a close leaves
  * the Wi-Fi off owed until a close performs it, and while it is owed the
  * DHD resume keeps the datapath stopped (dhd_pcie.c).
+ *
+ * An open (Wi-Fi on) wins over system sleep, as a user wake would: it
+ * aborts the sleep in progress (pm_system_wakeup(); the PM core stops at
+ * its next wakeup check, or s2idle wakes up) and waits for the resume or
+ * rollback that releases the radio, then opens as usual. It holds RTNL,
+ * which a resume callback ahead of DHD's may need, so that wait is short
+ * (DHDPCIE_OPEN_WAIT_MS); past it the open fails with -EBUSY at once and
+ * is not retried by the driver. The sleep is aborted either way, so a new
+ * open by the caller finds the radio. The waits end on the release itself
+ * (the generation moves), never on a later sleep.
  */
 #define DHDPCIE_SLEEP_WAIT_MS	3000
+#define DHDPCIE_OPEN_WAIT_MS	1000
 static DEFINE_MUTEX(dhdpcie_radio_mutex);
 static DECLARE_WAIT_QUEUE_HEAD(dhdpcie_sleep_wq);
 /* Odd while the reservation is held; one step as it starts, one as it ends. */
@@ -673,9 +688,19 @@ static bool dhdpcie_sleep_reserved(void)
 	return READ_ONCE(dhdpcie_sleep_gen) & 1;
 }
 
-static int __dhdpcie_radio_begin(bool close)
+enum dhdpcie_radio_op {
+	DHDPCIE_RADIO_OTHER,	/* private commands, iovars: bounded wait */
+	DHDPCIE_RADIO_OPEN,	/* netdev open: aborts the sleep, short wait */
+	DHDPCIE_RADIO_CLOSE,	/* netdev close: bounded wait, then owed */
+};
+
+static int __dhdpcie_radio_begin(enum dhdpcie_radio_op op)
 {
-	long left = msecs_to_jiffies(DHDPCIE_SLEEP_WAIT_MS);
+	const bool close = op == DHDPCIE_RADIO_CLOSE;
+	const unsigned int wait_ms = op == DHDPCIE_RADIO_OPEN ?
+				     DHDPCIE_OPEN_WAIT_MS : DHDPCIE_SLEEP_WAIT_MS;
+	long left = msecs_to_jiffies(wait_ms);
+	unsigned long gen;
 
 	mutex_lock(&dhdpcie_radio_mutex);
 	while (dhdpcie_sleep_reserved()) {
@@ -689,8 +714,14 @@ static int __dhdpcie_radio_begin(bool close)
 			mutex_unlock(&dhdpcie_radio_mutex);
 			wait_event(dhdpcie_sleep_wq, !READ_ONCE(dhdpcie_sleep_releasing));
 			mutex_lock(&dhdpcie_radio_mutex);
-			left = msecs_to_jiffies(DHDPCIE_SLEEP_WAIT_MS);
+			left = msecs_to_jiffies(wait_ms);
 			continue;
+		}
+		if (op == DHDPCIE_RADIO_OPEN) {
+			/* Also after a timeout: a new open by the caller then succeeds. */
+			DHD_ERROR(("%s: Wi-Fi on during system sleep, aborting the sleep\n",
+				__FUNCTION__));
+			pm_system_wakeup();
 		}
 		if (dhdpcie_sleep_timed_out) {
 			if (close)
@@ -698,13 +729,15 @@ static int __dhdpcie_radio_begin(bool close)
 			mutex_unlock(&dhdpcie_radio_mutex);
 			return -EBUSY;
 		}
+		gen = dhdpcie_sleep_gen;
 		mutex_unlock(&dhdpcie_radio_mutex);
 		left = wait_event_timeout(dhdpcie_sleep_wq,
-			!dhdpcie_sleep_reserved() || READ_ONCE(dhdpcie_sleep_releasing), left);
+			READ_ONCE(dhdpcie_sleep_gen) != gen ||
+			READ_ONCE(dhdpcie_sleep_releasing), left);
 		mutex_lock(&dhdpcie_radio_mutex);
-		if (!left && dhdpcie_sleep_reserved() && !dhdpcie_sleep_releasing) {
-			DHD_ERROR(("%s: system sleep holds the radio after %d ms\n",
-				__FUNCTION__, DHDPCIE_SLEEP_WAIT_MS));
+		if (!left && dhdpcie_sleep_gen == gen && !dhdpcie_sleep_releasing) {
+			DHD_ERROR(("%s: system sleep holds the radio after %u ms\n",
+				__FUNCTION__, wait_ms));
 			dhdpcie_sleep_timed_out = true;
 		}
 	}
@@ -743,7 +776,7 @@ bool dhdpcie_sleep_since(unsigned long mark)
 /* 0 with the radio mutex held, or -EBUSY while system sleep holds the radio. */
 int dhdpcie_radio_begin(void)
 {
-	return __dhdpcie_radio_begin(false);
+	return __dhdpcie_radio_begin(DHDPCIE_RADIO_OTHER);
 }
 
 void dhdpcie_radio_end(void)
@@ -757,7 +790,7 @@ void dhdpcie_radio_end(void)
  */
 bool dhdpcie_netdev_op_begin(bool close)
 {
-	if (__dhdpcie_radio_begin(close))
+	if (__dhdpcie_radio_begin(close ? DHDPCIE_RADIO_CLOSE : DHDPCIE_RADIO_OPEN))
 		return false;
 	dhdpcie_netdev_ops++;
 	dhdpcie_radio_end();
@@ -953,6 +986,18 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
 	if (state.event == PM_EVENT_SUSPEND)
 		dhdpcie_begin_system_sleep();
+	/*
+	 * A Wi-Fi off whose drain timed out kept the RC on, and the RC's
+	 * suspend_noirq would cut it (Wi-Fi off skips the checks below). Drain
+	 * again: once the bus is idle the cut is safe, otherwise refuse the
+	 * sleep (the RC driver refuses it as well).
+	 */
+	if (!dhdpcie_bus_redrain(bus)) {
+		DHD_ERROR(("%s: bus busy context left by a Wi-Fi off, refusing sleep\n",
+			__FUNCTION__));
+		ret = -EBUSY;
+		goto out;
+	}
 #endif
 	if (bus->dhd->dongle_reset)
 		goto out;
@@ -1691,6 +1736,25 @@ static bool dhdpcie_rc_up(void)
 	return dhdpcie_rc_power() == EXYNOS_PCIE_RC_UP;
 }
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+/*
+ * A drain of the bus busy contexts timed out (@blocked) or completed. While
+ * blocked, a context may still be inside the BARs, and an RC cut under it
+ * aborts the CPU: the RC driver refuses every cut (explicit power-off,
+ * power-on cycle, system suspend) until a drain completes. A system sleep
+ * redrains in dhdpcie_pci_suspend(), a power-on in dhd_bus_devreset().
+ */
+void dhdpcie_bus_set_cut_blocked(dhd_bus_t *bus, bool blocked)
+{
+	if (READ_ONCE(bus->rc_cut_blocked) == blocked)
+		return;
+	WRITE_ONCE(bus->rc_cut_blocked, blocked);
+	DHD_ERROR(("%s: RC cuts %s\n", __FUNCTION__,
+		blocked ? "held, a bus busy context outlived the drain" : "allowed again"));
+	exynos_pcie_hold_cut(EXYNOS_PCIE_CH_NUM, blocked);
+}
+#endif /* CONFIG_PCIE_EXYNOS9810 */
+
 /* For dhd_bus_devreset(): whether the RC is up with the link trained. */
 bool dhdpcie_bus_rc_up(dhd_bus_t *bus)
 {
@@ -1948,9 +2012,18 @@ static void dhdpcie_remove_quiesce(dhd_bus_t *bus)
 	/*
 	 * Nothing closes after this: no DMA into what dhd_detach() frees. A
 	 * fallback RC cut here publishes the link down and stops TX, IRQ and
-	 * DPC first.
+	 * DPC first. If that drain timed out with the link up, WLAN_REG_ON low
+	 * stops the endpoint's DMA instead.
 	 */
 	dhdpcie_disable_device(bus);
+	if (bus->ep_dma_live) {
+		DHD_ERROR(("%s: endpoint may still master DMA, WLAN_REG_ON low\n",
+			__FUNCTION__));
+		if (dhd_wifi_platform_set_power(bus->dhd, FALSE))
+			DHD_ERROR(("%s: WLAN_REG_ON low failed\n", __FUNCTION__));
+		else
+			bus->ep_dma_live = FALSE;
+	}
 }
 #endif
 
@@ -1990,6 +2063,10 @@ dhdpcie_pci_remove(struct pci_dev *pdev)
 		bus->rc_dev = NULL;
 
 		dhdpcie_bus_release(bus);
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+		/* dhd_detach() stopped the instance's contexts: no cut is held. */
+		exynos_pcie_hold_cut(EXYNOS_PCIE_CH_NUM, false);
+#endif
 	}
 
 	/*
@@ -2364,6 +2441,7 @@ int dhdpcie_init(struct pci_dev *pdev)
 		 * sleep (pci_pm_suspend_noirq()); with the RC off the reads are
 		 * refused and the header saved is all-ones. Never restore that.
 		 */
+		exynos_pcie_hold_cut(EXYNOS_PCIE_CH_NUM, false);
 		if (pdev->state_saved &&
 		    PCI_POSSIBLE_ERROR(pdev->saved_config_space[PCI_VENDOR_ID / 4])) {
 			DHD_ERROR(("%s: saved config unreadable at save, dropped\n",
@@ -2787,11 +2865,12 @@ dhdpcie_start_host_dev(dhd_bus_t *bus)
 		return BCME_ERROR;
 	}
 
-#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	/* The power-on cycles an RC left on (link lost after REG_ON low). */
-	bus->rc_cut_blocked = FALSE;
-#endif
 #ifdef CONFIG_ARCH_EXYNOS
+	/*
+	 * Exynos9810: cycles an RC left on with its link lost, unless the cut
+	 * is held (a busy context outlived a drain; dhd_bus_devreset() redrains
+	 * before a power-on).
+	 */
 	ret = exynos_pcie_pm_resume(pcie_ch_num);
 #endif /* CONFIG_ARCH_EXYNOS */
 #ifdef CONFIG_ARCH_MSM
@@ -2845,9 +2924,9 @@ dhdpcie_stop_host_dev(dhd_bus_t *bus)
 	}
 
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	/* A busy context outlived the drain: see dhdpcie_bus_quiesce_for_rc_off(). */
-	if (bus->rc_cut_blocked) {
-		DHD_ERROR(("%s: drain timed out, RC left on until the next power-on\n",
+	/* A busy context outlived a drain: see dhdpcie_bus_set_cut_blocked(). */
+	if (READ_ONCE(bus->rc_cut_blocked)) {
+		DHD_ERROR(("%s: busy context left by a drain, RC kept on\n",
 			__FUNCTION__));
 		return 0;
 	}
@@ -2907,6 +2986,12 @@ dhdpcie_disable_device(dhd_bus_t *bus)
 		 */
 		int rc = dhdpcie_rc_power();
 
+		/*
+		 * Whether the endpoint may still master DMA into the rings:
+		 * only with MASTER not confirmed clear, the link up (a lost
+		 * link reset the endpoint) and the RC kept on.
+		 */
+		bus->ep_dma_live = FALSE;
 		/* Drops the enable count; an RC not up refuses its config access. */
 		if (pci_is_enabled(bus->dev))
 			pci_disable_device(bus->dev);
@@ -2922,6 +3007,8 @@ dhdpcie_disable_device(dhd_bus_t *bus)
 			rc == EXYNOS_PCIE_RC_UP ? "bus master not confirmed off" : "link lost"));
 		if (dhdpcie_bus_quiesce_for_rc_off(bus))
 			dhdpcie_stop_host_dev(bus);
+		else if (rc == EXYNOS_PCIE_RC_UP)
+			bus->ep_dma_live = TRUE;
 	}
 #else
 	if (pci_is_enabled(bus->dev))

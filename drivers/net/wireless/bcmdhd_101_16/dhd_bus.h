@@ -226,6 +226,9 @@ extern int dhdpcie_bus_enable_device(struct dhd_bus *bus);
 extern int dhdpcie_bus_disable_device(struct dhd_bus *bus);
 extern int dhdpcie_bus_alloc_resource(struct dhd_bus *bus);
 extern void dhdpcie_bus_free_resource(struct dhd_bus *bus);
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+extern bool dhdpcie_bus_dma_live(struct dhd_bus *bus);
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 extern bool dhdpcie_bus_dongle_attach(struct dhd_bus *bus);
 extern int dhd_bus_release_dongle(struct dhd_bus *bus);
 extern int dhd_bus_request_irq(struct dhd_bus *bus);

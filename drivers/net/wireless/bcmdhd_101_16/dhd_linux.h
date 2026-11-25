@@ -370,6 +370,7 @@ typedef struct dhd_if_event {
 	wl_event_data_if_t	event;
 	char			name[IFNAMSIZ+1];
 	uint8			mac[ETHER_ADDR_LEN];
+	u8			type;	/* DHD_WQ_WORK_IF_ADD or DHD_WQ_WORK_IF_DEL */
 } dhd_if_event_t;
 
 /* Interface control information */

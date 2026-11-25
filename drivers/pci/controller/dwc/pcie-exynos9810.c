@@ -163,6 +163,7 @@ struct exynos9810_pcie {
 	bool cfg_refused;
 	bool host_registered;
 	bool suspend_requested;
+	bool cut_held;			/* exynos_pcie_hold_cut(): no power-off */
 	bool resume_poweron;
 	int resume_error;
 	ktime_t reset_released;
@@ -1214,8 +1215,13 @@ static int ex_poweron_locked(struct exynos9810_pcie *ex, bool system_resume)
 		ex_set_state(ex, EX_LINK_UP);
 		return 0;
 	}
-	if (READ_ONCE(ex->state) != EX_LINK_DOWN)
+	if (READ_ONCE(ex->state) != EX_LINK_DOWN) {
+		if (ex->cut_held) {
+			dev_err(ex->dev, "power-on needs a power cycle, held by Wi-Fi\n");
+			return -EBUSY;
+		}
 		ex_poweroff_locked(ex);
+	}
 
 	ex_set_state(ex, EX_LINK_UP_TRY);
 	regmap_update_bits(ex->pmu, PMU_WAKEUP_MASK,
@@ -1339,10 +1345,35 @@ void exynos_pcie_pm_suspend(int ch_num)
 	if (!ex)
 		return;
 	mutex_lock(&ex->lock);
-	ex_poweroff_locked(ex);
+	if (ex->cut_held && READ_ONCE(ex->state) != EX_LINK_DOWN)
+		dev_err(ex->dev, "power-off held by Wi-Fi, RC kept on\n");
+	else
+		ex_poweroff_locked(ex);
 	mutex_unlock(&ex->lock);
 }
 EXPORT_SYMBOL_GPL(exynos_pcie_pm_suspend);
+
+/*
+ * Wi-Fi holds RC power-offs while one of its contexts may still be inside
+ * the endpoint BARs (a drain timed out): powering the RC off under it aborts
+ * the CPU. While held, an explicit power-off is skipped, a power-on that
+ * would cycle the RC fails, and system suspend is refused while the RC is
+ * powered (its suspend_noirq would power it off).
+ */
+void exynos_pcie_hold_cut(int ch_num, bool hold)
+{
+	struct exynos9810_pcie *ex = ex_get(ch_num);
+
+	if (!ex)
+		return;
+	mutex_lock(&ex->lock);
+	if (ex->cut_held != hold)
+		dev_info(ex->dev, "RC%u power-off %s\n", ex->ch,
+			 hold ? "held by Wi-Fi" : "allowed again");
+	ex->cut_held = hold;
+	mutex_unlock(&ex->lock);
+}
+EXPORT_SYMBOL_GPL(exynos_pcie_hold_cut);
 
 void exynos_pcie_request_suspend(int ch_num)
 {
@@ -1637,6 +1668,13 @@ static int ex_suspend_noirq(struct device *dev)
 	struct exynos9810_pcie *ex = dev_get_drvdata(dev);
 
 	mutex_lock(&ex->lock);
+	if (ex->cut_held && READ_ONCE(ex->state) != EX_LINK_DOWN) {
+		dev_err(dev, "RC%u power-off held by Wi-Fi, refusing sleep\n", ex->ch);
+		ex->resume_poweron = false;
+		ex->suspend_requested = false;
+		mutex_unlock(&ex->lock);
+		return -EBUSY;
+	}
 	ex->resume_poweron = READ_ONCE(ex->state) != EX_LINK_DOWN;
 	if (ex->resume_poweron) {
 		dev_info(dev, "RC%u suspend-noirq power-off (DHD request %d)\n",
