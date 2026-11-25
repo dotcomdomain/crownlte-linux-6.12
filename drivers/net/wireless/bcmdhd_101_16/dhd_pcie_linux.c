@@ -47,9 +47,6 @@
 #include <pcicfg.h>
 #include <dhd_pcie.h>
 #include <dhd_linux.h>
-#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(WL_CFG80211)
-#include <wl_android.h>
-#endif
 #ifdef CONFIG_ARCH_MSM
 #if IS_ENABLED(CONFIG_PCI_MSM) || defined(CONFIG_ARCH_MSM8996)
 #include <linux/msm_pcie.h>
@@ -183,7 +180,6 @@ static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state);
 static int dhdpcie_suspend_host_dev(dhd_bus_t *bus);
 static int dhdpcie_resume_dev(struct pci_dev *dev, bool enable);
 static int dhdpcie_suspend_dev(struct pci_dev *dev);
-static void dhdpcie_release_oob(dhd_bus_t *bus, bool mask);
 #ifdef DHD_PCIE_RUNTIMEPM
 static int dhdpcie_pm_suspend(struct device *dev);
 static int dhdpcie_pm_prepare(struct device *dev);
@@ -644,19 +640,31 @@ dhd_bus_aer_config(dhd_bus_t *bus)
 }
 
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+/*
+ * System sleep reservation: set by the DHD PCI suspend callback, cleared
+ * when its resume callback (or a failed suspend) is done with the radio.
+ * Radio power changes and netdev open/close wait for it to end, and the
+ * suspend callback waits for open/close in progress, so an open or close
+ * never overlaps the sleep window and runs its ordinary path unchanged.
+ *
+ * Only tasks the freezer skipped run while the reservation is held:
+ * freezing completes before device suspend and thawing starts after
+ * device resume, so waiting here cannot stall the freezer. No PM callback
+ * opens, closes or powers the radio, so none waits on its own reservation.
+ */
 static DEFINE_MUTEX(dhdpcie_radio_mutex);
+static DECLARE_WAIT_QUEUE_HEAD(dhdpcie_sleep_wq);
+static bool dhdpcie_sleep_reserved;	/* radio mutex */
+static unsigned int dhdpcie_netdev_ops;	/* radio mutex; open/close running */
 
-int dhdpcie_radio_begin(dhd_pub_t *dhd, bool defer_off)
+void dhdpcie_radio_begin(void)
 {
 	mutex_lock(&dhdpcie_radio_mutex);
-	if (dhd && dhd->bus && dhd->bus->system_sleep) {
-		/* Between the PCI sleep callbacks: the resume callback does the off. */
-		if (defer_off)
-			dhd->bus->radio_off_pending = true;
+	while (dhdpcie_sleep_reserved) {
 		mutex_unlock(&dhdpcie_radio_mutex);
-		return defer_off ? -EINPROGRESS : -EBUSY;
+		wait_event(dhdpcie_sleep_wq, !READ_ONCE(dhdpcie_sleep_reserved));
+		mutex_lock(&dhdpcie_radio_mutex);
 	}
-	return 0;
 }
 
 void dhdpcie_radio_end(void)
@@ -664,47 +672,42 @@ void dhdpcie_radio_end(void)
 	mutex_unlock(&dhdpcie_radio_mutex);
 }
 
+/* Nests: an open or close running inside another never waits. */
+void dhdpcie_netdev_op_begin(void)
+{
+	dhdpcie_radio_begin();
+	dhdpcie_netdev_ops++;
+	dhdpcie_radio_end();
+}
+
+void dhdpcie_netdev_op_end(void)
+{
+	mutex_lock(&dhdpcie_radio_mutex);
+	if (!WARN_ON(!dhdpcie_netdev_ops) && !--dhdpcie_netdev_ops)
+		wake_up_all(&dhdpcie_sleep_wq);
+	mutex_unlock(&dhdpcie_radio_mutex);
+}
+
 #ifndef DHD_PCIE_RUNTIMEPM
-/*
- * Caller holds dhdpcie_radio_mutex. A sleep callback that lost the link
- * also powers the radio off, so its HANG restarts Wi-Fi from off.
- */
-static void dhdpcie_end_system_sleep(dhd_bus_t *bus, bool link_lost)
+static void dhdpcie_begin_system_sleep(void)
 {
-	lockdep_assert_held(&dhdpcie_radio_mutex);
-#ifdef WL_CFG80211
-	if (link_lost)
-		bus->radio_off_pending = true;
-	if (bus->radio_off_pending) {
-		struct net_device *net = dhd_linux_get_primary_netdev(bus->dhd);
-		int ret;
-
-		/* An already suspended radio may have stayed off across sleep. */
-		if (!pci_device_is_present(bus->dev))
-			WRITE_ONCE(bus->is_linkdown, 1);
-		ret = wl_android_wifi_off_deferred(net);
-		bus->radio_off_pending = false;
-		if (ret)
-			pci_err(bus->dev, "deferred Wi-Fi off failed: %d\n", ret);
+	mutex_lock(&dhdpcie_radio_mutex);
+	while (dhdpcie_netdev_ops) {
+		mutex_unlock(&dhdpcie_radio_mutex);
+		wait_event(dhdpcie_sleep_wq, !READ_ONCE(dhdpcie_netdev_ops));
+		mutex_lock(&dhdpcie_radio_mutex);
 	}
-#endif
-	bus->system_sleep = false;
+	dhdpcie_sleep_reserved = true;
+	mutex_unlock(&dhdpcie_radio_mutex);
 }
 
-#ifdef WL_CFG80211
-/* Wi-Fi off arrived during sleep: leave the dongle in D3hot for the power cut. */
-static void dhdpcie_skip_resume(dhd_bus_t *bus)
+static void dhdpcie_end_system_sleep(void)
 {
-	int err = exynos_pcie_system_resume(EXYNOS_PCIE_CH_NUM);
-
-	if (err)
-		pci_info(bus->dev, "RC resume before deferred Wi-Fi off: %d\n", err);
-	bus->pci_sleep = DHD_PCIE_SLEEP_NONE;
-	/* Teardown must not touch the suspended dongle. */
-	WRITE_ONCE(bus->is_linkdown, 1);
-	dhdpcie_release_oob(bus, true);
+	mutex_lock(&dhdpcie_radio_mutex);
+	dhdpcie_sleep_reserved = false;
+	mutex_unlock(&dhdpcie_radio_mutex);
+	wake_up_all(&dhdpcie_sleep_wq);
 }
-#endif
 #endif
 #endif
 
@@ -831,11 +834,8 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 		return 0;
 
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	if (state.event == PM_EVENT_SUSPEND) {
-		/* Radio transitions wait for this callback, then defer an off. */
-		mutex_lock(&dhdpcie_radio_mutex);
-		bus->system_sleep = true;
-	}
+	if (state.event == PM_EVENT_SUSPEND)
+		dhdpcie_begin_system_sleep();
 #endif
 	if (bus->dhd->dongle_reset)
 		goto out;
@@ -902,11 +902,8 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 
 out:
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	if (state.event == PM_EVENT_SUSPEND) {
-		if (ret)
-			dhdpcie_end_system_sleep(bus, READ_ONCE(bus->is_linkdown));
-		mutex_unlock(&dhdpcie_radio_mutex);
-	}
+	if (ret && state.event == PM_EVENT_SUSPEND)
+		dhdpcie_end_system_sleep();
 #endif
 	return ret;
 }
@@ -923,16 +920,6 @@ static int dhdpcie_pci_resume(struct pci_dev *pdev)
 	}
 	if (!bus)
 		return 0;
-#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	/* Consume a deferred Wi-Fi off before any datapath restart. */
-	mutex_lock(&dhdpcie_radio_mutex);
-#ifdef WL_CFG80211
-	if (bus->radio_off_pending && bus->pci_sleep == DHD_PCIE_SLEEP_SYSTEM) {
-		dhdpcie_skip_resume(bus);
-		goto out;
-	}
-#endif
-#endif
 	if (bus->pci_sleep == DHD_PCIE_SLEEP_NONE)
 		goto out;
 
@@ -954,8 +941,7 @@ static int dhdpcie_pci_resume(struct pci_dev *pdev)
 #endif /* DHD_CFG80211_SUSPEND_RESUME */
 out:
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	dhdpcie_end_system_sleep(bus, ret && READ_ONCE(bus->is_linkdown));
-	mutex_unlock(&dhdpcie_radio_mutex);
+	dhdpcie_end_system_sleep();
 #endif
 	return ret;
 }

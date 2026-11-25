@@ -208,6 +208,8 @@ dhd_crownlte_wlan_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct gpio_desc *reg_on, *wake;
+	struct exynos_pcie_status rc;
+	bool powered = true;
 	u32 selftest_ms = 0;
 	int ret, irq;
 
@@ -243,6 +245,20 @@ dhd_crownlte_wlan_probe(struct platform_device *pdev)
 		crownlte_wlan.host_wake = NULL;
 		return -EPROBE_DEFER;
 	}
+	if (ret && !exynos_pcie_get_status(CROWNLTE_PCIE_CH, &rc) &&
+	    rc.host_registered) {
+		/*
+		 * The endpoint is enumerated, but a later step (the root port
+		 * snapshot) failed and the RC is off. Keep the platform so DHD
+		 * binds: its probe powers the radio again and the RC retries.
+		 */
+		dev_warn(dev, "pcie power-on failed after enumeration: %d, WLAN_REG_ON low until DHD probes\n",
+			ret);
+		gpiod_direction_output(reg_on, 0);
+		crownlte_wlan.power_off++;
+		powered = false;
+		ret = 0;
+	}
 	if (ret) {
 		dev_err(dev, "pcie link up failure: %d, WLAN_REG_ON low\n", ret);
 		gpiod_direction_output(reg_on, 0);
@@ -267,8 +283,9 @@ dhd_crownlte_wlan_probe(struct platform_device *pdev)
 
 	crownlte_wlan.probed = true;
 	crownlte_wlan.probe_ret = 0;
-	dev_info(dev, "BCM4361 powered, PCIe ch%d link up, host-wake irq %d\n",
-		CROWNLTE_PCIE_CH, irq);
+	if (powered)
+		dev_info(dev, "BCM4361 powered, PCIe ch%d link up, host-wake irq %d\n",
+			CROWNLTE_PCIE_CH, irq);
 
 	if (of_property_read_bool(dev->of_node, "samsung,wifi-selftest")) {
 		of_property_read_u32(dev->of_node, "samsung,wifi-selftest-ms",

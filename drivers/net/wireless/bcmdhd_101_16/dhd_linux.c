@@ -6272,8 +6272,20 @@ dhd_ctrl_tcp_limit_output_bytes(int level)
 }
 #endif /* LINUX_VERSION_CODE > 4.19.0 && DHD_TCP_LIMIT_OUTPUT */
 
+/* Open and close wait out system sleep, and system sleep waits for them. */
 static int
-dhd_stop(struct net_device *net)
+dhd_netdev_op(int (*op)(struct net_device *net), struct net_device *net)
+{
+	int ret;
+
+	dhdpcie_netdev_op_begin();
+	ret = op(net);
+	dhdpcie_netdev_op_end();
+	return ret;
+}
+
+static int
+__dhd_stop(struct net_device *net)
 {
 	int ifidx = 0;
 	bool skip_reset = false;
@@ -6523,6 +6535,12 @@ exit:
 	return 0;
 }
 
+static int
+dhd_stop(struct net_device *net)
+{
+	return dhd_netdev_op(__dhd_stop, net);
+}
+
 #if defined(WL_CFG80211) && (defined(USE_INITIAL_2G_SCAN) || \
 	defined(USE_INITIAL_SHORT_DWELL_TIME))
 extern bool g_first_broadcast_scan;
@@ -6580,8 +6598,8 @@ dhd_verify_firmware_mode_change(dhd_info_t *dhd)
 }
 #endif /* WLAN_ACCEL_BOOT */
 
-int
-dhd_open(struct net_device *net)
+static int
+__dhd_open(struct net_device *net)
 {
 	dhd_info_t *dhd = DHD_DEV_INFO(net);
 #ifdef TOE
@@ -6950,6 +6968,12 @@ exit:
 	return ret;
 }
 
+int
+dhd_open(struct net_device *net)
+{
+	return dhd_netdev_op(__dhd_open, net);
+}
+
 /*
  * ndo_start handler for primary ndev
  */
@@ -7006,7 +7030,7 @@ dhd_check_cfg_in_progress(dhd_pub_t *dhdp)
  * is done from the IFF_UP context.
  */
 static int
-dhd_static_if_open(struct net_device *net)
+__dhd_static_if_open(struct net_device *net)
 {
 	s32 ret = 0;
 	struct bcm_cfg80211 *cfg;
@@ -7041,7 +7065,7 @@ done:
 }
 
 static int
-dhd_static_if_stop(struct net_device *net)
+__dhd_static_if_stop(struct net_device *net)
 {
 	struct bcm_cfg80211 *cfg;
 	struct net_device *primary_netdev = NULL;
@@ -7077,6 +7101,18 @@ dhd_static_if_stop(struct net_device *net)
 	}
 
 	return ret;
+}
+
+static int
+dhd_static_if_open(struct net_device *net)
+{
+	return dhd_netdev_op(__dhd_static_if_open, net);
+}
+
+static int
+dhd_static_if_stop(struct net_device *net)
+{
+	return dhd_netdev_op(__dhd_static_if_stop, net);
 }
 #endif /* WL_STATIC_IF && WL_CF80211 */
 
