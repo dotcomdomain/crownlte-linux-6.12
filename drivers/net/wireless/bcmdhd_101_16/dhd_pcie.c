@@ -4914,6 +4914,24 @@ dhd_bus_clearcounts(dhd_pub_t *dhdp)
 {
 }
 
+/*
+ * Bus suspend and reset IOVARs hold the radio gate, as Wi-Fi on and off do,
+ * so system sleep cannot take the bus under them. Not while a held datapath
+ * waits for its owed Wi-Fi off.
+ */
+static int
+dhdpcie_bus_radio_claim(dhd_bus_t *bus)
+{
+	if (dhdpcie_radio_begin())
+		return BCME_BUSY;
+	if (bus->datapath_held) {
+		DHD_ERROR(("%s: an owed Wi-Fi off holds the bus\n", __FUNCTION__));
+		dhdpcie_radio_end();
+		return BCME_BUSY;
+	}
+	return BCME_OK;
+}
+
 /**
  * @param params    input buffer, NULL for 'set' operation.
  * @param plen      length of 'params' buffer, 0 for 'set' operation.
@@ -4928,6 +4946,7 @@ dhd_bus_iovar_op(dhd_pub_t *dhdp, const char *name,
 	int bcmerror = BCME_UNSUPPORTED;
 	uint val_size;
 	uint32 actionid;
+	bool claim;
 
 	DHD_TRACE(("%s: Enter\n", __FUNCTION__));
 
@@ -4978,7 +4997,14 @@ dhd_bus_iovar_op(dhd_pub_t *dhdp, const char *name,
 		val_size = sizeof(int);
 
 	actionid = set ? IOV_SVAL(vi->varid) : IOV_GVAL(vi->varid);
+	claim = actionid == IOV_SVAL(IOV_PCIE_SUSPEND) || actionid == IOV_SVAL(IOV_DEVRESET);
+	if (claim && dhdpcie_bus_radio_claim(bus)) {
+		bcmerror = BCME_BUSY;
+		goto exit;
+	}
 	bcmerror = dhdpcie_bus_doiovar(bus, vi, actionid, name, params, plen, arg, len, val_size);
+	if (claim)
+		dhdpcie_radio_end();
 
 exit:
 	/* In DEVRESET_QUIESCE/DEVRESET_ON,
@@ -6018,18 +6044,6 @@ dhd_cap(dhd_pub_t *dhd, char *buf, uint bufsize)
 	return (buf);
 }
 
-/* The bus belongs to system sleep or to the owed Wi-Fi off it held the datapath for. */
-static bool
-dhdpcie_bus_sleep_owned(dhd_bus_t *bus)
-{
-	if (dhdpcie_sleep_held() || bus->datapath_held) {
-		DHD_ERROR(("%s: system sleep or an owed Wi-Fi off holds the bus\n",
-			__FUNCTION__));
-		return TRUE;
-	}
-	return FALSE;
-}
-
 /**
  * IOVAR handler of the DHD bus layer (in this case, the PCIe bus).
  *
@@ -6200,10 +6214,6 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 		break;
 
 	case IOV_SVAL(IOV_PCIE_SUSPEND):
-		if (dhdpcie_bus_sleep_owned(bus)) {
-			bcmerror = BCME_BUSY;
-			break;
-		}
 		if (bool_val) { /* Suspend */
 			int ret;
 			unsigned long flags;
@@ -6518,10 +6528,6 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 
 		if (!devreset) {
 			return BCME_BADARG;
-		}
-		if (dhdpcie_bus_sleep_owned(bus)) {
-			bcmerror = BCME_BUSY;
-			break;
 		}
 
 		if (devreset->length == sizeof(devreset_info_t)) {

@@ -728,11 +728,6 @@ bool dhdpcie_sleep_release_begin(void)
 	return owed;
 }
 
-bool dhdpcie_sleep_held(void)
-{
-	return dhdpcie_sleep_reserved();
-}
-
 /* For attributing a failed firmware request to system sleep: take before it. */
 unsigned long dhdpcie_sleep_mark(void)
 {
@@ -1649,10 +1644,10 @@ static void dhdpcie_release_oob(dhd_bus_t *bus, bool mask)
 
 /*
  * PCI core or DHD may have restored PCI_COMMAND with bus mastering while DHD
- * holds no enable reference, so the later close would not clear it before
- * resetting the DMA rings. Clear it here. Memory decoding stays: is_linkdown
- * keeps DHD off the BARs, and a stray access with decoding off can abort.
- * True only once a readback shows MASTER clear; an all-ones read fails.
+ * holds no enable reference, so pci_disable_device() would not clear it.
+ * Memory decoding stays: is_linkdown keeps DHD off the BARs, and a stray
+ * access with decoding off can abort. True only once a readback shows MASTER
+ * clear; an all-ones read fails.
  */
 static bool dhdpcie_clear_master(struct pci_dev *dev)
 {
@@ -1675,9 +1670,8 @@ static int dhdpcie_resume_failed(dhd_bus_t *bus, int err)
 {
 	DHD_ERROR(("%s: PCIe resume failure handed to DHD: %d\n", __func__, err));
 	WRITE_ONCE(bus->is_linkdown, 1);
-	/* dhdpcie_disable_device() retries, else cuts the link before ring reset. */
-	if (!dhdpcie_clear_master(bus->dev))
-		bus->master_unsafe = TRUE;
+	/* Stop DMA now; dhdpcie_disable_device() checks again before ring reset. */
+	dhdpcie_clear_master(bus->dev);
 	dhdpcie_release_oob(bus, true);
 	/* Retire DHD's disable reference. The RC owns its own on shared INTx. */
 	dhdpcie_enable_irq(bus);
@@ -1880,14 +1874,8 @@ static void dhdpcie_remove_quiesce(dhd_bus_t *bus)
 	/* Power the radio off while the bus is intact: an owed off, or wlan0 up. */
 	dhd_radio_close_for_remove(bus->dhd);
 
-	/* Nothing closes after this: unless MASTER reads back clear, cut the link. */
-	if (bus->master_unsafe || !dhdpcie_clear_master(bus->dev)) {
-		DHD_ERROR(("%s: bus master not confirmed off, RC off before teardown\n",
-			__FUNCTION__));
-		dhdpcie_stop_host_dev(bus);
-		WRITE_ONCE(bus->is_linkdown, 1);
-	}
-	bus->master_unsafe = FALSE;
+	/* Nothing closes after this: no DMA into what dhd_detach() frees. */
+	dhdpcie_disable_device(bus);
 }
 #endif
 
@@ -2815,18 +2803,17 @@ dhdpcie_disable_device(dhd_bus_t *bus)
 
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
 	/*
-	 * Bus mastering a failed resume could not clear may still be on, and
-	 * the caller resets the DMA rings next: unless a retry confirms it off,
-	 * power the RC off (link down) first. The caller's own RC off is then
-	 * a no-op.
+	 * Every close (dhd_bus_devreset()) and PCI remove get here before the
+	 * DMA rings are reset or freed. pci_disable_device() does not read
+	 * MASTER back, and a failed resume may have left it set: unless a
+	 * readback confirms it clear, power the RC off (link down) first. A
+	 * later RC off by the caller is then a no-op.
 	 */
-	if (bus->master_unsafe) {
-		if (!dhdpcie_clear_master(bus->dev)) {
-			DHD_ERROR(("%s: bus master not confirmed off, RC off before ring reset\n",
-				__FUNCTION__));
-			dhdpcie_stop_host_dev(bus);
-		}
-		bus->master_unsafe = FALSE;
+	if (!dhdpcie_clear_master(bus->dev)) {
+		DHD_ERROR(("%s: bus master not confirmed off, RC off before DMA teardown\n",
+			__FUNCTION__));
+		dhdpcie_stop_host_dev(bus);
+		WRITE_ONCE(bus->is_linkdown, 1);
 	}
 #endif
 	return 0;

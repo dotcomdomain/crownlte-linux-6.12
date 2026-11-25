@@ -4763,23 +4763,6 @@ static int wl_android_get_factory_mac_addr(struct net_device *ndev, char *comman
 	return ret;
 }
 
-/* Bounded wait while system sleep holds the radio: -EBUSY if it still does. */
-static int wl_android_radio_begin(void)
-{
-#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
-	return dhdpcie_radio_begin();
-#else
-	return 0;
-#endif
-}
-
-static void wl_android_radio_end(void)
-{
-#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
-	dhdpcie_radio_end();
-#endif
-}
-
 static int wl_android_wifi_power_on(struct net_device *dev);
 static int wl_android_wifi_power_off(struct net_device *dev, bool force_off);
 
@@ -4796,7 +4779,7 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 		return -EINVAL;
 	}
 
-	ret = wl_android_radio_begin();
+	ret = dhdpcie_radio_begin();
 	if (ret)
 		return ret;
 
@@ -4810,8 +4793,10 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 			/* Toggle wl_reg_on */
 			ret = wl_android_wifi_power_off(dev, TRUE);
 			if (ret) {
-				DHD_ERROR(("%s: power-off failed: %d, REG_ON cycle unverified\n",
+				/* g_wifi_accel_on stays set: the next on retries the cycle. */
+				DHD_ERROR(("%s: power-off failed: %d, Wi-Fi on refused\n",
 					__FUNCTION__, ret));
+				goto out;
 			}
 		}
 		ret = wl_android_wifi_power_on(dev);
@@ -4822,8 +4807,8 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 	} else {
 		ret = dhd_net_bus_resume(dev, 0);
 	}
-
-	wl_android_radio_end();
+out:
+	dhdpcie_radio_end();
 	return ret;
 }
 
@@ -4838,18 +4823,20 @@ int wl_android_wifi_accel_off(struct net_device *dev, bool force_reg_on)
 		return -EINVAL;
 	}
 
-	ret = wl_android_radio_begin();
+	ret = dhdpcie_radio_begin();
 	if (ret)
 		return ret;
 
 	if (force_reg_on) {
 		ret = wl_android_wifi_power_off(dev, TRUE);
-		g_wifi_accel_on = FALSE;
+		/* REG_ON did not go low: the next on power-cycles first. */
+		if (!ret)
+			g_wifi_accel_on = FALSE;
 	} else {
 		ret = dhd_net_bus_suspend(dev);
 	}
 
-	wl_android_radio_end();
+	dhdpcie_radio_end();
 	return ret;
 }
 #endif /* WLAN_ACCEL_BOOT */
@@ -4991,11 +4978,11 @@ int wl_android_wifi_on(struct net_device *dev)
 
 	if (!dev)
 		return -EINVAL;
-	ret = wl_android_radio_begin();
+	ret = dhdpcie_radio_begin();
 	if (ret)
 		return ret;
 	ret = wl_android_wifi_power_on(dev);
-	wl_android_radio_end();
+	dhdpcie_radio_end();
 	return ret;
 }
 
@@ -5005,11 +4992,11 @@ int wl_android_wifi_off(struct net_device *dev, bool force_off)
 
 	if (!dev)
 		return -EINVAL;
-	ret = wl_android_radio_begin();
+	ret = dhdpcie_radio_begin();
 	if (ret)
 		return ret;
 	ret = wl_android_wifi_power_off(dev, force_off);
-	wl_android_radio_end();
+	dhdpcie_radio_end();
 	return ret;
 }
 

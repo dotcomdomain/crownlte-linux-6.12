@@ -372,7 +372,6 @@ typedef struct dhd_bus {
 	/* System sleep resumed the endpoint but left the datapath to an owed Wi-Fi off. */
 	bool datapath_held;
 	bool datapath_held_state;	/* the dhdpcie_bus_suspend() state it held */
-	bool master_unsafe;	/* a failed resume could not confirm bus mastering off */
 	bool	d2h_intr_method;
 #ifdef SUPPORT_LINKDOWN_RECOVERY
 #if defined(CONFIG_ARCH_MSM) || (defined(CONFIG_ARCH_EXYNOS) && \

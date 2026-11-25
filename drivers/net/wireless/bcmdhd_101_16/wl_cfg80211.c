@@ -2341,50 +2341,6 @@ _wl_cfg80211_check_axi_error(struct bcm_cfg80211 *cfg)
 }
 #endif /* DNGL_AXI_ERROR_LOGGING && REPORT_AXI_ERROR */
 
-/*
- * A firmware interface delete that system sleep kept from the firmware
- * (if_sync held). The next Wi-Fi off power-cycles the chip. When the host
- * already dropped the interface (static and P2P vifs do on any failure),
- * the next interface creation deletes the firmware one first, so the two
- * do not collide. A dynamic vif the host keeps stays consistent with the
- * firmware until a later delete or that Wi-Fi off.
- */
-static void
-wl_cfg80211_mark_stale_fw_if(struct bcm_cfg80211 *cfg, struct net_device *primary_ndev,
-	struct wireless_dev *wdev, s32 bssidx, const u8 *mac)
-{
-#if defined(WLAN_ACCEL_BOOT)
-	dhd_dev_set_accel_force_reg_on(primary_ndev);
-#endif /* WLAN_ACCEL_BOOT */
-	if (bssidx <= 0 || wl_get_netinfo_by_wdev(cfg, wdev))
-		return;
-	cfg->stale_if_bssidx = bssidx;
-	memcpy(cfg->stale_if_mac, mac, ETH_ALEN);
-	WL_ERR(("fw interface bssidx %d left stale\n", bssidx));
-}
-
-/* Before an interface creation (if_sync held): delete a stale firmware interface. */
-static void
-wl_cfg80211_drop_stale_fw_if(struct bcm_cfg80211 *cfg, struct net_device *primary_ndev)
-{
-	u8 buf[WLC_IOCTL_SMLEN];
-	s32 bssidx = cfg->stale_if_bssidx;
-	s32 ret;
-
-	if (bssidx <= 0)
-		return;
-	cfg->stale_if_bssidx = 0;
-	/* Only the interface left behind, not a later one at the same index. */
-	ret = wldev_iovar_getbuf_bsscfg(primary_ndev, "cur_etheraddr", NULL, 0,
-		buf, sizeof(buf), bssidx, NULL);
-	if (ret || memcmp(buf, cfg->stale_if_mac, ETH_ALEN)) {
-		WL_ERR(("stale fw interface bssidx %d already gone: %d\n", bssidx, ret));
-		return;
-	}
-	ret = wl_cfg80211_add_del_bss(cfg, primary_ndev, bssidx, WL_IF_TYPE_AP, true, NULL);
-	WL_ERR(("deleted stale fw interface bssidx %d: %d\n", bssidx, ret));
-}
-
 /* All Android/Linux private/Vendor Interface calls should make
  *  use of below API for interface creation.
  */
@@ -2422,7 +2378,6 @@ wl_cfg80211_add_if(struct bcm_cfg80211 *cfg,
 		return NULL;
 	}
 	mutex_lock(&cfg->if_sync);
-	wl_cfg80211_drop_stale_fw_if(cfg, primary_ndev);
 #ifdef WL_NAN
 	if (wl_iftype == WL_IF_TYPE_NAN) {
 	/*
@@ -2592,8 +2547,7 @@ _wl_cfg80211_del_if(struct bcm_cfg80211 *cfg, struct net_device *primary_ndev,
 	struct wireless_dev *wdev, char *ifname)
 {
 	int ret = BCME_OK;
-	s32 bssidx = -1;
-	u8 if_mac[ETH_ALEN] = {0};
+	s32 bssidx;
 	unsigned long sleep_mark = dhdpcie_sleep_mark();
 	struct wiphy *wiphy;
 	u16 wl_mode;
@@ -2660,8 +2614,6 @@ _wl_cfg80211_del_if(struct bcm_cfg80211 *cfg, struct net_device *primary_ndev,
 	wl_iftype = netinfo->iftype;
 	wl_mode = wl_iftype_to_mode(wl_iftype);
 	bssidx = netinfo->bssidx;
-	if (wdev->netdev)
-		memcpy(if_mac, wdev->netdev->dev_addr, ETH_ALEN);
 	WL_DBG_MEM(("[IFDEL] cfg_iftype:%d wl_iftype:%d mode:%d bssidx:%d\n",
 		wdev->iftype, wl_iftype, wl_mode, bssidx));
 
@@ -2732,11 +2684,15 @@ exit:
 			/*
 			 * System sleep held the bus at some point of the delete, or
 			 * still holds it for an owed Wi-Fi off: the firmware did not
-			 * fail, it was not reachable. No HANG: mark it stale.
+			 * fail, it was not reachable. No HANG now; the next Wi-Fi off
+			 * power-cycles the chip. A later create that collides with
+			 * the leftover firmware interface fails into the HANG path.
 			 */
 			if (dhdpcie_sleep_since(sleep_mark) || dhdpcie_radio_off_owed()) {
 				WL_ERR(("IF_DEL failed while system sleep held the bus, no HANG\n"));
-				wl_cfg80211_mark_stale_fw_if(cfg, primary_ndev, wdev, bssidx, if_mac);
+#if defined(WLAN_ACCEL_BOOT)
+				dhd_dev_set_accel_force_reg_on(primary_ndev);
+#endif /* WLAN_ACCEL_BOOT */
 				goto end;
 			}
 			dhd->iface_op_failed = TRUE;

@@ -1918,18 +1918,18 @@ void dhdpcie_set_radio_off_owed(bool owed);
 void dhdpcie_wait_sleep_end(const bool *abort);
 void dhdpcie_wake_sleep_waiters(void);
 bool dhdpcie_sleep_release_begin(void);
-bool dhdpcie_sleep_held(void);
 unsigned long dhdpcie_sleep_mark(void);
 bool dhdpcie_sleep_since(unsigned long mark);
 void dhdpcie_bus_resume_held(dhd_pub_t *dhdp, bool full);	/* dhd_pcie.c */
 #else
+static inline int dhdpcie_radio_begin(void) { return 0; }
+static inline void dhdpcie_radio_end(void) {}
 static inline bool dhdpcie_netdev_op_begin(bool close) { return true; }
 static inline void dhdpcie_netdev_op_end(void) {}
 static inline bool dhdpcie_radio_off_owed(void) { return false; }
 static inline void dhdpcie_set_radio_off_owed(bool owed) {}
 static inline void dhdpcie_wait_sleep_end(const bool *abort) {}
 static inline void dhdpcie_wake_sleep_waiters(void) {}
-static inline bool dhdpcie_sleep_held(void) { return false; }
 static inline unsigned long dhdpcie_sleep_mark(void) { return 0; }
 static inline bool dhdpcie_sleep_since(unsigned long mark) { return false; }
 static inline void dhdpcie_bus_resume_held(dhd_pub_t *dhdp, bool full) {}

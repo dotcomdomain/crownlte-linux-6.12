@@ -7078,8 +7078,21 @@ int
 dhd_open(struct net_device *net)
 {
 	dhd_info_t *dhd = DHD_DEV_INFO(net);
+	bool detaching;
 	int ret;
 
+	/*
+	 * Once PCI remove or dhd_detach() has begun, Wi-Fi stays off. Read under
+	 * the lock remove sets the flag with; RTNL, held by every open, orders an
+	 * open that read it clear before remove's close.
+	 */
+	spin_lock(&dhd->radio_close_lock);
+	detaching = dhd->radio_close_detaching;
+	spin_unlock(&dhd->radio_close_lock);
+	if (detaching) {
+		DHD_ERROR(("%s: detaching, Wi-Fi on refused\n", __FUNCTION__));
+		return -ENODEV;
+	}
 	if (!dhdpcie_netdev_op_begin(false))
 		return -EBUSY;
 	/* Perform an owed Wi-Fi off first, so this open starts from a clean off. */
@@ -13205,6 +13218,7 @@ void dhd_detach(dhd_pub_t *dhdp)
 		dev = ifp->net;
 	}
 
+	/* After PCI remove's close dhd_open() refuses: this finds wlan0 down. */
 	if (dev) {
 		rtnl_lock();
 		if (dev->flags & IFF_UP) {
