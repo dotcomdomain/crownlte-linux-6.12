@@ -949,11 +949,12 @@ static bool __init diag_ufs_read_only(void)
 /*
  * Stage 1 (A3.2), after the guard registered: token, arm file, checks,
  * notifier, then standby. Any failure leaves RT_NONE (the arm store
- * refuses) and the guard untouched.
+ * refuses) and the guard untouched. @np is the diagnostic-restart node the
+ * guard is gated on (found and tested available by the caller): the marker
+ * is its boolean property, and its reg must be exactly one PMU entry.
  */
-static void __init diag_panic_setup(void)
+static void __init diag_panic_setup(struct device_node *np)
 {
-	struct device_node *np;
 	struct resource res;
 	void __iomem *pmu;
 	u32 off, val, mask, inform2, inform3;
@@ -965,15 +966,14 @@ static void __init diag_panic_setup(void)
 		pr_emerg(TPR "not ready: sysfs %d token %016llx\n", ret, diag_panic_token);
 		return;
 	}
-	np = of_find_compatible_node(NULL, NULL, "samsung,trial-panic-reset");
-	if (!np || !of_device_is_available(np)) {
-		of_node_put(np);
+	if (!of_property_read_bool(np, "samsung,trial-panic-reset")) {
 		pr_emerg(TPR "not ready: no gate token %016llx\n", diag_panic_token);
 		return;
 	}
-	ret = of_address_to_resource(np, 0, &res);
-	of_node_put(np);
-	if (ret || res.start != 0x14060000 || resource_size(&res) != 0x4000) {
+	if (of_property_count_u32_elems(np, "reg") !=
+	    of_n_addr_cells(np) + of_n_size_cells(np) ||
+	    of_address_to_resource(np, 0, &res) ||
+	    res.start != 0x14060000 || resource_size(&res) != 0x4000) {
 		pr_emerg(TPR "not ready: reg token %016llx\n", diag_panic_token);
 		return;
 	}
@@ -1017,7 +1017,7 @@ static inline int diag_guard_panic_branch(void)
 	return NOTIFY_DONE;
 }
 
-static inline void diag_panic_setup(void)
+static inline void diag_panic_setup(struct device_node *np)
 {
 }
 #endif /* CONFIG_CROWNLTE_TRIAL_PANIC_RESET */
@@ -1389,14 +1389,18 @@ static int __init diagnostic_restart_init(void)
 	np = of_find_compatible_node(NULL, NULL,
 			"samsung,exynos9810-crownlte-diagnostic-restart");
 	enabled = np && of_device_is_available(np);
-	of_node_put(np);
-	if (!enabled)
+	if (!enabled) {
+		of_node_put(np);
 		return 0;
+	}
 	ret = register_restart_handler(&diagnostic_guard);
-	if (ret)
+	if (ret) {
+		of_node_put(np);
 		return ret;
-	/* Trial builds: the panic route's setup, ending in standby. */
-	diag_panic_setup();
+	}
+	/* Trial builds: the panic route's setup on this node, ending in standby. */
+	diag_panic_setup(np);
+	of_node_put(np);
 	/* If driver registration/probe fails, retain the independent refusal guard. */
 	return platform_driver_register(&diagnostic_restart_driver);
 }

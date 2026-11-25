@@ -176,9 +176,10 @@ config CROWNLTE_TRIAL_PANIC_RESET
 	help
 	  Trial kernels only (RECOVERY slot); never in a daily image. A panic
 	  on a trial boot may reset the SoC (PMU SWRESET) into the daily
-	  system instead of halting. Needs the DT node compatible
-	  "samsung,trial-panic-reset" (reg = the PMU, 0x14060000/0x4000) and
-	  the read-only diagnostic UFS host. Setup ends in standby, where
+	  system instead of halting. Needs the boolean DT property
+	  "samsung,trial-panic-reset" on the diagnostic-restart node the
+	  restart guard uses (its reg exactly the PMU, 0x14060000/0x4000)
+	  and the read-only diagnostic UFS host. Setup ends in standby, where
 	  every panic halts; the route arms only when root writes this boot's
 	  token ("trial panic reset: standby token ...") once to
 	  /sys/kernel/crownlte_trial_panic_reset/arm. Armed, the panic CPU
