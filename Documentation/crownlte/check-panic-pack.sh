@@ -11,6 +11,7 @@
 #       [--ledger-dir DIR] [--base-dtb r13.dtb] [--ref-recovery r15/recovery.img]
 #       [--base-config r13/config]
 #       [--pack DIR --expect-recovery-sha256 HEX [--allow-build-dirs]]
+#       [--step P0a|P0x|P0b|P8|N1|N2|P1|P4]
 #
 # Three references are pinned by sha256 here, read from the paths given
 # (defaults: their gekko locations): the validated base trial DTB
@@ -42,6 +43,15 @@
 #   and <hash> is a prefix of --commit resolved in --src; manifest
 #   kernel_commit is that full commit. Packs built before this rule (r13-
 #   r15: "-crownlte-diag+") fail it.
+# - Step (impl review R7): a trial pack is built for one A10.2 run. Its
+#   manifest step must be one of STEPS, and STEPS (the A10.2 Pack column)
+#   gives the shape that step needs: P0a, P0x, P8 = no-sleep with the
+#   marker off; P0b, N1, N2, P1 = no-sleep with the marker on; P4 = s2i
+#   with the marker on. The DTB's variant and marker and the manifest's
+#   dtb_variant and panic_reset must all equal it, so a valid pack of
+#   another step fails (a P0b pack used for P0a, a no-sleep pack for P4).
+#   --step S (the step the harness is about to run) must equal the
+#   manifest step.
 #
 # The kernel config is the one the checked Image carries (CONFIG_IKCONFIG=y:
 # kernel/configs.c puts the build's .config, gzipped, between "IKCFG_ST" and
@@ -124,7 +134,11 @@
 #    trial DTB and no other property but compatible and status; no
 #    ramoops.*, pstore.* or reserve_mem= parameter in bootargs or
 #    CONFIG_CMDLINE (split as next_arg() does, '-' = '_' in names);
-#    PSTORE_RAM=y, PSTORE_CONSOLE=y; daily_boot_sha256 64 hex.
+#    PSTORE_RAM=y, PSTORE_CONSOLE=y; daily_boot_sha256 64 hex; manifest
+#    panic_test_nonce is the DTB's nonce; manifest step in STEPS, DTB
+#    variant and marker, manifest dtb_variant and panic_reset as STEPS
+#    gives for it; --step, if given, = manifest step (without --pack or in
+#    daily mode --step fails: there is no manifest step to bind).
 # S3 (daily): both options not set (TRIAL_PANIC_RESET as an "is not set"
 #    line; PANIC_TEST has no line when its dependency is off); the Image has
 #    neither "trial panic reset:" nor "panic-test:"; the DTB has no
@@ -181,6 +195,7 @@ ap.add_argument("--ledger-dir")
 ap.add_argument("--pack")
 ap.add_argument("--expect-recovery-sha256")
 ap.add_argument("--allow-build-dirs", action="store_true")
+ap.add_argument("--step")		# checked as an assertion (FAIL, not usage error)
 ap.add_argument("--base-dtb", default="/mnt/ssd/int16-tools/ko-sleepu-r13/arch/arm64/boot/dts/"
                 "exynos/exynos9810-crownlte-romram-v23a-int16-sleepu.dtb")
 ap.add_argument("--ref-recovery", default="/mnt/ssd/host-builds/kernel-upgrade/rom-ram/"
@@ -226,13 +241,24 @@ BASE_DTB_SHA256 = "09d59e45e192a3a19785983a8973ef1400df29e8f57883511118f551697c6
 # sleepu.dtsi; base DTS lines sleepu.dts:1369, :2790-2791). No-sleep: no
 # plan, no suspend on the charger, no deep sleep with a USB host. S2i: no
 # plan; the p4 store drives the one suspend. Each entry: (node, property).
-SLEEP_PLAN = ("/exynos9810-sleep", "samsung,trial-sleep-plan")
 VARIANTS = {
     "no-sleep": (("/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36",
                   "samsung,trial-suspend-on-charger"),
                  ("/exynos9810-sleep", "samsung,trial-deep-on-usb-host"),
-                 SLEEP_PLAN),
-    "s2i": (SLEEP_PLAN,),
+                 ("/exynos9810-sleep", "samsung,trial-sleep-plan")),
+    "s2i": (("/exynos9810-sleep", "samsung,trial-sleep-plan"),),
+}
+# A10.2 (design r8) run table, Pack column: step -> (dtb_variant,
+# panic_reset). The only steps a trial pack may be built for.
+STEPS = {
+    "P0a": ("no-sleep", "off"),
+    "P0x": ("no-sleep", "off"),
+    "P0b": ("no-sleep", "on"),
+    "P8": ("no-sleep", "off"),
+    "N1": ("no-sleep", "on"),
+    "N2": ("no-sleep", "on"),
+    "P1": ("no-sleep", "on"),
+    "P4": ("s2i", "on"),
 }
 # The golden config: the config embedded (IKCFG) in the validated r13 and
 # r15 sleepu Images (int16-tools/ko-sleepu-r13 Image 3420a90f..., the r15
@@ -1154,8 +1180,37 @@ if a.mode == "trial":
             "variant (%s)" % (mv, "|".join(sorted(VARIANTS)), dtb_variant or "none"))
         d = mget("daily_boot_sha256")
         rep(isinstance(d, str) and bool(HEX64.fullmatch(d)), S, "manifest daily_boot_sha256 is 64 lowercase hex (%r)" % (d,))
+        # the harness reserves the manifest's nonce (A8.4): it is the DTB's
+        mn = mget("panic_test_nonce")
+        rep(nonce is not None and mn == nonce, S, "manifest panic_test_nonce %r is the DTB's nonce (%s)" %
+            (mn, nonce or "no valid nonce"))
     else:
         rep(False, S, "manifest checks: no --pack given")
+    # The step binding (impl review R7): the pack's shape is the one its
+    # A10.2 step needs (STEPS), checked on the DTB itself and on the
+    # manifest; --step is the step the harness is about to run.
+    ms = mget("step")
+    ms_ok = isinstance(ms, str) and ms in STEPS
+    if a.pack:
+        rep(ms_ok, S, "manifest step %r is an A10.2 step (%s)" % (ms, "|".join(STEPS)))
+    if a.step is not None:
+        rep(a.step in STEPS, S, "--step %r is an A10.2 step (%s)" % (a.step, "|".join(STEPS)))
+        rep(bool(a.pack) and a.step == ms, S, "--step %s equals the manifest step %r%s" %
+            (a.step, ms, "" if a.pack else " (no --pack: no manifest step to bind)"))
+    step = ms if ms_ok else a.step if a.step in STEPS else None
+    if step is None:
+        rep(False, S, "pack shape bound to an A10.2 step: no step (manifest %r, --step %r)" % (ms, a.step))
+    else:
+        wv, wp = STEPS[step]
+        mk = "on" if marker_on else "off"
+        rep(dtb_variant == wv, S, "step %s (%s) needs the %s DTB variant: the DTB is %s" %
+            (step, "manifest" if ms_ok else "--step", wv, dtb_variant or "no A10 variant"))
+        rep(mk == wp, S, "step %s needs the marker %s: the DTB's marker is %s" % (step, wp, mk))
+        if a.pack:
+            rep(mget("dtb_variant") == wv, S, "step %s needs manifest dtb_variant %s (%r)" %
+                (step, wv, mget("dtb_variant")))
+            rep(mget("panic_reset") == wp, S, "step %s needs manifest panic_reset %s (%r)" %
+                (step, wp, mget("panic_reset")))
     # early_init_dt_scan_chosen(): the first bootargs, strscpy()'d into
     # COMMAND_LINE_SIZE; CONFIG_CMDLINE only when bootargs is empty
     # (CMDLINE_FROM_BOOTLOADER). FORCE and EXTEND change that and are not
@@ -1216,6 +1271,8 @@ if a.mode == "trial":
         rep(cfg.get(o) == "y", S, "config: CONFIG_%s=y" % o)
 else:
     S = "S3"
+    if a.step is not None:
+        rep(False, S, "--step %r: a daily image is built for no A10.2 step" % a.step)
     rep("CROWNLTE_TRIAL_PANIC_RESET" in notset and "CROWNLTE_TRIAL_PANIC_RESET" not in cfg, S,
         "config: # CONFIG_CROWNLTE_TRIAL_PANIC_RESET is not set")
     # Kconfig writes no line for an option whose dependency is off

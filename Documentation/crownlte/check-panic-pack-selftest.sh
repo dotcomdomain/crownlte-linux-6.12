@@ -64,6 +64,12 @@
 # the pinned one. The Images must be built with CONFIG_LOCALVERSION_AUTO=y
 # from a clean tree at COMMIT (default HEAD); BASE_CONFIG= names the
 # validated base config (default int16-tools/ko-sleepu-r13/config).
+# Step binding (impl review R7): a pack per A10.2 step in its own shape
+# (with --step); valid packs built for another step (P0b checked as P0a, a
+# marker-on pack named P0a, a no-sleep pack named or checked as P4, an s2i
+# pack named P0b); manifest step missing, unknown or lower case; --step
+# unknown, without --pack, on a daily check; a manifest nonce not the
+# DTB's.
 # Every case states the expected result and, for a FAIL, the assertions
 # that must fail ("|" separates several). MUSTPASS names an assertion that
 # must also PASS. Each checker run is bounded by a timeout (a hang is BAD).
@@ -467,22 +473,27 @@ rm -f -- "$w/L-pad2"
 # -- pack fixtures: mkpack <dir> <recovery image> <dtb> <panic_reset> <panic_test>
 #    (recovery.img is a hard link: a regular file, shared to save space);
 #    MK_IMG= / MK_RD= name another Image / ramdisk for the manifest hashes,
-#    MK_VAR= the dtb_variant (default no-sleep); kernel_commit is $rev
+#    MK_VAR= the dtb_variant (default no-sleep); kernel_commit is $rev;
+#    MK_STEP= the step (default: P4 for s2i, else P0b if panic_reset is on,
+#    else P0a; "-" leaves the key out); panic_test_nonce is $NONCE
 mkpack() {
 	d=$w/$1 && rec=$w/$2.img && shift 2
 	mkdir -p "$d"
 	ln "$rec" "$d/recovery.img"
-	python3 -I - "$d" "${MK_IMG:-$timg}" "${MK_RD:-$w/ramdisk}" "$SHIM" "${MK_VAR:-no-sleep}" "$rev" "$@" <<'PY'
+	python3 -I - "$d" "${MK_IMG:-$timg}" "${MK_RD:-$w/ramdisk}" "$SHIM" "${MK_VAR:-no-sleep}" "$rev" \
+		"${MK_STEP:-}" "$NONCE" "$@" <<'PY'
 import hashlib, json, sys
-d, img, ramdisk, shim, var, kc, dtb, pr, pt = sys.argv[1:10]
+d, img, ramdisk, shim, var, kc, step, nonce, dtb, pr, pt = sys.argv[1:12]
 h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
-json.dump({"recovery_sha256": h(d + "/recovery.img"),
-           "daily_boot_sha256": "b" * 64,
+step = step or ("P4" if var == "s2i" else "P0b" if pr == "on" else "P0a")
+m = {"step": step} if step != "-" else {}
+json.dump(dict(m, **{"recovery_sha256": h(d + "/recovery.img"),
+           "daily_boot_sha256": "b" * 64, "panic_test_nonce": nonce,
            "panic_reset": pr, "panic_test": pt, "dtb_variant": var, "kernel_commit": kc,
            "psci_compatible": ["arm,psci"],
            "parent_recovery_sha256": "a8198be0edb624a1a609538d4dab6e67ca47ca702dedf3e455e16ba5b009d8da",
            "recovery_bytes": 68149248, "shim_commit": shim,
-           "Image_sha256": h(img), "dtb_sha256": h(dtb), "ramdisk_sha256": h(ramdisk)},
+           "Image_sha256": h(img), "dtb_sha256": h(dtb), "ramdisk_sha256": h(ramdisk)}),
           open(d + "/manifest.json", "w"), indent=1)
 PY
 }
@@ -568,6 +579,36 @@ mkpack pack-build-bad rec-marker "$w/marker.dtb" on on
 mkdir "$w/pack-build-bad/loader-build.log" "$w/pack-build-bad/shim-out" "$w/pack-build-bad/shim-src"
 ln -s /etc/hostname "$w/pack-build-bad/shim-out/host"
 : > "$w/pack-build-bad/shim-src/recovery.tar"
+# A10.2 steps (R7): every step in its own shape; packs of a valid shape
+# built for the wrong step; manifest step missing, unknown, lower case; a
+# manifest nonce that is not the DTB's
+for s in P0a P0x P8; do
+	MK_STEP=$s
+	mkpack pack-step-$s rec-nonce-only "$w/nonce-only.dtb" off on
+done
+for s in P0b N1 N2 P1; do
+	MK_STEP=$s
+	mkpack pack-step-$s rec-marker "$w/marker.dtb" on on
+done
+MK_STEP=P4 MK_VAR=s2i
+mkpack pack-step-P4 rec-s2i "$w/s2i.dtb" on on
+mkpack pack-step-P4-s2iname rec-marker "$w/marker.dtb" on on
+MK_VAR=
+mkpack pack-step-P4-nosleep rec-marker "$w/marker.dtb" on on
+MK_STEP=P0a
+mkpack pack-step-P0a-onpack rec-marker "$w/marker.dtb" on on
+mkpack pack-step-P0a-offname rec-marker "$w/marker.dtb" off on
+MK_STEP=P0b
+mkpack pack-step-P0b-s2i rec-s2i "$w/s2i.dtb" on on
+MK_STEP=-
+mkpack pack-step-none rec-marker "$w/marker.dtb" on on
+MK_STEP=P9
+mkpack pack-step-P9 rec-marker "$w/marker.dtb" on on
+MK_STEP=p0b
+mkpack pack-step-lower rec-marker "$w/marker.dtb" on on
+MK_STEP=
+mkpack pack-nonce-lie rec-marker "$w/marker.dtb" on on
+mset pack-nonce-lie panic_test_nonce fedcba9876543210
 sha() { sha256sum "$1/recovery.img" | cut -c1-64; }
 
 # -- trial configs the command line model refuses
@@ -998,5 +1039,68 @@ case_ "S4: packer build output without --allow-build-dirs" FAIL "extra: loader-b
 case_ "S4: bad build output (dir log, outside link, .tar)" FAIL \
 	"loader-build.log is a regular file (directory)|points outside it|no .tar" $T $WAIVE --allow-build-dirs \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-build-bad)
+# A10.2 step binding (impl review R7): each step's own shape passes, with
+# --step the same step
+for s in P0a P0x P8; do
+	MUSTPASS="step $s (manifest) needs the no-sleep DTB variant: the DTB is no-sleep|step $s needs the marker off: the DTB's marker is off|--step $s equals the manifest step '$s'"
+	case_ "step $s: no-sleep, marker off pack, --step $s" PASS - $T $WAIVE --step $s \
+		--mode trial --image "$timg" --dtb "$w/nonce-only.dtb" $(TP pack-step-$s)
+done
+for s in P0b N1 N2 P1; do
+	MUSTPASS="step $s (manifest) needs the no-sleep DTB variant: the DTB is no-sleep|step $s needs the marker on: the DTB's marker is on|--step $s equals the manifest step '$s'"
+	case_ "step $s: no-sleep, marker on pack, --step $s" PASS - $T $WAIVE --step $s \
+		--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-$s)
+done
+MUSTPASS="step P4 (manifest) needs the s2i DTB variant: the DTB is s2i|step P4 needs the marker on: the DTB's marker is on|--step P4 equals the manifest step 'P4'"
+case_ "step P4: s2i, marker on pack, --step P4" PASS - $T $WAIVE --step P4 \
+	--mode trial --image "$timg" --dtb "$w/s2i.dtb" $(TP pack-step-P4)
+# a valid pack used for another step
+MUSTPASS="step P0b needs the marker on: the DTB's marker is on|$GOLD"
+case_ "step: P0b pack checked as P0a (--step P0a)" FAIL "--step P0a equals the manifest step 'P0b'" $T $WAIVE \
+	--step P0a --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0b)
+MUSTPASS="step P0a (manifest) needs the no-sleep DTB variant|$GOLD"
+case_ "step: P0b-shaped pack (marker on) whose manifest says P0a" FAIL \
+	"step P0a needs the marker off: the DTB's marker is on|step P0a needs manifest panic_reset off ('on')" \
+	$T $WAIVE --step P0a --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0a-onpack)
+MUSTPASS="step P0a needs manifest panic_reset off ('off')"
+case_ "step: marker-on DTB, manifest P0a and panic_reset off" FAIL \
+	"step P0a needs the marker off: the DTB's marker is on|manifest panic_reset 'off' = marker on" \
+	$T $WAIVE --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0a-offname)
+case_ "step: no-sleep pack checked as P4 (--step P4)" FAIL "--step P4 equals the manifest step 'P0b'" $T $WAIVE \
+	--step P4 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0b)
+MUSTPASS="step P4 needs the marker on: the DTB's marker is on"
+case_ "step: no-sleep pack whose manifest says P4" FAIL \
+	"step P4 (manifest) needs the s2i DTB variant: the DTB is no-sleep|step P4 needs manifest dtb_variant s2i ('no-sleep')" \
+	$T $WAIVE --step P4 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P4-nosleep)
+MUSTPASS="step P4 needs manifest dtb_variant s2i ('s2i')"
+case_ "step: no-sleep pack, manifest P4 and dtb_variant s2i" FAIL \
+	"step P4 (manifest) needs the s2i DTB variant: the DTB is no-sleep|manifest dtb_variant 's2i' is" \
+	$T $WAIVE --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P4-s2iname)
+case_ "step: s2i pack whose manifest says P0b" FAIL \
+	"step P0b (manifest) needs the no-sleep DTB variant: the DTB is s2i|manifest dtb_variant 'no-sleep' is" \
+	$T $WAIVE --mode trial --image "$timg" --dtb "$w/s2i.dtb" $(TP pack-step-P0b-s2i)
+case_ "step: manifest without step" FAIL \
+	"manifest step None is an A10.2 step|pack shape bound to an A10.2 step: no step" $T $WAIVE \
+	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-none)
+MUSTPASS="step P0b (--step) needs the no-sleep DTB variant: the DTB is no-sleep"
+case_ "step: manifest without step, --step P0b" FAIL \
+	"manifest step None is an A10.2 step|--step P0b equals the manifest step None" $T $WAIVE \
+	--step P0b --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-none)
+case_ "step: manifest step P9 (unknown)" FAIL \
+	"manifest step 'P9' is an A10.2 step|pack shape bound to an A10.2 step: no step" $T $WAIVE \
+	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P9)
+case_ "step: manifest step p0b (case matters)" FAIL "manifest step 'p0b' is an A10.2 step" $T $WAIVE \
+	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-lower)
+case_ "step: --step P9 (unknown) on a P0b pack" FAIL \
+	"--step 'P9' is an A10.2 step|--step P9 equals the manifest step 'P0b'" $T $WAIVE \
+	--step P9 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0b)
+case_ "step: --step without --pack" FAIL "no --pack: no manifest step to bind|manifest checks: no --pack given" \
+	$T $WAIVE --step P0b --mode trial --image "$timg" --dtb "$w/marker.dtb"
+case_ "step: --step on a daily check" FAIL "a daily image is built for no A10.2 step" $D $WAIVE \
+	--step P0a --mode daily --image "$dimg" --dtb "$w/daily.dtb"
+case_ "manifest panic_test_nonce is not the DTB's nonce" FAIL \
+	"manifest panic_test_nonce 'fedcba9876543210' is the DTB's nonce ($NONCE)" $T $WAIVE \
+	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-nonce-lie)
+
 echo "selftest: $pass ok, $fail bad"
 [ "$fail" -eq 0 ]
