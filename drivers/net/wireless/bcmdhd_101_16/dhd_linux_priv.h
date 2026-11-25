@@ -391,7 +391,8 @@ typedef struct dhd_info {
 	struct work_struct dhd_hang_process_work;
 	/* Wi-Fi close that gave up waiting for system sleep, redone after it. */
 	struct work_struct radio_close_work;
-	bool radio_close_owed;		/* RTNL */
+	spinlock_t radio_close_lock;
+	bool radio_close_detaching;	/* radio_close_lock; no more queueing */
 #if !defined(PCIE_FULL_DONGLE) && defined(P2P_IF_STATE_EVENT_CTRL)
 	struct work_struct p2p_interface_event_ctrl_work;
 	bool p2p_if_event_close;

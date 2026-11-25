@@ -1911,13 +1911,21 @@ void dhd_net_if_unlock(struct net_device *dev);
 /* Bounded waits while system sleep holds the radio (dhd_pcie_linux.c). */
 int dhdpcie_radio_begin(void);
 void dhdpcie_radio_end(void);
-bool dhdpcie_netdev_op_begin(void);
+bool dhdpcie_netdev_op_begin(bool close);
 void dhdpcie_netdev_op_end(void);
-void dhdpcie_wait_sleep_end(void);
+bool dhdpcie_radio_off_owed(void);
+void dhdpcie_set_radio_off_owed(bool owed);
+void dhdpcie_wait_sleep_end(const bool *abort);
+void dhdpcie_wake_sleep_waiters(void);
+void dhdpcie_bus_resume_held(dhd_pub_t *dhdp);	/* dhd_pcie.c */
 #else
-static inline bool dhdpcie_netdev_op_begin(void) { return true; }
+static inline bool dhdpcie_netdev_op_begin(bool close) { return true; }
 static inline void dhdpcie_netdev_op_end(void) {}
-static inline void dhdpcie_wait_sleep_end(void) {}
+static inline bool dhdpcie_radio_off_owed(void) { return false; }
+static inline void dhdpcie_set_radio_off_owed(bool owed) {}
+static inline void dhdpcie_wait_sleep_end(const bool *abort) {}
+static inline void dhdpcie_wake_sleep_waiters(void) {}
+static inline void dhdpcie_bus_resume_held(dhd_pub_t *dhdp) {}
 #endif
 
 #if defined(MULTIPLE_SUPPLICANT)

@@ -654,7 +654,9 @@ dhd_bus_aer_config(dhd_bus_t *bus)
  * reservation only runs after every suspend callback has finished. The
  * wait is therefore bounded. Once it times out, every radio change in the
  * same sleep window fails at once: an open returns -EBUSY and a close is
- * redone from a work item after resume (dhd_linux.c).
+ * redone from a work item after resume (dhd_linux.c). Such a close leaves
+ * the Wi-Fi off owed until a close performs it, and while it is owed the
+ * DHD resume keeps the datapath stopped (dhd_pcie.c).
  */
 #define DHDPCIE_SLEEP_WAIT_MS	3000
 static DEFINE_MUTEX(dhdpcie_radio_mutex);
@@ -662,15 +664,17 @@ static DECLARE_WAIT_QUEUE_HEAD(dhdpcie_sleep_wq);
 static bool dhdpcie_sleep_reserved;	/* radio mutex */
 static bool dhdpcie_sleep_timed_out;	/* radio mutex; a wait gave up */
 static unsigned int dhdpcie_netdev_ops;	/* radio mutex; open/close running */
+static bool dhdpcie_off_owed;		/* radio mutex and RTNL to write */
 
-/* 0 with the radio mutex held, or -EBUSY while system sleep holds the radio. */
-int dhdpcie_radio_begin(void)
+static int __dhdpcie_radio_begin(bool close)
 {
 	long left = msecs_to_jiffies(DHDPCIE_SLEEP_WAIT_MS);
 
 	mutex_lock(&dhdpcie_radio_mutex);
 	while (dhdpcie_sleep_reserved) {
 		if (dhdpcie_sleep_timed_out) {
+			if (close)
+				WRITE_ONCE(dhdpcie_off_owed, true);
 			mutex_unlock(&dhdpcie_radio_mutex);
 			return -EBUSY;
 		}
@@ -687,25 +691,55 @@ int dhdpcie_radio_begin(void)
 	return 0;
 }
 
+/* 0 with the radio mutex held, or -EBUSY while system sleep holds the radio. */
+int dhdpcie_radio_begin(void)
+{
+	return __dhdpcie_radio_begin(false);
+}
+
 void dhdpcie_radio_end(void)
 {
 	mutex_unlock(&dhdpcie_radio_mutex);
 }
 
-/* Nests: an open or close running inside another never waits. */
-bool dhdpcie_netdev_op_begin(void)
+/*
+ * Nests: an open or close running inside another never waits. A close
+ * (under RTNL) that fails leaves the Wi-Fi off owed.
+ */
+bool dhdpcie_netdev_op_begin(bool close)
 {
-	if (dhdpcie_radio_begin())
+	if (__dhdpcie_radio_begin(close))
 		return false;
 	dhdpcie_netdev_ops++;
 	dhdpcie_radio_end();
 	return true;
 }
 
-/* Unbounded: the caller holds nothing a PM callback needs. */
-void dhdpcie_wait_sleep_end(void)
+/* A Wi-Fi off that gave up on system sleep and no close has performed yet. */
+bool dhdpcie_radio_off_owed(void)
 {
-	wait_event_idle(dhdpcie_sleep_wq, !READ_ONCE(dhdpcie_sleep_reserved));
+	return READ_ONCE(dhdpcie_off_owed);
+}
+
+/* Under RTNL. */
+void dhdpcie_set_radio_off_owed(bool owed)
+{
+	mutex_lock(&dhdpcie_radio_mutex);
+	WRITE_ONCE(dhdpcie_off_owed, owed);
+	mutex_unlock(&dhdpcie_radio_mutex);
+}
+
+/* Unbounded: the caller holds nothing a PM callback needs. */
+void dhdpcie_wait_sleep_end(const bool *abort)
+{
+	wait_event_idle(dhdpcie_sleep_wq,
+		!READ_ONCE(dhdpcie_sleep_reserved) || READ_ONCE(*abort));
+}
+
+/* For a dhdpcie_wait_sleep_end() caller whose abort flag was just set. */
+void dhdpcie_wake_sleep_waiters(void)
+{
+	wake_up_all(&dhdpcie_sleep_wq);
 }
 
 void dhdpcie_netdev_op_end(void)
@@ -871,8 +905,14 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 
 	/* Radio-off suspend belongs to the next Wi-Fi on, across system sleep. */
 	if (IS_ENABLED(CONFIG_PCIE_EXYNOS9810) &&
-	    bus->dhd->busstate == DHD_BUS_SUSPEND)
+	    bus->dhd->busstate == DHD_BUS_SUSPEND) {
+		/* A held datapath needs the bus for its owed Wi-Fi off first. */
+		if (bus->datapath_held) {
+			DHD_ERROR(("%s: Wi-Fi off still owed, refusing sleep\n", __FUNCTION__));
+			ret = -EBUSY;
+		}
 		goto out;
+	}
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	if (!DHD_BUS_BUSY_CHECK_IDLE(bus->dhd)) {
@@ -1553,24 +1593,32 @@ static void dhdpcie_release_oob(dhd_bus_t *bus, bool mask)
  * holds no enable reference, so the later close would not clear it before
  * resetting the DMA rings. Clear it here. Memory decoding stays: is_linkdown
  * keeps DHD off the BARs, and a stray access with decoding off can abort.
+ * True only once a readback shows MASTER clear; an all-ones read fails.
  */
-static void dhdpcie_clear_master(struct pci_dev *dev)
+static bool dhdpcie_clear_master(struct pci_dev *dev)
 {
 	u16 cmd;
 
 	if (pci_read_config_word(dev, PCI_COMMAND, &cmd) ||
 	    PCI_POSSIBLE_ERROR(cmd))
-		return;
-	if (cmd & PCI_COMMAND_MASTER)
-		pci_write_config_word(dev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
+		return false;
+	if (cmd & PCI_COMMAND_MASTER) {
+		if (pci_write_config_word(dev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER) ||
+		    pci_read_config_word(dev, PCI_COMMAND, &cmd) ||
+		    PCI_POSSIBLE_ERROR(cmd) || (cmd & PCI_COMMAND_MASTER))
+			return false;
+	}
 	dev->is_busmaster = 0;
+	return true;
 }
 
 static int dhdpcie_resume_failed(dhd_bus_t *bus, int err)
 {
 	DHD_ERROR(("%s: PCIe resume failure handed to DHD: %d\n", __func__, err));
 	WRITE_ONCE(bus->is_linkdown, 1);
-	dhdpcie_clear_master(bus->dev);
+	/* dhdpcie_disable_device() retries, else cuts the link before ring reset. */
+	if (!dhdpcie_clear_master(bus->dev))
+		bus->master_unsafe = TRUE;
 	dhdpcie_release_oob(bus, true);
 	/* Retire DHD's disable reference. The RC owns its own on shared INTx. */
 	dhdpcie_enable_irq(bus);
@@ -2662,6 +2710,22 @@ dhdpcie_disable_device(dhd_bus_t *bus)
 	if (pci_is_enabled(bus->dev))
 		pci_disable_device(bus->dev);
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	/*
+	 * Bus mastering a failed resume could not clear may still be on, and
+	 * the caller resets the DMA rings next: unless a retry confirms it off,
+	 * power the RC off (link down) first. The caller's own RC off is then
+	 * a no-op.
+	 */
+	if (bus->master_unsafe) {
+		if (!dhdpcie_clear_master(bus->dev)) {
+			DHD_ERROR(("%s: bus master not confirmed off, RC off before ring reset\n",
+				__FUNCTION__));
+			dhdpcie_stop_host_dev(bus);
+		}
+		bus->master_unsafe = FALSE;
+	}
+#endif
 	return 0;
 }
 

@@ -6937,6 +6937,118 @@ dhdpcie_bus_clear_intstatus(struct dhd_bus *bus)
 	}
 }
 
+/* Restart the datapath once the endpoint is back in D0 (state: suspend rollback). */
+static void
+dhdpcie_bus_restart_datapath(struct dhd_bus *bus, bool state)
+{
+	unsigned long flags;
+
+	bus->wait_for_d3_ack = 0;
+
+#ifdef PCIE_INB_DW
+	if (INBAND_DW_ENAB(bus)) {
+		DHD_BUS_INB_DW_LOCK(bus->inb_lock, flags);
+		if (state ||
+		    dhdpcie_bus_get_pcie_inband_dw_state(bus) == DW_DEVICE_HOST_SLEEP) {
+			dhdpcie_bus_set_pcie_inband_dw_state(bus, DW_DEVICE_HOST_WAKE_WAIT);
+#ifdef PCIE_INB_DW
+			dhd_bus_ds_trace(bus, 0, TRUE,
+				dhdpcie_bus_get_pcie_inband_dw_state(bus));
+#else
+			dhd_bus_ds_trace(bus, 0, TRUE);
+#endif /* PCIE_INB_DW */
+		}
+		DHD_BUS_INB_DW_UNLOCK(bus->inb_lock, flags);
+	}
+	bus->skip_ds_ack = FALSE;
+#endif /* PCIE_INB_DW */
+	/* set bus_low_power_state to DHD_BUS_NO_LOW_POWER_STATE */
+	DHD_SET_BUS_NOT_IN_LPS(bus);
+
+	if (bus->use_d0_inform) {
+		DHD_OS_WAKE_LOCK_WAIVE(bus->dhd);
+		dhdpcie_send_mb_data(bus, H2D_HOST_D0_INFORM |
+				    (state ? H2D_HOST_D0_INFORM_IN_USE : 0));
+		DHD_OS_WAKE_LOCK_RESTORE(bus->dhd);
+	}
+	dhd_bus_hostready(bus);
+
+	DHD_GENERAL_LOCK(bus->dhd, flags);
+	bus->dhd->busstate = DHD_BUS_DATA;
+#ifdef DHD_PCIE_RUNTIMEPM
+	if (DHD_BUS_BUSY_CHECK_RPM_SUSPEND_DONE(bus->dhd)) {
+		bus->bus_wake = 1;
+		OSL_SMP_WMB();
+		wake_up(&bus->rpm_queue);
+	}
+#endif /* DHD_PCIE_RUNTIMEPM */
+	/* resume all interface network queue. */
+	dhd_bus_start_queue(bus);
+
+	/* For Linux, Macos etc (otherthan NDIS) enable back the dongle interrupts
+	 * using intmask and host interrupts
+	 * which were disabled in the dhdpcie_bus_isr()->dhd_bus_handle_d3_ack().
+	 */
+	dhdpcie_bus_intr_enable(bus); /* Enable back interrupt using Intmask!! */
+	/* Defer enabling host interrupt until RPM resume done */
+	if (!DHD_BUS_BUSY_CHECK_RPM_RESUME_IN_PROGRESS(bus->dhd) &&
+	    !DHD_BUS_BUSY_CHECK_RPM_SUSPEND_IN_PROGRESS(bus->dhd) &&
+	    dhdpcie_irq_disabled(bus)) {
+		dhdpcie_enable_irq(bus);
+		bus->resume_intr_enable_count++;
+	}
+
+	DHD_GENERAL_UNLOCK(bus->dhd, flags);
+
+	if (bus->dhd->dhd_watchdog_ms_backup) {
+		DHD_ERROR(("%s: Enabling wdtick after resume\n",
+			__FUNCTION__));
+		dhd_os_wd_timer(bus->dhd, bus->dhd->dhd_watchdog_ms_backup);
+	}
+
+	if (!state) {
+		bus->last_resume_end_time = OSL_LOCALTIME_NS();
+		DHD_EDL_RING_TCM_RD_UPDATE(bus->dhd);
+	}
+}
+
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+/*
+ * A Wi-Fi off owed to system sleep (dhd_pcie_linux.c) performs the off
+ * once the sleep is over: until then keep DHD's interrupt, queues and
+ * watchdog stopped and the bus out of DHD_BUS_DATA. The endpoint is in
+ * D0 and the OOB wake IRQ stays registered.
+ */
+static void
+dhdpcie_bus_hold_datapath(struct dhd_bus *bus, bool state)
+{
+	unsigned long flags;
+
+	DHD_ERROR(("%s: Wi-Fi off owed, datapath stays stopped\n", __FUNCTION__));
+	DHD_GENERAL_LOCK(bus->dhd, flags);
+	bus->dhd->busstate = DHD_BUS_SUSPEND;
+	DHD_GENERAL_UNLOCK(bus->dhd, flags);
+	bus->datapath_held = TRUE;
+	bus->datapath_held_state = state;
+}
+
+/* The close performing the owed Wi-Fi off, with a netdev op held: no PM callback runs. */
+void
+dhdpcie_bus_resume_held(dhd_pub_t *dhdp)
+{
+	dhd_bus_t *bus = dhdp->bus;
+
+	if (!bus || !bus->datapath_held)
+		return;
+	bus->datapath_held = FALSE;
+	/* A link-down since then leaves the bus to the forced power-off. */
+	if (bus->is_linkdown)
+		return;
+	DHD_ERROR(("%s: restarting the datapath for the owed Wi-Fi off\n", __FUNCTION__));
+	dhdpcie_bus_restart_datapath(bus, bus->datapath_held_state);
+}
+#endif /* CONFIG_PCIE_EXYNOS9810 */
+
 int
 #ifdef DHD_PCIE_NATIVE_RUNTIMEPM
 dhdpcie_bus_suspend(struct dhd_bus *bus, bool state, bool byint)
@@ -7305,73 +7417,19 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 		dhdpcie_dump_resource(bus);
 
 resume_bus:
-		bus->wait_for_d3_ack = 0;
-
-#ifdef PCIE_INB_DW
-		if (INBAND_DW_ENAB(bus)) {
-			DHD_BUS_INB_DW_LOCK(bus->inb_lock, flags);
-			if (state ||
-			    dhdpcie_bus_get_pcie_inband_dw_state(bus) == DW_DEVICE_HOST_SLEEP) {
-				dhdpcie_bus_set_pcie_inband_dw_state(bus, DW_DEVICE_HOST_WAKE_WAIT);
-#ifdef PCIE_INB_DW
-				dhd_bus_ds_trace(bus, 0, TRUE,
-					dhdpcie_bus_get_pcie_inband_dw_state(bus));
-#else
-				dhd_bus_ds_trace(bus, 0, TRUE);
-#endif /* PCIE_INB_DW */
-			}
-			DHD_BUS_INB_DW_UNLOCK(bus->inb_lock, flags);
-		}
-		bus->skip_ds_ack = FALSE;
-#endif /* PCIE_INB_DW */
-		/* set bus_low_power_state to DHD_BUS_NO_LOW_POWER_STATE */
-		DHD_SET_BUS_NOT_IN_LPS(bus);
-
-		if (bus->use_d0_inform) {
-			DHD_OS_WAKE_LOCK_WAIVE(bus->dhd);
-			dhdpcie_send_mb_data(bus, H2D_HOST_D0_INFORM |
-					    (state ? H2D_HOST_D0_INFORM_IN_USE : 0));
-			DHD_OS_WAKE_LOCK_RESTORE(bus->dhd);
-		}
-		dhd_bus_hostready(bus);
-
-		DHD_GENERAL_LOCK(bus->dhd, flags);
-		bus->dhd->busstate = DHD_BUS_DATA;
-#ifdef DHD_PCIE_RUNTIMEPM
-		if (DHD_BUS_BUSY_CHECK_RPM_SUSPEND_DONE(bus->dhd)) {
-			bus->bus_wake = 1;
-			OSL_SMP_WMB();
-			wake_up(&bus->rpm_queue);
-		}
-#endif /* DHD_PCIE_RUNTIMEPM */
-		/* resume all interface network queue. */
-		dhd_bus_start_queue(bus);
-
-		/* For Linux, Macos etc (otherthan NDIS) enable back the dongle interrupts
-		 * using intmask and host interrupts
-		 * which were disabled in the dhdpcie_bus_isr()->dhd_bus_handle_d3_ack().
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+		/*
+		 * PM callbacks (pci_sleep set) run while system sleep holds the radio,
+		 * so the owed flag only goes from false to true here. A close that
+		 * gives up after this read finds the datapath running, as it would
+		 * have before the sleep.
 		 */
-		dhdpcie_bus_intr_enable(bus); /* Enable back interrupt using Intmask!! */
-		/* Defer enabling host interrupt until RPM resume done */
-		if (!DHD_BUS_BUSY_CHECK_RPM_RESUME_IN_PROGRESS(bus->dhd) &&
-		    !DHD_BUS_BUSY_CHECK_RPM_SUSPEND_IN_PROGRESS(bus->dhd) &&
-		    dhdpcie_irq_disabled(bus)) {
-			dhdpcie_enable_irq(bus);
-			bus->resume_intr_enable_count++;
+		if (bus->pci_sleep != DHD_PCIE_SLEEP_NONE && dhdpcie_radio_off_owed()) {
+			dhdpcie_bus_hold_datapath(bus, state);
+			return rc;
 		}
-
-		DHD_GENERAL_UNLOCK(bus->dhd, flags);
-
-		if (bus->dhd->dhd_watchdog_ms_backup) {
-			DHD_ERROR(("%s: Enabling wdtick after resume\n",
-				__FUNCTION__));
-			dhd_os_wd_timer(bus->dhd, bus->dhd->dhd_watchdog_ms_backup);
-		}
-
-		if (!state) {
-			bus->last_resume_end_time = OSL_LOCALTIME_NS();
-			DHD_EDL_RING_TCM_RD_UPDATE(bus->dhd);
-		}
+#endif
+		dhdpcie_bus_restart_datapath(bus, state);
 	}
 	return rc;
 }

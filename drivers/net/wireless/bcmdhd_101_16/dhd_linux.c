@@ -6527,41 +6527,71 @@ exit:
  * dhd_open() and dhd_stop() run on the primary netdev and power the radio
  * on and off. They wait (bounded) while system sleep holds the radio, and
  * system sleep waits for them; other interfaces never wait. A close that
- * gives up leaves DHD up across the sleep and is redone after resume.
+ * gives up leaves DHD up across the sleep, owes the Wi-Fi off
+ * (dhdpcie_radio_off_owed()) and is redone after resume. The next close
+ * performs the owed off, and an open performs it first.
  */
+
+/* Queues the owed close, unless dhd_detach() has started. */
+static void
+dhd_radio_close_queue(dhd_info_t *dhd)
+{
+	spin_lock(&dhd->radio_close_lock);
+	if (!dhd->radio_close_detaching)
+		queue_work(system_unbound_wq, &dhd->radio_close_work);
+	else
+		DHD_ERROR(("%s: detaching, owed Wi-Fi off not queued\n", __FUNCTION__));
+	spin_unlock(&dhd->radio_close_lock);
+}
+
 static int
 dhd_stop(struct net_device *net)
 {
 	dhd_info_t *dhd = DHD_DEV_INFO(net);
 	int ret;
 
-	if (!dhdpcie_netdev_op_begin()) {
+	if (!dhdpcie_netdev_op_begin(true)) {
 		DHD_ERROR(("%s: Wi-Fi off deferred until system resume\n", __FUNCTION__));
-		dhd->radio_close_owed = TRUE;
-		queue_work(system_unbound_wq, &dhd->radio_close_work);
+		dhd_radio_close_queue(dhd);
 		return 0;
 	}
+	if (dhdpcie_radio_off_owed()) {
+		dhdpcie_set_radio_off_owed(false);
+#if defined(WLAN_ACCEL_BOOT)
+		/*
+		 * The firmware missed the leave and delete requests made while
+		 * the bus slept: power it off instead of keeping it in D3.
+		 */
+		if (dhd->pub.up)
+			dhd->wl_accel_force_reg_on = TRUE;
+#endif /* WLAN_ACCEL_BOOT */
+	}
+	/* Restart a datapath system resume held for this off, then close. */
+	dhdpcie_bus_resume_held(&dhd->pub);
 	ret = __dhd_stop(net);
 	dhdpcie_netdev_op_end();
 	return ret;
 }
 
-/* Waits without locks, then closes under RTNL like an ordinary close. */
+/*
+ * Waits without locks, then closes under RTNL like an ordinary close. It
+ * never takes the device lock, and returns early once dhd_detach() starts.
+ */
 static void
 dhd_radio_close_work(struct work_struct *work)
 {
 	dhd_info_t *dhd = container_of(work, dhd_info_t, radio_close_work);
 	struct net_device *net;
 
-	dhdpcie_wait_sleep_end();
+	dhdpcie_wait_sleep_end(&dhd->radio_close_detaching);
+	if (READ_ONCE(dhd->radio_close_detaching))
+		return;
 	rtnl_lock();
 	net = dhd->iflist[0] ? dhd->iflist[0]->net : NULL;
-	if (dhd->radio_close_owed) {
-		dhd->radio_close_owed = FALSE;
-		/* Skip if an open took the primary back up meanwhile. */
-		if (net && !(net->flags & IFF_UP))
-			dhd_stop(net);
-	}
+	/* An open meanwhile performed the owed off first. */
+	if (!READ_ONCE(dhd->radio_close_detaching) && dhdpcie_radio_off_owed() &&
+	    net && !(net->flags & IFF_UP))
+		dhd_stop(net);
 	rtnl_unlock();
 }
 
@@ -6998,11 +7028,12 @@ dhd_open(struct net_device *net)
 	dhd_info_t *dhd = DHD_DEV_INFO(net);
 	int ret;
 
-	if (!dhdpcie_netdev_op_begin())
+	if (!dhdpcie_netdev_op_begin(false))
 		return -EBUSY;
+	/* Perform an owed Wi-Fi off first, so this open starts from a clean off. */
+	if (dhdpcie_radio_off_owed())
+		dhd_stop(net);
 	ret = __dhd_open(net);
-	if (!ret)
-		dhd->radio_close_owed = FALSE;
 	dhdpcie_netdev_op_end();
 	return ret;
 }
@@ -7084,6 +7115,7 @@ dhd_static_if_open(struct net_device *net)
 	s32 ret = 0;
 	struct bcm_cfg80211 *cfg;
 	struct net_device *primary_netdev = NULL;
+	bool off_owed;
 
 	cfg = wl_get_cfg(net);
 	primary_netdev = bcmcfg_to_prmry_ndev(cfg);
@@ -7098,6 +7130,7 @@ dhd_static_if_open(struct net_device *net)
 	/* Ensure fw is initialized. If it is already initialized,
 	 * dhd_open will return success.
 	 */
+	off_owed = dhdpcie_radio_off_owed();
 	ret = dhd_open(primary_netdev);
 	if (unlikely(ret)) {
 		DHD_ERROR(("Failed to open primary dev ret %d\n", ret));
@@ -7108,6 +7141,10 @@ dhd_static_if_open(struct net_device *net)
 	if (ret == BCME_OK) {
 		/* Allow transmit calls */
 		netif_start_queue(net);
+	} else if (off_owed && !(primary_netdev->flags & IFF_UP)) {
+		/* Nothing came up: the Wi-Fi off dhd_open() performed is owed again. */
+		dhdpcie_set_radio_off_owed(true);
+		dhd_radio_close_queue(DHD_DEV_INFO(net));
 	}
 done:
 	return ret;
@@ -7898,8 +7935,12 @@ dhd_radio_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr
 	struct net_device *net = netdev_notifier_info_to_dev(ptr);
 
 	if (event == NETDEV_GOING_DOWN) {
+		/*
+		 * A failed gate marks the Wi-Fi off owed before cfg80211 and
+		 * ndo_stop issue firmware requests that fail while the bus sleeps.
+		 */
 		if (!dhd_radio_close_net && dhd_close_powers_radio(net) &&
-		    dhdpcie_netdev_op_begin())
+		    dhdpcie_netdev_op_begin(true))
 			dhd_radio_close_net = net;
 	} else if (event == NETDEV_DOWN) {
 		dhd_radio_close_release(net);
@@ -8473,6 +8514,7 @@ dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen)
 	dhd_state |= DHD_ATTACH_STATE_DHD_ALLOC;
 	/* dhd_detach() cancels it on every attach failure. */
 	INIT_WORK(&dhd->radio_close_work, dhd_radio_close_work);
+	spin_lock_init(&dhd->radio_close_lock);
 
 	dhd->unit = dhd_found + instance_base; /* do not increment dhd_found, yet */
 
@@ -13102,7 +13144,16 @@ void dhd_detach(dhd_pub_t *dhdp)
 	if (!dhd)
 		return;
 
-	/* Before RTNL, which it takes, and before the netdevs go away. */
+	/*
+	 * Before RTNL, which the work takes, and before the netdevs go away.
+	 * The caller may hold the device lock that the DHD resume ending the
+	 * sleep wait needs: stop queueing and wake the wait, so the work
+	 * returns without touching DHD and cannot be queued again.
+	 */
+	spin_lock(&dhd->radio_close_lock);
+	WRITE_ONCE(dhd->radio_close_detaching, TRUE);
+	spin_unlock(&dhd->radio_close_lock);
+	dhdpcie_wake_sleep_waiters();
 	cancel_work_sync(&dhd->radio_close_work);
 
 	/* primary interface 0 */

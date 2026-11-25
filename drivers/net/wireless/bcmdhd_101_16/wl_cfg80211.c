@@ -2680,6 +2680,14 @@ exit:
 			if (dhd_query_bus_erros(dhd) || (ret == BCME_DONGLE_DOWN)) {
 				goto end;
 			}
+			/*
+			 * System sleep holds the bus for a Wi-Fi off that gave up
+			 * waiting; that off power-cycles the firmware anyway.
+			 */
+			if (dhdpcie_radio_off_owed()) {
+				WL_ERR(("IF_DEL failed with a Wi-Fi off owed, no HANG\n"));
+				goto end;
+			}
 			dhd->iface_op_failed = TRUE;
 #if defined(DHD_FW_COREDUMP)
 			if (dhd->memdump_enabled && (ret != -EBADTYPE)) {
