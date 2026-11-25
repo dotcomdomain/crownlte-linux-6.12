@@ -4,8 +4,10 @@
 # Host-side model check of the crownlte trial panic route.
 # Usage: run.sh [kernel source tree] (default: the tree containing this file)
 #
-# 1. cuts the "trial-route-model" region out of
-#    drivers/soc/samsung/exynos9810-diagnostic-restart.c unchanged;
+# 1. cuts the three marked regions out of
+#    drivers/soc/samsung/exynos9810-diagnostic-restart.c unchanged, in file
+#    order: the reset claim and the panic-in-progress check, the ordinary
+#    and emergency reset (diagnostic_restart_final), the trial route;
 # 2. builds model.c against it and runs every interleaving of each scenario
 #    plus the sequential store checks: must PASS;
 # 3. builds every mutant from mutants.py: each must be killed;
@@ -33,16 +35,16 @@ CTL_TMO=10
 work=$(mktemp -d "${TMPDIR:-/tmp}/panic-route-model.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
-# the region: after the comment block naming "trial-route-model: begin",
-# up to the "trial-route-model: end" line
+# each region: after the comment block naming "route-model: begin", up to
+# the next "route-model: end" line; exactly three, none left open
 awk '
-	/trial-route-model: begin/ { state = 1; next }
-	state == 1 && /^ \*\/$/ { state = 2; next }
-	/trial-route-model: end/ { state = 3 }
+	/route-model: begin/ { if (state) exit 3; state = 1; next }
+	state == 1 && /^ \*\/$/ { state = 2; n++; next }
+	/route-model: end/ { if (state != 2) exit 3; state = 0 }
 	state == 2 { print }
-' "$src" > "$work/region.inc"
-test -s "$work/region.inc" || { echo "region not found in $src"; exit 2; }
-echo "region: $(wc -l < "$work/region.inc") lines from $src"
+	END { if (state || n != 3) exit 3 }
+' "$src" > "$work/region.inc" || { echo "want exactly 3 model regions in $src"; exit 2; }
+echo "regions: $(wc -l < "$work/region.inc") lines from $src"
 
 build() {	# build <region file> <binary>
 	rm -rf -- "$work/b"

@@ -2,13 +2,18 @@
 /*
  * Exhaustive interleaving model of the crownlte trial panic route.
  *
- * Builds the unchanged "trial-route-model" region of
+ * Builds the unchanged "route-model" regions of
  * drivers/soc/samsung/exynos9810-diagnostic-restart.c (region.inc, cut out
- * by run.sh) against the shims below. Every shared access in the region
+ * by run.sh: the reset claim with the panic-in-progress check, the
+ * ordinary/emergency reset diagnostic_restart_final() and the trial route)
+ * against the shims below. Every shared access in the regions
  * (atomic_*, WRITE_ONCE, mutex_*) is a scheduling point unless no other
  * thread of the scenario can touch that object (then it commutes with
  * every other step: the usual independence reduction); the PMU checks read
- * constants. A stateless depth-first search over ucontext threads runs
+ * constants, and the ordinary reset's PMU readbacks are scheduling points
+ * too (the invariant below is stated relative to them). The panic reset
+ * itself (diag_panic_reset(), outside the regions) is a stub that takes
+ * the real claim. A stateless depth-first search over ucontext threads runs
  * every interleaving of each scenario once and checks the invariants at
  * every step and at the end. Sequentially consistent at operation granularity:
  * the kernel code's cmpxchg operations are fully ordered and the timeout
@@ -76,8 +81,9 @@ static bool pmu_blocked, pmu_inform_bad;
 #define WRITE_ONCE(x, v) do { if (sh_timeout) yp(); (x) = (v); on_timeout_write(); } while (0)
 #define YP(v) do { if (shared_atomic(v)) yp(); } while (0)
 
-static int atomic_read(atomic_t *v) { YP(v); return v->counter; }
-static int atomic_read_acquire(atomic_t *v) { YP(v); return v->counter; }
+static void on_panic_cpu_read(atomic_t *v);
+static int atomic_read(atomic_t *v) { YP(v); on_panic_cpu_read(v); return v->counter; }
+static int atomic_read_acquire(atomic_t *v) { YP(v); on_panic_cpu_read(v); return v->counter; }
 static void atomic_set_release(atomic_t *v, int i)
 {
 	int o;
@@ -110,6 +116,80 @@ static int atomic_cmpxchg(atomic_t *v, int o, int n)
 }
 static int mutex_trylock(struct mutex *m);
 static void mutex_unlock(struct mutex *m);
+
+/* the claim region */
+#define BIT(n) (1UL << (n))
+#define NR_CPUS 512
+#define BUILD_BUG_ON(c) ((void)sizeof(char[1 - 2 * !!(c)]))
+static void on_claim_op(atomic_t *v, int before, int after);
+static bool atomic_try_cmpxchg_acquire(atomic_t *v, int *old, int n)
+{
+	int c;
+
+	YP(v);
+	c = v->counter;
+	if (c == *old) {
+		v->counter = n;
+		on_claim_op(v, c, n);
+		return true;
+	}
+	*old = c;
+	return false;
+}
+static int atomic_cmpxchg_release(atomic_t *v, int o, int n)
+{
+	int c;
+
+	YP(v);
+	c = v->counter;
+	if (c == o) {
+		v->counter = n;
+		on_claim_op(v, c, n);
+	}
+	return c;
+}
+static void atomic_or(int i, atomic_t *v)
+{
+	int c;
+
+	YP(v);
+	c = v->counter;
+	v->counter = c | i;
+	on_claim_op(v, c, v->counter);
+}
+
+/* the ordinary/emergency reset region */
+#define SWRESET 0x400
+#define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
+#define writel(v, a) model_writel(v, a)
+struct diagnostic_restart {
+	void *pmu;
+	bool emergency_prepared, prepared, default_requested;
+};
+struct sys_off_data {
+	int mode;
+	void *cb_data;
+	const char *cmd;
+};
+static void model_writel(u32 v, void *addr);
+static void on_readback(void);
+static bool diagnostic_default_cmd(const char *cmd)
+{
+	return !cmd || !cmd[0];
+}
+static bool cal_if_is_initialized(void) { return true; }
+static bool diagnostic_reasons_valid(struct diagnostic_restart *ctx)
+{
+	on_readback();		/* INFORM2/INFORM3 */
+	return true;
+}
+static int diagnostic_dfd_prepare(struct diagnostic_restart *ctx)
+{
+	on_readback();		/* DFD and the reset-disable registers */
+	return 0;
+}
+
 static bool diag_reset_blocked(void __iomem *pmu, u32 *off, u32 *val, u32 *mask)
 {
 	(void)pmu;		/* constants: no scheduling point */
@@ -135,7 +215,13 @@ static bool diag_boot_selection_normal(void __iomem *pmu, u32 *i2, u32 *i3)
 #define MAXD 512
 #define MAXLOG 8
 
-enum kind { K_SETUP, K_STORE, K_PANIC, K_SUSPEND, K_ORDINARY };
+/*
+ * K_ORDINARY: the guard's witness branch only. K_RESTART: the whole guard
+ * on a non-panic CPU, diagnostic_restart_final() included, with IRQs
+ * masked (machine_restart()): the panic CPU's stop IPI is never taken, so
+ * the thread runs on to its end.
+ */
+enum kind { K_SETUP, K_STORE, K_PANIC, K_SUSPEND, K_ORDINARY, K_RESTART };
 enum outcome { O_NONE, O_RESET, O_HALT, O_SELFSTOP };
 
 struct thr {
@@ -168,6 +254,15 @@ static bool cutoff_done;	/* a panic thread's notifier touched the route */
 static bool notifier_left_unfired; /* a notifier returned with route != FIRING */
 static bool armed_ok, in_suspend;
 static int resets;
+/*
+ * Ordinary reset vs panic election, in a logical clock of the recorded
+ * events: elect_clk when a CPU wins the panic election; for the K_RESTART
+ * thread claim_clk (claim taken), check_clk (its last panic_cpu read) and
+ * rb_clk (its last PMU readback). 0 = not yet.
+ */
+static long clk, elect_clk, claim_clk, check_clk, rb_clk;
+static bool panic_claim_refused;	/* the panic reset found an ordinary claim */
+static struct diagnostic_restart restart_ctx;
 
 static void fail(const char *fmt, ...)
 {
@@ -266,7 +361,7 @@ static void on_route_op(atomic_t *v, int before, int after, bool wrote)
 	fail("illegal route transition %d->%d by T%d (kind %d)", before, after, cur, t->kind);
 }
 
-static bool sh_route, sh_consumed, sh_panic_cpu;
+static bool sh_route, sh_consumed, sh_panic_cpu, sh_claim, sh_rb;
 
 static bool shared_atomic(atomic_t *v)
 {
@@ -276,17 +371,98 @@ static bool shared_atomic(atomic_t *v)
 		return sh_consumed;
 	if (v == &panic_cpu)
 		return sh_panic_cpu;
+	if (v == &diag_claim)
+		return sh_claim;
 	return true;
 }
 
+static int claim_role(int c)
+{
+	return ((unsigned int)c >> 16) & 0x7fff;
+}
+
+/* A2: FREE -> HELD(me) -> FREE (put) or HELD(me) | ISSUED, nothing else */
+static void on_claim_op(atomic_t *v, int before, int after)
+{
+	struct thr *t = &T[cur];
+
+	if (v != &diag_claim || before == after)
+		return;
+	if (before == CLAIM_FREE && (after & 0xffff) == t->cpu + 1 && !(after & CLAIM_ISSUED)) {
+		if (t->kind == K_RESTART)
+			claim_clk = ++clk;
+		return;
+	}
+	if ((before & 0xffff) == t->cpu + 1 && !(before & CLAIM_ISSUED) &&
+	    (after == CLAIM_FREE || after == (int)(before | CLAIM_ISSUED)))
+		return;
+	fail("illegal claim transition %#x->%#x by T%d (CPU%d)", before, after, cur, t->cpu);
+}
+
+static void on_panic_cpu_read(atomic_t *v)
+{
+	if (v == &panic_cpu && T[cur].kind == K_RESTART)
+		check_clk = ++clk;
+}
+
+static void on_readback(void)
+{
+	if (sh_rb)
+		yp();
+	if (T[cur].kind != K_RESTART)
+		fail("ordinary reset readback outside the restart thread");
+	rb_clk = ++clk;
+}
+
+/*
+ * The ordinary SWRESET. Invariant (A2, a panic during an ordinary restart
+ * halts): no SWRESET by a non-panic CPU if a panic was elected before the
+ * later of its claim, its last PMU readback and its last panic_cpu check.
+ * Only a panic elected after all of them (the reset already committed) may
+ * meet a SWRESET written.
+ */
+static void model_writel(u32 val, void *addr)
+{
+	struct thr *t = &T[cur];
+	long ref = claim_clk;
+
+	if (t->kind != K_RESTART || (char *)addr - (char *)restart_ctx.pmu != SWRESET || val != 1) {
+		fail("unexpected PMU write %#x at %p by T%d", val, addr, cur);
+		return;
+	}
+	if (rb_clk > ref)
+		ref = rb_clk;
+	if (check_clk > ref)
+		ref = check_clk;
+	if (elect_clk && elect_clk < ref)
+		fail("SWRESET by non-panic CPU%d although CPU%d's panic was elected before its "
+		     "last check (elected at %ld, claim %ld, readback %ld, check %ld)", t->cpu,
+		     panic_cpu.counter, elect_clk, claim_clk, rb_clk, check_clk);
+	if (diag_claim.counter != (int)(CLAIM(t->cpu, ROLE_RESTART) | CLAIM_ISSUED))
+		fail("SWRESET with claim %#x (not this CPU's issued RESTART)", diag_claim.counter);
+	resets++;
+	t->outcome = O_RESET;
+}
+
+/* Stub of the panic reset: the real claim; the PMU checks are not modelled. */
 static int diag_panic_reset(void)
 {
+	int holder;
+
 	if (T[cur].kind != K_PANIC || panic_cpu.counter != T[cur].cpu)
 		fail("reset outside the panic CPU");
 	if (diag_route.counter != RT_FIRING)
 		fail("reset with route %d (not FIRING)", diag_route.counter);
 	if (panic_timeout != 1)
 		fail("reset with panic_timeout %d", panic_timeout);
+	holder = diag_claim_get(ROLE_PANIC);
+	if (holder) {
+		if (claim_role(holder) != ROLE_RESTART)
+			fail("panic reset refused by claim %#x (no ordinary restart's)", holder);
+		panic_claim_refused = true;
+		return NOTIFY_STOP;		/* refused: claim held; halt */
+	}
+	diag_claim_issue();
 	resets++;
 	T[cur].outcome = O_RESET;
 	return NOTIFY_STOP;
@@ -342,6 +518,8 @@ static void body_panic(void)
 		t->outcome = O_SELFSTOP;	/* panic_smp_self_stop() */
 		return;
 	}
+	if (old == PANIC_CPU_INVALID)
+		elect_clk = ++clk;		/* same step as the cmpxchg */
 	t->can_nest = true;
 	panic_tail(t);
 }
@@ -370,6 +548,20 @@ static void body_ordinary(void)
 		fail("no ordinary-restart witness line");
 }
 
+/* machine_restart() on a non-panic CPU: IRQs masked, the stop IPI not taken */
+static void body_restart(void)
+{
+	struct thr *t = &T[cur];
+	struct sys_off_data data = { .cb_data = &restart_ctx, .cmd = NULL };
+
+	if (diag_guard_panic_branch() != NOTIFY_DONE)
+		fail("ordinary restart on a non-panic CPU did not take the ordinary branch");
+	if (diagnostic_restart_final(&data) != NOTIFY_STOP)
+		fail("diagnostic_restart_final() did not return NOTIFY_STOP");
+	if (t->outcome != O_RESET)
+		t->outcome = O_HALT;
+}
+
 static void trampoline(int id)
 {
 	switch (T[id].kind) {
@@ -383,6 +575,7 @@ static void trampoline(int id)
 		break;
 	case K_SUSPEND: body_suspend(); break;
 	case K_ORDINARY: body_ordinary(); break;
+	case K_RESTART: body_restart(); break;
 	}
 	T[id].done = true;
 	_longjmp(sched_jb, 1);
@@ -411,9 +604,10 @@ struct spec {
 	int n;
 	struct { enum kind kind; int cpu; bool cap; const char *buf; } t[MAXT];
 	bool setup_done, pmu_blocked, inform_bad, allow_nest;
-	/* reachability (non-vacuity) */
-	bool want_reset, want_halt;
-	unsigned int seen;	/* bit 0 reset, 1 halt */
+	/* reachability (non-vacuity): panic reset, panic halt, ordinary
+	 * SWRESET, ordinary restart refused for a panic in progress */
+	bool want_reset, want_halt, want_rreset, want_rrefuse;
+	unsigned int seen;	/* bit 0 reset, 1 halt, 2 rreset, 3 rrefuse */
 	long nruns;
 };
 
@@ -431,20 +625,33 @@ static void reset_state(struct spec *s)
 	cutoff_done = notifier_left_unfired = armed_ok = in_suspend = false;
 	resets = 0;
 	violated = false;
+	diag_claim.counter = CLAIM_FREE;
+	clk = elect_clk = claim_clk = check_clk = rb_clk = 0;
+	panic_claim_refused = false;
+	restart_ctx.pmu = &pmu_dummy;
+	restart_ctx.prepared = restart_ctx.default_requested = true;
+	restart_ctx.emergency_prepared = false;
 	{
-		int ns = 0, np = 0, nsu = 0, no = 0;
+		int ns = 0, np = 0, nsu = 0, no = 0, nr = 0;
 
 		for (i = 0; i < s->n; i++) {
 			ns += s->t[i].kind == K_STORE;
 			np += s->t[i].kind == K_PANIC;
 			nsu += s->t[i].kind == K_SUSPEND;
 			no += s->t[i].kind == K_ORDINARY;
+			nr += s->t[i].kind == K_RESTART;
 		}
 		sh_route = true;
 		sh_consumed = ns >= 2;
-		sh_panic_cpu = np >= 2 || (np && ns + no);
+		sh_panic_cpu = np >= 2 || (np && ns + no + nr);
 		sh_timeout = np >= 2 || s->allow_nest;	/* nest points */
 		sh_mutex = ns + nsu >= 2;
+		/* the claim and the ordinary readbacks matter only against a panic */
+		sh_claim = sh_rb = np && nr;
+		if (nr > 1 || (nr && s->allow_nest)) {
+			fprintf(stderr, "%s: one restart thread, no nesting with it\n", s->name);
+			exit(2);
+		}
 	}
 	why[0] = 0;
 	tpos = 0;
@@ -537,10 +744,29 @@ static void final_checks(struct spec *s)
 			if (t->outcome == O_HALT)
 				halted = true;
 		}
+		if (t->kind == K_RESTART && t->done) {
+			bool refused = false;
+			int j;
+
+			for (j = 0; j < t->nlog; j++)
+				refused |= starts(t->log[j], "Diagnostic restart: panic in progress on CPU");
+			if (t->outcome == O_RESET)
+				s->seen |= 4;
+			if (refused)
+				s->seen |= 8;
+			if (t->outcome != O_RESET && !elect_clk)
+				fail("ordinary restart T%d refused without a panic", i);
+			if (t->outcome != O_RESET && (diag_claim.counter & 0xffff) == t->cpu + 1)
+				fail("ordinary restart T%d refused but kept the claim %#x", i,
+				     diag_claim.counter);
+			if (refused && t->outcome == O_RESET)
+				fail("ordinary restart T%d logged the refusal and reset", i);
+		}
 	}
 	if (resets > 1)
 		fail("%d resets", resets);
-	if (armed_ok && cutoff_done && !panicked)
+	/* an ordinary restart holding the claim makes the panic reset halt (A2) */
+	if (armed_ok && cutoff_done && !panicked && !panic_claim_refused)
 		fail("route ARMED before the cutoff, but the panic halted");
 	if (panicked && !armed_ok)
 		fail("reset without a checked arm");
@@ -619,13 +845,16 @@ static int explore(struct spec *s)
 		choice[depth - 1]++;
 	}
 	s->nruns = runs - before;
-	if ((s->want_reset && !(s->seen & 1)) || (s->want_halt && !(s->seen & 2))) {
+	if ((s->want_reset && !(s->seen & 1)) || (s->want_halt && !(s->seen & 2)) ||
+	    (s->want_rreset && !(s->seen & 4)) || (s->want_rrefuse && !(s->seen & 8))) {
 		printf("VACUOUS %s: outcomes seen %#x\n", s->name, s->seen);
 		violations_total++;
 		return 1;
 	}
-	printf("ok  %-44s %8ld interleavings, outcomes%s%s\n", s->name, s->nruns,
-	       s->seen & 1 ? " reset" : "", s->seen & 2 ? " halt" : "");
+	printf("ok  %-48s %8ld interleavings, outcomes%s%s%s%s\n", s->name, s->nruns,
+	       s->seen & 1 ? " reset" : "", s->seen & 2 ? " halt" : "",
+	       s->seen & 4 ? " ordinary-SWRESET" : "",
+	       s->seen & 8 ? " ordinary-refused" : "");
 	return 0;
 }
 
@@ -684,6 +913,7 @@ static void unit(const char *name, const char *buf, bool cap, ssize_t want,
 static void unit_reset(int route)
 {
 	sh_route = sh_consumed = sh_panic_cpu = sh_timeout = sh_mutex = false;
+	sh_claim = sh_rb = false;
 	diag_route.counter = route;
 	diag_arm_consumed.counter = 0;
 	panic_cpu.counter = PANIC_CPU_INVALID;
@@ -782,6 +1012,13 @@ static struct spec specs[] = {
 	{ "panic before setup | setup | arm", 3,
 	  { { K_PANIC, 1, true, NULL }, { K_SETUP, 0, true, NULL }, { K_STORE, 2, true, G } },
 	  false, false, false, true, true, true },
+	/* the reboot CPU masked IRQs before the unarmed panic's stop IPI */
+	{ "ordinary restart (IRQs off) | unarmed panic", 2,
+	  { { K_RESTART, 0, true, NULL }, { K_PANIC, 1, true, NULL } },
+	  true, false, false, false, false, true, true, true },
+	{ "arm | panic | ordinary restart (IRQs off)", 3,
+	  { { K_STORE, 2, true, G }, { K_PANIC, 1, true, NULL }, { K_RESTART, 0, true, NULL } },
+	  true, false, false, false, true, true, true, true },
 };
 
 int main(void)

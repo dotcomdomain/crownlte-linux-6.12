@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""Deliberate mutants of the trial-route-model region (region.inc).
+"""Deliberate mutants of the route-model regions (region.inc).
 
 Usage: mutants.py <region.inc> <outdir>
 Writes <outdir>/<name>.inc for every mutant and runner control and prints
@@ -74,6 +74,20 @@ MUTANTS = [
     ("no_panic_cpu_read", "store skips its panic_cpu read: a store that missed the CPU "
      "stop can arm after a panic that found the route NONE (before setup)", [
         ("atomic_read(&panic_cpu) != PANIC_CPU_INVALID ||\n\t\t   ", ""),
+    ]),
+    ("no_panic_elsewhere_check", "ordinary reset never sees a panic on another CPU "
+     "(the panic-in-progress check removed)", [
+        ("\treturn cpu != PANIC_CPU_INVALID && cpu != raw_smp_processor_id() ? cpu : -1;",
+         "\treturn (void)cpu, -1;"),
+    ]),
+    ("no_last_panic_check", "ordinary reset checks only right after the claim, "
+     "not again before SWRESET", [
+        ("\tif (diag_restart_panic_refused())\n\t\treturn NOTIFY_STOP;\n\tdiag_claim_issue();",
+         "\tdiag_claim_issue();"),
+    ]),
+    ("panic_refusal_keeps_claim", "panic-in-progress refusal does not put the RESTART claim", [
+        ("\tdiag_claim_put(ROLE_RESTART);\n\tpr_emerg(\"Diagnostic restart: panic in progress",
+         "\tpr_emerg(\"Diagnostic restart: panic in progress"),
     ]),
 ]
 
