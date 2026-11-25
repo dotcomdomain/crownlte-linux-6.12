@@ -5,7 +5,7 @@
 # series (design r8, A6 S1-S3 and the pack-output/manifest part of S4).
 # Read-only; fails the pack build on any failed assertion.
 #
-#   check-panic-pack.sh --mode trial|daily --config .config --image Image
+#   check-panic-pack.sh --mode trial|daily --image Image [--config .config]
 #       --dtb file.dtb --src <kernel git tree> [--commit REV]
 #       [--vmlinux <build>/vmlinux] [--waive PATH:NOTIFIER]...
 #       [--ledger-dir DIR] [--base-dtb r13.dtb] [--ref-recovery r15/recovery.img]
@@ -16,14 +16,28 @@
 # (int16-tools/ko-sleepu-r13/.../exynos9810-crownlte-romram-v23a-int16-
 # sleepu.dtb, 09d59e45..., r13/r14/r15) and the validated r15
 # recovery.img (pack-romram-int16-sleepu-r15, 4d2ec529..., shim bbea9590).
-# If a later pack legitimately needs another DT change or another shim,
-# BASE_DTB_SHA256 or SHIM_COMMIT/REF_* are updated deliberately, in their
+# A third, the trial ramdisk (build-60 diagnostic-initramfs.cpio.gz,
+# 2ff23fe1..., r13/r14/r15), is pinned by hash only. If a later pack
+# legitimately needs another DT change, shim or ramdisk, BASE_DTB_SHA256,
+# SHIM_COMMIT/REF_* or RAMDISK_SHA256 are updated deliberately, in their
 # own commit that says why; the checker never accepts a second base.
+#
+# The kernel config is the one the checked Image carries (CONFIG_IKCONFIG=y:
+# kernel/configs.c puts the build's .config, gzipped, between "IKCFG_ST" and
+# "IKCFG_ED" in .rodata, as scripts/extract-ikconfig reads it): exactly one
+# such block, one gzip member ending right at "IKCFG_ED". Every config-
+# derived check (S1 options and anchors, S2 options, CMDLINE_FORCE/EXTEND,
+# BOOT_CONFIG, CMDLINE, S3) reads that config, never a file the operator
+# names: a config file proves nothing about the Image. --config is optional;
+# if given it must be byte-identical to the embedded config, else FAIL. An
+# Image without the block (IKCONFIG off or =m) FAILs: its config cannot be
+# established. With --pack the Image is the one in recovery.img: S4 requires
+# the loader's Image slot to hold exactly the checked Image's bytes.
 #
 # DTBs are parsed as the kernel unflattens them; a property name twice in
 # one node fails (the kernel reads the first; so does this check).
 #
-# Inputs (--config, --image, --dtb, --vmlinux) must be regular files; the
+# Inputs (--image, --config, --dtb, --vmlinux) must be regular files; the
 # pack's entries are checked by type (lstat) before anything in the pack is
 # opened, so a FIFO or device there fails instead of blocking.
 #
@@ -119,17 +133,19 @@
 #    the kernel/ramdisk/file length words, the ADRP + ADD/LDR/STR
 #    immediates whose relocated targets match, the build date and the
 #    8- or 16-byte .reloc_pad; anything else fails (an older shim, a
-#    patched instruction, a string, an unrelocated pointer); manifest
-#    ramdisk_sha256 = the loader's ramdisk slot.
+#    patched instruction, a string, an unrelocated pointer); the loader's
+#    ramdisk slot is the validated trial ramdisk 2ff23fe1 (the packer's
+#    default RAMDISK is the older delayed-UFS one, and its manifest hash
+#    would match it), and manifest ramdisk_sha256 equals it too.
 #
 # Prints one PASS/FAIL/INFO/WAIVED line per assertion and a RESULT line.
 # Exit 0: all pass. 1: an assertion failed. 2: usage or input error.
 exec python3 -I - "$@" <<'PY'
-import argparse, hashlib, json, os, re, stat, struct, subprocess, sys
+import argparse, hashlib, json, os, re, stat, struct, subprocess, sys, zlib
 
 ap = argparse.ArgumentParser(prog="check-panic-pack.sh")
 ap.add_argument("--mode", choices=("trial", "daily"), required=True)
-ap.add_argument("--config", required=True)
+ap.add_argument("--config")
 ap.add_argument("--image", required=True)
 ap.add_argument("--dtb", required=True)
 ap.add_argument("--src", required=True)
@@ -186,6 +202,12 @@ BASE_DTB_SHA256 = "09d59e45e192a3a19785983a8973ef1400df29e8f57883511118f551697c6
 # .got, .reloc_pad from ALIGN(8); linked at TEXT_BASE).
 SHIM_COMMIT = "bbea9590ba9bf57c673cee723e4e6817c08cdea7"
 REF_RECOVERY_SHA256 = "4d2ec529be1f0338853be3215d1002be2794110c94270b40264657689c856f12"
+# The validated trial ramdisk (rom-ram/build-60/diagnostic-initramfs.cpio.gz,
+# the r13/r14/r15 manifests' ramdisk_sha256, pack-su-r15.sh). pack-rom-ram.py
+# without RAMDISK embeds its older delayed-UFS ramdisk (7703405b...) and
+# records that blob's own hash, so the slot is pinned, not only compared
+# with the manifest. A deliberate ramdisk change updates this hash.
+RAMDISK_SHA256 = "2ff23fe1a0b7983ebd17c5b71cbd54d76b655937f75928f7c0cf86aa26a80a37"
 # (r15's uniLoader.o: .rodata at +34196128, .rodata+.data+.got 2448 bytes,
 # .reloc_pad 16, .bss 0x7a238 from the file end, .stack at +34701312.)
 REF = {"text": 45056, "kernel": (45056, 33677320), "dtb": (33726464, 61536),
@@ -251,19 +273,61 @@ for opt, p in (("--config", a.config), ("--image", a.image), ("--dtb", a.dtb),
         except OSError as e:
             die(str(e))
 try:
-    cfg_lines = open(a.config).read().splitlines()
+    given_cfg = open(a.config, "rb").read() if a.config else None
     image = open(a.image, "rb").read()
     dtb = open(a.dtb, "rb").read()
 except OSError as e:
     die(str(e))
-cfg, notset = {}, set()
-for l in cfg_lines:
-    m = re.match(r"CONFIG_(\w+)=(.*)$", l)
-    if m:
-        cfg[m.group(1)] = m.group(2)
-    m = re.match(r"# CONFIG_(\w+) is not set$", l)
-    if m:
-        notset.add(m.group(1))
+
+def ikconfig(d):
+    """the config the Image carries: kernel/configs.c's "IKCFG_ST" + one gzip
+    member + "IKCFG_ED" (scripts/extract-ikconfig); (bytes or None, text)"""
+    n_st, n_ed = d.count(b"IKCFG_ST"), d.count(b"IKCFG_ED")
+    if n_st != 1 or n_ed != 1:
+        return None, "%d IKCFG_ST and %d IKCFG_ED markers, want exactly one each " \
+            "(CONFIG_IKCONFIG=y)" % (n_st, n_ed)
+    s = d.index(b"IKCFG_ST") + 8
+    if d[s:s + 3] != b"\x1f\x8b\x08":
+        return None, "no gzip member right after IKCFG_ST"
+    z = zlib.decompressobj(31)
+    try:
+        c = z.decompress(d[s:], 8 << 20)
+    except zlib.error as e:
+        return None, "embedded config does not decompress (%s)" % e
+    if not z.eof:
+        return None, "embedded config gzip member truncated or larger than 8 MiB"
+    e = len(d) - len(z.unused_data)
+    if d[e:e + 8] != b"IKCFG_ED":
+        return None, "the gzip member does not end at IKCFG_ED (%d bytes after it first)" % \
+            (d.index(b"IKCFG_ED") - e if d.find(b"IKCFG_ED") >= e else -1)
+    try:
+        c.decode("ascii")
+    except UnicodeError:
+        return None, "embedded config is not ASCII text"
+    return c, "IKCFG_ST at %d, %d gzip bytes, %d config bytes, sha256 %s" % \
+        (s - 8, e - s, len(c), hashlib.sha256(c).hexdigest()[:16])
+
+def parse_config(text):
+    c, ns = {}, set()
+    for l in text.decode("ascii", "replace").splitlines():
+        m = re.match(r"CONFIG_(\w+)=(.*)$", l)
+        if m:
+            c[m.group(1)] = m.group(2)
+        m = re.match(r"# CONFIG_(\w+) is not set$", l)
+        if m:
+            ns.add(m.group(1))
+    return c, ns
+
+emb_cfg, emb_txt = ikconfig(image)
+# every config-derived check reads the Image's own config; without it the
+# result is a FAIL whatever --config says (the lines below then only explain)
+if emb_cfg is not None:
+    cfg_src = "the Image's embedded config"
+elif given_cfg is not None:
+    cfg_src = "--config %s, NOT the Image's (unbound: explanation only)" % a.config
+else:
+    cfg_src = "no config at all (none embedded, no --config)"
+cfg, notset = parse_config(emb_cfg if emb_cfg is not None else given_cfg or b"")
 
 class FDT:
     """A flattened device tree as the kernel unflattens it: nodes in
@@ -512,6 +576,27 @@ if a.pack:
 
 def mget(key):
     return manifest.get(key) if isinstance(manifest, dict) else None
+
+# ---- the config ---------------------------------------------------------
+S = "CFG"
+rep(emb_cfg is not None, S, "the Image carries its build config (CONFIG_IKCONFIG=y): %s" % emb_txt)
+if given_cfg is not None:
+    if emb_cfg is None:
+        rep(False, S, "--config %s equals the Image's embedded config: not checked (none embedded)" % a.config)
+    else:
+        same = given_cfg == emb_cfg
+        dif = []
+        if not same:
+            gc, gn = parse_config(given_cfg)
+            for o in sorted(set(gc) | set(cfg) | gn | notset):
+                gv = gc.get(o, "is not set" if o in gn else "absent")
+                ev = cfg.get(o, "is not set" if o in notset else "absent")
+                if gv != ev:
+                    dif.append("CONFIG_%s %s, embedded %s" % (o, gv, ev))
+        rep(same, S, "--config %s is byte-identical to the Image's embedded config%s" %
+            (a.config, "" if same else " (" + ("; ".join(dif[:6]) + (" ..." if len(dif) > 6 else "")
+                                               if dif else "same options, other bytes") + ")"))
+rep(None, S, "config-derived checks read %s" % cfg_src)
 
 # ---- S1 -----------------------------------------------------------------
 S = "S1"
@@ -915,7 +1000,8 @@ if a.mode == "trial":
     # early_init_dt_scan_chosen(): the first bootargs, strscpy()'d into
     # COMMAND_LINE_SIZE; CONFIG_CMDLINE only when bootargs is empty
     # (CMDLINE_FROM_BOOTLOADER). FORCE and EXTEND change that and are not
-    # modelled; nor is bootconfig. parse_args() stops at "--".
+    # modelled; nor is bootconfig. parse_args() stops at "--". cfg is the
+    # config embedded in the checked Image (CFG above), not a config file.
     for o, why in (("CMDLINE_FORCE", "CONFIG_CMDLINE replaces the bootargs"),
                    ("CMDLINE_EXTEND", "CONFIG_CMDLINE is appended, not modelled"),
                    ("BOOT_CONFIG", "bootconfig can add kernel parameters, not modelled")):
@@ -1338,9 +1424,14 @@ elif a.pack:
         if rrh == REF_RECOVERY_SHA256:
             ref_loader = boot_loader(rr)[0]
         del rr
+    rep(mget("ramdisk_sha256") == RAMDISK_SHA256, S, "manifest ramdisk_sha256 is the validated trial "
+        "ramdisk %s (%r)" % (RAMDISK_SHA256[:16], mget("ramdisk_sha256")))
     if loader is None or ref_loader is None:
+        why = "no valid boot image" if loader is None else "no reference"
         rep(False, S, "recovery.img loader is the shim %s build (r15's loader relocated to these blobs): "
-            "not checked (%s)" % (SHIM_COMMIT[:12], "no valid boot image" if loader is None else "no reference"))
+            "not checked (%s)" % (SHIM_COMMIT[:12], why))
+        rep(False, S, "the loader's ramdisk slot is the validated trial ramdisk %s: not checked (%s)" %
+            (RAMDISK_SHA256[:16], why))
     else:
         bad, lay, rdslot = loader_vs_ref(loader, ref_loader, image, dtb)
         for x in bad:
@@ -1348,6 +1439,9 @@ elif a.pack:
         rep(not bad, S, "recovery.img loader is the shim %s build: the r15 loader with only the blobs, "
             "their relocations and the date changed (%s)" % (SHIM_COMMIT[:12], lay))
         rh_ = hashlib.sha256(rdslot).hexdigest() if rdslot is not None else None
+        rep(rh_ == RAMDISK_SHA256, S, "the loader's ramdisk slot is the validated trial ramdisk %s "
+            "(%s bytes, sha256 %s)" % (RAMDISK_SHA256[:16], len(rdslot) if rdslot is not None else "no",
+                                       rh_))
         rep(rh_ is not None and mget("ramdisk_sha256") == rh_, S, "manifest ramdisk_sha256 %r = the loader's "
             "ramdisk slot (%s)" % (mget("ramdisk_sha256"), rh_))
     ms = mget("recovery_sha256")

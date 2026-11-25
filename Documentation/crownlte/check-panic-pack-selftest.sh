@@ -45,7 +45,15 @@
 # registrations; a foreign vmlinux; the right vmlinux beside an older
 # foreign archive; the trial vmlinux stripped three ways (an anchor by
 # name, local symbols, .symtab; needs llvm-objcopy, or OBJCOPY=); a daily
-# Image with bare trial strings appended.
+# Image with bare trial strings appended; trial Images whose embedded
+# config (IKCFG_ST gzip block, re-encoded to the same length) has
+# CMDLINE_FORCE=y or BOOT_CONFIG=y, each in a pack whose loader is the
+# bbea9590 build with that Image; a daily Image without the IKCFG block;
+# configs that differ from the embedded one; a real bbea9590 loader built
+# with the packer's default ramdisk (OLD_RAMDISK=, default
+# /root/kernel-upgrade/diagnostic-init-delayed-ufs-20261016-build/
+# diagnostic-initramfs.cpio.gz, 7703405b...) whose manifest records that
+# ramdisk's own hash.
 # Every case states the expected result and, for a FAIL, the assertions
 # that must fail ("|" separates several). MUSTPASS names an assertion that
 # must also PASS. Each checker run is bounded by a timeout (a hang is BAD).
@@ -67,6 +75,9 @@ SHIM=bbea9590ba9bf57c673cee723e4e6817c08cdea7
 OLDSHIM=fa18bcf482cb1e481f1d6ec2b0607e7189bdaa0a
 TMO=${SELFTEST_TIMEOUT:-300}
 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
+OLD_RAMDISK=${OLD_RAMDISK:-/root/kernel-upgrade/diagnostic-init-delayed-ufs-20261016-build/diagnostic-initramfs.cpio.gz}
+[ "$(sha256sum < "$OLD_RAMDISK" | cut -c1-64)" = 7703405bcaa52619c5f32e4acf82c674f7ea0565d6051c75464fe7d8ab4f71f9 ] ||
+	{ echo "OLD_RAMDISK $OLD_RAMDISK is not the packer's default ramdisk 7703405b"; exit 2; }
 
 # -- DTB fixtures
 "$dtc" -q -I dtb -O dts -o "$w/base.dts" "$dtb"
@@ -230,15 +241,15 @@ rd = L[33792000:33792000 + 404127]
 assert hashlib.sha256(rd).hexdigest() == "2ff23fe1a0b7983ebd17c5b71cbd54d76b655937f75928f7c0cf86aa26a80a37"
 open(sys.argv[2], "wb").write(rd)
 PY
-shim() {	# shim <commit> <dtb> <out loader>
-	o=$w/shim-$(basename "$3")
+shim() {	# shim <commit> <dtb> <out loader> [<ramdisk>]
+	o=$w/shim-$(basename "$3") rdp=${4:-$w/ramdisk}
 	mkdir -p "$o/src" "$o/out"
 	git -C "$shimrepo" archive "$1" | tar -x -C "$o/src"
 	git -C "$shimrepo" ls-tree -r --name-only "$1" | sed -n 's,/[^/]*$,,p' | sort -u |
 		while read -r d; do mkdir -p "$o/out/$d"; done
 	cp "$shimcfg" "$o/out/.config"
 	if ! make -s -C "$o/src" O="$o/out" ARCH=aarch64 CROSS_COMPILE="$CROSS_COMPILE" CFLAGS_KERNEL=-Werror \
-		KERNEL_PATH="$timg" DT_PATH="$2" RAMDISK_PATH="$w/ramdisk" -j1 < /dev/null > "$o/build.log" 2>&1; then
+		KERNEL_PATH="$timg" DT_PATH="$2" RAMDISK_PATH="$rdp" -j1 < /dev/null > "$o/build.log" 2>&1; then
 		tail -n 20 "$o/build.log"
 		exit 1
 	fi
@@ -249,6 +260,48 @@ shim $SHIM "$dtb" "$w/L-base"
 shim $SHIM "$w/marker-nononce.dtb" "$w/L-pad"
 shim $SHIM "$w/nonce-only.dtb" "$w/L-pad2"
 shim $OLDSHIM "$w/marker-nononce.dtb" "$w/L-old"
+# the right shim and blobs but the packer's default (delayed-UFS) ramdisk
+shim $SHIM "$w/marker-nononce.dtb" "$w/L-oldrd" "$OLD_RAMDISK"
+
+# -- Images whose embedded config is not the build's: the trial Image with
+#    the IKCFG_ST gzip member replaced by one of the same length (an
+#    FCOMMENT pads it; section comment lines are dropped if needed) holding
+#    CMDLINE_FORCE=y or BOOT_CONFIG=y; the daily Image with no IKCFG block
+python3 -I - "$timg" "$dimg" "$w" <<'PY'
+import struct, sys, zlib
+timg, dimg, w = sys.argv[1:]
+I = open(timg, "rb").read()
+assert I.count(b"IKCFG_ST") == 1 and I.count(b"IKCFG_ED") == 1
+s = I.index(b"IKCFG_ST") + 8
+z = zlib.decompressobj(31)
+cfg = z.decompress(I[s:])
+n = len(I) - s - len(z.unused_data)
+assert z.eof and I[s + n:s + n + 8] == b"IKCFG_ED"
+def gz(text):
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    d = c.compress(text) + c.flush()
+    k = n - 10 - 1 - len(d) - 8
+    if k < 0:
+        return None
+    return b"\x1f\x8b\x08\x10" + bytes(4) + b"\x02\x03" + b"x" * k + b"\0" + d + \
+        struct.pack("<II", zlib.crc32(text), len(text) & 0xffffffff)
+for name, old, new in (("force", b"\nCONFIG_CMDLINE=\"\"\n", b"\nCONFIG_CMDLINE=\"\"\nCONFIG_CMDLINE_FORCE=y\n"),
+                       ("bootconfig", b"\n# CONFIG_BOOT_CONFIG is not set\n", b"\nCONFIG_BOOT_CONFIG=y\n")):
+    assert cfg.count(old) == 1, name
+    t = cfg.replace(old, new)
+    blob = gz(t)
+    if blob is None:
+        t = b"\n".join(l for l in t.split(b"\n") if not l.startswith(b"#") or l.startswith(b"# CONFIG_"))
+        blob = gz(t)
+    assert blob is not None and len(blob) == n
+    J = I[:s] + blob + I[s + n:]
+    assert len(J) == len(I)
+    z = zlib.decompressobj(31)
+    assert z.decompress(J[s:]) == t and z.eof and z.unused_data[:8] == b"IKCFG_ED"
+    open("%s/Image-%s" % (w, name), "wb").write(J)
+D = open(dimg, "rb").read()
+open(w + "/Image-noik", "wb").write(D.replace(b"IKCFG_ST", b"IKCFG_XX"))
+PY
 
 # -- recovery images laid out as pack-rom-ram.py writes them: the parent's
 #    Samsung v0 header (page 2048, dt_size at 40) with kernel_size and id
@@ -333,6 +386,13 @@ bootimg("rec-noblob", nodtb[:45056] + bytes(len(I)) + nodtb[45056 + len(I):])
 for f in ("trunc", "v2", "tail", "id", "pad", "addr", "page", "rd"):
     bootimg("rec-" + f, Lpad, f)
 open(w + "/rec-raw.img", "wb").write(os.urandom(65536))
+# the bbea9590 build with an Image whose embedded config was changed (same
+# length: only the Image slot differs); with the packer's default ramdisk
+for x in ("force", "bootconfig"):
+    J = rd("%s/Image-%s" % (w, x))
+    assert len(J) == len(I)
+    bootimg("rec-cfg" + x, Lpad[:45056] + J + Lpad[45056 + len(J):])
+bootimg("rec-oldrd", rd(w + "/L-oldrd"))
 # loaders that are not the bbea9590 build of these blobs
 bootimg("rec-oldshim", rd(w + "/L-old"))
 words = list(struct.unpack("<%dI" % (45056 // 4), Lpad[:45056]))
@@ -354,12 +414,13 @@ PY
 rm -f -- "$w/L-pad2"
 
 # -- pack fixtures: mkpack <dir> <recovery image> <dtb> <panic_reset> <panic_test>
-#    (recovery.img is a hard link: a regular file, shared to save space)
+#    (recovery.img is a hard link: a regular file, shared to save space);
+#    MK_IMG= / MK_RD= name another Image / ramdisk for the manifest hashes
 mkpack() {
 	d=$w/$1 && rec=$w/$2.img && shift 2
 	mkdir -p "$d"
 	ln "$rec" "$d/recovery.img"
-	python3 -I - "$d" "$timg" "$w/ramdisk" "$SHIM" "$@" <<'PY'
+	python3 -I - "$d" "${MK_IMG:-$timg}" "${MK_RD:-$w/ramdisk}" "$SHIM" "$@" <<'PY'
 import hashlib, json, sys
 d, img, ramdisk, shim, dtb, pr, pt = sys.argv[1:8]
 h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
@@ -416,6 +477,16 @@ mkpack pack-oldcommit rec-marker-nononce "$w/marker-nononce.dtb" on off
 mset pack-oldcommit shim_commit $OLDSHIM
 mkpack pack-rdlie rec-marker-nononce "$w/marker-nononce.dtb" on off
 mset pack-rdlie ramdisk_sha256 "$(printf '%064d' 0 | tr 0 d)"
+# the packer's default ramdisk in a real loader, its own hash in the manifest
+MK_RD=$OLD_RAMDISK
+mkpack pack-oldrd rec-oldrd "$w/marker-nononce.dtb" on off
+MK_RD=
+# Images whose embedded config sets CMDLINE_FORCE / BOOT_CONFIG
+for f in force bootconfig; do
+	MK_IMG=$w/Image-$f
+	mkpack pack-cfg$f rec-cfg$f "$w/marker-nononce.dtb" on off
+done
+MK_IMG=
 # recovery.img as a symlink to another pack's image (manifest hash matches)
 mkdir "$w/pack-link"
 ln -s ../pack-on/recovery.img "$w/pack-link/recovery.img"
@@ -569,8 +640,19 @@ case_ "daily config, trial Image (strings; vmlinux is the daily one)" FAIL \
 case_ "daily Image + bare 'trial panic reset:'/'panic-test:'" FAIL \
 	"Image: no 'trial panic reset:' string|Image: no 'panic-test:' string" $D $WAIVE \
 	--mode daily --config "$dcfg" --image "$w/Image-bare" --dtb "$w/daily.dtb"
-case_ "trial config as daily (options set)" FAIL "# CONFIG_CROWNLTE_TRIAL_PANIC_RESET is not set" \
+MUSTPASS="# CONFIG_CROWNLTE_TRIAL_PANIC_RESET is not set"
+case_ "daily Image with the trial --config: mismatch, the embedded one is read" FAIL \
+	"is byte-identical to the Image's embedded config (CONFIG_CROWNLTE_PANIC_TEST y, embedded absent" \
 	$D $WAIVE --mode daily --config "$tcfg" --image "$dimg" --dtb "$w/daily.dtb"
+MUSTPASS="the Image carries its build config"
+case_ "daily build without --config (the embedded config only)" PASS - $D $WAIVE \
+	--mode daily --image "$dimg" --dtb "$w/daily.dtb"
+case_ "daily Image without the IKCFG block" FAIL \
+	"the Image carries its build config (CONFIG_IKCONFIG=y): 0 IKCFG_ST|equals the Image's embedded config: not checked" \
+	$D $WAIVE --mode daily --config "$dcfg" --image "$w/Image-noik" --dtb "$w/daily.dtb"
+case_ "daily Image without the IKCFG block, no --config" FAIL \
+	"the Image carries its build config (CONFIG_IKCONFIG=y): 0 IKCFG_ST" \
+	$D $WAIVE --mode daily --image "$w/Image-noik" --dtb "$w/daily.dtb"
 # S1 source scan and the --vmlinux binding
 case_ "S1: whitespace-form registrations (git fixture, no --vmlinux)" FAIL \
 	"drivers/fix/ws1.c:7 &ws1_nb: priority 255|drivers/fix/ws2.c:6 &ws2_nb: priority 300" \
@@ -660,11 +742,25 @@ case_ "trial: bootargs twice, the first without no_console_suspend" FAIL \
 	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/dupba.dtb" $(TP pack-dupba)
 case_ "trial: no_console_suspend after \"--\"" FAIL "no_console_suspend before any \"--\"|$GOLD" \
 	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/dashdash.dtb" $(TP pack-dashdash)
-MUSTPASS=$GOLD
-case_ "trial: CONFIG_CMDLINE_FORCE=y" FAIL "config: CONFIG_CMDLINE_FORCE not =y" $T $WAIVE \
+# the config is the Image's own: an embedded CMDLINE_FORCE/BOOT_CONFIG
+# fails whatever --config says; a --config that differs fails
+MUSTPASS=$SHIMOK
+case_ "trial: embedded config CMDLINE_FORCE=y, clean --config" FAIL \
+	"config: CONFIG_CMDLINE_FORCE not =y|is byte-identical to the Image's embedded config (CONFIG_CMDLINE_FORCE absent, embedded y" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$w/Image-force" --dtb "$w/marker-nononce.dtb" $(TP pack-cfgforce)
+MUSTPASS=$SHIMOK
+case_ "trial: embedded config CMDLINE_FORCE=y, no --config" FAIL "config: CONFIG_CMDLINE_FORCE not =y" \
+	$T $WAIVE --mode trial --image "$w/Image-force" --dtb "$w/marker-nononce.dtb" $(TP pack-cfgforce)
+MUSTPASS=$SHIMOK
+case_ "trial: embedded config BOOT_CONFIG=y, no --config" FAIL "config: CONFIG_BOOT_CONFIG not =y" \
+	$T $WAIVE --mode trial --image "$w/Image-bootconfig" --dtb "$w/marker-nononce.dtb" $(TP pack-cfgbootconfig)
+MUSTPASS="config: CONFIG_CMDLINE_FORCE not =y"
+case_ "trial: --config with CMDLINE_FORCE=y, the Image's own is clean" FAIL \
+	"is byte-identical to the Image's embedded config (CONFIG_CMDLINE_FORCE y, embedded absent)" $T $WAIVE \
 	--mode trial --config "$w/config-force" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-nononce)
-MUSTPASS=$GOLD
-case_ "trial: CONFIG_BOOT_CONFIG=y" FAIL "config: CONFIG_BOOT_CONFIG not =y" $T $WAIVE \
+MUSTPASS="config: CONFIG_BOOT_CONFIG not =y"
+case_ "trial: --config with BOOT_CONFIG=y, the Image's own is clean" FAIL \
+	"is byte-identical to the Image's embedded config (CONFIG_BOOT_CONFIG y, embedded is not set)" $T $WAIVE \
 	--mode trial --config "$w/config-bootconfig" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-nononce)
 case_ "trial build, nonce pack without --ledger-dir" FAIL "--ledger-dir not given" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
@@ -758,6 +854,10 @@ case_ "S4: manifest shim_commit fa18bcf4 (the packer's default)" FAIL "manifest 
 MUSTPASS=$SHIMOK
 case_ "S4: manifest ramdisk_sha256 not the loader's ramdisk" FAIL "manifest ramdisk_sha256" \
 	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-rdlie)
+MUSTPASS=$SHIMOK
+case_ "S4: packer's default ramdisk, manifest hash matching it" FAIL \
+	"the loader's ramdisk slot is the validated trial ramdisk 2ff23fe1a0b7983e (292511 bytes, sha256 7703405b|manifest ramdisk_sha256 is the validated trial ramdisk 2ff23fe1a0b7983e ('7703405b" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-oldrd)
 MUSTPASS="manifest shim_commit is bbea9590ba9b"
 case_ "S4: loader built from shim fa18bcf4, manifest says bbea9590" FAIL \
 	"loader not the r15 shim build: |$SHIMOK" $T $WAIVE \
