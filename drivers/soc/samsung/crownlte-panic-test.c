@@ -189,14 +189,19 @@ static int __init pt_init(void)
 	kobj = kobject_create_and_add("crownlte_panic_test", kernel_kobj);
 	if (!kobj) {
 		ret = -ENOMEM;
-		goto fail;
+		goto unregister;
 	}
 	ret = sysfs_create_file(kobj, &pt_fire_attr.attr);
 	if (ret) {
 		kobject_put(kobj);
-		goto fail;
+		goto unregister;
 	}
 	return 0;
+unregister:
+	/* no fire file: leave nothing half set up for this boot */
+	platform_device_unregister(pdev);
+	platform_driver_unregister(&pt_driver);
+	WRITE_ONCE(pt_bound, false);
 fail:
 	pr_emerg(PT "setup failed (%d): no fire file\n", ret);
 	return 0;

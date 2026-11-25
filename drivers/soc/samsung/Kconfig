@@ -189,7 +189,7 @@ config CROWNLTE_TRIAL_PANIC_RESET
 
 config CROWNLTE_PANIC_TEST
 	bool "crownlte trial: panic-test trigger (trial only)"
-	depends on CROWNLTE_TRIAL_PANIC_RESET && S3C2410_WATCHDOG
+	depends on CROWNLTE_TRIAL_PANIC_RESET && S3C2410_WATCHDOG=y
 	depends on SUSPEND && !PM_AUTOSLEEP
 	default n
 	help
