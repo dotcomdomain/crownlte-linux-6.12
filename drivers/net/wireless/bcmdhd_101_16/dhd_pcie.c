@@ -2145,6 +2145,26 @@ dhdpcie_advertise_bus_cleanup(dhd_pub_t *dhdp)
 	return;
 }
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+/*
+ * Before the RC is cut under a bus that may be live (PCI remove, or a close
+ * whose MASTER check failed or whose link was lost): publish the link down
+ * first, so the ISR, DPC, TX and register accessors skip the BARs, then stop
+ * the TX queues, wait out every busy context already past its check, and
+ * stop DHD's IRQ and the DPC.
+ */
+void
+dhdpcie_bus_quiesce_for_rc_off(dhd_bus_t *bus)
+{
+	WRITE_ONCE(bus->is_linkdown, 1);
+	smp_mb();
+	dhd_bus_stop_queue(bus);
+	dhdpcie_advertise_bus_cleanup(bus->dhd);
+	dhdpcie_disable_irq(bus);
+	dhd_dpc_kill(bus->dhd);
+}
+#endif /* CONFIG_PCIE_EXYNOS9810 */
+
 static void
 dhdpcie_bus_remove_prep(dhd_bus_t *bus)
 {
@@ -4922,7 +4942,31 @@ dhd_bus_clearcounts(dhd_pub_t *dhdp)
 static int
 dhdpcie_bus_radio_claim(dhd_bus_t *bus)
 {
-	if (dhdpcie_radio_begin())
+	dhd_pub_t *dhdp = bus->dhd;
+	unsigned long flags;
+	bool iovar_busy;
+	int err;
+
+	/*
+	 * dhd_ioctl() published DHD_BUS_BUSY_IN_DHD_IOVAR (pcie_suspend), and
+	 * a PM suspend that just reserved the bus waits for that bit while
+	 * this waits for PM. Withdraw it while waiting for the gate and
+	 * publish it again only with the gate held, when PM cannot start.
+	 */
+	DHD_GENERAL_LOCK(dhdp, flags);
+	iovar_busy = DHD_BUS_BUSY_CHECK_IN_DHD_IOVAR(dhdp);
+	if (iovar_busy) {
+		DHD_BUS_BUSY_CLEAR_IN_DHD_IOVAR(dhdp);
+		dhd_os_busbusy_wake(dhdp);
+	}
+	DHD_GENERAL_UNLOCK(dhdp, flags);
+	err = dhdpcie_radio_begin();
+	if (iovar_busy) {
+		DHD_GENERAL_LOCK(dhdp, flags);
+		DHD_BUS_BUSY_SET_IN_DHD_IOVAR(dhdp);
+		DHD_GENERAL_UNLOCK(dhdp, flags);
+	}
+	if (err)
 		return BCME_BUSY;
 	if (bus->datapath_held) {
 		DHD_ERROR(("%s: an owed Wi-Fi off holds the bus\n", __FUNCTION__));
@@ -5695,6 +5739,18 @@ dhd_bus_devreset(dhd_pub_t *dhdp, uint8 flag)
 	if (flag == TRUE) { /* Turn off WLAN */
 		/* Removing Power */
 		DHD_ERROR(("%s: == Power OFF ==\n", __FUNCTION__));
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+		/*
+		 * The off is idempotent: with the RC already off or its link lost
+		 * (accelerated off, failed retrain, an off redone), mark the link
+		 * down first so the teardown below stays off the BARs and reads
+		 * no config. A successful off clears the mark again.
+		 */
+		if (!dhdpcie_bus_rc_up(bus)) {
+			DHD_ERROR(("%s: RC not up, teardown without the BARs\n", __FUNCTION__));
+			WRITE_ONCE(bus->is_linkdown, 1);
+		}
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 
 		/* wait for other contexts to finish -- if required a call
 		* to OSL_DELAY for 1s can be added to give other contexts
@@ -11734,6 +11790,22 @@ int
 dhd_bus_get_linkdown(dhd_pub_t *dhdp)
 {
 	return dhdp->bus->is_linkdown;
+}
+
+/*
+ * A Wi-Fi off confirmed WLAN_REG_ON low with the RC off and the bus down
+ * (dhd_net_radio_off_done()): the link errors it recovers from are gone.
+ */
+void
+dhd_bus_clear_link_errors(dhd_pub_t *dhdp)
+{
+	dhd_bus_t *bus = dhdp->bus;
+
+	WRITE_ONCE(bus->is_linkdown, 0);
+	bus->cto_triggered = 0;
+#ifdef SUPPORT_LINKDOWN_RECOVERY
+	bus->read_shm_fail = FALSE;
+#endif /* SUPPORT_LINKDOWN_RECOVERY */
 }
 
 int

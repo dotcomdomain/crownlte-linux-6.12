@@ -4767,24 +4767,31 @@ static int wl_android_wifi_power_on(struct net_device *dev);
 static int wl_android_wifi_power_off(struct net_device *dev, bool force_off);
 
 #if defined(WLAN_ACCEL_BOOT)
-bool g_wifi_accel_on = FALSE;
+/*
+ * Wi-Fi on (dhd_open()). The accel state (dhd_dev_get_accel_on(), per DHD
+ * instance) says the radio may be powered: firmware kept across an
+ * accelerated off, a power-on attempt, or an off whose WLAN_REG_ON low
+ * failed. A forced on then cycles REG_ON first. Every confirmed REG_ON low
+ * clears the state and the errors the off recovers from, so the power-on
+ * starts clean, and it clears a link-down mark itself when the RC is up.
+ */
 int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 {
 	int ret = 0;
 
-	DHD_ERROR(("%s: force_reg_on:%d g_wifi_accel_on:%d\n",
-		__FUNCTION__, force_reg_on, g_wifi_accel_on));
 	if (!dev) {
 		DHD_ERROR(("%s: dev is null\n", __FUNCTION__));
 		return -EINVAL;
 	}
+	DHD_ERROR(("%s: force_reg_on:%d accel_on:%d\n",
+		__FUNCTION__, force_reg_on, dhd_dev_get_accel_on(dev)));
 
 	ret = dhdpcie_radio_begin();
 	if (ret)
 		return ret;
 
 	if (force_reg_on || !g_wifi_on) {
-		if (g_wifi_accel_on) {
+		if (dhd_dev_get_accel_on(dev)) {
 			/* First resume the bus if it is in suspended state */
 			ret = dhd_net_bus_resume(dev, 0);
 			if (ret) {
@@ -4793,7 +4800,7 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 			/* Toggle wl_reg_on */
 			ret = wl_android_wifi_power_off(dev, TRUE);
 			if (ret) {
-				/* g_wifi_accel_on stays set: the next on retries the cycle. */
+				/* REG_ON not low: the accel state stays, the next on retries. */
 				DHD_ERROR(("%s: power-off failed: %d, Wi-Fi on refused\n",
 					__FUNCTION__, ret));
 				goto out;
@@ -4803,7 +4810,7 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 		if (ret) {
 			DHD_ERROR(("%s: wl_android_wifi_on failed\n", __FUNCTION__));
 		}
-		g_wifi_accel_on = TRUE;
+		dhd_dev_set_accel_on(dev, TRUE);
 	} else {
 		ret = dhd_net_bus_resume(dev, 0);
 	}
@@ -4816,22 +4823,20 @@ int wl_android_wifi_accel_off(struct net_device *dev, bool force_reg_on)
 {
 	int ret = 0;
 
-	DHD_ERROR(("%s: force_reg_on:%d g_wifi_accel_on:%d\n",
-		__FUNCTION__, force_reg_on, g_wifi_accel_on));
 	if (!dev) {
 		DHD_ERROR(("%s: dev is null\n", __FUNCTION__));
 		return -EINVAL;
 	}
+	DHD_ERROR(("%s: force_reg_on:%d accel_on:%d\n",
+		__FUNCTION__, force_reg_on, dhd_dev_get_accel_on(dev)));
 
 	ret = dhdpcie_radio_begin();
 	if (ret)
 		return ret;
 
 	if (force_reg_on) {
+		/* Sets the accel state from the REG_ON result. */
 		ret = wl_android_wifi_power_off(dev, TRUE);
-		/* REG_ON did not go low: the next on power-cycles first. */
-		if (!ret)
-			g_wifi_accel_on = FALSE;
 	} else {
 		ret = dhd_net_bus_suspend(dev);
 	}
@@ -4953,8 +4958,17 @@ static int wl_android_wifi_power_off(struct net_device *dev, bool force_off)
 #endif	/* BCMPCIE && DHD_DEBUG_UART */
 	dhd_net_if_lock(dev);
 	if (g_wifi_on || force_off) {
+		/*
+		 * Idempotent: an off of a radio already off, or with the RC or the
+		 * link already down, ends here too. Only the REG_ON write decides
+		 * the result; a teardown error, or a sticky error recorded before
+		 * the off, does not fail it (the off is what recovers from them).
+		 */
 #if defined(BCMSDIO) || defined(BCMPCIE)
-		ret = dhd_net_bus_devreset(dev, TRUE);
+		err = dhd_net_bus_devreset(dev, TRUE);
+		if (err)
+			DHD_ERROR(("%s: bus teardown: %d, powering off anyway\n",
+				__FUNCTION__, err));
 #ifdef BCMSDIO
 		dhd_net_bus_suspend(dev);
 #endif /* BCMSDIO */
@@ -4965,6 +4979,7 @@ static int wl_android_wifi_power_off(struct net_device *dev, bool force_off)
 				__FUNCTION__, err));
 			ret = err;
 		}
+		dhd_net_radio_off_done(dev, !err);
 		g_wifi_on = FALSE;
 	}
 	dhd_net_if_unlock(dev);

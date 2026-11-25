@@ -3828,7 +3828,11 @@ static INLINE int dhd_check_shinfo_nrfrags(dhd_pub_t *dhdp, void *pktbuf, dmaadd
 
 #if defined(WLAN_ACCEL_BOOT)
 extern int dhd_dev_set_accel_force_reg_on(struct net_device *dev);
+extern bool dhd_dev_get_accel_on(struct net_device *dev);
+extern void dhd_dev_set_accel_on(struct net_device *dev, bool on);
 #endif /* WLAN_ACCEL_BOOT */
+/* End of a Wi-Fi off: WLAN_REG_ON confirmed low, or not (dhd_linux.c). */
+extern void dhd_net_radio_off_done(struct net_device *dev, bool reg_on_low);
 
 #ifdef HOST_SFH_LLC
 int dhd_ether_to_8023_hdr(osl_t *osh, struct ether_header *eh, void *p);

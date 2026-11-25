@@ -37,7 +37,15 @@ struct exynos_pcie_status {
 	u32 rc_vendor_device;	/* root port vendor | device << 16 */
 };
 
+/* exynos_pcie_rc_power(): whether config space can reach the endpoint. */
+enum exynos_pcie_rc_power {
+	EXYNOS_PCIE_RC_OFF,	/* powered down: nothing reaches the endpoint */
+	EXYNOS_PCIE_RC_PARTIAL,	/* powered, link lost or not trained */
+	EXYNOS_PCIE_RC_UP,	/* link up: config reaches the endpoint */
+};
+
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+int exynos_pcie_rc_power(int ch_num);
 int exynos_pcie_pm_resume(int ch_num);
 void exynos_pcie_pm_suspend(int ch_num);
 /* System sleep: queue shutdown for the parent and obtain its resume result. */
@@ -47,6 +55,7 @@ int exynos_pcie_l1ss_ctrl(int enable, int id);
 int exynos_pcie_l1_exit(int ch_num);
 int exynos_pcie_get_status(int ch_num, struct exynos_pcie_status *st);
 #else
+static inline int exynos_pcie_rc_power(int ch_num) { return -ENODEV; }
 static inline int exynos_pcie_l1_exit(int ch_num) { return 0; }
 static inline int exynos_pcie_pm_resume(int ch_num) { return -ENODEV; }
 static inline void exynos_pcie_pm_suspend(int ch_num) { }

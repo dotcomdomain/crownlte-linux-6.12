@@ -6602,19 +6602,29 @@ dhd_radio_close_cancel(dhd_pub_t *dhdp)
 }
 
 /*
- * PCI remove, with the bus intact and the deferred close cancelled: perform
- * an owed Wi-Fi off, or close a primary still up, so the radio is off before
- * teardown. The owed state ends with the instance and no rebind inherits it.
+ * PCI remove, with the bus intact and the deferred close cancelled: close
+ * every DHD netdev, then perform an owed Wi-Fi off or close a primary still
+ * up, so the radio is off and no datapath user is left before teardown. The
+ * static interface (swlan0) and other virtual interfaces go first: a hotspot
+ * keeps the radio up across a wlan0 close, and the last close powers it off.
+ * The owed state ends with the instance and no rebind inherits it.
  */
 void
 dhd_radio_close_for_remove(dhd_pub_t *dhdp)
 {
 	dhd_info_t *dhd = (dhd_info_t *)dhdp->info;
 	struct net_device *net;
+	int i;
 
 	if (!dhd)
 		return;
 	rtnl_lock();
+	/* RTNL keeps each netdev read here valid until rtnl_unlock(). */
+	for (i = DHD_MAX_IFS + DHD_MAX_STATIC_IFS - 1; i > 0; i--) {
+		net = dhd->iflist[i] ? dhd->iflist[i]->net : NULL;
+		if (net && (net->flags & IFF_UP))
+			dev_close(net);
+	}
 	net = dhd->iflist[0] ? dhd->iflist[0]->net : NULL;
 	if (net && (net->flags & IFF_UP))
 		dev_close(net);
@@ -24204,7 +24214,81 @@ dhd_dev_set_accel_force_reg_on(struct net_device *dev)
 
 	return BCME_OK;
 }
+
+/*
+ * Per instance, so a rebind starts from the power state its probe and the
+ * registration Wi-Fi off establish, not from what an unbound instance left.
+ */
+bool
+dhd_dev_get_accel_on(struct net_device *dev)
+{
+	dhd_info_t *dhd_info = *(dhd_info_t **)netdev_priv(dev);
+
+	return dhd_info && dhd_info->wl_accel_on;
+}
+
+void
+dhd_dev_set_accel_on(struct net_device *dev, bool on)
+{
+	dhd_info_t *dhd_info = *(dhd_info_t **)netdev_priv(dev);
+
+	if (dhd_info)
+		dhd_info->wl_accel_on = on;
+}
 #endif /* WLAN_ACCEL_BOOT */
+
+/*
+ * End of every Wi-Fi off (wl_android_wifi_power_off()), whatever order the
+ * errors it recovers from were recorded in. WLAN_REG_ON confirmed low with
+ * the bus down (dhd_bus_devreset() always stops the RC): the chip and the RC
+ * are off, so clear every sticky bus and interface error, the link-down mark
+ * and the force flag; the next Wi-Fi on powers up and retrains from there.
+ * REG_ON not confirmed low: the radio may still be powered, and the next on
+ * redoes the off first.
+ */
+void
+dhd_net_radio_off_done(struct net_device *dev, bool reg_on_low)
+{
+	dhd_info_t *dhd = DHD_DEV_INFO(dev);
+	dhd_pub_t *dhdp = &dhd->pub;
+
+	if (reg_on_low && dhdp->busstate != DHD_BUS_DOWN) {
+		DHD_ERROR(("%s: bus state %d after the off, next on redoes it\n",
+			__FUNCTION__, dhdp->busstate));
+		reg_on_low = FALSE;
+	}
+	if (!reg_on_low) {
+#if defined(WLAN_ACCEL_BOOT)
+		dhd->wl_accel_force_reg_on = TRUE;
+		dhd->wl_accel_on = TRUE;
+#endif /* WLAN_ACCEL_BOOT */
+		return;
+	}
+
+	dhdp->dongle_trap_occured = 0;
+	dhdp->iovar_timeout_occured = 0;
+#ifdef PCIE_FULL_DONGLE
+	dhdp->d3ack_timeout_occured = 0;
+	dhdp->livelock_occured = 0;
+	dhdp->pktid_audit_failed = 0;
+	dhdp->pktid_invalid_occured = 0;
+#endif /* PCIE_FULL_DONGLE */
+	dhdp->smmu_fault_occurred = 0;
+	dhdp->iface_op_failed = 0;
+	dhdp->scan_timeout_occurred = 0;
+	dhdp->scan_busy_occurred = 0;
+	dhdp->p2p_disc_busy_occurred = 0;
+#ifdef DNGL_AXI_ERROR_LOGGING
+	dhdp->axi_error = 0;
+#endif /* DNGL_AXI_ERROR_LOGGING */
+#ifdef BCMPCIE
+	dhd_bus_clear_link_errors(dhdp);
+#endif /* BCMPCIE */
+#if defined(WLAN_ACCEL_BOOT)
+	dhd->wl_accel_force_reg_on = FALSE;
+	dhd->wl_accel_on = FALSE;
+#endif /* WLAN_ACCEL_BOOT */
+}
 #ifdef TPUT_DEBUG_DUMP
 bool dhd_get_napi_sched_cnt(dhd_pub_t * dhdp,
 	uint32 **napi_cnts, uint32 **txp_cnts, uint32 **tx_start_cnts)

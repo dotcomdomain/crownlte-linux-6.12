@@ -1643,6 +1643,40 @@ static void dhdpcie_release_oob(dhd_bus_t *bus, bool mask)
 }
 
 /*
+ * The RC power state, before any endpoint config access: with the RC off or
+ * its link lost, ex_config() refuses, and a refused read would look like a
+ * failure of the endpoint.
+ */
+static int dhdpcie_rc_power(void)
+{
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	int rc = exynos_pcie_rc_power(EXYNOS_PCIE_CH_NUM);
+
+	return rc < 0 ? EXYNOS_PCIE_RC_OFF : rc;
+#else
+	return EXYNOS_PCIE_RC_UP;
+#endif
+}
+
+static bool dhdpcie_rc_up(void)
+{
+	return dhdpcie_rc_power() == EXYNOS_PCIE_RC_UP;
+}
+
+/* For dhd_bus_devreset(): whether the RC is up with the link trained. */
+bool dhdpcie_bus_rc_up(dhd_bus_t *bus)
+{
+	BCM_REFERENCE(bus);
+	return dhdpcie_rc_up();
+}
+
+/* Whether the endpoint answers config: not asked while the RC is down. */
+static bool dhdpcie_config_reachable(struct pci_dev *dev)
+{
+	return dhdpcie_rc_up() && pci_device_is_present(dev);
+}
+
+/*
  * PCI core or DHD may have restored PCI_COMMAND with bus mastering while DHD
  * holds no enable reference, so pci_disable_device() would not clear it.
  * Memory decoding stays: is_linkdown keeps DHD off the BARs, and a stray
@@ -1653,6 +1687,7 @@ static bool dhdpcie_clear_master(struct pci_dev *dev)
 {
 	u16 cmd;
 
+	/* Callers check dhdpcie_rc_up() first: no config read of an off RC. */
 	if (pci_read_config_word(dev, PCI_COMMAND, &cmd) ||
 	    PCI_POSSIBLE_ERROR(cmd))
 		return false;
@@ -1670,8 +1705,12 @@ static int dhdpcie_resume_failed(dhd_bus_t *bus, int err)
 {
 	DHD_ERROR(("%s: PCIe resume failure handed to DHD: %d\n", __func__, err));
 	WRITE_ONCE(bus->is_linkdown, 1);
-	/* Stop DMA now; dhdpcie_disable_device() checks again before ring reset. */
-	dhdpcie_clear_master(bus->dev);
+	/*
+	 * Stop DMA now; dhdpcie_disable_device() checks again before ring reset.
+	 * An RC that is not up passes no endpoint traffic.
+	 */
+	if (dhdpcie_rc_up())
+		dhdpcie_clear_master(bus->dev);
 	dhdpcie_release_oob(bus, true);
 	/* Retire DHD's disable reference. The RC owns its own on shared INTx. */
 	dhdpcie_enable_irq(bus);
@@ -1871,10 +1910,18 @@ static void dhdpcie_remove_quiesce(dhd_bus_t *bus)
 		dhdpcie_end_system_sleep();
 #endif
 
-	/* Power the radio off while the bus is intact: an owed off, or wlan0 up. */
+	/*
+	 * While the bus is intact, close every DHD netdev (swlan0 and other
+	 * virtual interfaces, then wlan0) and perform an owed off: the radio is
+	 * off and no datapath user is left before any RC power cut.
+	 */
 	dhd_radio_close_for_remove(bus->dhd);
 
-	/* Nothing closes after this: no DMA into what dhd_detach() frees. */
+	/*
+	 * Nothing closes after this: no DMA into what dhd_detach() frees. A
+	 * fallback RC cut here publishes the link down and stops TX, IRQ and
+	 * DPC first.
+	 */
 	dhdpcie_disable_device(bus);
 }
 #endif
@@ -1910,7 +1957,7 @@ dhdpcie_pci_remove(struct pci_dev *pdev)
 #endif /* CONFIG_ARCH_EXYNOS */
 #endif /* SUPPORT_LINKDOWN_RECOVERY */
 
-		if (IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && !pci_device_is_present(pdev))
+		if (IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && !dhdpcie_config_reachable(pdev))
 			WRITE_ONCE(bus->is_linkdown, 1);
 		bus->rc_dev = NULL;
 
@@ -1923,7 +1970,7 @@ dhdpcie_pci_remove(struct pci_dev *pdev)
 	 * Since original backed up configuration space won't be restored if state_saved = false
 	 * This back up the configuration space again & state_saved = true
 	 */
-	if (!IS_ENABLED(CONFIG_PCIE_EXYNOS9810) || pci_device_is_present(pdev))
+	if (!IS_ENABLED(CONFIG_PCIE_EXYNOS9810) || dhdpcie_config_reachable(pdev))
 		pci_save_state(pdev);
 
 	if (pci_is_enabled(pdev))
@@ -2284,7 +2331,7 @@ int dhdpcie_init(struct pci_dev *pdev)
 		else
 			DHD_ERROR(("%s: can't find adapter info for this chip\n", __FUNCTION__));
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-		if (!pci_device_is_present(pdev)) {
+		if (!dhdpcie_config_reachable(pdev)) {
 			int bar;
 
 			/* An unbound radio may have left REG_ON and the RC off. */
@@ -2798,23 +2845,39 @@ dhdpcie_disable_device(dhd_bus_t *bus)
 		return BCME_ERROR;
 	}
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	{
+		/*
+		 * Every close (dhd_bus_devreset()) and PCI remove get here before
+		 * the DMA rings are reset or freed. Check the RC first: an RC that
+		 * is off passes no DMA and its config is not read; the endpoint is
+		 * reset at the next power-on. With the RC up, pci_disable_device()
+		 * does not read MASTER back and a failed resume may have left it
+		 * set: unless a readback confirms it clear, or with the link lost,
+		 * stop every DHD user of the BARs, then power the RC off. A later
+		 * RC off by the caller is then a no-op.
+		 */
+		int rc = dhdpcie_rc_power();
+
+		/* Drops the enable count; an RC not up refuses its config access. */
+		if (pci_is_enabled(bus->dev))
+			pci_disable_device(bus->dev);
+		if (rc == EXYNOS_PCIE_RC_UP && dhdpcie_clear_master(bus->dev))
+			return 0;
+		bus->dev->is_busmaster = 0;
+		if (rc == EXYNOS_PCIE_RC_OFF) {
+			/* Keep DHD off the BARs of the off RC (teardown, remove). */
+			WRITE_ONCE(bus->is_linkdown, 1);
+			return 0;
+		}
+		DHD_ERROR(("%s: %s, RC off before DMA teardown\n", __FUNCTION__,
+			rc == EXYNOS_PCIE_RC_UP ? "bus master not confirmed off" : "link lost"));
+		dhdpcie_bus_quiesce_for_rc_off(bus);
+		dhdpcie_stop_host_dev(bus);
+	}
+#else
 	if (pci_is_enabled(bus->dev))
 		pci_disable_device(bus->dev);
-
-#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	/*
-	 * Every close (dhd_bus_devreset()) and PCI remove get here before the
-	 * DMA rings are reset or freed. pci_disable_device() does not read
-	 * MASTER back, and a failed resume may have left it set: unless a
-	 * readback confirms it clear, power the RC off (link down) first. A
-	 * later RC off by the caller is then a no-op.
-	 */
-	if (!dhdpcie_clear_master(bus->dev)) {
-		DHD_ERROR(("%s: bus master not confirmed off, RC off before DMA teardown\n",
-			__FUNCTION__));
-		dhdpcie_stop_host_dev(bus);
-		WRITE_ONCE(bus->is_linkdown, 1);
-	}
 #endif
 	return 0;
 }

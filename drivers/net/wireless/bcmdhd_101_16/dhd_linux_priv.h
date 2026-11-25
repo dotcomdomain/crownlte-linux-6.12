@@ -349,6 +349,8 @@ typedef struct dhd_info {
 #endif
 #if defined(WLAN_ACCEL_BOOT)
 	bool wl_accel_force_reg_on;
+	/* Radio may be powered (REG_ON high): the next forced on cycles it first. */
+	bool wl_accel_on;
 #endif
 #if defined(BCM_DNGL_EMBEDIMAGE) || defined(BCM_REQUEST_FW)
 #endif /* defined(BCM_DNGL_EMBEDIMAGE) || defined(BCM_REQUEST_FW) */

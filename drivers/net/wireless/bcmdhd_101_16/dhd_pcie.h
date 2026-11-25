@@ -724,6 +724,8 @@ extern uint32 dhd_debug_get_rc_linkcap(dhd_bus_t *bus);
 extern int dhdpcie_start_host_dev(dhd_bus_t *bus);
 extern int dhdpcie_stop_host_dev(dhd_bus_t *bus);
 extern int dhdpcie_disable_device(dhd_bus_t *bus);
+extern void dhdpcie_bus_quiesce_for_rc_off(dhd_bus_t *bus);
+extern bool dhdpcie_bus_rc_up(dhd_bus_t *bus);
 extern int dhdpcie_alloc_resource(dhd_bus_t *bus);
 extern void dhdpcie_free_resource(dhd_bus_t *bus);
 extern void dhdpcie_dump_resource(dhd_bus_t *bus);

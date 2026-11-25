@@ -1294,6 +1294,30 @@ static struct exynos9810_pcie *ex_get(int ch)
 	return ex;
 }
 
+/*
+ * For the Wi-Fi driver, before it touches endpoint config space. Power
+ * changes happen under ex->lock; a link loss after the answer only makes
+ * ex_config() refuse the access.
+ */
+int exynos_pcie_rc_power(int ch_num)
+{
+	struct exynos9810_pcie *ex = ex_get(ch_num);
+	int ret;
+
+	if (!ex)
+		return -ENODEV;
+	mutex_lock(&ex->lock);
+	if (READ_ONCE(ex->state) == EX_LINK_DOWN)
+		ret = EXYNOS_PCIE_RC_OFF;
+	else if (ex_link_ready(ex))
+		ret = EXYNOS_PCIE_RC_UP;
+	else
+		ret = EXYNOS_PCIE_RC_PARTIAL;
+	mutex_unlock(&ex->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(exynos_pcie_rc_power);
+
 int exynos_pcie_pm_resume(int ch_num)
 {
 	struct exynos9810_pcie *ex = ex_get(ch_num);
