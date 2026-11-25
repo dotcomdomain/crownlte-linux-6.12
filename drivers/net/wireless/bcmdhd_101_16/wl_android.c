@@ -4810,7 +4810,8 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 			/* Toggle wl_reg_on */
 			ret = wl_android_wifi_power_off(dev, TRUE);
 			if (ret) {
-				DHD_ERROR(("%s: wl_android_wifi_off failed\n", __FUNCTION__));
+				DHD_ERROR(("%s: power-off failed: %d, REG_ON cycle unverified\n",
+					__FUNCTION__, ret));
 			}
 		}
 		ret = wl_android_wifi_power_on(dev);
@@ -4948,6 +4949,7 @@ exit:
 static int wl_android_wifi_power_off(struct net_device *dev, bool force_off)
 {
 	int ret = 0;
+	int err;
 
 	DHD_ERROR(("%s g_wifi_on=%d force_off=%d\n", __FUNCTION__, g_wifi_on, force_off));
 	if (!dev) {
@@ -4970,7 +4972,12 @@ static int wl_android_wifi_power_off(struct net_device *dev, bool force_off)
 		dhd_net_bus_suspend(dev);
 #endif /* BCMSDIO */
 #endif /* BCMSDIO || BCMPCIE */
-		dhd_net_wifi_platform_set_power(dev, FALSE, WIFI_TURNOFF_DELAY);
+		err = dhd_net_wifi_platform_set_power(dev, FALSE, WIFI_TURNOFF_DELAY);
+		if (err) {
+			DHD_ERROR(("%s: WLAN_REG_ON low failed: %d, radio not power-cycled\n",
+				__FUNCTION__, err));
+			ret = err;
+		}
 		g_wifi_on = FALSE;
 	}
 	dhd_net_if_unlock(dev);

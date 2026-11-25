@@ -6018,6 +6018,18 @@ dhd_cap(dhd_pub_t *dhd, char *buf, uint bufsize)
 	return (buf);
 }
 
+/* The bus belongs to system sleep or to the owed Wi-Fi off it held the datapath for. */
+static bool
+dhdpcie_bus_sleep_owned(dhd_bus_t *bus)
+{
+	if (dhdpcie_sleep_held() || bus->datapath_held) {
+		DHD_ERROR(("%s: system sleep or an owed Wi-Fi off holds the bus\n",
+			__FUNCTION__));
+		return TRUE;
+	}
+	return FALSE;
+}
+
 /**
  * IOVAR handler of the DHD bus layer (in this case, the PCIe bus).
  *
@@ -6188,6 +6200,10 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 		break;
 
 	case IOV_SVAL(IOV_PCIE_SUSPEND):
+		if (dhdpcie_bus_sleep_owned(bus)) {
+			bcmerror = BCME_BUSY;
+			break;
+		}
 		if (bool_val) { /* Suspend */
 			int ret;
 			unsigned long flags;
@@ -6502,6 +6518,10 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 
 		if (!devreset) {
 			return BCME_BADARG;
+		}
+		if (dhdpcie_bus_sleep_owned(bus)) {
+			bcmerror = BCME_BUSY;
+			break;
 		}
 
 		if (devreset->length == sizeof(devreset_info_t)) {
@@ -6937,9 +6957,13 @@ dhdpcie_bus_clear_intstatus(struct dhd_bus *bus)
 	}
 }
 
-/* Restart the datapath once the endpoint is back in D0 (state: suspend rollback). */
+/*
+ * Restart the datapath once the endpoint is back in D0 (state: suspend
+ * rollback). Without @full only what firmware messages need: bus state,
+ * host-ready and the IRQs, not the TX queues or the watchdog.
+ */
 static void
-dhdpcie_bus_restart_datapath(struct dhd_bus *bus, bool state)
+dhdpcie_bus_restart_datapath(struct dhd_bus *bus, bool state, bool full)
 {
 	unsigned long flags;
 
@@ -6983,7 +7007,8 @@ dhdpcie_bus_restart_datapath(struct dhd_bus *bus, bool state)
 	}
 #endif /* DHD_PCIE_RUNTIMEPM */
 	/* resume all interface network queue. */
-	dhd_bus_start_queue(bus);
+	if (full)
+		dhd_bus_start_queue(bus);
 
 	/* For Linux, Macos etc (otherthan NDIS) enable back the dongle interrupts
 	 * using intmask and host interrupts
@@ -7000,7 +7025,7 @@ dhdpcie_bus_restart_datapath(struct dhd_bus *bus, bool state)
 
 	DHD_GENERAL_UNLOCK(bus->dhd, flags);
 
-	if (bus->dhd->dhd_watchdog_ms_backup) {
+	if (full && bus->dhd->dhd_watchdog_ms_backup) {
 		DHD_ERROR(("%s: Enabling wdtick after resume\n",
 			__FUNCTION__));
 		dhd_os_wd_timer(bus->dhd, bus->dhd->dhd_watchdog_ms_backup);
@@ -7032,9 +7057,12 @@ dhdpcie_bus_hold_datapath(struct dhd_bus *bus, bool state)
 	bus->datapath_held_state = state;
 }
 
-/* The close performing the owed Wi-Fi off, with a netdev op held: no PM callback runs. */
+/*
+ * The close performing the owed Wi-Fi off, under ndev_op_sync with a netdev
+ * op held: no PM callback runs. @full when the radio stays up (hotspot).
+ */
 void
-dhdpcie_bus_resume_held(dhd_pub_t *dhdp)
+dhdpcie_bus_resume_held(dhd_pub_t *dhdp, bool full)
 {
 	dhd_bus_t *bus = dhdp->bus;
 
@@ -7045,7 +7073,7 @@ dhdpcie_bus_resume_held(dhd_pub_t *dhdp)
 	if (bus->is_linkdown)
 		return;
 	DHD_ERROR(("%s: restarting the datapath for the owed Wi-Fi off\n", __FUNCTION__));
-	dhdpcie_bus_restart_datapath(bus, bus->datapath_held_state);
+	dhdpcie_bus_restart_datapath(bus, bus->datapath_held_state, full);
 }
 #endif /* CONFIG_PCIE_EXYNOS9810 */
 
@@ -7419,17 +7447,16 @@ dhdpcie_bus_suspend(struct dhd_bus *bus, bool state)
 resume_bus:
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
 		/*
-		 * PM callbacks (pci_sleep set) run while system sleep holds the radio,
-		 * so the owed flag only goes from false to true here. A close that
-		 * gives up after this read finds the datapath running, as it would
-		 * have before the sleep.
+		 * PM callbacks (pci_sleep set) run while system sleep holds the radio.
+		 * The owed off is read under the lock a close marks it under, and
+		 * closes wait for the release from here on: none marks it after.
 		 */
-		if (bus->pci_sleep != DHD_PCIE_SLEEP_NONE && dhdpcie_radio_off_owed()) {
+		if (bus->pci_sleep != DHD_PCIE_SLEEP_NONE && dhdpcie_sleep_release_begin()) {
 			dhdpcie_bus_hold_datapath(bus, state);
 			return rc;
 		}
 #endif
-		dhdpcie_bus_restart_datapath(bus, state);
+		dhdpcie_bus_restart_datapath(bus, state, TRUE);
 	}
 	return rc;
 }

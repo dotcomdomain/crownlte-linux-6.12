@@ -6295,6 +6295,15 @@ __dhd_stop(struct net_device *net)
 #endif /* BCMPCIE */
 
 	mutex_lock(&dhd->pub.ndev_op_sync);
+	/*
+	 * Restart a datapath system resume held for an owed off. Teardown needs
+	 * only the bus and DHD's IRQ; a hotspot keeping the radio up needs all.
+	 */
+#if defined(WL_STATIC_IF) && defined(WL_CFG80211)
+	dhdpcie_bus_resume_held(&dhd->pub, IS_CFG80211_STATIC_IF_ACTIVE(cfg));
+#else
+	dhdpcie_bus_resume_held(&dhd->pub, FALSE);
+#endif /* WL_STATIC_IF && WL_CFG80211 */
 	if (dhd->pub.up == 0) {
 		goto exit;
 	}
@@ -6566,11 +6575,54 @@ dhd_stop(struct net_device *net)
 			dhd->wl_accel_force_reg_on = TRUE;
 #endif /* WLAN_ACCEL_BOOT */
 	}
-	/* Restart a datapath system resume held for this off, then close. */
-	dhdpcie_bus_resume_held(&dhd->pub);
 	ret = __dhd_stop(net);
 	dhdpcie_netdev_op_end();
 	return ret;
+}
+
+/* Stops the deferred close for good: dhd_detach(), and PCI remove before teardown. */
+void
+dhd_radio_close_cancel(dhd_pub_t *dhdp)
+{
+	dhd_info_t *dhd = dhdp ? (dhd_info_t *)dhdp->info : NULL;
+
+	if (!dhd)
+		return;
+	/*
+	 * Before RTNL, which the work takes, and before the netdevs go away.
+	 * The caller may hold the device lock that the DHD resume ending the
+	 * sleep wait needs: stop queueing and wake the wait, so the work
+	 * returns without touching DHD and cannot be queued again.
+	 */
+	spin_lock(&dhd->radio_close_lock);
+	WRITE_ONCE(dhd->radio_close_detaching, TRUE);
+	spin_unlock(&dhd->radio_close_lock);
+	dhdpcie_wake_sleep_waiters();
+	cancel_work_sync(&dhd->radio_close_work);
+}
+
+/*
+ * PCI remove, with the bus intact and the deferred close cancelled: perform
+ * an owed Wi-Fi off, or close a primary still up, so the radio is off before
+ * teardown. The owed state ends with the instance and no rebind inherits it.
+ */
+void
+dhd_radio_close_for_remove(dhd_pub_t *dhdp)
+{
+	dhd_info_t *dhd = (dhd_info_t *)dhdp->info;
+	struct net_device *net;
+
+	if (!dhd)
+		return;
+	rtnl_lock();
+	net = dhd->iflist[0] ? dhd->iflist[0]->net : NULL;
+	if (net && (net->flags & IFF_UP))
+		dev_close(net);
+	else if (net && dhdpcie_radio_off_owed())
+		dhd_stop(net);
+	if (dhdpcie_radio_off_owed())
+		dhdpcie_set_radio_off_owed(false);
+	rtnl_unlock();
 }
 
 /*
@@ -13144,17 +13196,8 @@ void dhd_detach(dhd_pub_t *dhdp)
 	if (!dhd)
 		return;
 
-	/*
-	 * Before RTNL, which the work takes, and before the netdevs go away.
-	 * The caller may hold the device lock that the DHD resume ending the
-	 * sleep wait needs: stop queueing and wake the wait, so the work
-	 * returns without touching DHD and cannot be queued again.
-	 */
-	spin_lock(&dhd->radio_close_lock);
-	WRITE_ONCE(dhd->radio_close_detaching, TRUE);
-	spin_unlock(&dhd->radio_close_lock);
-	dhdpcie_wake_sleep_waiters();
-	cancel_work_sync(&dhd->radio_close_work);
+	/* PCI remove did this before bus teardown; attach failures get here. */
+	dhd_radio_close_cancel(dhdp);
 
 	/* primary interface 0 */
 	ifp = dhd->iflist[0];

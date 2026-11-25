@@ -1917,7 +1917,11 @@ bool dhdpcie_radio_off_owed(void);
 void dhdpcie_set_radio_off_owed(bool owed);
 void dhdpcie_wait_sleep_end(const bool *abort);
 void dhdpcie_wake_sleep_waiters(void);
-void dhdpcie_bus_resume_held(dhd_pub_t *dhdp);	/* dhd_pcie.c */
+bool dhdpcie_sleep_release_begin(void);
+bool dhdpcie_sleep_held(void);
+unsigned long dhdpcie_sleep_mark(void);
+bool dhdpcie_sleep_since(unsigned long mark);
+void dhdpcie_bus_resume_held(dhd_pub_t *dhdp, bool full);	/* dhd_pcie.c */
 #else
 static inline bool dhdpcie_netdev_op_begin(bool close) { return true; }
 static inline void dhdpcie_netdev_op_end(void) {}
@@ -1925,8 +1929,14 @@ static inline bool dhdpcie_radio_off_owed(void) { return false; }
 static inline void dhdpcie_set_radio_off_owed(bool owed) {}
 static inline void dhdpcie_wait_sleep_end(const bool *abort) {}
 static inline void dhdpcie_wake_sleep_waiters(void) {}
-static inline void dhdpcie_bus_resume_held(dhd_pub_t *dhdp) {}
+static inline bool dhdpcie_sleep_held(void) { return false; }
+static inline unsigned long dhdpcie_sleep_mark(void) { return 0; }
+static inline bool dhdpcie_sleep_since(unsigned long mark) { return false; }
+static inline void dhdpcie_bus_resume_held(dhd_pub_t *dhdp, bool full) {}
 #endif
+/* PCI remove, before bus teardown (dhd_linux.c). */
+void dhd_radio_close_cancel(dhd_pub_t *dhdp);
+void dhd_radio_close_for_remove(dhd_pub_t *dhdp);
 
 #if defined(MULTIPLE_SUPPLICANT)
 #if defined(BCMSDIO)

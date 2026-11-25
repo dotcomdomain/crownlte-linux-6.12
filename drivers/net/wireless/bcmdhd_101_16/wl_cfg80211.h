@@ -1892,6 +1892,9 @@ struct bcm_cfg80211 {
 #endif /* WL_BCNRECV */
 	struct net_device *static_ndev;
 	uint8 static_ndev_state;
+	/* if_sync; firmware interface a delete refused by system sleep left behind */
+	s32 stale_if_bssidx;
+	u8 stale_if_mac[ETH_ALEN];
 	bool hal_started;
 	wl_wlc_version_t wlc_ver;
 	bool scan_params_v2;

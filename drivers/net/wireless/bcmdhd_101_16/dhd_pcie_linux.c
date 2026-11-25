@@ -661,17 +661,37 @@ dhd_bus_aer_config(dhd_bus_t *bus)
 #define DHDPCIE_SLEEP_WAIT_MS	3000
 static DEFINE_MUTEX(dhdpcie_radio_mutex);
 static DECLARE_WAIT_QUEUE_HEAD(dhdpcie_sleep_wq);
-static bool dhdpcie_sleep_reserved;	/* radio mutex */
+/* Odd while the reservation is held; one step as it starts, one as it ends. */
+static unsigned long dhdpcie_sleep_gen;	/* radio mutex to write */
 static bool dhdpcie_sleep_timed_out;	/* radio mutex; a wait gave up */
+static bool dhdpcie_sleep_releasing;	/* radio mutex; the tail sampled the owed off */
 static unsigned int dhdpcie_netdev_ops;	/* radio mutex; open/close running */
 static bool dhdpcie_off_owed;		/* radio mutex and RTNL to write */
+
+static bool dhdpcie_sleep_reserved(void)
+{
+	return READ_ONCE(dhdpcie_sleep_gen) & 1;
+}
 
 static int __dhdpcie_radio_begin(bool close)
 {
 	long left = msecs_to_jiffies(DHDPCIE_SLEEP_WAIT_MS);
 
 	mutex_lock(&dhdpcie_radio_mutex);
-	while (dhdpcie_sleep_reserved) {
+	while (dhdpcie_sleep_reserved()) {
+		/*
+		 * The resume or rollback tail has sampled the owed off and drops
+		 * the reservation next, without waiting on anything a caller
+		 * holds: wait for it unbounded instead of timing out, so no close
+		 * marks an off owed that the tail did not see.
+		 */
+		if (dhdpcie_sleep_releasing) {
+			mutex_unlock(&dhdpcie_radio_mutex);
+			wait_event(dhdpcie_sleep_wq, !READ_ONCE(dhdpcie_sleep_releasing));
+			mutex_lock(&dhdpcie_radio_mutex);
+			left = msecs_to_jiffies(DHDPCIE_SLEEP_WAIT_MS);
+			continue;
+		}
 		if (dhdpcie_sleep_timed_out) {
 			if (close)
 				WRITE_ONCE(dhdpcie_off_owed, true);
@@ -680,15 +700,49 @@ static int __dhdpcie_radio_begin(bool close)
 		}
 		mutex_unlock(&dhdpcie_radio_mutex);
 		left = wait_event_timeout(dhdpcie_sleep_wq,
-			!READ_ONCE(dhdpcie_sleep_reserved), left);
+			!dhdpcie_sleep_reserved() || READ_ONCE(dhdpcie_sleep_releasing), left);
 		mutex_lock(&dhdpcie_radio_mutex);
-		if (!left && dhdpcie_sleep_reserved) {
+		if (!left && dhdpcie_sleep_reserved() && !dhdpcie_sleep_releasing) {
 			DHD_ERROR(("%s: system sleep holds the radio after %d ms\n",
 				__FUNCTION__, DHDPCIE_SLEEP_WAIT_MS));
 			dhdpcie_sleep_timed_out = true;
 		}
 	}
 	return 0;
+}
+
+/*
+ * The resume or rollback tail of a system sleep, before it restarts or
+ * holds the datapath. Samples the owed off under the radio mutex, the lock
+ * a close marks it under, and from then on closes wait for the release.
+ */
+bool dhdpcie_sleep_release_begin(void)
+{
+	bool owed;
+
+	mutex_lock(&dhdpcie_radio_mutex);
+	if (dhdpcie_sleep_reserved())
+		WRITE_ONCE(dhdpcie_sleep_releasing, true);
+	owed = dhdpcie_off_owed;
+	mutex_unlock(&dhdpcie_radio_mutex);
+	return owed;
+}
+
+bool dhdpcie_sleep_held(void)
+{
+	return dhdpcie_sleep_reserved();
+}
+
+/* For attributing a failed firmware request to system sleep: take before it. */
+unsigned long dhdpcie_sleep_mark(void)
+{
+	return READ_ONCE(dhdpcie_sleep_gen);
+}
+
+/* Whether the reservation was held at any time since dhdpcie_sleep_mark(). */
+bool dhdpcie_sleep_since(unsigned long mark)
+{
+	return (mark & 1) || READ_ONCE(dhdpcie_sleep_gen) != mark;
 }
 
 /* 0 with the radio mutex held, or -EBUSY while system sleep holds the radio. */
@@ -733,7 +787,7 @@ void dhdpcie_set_radio_off_owed(bool owed)
 void dhdpcie_wait_sleep_end(const bool *abort)
 {
 	wait_event_idle(dhdpcie_sleep_wq,
-		!READ_ONCE(dhdpcie_sleep_reserved) || READ_ONCE(*abort));
+		!dhdpcie_sleep_reserved() || READ_ONCE(*abort));
 }
 
 /* For a dhdpcie_wait_sleep_end() caller whose abort flag was just set. */
@@ -759,15 +813,20 @@ static void dhdpcie_begin_system_sleep(void)
 		wait_event(dhdpcie_sleep_wq, !READ_ONCE(dhdpcie_netdev_ops));
 		mutex_lock(&dhdpcie_radio_mutex);
 	}
-	dhdpcie_sleep_reserved = true;
+	if (!dhdpcie_sleep_reserved())
+		WRITE_ONCE(dhdpcie_sleep_gen, dhdpcie_sleep_gen + 1);
+	WRITE_ONCE(dhdpcie_sleep_releasing, false);
 	mutex_unlock(&dhdpcie_radio_mutex);
 }
 
 static void dhdpcie_end_system_sleep(void)
 {
 	mutex_lock(&dhdpcie_radio_mutex);
-	dhdpcie_sleep_reserved = false;
+	/* A thaw or restore resume ends a sleep that took no reservation. */
+	if (dhdpcie_sleep_reserved())
+		WRITE_ONCE(dhdpcie_sleep_gen, dhdpcie_sleep_gen + 1);
 	dhdpcie_sleep_timed_out = false;
+	WRITE_ONCE(dhdpcie_sleep_releasing, false);
 	mutex_unlock(&dhdpcie_radio_mutex);
 	wake_up_all(&dhdpcie_sleep_wq);
 }
@@ -1792,6 +1851,46 @@ dhdpcie_detach(dhdpcie_info_t *pch)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+/*
+ * Start of PCI remove, before any bus teardown: nothing of the sleep handoff
+ * outlives this instance, and the endpoint cannot DMA into the buffers
+ * dhd_detach() frees.
+ */
+static void dhdpcie_remove_quiesce(dhd_bus_t *bus)
+{
+	/* The deferred close returns without touching DHD and is not queued again. */
+	dhd_radio_close_cancel(bus->dhd);
+
+#ifndef DHD_PCIE_RUNTIMEPM
+	/*
+	 * The device lock orders remove against the PCI PM callbacks. A suspend
+	 * callback whose resume will not run (unbound now) left the endpoint in
+	 * D3hot and the RC to the parent: keep DHD off the BARs, as for a failed
+	 * resume. Only one instance binds, so a held reservation is this one's.
+	 */
+	if (bus->pci_sleep != DHD_PCIE_SLEEP_NONE) {
+		WRITE_ONCE(bus->is_linkdown, 1);
+		bus->pci_sleep = DHD_PCIE_SLEEP_NONE;
+	}
+	if (dhdpcie_sleep_reserved())
+		dhdpcie_end_system_sleep();
+#endif
+
+	/* Power the radio off while the bus is intact: an owed off, or wlan0 up. */
+	dhd_radio_close_for_remove(bus->dhd);
+
+	/* Nothing closes after this: unless MASTER reads back clear, cut the link. */
+	if (bus->master_unsafe || !dhdpcie_clear_master(bus->dev)) {
+		DHD_ERROR(("%s: bus master not confirmed off, RC off before teardown\n",
+			__FUNCTION__));
+		dhdpcie_stop_host_dev(bus);
+		WRITE_ONCE(bus->is_linkdown, 1);
+	}
+	bus->master_unsafe = FALSE;
+}
+#endif
+
 void __devexit
 dhdpcie_pci_remove(struct pci_dev *pdev)
 {
@@ -1810,6 +1909,10 @@ dhdpcie_pci_remove(struct pci_dev *pdev)
 #endif /* DHD_PCIE_NATIVE_RUNTIMEPM */
 
 	if (bus) {
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+		if (bus->dhd)
+			dhdpcie_remove_quiesce(bus);
+#endif
 #ifdef SUPPORT_LINKDOWN_RECOVERY
 #ifdef CONFIG_ARCH_MSM
 		msm_pcie_deregister_event(&bus->pcie_event);
