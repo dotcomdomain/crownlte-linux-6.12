@@ -370,7 +370,14 @@ The run steps and greps are in the RUN-SHEET section "int16-sleepu".
 
 All three are DT-only, absent from every daily and non-sleepu DTB (sucheck below).
 
-### 9.2 The trial plan (`samsung,trial-sleep-plan = <0 45 1 120>`)
+### 9.2 The trial plan (`samsung,trial-sleep-plan = <0 15 1 15>`)
+
+Until r15 the plan was `<0 45 1 120>`. On the r15 run every step was woken early: the Lineage health
+HAL keeps a 60 s CLOCK_BOOTTIME_ALARM timerfd armed while on the charger, so its alarm came before the
+plan alarm. From r16 both steps are 15 s, inside that window, so each step can be woken by its own alarm.
+The cost: a 15 s deep step is shorter than the 60 s CL0 watchdog timeout, so step 2 cannot PASS. It
+ends INCONCLUSIVE `watchdog-not-tested` when everything else holds. The 15 s steps prove the S-RTC
+wake from s2idle and from deep, not the deep sleep longer than 60 s.
 
 Code in `drivers/soc/samsung/exynos9810-sleep.c` (section "int16 unattended sleep test"). The
 verdict rule `e9810_plan_verdict()` is in the host-tested `e9810-sleep-pure` block of
@@ -409,13 +416,13 @@ verdict rule `e9810_plan_verdict()` is in the host-tested `e9810-sleep-pure` blo
 |---|---|
 | `boot_completed` | ~90-120 s |
 | screen off | +5 s |
-| step 1 (s2idle 45 s) | to ~175 s |
-| step 2 (deep 120 s) | to ~300 s |
+| step 1 (s2idle 15 s) | to ~145 s |
+| step 2 (deep 15 s) | to ~165 s |
 | deep, PID1 deadline alarm | 420 s |
 | restart into Lineage | after 420 s |
 
-The steps fit if the screen goes off by ~200 s. A later screen-off leaves step 2 to the deadline:
-`not-run`, INCONCLUSIVE.
+The steps fit if the screen goes off by ~350 s (earlier when steps retry). A later screen-off
+leaves step 2 to the deadline: `not-run`, INCONCLUSIVE.
 
 ### 9.3 Tests, DTB, pack
 

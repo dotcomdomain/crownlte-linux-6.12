@@ -12,9 +12,11 @@
  *    and the late checks stay; the USB link drops while asleep).
  *  - samsung,trial-sleep-plan (sleep platform): <mode seconds> per step, mode
  *    0 s2idle, 1 deep. Step 1: the first suspend after the screen goes off is
- *    s2idle with an S-RTC wake alarm at 45 s; step 2: deep, alarm at 120 s
- *    (twice the 60 s the CL0 watchdog is kept armed for in deep). One
- *    "trial plan:" line per attempt and a summary with the verdict.
+ *    s2idle with an S-RTC wake alarm at 15 s; step 2: deep, alarm at 15 s.
+ *    Both stay under the 60 s CLOCK_BOOTTIME_ALARM timer the Lineage health
+ *    HAL keeps armed on the charger, which otherwise wakes every step before
+ *    its own alarm. One "trial plan:" line per attempt and a summary with
+ *    the verdict.
  */
 
 &{/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36} {
@@ -23,5 +25,5 @@
 
 &{/exynos9810-sleep} {
 	samsung,trial-deep-on-usb-host;
-	samsung,trial-sleep-plan = <0 45 1 120>;
+	samsung,trial-sleep-plan = <0 15 1 15>;
 };
