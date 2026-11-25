@@ -7,9 +7,13 @@
 #
 #   check-panic-pack.sh --mode trial|daily --config .config --image Image
 #       --dtb file.dtb --src <kernel git tree> [--commit REV]
-#       [--objects <build>/vmlinux.a] [--waive PATH:NOTIFIER]...
+#       [--vmlinux <build>/vmlinux] [--waive PATH:NOTIFIER]...
 #       [--ledger-dir DIR]
 #       [--pack DIR --expect-recovery-sha256 HEX [--allow-build-dirs]]
+#
+# Inputs (--config, --image, --dtb, --vmlinux) must be regular files; the
+# pack's entries are checked by type (lstat) before anything in the pack is
+# opened, so a FIFO or device there fails instead of blocking.
 #
 # The diagnostic-restart node is selected as the kernel selects it: the
 # first node in DT order whose compatible holds
@@ -23,36 +27,45 @@
 #    Image has no "syscon-reboot" string; no restart handler at priority
 #    >= 255 other than the diagnostic guard in the sources at REV (files are
 #    selected by identifier, calls and .priority parsed with any legal
-#    whitespace). --objects limits this to objects in that archive only
-#    when the archive is shown to belong to the Image: the vmlinux beside it
-#    has a GNU build-id note that the Image contains, and the archive is not
-#    newer than that vmlinux. Otherwise S1 FAILs and all sources are
-#    scanned. The DT-only mmc-pwrseq-emmc handler counts only if the DTB has
-#    that node; --waive accepts a reviewed handler and prints it. The DTB's
-#    /psci compatible is printed and must equal the manifest's.
+#    whitespace). With --vmlinux, and only when that vmlinux's GNU build-id
+#    note is inside the Image, a registration counts as not linked when the
+#    symbol it registers (the &notifier_block, its notifier_call for a
+#    member notifier, or the handler callback) is absent from that vmlinux's
+#    symbol table; a registration whose symbol cannot be named counts as
+#    linked. Otherwise S1 FAILs and every registration counts as linked.
+#    The DT-only mmc-pwrseq-emmc handler counts only if the DTB has an
+#    available node for it; --waive accepts a reviewed handler and prints it.
+#    The DTB's /psci compatible is printed and must equal the manifest's.
 # S2 (trial): any samsung,trial-panic-reset property => CONFIG_CROWNLTE_
 #    TRIAL_PANIC_RESET=y; the property only on the selected, available
 #    diagnostic node, empty, never as a node compatible; reg as above when
-#    set; /chosen crownlte,panic-test-nonce => CONFIG_CROWNLTE_PANIC_TEST=y,
-#    16 lowercase hex, not reserved yet: --ledger-dir (a copy of the PC
-#    ledger panic-test-ledger, one file per reserved nonce, A8.4) is
-#    required and must not hold <nonce>; manifest panic_reset on|off and
-#    panic_test <nonce>|off equal the DTB; the Image strings agree with the
-#    config; no_console_suspend in bootargs; ramoops@fed10000 reg size
+#    set; crownlte,panic-test-nonce only in /chosen; a nonce =>
+#    CONFIG_CROWNLTE_PANIC_TEST=y, 16 lowercase hex, not reserved yet:
+#    --ledger-dir (a copy of the PC ledger panic-test-ledger, one file per
+#    reserved nonce, A8.4) is required and must not hold <nonce>; a pack
+#    with the marker or a nonce has both options =y and both "trial panic
+#    reset:" and "panic-test:" strings in its Image; manifest panic_reset
+#    on|off and panic_test <nonce>|off equal the DTB; the Image strings
+#    agree with the config; no_console_suspend in bootargs; one
+#    ramoops@fed10000, available (no status, or "okay"/"ok"), reg size
 #    0x8000, console-size 0x4000; PSTORE_RAM=y, PSTORE_CONSOLE=y;
 #    daily_boot_sha256 64 hex.
 # S3 (daily): both options not set (TRIAL_PANIC_RESET as an "is not set"
 #    line; PANIC_TEST has no line when its dependency is off); the Image has
 #    neither "trial panic reset:" nor "panic-test:"; the DTB has no
-#    samsung,trial-panic-reset (property or compatible), no nonce and no
-#    samsung,trial-* or crownlte,trial-* property.
+#    samsung,trial-panic-reset (property or compatible), no
+#    crownlte,panic-test-nonce in any node and no samsung,trial-* or
+#    crownlte,trial-* property.
 # S4 (--pack): the pack holds recovery.img and manifest.json only, both
 #    regular files (not symlinks); with --allow-build-dirs also exactly
 #    loader-build.log (regular file), shim-out/ and shim-src/ (real
 #    directories); nothing in the pack is a symlink pointing outside it, a
 #    special file, a .tar, .tar.md5 or boot.img; recovery_sha256 =
 #    sha256(recovery.img) = --expect-recovery-sha256; Image_sha256 and
-#    dtb_sha256 equal the given Image and DTB.
+#    dtb_sha256 equal the given Image and DTB; recovery.img is an Android
+#    boot image whose kernel part (the shim loader) carries the exact bytes
+#    of the given Image and of the given DTB, each exactly once (as the
+#    verify-su-r*.py scripts locate them).
 #
 # Prints one PASS/FAIL/INFO/WAIVED line per assertion and a RESULT line.
 # Exit 0: all pass. 1: an assertion failed. 2: usage or input error.
@@ -66,7 +79,7 @@ ap.add_argument("--image", required=True)
 ap.add_argument("--dtb", required=True)
 ap.add_argument("--src", required=True)
 ap.add_argument("--commit", default="HEAD")
-ap.add_argument("--objects")
+ap.add_argument("--vmlinux")
 ap.add_argument("--waive", action="append", default=[])
 ap.add_argument("--ledger-dir")
 ap.add_argument("--pack")
@@ -85,19 +98,31 @@ def die(msg):
     print("ERROR " + msg)
     sys.exit(2)
 
-def sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    return h.hexdigest()
-
 HEX64 = re.compile(r"[0-9a-f]{64}")
 HEX16 = re.compile(r"[0-9a-f]{16}")
 DIAG_COMPAT = "samsung,exynos9810-crownlte-diagnostic-restart"
 MARKER = "samsung,trial-panic-reset"
+NONCE = "crownlte,panic-test-nonce"
 
 # ---- inputs -------------------------------------------------------------
+def lkind(p):
+    """the type of p itself (lstat: a symlink is not followed)"""
+    try:
+        m = os.lstat(p).st_mode
+    except OSError:
+        return "missing"
+    return ("regular file" if stat.S_ISREG(m) else "directory" if stat.S_ISDIR(m)
+            else "symlink" if stat.S_ISLNK(m) else "special file")
+
+# opening a FIFO or device would block or read the wrong thing: regular only
+for opt, p in (("--config", a.config), ("--image", a.image), ("--dtb", a.dtb),
+               ("--vmlinux", a.vmlinux)):
+    if p is not None:
+        try:
+            if not stat.S_ISREG(os.stat(p).st_mode):
+                die("%s %s: not a regular file" % (opt, p))
+        except OSError as e:
+            die(str(e))
 try:
     cfg_lines = open(a.config).read().splitlines()
     image = open(a.image, "rb").read()
@@ -247,17 +272,23 @@ marker_on = diag_on and MARKER in nodes[diag]
 stray = [n for n in marker_props if not (diag_on and n == diag)]
 marker_nodes = [n for n in order if compatible(n, MARKER)]
 chosen = nodes.get("/chosen", {})
-nonce_raw = chosen.get("crownlte,panic-test-nonce")
+nonce_raw = chosen.get(NONCE)
+nonce_nodes = [n for n in order if NONCE in nodes[n]]
 psci = strlist(nodes.get("/psci", {}).get("compatible"))
 
+# The pack: every path's type first; only regular files are ever opened.
 manifest = None
+pack_kind = {}
 if a.pack:
-    mpath = os.path.join(a.pack, "manifest.json")
-    if os.path.islink(mpath):
-        manifest = ValueError("manifest.json is a symlink: not read")
+    pack_kind["."] = lkind(a.pack)
+    for x in ("manifest.json", "recovery.img"):
+        pack_kind[x] = lkind(os.path.join(a.pack, x)) if pack_kind["."] == "directory" else "unread"
+    if pack_kind["manifest.json"] != "regular file":
+        manifest = ValueError("manifest.json is a %s: not read" % pack_kind["manifest.json"])
     else:
         try:
-            manifest = json.load(open(mpath))
+            with open(os.path.join(a.pack, "manifest.json")) as f:
+                manifest = json.load(f)
         except (OSError, ValueError) as e:
             manifest = e
 
@@ -290,51 +321,17 @@ if not rev:
     die("--commit %s: not a commit in %s" % (a.commit, a.src))
 rep(None, S, "source commit %s" % rev)
 
-def archive_members(path):
-    """member names of a GNU (thin or regular) archive, as stored"""
-    try:
-        d = open(path, "rb").read()
-    except OSError as e:
-        die(str(e))
-    thin = d[:8] == b"!<thin>\n"
-    if not thin and d[:8] != b"!<arch>\n":
-        die("%s: not an ar archive" % path)
-    p, names, table = 8, [], b""
-    while p + 60 <= len(d):
-        h = d[p:p + 60]
-        if h[58:60] != b"`\n":
-            die("%s: bad member header at %d" % (path, p))
-        name, size = h[:16].rstrip(b" "), int(h[48:58])
-        p += 60
-        if name in (b"/", b"/SYM64/"):
-            p += size + (size & 1)
-            continue
-        if name == b"//":
-            table = d[p:p + size]
-            p += size + (size & 1)
-            continue
-        if name.startswith(b"/") and name[1:].isdigit():
-            o = int(name[1:])
-            n = table[o:table.index(b"/\n", o)]
-        else:
-            n = name[:-1] if name.endswith(b"/") else name
-        names.append(n.decode("utf-8", "replace"))
-        if not thin:
-            p += size + (size & 1)
-    return names
-
-def elf_build_id_note(path):
-    """the whole GNU build-id note (header, name, desc) of a 64-bit LE ELF"""
-    try:
-        d = open(path, "rb").read()
-    except OSError:
-        return None
+def elf_sections(d):
+    """section headers of a 64-bit LE ELF, or None"""
     if d[:4] != b"\x7fELF" or d[4] != 2 or d[5] != 1:
         return None
     shoff = struct.unpack_from("<Q", d, 0x28)[0]
     shentsize, shnum = struct.unpack_from("<HH", d, 0x3a)
-    for i in range(shnum):
-        sh = struct.unpack_from("<IIQQQQIIQQ", d, shoff + i * shentsize)
+    return [struct.unpack_from("<IIQQQQIIQQ", d, shoff + i * shentsize) for i in range(shnum)]
+
+def elf_build_id_note(d, secs):
+    """the whole GNU build-id note (header, name, desc)"""
+    for sh in secs:
         if sh[1] != 7:			# SHT_NOTE
             continue
         p, end = sh[4], sh[4] + sh[5]
@@ -346,29 +343,55 @@ def elf_build_id_note(path):
             p = dp + ((descsz + 3) & ~3)
     return None
 
-linked = None
-if a.objects:
-    vml = os.path.join(os.path.dirname(os.path.abspath(a.objects)), "vmlinux")
-    note = elf_build_id_note(vml)
-    why = None
-    if not os.path.isfile(a.objects):
-        why = "%s missing" % a.objects
-    elif note is None:
-        why = "no vmlinux with a GNU build-id beside the archive (%s)" % vml
-    elif note not in image:
-        why = "the Image does not contain build-id %s of %s" % (note[-20:].hex(), vml)
-    elif os.stat(a.objects).st_mtime > os.stat(vml).st_mtime:
-        why = "the archive is newer than %s" % vml
-    if why:
-        rep(False, S, "--objects %s belongs to the checked Image: %s; filter not used, "
-            "scanning all sources" % (a.objects, why))
-    else:
-        rep(True, S, "--objects %s belongs to the checked Image (build-id %s of the vmlinux "
-            "beside it is in the Image; archive not newer)" % (a.objects, note[-20:].hex()))
-        linked = set(archive_members(a.objects))
+def elf_symbols(d, secs):
+    """names of all defined symbols in .symtab (local and global); a
+    compiler suffix (foo.llvm.123, foo.cold) also adds the bare name"""
+    names = set()
+    for sh in secs:
+        if sh[1] != 2:			# SHT_SYMTAB
+            continue
+        stro, ent = secs[sh[6]][4], sh[9] or 24
+        for p in range(sh[4], sh[4] + sh[5] - ent + 1, ent):
+            st_name, info = struct.unpack_from("<IB", d, p)
+            shndx = struct.unpack_from("<H", d, p + 6)[0]
+            if shndx == 0 or (info & 0xf) in (3, 4):	# undefined, SECTION, FILE
+                continue
+            n = d[stro + st_name:d.index(b"\0", stro + st_name)].decode("ascii", "replace")
+            names.add(n)
+            names.add(n.split(".")[0])
+    return names
 
-def is_linked(f):
-    return linked is None or f[:-2] + ".o" in linked
+# The vmlinux symbol table decides what is linked, and only for the vmlinux
+# whose build-id the Image carries (no archive or object list is trusted).
+syms = None
+if a.vmlinux:
+    try:
+        vd = open(a.vmlinux, "rb").read()
+    except OSError as e:
+        die(str(e))
+    secs = elf_sections(vd)
+    note = elf_build_id_note(vd, secs) if secs else None
+    if note is None:
+        why = "not a 64-bit ELF with a GNU build-id note"
+    elif note not in image:
+        why = "the Image does not contain build-id %s" % note[-20:].hex()
+    else:
+        why = None
+        syms = elf_symbols(vd, secs)
+        if not syms:
+            why = "no symbol table"
+            syms = None
+    del vd
+    if why:
+        rep(False, S, "--vmlinux %s belongs to the checked Image: %s; every registration "
+            "counts as linked" % (a.vmlinux, why))
+    else:
+        rep(True, S, "--vmlinux %s belongs to the checked Image (its build-id %s is in the "
+            "Image; %d symbols)" % (a.vmlinux, note[-20:].hex(), len(syms)))
+
+def linked(names):
+    """None: the symbols could not be named -> linked; else any present"""
+    return syms is None or names is None or any(n in syms for n in names)
 
 def grep_files(ident_re):
     """.c files at REV mentioning an identifier (calls parsed from the text)"""
@@ -430,13 +453,30 @@ def nb_priority(text, nb):
             found += re.findall(r"(?:->|\.)\s*%s\s*%s([^;]+);" % (re.escape(m.group(1)), PRIO), text)
     return found
 
+IDENT = r"[A-Za-z_]\w*"
+
+def ident_of(e):
+    """the identifier of `name` or `&name`, else None"""
+    m = re.fullmatch(r"&?\s*(%s)" % IDENT, e.strip())
+    return {m.group(1)} if m else None
+
+def notifier_calls(text, member):
+    """notifier_call functions assigned to a notifier_block member `member`"""
+    s = set(re.findall(r"\b%s\s*\.\s*notifier_call\s*=\s*&?\s*(%s)\b" % (re.escape(member), IDENT), text))
+    for b in re.finditer(r"\.\s*%s\s*=\s*\{(.*?)\}" % re.escape(member), text, re.S):
+        s |= set(re.findall(r"\.\s*notifier_call\s*=\s*&?\s*(%s)\b" % IDENT, b.group(1)))
+    return s or None
+
 def watchdog_prio():
-    """watchdog_core: the highest watchdog_set_restart_priority() in linked code"""
+    """watchdog_core: the highest watchdog_set_restart_priority() in linked
+    drivers (linked: a .restart op of the file is in the vmlinux)"""
     vals = []
     for f in grep_files(r"watchdog_set_restart_priority"):
-        if f == "drivers/watchdog/watchdog_core.c" or not is_linked(f):
+        if f == "drivers/watchdog/watchdog_core.c":
             continue
         text = git("show", "%s:%s" % (rev, f))
+        if not linked(set(re.findall(r"\.\s*restart\s*=\s*&?\s*(%s)\b" % IDENT, text)) or None):
+            continue
         for m in re.finditer(r"\bwatchdog_set_restart_priority\s*\(", text):
             args = call_args(text, m.end() - 1)
             v = evalprio(args[1]) if args and len(args) == 2 else None
@@ -451,11 +491,10 @@ DT_ONLY = {"drivers/mmc/core/pwrseq_emmc.c": "mmc-pwrseq-emmc"}
 GUARD = ("drivers/soc/samsung/exynos9810-diagnostic-restart.c", "&diagnostic_guard")
 waivers = set(a.waive)
 bad = 0
+nlinked = 0
 for f in files:
     if f == "kernel/reboot.c" or not f.endswith(".c"):
         continue			# the API itself
-    if not is_linked(f):
-        continue
     text = git("show", "%s:%s" % (rev, f))
     for m in re.finditer(r"\b(devm_)?(register_restart_handler|register_sys_off_handler|"
                          r"register_prioritized_restart_handler)\s*\(", text):
@@ -473,23 +512,36 @@ for f in files:
             bad += 1
             rep(False, S, "restart handler %s: no arguments parsed" % where)
             continue
+        # the symbol the registration puts in the image (None: not nameable)
         if fn == "register_sys_off_handler":
             if re.sub(r"\s", "", args[0]) != "SYS_OFF_MODE_RESTART":
                 continue
             exprs, label = [args[1] if len(args) > 1 else ""], args[1] if len(args) > 1 else "?"
+            names = ident_of(args[2]) if len(args) > 2 else None
         elif fn == "register_prioritized_restart_handler":
             exprs, label = [args[0]], args[0]
+            names = ident_of(args[1]) if len(args) > 1 else None
         elif devm:			# devm_register_restart_handler(): default
             exprs, label = ["SYS_OFF_PRIO_DEFAULT"], "default"
+            names = ident_of(args[0])
         else:
             if (f, re.sub(r"\s", "", args[0])) == GUARD:
                 rep(None, S, "restart handler %s %s: the diagnostic guard (255)" % (where, args[0]))
                 continue
             exprs, label = nb_priority(text, args[0]), args[0]
-            if f == "drivers/watchdog/watchdog_core.c":
+            names = ident_of(args[0])
+            if names is None:
+                m = re.fullmatch(r"&\s*[\w\s>.\-\[\]]*?(?:->|\.)\s*(\w+)", args[0])
+                names = notifier_calls(text, m.group(1)) if m else None
+            if f == "drivers/watchdog/watchdog_core.c" and linked(names):
                 v, why = watchdog_prio()
                 exprs = [str(v)] if v is not None else []
                 label = "%s (%s)" % (args[0], why)
+        if not linked(names):
+            rep(None, S, "restart handler %s %s: not linked (no %s in the vmlinux)" %
+                (where, label, "/".join(sorted(names))))
+            continue
+        nlinked += 1
         vals = [evalprio(e) for e in exprs]
         if not vals or None in vals:
             bad += 1
@@ -509,8 +561,9 @@ for f in files:
             bad += 1
             rep(False, S, "restart handler %s %s: priority %d >= 255 (waiver key %s)" %
                 (where, label, prio, key))
-rep(bad == 0, S, "no restart handler at priority >= 255 other than the guard%s" %
-    (" (all sources)" if linked is None else " (linked objects only)"))
+rep(bad == 0, S, "no restart handler at priority >= 255 other than the guard (%s)" %
+    ("every registration counted as linked" if syms is None else
+     "%d registrations linked by the vmlinux symbol table" % nlinked))
 rep(None, S, "DTB /psci compatible: %s" % (", ".join(psci) or "(none)"))
 if a.pack:
     mp = mget("psci_compatible")
@@ -538,6 +591,18 @@ if a.mode == "trial":
             (diag, MARKER, len(nodes[diag][MARKER])))
         ok, txt = reg_one(diag)
         rep(ok, S, "marker node %s reg is exactly one entry 0x14060000/0x4000 (%s)" % (diag, txt))
+    stray_nonce = [n for n in nonce_nodes if n != "/chosen"]
+    rep(not stray_nonce, S, "%s only in /chosen%s" %
+        (NONCE, " (also in: " + ", ".join(stray_nonce) + ")" if stray_nonce else ""))
+    # a pack that can arm (marker) or carries a trigger nonce is a trial pack
+    if marker_props or nonce_nodes or marker_nodes:
+        both = cfg.get("CROWNLTE_TRIAL_PANIC_RESET") == "y" and cfg.get("CROWNLTE_PANIC_TEST") == "y"
+        rep(both, S, "marker or nonce in the DTB => trial config: CONFIG_CROWNLTE_TRIAL_PANIC_RESET=y "
+            "and CONFIG_CROWNLTE_PANIC_TEST=y (%s, %s)" %
+            (cfg.get("CROWNLTE_TRIAL_PANIC_RESET", "not set"), cfg.get("CROWNLTE_PANIC_TEST", "not set")))
+        rep(has_trial_str and has_pt_str, S, "marker or nonce in the DTB => trial Image: both "
+            "'trial panic reset:' and 'panic-test:' strings (%s, %s)" %
+            ("present" if has_trial_str else "absent", "present" if has_pt_str else "absent"))
     nonce = None
     if nonce_raw is not None:
         ok = len(nonce_raw) == 17 and nonce_raw[16:] == b"\0" and HEX16.fullmatch(nonce_raw[:16].decode("ascii", "replace"))
@@ -550,7 +615,7 @@ if a.mode == "trial":
         elif not os.path.isdir(a.ledger_dir):
             rep(False, S, "nonce not reserved yet: --ledger-dir %s is not a directory" % a.ledger_dir)
         else:
-            ents = os.listdir(a.ledger_dir)
+            ents = os.listdir(a.ledger_dir)	# names only, nothing opened
             hit = [e for e in ents if nonce is not None and e.lower() == nonce]
             rep(nonce is not None and not hit, S, "nonce %s not reserved yet: no %s in %s "
                 "(%d ledger entries)" % (nonce, "/".join(hit) or nonce, a.ledger_dir, len(ents)))
@@ -577,6 +642,9 @@ if a.mode == "trial":
     ro = [n for n in order if n.rsplit("/", 1)[-1] == "ramoops@fed10000"]
     rep(len(ro) == 1, S, "one ramoops@fed10000 node (%s)" % (", ".join(ro) or "none"))
     if len(ro) == 1:
+        st = nodes[ro[0]].get("status")
+        rep(available(ro[0]), S, "ramoops@fed10000 available (status %s)" %
+            ("absent" if st is None else repr(st)))
         r = reg0(ro[0])
         cs = nodes[ro[0]].get("console-size")
         rep(r is not None and r[1] == 0x8000, S, "ramoops reg size 0x8000 (%s)" % ("%#x" % r[1] if r else "unreadable"))
@@ -596,26 +664,29 @@ else:
     rep(not marker_props, S, "DTB: no %s property%s" %
         (MARKER, " (" + ", ".join(marker_props) + ")" if marker_props else ""))
     rep(not marker_nodes, S, "DTB: no node compatible %s" % MARKER)
-    rep(nonce_raw is None, S, "DTB: no /chosen crownlte,panic-test-nonce")
+    rep(not nonce_nodes, S, "DTB: no %s in any node%s" %
+        (NONCE, " (" + ", ".join(nonce_nodes) + ")" if nonce_nodes else ""))
     tp = ["%s:%s" % (n, p) for n in order for p in nodes[n]
           if p.startswith("samsung,trial-") or p.startswith("crownlte,trial-")]
     rep(not tp, S, "DTB: no samsung,trial-* or crownlte,trial-* property%s" %
         (" (" + ", ".join(tp[:6]) + (" ..." if len(tp) > 6 else "") + ")" if tp else ""))
 
 # ---- S4 -----------------------------------------------------------------
-if a.pack:
+def boot_loader(d):
+    """kernel part of an Android boot image v0-v2 (the shim loader that
+    carries the Image, DTB and ramdisk); (bytes or None, text)"""
+    if len(d) < 48 or d[:8] != b"ANDROID!":
+        return None, "not an Android boot image (no ANDROID! magic)"
+    ksize, page = struct.unpack_from("<I", d, 8)[0], struct.unpack_from("<I", d, 36)[0]
+    if page < 2048 or page & (page - 1) or page + ksize > len(d) or not ksize:
+        return None, "bad header (page %d, kernel %d bytes, file %d)" % (page, ksize, len(d))
+    return d[page:page + ksize], "kernel part %d bytes at %d" % (ksize, page)
+
+if a.pack and pack_kind["."] != "directory":
+    rep(False, "S4", "--pack %s is a real directory (%s): nothing in it read" % (a.pack, pack_kind["."]))
+elif a.pack:
     S = "S4"
-    def lmode(p):
-        try:
-            return os.lstat(p).st_mode
-        except OSError:
-            return None
-    def kind(p):
-        m = lmode(p)
-        if m is None:
-            return "missing"
-        return ("regular file" if stat.S_ISREG(m) else "directory" if stat.S_ISDIR(m)
-                else "symlink" if stat.S_ISLNK(m) else "special file")
+    kind = lkind
     required = {"recovery.img": "regular file", "manifest.json": "regular file"}
     optional = {"loader-build.log": "regular file", "shim-out": "directory",
                 "shim-src": "directory"} if a.allow_build_dirs else {}
@@ -655,7 +726,22 @@ if a.pack:
     rep(isinstance(manifest, dict), S, "manifest.json is a JSON object%s" %
         ("" if isinstance(manifest, dict) else " (%s)" % manifest))
     rimg = os.path.join(a.pack, "recovery.img")
-    rh = sha256(rimg) if kind(rimg) == "regular file" else None
+    rh, loader, ltxt = None, None, "recovery.img is a %s: not read" % pack_kind["recovery.img"]
+    if pack_kind["recovery.img"] == "regular file" and kind(rimg) == "regular file":
+        try:
+            with open(rimg, "rb") as f:
+                rd = f.read()
+        except OSError as e:
+            die(str(e))
+        rh = hashlib.sha256(rd).hexdigest()
+        loader, ltxt = boot_loader(rd)
+        del rd
+    rep(loader is not None, S, "recovery.img is an Android boot image (%s)" % ltxt)
+    for nm, blob in (("Image", image), ("DTB", dtb)):
+        at = loader.find(blob) if loader is not None else -1
+        again = loader.find(blob, at + 1) if at >= 0 else -1
+        rep(at >= 0 and again < 0, S, "recovery.img loader carries the checked %s exactly once (%s)" %
+            (nm, "not found" if at < 0 else "at %d" % at if again < 0 else "at %d and %d" % (at, again)))
     ms = mget("recovery_sha256")
     rep(rh is not None and ms == rh, S, "manifest recovery_sha256 %s = sha256(recovery.img) %s" % (ms, rh))
     exp = a.expect_recovery_sha256
