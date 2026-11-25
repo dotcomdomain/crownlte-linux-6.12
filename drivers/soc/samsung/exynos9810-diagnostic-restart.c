@@ -94,6 +94,43 @@ struct diagnostic_restart {
 static struct diagnostic_restart __rcu *diagnostic_context;
 static DEFINE_MUTEX(diagnostic_context_lock);
 
+/*
+ * One exclusive claim over every PMU section that can decide the next boot
+ * or end the system: INFORM writes, DFD/reset-disable writes, SWRESET and
+ * PS_HOLD. FREE -> HELD(cpu, role) -> FREE (put, before any SWRESET write,
+ * after the section's last readback) or HELD | ISSUED (terminal: SWRESET
+ * written). No takeover: a held claim, even by this CPU, means refuse.
+ */
+#define CLAIM_FREE		0
+#define CLAIM_ISSUED		BIT(31)
+#define CLAIM(cpu, role)	(((role) << 16) | ((cpu) + 1))
+enum { ROLE_PREPARE = 1, ROLE_RESTART, ROLE_POWEROFF, ROLE_PANIC };
+static atomic_t diag_claim = ATOMIC_INIT(CLAIM_FREE);
+
+/* Caller has IRQs off and cannot migrate. Returns 0 or the current holder. */
+static int diag_claim_get(int role)
+{
+	int cur = CLAIM_FREE;
+
+	BUILD_BUG_ON(NR_CPUS >= 0xffff);
+	if (atomic_try_cmpxchg_acquire(&diag_claim, &cur,
+				       CLAIM(raw_smp_processor_id(), role)))
+		return 0;
+	return cur;
+}
+
+static void diag_claim_put(int role)
+{
+	atomic_cmpxchg_release(&diag_claim,
+			       CLAIM(raw_smp_processor_id(), role), CLAIM_FREE);
+}
+
+/* Holder only, right before writel(SWRESET); never put afterwards. */
+static void diag_claim_issue(void)
+{
+	atomic_or(CLAIM_ISSUED, &diag_claim);
+}
+
 static bool diagnostic_default_cmd(const char *cmd)
 {
 	return !cmd || !cmd[0];
@@ -187,6 +224,8 @@ static bool diagnostic_stop_locked(struct diagnostic_restart *ctx)
 static bool diagnostic_prepare_locked(struct diagnostic_restart *ctx)
 {
 	unsigned int main_rev, sub_rev;
+	unsigned long flags;
+	bool ok;
 
 	lockdep_assert_held(&diagnostic_context_lock);
 	if (!cal_if_is_initialized())
@@ -194,12 +233,22 @@ static bool diagnostic_prepare_locked(struct diagnostic_restart *ctx)
 	id_get_rev(&main_rev, &sub_rev);
 	if (main_rev != ctx->revision)
 		return false;
+	/* Claim around the INFORM writes and readbacks only: STOP sleeps. */
+	local_irq_save(flags);
+	if (diag_claim_get(ROLE_PREPARE)) {
+		local_irq_restore(flags);
+		return false;
+	}
 	/* The original SEC wrapper writes INFORM2 then INFORM3 for normal boot. */
 	writel(NORMAL_INFORM2, ctx->pmu + INFORM2);
-	if (readl(ctx->pmu + INFORM2) != NORMAL_INFORM2)
-		return false;
-	writel(NORMAL_INFORM3, ctx->pmu + INFORM3);
-	if (!diagnostic_reasons_valid(ctx))
+	ok = readl(ctx->pmu + INFORM2) == NORMAL_INFORM2;
+	if (ok) {
+		writel(NORMAL_INFORM3, ctx->pmu + INFORM3);
+		ok = diagnostic_reasons_valid(ctx);
+	}
+	diag_claim_put(ROLE_PREPARE);
+	local_irq_restore(flags);
+	if (!ok)
 		return false;
 	return diagnostic_stop_locked(ctx);
 }
@@ -280,18 +329,30 @@ static int diagnostic_restart_final(struct sys_off_data *data)
 	bool normal = diagnostic_default_cmd(data->cmd) &&
 		      smp_load_acquire(&ctx->prepared) &&
 		      READ_ONCE(ctx->default_requested);
+	int holder;
 
+	/* IRQs are off here (machine_restart()). */
+	holder = diag_claim_get(ROLE_RESTART);
+	if (holder) {
+		pr_emerg("Diagnostic restart: reset claim held (%#x); refused\n",
+			 holder);
+		return NOTIFY_STOP;
+	}
 	if (emergency && !normal)
 		pr_emerg("Diagnostic restart: emergency preparation published; normal boot reasons used\n");
 	if (!(emergency || normal) ||
 	    !cal_if_is_initialized() || !diagnostic_reasons_valid(ctx) ||
 	    diagnostic_dfd_prepare(ctx)) {
+		diag_claim_put(ROLE_RESTART);
 		pr_emerg("Diagnostic restart prerequisites failed; physical reset required\n");
 		return NOTIFY_STOP;
 	}
 	/* DFD preparation must not have changed either boot-selection reason. */
-	if (!diagnostic_reasons_valid(ctx))
+	if (!diagnostic_reasons_valid(ctx)) {
+		diag_claim_put(ROLE_RESTART);
 		return NOTIFY_STOP;
+	}
+	diag_claim_issue();
 	writel(1, ctx->pmu + SWRESET);
 	/* If hardware did not reset, do not fall through to PSCI/generic handlers. */
 	return NOTIFY_STOP;
@@ -507,6 +568,8 @@ static void diagnostic_poweroff_reset(struct diagnostic_restart *ctx)
 		pr_emerg("G-POWEROFF: INFORM2/INFORM3 or the DFD preparation not confirmed: no reset\n");
 		return;
 	}
+	/* The handler's claim (taken at entry) becomes terminal. */
+	diag_claim_issue();
 	writel(1, ctx->pmu + SWRESET);
 	mdelay(1000);
 	pr_emerg("G-POWEROFF: SWRESET did not reset\n");
@@ -522,9 +585,17 @@ static int diagnostic_poweroff(struct sys_off_data *data)
 	struct diagnostic_restart *ctx = data->cb_data;
 	int mode = smp_load_acquire(&ctx->poweroff_mode);
 	unsigned int tries = 0, held = 0;
-	int raw;
+	int raw, holder;
 	u32 v;
 
+	/* Taken at entry and never put: PS_HOLD and the reset are both ours. */
+	holder = diag_claim_get(ROLE_POWEROFF);
+	if (holder) {
+		pr_emerg("G-POWEROFF: reset claim held (%#x); no PS_HOLD, no reset\n",
+			 holder);
+		for (;;)
+			cpu_relax();
+	}
 	if (mode == POWEROFF_LPM) {
 		pr_emerg("G-POWEROFF: charger connected: reset into LPM (INFORM2 %#x)\n",
 			 SEC_POWER_OFF);
