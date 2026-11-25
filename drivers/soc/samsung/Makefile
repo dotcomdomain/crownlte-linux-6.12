@@ -20,6 +20,7 @@ obj-$(CONFIG_EXYNOS9810_DIAGNOSTIC_MUIC) += exynos9810-max77705-muic.o
 obj-$(CONFIG_EXYNOS9810_LEGACY_CAL) += cal-if/ acpm/ ect_parser.o exynos9810-cal-smc.o
 
 obj-$(CONFIG_EXYNOS9810_DIAGNOSTIC_RESTART) += exynos9810-diagnostic-restart.o
+obj-$(CONFIG_CROWNLTE_PANIC_TEST) += crownlte-panic-test.o
 obj-$(CONFIG_EXYNOS9810_PM) += exynos9810-pm.o
 obj-$(CONFIG_EXYNOS9810_SLEEP) += exynos9810-sleep.o
 # integration-11: one timed trial at a time (crownlte-trial.h)

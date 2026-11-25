@@ -186,6 +186,20 @@ config CROWNLTE_TRIAL_PANIC_RESET
 	  and the reset-disable state (incl. PMU 0x41c) twice, read-only,
 	  then writes SWRESET. Every refusal halts.
 
+config CROWNLTE_PANIC_TEST
+	bool "crownlte trial: panic-test trigger (trial only)"
+	depends on CROWNLTE_TRIAL_PANIC_RESET && S3C2410_WATCHDOG
+	depends on SUSPEND && !PM_AUTOSLEEP
+	default n
+	help
+	  Trial kernels only; never in a daily image. With the DT
+	  /chosen crownlte,panic-test-nonce (16 lowercase hex digits) root
+	  may write "<nonce> p1" or "<nonce> p4" once to
+	  /sys/kernel/crownlte_panic_test/fire while the trial panic route
+	  is armed: p1 panics from the writing task, p4 suspends to idle and
+	  panics in suspend_noirq once the CL0 watchdog reads stopped. Every
+	  refusal logs "panic-test: refused: <why> (<errno>)".
+
 config EXYNOS9810_AUDIO_A1
 	bool "crownlte audio stage A1: read-only hardware probe"
 	depends on ARM64 && OF && I2C && MFD_SYSCON && MFD_S2MPS18_ACPM
