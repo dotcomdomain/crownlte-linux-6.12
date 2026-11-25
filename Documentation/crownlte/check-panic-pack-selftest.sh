@@ -1318,6 +1318,7 @@ for x in "$w/ppout"/.pack-panic-staging."$ppc".* /tmp/pack-panic-"$ppc".* "$w/pp
 done
 ppverdict "pack-panic.py: existing dirs under its candidate names untouched" $rc 1 \
 	"check-panic-pack.sh on the pack (exit 1)" "$left"
+trap 'rm -rf -- "$w"' EXIT	# drop $ctmp from the trap first: it is deleted once, here
 rm -rf -- "$ctmp"
 git -C "$ppshim" worktree list --porcelain > "$w/wt-after"
 if cmp -s "$w/wt-before" "$w/wt-after"; then
