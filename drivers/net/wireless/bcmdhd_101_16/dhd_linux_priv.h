@@ -389,6 +389,9 @@ typedef struct dhd_info {
 	/* indicates mem_dump was scheduled as work queue or called directly */
 	bool scheduled_memdump;
 	struct work_struct dhd_hang_process_work;
+	/* Wi-Fi close that gave up waiting for system sleep, redone after it. */
+	struct work_struct radio_close_work;
+	bool radio_close_owed;		/* RTNL */
 #if !defined(PCIE_FULL_DONGLE) && defined(P2P_IF_STATE_EVENT_CTRL)
 	struct work_struct p2p_interface_event_ctrl_work;
 	bool p2p_if_event_close;

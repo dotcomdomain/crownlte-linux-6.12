@@ -643,28 +643,48 @@ dhd_bus_aer_config(dhd_bus_t *bus)
 /*
  * System sleep reservation: set by the DHD PCI suspend callback, cleared
  * when its resume callback (or a failed suspend) is done with the radio.
- * Radio power changes and netdev open/close wait for it to end, and the
- * suspend callback waits for open/close in progress, so an open or close
- * never overlaps the sleep window and runs its ordinary path unchanged.
+ * Radio power changes (Wi-Fi on/off: the primary netdev's open and close)
+ * wait for it to end, and the suspend callback waits for such an open or
+ * close in progress, so a radio power change never overlaps the sleep
+ * window. Other interfaces never wait.
  *
- * Only tasks the freezer skipped run while the reservation is held:
- * freezing completes before device suspend and thawing starts after
- * device resume, so waiting here cannot stall the freezer. No PM callback
- * opens, closes or powers the radio, so none waits on its own reservation.
+ * Only tasks the freezer skipped run while the reservation is held. They
+ * can hold what a PM callback needs: a netdev close holds RTNL, which
+ * cfg80211's wiphy suspend takes, and the DHD resume that ends the
+ * reservation only runs after every suspend callback has finished. The
+ * wait is therefore bounded. Once it times out, every radio change in the
+ * same sleep window fails at once: an open returns -EBUSY and a close is
+ * redone from a work item after resume (dhd_linux.c).
  */
+#define DHDPCIE_SLEEP_WAIT_MS	3000
 static DEFINE_MUTEX(dhdpcie_radio_mutex);
 static DECLARE_WAIT_QUEUE_HEAD(dhdpcie_sleep_wq);
 static bool dhdpcie_sleep_reserved;	/* radio mutex */
+static bool dhdpcie_sleep_timed_out;	/* radio mutex; a wait gave up */
 static unsigned int dhdpcie_netdev_ops;	/* radio mutex; open/close running */
 
-void dhdpcie_radio_begin(void)
+/* 0 with the radio mutex held, or -EBUSY while system sleep holds the radio. */
+int dhdpcie_radio_begin(void)
 {
+	long left = msecs_to_jiffies(DHDPCIE_SLEEP_WAIT_MS);
+
 	mutex_lock(&dhdpcie_radio_mutex);
 	while (dhdpcie_sleep_reserved) {
+		if (dhdpcie_sleep_timed_out) {
+			mutex_unlock(&dhdpcie_radio_mutex);
+			return -EBUSY;
+		}
 		mutex_unlock(&dhdpcie_radio_mutex);
-		wait_event(dhdpcie_sleep_wq, !READ_ONCE(dhdpcie_sleep_reserved));
+		left = wait_event_timeout(dhdpcie_sleep_wq,
+			!READ_ONCE(dhdpcie_sleep_reserved), left);
 		mutex_lock(&dhdpcie_radio_mutex);
+		if (!left && dhdpcie_sleep_reserved) {
+			DHD_ERROR(("%s: system sleep holds the radio after %d ms\n",
+				__FUNCTION__, DHDPCIE_SLEEP_WAIT_MS));
+			dhdpcie_sleep_timed_out = true;
+		}
 	}
+	return 0;
 }
 
 void dhdpcie_radio_end(void)
@@ -673,11 +693,19 @@ void dhdpcie_radio_end(void)
 }
 
 /* Nests: an open or close running inside another never waits. */
-void dhdpcie_netdev_op_begin(void)
+bool dhdpcie_netdev_op_begin(void)
 {
-	dhdpcie_radio_begin();
+	if (dhdpcie_radio_begin())
+		return false;
 	dhdpcie_netdev_ops++;
 	dhdpcie_radio_end();
+	return true;
+}
+
+/* Unbounded: the caller holds nothing a PM callback needs. */
+void dhdpcie_wait_sleep_end(void)
+{
+	wait_event_idle(dhdpcie_sleep_wq, !READ_ONCE(dhdpcie_sleep_reserved));
 }
 
 void dhdpcie_netdev_op_end(void)
@@ -705,6 +733,7 @@ static void dhdpcie_end_system_sleep(void)
 {
 	mutex_lock(&dhdpcie_radio_mutex);
 	dhdpcie_sleep_reserved = false;
+	dhdpcie_sleep_timed_out = false;
 	mutex_unlock(&dhdpcie_radio_mutex);
 	wake_up_all(&dhdpcie_sleep_wq);
 }
@@ -1519,10 +1548,29 @@ static void dhdpcie_release_oob(dhd_bus_t *bus, bool mask)
 #endif
 }
 
+/*
+ * PCI core or DHD may have restored PCI_COMMAND with bus mastering while DHD
+ * holds no enable reference, so the later close would not clear it before
+ * resetting the DMA rings. Clear it here. Memory decoding stays: is_linkdown
+ * keeps DHD off the BARs, and a stray access with decoding off can abort.
+ */
+static void dhdpcie_clear_master(struct pci_dev *dev)
+{
+	u16 cmd;
+
+	if (pci_read_config_word(dev, PCI_COMMAND, &cmd) ||
+	    PCI_POSSIBLE_ERROR(cmd))
+		return;
+	if (cmd & PCI_COMMAND_MASTER)
+		pci_write_config_word(dev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
+	dev->is_busmaster = 0;
+}
+
 static int dhdpcie_resume_failed(dhd_bus_t *bus, int err)
 {
 	DHD_ERROR(("%s: PCIe resume failure handed to DHD: %d\n", __func__, err));
 	WRITE_ONCE(bus->is_linkdown, 1);
+	dhdpcie_clear_master(bus->dev);
 	dhdpcie_release_oob(bus, true);
 	/* Retire DHD's disable reference. The RC owns its own on shared INTx. */
 	dhdpcie_enable_irq(bus);

@@ -4763,11 +4763,13 @@ static int wl_android_get_factory_mac_addr(struct net_device *ndev, char *comman
 	return ret;
 }
 
-/* Waits while system sleep holds the radio. */
-static void wl_android_radio_begin(void)
+/* Bounded wait while system sleep holds the radio: -EBUSY if it still does. */
+static int wl_android_radio_begin(void)
 {
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
-	dhdpcie_radio_begin();
+	return dhdpcie_radio_begin();
+#else
+	return 0;
 #endif
 }
 
@@ -4794,7 +4796,9 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 		return -EINVAL;
 	}
 
-	wl_android_radio_begin();
+	ret = wl_android_radio_begin();
+	if (ret)
+		return ret;
 
 	if (force_reg_on || !g_wifi_on) {
 		if (g_wifi_accel_on) {
@@ -4833,7 +4837,9 @@ int wl_android_wifi_accel_off(struct net_device *dev, bool force_reg_on)
 		return -EINVAL;
 	}
 
-	wl_android_radio_begin();
+	ret = wl_android_radio_begin();
+	if (ret)
+		return ret;
 
 	if (force_reg_on) {
 		ret = wl_android_wifi_power_off(dev, TRUE);
@@ -4978,7 +4984,9 @@ int wl_android_wifi_on(struct net_device *dev)
 
 	if (!dev)
 		return -EINVAL;
-	wl_android_radio_begin();
+	ret = wl_android_radio_begin();
+	if (ret)
+		return ret;
 	ret = wl_android_wifi_power_on(dev);
 	wl_android_radio_end();
 	return ret;
@@ -4990,7 +4998,9 @@ int wl_android_wifi_off(struct net_device *dev, bool force_off)
 
 	if (!dev)
 		return -EINVAL;
-	wl_android_radio_begin();
+	ret = wl_android_radio_begin();
+	if (ret)
+		return ret;
 	ret = wl_android_wifi_power_off(dev, force_off);
 	wl_android_radio_end();
 	return ret;

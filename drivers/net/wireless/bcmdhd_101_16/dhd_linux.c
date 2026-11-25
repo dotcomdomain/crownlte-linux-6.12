@@ -6272,18 +6272,6 @@ dhd_ctrl_tcp_limit_output_bytes(int level)
 }
 #endif /* LINUX_VERSION_CODE > 4.19.0 && DHD_TCP_LIMIT_OUTPUT */
 
-/* Open and close wait out system sleep, and system sleep waits for them. */
-static int
-dhd_netdev_op(int (*op)(struct net_device *net), struct net_device *net)
-{
-	int ret;
-
-	dhdpcie_netdev_op_begin();
-	ret = op(net);
-	dhdpcie_netdev_op_end();
-	return ret;
-}
-
 static int
 __dhd_stop(struct net_device *net)
 {
@@ -6535,10 +6523,46 @@ exit:
 	return 0;
 }
 
+/*
+ * dhd_open() and dhd_stop() run on the primary netdev and power the radio
+ * on and off. They wait (bounded) while system sleep holds the radio, and
+ * system sleep waits for them; other interfaces never wait. A close that
+ * gives up leaves DHD up across the sleep and is redone after resume.
+ */
 static int
 dhd_stop(struct net_device *net)
 {
-	return dhd_netdev_op(__dhd_stop, net);
+	dhd_info_t *dhd = DHD_DEV_INFO(net);
+	int ret;
+
+	if (!dhdpcie_netdev_op_begin()) {
+		DHD_ERROR(("%s: Wi-Fi off deferred until system resume\n", __FUNCTION__));
+		dhd->radio_close_owed = TRUE;
+		queue_work(system_unbound_wq, &dhd->radio_close_work);
+		return 0;
+	}
+	ret = __dhd_stop(net);
+	dhdpcie_netdev_op_end();
+	return ret;
+}
+
+/* Waits without locks, then closes under RTNL like an ordinary close. */
+static void
+dhd_radio_close_work(struct work_struct *work)
+{
+	dhd_info_t *dhd = container_of(work, dhd_info_t, radio_close_work);
+	struct net_device *net;
+
+	dhdpcie_wait_sleep_end();
+	rtnl_lock();
+	net = dhd->iflist[0] ? dhd->iflist[0]->net : NULL;
+	if (dhd->radio_close_owed) {
+		dhd->radio_close_owed = FALSE;
+		/* Skip if an open took the primary back up meanwhile. */
+		if (net && !(net->flags & IFF_UP))
+			dhd_stop(net);
+	}
+	rtnl_unlock();
 }
 
 #if defined(WL_CFG80211) && (defined(USE_INITIAL_2G_SCAN) || \
@@ -6971,7 +6995,16 @@ exit:
 int
 dhd_open(struct net_device *net)
 {
-	return dhd_netdev_op(__dhd_open, net);
+	dhd_info_t *dhd = DHD_DEV_INFO(net);
+	int ret;
+
+	if (!dhdpcie_netdev_op_begin())
+		return -EBUSY;
+	ret = __dhd_open(net);
+	if (!ret)
+		dhd->radio_close_owed = FALSE;
+	dhdpcie_netdev_op_end();
+	return ret;
 }
 
 /*
@@ -6995,6 +7028,23 @@ dhd_pri_open(struct net_device *net)
 }
 
 /*
+ * A close that powers the radio off takes the radio gate in NETDEV_GOING_DOWN,
+ * before cfg80211 leaves the network (dhd_radio_netdev_event()), and drops it
+ * when its ndo_stop is done.
+ */
+static struct net_device *dhd_radio_close_net;	/* RTNL */
+
+static void
+dhd_radio_close_release(struct net_device *net)
+{
+	ASSERT_RTNL();
+	if (dhd_radio_close_net == net) {
+		dhd_radio_close_net = NULL;
+		dhdpcie_netdev_op_end();
+	}
+}
+
+/*
  * ndo_stop handler for primary ndev
  */
 static int
@@ -7007,10 +7057,9 @@ dhd_pri_stop(struct net_device *net)
 	DHD_ERROR(("[%s] tx queue stopped\n", net->name));
 
 	ret = dhd_stop(net);
-	if (unlikely(ret)) {
+	if (unlikely(ret))
 		DHD_ERROR(("dhd_stop failed: %d\n", ret));
-		return ret;
-	}
+	dhd_radio_close_release(net);
 
 	return ret;
 }
@@ -7030,7 +7079,7 @@ dhd_check_cfg_in_progress(dhd_pub_t *dhdp)
  * is done from the IFF_UP context.
  */
 static int
-__dhd_static_if_open(struct net_device *net)
+dhd_static_if_open(struct net_device *net)
 {
 	s32 ret = 0;
 	struct bcm_cfg80211 *cfg;
@@ -7104,15 +7153,12 @@ __dhd_static_if_stop(struct net_device *net)
 }
 
 static int
-dhd_static_if_open(struct net_device *net)
-{
-	return dhd_netdev_op(__dhd_static_if_open, net);
-}
-
-static int
 dhd_static_if_stop(struct net_device *net)
 {
-	return dhd_netdev_op(__dhd_static_if_stop, net);
+	int ret = __dhd_static_if_stop(net);
+
+	dhd_radio_close_release(net);
+	return ret;
 }
 #endif /* WL_STATIC_IF && WL_CF80211 */
 
@@ -7820,6 +7866,52 @@ static struct net_device_ops dhd_ops_virt = {
 #endif
 };
 
+/* Whether closing @net calls dhd_stop() on the primary, powering the radio off. */
+static bool
+dhd_close_powers_radio(struct net_device *net)
+{
+	if (net->netdev_ops == &dhd_ops_pri)
+		return true;
+#if defined(WL_STATIC_IF) && defined(WL_CFG80211)
+	if (net->netdev_ops == &dhd_ops_virt) {
+		struct bcm_cfg80211 *cfg = wl_get_cfg(net);
+		struct net_device *primary;
+
+		/* dhd_static_if_stop() closes a primary that is already down. */
+		if (!IS_CFG80211_STATIC_IF(cfg, net) || !DHD_DEV_INFO(net)->pub.up)
+			return false;
+		primary = bcmcfg_to_prmry_ndev(cfg);
+		return primary && !(primary->flags & IFF_UP);
+	}
+#endif /* WL_STATIC_IF && WL_CFG80211 */
+	return false;
+}
+
+/*
+ * NETDEV_GOING_DOWN precedes ndo_stop in every close, and comes before
+ * cfg80211 leaves the network and the netdev is deactivated. NETDEV_DOWN
+ * only matters when notifier unregistration replays a close without ndo_stop.
+ */
+static int
+dhd_radio_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	struct net_device *net = netdev_notifier_info_to_dev(ptr);
+
+	if (event == NETDEV_GOING_DOWN) {
+		if (!dhd_radio_close_net && dhd_close_powers_radio(net) &&
+		    dhdpcie_netdev_op_begin())
+			dhd_radio_close_net = net;
+	} else if (event == NETDEV_DOWN) {
+		dhd_radio_close_release(net);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block dhd_radio_netdev_notifier = {
+	.notifier_call = dhd_radio_netdev_event,
+	.priority = 1,	/* ahead of cfg80211's */
+};
+
 int
 dhd_os_write_file_posn(void *fp, unsigned long *posn, void *buf,
 		unsigned long buflen)
@@ -8379,6 +8471,8 @@ dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen)
 	}
 	memset(dhd, 0, sizeof(dhd_info_t));
 	dhd_state |= DHD_ATTACH_STATE_DHD_ALLOC;
+	/* dhd_detach() cancels it on every attach failure. */
+	INIT_WORK(&dhd->radio_close_work, dhd_radio_close_work);
 
 	dhd->unit = dhd_found + instance_base; /* do not increment dhd_found, yet */
 
@@ -13008,6 +13102,9 @@ void dhd_detach(dhd_pub_t *dhdp)
 	if (!dhd)
 		return;
 
+	/* Before RTNL, which it takes, and before the netdevs go away. */
+	cancel_work_sync(&dhd->radio_close_work);
+
 	/* primary interface 0 */
 	ifp = dhd->iflist[0];
 	if (ifp && ifp->net) {
@@ -13536,6 +13633,7 @@ dhd_module_exit(void)
 {
 	atomic_set(&exit_in_progress, 1);
 	dhd_module_cleanup();
+	unregister_netdevice_notifier(&dhd_radio_netdev_notifier);
 	unregister_reboot_notifier(&dhd_reboot_notifier);
 	dhd_destroy_to_notifier_skt();
 }
@@ -13547,6 +13645,10 @@ _dhd_module_init(void)
 	int retry = POWERUP_MAX_RETRY;
 
 	DHD_ERROR(("%s in\n", __FUNCTION__));
+
+	err = register_netdevice_notifier(&dhd_radio_netdev_notifier);
+	if (err)
+		DHD_ERROR(("%s: radio netdev notifier: %d\n", __FUNCTION__, err));
 
 	if (firmware_path[0] != '\0') {
 		strlcpy(fw_bak_path, firmware_path, sizeof(fw_bak_path));

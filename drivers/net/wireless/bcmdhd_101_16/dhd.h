@@ -1908,14 +1908,16 @@ typedef enum dhd_ioctl_recieved_status
 void dhd_net_if_lock(struct net_device *dev);
 void dhd_net_if_unlock(struct net_device *dev);
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
-/* Both wait while system sleep holds the radio (dhd_pcie_linux.c). */
-void dhdpcie_radio_begin(void);
+/* Bounded waits while system sleep holds the radio (dhd_pcie_linux.c). */
+int dhdpcie_radio_begin(void);
 void dhdpcie_radio_end(void);
-void dhdpcie_netdev_op_begin(void);
+bool dhdpcie_netdev_op_begin(void);
 void dhdpcie_netdev_op_end(void);
+void dhdpcie_wait_sleep_end(void);
 #else
-static inline void dhdpcie_netdev_op_begin(void) {}
+static inline bool dhdpcie_netdev_op_begin(void) { return true; }
 static inline void dhdpcie_netdev_op_end(void) {}
+static inline void dhdpcie_wait_sleep_end(void) {}
 #endif
 
 #if defined(MULTIPLE_SUPPLICANT)
