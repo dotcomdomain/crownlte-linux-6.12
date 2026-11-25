@@ -26,6 +26,7 @@
 #define __SOC_SAMSUNG_EXYNOS9810_DIAGNOSTIC_RESTART_H
 
 #include <linux/errno.h>
+#include <linux/types.h>
 
 #ifdef CONFIG_EXYNOS9810_DIAGNOSTIC_RESTART
 const char *exynos9810_diagnostic_restart_check(void);
@@ -39,6 +40,20 @@ static inline const char *exynos9810_diagnostic_restart_check(void)
 static inline int exynos9810_diagnostic_emergency_restart(const char *reason)
 {
 	return -ENODEV;
+}
+#endif
+
+/*
+ * crownlte_trial_panic_reset_ready(): true once this boot's trial panic
+ * route is ARMED (CONFIG_CROWNLTE_TRIAL_PANIC_RESET; the arm store took
+ * this boot's token). Without the option it is always false.
+ */
+#ifdef CONFIG_CROWNLTE_TRIAL_PANIC_RESET
+bool crownlte_trial_panic_reset_ready(void);
+#else
+static inline bool crownlte_trial_panic_reset_ready(void)
+{
+	return false;
 }
 #endif
 

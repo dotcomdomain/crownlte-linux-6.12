@@ -168,6 +168,24 @@ config EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET
 	  This may fail to reset or return. Manual Download Mode restore and an
 	  available owner are still required. Never enable for Android production.
 
+config CROWNLTE_TRIAL_PANIC_RESET
+	bool "crownlte trial: panic reset through the diagnostic guard (trial only)"
+	depends on EXYNOS9810_DIAGNOSTIC_RESTART && SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO
+	depends on PM_SLEEP
+	default n
+	help
+	  Trial kernels only (RECOVERY slot); never in a daily image. A panic
+	  on a trial boot may reset the SoC (PMU SWRESET) into the daily
+	  system instead of halting. Needs the DT node compatible
+	  "samsung,trial-panic-reset" (reg = the PMU, 0x14060000/0x4000) and
+	  the read-only diagnostic UFS host. Setup ends in standby, where
+	  every panic halts; the route arms only when root writes this boot's
+	  token ("trial panic reset: standby token ...") once to
+	  /sys/kernel/crownlte_trial_panic_reset/arm. Armed, the panic CPU
+	  sets panic_timeout to 1 s and the restart guard checks INFORM2/3
+	  and the reset-disable state (incl. PMU 0x41c) twice, read-only,
+	  then writes SWRESET. Every refusal halts.
+
 config EXYNOS9810_AUDIO_A1
 	bool "crownlte audio stage A1: read-only hardware probe"
 	depends on ARM64 && OF && I2C && MFD_SYSCON && MFD_S2MPS18_ACPM

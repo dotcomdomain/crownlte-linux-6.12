@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Experimental crownlte headless diagnostic return, never an Android ABI. */
+#include <linux/capability.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
@@ -9,14 +10,19 @@
 #include <linux/i2c.h>
 #include <linux/input-event-codes.h>
 #include <linux/io.h>
+#include <linux/kobject.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/panic.h>
+#include <linux/panic_notifier.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/random.h>
 #include <linux/reboot.h>
 #include <linux/rcupdate.h>
 #include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/workqueue.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
 #include <soc/samsung/cal-if.h>
@@ -660,6 +666,362 @@ fail:
 		PTR_ERR(h));
 }
 
+#ifdef CONFIG_CROWNLTE_TRIAL_PANIC_RESET
+/*
+ * ---- Trial panic reset (panic-restart design r8, A3-A4) -------------------
+ *
+ * Trial images only. Setup ends in standby: every panic halts. Only the
+ * root-only arm store (/sys/kernel/crownlte_trial_panic_reset/arm, this
+ * boot's token) moves the route to ARMED; the panic CPU's notifier then
+ * either latches FIRING (panic_timeout 1 s, the guard resets through
+ * diag_panic_reset()) or turns standby OFF. One state word, moved only by
+ * cmpxchg, decides between the arm store and a panic.
+ */
+#define TPR "trial panic reset: "
+#define CPU_RESET_DISABLE_FROM_SOFTRESET	0x41c
+#define CPU_RESET_DISABLE_FROM_WDTRESET		0x414
+#define WDT_PMU_DISABLE				0x408
+#define WDT_PMU_MASK_RESET			0x40c
+
+static u64 diag_panic_token;
+static void __iomem *diag_pmu;		/* private mapping, kept for life */
+
+static const struct { u32 off, mask; } diag_reset_disable[] = {
+	{ DFD, BIT(0) | DFD_DISABLE_RESET },
+	{ 0x3c0c, 0x3300 }, { 0x3c1c, 0x3300 }, { 0x3c2c, 0x3300 }, { 0x3c3c, 0x3300 },
+	{ 0x3c4c, 0x1100 }, { 0x3c5c, 0x1100 }, { 0x3c6c, 0x1100 }, { 0x3c7c, 0x1100 },
+	{ 0x3c8c, 0x84040000 },
+	/* PEND_LITTLE | PEND_BIG; 4.9's known-clear value has both clear */
+	{ CPU_RESET_DISABLE_FROM_SOFTRESET, 0x3 },
+};
+
+/* Read-only. True on the first set reset-disable bit (A4.2). */
+static bool diag_reset_blocked(void __iomem *pmu, u32 *off, u32 *val, u32 *mask)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(diag_reset_disable); i++) {
+		*off = diag_reset_disable[i].off;
+		*mask = diag_reset_disable[i].mask;
+		*val = readl(pmu + *off);
+		if (*val & *mask)
+			return true;
+	}
+	return false;
+}
+
+/* Read-only. INFORM2/INFORM3 hold the normal pair the shim writes. */
+static bool diag_boot_selection_normal(void __iomem *pmu, u32 *inform2, u32 *inform3)
+{
+	*inform2 = readl(pmu + INFORM2);
+	*inform3 = readl(pmu + INFORM3);
+	return *inform2 == NORMAL_INFORM2 && *inform3 == NORMAL_INFORM3;
+}
+
+static const char *diag_role_name(int claim)
+{
+	static const char *const names[] = {
+		"none", "prepare", "restart", "poweroff", "panic",
+	};
+	unsigned int role = (claim >> 16) & 0x7fff;
+
+	return role < ARRAY_SIZE(names) ? names[role] : "unknown";
+}
+
+/*
+ * The panic reset (A4.3): on the elected panic CPU, route FIRING, from the
+ * guard. No locks, regmap, of_*, allocation or ctx; the private map only.
+ * Reads INFORM and the reset-disable state twice, writes only SWRESET.
+ * The claim is never put. Always NOTIFY_STOP: a refusal halts.
+ */
+static int diag_panic_reset(void)
+{
+	void __iomem *pmu = diag_pmu;
+	int cpu = raw_smp_processor_id();
+	u32 off, val, mask, inform2, inform3, dis, msk, pend;
+	int holder;
+
+	holder = diag_claim_get(ROLE_PANIC);
+	if (holder) {
+		if ((holder & ~CLAIM_ISSUED) == CLAIM(cpu, ROLE_PANIC))
+			pr_emerg(TPR "refused: re-entered\n");
+		else
+			pr_emerg(TPR "refused: claim held by CPU%d role %s%s\n",
+				 (holder & 0xffff) - 1, diag_role_name(holder),
+				 holder & CLAIM_ISSUED ? " (SWRESET issued)" : "");
+		return NOTIFY_STOP;
+	}
+	if (diag_reset_blocked(pmu, &off, &val, &mask)) {
+		pr_emerg(TPR "refused: reset-disable set (PMU %#x = %#x mask %#x)\n",
+			 off, val, mask);
+		return NOTIFY_STOP;
+	}
+	if (!diag_boot_selection_normal(pmu, &inform2, &inform3)) {
+		pr_emerg(TPR "refused: boot selection %#x/%#x\n", inform2, inform3);
+		return NOTIFY_STOP;
+	}
+	/* WDT-reset route state: logged, not gating (it governs the WDT reset) */
+	dis = readl(pmu + WDT_PMU_DISABLE);
+	msk = readl(pmu + WDT_PMU_MASK_RESET);
+	pend = readl(pmu + CPU_RESET_DISABLE_FROM_WDTRESET);
+	pr_emerg(TPR "commit on CPU%d: INFORM normal, reset-disable clear, WDT-PMU disable %#x mask %#x pend %#x\n",
+		 cpu, dis, msk, pend);
+	if (diag_reset_blocked(pmu, &off, &val, &mask)) {
+		pr_emerg(TPR "refused: changed after commit (reset-disable set (PMU %#x = %#x mask %#x))\n",
+			 off, val, mask);
+		return NOTIFY_STOP;
+	}
+	if (!diag_boot_selection_normal(pmu, &inform2, &inform3)) {
+		pr_emerg(TPR "refused: changed after commit (boot selection %#x/%#x)\n",
+			 inform2, inform3);
+		return NOTIFY_STOP;
+	}
+	diag_claim_issue();
+	dsb(sy);
+	writel(1, pmu + SWRESET);
+	dsb(sy);
+	mdelay(1000);
+	pr_emerg(TPR "SWRESET returned\n");
+	return NOTIFY_STOP;
+}
+
+/*
+ * trial-route-model: begin. The route word, the notifier, the arm store and
+ * the guard's panic branch. Documentation/crownlte/panic-route-model/ builds
+ * this region unchanged against userspace shims and enumerates every
+ * interleaving; keep it self-contained.
+ *
+ * NONE -> STANDBY (setup) -> ARMED (arm store) -> FIRING (notifier);
+ * STANDBY -> OFF (notifier). FIRING and OFF are terminal.
+ */
+enum { RT_NONE, RT_STANDBY, RT_ARMED, RT_FIRING, RT_OFF };
+static atomic_t diag_route = ATOMIC_INIT(RT_NONE);
+static atomic_t diag_arm_consumed = ATOMIC_INIT(0);
+
+/* Panic notifier, priority INT_MAX: one decision, on the panic CPU. */
+static int diag_panic_notify(struct notifier_block *nb, unsigned long action,
+			     void *data)
+{
+	if (atomic_read(&panic_cpu) != raw_smp_processor_id())
+		return NOTIFY_DONE;
+	/* The cutoff: standby becomes OFF; only ARMED goes on. */
+	if (atomic_cmpxchg(&diag_route, RT_STANDBY, RT_OFF) != RT_ARMED)
+		return NOTIFY_DONE;
+	/* Before FIRING is published: FIRING implies the 1 s timeout. */
+	WRITE_ONCE(panic_timeout, 1);
+	if (atomic_cmpxchg(&diag_route, RT_ARMED, RT_FIRING) == RT_ARMED)
+		pr_emerg(TPR "panic on CPU%d token %016llx; restart in 1 s through the guard\n",
+			 raw_smp_processor_id(), diag_panic_token);
+	return NOTIFY_DONE;
+}
+
+static ssize_t diag_arm_refuse(const char *why, int err)
+{
+	pr_emerg(TPR "arm refused: %s (%d)\n", why, err);
+	return err;
+}
+
+static int diag_hex_lower(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	return -1;
+}
+
+/*
+ * Stage 2 of the arming (A3.5): this boot's token, written once by root
+ * after the harness's on-phone slot checks. Every refusal line ends in the
+ * value returned to the writer.
+ */
+static ssize_t diag_arm_store(struct kobject *kobj, struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	u32 off, val, mask, inform2, inform3;
+	u64 token = 0;
+	ssize_t ret;
+	size_t i;
+	int d;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;				/* not consumed */
+	if (atomic_xchg(&diag_arm_consumed, 1))
+		return diag_arm_refuse("duplicate", -EALREADY);
+	if (count != 16 && !(count == 17 && buf[16] == '\n'))
+		return diag_arm_refuse("malformed", -EINVAL);
+	for (i = 0; i < 16; i++) {
+		d = diag_hex_lower(buf[i]);
+		if (d < 0)
+			return diag_arm_refuse("malformed", -EINVAL);
+		token = token << 4 | d;
+	}
+	if (atomic_read_acquire(&diag_route) == RT_NONE)
+		return diag_arm_refuse("not set up", -ENODEV);
+	if (token != diag_panic_token)
+		return diag_arm_refuse("wrong token", -EACCES);
+	/* Never publish during a system transition (pm_suspend() trylocks it). */
+	if (!mutex_trylock(&system_transition_mutex))
+		return diag_arm_refuse("suspend in progress", -EBUSY);
+	if (diag_reset_blocked(diag_pmu, &off, &val, &mask)) {
+		ret = -EIO;
+		pr_emerg(TPR "arm refused: reset-disable set (PMU %#x = %#x mask %#x) (%zd)\n",
+			 off, val, mask, ret);
+	} else if (!diag_boot_selection_normal(diag_pmu, &inform2, &inform3)) {
+		ret = -EIO;
+		pr_emerg(TPR "arm refused: boot selection %#x/%#x (%zd)\n",
+			 inform2, inform3, ret);
+	} else if (atomic_read(&panic_cpu) != PANIC_CPU_INVALID ||
+		   atomic_cmpxchg(&diag_route, RT_STANDBY, RT_ARMED) != RT_STANDBY) {
+		ret = diag_arm_refuse("panic in progress", -EBUSY);
+	} else {
+		pr_emerg(TPR "armed token %016llx\n", diag_panic_token);
+		ret = count;
+	}
+	mutex_unlock(&system_transition_mutex);
+	return ret;
+}
+
+/*
+ * First statement of the guard. On the panic CPU only FIRING resets and
+ * the ordinary branch is never taken; elsewhere the ordinary-restart
+ * witness line, then the ordinary branch (NOTIFY_DONE).
+ */
+static int diag_guard_panic_branch(void)
+{
+	if (atomic_read(&panic_cpu) == raw_smp_processor_id()) {
+		if (atomic_read(&diag_route) == RT_FIRING)
+			return diag_panic_reset();	/* always NOTIFY_STOP */
+		pr_emerg(TPR "no panic decision latched; halt\n");
+		return NOTIFY_STOP;
+	}
+	pr_emerg(TPR "ordinary restart token %016llx\n", diag_panic_token);
+	return NOTIFY_DONE;
+}
+/* trial-route-model: end */
+
+/* Route ARMED: the panic-test trigger's precondition. */
+bool crownlte_trial_panic_reset_ready(void)
+{
+	return atomic_read_acquire(&diag_route) == RT_ARMED;
+}
+EXPORT_SYMBOL_GPL(crownlte_trial_panic_reset_ready);
+
+static struct notifier_block diag_panic_nb = {
+	.notifier_call = diag_panic_notify,
+	.priority = INT_MAX,
+};
+
+static struct kobj_attribute diag_arm_attr = __ATTR(arm, 0200, NULL, diag_arm_store);
+
+static int __init diag_arm_file_create(void)
+{
+	struct kobject *kobj;
+	int ret;
+
+	kobj = kobject_create_and_add("crownlte_trial_panic_reset", kernel_kobj);
+	if (!kobj)
+		return -ENOMEM;
+	ret = sysfs_create_file(kobj, &diag_arm_attr.attr);
+	if (ret)
+		kobject_put(kobj);
+	return ret;
+}
+
+/* Every available UFS host is the read-only diagnostic one; at least one. */
+static bool __init diag_ufs_read_only(void)
+{
+	struct device_node *np;
+	bool found = false;
+
+	for_each_compatible_node(np, NULL, "samsung,exynos9810-ufs") {
+		if (!of_device_is_available(np))
+			continue;
+		if (!of_property_read_bool(np, "crownlte,read-only-diagnostic")) {
+			of_node_put(np);
+			return false;
+		}
+		found = true;
+	}
+	return found;
+}
+
+/*
+ * Stage 1 (A3.2), after the guard registered: token, arm file, checks,
+ * notifier, then standby. Any failure leaves RT_NONE (the arm store
+ * refuses) and the guard untouched.
+ */
+static void __init diag_panic_setup(void)
+{
+	struct device_node *np;
+	struct resource res;
+	void __iomem *pmu;
+	u32 off, val, mask, inform2, inform3;
+	int ret;
+
+	diag_panic_token = get_random_u64();
+	ret = diag_arm_file_create();
+	if (ret) {
+		pr_emerg(TPR "not ready: sysfs %d token %016llx\n", ret, diag_panic_token);
+		return;
+	}
+	np = of_find_compatible_node(NULL, NULL, "samsung,trial-panic-reset");
+	if (!np || !of_device_is_available(np)) {
+		of_node_put(np);
+		pr_emerg(TPR "not ready: no gate token %016llx\n", diag_panic_token);
+		return;
+	}
+	ret = of_address_to_resource(np, 0, &res);
+	of_node_put(np);
+	if (ret || res.start != 0x14060000 || resource_size(&res) != 0x4000) {
+		pr_emerg(TPR "not ready: reg token %016llx\n", diag_panic_token);
+		return;
+	}
+	if (!diag_ufs_read_only()) {
+		pr_emerg(TPR "not ready: ufs read-only not configured token %016llx\n",
+			 diag_panic_token);
+		return;
+	}
+	pmu = ioremap(res.start, resource_size(&res));
+	if (!pmu) {
+		pr_emerg(TPR "not ready: ioremap token %016llx\n", diag_panic_token);
+		return;
+	}
+	if (!diag_boot_selection_normal(pmu, &inform2, &inform3)) {
+		pr_emerg(TPR "not ready: boot selection not normal token %016llx\n",
+			 diag_panic_token);
+		goto unmap;
+	}
+	if (diag_reset_blocked(pmu, &off, &val, &mask)) {
+		pr_emerg(TPR "not ready: reset-disable set (PMU %#x = %#x mask %#x) token %016llx\n",
+			 off, val, mask, diag_panic_token);
+		goto unmap;
+	}
+	diag_pmu = pmu;
+	ret = atomic_notifier_chain_register(&panic_notifier_list, &diag_panic_nb);
+	if (ret) {
+		pr_emerg(TPR "not ready: notifier %d token %016llx\n", ret, diag_panic_token);
+		diag_pmu = NULL;
+		goto unmap;
+	}
+	/* Publishes diag_pmu and the token to the arm store and the guard. */
+	atomic_set_release(&diag_route, RT_STANDBY);
+	pr_emerg(TPR "standby token %016llx\n", diag_panic_token);
+	return;
+unmap:
+	iounmap(pmu);
+}
+#else
+static inline int diag_guard_panic_branch(void)
+{
+	return NOTIFY_DONE;
+}
+
+static inline void diag_panic_setup(void)
+{
+}
+#endif /* CONFIG_CROWNLTE_TRIAL_PANIC_RESET */
+
 static int diagnostic_restart_guard(struct notifier_block *nb,
 				    unsigned long mode, void *cmd)
 {
@@ -668,6 +1030,9 @@ static int diagnostic_restart_guard(struct notifier_block *nb,
 	int ret = NOTIFY_STOP;
 
 	(void)nb;
+	/* Trial builds: the panic CPU resets only through a FIRING route. */
+	if (diag_guard_panic_branch() == NOTIFY_STOP)
+		return NOTIFY_STOP;
 	rcu_read_lock();
 	ctx = rcu_dereference(diagnostic_context);
 	if (ctx) {
@@ -1030,6 +1395,8 @@ static int __init diagnostic_restart_init(void)
 	ret = register_restart_handler(&diagnostic_guard);
 	if (ret)
 		return ret;
+	/* Trial builds: the panic route's setup, ending in standby. */
+	diag_panic_setup();
 	/* If driver registration/probe fails, retain the independent refusal guard. */
 	return platform_driver_register(&diagnostic_restart_driver);
 }
