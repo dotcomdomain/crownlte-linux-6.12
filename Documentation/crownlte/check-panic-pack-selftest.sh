@@ -69,7 +69,9 @@
 # marker-on pack named P0a, a no-sleep pack named or checked as P4, an s2i
 # pack named P0b); manifest step missing, unknown or lower case; --step
 # unknown, without --pack, on a daily check; a manifest nonce not the
-# DTB's.
+# DTB's. pack-panic.py: its STEPS/VARIANTS agree with the checker's, two
+# checker mutants are refused, environment overrides and an unknown step
+# are refused.
 # Every case states the expected result and, for a FAIL, the assertions
 # that must fail ("|" separates several). MUSTPASS names an assertion that
 # must also PASS. Each checker run is bounded by a timeout (a hang is BAD).
@@ -1102,5 +1104,44 @@ case_ "manifest panic_test_nonce is not the DTB's nonce" FAIL \
 	"manifest panic_test_nonce 'fedcba9876543210' is the DTB's nonce ($NONCE)" $T $WAIVE \
 	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-nonce-lie)
 
+# pack-panic.py reads STEPS and VARIANTS from the checker beside it and
+# refuses if its own copies differ; it refuses environment overrides of
+# the old packer's inputs. run_ <name> <want 0|nonzero> <output text> cmd...
+run_() {
+	name=$1 want=$2 needle=$3 && shift 3
+	if timeout -k 5 60 "$@" > "$w/out" 2>&1; then rc=0; else rc=$?; fi
+	if { [ "$want" = 0 ] && [ $rc -eq 0 ]; } || { [ "$want" = nonzero ] && [ $rc -ne 0 ] && [ $rc -ne 124 ]; }; then
+		if grep -qF -- "$needle" "$w/out"; then
+			pass=$((pass + 1))
+			printf 'ok   %-66s rc %d\n' "$name" $rc
+			return
+		fi
+	fi
+	fail=$((fail + 1))
+	printf 'BAD  %-66s rc %d, want %s with "%s"\n' "$name" $rc "$want" "$needle"
+	sed 's/^/     /' "$w/out" | head -n 8
+}
+PP=$here/pack-panic.py
+run_ "pack-panic.py: its tables agree with the checker's" 0 "STEPS and VARIANTS agree with" \
+	python3 -I "$PP" --check-tables
+mkdir "$w/pp1" "$w/pp2"
+cp "$PP" "$w/pp1/pack-panic.py"
+cp "$PP" "$w/pp2/pack-panic.py"
+sed 's/^    "P4": ("s2i", "on"),$/    "P4": ("no-sleep", "on"),/' "$chk" > "$w/pp1/check-panic-pack.sh"
+sed 's/^    "s2i": (("\/exynos9810-sleep", "samsung,trial-sleep-plan"),),$/    "s2i": (),/' "$chk" > "$w/pp2/check-panic-pack.sh"
+if cmp -s "$chk" "$w/pp1/check-panic-pack.sh" || cmp -s "$chk" "$w/pp2/check-panic-pack.sh"; then
+	fail=$((fail + 1)); echo "BAD  pack-panic.py table mutants: sed did not change the checker copy"
+fi
+run_ "pack-panic.py: checker STEPS P4 = no-sleep (mutant) refused" nonzero "STEPS differ" \
+	python3 -I "$w/pp1/pack-panic.py" --check-tables
+run_ "pack-panic.py: checker VARIANTS s2i empty (mutant) refused" nonzero "VARIANTS differ" \
+	python3 -I "$w/pp2/pack-panic.py" --check-tables
+for e in KO SHIM DTB_NAME RAMDISK RAMDISK_SHA256 PURPOSE KERNEL_SOURCE; do
+	run_ "pack-panic.py: environment $e= refused" nonzero "environment override $e" \
+		env "$e=" python3 -I "$PP" --check-tables
+done
+run_ "pack-panic.py: unknown step P9 refused" nonzero "invalid choice: 'P9'" \
+	python3 -I "$PP" P9 x --build /nonexistent --commit 0000000000000000000000000000000000000000 \
+	--src /nonexistent --ledger-dir /nonexistent
 echo "selftest: $pass ok, $fail bad"
 [ "$fail" -eq 0 ]

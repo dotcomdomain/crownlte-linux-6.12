@@ -51,7 +51,8 @@
 #   dtb_variant and panic_reset must all equal it, so a valid pack of
 #   another step fails (a P0b pack used for P0a, a no-sleep pack for P4).
 #   --step S (the step the harness is about to run) must equal the
-#   manifest step.
+#   manifest step. pack-panic.py beside this script reads STEPS and
+#   VARIANTS from here and refuses to run if its own copies differ.
 #
 # The kernel config is the one the checked Image carries (CONFIG_IKCONFIG=y:
 # kernel/configs.c puts the build's .config, gzipped, between "IKCFG_ST" and
@@ -241,6 +242,7 @@ BASE_DTB_SHA256 = "09d59e45e192a3a19785983a8973ef1400df29e8f57883511118f551697c6
 # sleepu.dtsi; base DTS lines sleepu.dts:1369, :2790-2791). No-sleep: no
 # plan, no suspend on the charger, no deep sleep with a USB host. S2i: no
 # plan; the p4 store drives the one suspend. Each entry: (node, property).
+# VARIANTS and STEPS are plain literals: pack-panic.py reads them from here.
 VARIANTS = {
     "no-sleep": (("/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36",
                   "samsung,trial-suspend-on-charger"),
