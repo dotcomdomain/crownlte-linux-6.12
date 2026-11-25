@@ -198,7 +198,9 @@ config CROWNLTE_PANIC_TEST
 	  /sys/kernel/crownlte_panic_test/fire while the trial panic route
 	  is armed: p1 panics from the writing task, p4 suspends to idle and
 	  panics in suspend_noirq once the CL0 watchdog reads stopped. Every
-	  refusal logs "panic-test: refused: <why> (<errno>)".
+	  refusal logs "panic-test: refused: <why> (<errno>)". Also removes
+	  the s3c2410-wdt driver's sysfs bind/unbind files, so the watchdog
+	  instance the trigger reads cannot be unbound.
 
 config EXYNOS9810_AUDIO_A1
 	bool "crownlte audio stage A1: read-only hardware probe"

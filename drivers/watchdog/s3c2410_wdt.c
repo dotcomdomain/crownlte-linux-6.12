@@ -1949,6 +1949,8 @@ static struct platform_driver s3c2410wdt_driver = {
 		.name	= "s3c2410-wdt",
 		.pm	= pm_sleep_ptr(&s3c2410wdt_pm_ops),
 		.of_match_table	= of_match_ptr(s3c2410_wdt_match),
+		/* panic-test reads the guarded instance: no sysfs unbind there */
+		.suppress_bind_attrs = IS_ENABLED(CONFIG_CROWNLTE_PANIC_TEST),
 	},
 };
 
