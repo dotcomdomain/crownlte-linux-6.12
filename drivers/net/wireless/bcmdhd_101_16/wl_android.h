@@ -70,6 +70,9 @@ int wl_android_wifi_accel_off(struct net_device *dev, bool force_reg_on);
 #endif /* WLAN_ACCEL_BOOT */
 int wl_android_wifi_on(struct net_device *dev);
 int wl_android_wifi_off(struct net_device *dev, bool on_failure);
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
+int wl_android_wifi_off_deferred(struct net_device *dev);
+#endif
 int wl_android_priv_cmd(struct net_device *net, struct ifreq *ifr);
 int wl_handle_private_cmd(struct net_device *net, char *command, u32 cmd_len);
 int wl_android_set_spect(struct net_device *dev, int spect);

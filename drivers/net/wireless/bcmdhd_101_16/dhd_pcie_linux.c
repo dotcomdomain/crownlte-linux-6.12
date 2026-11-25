@@ -47,6 +47,9 @@
 #include <pcicfg.h>
 #include <dhd_pcie.h>
 #include <dhd_linux.h>
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(WL_CFG80211)
+#include <wl_android.h>
+#endif
 #ifdef CONFIG_ARCH_MSM
 #if IS_ENABLED(CONFIG_PCI_MSM) || defined(CONFIG_ARCH_MSM8996)
 #include <linux/msm_pcie.h>
@@ -642,12 +645,15 @@ dhd_bus_aer_config(dhd_bus_t *bus)
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
 static DEFINE_MUTEX(dhdpcie_radio_mutex);
 
-int dhdpcie_radio_begin(dhd_pub_t *dhd)
+int dhdpcie_radio_begin(dhd_pub_t *dhd, bool defer_off)
 {
 	mutex_lock(&dhdpcie_radio_mutex);
 	if (dhd && dhd->bus && dhd->bus->system_sleep) {
+		/* ndo_stop can hold RTNL while PCI PM is still in progress. */
+		if (defer_off)
+			dhd->bus->radio_off_pending = true;
 		mutex_unlock(&dhdpcie_radio_mutex);
-		return -EBUSY;
+		return defer_off ? -EINPROGRESS : -EBUSY;
 	}
 	return 0;
 }
@@ -661,6 +667,20 @@ void dhdpcie_radio_end(void)
 static void dhdpcie_end_system_sleep(dhd_bus_t *bus)
 {
 	mutex_lock(&dhdpcie_radio_mutex);
+#ifdef WL_CFG80211
+	if (bus->radio_off_pending) {
+		struct net_device *net = dhd_linux_get_primary_netdev(bus->dhd);
+		int ret;
+
+		/* An already suspended radio may have stayed off across sleep. */
+		if (!pci_device_is_present(bus->dev))
+			WRITE_ONCE(bus->is_linkdown, 1);
+		ret = wl_android_wifi_off_deferred(net);
+		bus->radio_off_pending = false;
+		if (ret)
+			pci_err(bus->dev, "deferred Wi-Fi off failed: %d\n", ret);
+	}
+#endif
 	bus->system_sleep = false;
 	mutex_unlock(&dhdpcie_radio_mutex);
 }
@@ -791,9 +811,8 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
 	if (state.event == PM_EVENT_SUSPEND) {
-		/* A radio transition already in flight must finish before sleep. */
-		if (!mutex_trylock(&dhdpcie_radio_mutex))
-			return -EBUSY;
+		/* Serialize with an in-flight radio transition before reserving sleep. */
+		mutex_lock(&dhdpcie_radio_mutex);
 		bus->system_sleep = true;
 		mutex_unlock(&dhdpcie_radio_mutex);
 	}
@@ -1269,10 +1288,19 @@ static int dhdpcie_resume_dev(struct pci_dev *dev, bool enable)
 	}
 #endif /* FORCE_TPOWERON */
 	if (enable) {
+		const u16 required = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+		u16 cmd;
+
 		err = pci_enable_device(dev);
 		if (err)
 			return err;
 		pci_set_master(dev);
+		if (pci_read_config_word(dev, PCI_COMMAND, &cmd) ||
+		    PCI_POSSIBLE_ERROR(cmd) || (cmd & required) != required) {
+			pci_err(dev, "PCI_COMMAND %#x missing memory decode or bus master\n", cmd);
+			pci_disable_device(dev);
+			return -EIO;
+		}
 	}
 	dhdpcie_suspend_dump_cfgregs(pch->bus, "AFTER_EP_RESUME");
 #if defined(CONFIG_SOC_EXYNOS9810) || defined(CONFIG_SOC_EXYNOS9820) || \
@@ -1638,6 +1666,7 @@ dhdpcie_detach(dhdpcie_info_t *pch)
 {
 	if (pch) {
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0))
+		kfree(pch->state);
 		if (!dhd_download_fw_on_driverload) {
 			pci_load_and_free_saved_state(pch->dev, &pch->default_state);
 		}
@@ -1674,6 +1703,8 @@ dhdpcie_pci_remove(struct pci_dev *pdev)
 #endif /* CONFIG_ARCH_EXYNOS */
 #endif /* SUPPORT_LINKDOWN_RECOVERY */
 
+		if (IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && !pci_device_is_present(pdev))
+			WRITE_ONCE(bus->is_linkdown, 1);
 		bus->rc_dev = NULL;
 
 		dhdpcie_bus_release(bus);
@@ -1685,7 +1716,8 @@ dhdpcie_pci_remove(struct pci_dev *pdev)
 	 * Since original backed up configuration space won't be restored if state_saved = false
 	 * This back up the configuration space again & state_saved = true
 	 */
-	pci_save_state(pdev);
+	if (!IS_ENABLED(CONFIG_PCIE_EXYNOS9810) || pci_device_is_present(pdev))
+		pci_save_state(pdev);
 
 	if (pci_is_enabled(pdev))
 		pci_disable_device(pdev);
@@ -2019,6 +2051,9 @@ int dhdpcie_init(struct pci_dev *pdev)
 	dhd_bus_t 			*bus = NULL;
 	dhdpcie_info_t		*dhdpcie_info =  NULL;
 	wifi_adapter_info_t	*adapter = NULL;
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	bool powered_for_probe = false;
+#endif
 #ifdef BCMPCIE_OOB_HOST_WAKE
 	dhdpcie_os_info_t	*dhdpcie_osinfo = NULL;
 #endif /* BCMPCIE_OOB_HOST_WAKE */
@@ -2041,6 +2076,41 @@ int dhdpcie_init(struct pci_dev *pdev)
 			DHD_ERROR(("%s: found adapter info '%s'\n", __FUNCTION__, adapter->name));
 		else
 			DHD_ERROR(("%s: can't find adapter info for this chip\n", __FUNCTION__));
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+		if (!pci_device_is_present(pdev)) {
+			int bar;
+
+			/* An unbound radio may have left REG_ON and the RC off. */
+			ret = wifi_platform_set_power(adapter, TRUE, WIFI_TURNON_DELAY);
+			if (ret)
+				break;
+			powered_for_probe = true;
+			ret = wifi_platform_bus_enumerate(adapter, TRUE);
+			if (ret)
+				break;
+
+			/* Reprogram BARs lost at reset from PCI's assigned resources. */
+			pdev->state_saved = false;
+			for (bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
+				if (!pci_resource_flags(pdev, bar))
+					continue;
+				pci_update_resource(pdev, bar);
+				ret = dhdpcie_verify_config(pdev, PCI_BASE_ADDRESS_0 + 4 * bar,
+					pdev->saved_config_space[PCI_BASE_ADDRESS_0 / 4 + bar]);
+				if (ret)
+					break;
+				if (pci_resource_flags(pdev, bar) & IORESOURCE_MEM_64) {
+					bar++;
+					ret = dhdpcie_verify_config(pdev, PCI_BASE_ADDRESS_0 + 4 * bar,
+						pdev->saved_config_space[PCI_BASE_ADDRESS_0 / 4 + bar]);
+					if (ret)
+						break;
+				}
+			}
+			if (ret)
+				break;
+		}
+#endif
 		osl_static_mem_init(osh, adapter);
 
 		/*  allocate linux spcific pcie structure here */
@@ -2257,7 +2327,14 @@ int dhdpcie_init(struct pci_dev *pdev)
 
 	if (dhdpcie_info)
 		dhdpcie_detach(dhdpcie_info);
-	pci_disable_device(pdev);
+	if (pci_is_enabled(pdev))
+		pci_disable_device(pdev);
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	if (powered_for_probe) {
+		wifi_platform_bus_enumerate(adapter, FALSE);
+		wifi_platform_set_power(adapter, FALSE, WIFI_TURNOFF_DELAY);
+	}
+#endif
 	if (osh)
 		osl_detach(osh);
 

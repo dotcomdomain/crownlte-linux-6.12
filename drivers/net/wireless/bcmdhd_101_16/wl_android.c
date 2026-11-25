@@ -4763,10 +4763,10 @@ static int wl_android_get_factory_mac_addr(struct net_device *ndev, char *comman
 	return ret;
 }
 
-static int wl_android_radio_begin(struct net_device *dev)
+static int wl_android_radio_begin(struct net_device *dev, bool defer_off)
 {
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
-	return dhdpcie_radio_begin(wl_cfg80211_get_dhdp(dev));
+	return dhdpcie_radio_begin(wl_cfg80211_get_dhdp(dev), defer_off);
 #else
 	return 0;
 #endif
@@ -4795,11 +4795,11 @@ int wl_android_wifi_accel_on(struct net_device *dev, bool force_reg_on)
 		return -EINVAL;
 	}
 
-	ret = wl_android_radio_begin(dev);
+	ret = wl_android_radio_begin(dev, false);
 	if (ret)
 		return ret;
 
-	if (force_reg_on) {
+	if (force_reg_on || !g_wifi_on) {
 		if (g_wifi_accel_on) {
 			/* First resume the bus if it is in suspended state */
 			ret = dhd_net_bus_resume(dev, 0);
@@ -4836,9 +4836,9 @@ int wl_android_wifi_accel_off(struct net_device *dev, bool force_reg_on)
 		return -EINVAL;
 	}
 
-	ret = wl_android_radio_begin(dev);
+	ret = wl_android_radio_begin(dev, true);
 	if (ret)
-		return ret;
+		return ret == -EINPROGRESS ? 0 : ret;
 
 	if (force_reg_on) {
 		ret = wl_android_wifi_power_off(dev, TRUE);
@@ -4983,7 +4983,7 @@ int wl_android_wifi_on(struct net_device *dev)
 
 	if (!dev)
 		return -EINVAL;
-	ret = wl_android_radio_begin(dev);
+	ret = wl_android_radio_begin(dev, false);
 	if (ret)
 		return ret;
 	ret = wl_android_wifi_power_on(dev);
@@ -4997,13 +4997,26 @@ int wl_android_wifi_off(struct net_device *dev, bool force_off)
 
 	if (!dev)
 		return -EINVAL;
-	ret = wl_android_radio_begin(dev);
+	ret = wl_android_radio_begin(dev, true);
 	if (ret)
-		return ret;
+		return ret == -EINPROGRESS ? 0 : ret;
 	ret = wl_android_wifi_power_off(dev, force_off);
 	wl_android_radio_end();
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
+/* The PCI PM callback holds the radio mutex until the off request is done. */
+int wl_android_wifi_off_deferred(struct net_device *dev)
+{
+	int ret = wl_android_wifi_power_off(dev, TRUE);
+
+#if defined(WLAN_ACCEL_BOOT)
+	g_wifi_accel_on = FALSE;
+#endif
+	return ret;
+}
+#endif
 
 static int wl_android_set_fwpath(struct net_device *net, char *command, int total_len)
 {

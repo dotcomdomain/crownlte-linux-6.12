@@ -1059,6 +1059,79 @@ static int ex_register_host(struct exynos9810_pcie *ex)
 	return 0;
 }
 
+static int ex_check_root_snapshot_reg(struct pci_dev *rp, int reg, u32 mask,
+				      u32 expected)
+{
+	u32 val, saved = rp->saved_config_space[reg / 4];
+
+	if (pci_read_config_dword(rp, reg, &val) || PCI_POSSIBLE_ERROR(val) ||
+	    (val & mask) != expected || (saved & mask) != expected) {
+		pci_err(rp, "root config %#x read %#x, saved %#x, expected %#x (mask %#x)\n",
+			reg, val, saved, expected, mask);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int ex_check_root_windows(struct pci_dev *rp)
+{
+	struct pci_bus_region region;
+	struct resource *res;
+	u32 mask, expected;
+	int ret;
+
+	res = &rp->resource[PCI_BRIDGE_MEM_WINDOW];
+	pcibios_resource_to_bus(rp->bus, &region, res);
+	expected = res->flags & IORESOURCE_MEM ?
+		((region.start >> 16) & 0xfff0) | (region.end & 0xfff00000) : 0xfff0;
+	ret = ex_check_root_snapshot_reg(rp, PCI_MEMORY_BASE, 0xfff0fff0, expected);
+	if (ret)
+		return ret;
+	if (res->flags & IORESOURCE_MEM) {
+		ret = ex_check_root_snapshot_reg(rp, PCI_COMMAND, PCI_COMMAND_MEMORY,
+						 PCI_COMMAND_MEMORY);
+		if (ret)
+			return ret;
+	}
+
+	if (rp->io_window) {
+		res = &rp->resource[PCI_BRIDGE_IO_WINDOW];
+		pcibios_resource_to_bus(rp->bus, &region, res);
+		mask = rp->io_window_1k ? 0xfc : 0xf0;
+		expected = res->flags & IORESOURCE_IO ?
+			((region.start >> 8) & mask) | (region.end & (mask << 8)) : 0xf0;
+		ret = ex_check_root_snapshot_reg(rp, PCI_IO_BASE, mask | (mask << 8),
+						 expected);
+		if (ret)
+			return ret;
+
+		expected = res->flags & IORESOURCE_IO ?
+			(region.start >> 16) | (region.end & 0xffff0000) : 0;
+		ret = ex_check_root_snapshot_reg(rp, PCI_IO_BASE_UPPER16, U32_MAX, expected);
+		if (ret)
+			return ret;
+	}
+
+	if (!rp->pref_window)
+		return 0;
+
+	res = &rp->resource[PCI_BRIDGE_PREF_MEM_WINDOW];
+	pcibios_resource_to_bus(rp->bus, &region, res);
+	expected = res->flags & IORESOURCE_PREFETCH ?
+		((region.start >> 16) & 0xfff0) | (region.end & 0xfff00000) : 0xfff0;
+	ret = ex_check_root_snapshot_reg(rp, PCI_PREF_MEMORY_BASE, 0xfff0fff0, expected);
+	if (ret || !rp->pref_64_window)
+		return ret;
+
+	expected = res->flags & IORESOURCE_MEM_64 ? upper_32_bits(region.start) : 0;
+	ret = ex_check_root_snapshot_reg(rp, PCI_PREF_BASE_UPPER32, U32_MAX, expected);
+	if (ret)
+		return ret;
+
+	expected = res->flags & IORESOURCE_MEM_64 ? upper_32_bits(region.end) : 0;
+	return ex_check_root_snapshot_reg(rp, PCI_PREF_LIMIT_UPPER32, U32_MAX, expected);
+}
+
 static int ex_save_root(struct exynos9810_pcie *ex, bool rebuild)
 {
 	struct pci_dev *rp = ex->root_port;
@@ -1085,6 +1158,16 @@ static int ex_save_root(struct exynos9810_pcie *ex, bool rebuild)
 	}
 
 	ret = pci_save_state(rp);
+	if (!ret && rebuild) {
+		struct pci_bus *bus = rp->subordinate;
+		u32 buses = rp->bus->number | (bus->busn_res.start << 8) |
+			    (bus->busn_res.end << 16);
+
+		/* Validate the hardware and the header PCI core just captured. */
+		ret = ex_check_root_snapshot_reg(rp, PCI_PRIMARY_BUS, 0xffffff, buses);
+		if (!ret)
+			ret = ex_check_root_windows(rp);
+	}
 	if (!ret) {
 		ex->rp_saved = pci_store_saved_state(rp);
 		if (!ex->rp_saved)
@@ -1148,8 +1231,13 @@ static int ex_poweron_locked(struct exynos9810_pcie *ex, bool system_resume)
 	ex_elbi_wr(ex, 0, ELBI_L12ERR_CTRL);
 	if (!ex->host_registered) {
 		ret = ex_register_host(ex);
-		if (!ret)
+		if (!ret) {
 			ret = ex_save_root(ex, false);
+			if (ret == -ENOMEM) {
+				dev_warn(ex->dev, "retrying boot root port snapshot\n");
+				ret = ex_save_root(ex, false);
+			}
+		}
 		if (ret)
 			goto fail;
 	} else {
@@ -1546,6 +1634,8 @@ static int ex_resume_noirq(struct device *dev)
 		if (!ret)
 			dev_info(dev, "RC%u resume-noirq link up (LTSSM %#x)\n",
 				 ex->ch, ex_ltssm(ex));
+	} else {
+		regmap_update_bits(ex->pmu, PMU_PCIE_PHY_CONTROL + ex->ch * 4, 1, 1);
 	}
 	mutex_unlock(&ex->lock);
 	return ret;

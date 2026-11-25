@@ -1908,7 +1908,7 @@ typedef enum dhd_ioctl_recieved_status
 void dhd_net_if_lock(struct net_device *dev);
 void dhd_net_if_unlock(struct net_device *dev);
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810) && defined(BCMPCIE)
-int dhdpcie_radio_begin(dhd_pub_t *dhd);
+int dhdpcie_radio_begin(dhd_pub_t *dhd, bool defer_off);
 void dhdpcie_radio_end(void);
 #endif
 
