@@ -69,9 +69,17 @@
 # marker-on pack named P0a, a no-sleep pack named or checked as P4, an s2i
 # pack named P0b); manifest step missing, unknown or lower case; --step
 # unknown, without --pack, on a daily check; a manifest nonce not the
-# DTB's. pack-panic.py: its STEPS/VARIANTS agree with the checker's, two
-# checker mutants are refused, environment overrides and an unknown step
-# are refused.
+# DTB's. Impl review R8: every trial pack case passes --step (the manifest's
+# step, as the harness does) unless it tests --step itself; a valid pack
+# without --step fails; another same-config trial Image (one byte off)
+# fails the series' Image pin. pack-panic.py: its STEPS/VARIANTS/pinned
+# hashes agree with the checker's, three checker mutants are refused,
+# environment overrides and an unknown step are refused, another trial
+# Image is refused before building; end to end (copies publishing into the
+# private directory, the trial Image and vmlinux copied): an always-failing
+# checker and a SIGTERM to the generator during the checker leave no final
+# dir, staging dir, /tmp dir, shim worktree or checker process, then a
+# rerun with the same name publishes the pack and one more is refused.
 # Every case states the expected result and, for a FAIL, the assertions
 # that must fail ("|" separates several). MUSTPASS names an assertion that
 # must also PASS. Each checker run is bounded by a timeout (a hang is BAD).
@@ -360,6 +368,13 @@ for name, new in (("banner", other), ("dirty", rel + b"-dirty")):
     J = I.replace(b"Linux version " + rel + b" (", b"Linux version " + new + b" (")
     assert J != I
     open("%s/Image-%s" % (w, name), "wb").write(J)
+# another trial build of the same commit and config (R8, A10: one trial
+# Image per series): same banner and embedded config, another hash (its
+# last byte, past the IKCFG block and the banners, flipped)
+assert s + n + 8 < len(I) - 1 and I.rindex(b"Linux version ") < len(I) - 1
+J = bytearray(I)
+J[-1] ^= 0xff
+open(w + "/Image-other", "wb").write(J)
 PY
 
 # -- recovery images laid out as pack-rom-ram.py writes them: the parent's
@@ -718,8 +733,14 @@ case_() {
 	[ -z "$MUSTPASS" ] || printf '       + PASS %s\n' "$MUSTPASS"
 	MUSTPASS=
 }
-TP() {	# trial pack args: TP <pack>
+TPN() {	# trial pack args without --step: TPN <pack>
 	echo "--pack $w/$1 --expect-recovery-sha256 $(sha "$w/$1")"
+}
+TP() {	# trial pack args with --step = the manifest's step (as the harness
+	# passes the step it runs; R8: --step is required): TP <pack>
+	echo "$(TPN "$1") $(python3 -I -c 'import json, sys
+s = json.load(open(sys.argv[1])).get("step")
+print("--step " + s if isinstance(s, str) and s.isalnum() else "")' "$w/$1/manifest.json")"
 }
 GOLD="DTB structurally identical to the base trial DTB"
 SHIMOK="recovery.img loader is the shim bbea9590ba9b build"
@@ -780,7 +801,7 @@ case_ "S1: right vmlinux beside an older foreign archive, no waiver" FAIL \
 case_ "S1: --vmlinux is a FIFO (input type checked, no hang)" ERROR\(2\) - \
 	$SRC --vmlinux "$w/pack-fifo/manifest.json" $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
-MUSTPASS="symbol table complete"
+MUSTPASS="symbol table complete|trial Image is the series' pinned trial Image 2a69b4fd6edffa39|--step P0b equals the manifest step 'P0b'"
 case_ "S1: --vmlinux of the trial build with the trial Image" PASS - $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 MUSTPASS="belongs to the checked Image"
@@ -1046,56 +1067,56 @@ case_ "S4: bad build output (dir log, outside link, .tar)" FAIL \
 for s in P0a P0x P8; do
 	MUSTPASS="step $s (manifest) needs the no-sleep DTB variant: the DTB is no-sleep|step $s needs the marker off: the DTB's marker is off|--step $s equals the manifest step '$s'"
 	case_ "step $s: no-sleep, marker off pack, --step $s" PASS - $T $WAIVE --step $s \
-		--mode trial --image "$timg" --dtb "$w/nonce-only.dtb" $(TP pack-step-$s)
+		--mode trial --image "$timg" --dtb "$w/nonce-only.dtb" $(TPN pack-step-$s)
 done
 for s in P0b N1 N2 P1; do
 	MUSTPASS="step $s (manifest) needs the no-sleep DTB variant: the DTB is no-sleep|step $s needs the marker on: the DTB's marker is on|--step $s equals the manifest step '$s'"
 	case_ "step $s: no-sleep, marker on pack, --step $s" PASS - $T $WAIVE --step $s \
-		--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-$s)
+		--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-$s)
 done
 MUSTPASS="step P4 (manifest) needs the s2i DTB variant: the DTB is s2i|step P4 needs the marker on: the DTB's marker is on|--step P4 equals the manifest step 'P4'"
 case_ "step P4: s2i, marker on pack, --step P4" PASS - $T $WAIVE --step P4 \
-	--mode trial --image "$timg" --dtb "$w/s2i.dtb" $(TP pack-step-P4)
+	--mode trial --image "$timg" --dtb "$w/s2i.dtb" $(TPN pack-step-P4)
 # a valid pack used for another step
 MUSTPASS="step P0b needs the marker on: the DTB's marker is on|$GOLD"
 case_ "step: P0b pack checked as P0a (--step P0a)" FAIL "--step P0a equals the manifest step 'P0b'" $T $WAIVE \
-	--step P0a --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0b)
+	--step P0a --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P0b)
 MUSTPASS="step P0a (manifest) needs the no-sleep DTB variant|$GOLD"
 case_ "step: P0b-shaped pack (marker on) whose manifest says P0a" FAIL \
 	"step P0a needs the marker off: the DTB's marker is on|step P0a needs manifest panic_reset off ('on')" \
-	$T $WAIVE --step P0a --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0a-onpack)
+	$T $WAIVE --step P0a --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P0a-onpack)
 MUSTPASS="step P0a needs manifest panic_reset off ('off')"
 case_ "step: marker-on DTB, manifest P0a and panic_reset off" FAIL \
 	"step P0a needs the marker off: the DTB's marker is on|manifest panic_reset 'off' = marker on" \
-	$T $WAIVE --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0a-offname)
+	$T $WAIVE --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P0a-offname)
 case_ "step: no-sleep pack checked as P4 (--step P4)" FAIL "--step P4 equals the manifest step 'P0b'" $T $WAIVE \
-	--step P4 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0b)
+	--step P4 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P0b)
 MUSTPASS="step P4 needs the marker on: the DTB's marker is on"
 case_ "step: no-sleep pack whose manifest says P4" FAIL \
 	"step P4 (manifest) needs the s2i DTB variant: the DTB is no-sleep|step P4 needs manifest dtb_variant s2i ('no-sleep')" \
-	$T $WAIVE --step P4 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P4-nosleep)
+	$T $WAIVE --step P4 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P4-nosleep)
 MUSTPASS="step P4 needs manifest dtb_variant s2i ('s2i')"
 case_ "step: no-sleep pack, manifest P4 and dtb_variant s2i" FAIL \
 	"step P4 (manifest) needs the s2i DTB variant: the DTB is no-sleep|manifest dtb_variant 's2i' is" \
-	$T $WAIVE --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P4-s2iname)
+	$T $WAIVE --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P4-s2iname)
 case_ "step: s2i pack whose manifest says P0b" FAIL \
 	"step P0b (manifest) needs the no-sleep DTB variant: the DTB is s2i|manifest dtb_variant 'no-sleep' is" \
-	$T $WAIVE --mode trial --image "$timg" --dtb "$w/s2i.dtb" $(TP pack-step-P0b-s2i)
+	$T $WAIVE --mode trial --image "$timg" --dtb "$w/s2i.dtb" $(TPN pack-step-P0b-s2i)
 case_ "step: manifest without step" FAIL \
 	"manifest step None is an A10.2 step|pack shape bound to an A10.2 step: no step" $T $WAIVE \
-	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-none)
+	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-none)
 MUSTPASS="step P0b (--step) needs the no-sleep DTB variant: the DTB is no-sleep"
 case_ "step: manifest without step, --step P0b" FAIL \
 	"manifest step None is an A10.2 step|--step P0b equals the manifest step None" $T $WAIVE \
-	--step P0b --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-none)
+	--step P0b --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-none)
 case_ "step: manifest step P9 (unknown)" FAIL \
 	"manifest step 'P9' is an A10.2 step|pack shape bound to an A10.2 step: no step" $T $WAIVE \
-	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P9)
+	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P9)
 case_ "step: manifest step p0b (case matters)" FAIL "manifest step 'p0b' is an A10.2 step" $T $WAIVE \
-	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-lower)
+	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-lower)
 case_ "step: --step P9 (unknown) on a P0b pack" FAIL \
 	"--step 'P9' is an A10.2 step|--step P9 equals the manifest step 'P0b'" $T $WAIVE \
-	--step P9 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-step-P0b)
+	--step P9 --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P0b)
 case_ "step: --step without --pack" FAIL "no --pack: no manifest step to bind|manifest checks: no --pack given" \
 	$T $WAIVE --step P0b --mode trial --image "$timg" --dtb "$w/marker.dtb"
 case_ "step: --step on a daily check" FAIL "a daily image is built for no A10.2 step" $D $WAIVE \
@@ -1103,6 +1124,17 @@ case_ "step: --step on a daily check" FAIL "a daily image is built for no A10.2 
 case_ "manifest panic_test_nonce is not the DTB's nonce" FAIL \
 	"manifest panic_test_nonce 'fedcba9876543210' is the DTB's nonce ($NONCE)" $T $WAIVE \
 	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-nonce-lie)
+# R8: --step is required for a trial pack (a valid P0b pack without it)
+MUSTPASS="$GOLD|step P0b (manifest) needs the no-sleep DTB variant: the DTB is no-sleep|step P0b needs the marker on: the DTB's marker is on|$SHIMOK"
+case_ "step: valid P0b pack checked without --step" FAIL \
+	"--step given (required for a trial pack: the step the harness is about to run; manifest step 'P0b')" \
+	$T $WAIVE --mode trial --image "$timg" --dtb "$w/marker.dtb" $(TPN pack-step-P0b)
+# R8, A10: one trial Image for the series; another trial build of the same
+# commit and config (same banner and embedded config, other bytes) fails
+MUSTPASS="the Image's embedded config equals the validated base config|has no -dirty|with <hash> a prefix of --commit $rev"
+case_ "SRC: another same-config trial build (Image hash not the pinned one)" FAIL \
+	"trial Image is the series' pinned trial Image 2a69b4fd6edffa39 (sha256 " $T $WAIVE \
+	--mode trial --image "$w/Image-other" --dtb "$w/marker.dtb" $(TP pack-on)
 
 # pack-panic.py reads STEPS and VARIANTS from the checker beside it and
 # refuses if its own copies differ; it refuses environment overrides of
@@ -1122,20 +1154,25 @@ run_() {
 	sed 's/^/     /' "$w/out" | head -n 8
 }
 PP=$here/pack-panic.py
-run_ "pack-panic.py: its tables agree with the checker's" 0 "STEPS and VARIANTS agree with" \
+run_ "pack-panic.py: its tables agree with the checker's" 0 "STEPS, VARIANTS and the pinned hashes agree with" \
 	python3 -I "$PP" --check-tables
-mkdir "$w/pp1" "$w/pp2"
+mkdir "$w/pp1" "$w/pp2" "$w/pp3"
 cp "$PP" "$w/pp1/pack-panic.py"
 cp "$PP" "$w/pp2/pack-panic.py"
+cp "$PP" "$w/pp3/pack-panic.py"
 sed 's/^    "P4": ("s2i", "on"),$/    "P4": ("no-sleep", "on"),/' "$chk" > "$w/pp1/check-panic-pack.sh"
 sed 's/^    "s2i": (("\/exynos9810-sleep", "samsung,trial-sleep-plan"),),$/    "s2i": (),/' "$chk" > "$w/pp2/check-panic-pack.sh"
-if cmp -s "$chk" "$w/pp1/check-panic-pack.sh" || cmp -s "$chk" "$w/pp2/check-panic-pack.sh"; then
+sed 's/^TRIAL_IMAGE_SHA256 = "2a69b4fd/TRIAL_IMAGE_SHA256 = "3a69b4fd/' "$chk" > "$w/pp3/check-panic-pack.sh"
+if cmp -s "$chk" "$w/pp1/check-panic-pack.sh" || cmp -s "$chk" "$w/pp2/check-panic-pack.sh" ||
+   cmp -s "$chk" "$w/pp3/check-panic-pack.sh"; then
 	fail=$((fail + 1)); echo "BAD  pack-panic.py table mutants: sed did not change the checker copy"
 fi
 run_ "pack-panic.py: checker STEPS P4 = no-sleep (mutant) refused" nonzero "STEPS differ" \
 	python3 -I "$w/pp1/pack-panic.py" --check-tables
 run_ "pack-panic.py: checker VARIANTS s2i empty (mutant) refused" nonzero "VARIANTS differ" \
 	python3 -I "$w/pp2/pack-panic.py" --check-tables
+run_ "pack-panic.py: checker TRIAL_IMAGE_SHA256 other (mutant) refused" nonzero "TRIAL_IMAGE_SHA256 differ" \
+	python3 -I "$w/pp3/pack-panic.py" --check-tables
 for e in KO SHIM DTB_NAME RAMDISK RAMDISK_SHA256 PURPOSE KERNEL_SOURCE; do
 	run_ "pack-panic.py: environment $e= refused" nonzero "environment override $e" \
 		env "$e=" python3 -I "$PP" --check-tables
@@ -1143,5 +1180,102 @@ done
 run_ "pack-panic.py: unknown step P9 refused" nonzero "invalid choice: 'P9'" \
 	python3 -I "$PP" P9 x --build /nonexistent --commit 0000000000000000000000000000000000000000 \
 	--src /nonexistent --ledger-dir /nonexistent
+
+# -- pack-panic.py end to end (R8). Copies of pack-panic.py whose OUT_ROOT
+#    is $w/ppout (nothing else changed) run beside a checker copy: the
+#    checker as is (ppok), one that always exits 1 after its checks
+#    (ppfail), one that records its pid and sleeps (ppterm: the generator
+#    gets SIGTERM while it runs). Build dir: copies of the trial Image and
+#    vmlinux. After each failure there is no final dir, no staging dir, no
+#    private /tmp dir, no shim worktree (and no checker process); then a
+#    rerun with the same name publishes the pack, and one more run with
+#    that name is refused. Another trial Image is refused before building.
+ppname=selftest-pp-$$
+mkdir -p "$w/ppout" "$w/ppbuild/arch/arm64/boot" "$w/ppother/arch/arm64/boot"
+cp "$timg" "$w/ppbuild/arch/arm64/boot/Image"
+cp "$tobj/vmlinux" "$w/ppbuild/vmlinux"
+cp "$w/Image-other" "$w/ppother/arch/arm64/boot/Image"
+: > "$w/ppother/vmlinux"
+python3 -I - "$PP" "$chk" "$w" <<'PY'
+import ast, os, re, sys
+pp, chk, w = sys.argv[1:]
+P, C = open(pp).read(), open(chk).read()
+old = "OUT_ROOT = K / 'rom-ram'\n"
+assert P.count(old) == 1
+P = P.replace(old, "OUT_ROOT = Path(%r)\n" % (w + "/ppout"))
+# the shim repository the generator adds its worktree to
+r = re.search(r"^R = Path\('([^']+)'\)$", P, re.M).group(1)
+s = re.search(r"^SHIM_REPO = R / '([^']+)'$", P, re.M).group(1)
+open(w + "/ppshimrepo", "w").write(r + "/" + s)
+fin, start = "sys.exit(1 if nf else 0)\n", "a = ap.parse_args(sys.argv[1:])\n"
+assert C.count(fin) == 1 and C.count(start) == 1
+pid = w + "/checker-pid"
+muts = {"ppok": C, "ppfail": C.replace(fin, "sys.exit(1)\n"),
+        "ppterm": C.replace(start, start + "open(%r, 'w').write(str(os.getpid())); os.rename(%r, %r)\n"
+                            "__import__('time').sleep(900)\n" % (pid + ".tmp", pid + ".tmp", pid))}
+for d, c in muts.items():
+    os.mkdir(w + "/" + d)
+    open(w + "/" + d + "/pack-panic.py", "w").write(P)
+    open(w + "/" + d + "/check-panic-pack.sh", "w").write(c)
+    os.chmod(w + "/" + d + "/check-panic-pack.sh", 0o755)
+PY
+ppshim=$(cat "$w/ppshimrepo")
+PPARGS="P0b $ppname --build $w/ppbuild --commit $rev --src $tree --ledger-dir $w/ledger $WAIVE"
+ppleft() {	# ppleft [final]: what a run left behind (empty: nothing)
+	[ "${1:-}" = final ] || [ ! -e "$w/ppout/$ppname" ] || printf 'final dir %s; ' "$w/ppout/$ppname"
+	for x in "$w/ppout"/.pack-panic-staging.* /tmp/pack-panic-"$ppname".*; do
+		[ ! -e "$x" ] || printf '%s; ' "$x"
+	done
+	git -C "$ppshim" worktree list --porcelain | grep -F "/pack-panic-$ppname." | tr '\n' ' ' || :
+}
+ppverdict() {	# ppverdict <name> <rc> <want rc> <output text> <what is wrong>
+	if [ "$2" -eq "$3" ] && grep -qF -- "$4" "$w/out" && [ -z "$5" ]; then
+		pass=$((pass + 1))
+		printf 'ok   %-66s rc %d\n' "$1" "$2"
+	else
+		fail=$((fail + 1))
+		printf 'BAD  %-66s rc %d, want %d with "%s"%s\n' "$1" "$2" "$3" "$4" "${5:+ (wrong: $5)}"
+		sed 's/^/     /' "$w/out" | tail -n 12
+	fi
+}
+run_ "pack-panic.py: another trial Image refused before building" nonzero \
+	"is the series' pinned trial Image 2a69b4fd6edffa39 (sha256 " \
+	python3 -I "$w/ppok/pack-panic.py" P0b "$ppname" --build "$w/ppother" --commit "$rev" --src "$tree" \
+	--ledger-dir "$w/ledger"
+[ -z "$(ppleft)" ] || { fail=$((fail + 1)); echo "BAD  pack-panic.py: the refused Image left: $(ppleft)"; }
+if timeout -k 5 1500 python3 -I "$w/ppfail/pack-panic.py" $PPARGS > "$w/out" 2>&1; then rc=0; else rc=$?; fi
+ppverdict "pack-panic.py: checker fails: no final dir, staging or worktree" $rc 1 \
+	"check-panic-pack.sh on the pack (exit 1)" "$(ppleft)"
+rm -f "$w/checker-pid"
+python3 -I "$w/ppterm/pack-panic.py" $PPARGS > "$w/out" 2>&1 &
+gp=$!
+i=0
+while [ ! -s "$w/checker-pid" ] && kill -0 "$gp" 2> /dev/null && [ $i -lt 1500 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+cpid=$(cat "$w/checker-pid" 2> /dev/null || echo none)
+kill -TERM "$gp" 2> /dev/null || :
+rc=0
+wait "$gp" || rc=$?
+left=$(ppleft)
+if [ "$cpid" = none ]; then
+	left="${left}the checker never ran; "
+elif kill -0 "$cpid" 2> /dev/null; then
+	left="${left}checker $cpid still running; "
+	kill -KILL "$cpid" 2> /dev/null || :
+fi
+ppverdict "pack-panic.py: SIGTERM during the checker: no final dir, staging or worktree" $rc 143 \
+	"interrupted by signal 15; nothing was published" "$left"
+if timeout -k 5 1500 python3 -I "$w/ppok/pack-panic.py" $PPARGS > "$w/out" 2>&1; then rc=0; else rc=$?; fi
+left=$(ppleft final)
+[ "$(ls -A "$w/ppout/$ppname" 2> /dev/null | tr '\n' ' ')" = "manifest.json recovery.img " ] ||
+	left="${left}final dir holds: $(ls -A "$w/ppout/$ppname" 2> /dev/null | tr '\n' ' '); "
+[ "$(stat -c %a "$w/ppout/$ppname" 2> /dev/null)" = "$(printf '%o' $((0777 & ~$(umask))))" ] ||
+	left="${left}final dir mode $(stat -c %a "$w/ppout/$ppname" 2> /dev/null); "
+ppverdict "pack-panic.py: rerun with the same name publishes the pack" $rc 0 \
+	"pack $w/ppout/$ppname: step P0b, no-sleep, marker on, recovery_sha256 " "$left"
+run_ "pack-panic.py: the final name exists: refused" nonzero "FAIL: work dir exists" \
+	python3 -I "$w/ppok/pack-panic.py" $PPARGS
 echo "selftest: $pass ok, $fail bad"
 [ "$fail" -eq 0 ]

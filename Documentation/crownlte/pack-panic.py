@@ -11,12 +11,23 @@
 /mnt/ssd/host-builds/kernel-upgrade/rom-ram/<work-dir-name>, which must not
 exist, and holds only recovery.img and manifest.json (A6 S4). The loader
 build (a detached worktree of the shim repository, its output and the
-build log) happens in a private directory under /tmp, removed at the end;
-the shim worktree is removed with `git worktree remove` on the path this
-run added. At the end check-panic-pack.sh (the one beside this file) runs
-on the pack with --pack, --vmlinux, --commit and --step; if it fails, the
-pack is removed and this run fails. --ledger-dir is passed to it (a copy
-of the PC ledger, A8.4; this script never creates the ledger).
+build log) happens in a private directory under /tmp. The pack is written
+to a private staging directory beside the final one (same filesystem,
+rom-ram/.pack-panic-staging.<name>.XXXXXXXX) and check-panic-pack.sh (the
+one beside this file) runs on it with --pack, --vmlinux, --commit and
+--step; --ledger-dir is passed to it (a copy of the PC ledger, A8.4; this
+script never creates the ledger). Then the shim worktree is removed with
+`git worktree remove` on the path this run added (with --force only if
+the plain remove fails: it is this run's private detached checkout), the
+private directory is removed, and only if the checker passed and that
+cleanup is complete is the staging directory renamed to the final name in
+one renameat2(RENAME_NOREPLACE) (refused if the final name exists by then).
+On any failure, and on SIGINT, SIGTERM or SIGHUP (an inherited ignore of
+SIGINT or SIGHUP is kept), the running child's process group is killed,
+the worktree, the private directory and the staging directory are removed
+and no final directory exists; a rerun with the same name then works. Only
+SIGKILL or a power cut can leave a staging or private directory behind
+(never the final name); remove those by their literal paths.
 
 Derived from rom-ram/pack-rom-ram.py (sha256 ce5d2001...; not in git, it
 builds the Wi-Fi sleep packs and stays unchanged). Kept from it (same code
@@ -39,12 +50,15 @@ manifest key it writes. Changed:
   properties removed, a fresh /chosen crownlte,panic-test-nonce, the
   samsung,trial-panic-reset marker on the guard's diagnostic-restart node
   iff the step has it on) and re-parsed against the base;
-- the Image must carry one release ending in -g<12 hex> (no -dirty) that
-  is a prefix of --commit, and its embedded config (IKCFG) must be the
-  trial config 4746e466 (banner "-crownlte-diag+" no longer accepted);
+- the Image must be the series' one trial Image (TRIAL_IMAGE_SHA256, the
+  checker's pin, checked before anything is built), carry one release
+  ending in -g<12 hex> (no -dirty) that is a prefix of --commit, and its
+  embedded config (IKCFG) must be the trial config 4746e466 (banner
+  "-crownlte-diag+" no longer accepted);
 - the build products stay out of the pack directory (no shim-src/,
-  shim-out/, loader-build.log there), and the pack is written only after
-  the loader is built and re-parsed;
+  shim-out/, loader-build.log there), the pack is written only after the
+  loader is built and re-parsed, into staging, and published by a rename
+  only after the checker passed and the cleanup is complete;
 - new manifest keys: step, dtb_variant, panic_reset, panic_test,
   panic_test_nonce, kernel_commit, kernel_release, psci_compatible (the
   DTB's /psci compatible), daily_boot_sha256 (gekko backups-20261103/
@@ -53,10 +67,11 @@ manifest key it writes. Changed:
   from the inputs, not from the environment;
 - the no-op `need(b'ACPM channel quarantined' in img or True, '')` is gone.
 
-STEPS and VARIANTS are copies of the checker's; every run (and
---check-tables) reads the checker's literals and refuses if they differ.
+STEPS, VARIANTS and the pinned hashes are copies of the checker's; every
+run (and --check-tables) reads the checker's literals and refuses if they
+differ.
 """
-import argparse, ast, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, zlib
+import argparse, ast, ctypes, hashlib, json, os, re, shutil, signal, struct, subprocess, sys, zlib
 from pathlib import Path
 
 # the old packer's environment inputs: none may be set (no silent override)
@@ -71,6 +86,52 @@ def need(c, m):
         raise Failure(m)
 class Failure(Exception):
     pass
+
+# SIGINT/SIGTERM/SIGHUP end the run through the same cleanup as a failure.
+# The first signal is recorded in SIG['got']; unless SIG['defer'] is set it
+# also raises Interrupted (a BaseException, so no `except Exception`
+# swallows it). Later signals are only ignored. SIG['defer'] is set while a
+# child is started (so no child outlives the run unseen) and from the start
+# of the cleanup on (so nothing cuts it short); a recorded signal then
+# still prevents publishing.
+class Interrupted(BaseException):
+    pass
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+SIG = {'got': None, 'defer': False}
+def on_signal(signum, frame):
+    if SIG['got'] is None:
+        SIG['got'] = signum
+        if not SIG['defer']:
+            raise Interrupted(signum)
+def catch_signals():
+    for s in SIGNALS:
+        # an inherited ignore of SIGINT/SIGHUP (a background job, nohup) is kept
+        if s != signal.SIGTERM and signal.getsignal(s) == signal.SIG_IGN:
+            continue
+        signal.signal(s, on_signal)
+
+def run_child(cmd, timeout, **kw):
+    """cmd's exit code; the child runs in its own session, and on a
+    timeout or a signal its whole process group is killed and reaped
+    before the exception goes on (so nothing writes into the build or the
+    staging directory while they are removed)"""
+    SIG['defer'] = True
+    p = subprocess.Popen(cmd, start_new_session=True, **kw)
+    try:
+        SIG['defer'] = False
+        if SIG['got'] is not None:	# arrived while the child was started
+            raise Interrupted(SIG['got'])
+        return p.wait(timeout=timeout)
+    except BaseException as e:
+        SIG['defer'] = True		# the cleanup follows
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+        if isinstance(e, subprocess.TimeoutExpired):
+            raise Failure('%s: no exit within %d s (its process group was killed)' % (cmd[0], timeout))
+        raise
 
 HERE = Path(__file__).resolve().parent
 CHECKER = HERE / 'check-panic-pack.sh'
@@ -121,6 +182,10 @@ BASE_CONFIG = Path('/mnt/ssd/int16-tools/ko-sleepu-r13/config')
 # CROWNLTE_TRIAL_PANIC_RESET=y, CROWNLTE_PANIC_TEST=y, LOCALVERSION_AUTO=y
 # (the checker's CFG_ALLOW); a deliberate config change updates this hash
 TRIAL_CONFIG_SHA256 = '4746e466e692f48ab6e4a1f3a4496e532338cfb0e2f7e1a0b485268456728754'
+# the series' one trial Image (A10; the checker's TRIAL_IMAGE_SHA256): the
+# f5c107e52 build. A deliberate new trial build re-pins it in the checker
+# (and here), and every step already run is re-run on the new Image.
+TRIAL_IMAGE_SHA256 = '2a69b4fd6edffa39219cf48bec116ec44faca5dd56bad6d7dff803817fac1dae'
 # BOOT as the daily OS has it (A10 preflight: the gekko backup, 57671680 bytes)
 DAILY_BOOT = K / 'backups-20261103/BOOT.img'
 DAILY_BOOT_PREFIX = 'bab7272a'
@@ -147,7 +212,7 @@ def check_tables():
     for name, mine in (("STEPS", STEPS), ("VARIANTS", VARIANTS), ("DIAG_COMPAT", DIAG_COMPAT),
                        ("MARKER", MARKER), ("NONCE", NONCE), ("BASE_DTB_SHA256", BASE_DTB_SHA256),
                        ("SHIM_COMMIT", SHIM), ("RAMDISK_SHA256", RAMDISK_SHA256),
-                       ("PARENT_SHA256", PARENT_SHA256)):
+                       ("PARENT_SHA256", PARENT_SHA256), ("TRIAL_IMAGE_SHA256", TRIAL_IMAGE_SHA256)):
         need(c.get(name) == mine, '%s differ from the checker\'s (%s): %r here, %r there' %
              (name, CHECKER, mine, c.get(name)))
 
@@ -288,6 +353,7 @@ def main():
     ap.add_argument('--ledger-dir', required=True, help='copy of the PC panic-test ledger, for the checker')
     ap.add_argument('--waive', action='append', default=[], help='passed to the checker')
     a = ap.parse_args()
+    catch_signals()
 
     check_tables()
     variant, panic_reset = STEPS[a.step]
@@ -319,6 +385,8 @@ def main():
     need(daily_boot.startswith(DAILY_BOOT_PREFIX), 'daily BOOT backup hash starts %s' % DAILY_BOOT_PREFIX)
 
     img = image_p.read_bytes()
+    need(sha(img) == TRIAL_IMAGE_SHA256, 'Image %s is the series\' pinned trial Image %s (sha256 %s)' %
+         (image_p, TRIAL_IMAGE_SHA256[:16], sha(img)))
     need(img[56:60] == b'ARM\x64', 'Image magic')
     rels = sorted(set(re.findall(rb'Linux version (\S+) \(', img)))
     need(len(rels) == 1, 'Image banners name one release (%s)' % b', '.join(rels).decode('ascii', 'replace'))
@@ -363,16 +431,23 @@ def main():
     psci_compatible = [s.decode('ascii') for s in pv.split(b'\0')[:-1]]
     dtb_name = 'panic-%s-%s-marker-%s.dtb' % (a.step, variant, panic_reset)
 
-    T = Path(tempfile.mkdtemp(prefix='pack-panic-%s.' % a.name, dir='/tmp'))
-    S, O = T / 'shim-src', T / 'shim-out'
-    added_wt = False
-    out_written = False
+    um = os.umask(0)
+    os.umask(um)
+    T = S = P = None			# private dir, shim worktree, staging dir
+    wt_tried = False			# a `git worktree add` of S was started
+    ok = False				# the pack is built and the checker passed
     try:
+        # each private path is named before it is made, so a signal between
+        # the two still leaves the cleanup a path to remove
+        T = Path('/tmp') / ('pack-panic-%s.%s' % (a.name, os.urandom(6).hex()))
+        os.mkdir(T, 0o700)
+        S, O = T / 'shim-src', T / 'shim-out'
         (T / dtb_name).write_bytes(dtb)
         inputs = {'Image': image_p, 'dtb': T / dtb_name, 'ramdisk': RAMDISK}
-        subprocess.run(['git', '-C', str(SHIM_REPO), 'worktree', 'add', '--detach', str(S), SHIM], check=True,
+        wt_tried = True
+        rc = run_child(['git', '-C', str(SHIM_REPO), 'worktree', 'add', '--detach', str(S), SHIM], 120,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        added_wt = True
+        need(rc == 0, 'git worktree add %s (exit %d)' % (S, rc))
         need(subprocess.check_output(['git', '-C', str(S), 'rev-parse', 'HEAD']).decode().strip() == SHIM, 'shim commit')
         (S / 'blob').mkdir(exist_ok=True)
         for n, p in inputs.items():
@@ -385,7 +460,7 @@ def main():
                'CFLAGS_KERNEL=-Werror', 'KERNEL_PATH=' + str(S / 'blob/Image'), 'DT_PATH=' + str(S / 'blob/dtb'),
                'RAMDISK_PATH=' + str(S / 'blob/ramdisk'), '-j1']
         with open(T / 'loader-build.log', 'w') as log:
-            rc = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, timeout=300).returncode
+            rc = run_child(cmd, 300, stdout=log, stderr=subprocess.STDOUT)
         if rc != 0:
             sys.stderr.write((T / 'loader-build.log').read_text(errors='replace')[-4000:])
         need(rc == 0, 'loader build (log tail above)')
@@ -448,57 +523,137 @@ def main():
             'base_dtb_sha256': BASE_DTB_SHA256, 'trial_config_sha256': TRIAL_CONFIG_SHA256,
             'packer_sha256': sha(Path(__file__).read_bytes()), 'checker_sha256': sha(CHECKER.read_bytes()),
         }
-        os.mkdir(W)
-        out_written = True
-        with open(W / 'recovery.img', 'xb') as f:
+        # the pack is written to a private staging directory beside the
+        # final one (same filesystem: published by one rename) and checked
+        # there; the final name appears only after a PASS and the cleanup
+        need(not os.path.lexists(W), 'work dir %s appeared during the build' % W)
+        P = OUT_ROOT / ('.pack-panic-staging.%s.%s' % (a.name, os.urandom(6).hex()))
+        os.mkdir(P, 0o700)
+        with open(P / 'recovery.img', 'xb') as f:
             f.write(out)
-        with open(W / 'manifest.json', 'x') as f:
+        with open(P / 'manifest.json', 'x') as f:
             f.write(json.dumps(manifest, indent=2) + '\n')
 
         chk = [str(CHECKER), '--mode', 'trial', '--image', str(image_p), '--dtb', str(T / dtb_name),
                '--src', a.src, '--commit', a.commit, '--vmlinux', str(vmlinux_p), '--ledger-dir', a.ledger_dir,
                '--base-dtb', str(BASE_DTB), '--ref-recovery', str(REF_RECOVERY), '--base-config', str(BASE_CONFIG),
-               '--pack', str(W), '--expect-recovery-sha256', sha(out), '--step', a.step]
+               '--pack', str(P), '--expect-recovery-sha256', sha(out), '--step', a.step]
         for x in a.waive:
             chk += ['--waive', x]
         sys.stdout.flush()
-        rc = subprocess.run(chk, timeout=900).returncode
+        sys.stderr.flush()
+        rc = run_child(chk, 900)
         need(rc == 0, 'check-panic-pack.sh on the pack (exit %d)' % rc)
-        out_written = False		# keep it
-        print('pack %s: step %s, %s, marker %s, recovery_sha256 %s' % (W, a.step, variant, panic_reset, sha(out)))
+        ok = True
     finally:
-        if out_written:			# a failed pack is never left behind
-            for x in ('recovery.img', 'manifest.json'):
-                if os.path.lexists(W / x):
-                    os.unlink(W / x)
-            os.rmdir(W)
-            print('removed the failed pack %s' % W, file=sys.stderr)
-        cleanup(T, S, added_wt)
+        try:
+            SIG['defer'] = True		# no signal cuts the cleanup short
+        except Interrupted:
+            pass
+        clean = cleanup(T, wt_tried)
+        published = False
+        if ok and clean and SIG['got'] is None:
+            try:
+                os.chmod(P, 0o777 & ~um)	# made 0700 while private
+                rename_noreplace(P, W)
+                published = True
+            except OSError as e:
+                print('FAIL: publish %s as %s: %s' % (P, W, e), file=sys.stderr)
+        if not published and P is not None and not drop_staging(P):
+            clean = False
+    if SIG['got'] is not None and not published:
+        raise Interrupted(SIG['got'])
+    need(clean, 'cleanup incomplete (see above); nothing was published')
+    need(published, 'the checked pack was not published (see above)')
+    print('pack %s: step %s, %s, marker %s, recovery_sha256 %s' % (W, a.step, variant, panic_reset, sha(out)))
 
 
-def cleanup(T, S, added_wt):
+def rename_noreplace(src, dst):
+    """rename src to dst in one step; EEXIST if dst exists (renameat2
+    RENAME_NOREPLACE: no window in which an existing dst is replaced)"""
+    libc = ctypes.CDLL(None, use_errno=True)
+    f = libc.renameat2
+    f.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    AT_FDCWD, RENAME_NOREPLACE = -100, 1
+    if f(AT_FDCWD, os.fsencode(str(src)), AT_FDCWD, os.fsencode(str(dst)), RENAME_NOREPLACE) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e), str(dst))
+
+
+def drop_staging(P):
+    """remove the staging directory: the two files this run wrote, then the
+    directory itself (nothing recursive; anything else there fails)"""
+    try:
+        if not os.path.lexists(P):	# named, not made yet
+            return True
+        for x in ('recovery.img', 'manifest.json'):
+            if os.path.lexists(P / x):
+                os.unlink(P / x)
+        os.rmdir(P)
+    except OSError as e:
+        print('FAIL: remove the staging directory %s: %s' % (P, e), file=sys.stderr)
+        return False
+    print('removed the unpublished pack %s' % P, file=sys.stderr)
+    return True
+
+
+def worktree_registered(S):
+    """True/False: S is (not) a worktree of the shim repository; None: unknown"""
+    r = subprocess.run(['git', '-C', str(SHIM_REPO), 'worktree', 'list', '--porcelain'],
+                       capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        return None
+    want = os.path.realpath(S)
+    return any(os.path.realpath(l[len('worktree '):]) == want
+               for l in r.stdout.splitlines() if l.startswith('worktree '))
+
+
+def cleanup(T, wt_tried):
     """remove the blob copies, the shim worktree this run added (by its
-    path, without --force) and the private directory"""
-    for n in ('Image', 'dtb', 'ramdisk'):
-        p = S / 'blob' / n
-        if p.is_file() and not p.is_symlink():
-            p.unlink()
-    if (S / 'blob').is_dir() and not any((S / 'blob').iterdir()):
-        (S / 'blob').rmdir()
-    if added_wt:
-        r = subprocess.run(['git', '-C', str(SHIM_REPO), 'worktree', 'remove', str(S)],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit('FAIL: git worktree remove %s: %s (left in place with %s)' % (S, r.stderr.strip(), T))
-    shutil.rmtree(T)
+    path; --force only if the plain remove fails: it is this run's private
+    detached checkout under T) and the private directory T. True if all of
+    it is gone; else what is left is printed and kept."""
+    if T is None:
+        return True
+    S = T / 'shim-src'
+    ok = True
+    try:
+        for n in ('Image', 'dtb', 'ramdisk'):
+            p = S / 'blob' / n
+            if p.is_file() and not p.is_symlink():
+                p.unlink()
+        if (S / 'blob').is_dir() and not any((S / 'blob').iterdir()):
+            (S / 'blob').rmdir()
+        if wt_tried and worktree_registered(S) is not False:
+            for force in ([], ['--force']):
+                r = subprocess.run(['git', '-C', str(SHIM_REPO), 'worktree', 'remove'] + force + [str(S)],
+                                   capture_output=True, text=True, timeout=120)
+                if worktree_registered(S) is False:
+                    break
+                print('git worktree remove %s%s: %s' % (' '.join(force + ['']), S, r.stderr.strip()),
+                      file=sys.stderr)
+            else:
+                ok = False
+        if ok and os.path.lexists(T):
+            shutil.rmtree(T)
+    except (OSError, subprocess.SubprocessError) as e:
+        print('cleanup: %s' % e, file=sys.stderr)
+        ok = False
+    if not ok or os.path.lexists(T):
+        print('FAIL: cleanup incomplete: shim worktree %s and %s left in place' % (S, T), file=sys.stderr)
+        return False
+    return True
 
 
 if __name__ == '__main__':
     try:
         if sys.argv[1:] == ['--check-tables']:
             check_tables()
-            print('pack-panic.py: STEPS and VARIANTS agree with %s (and the pinned hashes)' % CHECKER)
+            print('pack-panic.py: STEPS, VARIANTS and the pinned hashes agree with %s' % CHECKER)
         else:
             main()
-    except Failure as e:
+    except (Failure, OSError, subprocess.SubprocessError) as e:
         sys.exit('FAIL: %s' % e)
+    except Interrupted as e:
+        print('FAIL: interrupted by signal %d; nothing was published' % e.args[0], file=sys.stderr)
+        sys.exit(128 + e.args[0])

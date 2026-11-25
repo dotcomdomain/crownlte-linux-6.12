@@ -11,7 +11,7 @@
 #       [--ledger-dir DIR] [--base-dtb r13.dtb] [--ref-recovery r15/recovery.img]
 #       [--base-config r13/config]
 #       [--pack DIR --expect-recovery-sha256 HEX [--allow-build-dirs]]
-#       [--step P0a|P0x|P0b|P8|N1|N2|P1|P4]
+#       [--step P0a|P0x|P0b|P8|N1|N2|P1|P4] (trial: required; daily: refused)
 #
 # Three references are pinned by sha256 here, read from the paths given
 # (defaults: their gekko locations): the validated base trial DTB
@@ -50,9 +50,17 @@
 #   with the marker on. The DTB's variant and marker and the manifest's
 #   dtb_variant and panic_reset must all equal it, so a valid pack of
 #   another step fails (a P0b pack used for P0a, a no-sleep pack for P4).
-#   --step S (the step the harness is about to run) must equal the
-#   manifest step. pack-panic.py beside this script reads STEPS and
-#   VARIANTS from here and refuses to run if its own copies differ.
+#   --step S (the step the harness is about to run) is required in trial
+#   mode and must equal the manifest step (impl review R8: a pack checked
+#   without it was validated only against its own manifest); daily mode
+#   refuses it. pack-panic.py beside this script reads STEPS, VARIANTS and
+#   the pinned hashes from here and refuses to run if its own copies differ.
+# - Trial Image (A10: one trial Image for the whole series): in trial mode
+#   the checked Image's sha256 must be TRIAL_IMAGE_SHA256, the f5c107e52
+#   trial build (2a69b4fd...). Another build of the same source and config
+#   fails, so no step of the series runs on a different Image. A deliberate
+#   new trial build updates TRIAL_IMAGE_SHA256 in its own commit, and every
+#   step already run on the old Image is then re-run on the new one.
 #
 # The kernel config is the one the checked Image carries (CONFIG_IKCONFIG=y:
 # kernel/configs.c puts the build's .config, gzipped, between "IKCFG_ST" and
@@ -138,8 +146,9 @@
 #    PSTORE_RAM=y, PSTORE_CONSOLE=y; daily_boot_sha256 64 hex; manifest
 #    panic_test_nonce is the DTB's nonce; manifest step in STEPS, DTB
 #    variant and marker, manifest dtb_variant and panic_reset as STEPS
-#    gives for it; --step, if given, = manifest step (without --pack or in
-#    daily mode --step fails: there is no manifest step to bind).
+#    gives for it; --step is required and = manifest step (without --pack
+#    or in daily mode --step fails: there is no manifest step to bind);
+#    sha256(Image) = TRIAL_IMAGE_SHA256 (the series' one trial Image).
 # S3 (daily): both options not set (TRIAL_PANIC_RESET as an "is not set"
 #    line; PANIC_TEST has no line when its dependency is off); the Image has
 #    neither "trial panic reset:" nor "panic-test:"; the DTB has no
@@ -300,6 +309,12 @@ REF_RECOVERY_SHA256 = "4d2ec529be1f0338853be3215d1002be2794110c94270b40264657689
 # records that blob's own hash, so the slot is pinned, not only compared
 # with the manifest. A deliberate ramdisk change updates this hash.
 RAMDISK_SHA256 = "2ff23fe1a0b7983ebd17c5b71cbd54d76b655937f75928f7c0cf86aa26a80a37"
+# The one trial Image of the series (A10): /mnt/ssd/r13-opus-out
+# arch/arm64/boot/Image built from f5c107e52 with the trial config
+# 4746e466... (release 6.12.93-crownlte-diag-gf5c107e529a0). Every A10.2
+# step runs on this Image. A deliberate new trial build updates this hash in
+# its own commit, and every step already run is then re-run on the new Image.
+TRIAL_IMAGE_SHA256 = "2a69b4fd6edffa39219cf48bec116ec44faca5dd56bad6d7dff803817fac1dae"
 # (r15's uniLoader.o: .rodata at +34196128, .rodata+.data+.got 2448 bytes,
 # .reloc_pad 16, .bss 0x7a238 from the file end, .stack at +34701312.)
 REF = {"text": 45056, "kernel": (45056, 33677320), "dtb": (33726464, 61536),
@@ -790,6 +805,12 @@ rep(len(banners) == 1, "SRC", "Image banners name one release (%s)" % (", ".join
 rep(rel is not None and "dirty" not in rel, "SRC", "Image release %s has no -dirty (built from a clean tree)" % rel)
 rep(bm is not None and rev.startswith(bm.group(1)), "SRC", "Image release %s ends in -g<hash> with <hash> a prefix "
     "of --commit %s (CONFIG_LOCALVERSION_AUTO=y; the Image is built from that commit)" % (rel, rev))
+if a.mode == "trial":
+    # A10: one trial Image for the whole series (a rebuild, even of the
+    # same commit and config, is another Image: re-pin and re-run)
+    ih0 = hashlib.sha256(image).hexdigest()
+    rep(ih0 == TRIAL_IMAGE_SHA256, "SRC", "trial Image is the series' pinned trial Image %s (sha256 %s)" %
+        (TRIAL_IMAGE_SHA256[:16], ih0[:16] if ih0 == TRIAL_IMAGE_SHA256 else ih0))
 
 def elf_sections(d):
     """section headers of a 64-bit LE ELF, or None"""
@@ -1195,7 +1216,12 @@ if a.mode == "trial":
     ms_ok = isinstance(ms, str) and ms in STEPS
     if a.pack:
         rep(ms_ok, S, "manifest step %r is an A10.2 step (%s)" % (ms, "|".join(STEPS)))
-    if a.step is not None:
+    # --step is required (impl review R8): without it a pack would be
+    # validated only against the step its own manifest names
+    if a.step is None:
+        rep(False, S, "--step given (required for a trial pack: the step the harness is about to "
+            "run; manifest step %r)" % (ms,))
+    else:
         rep(a.step in STEPS, S, "--step %r is an A10.2 step (%s)" % (a.step, "|".join(STEPS)))
         rep(bool(a.pack) and a.step == ms, S, "--step %s equals the manifest step %r%s" %
             (a.step, ms, "" if a.pack else " (no --pack: no manifest step to bind)"))
