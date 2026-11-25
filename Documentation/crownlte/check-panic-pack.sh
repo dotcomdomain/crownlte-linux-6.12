@@ -9,18 +9,39 @@
 #       --dtb file.dtb --src <kernel git tree> [--commit REV]
 #       [--vmlinux <build>/vmlinux] [--waive PATH:NOTIFIER]...
 #       [--ledger-dir DIR] [--base-dtb r13.dtb] [--ref-recovery r15/recovery.img]
+#       [--base-config r13/config]
 #       [--pack DIR --expect-recovery-sha256 HEX [--allow-build-dirs]]
 #
-# Two references are pinned by sha256 here, read from the paths given
+# Three references are pinned by sha256 here, read from the paths given
 # (defaults: their gekko locations): the validated base trial DTB
 # (int16-tools/ko-sleepu-r13/.../exynos9810-crownlte-romram-v23a-int16-
-# sleepu.dtb, 09d59e45..., r13/r14/r15) and the validated r15
-# recovery.img (pack-romram-int16-sleepu-r15, 4d2ec529..., shim bbea9590).
-# A third, the trial ramdisk (build-60 diagnostic-initramfs.cpio.gz,
-# 2ff23fe1..., r13/r14/r15), is pinned by hash only. If a later pack
-# legitimately needs another DT change, shim or ramdisk, BASE_DTB_SHA256,
-# SHIM_COMMIT/REF_* or RAMDISK_SHA256 are updated deliberately, in their
-# own commit that says why; the checker never accepts a second base.
+# sleepu.dtb, 09d59e45..., r13/r14/r15), the validated r15 recovery.img
+# (pack-romram-int16-sleepu-r15, 4d2ec529..., shim bbea9590) and the
+# validated base config (31502178..., see GOLDEN CONFIG). A fourth, the
+# trial ramdisk (build-60 diagnostic-initramfs.cpio.gz, 2ff23fe1...,
+# r13/r14/r15), is pinned by hash only. If a later pack legitimately needs
+# another DT change, config, shim or ramdisk, BASE_DTB_SHA256,
+# BASE_CONFIG_SHA256/CFG_ALLOW, SHIM_COMMIT/REF_* or RAMDISK_SHA256 are
+# updated deliberately, in their own commit that says why; the checker
+# never accepts a second base.
+#
+# Golden gates (design r8 A6, lead ruling 2026-11-25, impl reviews R4, R6):
+# - DTB: a trial DTB is the base DTB with exactly one A10 variant applied,
+#   no-sleep (samsung,trial-suspend-on-charger on .../battery-monitor@36,
+#   samsung,trial-deep-on-usb-host and samsung,trial-sleep-plan on
+#   /exynos9810-sleep removed) or s2i (only samsung,trial-sleep-plan
+#   removed), plus the nonce (always: every A10.2 run has one, so manifest
+#   panic_test is "on") and the marker iff manifest panic_reset is "on".
+#   Manifest dtb_variant (no-sleep|s2i) names the variant the DTB is. The
+#   unmodified base (the unattended sleep plan) and a partial removal fail.
+# - Config: the Image's embedded config equals the base config in every
+#   CONFIG_ line (set, =m, "is not set", value, absent) but the symbols of
+#   CFG_ALLOW, each of which must have the value given there for the mode.
+# - Image <-> source: the Image's "Linux version <release> (" banners name
+#   one release ending in -g<hash> (CONFIG_LOCALVERSION_AUTO=y), no -dirty,
+#   and <hash> is a prefix of --commit resolved in --src; manifest
+#   kernel_commit is that full commit. Packs built before this rule (r13-
+#   r15: "-crownlte-diag+") fail it.
 #
 # The kernel config is the one the checked Image carries (CONFIG_IKCONFIG=y:
 # kernel/configs.c puts the build's .config, gzipped, between "IKCFG_ST" and
@@ -69,12 +90,14 @@
 #    available node for it; --waive accepts a reviewed handler and prints it.
 #    The DTB's /psci compatible is printed and must equal the manifest's.
 # S2 (trial): the gate is a golden diff: the DTB is structurally identical
-#    to the base trial DTB (header version/boot cpu, /memreserve/, every
-#    node by path and order, every property by name, value bytes and order,
-#    no duplicate) except exactly the empty samsung,trial-panic-reset on
-#    the base's selected diagnostic-restart node and a 16-hex
-#    /chosen crownlte,panic-test-nonce; every other difference fails and
-#    is printed. The specific checks below stay as explanation lines.
+#    to the base trial DTB with one A10 variant's removals applied (header
+#    version/boot cpu, /memreserve/, every node by path and order, every
+#    property by name, value bytes and order, no duplicate) except exactly
+#    the empty samsung,trial-panic-reset on the base's selected
+#    diagnostic-restart node and a 16-hex /chosen crownlte,panic-test-nonce;
+#    every other difference fails and is printed (against the manifest's
+#    dtb_variant, else the closer variant). The nonce is required. The
+#    specific checks below stay as explanation lines.
 #    Command line: early_init_dt_scan_chosen() is modelled (the first
 #    bootargs, cut to COMMAND_LINE_SIZE, CONFIG_CMDLINE only when bootargs
 #    is empty); CONFIG_CMDLINE_FORCE, CONFIG_CMDLINE_EXTEND or
@@ -90,7 +113,8 @@
 #    reserved nonce, A8.4) is required and must not hold <nonce>; a pack
 #    with the marker or a nonce has both options =y and both "trial panic
 #    reset:" and "panic-test:" strings in its Image; manifest panic_reset
-#    on|off and panic_test <nonce>|off equal the DTB; the Image strings
+#    on|off equals the marker, panic_test is "on" (the nonce is there) and
+#    dtb_variant names the DTB's variant; the Image strings
 #    agree with the config; no_console_suspend in bootargs; one
 #    ramoops@fed10000, available (no status, or "okay"/"ok"), compatible
 #    "ramoops" (what fs/pstore/ram.c and of_platform's reserved-memory
@@ -113,7 +137,8 @@
 #    directories); nothing in the pack is a symlink pointing outside it, a
 #    special file, a .tar, .tar.md5 or boot.img; recovery_sha256 =
 #    sha256(recovery.img) = --expect-recovery-sha256; Image_sha256 and
-#    dtb_sha256 equal the given Image and DTB; recovery.img is an Android
+#    dtb_sha256 equal the given Image and DTB; kernel_commit is the full
+#    --commit (the Image banner's -g<hash>, SRC); recovery.img is an Android
 #    boot image laid out exactly as pack-rom-ram.py writes it (Samsung v0
 #    header, page 2048, the word at 40 is dt_size, not an AOSP
 #    header_version 1-4; every header byte but kernel_size and the id as
@@ -160,6 +185,7 @@ ap.add_argument("--base-dtb", default="/mnt/ssd/int16-tools/ko-sleepu-r13/arch/a
                 "exynos/exynos9810-crownlte-romram-v23a-int16-sleepu.dtb")
 ap.add_argument("--ref-recovery", default="/mnt/ssd/host-builds/kernel-upgrade/rom-ram/"
                 "pack-romram-int16-sleepu-r15/recovery.img")
+ap.add_argument("--base-config", default="/mnt/ssd/int16-tools/ko-sleepu-r13/config")
 a = ap.parse_args(sys.argv[1:])
 
 results = []
@@ -191,9 +217,47 @@ RAMOOPS_R13 = (("reg", struct.pack(">3I", 0, 0xfed10000, 0x8000)),
                ("ftrace-size", struct.pack(">I", 0)),
                ("ecc-size", struct.pack(">I", 0)))
 # The golden trial DTB (r13/r14/r15 sleepu); a trial DTB differs from it
-# only by the marker and the nonce. A pack that needs another DT change
-# updates this hash deliberately (and says why in the commit).
+# only by one A10 variant's removals, the marker and the nonce. A pack that
+# needs another DT change updates this hash deliberately (and says why in
+# the commit).
 BASE_DTB_SHA256 = "09d59e45e192a3a19785983a8973ef1400df29e8f57883511118f551697c605e"
+# A10 (design r8): the DTBs of this series are derived from the base by
+# removing the unattended-sleep switches (exynos9810-crownlte-trial-
+# sleepu.dtsi; base DTS lines sleepu.dts:1369, :2790-2791). No-sleep: no
+# plan, no suspend on the charger, no deep sleep with a USB host. S2i: no
+# plan; the p4 store drives the one suspend. Each entry: (node, property).
+SLEEP_PLAN = ("/exynos9810-sleep", "samsung,trial-sleep-plan")
+VARIANTS = {
+    "no-sleep": (("/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36",
+                  "samsung,trial-suspend-on-charger"),
+                 ("/exynos9810-sleep", "samsung,trial-deep-on-usb-host"),
+                 SLEEP_PLAN),
+    "s2i": (SLEEP_PLAN,),
+}
+# The golden config: the config embedded (IKCFG) in the validated r13 and
+# r15 sleepu Images (int16-tools/ko-sleepu-r13 Image 3420a90f..., the r15
+# pack's Image 280d9039..., sleep-r13-sol 80f45b2f3 / sleep-r14 3f6c1d9eb),
+# byte-identical in both and to int16-tools/ko-sleepu-r13/config and
+# arch/arm64/configs/crownlte-int14.config; this series is built on
+# 80f45b2f3 with that config. sha256 of the extracted config:
+BASE_CONFIG_SHA256 = "31502178e7cbac464a591cef191956efc5b71a086d42fa18821ed8dff6df7f7f"
+# The only symbols whose CONFIG_ line may differ from the base config, and
+# the value each must then have per mode ("is not set", "absent" = no line).
+# Nothing else may differ: an option changed on purpose updates the base.
+CFG_ALLOW = {
+    # the trial panic route (A5 patch 2). Depends on EXYNOS9810_DIAGNOSTIC_
+    # RESTART, SCSI_UFS_CROWNLTE_DIAGNOSTIC_RO and PM_SLEEP, all =y in the
+    # base; selects nothing. A daily build of this source writes the
+    # "is not set" line (the option exists; the base predates it).
+    "CROWNLTE_TRIAL_PANIC_RESET": {"trial": "y", "daily": "is not set"},
+    # the panic-test trigger (A8). Depends on the route, S3C2410_WATCHDOG=y,
+    # SUSPEND and !PM_AUTOSLEEP, all as in the base; selects nothing. Daily:
+    # no line (its dependency is off).
+    "CROWNLTE_PANIC_TEST": {"trial": "y", "daily": "absent"},
+    # the banner's -g<hash> that binds the Image to its source commit
+    # (lead ruling (c)); the base has "# ... is not set"
+    "LOCALVERSION_AUTO": {"trial": "y", "daily": "y"},
+}
 # The shim with the force-reset bounce back to BOOT (pack-rom-ram.py's
 # default SHIM is an older build without it) and the validated r15 pack
 # built from it: its loader is the reference the checked loader is
@@ -488,10 +552,11 @@ def reg0(path):
     w = struct.unpack(">%dI" % (ac + sc), v[:4 * (ac + sc)])
     return number(w[:ac]), number(w[ac:])
 
-def golden_diff(t, b):
-    """every difference of the trial DTB t from the base DTB b but the
-    marker (empty) on b's selected diagnostic-restart node and the nonce
-    (16 lowercase hex) in /chosen; and that node's path"""
+def golden_diff(t, b, removed):
+    """every difference of the trial DTB t from the base DTB b with the
+    (node, property) pairs `removed` taken out, but the marker (empty) on
+    b's selected diagnostic-restart node and the nonce (16 lowercase hex)
+    in /chosen; and that node's path"""
     out = []
     bdiag = next((n for n in b.order if any(s.lower() == DIAG_COMPAT for s in
                                             strlist(b.nodes[n].get("compatible")))), None)
@@ -529,7 +594,7 @@ def golden_diff(t, b):
                     out.append("%s:%s not 16 lowercase hex (%r)" % (n, nm, v))
                 continue
             tp.append((nm, v))
-        bp = b.props[n]
+        bp = [(nm, v) for nm, v in b.props[n] if (n, nm) not in removed]
         if tp == bp:
             continue
         tn, bn = [x for x, _ in tp], [x for x, _ in bp]
@@ -598,6 +663,67 @@ if given_cfg is not None:
                                                if dif else "same options, other bytes") + ")"))
 rep(None, S, "config-derived checks read %s" % cfg_src)
 
+def cfg_lines(text):
+    """every CONFIG_ line as Kconfig writes it: {symbol: value, or "is not
+    set"}, and the symbols that have more than one line"""
+    d, dup = {}, []
+    for l in text.decode("ascii", "replace").splitlines():
+        m = re.match(r"CONFIG_(\w+)=(.*)$", l) or re.match(r"# CONFIG_(\w+) (is not set)$", l)
+        if m:
+            if m.group(1) in d:
+                dup.append(m.group(1))
+            d[m.group(1)] = m.group(2)
+    return d, dup
+
+def cfmt(v):
+    return v if v in ("absent", "is not set") else "=" + v
+
+def cline(sym, v):
+    """CONFIG_X=v, CONFIG_X is not set, CONFIG_X absent"""
+    return "CONFIG_%s%s%s" % (sym, "" if v not in ("absent", "is not set") else " ", cfmt(v))
+
+# the golden config (lead ruling (b)): the Image's embedded config is the
+# validated base config but the CFG_ALLOW symbols, each at its mode's value
+base_cfg = None
+bck = lkind(a.base_config)
+if bck != "regular file":
+    rep(False, S, "base config --base-config %s is a regular file (%s)" % (a.base_config, bck))
+else:
+    try:
+        bc = open(a.base_config, "rb").read()
+    except OSError as e:
+        die(str(e))
+    bh = hashlib.sha256(bc).hexdigest()
+    rep(bh == BASE_CONFIG_SHA256, S, "base config %s is the validated r13/r15 embedded config (sha256 %s)" %
+        (a.base_config, BASE_CONFIG_SHA256[:16] if bh == BASE_CONFIG_SHA256 else bh + " != " + BASE_CONFIG_SHA256))
+    base_cfg = bc if bh == BASE_CONFIG_SHA256 else None
+GCFG = "the Image's embedded config equals the validated base config"
+if emb_cfg is None or base_cfg is None:
+    rep(False, S, "%s: not compared (%s)" % (GCFG, "no embedded config" if emb_cfg is None
+                                             else "no validated base config"))
+else:
+    ec, edup = cfg_lines(emb_cfg)
+    bcl, _ = cfg_lines(base_cfg)
+    cdif, callow = ["CONFIG_%s has more than one line" % x for x in sorted(set(edup))], []
+    for sym in sorted(set(ec) | set(bcl)):
+        ev, bv = ec.get(sym, "absent"), bcl.get(sym, "absent")
+        if sym in CFG_ALLOW:
+            want = CFG_ALLOW[sym][a.mode]
+            if ev != want:
+                cdif.append("%s, the %s allowlist entry wants %s (base %s)" %
+                            (cline(sym, ev), a.mode, cfmt(want), cfmt(bv)))
+            elif ev != bv:
+                callow.append(cline(sym, ev))
+        elif ev != bv:
+            cdif.append("%s, base %s" % (cline(sym, ev), cfmt(bv)))
+    for x in cdif[:40]:
+        rep(False, S, "golden config: %s" % x)
+    if len(cdif) > 40:
+        rep(False, S, "golden config: ... and %d more differences" % (len(cdif) - 40))
+    rep(not cdif, S, "%s %s in every CONFIG_ line (%d symbols) except the %s allowlist (differing as "
+        "allowed: %s)%s" % (GCFG, BASE_CONFIG_SHA256[:16], len(set(ec) | set(bcl)), a.mode,
+                            ", ".join(callow) or "none", "" if not cdif else ": %d differences" % len(cdif)))
+
 # ---- S1 -----------------------------------------------------------------
 S = "S1"
 rep("MODULES" in notset, S, "config: # CONFIG_MODULES is not set")
@@ -623,6 +749,19 @@ except Exception as e:
 if not rev:
     die("--commit %s: not a commit in %s" % (a.commit, a.src))
 rep(None, S, "source commit %s" % rev)
+
+# Image <-> source (lead ruling (c)): with CONFIG_LOCALVERSION_AUTO=y,
+# scripts/setlocalversion ends the release with -g<12 hex of HEAD> and adds
+# -dirty for uncommitted changes; init/version*.c print it in every
+# "Linux version <release> (" banner. One release, hash a prefix of --commit.
+banners = sorted(set(m.group(1).decode("ascii", "replace") for m in
+                     re.finditer(rb"Linux version (\S+) \(", image)))
+rel = banners[0] if len(banners) == 1 else None
+bm = re.fullmatch(r".*-g([0-9a-f]{12,40})", rel) if rel else None
+rep(len(banners) == 1, "SRC", "Image banners name one release (%s)" % (", ".join(banners) or "no 'Linux version' banner"))
+rep(rel is not None and "dirty" not in rel, "SRC", "Image release %s has no -dirty (built from a clean tree)" % rel)
+rep(bm is not None and rev.startswith(bm.group(1)), "SRC", "Image release %s ends in -g<hash> with <hash> a prefix "
+    "of --commit %s (CONFIG_LOCALVERSION_AUTO=y; the Image is built from that commit)" % (rel, rev))
 
 def elf_sections(d):
     """section headers of a 64-bit LE ELF, or None"""
@@ -932,16 +1071,32 @@ if a.mode == "trial":
         rep(ok, S, "base trial DTB %s is the validated r13/r14/r15 DTB (sha256 %s)" %
             (a.base_dtb, BASE_DTB_SHA256[:16] if ok else hashlib.sha256(bd).hexdigest() + " != " + BASE_DTB_SHA256))
         base = FDT(bd, a.base_dtb) if ok else None
+    dtb_variant = None
     if base is not None:
-        gd, base_diag = golden_diff(fdt, base)
+        # every removal names one property the base has (it is pinned; a
+        # wrong table here would silently weaken the variants)
+        missing = ["%s:%s" % r for v in VARIANTS.values() for r in v if r[1] not in base.nodes.get(r[0], {})]
+        rep(not missing, S, "A10 variant removals exist in the base DTB%s" %
+            (" (missing: " + ", ".join(missing) + ")" if missing else ""))
+        gds = {v: golden_diff(fdt, base, set(VARIANTS[v])) for v in VARIANTS}
+        match = [v for v in VARIANTS if not gds[v][0]] if not missing else []
+        dtb_variant = match[0] if len(match) == 1 else None
+        mv = mget("dtb_variant")
+        shown = dtb_variant or (mv if mv in VARIANTS else min(VARIANTS, key=lambda v: (len(gds[v][0]), v)))
+        gd, base_diag = gds[shown]
+        rep(None, S, "golden DTB diff against the %s variant (%s; %s)" %
+            (shown, "the DTB's" if dtb_variant else "the manifest's dtb_variant" if mv == shown
+             else "the closer one", "removed: " + ", ".join("%s:%s" % r for r in VARIANTS[shown])))
         for x in gd[:40]:
             rep(False, S, "golden: %s" % x)
         if len(gd) > 40:
             rep(False, S, "golden: ... and %d more differences" % (len(gd) - 40))
-        rep(not gd, S, "DTB structurally identical to the base trial DTB %s (header, /memreserve/, every "
-            "node in order, every property: name, value, order, no duplicate) except %s:%s (empty) "
-            "and /chosen:%s (16 hex)%s" % (BASE_DTB_SHA256[:16], base_diag, MARKER, NONCE,
-                                           "" if not gd else ": %d differences" % len(gd)))
+        rep(dtb_variant is not None, S, "DTB structurally identical to the base trial DTB %s with exactly one "
+            "A10 variant's removals (%s) (header, /memreserve/, every node in order, every property: "
+            "name, value, order, no duplicate) except %s:%s (empty) and /chosen:%s (16 hex)%s" %
+            (BASE_DTB_SHA256[:16], dtb_variant or "none: " + " / ".join("%s %d differences" % (v, len(gds[v][0]))
+                                                                   for v in sorted(VARIANTS)),
+             base_diag, MARKER, NONCE, "" if not gd else ": %d differences" % len(gd)))
     rep(diag_on, S, "the guard's diagnostic-restart node is available (%s)" % (diag or "none"))
     rep(not stray, S, "%s only on the guard's available diagnostic-restart node%s" %
         (MARKER, " (also on: " + ", ".join(stray) + ")" if stray else ""))
@@ -981,7 +1136,7 @@ if a.mode == "trial":
             rep(nonce is not None and not hit, S, "nonce %s not reserved yet: no %s in %s "
                 "(%d ledger entries)" % (nonce, "/".join(hit) or nonce, a.ledger_dir, len(ents)))
     else:
-        rep(None, S, "no /chosen crownlte,panic-test-nonce")
+        rep(False, S, "trial DTB has /chosen crownlte,panic-test-nonce (every A10.2 run has a nonce): none")
     rep(has_trial_str == (cfg.get("CROWNLTE_TRIAL_PANIC_RESET") == "y"), S,
         "Image 'trial panic reset:' strings %s, as the config says" % ("present" if has_trial_str else "absent"))
     rep(has_pt_str == (cfg.get("CROWNLTE_PANIC_TEST") == "y"), S,
@@ -990,9 +1145,13 @@ if a.mode == "trial":
         want_pr = "on" if marker_on else "off"
         rep(mget("panic_reset") == want_pr, S, "manifest panic_reset %r = marker %s" %
             (mget("panic_reset"), want_pr))
-        want_pt = nonce if nonce_raw is not None else "off"
-        rep(mget("panic_test") == want_pt and want_pt is not None, S,
-            "manifest panic_test %r = DTB nonce %r" % (mget("panic_test"), want_pt))
+        # every trial pack carries a nonce: panic_test is "on" (A6 ruling)
+        rep(mget("panic_test") == "on" and nonce_raw is not None, S,
+            "manifest panic_test %r = on, and the DTB has the nonce (%s)" %
+            (mget("panic_test"), "present" if nonce_raw is not None else "absent"))
+        mv = mget("dtb_variant")
+        rep(mv in VARIANTS and mv == dtb_variant, S, "manifest dtb_variant %r is %s and names the DTB's "
+            "variant (%s)" % (mv, "|".join(sorted(VARIANTS)), dtb_variant or "none"))
         d = mget("daily_boot_sha256")
         rep(isinstance(d, str) and bool(HEX64.fullmatch(d)), S, "manifest daily_boot_sha256 is 64 lowercase hex (%r)" % (d,))
     else:
@@ -1457,6 +1616,8 @@ elif a.pack:
     ih, dh = hashlib.sha256(image).hexdigest(), hashlib.sha256(dtb).hexdigest()
     rep(mget("Image_sha256") == ih, S, "manifest Image_sha256 = the checked Image (%s)" % ih[:16])
     rep(mget("dtb_sha256") == dh, S, "manifest dtb_sha256 = the checked DTB (%s)" % dh[:16])
+    rep(mget("kernel_commit") == rev, S, "manifest kernel_commit %r = --commit %s (the Image banner's "
+        "source, SRC)" % (mget("kernel_commit"), rev))
 
 nf = results.count(False)
 print("RESULT %s: %s, %d checks, %d failed" % ("PASS" if not nf else "FAIL", a.mode, len(results), nf))

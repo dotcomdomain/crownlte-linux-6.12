@@ -54,6 +54,16 @@
 # /root/kernel-upgrade/diagnostic-init-delayed-ufs-20261016-build/
 # diagnostic-initramfs.cpio.gz, 7703405b...) whose manifest records that
 # ramdisk's own hash.
+# Golden gates (A6 lead ruling): every trial fixture DTB is derived from the
+# no-sleep variant of the base (its three sleep switches removed); an s2i
+# DTB, the base as is (plan present), a partial removal, packs naming the
+# other dtb_variant; Images whose banner hash is not --commit's or ends in
+# -dirty, --commit at an older commit, a manifest kernel_commit that is not
+# --commit; embedded configs with BLK_DEV_INITRD off or one random other
+# =y option off (SELFTEST_SEED= repeats a pick); a base config that is not
+# the pinned one. The Images must be built with CONFIG_LOCALVERSION_AUTO=y
+# from a clean tree at COMMIT (default HEAD); BASE_CONFIG= names the
+# validated base config (default int16-tools/ko-sleepu-r13/config).
 # Every case states the expected result and, for a FAIL, the assertions
 # that must fail ("|" separates several). MUSTPASS names an assertion that
 # must also PASS. Each checker run is bounded by a timeout (a hang is BAD).
@@ -67,9 +77,13 @@ chk=$here/check-panic-pack.sh
 w=$(mktemp -d "${TMPDIR:-/tmp}/panic-pack-selftest.XXXXXX")
 trap 'rm -rf -- "$w"' EXIT
 WAIVE="--waive drivers/cpuidle/cpuidle-exynos9810.c:e9810_restart_nb"
-REFS="--base-dtb $dtb --ref-recovery $vrec"
-D="--src $tree --vmlinux $dobj/vmlinux"
-T="--src $tree --vmlinux $tobj/vmlinux"
+BASE_CONFIG=${BASE_CONFIG:-/mnt/ssd/int16-tools/ko-sleepu-r13/config}
+REFS="--base-dtb $dtb --ref-recovery $vrec --base-config $BASE_CONFIG"
+rev=$(git -C "$tree" rev-parse --verify "${COMMIT:-HEAD}^{commit}")
+SRC="--src $tree --commit $rev"
+D="$SRC --vmlinux $dobj/vmlinux"
+T0="$SRC --vmlinux $tobj/vmlinux"
+T="$T0 --ledger-dir $w/ledger"
 NONCE=0123456789abcdef
 SHIM=bbea9590ba9bf57c673cee723e4e6817c08cdea7
 OLDSHIM=fa18bcf482cb1e481f1d6ec2b0607e7189bdaa0a
@@ -85,7 +99,15 @@ OBJCOPY=${OBJCOPY:-$(command -v llvm-objcopy-18 || command -v llvm-objcopy || ec
 python3 -I - "$w" "$NONCE" <<'PY'
 import re, sys
 w, nonce = sys.argv[1:]
-t = open(w + "/base.dts").read()
+t0 = open(w + "/base.dts").read()
+def drop(text, p):			# remove the one property p
+    text, n = re.subn(r"\n\t*%s( = [^;]*)?;" % re.escape(p), "", text)
+    assert n == 1, p
+    return text
+# A10 no-sleep: every fixture below starts from it; s2i: only the plan off
+PLAN, CHG, USBH = "samsung,trial-sleep-plan", "samsung,trial-suspend-on-charger", "samsung,trial-deep-on-usb-host"
+t = drop(drop(drop(t0, PLAN), CHG), USBH)
+s2 = drop(t0, PLAN)
 NODE = "\n\tdiagnostic-restart@14060000 {\n"
 assert t.count(NODE) == 1
 COMPAT = '"samsung,exynos9810-crownlte-diagnostic-restart"'
@@ -106,13 +128,19 @@ def after_root(text, node):		# a node at the end of the root
 def sub1(text, old, new):
     assert text.count(old) == 1, old
     return text.replace(old, new)
-mk = prop(t, "samsung,trial-panic-reset")
-put("marker", with_nonce(mk))
-put("marker-nononce", mk)
+mk0 = prop(t, "samsung,trial-panic-reset")
+mk = with_nonce(mk0)			# the good trial DTB (no-sleep, marker, nonce)
+put("marker", mk)
+put("marker-nononce", mk0)
 # P0a shape: no marker, a nonce
 put("nonce-only", with_nonce(t))
+# the s2i variant; the base as is (the unattended plan); a partial removal
+# (the plan and the charger switch off, deep with a USB host kept)
+put("s2i", with_nonce(prop(s2, "samsung,trial-panic-reset")))
+put("plain", with_nonce(prop(t0, "samsung,trial-panic-reset")))
+put("partial", with_nonce(prop(drop(drop(t0, PLAN), CHG), "samsung,trial-panic-reset")))
 # the nonce outside /chosen (on the diagnostic node)
-put("nonce-diag", prop(mk, 'crownlte,panic-test-nonce = "%s"' % nonce))
+put("nonce-diag", prop(mk0, 'crownlte,panic-test-nonce = "%s"' % nonce))
 # a disabled ramoops@fed10000
 ro, n = re.subn(r"(\n\t*ramoops@fed10000 \{\n)", r'\1\t\t\tstatus = "disabled";\n', mk, count=1)
 assert n == 1 and ro.count("ramoops@fed10000 {") == 1
@@ -167,11 +195,11 @@ r2, n = re.subn(r"(diagnostic-restart@14060000 \{\n(?:\t\t[^\n]*\n)*?\t\treg = <
 assert n == 1
 put("reg2", r2)
 # a valued marker (not an empty boolean)
-put("markerval", prop(t, "samsung,trial-panic-reset = <0x01>"))
-put("nodeform", after_root(t, '\n\ttrial-panic-reset@14060000 {\n\t\tcompatible = '
-                           '"samsung,trial-panic-reset";\n\t\treg = <0x00 0x14060000 0x4000>;\n\t};\n'))
+put("markerval", with_nonce(prop(t, "samsung,trial-panic-reset = <0x01>")))
+put("nodeform", with_nonce(after_root(t, '\n\ttrial-panic-reset@14060000 {\n\t\tcompatible = '
+                           '"samsung,trial-panic-reset";\n\t\treg = <0x00 0x14060000 0x4000>;\n\t};\n')))
 # daily-shaped: no samsung,trial-* / crownlte,trial-* property
-dt, n = re.subn(r"\n\t*(samsung|crownlte),trial-[\w-]+( = [^;]*)?;", "", t)
+dt, n = re.subn(r"\n\t*(samsung|crownlte),trial-[\w-]+( = [^;]*)?;", "", t0)
 assert n > 0
 put("daily", dt)
 put("daily-marker", prop(dt, "samsung,trial-panic-reset"))
@@ -180,7 +208,7 @@ put("daily-nonce", prop(dt, 'crownlte,panic-test-nonce = "%s"' % nonce))
 PY
 RAMOOPS_FIX="ramoops-nocompat ramoops-case ramoops-two ramoops-param ramoops-dash ramoops-quoted ramoops-name reserve-mem pstore-backend ramoops-rec ramoops-base ramoops-flags"
 GOLD_FIX="noranges chgprop extraprop dashdash"
-FIX="marker marker-nononce nonce-only nonce-diag ramoops-off $RAMOOPS_FIX $GOLD_FIX dupdis dup2 reg2 markerval nodeform daily daily-marker daily-nonce"
+FIX="marker marker-nononce nonce-only s2i plain partial nonce-diag ramoops-off $RAMOOPS_FIX $GOLD_FIX dupdis dup2 reg2 markerval nodeform daily daily-marker daily-nonce"
 for f in $FIX; do
 	"$dtc" -q -I dts -O dtb -o "$w/$f.dtb" "$w/$f.dts"
 done
@@ -190,7 +218,7 @@ done
 python3 -I - "$w" $FIX <<'PY'
 import struct, sys
 w, fix = sys.argv[1], sys.argv[2:]
-d = bytearray(open(w + "/marker-nononce.dtb", "rb").read())
+d = bytearray(open(w + "/marker.dtb", "rb").read())
 tot, off_st, off_str = struct.unpack_from(">III", d, 4)
 sz_st = struct.unpack_from(">I", d, 36)[0]
 assert off_str >= off_st + sz_st
@@ -230,9 +258,9 @@ for f in fix + ["dupba"]:
     open("%s/%s.dtb" % (w, f), "wb").write(b + bytes(65536 - len(b)))
 PY
 
-# -- real loaders: shim bbea9590 (base DTB; marker-nononce; nonce-only to
-#    show the slot replacement equals a real build), shim fa18bcf4
-#    (marker-nononce); the r15 ramdisk comes out of the r15 loader
+# -- real loaders: shim bbea9590 (base DTB; marker; nonce-only to show the
+#    slot replacement equals a real build), shim fa18bcf4 (marker); the r15
+#    ramdisk comes out of the r15 loader
 python3 -I - "$vrec" "$w/ramdisk" <<'PY'
 import hashlib, struct, sys
 d = open(sys.argv[1], "rb").read()
@@ -257,19 +285,22 @@ shim() {	# shim <commit> <dtb> <out loader> [<ramdisk>]
 	rm -rf -- "$o"
 }
 shim $SHIM "$dtb" "$w/L-base"
-shim $SHIM "$w/marker-nononce.dtb" "$w/L-pad"
+shim $SHIM "$w/marker.dtb" "$w/L-pad"
 shim $SHIM "$w/nonce-only.dtb" "$w/L-pad2"
-shim $OLDSHIM "$w/marker-nononce.dtb" "$w/L-old"
+shim $OLDSHIM "$w/marker.dtb" "$w/L-old"
 # the right shim and blobs but the packer's default (delayed-UFS) ramdisk
-shim $SHIM "$w/marker-nononce.dtb" "$w/L-oldrd" "$OLD_RAMDISK"
+shim $SHIM "$w/marker.dtb" "$w/L-oldrd" "$OLD_RAMDISK"
 
 # -- Images whose embedded config is not the build's: the trial Image with
 #    the IKCFG_ST gzip member replaced by one of the same length (an
 #    FCOMMENT pads it; section comment lines are dropped if needed) holding
-#    CMDLINE_FORCE=y or BOOT_CONFIG=y; the daily Image with no IKCFG block
-python3 -I - "$timg" "$dimg" "$w" <<'PY'
-import struct, sys, zlib
-timg, dimg, w = sys.argv[1:]
+#    CMDLINE_FORCE=y, BOOT_CONFIG=y, "# CONFIG_BLK_DEV_INITRD is not set"
+#    or one random other =y option (not allowlisted) not set; the daily
+#    Image with no IKCFG block; the trial Image with its banners' hash
+#    changed (first digit) or "-dirty" appended to their release
+python3 -I - "$timg" "$dimg" "$w" "${SELFTEST_SEED:-}" <<'PY'
+import random, re, struct, sys, zlib
+timg, dimg, w, seed = sys.argv[1:]
 I = open(timg, "rb").read()
 assert I.count(b"IKCFG_ST") == 1 and I.count(b"IKCFG_ED") == 1
 s = I.index(b"IKCFG_ST") + 8
@@ -285,8 +316,17 @@ def gz(text):
         return None
     return b"\x1f\x8b\x08\x10" + bytes(4) + b"\x02\x03" + b"x" * k + b"\0" + d + \
         struct.pack("<II", zlib.crc32(text), len(text) & 0xffffffff)
+seed = int(seed) if seed else random.SystemRandom().randrange(1 << 32)
+ALLOW = (b"CROWNLTE_TRIAL_PANIC_RESET", b"CROWNLTE_PANIC_TEST", b"LOCALVERSION_AUTO")
+cands = [l for l in cfg.split(b"\n") if re.fullmatch(rb"CONFIG_\w+=y", l) and l[7:-2] not in ALLOW]
+pick = random.Random(seed).choice(cands)
+assert cfg.count(b"\n" + pick + b"\n") == 1
+open(w + "/rand-sym", "w").write(pick[7:-2].decode())
+print("selftest: random config change: SELFTEST_SEED=%d, %s -> not set" % (seed, pick.decode()))
 for name, old, new in (("force", b"\nCONFIG_CMDLINE=\"\"\n", b"\nCONFIG_CMDLINE=\"\"\nCONFIG_CMDLINE_FORCE=y\n"),
-                       ("bootconfig", b"\n# CONFIG_BOOT_CONFIG is not set\n", b"\nCONFIG_BOOT_CONFIG=y\n")):
+                       ("bootconfig", b"\n# CONFIG_BOOT_CONFIG is not set\n", b"\nCONFIG_BOOT_CONFIG=y\n"),
+                       ("initrd", b"\nCONFIG_BLK_DEV_INITRD=y\n", b"\n# CONFIG_BLK_DEV_INITRD is not set\n"),
+                       ("rand", b"\n" + pick + b"\n", b"\n# " + pick[:-2] + b" is not set\n")):
     assert cfg.count(old) == 1, name
     t = cfg.replace(old, new)
     blob = gz(t)
@@ -301,6 +341,17 @@ for name, old, new in (("force", b"\nCONFIG_CMDLINE=\"\"\n", b"\nCONFIG_CMDLINE=
     open("%s/Image-%s" % (w, name), "wb").write(J)
 D = open(dimg, "rb").read()
 open(w + "/Image-noik", "wb").write(D.replace(b"IKCFG_ST", b"IKCFG_XX"))
+rels = set(re.findall(rb"Linux version (\S+) \(", I))
+assert len(rels) == 1
+rel = rels.pop()
+m = re.fullmatch(rb"(.*-g)([0-9a-f]{12})", rel)
+assert m, rel
+h = m.group(2)
+other = m.group(1) + (b"1" if h[:1] == b"0" else b"0") + h[1:]
+for name, new in (("banner", other), ("dirty", rel + b"-dirty")):
+    J = I.replace(b"Linux version " + rel + b" (", b"Linux version " + new + b" (")
+    assert J != I
+    open("%s/Image-%s" % (w, name), "wb").write(J)
 PY
 
 # -- recovery images laid out as pack-rom-ram.py writes them: the parent's
@@ -310,7 +361,7 @@ PY
 #    68149248 (sparse), id = SHA-1 of the parts. rec-<fixture>: L-pad with
 #    that DTB in the DTB slot; rec-base: L-base; rec-nodtb: the daily DTB
 #    in the slot; rec-noblob: the Image slot zeroed too; rec-raw: no boot
-#    image. Boot image faults, each on rec-marker-nononce's loader:
+#    image. Boot image faults, each on rec-marker's loader:
 #    rec-trunc (the file ends inside the declared dt part), rec-v2 (an AOSP
 #    header_version 2 word at 40), rec-tail (a byte after the trailer),
 #    rec-id (wrong id), rec-pad (data in a part's page padding), rec-addr
@@ -343,7 +394,7 @@ def slot(L, dtb):
 a, b = slot(Lpad, rd(w + "/nonce-only.dtb")), Lpad2
 dif = [i for i in range(len(a)) if a[i] != b[i]] if len(a) == len(b) else None
 assert dif is not None and (not dif or dif[-1] - dif[0] < 19), dif and dif[:4]
-assert Lpad[45056:45056 + len(I)] == I and Lpad[D0:D0 + 65536] == rd(w + "/marker-nononce.dtb")
+assert Lpad[45056:45056 + len(I)] == I and Lpad[D0:D0 + 65536] == rd(w + "/marker.dtb")
 def bootimg(name, loader, fault=None):
     parts = [loader] + vparts[1:]
     if fault == "pad" and not len(loader) % PG:
@@ -388,7 +439,7 @@ for f in ("trunc", "v2", "tail", "id", "pad", "addr", "page", "rd"):
 open(w + "/rec-raw.img", "wb").write(os.urandom(65536))
 # the bbea9590 build with an Image whose embedded config was changed (same
 # length: only the Image slot differs); with the packer's default ramdisk
-for x in ("force", "bootconfig"):
+for x in ("force", "bootconfig", "initrd", "rand"):
     J = rd("%s/Image-%s" % (w, x))
     assert len(J) == len(I)
     bootimg("rec-cfg" + x, Lpad[:45056] + J + Lpad[45056 + len(J):])
@@ -415,18 +466,19 @@ rm -f -- "$w/L-pad2"
 
 # -- pack fixtures: mkpack <dir> <recovery image> <dtb> <panic_reset> <panic_test>
 #    (recovery.img is a hard link: a regular file, shared to save space);
-#    MK_IMG= / MK_RD= name another Image / ramdisk for the manifest hashes
+#    MK_IMG= / MK_RD= name another Image / ramdisk for the manifest hashes,
+#    MK_VAR= the dtb_variant (default no-sleep); kernel_commit is $rev
 mkpack() {
 	d=$w/$1 && rec=$w/$2.img && shift 2
 	mkdir -p "$d"
 	ln "$rec" "$d/recovery.img"
-	python3 -I - "$d" "${MK_IMG:-$timg}" "${MK_RD:-$w/ramdisk}" "$SHIM" "$@" <<'PY'
+	python3 -I - "$d" "${MK_IMG:-$timg}" "${MK_RD:-$w/ramdisk}" "$SHIM" "${MK_VAR:-no-sleep}" "$rev" "$@" <<'PY'
 import hashlib, json, sys
-d, img, ramdisk, shim, dtb, pr, pt = sys.argv[1:8]
+d, img, ramdisk, shim, var, kc, dtb, pr, pt = sys.argv[1:10]
 h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 json.dump({"recovery_sha256": h(d + "/recovery.img"),
            "daily_boot_sha256": "b" * 64,
-           "panic_reset": pr, "panic_test": pt,
+           "panic_reset": pr, "panic_test": pt, "dtb_variant": var, "kernel_commit": kc,
            "psci_compatible": ["arm,psci"],
            "parent_recovery_sha256": "a8198be0edb624a1a609538d4dab6e67ca47ca702dedf3e455e16ba5b009d8da",
            "recovery_bytes": 68149248, "shim_commit": shim,
@@ -444,47 +496,59 @@ json.dump(m, open(p, "w"), indent=1)
 PY
 }
 mkpack pack-off rec-base "$dtb" off off
-mkpack pack-on rec-marker "$w/marker.dtb" on "$NONCE"
-mkpack pack-lie rec-marker "$w/marker.dtb" off off
-mkpack pack-bad rec-marker "$w/marker.dtb" on "$NONCE"
+# A10 variants: s2i right and named no-sleep; no-sleep named s2i; the base
+# as is (plan present) and a partial removal; kernel_commit not --commit
+MK_VAR=s2i
+mkpack pack-s2i rec-s2i "$w/s2i.dtb" on on
+mkpack pack-plain rec-plain "$w/plain.dtb" on on
+mkpack pack-marker-s2iname rec-marker "$w/marker.dtb" on on
+MK_VAR=
+mkpack pack-s2i-nsname rec-s2i "$w/s2i.dtb" on on
+mkpack pack-partial rec-partial "$w/partial.dtb" on on
+mkpack pack-kc rec-marker "$w/marker.dtb" on on
+oldrev=$(git -C "$tree" rev-parse --verify "80f45b2f3^{commit}")
+mset pack-kc kernel_commit "$oldrev"
+mkpack pack-on rec-marker "$w/marker.dtb" on on
+mkpack pack-lie rec-marker "$w/marker.dtb" off on
+mkpack pack-bad rec-marker "$w/marker.dtb" on on
 : > "$w/pack-bad/boot.img"
 : > "$w/pack-bad/daily-boot.tar"
-mkpack pack-dupdis rec-dupdis "$w/dupdis.dtb" off off
-mkpack pack-dup2 rec-dup2 "$w/dup2.dtb" off off
-mkpack pack-reg2 rec-reg2 "$w/reg2.dtb" on off
-mkpack pack-markerval rec-markerval "$w/markerval.dtb" on off
-mkpack pack-nodeform rec-nodeform "$w/nodeform.dtb" off off
+mkpack pack-dupdis rec-dupdis "$w/dupdis.dtb" off on
+mkpack pack-dup2 rec-dup2 "$w/dup2.dtb" off on
+mkpack pack-reg2 rec-reg2 "$w/reg2.dtb" on on
+mkpack pack-markerval rec-markerval "$w/markerval.dtb" on on
+mkpack pack-nodeform rec-nodeform "$w/nodeform.dtb" off on
 mkpack pack-nononce rec-marker-nononce "$w/marker-nononce.dtb" on off
-mkpack pack-nonce rec-nonce-only "$w/nonce-only.dtb" off "$NONCE"
+mkpack pack-nonce rec-nonce-only "$w/nonce-only.dtb" off on
 mkpack pack-nonce-diag rec-nonce-diag "$w/nonce-diag.dtb" on off
-mkpack pack-ramoops-off rec-ramoops-off "$w/ramoops-off.dtb" on off
-mkpack pack-dupba rec-dupba "$w/dupba.dtb" on off
-mkpack pack-noblob rec-noblob "$w/marker-nononce.dtb" on off
-mkpack pack-nodtb rec-nodtb "$w/marker-nononce.dtb" on off
-mkpack pack-raw rec-raw "$w/marker-nononce.dtb" on off
+mkpack pack-ramoops-off rec-ramoops-off "$w/ramoops-off.dtb" on on
+mkpack pack-dupba rec-dupba "$w/dupba.dtb" on on
+mkpack pack-noblob rec-noblob "$w/marker.dtb" on on
+mkpack pack-nodtb rec-nodtb "$w/marker.dtb" on on
+mkpack pack-raw rec-raw "$w/marker.dtb" on on
 for f in trunc v2 tail id pad addr page rd oldshim nop str adrp ptr; do
-	mkpack pack-$f rec-$f "$w/marker-nononce.dtb" on off
+	mkpack pack-$f rec-$f "$w/marker.dtb" on on
 done
 for f in $RAMOOPS_FIX $GOLD_FIX; do
-	mkpack pack-$f rec-$f "$w/$f.dtb" on off
+	mkpack pack-$f rec-$f "$w/$f.dtb" on on
 done
 # a right pack whose manifest names another parent and length; another
 # shim commit (the packer's default); another ramdisk
-mkpack pack-mlie rec-marker-nononce "$w/marker-nononce.dtb" on off
+mkpack pack-mlie rec-marker "$w/marker.dtb" on on
 mset pack-mlie parent_recovery_sha256 "$(printf '%064d' 0 | tr 0 c)"
 mset pack-mlie recovery_bytes 68151296
-mkpack pack-oldcommit rec-marker-nononce "$w/marker-nononce.dtb" on off
+mkpack pack-oldcommit rec-marker "$w/marker.dtb" on on
 mset pack-oldcommit shim_commit $OLDSHIM
-mkpack pack-rdlie rec-marker-nononce "$w/marker-nononce.dtb" on off
+mkpack pack-rdlie rec-marker "$w/marker.dtb" on on
 mset pack-rdlie ramdisk_sha256 "$(printf '%064d' 0 | tr 0 d)"
 # the packer's default ramdisk in a real loader, its own hash in the manifest
 MK_RD=$OLD_RAMDISK
-mkpack pack-oldrd rec-oldrd "$w/marker-nononce.dtb" on off
+mkpack pack-oldrd rec-oldrd "$w/marker.dtb" on on
 MK_RD=
 # Images whose embedded config sets CMDLINE_FORCE / BOOT_CONFIG
-for f in force bootconfig; do
+for f in force bootconfig initrd rand; do
 	MK_IMG=$w/Image-$f
-	mkpack pack-cfg$f rec-cfg$f "$w/marker-nononce.dtb" on off
+	mkpack pack-cfg$f rec-cfg$f "$w/marker.dtb" on on
 done
 MK_IMG=
 # recovery.img as a symlink to another pack's image (manifest hash matches)
@@ -495,12 +559,12 @@ cp "$w/pack-on/manifest.json" "$w/pack-link/manifest.json"
 mkdir "$w/pack-fifo"
 mkfifo "$w/pack-fifo/manifest.json" "$w/pack-fifo/recovery.img"
 # packer build output: allowed shape, and a bad one
-mkpack pack-build rec-marker-nononce "$w/marker-nononce.dtb" on off
+mkpack pack-build rec-marker "$w/marker.dtb" on on
 : > "$w/pack-build/loader-build.log"
 mkdir "$w/pack-build/shim-out" "$w/pack-build/shim-src"
 : > "$w/pack-build/shim-src/shim.c"
 ln -s ../shim-src/shim.c "$w/pack-build/shim-out/shim.c"
-mkpack pack-build-bad rec-marker-nononce "$w/marker-nononce.dtb" on off
+mkpack pack-build-bad rec-marker "$w/marker.dtb" on on
 mkdir "$w/pack-build-bad/loader-build.log" "$w/pack-build-bad/shim-out" "$w/pack-build-bad/shim-src"
 ln -s /etc/hostname "$w/pack-build-bad/shim-out/host"
 : > "$w/pack-build-bad/shim-src/recovery.tar"
@@ -591,8 +655,13 @@ case_() {
 		done
 		IFS=$oldifs
 	fi
-	if [ -n "$MUSTPASS" ] && ! grep -E '^PASS' "$w/out" | grep -qF -- "$MUSTPASS"; then
-		ok=0 miss="$miss [no PASS: $MUSTPASS]"
+	if [ -n "$MUSTPASS" ]; then	# "|" separates several
+		oldifs=$IFS
+		IFS='|'
+		for n in $MUSTPASS; do
+			grep -E '^PASS' "$w/out" | grep -qF -- "$n" || { ok=0; miss="$miss [no PASS: $n]"; }
+		done
+		IFS=$oldifs
 	fi
 	if [ $ok -eq 1 ]; then
 		pass=$((pass + 1))
@@ -613,7 +682,7 @@ GOLD="DTB structurally identical to the base trial DTB"
 SHIMOK="recovery.img loader is the shim bbea9590ba9b build"
 
 # daily (S1, S3)
-MUSTPASS="belongs to the checked Image"
+MUSTPASS="belongs to the checked Image|the Image's embedded config equals the validated base config|has no -dirty|with <hash> a prefix of --commit $rev"
 case_ "daily build, daily-shaped DTB" PASS - $D $WAIVE \
 	--mode daily --config "$dcfg" --image "$dimg" --dtb "$w/daily.dtb"
 case_ "daily build, no waiver: S1 flags the cpuidle notifier" FAIL \
@@ -658,37 +727,87 @@ case_ "S1: whitespace-form registrations (git fixture, no --vmlinux)" FAIL \
 	"drivers/fix/ws1.c:7 &ws1_nb: priority 255|drivers/fix/ws2.c:6 &ws2_nb: priority 300" \
 	--src "$w/srcfix" --mode daily --config "$dcfg" --image "$dimg" --dtb "$w/daily.dtb"
 case_ "S1: --vmlinux foreign to the Image" FAIL \
-	"does not contain build-id" --src "$tree" --vmlinux "$w/foreign/vmlinux" $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+	"does not contain build-id" $SRC --vmlinux "$w/foreign/vmlinux" $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 MUSTPASS="belongs to the checked Image"
 case_ "S1: right vmlinux beside an older foreign archive, no waiver" FAIL \
 	"&e9810_restart_nb: priority 2147483647 >= 255" \
-	--src "$tree" --vmlinux "$w/older/vmlinux" \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+	$SRC --vmlinux "$w/older/vmlinux" \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 case_ "S1: --vmlinux is a FIFO (input type checked, no hang)" ERROR\(2\) - \
-	--src "$tree" --vmlinux "$w/pack-fifo/manifest.json" $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+	$SRC --vmlinux "$w/pack-fifo/manifest.json" $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 MUSTPASS="symbol table complete"
 case_ "S1: --vmlinux of the trial build with the trial Image" PASS - $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 MUSTPASS="belongs to the checked Image"
 case_ "S1: trial vmlinux, anchor + cpuidle notifier stripped, no waiver" FAIL \
 	"anchor s3c2410wdt_restart missing|&e9810_restart_nb: priority 2147483647 >= 255" \
-	--src "$tree" --vmlinux "$w/strip1/vmlinux" \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+	$SRC --vmlinux "$w/strip1/vmlinux" \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 case_ "S1: trial vmlinux, local symbols discarded" FAIL \
-	"no local symbols (stripped)" --src "$tree" --vmlinux "$w/stripx/vmlinux" $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+	"no local symbols (stripped)" $SRC --vmlinux "$w/stripx/vmlinux" $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 case_ "S1: trial vmlinux, no .symtab" FAIL \
-	"no .symtab" --src "$tree" --vmlinux "$w/stripall/vmlinux" $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+	"no .symtab" $SRC --vmlinux "$w/stripall/vmlinux" $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 # trial (S2)
 MUSTPASS="carries the checked DTB exactly once"
 case_ "trial build, marker+nonce DTB, pack on/nonce, ledger" PASS - $T $WAIVE $L \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 MUSTPASS=$GOLD
-case_ "trial build, marker DTB without nonce, pack on/off" PASS - $T $WAIVE \
+case_ "trial build, marker DTB without nonce, pack on/off (every run has a nonce)" FAIL \
+	"trial DTB has /chosen crownlte,panic-test-nonce|manifest panic_test 'off' = on" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-nononce)
+# A10 variants (golden DTB gate)
+MUSTPASS="manifest dtb_variant 's2i' is"
+case_ "trial: s2i DTB (plan removed), dtb_variant s2i" PASS - $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/s2i.dtb" $(TP pack-s2i)
+MUSTPASS=$GOLD
+case_ "trial: s2i DTB, manifest dtb_variant no-sleep" FAIL "manifest dtb_variant 'no-sleep' is" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/s2i.dtb" $(TP pack-s2i-nsname)
+MUSTPASS=$GOLD
+case_ "trial: no-sleep DTB, manifest dtb_variant s2i" FAIL "manifest dtb_variant 's2i' is" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-marker-s2iname)
+MUSTPASS=$SHIMOK
+case_ "trial: the sleepu base as is (unattended plan) + marker + nonce" FAIL \
+	"golden: /exynos9810-sleep: extra property samsung,trial-sleep-plan|$GOLD|manifest dtb_variant 's2i' is" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/plain.dtb" $(TP pack-plain)
+MUSTPASS=$SHIMOK
+case_ "trial: partial removal (deep-on-usb-host kept)" FAIL \
+	"golden: /exynos9810-sleep: extra property samsung,trial-deep-on-usb-host|$GOLD|manifest dtb_variant 'no-sleep' is" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/partial.dtb" $(TP pack-partial)
+# Image <-> source commit
+MUSTPASS="has no -dirty"
+case_ "SRC: --commit an older commit (Image from another build)" FAIL \
+	"with <hash> a prefix of --commit $oldrev|manifest kernel_commit" $T $WAIVE --commit 80f45b2f3 \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
+MUSTPASS="has no -dirty"
+case_ "SRC: Image banner hash changed" FAIL "with <hash> a prefix of --commit $rev" $T $WAIVE \
+	--mode trial --image "$w/Image-banner" --dtb "$w/marker.dtb"
+MUSTPASS="the Image's embedded config equals the validated base config"
+case_ "SRC: Image release ends in -dirty" FAIL "has no -dirty|with <hash> a prefix of --commit" $T $WAIVE \
+	--mode trial --image "$w/Image-dirty" --dtb "$w/marker.dtb"
+MUSTPASS="with <hash> a prefix of --commit $rev"
+case_ "SRC: manifest kernel_commit is another commit" FAIL "manifest kernel_commit '$oldrev'" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-kc)
+# the golden config
+MUSTPASS=$SHIMOK
+case_ "CFG: embedded config with BLK_DEV_INITRD off" FAIL \
+	"golden config: CONFIG_BLK_DEV_INITRD is not set, base =y|the Image's embedded config equals the validated base config" \
+	$T $WAIVE --mode trial --image "$w/Image-initrd" --dtb "$w/marker.dtb" $(TP pack-cfginitrd)
+RSYM=$(cat "$w/rand-sym")
+MUSTPASS=$SHIMOK
+case_ "CFG: embedded config with CONFIG_$RSYM off (random pick)" FAIL \
+	"golden config: CONFIG_$RSYM is not set, base =y" \
+	$T $WAIVE --mode trial --image "$w/Image-rand" --dtb "$w/marker.dtb" $(TP pack-cfgrand)
+case_ "CFG: --base-config not the pinned one (the trial config)" FAIL \
+	"is the validated r13/r15 embedded config|equals the validated base config: not compared" $T $WAIVE \
+	--mode trial --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on) --base-config "$tcfg"
+MUSTPASS="with <hash> a prefix of --commit $rev"
+case_ "CFG: daily Image checked as trial (allowlist values per mode)" FAIL \
+	"golden config: CONFIG_CROWNLTE_TRIAL_PANIC_RESET is not set, the trial allowlist entry wants =y" $D $WAIVE \
+	--mode trial --image "$dimg" --dtb "$w/marker.dtb" $(TP pack-on)
 MUSTPASS="marker or nonce in the DTB => trial Image"
 case_ "trial build, P0a shape (nonce, no marker), pack off/nonce" PASS - $T $WAIVE $L \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/nonce-only.dtb" $(TP pack-nonce)
@@ -747,22 +866,22 @@ case_ "trial: no_console_suspend after \"--\"" FAIL "no_console_suspend before a
 MUSTPASS=$SHIMOK
 case_ "trial: embedded config CMDLINE_FORCE=y, clean --config" FAIL \
 	"config: CONFIG_CMDLINE_FORCE not =y|is byte-identical to the Image's embedded config (CONFIG_CMDLINE_FORCE absent, embedded y" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$w/Image-force" --dtb "$w/marker-nononce.dtb" $(TP pack-cfgforce)
+	$T $WAIVE --mode trial --config "$tcfg" --image "$w/Image-force" --dtb "$w/marker.dtb" $(TP pack-cfgforce)
 MUSTPASS=$SHIMOK
 case_ "trial: embedded config CMDLINE_FORCE=y, no --config" FAIL "config: CONFIG_CMDLINE_FORCE not =y" \
-	$T $WAIVE --mode trial --image "$w/Image-force" --dtb "$w/marker-nononce.dtb" $(TP pack-cfgforce)
+	$T $WAIVE --mode trial --image "$w/Image-force" --dtb "$w/marker.dtb" $(TP pack-cfgforce)
 MUSTPASS=$SHIMOK
 case_ "trial: embedded config BOOT_CONFIG=y, no --config" FAIL "config: CONFIG_BOOT_CONFIG not =y" \
-	$T $WAIVE --mode trial --image "$w/Image-bootconfig" --dtb "$w/marker-nononce.dtb" $(TP pack-cfgbootconfig)
+	$T $WAIVE --mode trial --image "$w/Image-bootconfig" --dtb "$w/marker.dtb" $(TP pack-cfgbootconfig)
 MUSTPASS="config: CONFIG_CMDLINE_FORCE not =y"
 case_ "trial: --config with CMDLINE_FORCE=y, the Image's own is clean" FAIL \
 	"is byte-identical to the Image's embedded config (CONFIG_CMDLINE_FORCE y, embedded absent)" $T $WAIVE \
-	--mode trial --config "$w/config-force" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-nononce)
+	--mode trial --config "$w/config-force" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 MUSTPASS="config: CONFIG_BOOT_CONFIG not =y"
 case_ "trial: --config with BOOT_CONFIG=y, the Image's own is clean" FAIL \
 	"is byte-identical to the Image's embedded config (CONFIG_BOOT_CONFIG y, embedded is not set)" $T $WAIVE \
-	--mode trial --config "$w/config-bootconfig" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-nononce)
-case_ "trial build, nonce pack without --ledger-dir" FAIL "--ledger-dir not given" $T $WAIVE \
+	--mode trial --config "$w/config-bootconfig" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
+case_ "trial build, nonce pack without --ledger-dir" FAIL "--ledger-dir not given" $T0 $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 case_ "trial build, nonce already in the ledger" FAIL "nonce $NONCE not reserved yet" $T $WAIVE \
 	--ledger-dir "$w/ledger-used" \
@@ -783,7 +902,8 @@ MUSTPASS="manifest panic_reset 'off' = marker off"
 case_ "trial: old node-form marker" FAIL "no node compatible samsung,trial-panic-reset|golden: extra node /trial-panic-reset@14060000" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/nodeform.dtb" $(TP pack-nodeform)
 MUSTPASS=$SHIMOK
-case_ "trial build, r13 DTB (no marker), pack off/off" PASS - $T $WAIVE \
+case_ "trial build, r13 sleepu DTB as is (plan, no marker, no nonce), pack off/off" FAIL \
+	"$GOLD|trial DTB has /chosen crownlte,panic-test-nonce|manifest panic_test 'off' = on" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
 case_ "trial build, r13 DTB, no --pack" FAIL "manifest checks: no --pack given" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb"
@@ -810,73 +930,73 @@ case_ "S4: recovery.img is a symlink" FAIL \
 	--pack "$w/pack-link" --expect-recovery-sha256 "$(sha "$w/pack-on")"
 case_ "S4: manifest.json and recovery.img are FIFOs (no hang)" FAIL \
 	"pack has manifest.json as a regular file (special file)|pack has recovery.img as a regular file (special file)|no special file in the pack" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" \
 	--pack "$w/pack-fifo" --expect-recovery-sha256 "$(printf '%064d' 0)"
 case_ "S4: reference r15 recovery.img is a FIFO (no hang)" FAIL \
 	"reference r15 recovery.img --ref-recovery" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-nononce) \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on) \
 	--ref-recovery "$w/pack-fifo/recovery.img"
 case_ "S4: recovery.img loader without the Image and the DTB" FAIL \
 	"carries the checked Image exactly once|carries the checked DTB exactly once|Image slot|DTB slot" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-noblob)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-noblob)
 MUSTPASS="carries the checked Image exactly once"
 case_ "S4: recovery.img loader with the Image but not the DTB" FAIL \
 	"carries the checked DTB exactly once|DTB slot" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-nodtb)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-nodtb)
 case_ "S4: recovery.img is no Android boot image" FAIL \
 	"is an Android boot image|carries the checked Image exactly once|$SHIMOK" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-raw)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-raw)
 case_ "S4: declared dt part past the end of the file (loader holds both blobs)" FAIL \
 	"dt part (307200 bytes at" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-trunc)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-trunc)
 case_ "S4: AOSP header_version 2 word at 40" FAIL "AOSP header_version 2" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-v2)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-v2)
 case_ "S4: data after SEANDROIDENFORCE" FAIL "is not all zero" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-tail)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-tail)
 case_ "S4: header id not the SHA-1 of the parts" FAIL "is not the SHA-1 of the parts" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-id)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-id)
 case_ "S4: data in the kernel part's page padding" FAIL "kernel part: padding" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-pad)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-pad)
 case_ "S4: kernel load address zeroed" FAIL "header kernel_addr at 12 is 00000000" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-addr)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-addr)
 case_ "S4: one extra zero page" FAIL "file size 68151296, the packer writes exactly the partition length 68149248" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-page)
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-page)
 case_ "S4: ramdisk part not the parent's (id matching)" FAIL "ramdisk part sha256" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-rd)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-rd)
 MUSTPASS="laid out as the packer writes it"
 case_ "S4: manifest names another parent and length" FAIL \
 	"manifest parent_recovery_sha256 is the validated parent|manifest recovery_bytes is the partition length" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-mlie)
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-mlie)
 # S4: the shim build
 MUSTPASS=$SHIMOK
 case_ "S4: manifest shim_commit fa18bcf4 (the packer's default)" FAIL "manifest shim_commit is bbea9590ba9b" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-oldcommit)
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-oldcommit)
 MUSTPASS=$SHIMOK
 case_ "S4: manifest ramdisk_sha256 not the loader's ramdisk" FAIL "manifest ramdisk_sha256" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-rdlie)
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-rdlie)
 MUSTPASS=$SHIMOK
 case_ "S4: packer's default ramdisk, manifest hash matching it" FAIL \
 	"the loader's ramdisk slot is the validated trial ramdisk 2ff23fe1a0b7983e (292511 bytes, sha256 7703405b|manifest ramdisk_sha256 is the validated trial ramdisk 2ff23fe1a0b7983e ('7703405b" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-oldrd)
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-oldrd)
 MUSTPASS="manifest shim_commit is bbea9590ba9b"
 case_ "S4: loader built from shim fa18bcf4, manifest says bbea9590" FAIL \
 	"loader not the r15 shim build: |$SHIMOK" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-oldshim)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-oldshim)
 case_ "S4: loader with a call NOPed" FAIL "loader not the r15 shim build: text byte|$SHIMOK" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-nop)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-nop)
 case_ "S4: loader with a changed string" FAIL "loader not the r15 shim build: data byte|$SHIMOK" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-str)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-str)
 case_ "S4: loader with an ADRP pair aimed 8 bytes off" FAIL "loader not the r15 shim build: ADRP pair at|$SHIMOK" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-adrp)
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-adrp)
 case_ "S4: loader with an unrelocated data pointer" FAIL "loader not the r15 shim build: u64 at|$SHIMOK" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-ptr)
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-ptr)
 MUSTPASS="laid out as the packer writes it"
 case_ "S4: packer build output, --allow-build-dirs" PASS - $T $WAIVE --allow-build-dirs \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-build)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-build)
 case_ "S4: packer build output without --allow-build-dirs" FAIL "extra: loader-build.log" $T $WAIVE \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-build)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-build)
 case_ "S4: bad build output (dir log, outside link, .tar)" FAIL \
 	"loader-build.log is a regular file (directory)|points outside it|no .tar" $T $WAIVE --allow-build-dirs \
-	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-build-bad)
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-build-bad)
 echo "selftest: $pass ok, $fail bad"
 [ "$fail" -eq 0 ]
