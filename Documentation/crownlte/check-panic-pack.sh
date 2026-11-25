@@ -28,11 +28,17 @@
 #    >= 255 other than the diagnostic guard in the sources at REV (files are
 #    selected by identifier, calls and .priority parsed with any legal
 #    whitespace). With --vmlinux, and only when that vmlinux's GNU build-id
-#    note is inside the Image, a registration counts as not linked when the
-#    symbol it registers (the &notifier_block, its notifier_call for a
-#    member notifier, or the handler callback) is absent from that vmlinux's
-#    symbol table; a registration whose symbol cannot be named counts as
-#    linked. Otherwise S1 FAILs and every registration counts as linked.
+#    note is inside the Image and its symbol table is shown complete (a
+#    .symtab with local symbols, holding every anchor: the guard's
+#    notifier_block and callback, the watchdog core's restart notifier and
+#    the s3c2410 watchdog's .restart op, each built in by the config), a
+#    registration counts as not linked when the symbol it registers (the
+#    &notifier_block, its notifier_call for a member notifier, or the
+#    handler callback) is absent from that vmlinux's symbol table; a
+#    registration whose symbol cannot be named counts as linked. Otherwise
+#    S1 FAILs and every registration counts as linked. (A symbol stripped
+#    by name that is no anchor cannot be detected: the vmlinux is trusted
+#    as the build wrote it, the anchors catch the usual strip modes.)
 #    The DT-only mmc-pwrseq-emmc handler counts only if the DTB has an
 #    available node for it; --waive accepts a reviewed handler and prints it.
 #    The DTB's /psci compatible is printed and must equal the manifest's.
@@ -47,7 +53,11 @@
 #    reset:" and "panic-test:" strings in its Image; manifest panic_reset
 #    on|off and panic_test <nonce>|off equal the DTB; the Image strings
 #    agree with the config; no_console_suspend in bootargs; one
-#    ramoops@fed10000, available (no status, or "okay"/"ok"), reg size
+#    ramoops@fed10000, available (no status, or "okay"/"ok"), compatible
+#    "ramoops" (what fs/pstore/ram.c and of_platform's reserved-memory
+#    list match, strcasecmp on any entry), the only available node with
+#    that compatible (ramoops probes once), no ramoops.mem_address/mem_size
+#    in bootargs (a module-parameter instance would probe first), reg size
 #    0x8000, console-size 0x4000; PSTORE_RAM=y, PSTORE_CONSOLE=y;
 #    daily_boot_sha256 64 hex.
 # S3 (daily): both options not set (TRIAL_PANIC_RESET as an "is not set"
@@ -63,9 +73,14 @@
 #    special file, a .tar, .tar.md5 or boot.img; recovery_sha256 =
 #    sha256(recovery.img) = --expect-recovery-sha256; Image_sha256 and
 #    dtb_sha256 equal the given Image and DTB; recovery.img is an Android
-#    boot image whose kernel part (the shim loader) carries the exact bytes
-#    of the given Image and of the given DTB, each exactly once (as the
-#    verify-su-r*.py scripts locate them).
+#    boot image laid out exactly as pack-rom-ram.py writes it (Samsung v0
+#    header, page 2048, the word at 40 is dt_size, not an AOSP
+#    header_version 1-4; kernel, ramdisk, second, dt each from a page
+#    boundary, zero-padded to the next, all inside the file; then
+#    SEANDROIDENFORCE; then only zeros; file size a page multiple; header
+#    id = SHA-1 of the sections and their sizes); its kernel part (the shim
+#    loader) carries the exact bytes of the given Image and of the given
+#    DTB, each exactly once (as the verify-su-r*.py scripts locate them).
 #
 # Prints one PASS/FAIL/INFO/WAIVED line per assertion and a RESULT line.
 # Exit 0: all pass. 1: an assertion failed. 2: usage or input error.
@@ -344,12 +359,19 @@ def elf_build_id_note(d, secs):
     return None
 
 def elf_symbols(d, secs):
-    """names of all defined symbols in .symtab (local and global); a
-    compiler suffix (foo.llvm.123, foo.cold) also adds the bare name"""
-    names = set()
+    """(names, entries, locals, tables): names of all defined symbols in
+    the SHT_SYMTAB sections (local and global; a compiler suffix such as
+    foo.llvm.123 or foo.cold also adds the bare name), how many defined
+    entries there are and how many of those are local, and how many
+    SHT_SYMTAB sections with an SHT_STRTAB there are (.dynsym is not read:
+    it holds exported symbols only)"""
+    names, nent, nloc, tables = set(), 0, 0, 0
     for sh in secs:
         if sh[1] != 2:			# SHT_SYMTAB
             continue
+        if not 0 < sh[6] < len(secs) or secs[sh[6]][1] != 3:	# sh_link -> SHT_STRTAB
+            continue
+        tables += 1
         stro, ent = secs[sh[6]][4], sh[9] or 24
         for p in range(sh[4], sh[4] + sh[5] - ent + 1, ent):
             st_name, info = struct.unpack_from("<IB", d, p)
@@ -359,7 +381,17 @@ def elf_symbols(d, secs):
             n = d[stro + st_name:d.index(b"\0", stro + st_name)].decode("ascii", "replace")
             names.add(n)
             names.add(n.split(".")[0])
-    return names
+            nent += 1
+            nloc += (info >> 4) == 0	# STB_LOCAL
+    return names, nent, nloc, tables
+
+# Symbols every vmlinux of this series links (with the option that builds
+# them in): if one is missing the symbol table is incomplete (stripped), and
+# an absent symbol proves nothing.
+ANCHORS = (("diagnostic_guard", "EXYNOS9810_DIAGNOSTIC_RESTART"),
+           ("diagnostic_restart_guard", "EXYNOS9810_DIAGNOSTIC_RESTART"),
+           ("watchdog_restart_notifier", "WATCHDOG"),
+           ("s3c2410wdt_restart", "S3C2410_WATCHDOG"))
 
 # The vmlinux symbol table decides what is linked, and only for the vmlinux
 # whose build-id the Image carries (no archive or object list is trusted).
@@ -377,17 +409,31 @@ if a.vmlinux:
         why = "the Image does not contain build-id %s" % note[-20:].hex()
     else:
         why = None
-        syms = elf_symbols(vd, secs)
-        if not syms:
-            why = "no symbol table"
-            syms = None
+        syms, nent, nloc, tables = elf_symbols(vd, secs)
     del vd
     if why:
         rep(False, S, "--vmlinux %s belongs to the checked Image: %s; every registration "
             "counts as linked" % (a.vmlinux, why))
     else:
         rep(True, S, "--vmlinux %s belongs to the checked Image (its build-id %s is in the "
-            "Image; %d symbols)" % (a.vmlinux, note[-20:].hex(), len(syms)))
+            "Image)" % (a.vmlinux, note[-20:].hex()))
+        # absence in the table means "not linked" only for a complete table
+        gaps = []
+        if not tables or not syms:
+            gaps.append("no .symtab")
+        elif not nloc:
+            gaps.append("no local symbols (stripped)")
+        for sym, opt in ANCHORS:
+            if cfg.get(opt) != "y":
+                gaps.append("anchor %s: CONFIG_%s not =y" % (sym, opt))
+            elif sym not in syms:
+                gaps.append("anchor %s missing" % sym)
+        rep(not gaps, S, "--vmlinux symbol table complete: .symtab with %d defined symbols (%d local), "
+            "anchors %s%s" % (nent, nloc, ", ".join(s for s, _ in ANCHORS),
+                              "" if not gaps else " (" + "; ".join(gaps) +
+                              "): every registration counts as linked"))
+        if gaps:
+            syms = None
 
 def linked(names):
     """None: the symbols could not be named -> linked; else any present"""
@@ -637,14 +683,24 @@ if a.mode == "trial":
     else:
         rep(False, S, "manifest checks: no --pack given")
     args_ = strlist(chosen.get("bootargs"))
-    rep("no_console_suspend" in (args_[0].split() if args_ else []), S,
-        "/chosen bootargs has no_console_suspend")
+    toks = args_[0].split() if args_ else []
+    rep("no_console_suspend" in toks, S, "/chosen bootargs has no_console_suspend")
+    rp = [t for t in toks if t.split("=")[0] in ("ramoops.mem_address", "ramoops.mem_size")]
+    rep(not rp, S, "/chosen bootargs has no ramoops.mem_address/mem_size (a parameter "
+        "instance would probe before the DT node)%s" % (" (" + " ".join(rp) + ")" if rp else ""))
     ro = [n for n in order if n.rsplit("/", 1)[-1] == "ramoops@fed10000"]
     rep(len(ro) == 1, S, "one ramoops@fed10000 node (%s)" % (", ".join(ro) or "none"))
     if len(ro) == 1:
         st = nodes[ro[0]].get("status")
         rep(available(ro[0]), S, "ramoops@fed10000 available (status %s)" %
             ("absent" if st is None else repr(st)))
+        # fs/pstore/ram.c dt_match and of_platform's reserved_mem_matches
+        # (which creates the device) both match "ramoops"
+        rep(compatible(ro[0], "ramoops"), S, "ramoops@fed10000 compatible \"ramoops\" (%s)" %
+            (", ".join(strlist(nodes[ro[0]].get("compatible"))) or "no compatible"))
+        other = [n for n in order if n != ro[0] and available(n) and compatible(n, "ramoops")]
+        rep(not other, S, "no other available node compatible \"ramoops\" (ramoops probes "
+            "once)%s" % (" (" + ", ".join(other) + ")" if other else ""))
         r = reg0(ro[0])
         cs = nodes[ro[0]].get("console-size")
         rep(r is not None and r[1] == 0x8000, S, "ramoops reg size 0x8000 (%s)" % ("%#x" % r[1] if r else "unreadable"))
@@ -672,15 +728,54 @@ else:
         (" (" + ", ".join(tp[:6]) + (" ..." if len(tp) > 6 else "") + ")" if tp else ""))
 
 # ---- S4 -----------------------------------------------------------------
+BOOT_PAGE = 2048
+BOOT_PARTS = (("kernel", 8), ("ramdisk", 16), ("second", 24), ("dt", 40))
+
 def boot_loader(d):
-    """kernel part of an Android boot image v0-v2 (the shim loader that
-    carries the Image, DTB and ramdisk); (bytes or None, text)"""
-    if len(d) < 48 or d[:8] != b"ANDROID!":
-        return None, "not an Android boot image (no ANDROID! magic)"
-    ksize, page = struct.unpack_from("<I", d, 8)[0], struct.unpack_from("<I", d, 36)[0]
-    if page < 2048 or page & (page - 1) or page + ksize > len(d) or not ksize:
-        return None, "bad header (page %d, kernel %d bytes, file %d)" % (page, ksize, len(d))
-    return d[page:page + ksize], "kernel part %d bytes at %d" % (ksize, page)
+    """the kernel part (the shim loader that carries the Image, DTB and
+    ramdisk) of a boot image laid out as pack-rom-ram.py writes it: the
+    Samsung v0 header of the parent RECOVERY (page 2048, the word at 40 is
+    dt_size), kernel/ramdisk/second/dt each from a page boundary and
+    zero-padded to the next, SEANDROIDENFORCE, then zeros to the partition
+    size; id = SHA-1 over each part and its u32 size (dt only if not
+    empty) + 12 zero bytes. (bytes or None, text)"""
+    if len(d) < BOOT_PAGE or d[:8] != b"ANDROID!":
+        return None, "not an Android boot image (no ANDROID! magic or shorter than a header)"
+    page = struct.unpack_from("<I", d, 36)[0]
+    if page != BOOT_PAGE:
+        return None, "page size %d, the packer writes %d" % (page, BOOT_PAGE)
+    if 1 <= struct.unpack_from("<I", d, 40)[0] <= 4:
+        return None, "AOSP header_version %d at 40, the packer writes the Samsung v0 " \
+            "header (dt_size there)" % struct.unpack_from("<I", d, 40)[0]
+    if len(d) % page:
+        return None, "file size %d is not a multiple of the page %d" % (len(d), page)
+    pos, parts, lay = page, {}, []
+    for name, field in BOOT_PARTS:
+        ln = struct.unpack_from("<I", d, field)[0]
+        end = pos + (ln + page - 1) // page * page
+        if end > len(d):
+            return None, "%s part (%d bytes at %d) extends past the end of the file (%d bytes)" % \
+                (name, ln, pos, len(d))
+        if any(d[pos + ln:end]):
+            return None, "%s part: padding to the page boundary not zero" % name
+        parts[name] = d[pos:pos + ln]
+        lay.append("%s %d@%d" % (name, ln, pos))
+        pos = end
+    if not parts["kernel"]:
+        return None, "empty kernel part"
+    if d[pos:pos + 16] != b"SEANDROIDENFORCE":
+        return None, "no SEANDROIDENFORCE right after the parts (at %d)" % pos
+    if any(d[pos + 16:]):
+        return None, "data after SEANDROIDENFORCE (at %d) is not all zero" % (pos + 16)
+    h = hashlib.sha1()
+    for name, _ in BOOT_PARTS:
+        if name != "dt" or parts["dt"]:
+            h.update(parts[name])
+            h.update(struct.pack("<I", len(parts[name])))
+    if d[576:608] != h.digest() + bytes(12):
+        return None, "header id %s is not the SHA-1 of the parts (%s)" % (d[576:596].hex(), h.hexdigest())
+    return parts["kernel"], "Samsung v0, page %d, %s, trailer at %d, zero to %d, id ok" % \
+        (page, ", ".join(lay), pos, len(d))
 
 if a.pack and pack_kind["."] != "directory":
     rep(False, "S4", "--pack %s is a real directory (%s): nothing in it read" % (a.pack, pack_kind["."]))
@@ -736,12 +831,13 @@ elif a.pack:
         rh = hashlib.sha256(rd).hexdigest()
         loader, ltxt = boot_loader(rd)
         del rd
-    rep(loader is not None, S, "recovery.img is an Android boot image (%s)" % ltxt)
+    rep(loader is not None, S, "recovery.img is an Android boot image laid out as the packer writes it (%s)" % ltxt)
     for nm, blob in (("Image", image), ("DTB", dtb)):
         at = loader.find(blob) if loader is not None else -1
         again = loader.find(blob, at + 1) if at >= 0 else -1
         rep(at >= 0 and again < 0, S, "recovery.img loader carries the checked %s exactly once (%s)" %
-            (nm, "not found" if at < 0 else "at %d" % at if again < 0 else "at %d and %d" % (at, again)))
+            (nm, "not checked: no valid boot image" if loader is None else
+             "not found" if at < 0 else "at %d" % at if again < 0 else "at %d and %d" % (at, again)))
     ms = mget("recovery_sha256")
     rep(rh is not None and ms == rh, S, "manifest recovery_sha256 %s = sha256(recovery.img) %s" % (ms, rh))
     exp = a.expect_recovery_sha256

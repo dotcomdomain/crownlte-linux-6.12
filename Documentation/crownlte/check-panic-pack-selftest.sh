@@ -13,12 +13,17 @@
 # DTBs with the marker property on the diagnostic-restart node and a
 # /chosen nonce, a nonce only (P0a shape), a nonce outside /chosen, the
 # marker on a node the kernel does not select, a bad reg, the old node
-# form, a disabled ramoops, daily-shaped DTBs; Android boot images whose
-# loader carries the trial Image and every fixture DTB (or not); small packs
-# right or wrong on purpose, one with FIFOs; a PC ledger copy; a git tree
-# with whitespace-form restart registrations; a foreign vmlinux; the right
-# vmlinux beside an older foreign archive; a daily Image with bare trial
-# strings appended.
+# form, a ramoops disabled, without or with an upper-case compatible,
+# behind a second ramoops node or a ramoops.mem_size parameter,
+# daily-shaped DTBs; Android boot images in the packer's layout whose
+# loader carries the trial Image and every fixture DTB (or not), and five
+# with a layout fault (ramdisk past EOF, AOSP header_version, data after
+# the trailer, wrong id, dirty padding); small packs right or wrong on
+# purpose, one with FIFOs; a PC ledger copy; a git tree with
+# whitespace-form restart registrations; a foreign vmlinux; the right
+# vmlinux beside an older foreign archive; the trial vmlinux stripped three
+# ways (an anchor by name, local symbols, .symtab; needs llvm-objcopy, or
+# OBJCOPY=); a daily Image with bare trial strings appended.
 # Every case states the expected result and, for a FAIL, the assertions
 # that must fail ("|" separates several). MUSTPASS names an assertion that
 # must also PASS. Each checker run is bounded by a timeout (a hang is BAD).
@@ -39,6 +44,7 @@ TMO=${SELFTEST_TIMEOUT:-300}
 
 # -- DTB fixtures
 "$dtc" -q -I dtb -O dts -o "$w/base.dts" "$dtb"
+OBJCOPY=${OBJCOPY:-$(command -v llvm-objcopy-18 || command -v llvm-objcopy || echo llvm-objcopy)}
 python3 -I - "$w" "$NONCE" <<'PY'
 import re, sys
 w, nonce = sys.argv[1:]
@@ -71,6 +77,19 @@ put("nonce-diag", prop(mk, 'crownlte,panic-test-nonce = "%s"' % nonce))
 ro, n = re.subn(r"(\n\t*ramoops@fed10000 \{\n)", r'\1\t\t\tstatus = "disabled";\n', mk, count=1)
 assert n == 1 and ro.count("ramoops@fed10000 {") == 1
 put("ramoops-off", ro)
+# ramoops@fed10000 without a compatible: Linux never instantiates it
+RC = '\n\t\tramoops@fed10000 {\n\t\t\tcompatible = "ramoops";\n'
+assert mk.count(RC) == 1
+put("ramoops-nocompat", mk.replace(RC, '\n\t\tramoops@fed10000 {\n'))
+# the compatible in another case: strcasecmp matches it
+put("ramoops-case", mk.replace(RC, '\n\t\tramoops@fed10000 {\n\t\t\tcompatible = "RAMOOPS";\n'))
+# a second available ramoops before it (that one probes, ours does not)
+put("ramoops-two", mk.replace(RC, '\n\t\tramoops-first@fed08000 {\n\t\t\tcompatible = "ramoops";\n'
+                              '\t\t\treg = <0x00 0xfed08000 0x8000>;\n\t\t};\n' + RC))
+# a module-parameter ramoops instance in bootargs
+BA = 'bootargs = "panic=30 '
+assert mk.count(BA) == 1
+put("ramoops-param", mk.replace(BA, 'bootargs = "ramoops.mem_size=0x8000 panic=30 '))
 # a disabled first node: the kernel selects it, so no guard and no route
 put("dupdis", before(mk, "\tdiagnostic-restart-shadow@14060000 {\n\t\tcompatible = %s;\n"
                      "\t\treg = <0x00 0x14060000 0x4000>;\n\t\tstatus = \"disabled\";\n\t};\n" % COMPAT))
@@ -95,31 +114,60 @@ put("daily-marker", prop(dt, "samsung,trial-panic-reset"))
 # a nonce outside /chosen in a daily-shaped DTB
 put("daily-nonce", prop(dt, 'crownlte,panic-test-nonce = "%s"' % nonce))
 PY
-FIX="marker marker-nononce nonce-only nonce-diag ramoops-off dupdis dup2 reg2 markerval nodeform daily daily-marker daily-nonce"
+FIX="marker marker-nononce nonce-only nonce-diag ramoops-off ramoops-nocompat ramoops-case ramoops-two ramoops-param dupdis dup2 reg2 markerval nodeform daily daily-marker daily-nonce"
 for f in $FIX; do
 	"$dtc" -q -I dts -O dtb -o "$w/$f.dtb" "$w/$f.dts"
 done
 
-# -- recovery images: an Android boot image (v0 header, page 2048) whose
-#    kernel part is a loader carrying the blobs, as the shim packer builds it
-#    rec-all: the trial Image and every DTB above; rec-nodtb: the Image only;
-#    rec-noblob: neither; rec-raw: no boot image at all
+# -- recovery images laid out as pack-rom-ram.py writes them: the Samsung v0
+#    header (page 2048, dt_size at 40), kernel (a loader carrying the blobs,
+#    as the shim build makes it), a 20-byte ramdisk, no second, a dt part,
+#    each page-padded, SEANDROIDENFORCE, zeros to the partition size, id =
+#    SHA-1 of the parts. rec-all: the trial Image and every DTB above;
+#    rec-nodtb: the Image only; rec-noblob: neither; rec-raw: no boot image.
+#    Layout faults, each with the rec-all loader: rec-trunc (the declared
+#    ramdisk runs past the end of the file), rec-v2 (an AOSP header_version
+#    2 word at 40), rec-tail (a byte after the trailer), rec-id (wrong id),
+#    rec-pad (data in a part's page padding)
 python3 -I - "$w" "$timg" "$dtb" $FIX <<'PY'
-import os, struct, sys
+import hashlib, os, struct, sys
 w, img, base, fix = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 rd = lambda p: open(p, "rb").read()
-def bootimg(name, blobs):
+PG = 2048
+pad = lambda b: b + bytes(-len(b) % PG)
+def bootimg(name, blobs, fault=None):
     loader = b"".join(os.urandom(4096) + b for b in blobs) + os.urandom(4096)
-    hdr = b"ANDROID!" + struct.pack("<8I", len(loader), 0x10008000, 0, 0x11000000, 0, 0,
-                                    0x10000100, 2048) + bytes(1632 - 40)
-    pad = lambda b: b + bytes(-len(b) % 2048)
+    if fault == "pad" and not len(loader) % PG:
+        loader += os.urandom(1)		# leave padding to corrupt
+    ramdisk, dt = os.urandom(8192 if fault == "trunc" else 20), os.urandom(5000)
+    parts = [loader, ramdisk, b"", dt]
+    hdr = bytearray(b"ANDROID!" + struct.pack("<10I", len(loader), 0x10008000, len(ramdisk),
+                    0x11000000, 0, 0, 0x10000100, PG, 2 if fault == "v2" else len(dt),
+                    0x200001a8) + bytes(PG - 48))
+    h = hashlib.sha1()
+    for p in parts:
+        h.update(p)
+        h.update(struct.pack("<I", len(p)))
+    hdr[576:608] = (os.urandom(20) if fault == "id" else h.digest()) + bytes(12)
+    body = bytes(hdr) + b"".join(pad(p) for p in parts) + b"SEANDROIDENFORCE"
+    if fault == "pad":		# a byte in the kernel part's page padding
+        k = PG + len(loader)
+        body = body[:k] + b"\1" + body[k + 1:]
+    body = pad(body) + bytes(4 * PG)		# zeros to the "partition" size
+    if fault == "tail":
+        body = body[:-100] + b"\1" + body[-99:]
+    if fault == "trunc":		# the file ends in the ramdisk
+        body = body[:PG + len(pad(loader)) + 4096]
     with open("%s/%s.img" % (w, name), "wb") as f:
-        f.write(pad(hdr) + pad(loader))
+        f.write(body)
 dtbs = [rd(base)] + [rd("%s/%s.dtb" % (w, x)) for x in fix]
 assert len(set(dtbs)) == len(dtbs)
-bootimg("rec-all", [rd(img)] + dtbs)
+all_ = [rd(img)] + dtbs
+bootimg("rec-all", all_)
 bootimg("rec-nodtb", [rd(img)])
 bootimg("rec-noblob", [])
+for f in ("trunc", "v2", "tail", "id", "pad"):
+    bootimg("rec-" + f, all_, f)
 open(w + "/rec-raw.img", "wb").write(os.urandom(65536))
 PY
 
@@ -159,6 +207,12 @@ mkpack pack-ramoops-off rec-all "$w/ramoops-off.dtb" on off
 mkpack pack-noblob rec-noblob "$w/marker-nononce.dtb" on off
 mkpack pack-nodtb rec-nodtb "$w/marker-nononce.dtb" on off
 mkpack pack-raw rec-raw "$w/marker-nononce.dtb" on off
+for f in trunc v2 tail id pad; do
+	mkpack pack-$f rec-$f "$w/marker-nononce.dtb" on off
+done
+for f in nocompat case two param; do
+	mkpack pack-ramoops-$f rec-all "$w/ramoops-$f.dtb" on off
+done
 # recovery.img as a symlink to another pack's image (manifest hash matches)
 mkdir "$w/pack-link"
 ln -s ../pack-on/recovery.img "$w/pack-link/recovery.img"
@@ -219,6 +273,15 @@ ln -s "$tobj/vmlinux" "$w/older/vmlinux"
 printf 'int x;\n' | cc -x c -c -o "$w/older/x.o" -
 ar rc "$w/older/vmlinux.a" "$w/older/x.o"
 touch -d '2020-01-01' "$w/older/vmlinux.a"
+
+# -- the trial vmlinux stripped (same build-id note): an anchor and the
+#    cpuidle notifier stripped by name; all local symbols discarded; no
+#    .symtab at all. Absent symbols must not count as "not linked".
+mkdir "$w/strip1" "$w/stripx" "$w/stripall"
+"$OBJCOPY" --strip-symbol=s3c2410wdt_restart --strip-symbol=e9810_restart_nb \
+	"$tobj/vmlinux" "$w/strip1/vmlinux"
+"$OBJCOPY" --discard-all "$tobj/vmlinux" "$w/stripx/vmlinux"
+"$OBJCOPY" --strip-all "$tobj/vmlinux" "$w/stripall/vmlinux"
 
 # -- a daily Image with the bare trial prefixes (no trailing space) appended
 cp "$dimg" "$w/Image-bare"
@@ -310,8 +373,19 @@ case_ "S1: right vmlinux beside an older foreign archive, no waiver" FAIL \
 case_ "S1: --vmlinux is a FIFO (input type checked, no hang)" ERROR\(2\) - \
 	--src "$tree" --vmlinux "$w/pack-fifo/manifest.json" $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
-MUSTPASS="belongs to the checked Image"
+MUSTPASS="symbol table complete"
 case_ "S1: --vmlinux of the trial build with the trial Image" PASS - $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+MUSTPASS="belongs to the checked Image"
+case_ "S1: trial vmlinux, anchor + cpuidle notifier stripped, no waiver" FAIL \
+	"anchor s3c2410wdt_restart missing|&e9810_restart_nb: priority 2147483647 >= 255" \
+	--src "$tree" --vmlinux "$w/strip1/vmlinux" \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+case_ "S1: trial vmlinux, local symbols discarded" FAIL \
+	"no local symbols (stripped)" --src "$tree" --vmlinux "$w/stripx/vmlinux" $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
+case_ "S1: trial vmlinux, no .symtab" FAIL \
+	"no .symtab" --src "$tree" --vmlinux "$w/stripall/vmlinux" $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$dtb" $(TP pack-off)
 # trial (S2)
 MUSTPASS="carries the checked DTB exactly once"
@@ -332,6 +406,18 @@ case_ "trial: nonce outside /chosen" FAIL "crownlte,panic-test-nonce only in /ch
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/nonce-diag.dtb" $(TP pack-nonce-diag)
 case_ "trial: ramoops@fed10000 disabled" FAIL "ramoops@fed10000 available" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-off.dtb" $(TP pack-ramoops-off)
+case_ "trial: ramoops@fed10000 without a compatible" FAIL "ramoops@fed10000 compatible \"ramoops\"" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-nocompat.dtb" \
+	$(TP pack-ramoops-nocompat)
+MUSTPASS="ramoops@fed10000 compatible \"ramoops\" (RAMOOPS)"
+case_ "trial: ramoops compatible \"RAMOOPS\" (strcasecmp)" PASS - $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-case.dtb" $(TP pack-ramoops-case)
+case_ "trial: a second available ramoops node first" FAIL "no other available node compatible" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-two.dtb" \
+	$(TP pack-ramoops-two)
+case_ "trial: ramoops.mem_size in bootargs" FAIL "no ramoops.mem_address/mem_size" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-param.dtb" \
+	$(TP pack-ramoops-param)
 case_ "trial build, nonce pack without --ledger-dir" FAIL "--ledger-dir not given" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 case_ "trial build, nonce already in the ledger" FAIL "nonce $NONCE not reserved yet" $T $WAIVE \
@@ -389,6 +475,18 @@ case_ "S4: recovery.img loader with the Image but not the DTB" FAIL \
 case_ "S4: recovery.img is no Android boot image" FAIL \
 	"is an Android boot image|carries the checked Image exactly once" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-raw)
+case_ "S4: declared ramdisk past the end of the file (loader holds both blobs)" FAIL \
+	"ramdisk part (8192 bytes at" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-trunc)
+case_ "S4: AOSP header_version 2 word at 40" FAIL "AOSP header_version 2" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-v2)
+case_ "S4: data after SEANDROIDENFORCE" FAIL "is not all zero" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-tail)
+case_ "S4: header id not the SHA-1 of the parts" FAIL "is not the SHA-1 of the parts" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-id)
+case_ "S4: data in the kernel part's page padding" FAIL "kernel part: padding" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-pad)
+MUSTPASS="laid out as the packer writes it"
 case_ "S4: packer build output, --allow-build-dirs" PASS - $T $WAIVE --allow-build-dirs \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-build)
 case_ "S4: packer build output without --allow-build-dirs" FAIL "extra: loader-build.log" $T $WAIVE \
