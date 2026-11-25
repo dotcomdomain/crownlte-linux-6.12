@@ -106,6 +106,9 @@ static DEFINE_MUTEX(diagnostic_context_lock);
  * PS_HOLD. FREE -> HELD(cpu, role) -> FREE (put, before any SWRESET write,
  * after the section's last readback) or HELD | ISSUED (terminal: SWRESET
  * written). No takeover: a held claim, even by this CPU, means refuse.
+ *
+ * route-model: begin. Documentation/crownlte/panic-route-model/ builds the
+ * marked regions of this file unchanged against userspace shims.
  */
 #define CLAIM_FREE		0
 #define CLAIM_ISSUED		BIT(31)
@@ -135,6 +138,48 @@ static void diag_claim_put(int role)
 static void diag_claim_issue(void)
 {
 	atomic_or(CLAIM_ISSUED, &diag_claim);
+}
+
+/*
+ * A panic during an ordinary restart, emergency reset or power-off halts
+ * (A2). The reboot CPU runs with IRQs masked, so it can miss the stop IPI
+ * of a CPU that elects itself to handle a panic and run on to SWRESET or
+ * PS_HOLD. A non-panic claim holder therefore reads panic_cpu after taking
+ * the claim and again right before that write. panic() publishes panic_cpu
+ * with a fully ordered cmpxchg; this acquire read is ordered before every
+ * later access of this CPU, the SWRESET or PS_HOLD write included.
+ * Returns the panicking CPU, or -1.
+ */
+static int diag_panic_elsewhere(void)
+{
+	int cpu = atomic_read_acquire(&panic_cpu);
+
+	return cpu != PANIC_CPU_INVALID && cpu != raw_smp_processor_id() ? cpu : -1;
+}
+
+/* RESTART holder, before SWRESET and after the last readback: put, refuse. */
+static bool diag_restart_panic_refused(void)
+{
+	int cpu = diag_panic_elsewhere();
+
+	if (cpu < 0)
+		return false;
+	diag_claim_put(ROLE_RESTART);
+	pr_emerg("Diagnostic restart: panic in progress on CPU%d; refused\n", cpu);
+	return true;
+}
+/* route-model: end */
+
+/* POWEROFF holder: the claim is never put (A2); no PS_HOLD, no reset. */
+static void diag_poweroff_panic_check(void)
+{
+	int cpu = diag_panic_elsewhere();
+
+	if (cpu < 0)
+		return;
+	pr_emerg("G-POWEROFF: panic in progress on CPU%d; no PS_HOLD, no reset\n", cpu);
+	for (;;)
+		cpu_relax();
 }
 
 static bool diagnostic_default_cmd(const char *cmd)
@@ -327,6 +372,10 @@ static int diagnostic_dfd_prepare(struct diagnostic_restart *ctx)
  *    a non-default command, the emergency preparation still resets, to a
  *    normal boot (INFORM2/INFORM3 are re-checked below either way).
  * CAL, the boot reasons and the DFD preparation are checked for both.
+ * Both reach SWRESET only here (emergency_restart() -> machine_restart()
+ * -> the guard), so the panic-in-progress checks below cover both.
+ *
+ * route-model: begin.
  */
 static int diagnostic_restart_final(struct sys_off_data *data)
 {
@@ -344,6 +393,8 @@ static int diagnostic_restart_final(struct sys_off_data *data)
 			 holder);
 		return NOTIFY_STOP;
 	}
+	if (diag_restart_panic_refused())
+		return NOTIFY_STOP;
 	if (emergency && !normal)
 		pr_emerg("Diagnostic restart: emergency preparation published; normal boot reasons used\n");
 	if (!(emergency || normal) ||
@@ -358,11 +409,15 @@ static int diagnostic_restart_final(struct sys_off_data *data)
 		diag_claim_put(ROLE_RESTART);
 		return NOTIFY_STOP;
 	}
+	/* After the last readback; a panic elected later finds SWRESET committed. */
+	if (diag_restart_panic_refused())
+		return NOTIFY_STOP;
 	diag_claim_issue();
 	writel(1, ctx->pmu + SWRESET);
 	/* If hardware did not reset, do not fall through to PSCI/generic handlers. */
 	return NOTIFY_STOP;
 }
+/* route-model: end */
 
 /*
  * ---- int16 G-POWEROFF: 4.9 sec_power_off() ------------------------------
@@ -575,6 +630,7 @@ static void diagnostic_poweroff_reset(struct diagnostic_restart *ctx)
 		return;
 	}
 	/* The handler's claim (taken at entry) becomes terminal. */
+	diag_poweroff_panic_check();
 	diag_claim_issue();
 	writel(1, ctx->pmu + SWRESET);
 	mdelay(1000);
@@ -602,6 +658,7 @@ static int diagnostic_poweroff(struct sys_off_data *data)
 		for (;;)
 			cpu_relax();
 	}
+	diag_poweroff_panic_check();
 	if (mode == POWEROFF_LPM) {
 		pr_emerg("G-POWEROFF: charger connected: reset into LPM (INFORM2 %#x)\n",
 			 SEC_POWER_OFF);
@@ -626,6 +683,7 @@ static int diagnostic_poweroff(struct sys_off_data *data)
 		} else {
 			pr_emerg("G-POWEROFF: PS_HOLD low (try %u)\n", tries + 1);
 			v = readl(ctx->pmu + PS_HOLD_CONTROL);
+			diag_poweroff_panic_check();
 			writel(v & ~PS_HOLD_OUT_HIGH, ctx->pmu + PS_HOLD_CONTROL);
 			tries++;
 		}
