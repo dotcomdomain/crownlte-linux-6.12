@@ -1379,6 +1379,34 @@ static int dhdpcie_verify_config(struct pci_dev *dev, int reg, u32 expected)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+/*
+ * The address pci_update_resource() programmed into BAR @bar (and the upper
+ * dword of a 64-bit BAR), from the resource PCI assigned. Only the address
+ * bits are compared; the low bits are the BAR's read-only type.
+ */
+static int dhdpcie_verify_bar(struct pci_dev *dev, int bar)
+{
+	struct resource *res = &dev->resource[bar];
+	int reg = PCI_BASE_ADDRESS_0 + 4 * bar;
+	struct pci_bus_region region;
+	u32 mask, val = U32_MAX;
+
+	pcibios_resource_to_bus(dev->bus, &region, res);
+	mask = (res->flags & IORESOURCE_IO) ? (u32)PCI_BASE_ADDRESS_IO_MASK :
+					      (u32)PCI_BASE_ADDRESS_MEM_MASK;
+	if (pci_read_config_dword(dev, reg, &val) || PCI_POSSIBLE_ERROR(val) ||
+	    ((val ^ (u32)region.start) & mask)) {
+		pci_err(dev, "BAR %d read %#x, assigned %#llx\n", bar, val,
+			(unsigned long long)region.start);
+		return -EIO;
+	}
+	if (res->flags & IORESOURCE_MEM_64)
+		return dhdpcie_verify_config(dev, reg + 4, upper_32_bits(region.start));
+	return 0;
+}
+#endif /* CONFIG_PCIE_EXYNOS9810 */
+
 static int dhdpcie_resume_dev(struct pci_dev *dev, bool enable)
 {
 	int err, reg;
@@ -2331,6 +2359,17 @@ int dhdpcie_init(struct pci_dev *pdev)
 		else
 			DHD_ERROR(("%s: can't find adapter info for this chip\n", __FUNCTION__));
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+		/*
+		 * PCI core PM saves an unbound endpoint's config at every system
+		 * sleep (pci_pm_suspend_noirq()); with the RC off the reads are
+		 * refused and the header saved is all-ones. Never restore that.
+		 */
+		if (pdev->state_saved &&
+		    PCI_POSSIBLE_ERROR(pdev->saved_config_space[PCI_VENDOR_ID / 4])) {
+			DHD_ERROR(("%s: saved config unreadable at save, dropped\n",
+				__FUNCTION__));
+			pdev->state_saved = false;
+		}
 		if (!dhdpcie_config_reachable(pdev)) {
 			int bar;
 
@@ -2343,23 +2382,20 @@ int dhdpcie_init(struct pci_dev *pdev)
 			if (ret)
 				break;
 
-			/* Reprogram BARs lost at reset from PCI's assigned resources. */
+			/*
+			 * Reprogram BARs lost at reset from PCI's assigned resources and
+			 * check them against those, not against the saved header.
+			 */
 			pdev->state_saved = false;
 			for (bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
 				if (!pci_resource_flags(pdev, bar))
 					continue;
 				pci_update_resource(pdev, bar);
-				ret = dhdpcie_verify_config(pdev, PCI_BASE_ADDRESS_0 + 4 * bar,
-					pdev->saved_config_space[PCI_BASE_ADDRESS_0 / 4 + bar]);
+				ret = dhdpcie_verify_bar(pdev, bar);
 				if (ret)
 					break;
-				if (pci_resource_flags(pdev, bar) & IORESOURCE_MEM_64) {
+				if (pci_resource_flags(pdev, bar) & IORESOURCE_MEM_64)
 					bar++;
-					ret = dhdpcie_verify_config(pdev, PCI_BASE_ADDRESS_0 + 4 * bar,
-						pdev->saved_config_space[PCI_BASE_ADDRESS_0 / 4 + bar]);
-					if (ret)
-						break;
-				}
 			}
 			if (ret)
 				break;
@@ -2751,6 +2787,10 @@ dhdpcie_start_host_dev(dhd_bus_t *bus)
 		return BCME_ERROR;
 	}
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	/* The power-on cycles an RC left on (link lost after REG_ON low). */
+	bus->rc_cut_blocked = FALSE;
+#endif
 #ifdef CONFIG_ARCH_EXYNOS
 	ret = exynos_pcie_pm_resume(pcie_ch_num);
 #endif /* CONFIG_ARCH_EXYNOS */
@@ -2804,6 +2844,14 @@ dhdpcie_stop_host_dev(dhd_bus_t *bus)
 		return BCME_ERROR;
 	}
 
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	/* A busy context outlived the drain: see dhdpcie_bus_quiesce_for_rc_off(). */
+	if (bus->rc_cut_blocked) {
+		DHD_ERROR(("%s: drain timed out, RC left on until the next power-on\n",
+			__FUNCTION__));
+		return 0;
+	}
+#endif
 #ifdef CONFIG_ARCH_EXYNOS
 	exynos_pcie_pm_suspend(pcie_ch_num);
 #endif /* CONFIG_ARCH_EXYNOS */
@@ -2872,8 +2920,8 @@ dhdpcie_disable_device(dhd_bus_t *bus)
 		}
 		DHD_ERROR(("%s: %s, RC off before DMA teardown\n", __FUNCTION__,
 			rc == EXYNOS_PCIE_RC_UP ? "bus master not confirmed off" : "link lost"));
-		dhdpcie_bus_quiesce_for_rc_off(bus);
-		dhdpcie_stop_host_dev(bus);
+		if (dhdpcie_bus_quiesce_for_rc_off(bus))
+			dhdpcie_stop_host_dev(bus);
 	}
 #else
 	if (pci_is_enabled(bus->dev))

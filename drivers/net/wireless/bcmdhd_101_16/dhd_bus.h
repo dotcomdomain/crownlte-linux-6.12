@@ -331,7 +331,7 @@ extern void dhd_bus_l1ss_enable_rc_ep(struct dhd_bus *bus, bool enable);
 bool dhd_bus_is_multibp_capable(struct dhd_bus *bus);
 
 #ifdef BCMPCIE
-extern void dhdpcie_advertise_bus_cleanup(dhd_pub_t  *dhdp);
+extern bool dhdpcie_advertise_bus_cleanup(dhd_pub_t  *dhdp);
 extern void dhd_msgbuf_iovar_timeout_dump(dhd_pub_t *dhd);
 extern void dhdpcie_induce_cbp_hang(dhd_pub_t *dhd);
 #endif /* BCMPCIE */

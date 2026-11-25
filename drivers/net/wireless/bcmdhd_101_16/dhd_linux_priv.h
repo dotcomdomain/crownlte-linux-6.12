@@ -395,6 +395,11 @@ typedef struct dhd_info {
 	struct work_struct radio_close_work;
 	spinlock_t radio_close_lock;
 	bool radio_close_detaching;	/* radio_close_lock; no more queueing */
+	/* Wi-Fi on that gave up on system sleep, redone by radio_close_work (RTNL). */
+	bool radio_open_owed;			/* primary (wlan0) */
+	struct net_device *radio_open_owed_static;	/* static interface (swlan0) */
+	/* A close holds RTNL and waits for the deferred work: IF_ADD/IF_DEL give up. */
+	bool deferred_rtnl_abort;
 #if !defined(PCIE_FULL_DONGLE) && defined(P2P_IF_STATE_EVENT_CTRL)
 	struct work_struct p2p_interface_event_ctrl_work;
 	bool p2p_if_event_close;

@@ -1616,7 +1616,11 @@ dhdpcie_dongle_attach(dhd_bus_t *bus)
 	DHD_TRACE(("%s: ENTER\n", __FUNCTION__));
 
 	/* Configure CTO Prevention functionality */
-#if defined(BCMPCIE_CTO_PREVENTION)
+#if defined(BCMPCIE_CTO_PREVENTION) && IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	/* See IOV_CTO_PREVENTION: CTO recovery is not power-cycle safe here. */
+	DHD_ERROR(("Disable CTO (Exynos9810)\n"));
+	bus->cto_enable = FALSE;
+#elif defined(BCMPCIE_CTO_PREVENTION)
 	chipid = dhd_get_chipid(bus);
 
 	if (BCM4349_CHIP(chipid) || BCM4350_CHIP(chipid) || BCM4345_CHIP(chipid)) {
@@ -2092,7 +2096,8 @@ dhdpcie_bus_intr_disable(dhd_bus_t *bus)
  * whether the busstate is DHD_BUS_DOWN or DHD_BUS_DOWN_IN_PROGRESS, if so
  * they will exit from there itself without marking dhd_bus_busy_state as BUSY.
  */
-void
+/* True once every bus busy context has finished (the drain completed). */
+bool
 dhdpcie_advertise_bus_cleanup(dhd_pub_t *dhdp)
 {
 	unsigned long flags;
@@ -2142,7 +2147,7 @@ dhdpcie_advertise_bus_cleanup(dhd_pub_t *dhdp)
 		ASSERT(0);
 	}
 
-	return;
+	return timeleft != 0;
 }
 
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
@@ -2152,16 +2157,36 @@ dhdpcie_advertise_bus_cleanup(dhd_pub_t *dhdp)
  * first, so the ISR, DPC, TX and register accessors skip the BARs, then stop
  * the TX queues, wait out every busy context already past its check, and
  * stop DHD's IRQ and the DPC.
+ *
+ * Publishing does not finish a context already past its check. If the wait
+ * times out, one may still be inside the BARs, and cutting the RC under it
+ * aborts the CPU. This fallback only runs with the link lost or with the
+ * endpoint not answering config reads, where endpoint DMA is not expected
+ * to cross the link: keep the RC on (rc_cut_blocked, also for the RC off
+ * later in the same Wi-Fi off) and return false. The REG_ON low that follows
+ * resets the endpoint, and the next power-on cycles the RC
+ * (ex_poweron_locked() finds the link lost). A later drain that completes
+ * clears the block.
  */
-void
+bool
 dhdpcie_bus_quiesce_for_rc_off(dhd_bus_t *bus)
 {
 	WRITE_ONCE(bus->is_linkdown, 1);
 	smp_mb();
 	dhd_bus_stop_queue(bus);
-	dhdpcie_advertise_bus_cleanup(bus->dhd);
+	if (!dhdpcie_advertise_bus_cleanup(bus->dhd)) {
+		DHD_ERROR(("%s: bus busy 0x%x after the drain, RC kept on\n",
+			__FUNCTION__, bus->dhd->dhd_bus_busy_state));
+		bus->rc_cut_blocked = TRUE;
+		/* The DPC may be the busy context: do not wait for it. */
+		dhdpcie_disable_irq_nosync(bus);
+		return false;
+	}
+	/* The bus is idle now, also if an earlier drain had timed out. */
+	bus->rc_cut_blocked = FALSE;
 	dhdpcie_disable_irq(bus);
 	dhd_dpc_kill(bus->dhd);
+	return true;
 }
 #endif /* CONFIG_PCIE_EXYNOS9810 */
 
@@ -6776,6 +6801,19 @@ dhdpcie_bus_doiovar(dhd_bus_t *bus, const bcm_iovar_t *vi, uint32 actionid, cons
 		break;
 
 	case IOV_SVAL(IOV_CTO_PREVENTION):
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+		/*
+		 * CTO recovery runs from the shared deferred work and is not ordered
+		 * against Wi-Fi power cycles in this port: a recovery queued before
+		 * an off could reset the backplane of the next session. CTO stays
+		 * off (as the build leaves it, no BCMPCIE_CTO_PREVENTION).
+		 */
+		if (bool_val) {
+			DHD_ERROR(("%s: CTO prevention not supported here\n", __FUNCTION__));
+			bcmerror = BCME_UNSUPPORTED;
+			break;
+		}
+#endif /* CONFIG_PCIE_EXYNOS9810 */
 		bcmerror = dhdpcie_cto_init(bus, bool_val);
 		break;
 

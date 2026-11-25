@@ -2613,6 +2613,36 @@ int32 dhd_role_to_nl80211_iftype(int32 role)
 }
 #endif /* WL_CFG80211 && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0) */
 
+/*
+ * For the deferred IF_ADD/IF_DEL handlers, which register or unregister a
+ * netdev. Lock order is RTNL, then dhd_net_if_mutex, as in a close (ndo_stop
+ * under RTNL takes the mutex to remove the virtual interfaces). A primary
+ * close also waits for this work in cancel_work_sync() with RTNL held, so the
+ * handlers never block on RTNL: they poll it, and give up once such a close
+ * waits (deferred_rtnl_abort). That close removes every virtual interface
+ * itself and powers the radio off, so the event is moot.
+ */
+static bool
+dhd_deferred_rtnl_lock(dhd_info_t *dhd)
+{
+	while (!rtnl_trylock()) {
+		if (READ_ONCE(dhd->deferred_rtnl_abort))
+			return false;
+		usleep_range(1000, 2000);
+	}
+	return true;
+}
+
+/* Under RTNL: wait for the deferred work, whose IF_ADD/IF_DEL give up. */
+static void
+dhd_deferred_work_cancel_rtnl(dhd_info_t *dhd)
+{
+	ASSERT_RTNL();
+	WRITE_ONCE(dhd->deferred_rtnl_abort, TRUE);
+	cancel_work_sync(dhd->dhd_deferred_wq);
+	WRITE_ONCE(dhd->deferred_rtnl_abort, FALSE);
+}
+
 static void
 dhd_ifadd_event_handler(void *handle, void *event_info, u8 event)
 {
@@ -2642,6 +2672,12 @@ dhd_ifadd_event_handler(void *handle, void *event_info, u8 event)
 		return;
 	}
 
+	if (!dhd_deferred_rtnl_lock(dhd)) {
+		DHD_ERROR(("%s: Wi-Fi closing, IF_ADD ifidx %d dropped\n",
+			__FUNCTION__, if_event->event.ifidx));
+		MFREE(dhd->pub.osh, if_event, sizeof(dhd_if_event_t));
+		return;
+	}
 	dhd_net_if_lock_local(dhd);
 	DHD_OS_WAKE_LOCK(&dhd->pub);
 
@@ -2663,8 +2699,9 @@ dhd_ifadd_event_handler(void *handle, void *event_info, u8 event)
 			mac_addr = NULL;
 		}
 
+		/* RTNL held: register_netdevice(). */
 		if (wl_cfg80211_post_ifcreate(dhd->pub.info->iflist[0]->net,
-			&info, mac_addr, NULL, true) == NULL) {
+			&info, mac_addr, NULL, false) == NULL) {
 			/* Do the post interface create ops */
 			DHD_ERROR(("Post ifcreate ops failed. Returning \n"));
 			goto done;
@@ -2681,10 +2718,10 @@ dhd_ifadd_event_handler(void *handle, void *event_info, u8 event)
 		goto done;
 	}
 
-	ret = dhd_register_if(&dhd->pub, ifidx, TRUE);
+	ret = dhd_register_if(&dhd->pub, ifidx, FALSE);
 	if (ret != BCME_OK) {
 		DHD_ERROR(("%s: dhd_register_if failed\n", __FUNCTION__));
-		dhd_remove_if(&dhd->pub, ifidx, TRUE);
+		dhd_remove_if(&dhd->pub, ifidx, FALSE);
 		goto done;
 	}
 #endif /* WL_CFG80211 && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0) */
@@ -2697,7 +2734,7 @@ dhd_ifadd_event_handler(void *handle, void *event_info, u8 event)
 				NULL, 0, TRUE);
 		if (ret != BCME_OK) {
 			DHD_ERROR(("%s: Failed to set ap_isolate to dongle\n", __FUNCTION__));
-			dhd_remove_if(&dhd->pub, ifidx, TRUE);
+			dhd_remove_if(&dhd->pub, ifidx, FALSE);
 		}
 	}
 #endif /* PCIE_FULL_DONGLE */
@@ -2707,6 +2744,7 @@ done:
 
 	DHD_OS_WAKE_UNLOCK(&dhd->pub);
 	dhd_net_if_unlock_local(dhd);
+	rtnl_unlock();
 }
 
 static void
@@ -2731,6 +2769,13 @@ dhd_ifdel_event_handler(void *handle, void *event_info, u8 event)
 		return;
 	}
 
+	if (!dhd_deferred_rtnl_lock(dhd)) {
+		/* The waiting close removes every virtual interface. */
+		DHD_ERROR(("%s: Wi-Fi closing, IF_DEL ifidx %d left to the close\n",
+			__FUNCTION__, if_event->event.ifidx));
+		MFREE(dhd->pub.osh, if_event, sizeof(dhd_if_event_t));
+		return;
+	}
 	dhd_net_if_lock_local(dhd);
 	DHD_OS_WAKE_LOCK(&dhd->pub);
 
@@ -2744,22 +2789,23 @@ dhd_ifdel_event_handler(void *handle, void *event_info, u8 event)
 	}
 #if defined(WL_CFG80211) && (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0))
 	if (if_event->event.ifidx > 0) {
-		/* Do the post interface del ops */
+		/* Do the post interface del ops; RTNL held: unregister_netdevice(). */
 		if (wl_cfg80211_post_ifdel(dhd->pub.info->iflist[ifidx]->net,
-				true, if_event->event.ifidx) != 0) {
+				false, if_event->event.ifidx) != 0) {
 			DHD_TRACE(("Post ifdel ops failed. Returning \n"));
 			goto done;
 		}
 	}
 #else
 	/* For non-cfg80211 drivers */
-	dhd_remove_if(&dhd->pub, ifidx, TRUE);
+	dhd_remove_if(&dhd->pub, ifidx, FALSE);
 #endif /* WL_CFG80211 && LINUX_VERSION_CODE >= KERNEL_VERSION(3, 0, 0) */
 
 done:
 	MFREE(dhd->pub.osh, if_event, sizeof(dhd_if_event_t));
 	DHD_OS_WAKE_UNLOCK(&dhd->pub);
 	dhd_net_if_unlock_local(dhd);
+	rtnl_unlock();
 }
 
 static void
@@ -6400,7 +6446,7 @@ __dhd_stop(struct net_device *net)
 #endif /* CONFIG_IPV6 && IPV6_NDO_SUPPORT */
 				dhd_net_if_unlock_local(dhd);
 			}
-			cancel_work_sync(dhd->dhd_deferred_wq);
+			dhd_deferred_work_cancel_rtnl(dhd);
 
 #ifdef SHOW_LOGTRACE
 			/* Wait till event logs work/kthread finishes */
@@ -6619,6 +6665,9 @@ dhd_radio_close_for_remove(dhd_pub_t *dhdp)
 	if (!dhd)
 		return;
 	rtnl_lock();
+	/* No deferred open either: the work is cancelled and opens are refused. */
+	dhd->radio_open_owed = FALSE;
+	dhd->radio_open_owed_static = NULL;
 	/* RTNL keeps each netdev read here valid until rtnl_unlock(). */
 	for (i = DHD_MAX_IFS + DHD_MAX_STATIC_IFS - 1; i > 0; i--) {
 		net = dhd->iflist[i] ? dhd->iflist[i]->net : NULL;
@@ -6636,24 +6685,80 @@ dhd_radio_close_for_remove(dhd_pub_t *dhdp)
 }
 
 /*
- * Waits without locks, then closes under RTNL like an ordinary close. It
- * never takes the device lock, and returns early once dhd_detach() starts.
+ * Under RTNL, from ndo_open: an open (Wi-Fi on) that gave up on system sleep
+ * returned -EBUSY with the netdev down. Instead of leaving Wi-Fi off, the
+ * work below opens it once the sleep has ended. @static_net is swlan0's
+ * netdev, NULL for wlan0. An open or close of that netdev meanwhile cancels
+ * it (dhd_radio_open_settled()).
+ */
+static void
+dhd_radio_open_owe(dhd_info_t *dhd, struct net_device *static_net)
+{
+	ASSERT_RTNL();
+	if (static_net)
+		dhd->radio_open_owed_static = static_net;
+	else
+		dhd->radio_open_owed = TRUE;
+	DHD_ERROR(("%s: %s open collided with system sleep, redone after resume\n",
+		__FUNCTION__, static_net ? static_net->name : "primary"));
+	dhd_radio_close_queue(dhd);
+}
+
+/* Under RTNL: the netdev was opened or closed, nothing owed for it. */
+static void
+dhd_radio_open_settled(dhd_info_t *dhd, struct net_device *net)
+{
+	ASSERT_RTNL();
+	if (dhd->radio_open_owed_static == net)
+		dhd->radio_open_owed_static = NULL;
+	else if (dhd->iflist[0] && dhd->iflist[0]->net == net)
+		dhd->radio_open_owed = FALSE;
+}
+
+/*
+ * Waits without locks, then closes under RTNL like an ordinary close, and
+ * performs the opens that collided with the sleep. It never takes the device
+ * lock, and returns early once dhd_detach() starts. An open that collides
+ * again (a new sleep started) owes itself again and requeues this work, so
+ * each sleep costs at most one attempt.
  */
 static void
 dhd_radio_close_work(struct work_struct *work)
 {
 	dhd_info_t *dhd = container_of(work, dhd_info_t, radio_close_work);
-	struct net_device *net;
+	struct net_device *net, *static_net;
+	bool open_owed;
+	int err;
 
 	dhdpcie_wait_sleep_end(&dhd->radio_close_detaching);
 	if (READ_ONCE(dhd->radio_close_detaching))
 		return;
 	rtnl_lock();
+	if (READ_ONCE(dhd->radio_close_detaching)) {
+		rtnl_unlock();
+		return;
+	}
 	net = dhd->iflist[0] ? dhd->iflist[0]->net : NULL;
+	open_owed = dhd->radio_open_owed;
+	static_net = dhd->radio_open_owed_static;
+	dhd->radio_open_owed = FALSE;
+	dhd->radio_open_owed_static = NULL;
 	/* An open meanwhile performed the owed off first. */
-	if (!READ_ONCE(dhd->radio_close_detaching) && dhdpcie_radio_off_owed() &&
-	    net && !(net->flags & IFF_UP))
+	if (dhdpcie_radio_off_owed() && net && !(net->flags & IFF_UP))
 		dhd_stop(net);
+	if (open_owed && net && !(net->flags & IFF_UP)) {
+		err = dev_open(net, NULL);
+		DHD_ERROR(("%s: deferred %s open: %d\n", __FUNCTION__, net->name, err));
+	}
+#if defined(WL_STATIC_IF) && defined(WL_CFG80211)
+	/* Registered until dhd_detach(), which cancelled this work first. */
+	if (static_net && net && IS_CFG80211_STATIC_IF(wl_get_cfg(net), static_net) &&
+	    !(static_net->flags & IFF_UP)) {
+		err = dev_open(static_net, NULL);
+		DHD_ERROR(("%s: deferred %s open: %d\n", __FUNCTION__,
+			static_net->name, err));
+	}
+#endif /* WL_STATIC_IF && WL_CFG80211 */
 	rtnl_unlock();
 }
 
@@ -7084,8 +7189,9 @@ exit:
 	return ret;
 }
 
-int
-dhd_open(struct net_device *net)
+/* @slept: set when the open gave up on system sleep (-EBUSY, nothing done). */
+static int
+dhd_open_gated(struct net_device *net, bool *slept)
 {
 	dhd_info_t *dhd = DHD_DEV_INFO(net);
 	bool detaching;
@@ -7103,8 +7209,11 @@ dhd_open(struct net_device *net)
 		DHD_ERROR(("%s: detaching, Wi-Fi on refused\n", __FUNCTION__));
 		return -ENODEV;
 	}
-	if (!dhdpcie_netdev_op_begin(false))
+	if (!dhdpcie_netdev_op_begin(false)) {
+		if (slept)
+			*slept = true;
 		return -EBUSY;
+	}
 	/* Perform an owed Wi-Fi off first, so this open starts from a clean off. */
 	if (dhdpcie_radio_off_owed())
 		dhd_stop(net);
@@ -7113,19 +7222,30 @@ dhd_open(struct net_device *net)
 	return ret;
 }
 
+int
+dhd_open(struct net_device *net)
+{
+	return dhd_open_gated(net, NULL);
+}
+
 /*
  * ndo_start handler for primary ndev
  */
 static int
 dhd_pri_open(struct net_device *net)
 {
+	dhd_info_t *dhd = DHD_DEV_INFO(net);
+	bool slept = false;
 	s32 ret;
 
-	ret = dhd_open(net);
+	ret = dhd_open_gated(net, &slept);
 	if (unlikely(ret)) {
 		DHD_ERROR(("Failed to open primary dev ret %d\n", ret));
+		if (slept)
+			dhd_radio_open_owe(dhd, NULL);
 		return ret;
 	}
+	dhd_radio_open_settled(dhd, net);
 
 	/* Allow transmit calls */
 	dhd_tx_start_queues(net);
@@ -7166,6 +7286,7 @@ dhd_pri_stop(struct net_device *net)
 	if (unlikely(ret))
 		DHD_ERROR(("dhd_stop failed: %d\n", ret));
 	dhd_radio_close_release(net);
+	dhd_radio_open_settled(DHD_DEV_INFO(net), net);
 
 	return ret;
 }
@@ -7191,6 +7312,7 @@ dhd_static_if_open(struct net_device *net)
 	struct bcm_cfg80211 *cfg;
 	struct net_device *primary_netdev = NULL;
 	bool off_owed;
+	bool slept = false;
 
 	cfg = wl_get_cfg(net);
 	primary_netdev = bcmcfg_to_prmry_ndev(cfg);
@@ -7206,14 +7328,17 @@ dhd_static_if_open(struct net_device *net)
 	 * dhd_open will return success.
 	 */
 	off_owed = dhdpcie_radio_off_owed();
-	ret = dhd_open(primary_netdev);
+	ret = dhd_open_gated(primary_netdev, &slept);
 	if (unlikely(ret)) {
 		DHD_ERROR(("Failed to open primary dev ret %d\n", ret));
+		if (slept)
+			dhd_radio_open_owe(DHD_DEV_INFO(net), net);
 		goto done;
 	}
 
 	ret = wl_cfg80211_static_if_open(net);
 	if (ret == BCME_OK) {
+		dhd_radio_open_settled(DHD_DEV_INFO(net), net);
 		/* Allow transmit calls */
 		netif_start_queue(net);
 	} else if (off_owed && !(primary_netdev->flags & IFF_UP)) {
@@ -7270,6 +7395,7 @@ dhd_static_if_stop(struct net_device *net)
 	int ret = __dhd_static_if_stop(net);
 
 	dhd_radio_close_release(net);
+	dhd_radio_open_settled(DHD_DEV_INFO(net), net);
 	return ret;
 }
 #endif /* WL_STATIC_IF && WL_CF80211 */
@@ -13315,14 +13441,16 @@ void dhd_detach(dhd_pub_t *dhdp)
 	if (dhd->dhd_state & DHD_ATTACH_STATE_ADD_IF) {
 		int i = 1;
 
-		/* Cleanup virtual interfaces */
+		/* Cleanup virtual interfaces: RTNL before dhd_net_if_mutex, as a close. */
+		rtnl_lock();
 		dhd_net_if_lock_local(dhd);
 		for (i = 1; i < DHD_MAX_IFS; i++) {
 			if (dhd->iflist[i]) {
-				dhd_remove_if(&dhd->pub, i, TRUE);
+				dhd_remove_if(&dhd->pub, i, FALSE);
 			}
 		}
 		dhd_net_if_unlock_local(dhd);
+		rtnl_unlock();
 
 		/* 'ifp' indicates primary interface 0, clean it up. */
 		if (ifp && ifp->net) {

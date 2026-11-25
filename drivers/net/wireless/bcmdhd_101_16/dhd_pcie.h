@@ -372,6 +372,8 @@ typedef struct dhd_bus {
 	/* System sleep resumed the endpoint but left the datapath to an owed Wi-Fi off. */
 	bool datapath_held;
 	bool datapath_held_state;	/* the dhdpcie_bus_suspend() state it held */
+	/* A drain before an RC cut timed out: no cut until the next power-on. */
+	bool rc_cut_blocked;
 	bool	d2h_intr_method;
 #ifdef SUPPORT_LINKDOWN_RECOVERY
 #if defined(CONFIG_ARCH_MSM) || (defined(CONFIG_ARCH_EXYNOS) && \
@@ -724,7 +726,7 @@ extern uint32 dhd_debug_get_rc_linkcap(dhd_bus_t *bus);
 extern int dhdpcie_start_host_dev(dhd_bus_t *bus);
 extern int dhdpcie_stop_host_dev(dhd_bus_t *bus);
 extern int dhdpcie_disable_device(dhd_bus_t *bus);
-extern void dhdpcie_bus_quiesce_for_rc_off(dhd_bus_t *bus);
+extern bool dhdpcie_bus_quiesce_for_rc_off(dhd_bus_t *bus);
 extern bool dhdpcie_bus_rc_up(dhd_bus_t *bus);
 extern int dhdpcie_alloc_resource(dhd_bus_t *bus);
 extern void dhdpcie_free_resource(dhd_bus_t *bus);
