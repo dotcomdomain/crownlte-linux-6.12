@@ -56,10 +56,12 @@
 #    ramoops@fed10000, available (no status, or "okay"/"ok"), compatible
 #    "ramoops" (what fs/pstore/ram.c and of_platform's reserved-memory
 #    list match, strcasecmp on any entry), the only available node with
-#    that compatible (ramoops probes once), no ramoops.mem_address/mem_size
-#    in bootargs (a module-parameter instance would probe first), reg size
-#    0x8000, console-size 0x4000; PSTORE_RAM=y, PSTORE_CONSOLE=y;
-#    daily_boot_sha256 64 hex.
+#    that compatible (ramoops probes once), reg, record-size, console-size,
+#    pmsg-size, ftrace-size and ecc-size exactly as in the validated r13
+#    trial DTB and no other property but compatible and status; no
+#    ramoops.*, pstore.* or reserve_mem= parameter in bootargs or
+#    CONFIG_CMDLINE (split as next_arg() does, '-' = '_' in names);
+#    PSTORE_RAM=y, PSTORE_CONSOLE=y; daily_boot_sha256 64 hex.
 # S3 (daily): both options not set (TRIAL_PANIC_RESET as an "is not set"
 #    line; PANIC_TEST has no line when its dependency is off); the Image has
 #    neither "trial panic reset:" nor "panic-test:"; the DTB has no
@@ -75,10 +77,13 @@
 #    dtb_sha256 equal the given Image and DTB; recovery.img is an Android
 #    boot image laid out exactly as pack-rom-ram.py writes it (Samsung v0
 #    header, page 2048, the word at 40 is dt_size, not an AOSP
-#    header_version 1-4; kernel, ramdisk, second, dt each from a page
-#    boundary, zero-padded to the next, all inside the file; then
-#    SEANDROIDENFORCE; then only zeros; file size a page multiple; header
-#    id = SHA-1 of the sections and their sizes); its kernel part (the shim
+#    header_version 1-4; every header byte but kernel_size and the id as
+#    in the parent RECOVERY image a8198be0...; kernel, ramdisk, second, dt
+#    each from a page boundary, zero-padded to the next, all inside the
+#    file, ramdisk, second and dt the parent's; then SEANDROIDENFORCE; then
+#    only zeros; header id = SHA-1 of the sections and their sizes; file
+#    size exactly the partition length 68149248); manifest
+#    parent_recovery_sha256 and recovery_bytes say the same; its kernel part (the shim
 #    loader) carries the exact bytes of the given Image and of the given
 #    DTB, each exactly once (as the verify-su-r*.py scripts locate them).
 #
@@ -118,6 +123,53 @@ HEX16 = re.compile(r"[0-9a-f]{16}")
 DIAG_COMPAT = "samsung,exynos9810-crownlte-diagnostic-restart"
 MARKER = "samsung,trial-panic-reset"
 NONCE = "crownlte,panic-test-nonce"
+# ramoops@fed10000 exactly as in the validated r13 trial DTB
+# (int16-tools/ko-sleepu-r13/arch/arm64/boot/dts/exynos/
+# exynos9810-crownlte-romram-v23a-int16-sleepu.dtb, sha256 09d59e45...,
+# also r14/r15): reg 0xfed10000/0x8000 in the reserved-memory bus's 2+1
+# cells, one 0x4000 dump record beside the 0x4000 console, no pmsg,
+# ftrace or ECC; no flags, mem-type, max-reason, unbuffered, no-dump-oops
+RAMOOPS_R13 = (("reg", struct.pack(">3I", 0, 0xfed10000, 0x8000)),
+               ("record-size", struct.pack(">I", 0x4000)),
+               ("console-size", struct.pack(">I", 0x4000)),
+               ("pmsg-size", struct.pack(">I", 0)),
+               ("ftrace-size", struct.pack(">I", 0)),
+               ("ecc-size", struct.pack(">I", 0)))
+
+def kernel_params(s):
+    """(name, value or None) per parameter, split as kernel/params.c
+    next_arg() splits the command line (quotes, first '=' not at 0)"""
+    out, i = [], 0
+    sp = " \t\n\v\f\r"
+    while True:
+        while i < len(s) and s[i] in sp:
+            i += 1
+        if i >= len(s):
+            return out
+        quoted = s[i] == '"'
+        if quoted:
+            i += 1
+        in_q, eq, j = quoted, None, i
+        while j < len(s) and not (s[j] in sp and not in_q):
+            if eq is None and s[j] == "=" and j > i:
+                eq = j
+            if s[j] == '"':
+                in_q = not in_q
+            j += 1
+        tok = s[i:j]
+        if eq is None:
+            name, val = tok, None
+        else:
+            name, val = s[i:eq], s[eq + 1:j]
+            if val.startswith('"'):
+                val = val[1:-1] if val.endswith('"') and len(val) > 1 else val[1:]
+        if quoted and tok.endswith('"'):
+            if val is None:
+                name = name[:-1]
+            elif not s[eq + 1:j].startswith('"'):
+                val = val[:-1]
+        out.append((name, val))
+        i = j + 1
 
 # ---- inputs -------------------------------------------------------------
 def lkind(p):
@@ -683,11 +735,25 @@ if a.mode == "trial":
     else:
         rep(False, S, "manifest checks: no --pack given")
     args_ = strlist(chosen.get("bootargs"))
-    toks = args_[0].split() if args_ else []
-    rep("no_console_suspend" in toks, S, "/chosen bootargs has no_console_suspend")
-    rp = [t for t in toks if t.split("=")[0] in ("ramoops.mem_address", "ramoops.mem_size")]
-    rep(not rp, S, "/chosen bootargs has no ramoops.mem_address/mem_size (a parameter "
-        "instance would probe before the DT node)%s" % (" (" + " ".join(rp) + ")" if rp else ""))
+    toks = kernel_params(args_[0]) if args_ else []
+    rep(("no_console_suspend", None) in toks, S, "/chosen bootargs has no_console_suspend")
+    # the built-in command line is parsed with the bootargs
+    c = cfg.get("CMDLINE", "")
+    if len(c) >= 2 and c[0] == c[-1] == '"':	# a Kconfig string, escaped
+        c = re.sub(r'\\(.)', r"\1", c[1:-1])
+    toks += kernel_params(c)
+    # parameq(): '-' and '_' are the same in parameter names; no ramoops.*
+    # (a parameter instance probes before the DT node, or moves it),
+    # pstore.* (backend selection) or reserve_mem= (named regions for
+    # ramoops.mem_name) is in any validated pack
+    rp = []
+    for n, v in toks:
+        k = n.replace("-", "_")
+        if k.startswith("ramoops.") or k.startswith("pstore.") or k == "reserve_mem":
+            rp.append(n if v is None else n + "=" + v)
+    rep(not rp, S, "kernel command line (/chosen bootargs, CONFIG_CMDLINE) has no ramoops.*, "
+        "pstore.* or reserve_mem= parameter (names compared as parameq() does)%s" %
+        (" (" + " ".join(rp) + ")" if rp else ""))
     ro = [n for n in order if n.rsplit("/", 1)[-1] == "ramoops@fed10000"]
     rep(len(ro) == 1, S, "one ramoops@fed10000 node (%s)" % (", ".join(ro) or "none"))
     if len(ro) == 1:
@@ -701,11 +767,17 @@ if a.mode == "trial":
         other = [n for n in order if n != ro[0] and available(n) and compatible(n, "ramoops")]
         rep(not other, S, "no other available node compatible \"ramoops\" (ramoops probes "
             "once)%s" % (" (" + ", ".join(other) + ")" if other else ""))
-        r = reg0(ro[0])
-        cs = nodes[ro[0]].get("console-size")
-        rep(r is not None and r[1] == 0x8000, S, "ramoops reg size 0x8000 (%s)" % ("%#x" % r[1] if r else "unreadable"))
-        rep(cs is not None and len(cs) == 4 and struct.unpack(">I", cs)[0] == 0x4000, S,
-            "ramoops console-size 0x4000 (%s)" % (cs.hex() if cs else "absent"))
+        # every property ramoops_parse_dt() reads equals the validated
+        # node; anything else it reads (flags, mem-type, max-reason,
+        # unbuffered, no-dump-oops) or any other property fails
+        props = nodes[ro[0]]
+        for p, want in RAMOOPS_R13:
+            v = props.get(p)
+            rep(v == want, S, "ramoops %s = %s, as in the validated r13 trial DTB (%s)" %
+                (p, want.hex(), "absent" if v is None else v.hex()))
+        extra = sorted(set(props) - set(p for p, _ in RAMOOPS_R13) - {"compatible", "status"})
+        rep(not extra, S, "ramoops@fed10000 has no property besides compatible, status and %s%s" %
+            (", ".join(p for p, _ in RAMOOPS_R13), " (" + ", ".join(extra) + ")" if extra else ""))
     for o in ("PSTORE_RAM", "PSTORE_CONSOLE"):
         rep(cfg.get(o) == "y", S, "config: CONFIG_%s=y" % o)
 else:
@@ -730,6 +802,28 @@ else:
 # ---- S4 -----------------------------------------------------------------
 BOOT_PAGE = 2048
 BOOT_PARTS = (("kernel", 8), ("ramdisk", 16), ("second", 24), ("dt", 40))
+# pack-rom-ram.py copies the header and the ramdisk, second and dt parts of
+# its parent RECOVERY image (acpm-q-parent-delayed-ufs-recovery.img, sha256
+# a8198be0..., the manifests' parent_recovery_sha256), changes only
+# kernel_size (bytes 8-11) and the id (576-607), and pads with zeros to the
+# parent's length, 68149248 (the r13-r15 manifests' recovery_bytes).
+PARENT_SHA256 = "a8198be0edb624a1a609538d4dab6e67ca47ca702dedf3e455e16ba5b009d8da"
+PARTITION_BYTES = 68149248
+PARENT_HDR = (("magic", 0, b"ANDROID!"),
+              ("kernel_addr", 12, struct.pack("<I", 0x10008000)),
+              ("ramdisk_size", 16, struct.pack("<I", 20)),
+              ("ramdisk_addr", 20, struct.pack("<I", 0x11000000)),
+              ("second_size", 24, struct.pack("<I", 0)),
+              ("second_addr", 28, struct.pack("<I", 0)),
+              ("tags_addr", 32, struct.pack("<I", 0x10000100)),
+              ("page_size", 36, struct.pack("<I", BOOT_PAGE)),
+              ("dt_size", 40, struct.pack("<I", 307200)),
+              ("os_version", 44, struct.pack("<I", 0x200001a8)),
+              ("name and cmdline", 48, bytes(576 - 48)),
+              ("id tail and extra_cmdline", 596, bytes(BOOT_PAGE - 596)))
+PARENT_PARTS = {"ramdisk": "9ceffb7310338057cfe71a4ae1e2c98d2c485d81cdef906532a801f457a38d64",
+                "second": hashlib.sha256(b"").hexdigest(),
+                "dt": "cc91a1a4648e4319ca4bbfedd388ee32311d6397d8c1bbdb20ed08f5c41c8e85"}
 
 def boot_loader(d):
     """the kernel part (the shim loader that carries the Image, DTB and
@@ -749,6 +843,10 @@ def boot_loader(d):
             "header (dt_size there)" % struct.unpack_from("<I", d, 40)[0]
     if len(d) % page:
         return None, "file size %d is not a multiple of the page %d" % (len(d), page)
+    for name, off, want in PARENT_HDR:
+        if d[off:off + len(want)] != want:
+            return None, "header %s at %d is %s, the parent's (kept by the packer) is %s" % \
+                (name, off, d[off:off + min(len(want), 16)].hex(), want[:16].hex())
     pos, parts, lay = page, {}, []
     for name, field in BOOT_PARTS:
         ln = struct.unpack_from("<I", d, field)[0]
@@ -763,6 +861,10 @@ def boot_loader(d):
         pos = end
     if not parts["kernel"]:
         return None, "empty kernel part"
+    for name, want in sorted(PARENT_PARTS.items()):
+        if hashlib.sha256(parts[name]).hexdigest() != want:
+            return None, "%s part sha256 %s, the parent's is %s" % \
+                (name, hashlib.sha256(parts[name]).hexdigest()[:16], want[:16])
     if d[pos:pos + 16] != b"SEANDROIDENFORCE":
         return None, "no SEANDROIDENFORCE right after the parts (at %d)" % pos
     if any(d[pos + 16:]):
@@ -774,6 +876,9 @@ def boot_loader(d):
             h.update(struct.pack("<I", len(parts[name])))
     if d[576:608] != h.digest() + bytes(12):
         return None, "header id %s is not the SHA-1 of the parts (%s)" % (d[576:596].hex(), h.hexdigest())
+    if len(d) != PARTITION_BYTES:
+        return None, "file size %d, the packer writes exactly the partition length %d" % \
+            (len(d), PARTITION_BYTES)
     return parts["kernel"], "Samsung v0, page %d, %s, trailer at %d, zero to %d, id ok" % \
         (page, ", ".join(lay), pos, len(d))
 
@@ -842,6 +947,10 @@ elif a.pack:
     rep(rh is not None and ms == rh, S, "manifest recovery_sha256 %s = sha256(recovery.img) %s" % (ms, rh))
     exp = a.expect_recovery_sha256
     rep(exp is not None and ms == exp, S, "manifest recovery_sha256 = expected hash for run-trial.sh (%s)" % exp)
+    rep(mget("parent_recovery_sha256") == PARENT_SHA256, S, "manifest parent_recovery_sha256 is the "
+        "validated parent %s (%r)" % (PARENT_SHA256[:16], mget("parent_recovery_sha256")))
+    rep(mget("recovery_bytes") == PARTITION_BYTES, S, "manifest recovery_bytes is the partition "
+        "length %d (%r)" % (PARTITION_BYTES, mget("recovery_bytes")))
     rep(isinstance(mget("daily_boot_sha256"), str) and bool(HEX64.fullmatch(mget("daily_boot_sha256") or "")), S,
         "manifest carries daily_boot_sha256 (run-trial.sh refuses a pack without it)")
     ih, dh = hashlib.sha256(image).hexdigest(), hashlib.sha256(dtb).hexdigest()

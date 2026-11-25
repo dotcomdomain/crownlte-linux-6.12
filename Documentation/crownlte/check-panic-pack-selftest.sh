@@ -6,19 +6,27 @@
 #   check-panic-pack-selftest.sh <kernel tree>
 #       <daily objdir> <daily .config> <daily Image>
 #       <trial objdir> <trial .config> <trial Image>
-#       <trial DTB without marker> <dtc>
+#       <trial DTB without marker> <dtc> <validated recovery.img>
 #
 # An objdir holds the vmlinux of that build (the build dir, or a copy made
-# with cp -p). Fixtures (in a private temporary directory, removed on exit):
+# with cp -p). The validated recovery.img (e.g. int16-sleepu-r15's) gives
+# the parent header and the ramdisk, second and dt parts the packer keeps.
+# Fixtures (in a private temporary directory, removed on exit; the boot
+# images are sparse, ~35 MiB each on disk):
 # DTBs with the marker property on the diagnostic-restart node and a
 # /chosen nonce, a nonce only (P0a shape), a nonce outside /chosen, the
 # marker on a node the kernel does not select, a bad reg, the old node
 # form, a ramoops disabled, without or with an upper-case compatible,
-# behind a second ramoops node or a ramoops.mem_size parameter,
-# daily-shaped DTBs; Android boot images in the packer's layout whose
-# loader carries the trial Image and every fixture DTB (or not), and five
-# with a layout fault (ramdisk past EOF, AOSP header_version, data after
-# the trailer, wrong id, dirty padding); small packs right or wrong on
+# behind a second ramoops node, with record-size 0x8000, a shifted reg
+# base or an extra flags property, bootargs with ramoops.mem_size,
+# ramoops.mem-size, a quoted ramoops parameter, ramoops.mem_name with
+# reserve_mem=, reserve_mem= alone or pstore.backend=, daily-shaped DTBs;
+# Android boot images in the packer's layout (the parent's header and
+# parts, partition length) whose loader carries the trial Image and every
+# fixture DTB (or not), and eight with a fault (dt part past EOF, AOSP
+# header_version, data after the trailer, wrong id, dirty padding, a
+# zeroed kernel load address, one extra zero page, a changed ramdisk
+# part); small packs right or wrong on
 # purpose, one with FIFOs; a PC ledger copy; a git tree with
 # whitespace-form restart registrations; a foreign vmlinux; the right
 # vmlinux beside an older foreign archive; the trial vmlinux stripped three
@@ -30,8 +38,8 @@
 # The cpuidle-exynos9810 restart notifier (INT_MAX, waiver approved) is
 # waived in every case but two, which show that S1 flags it.
 set -eu
-[ $# -eq 9 ] || { sed -n '4,9p' "$0"; exit 2; }
-tree=$1 dobj=$2 dcfg=$3 dimg=$4 tobj=$5 tcfg=$6 timg=$7 dtb=$8 dtc=$9
+[ $# -eq 10 ] || { sed -n '4,9p' "$0"; exit 2; }
+tree=$1 dobj=$2 dcfg=$3 dimg=$4 tobj=$5 tcfg=$6 timg=$7 dtb=$8 dtc=$9 vrec=${10}
 here=$(cd "$(dirname "$0")" && pwd)
 chk=$here/check-panic-pack.sh
 w=$(mktemp -d "${TMPDIR:-/tmp}/panic-pack-selftest.XXXXXX")
@@ -90,6 +98,20 @@ put("ramoops-two", mk.replace(RC, '\n\t\tramoops-first@fed08000 {\n\t\t\tcompati
 BA = 'bootargs = "panic=30 '
 assert mk.count(BA) == 1
 put("ramoops-param", mk.replace(BA, 'bootargs = "ramoops.mem_size=0x8000 panic=30 '))
+# the same with '-' (parameq() treats it as '_'), quoted, a named region,
+# reserve_mem= alone, a pstore backend choice
+put("ramoops-dash", mk.replace(BA, 'bootargs = "ramoops.mem-size=0x8000 panic=30 '))
+put("ramoops-quoted", mk.replace(BA, 'bootargs = "\\"ramoops.mem_address=0xfed10000\\" panic=30 '))
+put("ramoops-name", mk.replace(BA, 'bootargs = "ramoops.mem_name=oops reserve_mem=32K:4096:oops panic=30 '))
+put("reserve-mem", mk.replace(BA, 'bootargs = "reserve-mem=32K:4096:oops panic=30 '))
+put("pstore-backend", mk.replace(BA, 'bootargs = "pstore.backend=ramoops panic=30 '))
+# ramoops properties other than the validated r13 node's
+RS = "\t\t\trecord-size = <0x4000>;\n"
+RR = "\t\t\treg = <0x00 0xfed10000 0x8000>;\n"
+assert mk.count(RC + RR + RS) == 1
+put("ramoops-rec", mk.replace(RC + RR + RS, RC + RR + "\t\t\trecord-size = <0x8000>;\n"))
+put("ramoops-base", mk.replace(RC + RR, RC + "\t\t\treg = <0x00 0xfed11000 0x8000>;\n"))
+put("ramoops-flags", mk.replace(RC + RR, RC + RR + "\t\t\tflags = <0x01>;\n"))
 # a disabled first node: the kernel selects it, so no guard and no route
 put("dupdis", before(mk, "\tdiagnostic-restart-shadow@14060000 {\n\t\tcompatible = %s;\n"
                      "\t\treg = <0x00 0x14060000 0x4000>;\n\t\tstatus = \"disabled\";\n\t};\n" % COMPAT))
@@ -114,59 +136,79 @@ put("daily-marker", prop(dt, "samsung,trial-panic-reset"))
 # a nonce outside /chosen in a daily-shaped DTB
 put("daily-nonce", prop(dt, 'crownlte,panic-test-nonce = "%s"' % nonce))
 PY
-FIX="marker marker-nononce nonce-only nonce-diag ramoops-off ramoops-nocompat ramoops-case ramoops-two ramoops-param dupdis dup2 reg2 markerval nodeform daily daily-marker daily-nonce"
+RAMOOPS_FIX="ramoops-nocompat ramoops-case ramoops-two ramoops-param ramoops-dash ramoops-quoted ramoops-name reserve-mem pstore-backend ramoops-rec ramoops-base ramoops-flags"
+FIX="marker marker-nononce nonce-only nonce-diag ramoops-off $RAMOOPS_FIX dupdis dup2 reg2 markerval nodeform daily daily-marker daily-nonce"
 for f in $FIX; do
 	"$dtc" -q -I dts -O dtb -o "$w/$f.dtb" "$w/$f.dts"
 done
 
-# -- recovery images laid out as pack-rom-ram.py writes them: the Samsung v0
-#    header (page 2048, dt_size at 40), kernel (a loader carrying the blobs,
-#    as the shim build makes it), a 20-byte ramdisk, no second, a dt part,
-#    each page-padded, SEANDROIDENFORCE, zeros to the partition size, id =
-#    SHA-1 of the parts. rec-all: the trial Image and every DTB above;
+# -- recovery images laid out as pack-rom-ram.py writes them: the parent's
+#    Samsung v0 header (page 2048, dt_size at 40) with kernel_size and id
+#    set, kernel (a loader carrying the blobs, as the shim build makes it),
+#    the parent's ramdisk, second and dt parts, each page-padded,
+#    SEANDROIDENFORCE, zeros to the partition length 68149248 (sparse), id
+#    = SHA-1 of the parts. rec-all: the trial Image and every DTB above;
 #    rec-nodtb: the Image only; rec-noblob: neither; rec-raw: no boot image.
-#    Layout faults, each with the rec-all loader: rec-trunc (the declared
-#    ramdisk runs past the end of the file), rec-v2 (an AOSP header_version
-#    2 word at 40), rec-tail (a byte after the trailer), rec-id (wrong id),
-#    rec-pad (data in a part's page padding)
-python3 -I - "$w" "$timg" "$dtb" $FIX <<'PY'
+#    Faults, each with the rec-all loader: rec-trunc (the file ends inside
+#    the declared dt part), rec-v2 (an AOSP header_version 2 word at 40),
+#    rec-tail (a byte after the trailer), rec-id (wrong id), rec-pad (data
+#    in a part's page padding), rec-addr (kernel load address zeroed),
+#    rec-page (one extra zero page), rec-rd (a changed ramdisk part, id
+#    matching)
+python3 -I - "$w" "$timg" "$dtb" "$vrec" $FIX <<'PY'
 import hashlib, os, struct, sys
-w, img, base, fix = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+w, img, base, vrec, fix = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
 rd = lambda p: open(p, "rb").read()
-PG = 2048
+PG, PART = 2048, 68149248
 pad = lambda b: b + bytes(-len(b) % PG)
+v = rd(vrec)
+assert len(v) == PART and v[:8] == b"ANDROID!"
+vhdr, pos, vparts = v[:PG], PG, []
+for f in (8, 16, 24, 40):
+    ln = struct.unpack_from("<I", v, f)[0]
+    vparts.append(v[pos:pos + ln])
+    pos += len(pad(vparts[-1]))
+del v
 def bootimg(name, blobs, fault=None):
     loader = b"".join(os.urandom(4096) + b for b in blobs) + os.urandom(4096)
     if fault == "pad" and not len(loader) % PG:
         loader += os.urandom(1)		# leave padding to corrupt
-    ramdisk, dt = os.urandom(8192 if fault == "trunc" else 20), os.urandom(5000)
-    parts = [loader, ramdisk, b"", dt]
-    hdr = bytearray(b"ANDROID!" + struct.pack("<10I", len(loader), 0x10008000, len(ramdisk),
-                    0x11000000, 0, 0, 0x10000100, PG, 2 if fault == "v2" else len(dt),
-                    0x200001a8) + bytes(PG - 48))
+    parts = [loader] + vparts[1:]
+    if fault == "rd":
+        parts[1] = bytes(len(parts[1]))
+    hdr = bytearray(vhdr)
+    struct.pack_into("<I", hdr, 8, len(loader))
+    if fault == "v2":
+        struct.pack_into("<I", hdr, 40, 2)
+    if fault == "addr":
+        struct.pack_into("<I", hdr, 12, 0)
     h = hashlib.sha1()
-    for p in parts:
-        h.update(p)
-        h.update(struct.pack("<I", len(p)))
+    for i, p in enumerate(parts):
+        if i != 3 or p:			# dt only if not empty
+            h.update(p)
+            h.update(struct.pack("<I", len(p)))
     hdr[576:608] = (os.urandom(20) if fault == "id" else h.digest()) + bytes(12)
     body = bytes(hdr) + b"".join(pad(p) for p in parts) + b"SEANDROIDENFORCE"
     if fault == "pad":		# a byte in the kernel part's page padding
         k = PG + len(loader)
         body = body[:k] + b"\1" + body[k + 1:]
-    body = pad(body) + bytes(4 * PG)		# zeros to the "partition" size
-    if fault == "tail":
-        body = body[:-100] + b"\1" + body[-99:]
-    if fault == "trunc":		# the file ends in the ramdisk
-        body = body[:PG + len(pad(loader)) + 4096]
+    size = PART + (PG if fault == "page" else 0)
+    if fault == "trunc":		# the file ends inside the dt part
+        size = PG + sum(len(pad(p)) for p in parts[:3]) + 4096
+        body = body[:size]
     with open("%s/%s.img" % (w, name), "wb") as f:
         f.write(body)
+        f.truncate(size)		# zeros to the partition length, sparse
+        if fault == "tail":
+            f.seek(size - 100)
+            f.write(b"\1")
 dtbs = [rd(base)] + [rd("%s/%s.dtb" % (w, x)) for x in fix]
 assert len(set(dtbs)) == len(dtbs)
 all_ = [rd(img)] + dtbs
 bootimg("rec-all", all_)
 bootimg("rec-nodtb", [rd(img)])
 bootimg("rec-noblob", [])
-for f in ("trunc", "v2", "tail", "id", "pad"):
+for f in ("trunc", "v2", "tail", "id", "pad", "addr", "page", "rd"):
     bootimg("rec-" + f, all_, f)
 open(w + "/rec-raw.img", "wb").write(os.urandom(65536))
 PY
@@ -185,6 +227,8 @@ json.dump({"recovery_sha256": h(d + "/recovery.img"),
            "daily_boot_sha256": "b" * 64,
            "panic_reset": pr, "panic_test": pt,
            "psci_compatible": ["arm,psci"],
+           "parent_recovery_sha256": "a8198be0edb624a1a609538d4dab6e67ca47ca702dedf3e455e16ba5b009d8da",
+           "recovery_bytes": 68149248,
            "Image_sha256": h(img), "dtb_sha256": h(dtb)},
           open(d + "/manifest.json", "w"), indent=1)
 PY
@@ -207,12 +251,20 @@ mkpack pack-ramoops-off rec-all "$w/ramoops-off.dtb" on off
 mkpack pack-noblob rec-noblob "$w/marker-nononce.dtb" on off
 mkpack pack-nodtb rec-nodtb "$w/marker-nononce.dtb" on off
 mkpack pack-raw rec-raw "$w/marker-nononce.dtb" on off
-for f in trunc v2 tail id pad; do
+for f in trunc v2 tail id pad addr page rd; do
 	mkpack pack-$f rec-$f "$w/marker-nononce.dtb" on off
 done
-for f in nocompat case two param; do
-	mkpack pack-ramoops-$f rec-all "$w/ramoops-$f.dtb" on off
+for f in $RAMOOPS_FIX; do
+	mkpack pack-$f rec-all "$w/$f.dtb" on off
 done
+# a right pack whose manifest names another parent and length
+mkpack pack-mlie rec-all "$w/marker-nononce.dtb" on off
+python3 -I - "$w/pack-mlie/manifest.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["parent_recovery_sha256"], m["recovery_bytes"] = "c" * 64, 68151296
+json.dump(m, open(sys.argv[1], "w"), indent=1)
+PY
 # recovery.img as a symlink to another pack's image (manifest hash matches)
 mkdir "$w/pack-link"
 ln -s ../pack-on/recovery.img "$w/pack-link/recovery.img"
@@ -415,9 +467,21 @@ case_ "trial: ramoops compatible \"RAMOOPS\" (strcasecmp)" PASS - $T $WAIVE \
 case_ "trial: a second available ramoops node first" FAIL "no other available node compatible" \
 	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-two.dtb" \
 	$(TP pack-ramoops-two)
-case_ "trial: ramoops.mem_size in bootargs" FAIL "no ramoops.mem_address/mem_size" \
-	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-param.dtb" \
-	$(TP pack-ramoops-param)
+PRM="no ramoops.*, pstore.* or reserve_mem= parameter"
+for c in "ramoops-param|ramoops.mem_size=0x8000" "ramoops-dash|ramoops.mem-size=0x8000" \
+	"ramoops-quoted|ramoops.mem_address=0xfed10000)" \
+	"ramoops-name|ramoops.mem_name=oops reserve_mem=32K:4096:oops" \
+	"reserve-mem|(reserve-mem=32K:4096:oops)" "pstore-backend|(pstore.backend=ramoops)"; do
+	f=${c%%|*} t=${c#*|}
+	case_ "trial: bootargs $t" FAIL "$PRM|$t" \
+		$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/$f.dtb" $(TP pack-$f)
+done
+case_ "trial: ramoops record-size 0x8000" FAIL "ramoops record-size = 00004000, as in the validated r13 trial DTB (00008000)" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-rec.dtb" $(TP pack-ramoops-rec)
+case_ "trial: ramoops reg base 0xfed11000" FAIL "ramoops reg = 00000000fed1000000008000, as in the validated r13 trial DTB (00000000fed1100000008000)" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-base.dtb" $(TP pack-ramoops-base)
+case_ "trial: ramoops with a flags property" FAIL "ecc-size (flags)" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/ramoops-flags.dtb" $(TP pack-ramoops-flags)
 case_ "trial build, nonce pack without --ledger-dir" FAIL "--ledger-dir not given" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker.dtb" $(TP pack-on)
 case_ "trial build, nonce already in the ledger" FAIL "nonce $NONCE not reserved yet" $T $WAIVE \
@@ -475,8 +539,8 @@ case_ "S4: recovery.img loader with the Image but not the DTB" FAIL \
 case_ "S4: recovery.img is no Android boot image" FAIL \
 	"is an Android boot image|carries the checked Image exactly once" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-raw)
-case_ "S4: declared ramdisk past the end of the file (loader holds both blobs)" FAIL \
-	"ramdisk part (8192 bytes at" $T $WAIVE \
+case_ "S4: declared dt part past the end of the file (loader holds both blobs)" FAIL \
+	"dt part (307200 bytes at" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-trunc)
 case_ "S4: AOSP header_version 2 word at 40" FAIL "AOSP header_version 2" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-v2)
@@ -486,6 +550,16 @@ case_ "S4: header id not the SHA-1 of the parts" FAIL "is not the SHA-1 of the p
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-id)
 case_ "S4: data in the kernel part's page padding" FAIL "kernel part: padding" $T $WAIVE \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-pad)
+case_ "S4: kernel load address zeroed" FAIL "header kernel_addr at 12 is 00000000" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-addr)
+case_ "S4: one extra zero page" FAIL "file size 68151296, the packer writes exactly the partition length 68149248" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-page)
+case_ "S4: ramdisk part not the parent's (id matching)" FAIL "ramdisk part sha256" $T $WAIVE \
+	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-rd)
+MUSTPASS="laid out as the packer writes it"
+case_ "S4: manifest names another parent and length" FAIL \
+	"manifest parent_recovery_sha256 is the validated parent|manifest recovery_bytes is the partition length" \
+	$T $WAIVE --mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-mlie)
 MUSTPASS="laid out as the packer writes it"
 case_ "S4: packer build output, --allow-build-dirs" PASS - $T $WAIVE --allow-build-dirs \
 	--mode trial --config "$tcfg" --image "$timg" --dtb "$w/marker-nononce.dtb" $(TP pack-build)
