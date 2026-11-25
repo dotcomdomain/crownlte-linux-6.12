@@ -497,13 +497,22 @@ static int ex_root_suspend_noirq(struct device *dev)
 
 static int ex_verify_root(struct exynos9810_pcie *ex, struct pci_dev *rp)
 {
+	const u16 mask = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+	u16 cmd = dw_pcie_readw_dbi(&ex->pci, PCI_COMMAND);
+	u16 want = rp->saved_config_space[PCI_COMMAND / 4] & mask;
+
+	/* PCI core skips pci_set_master() on the port while is_busmaster is set. */
+	if (rp->is_busmaster)
+		want |= PCI_COMMAND_MASTER;
 	if (dw_pcie_readl_dbi(&ex->pci, PCI_PRIMARY_BUS) !=
 	    rp->saved_config_space[PCI_PRIMARY_BUS / 4] ||
 	    dw_pcie_readl_dbi(&ex->pci, PCI_MEMORY_BASE) !=
 	    rp->saved_config_space[PCI_MEMORY_BASE / 4] ||
-	    ((dw_pcie_readw_dbi(&ex->pci, PCI_COMMAND) ^
-	      rp->saved_config_space[PCI_COMMAND / 4]) & PCI_COMMAND_MEMORY))
+	    (cmd & mask) != want) {
+		dev_err(ex->dev, "root port restore check failed (PCI_COMMAND %#x, want %#x)\n",
+			cmd, want);
 		return -EIO;
+	}
 	return 0;
 }
 

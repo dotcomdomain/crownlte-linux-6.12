@@ -183,6 +183,7 @@ static int dhdpcie_set_suspend_resume(dhd_bus_t *bus, bool state);
 static int dhdpcie_suspend_host_dev(dhd_bus_t *bus);
 static int dhdpcie_resume_dev(struct pci_dev *dev, bool enable);
 static int dhdpcie_suspend_dev(struct pci_dev *dev);
+static void dhdpcie_release_oob(dhd_bus_t *bus, bool mask);
 #ifdef DHD_PCIE_RUNTIMEPM
 static int dhdpcie_pm_suspend(struct device *dev);
 static int dhdpcie_pm_prepare(struct device *dev);
@@ -649,7 +650,7 @@ int dhdpcie_radio_begin(dhd_pub_t *dhd, bool defer_off)
 {
 	mutex_lock(&dhdpcie_radio_mutex);
 	if (dhd && dhd->bus && dhd->bus->system_sleep) {
-		/* ndo_stop can hold RTNL while PCI PM is still in progress. */
+		/* Between the PCI sleep callbacks: the resume callback does the off. */
 		if (defer_off)
 			dhd->bus->radio_off_pending = true;
 		mutex_unlock(&dhdpcie_radio_mutex);
@@ -664,10 +665,16 @@ void dhdpcie_radio_end(void)
 }
 
 #ifndef DHD_PCIE_RUNTIMEPM
-static void dhdpcie_end_system_sleep(dhd_bus_t *bus)
+/*
+ * Caller holds dhdpcie_radio_mutex. A sleep callback that lost the link
+ * also powers the radio off, so its HANG restarts Wi-Fi from off.
+ */
+static void dhdpcie_end_system_sleep(dhd_bus_t *bus, bool link_lost)
 {
-	mutex_lock(&dhdpcie_radio_mutex);
+	lockdep_assert_held(&dhdpcie_radio_mutex);
 #ifdef WL_CFG80211
+	if (link_lost)
+		bus->radio_off_pending = true;
 	if (bus->radio_off_pending) {
 		struct net_device *net = dhd_linux_get_primary_netdev(bus->dhd);
 		int ret;
@@ -682,8 +689,22 @@ static void dhdpcie_end_system_sleep(dhd_bus_t *bus)
 	}
 #endif
 	bus->system_sleep = false;
-	mutex_unlock(&dhdpcie_radio_mutex);
 }
+
+#ifdef WL_CFG80211
+/* Wi-Fi off arrived during sleep: leave the dongle in D3hot for the power cut. */
+static void dhdpcie_skip_resume(dhd_bus_t *bus)
+{
+	int err = exynos_pcie_system_resume(EXYNOS_PCIE_CH_NUM);
+
+	if (err)
+		pci_info(bus->dev, "RC resume before deferred Wi-Fi off: %d\n", err);
+	bus->pci_sleep = DHD_PCIE_SLEEP_NONE;
+	/* Teardown must not touch the suspended dongle. */
+	WRITE_ONCE(bus->is_linkdown, 1);
+	dhdpcie_release_oob(bus, true);
+}
+#endif
 #endif
 #endif
 
@@ -811,19 +832,18 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
 	if (state.event == PM_EVENT_SUSPEND) {
-		/* Serialize with an in-flight radio transition before reserving sleep. */
+		/* Radio transitions wait for this callback, then defer an off. */
 		mutex_lock(&dhdpcie_radio_mutex);
 		bus->system_sleep = true;
-		mutex_unlock(&dhdpcie_radio_mutex);
 	}
 #endif
 	if (bus->dhd->dongle_reset)
-		return 0;
+		goto out;
 
 	/* Radio-off suspend belongs to the next Wi-Fi on, across system sleep. */
 	if (IS_ENABLED(CONFIG_PCIE_EXYNOS9810) &&
 	    bus->dhd->busstate == DHD_BUS_SUSPEND)
-		return 0;
+		goto out;
 
 	DHD_GENERAL_LOCK(bus->dhd, flags);
 	if (!DHD_BUS_BUSY_CHECK_IDLE(bus->dhd)) {
@@ -882,8 +902,11 @@ static int dhdpcie_pci_suspend(struct pci_dev * pdev, pm_message_t state)
 
 out:
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	if (ret && state.event == PM_EVENT_SUSPEND)
-		dhdpcie_end_system_sleep(bus);
+	if (state.event == PM_EVENT_SUSPEND) {
+		if (ret)
+			dhdpcie_end_system_sleep(bus, READ_ONCE(bus->is_linkdown));
+		mutex_unlock(&dhdpcie_radio_mutex);
+	}
 #endif
 	return ret;
 }
@@ -900,6 +923,16 @@ static int dhdpcie_pci_resume(struct pci_dev *pdev)
 	}
 	if (!bus)
 		return 0;
+#if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
+	/* Consume a deferred Wi-Fi off before any datapath restart. */
+	mutex_lock(&dhdpcie_radio_mutex);
+#ifdef WL_CFG80211
+	if (bus->radio_off_pending && bus->pci_sleep == DHD_PCIE_SLEEP_SYSTEM) {
+		dhdpcie_skip_resume(bus);
+		goto out;
+	}
+#endif
+#endif
 	if (bus->pci_sleep == DHD_PCIE_SLEEP_NONE)
 		goto out;
 
@@ -921,7 +954,8 @@ static int dhdpcie_pci_resume(struct pci_dev *pdev)
 #endif /* DHD_CFG80211_SUSPEND_RESUME */
 out:
 #if IS_ENABLED(CONFIG_PCIE_EXYNOS9810)
-	dhdpcie_end_system_sleep(bus);
+	dhdpcie_end_system_sleep(bus, ret && READ_ONCE(bus->is_linkdown));
+	mutex_unlock(&dhdpcie_radio_mutex);
 #endif
 	return ret;
 }
@@ -2309,8 +2343,21 @@ int dhdpcie_init(struct pci_dev *pdev)
 	} while (0);
 	/* reverse the initialization in order in case of error */
 
-	if (bus)
+	if (bus) {
+#if defined(SUPPORT_LINKDOWN_RECOVERY) && \
+	(defined(CONFIG_ARCH_MSM) || defined(CONFIG_ARCH_EXYNOS))
+		/* Unhook (and flush) link-down work before bus is freed. */
+		if (bus->pcie_event.callback) {
+#ifdef CONFIG_ARCH_MSM
+			msm_pcie_deregister_event(&bus->pcie_event);
+#endif /* CONFIG_ARCH_MSM */
+#ifdef CONFIG_ARCH_EXYNOS
+			exynos_pcie_deregister_event(&bus->pcie_event);
+#endif /* CONFIG_ARCH_EXYNOS */
+		}
+#endif /* SUPPORT_LINKDOWN_RECOVERY && (CONFIG_ARCH_MSM || CONFIG_ARCH_EXYNOS) */
 		dhdpcie_bus_release(bus);
+	}
 
 #ifdef BCMPCIE_OOB_HOST_WAKE
 	if (dhdpcie_osinfo) {
