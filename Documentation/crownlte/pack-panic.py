@@ -10,31 +10,35 @@
 <step> is one A10.2 run (STEPS). The pack goes to
 /mnt/ssd/host-builds/kernel-upgrade/rom-ram/<work-dir-name>, which must not
 exist, and holds only recovery.img and manifest.json (A6 S4). The loader
-build (a detached worktree of the shim repository, its output and the
-build log) happens in a private directory under /tmp. The pack is written
-to a private staging directory beside the final one (same filesystem,
+build (the shim commit exported with `git archive` into shim-src/, its
+output and the build log) happens in a private directory under /tmp; no
+worktree is added, so nothing is registered in the shim repository and an
+interrupted run leaves nothing there. The pack is written to a private
+staging directory beside the final one (same filesystem,
 rom-ram/.pack-panic-staging.<name>.XXXXXXXX) and check-panic-pack.sh (the
 one beside this file) runs on it with --pack, --vmlinux, --commit and
 --step; --ledger-dir is passed to it (a copy of the PC ledger, A8.4; this
-script never creates the ledger). Then the shim worktree is removed with
-`git worktree remove` on the path this run added (with --force only if
-the plain remove fails: it is this run's private detached checkout), the
-private directory is removed, and only if the checker passed and that
+script never creates the ledger). Both private directories are made by
+tempfile.mkdtemp (created atomically under a fresh name, mode 0700; an
+existing directory of that name is never taken over) and registered for
+cleanup only once made; the cleanup removes only registered paths. Then
+the private directory is removed, and only if the checker passed and that
 cleanup is complete is the staging directory renamed to the final name in
 one renameat2(RENAME_NOREPLACE) (refused if the final name exists by then).
 On any failure, and on SIGINT, SIGTERM or SIGHUP (an inherited ignore of
 SIGINT or SIGHUP is kept), the running child's process group is killed,
-the worktree, the private directory and the staging directory are removed
-and no final directory exists; a rerun with the same name then works. Only
-SIGKILL or a power cut can leave a staging or private directory behind
-(never the final name); remove those by their literal paths.
+the private directory and the staging directory are removed and no final
+directory exists; a rerun with the same name then works. Only SIGKILL or
+a power cut can leave a staging or private directory behind (never the
+final name, never anything in the shim repository); remove those by their
+literal paths.
 
 Derived from rom-ram/pack-rom-ram.py (sha256 ce5d2001...; not in git, it
 builds the Wi-Fi sleep packs and stays unchanged). Kept from it (same code
 where possible): the parent RECOVERY image a8198be0... and its hash check,
-the shim config f2b33db7... and its hash check, the loader build (detached
-shim worktree, blob/ copies, out-of-tree make with the same arguments,
-300 s timeout), the banner-in-loader and loader-size checks, the boot image
+the shim config f2b33db7... and its hash check, the loader build (blob/
+copies, out-of-tree make with the same arguments, 300 s timeout), the
+banner-in-loader and loader-size checks, the boot image
 layout (parent header with kernel_size and the id rewritten, parts page
 aligned, SEANDROIDENFORCE, zero fill to the parent's length), the
 independent re-parse and the changed-header-bytes check, and every
@@ -59,6 +63,15 @@ manifest key it writes. Changed:
   shim-out/, loader-build.log there), the pack is written only after the
   loader is built and re-parsed, into staging, and published by a rename
   only after the checker passed and the cleanup is complete;
+- the shim source is not a detached worktree (pack-rom-ram.py: `git
+  worktree add`, which an interrupt can leave half registered) but the
+  commit exported with `git archive` (the commit resolved with rev-parse
+  --verify first, every exported file checked against `git ls-tree -r`,
+  which also lists the directories for the out-of-tree build instead of
+  `ls-files`); make gets GIT_VERSION_TAG= (empty): the shim Makefile's
+  `git rev-parse --short HEAD` already gives nothing when make runs in
+  the out-of-tree directory, as in every earlier pack (banner
+  "uniLoader () - date ..."), and this way it never asks git;
 - new manifest keys: step, dtb_variant, panic_reset, panic_test,
   panic_test_nonce, kernel_commit, kernel_release, psci_compatible (the
   DTB's /psci compatible), daily_boot_sha256 (gekko backups-20261103/
@@ -71,7 +84,7 @@ STEPS, VARIANTS and the pinned hashes are copies of the checker's; every
 run (and --check-tables) reads the checker's literals and refuses if they
 differ.
 """
-import argparse, ast, ctypes, hashlib, json, os, re, shutil, signal, struct, subprocess, sys, zlib
+import argparse, ast, ctypes, hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
 # the old packer's environment inputs: none may be set (no silent override)
@@ -132,6 +145,22 @@ def run_child(cmd, timeout, **kw):
         if isinstance(e, subprocess.TimeoutExpired):
             raise Failure('%s: no exit within %d s (its process group was killed)' % (cmd[0], timeout))
         raise
+
+def make_private(parent, prefix):
+    """a new directory parent/<prefix><random> made by tempfile.mkdtemp
+    (one mkdir under a fresh name, mode 0700, retried under another name
+    if the name exists: an existing directory is never taken over).
+    Signals are deferred from here until resume_signals(), which the
+    caller calls right after storing the path where the cleanup finds it:
+    a directory that exists is always registered, and a path is registered
+    only once its directory exists."""
+    SIG['defer'] = True
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+
+def resume_signals():
+    SIG['defer'] = False
+    if SIG['got'] is not None:		# arrived while deferred
+        raise Interrupted(SIG['got'])
 
 HERE = Path(__file__).resolve().parent
 CHECKER = HERE / 'check-panic-pack.sh'
@@ -333,6 +362,59 @@ def fdt_edit(d, remove, add):
     return bytes(blob)
 
 
+def git_blob_id(data):
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+def export_shim(T):
+    """T/shim-src: the files of the pinned shim commit SHIM, exported with
+    `git archive | tar` (no worktree, no .git) and checked file by file
+    against `git ls-tree -r` of the commit; returns the commit's file
+    names (the ls-tree list, which replaces pack-rom-ram.py's ls-files)"""
+    r = subprocess.run(['git', '-C', str(SHIM_REPO), 'rev-parse', '--verify', '--quiet', SHIM + '^{commit}'],
+                       capture_output=True, text=True, timeout=120)
+    need(r.returncode == 0 and r.stdout.strip() == SHIM, 'shim commit: %s^{commit} in %s resolves to %s' %
+         (SHIM, SHIM_REPO, r.stdout.strip() or 'nothing'))
+    tree = subprocess.run(['git', '-C', str(SHIM_REPO), 'ls-tree', '-r', '-z', '--full-tree', SHIM],
+                          capture_output=True, timeout=120)
+    need(tree.returncode == 0, 'git ls-tree -r %s (exit %d)' % (SHIM, tree.returncode))
+    want = {}
+    for ent in tree.stdout.split(b'\0')[:-1]:
+        meta, name = ent.split(b'\t', 1)
+        mode, typ, oid = meta.decode('ascii').split(' ')
+        need(typ == 'blob' and mode in ('100644', '100755', '120000'),
+             'shim commit entry %s: %s %s (only files and symlinks expected)' % (name, mode, typ))
+        want[os.fsdecode(name)] = (mode, oid)
+    need(want, 'shim commit lists no files')
+    S = T / 'shim-src'
+    os.mkdir(S, 0o755)
+    with open(T / 'shim-export.log', 'w') as log:
+        rc = run_child(['/bin/bash', '-c', 'set -o pipefail; git -C "$1" archive --format=tar "$2" | '
+                        'tar -x -f - -C "$3" --no-same-owner', 'export-shim', str(SHIM_REPO), SHIM, str(S)],
+                       120, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if rc != 0:
+        sys.stderr.write((T / 'shim-export.log').read_text(errors='replace')[-2000:])
+    need(rc == 0, 'git archive %s | tar into %s (exit %d)' % (SHIM, S, rc))
+    got = set()
+    for root, dirs, files in os.walk(S):
+        for n in dirs + files:
+            p = os.path.join(root, n)
+            if n in dirs and not os.path.islink(p):
+                continue
+            got.add(os.path.relpath(p, S))
+    need(got == set(want), 'exported shim files differ from the commit: extra %s, missing %s' %
+         (sorted(got - set(want))[:5], sorted(set(want) - got)[:5]))
+    for name, (mode, oid) in want.items():
+        p = S / name
+        st = os.lstat(p)
+        if mode == '120000':
+            ok = stat.S_ISLNK(st.st_mode) and git_blob_id(os.fsencode(os.readlink(p))) == oid
+        else:
+            ok = (stat.S_ISREG(st.st_mode) and bool(st.st_mode & stat.S_IXUSR) == (mode == '100755')
+                  and git_blob_id(p.read_bytes()) == oid)
+        need(ok, 'exported shim file %s is not the commit\'s %s %s' % (name, mode, oid))
+    return sorted(want)
+
+
 def ikconfig(d):
     """the build config the Image carries between IKCFG_ST and IKCFG_ED"""
     need(d.count(b'IKCFG_ST') == 1 and d.count(b'IKCFG_ED') == 1, 'Image: one IKCFG block (CONFIG_IKCONFIG=y)')
@@ -433,32 +515,26 @@ def main():
 
     um = os.umask(0)
     os.umask(um)
-    T = S = P = None			# private dir, shim worktree, staging dir
-    wt_tried = False			# a `git worktree add` of S was started
+    # T, P: the private dir and the staging dir. Each is set only once its
+    # directory exists (make_private) and only what is set is cleaned up.
+    T = P = None
     ok = False				# the pack is built and the checker passed
     try:
-        # each private path is named before it is made, so a signal between
-        # the two still leaves the cleanup a path to remove
-        T = Path('/tmp') / ('pack-panic-%s.%s' % (a.name, os.urandom(6).hex()))
-        os.mkdir(T, 0o700)
+        T = make_private('/tmp', 'pack-panic-%s.' % a.name)
+        resume_signals()
         S, O = T / 'shim-src', T / 'shim-out'
         (T / dtb_name).write_bytes(dtb)
         inputs = {'Image': image_p, 'dtb': T / dtb_name, 'ramdisk': RAMDISK}
-        wt_tried = True
-        rc = run_child(['git', '-C', str(SHIM_REPO), 'worktree', 'add', '--detach', str(S), SHIM], 120,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        need(rc == 0, 'git worktree add %s (exit %d)' % (S, rc))
-        need(subprocess.check_output(['git', '-C', str(S), 'rev-parse', 'HEAD']).decode().strip() == SHIM, 'shim commit')
+        tracked = export_shim(T)
         (S / 'blob').mkdir(exist_ok=True)
         for n, p in inputs.items():
             shutil.copyfile(p, S / 'blob' / n)
-        tracked = subprocess.check_output(['git', '-C', str(S), 'ls-files']).decode().splitlines()
         for d in {str(Path(t).parent) for t in tracked}:
             (O / d).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(SHIM_CFG, O / '.config')
         cmd = ['make', '-C', str(S), 'O=' + str(O), 'ARCH=aarch64', 'CROSS_COMPILE=aarch64-linux-gnu-',
                'CFLAGS_KERNEL=-Werror', 'KERNEL_PATH=' + str(S / 'blob/Image'), 'DT_PATH=' + str(S / 'blob/dtb'),
-               'RAMDISK_PATH=' + str(S / 'blob/ramdisk'), '-j1']
+               'RAMDISK_PATH=' + str(S / 'blob/ramdisk'), 'GIT_VERSION_TAG=', '-j1']
         with open(T / 'loader-build.log', 'w') as log:
             rc = run_child(cmd, 300, stdout=log, stderr=subprocess.STDOUT)
         if rc != 0:
@@ -527,8 +603,8 @@ def main():
         # final one (same filesystem: published by one rename) and checked
         # there; the final name appears only after a PASS and the cleanup
         need(not os.path.lexists(W), 'work dir %s appeared during the build' % W)
-        P = OUT_ROOT / ('.pack-panic-staging.%s.%s' % (a.name, os.urandom(6).hex()))
-        os.mkdir(P, 0o700)
+        P = make_private(OUT_ROOT, '.pack-panic-staging.%s.' % a.name)
+        resume_signals()
         with open(P / 'recovery.img', 'xb') as f:
             f.write(out)
         with open(P / 'manifest.json', 'x') as f:
@@ -550,7 +626,7 @@ def main():
             SIG['defer'] = True		# no signal cuts the cleanup short
         except Interrupted:
             pass
-        clean = cleanup(T, wt_tried)
+        clean = cleanup(T)
         published = False
         if ok and clean and SIG['got'] is None:
             try:
@@ -581,11 +657,10 @@ def rename_noreplace(src, dst):
 
 
 def drop_staging(P):
-    """remove the staging directory: the two files this run wrote, then the
-    directory itself (nothing recursive; anything else there fails)"""
+    """remove the staging directory this run made (make_private): the two
+    files this run wrote, then the directory itself (nothing recursive;
+    anything else there fails)"""
     try:
-        if not os.path.lexists(P):	# named, not made yet
-            return True
         for x in ('recovery.img', 'manifest.json'):
             if os.path.lexists(P / x):
                 os.unlink(P / x)
@@ -597,50 +672,19 @@ def drop_staging(P):
     return True
 
 
-def worktree_registered(S):
-    """True/False: S is (not) a worktree of the shim repository; None: unknown"""
-    r = subprocess.run(['git', '-C', str(SHIM_REPO), 'worktree', 'list', '--porcelain'],
-                       capture_output=True, text=True, timeout=120)
-    if r.returncode != 0:
-        return None
-    want = os.path.realpath(S)
-    return any(os.path.realpath(l[len('worktree '):]) == want
-               for l in r.stdout.splitlines() if l.startswith('worktree '))
-
-
-def cleanup(T, wt_tried):
-    """remove the blob copies, the shim worktree this run added (by its
-    path; --force only if the plain remove fails: it is this run's private
-    detached checkout under T) and the private directory T. True if all of
-    it is gone; else what is left is printed and kept."""
+def cleanup(T):
+    """remove the private directory T this run made (make_private; the
+    shim export, the blob copies, the loader build and its log are all in
+    it; rmtree does not follow symlinks out of it). True if it is gone;
+    else it is printed and kept."""
     if T is None:
         return True
-    S = T / 'shim-src'
-    ok = True
     try:
-        for n in ('Image', 'dtb', 'ramdisk'):
-            p = S / 'blob' / n
-            if p.is_file() and not p.is_symlink():
-                p.unlink()
-        if (S / 'blob').is_dir() and not any((S / 'blob').iterdir()):
-            (S / 'blob').rmdir()
-        if wt_tried and worktree_registered(S) is not False:
-            for force in ([], ['--force']):
-                r = subprocess.run(['git', '-C', str(SHIM_REPO), 'worktree', 'remove'] + force + [str(S)],
-                                   capture_output=True, text=True, timeout=120)
-                if worktree_registered(S) is False:
-                    break
-                print('git worktree remove %s%s: %s' % (' '.join(force + ['']), S, r.stderr.strip()),
-                      file=sys.stderr)
-            else:
-                ok = False
-        if ok and os.path.lexists(T):
-            shutil.rmtree(T)
-    except (OSError, subprocess.SubprocessError) as e:
+        shutil.rmtree(T)
+    except OSError as e:
         print('cleanup: %s' % e, file=sys.stderr)
-        ok = False
-    if not ok or os.path.lexists(T):
-        print('FAIL: cleanup incomplete: shim worktree %s and %s left in place' % (S, T), file=sys.stderr)
+    if os.path.lexists(T):
+        print('FAIL: cleanup incomplete: %s left in place' % T, file=sys.stderr)
         return False
     return True
 

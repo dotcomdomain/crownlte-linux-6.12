@@ -80,6 +80,12 @@
 # checker and a SIGTERM to the generator during the checker leave no final
 # dir, staging dir, /tmp dir, shim worktree or checker process, then a
 # rerun with the same name publishes the pack and one more is refused.
+# Impl review R9: the shim is exported (git archive), so the shim
+# repository's worktree list is the same after all pack-panic.py runs; a
+# private and a staging directory that already exist under the name the
+# generator's first mkdtemp candidate gives (each holding files, the
+# staging one a recovery.img and a manifest.json) are left untouched by a
+# failing run, which makes and removes its own under other names.
 # Every case states the expected result and, for a FAIL, the assertions
 # that must fail ("|" separates several). MUSTPASS names an assertion that
 # must also PASS. Each checker run is bounded by a timeout (a hang is BAD).
@@ -1213,13 +1219,24 @@ pid = w + "/checker-pid"
 muts = {"ppok": C, "ppfail": C.replace(fin, "sys.exit(1)\n"),
         "ppterm": C.replace(start, start + "open(%r, 'w').write(str(os.getpid())); os.rename(%r, %r)\n"
                             "__import__('time').sleep(900)\n" % (pid + ".tmp", pid + ".tmp", pid))}
-for d, c in muts.items():
+# ppcoll: the failing checker, and every mkdtemp candidate sequence starts
+# with COLLIDE (each use counted in coll-hits)
+imp = "import argparse, ast, ctypes, hashlib, json, os, re, shutil, signal, stat, struct, subprocess, sys, tempfile, zlib\n"
+assert P.count(imp) == 1
+PC = P.replace(imp, imp + "_cands = tempfile._get_candidate_names\n"
+               "def _collide():\n"
+               "    open(%r, 'a').write('x')\n"
+               "    yield 'COLLIDE'\n"
+               "    yield from _cands()\n"
+               "tempfile._get_candidate_names = _collide\n" % (w + "/coll-hits"))
+for d, c in list(muts.items()) + [("ppcoll", muts["ppfail"])]:
     os.mkdir(w + "/" + d)
-    open(w + "/" + d + "/pack-panic.py", "w").write(P)
+    open(w + "/" + d + "/pack-panic.py", "w").write(PC if d == "ppcoll" else P)
     open(w + "/" + d + "/check-panic-pack.sh", "w").write(c)
     os.chmod(w + "/" + d + "/check-panic-pack.sh", 0o755)
 PY
 ppshim=$(cat "$w/ppshimrepo")
+git -C "$ppshim" worktree list --porcelain > "$w/wt-before"
 PPARGS="P0b $ppname --build $w/ppbuild --commit $rev --src $tree --ledger-dir $w/ledger $WAIVE"
 ppleft() {	# ppleft [final]: what a run left behind (empty: nothing)
 	[ "${1:-}" = final ] || [ ! -e "$w/ppout/$ppname" ] || printf 'final dir %s; ' "$w/ppout/$ppname"
@@ -1277,5 +1294,39 @@ ppverdict "pack-panic.py: rerun with the same name publishes the pack" $rc 0 \
 	"pack $w/ppout/$ppname: step P0b, no-sleep, marker on, recovery_sha256 " "$left"
 run_ "pack-panic.py: the final name exists: refused" nonzero "FAIL: work dir exists" \
 	python3 -I "$w/ppok/pack-panic.py" $PPARGS
+# R9-2: directories under the first candidate name exist already; the
+# failing run must make its own under other names and touch neither
+ppc=selftest-ppc-$$
+ctmp=/tmp/pack-panic-$ppc.COLLIDE cstg=$w/ppout/.pack-panic-staging.$ppc.COLLIDE
+mkdir "$ctmp"		# made here (mkdir fails if it exists), then removed on exit
+trap 'rm -rf -- "$w" "$ctmp"' EXIT
+mkdir "$cstg"
+echo keep > "$ctmp/keep"
+echo keep > "$cstg/recovery.img"
+echo keep > "$cstg/manifest.json"
+: > "$w/coll-hits"
+if timeout -k 5 1500 python3 -I "$w/ppcoll/pack-panic.py" P0b "$ppc" --build "$w/ppbuild" --commit "$rev" \
+	--src "$tree" --ledger-dir "$w/ledger" $WAIVE > "$w/out" 2>&1; then rc=0; else rc=$?; fi
+left=
+[ "$(cat "$w/coll-hits")" = xx ] || left="${left}COLLIDE offered $(wc -c < "$w/coll-hits") times, want 2; "
+[ "$(ls -A "$ctmp" 2> /dev/null | tr '\n' ' ')" = "keep " ] && [ "$(cat "$ctmp/keep")" = keep ] ||
+	left="${left}$ctmp changed: $(ls -A "$ctmp" 2> /dev/null | tr '\n' ' '); "
+[ "$(ls -A "$cstg" 2> /dev/null | tr '\n' ' ')" = "manifest.json recovery.img " ] && [ "$(cat "$cstg/recovery.img")" = keep ] &&
+	[ "$(cat "$cstg/manifest.json")" = keep ] || left="${left}$cstg changed: $(ls -A "$cstg" 2> /dev/null | tr '\n' ' '); "
+for x in "$w/ppout"/.pack-panic-staging."$ppc".* /tmp/pack-panic-"$ppc".* "$w/ppout/$ppc"; do
+	[ "$x" = "$ctmp" ] || [ "$x" = "$cstg" ] || [ ! -e "$x" ] || left="${left}$x; "
+done
+ppverdict "pack-panic.py: existing dirs under its candidate names untouched" $rc 1 \
+	"check-panic-pack.sh on the pack (exit 1)" "$left"
+rm -rf -- "$ctmp"
+git -C "$ppshim" worktree list --porcelain > "$w/wt-after"
+if cmp -s "$w/wt-before" "$w/wt-after"; then
+	pass=$((pass + 1))
+	printf 'ok   %-66s\n' "pack-panic.py: the shim repository's worktree list is unchanged"
+else
+	fail=$((fail + 1))
+	printf 'BAD  %-66s\n' "pack-panic.py: the shim repository's worktree list changed"
+	diff "$w/wt-before" "$w/wt-after" | head -n 8 | sed 's/^/     /'
+fi
 echo "selftest: $pass ok, $fail bad"
 [ "$fail" -eq 0 ]
