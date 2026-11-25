@@ -3,7 +3,8 @@
 """Deliberate mutants of the trial-route-model region (region.inc).
 
 Usage: mutants.py <region.inc> <outdir>
-Writes <outdir>/<name>.inc for every mutant. Each replacement must match
+Writes <outdir>/<name>.inc for every mutant and runner control and prints
+"<mutant|control>\t<name>\t<description>" per line. Each replacement must match
 the region exactly once, so a mutant that no longer applies fails loudly
 instead of silently testing unchanged code.
 """
@@ -76,21 +77,42 @@ MUTANTS = [
     ]),
 ]
 
+# Controls of the runner itself: none of these is a failed check, so each
+# must end in ERROR and never count as a kill (run.sh fails otherwise).
+CONTROLS = [
+    ("ctl_no_compile", "region does not compile", [
+        ("\tif (c >= 'a' && c <= 'f')", "\tif (c >= 'a' && c <= 'f') not C"),
+    ]),
+    ("ctl_crash", "store dereferences NULL", [
+        (CONSUME, "\t*(volatile int *)0 = 0;\n" + CONSUME),
+    ]),
+    ("ctl_exit_1", "store exits 1 without a check result", [
+        (CONSUME, "\texit(1);\n" + CONSUME),
+    ]),
+    ("ctl_exit_3", "store exits with the check-failed code but no result", [
+        (CONSUME, "\texit(3);\n" + CONSUME),
+    ]),
+    ("ctl_hang", "store never returns (runner timeout)", [
+        (CONSUME, "\tfor (;;)\n\t\t__asm__ volatile(\"\" ::: \"memory\");\n" + CONSUME),
+    ]),
+]
+
 
 def main():
     region, outdir = sys.argv[1], sys.argv[2]
     src = open(region).read()
     os.makedirs(outdir, exist_ok=True)
-    for name, desc, reps in MUTANTS:
-        text = src
-        for old, new in reps:
-            n = text.count(old)
-            if n != 1:
-                sys.exit("mutant %s: pattern found %d times: %r" % (name, n, old))
-            text = text.replace(old, new)
-        with open(os.path.join(outdir, name + ".inc"), "w") as f:
-            f.write(text)
-        print("%s\t%s" % (name, desc))
+    for kind, table in (("mutant", MUTANTS), ("control", CONTROLS)):
+        for name, desc, reps in table:
+            text = src
+            for old, new in reps:
+                n = text.count(old)
+                if n != 1:
+                    sys.exit("%s %s: pattern found %d times: %r" % (kind, name, n, old))
+                text = text.replace(old, new)
+            with open(os.path.join(outdir, name + ".inc"), "w") as f:
+                f.write(text)
+            print("%s\t%s\t%s" % (kind, name, desc))
 
 
 if __name__ == "__main__":

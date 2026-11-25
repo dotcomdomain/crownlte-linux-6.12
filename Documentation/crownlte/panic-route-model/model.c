@@ -16,9 +16,14 @@
  * the design relies on; weaker orderings are not explored.
  *
  * MODEL_SKIP_UNITS=1 runs the interleaving scenarios only.
- * Exit 0: all scenarios and unit checks passed. Exit 1: a violation (the
- * failing interleaving is printed).
+ * Exit 0 and last line "MODEL-RESULT: PASS": all scenarios and unit checks
+ * passed. Exit MODEL_CHECK_FAILED (3) and last line "MODEL-RESULT: CHECK
+ * FAILED": an invariant, vacuity or sequential check failed (the failing
+ * interleaving or unit is printed). Anything else (exit 2 for a model
+ * error such as a nondeterministic replay, a crash, a signal) is an error
+ * of the model, not a check result; run.sh reports it as ERROR.
  */
+#define MODEL_CHECK_FAILED 3
 #define _GNU_SOURCE
 #include <errno.h>
 #include <setjmp.h>
@@ -795,5 +800,7 @@ int main(void)
 		bad |= explore(&specs[i]);
 	printf("%s: %ld interleavings in %u scenarios, %ld violations\n",
 	       bad ? "FAIL" : "PASS", runs, i, violations_total);
-	return bad ? 1 : 0;
+	printf("MODEL-RESULT: %s\n", bad ? "CHECK FAILED" : "PASS");
+	fflush(stdout);
+	return bad ? MODEL_CHECK_FAILED : 0;
 }
