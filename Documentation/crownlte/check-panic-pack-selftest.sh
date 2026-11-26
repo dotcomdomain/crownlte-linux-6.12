@@ -74,12 +74,14 @@
 # without --step fails; another same-config trial Image (one byte off)
 # fails the series' Image pin. pack-panic.py: its STEPS/VARIANTS/pinned
 # hashes agree with the checker's, three checker mutants are refused,
-# environment overrides and an unknown step are refused, another trial
-# Image is refused before building; end to end (copies publishing into the
+# environment overrides and an unknown step are refused, another daily
+# BOOT backup (not the pinned full sha256) and another trial Image are
+# refused before building; end to end (copies publishing into the
 # private directory, the trial Image and vmlinux copied): an always-failing
 # checker and a SIGTERM to the generator during the checker leave no final
 # dir, staging dir, /tmp dir, shim worktree or checker process, then a
-# rerun with the same name publishes the pack and one more is refused.
+# rerun with the same name publishes the pack (its manifest carries the
+# pinned daily_boot_sha256) and one more is refused.
 # Impl review R9: the shim is exported (git archive), so the shim
 # repository's worktree list is the same after all pack-panic.py runs; a
 # private and a staging directory that already exist under the name the
@@ -1255,6 +1257,20 @@ ppverdict() {	# ppverdict <name> <rc> <want rc> <output text> <what is wrong>
 		sed 's/^/     /' "$w/out" | tail -n 12
 	fi
 }
+# the daily BOOT pin (full sha256): a copy whose DAILY_BOOT is another
+# regular file (and OUT_ROOT a private dir) is refused, naming the pinned digest;
+# the daily BOOT is hashed before the Image pin, so another Image does not matter
+mkdir "$w/pp4"
+printf 'not the daily BOOT\n' > "$w/pp4/BOOT.img"
+sed -e "s|^DAILY_BOOT = K / 'backups-20261125-boot-magisk31/BOOT.img'\$|DAILY_BOOT = Path('$w/pp4/BOOT.img')|" \
+	-e "s|^OUT_ROOT = K / 'rom-ram'\$|OUT_ROOT = Path('$w/pp4')|" "$PP" > "$w/pp4/pack-panic.py"
+[ "$(grep -c "^DAILY_BOOT = Path('$w/pp4/BOOT.img')\$\|^OUT_ROOT = Path('$w/pp4')\$" "$w/pp4/pack-panic.py")" = 2 ] ||
+	{ fail=$((fail + 1)); echo "BAD  pack-panic.py DAILY_BOOT copy: DAILY_BOOT and OUT_ROOT not both replaced"; }
+cp "$chk" "$w/pp4/check-panic-pack.sh"
+run_ "pack-panic.py: another daily BOOT backup refused" nonzero \
+	"not the pinned 4588811e3de251a99e4aa93f25a771926b2f0b339c1ecbe2e6a48fcd17b5c0b4" \
+	python3 -I "$w/pp4/pack-panic.py" P0b "selftest-pp4-$$" --build "$w/ppother" --commit "$rev" --src "$tree" \
+	--ledger-dir "$w/ledger"
 run_ "pack-panic.py: another trial Image refused before building" nonzero \
 	"is the series' pinned trial Image 2a69b4fd6edffa39 (sha256 " \
 	python3 -I "$w/ppok/pack-panic.py" P0b "$ppname" --build "$w/ppother" --commit "$rev" --src "$tree" \
@@ -1290,6 +1306,10 @@ left=$(ppleft final)
 	left="${left}final dir holds: $(ls -A "$w/ppout/$ppname" 2> /dev/null | tr '\n' ' '); "
 [ "$(stat -c %a "$w/ppout/$ppname" 2> /dev/null)" = "$(printf '%o' $((0777 & ~$(umask))))" ] ||
 	left="${left}final dir mode $(stat -c %a "$w/ppout/$ppname" 2> /dev/null); "
+# the manifest carries the pinned daily BOOT digest (the new backup's full sha256)
+python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["daily_boot_sha256"] != sys.argv[2])' \
+	"$w/ppout/$ppname/manifest.json" 4588811e3de251a99e4aa93f25a771926b2f0b339c1ecbe2e6a48fcd17b5c0b4 2> /dev/null ||
+	left="${left}manifest daily_boot_sha256 is not 4588811e...c0b4; "
 ppverdict "pack-panic.py: rerun with the same name publishes the pack" $rc 0 \
 	"pack $w/ppout/$ppname: step P0b, no-sleep, marker on, recovery_sha256 " "$left"
 run_ "pack-panic.py: the final name exists: refused" nonzero "FAIL: work dir exists" \

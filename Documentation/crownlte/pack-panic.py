@@ -74,8 +74,9 @@ manifest key it writes. Changed:
   "uniLoader () - date ..."), and this way it never asks git;
 - new manifest keys: step, dtb_variant, panic_reset, panic_test,
   panic_test_nonce, kernel_commit, kernel_release, psci_compatible (the
-  DTB's /psci compatible), daily_boot_sha256 (gekko backups-20261103/
-  BOOT.img, must start bab7272a), base_dtb_sha256, trial_config_sha256,
+  DTB's /psci compatible), daily_boot_sha256 (the daily BOOT backup
+  DAILY_BOOT, pinned by its full sha256 DAILY_BOOT_SHA256),
+  base_dtb_sha256, trial_config_sha256,
   packer_sha256 and checker_sha256; purpose and kernel_source are written
   from the inputs, not from the environment;
 - the no-op `need(b'ACPM channel quarantined' in img or True, '')` is gone.
@@ -215,9 +216,12 @@ TRIAL_CONFIG_SHA256 = '4746e466e692f48ab6e4a1f3a4496e532338cfb0e2f7e1a0b48526845
 # f5c107e52 build. A deliberate new trial build re-pins it in the checker
 # (and here), and every step already run is re-run on the new Image.
 TRIAL_IMAGE_SHA256 = '2a69b4fd6edffa39219cf48bec116ec44faca5dd56bad6d7dff803817fac1dae'
-# BOOT as the daily OS has it (A10 preflight: the gekko backup, 57671680 bytes)
-DAILY_BOOT = K / 'backups-20261103/BOOT.img'
-DAILY_BOOT_PREFIX = 'bab7272a'
+# BOOT as the daily OS has it (A10 preflight: the gekko backup, 57671680 bytes).
+# The daily BOOT changed on 2026-11-25 (Magisk core 30.7 -> 31.1, owner-approved):
+# the backup of that BOOT, pinned by its full sha256 (the harness's daily-boot.tar
+# carries the same image). A new daily BOOT is a deliberate re-pin here.
+DAILY_BOOT = K / 'backups-20261125-boot-magisk31/BOOT.img'
+DAILY_BOOT_SHA256 = '4588811e3de251a99e4aa93f25a771926b2f0b339c1ecbe2e6a48fcd17b5c0b4'
 RESTORE_RECOVERY_SHA256 = '8763860c11a272cb6c341f2fc561e38adb5ea621a16ef7a5b083d9b6d28a8a0e'
 
 
@@ -464,7 +468,8 @@ def main():
         for blk in iter(lambda: f.read(1 << 20), b''):
             h.update(blk)
     daily_boot = h.hexdigest()
-    need(daily_boot.startswith(DAILY_BOOT_PREFIX), 'daily BOOT backup hash starts %s' % DAILY_BOOT_PREFIX)
+    need(daily_boot == DAILY_BOOT_SHA256, 'daily BOOT backup %s has sha256 %s, not the pinned %s' %
+         (DAILY_BOOT, daily_boot, DAILY_BOOT_SHA256))
 
     img = image_p.read_bytes()
     need(sha(img) == TRIAL_IMAGE_SHA256, 'Image %s is the series\' pinned trial Image %s (sha256 %s)' %
