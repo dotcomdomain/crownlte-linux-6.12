@@ -2094,6 +2094,9 @@ line that still fires with UINTP 0 means no UINTP bit at all.
 
 ### 21.4 What r20 must show
 
+(Updated in 21.8: the deep TX drain and the IRQ storm guard of 21.6 and 21.7 are gone, and
+their lines with them. 21.8 lists what r20 must show for the simplified fix.)
+
 - Step 1 (s2idle): PASS as in r19. No new UART line: the r20 line is printed only in mem
   cycles, and Sol's restore line only when something differs.
 - Step 2 (deep), new lines, once each:
@@ -2137,6 +2140,14 @@ line that still fires with UINTP 0 means no UINTP bit at all.
 - 4.9 drove nRTS high through a pinctrl state before suspend (`rts_control`) and re-reset the
   USI in its PM resume. 6.12 relies on set_mctrl(0) and AFC. Not needed for this fix; reconsider
   it if r20 shows RX errors latched with the restored line settings.
+- (21.8) **TX bytes at deep entry.** A wake-enabled port's TX FIFO is not drained before deep
+  (mainline behaviour); what it still holds at SYS_SLEEP is lost. The BT stack's own sleep
+  handshake is expected to idle the line first. r20/r21 can measure it if it matters (HCI
+  timeouts or retransmits right after a deep resume with the tty wake-enabled).
+- (21.8) **A stuck source with sparse real work.** genirq disables a line only when more than
+  99 900 of 100 000 entries are unclaimed, so a stuck RXD/TXD with a little real work behind it
+  is not stopped by genirq. In trials the sleep watch and the soft lockup route (19.3, 19.7)
+  catch it. No per-port guard on the daily path until hardware shows the case.
 
 **Host tests** (all pass):
 - `e9810-uart-resume-test.py`: Sol's, 5 cases. It now takes `EXYNOS9810_UINT_UNSERVED` from the
@@ -2229,7 +2240,8 @@ context, and it must never claim an interrupt it did no work for.
      and hangs the tty up: `UART context not back after resume: tty hung up, -EIO until
      reopened`. The hangup shuts the port down, and its free_irq ends the disable. The HAL's
      reopen retries the restore in startup, as for a port that suspend shut down.
-4. **MED NORMAL: a wake-enabled tty lost its TX FIFO in deep.** `uart_suspend_port()` returns
+4. *(Removed in 21.8: the deep TX park/drain is gone, mainline behaviour, open item in 21.5.)*
+   **MED NORMAL: a wake-enabled tty lost its TX FIFO in deep.** `uart_suspend_port()` returns
    before its drain for a wake-enabled tty (`serial_core.c:2387`), and SYS_SLEEP resets the
    UART. `exynos9810_uart_park_tx()` (:2457) runs from `s3c24xx_serial_suspend()`, in mem cycles
    only and only for a live tty. Under port->lock it sets `tx_parked` and stops TX: the TX IRQ
@@ -2253,7 +2265,7 @@ one is a finding, and the phone stays up:
   without its clocks` (item 2).
 - `UART context not back after resume: tty hung up` (item 3, a wake-enabled tty only).
 - `UART TX not empty before deep suspend (UFSTAT .. UTRSTAT ..)` (item 4; BT bytes lost; the
-  text since fix round 3, 21.7).
+  text since fix round 3, 21.7). *Removed in 21.8: this line no longer exists.*
 - `irq 80: nobody cared` now also covers a stuck RXD or TXD (item 1b).
 
 Userspace decides whether the BT tty is wake-enabled (`power/wakeup` of ttySAC1). r19 took the
@@ -2328,14 +2340,18 @@ Line numbers refer to `drivers/tty/serial/samsung_tty.c` after this round.
    restore, the console prints as it always did. From SYS_SLEEP to the restore it touches
    nothing. `s3c24xx_serial_hw_ok()` (:242) = clocks held, the port not failed, the context
    not lost.
-4. **HIGH FAULT: a stuck RXD with a little real work outran genirq.** A stuck RXD with one byte
+4. *(Removed in 21.8: the rate guard is gone; the residual is an open item in 21.5. The RX
+   bullet below is corrected there too.)*
+   **HIGH FAULT: a stuck RXD with a little real work outran genirq.** A stuck RXD with one byte
    of work per 1000 entries stays at genirq's 99 900-of-100 000 threshold forever. A per-port
    rate guard (:1115-1162, called first in the handler at :1178) counts the handler's entries
    in one-second windows. The limit comes from the line's frame rate (`port->frame_time` from
    set_termios) and the FIFO triggers, as the most that real traffic can cause:
-   - RX: an entry with work needs the RX trigger level (UFCON RX code 3 after startup, at least
-     8 bytes in every Exynos table) or an RX timeout (a byte, then at least 8 idle frames, the
-     UM's 8 x (N+1) with N = 0). That is at most one RX entry per 8 frames.
+   - RX: an entry with work needs the RX trigger level (UFCON RX code 3 after startup) or an RX
+     timeout (a byte, then idle frames). *Corrected in 21.8:* code 3 is `S5PV210_UFCON_RXTRIG16`,
+     16 bytes, in both trees' `serial_s3c.h` (6.12 and 4.9), not "at least 8 bytes in every
+     Exynos table". The 8-frame minimum for the RX timeout (the UM's 8 x (N+1) with N = 0) is not
+     verified for the 9810's UART. Both only matter if a rate guard comes back.
    - TX: a refill needs the FIFO drained to the TX trigger (code 1: at most 32 of 256 bytes,
      counted as 128 frames).
    - Each of these entries may be followed by one stale entry.
@@ -2377,7 +2393,8 @@ Line numbers refer to `drivers/tty/serial/samsung_tty.c` after this round.
 
 **What r20 must show, in addition to 21.4 and 21.6.** None of these lines appear in a healthy
 run:
-- `UART IRQ storm: ...` (item 4). BT is down until the HAL reopens it.
+- `UART IRQ storm: ...` (item 4). BT is down until the HAL reopens it. *Removed in 21.8: this
+  line no longer exists.*
 - `UART line setup does not read back` or `UART reinit: ... do not read back` (item 5).
 - `UART reinitialised after a failure` is expected only after one of the failure lines.
 
@@ -2416,4 +2433,101 @@ LLVM=-18 -j2 Image`, crownlte-int14.config 31502178 unchanged): Image
 c0e394242b7fe2e76539d1974893ab2582010740233b7ce11cb11c63a02b11ce (33808392 bytes), vmlinux
 c82329f8d6828cb6187a87420519c3d3c67949b2b8a9d8d98268b9e1924b288b, System.map
 f21e3aa9be08f43b2eb86d720b3a4e128f56499a7c00532c0812809c14b1b5ce. Build-only, not run, no review
+yet.
+
+### 21.8 Simplified (lead decision after Sol R7 on 897bc98cb, 2026-11-26)
+
+**Why.** Rounds 2 and 3 added a TX park/drain before deep (21.6 item 4, 21.7 items 1-2) and a
+per-port IRQ rate guard (21.7 item 4). Most of Sol R7's findings were inside those two
+additions: a console flush spinning under CTS, bytes held by CTS, a console refilling the FIFO
+after the drain, a rate budget that a custom divisor breaks, and storms under the limit. The
+r19 bug needs neither. The lead's decision: remove both and keep a small, mainline-shaped fix.
+Real hardware (r20) decides what else is needed. Line numbers below refer to
+`drivers/tty/serial/samsung_tty.c` at 7e26b11e5.
+
+**Removed** (7e26b11e5):
+- `exynos9810_uart_park_tx()` and everything only it used: `tx_parked`, the holds in start_tx
+  and the TX path, and the resume's TX restart. `s3c24xx_serial_suspend()` (:2601) is mainline
+  again. A wake-enabled port behaves as mainline at suspend: its TX FIFO is not drained, and
+  what it still holds at SYS_SLEEP can be lost. The transmit buffer keeps the rest. The
+  restore unmasks TX again for a tty with TX on, so the rest goes out after the resume. The BT
+  stack's own sleep handshake is expected to idle the line before the suspend (open item in 21.5).
+- The rate guard: the entry windows, `tx_starts`, the limit and the storm failure, and the
+  handler's first call to it. A stuck source with sparse real work is not stopped by genirq. In
+  trials the sleep watch and the soft lockup route cover it (open item in 21.5).
+
+**Kept:** Sol's 20bc4ea51 (as b5d559a5e: context restored and verified before IRQ delivery,
+stale latches of shut-down ports cleared); the clear before request_irq with -EIO when a bit
+will not clear; the handler acking ERROR/MODEM and returning IRQ_NONE for an entry with no work
+(:1068, the genirq backstop); the `hw_ok` clock/context gate, with the context lost only after
+a real SYS_SLEEP cycle; the wake-enabled locked retry and hangup on failure; no re-save of a
+failed port; no print under port->lock; tx_empty with TXE (:1166, now for serial core's own
+drain); the r20 register line.
+
+**Fixed:**
+1. **MED FAULT (Sol R7, samsung_tty.c:1623, :1705, :1707 at 897bc98cb): the reopen checked the
+   defaults, then wrote the final values unchecked.** `exynos9810_uart_reinit()` (:1508) reads
+   back the default UCON and UFCON. Startup then wrote the final UFCON (the RX trigger), UCON
+   (`enable_rx_pio()`) and the RX unmask without reading them. A lost write there left an open
+   port with a wrong FIFO trigger, RX mode or a masked RX. `exynos9810_uart_startup_readback()`
+   (:1554, called at the end of startup, :1661) now reads all three back on every Exynos9810
+   startup. It checks UFCON without the self-clearing FIFO reset bits, UCON's RX mode, empty-
+   interrupt, DMA-suspend and timeout-enable bits, and UINTM's RX bit. UCON's RX timeout interval
+   (bits 15:12) is not checked: 4.9 never wrote it, and nobody has verified that it is writable
+   on this SoC. A mismatch masks and clears every source under port->lock and frees the IRQ (and
+   the DMA, which crownlte does not use). It then prints after the lock:
+   `UART startup: UFCON <u> UCON <c> UINTM <m> do not read back (UFCON written <w>), port not
+   started`, and returns -EIO with the port failed. The next startup reinitialises it. On the
+   resume path `uart_resume_port()` shuts the port down as for any failed startup.
+2. **LOW (Sol R7, sleep-1.md:2337):** 21.7 item 4 said RX code 3 is "at least 8 bytes in every
+   Exynos table". It is `S5PV210_UFCON_RXTRIG16`, 16 bytes, in both trees' headers. The 8-frame
+   RX timeout minimum is not verified for the 9810. Both are corrected in place, and they only
+   matter if a rate guard comes back.
+
+**What r20 must show** (this replaces the additions in 21.6 and 21.7):
+- Everything in 21.4: step 1 PASS; at deep, the restore line and the startup line, with
+  `after the clear ... UINTP 0`; no soft lockup, no sleep watch report, no `in flight:`; BT
+  works after deep; everything r19 showed fixed stays fixed.
+- The startup line's UCON is the restored value of the previous open. Bits 15:12 read as 0xf
+  show that the RX timeout interval is writable. If they read 0, the RX timeout runs at interval
+  0, as on 4.9. That is not a fault, and the new check does not depend on it.
+- None of these lines in a healthy run (each is a finding; the phone stays up): `UART IRQ
+  without RX/TX pending`, `irq 80: nobody cared` / `Disabling IRQ #80`, `UART resume context
+  readback failed`, `UART startup: UINTP .. does not clear under UINTM ..`, `UART clocks failed
+  to enable`, `UART resume: clocks failed to enable`, `UART startup without its clocks`,
+  `UART context not back after resume: tty hung up`, `UART line setup does not read back`,
+  `UART reinit: .. do not read back`, and the new `UART startup: UFCON .. UCON .. UINTM .. do
+  not read back`. `UART reinitialised after a failure` follows only one of those.
+- These lines can no longer appear: `UART TX not empty before deep suspend` and `UART IRQ storm`.
+- If the BT tty is wake-enabled (`power/wakeup` of ttySAC1; r19 took the non-wake path), HCI
+  timeouts right after a deep resume point at the TX residual (21.5). A soft lockup with IRQ 80
+  on top of the watch's IRQ list and no `nobody cared` points at the sparse-work stuck source
+  (21.5). The trial watch catches that, and its report names the IRQ.
+
+**Host tests** (all pass):
+- `e9810-uart-ops-test.py`: 16 cases. Removed: the deep TX drain, CTS held and the s2idle/park
+  cases (old 10-12), and the three rate guard cases (old 17-19). Added:
+  - a wake-enabled tty with TX in flight across deep, as mainline: the 256 FIFO bytes are lost,
+    the 744 left in the buffer go out after the resume, and nothing stalls;
+  - the startup read-back: a lost UFCON, UCON or UINTM (RX unmask) write fails the open with
+    -EIO, every source masked, the IRQ freed and the tty not initialised; the reopen goes
+    through the reinit and receives. A reopen whose own final UFCON write is lost fails too
+    (Sol's scenario), and the next one works.
+
+  The model's lost write can now let earlier writes to the same register land. The console case
+  no longer expects a drained FIFO at deep suspend.
+- `e9810-uart-startup-test.py`: 9 cases. It now uses the real `enable_rx_pio()`, because
+  startup checks UCON; extraction updated.
+- `e9810-uart-resume-test.py`: 6 cases, unchanged.
+- 8 targeted mutants of the read-back (always ok, each of the three checks dropped, no
+  free_irq, no fail, RX left enabled, not called): all caught.
+- `e9810-pad-restore-test.sh` (39 scenarios), `e9810-sleep-test.sh`,
+  `e9810-sleep-watch-test.sh` and `e9810-eint-test.sh` pass (their code is unchanged).
+
+Code and tests net: 160 lines added, 433 removed (samsung_tty.c +59/-168). W=1 is clean for
+`samsung_tty.o`. No DT change. Build (`make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2
+Image`, crownlte-int14.config 31502178 unchanged): Image
+eb45c870709f6719592568f42cde4ef111eb09bb5ff4cdd178a901388e79de5e (33808392 bytes), vmlinux
+e25a262688314ed44795e1ea9f57532612249b23ff2e487caa7a8e488474c67c, System.map
+d7f1e0faba13a28296bac8719361dbdfd4c2222599f5624fb64bed0deaa1d52d. Build-only, not run, no review
 yet.
