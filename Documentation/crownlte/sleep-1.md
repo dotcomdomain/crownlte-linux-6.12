@@ -1522,18 +1522,24 @@ looked up by pid under RCU: `PM task <comm>:<pid>: state <c>, not in a device PM
 
 ### 20.4 What r19 must show
 
-(Updated by fix round 2, 20.6.)
+(Updated by fix rounds 2 and 3, 20.6, 20.7.)
 
 - Step 2 (deep), in the lines flushed before the first CPU_ON: `sleep: deep: GPIO pads restored
   before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1
-  7), clock failed 0, 0 registers wrong, 0 retries` (printed under the CPU_SUSPEND line's log
-  limit, and always when a retry was needed: retries > 0 is a finding even when complete).
-- New, once, at RC0's resume_noirq entry, before `RC0 resume-noirq power-on`:
+  7), clock failed 0, 0 registers wrong, 0 retries, 0 banks with output DAT not read back`
+  (printed under the CPU_SUSPEND line's log limit, and always when a retry was needed or an
+  output's DAT stayed different: either is a finding even when complete).
+- Should not appear (a finding, not a fault: the phone resumes): `samsung-pinctrl <dev>: <bank>:
+  output DAT not read back after the deep pad restore, pins <mask>` at resume_early (20.7 item
+  1). If it does, the bank and pins say which output the board holds (or which write is lost).
+- New, in every deep cycle that went through SYS_SLEEP with RC0 up at suspend (not on an early
+  PSCI return, not with Wi-Fi off), before `RC0 resume-noirq power-on` (20.7 item 3):
   `exynos9810-pcie 116a0000.pcie: RC0 deep resume pins: WL_REG_ON gpg0-5 CON 0x1 DAT 1 PUD 0,
   PERST# gpf2-2 CON 0x1 DAT 0 PUD <p>` with Wi-Fi on before the run (the DT's `cfg-wlanen` and
   `pcie0-perst` groups: outputs; WL_REG_ON high; PERST# low since the RC's suspend_noirq
-  power-off). WL_REG_ON `DAT 0` only if Wi-Fi was off. `CON 0` (input) on either pin means the
-  restore before the CAL exit missed it: a fault of this fix even if the link comes up.
+  power-off). With Wi-Fi off RC0 is down at suspend and the line does not appear (no link
+  training). `CON 0` (input) on either pin means the restore before the CAL exit missed it: a
+  fault of this fix even if the link comes up.
 - `exynos9810-pcie 116a0000.pcie: RC0 resume-noirq power-on`, `RC0 endpoint readiness ...`,
   `RC0 resume-noirq link up`; no `link is not up`, `poweron failed`, `resume_noirq
   exynos9810-pcie ... FAILED`, no DHD hang event after the deep cycle.
@@ -1546,7 +1552,10 @@ looked up by pid under RCU: `PM task <comm>:<pid>: state <c>, not in a device PM
   device resumes`, `Diagnostic emergency restart`, `system sleep pad slot`.
 - If the restore failed anyway (a FAIL of the fix, but the route must work): `sleep: deep: GPIO
   pads NOT restored before the CAL exit ...` with the per-controller counts, then `deep: GPIO pads
-  NOT restored (...): restarting before any device resumes`, about 10 s later `Diagnostic
+  NOT restored (...): restarting before any device resumes`, `s3c2410-wdt: GPIO pads not
+  restored: CL0 owned by the recovery, petting stopped for good (first stop: ...), backstop 60 s
+  loaded` and `deep: CL0 backstop proven: a reset within 60 s if the restart does not happen`
+  (20.7 item 2), about 10 s later `Diagnostic
   emergency restart (GPIO pads not restored after deep sleep) on CPU<n>: normal boot reasons,
   STOP, PMU SWRESET; no device shutdown`, and a normal boot to Lineage without a button.
 - If a stall still happens: the report's `in flight:` line, then `PM task <comm>:<pid>: state
@@ -1650,7 +1659,11 @@ File:line below are on the fix commit.
      last pet in syscore resume (`s3c2410wdt_crownlte_ping()`), never pet after the panic (IRQs
      off on the panic CPU, the others stopped): it resets about 60 s after the syscore resume,
      some 20 s after the refused `panic=30` restart: a normal boot. On the sleepu trial DT the
-     same, unless the trial watch (15 s budget) gets there first with its own checked SWRESET.
+     same: its watch budget is 60 s of awake time without PM progress
+     (`samsung,cycle-budget-ms = <60000>`, `exynos9810-crownlte-trial-sleep-watch.dtsi`), not
+     15 s, so the watch does not act within the restart's 10 s wait, and after the panic (or a
+     halt in `machine_restart()`) no CPU runs it. Fix round 3 (20.7 item 2) loads the CL0
+     backstop in `e9s_pads_restart()` itself, on both DTs, before the restart is tried.
    - Not covered: a latch across boots. If a register never reads back (a hardware quirk, not a
      lost write), every boot's first deep cycle would restart the phone. r19's counts (retries,
      registers wrong) show it; deep is not the daily default yet (section 1).
@@ -1729,3 +1742,98 @@ crownlte-int14.config 31502178 unchanged): Image
 777257e449e3d16b2763a6be4b8ca18f7db2c8b0d0aed154b7680e5a43804702 (33808392 bytes), vmlinux
 3c1f7291a1f37bab753993b6b969651c49323c556eace1a03e04fdf72cfb13e0, System.map
 f3bbb8fa4e2bf47281c14016ee0323f91ae854ad6a489fff104a0332d4852774. Build-only, not run.
+
+### 20.7 Fix round 3 (Sol R2 on 91eaecfe6: CHANGES, 2026-11-26)
+
+Sol R2 found no healthy read-back mismatch (CON, PUD, DRV, CON_PDN, PUD_PDN compared over the
+pins' fields; DAT and EINT not compared) and four items. File:line below are on the fix commit.
+
+1. **HIGH: a lost DAT write could leave an output low behind a "complete" restore.** DAT was
+   never read back (an input's DAT reads the pad), so a lost write to, say, WL_REG_ON's bank
+   still counted as complete: the CAL exit released the retention onto the reset level, and the
+   fresh mark then skipped that controller's resume_early restore. Now, after each bank's
+   registers are back and CON read back, `samsung_pinctrl_sys_sleep_dat()`
+   (`pinctrl-samsung.c:1452`, called :1523) compares DAT only for the pins whose snapshot CON
+   function is GPIO output (`PIN_CON_FUNC_OUTPUT`, `samsung_pinctrl_sys_sleep_con()` :1427; an
+   input, a special function or an EINT is never compared) and rewrites it up to
+   `E9810_PAD_DAT_REWRITES` (3) times. A difference that stays is **not** a fault: an output the
+   board holds at the other level reads back differently on a healthy phone, so it must not
+   restart the phone. It is counted (`struct e9810_pad_stat.dat_mismatch`,
+   `exynos9810-sleep.h:578`; not part of `e9810_pads_restore_ok()`), shown in the syscore note
+   (`..., <n> retries, <m> banks with output DAT not read back`, `exynos9810-sleep.c:1562`,
+   printed whenever it is non-zero), and the bank keeps the pins in `sys_sleep_dat_bad`: this
+   cycle's resume_early restores that bank even though its controller is fresh (:1854) and logs
+   one line, bank and pin mask only (:1851): `<bank>: output DAT not read back after the deep
+   pad restore, pins <mask>`. The mark is consumed there and cleared at every suspend_late
+   (:1740) and save (:1387).
+
+2. **MED: the restart route passed with a SWRESET that cannot reset, and nothing caught it.**
+   With a CPU reset disable from SWRESET pending (PMU 0x41c PEND_LITTLE/PEND_BIG) the guard's
+   SWRESET resets no CPU and `machine_restart()` halts (`Reboot failed -- System halted`,
+   `arch/arm64/kernel/process.c:148`): the `panic()` fallback after a refused restart is never
+   reached and only a CL0 watchdog still counting could end it.
+   a. `.prepare` (`e9s_restart_route_ok()`, `exynos9810-sleep.c:944`): the restart check
+      (`diagnostic_check()`, `exynos9810-diagnostic-restart.c:739`, also used by the emergency
+      restart itself and by audio A2, which only refuses to start on it) now refuses with
+      `0x41c CPU reset disable from SWRESET pending` (:761; 4.9's 0xfffffffc passes), and the
+      CL0 backstop must be able to reset (:949): `s3c2410wdt_crownlte_backstop_check()`
+      (`s3c2410_wdt.c:2150`, read-only, process context): the guarded instance, a backstop
+      count, the PMU reset routing privately mapped (the re-arm's proof reads it), and every bit
+      the SBOOT guard armed on still clear (0x414 WDT-reset CPU disable, DFD dump-GPR and its
+      reset-disable bits, the four big and four LITTLE CPU disables, the big non-CPU disable).
+      Else **refused** `E9810_REF_RESTART` (`no-restart-route`): `sleep: deep refused: no
+      checked restart route for a failed GPIO pad restore (<why>)`.
+   b. `e9s_pads_restart()` (:1294) first makes CL0 the backstop the way the trial watch's
+      recovery does (`s3c2410wdt_crownlte_stop_petting_rearm()`, :1302: petting stopped for
+      good, the 60 s backstop count loaded whatever CL0 held, reset routing on, WTCNT proven
+      counting down), logs `deep: CL0 backstop proven: a reset within 60 s if the restart does
+      not happen` (or `NOT proven (<err>, faults <mask>): restarting anyway`), then tries the
+      restart as before. The restart's SWRESET comes about 10 s later (its wait for
+      `system_transition_mutex`); a refused restart panics and a halted one spins, and either
+      way CL0 resets about 60 s after `.wake`: a normal boot (INFORM2/INFORM3 normal, DFD off:
+      both checked at `.prepare`). This holds on the daily DT and on the trial DT alike; it no
+      longer depends on `samsung,keep-armed-in-deep-suspend`.
+
+3. **LOW: the RC0 pin line could be used up.** Once per boot, it went to the first cycle whose
+   pad restore ran, also an early PSCI return or a cycle with RC0 down (Wi-Fi off), so r19's
+   deep cycle could miss it. Now `ex_deep_pins()` (`pcie-exynos9810.c:1705`) runs only right
+   before the resume_noirq power-on (:1747, the deep resume's first link training), and prints
+   only in a cycle that went through SYS_SLEEP (`exynos9810_sleep_deep_slept()`,
+   `exynos9810-sleep.c:332`: set in `.enter` when the firmware call returned from the sleep,
+   cleared at the next deep `.begin`) whose pad restore ran: once per such cycle.
+
+4. **LOW: 20.6 item 1 said the trial watch had a 15 s budget.** The trial DT has 60 s of awake
+   time without PM progress (`samsung,cycle-budget-ms = <60000>`); corrected there.
+
+**Host tests** (all pass, run from a frozen copy):
+- `e9810-pad-restore-test.sh`: 33 scenarios (5 new): a lost DAT write on an output rewritten
+  (complete, fresh, no line); the write lost 3 times, still restored on the third rewrite;
+  inputs, a special function and an EINT with a different DAT not compared; a persistent output
+  mismatch (bounded rewrites, counted, not a fault, every controller fresh; resume_early
+  restores gpg0 alone in PERIC0, keeps a later gpg1 change, logs `gpg0: ... pins 0x20` once,
+  consumes the mark); the mark cleared by suspend_late and by the next save.
+- `e9810-sleep-test.sh`: model 810 checks; undo harness 67 scenarios (8 new: DAT mismatches
+  logged without a fault or a restart, also without a retry; the route refused for the CL0
+  backstop, the backstop asked only after the restart check passed; the re-arm before every
+  restart, its line, and a failed or missing re-arm still restarting, also into the panic
+  fallback) and 21 thaw-log scenarios.
+- `poweroff-test.py`: 672/674 checks (new: the route check with 0x41c PEND_LITTLE, PEND_BIG,
+  4.9's default, the earlier refusals first, read-only); 36 of 36 mutants caught (3 new).
+- `crownlte-wdt-rearm-test.py`: 200 451 checks (new: the backstop check against the PMU model:
+  each disable bit refuses with its reason, other bits do not, no mapping, no count, no
+  instance, nothing written); 49 of 49 mutants caught (4 new).
+- `e9810-sleep-watch-test.sh` 482 995 checks, `e9810-eint-test.sh` 102, `sleepu-plan-test.py`
+  195: pass.
+- Targeted mutants, 13 of 13 caught by assertions: the DAT check skipped, all pins compared, one
+  rewrite short, a mismatch made a fault, not counted, resume_early ignoring the mark, no line,
+  the mark not consumed, kept by suspend_late, kept by the save; the route without the
+  backstop, the restart without the re-arm, the note not printed for a mismatch alone. (The
+  second CON register branch is untested: no 9810 bank has one.)
+
+W=1 clean for `pinctrl-samsung.o`, `pinctrl-exynos-arm64.o`, `exynos9810-sleep.o`,
+`exynos9810-diagnostic-restart.o`, `s3c2410_wdt.o`, `pcie-exynos9810.o`. No DT change: the r18
+DTB (24471cfc) stays. Build (uart-a, `make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2
+Image`, crownlte-int14.config 31502178 unchanged): Image
+1158edd9ff7d9e723da9aece20992bb4301ab8aa4981f00cf7d3a6d5d8dabc68 (33808392 bytes), vmlinux
+3040dc79ba8bd8e43f2b3f99c78a35b69f30fbecaf3ad8085bbdd5e02688f81d, System.map
+4480e0e1ddce29e86f953c6536d42b4ce63399cc99c7f358546cb4f6dc3ebb08. Build-only, not run.
