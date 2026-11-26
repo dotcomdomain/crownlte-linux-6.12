@@ -852,7 +852,10 @@ Kconfig or config change.
   console). The split stays. A panic stores the last ~27 KB of dmesg in the 16 KiB record (deflate,
   buffer = record * 100 / 60, `fs/pstore/platform.c:227`; ramoops keeps only Part1, `ram.c:364`).
 
-**Timeline** of a stall like r17's: stall at T (resume, ~0.5 s after dpm_prepare's awake time) ->
+**Timeline** (superseded by 19.4: the `panic=30` restart of the watch's panic is now a checked
+SWRESET, and a SWRESET with the normal INFORM pair returns to Lineage as well as a watchdog reset;
+the CL0 reset is the 60 s backstop) of a stall like r17's: stall at T (resume, ~0.5 s after
+dpm_prepare's awake time) ->
 report at <= 15 s of awake time -> +0.3 s CL0 final stop + panic, dmesg record written -> `panic=30`
 restart at +30 s refused by the restart guard (`exynos9810-diagnostic-restart`), CPU spins -> CL0
 reset at +30 s (60 s if the watchdog's own resume had not run yet in a deep cycle) after the final
@@ -903,3 +906,138 @@ e0db99f0bf41a36d29893f0df4928613c1cf99e493429dafb127b9f1de4d6a05, System.map
 213eef8474026973c277d00bb640085fe1292b6a3c7ccdc9ceb0a8cf66e99978 (61704 bytes; r16/r17 b54d20fe,
 which the same build-dtb.sh reproduces from f3eb3d09c; the decompiled diff is the bootargs and the
 new node only). W=1 clean for the touched objects. Build-only, not run.
+
+### 19.4 Follow-up before r18: a proven CL0 reset and a second route (2026-11-26)
+
+Two independent answers to r17 were judged blind; this branch (resume-a) was chosen, and the other
+(resume-b 4aee75cdd) contributed its panic SWRESET route. This follow-up makes the self-recovery
+of 19.3 hold without assuming that the CL0 watchdog survives a sleep cycle.
+
+**Correction to 19.3 and to 6f3e5f02e's message**: a watchdog reset is not the only way back.
+The shim publishes the normal INFORM2/INFORM3 pair (0x12345678/0x12345670) at boot; any reset that
+finds it, a PMU SWRESET as much as a watchdog reset, boots normally and the shim returns to
+Lineage (the G-POWEROFF and emergency-restart paths already rely on that).
+
+- **CL0 final stop, proven** (`s3c2410wdt_crownlte_stop_petting_rearm(why, &proof)`,
+  `s3c2410_wdt.c`). Under `wdt->lock`, taken by a trylock bounded at 100 ms (the caller can be the
+  panic CPU with the others stopped, as in `s3c2410wdt_restart_guarded()`):
+  1. a running counter first gets the 60 s backstop timeout (`S3C2410_WDT_BACKSTOP_TIMEOUT` =
+     `S3C2410_WDT_SUSPEND_TIMEOUT`, precomputed at probe since `clk_get_rate()` may sleep), no
+     reload, only while reloading is still allowed and no deadline is installed; the final stop's
+     one last reload then loads it. So the `panic=30` restart (below) comes first and the CL0
+     reset is the backstop;
+  2. the final stop, latched for good;
+  3. PMU reset routing on (0x408 AUTOMATIC_WDT_RESET_DISABLE and 0x40c MASK_WDT_RESET_REQUEST,
+     bit 24), whatever set it: unmasking never delays a reset;
+  4. a counter that is off or has its reset disabled is switched on with the backstop count:
+     stopped by an s2idle suspend (`pm_stopped`, from the saved WTCON), **lost in a kept-armed deep
+     sleep whose resume has not run** (the block was reset in SYS_SLEEP: from the WTCON recorded by
+     the kept-armed setup, `wtcon_armed`), or off for any other reason (WTCON as found). The saved
+     WTCON/WTDAT get what was written, so a resume that still runs re-arms (without a reload) the
+     same way (a kept-armed resume still returns to the faster run-time prescaler, which can only
+     bring the CL0 reset forward).
+
+  Then, outside the lock, the **proof**: PMU 0x408/0x40c read back with bit 24 clear, WTCON enable
+  and reset set, and **WTCNT read twice** (polled every 20 us for up to 50 ms; one tick is ~0.9 ms
+  at the 60 s count): only a counter that goes down will expire, WTCON alone does not show a gated
+  counter clock. `crownlte_wdt_proof_faults()` (pure, `crownlte-wdt.h`) names what failed; the
+  call returns the timeout only if nothing did, else -EIO.
+- **Suspend cannot undo it** (item 1a). `s3c2410wdt_suspend()` now sets the PMU reset mask inside
+  the same `wdt->lock` section as its check, save and stop (the syscon regmap is spinlock based);
+  before, the mask came after the unlock, so a re-arm on another CPU between the two had its reset
+  masked again. A re-arm now runs either before the section (counter running and no longer petted:
+  the suspend is refused, nothing masked) or after it (it unmasks and switches on). The kept-armed
+  path records `wtcon_armed`/`suspended_armed` under the lock too, and resume reads and clears
+  `suspended_armed` under it.
+- **Second reset route** (item 2), `exynos9810-diagnostic-restart.c`: resume-b's checked panic
+  SWRESET, narrowed to **the sleep watch's own stall panic**. Stage 2 stores `panic CPU + 1` right
+  before its `panic()`; the guard takes the exception only if all hold: DT
+  `samsung,sleep-watch-panic-reset` (trial-sleep-watch.dtsi only) with
+  `CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET` (=y in crownlte-int14.config), no restart command
+  (`emergency_restart()` from `panic()`), the guard runs on `panic_cpu`, and
+  `exynos9810_sleep_watch_panicked(panic_cpu)`. Then CAL initialised, the probe's chip revision,
+  normal INFORM2/INFORM3 (read only, never written), the DFD preparation, INFORM re-checked;
+  0x41c (CPU reset disable from SWRESET) logged; no ACPM STOP (it can sleep; best effort under
+  the original policy anyway); SWRESET, 1 s, and if the SoC is still running the restart spins
+  and the CL0 backstop resets. Every other panic restart is refused as before.
+- **Why it does not conflict with panic-a-opus** (`panic-restart-design-r8.md`). That design
+  makes *any* panic reset, armed per boot by the harness with a token (`diag_route`, a panic
+  notifier that sets `panic_timeout = 1`, `CONFIG_CROWNLTE_TRIAL_PANIC_RESET`), and its guard
+  branch halts every panic that is not FIRING. This exception is not armed by anyone: it exists
+  only in the sleepu trial DTB (the same trial-only gate as the watch itself), it covers one panic
+  whose cause the kernel raised itself, it keeps `panic=30`, writes no state the design reads
+  (no `diag_route`, no `panic_timeout`, no INFORM write) and adds no new boot-slot exposure (the
+  CL0 reset it runs ahead of boots the same normal INFORM). If both land, the exception goes into
+  that panic-CPU branch next to the FIRING test (`FIRING -> diag_panic_reset(); else if the
+  watch's panic -> this; else halt`); both end in the same single SWRESET write with the normal
+  INFORM pair. The DFD preparation here is the ordinary guard's (it writes only with the DFD
+  dump armed, 0x500 bit 0, exactly as an ordinary restart does); panic-a's never-clear rule stays
+  its own.
+- **IRQ names in the stall report** (item 3): `e9sw_irq_name()` read `desc->action->name`
+  without a lock; `__free_irq()` (kernel/irq/manage.c) unlinks the action under `desc->lock`, and
+  after `free_irq()` returns the driver may free the name. It now takes `desc->lock` by a bounded
+  raw trylock with IRQs off (1 ms; `(busy)` if not free), copies the action or chip name into a
+  caller buffer under it, inside `rcu_read_lock()` (descriptors are freed after a grace period).
+  Hard-IRQ safe: the IPI and hrtimer paths never hold a `desc->lock`.
+- **The s2idle stall path** (item 4): **the re-arm happens**, the window alone does not cover it.
+  A soft lockup counts from the CPU's last schedule, which can precede `dpm_prepare`, so
+  `softlockup_panic` can fire inside a cycle before the 15 s budget; after `panic()` the CPU spins
+  with IRQs off and the watch's hrtimer never runs. A panic notifier (priority `INT_MAX - 1`, on
+  the panic CPU before `kmsg_dump`) does the same proven final stop for any panic while a cycle is
+  armed (`dpm_prepare` start to `dpm_complete` end, which brackets the watchdog's own suspend and
+  resume, so `pm_stopped` is only ever set inside it), unless stage 2 already did. Its restart is
+  refused (not the watch's panic), and the CL0 backstop resets at 60 s.
+
+**Timeline** (replaces 19.3's): stall at T -> report at <= 15 s of awake time -> +0.3 s proven CL0
+final stop (60 s backstop count) and its report, then `panic()`, dmesg record written -> +30 s
+`panic=30`: the guard's checked SWRESET -> normal boot -> shim -> Lineage. If the SWRESET is
+refused or does not reset: CL0 reset 60 s after the final stop -> Lineage. Another panic inside a
+cycle: notifier final stop -> refused restart at +30 s -> CL0 reset at +60 s -> Lineage. About
+30 s (60 s at worst) from the report to the reset, 45-75 s from a stall at the start of a resume.
+
+**New and changed lines** (`sleep watch:` prefix unless noted):
+
+| Line | When |
+|---|---|
+| `s3c2410-wdt: <why>: petting stopped for good (one last reload \| no reload, first stop: <who>)[, timeout raised for the panic restart][; counter <stopped for s2idle \| lost in a kept-armed (deep) sleep \| off>: switched on with a fresh count][; PMU routing write FAILED][; lock not taken in 100 ms]` | every proven final stop |
+| `CL0 watchdog: PMU 0x408 <x> 0x40c <x> (bit 0x1000000)[ UNREADABLE]; WTCON <x>; WTCNT <a> -> <b> in <us> us[; re-armed: <why>]` | stage 2, panic notifier |
+| `CL0 watchdog: reset PROVEN, due within <s> s (the backstop: ...)` / `CL0 watchdog: reset NOT proven (<err>, faults <x>: PMU-unreadable PMU-disabled PMU-masked off no-reset not-counting): only the panic=30 restart's checked SWRESET can reset` | same |
+| `panic inside <deep/s2idle> cycle N (phase <p>): CL0 watchdog final stop` | panic notifier |
+| `Sleep watch panic: checked PMU SWRESET on CPU<n> (INFORM2 .. INFORM3 ..: normal boot ...; 0x41c <x>; ACPM STOP skipped)` / `Sleep watch panic: no SWRESET (<why>); the CL0 watchdog is the backstop` / `Sleep watch panic: SWRESET did not reset; ...` | restart guard (no prefix) |
+| `TRIAL ONLY: the trial sleep watch's own panic restarts with a checked SWRESET` | guard probe (dev_warn) |
+
+The 19.3 lines `CL0 watchdog: reset due within ...` / `CL0 watchdog NOT running ...` and
+`s3c2410-wdt: sleep watch: counter was off for system suspend ...` are gone.
+
+**Host tests**:
+- `tools/testing/crownlte/crownlte-wdt-rearm-test.py` (new): the real re-arm, proof, suspend,
+  kept-armed suspend and resume cut out of `s3c2410_wdt.c` against a model of the block (WTCNT
+  counting at src_clk / (128 x prescaler), reset at 0 with the reset and the PMU routing on) and
+  of the PMU regmap (failing or non-sticking writes, unreadable): a proven reset at 59-60.5 s from
+  every starting state (run-time, s2idle-stopped incl. another count, deep kept armed retained or
+  lost, lost with its PMU routing, off, reset disabled, masked by someone else); a resume after
+  the re-arm keeps it; **another CPU's re-arm injected at the suspend's first PMU mask write**
+  (item 1a) runs after the lock section and the reset still comes; a later suspend is refused and
+  masks nothing; PMU unreadable / write failing / not sticking and a gated counter clock each
+  -EIO with their fault; no slowing under a deadline or after an earlier final stop; a lock held
+  by a stopped CPU waited for 100 ms; no instance; `crownlte_wdt_proof_faults()` against a
+  reference on 200 000 random proofs. 200 117 checks; 13 mutants, 13 caught.
+- `poweroff-test.py` (extended): the guard exception: SWRESET with the normal pair and no STOP;
+  refused without the property, for another panic, for a watch panic won by another CPU, off the
+  panic CPU, without a panic, with a command (also empty), with INFORM2 or INFORM3 not normal
+  (and not written), DFD stuck, CAL down, revision changed, no context; ordinary prepared and
+  emergency restarts still reset, an ordinary panic restart is still refused; gating on the
+  property and the original policy checked in the source. 653/655 checks (ORIG=1/0); 30 mutants
+  (8 new), 30 caught.
+- `e9810-sleep-watch-test.sh` (extended): stage 2 order (report, proven final stop, its report,
+  the guard flag, panic), the flag written only there, the IRQ name read only between the
+  `desc->lock` trylock and unlock, copied, bounded, under RCU, no other irqaction read; the panic
+  notifier gated on an armed cycle and the watch's own panic, registered, never stopping the
+  chain; the guard exception tied to the watch's panic; `samsung,sleep-watch-panic-reset` only on
+  the guard node of the trial dtsi; `panic=N` at least 15 s before the CL0 backstop. 65 672 pure
+  checks; 14 ad-hoc structural mutants, 14 caught.
+
+W=1: `s3c2410_wdt.o`, `exynos9810-sleep-watch.o`, `exynos9810-diagnostic-restart.o`: 0 warnings.
+No config change (EXYNOS9810_SLEEP, DIAGNOSTIC_ORIGINAL_RESET, S3C2410_WATCHDOG already =y). DT:
+the trial dtsi adds `samsung,sleep-watch-panic-reset` to `/diagnostic-restart@14060000` (the
+compiled sleepu DTB differs from 213eef84 in that property only).
