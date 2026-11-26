@@ -39,6 +39,8 @@
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
 
+#include <soc/samsung/exynos9810-sleep.h>
+
 #include "../../pci.h"
 #include "pcie-designware.h"
 
@@ -1688,12 +1690,58 @@ static int ex_suspend_noirq(struct device *dev)
 	return 0;
 }
 
+/*
+ * uart-a fix2 (Sol R1-4, sleep-1.md 20.6), a read-only diagnostic for r19,
+ * once per boot: the pins RC0's link training depends on, as this
+ * resume_noirq finds them (before this driver touches them) in the first
+ * deep cycle whose GPIO pad restore ran. crownlte DT: WL_REG_ON = gpg0-5
+ * (wlan-reg-on-gpios), PERST# = gpf2-2 (perst-gpios). Pin names and
+ * register fields only. Caller holds ex->lock (the flag is RC0's alone).
+ */
+static void ex_deep_pins_once(struct exynos9810_pcie *ex)
+{
+	static const struct {
+		const char *name, *bank;
+		unsigned int pin;
+	} pins[] = {
+		{ "WL_REG_ON", "gpg0", 5 },
+		{ "PERST#", "gpf2", 2 },
+	};
+	static bool done;
+	u32 con = 0, dat = 0, pud = 0;
+	unsigned int i;
+	char buf[160];
+	int n = 0, ret;
+
+	if (ex->ch || done)
+		return;
+	for (i = 0; i < ARRAY_SIZE(pins); i++) {
+		ret = samsung_pinctrl_sys_sleep_pin(pins[i].bank, pins[i].pin,
+						    &con, &dat, &pud);
+		if (ret == -ENODATA)
+			return;		/* no deep cycle with a pad restore */
+		if (ret)
+			n += scnprintf(buf + n, sizeof(buf) - n,
+				       "%s%s %s-%u not read (%d)", i ? ", " : "",
+				       pins[i].name, pins[i].bank, pins[i].pin,
+				       ret);
+		else
+			n += scnprintf(buf + n, sizeof(buf) - n,
+				       "%s%s %s-%u CON %#x DAT %u PUD %#x",
+				       i ? ", " : "", pins[i].name,
+				       pins[i].bank, pins[i].pin, con, dat, pud);
+	}
+	done = true;
+	dev_info(ex->dev, "RC0 deep resume pins: %s\n", buf);
+}
+
 static int ex_resume_noirq(struct device *dev)
 {
 	struct exynos9810_pcie *ex = dev_get_drvdata(dev);
 	int ret = 0;
 
 	mutex_lock(&ex->lock);
+	ex_deep_pins_once(ex);
 	/* Deep sleep can reset the clock gate, including when Wi-Fi is off. */
 	if (READ_ONCE(ex->state) == EX_LINK_DOWN)
 		ex_elbi_wr(ex, NCLK_OFF, ELBI_L12ERR_CTRL);

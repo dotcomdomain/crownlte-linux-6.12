@@ -274,10 +274,11 @@ struct samsung_retention_data {
  *	device suspend, see samsung_pinctrl_suspend()
  * @resume: platform specific resume callback, executed during pin controller
  *	device suspend, see samsung_pinctrl_resume()
- * @sys_sleep_pads: crownlte: the SoC's system sleep resets this controller's
- *	pad registers while its pads stay latched until a platform sequence
- *	releases them; the platform saves and restores them around that release
- *	(samsung_pinctrl_sys_sleep_save()/_restore()).
+ * @sys_sleep_slot: crownlte: 1 + the slot (enum e9810_pad_ctrl) of a
+ *	controller whose pad registers the SoC's system sleep resets while its
+ *	pads stay latched until a platform sequence releases them; the platform
+ *	saves and restores them around that release
+ *	(samsung_pinctrl_sys_sleep_save()/_restore()). 0: none.
  *
  * External wakeup interrupts must define at least eint_wkup_init,
  * retention_data and suspend in order for proper suspend/resume to work.
@@ -293,7 +294,7 @@ struct samsung_pin_ctrl {
 	void		(*pud_value_init)(struct samsung_pinctrl_drv_data *drvdata);
 	void		(*suspend)(struct samsung_pin_bank *bank);
 	void		(*resume)(struct samsung_pin_bank *bank);
-	bool		sys_sleep_pads;
+	u8		sys_sleep_slot;
 };
 
 /**
@@ -319,6 +320,9 @@ struct samsung_pin_ctrl {
  *	device suspend, see samsung_pinctrl_suspend()
  * @resume: platform specific resume callback, executed during pin controller
  *	device suspend, see samsung_pinctrl_resume()
+ * @sys_sleep_fresh: crownlte: a complete restore of this controller's pad
+ *	registers from the newer system sleep snapshot ran in this cycle;
+ *	samsung_pinctrl_resume() leaves them alone (sleep-1.md 20.6)
  */
 struct samsung_pinctrl_drv_data {
 	struct list_head		node;
@@ -344,6 +348,7 @@ struct samsung_pinctrl_drv_data {
 
 	void (*suspend)(struct samsung_pin_bank *bank);
 	void (*resume)(struct samsung_pin_bank *bank);
+	bool sys_sleep_fresh;
 };
 
 /**

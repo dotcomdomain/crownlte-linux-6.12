@@ -468,20 +468,100 @@ static void test_cpu0_armed(void)
  * sleep-1.md 20: the GPIO pad restore before the CAL exit is good only
  * when every saved bank came back and read back; both enums appended.
  */
+static struct e9810_pad_stat pads_full(void)
+{
+	struct e9810_pad_stat s = { };
+	unsigned int i;
+
+	for (i = 0; i < E9810_NR_PADS; i++)
+		s.banks[i] = e9810_pad_banks(i);
+	return s;
+}
+
 static void test_pads(void)
 {
+	struct e9810_pad_stat full = pads_full(), s, r;
+	unsigned int i, sum = 0;
+
 	CHECK(E9810_REF_PADS == E9810_REF_OTG_HOST + 1 &&
-	      E9810_NR_REF == E9810_REF_PADS + 1, "pads refusal appended");
+	      E9810_REF_RESTART == E9810_REF_PADS + 1 &&
+	      E9810_NR_REF == E9810_REF_RESTART + 1,
+	      "pads and restart refusals appended");
 	CHECK(E9810_FAULT_PADS == E9810_FAULT_DISARM + 1 &&
 	      E9810_NR_FAULT == E9810_FAULT_PADS + 1, "pads fault appended");
-	CHECK(e9810_pads_ok(14, 14, 0), "pads: all restored, read back");
-	CHECK(!e9810_pads_ok(14, 14, 1), "pads: one register not read back");
-	CHECK(!e9810_pads_ok(14, 13, 0), "pads: a bank missing");
-	CHECK(!e9810_pads_ok(14, 15, 0), "pads: a bank more than saved");
-	CHECK(!e9810_pads_ok(14, -61, 0), "pads: no snapshot at the restore");
-	CHECK(!e9810_pads_ok(14, -5, 0), "pads: clock error");
-	CHECK(!e9810_pads_ok(0, 0, 0), "pads: nothing saved is never good");
-	CHECK(!e9810_pads_ok(-5, -5, 0), "pads: a failed save is never good");
+
+	/* fix2 item 2: the crownlte controllers and their banks */
+	CHECK(E9810_NR_PADS == 4, "four controllers");
+	CHECK(e9810_pad_banks(E9810_PADS_FSYS0) == 1 &&
+	      e9810_pad_banks(E9810_PADS_FSYS1) == 2 &&
+	      e9810_pad_banks(E9810_PADS_PERIC0) == 7 &&
+	      e9810_pad_banks(E9810_PADS_PERIC1) == 7 &&
+	      e9810_pad_banks(E9810_NR_PADS) == 0, "banks per controller");
+	for (i = 0; i < E9810_NR_PADS; i++)
+		sum += e9810_pad_banks(i);
+	CHECK(sum == E9810_PAD_BANKS && sum == 17, "17 banks in all");
+	CHECK(E9810_PAD_TRIES >= 2, "a retry at least");
+
+	CHECK(e9810_pads_snapshot_ok(&full), "snapshot: complete");
+	for (i = 0; i < E9810_NR_PADS; i++) {
+		s = full;
+		s.banks[i] = 0;
+		CHECK(!e9810_pads_snapshot_ok(&s), "snapshot: controller %u not bound", i);
+		s.banks[i] = e9810_pad_banks(i) - 1;
+		CHECK(!e9810_pads_snapshot_ok(&s), "snapshot: controller %u a bank short", i);
+		s.banks[i] = e9810_pad_banks(i) + 1;
+		CHECK(!e9810_pads_snapshot_ok(&s), "snapshot: controller %u a bank more", i);
+		s = full;
+		s.clk_failed = 1U << i;
+		CHECK(!e9810_pads_snapshot_ok(&s), "snapshot: controller %u clock", i);
+	}
+	/* the old test (any banks > 0) passed a snapshot of 3 controllers */
+	s = full;
+	s.banks[E9810_PADS_FSYS0] = 0;
+	s.banks[E9810_PADS_PERIC0] = 8;
+	CHECK(!e9810_pads_snapshot_ok(&s), "snapshot: 17 banks, wrong split");
+	s = (struct e9810_pad_stat){ };
+	CHECK(!e9810_pads_snapshot_ok(&s), "snapshot: nothing bound");
+	s = full;
+	s.retries = 2;
+	s.mismatch = 0;
+	CHECK(e9810_pads_snapshot_ok(&s), "snapshot: clock retries are fine");
+
+	r = full;
+	CHECK(e9810_pads_restore_ok(&full, 17, &r), "restore: complete");
+	r.retries = 5;
+	CHECK(e9810_pads_restore_ok(&full, 17, &r), "restore: retries that worked");
+	r = full;
+	r.mismatch = 1;
+	CHECK(!e9810_pads_restore_ok(&full, 17, &r), "restore: a register wrong");
+	for (i = 0; i < E9810_NR_PADS; i++) {
+		r = full;
+		r.banks[i] = 0;
+		r.clk_failed = 1U << i;
+		CHECK(!e9810_pads_restore_ok(&full, 17 - e9810_pad_banks(i), &r),
+		      "restore: controller %u clock failed", i);
+		CHECK(!e9810_pads_restore_ok(&full, 17, &r),
+		      "restore: controller %u clock failed, count forged", i);
+		r = full;
+		r.banks[i]--;
+		CHECK(!e9810_pads_restore_ok(&full, 16, &r),
+		      "restore: controller %u a bank short", i);
+	}
+	r = full;
+	r.banks[E9810_PADS_PERIC0]--;
+	r.banks[E9810_PADS_PERIC1]++;
+	CHECK(!e9810_pads_restore_ok(&full, 17, &r), "restore: 17 banks, wrong split");
+	r = full;
+	CHECK(!e9810_pads_restore_ok(&full, 16, &r), "restore: total short");
+	CHECK(!e9810_pads_restore_ok(&full, -61, &r), "restore: no snapshot");
+	CHECK(!e9810_pads_restore_ok(&full, -5, &r), "restore: an error");
+	s = full;
+	s.banks[E9810_PADS_FSYS1] = 1;
+	r = s;
+	CHECK(!e9810_pads_restore_ok(&s, 16, &r), "restore: of an incomplete snapshot");
+	s = (struct e9810_pad_stat){ };
+	r = s;
+	CHECK(!e9810_pads_restore_ok(&s, 0, &r), "restore: nothing is never good");
 }
 
 int main(int argc, char **argv)

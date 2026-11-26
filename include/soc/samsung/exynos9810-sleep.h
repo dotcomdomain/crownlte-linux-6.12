@@ -85,10 +85,17 @@ enum e9810_refusal {
 	 */
 	E9810_REF_OTG_HOST,
 	/*
-	 * sleep-1.md 20: no GPIO pad snapshot at .enter; the CAL exit would
-	 * release the pad retention onto reset GPIO registers.
+	 * sleep-1.md 20: no complete GPIO pad snapshot at .enter (fix2: all
+	 * four controllers bound with their banks, every clock on); the CAL
+	 * exit would release the pad retention onto reset GPIO registers.
 	 */
 	E9810_REF_PADS,
+	/*
+	 * sleep-1.md 20.6 (fix2): no checked restart route
+	 * (exynos9810_diagnostic_restart_check()), so a GPIO pad restore that
+	 * fails after the firmware call could not end in a restart.
+	 */
+	E9810_REF_RESTART,
 	E9810_NR_REF
 };
 
@@ -521,14 +528,81 @@ e9810_plan_verdict(const struct e9810_plan_obs *o, const char **why)
 }
 
 /*
- * sleep-1.md 20: the GPIO pad restore in syscore resume, before the CAL
- * exit releases the pad retention. Good only if every bank of the .enter
- * snapshot (@saved > 0) was written back (@restored, or -errno) and every
- * register read back as written (@mismatch 0); anything else is a fault.
+ * sleep-1.md 20, 20.6: the pin controllers whose pad registers SYS_SLEEP
+ * resets, in slot order (pinctrl-exynos-arm64.c names each one's slot),
+ * and the banks with a power-down config each brings: 17 in all.
  */
-static inline int e9810_pads_ok(int saved, int restored, unsigned int mismatch)
+enum e9810_pad_ctrl {
+	E9810_PADS_FSYS0,	/* gpf0 */
+	E9810_PADS_FSYS1,	/* gpf1 gpf2 */
+	E9810_PADS_PERIC0,	/* gpp0-gpp3 gpg0-gpg2 */
+	E9810_PADS_PERIC1,	/* gpp4-gpp6 gpc0 gpc1 gpd0 gpg3 */
+	E9810_NR_PADS
+};
+
+#define E9810_PAD_BANKS		17
+/* clock enables per controller, and writes per register, in one pass */
+#define E9810_PAD_TRIES		3
+
+static inline unsigned int e9810_pad_banks(unsigned int slot)
 {
-	return saved > 0 && restored == saved && !mismatch;
+	switch (slot) {
+	case E9810_PADS_FSYS0:
+		return 1;
+	case E9810_PADS_FSYS1:
+		return 2;
+	case E9810_PADS_PERIC0:
+	case E9810_PADS_PERIC1:
+		return 7;
+	default:
+		return 0;
+	}
+}
+
+/* What one pad save or restore did, per controller slot. */
+struct e9810_pad_stat {
+	unsigned int banks[E9810_NR_PADS];	/* 0: not bound, or its clock failed */
+	unsigned int clk_failed;	/* bit per slot: no clock after the tries */
+	unsigned int mismatch;		/* registers still wrong after the tries */
+	unsigned int retries;		/* clock enables and writes repeated */
+};
+
+/*
+ * fix2 (Sol R1-2): a snapshot is complete only with every controller
+ * bound and saved with exactly its banks; one failed probe or clock leaves
+ * a partial snapshot, which is refused (E9810_REF_PADS).
+ */
+static inline int e9810_pads_snapshot_ok(const struct e9810_pad_stat *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < E9810_NR_PADS; i++)
+		if (s->banks[i] != e9810_pad_banks(i))
+			return 0;
+	return !s->clk_failed;
+}
+
+/*
+ * The restore in syscore resume, before the CAL exit releases the pad
+ * retention: complete only for a complete snapshot (@saved) that came back
+ * whole: @restored (the restore's return: banks, or -errno) all of it,
+ * each controller all its banks, no clock failure, every register read
+ * back. Anything else is a fault and ends in a restart before any device
+ * resumes (fix2, Sol R1-1).
+ */
+static inline int e9810_pads_restore_ok(const struct e9810_pad_stat *saved,
+					int restored,
+					const struct e9810_pad_stat *r)
+{
+	unsigned int i;
+
+	if (!e9810_pads_snapshot_ok(saved) || restored != E9810_PAD_BANKS ||
+	    r->clk_failed || r->mismatch)
+		return 0;
+	for (i = 0; i < E9810_NR_PADS; i++)
+		if (r->banks[i] != saved->banks[i])
+			return 0;
+	return 1;
 }
 
 /* e9810-sleep-pure-end */
@@ -537,24 +611,37 @@ static inline int e9810_pads_ok(int saved, int restored, unsigned int mismatch)
 
 #if IS_ENABLED(CONFIG_PINCTRL_SAMSUNG)
 /*
- * sleep-1.md 20 (pinctrl-samsung.c): the pad registers of the controllers
- * SYS_SLEEP resets, saved in .enter and written back in syscore resume
- * before the CAL exit. Interrupts off, CPU0 alone. Save: banks (> 0), 0
- * with no such controller bound, or -errno. Restore: banks, -ENODATA
- * without a snapshot, or -errno; @mismatch counts registers that did not
- * read back.
+ * sleep-1.md 20, 20.6 (pinctrl-samsung.c): the pad registers of the
+ * controllers SYS_SLEEP resets, saved in .enter and written back in
+ * syscore resume before the CAL exit. Interrupts off, CPU0 alone; neither
+ * skips a controller after another one's error. Save: the banks saved
+ * (@st per slot). Restore: the banks restored (@st per slot), -ENODATA
+ * without a snapshot.
+ * samsung_pinctrl_sys_sleep_pin(): read-only, process context: one pin's
+ * CON, DAT and PUD fields, only after a restore ran in this cycle
+ * (-ENODATA otherwise), -ENODEV for a bank or pin not in those controllers.
  */
-int samsung_pinctrl_sys_sleep_save(void);
-int samsung_pinctrl_sys_sleep_restore(unsigned int *mismatch);
+int samsung_pinctrl_sys_sleep_save(struct e9810_pad_stat *st);
+int samsung_pinctrl_sys_sleep_restore(struct e9810_pad_stat *st);
+int samsung_pinctrl_sys_sleep_pin(const char *bank, unsigned int pin,
+				  u32 *con, u32 *dat, u32 *pud);
 #else
-static inline int samsung_pinctrl_sys_sleep_save(void)
+static inline int samsung_pinctrl_sys_sleep_save(struct e9810_pad_stat *st)
 {
+	*st = (struct e9810_pad_stat){ };
+	return 0;
+}
+
+static inline int samsung_pinctrl_sys_sleep_restore(struct e9810_pad_stat *st)
+{
+	*st = (struct e9810_pad_stat){ };
 	return -ENODEV;
 }
 
-static inline int samsung_pinctrl_sys_sleep_restore(unsigned int *mismatch)
+static inline int samsung_pinctrl_sys_sleep_pin(const char *bank,
+						unsigned int pin, u32 *con,
+						u32 *dat, u32 *pud)
 {
-	*mismatch = 0;
 	return -ENODEV;
 }
 #endif

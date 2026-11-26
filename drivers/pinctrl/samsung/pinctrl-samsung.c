@@ -1257,42 +1257,61 @@ samsung_pinctrl_get_soc_data(struct samsung_pinctrl_drv_data *d,
 	return ctrl;
 }
 
+/* crownlte-sys-sleep-begin (host test: e9810-pad-restore-test.sh) */
 /*
- * crownlte (Documentation/crownlte/sleep-1.md 20): Exynos9810 SYS_SLEEP
- * resets the TOP logic and powers FSYS0 off, so the pad registers of the
- * controllers flagged sys_sleep_pads (FSYS0, FSYS1, PERIC0, PERIC1) come
- * back at their reset values, while the pads stay latched at their
- * sleep-entry levels until the CAL exit sequence (cal_pm_exit(), syscore
- * resume) releases the pad retention. The PM ops below restore the
- * registers only at resume_early, after that release and after every
- * resume_noirq callback: in between the pins ran on their reset
- * configuration (inputs with the reset pull), which reset the codec
+ * crownlte (Documentation/crownlte/sleep-1.md 20, 20.6): Exynos9810
+ * SYS_SLEEP resets the TOP logic and powers FSYS0 off, so the pad
+ * registers of the controllers with a sys_sleep_slot (FSYS0, FSYS1,
+ * PERIC0, PERIC1) come back at their reset values, while the pads stay
+ * latched at their sleep-entry levels until the CAL exit sequence
+ * (cal_pm_exit(), syscore resume) releases the pad retention. The PM ops
+ * below restore the registers only at resume_early, after that release
+ * and after every resume_noirq callback: in between the pins ran on their
+ * reset configuration (inputs with the reset pull), which reset the codec
  * (gpg1-0), the BT power expander (gpg3-6, its RESET#) and took WL_REG_ON
- * (gpg0-5) and PERST# (gpf2-2) away while PCIe resumed (r18). 4.9 saved
- * and restored these registers in syscore, ahead of exynos_pm's syscore
- * ops "that turn off pad retention" (K49 pinctrl-samsung.c:1335-1386,
- * :1692-1697).
+ * (gpg0-5) away while PCIe resumed (r18). 4.9 saved and restored these
+ * registers in syscore, ahead of exynos_pm's syscore ops "that turn off
+ * pad retention" (K49 pinctrl-samsung.c:1335-1386, :1692-1697).
  *
  * The sleep driver saves in .enter (CPU0 alone, interrupts off, after
  * every device suspend callback: the values the pads are latched with) and
  * restores in syscore resume before the CAL exit, so the release lands on
  * the sleep-entry configuration. Pad registers only (CON, DAT, PUD, DRV,
- * CON_PDN, PUD_PDN): the EINT registers and the suspend_late snapshot stay
- * with the PM ops. No printk (interrupts off); counts go to the caller.
- * Controllers join the list at the end of a successful probe and never
+ * CON_PDN, PUD_PDN): the EINT registers stay with the PM ops. No printk
+ * (interrupts off); what happened goes to the caller (struct
+ * e9810_pad_stat). fix2 (Sol R1-1): a clock that does not come up is
+ * retried, and if it never does, that controller alone is left out (never
+ * the ones after it); a register that does not read back is rewritten,
+ * bounded (E9810_PAD_TRIES). The caller decides what an incomplete pass
+ * means (the sleep driver: no deep sleep for an incomplete snapshot, a
+ * restart before any device resumes for an incomplete restore).
+ * Controllers take their slot at the end of a successful probe and never
  * leave it (suppress_bind_attrs); device probing is blocked from
  * dpm_prepare on, so the walks need no lock.
  */
-static LIST_HEAD(samsung_pinctrl_sys_sleep_list);
+static struct samsung_pinctrl_drv_data *samsung_pinctrl_sys_sleep_ctrl[E9810_NR_PADS];
 static DEFINE_MUTEX(samsung_pinctrl_sys_sleep_mutex);
-/* banks in the snapshot not yet restored; 0: none */
-static unsigned int samsung_pinctrl_sys_sleep_banks;
+/* banks per slot in the snapshot; valid: not yet restored */
+static unsigned int samsung_pinctrl_sys_sleep_saved[E9810_NR_PADS];
+static bool samsung_pinctrl_sys_sleep_valid;
+/* a restore ran in this cycle (samsung_pinctrl_sys_sleep_pin() answers) */
+static bool samsung_pinctrl_sys_sleep_ran;
 
-static void samsung_pinctrl_sys_sleep_add(struct samsung_pinctrl_drv_data *d)
+static void samsung_pinctrl_sys_sleep_add(struct samsung_pinctrl_drv_data *d,
+					  unsigned int slot)
 {
+	bool ok = false;
+
 	mutex_lock(&samsung_pinctrl_sys_sleep_mutex);
-	list_add_tail(&d->node, &samsung_pinctrl_sys_sleep_list);
+	if (slot >= 1 && slot <= E9810_NR_PADS &&
+	    !samsung_pinctrl_sys_sleep_ctrl[slot - 1]) {
+		WRITE_ONCE(samsung_pinctrl_sys_sleep_ctrl[slot - 1], d);
+		ok = true;
+	}
 	mutex_unlock(&samsung_pinctrl_sys_sleep_mutex);
+	if (!ok)
+		dev_err(d->dev, "system sleep pad slot %u invalid or taken: the pad snapshot stays incomplete (no deep sleep)\n",
+			slot);
 }
 
 /* a bank whose pad registers the SoC's sleep resets (mainline's test) */
@@ -1307,24 +1326,57 @@ static bool samsung_pinctrl_sys_sleep_con2(const struct samsung_pin_bank *b)
 	return b->type->fld_width[PINCFG_TYPE_FUNC] * b->nr_pins > 32;
 }
 
+/* the low @bits bits: the fields of a bank's pins in one register */
+static u32 samsung_pinctrl_sys_sleep_mask(unsigned int bits)
+{
+	return bits >= 32 ? ~0U : BIT(bits) - 1;
+}
+
+/* the controller's clock, E9810_PAD_TRIES times at most */
+static int samsung_pinctrl_sys_sleep_clk(struct samsung_pinctrl_drv_data *d,
+					 struct e9810_pad_stat *st)
+{
+	unsigned int t;
+	int ret = 0;
+
+	for (t = 0; t < E9810_PAD_TRIES; t++) {
+		if (t)
+			st->retries++;
+		ret = clk_enable(d->pclk);
+		if (!ret)
+			break;
+	}
+	return ret;
+}
+
 /**
  * samsung_pinctrl_sys_sleep_save() - snapshot the pads a SoC sleep resets
+ * @st: banks saved per controller slot, clocks that failed
  *
- * Interrupts off, the calling CPU alone, before the firmware call.
- * Return: the number of banks saved (> 0), 0 if no flagged controller is
- * bound, -errno if a controller clock could not be enabled (no snapshot).
+ * Interrupts off, the calling CPU alone, before the firmware call. A
+ * controller whose clock does not come up is left out; the others are
+ * still saved. Any previous snapshot and restore are forgotten.
+ * Return: the number of banks saved.
  */
-int samsung_pinctrl_sys_sleep_save(void)
+int samsung_pinctrl_sys_sleep_save(struct e9810_pad_stat *st)
 {
-	struct samsung_pinctrl_drv_data *d;
-	unsigned int banks = 0, i;
-	int ret;
+	unsigned int slot, i, total = 0;
 
-	samsung_pinctrl_sys_sleep_banks = 0;
-	list_for_each_entry(d, &samsung_pinctrl_sys_sleep_list, node) {
-		ret = clk_enable(d->pclk);
-		if (ret)
-			return ret;
+	*st = (struct e9810_pad_stat){ };
+	samsung_pinctrl_sys_sleep_valid = false;
+	WRITE_ONCE(samsung_pinctrl_sys_sleep_ran, false);
+	for (slot = 0; slot < E9810_NR_PADS; slot++) {
+		struct samsung_pinctrl_drv_data *d =
+			READ_ONCE(samsung_pinctrl_sys_sleep_ctrl[slot]);
+
+		samsung_pinctrl_sys_sleep_saved[slot] = 0;
+		if (!d)
+			continue;
+		WRITE_ONCE(d->sys_sleep_fresh, false);
+		if (samsung_pinctrl_sys_sleep_clk(d, st)) {
+			st->clk_failed |= BIT(slot);
+			continue;
+		}
 		for (i = 0; i < d->nr_banks; i++) {
 			struct samsung_pin_bank *b = &d->pin_banks[i];
 			const void __iomem *reg = b->pctl_base + b->pctl_offset;
@@ -1341,79 +1393,197 @@ int samsung_pinctrl_sys_sleep_save(void)
 			if (samsung_pinctrl_sys_sleep_con2(b))
 				b->sys_sleep_save[PINCFG_TYPE_NUM] =
 					readl(reg + offs[PINCFG_TYPE_FUNC] + 4);
-			banks++;
+			st->banks[slot]++;
 		}
 		clk_disable(d->pclk);
+		samsung_pinctrl_sys_sleep_saved[slot] = st->banks[slot];
+		total += st->banks[slot];
 	}
-	samsung_pinctrl_sys_sleep_banks = banks;
-	return banks;
+	samsung_pinctrl_sys_sleep_valid = total > 0;
+	return total;
 }
 EXPORT_SYMBOL_GPL(samsung_pinctrl_sys_sleep_save);
 
-/**
- * samsung_pinctrl_sys_sleep_restore() - write the snapshot back
- * @mismatch: registers (DAT excluded: an input's DAT reads the pad) that
- *	did not read back as written
- *
- * Interrupts off, the calling CPU alone, after the firmware call and
- * before the platform releases the pad retention. DAT goes first and CON
- * last, so a pin that is not latched (no retention, registers kept) never
- * drives a stale level. The snapshot is used once.
- * Return: the number of banks restored, -ENODATA without a snapshot,
- * -errno if a controller clock could not be enabled (the banks before it
- * are restored).
+/*
+ * One register back to @val in the fields of the bank's pins (@mask):
+ * rewritten until it reads back, E9810_PAD_TRIES writes in all.
  */
-int samsung_pinctrl_sys_sleep_restore(unsigned int *mismatch)
+static void samsung_pinctrl_sys_sleep_verify(void __iomem *r, u32 val,
+					     u32 mask,
+					     struct e9810_pad_stat *st)
+{
+	unsigned int t;
+
+	for (t = 1; ((readl(r) ^ val) & mask) && t < E9810_PAD_TRIES; t++) {
+		writel(val, r);
+		st->retries++;
+	}
+	if ((readl(r) ^ val) & mask)
+		st->mismatch++;
+}
+
+/*
+ * One bank: DAT first and CON last, so a pin that is not latched (no
+ * retention, registers kept) never drives a stale level; then every
+ * register but DAT (an input's DAT reads the pad) read back.
+ */
+static void samsung_pinctrl_sys_sleep_write(struct samsung_pin_bank *b,
+					    struct e9810_pad_stat *st)
 {
 	static const enum pincfg_type order[] = {
 		PINCFG_TYPE_DAT, PINCFG_TYPE_PUD, PINCFG_TYPE_DRV,
 		PINCFG_TYPE_CON_PDN, PINCFG_TYPE_PUD_PDN, PINCFG_TYPE_FUNC,
 	};
-	struct samsung_pinctrl_drv_data *d;
-	unsigned int banks = 0, i, k;
-	int ret;
+	void __iomem *reg = b->pctl_base + b->pctl_offset;
+	const u8 *offs = b->type->reg_offset;
+	const u8 *widths = b->type->fld_width;
+	const u32 *s = b->sys_sleep_save;
+	unsigned int k;
 
-	*mismatch = 0;
-	if (!samsung_pinctrl_sys_sleep_banks)
+	for (k = 0; k < ARRAY_SIZE(order); k++) {
+		if (order[k] == PINCFG_TYPE_FUNC &&
+		    samsung_pinctrl_sys_sleep_con2(b))
+			writel(s[PINCFG_TYPE_NUM],
+			       reg + offs[PINCFG_TYPE_FUNC] + 4);
+		if (widths[order[k]])
+			writel(s[order[k]], reg + offs[order[k]]);
+	}
+	for (k = 0; k < ARRAY_SIZE(order); k++)
+		if (widths[order[k]] && order[k] != PINCFG_TYPE_DAT)
+			samsung_pinctrl_sys_sleep_verify(reg + offs[order[k]],
+				s[order[k]],
+				samsung_pinctrl_sys_sleep_mask(widths[order[k]] *
+							       b->nr_pins),
+				st);
+	if (samsung_pinctrl_sys_sleep_con2(b))
+		samsung_pinctrl_sys_sleep_verify(reg + offs[PINCFG_TYPE_FUNC] + 4,
+			s[PINCFG_TYPE_NUM],
+			samsung_pinctrl_sys_sleep_mask(widths[PINCFG_TYPE_FUNC] *
+						       b->nr_pins - 32),
+			st);
+}
+
+/**
+ * samsung_pinctrl_sys_sleep_restore() - write the snapshot back
+ * @st: banks restored per controller slot, clocks that failed, registers
+ *	that did not read back, retries
+ *
+ * Interrupts off, the calling CPU alone, after the firmware call and
+ * before the platform releases the pad retention. A controller whose clock
+ * does not come up is left out; the others are still restored. The
+ * snapshot is used once. Only a complete restore (every saved bank back,
+ * no clock failure, every register read back) marks the controllers
+ * fresh, so that their resume_early leaves the pad registers alone.
+ * Return: the number of banks restored, -ENODATA without a snapshot.
+ */
+int samsung_pinctrl_sys_sleep_restore(struct e9810_pad_stat *st)
+{
+	unsigned int slot, i, total = 0;
+	bool complete = true;
+
+	*st = (struct e9810_pad_stat){ };
+	if (!samsung_pinctrl_sys_sleep_valid)
 		return -ENODATA;
-	samsung_pinctrl_sys_sleep_banks = 0;
-	list_for_each_entry(d, &samsung_pinctrl_sys_sleep_list, node) {
-		ret = clk_enable(d->pclk);
-		if (ret)
-			return ret;
+	samsung_pinctrl_sys_sleep_valid = false;
+	WRITE_ONCE(samsung_pinctrl_sys_sleep_ran, true);
+	for (slot = 0; slot < E9810_NR_PADS; slot++) {
+		struct samsung_pinctrl_drv_data *d =
+			READ_ONCE(samsung_pinctrl_sys_sleep_ctrl[slot]);
+
+		if (!d || !samsung_pinctrl_sys_sleep_saved[slot]) {
+			complete = false;
+			continue;
+		}
+		if (samsung_pinctrl_sys_sleep_clk(d, st)) {
+			st->clk_failed |= BIT(slot);
+			complete = false;
+			continue;
+		}
 		for (i = 0; i < d->nr_banks; i++) {
 			struct samsung_pin_bank *b = &d->pin_banks[i];
-			void __iomem *reg = b->pctl_base + b->pctl_offset;
-			const u8 *offs = b->type->reg_offset;
-			const u8 *widths = b->type->fld_width;
-			const u32 *s = b->sys_sleep_save;
 
 			if (!samsung_pinctrl_sys_sleep_bank(b))
 				continue;
-			for (k = 0; k < ARRAY_SIZE(order); k++) {
-				if (order[k] == PINCFG_TYPE_FUNC &&
-				    samsung_pinctrl_sys_sleep_con2(b))
-					writel(s[PINCFG_TYPE_NUM],
-					       reg + offs[PINCFG_TYPE_FUNC] + 4);
-				if (widths[order[k]])
-					writel(s[order[k]], reg + offs[order[k]]);
-			}
-			for (k = 0; k < ARRAY_SIZE(order); k++)
-				if (widths[order[k]] &&
-				    order[k] != PINCFG_TYPE_DAT &&
-				    readl(reg + offs[order[k]]) != s[order[k]])
-					(*mismatch)++;
-			if (samsung_pinctrl_sys_sleep_con2(b) &&
-			    readl(reg + offs[PINCFG_TYPE_FUNC] + 4) !=
-			    s[PINCFG_TYPE_NUM])
-				(*mismatch)++;
-			banks++;
+			samsung_pinctrl_sys_sleep_write(b, st);
+			st->banks[slot]++;
 		}
 		clk_disable(d->pclk);
+		if (st->banks[slot] != samsung_pinctrl_sys_sleep_saved[slot])
+			complete = false;
+		total += st->banks[slot];
 	}
-	return banks;
+	if (complete && !st->mismatch)
+		for (slot = 0; slot < E9810_NR_PADS; slot++)
+			WRITE_ONCE(samsung_pinctrl_sys_sleep_ctrl[slot]->sys_sleep_fresh,
+				   true);
+	return total;
 }
 EXPORT_SYMBOL_GPL(samsung_pinctrl_sys_sleep_restore);
+
+/* bits @w wide of pin @pin in the register at @r (+4 past 32 bits) */
+static u32 samsung_pinctrl_sys_sleep_field(const void __iomem *r,
+					   unsigned int w, unsigned int pin)
+{
+	unsigned int bit = w * pin;
+
+	if (bit >= 32) {
+		r += 4;
+		bit -= 32;
+	}
+	return (readl(r) >> bit) & samsung_pinctrl_sys_sleep_mask(w);
+}
+
+/**
+ * samsung_pinctrl_sys_sleep_pin() - one pin's CON, DAT and PUD fields
+ * @bank: bank name ("gpg0")
+ * @pin: pin in the bank
+ * @con: function field
+ * @dat: data bit
+ * @pud: pull field
+ *
+ * Read-only, process context; a diagnostic of the first device callbacks
+ * after a deep cycle (sleep-1.md 20.6: what RC0's link training finds).
+ * Return: 0; -ENODATA if no restore ran in this cycle (s2idle, or a deep
+ * cycle refused before the firmware call); -ENODEV for a bank or pin not
+ * in the system sleep controllers; -errno from the clock.
+ */
+int samsung_pinctrl_sys_sleep_pin(const char *bank, unsigned int pin,
+				  u32 *con, u32 *dat, u32 *pud)
+{
+	unsigned int slot, i;
+	int ret;
+
+	if (!READ_ONCE(samsung_pinctrl_sys_sleep_ran))
+		return -ENODATA;
+	for (slot = 0; slot < E9810_NR_PADS; slot++) {
+		struct samsung_pinctrl_drv_data *d =
+			READ_ONCE(samsung_pinctrl_sys_sleep_ctrl[slot]);
+
+		for (i = 0; d && i < d->nr_banks; i++) {
+			struct samsung_pin_bank *b = &d->pin_banks[i];
+			const void __iomem *reg = b->pctl_base + b->pctl_offset;
+			const u8 *offs = b->type->reg_offset;
+			const u8 *widths = b->type->fld_width;
+
+			if (strcmp(b->name, bank) || pin >= b->nr_pins)
+				continue;
+			ret = clk_enable(d->pclk);
+			if (ret)
+				return ret;
+			*con = samsung_pinctrl_sys_sleep_field(reg + offs[PINCFG_TYPE_FUNC],
+					widths[PINCFG_TYPE_FUNC], pin);
+			*dat = samsung_pinctrl_sys_sleep_field(reg + offs[PINCFG_TYPE_DAT],
+					widths[PINCFG_TYPE_DAT], pin);
+			*pud = samsung_pinctrl_sys_sleep_field(reg + offs[PINCFG_TYPE_PUD],
+					widths[PINCFG_TYPE_PUD], pin);
+			clk_disable(d->pclk);
+			return 0;
+		}
+	}
+	return -ENODEV;
+}
+EXPORT_SYMBOL_GPL(samsung_pinctrl_sys_sleep_pin);
+/* crownlte-sys-sleep-end */
 
 static int samsung_pinctrl_probe(struct platform_device *pdev)
 {
@@ -1477,8 +1647,8 @@ static int samsung_pinctrl_probe(struct platform_device *pdev)
 		goto err_unregister;
 
 	platform_set_drvdata(pdev, drvdata);
-	if (ctrl->sys_sleep_pads)
-		samsung_pinctrl_sys_sleep_add(drvdata);
+	if (ctrl->sys_sleep_slot)
+		samsung_pinctrl_sys_sleep_add(drvdata, ctrl->sys_sleep_slot);
 
 	return 0;
 
@@ -1489,6 +1659,7 @@ err_put_banks:
 	return ret;
 }
 
+/* crownlte-pm-ops-begin (host test: e9810-pad-restore-test.sh) */
 /*
  * samsung_pinctrl_suspend - save pinctrl state for suspend
  *
@@ -1499,6 +1670,10 @@ static int __maybe_unused samsung_pinctrl_suspend(struct device *dev)
 	struct samsung_pinctrl_drv_data *drvdata = dev_get_drvdata(dev);
 	struct samsung_pin_bank *bank;
 	int i;
+
+	/* crownlte (sleep-1.md 20.6): only this cycle's restore counts */
+	WRITE_ONCE(drvdata->sys_sleep_fresh, false);
+	WRITE_ONCE(samsung_pinctrl_sys_sleep_ran, false);
 
 	i = clk_enable(drvdata->pclk);
 	if (i) {
@@ -1562,8 +1737,21 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 {
 	struct samsung_pinctrl_drv_data *drvdata = dev_get_drvdata(dev);
 	struct samsung_pin_bank *bank;
+	bool fresh;
 	int ret;
 	int i;
+
+	/*
+	 * crownlte fix2 (Sol R1-3, sleep-1.md 20.6): after a complete restore
+	 * in syscore resume (a deep cycle, from the .enter snapshot, newer
+	 * than the one below) this controller's pad registers are not written
+	 * again: resume_noirq callbacks have driven pins since (a failed PCIe
+	 * power-on asserts PERST#), and this older suspend_late snapshot
+	 * would undo them. The EINT registers (drvdata->resume) are restored
+	 * as before. s2idle and the other controllers: unchanged.
+	 */
+	fresh = READ_ONCE(drvdata->sys_sleep_fresh);
+	WRITE_ONCE(drvdata->sys_sleep_fresh, false);
 
 	/*
 	 * enable clock before the callback, as we don't want to have to deal
@@ -1582,7 +1770,7 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 			drvdata->resume(bank);
 	}
 
-	for (i = 0; i < drvdata->nr_banks; i++) {
+	for (i = 0; i < drvdata->nr_banks && !fresh; i++) {
 		bank = &drvdata->pin_banks[i];
 		void __iomem *reg = bank->pctl_base + bank->pctl_offset;
 		const u8 *offs = bank->type->reg_offset;
@@ -1620,6 +1808,7 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 
 	return 0;
 }
+/* crownlte-pm-ops-end */
 
 static const struct of_device_id samsung_pinctrl_dt_match[] = {
 #ifdef CONFIG_PINCTRL_EXYNOS_ARM

@@ -38,18 +38,34 @@ sed -n \
 	-e '/^static int e9s_cpu_online(/,/^}/p' \
 	-e '/^static void e9s_thaw_begin(/,/^}/p' \
 	-e '/^static void e9s_thaw_log_decide(/,/^}/p' \
+	-e '/^static bool e9s_restart_route_ok(/,/^}/p' \
 	-e '/^static int e9s_cpu0_disarm(/,/^}/p' \
 	-e '/^static void e9s_cal_cancel(/,/^}/p' \
 	-e '/^static int e9s_cal_arm(/,/^}/p' \
 	-e '/^static int e9s_enter(/,/^}/p' \
+	-e '/^static void e9s_pads_restart(/,/^}/p' \
 	-e '/^static void e9s_wake(/,/^}/p' \
 	-e '/^static void e9s_syscore_resume(/,/^}/p' "$driver" > "$t/undo-driver.h"
 for f in e9s_notes_flush e9s_thaw_logging e9s_thaw_log_set e9s_ticks_us \
 	e9s_cpu_prepare_up e9s_cpu_starting e9s_cpu_online e9s_thaw_begin \
-	e9s_thaw_log_decide e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm \
-	e9s_enter e9s_wake e9s_syscore_resume; do
+	e9s_thaw_log_decide e9s_restart_route_ok e9s_cpu0_disarm \
+	e9s_cal_cancel e9s_cal_arm e9s_enter e9s_pads_restart e9s_wake \
+	e9s_syscore_resume; do
 	grep -q "^static [a-z0-9 ]* $f(" "$t/undo-driver.h"
 done
+# fix2 (sleep-1.md 20.6): .prepare checks the restart route before any
+# other late check; .wake restarts last, after the thaw report
+grep -q '^	if (!e9s_restart_route_ok())$' "$driver"
+sed -n '/^static int e9s_prepare(/,/^}/p' "$driver" |
+	awk '/e9s_thaw_begin\(\);/{t=NR} /if \(!e9s_restart_route_ok\(\)\)/{r=NR}
+		/exynos9810_max77705_otg_host\(\)/{o=NR} END{exit !(t && r && o && t < r && r < o)}'
+sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
+	awk '/e9s_thaw_log_set\(false\);/{l=NR} /e9s_pads_restart\(c\);/{p=NR}
+		/^}/{e=NR} END{exit !(l && p && e && l < p && p == e - 1)}'
+# the CAL exit is not made conditional on the pad restore (20.6)
+sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
+	awk '/samsung_pinctrl_sys_sleep_restore\(/{r=NR} /cal_pm_exit\(e9s.sleep_mode\);/{x=NR}
+		/if \(!pads_ok\) \{/{f=NR} END{exit !(r && x && f && r < f && f < x)}'
 grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
 grep -q '^} e9s_notes;$' "$t/undo-driver.h"
 # .end classifies with the model, a missing CPU included (Sol R1-3)

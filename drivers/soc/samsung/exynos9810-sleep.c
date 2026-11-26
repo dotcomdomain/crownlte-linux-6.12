@@ -74,6 +74,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/panic.h>
 #include <linux/platform_device.h>
 #include <linux/psci.h>
 #include <linux/regmap.h>
@@ -97,6 +98,7 @@
 #include <soc/samsung/crownlte-suspend.h>
 #include <soc/samsung/crownlte-wdt.h>
 #include <soc/samsung/crownlte_loglimit.h>
+#include <soc/samsung/exynos9810-diagnostic-restart.h>
 #include <soc/samsung/exynos9810-sleep.h>
 
 #include "cal-if/exynos9810/flexpmu_cal_define_exynos9810.h"
@@ -179,7 +181,8 @@ static const char * const ref_name[E9810_NR_REF] = {
 	[E9810_REF_STATE] = "not-cpu0-alone",
 	[E9810_REF_SYSCORE] = "later-syscore-failed",
 	[E9810_REF_OTG_HOST] = "otg-host-after-arbitration",
-	[E9810_REF_PADS] = "no-gpio-pad-snapshot",
+	[E9810_REF_PADS] = "gpio-pad-snapshot-incomplete",
+	[E9810_REF_RESTART] = "no-restart-route",
 };
 
 static const char * const fault_name[E9810_NR_FAULT] = {
@@ -227,10 +230,12 @@ struct e9s_cycle {
 	int core_step;			/* suspend_syscore_step() when .enter was skipped */
 	u32 online_before;		/* CPUs online at .prepare (bit per CPU) */
 	u32 cpus_missing;		/* of those, not online at .wake */
-	/* sleep-1.md 20: GPIO pads of the domains SYS_SLEEP resets */
-	int pads_saved;			/* banks in the .enter snapshot, or -errno */
-	int pads_restored;		/* banks written back before the CAL exit */
-	unsigned int pads_mismatch;	/* registers that did not read back */
+	/* sleep-1.md 20, 20.6: GPIO pads of the domains SYS_SLEEP resets */
+	int pads_saved;			/* banks in the .enter snapshot */
+	int pads_restored;		/* banks written back before the CAL exit, or -errno */
+	struct e9810_pad_stat pad_save;	/* the snapshot, per controller */
+	struct e9810_pad_stat pad_rest;	/* the restore, per controller */
+	bool pads_restart;		/* restore incomplete: restart at .wake */
 };
 
 #define E9S_PLAN_MAX		4
@@ -913,6 +918,25 @@ static void e9s_thaw_log_decide(bool cal_ok)
 }
 
 /*
+ * fix2 (Sol R1-1, sleep-1.md 20.6): deep only while a failed GPIO pad
+ * restore can end in a restart (e9s_pads_restart()): the checked emergency
+ * restart of the diagnostic restart driver must be able to run (context
+ * published, CAL up, same chip revision, normal boot reasons, DFD dump
+ * off). Process context (the check takes a mutex).
+ */
+static bool e9s_restart_route_ok(void)
+{
+	const char *why = exynos9810_diagnostic_restart_check();
+
+	if (!why)
+		return true;
+	pr_err("deep refused: no checked restart route for a failed GPIO pad restore (%s)\n",
+	       why);
+	e9s_refuse(E9810_REF_RESTART);
+	return false;
+}
+
+/*
  * After dpm_suspend() (every device's .suspend ran), before the late and
  * noirq phases. Deep only. A refusal aborts the suspend with -EBUSY.
  */
@@ -925,6 +949,8 @@ static int e9s_prepare(void)
 	if (!e9s.cyc.deep)
 		return 0;
 	e9s_thaw_begin();
+	if (!e9s_restart_route_ok())
+		return -EBUSY;
 	/*
 	 * int13 r1 (Sol R1-S1): the arbitration's host snapshot can be stale:
 	 * a USB-C poll before the freeze may have requested host mode for a
@@ -1158,13 +1184,19 @@ static int e9s_enter(suspend_state_t state)
 	 * sleep-1.md 20: the pad registers of FSYS0/FSYS1/PERIC0/PERIC1 as
 	 * the pads latch them (every device suspend callback has run); syscore
 	 * resume writes them back before the CAL exit releases the pad
-	 * retention. Without a snapshot no deep sleep: the release would land
+	 * retention. fix2 (Sol R1-2): all four controllers bound, each with its
+	 * banks (17), every clock on, or no deep sleep: the release would land
 	 * on reset GPIO registers (codec and BT expander reset, Wi-Fi off).
 	 */
-	c->pads_saved = samsung_pinctrl_sys_sleep_save();
-	if (c->pads_saved <= 0) {
-		e9s_note(true, "deep refused: no GPIO pad snapshot (%d): the pad retention release would run on reset GPIO registers\n",
-			 c->pads_saved);
+	c->pads_saved = samsung_pinctrl_sys_sleep_save(&c->pad_save);
+	if (!e9810_pads_snapshot_ok(&c->pad_save)) {
+		e9s_note(true, "deep refused: GPIO pad snapshot incomplete (%d of %u banks: FSYS0 %u FSYS1 %u PERIC0 %u PERIC1 %u, clock failed %#x): the pad retention release would run on reset GPIO registers\n",
+			 c->pads_saved, E9810_PAD_BANKS,
+			 c->pad_save.banks[E9810_PADS_FSYS0],
+			 c->pad_save.banks[E9810_PADS_FSYS1],
+			 c->pad_save.banks[E9810_PADS_PERIC0],
+			 c->pad_save.banks[E9810_PADS_PERIC1],
+			 c->pad_save.clk_failed);
 		e9s_refuse(E9810_REF_PADS);
 		return -EBUSY;
 	}
@@ -1212,6 +1244,37 @@ static int e9s_enter(suspend_state_t state)
 	if (c->psci_ret && c->psci_ret != -EOPNOTSUPP)
 		e9s_fault(E9810_FAULT_PSCI);
 	return 0;
+}
+
+/*
+ * fix2 (Sol R1-1, sleep-1.md 20.6): the pad restore before the CAL exit
+ * was incomplete, so pads of FSYS0/FSYS1/PERIC0/PERIC1 now run on reset
+ * or unverified GPIO registers (r18: codec and BT expander reset, Wi-Fi
+ * off, the UART storm). The phone must not resume on them: restart here,
+ * in .wake, before any device resumes. Device interrupts are still off
+ * (resume_device_irqs() follows the noirq phase), the file systems were
+ * synced when this suspend started (no CONFIG_SUSPEND_SKIP_SYNC) and user
+ * space is frozen, so a restart without device shutdown loses no more
+ * than one with it, and runs nothing against the wrong pins. The route is
+ * the diagnostic restart driver's checked emergency restart (normal boot
+ * reasons, ACPM STOP, then the restart guard's PMU SWRESET: a normal
+ * boot), checked available at .prepare (E9810_REF_RESTART). It waits up
+ * to 10 s for system_transition_mutex, which this suspend holds, then
+ * goes on. If it refuses anyway: panic(). On the daily DT that is
+ * panic=30, whose emergency_restart() the guard refuses (no preparation),
+ * so the CL0 watchdog resets: sleep1.dtsi keeps it armed through deep,
+ * its last pet was in syscore resume and nothing pets it after the panic.
+ */
+static void e9s_pads_restart(struct e9s_cycle *c)
+{
+	int ret;
+
+	pr_emerg("deep: GPIO pads NOT restored (%d of %d banks, clock failed %#x, %u registers wrong): restarting before any device resumes\n",
+		 c->pads_restored, c->pads_saved, c->pad_rest.clk_failed,
+		 c->pad_rest.mismatch);
+	ret = exynos9810_diagnostic_emergency_restart("GPIO pads not restored after deep sleep");
+	panic("sleep: GPIO pads not restored after deep sleep, emergency restart refused (%d)\n",
+	      ret);
 }
 
 /*
@@ -1263,6 +1326,8 @@ static void e9s_wake(void)
 			num_possible_cpus());
 	}
 	e9s_thaw_log_set(false);
+	if (c->pads_restart)
+		e9s_pads_restart(c);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1444,19 +1509,31 @@ static void e9s_syscore_resume(void)
 	 * sleep-1.md 20: the pads first, while the retention still holds
 	 * them; cal_pm_exit() releases it (TOP, SPI, BOOTLDO, PCIE, UART).
 	 * An early return restores too (the values are what the registers
-	 * hold if nothing was lost). Not fully restored: a fault, no further
-	 * deep sleep this boot.
+	 * hold if nothing was lost). fix2 (Sol R1-1, 20.6): the restore
+	 * retries clocks and registers and never skips a controller; still
+	 * incomplete: a fault, and .wake restarts the phone before any device
+	 * resumes. The CAL exit runs either way: it is the only proven exit,
+	 * a restart needs the SoC back, and a release left latched has never
+	 * been through a SWRESET and a boot.
 	 */
-	c->pads_restored = samsung_pinctrl_sys_sleep_restore(&c->pads_mismatch);
-	pads_ok = e9810_pads_ok(c->pads_saved, c->pads_restored,
-				c->pads_mismatch);
-	if (!pads_ok)
+	c->pads_restored = samsung_pinctrl_sys_sleep_restore(&c->pad_rest);
+	pads_ok = e9810_pads_restore_ok(&c->pad_save, c->pads_restored,
+					&c->pad_rest);
+	if (!pads_ok) {
 		e9s_fault(E9810_FAULT_PADS);
-	if (!pads_ok || c->ll)
-		e9s_note(!pads_ok, "deep: GPIO pads %s before the CAL %s: %d of %d banks, %u registers did not read back\n",
+		c->pads_restart = true;
+	}
+	if (!pads_ok || c->ll || c->pad_rest.retries)
+		e9s_note(!pads_ok, "deep: GPIO pads %s before the CAL %s: %d of %d banks (FSYS0 %u FSYS1 %u PERIC0 %u PERIC1 %u), clock failed %#x, %u registers wrong, %u retries\n",
 			 pads_ok ? "restored" : "NOT restored",
 			 c->early ? "earlywakeup" : "exit (pad retention release)",
-			 c->pads_restored, c->pads_saved, c->pads_mismatch);
+			 c->pads_restored, c->pads_saved,
+			 c->pad_rest.banks[E9810_PADS_FSYS0],
+			 c->pad_rest.banks[E9810_PADS_FSYS1],
+			 c->pad_rest.banks[E9810_PADS_PERIC0],
+			 c->pad_rest.banks[E9810_PADS_PERIC1],
+			 c->pad_rest.clk_failed, c->pad_rest.mismatch,
+			 c->pad_rest.retries);
 	if (c->early)
 		e9s_note(false, "deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
 			 c->psci_ret);
