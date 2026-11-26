@@ -16,11 +16,20 @@
  *    report (20-24 s) panics instead of repeating for an hour (r17).
  *    The 15 s budget makes the watch fire first in a stuck cycle.
  *
+ *  - samsung,sleep-watch-panic-reset on the diagnostic restart guard: the
+ *    panic=30 restart of the watch's own stall panic (and no other panic)
+ *    is a checked PMU SWRESET (CAL, revision, normal INFORM2/INFORM3, DFD),
+ *    with the original reset policy only.
+ *
  * After the panic: ramoops keeps the last ~27 KB of dmesg in its 16 KB
- * dmesg record (deflate) and the console ring; panic=30 restarts are refused
- * by the diagnostic restart guard, and the CL0 watchdog (no longer petted)
- * resets the SoC within its timeout (30 s, 60 s while a deep suspend keeps
- * it armed); the shim then boots Lineage.
+ * dmesg record (deflate) and the console ring. The watch's final stop left
+ * the CL0 watchdog proven running with its 60 s backstop count (PMU routing
+ * on, WTCNT counting; an s2idle-stopped or deep-lost counter switched back
+ * on). 30 s after the panic the guard's checked SWRESET resets the SoC; if
+ * it refuses or does not reset, the CL0 watchdog does at 60 s. Either is a
+ * normal boot (normal INFORM2/INFORM3): the shim returns to Lineage. Any
+ * other panic inside a cycle gets the same CL0 final stop; its restart is
+ * refused, so the CL0 reset (60 s) ends it.
  */
 
 &{/} {
@@ -29,6 +38,10 @@
 		samsung,cycle-budget-ms = <15000>;
 		samsung,gic = <&{/soc@0/interrupt-controller@10101000}>;
 	};
+};
+
+&{/diagnostic-restart@14060000} {
+	samsung,sleep-watch-panic-reset;
 };
 
 &{/chosen} {

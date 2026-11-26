@@ -26,6 +26,11 @@ exynos-reboot.c exynos_reboot()):
    from its flags, never one that can sleep; reset refused without CAL, on a
    revision change, with a strict-policy STOP failure, unconfirmed INFORM or
    DFD; the restart path's STOP policy unchanged by the refactor.
+Also the restart guard's TRIAL ONLY exception (sleep-1.md section 19.4):
+the trial sleep watch's own panic, restarted by panic() on the panic CPU,
+resets with a checked SWRESET (CAL, revision, normal INFORM2/INFORM3 read
+only, DFD, no ACPM STOP); every other panic or restart takes the ordinary
+path; the exception needs the DT property and the original reset policy.
 Mutants (each must FAIL): see MUTANTS.
 Usage: poweroff-test.py [--src TREE] [--driver FILE] [--mutants]
 """
@@ -37,12 +42,13 @@ import sys
 import tempfile
 
 DRV = "drivers/soc/samsung/exynos9810-diagnostic-restart.c"
-FUNCS = ("diagnostic_clear_mask", "diagnostic_dfd_prepare", "diagnostic_stop_locked",
+FUNCS = ("diagnostic_default_cmd", "diagnostic_clear_mask", "diagnostic_dfd_prepare", "diagnostic_stop_locked",
          "diagnostic_prepare_locked", "diagnostic_poweroff_read_source",
          "diagnostic_poweroff_cached_source", "diagnostic_poweroff_source",
          "diagnostic_poweroff_key", "diagnostic_poweroff_prepare",
          "diagnostic_poweroff_reset", "diagnostic_poweroff",
-         "diagnostic_poweroff_register")
+         "diagnostic_poweroff_register", "diagnostic_restart_final",
+         "diagnostic_sleep_watch_panic_reset", "diagnostic_restart_guard")
 
 
 def cut(text, pat, what):
@@ -229,6 +235,14 @@ static int diagnostic_context_lock;
 %(defs)s
 %(enum)s
 %(struct)s
+static struct diagnostic_restart *diagnostic_context;
+static int panic_cpu = -1, cur_cpu, sw_panicked_cpu = -1;
+#define atomic_read(p) (*(p))
+#define raw_smp_processor_id() cur_cpu
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define rcu_dereference(p) (p)
+static bool exynos9810_sleep_watch_panicked(unsigned int cpu) { return (int)cpu == sw_panicked_cpu; }
 static void diagnostic_optional_stop(struct diagnostic_restart *ctx) { (void)ctx; stops++; }
 static int acpm_ipc_prepare_restart(struct device *s, struct device_node *f) { (void)s; (void)f; stops++; return stop_ret; }
 static int diagnostic_reasons_valid(struct diagnostic_restart *ctx)
@@ -387,6 +401,8 @@ static void reset_world(void)
 	memset(&ctx, 0, sizeof(ctx));
 	memset(pmu_regs, 0, sizeof(pmu_regs));
 	pmu_base = (u8 *)pmu_regs;
+	diagnostic_context = &ctx;
+	panic_cpu = -1; cur_cpu = 0; sw_panicked_cpu = -1;
 	ctx.pmu = pmu_base;
 	ctx.revision = 1;
 	ctx.charger_bus = &bus_node;
@@ -459,9 +475,82 @@ static void expect_off(int tries_min)
 	balanced();
 }
 
+/* the restart guard with @cmd; true if it reset */
+static bool guard(const char *cmd)
+{
+	outcome = OUT_NONE;
+	if (!setjmp(done))
+		CHECK(diagnostic_restart_guard(NULL, 0, (void *)cmd) == NOTIFY_STOP,
+		      "restart guard let the restart fall through");
+	CHECK(stops == 0, "ACPM STOP in the atomic restart");
+	return outcome == OUT_RESET;
+}
+
+/* the trial sleep watch's own panic on CPU 2, restarted by panic() */
+static void sw_panic(void)
+{
+	reset_world();
+	ctx.sleep_watch_panic_reset = true;
+	cur_cpu = 2; panic_cpu = 2; sw_panicked_cpu = 2;
+	pmu_regs[0x41c / 4] = 0xfffffffc;
+}
+
+static void test_sleep_watch_restart(void)
+{
+	bool r;
+
+	cname = "sleep watch panic: checked SWRESET"; sw_panic();
+	r = guard(NULL);
+	CHECK(r && swresets == 1 && reset_inform2 == 0x12345678 && reset_inform3 == 0x12345670,
+	      "reset %%d swresets %%d INFORM %%#x/%%#x", r, swresets, reset_inform2, reset_inform3);
+	CHECK(strstr(logbuf, "checked PMU SWRESET on CPU2") && strstr(logbuf, "0x41c 0xfffffffc"), "log: %%s", logbuf);
+	cname = "sleep watch panic, DFD on, clear works"; sw_panic(); pmu_regs[0x500 / 4] = 1 | BIT(9);
+	r = guard(NULL);
+	CHECK(r && pmu_regs[0x500 / 4] == 0, "reset %%d DFD %%#x", r, pmu_regs[0x500 / 4]);
+
+	cname = "sleep watch panic without the DT property"; sw_panic(); ctx.sleep_watch_panic_reset = false;
+	CHECK(!guard(NULL) && strstr(logbuf, "physical reset required"), "reset without the property");
+	cname = "another panic (not the watch's)"; sw_panic(); sw_panicked_cpu = -1;
+	CHECK(!guard(NULL), "reset for a panic the watch did not raise");
+	cname = "the watch panicked on another CPU than the panic CPU"; sw_panic(); sw_panicked_cpu = 3;
+	CHECK(!guard(NULL), "reset for a panic won by another CPU");
+	cname = "restart from a CPU that is not the panic CPU"; sw_panic(); cur_cpu = 1; sw_panicked_cpu = 1;
+	CHECK(!guard(NULL), "reset off the panic CPU");
+	cname = "no panic in progress"; sw_panic(); panic_cpu = -1;
+	CHECK(!guard(NULL), "reset without a panic");
+	cname = "restart with a command"; sw_panic();
+	CHECK(!guard("recovery"), "reset with a command");
+	cname = "restart with an empty command"; sw_panic();
+	CHECK(!guard(""), "reset with an empty command (not panic's)");
+	cname = "sleep watch panic, INFORM3 not normal"; sw_panic(); pmu_regs[0x80c / 4] = 0x12345674;
+	CHECK(!guard(NULL) && strstr(logbuf, "not the normal ones") && strstr(logbuf, "CL0 watchdog is the backstop"),
+	      "reset with a non-normal INFORM3");
+	CHECK(pmu_regs[0x80c / 4] == 0x12345674 && pmu_regs[0x808 / 4] == 0x12345678, "INFORM written");
+	cname = "sleep watch panic, INFORM2 not normal"; sw_panic(); pmu_regs[0x808 / 4] = 0;
+	CHECK(!guard(NULL), "reset with a non-normal INFORM2");
+	cname = "sleep watch panic, DFD stuck"; sw_panic(); pmu_regs[0x500 / 4] = 1 | BIT(9); dfd_stuck = 1;
+	CHECK(!guard(NULL) && strstr(logbuf, "DFD"), "reset with DFD stuck");
+	cname = "sleep watch panic, CAL down"; sw_panic(); cal_ok = 0;
+	CHECK(!guard(NULL), "reset without CAL");
+	cname = "sleep watch panic, revision changed"; sw_panic(); cur_rev = 2;
+	CHECK(!guard(NULL), "reset after a revision change");
+	cname = "sleep watch panic, no context"; sw_panic(); diagnostic_context = NULL;
+	CHECK(!guard(NULL), "reset without a context");
+
+	cname = "ordinary prepared restart still resets"; reset_world();
+	ctx.default_requested = true; ctx.prepared = true;
+	CHECK(guard(NULL), "prepared restart refused");
+	cname = "ordinary emergency restart still resets"; reset_world(); ctx.emergency_prepared = true;
+	CHECK(guard("recovery") && reset_inform3 == 0x12345670, "emergency restart refused");
+	cname = "ordinary panic restart refused"; reset_world(); panic_cpu = 0;
+	CHECK(!guard(NULL), "panic restart reset without the exception");
+}
+
 int main(void)
 {
 	int o;
+
+	test_sleep_watch_restart();
 
 	cname = "no cable"; reset_world(); expect_off(1);
 	CHECK(i2c_reads == 3, "reads %%d, want 3 (no confirm without a source)", i2c_reads);
@@ -645,6 +734,16 @@ MUTANTS = {
     "cansleep-allowed": ("if (IS_ERR(desc) || gpiod_cansleep(desc)) {", "if (IS_ERR(desc)) {"),
     "lpm-without-cal-check": ("\treset_ok = cal_if_is_initialized();\n", "\treset_ok = true;\n"),
     "register-leaves-prepare": ("\t\tunregister_sys_off_handler(ctx->poweroff_prepare_handler);\n\t\tctx->poweroff_prepare_handler = NULL;\n", ""),
+    "sw-no-panicked-check": ("\t    atomic_read(&panic_cpu) == (int)cpu &&\n\t    exynos9810_sleep_watch_panicked(cpu)) {",
+                             "\t    atomic_read(&panic_cpu) == (int)cpu) {"),
+    "sw-no-panic-cpu-check": ("\t    atomic_read(&panic_cpu) == (int)cpu &&\n", ""),
+    "sw-no-property": ("\tif (ctx && ctx->sleep_watch_panic_reset && !cmd &&", "\tif (ctx && !cmd &&"),
+    "sw-any-cmd": ("\tif (ctx && ctx->sleep_watch_panic_reset && !cmd &&", "\tif (ctx && ctx->sleep_watch_panic_reset &&"),
+    "sw-no-reasons": ("\telse if (!diagnostic_reasons_valid(ctx))\n\t\twhy = \"INFORM2/INFORM3 are not the normal ones\";\n", ""),
+    "sw-no-dfd": ("\telse if (diagnostic_dfd_prepare(ctx))\n\t\twhy = \"DFD preparation not confirmed\";\n", ""),
+    "sw-no-cal": ("\tif (!cal_if_is_initialized())\n\t\twhy = \"CAL not initialised\";\n\telse if (main_rev",
+                  "\tif (0)\n\t\twhy = \"CAL not initialised\";\n\telse if (main_rev"),
+    "sw-no-revision": ("\telse if (main_rev != ctx->revision)\n", "\telse if (0)\n"),
     "restart-stop-policy": ("\tif (IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET)) {\n\t\tdiagnostic_optional_stop(ctx);\n\t\treturn true;\n\t}",
                             "\tif (1) {\n\t\tdiagnostic_optional_stop(ctx);\n\t\treturn true;\n\t}"),
 }
@@ -677,6 +776,11 @@ def main():
     ap.add_argument("--mutants", action="store_true")
     a = ap.parse_args()
     text = open(a.driver or os.path.join(a.src, DRV)).read()
+    # the exception is armed only by the trial DT property with the original policy
+    if not re.search(r"ctx->sleep_watch_panic_reset =\n\t\tIS_ENABLED\(CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET\) &&\n"
+                     r"\t\tof_property_read_bool\(dev->of_node, \"samsung,sleep-watch-panic-reset\"\);", text):
+        print("poweroff-test: sleep-watch exception not gated on the DT property and the original policy")
+        return 1
     with tempfile.TemporaryDirectory() as tmp:
         ok, out = run(text, tmp, "real")
         print(out, end="")

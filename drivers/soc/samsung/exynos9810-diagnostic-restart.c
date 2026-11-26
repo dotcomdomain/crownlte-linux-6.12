@@ -12,6 +12,7 @@
 #include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/panic.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
@@ -21,6 +22,7 @@
 #include <soc/samsung/acpm_ipc_ctrl.h>
 #include <soc/samsung/cal-if.h>
 #include <soc/samsung/exynos9810-diagnostic-restart.h>
+#include <soc/samsung/exynos9810-sleep-watch.h>
 #include "cal-if/asv.h"
 
 #define INFORM2 0x808
@@ -31,6 +33,8 @@
 #define DFD 0x500
 #define DFD_DISABLE_RESET (BIT(9) | BIT(10) | BIT(11) | (0xfU << 24))
 #define DFD_CLEAR_COMMAND 0x00f000e1
+/* 4.9 exynos-reboot.c CPU_RESET_DISABLE_FROM_SOFTRESET: logged, never written */
+#define CPU_RESET_DISABLE_FROM_SOFTRESET 0x41c
 
 /*
  * int16 G-POWEROFF (owner gate, samsung,g-poweroff-armed): 4.9's power-off,
@@ -79,6 +83,11 @@ struct diagnostic_restart {
 	 * concurrent restart(2) cannot withdraw it.
 	 */
 	bool emergency_prepared;
+	/*
+	 * TRIAL ONLY (DT samsung,sleep-watch-panic-reset, original reset
+	 * policy): the restart of the trial sleep watch's own panic may reset.
+	 */
+	bool sleep_watch_panic_reset;
 	/* int16 G-POWEROFF; the handlers exist only with the gate armed */
 	struct sys_off_handler *poweroff_prepare_handler;
 	struct sys_off_handler *poweroff_handler;
@@ -589,17 +598,75 @@ fail:
 		PTR_ERR(h));
 }
 
+/*
+ * TRIAL ONLY: the panic=30 restart of the trial sleep watch's own stall
+ * panic (drivers/soc/samsung/exynos9810-sleep-watch.c; resume-b 4aee75cdd's
+ * deep-resume exception, narrowed to that one panic). Without it the guard
+ * refuses every panic restart and only the CL0 watchdog can reset; this is
+ * the route that does not depend on the watchdog surviving SYS_SLEEP.
+ *
+ * Atomic (IRQs off, the other CPUs stopped, after kmsg_dump), so there is
+ * no ACPM STOP (it can sleep): only with the original reset policy, under
+ * which STOP is best effort anyway. Checked as the ordinary final restart
+ * (CAL initialised, the chip revision of probe, normal INFORM2/INFORM3, the
+ * DFD preparation, INFORM re-checked after it); INFORM2/INFORM3 are only
+ * read, never written: the shim published the normal pair at boot, and a
+ * SWRESET with it boots normally, the shim returning to Lineage as after a
+ * watchdog reset. 0x41c (CPU reset disable from SWRESET) is logged. If a
+ * check fails or the SoC does not reset, returns: the restart spins and the
+ * CL0 watchdog, given its backstop timeout by the watch's final stop, resets.
+ */
+static void diagnostic_sleep_watch_panic_reset(struct diagnostic_restart *ctx)
+{
+	unsigned int main_rev, sub_rev;
+	const char *why = NULL;
+
+	id_get_rev(&main_rev, &sub_rev);
+	if (!cal_if_is_initialized())
+		why = "CAL not initialised";
+	else if (main_rev != ctx->revision)
+		why = "chip revision differs from the one at probe";
+	else if (!diagnostic_reasons_valid(ctx))
+		why = "INFORM2/INFORM3 are not the normal ones";
+	else if (diagnostic_dfd_prepare(ctx))
+		why = "DFD preparation not confirmed";
+	else if (!diagnostic_reasons_valid(ctx))
+		why = "INFORM2/INFORM3 changed by the DFD preparation";
+	if (why) {
+		pr_emerg("Sleep watch panic: no SWRESET (%s); the CL0 watchdog is the backstop\n",
+			 why);
+		return;
+	}
+	pr_emerg("Sleep watch panic: checked PMU SWRESET on CPU%d (INFORM2 %#x INFORM3 %#x: normal boot, the shim returns to Lineage; 0x41c %#x; ACPM STOP skipped)\n",
+		 raw_smp_processor_id(), readl(ctx->pmu + INFORM2),
+		 readl(ctx->pmu + INFORM3),
+		 readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET));
+	writel(1, ctx->pmu + SWRESET);
+	mdelay(1000);
+	pr_emerg("Sleep watch panic: SWRESET did not reset; the CL0 watchdog is the backstop\n");
+}
+
 static int diagnostic_restart_guard(struct notifier_block *nb,
 				    unsigned long mode, void *cmd)
 {
 	struct diagnostic_restart *ctx;
 	struct sys_off_data data = { .mode = mode, .cmd = cmd };
+	unsigned int cpu = raw_smp_processor_id();
 	int ret = NOTIFY_STOP;
 
 	(void)nb;
 	rcu_read_lock();
 	ctx = rcu_dereference(diagnostic_context);
-	if (ctx) {
+	/*
+	 * Only the trial sleep watch's own panic, restarted by panic() itself
+	 * (emergency_restart(): no command) on the CPU that panicked; every
+	 * other restart takes the ordinary path below.
+	 */
+	if (ctx && ctx->sleep_watch_panic_reset && !cmd &&
+	    atomic_read(&panic_cpu) == (int)cpu &&
+	    exynos9810_sleep_watch_panicked(cpu)) {
+		diagnostic_sleep_watch_panic_reset(ctx);
+	} else if (ctx) {
 		data.cb_data = ctx;
 		ret = diagnostic_restart_final(&data);
 	} else {
@@ -845,6 +912,9 @@ static int diagnostic_restart_probe(struct platform_device *pdev)
 	id_get_rev(&ctx->revision, &sub_rev);
 	if (ctx->revision > 15)
 		return -EINVAL;
+	ctx->sleep_watch_panic_reset =
+		IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET) &&
+		of_property_read_bool(dev->of_node, "samsung,sleep-watch-panic-reset");
 	ret = of_address_to_resource(dev->of_node, 0, &res);
 	if (ret || res.start != 0x14060000 || resource_size(&res) != 0x4000)
 		return -EINVAL;
@@ -927,6 +997,10 @@ static int diagnostic_restart_probe(struct platform_device *pdev)
 			dev_warn(dev, "Experimental original-style diagnostic reset ready; STOP best-effort, hardware unproven\n");
 		else
 			dev_info(dev, "Experimental checked diagnostic restart ready; guard installed\n");
+		if (ctx->sleep_watch_panic_reset)
+			dev_warn(dev, "TRIAL ONLY: the trial sleep watch's own panic restarts with a checked SWRESET\n");
+		else if (of_property_read_bool(dev->of_node, "samsung,sleep-watch-panic-reset"))
+			dev_warn(dev, "samsung,sleep-watch-panic-reset ignored: needs the original reset policy\n");
 	}
 	return ret;
 }
