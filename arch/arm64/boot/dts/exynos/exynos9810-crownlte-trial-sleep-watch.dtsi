@@ -6,20 +6,26 @@
  * exynos9810-crownlte-int16-fw-path.dtsi (this file replaces its bootargs).
  *
  *  - trial-sleep-watch (drivers/soc/samsung/exynos9810-sleep-watch.c): a
- *    cycle that is not done within 15 s of awake time from dpm_prepare to
- *    the end of dpm_complete gets a stall report (per-CPU interrupted
- *    context, GIC pending/active state, busiest IRQs, device PM callbacks
- *    in flight), the CL0 watchdog's final stop and a panic. Deep cycles
- *    also log their phases and every resume callback >= 2 ms.
+ *    cycle (dpm_prepare to the end of dpm_complete) with 15 s of awake time
+ *    (s2idle waits for the wake event excluded) without PM progress (no
+ *    device phase or PM callback starting or ending), or 120 s awake in
+ *    all, gets a stall report (per-CPU interrupted context, GIC
+ *    pending/active state, busiest IRQs), 300 ms later, if still no
+ *    progress, the CL0 watchdog's proven final stop, the rest of the report
+ *    (device PM callbacks in flight) and a panic. Healthy cycles r15-r17:
+ *    at most 355 ms awake in all. Deep cycles also log their phases and
+ *    every resume callback >= 2 ms.
  *  - softlockup_panic=1: the backstop for a CPU that stops scheduling
  *    outside a sleep cycle (or if the watch never fires): the soft lockup
  *    report (20-24 s) panics instead of repeating for an hour (r17).
  *    The 15 s budget makes the watch fire first in a stuck cycle.
  *
  *  - samsung,sleep-watch-panic-reset on the diagnostic restart guard: the
- *    panic=30 restart of the watch's own stall panic (and no other panic)
- *    is a checked PMU SWRESET (CAL, revision, normal INFORM2/INFORM3, DFD),
- *    with the original reset policy only.
+ *    panic=30 restart of the watch's own stall panic (bound to its exact
+ *    message, and no other panic) is a checked PMU SWRESET (CAL, revision,
+ *    normal INFORM2/INFORM3, 0x41c clear, DFD), with the original reset
+ *    policy only, and never next to the trial panic-restart route
+ *    (samsung,trial-panic-reset on the same node: refused).
  *
  * After the panic: ramoops keeps the last ~27 KB of dmesg in its 16 KB
  * dmesg record (deflate) and the console ring. The watch's final stop left

@@ -81,6 +81,16 @@ static inline enum e9sw_phase e9sw_phase_of(const char *action)
 	return E9SW_PH_NONE;
 }
 
+/*
+ * The suspend_resume action around s2idle_enter() (val PM_SUSPEND_TO_IDLE,
+ * interrupts on) and around a deep platform enter (interrupts off: the
+ * driver ignores that one).
+ */
+static inline bool e9sw_sleep_action(const char *action)
+{
+	return action && !strcmp(action, "machine_suspend");
+}
+
 /* On the way back: the resume phases and complete. */
 static inline bool e9sw_phase_back(enum e9sw_phase p)
 {
@@ -112,13 +122,135 @@ static inline enum e9sw_line e9sw_cb_line(bool deep, enum e9sw_phase p,
 	return printed < E9SW_SLOW_LINES ? E9SW_LINE_PRINT : E9SW_LINE_DROP;
 }
 
-/* The awake-time budget of one cycle, from the trial DT. */
+/*
+ * When a cycle counts as stuck (Documentation/crownlte/sleep-1.md 19.5).
+ *
+ * Only awake time counts: CLOCK_MONOTONIC ns outside s2idle_enter() (the
+ * PM core's machine_suspend window of an s2idle cycle, where the platform
+ * legitimately waits for its wake event and CLOCK_MONOTONIC keeps running
+ * if a CPU fell back to ordinary idle: tick_freeze() suspends timekeeping
+ * only once every online CPU froze). A deep cycle's firmware sleep needs no
+ * exclusion: syscore suspends timekeeping around it.
+ *
+ * Stuck: the trial DT budget of awake time without PM progress (a device
+ * phase or device PM callback starting or ending, s2idle_enter()
+ * returning), or E9SW_CAP_MS of awake time in all, progress or not (a
+ * livelock that keeps completing callbacks; a healthy cycle needs < 1 s).
+ * Before acting the watch re-checks, the stage-2 delay after its report,
+ * that there was no progress since (e9sw_still_stuck()).
+ */
 #define E9SW_BUDGET_MIN_MS	2000U
-#define E9SW_BUDGET_MAX_MS	120000U
+#define E9SW_CAP_MS		120000U
+#define E9SW_BUDGET_MAX_MS	(E9SW_CAP_MS / 2)
 
 static inline bool e9sw_budget_ok(unsigned int ms)
 {
 	return ms >= E9SW_BUDGET_MIN_MS && ms <= E9SW_BUDGET_MAX_MS;
+}
+
+struct e9sw_clock {
+	unsigned long long awake_ns;	/* finished awake segments */
+	unsigned long long seg_t0;	/* start of the current one */
+	unsigned long long quiet_ns;	/* awake time of the last progress */
+	bool asleep;			/* inside s2idle_enter() */
+};
+
+/* Awake time of the cycle at CLOCK_MONOTONIC @now (ns). */
+static inline unsigned long long e9sw_awake(const struct e9sw_clock *c,
+					    unsigned long long now)
+{
+	if (c->asleep || now < c->seg_t0)
+		return c->awake_ns;
+	return c->awake_ns + (now - c->seg_t0);
+}
+
+/* dpm_prepare starts: awake, progress now. */
+static inline void e9sw_clk_start(struct e9sw_clock *c, unsigned long long now)
+{
+	c->awake_ns = 0;
+	c->seg_t0 = now;
+	c->quiet_ns = 0;
+	c->asleep = false;
+}
+
+/* A PM progress event. */
+static inline void e9sw_clk_progress(struct e9sw_clock *c,
+				     unsigned long long now)
+{
+	c->quiet_ns = e9sw_awake(c, now);
+}
+
+/* s2idle_enter() starts: the awake segment ends. */
+static inline void e9sw_clk_sleep(struct e9sw_clock *c, unsigned long long now)
+{
+	if (c->asleep)
+		return;
+	c->awake_ns = e9sw_awake(c, now);
+	c->asleep = true;
+}
+
+/* s2idle_enter() returns: a new awake segment, and progress. */
+static inline void e9sw_clk_wake(struct e9sw_clock *c, unsigned long long now)
+{
+	if (c->asleep) {
+		c->asleep = false;
+		c->seg_t0 = now;
+	}
+	e9sw_clk_progress(c, now);
+}
+
+enum e9sw_verdict {
+	E9SW_WAIT,		/* not stuck; check again in *next_ns */
+	E9SW_STALL,		/* budget of awake time without progress */
+	E9SW_OVERLONG,		/* E9SW_CAP_MS of awake time in all */
+};
+
+/*
+ * The verdict at @now. E9SW_WAIT: *@next_ns of awake time from now until
+ * it can change (no progress meanwhile). While asleep the awake time
+ * stands still: the caller does not check then.
+ */
+static inline enum e9sw_verdict e9sw_verdict(const struct e9sw_clock *c,
+					     unsigned long long now,
+					     unsigned long long budget_ns,
+					     unsigned long long cap_ns,
+					     unsigned long long *next_ns)
+{
+	unsigned long long a = e9sw_awake(c, now), q = c->quiet_ns, due;
+
+	if (a >= cap_ns)
+		return E9SW_OVERLONG;
+	/* a stamp from a CPU whose clock read was later counts as now */
+	if (q <= a && a - q >= budget_ns)
+		return E9SW_STALL;
+	due = q + budget_ns < cap_ns ? q + budget_ns : cap_ns;
+	*next_ns = due - a;
+	return E9SW_WAIT;
+}
+
+/*
+ * Stage 2: act only on a cap, or if no PM progress (@seq: a counter of
+ * progress events) since the report; otherwise the report is withdrawn.
+ */
+static inline bool e9sw_still_stuck(unsigned int seq_report,
+				    unsigned int seq_now, bool overlong)
+{
+	return overlong || seq_report == seq_now;
+}
+
+/*
+ * The restart guard's SWRESET exception belongs to the watch's own stall
+ * panic only: the panic notifier on @cpu binds it when that CPU is the one
+ * the watch called panic() on (@pending: that CPU + 1, 0: none) and the
+ * panic message is exactly the one the watch formatted (@own, carrying this
+ * boot's random token). A fatal SError or any other panic on the same CPU
+ * after the watch's marker, or a nested panic, has another message.
+ */
+static inline bool e9sw_panic_binds(int pending, unsigned int cpu,
+				    const char *msg, const char *own)
+{
+	return pending == (int)cpu + 1 && msg && own && own[0] &&
+	       !strcmp(msg, own);
 }
 
 /*
@@ -189,8 +321,9 @@ static inline unsigned int e9sw_gic_bits(unsigned int en, unsigned int pend,
 #include <linux/kconfig.h>
 
 /*
- * For the restart guard: the panic being restarted is the watch's own stall
- * panic, called on @cpu. Any context.
+ * For the restart guard: the panic being restarted on @cpu is the watch's
+ * own stall panic, bound by its panic notifier (e9sw_panic_binds()). Any
+ * context.
  */
 #if IS_ENABLED(CONFIG_EXYNOS9810_SLEEP)
 bool exynos9810_sleep_watch_panicked(unsigned int cpu);

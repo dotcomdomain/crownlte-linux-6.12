@@ -2,13 +2,20 @@
 # SPDX-License-Identifier: GPL-2.0
 # Host test of the crownlte TRIAL ONLY sleep watch
 # (drivers/soc/samsung/exynos9810-sleep-watch.c,
-# Documentation/crownlte/sleep-1.md section 19):
+# Documentation/crownlte/sleep-1.md sections 19 and 19.5):
 #  - the pure block of include/soc/samsung/exynos9810-sleep-watch.h, built
 #    with -Wall -Wextra -Werror and run against the trial DT budget and every
-#    trace_suspend_resume() action in the tree;
-#  - structural checks of the driver and the trial DT wiring, the IRQ name
-#    read under desc->lock, the panic notifier, the restart guard's
-#    exception for the watch's own panic and the stall-to-reset timeline.
+#    trace_suspend_resume() action in the tree: the stall rules on simulated
+#    cycles (healthy s2idle waits with CLOCK_MONOTONIC running, slow
+#    progressing cycles, stuck callbacks, the r17 stall, withdrawn reports,
+#    the cap), the confirmation and the exact-panic binding;
+#  - structural checks of the driver and the trial DT wiring: s2idle
+#    excluded only through s2idle_enter()'s tracepoints, every timer start
+#    under the lock, stage 2 relative to the end of the report, CL0 first in
+#    stage 2, the report bounded to the ramoops records, the IRQ name read
+#    under desc->lock, the panic notifier's binding, the restart guard's
+#    exception (0x41c checked twice, never next to the panic-restart route)
+#    and the stall-to-reset timeline.
 # Usage: tools/testing/crownlte/e9810-sleep-watch-test.sh   (from the kernel tree)
 set -eu
 t=$(mktemp -d)
@@ -22,6 +29,7 @@ dtsi=$dts/exynos9810-crownlte-trial-sleep-watch.dtsi
 fwp=$dts/exynos9810-crownlte-int16-fw-path.dtsi
 wdt=drivers/watchdog/s3c2410_wdt.c
 guard=drivers/soc/samsung/exynos9810-diagnostic-restart.c
+base=$dts/exynos9810-crownlte-romram-v23a.dts
 
 a=$(grep -n 'e9810-sleep-watch-pure-begin' "$h" | cut -d: -f1)
 b=$(grep -n 'e9810-sleep-watch-pure-end' "$h" | cut -d: -f1)
@@ -42,31 +50,95 @@ actions=$(grep -rhoE 'trace_suspend_resume\(TPS\("[A-Za-z_]+"\)' \
 # --- driver structure -----------------------------------------------------
 fn() { sed -n "/^static [a-z0-9_ *]*$1(/,/^}/p" "$drv"; }
 for f in e9sw_tp_phase e9sw_tp_cb_start e9sw_tp_cb_end e9sw_arm e9sw_disarm \
-	e9sw_snapshot e9sw_fire e9sw_stage1 e9sw_stage2 e9sw_cpu_report 	e9sw_irq_name e9sw_panic_notify e9sw_wdt_report; do
+	e9sw_snapshot e9sw_fire e9sw_stage1 e9sw_stage2 e9sw_cpu_report \
+	e9sw_irq_name e9sw_panic_notify e9sw_wdt_report e9sw_s2idle \
+	e9sw_progress e9sw_now; do
 	[ -n "$(fn $f)" ] || fail "function $f not found"
 done
 # tracepoint probes and the hard-IRQ paths never sleep or allocate
 for f in e9sw_tp_phase e9sw_tp_cb_start e9sw_tp_cb_end e9sw_arm e9sw_disarm \
 	e9sw_snapshot e9sw_fire e9sw_stage1 e9sw_stage2 e9sw_cpu_report \
-	e9sw_gic_spis e9sw_show_cb e9sw_irq_name e9sw_intid_fmt 	e9sw_panic_notify e9sw_wdt_report; do
+	e9sw_gic_spis e9sw_show_cb e9sw_irq_name e9sw_intid_fmt \
+	e9sw_panic_notify e9sw_wdt_report e9sw_s2idle e9sw_progress; do
 	if fn $f | grep -qE 'GFP_KERNEL|kmalloc|kzalloc|kcalloc|mutex_|msleep|usleep|might_sleep|schedule\(|wait_for_|(^|[^_])spin_lock'; then
 		fail "$f may sleep or uses a sleeping lock"
 	fi
 done
-# the phase probe ignores every non-phase action before doing anything
+# the phase probe ignores every non-phase action before doing anything,
+# except s2idle_enter()'s machine_suspend with interrupts on
 fn e9sw_tp_phase | grep -A1 'enum e9sw_phase p = e9sw_phase_of(action);' >/dev/null ||
 	fail "phase probe does not classify first"
 fn e9sw_tp_phase | awk '/if \(p == E9SW_PH_NONE\)/{f=1} f&&/return;/{ok=1; exit} END{exit !ok}' ||
 	fail "phase probe does not return on E9SW_PH_NONE"
 fn e9sw_tp_phase | awk '/E9SW_PH_NONE/{n=NR} /e9sw_arm\(\)/{a=NR} END{exit !(n && a && n < a)}' ||
 	fail "phase probe arms before the NONE check"
-# stage 2: report, then the proven CL0 final stop and its report, then the
-# guard's flag (this panic, this CPU), then panic (in that order)
-fn e9sw_stage2 | awk '/sched_show_task/ && !s{s=NR} /stop_petting_rearm/ && !w{w=NR}
-	/e9sw_wdt_report\(ret, &proof\)/ && !r{r=NR}
-	/WRITE_ONCE\(e9sw_panic_on, smp_processor_id\(\) \+ 1\)/ && !f{f=NR} /panic\(/ && !p{p=NR}
-	END{exit !(s && w && r && f && p && s < w && w < r && r < f && f < p)}' || fail "stage 2 order"
-[ "$(grep -c 'e9sw_panic_on, ' "$drv")" = 1 ] || fail "e9sw_panic_on written outside stage 2"
+fn e9sw_tp_phase | tr -d '\n\t' |
+	grep -q 'if (e9sw_sleep_action(action) && val == PM_SUSPEND_TO_IDLE &&    !irqs_disabled() && READ_ONCE(e9sw.armed))e9sw_s2idle(start);' ||
+	fail "s2idle exclusion not limited to s2idle_enter() with interrupts on"
+# fix2 item 1: those tracepoints are s2idle_enter()'s, around the wait
+awk '/^static void s2idle_enter\(/{f=1} f&&/^}/{exit} f' kernel/power/suspend.c > "$t/s2e"
+grep -q 'trace_suspend_resume(TPS("machine_suspend"), PM_SUSPEND_TO_IDLE, true);' "$t/s2e" &&
+	grep -q 'trace_suspend_resume(TPS("machine_suspend"), PM_SUSPEND_TO_IDLE, false);' "$t/s2e" &&
+	awk '/PM_SUSPEND_TO_IDLE, true/{a=NR} /swait_event_exclusive/{w=NR} /PM_SUSPEND_TO_IDLE, false/{b=NR}
+		END{exit !(a && w && b && a < w && w < b)}' "$t/s2e" ||
+	fail "s2idle_enter() tracepoints moved (the awake time relies on them)"
+# progress: every phase event and every callback start and end
+for f in e9sw_tp_phase e9sw_tp_cb_start e9sw_tp_cb_end; do
+	fn $f | grep -q 'e9sw_progress(e9sw_now());' || fail "$f is no progress event"
+done
+fn e9sw_s2idle | grep -q 'e9sw_clk_wake(&e9sw.clk, now);' || fail "s2idle wake not progress"
+fn e9sw_s2idle | grep -q 'hrtimer_try_to_cancel(&e9sw.timer);' || fail "s2idle sleep keeps the timer"
+fn e9sw_s2idle | grep -q 'hrtimer_cancel(' && fail "hrtimer_cancel under e9sw.lock"
+# every timer start under e9sw.lock; never restarted from the callback's return
+awk '/raw_spin_lock_irqsave\(&e9sw.lock/{l=1} /raw_spin_unlock_irqrestore\(&e9sw.lock/{l=0}
+	/^[[:space:]]*(\/\*|\*)/{next} /hrtimer_start\(/{n++; if (!l) bad=1} END{exit !(n >= 5 && !bad)}' "$drv" ||
+	fail "an hrtimer_start outside e9sw.lock"
+grep -qE 'HRTIMER_RESTART|hrtimer_forward|hrtimer_set_expires' "$drv" &&
+	fail "the timer is restarted outside hrtimer_start under the lock"
+[ "$(grep -oE 'HRTIMER_MODE_[A-Z_]+' "$drv" | sort -u)" = HRTIMER_MODE_REL_HARD ] ||
+	fail "timer modes differ from HRTIMER_MODE_REL_HARD"
+grep -q 'hrtimer_init(&e9sw.timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);' "$drv" ||
+	fail "timer not hard-IRQ CLOCK_MONOTONIC"
+fn e9sw_fire | awk '/raw_spin_lock_irqsave/ && !l{l=NR} /hrtimer_is_queued\(t\)/ && !q{q=NR}
+	/e9sw.clk.asleep/ && !s{s=NR} END{exit !(l && q && s && l < q && l < s)}' ||
+	fail "callback does not check asleep and a queued restart under the lock"
+# fix2 item 7: stage 2 relative to the end of the report
+fn e9sw_fire | awk '/e9sw_stage1\(\);/{s=NR} /hrtimer_start\(t, ms_to_ktime\(E9SW_STAGE2_MS\),/{h=NR}
+	END{exit !(s && h && s < h)}' || fail "stage 2 not relative to the end of the report"
+fn e9sw_fire | grep -q 'e9sw_still_stuck(e9sw.report_seq, e9sw.seq,' ||
+	fail "stage 2 does not confirm the stall"
+fn e9sw_disarm | awk '/raw_spin_unlock_irqrestore/{u=NR} /hrtimer_cancel\(&e9sw.timer\);/{c=NR}
+	END{exit !(u && c && u < c)}' || fail "disarm cancels under the lock"
+# stage 2: CL0 first, then the report, the stacks, the flag, the panic
+fn e9sw_stage2 | awk '/stop_petting_rearm/ && !w{w=NR} /e9sw_wdt_report\(ret, &proof\)/ && !r{r=NR}
+	/e9sw_show_cb\("in flight"/ && !i{i=NR} /sched_show_task/ && !s{s=NR}
+	/WRITE_ONCE\(e9sw_panic_cpu, smp_processor_id\(\) \+ 1\)/ && !f{f=NR} /panic\("%s", e9sw_panic_msg\)/ && !p{p=NR}
+	/e9sw_emit|pr_emerg/ && !e{e=NR}
+	END{exit !(w && r && i && s && f && p && w < r && r < i && i < s && s < f && f < p && e >= r)}' ||
+	fail "stage 2 order (CL0 first)"
+# nothing printed, no stack shown, under the raw lock in stage 2
+fn e9sw_stage2 | awk '/raw_spin_lock_irqsave/{l=1} /raw_spin_unlock_irqrestore/{l=0}
+	l && /e9sw_emit|pr_emerg|sched_show_task|e9sw_show_cb/{bad=1} END{exit bad}' ||
+	fail "stage 2 prints under the raw lock"
+fn e9sw_stage2 | awk '/^		if \(atomic_add_return\(E9SW_STACK_COST, &e9sw_out\) >$/{a=NR} /sched_show_task/{s=NR}
+	END{exit !(a && s && a < s)}' || fail "stacks not bounded by the output budget"
+fn e9sw_stage2 | grep -q 'stacks < E9SW_STACKS' || fail "stacks not capped"
+# the report lines go through the output bound
+for f in e9sw_cpu_report e9sw_gic_spis e9sw_stage1 e9sw_show_cb e9sw_wdt_report; do
+	fn $f | grep -q 'pr_emerg' && fail "$f prints outside the output bound"
+done
+grep -q 'atomic_add_return(len + E9SW_LINE_OVERHEAD, &e9sw_out) >' "$drv" ||
+	fail "e9sw_emit not bounded"
+outmax=$(sed -n 's/^#define E9SW_OUT_MAX[[:space:]]*\([0-9]*\).*/\1/p' "$drv")
+rec=$(sed -n 's/.*record-size = <\(0x[0-9a-f]*\)>;.*/\1/p' "$base")
+con=$(sed -n 's/.*console-size = <\(0x[0-9a-f]*\)>;.*/\1/p' "$base")
+[ -n "$outmax" ] && [ -n "$rec" ] && [ -n "$con" ] || fail "output bound or ramoops sizes"
+# the report and ~3 KiB of panic output fit the smaller record
+[ $((outmax + 3072)) -le $((rec)) ] && [ $((outmax + 3072)) -le $((con)) ] ||
+	fail "report bound $outmax does not fit the ramoops records ($rec/$con)"
+[ "$(grep -c 'WRITE_ONCE(e9sw_panic_cpu, ' "$drv")" = 1 ] || fail "e9sw_panic_cpu written outside stage 2"
+[ "$(grep -c 'WRITE_ONCE(e9sw_panic_bound, ' "$drv")" = "$(fn e9sw_panic_notify | grep -c 'WRITE_ONCE(e9sw_panic_bound, ')" ] ||
+	fail "e9sw_panic_bound written outside the panic notifier"
 # item 3: the action list and its name only under desc->lock (bounded raw
 # trylock, hard-IRQ safe), copied out; no unlocked READ_ONCE(desc->action)
 fn e9sw_irq_name | awk '/raw_spin_trylock\(&desc->lock\)/ && !t{t=NR} /raw_spin_unlock\(&desc->lock\)/ && !u{u=NR}
@@ -78,24 +150,54 @@ fn e9sw_irq_name | grep -q 'rcu_read_lock();' || fail "irq_desc lookup outside R
 [ "$(grep -cE 'desc->action|irqaction' "$drv")" = "$(fn e9sw_irq_name | grep -cE 'desc->action|irqaction')" ] ||
 	fail "an irqaction read outside e9sw_irq_name"
 grep -q 'kernel/irq/manage.c' "$drv" || fail "teardown reference"
-# item 4: any other panic inside a cycle gets the same proven final stop
-fn e9sw_panic_notify | awk '/READ_ONCE\(e9sw.armed\)/ && !a{a=NR} /READ_ONCE\(e9sw_panic_on\)/ && !o{o=NR}
-	/stop_petting_rearm/ && !w{w=NR} END{exit !(a && o && w && a < w && o < w)}' ||
-	fail "panic notifier gate"
+# fix2 item 5: the notifier binds the exception to the exact message first;
+# any other panic unbinds it, and inside a cycle gets the CL0 final stop
+fn e9sw_panic_notify | awk '/e9sw_panic_binds\(READ_ONCE\(e9sw_panic_cpu\), cpu, msg,/ && !b{b=NR}
+	/WRITE_ONCE\(e9sw_panic_bound, cpu \+ 1\)/ && !s{s=NR}
+	/WRITE_ONCE\(e9sw_panic_bound, 0\)/ && !u{u=NR}
+	/READ_ONCE\(e9sw.armed\)/ && !a{a=NR} /stop_petting_rearm/ && !w{w=NR}
+	END{exit !(b && s && u && a && w && b < s && s < u && u < a && a < w)}' ||
+	fail "panic notifier binding/gate"
+fn e9sw_panic_notify | grep -q 'e9sw_panic_on\|smp_processor_id() + 1' && fail "binding by CPU only"
 grep -q 'atomic_notifier_chain_register(&panic_notifier_list, &e9sw_panic_nb);' "$drv" ||
 	fail "panic notifier not registered"
 fn e9sw_panic_notify | grep -q 'return NOTIFY_DONE;' && ! fn e9sw_panic_notify | grep -q NOTIFY_STOP ||
 	fail "panic notifier may stop the chain"
-# the restart guard's exception: only this panic, on the panic CPU
+grep -q 'e9sw.token = get_random_u64();' "$drv" && grep -q '(TRIAL ONLY, %016llx)' "$drv" ||
+	fail "panic message without this boot's token"
+# the restart guard's exception: only the bound panic, on the panic CPU
 awk '/^static int diagnostic_restart_guard\(/{f=1} f&&/^}/{exit} f' "$guard" |
 	grep -q 'exynos9810_sleep_watch_panicked(cpu)' || fail "guard exception not tied to the watch's panic"
 grep -q '#include <soc/samsung/exynos9810-sleep-watch.h>' "$guard" || fail "guard header"
-# stage 1 sends the per-CPU report before stage 2 runs (re-armed timer)
-fn e9sw_fire | grep -q 'hrtimer_forward_now(t, ms_to_ktime(E9SW_STAGE2_MS));' ||
-	fail "stage 2 not delayed"
-grep -q 'HRTIMER_MODE_REL_HARD' "$drv" || fail "timer not hard-IRQ"
-grep -q 'CLOCK_MONOTONIC' "$drv" || fail "timer not on CLOCK_MONOTONIC"
-[ "$(grep -c 'HRTIMER_MODE_REL_HARD' "$drv")" = 2 ] || fail "init/start modes differ"
+# fix2 item 4: 0x41c checked before and after the DFD preparation
+awk '/^static void diagnostic_sleep_watch_panic_reset\(/{f=1} f&&/^}/{exit} f' "$guard" > "$t/swr"
+awk '/CPU_RESET_DISABLE_FROM_SOFTRESET\)\) &/{c[++n]=NR} /diagnostic_dfd_prepare\(ctx\)/{d=NR}
+	/writel\(1, ctx->pmu \+ SWRESET\)/{s=NR}
+	END{exit !(n == 2 && d && s && c[1] < d && d < c[2] && c[2] < s)}' "$t/swr" ||
+	fail "0x41c not checked before and after the DFD preparation"
+grep -q '^#define CPU_RESET_DISABLE_PEND 0x3$' "$guard" || fail "0x41c PEND mask"
+# fix2 item 4: never next to the trial panic-restart route
+awk '/^static const char \*diagnostic_sleep_watch_refusal\(/{f=1} f&&/^}/{exit} f' "$guard" > "$t/ref"
+grep -q 'of_property_read_bool(np, TRIAL_PANIC_RESET_MARKER)' "$t/ref" &&
+	grep -q 'IS_ENABLED(CONFIG_CROWNLTE_TRIAL_PANIC_RESET)' "$t/ref" &&
+	grep -q '^#define TRIAL_PANIC_RESET_MARKER "samsung,trial-panic-reset"$' "$guard" ||
+	fail "route exclusion"
+tr -d '\n\t' < "$guard" | grep -q 'ctx->sleep_watch_panic_reset =of_property_read_bool(dev->of_node, "samsung,sleep-watch-panic-reset") &&!diagnostic_sleep_watch_refusal(dev->of_node);' ||
+	fail "exception set up without the refusal check"
+# a DTS and everything it includes, recursively
+closure() {
+	printf '%s\n' "$1"
+	for i in $(sed -n 's/^#include "\(.*\)"$/\1/p' "$1"); do
+		if [ -f "$dts/$i" ]; then closure "$dts/$i"; fi
+	done
+}
+for u in $(grep -l 'exynos9810-crownlte-trial-sleep-watch.dtsi' "$dts"/*.dts || true); do
+	hits=$(closure "$u" | sort -u |
+		xargs grep -lE '^[[:space:]]*samsung,trial-panic-reset[[:space:]]*;' || true)
+	[ -z "$hits" ] || fail "$u: the sleep watch next to the trial panic-restart marker ($hits)"
+	closure "$u" | grep -q 'exynos9810-crownlte-int16-fw-path.dtsi$' ||
+		fail "$u: include closure not followed"
+done
 
 # --- trial DT wiring ------------------------------------------------------
 want=$(sed -n 's/.*bootargs = "\(.*\)";/\1/p' "$fwp")
