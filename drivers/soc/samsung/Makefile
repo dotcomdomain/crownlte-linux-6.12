@@ -22,6 +22,7 @@ obj-$(CONFIG_EXYNOS9810_LEGACY_CAL) += cal-if/ acpm/ ect_parser.o exynos9810-cal
 obj-$(CONFIG_EXYNOS9810_DIAGNOSTIC_RESTART) += exynos9810-diagnostic-restart.o
 obj-$(CONFIG_EXYNOS9810_PM) += exynos9810-pm.o
 obj-$(CONFIG_EXYNOS9810_SLEEP) += exynos9810-sleep.o
+obj-$(CONFIG_EXYNOS9810_SLEEP) += exynos9810-sleep-watch.o
 # integration-11: one timed trial at a time (crownlte-trial.h)
 obj-y += crownlte-trial.o
 obj-$(CONFIG_EXYNOS9810_AUDIO_A1) += exynos9810-audio-a1.o
