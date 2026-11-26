@@ -49,7 +49,7 @@ struct cpu_operations {
 int __init init_cpu_ops(int cpu);
 extern const struct cpu_operations *get_cpu_ops(int cpu);
 
-/* crownlte: log PSCI CPU_ON results (arch/arm64/kernel/psci.c) */
+/* crownlte: log around each PSCI CPU_ON call (arch/arm64/kernel/psci.c) */
 extern bool psci_cpu_boot_log;
 
 static inline void __init init_bootcpu_ops(void)

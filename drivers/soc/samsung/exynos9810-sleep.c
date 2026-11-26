@@ -20,11 +20,16 @@
  * every non-boot CPU runs on its way down and up.
  *
  * Differences, all deliberate (sleep-1.md section 4):
- *  - .enter arms SYS_SLEEP after syscore and the final wake checks.
- *    A cancellation before PSCI disarms CPU0's CAL hand-off.
+ *  - .enter arms SYS_SLEEP after syscore and the final wake checks, with
+ *    a stale CPU0 GRP2 event cleared first. A cancellation before PSCI
+ *    and every firmware return disarm CPU0's CAL hand-off and read it
+ *    back (not disarmed: fault, deep idle off for the boot).
  *  - The return of the non-boot CPUs is logged ("thaw:" lines and the
- *    PSCI CPU_ON result) for a deep cycle that is not a clean sleep and
- *    for every cycle with a trial plan, otherwise through the log limit.
+ *    PSCI CPU_ON call) for a deep cycle that is not a clean sleep and
+ *    for every cycle while a trial plan runs, otherwise through the log
+ *    limit. A CPU that does not come back is a fault, never a sleep.
+ *  - No printk with interrupts off: syscore and .enter lines are printed
+ *    from process context before the first CPU_ON (e9s_notes).
  *  - "deep" is only taken when the arbiter (suspend_set_mem_arbiter())
  *    allows it; every other request runs as s2idle, the integration-10
  *    behaviour. It demotes while a USB host is attached (4.9 held the
@@ -47,7 +52,8 @@
  * every sleep), the CAL SYS_SLEEP sequences, the CAL CPU/cluster hotplug
  * sequences, PMU 0x408/0x40c bit 24 (watchdog reset routing, cleared after
  * a sleep as 4.9's watchdog syscore resume did) and the GRP2 pending clear
- * of a dying core. Nothing else.
+ * of a dying core, and of CPU0 before the entry and in a disarm retry.
+ * Nothing else.
  */
 
 #define pr_fmt(fmt) "sleep: " fmt
@@ -73,6 +79,8 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/sprintf.h>
+#include <linux/stdarg.h>
 #include <linux/suspend.h>
 #include <linux/syscore_ops.h>
 #include <linux/sysfs.h>
@@ -181,6 +189,8 @@ static const char * const fault_name[E9810_NR_FAULT] = {
 	[E9810_FAULT_CORE] = "core-stayed-on",
 	[E9810_FAULT_WDT_ROUTE] = "wdt-routing",
 	[E9810_FAULT_HOOKS] = "hotplug-hook",
+	[E9810_FAULT_THAW] = "cpu-not-back",
+	[E9810_FAULT_DISARM] = "cpu0-disarm",
 };
 
 struct e9s_hp {
@@ -212,6 +222,9 @@ struct e9s_cycle {
 	unsigned int wdt_timeout;	/* its timeout then, seconds */
 	bool ll;			/* the log limit allowed the CPU_SUSPEND line */
 	bool thaw_log;			/* log the non-boot CPUs' return */
+	int core_step;			/* suspend_syscore_step() when .enter was skipped */
+	u32 online_before;		/* CPUs online at .prepare (bit per CPU) */
+	u32 cpus_missing;		/* of those, not online at .wake */
 };
 
 #define E9S_PLAN_MAX		4
@@ -253,6 +266,7 @@ static struct e9s {
 	bool user_allowed;
 	u32 cnt_deep_req, cnt_demoted, cnt_veto[E9810_NR_VETO];
 	u32 cnt_slept, cnt_early, cnt_aborted, cnt_refused, cnt_s2idle;
+	u32 cnt_thaw_fault;
 	u32 cnt_ref[E9810_NR_REF];
 	u64 slept_ticks;		/* CNTPCT ticks spent in sleeps */
 	enum e9810_refusal last_refusal;
@@ -316,6 +330,58 @@ static u32 pmu_rd(u32 off)
 static u64 boot_ms(void)
 {
 	return ktime_to_ms(ktime_get_boottime());
+}
+
+/*
+ * deep-b fix2 (Sol R1-5): no printk with interrupts off. A synchronous
+ * printk flushes every legacy console from the caller; with
+ * no_console_suspend a Samsung UART console that stalls would hang CPU0 in
+ * its unbounded TX poll (samsung_tty.c). Syscore suspend/resume and .enter
+ * format their lines into this buffer (vsnprintf only), and
+ * e9s_notes_flush() prints them in order from process context: the first
+ * thaw BP prepare (before the first PSCI CPU_ON, so the pstore console has
+ * them before the riskiest step), else .wake, else .end. Only the suspend
+ * task writes or flushes it, and only CPU0 is online while it writes.
+ */
+#define E9S_NOTES		16
+#define E9S_NOTE_LEN		232
+
+static struct {
+	unsigned int n, dropped;
+	bool err[E9S_NOTES];
+	char text[E9S_NOTES][E9S_NOTE_LEN];
+} e9s_notes;
+
+static __printf(2, 3) void e9s_note(bool err, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (e9s_notes.n >= E9S_NOTES) {
+		e9s_notes.dropped++;
+		return;
+	}
+	e9s_notes.err[e9s_notes.n] = err;
+	va_start(ap, fmt);
+	vsnprintf(e9s_notes.text[e9s_notes.n], E9S_NOTE_LEN, fmt, ap);
+	va_end(ap);
+	e9s_notes.n++;
+}
+
+static void e9s_notes_flush(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < e9s_notes.n; i++) {
+		if (e9s_notes.err[i])
+			pr_err("%s", e9s_notes.text[i]);
+		else
+			pr_info("%s", e9s_notes.text[i]);
+	}
+	if (e9s_notes.dropped)
+		pr_err("%u more lines of this cycle dropped\n",
+		       e9s_notes.dropped);
+	e9s_notes.n = 0;
+	e9s_notes.dropped = 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -442,11 +508,13 @@ static u64 e9s_ticks_us(u64 t0, u64 t1)
 }
 
 /*
- * BP prepare, on the control CPU right before the PSCI CPU_ON of @cpu. A
- * hang after "thaw: cpuN CPU_ON next" and before "psci: CPUN CPU_ON
- * returned" is in the firmware call; after that and before "thaw: cpuN
- * online", in the secondary's boot (.wake prints its STARTING record if
- * the control CPU gets there).
+ * BP prepare, on the control CPU (process context) before the PSCI CPU_ON
+ * of @cpu; more hotplug work (irq_lock_sparse(), ...) runs between this
+ * line and the call. A hang after "psci: CPUN CPU_ON call" and before
+ * "psci: CPUN CPU_ON returned" is in the firmware call; after that and
+ * before "thaw: cpuN online", in the secondary's boot (.wake prints its
+ * STARTING record only if the control CPU gets there). The first call of a
+ * thaw prints the lines the cycle recorded with interrupts off.
  */
 static int e9s_cpu_prepare_up(unsigned int cpu)
 {
@@ -454,6 +522,7 @@ static int e9s_cpu_prepare_up(unsigned int cpu)
 	unsigned int phy = e9s.phycpu[cpu], phy0 = e9s.phycpu[0];
 	u32 status = pmu_cpu_status[phy];
 
+	e9s_notes_flush();
 	hp->prep_cnt = __arch_counter_get_cntpct();
 	hp->start_in_cnt = 0;
 	hp->start_out_cnt = 0;
@@ -809,26 +878,31 @@ static void e9s_thaw_begin(void)
 {
 	unsigned int cpu;
 
+	e9s.cyc.online_before = 0;
 	for_each_possible_cpu(cpu) {
 		struct e9s_hp *hp = per_cpu_ptr(&e9s_hp, cpu);
 
 		hp->prep_cnt = 0;
 		hp->start_in_cnt = 0;
 		hp->start_out_cnt = 0;
+		if (cpu_online(cpu))
+			e9s.cyc.online_before |= BIT(cpu);
 	}
 	e9s_thaw_log_set(true);
 }
 
+static bool e9s_plan_running(void);
+
 /*
- * Syscore resume, before the thaw: every cycle with a trial plan and every
- * deep cycle that is not a clean sleep; a clean sleep as the cycle log
- * limit allowed its CPU_SUSPEND line (.enter).
+ * Syscore resume, before the thaw: every cycle while a trial plan runs
+ * (not after it is done) and every deep cycle that is not a clean sleep; a
+ * clean sleep as the cycle log limit allowed its CPU_SUSPEND line (.enter).
  */
 static void e9s_thaw_log_decide(bool cal_ok)
 {
 	struct e9s_cycle *c = &e9s.cyc;
 
-	e9s_thaw_log_set(e9810_thaw_log_always(e9s.plan_n, c->refusal,
+	e9s_thaw_log_set(e9810_thaw_log_always(e9s_plan_running(), c->refusal,
 					       c->slept, cal_ok) || c->ll);
 }
 
@@ -904,42 +978,93 @@ static void e9s_write_sleep_masks(void)
 }
 
 /*
+ * deep-b fix2 (Sol R1-2): reset CPU0's SYS_SLEEP hand-off with its CAL
+ * core-on sequence (INFORM0 cleared; GRP2 enable, pending and PMU event
+ * enable bits cleared) and read it back; once more after an explicit GRP2
+ * pending clear if the sequence failed or the hand-off still reads armed.
+ * Still armed after that: fault cpu0-disarm (no further deep sleep this
+ * boot) and deep idle off for the boot (WFI only), so CPU0 never enters
+ * C2/CPD with the hand-off possibly armed; the thaw still runs (the
+ * secondaries' hotplug state does not depend on it). A failed sequence is
+ * also the fault hotplug-hook. Interrupts off: the line is a note, always
+ * on a cancel (@quiet false), after a firmware return only when not clean.
+ * Returns 0 when disarmed with a good sequence, else the CAL error or -EIO.
+ */
+static int e9s_cpu0_disarm(unsigned int phy, const char *when, bool quiet)
+{
+	u32 bit = INTR_GEN_BIT(phy), en, pend, events, inform;
+	unsigned int tries = 0;
+	bool armed;
+	int ret;
+
+	do {
+		if (tries++)
+			writel(bit, e9s.intr_gen + INTR_GEN_CLEAR(2));
+		ret = cal_cpu_enable(phy);
+		en = readl(e9s.intr_gen + INTR_GEN_EN(2));
+		pend = readl(e9s.intr_gen + INTR_GEN_PEND(2));
+		events = pmu_rd(PMU_EVENT_INT_EN_GRP2);
+		inform = pmu_rd(PMU_CPU_INFORM(phy));
+		armed = e9810_cpu0_armed(inform, en, events, bit);
+	} while ((ret || armed) && tries < 2);
+
+	if (ret)
+		e9s_fault(E9810_FAULT_HOOKS);
+	if (armed) {
+		e9s_fault(E9810_FAULT_DISARM);
+		exynos9810_cpuidle_disable_deep("CPU0 SYS_SLEEP hand-off not disarmed");
+	}
+	if (!quiet || ret || armed || tries > 1)
+		e9s_note(ret || armed,
+			 "deep undo: disarm (%s) ret=%d tries=%u INFORM%u=%#x GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x%s\n",
+			 when, ret, tries, phy, inform, en, pend, events,
+			 armed ? "; NOT DISARMED: fault latched, deep idle off (WFI only) for this boot" : "");
+	return ret ? ret : armed ? -EIO : 0;
+}
+
+/*
  * SYS_SLEEP enter writes CPU0's INFORM, arms its GRP2 path and acknowledges
  * a stale GRP1 event. The save table has only read registers. Disarm CPU0
- * using the core-on sequence, which also clears CPU0's GRP2 pending bit.
- * Secondary CPUs retain their hotplug-off state until PSCI CPU_ON.
- * The first line has CPU0's hand-off as found, before the reset.
+ * using the core-on sequence (e9s_cpu0_disarm()). Secondary CPUs retain
+ * their hotplug-off state until PSCI CPU_ON. The first line has CPU0's
+ * hand-off as found, before the reset.
  */
 static void e9s_cal_cancel(unsigned int phy, const char *why)
 {
-	struct e9s_cycle *c = &e9s.cyc;
-	u32 bit = INTR_GEN_BIT(phy), en, pend, events, inform;
-	int ret;
-
-	pr_info("deep undo: cancel SYS_SLEEP before CPU_SUSPEND (%s): INFORM%u=%#x GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x 0x610=%#x; disarming CPU0\n",
-		why, phy, pmu_rd(PMU_CPU_INFORM(phy)),
-		readl(e9s.intr_gen + INTR_GEN_EN(2)),
-		readl(e9s.intr_gen + INTR_GEN_PEND(2)),
-		pmu_rd(PMU_EVENT_INT_EN_GRP2), pmu_rd(e9s.wmask_off[0]));
-	ret = cal_cpu_enable(phy);
-	en = readl(e9s.intr_gen + INTR_GEN_EN(2));
-	pend = readl(e9s.intr_gen + INTR_GEN_PEND(2));
-	events = pmu_rd(PMU_EVENT_INT_EN_GRP2);
-	inform = pmu_rd(PMU_CPU_INFORM(phy));
-	if (!ret && (inform || ((en | pend | events) & bit)))
-		ret = -EIO;
-	c->cal_ret = ret;
-	if (ret)
-		e9s_fault(E9810_FAULT_HOOKS);
-	pr_info("deep undo: disarm ret=%d INFORM%u=%#x GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x\n",
-		ret, phy, inform, en, pend, events);
+	e9s_note(false, "deep undo: cancel SYS_SLEEP before CPU_SUSPEND (%s): INFORM%u=%#x GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x 0x610=%#x; disarming CPU0\n",
+		 why, phy, pmu_rd(PMU_CPU_INFORM(phy)),
+		 readl(e9s.intr_gen + INTR_GEN_EN(2)),
+		 readl(e9s.intr_gen + INTR_GEN_PEND(2)),
+		 pmu_rd(PMU_EVENT_INT_EN_GRP2), pmu_rd(e9s.wmask_off[0]));
+	e9s.cyc.cal_ret = e9s_cpu0_disarm(phy, "cancel", false);
 }
 
 static int e9s_cal_arm(unsigned int phy)
 {
 	struct e9s_cycle *c = &e9s.cyc;
+	u32 bit = INTR_GEN_BIT(phy), stale, pend;
 	unsigned int bad = 0;
 	int ret;
+
+	/*
+	 * deep-b fix2 (Sol R1-2): cal_pm_enter() enables CPU0's GRP2
+	 * interrupt; a CPU0 event latched earlier would reach the APM at
+	 * once, before the read back. Clear it first, as the idle path and the
+	 * core-on sequence do (GRP2 is not enabled for CPU0 yet). If it does
+	 * not clear, refuse with nothing armed.
+	 */
+	stale = readl(e9s.intr_gen + INTR_GEN_PEND(2));
+	if (stale & bit) {
+		writel(bit, e9s.intr_gen + INTR_GEN_CLEAR(2));
+		pend = readl(e9s.intr_gen + INTR_GEN_PEND(2));
+		e9s_note(pend & bit,
+			 "deep: stale CPU0 GRP2 event before the entry: pending %#x, after the clear %#x%s\n",
+			 stale, pend, pend & bit ? ": refused, nothing armed" : "");
+		if (pend & bit) {
+			e9s_refuse(E9810_REF_CAL);
+			return -EBUSY;
+		}
+	}
 
 	/* 4.9 exynos_set_idle_ip_mask() + exynos_set_wakeupmask(SYS_SLEEP) */
 	e9s_write_sleep_masks();
@@ -957,9 +1082,9 @@ static int e9s_cal_arm(unsigned int phy)
 	if (!ret && !bad)
 		return 0;
 
-	pr_err("deep refused: cal_pm_enter(%u) ret=%d readback failures=%#x: GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x INFORM%u=%#x (want %#x) 0x610=%#x (want %#x)\n",
-	       e9s.sleep_mode, ret, bad, c->grp2_en, c->grp2_pend, c->ev_grp2,
-	       phy, c->inform0, CPU_INFORM_SLEEP, c->m610, e9s.wmask_val[0]);
+	e9s_note(true, "deep refused: cal_pm_enter(%u) ret=%d readback failures=%#x: GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x INFORM%u=%#x (want %#x) 0x610=%#x (want %#x)\n",
+		 e9s.sleep_mode, ret, bad, c->grp2_en, c->grp2_pend, c->ev_grp2,
+		 phy, c->inform0, CPU_INFORM_SLEEP, c->m610, e9s.wmask_val[0]);
 	e9s_cal_cancel(phy, "cal-enter");
 	e9s_refuse(E9810_REF_CAL);
 	return -EBUSY;
@@ -1032,12 +1157,13 @@ static int e9s_enter(suspend_state_t state)
 		return -EBUSY;
 	}
 
+	/* printed after the return (a note): see e9s_notes */
 	c->ll = crownlte_loglimit(&e9s_ll);
 	if (c->ll)
-		pr_info("deep: CPU_SUSPEND fn=%#x state=%#x 0x60c=%#x (required %#x) 0x610=%#x INFORM=%#x GRP2 en=%#x wdt %s%us\n",
-			E9S_PSCI_FN_CPU_SUSPEND, e9s.psci_state, c->wmask_60c,
-			e9s_required(), c->m610, c->inform0, c->grp2_en,
-			w.enabled ? "armed " : "stopped ", w.enabled ? w.timeout : 0);
+		e9s_note(false, "deep: CPU_SUSPEND fn=%#x state=%#x 0x60c=%#x (required %#x) 0x610=%#x INFORM=%#x GRP2 en=%#x wdt %s%us\n",
+			 E9S_PSCI_FN_CPU_SUSPEND, e9s.psci_state, c->wmask_60c,
+			 e9s_required(), c->m610, c->inform0, c->grp2_en,
+			 w.enabled ? "armed " : "stopped ", w.enabled ? w.timeout : 0);
 
 	c->wdt_armed = w.enabled;
 	c->wdt_timeout = w.timeout;
@@ -1069,24 +1195,32 @@ static int e9s_enter(suspend_state_t state)
 
 /*
  * platform_resume_noirq(): after "Enabling non-boot CPUs" in every deep
- * cycle that took them down. A CPU that was brought up and is not online
- * is always reported, with what its STARTING hook recorded.
+ * cycle that took them down. A CPU online at .prepare and not online now
+ * is always reported, with what its STARTING hook recorded; deep-b fix2
+ * (Sol R1-3): such a cycle is a fault (cpu-not-back: no further deep sleep
+ * this boot) and never counts as a sleep (e9810_cycle_outcome()).
  */
 static void e9s_wake(void)
 {
-	unsigned int cpu, missing = 0;
+	struct e9s_cycle *c = &e9s.cyc;
+	unsigned int cpu;
 
+	e9s_notes_flush();
+	c->cpus_missing = 0;
 	for_each_possible_cpu(cpu) {
 		struct e9s_hp *hp = per_cpu_ptr(&e9s_hp, cpu);
 		unsigned int phy = e9s.phycpu[cpu];
 		u32 st, inf;
 
-		if (cpu_online(cpu) || !hp->prep_cnt)
+		if (cpu_online(cpu) || !(c->online_before & BIT(cpu)))
 			continue;
-		missing++;
+		c->cpus_missing |= BIT(cpu);
 		st = pmu_rd(pmu_cpu_status[phy]);
 		inf = pmu_rd(PMU_CPU_INFORM(phy));
-		if (!hp->start_in_cnt)
+		if (!hp->prep_cnt)
+			pr_err("thaw: cpu%u NOT online: no bring-up reached its CPU_ON prepare; status=%#x INFORM=%#x\n",
+			       cpu, st, inf);
+		else if (!hp->start_in_cnt)
 			pr_err("thaw: cpu%u NOT online: STARTING not reached; status=%#x INFORM=%#x\n",
 			       cpu, st, inf);
 		else if (!hp->start_out_cnt)
@@ -1099,9 +1233,14 @@ static void e9s_wake(void)
 			       e9s_ticks_us(hp->prep_cnt, hp->start_out_cnt),
 			       st, inf);
 	}
-	if (e9s_thaw_logging() || missing)
+	if (c->cpus_missing) {
+		e9s_fault(E9810_FAULT_THAW);
+		pr_err("thaw: done, %u of %u CPUs online: INCOMPLETE (missing %#x): fault cpu-not-back, no further deep sleep this boot\n",
+		       num_online_cpus(), num_possible_cpus(), c->cpus_missing);
+	} else if (e9s_thaw_logging()) {
 		pr_info("thaw: done, %u of %u CPUs online\n", num_online_cpus(),
 			num_possible_cpus());
+	}
 	e9s_thaw_log_set(false);
 }
 
@@ -1122,7 +1261,7 @@ static int e9s_syscore_suspend(void)
 
 	cp = pmu_rd(PMU_CP_STAT);
 	if (!cp && !e9s.sleep_with_cp_off) {
-		pr_err("deep refused: sleep canceled by CP reset (CP_STAT 0)\n");
+		e9s_note(true, "deep refused: sleep canceled by CP reset (CP_STAT 0)\n");
 		e9s_refuse(E9810_REF_CP);
 		return -EBUSY;
 	}
@@ -1131,16 +1270,16 @@ static int e9s_syscore_suspend(void)
 			continue;
 		st = pmu_rd(pmu_cpu_status[e9s.phycpu[cpu]]);
 		if (st & PMU_CPU_STATUS_ON) {
-			pr_err("deep refused: cpu%u still powered (status %#x)\n",
-			       cpu, st);
+			e9s_note(true, "deep refused: cpu%u still powered (status %#x)\n",
+				 cpu, st);
 			e9s_refuse(E9810_REF_CORES);
 			return -EBUSY;
 		}
 	}
 	e9s_display_hw(&dom, &scan, &gc);
 	if (!e9810_display_late_ok(dom, scan, e9s.display_trial)) {
-		pr_err("deep refused: the display is not proven off at syscore (domain %s, GLOBAL_CONTROL %#x)\n",
-		       dom ? "on" : "off", gc);
+		e9s_note(true, "deep refused: the display is not proven off at syscore (domain %s, GLOBAL_CONTROL %#x)\n",
+			 dom ? "on" : "off", gc);
 		e9s_refuse(E9810_REF_DPU);
 		return -EBUSY;
 	}
@@ -1148,8 +1287,8 @@ static int e9s_syscore_suspend(void)
 	if (!e9s_phys_isolated(e9s.usb_phy_off, e9s.nr_usb_phy, &bad) ||
 	    (e9s.has_ufs_phy &&
 	     !e9s_phys_isolated(&e9s.ufs_phy_off, 1, &bad))) {
-		pr_err("deep refused: PHY PMU %#x reads %#x at syscore\n",
-		       bad >> 16, bad & 0xffff);
+		e9s_note(true, "deep refused: PHY PMU %#x reads %#x at syscore\n",
+			 bad >> 16, bad & 0xffff);
 		e9s_refuse(bad >> 16 == e9s.ufs_phy_off && e9s.has_ufs_phy ?
 			   E9810_REF_UFS_PHY : E9810_REF_USB_PHY);
 		return -EBUSY;
@@ -1157,7 +1296,7 @@ static int e9s_syscore_suspend(void)
 	/* int13 r1: the host role once more, lock-free (interrupts off) */
 	ret = exynos9810_max77705_otg_host_cached();
 	if (e9810_otg_late(ret) != E9810_REF_NONE) {
-		pr_err("deep refused: the phone is the USB host at syscore\n");
+		e9s_note(true, "deep refused: the phone is the USB host at syscore\n");
 		e9s_refuse(E9810_REF_OTG_HOST);
 		return -EBUSY;
 	}
@@ -1177,8 +1316,8 @@ static void e9s_wdt_routing_fix(void)
 	b = pmu_rd(PMU_WDT_MASK_RESET);
 	if ((a | b) & PMU_WDT_CL0_BIT) {
 		e9s_fault(E9810_FAULT_WDT_ROUTE);
-		pr_err("watchdog reset routing did not read back clear: 0x408=%#x 0x40c=%#x\n",
-		       a, b);
+		e9s_note(true, "watchdog reset routing did not read back clear: 0x408=%#x 0x40c=%#x\n",
+			 a, b);
 	}
 }
 
@@ -1212,8 +1351,8 @@ static void e9s_report_wakeup(struct e9s_cycle *c)
 			log_irq_wakeup_reason(irq);
 			mapped++;
 		} else {
-			pr_info("wakeup: EINT %s-%u (wake bit %u, no Linux IRQ)\n",
-				bank, pin, bit);
+			e9s_note(false, "wakeup: EINT %s-%u (wake bit %u, no Linux IRQ)\n",
+				 bank, pin, bit);
 		}
 	}
 	for (bit = 1; bit < 32; bit++) {
@@ -1226,8 +1365,8 @@ static void e9s_report_wakeup(struct e9s_cycle *c)
 			log_irq_wakeup_reason(irq);
 			mapped++;
 		} else {
-			pr_info("wakeup: WAKEUP_STAT bit %u (SPI %d, no Linux IRQ)\n",
-				bit, spi);
+			e9s_note(false, "wakeup: WAKEUP_STAT bit %u (SPI %d, no Linux IRQ)\n",
+				 bit, spi);
 		}
 	}
 	if (!mapped)
@@ -1249,14 +1388,26 @@ static void e9s_syscore_resume(void)
 	c->syscore_ready = false;
 
 	/*
-	 * When .enter was skipped, a wakeup is a neutral abort. A later
-	 * syscore callback can also fail, which should retain the backoff.
+	 * .enter skipped: deep-b fix2 (Sol R1-1) asks the suspend core what
+	 * it did (a wakeup or pm_test: neutral; a later syscore suspend
+	 * failed: refusal with backoff). Never pm_wakeup_pending() again: the
+	 * core's check consumed a wakeup that only moved the counters.
 	 */
-	if (!c->enter_called && !pm_wakeup_pending())
-		e9s_refuse(E9810_REF_SYSCORE);
+	if (!c->enter_called) {
+		enum e9810_refusal r;
+
+		c->core_step = suspend_syscore_step();
+		r = e9810_enter_skipped(c->core_step);
+		if (r != E9810_REF_NONE)
+			e9s_refuse(r);
+	}
 
 	if (!c->smc) {
-		pr_info("deep undo: no CPU_SUSPEND, syscore resume complete\n");
+		e9s_note(false, "deep undo: no CPU_SUSPEND, syscore resume complete (.enter %s)\n",
+			 c->enter_called ? "returned without the SMC" :
+			 c->core_step == E9810_CORE_WAKEUP ? "skipped: wakeup pending" :
+			 c->core_step == E9810_CORE_TEST ? "skipped: pm_test core" :
+			 "skipped: a later syscore suspend failed");
 		e9s_thaw_log_decide(!c->cal_ret);
 		return;
 	}
@@ -1268,21 +1419,21 @@ static void e9s_syscore_resume(void)
 		c->eint_pend[b] = readl(e9s.alive + ALIVE_EINT_PEND(b));
 
 	if (c->early)
-		pr_info("deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
-			c->psci_ret);
+		e9s_note(false, "deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
+			 c->psci_ret);
 	ret = c->early ? cal_pm_earlywakeup(e9s.sleep_mode) :
 			 cal_pm_exit(e9s.sleep_mode);
 	c->cal_ret = ret;
 	if (ret)
 		e9s_fault(E9810_FAULT_CAL_EXIT);
 	e9s_write_sleep_masks();
-	ret2 = cal_cpu_enable(phy0);
-	if (ret2)
-		e9s_fault(E9810_FAULT_HOOKS);
+	/* deep-b fix2 (Sol R1-2): verified before the thaw and idle resume */
+	ret2 = e9s_cpu0_disarm(phy0, c->early ? "early return" : "resume", true);
 	e9s_wdt_routing_fix();
 	s3c2410wdt_crownlte_ping();
 	if (c->early)
-		pr_info("deep undo: CAL earlywakeup=%d CPU0 reset=%d\n", ret, ret2);
+		e9s_note(false, "deep undo: CAL earlywakeup=%d CPU0 reset=%d\n",
+			 ret, ret2);
 	e9s_report_wakeup(c);
 	e9s_thaw_log_decide(!ret && !ret2);
 }
@@ -1300,6 +1451,7 @@ static void e9s_end(void)
 	bool tmu_ok;
 	u64 ms = 0;
 
+	e9s_notes_flush();
 	e9s_thaw_log_set(false);	/* .wake does not run after every failure */
 	if (c->deep) {
 		bool dpu_fault = false;
@@ -1316,24 +1468,30 @@ static void e9s_end(void)
 	}
 
 	mutex_lock(&e9s.arb_lock);
-	if (!c->deep) {
-		out = E9810_OUT_S2IDLE;
+	out = e9810_cycle_outcome(c->deep, c->refusal, c->slept, c->smc,
+				  c->cpus_missing);
+	switch (out) {
+	case E9810_OUT_S2IDLE:
 		e9s.cnt_s2idle++;
-	} else if (c->refusal != E9810_REF_NONE) {
-		out = E9810_OUT_REFUSED;
+		break;
+	case E9810_OUT_THAW_FAULT:
+		e9s.cnt_thaw_fault++;
+		break;
+	case E9810_OUT_REFUSED:
 		e9s.cnt_refused++;
 		e9s.cnt_ref[c->refusal]++;
 		e9s.last_refusal = c->refusal;
-	} else if (c->slept) {
-		out = E9810_OUT_SLEPT;
+		break;
+	case E9810_OUT_SLEPT:
 		e9s.cnt_slept++;
 		e9s.slept_ticks += c->cnt1 - c->cnt0;
-	} else if (c->smc) {
-		out = E9810_OUT_EARLY;
+		break;
+	case E9810_OUT_EARLY:
 		e9s.cnt_early++;
-	} else {
-		out = E9810_OUT_ABORTED;
+		break;
+	default:
 		e9s.cnt_aborted++;
+		break;
 	}
 	e9s_fold_faults_locked();
 	e9810_sleep_record(&e9s.pol, out, 0, boot_ms());
@@ -1345,13 +1503,17 @@ static void e9s_end(void)
 	if (c->cnt1 > c->cnt0)
 		ms = div_u64((c->cnt1 - c->cnt0) * 1000, arch_timer_get_cntfrq());
 	if (out == E9810_OUT_REFUSED || out == E9810_OUT_EARLY ||
-	    crownlte_loglimit(&e9s_ll))
+	    out == E9810_OUT_THAW_FAULT || crownlte_loglimit(&e9s_ll))
 		pr_info("deep cycle: %s%s%s psci=%d cal=%d WAKEUP_STAT=%#x/%#x EINT_PEND=%#x %#x %#x %#x 0x60c=%#x %llu ms\n",
 			out == E9810_OUT_SLEPT ? "slept" :
 			out == E9810_OUT_EARLY ? "early return" :
 			out == E9810_OUT_ABORTED ? "aborted by a wakeup event" :
+			out == E9810_OUT_THAW_FAULT ? "CPU not back after: " :
 			"refused: ",
-			out == E9810_OUT_REFUSED ? ref_name[c->refusal] : "",
+			out == E9810_OUT_REFUSED ? ref_name[c->refusal] :
+			out != E9810_OUT_THAW_FAULT ? "" :
+			c->refusal != E9810_REF_NONE ? ref_name[c->refusal] :
+			c->slept ? "slept" : c->smc ? "early return" : "abort",
 			e9s.pol.backoff_until_ms ? " (backoff armed)" : "",
 			c->psci_ret, c->cal_ret, c->wakeup_stat,
 			c->wakeup_stat2, c->eint_pend[0], c->eint_pend[1],
@@ -1381,7 +1543,7 @@ static struct e9s_plan {
 	unsigned int step, attempt, nocycle;
 	enum e9810_plan_result res[E9S_PLAN_MAX];
 	const char *why[E9S_PLAN_MAX];
-	u32 c_s2idle, c_slept, c_early, c_aborted, c_refused;
+	u32 c_s2idle, c_slept, c_early, c_aborted, c_refused, c_thaw_fault;
 	s64 gap0_ns, expiry_ns;
 	int fired;
 	bool rtc_logged, rtc_seen;
@@ -1398,6 +1560,16 @@ static enum alarmtimer_restart e9s_plan_fired(struct alarm *a, ktime_t now)
 {
 	WRITE_ONCE(e9s_plan.fired, 1);
 	return ALARMTIMER_NORESTART;
+}
+
+/*
+ * deep-b fix2 (Sol R1): the plan's thaw logging override lasts while steps
+ * are left (it covers the last step's own cycle: the step ends at its
+ * PM_POST_SUSPEND), not for the rest of the boot.
+ */
+static bool e9s_plan_running(void)
+{
+	return e9s_plan.active && !e9s_plan.done;
 }
 
 /* The arbiter runs in pm_suspend(), before PM_SUSPEND_PREPARE. */
@@ -1465,6 +1637,7 @@ static void e9s_plan_prepare(void)
 	p->c_early = e9s.cnt_early;
 	p->c_aborted = e9s.cnt_aborted;
 	p->c_refused = e9s.cnt_refused;
+	p->c_thaw_fault = e9s.cnt_thaw_fault;
 	mutex_unlock(&e9s.arb_lock);
 	/*
 	 * r8: the probe line runs before the RTC registers (it always read "NOT
@@ -1515,6 +1688,7 @@ static void e9s_plan_post(void)
 	o.d_early = e9s.cnt_early - p->c_early;
 	o.d_aborted = e9s.cnt_aborted - p->c_aborted;
 	o.d_refused = e9s.cnt_refused - p->c_refused;
+	o.d_thaw_fault = e9s.cnt_thaw_fault - p->c_thaw_fault;
 	o.wdt_armed = e9s.last.deep && e9s.last.wdt_armed;
 	o.wdt_timeout_s = e9s.last.wdt_timeout;
 	mutex_unlock(&e9s.arb_lock);
@@ -1528,10 +1702,11 @@ static void e9s_plan_post(void)
 		return;
 	}
 	p->attempt++;
-	pr_info("trial plan: step %u/%u attempt %u: want %s %u s: s2idle+%u slept+%u early+%u aborted+%u refused+%u suspended %lld ms back %+lld ms from the alarm (fired %d) wake irq %u %s wdt %s %u s: %s%s%s\n",
+	pr_info("trial plan: step %u/%u attempt %u: want %s %u s: s2idle+%u slept+%u early+%u aborted+%u refused+%u thaw-fault+%u suspended %lld ms back %+lld ms from the alarm (fired %d) wake irq %u %s wdt %s %u s: %s%s%s\n",
 		p->step + 1, e9s.plan_n, p->attempt, o.mode ? "deep" : "s2idle",
 		e9s.plan_s[p->step], o.d_s2idle, o.d_slept, o.d_early, o.d_aborted,
-		o.d_refused, o.suspended_ms, o.wake_offset_ms, READ_ONCE(p->fired),
+		o.d_refused, o.d_thaw_fault, o.suspended_ms, o.wake_offset_ms,
+		READ_ONCE(p->fired),
 		irq, name, o.wdt_armed ? "armed" : "not armed", o.wdt_timeout_s,
 		e9s_plan_res_name[r], why[0] ? ": " : "", why);
 	if (r != E9810_PLAN_RETRY) {
@@ -1641,10 +1816,10 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr,
 	mutex_lock(&e9s.arb_lock);
 	e9s_fold_faults_locked();
 	ms = div_u64(e9s.slept_ticks * 1000, arch_timer_get_cntfrq());
-	n += sysfs_emit_at(buf, n, "deep_requests %u demoted %u s2idle %u slept %u early %u aborted %u refused %u slept_ms %llu\n",
+	n += sysfs_emit_at(buf, n, "deep_requests %u demoted %u s2idle %u slept %u early %u aborted %u refused %u slept_ms %llu thaw_faults %u\n",
 			   e9s.cnt_deep_req, e9s.cnt_demoted, e9s.cnt_s2idle,
 			   e9s.cnt_slept, e9s.cnt_early, e9s.cnt_aborted,
-			   e9s.cnt_refused, ms);
+			   e9s.cnt_refused, ms, e9s.cnt_thaw_fault);
 	{
 		int dom, scan;
 		u32 gc;
@@ -1812,6 +1987,12 @@ static int e9s_probe(struct platform_device *pdev)
 	const char *why;
 	u32 mask = 0;
 	int ret;
+
+	/* the model's copy of enum suspend_syscore_step (e9810_enter_skipped()) */
+	BUILD_BUG_ON(SUSPEND_SYSCORE_SUSPENDING != E9810_CORE_SUSPENDING ||
+		     SUSPEND_SYSCORE_WAKEUP != E9810_CORE_WAKEUP ||
+		     SUSPEND_SYSCORE_TEST != E9810_CORE_TEST ||
+		     SUSPEND_SYSCORE_ENTER != E9810_CORE_ENTER);
 
 	e9s.dev = dev;
 	mutex_init(&e9s.arb_lock);

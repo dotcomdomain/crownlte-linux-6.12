@@ -27,6 +27,9 @@ irq=$(sed -n '/samsung,wakeup-stat-irqno/,/>;/p' \
 # and the arm64 PSCI CPU_ON boot, against mocks.
 driver=drivers/soc/samsung/exynos9810-sleep.c
 sed -n \
+	-e '/^#define E9S_NOTES[[:space:]]/,/^} e9s_notes;$/p' \
+	-e '/^static __printf(2, 3) void e9s_note(/,/^}/p' \
+	-e '/^static void e9s_notes_flush(/,/^}/p' \
 	-e '/^static bool e9s_thaw_logging(/,/^}/p' \
 	-e '/^static void e9s_thaw_log_set(/,/^}/p' \
 	-e '/^static u64 e9s_ticks_us(/,/^}/p' \
@@ -35,16 +38,36 @@ sed -n \
 	-e '/^static int e9s_cpu_online(/,/^}/p' \
 	-e '/^static void e9s_thaw_begin(/,/^}/p' \
 	-e '/^static void e9s_thaw_log_decide(/,/^}/p' \
+	-e '/^static int e9s_cpu0_disarm(/,/^}/p' \
 	-e '/^static void e9s_cal_cancel(/,/^}/p' \
 	-e '/^static int e9s_cal_arm(/,/^}/p' \
 	-e '/^static int e9s_enter(/,/^}/p' \
 	-e '/^static void e9s_wake(/,/^}/p' \
 	-e '/^static void e9s_syscore_resume(/,/^}/p' "$driver" > "$t/undo-driver.h"
-for f in e9s_thaw_logging e9s_thaw_log_set e9s_ticks_us e9s_cpu_prepare_up \
-	e9s_cpu_starting e9s_cpu_online e9s_thaw_begin e9s_thaw_log_decide \
-	e9s_cal_cancel e9s_cal_arm e9s_enter e9s_wake e9s_syscore_resume; do
+for f in e9s_notes_flush e9s_thaw_logging e9s_thaw_log_set e9s_ticks_us \
+	e9s_cpu_prepare_up e9s_cpu_starting e9s_cpu_online e9s_thaw_begin \
+	e9s_thaw_log_decide e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm \
+	e9s_enter e9s_wake e9s_syscore_resume; do
 	grep -q "^static [a-z0-9 ]* $f(" "$t/undo-driver.h"
 done
+grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
+grep -q '^} e9s_notes;$' "$t/undo-driver.h"
+# .end classifies with the model, a missing CPU included (Sol R1-3)
+grep -q 'out = e9810_cycle_outcome(c->deep, c->refusal, c->slept, c->smc,$' "$driver"
+grep -q '^				  c->cpus_missing);$' "$driver"
+# no printk in the interrupts-off functions (Sol R1-5): notes only
+irqoff="e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm e9s_enter \
+	e9s_syscore_suspend e9s_wdt_routing_fix e9s_report_wakeup e9s_syscore_resume"
+for f in $irqoff; do
+	sed -n "/^static [a-z0-9 ]* $f(/,/^}/p" "$driver"
+done > "$t/irqoff.c"
+for f in $irqoff; do
+	grep -q "^static [a-z0-9 ]* $f(" "$t/irqoff.c"
+done
+if grep -nE '(^|[^a-z0-9_])(pr_[a-z]+|printk[a-z_]*|dev_[a-z]+|pm_pr_dbg)\(' "$t/irqoff.c"; then
+	echo "e9810-sleep-test: printk in an interrupts-off function" >&2
+	exit 1
+fi
 sed -n \
 	-e '/^bool psci_cpu_boot_log;/p' \
 	-e '/^static int cpu_psci_cpu_boot(/,/^}/p' \

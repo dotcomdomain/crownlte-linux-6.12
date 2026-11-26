@@ -228,6 +228,22 @@ extern void suspend_set_ops_mem_default(const struct platform_suspend_ops *ops,
 					bool deep_default);
 extern void suspend_set_mem_arbiter(suspend_state_t (*fn)(void));
 
+/*
+ * crownlte sleep-1: what suspend_enter() did after syscore_suspend() in the
+ * cycle in progress, for a syscore resume callback that must tell why
+ * ->enter() was not called. pm_wakeup_pending() consumes a wakeup that only
+ * moved the event counters, so asking it again cannot answer that.
+ * SUSPEND_SYSCORE_SUSPENDING: syscore_suspend() has not returned (a resume
+ * callback then runs from its error path: a later callback failed).
+ */
+enum suspend_syscore_step {
+	SUSPEND_SYSCORE_SUSPENDING,
+	SUSPEND_SYSCORE_WAKEUP,		/* it succeeded; a wakeup was pending */
+	SUSPEND_SYSCORE_TEST,		/* it succeeded; pm_test "core" */
+	SUSPEND_SYSCORE_ENTER,		/* it succeeded; ->enter() is called */
+};
+extern enum suspend_syscore_step suspend_syscore_step(void);
+
 extern unsigned int pm_suspend_global_flags;
 
 #define PM_SUSPEND_FLAG_FW_SUSPEND	BIT(0)

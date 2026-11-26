@@ -186,7 +186,7 @@ static void test_backoff_model(void)
 	unsigned int faults = 0, streak = 0, i, bad = 0;
 
 	for (i = 0; i < 200000; i++) {
-		enum e9810_outcome o = (enum e9810_outcome)(rnd() % 5);
+		enum e9810_outcome o = (enum e9810_outcome)(rnd() % 6);
 		unsigned int f = (rnd() % 1000) == 0 ? B(rnd() % E9810_NR_FAULT) : 0;
 		struct e9810_policy before = p;
 		unsigned int v;
@@ -392,6 +392,78 @@ static void test_thaw_log(void)
 				}
 }
 
+/*
+ * deep-b fix2 (Sol R1-3): a CPU not back overrides every other outcome of a
+ * deep cycle (never "slept"), is neutral for the backoff and its fault
+ * vetoes deep for the rest of the boot.
+ */
+static void test_cycle_outcome(void)
+{
+	unsigned int slept, smc, miss;
+	int r;
+
+	for (r = E9810_REF_NONE; r < E9810_NR_REF; r++)
+		for (slept = 0; slept < 2; slept++)
+			for (smc = 0; smc < 2; smc++)
+				for (miss = 0; miss < 3; miss++) {
+					enum e9810_outcome want =
+						miss ? E9810_OUT_THAW_FAULT :
+						r != E9810_REF_NONE ? E9810_OUT_REFUSED :
+						slept ? E9810_OUT_SLEPT :
+						smc ? E9810_OUT_EARLY : E9810_OUT_ABORTED;
+					unsigned int m = miss == 2 ? 0xfe : miss ? 0x20 : 0;
+
+					CHECK(e9810_cycle_outcome(1, r, slept, smc, m) == want,
+					      "outcome: refusal %d slept %u smc %u missing %#x",
+					      r, slept, smc, m);
+					CHECK(e9810_cycle_outcome(0, r, slept, smc, m) == E9810_OUT_S2IDLE,
+					      "s2idle whatever the rest");
+				}
+	{
+		struct e9810_policy p = { 0 };
+		struct e9810_inputs in = ok_inputs();
+
+		e9810_sleep_record(&p, E9810_OUT_REFUSED, 0, 1000);
+		e9810_sleep_record(&p, E9810_OUT_THAW_FAULT, B(E9810_FAULT_THAW), 2000);
+		CHECK(p.refusals_in_row == 1 && !p.backoff_until_ms,
+		      "thaw fault: streak and backoff untouched");
+		CHECK(e9810_sleep_vetoes(&p, &in, 3000) == B(E9810_VETO_FAULT),
+		      "thaw fault: deep vetoed for the boot");
+		e9810_sleep_record(&p, E9810_OUT_SLEPT, 0, 4000);
+		CHECK(p.faults == B(E9810_FAULT_THAW), "the fault stays latched");
+	}
+}
+
+/* deep-b fix2 (Sol R1-1): .enter skipped, from the suspend core's record */
+static void test_enter_skipped(void)
+{
+	CHECK(e9810_enter_skipped(E9810_CORE_WAKEUP) == E9810_REF_NONE,
+	      "a wakeup the core saw is neutral");
+	CHECK(e9810_enter_skipped(E9810_CORE_TEST) == E9810_REF_NONE,
+	      "pm_test core is neutral");
+	CHECK(e9810_enter_skipped(E9810_CORE_SUSPENDING) == E9810_REF_SYSCORE,
+	      "resumed from syscore_suspend()'s error path: a later failure");
+	CHECK(e9810_enter_skipped(E9810_CORE_ENTER) == E9810_REF_SYSCORE,
+	      "->enter() called but not seen: never neutral");
+	CHECK(e9810_enter_skipped(7) == E9810_REF_SYSCORE, "unknown: refusal");
+}
+
+/* deep-b fix2 (Sol R1-2): CPU0's hand-off armed or not (CPU0 bit 0x10) */
+static void test_cpu0_armed(void)
+{
+	unsigned int inform, en, ev;
+
+	for (inform = 0; inform < 9; inform++)
+		for (en = 0; en < 2; en++)
+			for (ev = 0; ev < 2; ev++)
+				CHECK(e9810_cpu0_armed(inform, 0xef | (en << 4),
+						       0x0f | (ev << 4), 0x10) ==
+				      (inform || en || ev),
+				      "armed: INFORM %u en %u events %u", inform, en, ev);
+	CHECK(!e9810_cpu0_armed(0, 0xef, 0xef, 0x10),
+	      "other CPUs' bits do not arm CPU0");
+}
+
 int main(int argc, char **argv)
 {
 	test_usb();
@@ -403,6 +475,9 @@ int main(int argc, char **argv)
 	test_display();
 	test_otg_late();
 	test_thaw_log();
+	test_cycle_outcome();
+	test_enter_skipped();
+	test_cpu0_armed();
 	printf("e9810-sleep-test: %d checks, %d failures\n", checks, fails);
 	return fails ? 1 : 0;
 }

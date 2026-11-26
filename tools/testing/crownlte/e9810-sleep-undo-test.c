@@ -3,6 +3,15 @@
  * Exercise the driver's suspend, undo and thaw-logging paths with mock MMIO
  * and PSCI. e9810-sleep-test.sh extracts the driver functions into
  * undo-driver.h and arm64 cpu_psci_cpu_boot() into psci-boot.h.
+ *
+ * deep-b fix2 (Sol R1) adds: the suspend core's own record of a skipped
+ * .enter (a counter-only wakeup consumed by the core's check is not a
+ * refusal), the stale CPU0 GRP2 clear before arming, the CPU0 disarm
+ * read back with its retry and last resort on a cancel and after a firmware
+ * return, a CPU not back after the thaw (fault, never a sleep), the PSCI
+ * CPU_ON call line before the SMC, no printk from the interrupts-off
+ * functions (their lines print before the first CPU_ON), and the trial
+ * plan's logging override ending with the plan.
  */
 #include <assert.h>
 #include <errno.h>
@@ -21,8 +30,11 @@ typedef unsigned long phys_addr_t;
 #define suspend_state_t int
 
 #define NCPU 8
+#define BIT(n) (1U << (n))
+#define __printf(a, b) __attribute__((format(printf, a, b)))
 #define INTR_GEN_EN(g) (0x100 * (g))
 #define INTR_GEN_PEND(g) (INTR_GEN_EN(g) + 8)
+#define INTR_GEN_CLEAR(g) (INTR_GEN_EN(g) + 0xc)
 #define INTR_GEN_BIT(phy) (1U << ((phy) ^ 4))
 #define PMU_CPU_INFORM(p) (0x860 + 4 * (p))
 #define PMU_EVENT_INT_EN_GRP2 0x7f08
@@ -70,6 +82,17 @@ static bool has(const char *s)
 	return count(s) > 0;
 }
 
+/* index of the first line with @s, or nlines */
+static unsigned int first(const char *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < nlines; i++)
+		if (strstr(lines[i], s))
+			break;
+	return i;
+}
+
 static unsigned int nthaw(void)
 {
 	return count("thaw: ");
@@ -102,6 +125,8 @@ struct e9s_cycle {
 	bool wdt_armed;
 	unsigned int wdt_timeout;
 	bool ll, thaw_log;
+	int core_step;
+	u32 online_before, cpus_missing;
 };
 
 struct e9s_hp {
@@ -136,14 +161,19 @@ static struct e9s_hp e9s_hp[NCPU];
 
 static struct {
 	u32 inform, en, events, pending, wmask;
-	int cal_error, psci_error, exit_error, cpu_on_error;
-	unsigned int disarms, psci_calls, exits, earlywakes, cpu_ons;
-	unsigned int wake_at, wake_checks, ll_calls;
-	bool wrong_hint, missing_grp2, wrong_mask, failed_disarm, no_finisher;
+	int cal_error, psci_error, exit_error, cpu_on_error, cpu_enable_error;
+	unsigned int disarms, psci_calls, exits, earlywakes, cpu_ons, enters;
+	unsigned int wake_at, wake_checks, ll_calls, clears, idle_off;
+	unsigned int failed_disarms;	/* core-on sequences that leave INFORM0 */
+	unsigned int counter_wakeup;	/* checks left that see a counter-only event */
+	bool wrong_hint, missing_grp2, wrong_mask, no_finisher, stuck_pending;
+	bool plan_done;
+	int core_step;
 	enum e9810_refusal refusal;
 	bool hooks_fault;
 	unsigned int faults;
 	unsigned int cpu, online;	/* the running CPU, online mask */
+	unsigned int online_at_prepare;
 	u64 cnt;
 } mock;
 
@@ -182,6 +212,15 @@ static u32 readl(unsigned long off)
 	return off == INTR_GEN_EN(2) ? mock.en : mock.pending;
 }
 
+/* only GRP2_INTR_BID_CLEAR, only CPU0's bit */
+static __attribute__((unused)) void writel(u32 val, unsigned long off)
+{
+	assert(off == INTR_GEN_CLEAR(2) && val == BOOT_BIT);
+	mock.clears++;
+	if (!mock.stuck_pending)
+		mock.pending &= ~val;
+}
+
 static u64 __arch_counter_get_cntpct(void)
 {
 	return mock.cnt += 26;	/* 1 us per read */
@@ -215,6 +254,9 @@ static bool e9s_cluster_has_online(unsigned int cpu)
 static int cal_pm_enter(unsigned int mode)
 {
 	assert(mode == e9s.sleep_mode);
+	/* fix2: a stale CPU0 event is cleared before the GRP2 enable */
+	assert(!(mock.pending & BOOT_BIT));
+	mock.enters++;
 	mock.inform = mock.wrong_hint ? 8 : CPU_INFORM_SLEEP;
 	if (!mock.missing_grp2)
 		mock.en |= BOOT_BIT;
@@ -223,6 +265,7 @@ static int cal_pm_enter(unsigned int mode)
 	return mock.cal_error;
 }
 
+/* the CAL core-on sequence: hint clear, GRP2 enable/pending/event clear */
 static int cal_cpu_enable(unsigned int phy)
 {
 	if (phy)
@@ -231,9 +274,11 @@ static int cal_cpu_enable(unsigned int phy)
 	mock.en &= ~BOOT_BIT;
 	mock.pending &= ~BOOT_BIT;
 	mock.events &= ~BOOT_BIT;
-	if (!mock.failed_disarm)
+	if (mock.failed_disarms)
+		mock.failed_disarms--;
+	else
 		mock.inform = 0;
-	return 0;
+	return mock.cpu_enable_error;
 }
 
 static int cal_cluster_enable(unsigned int cluster)
@@ -263,6 +308,22 @@ static void e9s_refuse(enum e9810_refusal refusal)
 	mock.refusal = refusal;
 }
 
+static __attribute__((unused)) void exynos9810_cpuidle_disable_deep(const char *why)
+{
+	assert(strstr(why, "CPU0"));
+	mock.idle_off++;
+}
+
+static __attribute__((unused)) int suspend_syscore_step(void)
+{
+	return mock.core_step;
+}
+
+static __attribute__((unused)) bool e9s_plan_running(void)
+{
+	return e9s.plan_n && !mock.plan_done;
+}
+
 static int e9s_ll;
 
 static bool crownlte_loglimit(int *limit)
@@ -287,9 +348,18 @@ static int exynos9810_eint_wake_query(u32 *mask)
 	return 0;
 }
 
+/*
+ * wakeup.c: a counter-only event is seen by one check (events_check_enabled
+ * is then cleared); pm_abort_suspend (wake_at) by the check it is set for.
+ */
 static bool pm_wakeup_pending(void)
 {
-	return ++mock.wake_checks == mock.wake_at;
+	++mock.wake_checks;
+	if (mock.counter_wakeup) {
+		mock.counter_wakeup = 0;
+		return true;
+	}
+	return mock.wake_checks == mock.wake_at;
 }
 
 static int e9s_finisher(unsigned long arg)
@@ -322,9 +392,16 @@ static int cal_pm_earlywakeup(unsigned int mode)
 	return 0;
 }
 
+static unsigned int calls_line;	/* "CPU_ON call" printed for this SMC */
+
 static int mock_cpu_on(unsigned long mpidr, unsigned long entry)
 {
+	char want[32];
+
 	assert(mpidr > 0 && mpidr < NCPU && entry);
+	/* fix2 (Sol R1-4): the call line is the last line before the SMC */
+	snprintf(want, sizeof(want), "CPU%lu CPU_ON call", mpidr);
+	calls_line = nlines && strstr(lines[nlines - 1], want);
 	mock.cpu_ons++;
 	return mock.cpu_on_error;
 }
@@ -344,14 +421,43 @@ static void reset(void)
 {
 	mock = (typeof(mock)){
 		.en = OFFLINE_BITS, .events = OFFLINE_BITS, .pending = OFFLINE_BITS,
-		.online = 1, .cnt = 1000000,
+		.online = 1, .online_at_prepare = 0xff, .cnt = 1000000,
 	};
 	e9s.cyc = (struct e9s_cycle){ .syscore_ready = true };
 	e9s.plan_n = 0;
 	e9s_ll = 0;
 	psci_cpu_boot_log = false;
 	memset(e9s_hp, 0, sizeof(e9s_hp));
+	e9s_notes.n = 0;
+	e9s_notes.dropped = 0;
 	nlines = 0;
+}
+
+/* The interrupts-off functions print nothing (Sol R1-5). */
+static int enter_irqoff(void)
+{
+	unsigned int n = nlines;
+	int ret = e9s_enter(0);
+
+	assert(nlines == n);
+	return ret;
+}
+
+static void resume_irqoff(void)
+{
+	unsigned int n = nlines;
+
+	e9s_syscore_resume();
+	assert(nlines == n);
+}
+
+static int arm_irqoff(void)
+{
+	unsigned int n = nlines;
+	int ret = e9s_cal_arm(0);
+
+	assert(nlines == n);
+	return ret;
 }
 
 static void check_disarm(void)
@@ -359,13 +465,15 @@ static void check_disarm(void)
 	assert(mock.disarms == 1 && !e9s.cyc.cal_ret && !mock.hooks_fault);
 	assert(!mock.inform && mock.en == OFFLINE_BITS);
 	assert(mock.events == OFFLINE_BITS && mock.pending == OFFLINE_BITS);
+	assert(!(mock.faults & BIT(E9810_FAULT_DISARM)) && !mock.idle_off);
 }
 
 static void check_refusal(void)
 {
-	assert(e9s_cal_arm(0) == -EBUSY);
+	assert(arm_irqoff() == -EBUSY);
 	assert(mock.refusal == E9810_REF_CAL);
 	check_disarm();
+	e9s_notes_flush();
 }
 
 /*
@@ -380,7 +488,8 @@ static void check_cancel_lines(const char *why, const char *inform)
 		 "deep undo: cancel SYS_SLEEP before CPU_SUSPEND (%s): INFORM0=%s GRP2 en/pend=0xff/0xff EVENT_INT_EN_GRP2=0xff 0x610=0xd00f6e7e",
 		 why, inform);
 	assert(count(want) == 1);
-	assert(count("deep undo: disarm ret=0 INFORM0=0 GRP2 en/pend=0xef/0xef EVENT_INT_EN_GRP2=0xef") == 1);
+	assert(count("deep undo: disarm (cancel) ret=0 tries=1 INFORM0=0 GRP2 en/pend=0xef/0xef EVENT_INT_EN_GRP2=0xef\n") == 1);
+	assert(first(want) < first("deep undo: disarm (cancel)"));
 }
 
 /*
@@ -389,15 +498,18 @@ static void check_cancel_lines(const char *why, const char *inform)
  * AP_ONLINE_DYN on it once online; then .wake. @fail_cpu: 0 none; @how 1:
  * STARTING never reached, 2: STARTING ran but the CPU never came online,
  * 3: STARTING entered and its CAL hooks never returned (the record such a
- * hang leaves).
+ * hang leaves), 4: no bring-up reached its BP prepare.
  */
 static void thaw(unsigned int fail_cpu, int how)
 {
 	unsigned int cpu, n;
 
 	for (cpu = 1; cpu < NCPU; cpu++) {
+		if (cpu == fail_cpu && how == 4)
+			continue;
 		e9s_cpu_prepare_up(cpu);
 		assert(cpu_psci_cpu_boot(cpu) == mock.cpu_on_error);
+		assert(calls_line == !!psci_cpu_boot_log);
 		if (cpu == fail_cpu && how == 1)
 			continue;
 		mock.cpu = cpu;
@@ -416,6 +528,15 @@ static void thaw(unsigned int fail_cpu, int how)
 	}
 	e9s_wake();
 	assert(!e9s.cyc.thaw_log && !psci_cpu_boot_log);
+	assert(!e9s_notes.n);
+}
+
+static enum e9810_outcome outcome(void)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+
+	return e9810_cycle_outcome(1, c->refusal, c->slept, c->smc,
+				   c->cpus_missing);
 }
 
 static void check_thaw_logged(void)
@@ -426,125 +547,322 @@ static void check_thaw_logged(void)
 	for (cpu = 1; cpu < NCPU; cpu++) {
 		snprintf(want, sizeof(want), "thaw: cpu%u CPU_ON next (phy %u", cpu, cpu);
 		assert(count(want) == 1);
+		snprintf(want, sizeof(want), "CPU%u CPU_ON call\n", cpu);
+		assert(count(want) == 1);
 		snprintf(want, sizeof(want), "CPU%u CPU_ON returned 0", cpu);
 		assert(count(want) == 1);
 	}
 	assert(count("CPU_ON next (phy 4, cluster empty)") == 1);
 	assert(count("CPU_ON next (phy 1, cluster empty)") == 0);
 	assert(count("thaw: cpu") == 2 * (NCPU - 1) && !has("NOT online"));
-	assert(count("thaw: done, 8 of 8 CPUs online") == 1 && count("thaw: done") == 1);
+	assert(count("thaw: done, 8 of 8 CPUs online\n") == 1 && count("thaw: done") == 1);
+	assert(!e9s.cyc.cpus_missing && !(mock.faults & BIT(E9810_FAULT_THAW)));
 }
 
 static void check_thaw_silent(void)
 {
-	assert(nthaw() == 0 && !has("CPU_ON returned"));
+	assert(nthaw() == 0 && !has("CPU_ON returned") && !has("CPU_ON call"));
 }
 
 /* A deep cycle from .prepare through syscore resume, then the thaw. */
 static void cycle(int expect_enter, bool syscore_resume)
 {
+	mock.online = mock.online_at_prepare;
 	e9s_thaw_begin();
 	assert(e9s.cyc.thaw_log && psci_cpu_boot_log);
+	assert(e9s.cyc.online_before == mock.online_at_prepare);
+	mock.online = 1;	/* the CPU freeze */
 	if (expect_enter != 1)
-		assert(e9s_enter(0) == expect_enter);
+		assert(enter_irqoff() == expect_enter);
 	if (syscore_resume)
-		e9s_syscore_resume();
+		resume_irqoff();
 }
+
+/*
+ * The suspend core after syscore_suspend() (suspend.c suspend_enter()):
+ * the wakeup check, its record, ->enter() unless woken or pm_test, then
+ * syscore resume. @later_fails: a syscore suspend after ours failed (the
+ * core then resumes ours from syscore_suspend()'s error path).
+ */
+static void core_after_syscore(bool later_fails, bool core_test)
+{
+	bool wakeup;
+	unsigned int checks;
+
+	mock.core_step = E9810_CORE_SUSPENDING;
+	if (later_fails) {
+		resume_irqoff();
+		return;
+	}
+	wakeup = pm_wakeup_pending();
+	mock.core_step = wakeup ? E9810_CORE_WAKEUP :
+			 core_test ? E9810_CORE_TEST : E9810_CORE_ENTER;
+	if (!wakeup && !core_test)
+		e9s_enter(0);
+	checks = mock.wake_checks;
+	resume_irqoff();
+	/* Sol R1-1: the resume never asks pm_wakeup_pending() again */
+	assert(mock.wake_checks == checks);
+}
+
+static unsigned int undo_scenarios;
 
 static void test_undo(void)
 {
 	reset();
-	assert(e9s_cal_arm(0) == 0);
+	assert(arm_irqoff() == 0);
 	assert(e9s.cyc.inform0 == 4 && e9s.cyc.grp2_en == 0xff);
 	assert(e9s.cyc.grp2_pend == 0xff && e9s.cyc.ev_grp2 == 0xff);
 	assert(e9s.cyc.m610 == 0xd00f6e7e);
-	assert(!mock.disarms);
+	assert(!mock.disarms && !mock.clears);
 	e9s_cal_cancel(0, "test");
 	check_disarm();
+	assert(!nlines);
+	e9s_notes_flush();
 	check_cancel_lines("test", "0x4");
 	assert(!mock.refusal && mock.wmask == 0xd00f6e7e);
+	undo_scenarios++;
 
 	reset();
 	mock.wrong_hint = true;
 	check_refusal();
 	assert(count("deep refused: cal_pm_enter(8) ret=0 readback failures=0x2: GRP2 en/pend=0xff/0xff EVENT_INT_EN_GRP2=0xff INFORM0=0x8 (want 0x4) 0x610=0xd00f6e7e (want 0xd00f7e7e)") == 1);
 	check_cancel_lines("cal-enter", "0x8");
+	assert(first("deep refused: cal_pm_enter") < first("deep undo: cancel"));
+	undo_scenarios++;
 
 	reset();
 	mock.missing_grp2 = true;
 	check_refusal();
 	assert(has("readback failures=0x1: GRP2 en/pend=0xef/0xff"));
+	undo_scenarios++;
 
 	reset();
 	mock.wrong_mask = true;
 	check_refusal();
 	assert(has("readback failures=0x4:"));
+	undo_scenarios++;
 
 	reset();
 	mock.cal_error = -EIO;
 	check_refusal();
 	assert(has("deep refused: cal_pm_enter(8) ret=-5 readback failures=0:"));
+	undo_scenarios++;
 
 	reset();
 	mock.cal_error = -EINVAL;
 	check_refusal();
+	undo_scenarios++;
 
-	reset();
-	assert(e9s_cal_arm(0) == 0);
-	mock.failed_disarm = true;
-	e9s_cal_cancel(0, "test");
-	assert(e9s.cyc.cal_ret == -EIO && mock.hooks_fault);
-	assert(has("deep undo: disarm ret=-5 INFORM0=0x4"));
-
+	/* .enter's own wakeup check before arming: neutral, nothing armed */
 	reset();
 	mock.wake_at = 1;
-	assert(e9s_enter(0) == -EBUSY);
-	e9s_syscore_resume();
+	assert(enter_irqoff() == -EBUSY);
+	resume_irqoff();
 	assert(!mock.disarms && !mock.psci_calls && !mock.exits && !mock.earlywakes);
-	assert(!mock.refusal && !mock.wmask && !has("deep undo: cancel"));
+	assert(!mock.refusal && !mock.wmask && !mock.enters);
+	e9s_notes_flush();
+	assert(!has("deep undo: cancel"));
+	assert(count("deep undo: no CPU_SUSPEND, syscore resume complete (.enter returned without the SMC)") == 1);
+	undo_scenarios++;
 
 	reset();
 	mock.wake_at = 2;
-	assert(e9s_enter(0) == -EBUSY);
-	e9s_syscore_resume();
+	assert(enter_irqoff() == -EBUSY);
+	resume_irqoff();
 	check_disarm();
 	assert(!mock.psci_calls && !mock.exits && !mock.earlywakes && !mock.refusal);
+	e9s_notes_flush();
 	check_cancel_lines("wakeup pending", "0x4");
+	undo_scenarios++;
 
 	reset();
 	mock.wrong_hint = true;
-	assert(e9s_enter(0) == -EBUSY);
-	e9s_syscore_resume();
+	assert(enter_irqoff() == -EBUSY);
+	resume_irqoff();
 	check_disarm();
 	assert(!mock.psci_calls && !mock.exits && !mock.earlywakes);
 	assert(mock.refusal == E9810_REF_CAL);
+	undo_scenarios++;
 
 	reset();
 	mock.no_finisher = true;
-	assert(e9s_enter(0) == -EBUSY);
-	e9s_syscore_resume();
+	assert(enter_irqoff() == -EBUSY);
+	resume_irqoff();
 	check_disarm();
 	assert(!mock.psci_calls && mock.refusal == E9810_REF_CAL);
+	e9s_notes_flush();
 	check_cancel_lines("no firmware call", "0x4");
+	undo_scenarios++;
 
-	reset();
-	e9s_syscore_resume();
-	assert(!mock.disarms && !mock.psci_calls && !mock.exits && !mock.earlywakes);
-	assert(mock.refusal == E9810_REF_SYSCORE);
-
+	/* early return: earlywakeup, CPU0 reset verified, quiet when clean */
 	reset();
 	mock.psci_error = -EOPNOTSUPP;
-	assert(e9s_enter(0) == 0 && e9s.cyc.early);
-	e9s_syscore_resume();
+	assert(enter_irqoff() == 0 && e9s.cyc.early);
+	resume_irqoff();
 	assert(mock.psci_calls == 1 && mock.earlywakes == 1 && !mock.exits);
 	check_disarm();
+	e9s_notes_flush();
+	assert(count("deep undo: CAL earlywakeup=0 CPU0 reset=0") == 1);
+	assert(!has("deep undo: disarm"));
+	undo_scenarios++;
 
 	reset();
-	assert(e9s_enter(0) == 0 && e9s.cyc.slept);
-	e9s_syscore_resume();
+	assert(enter_irqoff() == 0 && e9s.cyc.slept);
+	resume_irqoff();
 	assert(mock.psci_calls == 1 && mock.exits == 1 && !mock.earlywakes);
 	check_disarm();
+	e9s_notes_flush();
 	assert(!has("deep undo:"));
+	undo_scenarios++;
+}
+
+/* Sol R1-1: why .enter did not run, from the suspend core's record. */
+static void test_enter_skipped(void)
+{
+	/* the exact R1 sequence: a counter-only wakeup after syscore suspend */
+	reset();
+	mock.counter_wakeup = 1;
+	core_after_syscore(false, false);
+	assert(!e9s.cyc.enter_called && e9s.cyc.core_step == E9810_CORE_WAKEUP);
+	assert(e9s.cyc.refusal == E9810_REF_NONE && !mock.refusal);
+	assert(outcome() == E9810_OUT_ABORTED);
+	assert(!mock.disarms && !mock.enters && !mock.psci_calls);
+	e9s_notes_flush();
+	assert(count("deep undo: no CPU_SUSPEND, syscore resume complete (.enter skipped: wakeup pending)") == 1);
+	undo_scenarios++;
+
+	/* a pm_abort_suspend wakeup seen by the core: also neutral */
+	reset();
+	mock.wake_at = 1;
+	core_after_syscore(false, false);
+	assert(e9s.cyc.refusal == E9810_REF_NONE && outcome() == E9810_OUT_ABORTED);
+	undo_scenarios++;
+
+	/* a later syscore suspend failed: refusal (backoff) */
+	reset();
+	core_after_syscore(true, false);
+	assert(e9s.cyc.refusal == E9810_REF_SYSCORE && outcome() == E9810_OUT_REFUSED);
+	assert(!mock.wake_checks && !mock.disarms && !mock.enters);
+	e9s_notes_flush();
+	assert(count("(.enter skipped: a later syscore suspend failed)") == 1);
+	undo_scenarios++;
+
+	/* pm_test core: neutral */
+	reset();
+	core_after_syscore(false, true);
+	assert(e9s.cyc.refusal == E9810_REF_NONE && outcome() == E9810_OUT_ABORTED);
+	e9s_notes_flush();
+	assert(count("(.enter skipped: pm_test core)") == 1);
+	undo_scenarios++;
+
+	/* no wakeup: .enter runs and sleeps; the record is not consulted */
+	reset();
+	core_after_syscore(false, false);
+	assert(e9s.cyc.enter_called && e9s.cyc.slept && outcome() == E9810_OUT_SLEPT);
+	undo_scenarios++;
+}
+
+/* Sol R1-2: stale CPU0 GRP2 event, disarm read back, retry, last resort. */
+static void test_disarm(void)
+{
+	/* a stale CPU0 event is cleared before the entry; the entry goes on */
+	reset();
+	mock.pending |= BOOT_BIT;
+	assert(arm_irqoff() == 0);
+	assert(mock.clears == 1 && mock.enters == 1 && !mock.refusal);
+	e9s_notes_flush();
+	assert(count("deep: stale CPU0 GRP2 event before the entry: pending 0xff, after the clear 0xef\n") == 1);
+	undo_scenarios++;
+
+	/* it does not clear: refused, nothing armed, nothing to cancel */
+	reset();
+	mock.pending |= BOOT_BIT;
+	mock.stuck_pending = true;
+	assert(arm_irqoff() == -EBUSY);
+	assert(mock.refusal == E9810_REF_CAL && !mock.enters && !mock.disarms);
+	assert(!mock.wmask && !mock.inform);
+	e9s_notes_flush();
+	assert(count("deep: stale CPU0 GRP2 event before the entry: pending 0xff, after the clear 0xff: refused, nothing armed") == 1);
+	assert(!has("deep undo:"));
+	undo_scenarios++;
+
+	/* the same through .enter: a cal-enter refusal, logged thaw */
+	reset();
+	mock.pending |= BOOT_BIT;
+	mock.stuck_pending = true;
+	cycle(-EBUSY, true);
+	assert(e9s.cyc.refusal == E9810_REF_CAL && !mock.enters);
+	thaw(0, 0);
+	check_thaw_logged();
+	assert(first("deep: stale CPU0") < first("thaw: cpu1 CPU_ON next"));
+	undo_scenarios++;
+
+	/* a cancel whose first reset does not take: the retry does */
+	reset();
+	assert(arm_irqoff() == 0);
+	mock.failed_disarms = 1;
+	e9s_cal_cancel(0, "test");
+	assert(mock.disarms == 2 && mock.clears == 1 && !e9s.cyc.cal_ret);
+	assert(!mock.faults && !mock.idle_off && !mock.inform);
+	e9s_notes_flush();
+	assert(count("deep undo: disarm (cancel) ret=0 tries=2 INFORM0=0 GRP2 en/pend=0xef/0xef EVENT_INT_EN_GRP2=0xef\n") == 1);
+	undo_scenarios++;
+
+	/* never takes: fault, deep idle off, said so; the thaw still runs */
+	reset();
+	mock.wake_at = 2;
+	mock.failed_disarms = 5;
+	cycle(-EBUSY, true);
+	assert(mock.disarms == 2 && e9s.cyc.cal_ret == -EIO);
+	assert(mock.faults == BIT(E9810_FAULT_DISARM) && mock.idle_off == 1);
+	thaw(0, 0);
+	check_thaw_logged();
+	assert(count("deep undo: disarm (cancel) ret=0 tries=2 INFORM0=0x4 GRP2 en/pend=0xef/0xef EVENT_INT_EN_GRP2=0xef; NOT DISARMED: fault latched, deep idle off (WFI only) for this boot") == 1);
+	assert(first("NOT DISARMED") < first("thaw: cpu1 CPU_ON next"));
+	undo_scenarios++;
+
+	/* after a sleep: same check, retry, last resort, logged thaw */
+	reset();
+	cycle(0, false);
+	mock.failed_disarms = 5;
+	resume_irqoff();
+	assert(mock.exits == 1 && mock.disarms == 2 && mock.idle_off == 1);
+	assert(mock.faults == BIT(E9810_FAULT_DISARM));
+	assert(e9s.cyc.thaw_log && psci_cpu_boot_log);
+	thaw(0, 0);
+	check_thaw_logged();
+	assert(count("deep undo: disarm (resume) ret=0 tries=2 INFORM0=0x4") == 1);
+	undo_scenarios++;
+
+	/* after an early return, retry succeeds: printed, no fault */
+	reset();
+	mock.psci_error = -EOPNOTSUPP;
+	cycle(0, false);
+	mock.failed_disarms = 1;
+	resume_irqoff();
+	assert(mock.disarms == 2 && !mock.faults && !mock.idle_off);
+	e9s_notes_flush();
+	assert(count("deep undo: disarm (early return) ret=0 tries=2 INFORM0=0 ") == 1);
+	assert(count("deep undo: CAL earlywakeup=0 CPU0 reset=0") == 1);
+	undo_scenarios++;
+
+	/* the CAL sequence fails: retried, hotplug-hook fault */
+	reset();
+	cycle(0, false);
+	mock.cpu_enable_error = -ETIMEDOUT;
+	resume_irqoff();
+	assert(mock.disarms == 2 && mock.hooks_fault && !mock.idle_off);
+	assert(!(mock.faults & BIT(E9810_FAULT_DISARM)));
+	e9s_notes_flush();
+	assert(count("deep undo: disarm (resume) ret=-110 tries=2 INFORM0=0 ") == 1);
+	undo_scenarios++;
+
+	/* pending alone after the reset is not armed (APM ignores a disabled core) */
+	assert(!e9810_cpu0_armed(0, 0xef, 0xef, BOOT_BIT));
+	assert(e9810_cpu0_armed(4, 0xef, 0xef, BOOT_BIT));
+	assert(e9810_cpu0_armed(0, 0xff, 0xef, BOOT_BIT));
+	assert(e9810_cpu0_armed(0, 0xef, 0xff, BOOT_BIT));
 }
 
 /* Which thaw lines print when (sleep-1.md section 17). */
@@ -556,27 +874,38 @@ static void test_thaw_log(void)
 	reset();
 	cycle(0, true);
 	assert(e9s.cyc.slept && !e9s.cyc.thaw_log && !psci_cpu_boot_log);
-	assert(mock.ll_calls == 1 && !has("deep: CPU_SUSPEND"));
+	assert(mock.ll_calls == 1 && !e9s_notes.n);
 	thaw(0, 0);
 	check_thaw_silent();
-	assert(mock.online == 0xff);
+	assert(mock.online == 0xff && !nlines && outcome() == E9810_OUT_SLEPT);
 	scenarios++;
 
 	/* clean sleep, log limit allows the CPU_SUSPEND line: logged too */
 	reset();
 	e9s_ll = 1;
 	cycle(0, true);
-	assert(mock.ll_calls == 1 && has("deep: CPU_SUSPEND"));
+	assert(mock.ll_calls == 1 && !nlines && e9s_notes.n == 1);
 	thaw(0, 0);
 	check_thaw_logged();
+	assert(count("deep: CPU_SUSPEND") == 1);
+	assert(first("deep: CPU_SUSPEND") < first("thaw: cpu1 CPU_ON next"));
 	scenarios++;
 
-	/* clean sleep with a trial plan: logged, whatever the limit */
+	/* clean sleep while a trial plan runs: logged, whatever the limit */
 	reset();
 	e9s.plan_n = 2;
 	cycle(0, true);
 	thaw(0, 0);
 	check_thaw_logged();
+	scenarios++;
+
+	/* Sol R1: the plan is done: back to the limit (silent here) */
+	reset();
+	e9s.plan_n = 2;
+	mock.plan_done = true;
+	cycle(0, true);
+	thaw(0, 0);
+	check_thaw_silent();
 	scenarios++;
 
 	/* clean sleep but the CAL exit failed: logged */
@@ -595,16 +924,23 @@ static void test_thaw_log(void)
 	assert(e9s.cyc.early);
 	thaw(0, 0);
 	check_thaw_logged();
+	assert(outcome() == E9810_OUT_EARLY);
 	scenarios++;
 
 	/* r16 shape: the CAL entry refused and cancelled before PSCI: logged */
 	reset();
 	mock.wrong_hint = true;
 	cycle(-EBUSY, true);
-	check_cancel_lines("cal-enter", "0x8");
+	assert(!nlines);
 	thaw(0, 0);
+	check_cancel_lines("cal-enter", "0x8");
 	check_thaw_logged();
 	assert(!mock.ll_calls);
+	/* the interrupts-off lines print before the first CPU_ON, in order */
+	assert(first("deep refused: cal_pm_enter") < first("deep undo: cancel"));
+	assert(first("deep undo: disarm") < first("deep undo: no CPU_SUSPEND"));
+	assert(first("deep undo: no CPU_SUSPEND") < first("thaw: cpu1 CPU_ON next"));
+	assert(outcome() == E9810_OUT_REFUSED);
 	scenarios++;
 
 	/* wakeup after arming: cancelled, logged */
@@ -613,6 +949,7 @@ static void test_thaw_log(void)
 	cycle(-EBUSY, true);
 	thaw(0, 0);
 	check_thaw_logged();
+	assert(outcome() == E9810_OUT_ABORTED);
 	scenarios++;
 
 	/* wakeup before arming (aborted, nothing armed): logged */
@@ -639,6 +976,16 @@ static void test_thaw_log(void)
 	check_thaw_logged();
 	scenarios++;
 
+	/* .enter skipped by a counter-only wakeup: neutral, logged */
+	reset();
+	mock.core_step = E9810_CORE_WAKEUP;
+	cycle(1, true);
+	assert(e9s.cyc.refusal == E9810_REF_NONE);
+	thaw(0, 0);
+	check_thaw_logged();
+	assert(outcome() == E9810_OUT_ABORTED);
+	scenarios++;
+
 	/* our syscore suspend refused (no syscore resume), or no syscore: logged */
 	reset();
 	cycle(1, false);
@@ -647,13 +994,43 @@ static void test_thaw_log(void)
 	assert(!mock.ll_calls);
 	scenarios++;
 
-	/* a CPU that never reached STARTING: reported, even on a quiet cycle */
+	/* Sol R1-3: a CPU that never reached STARTING: fault, never a sleep */
 	reset();
 	cycle(0, true);
 	thaw(5, 1);
 	assert(count("thaw: cpu5 NOT online: STARTING not reached; status=0 INFORM=0") == 1);
-	assert(count("thaw: done, 7 of 8 CPUs online") == 1 && nthaw() == 2);
-	assert(!has("CPU_ON next") && !has("CPU_ON returned"));
+	assert(count("thaw: done, 7 of 8 CPUs online: INCOMPLETE (missing 0x20): fault cpu-not-back, no further deep sleep this boot") == 1);
+	assert(nthaw() == 2 && !has("CPU_ON next") && !has("CPU_ON returned"));
+	assert(e9s.cyc.slept && e9s.cyc.cpus_missing == 0x20);
+	assert(mock.faults == BIT(E9810_FAULT_THAW));
+	assert(outcome() == E9810_OUT_THAW_FAULT);
+	scenarios++;
+
+	/* CPU_ON rejected by EL3 for every CPU: all missing, fault */
+	reset();
+	mock.psci_error = -EOPNOTSUPP;
+	cycle(0, true);
+	mock.cpu_on_error = -EINVAL;
+	{
+		unsigned int cpu;
+
+		for (cpu = 1; cpu < NCPU; cpu++) {
+			e9s_cpu_prepare_up(cpu);
+			assert(cpu_psci_cpu_boot(cpu) == -EINVAL);
+		}
+	}
+	e9s_wake();
+	assert(e9s.cyc.cpus_missing == 0xfe && outcome() == E9810_OUT_THAW_FAULT);
+	assert(count("CPU_ON returned -22") == NCPU - 1);
+	assert(count("thaw: done, 1 of 8 CPUs online: INCOMPLETE (missing 0xfe)") == 1);
+	scenarios++;
+
+	/* no bring-up reached a CPU's BP prepare: still reported, fault */
+	reset();
+	cycle(0, true);
+	thaw(3, 4);
+	assert(count("thaw: cpu3 NOT online: no bring-up reached its CPU_ON prepare; status=0 INFORM=0") == 1);
+	assert(e9s.cyc.cpus_missing == 0x08 && outcome() == E9810_OUT_THAW_FAULT);
 	scenarios++;
 
 	/* STARTING ran (recorded, not printed) but no online: reported */
@@ -663,7 +1040,8 @@ static void test_thaw_log(void)
 	thaw(2, 2);
 	assert(count("thaw: cpu2 NOT online: STARTING CAL ret 0 (returned +") == 1);
 	assert(!has("thaw: cpu2 online"));
-	assert(count("thaw: done, 7 of 8 CPUs online") == 1);
+	assert(count("thaw: done, 7 of 8 CPUs online: INCOMPLETE (missing 0x4)") == 1);
+	assert(outcome() == E9810_OUT_THAW_FAULT);
 	scenarios++;
 
 	/* STARTING entered and its CAL hooks never returned: reported */
@@ -687,9 +1065,11 @@ static void test_thaw_log(void)
 
 	/* a CPU offline before the cycle (no bring-up): not reported */
 	reset();
+	mock.online_at_prepare = 0x01;
 	cycle(0, true);
 	e9s_wake();
 	check_thaw_silent();
+	assert(!e9s.cyc.cpus_missing && outcome() == E9810_OUT_SLEPT);
 	scenarios++;
 
 	/* a failing CPU_ON: printed by psci.c only during a logged thaw */
@@ -699,20 +1079,44 @@ static void test_thaw_log(void)
 	cycle(-EBUSY, true);
 	e9s_cpu_prepare_up(3);
 	assert(cpu_psci_cpu_boot(3) == -EINVAL);
+	assert(has("CPU3 CPU_ON call") && calls_line);
 	assert(has("CPU3 CPU_ON returned -22") && has("failed to boot CPU3 (-22)"));
+	assert(first("CPU3 CPU_ON call") < first("CPU3 CPU_ON returned"));
 	reset();
 	mock.cpu_on_error = -EINVAL;
 	assert(cpu_psci_cpu_boot(3) == -EINVAL);
-	assert(!has("CPU_ON returned") && has("failed to boot CPU3 (-22)"));
+	assert(!has("CPU_ON returned") && !has("CPU_ON call") && !calls_line);
+	assert(has("failed to boot CPU3 (-22)"));
 	scenarios++;
 
 	printf("e9810-sleep-undo-test: %u thaw-log scenarios passed\n", scenarios);
 }
 
+/* Sol R1-5: the note buffer keeps order and says what it dropped. */
+static void test_notes(void)
+{
+	unsigned int i;
+
+	reset();
+	for (i = 0; i < 17; i++)
+		e9s_note(i & 1, "note %u\n", i);
+	assert(!nlines);
+	e9s_notes_flush();
+	assert(nlines == 17 && !strcmp(lines[0], "note 0\n"));
+	assert(!strcmp(lines[15], "note 15\n"));
+	assert(!strcmp(lines[16], "1 more lines of this cycle dropped\n"));
+	e9s_notes_flush();
+	assert(nlines == 17);
+	printf("e9810-sleep-undo-test: note buffer passed\n");
+}
+
 int main(void)
 {
 	test_undo();
-	puts("e9810-sleep-undo-test: 14 undo scenarios passed");
+	test_enter_skipped();
+	test_disarm();
+	printf("e9810-sleep-undo-test: %u undo scenarios passed\n", undo_scenarios);
 	test_thaw_log();
+	test_notes();
 	return 0;
 }

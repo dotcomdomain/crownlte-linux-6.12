@@ -269,6 +269,15 @@ void suspend_set_mem_arbiter(suspend_state_t (*fn)(void))
 }
 EXPORT_SYMBOL_GPL(suspend_set_mem_arbiter);
 
+/* crownlte sleep-1 (see include/linux/suspend.h); written by suspend_enter() */
+static enum suspend_syscore_step suspend_syscore_step_now;
+
+enum suspend_syscore_step suspend_syscore_step(void)
+{
+	return READ_ONCE(suspend_syscore_step_now);
+}
+EXPORT_SYMBOL_GPL(suspend_syscore_step);
+
 /* Only PM_SUSPEND_MEM is ever changed, and only to PM_SUSPEND_TO_IDLE. */
 static suspend_state_t suspend_arbitrate(suspend_state_t state)
 {
@@ -500,10 +509,18 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
 
 	system_state = SYSTEM_SUSPEND;
 
+	WRITE_ONCE(suspend_syscore_step_now, SUSPEND_SYSCORE_SUSPENDING);
 	error = syscore_suspend();
 	if (!error) {
+		bool core_test;
+
 		*wakeup = pm_wakeup_pending();
-		if (!(suspend_test(TEST_CORE) || *wakeup)) {
+		core_test = suspend_test(TEST_CORE);
+		WRITE_ONCE(suspend_syscore_step_now,
+			   *wakeup ? SUSPEND_SYSCORE_WAKEUP :
+			   core_test ? SUSPEND_SYSCORE_TEST :
+			   SUSPEND_SYSCORE_ENTER);
+		if (!(core_test || *wakeup)) {
 			trace_suspend_resume(TPS("machine_suspend"),
 				state, true);
 			error = suspend_ops->enter(state);

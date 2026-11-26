@@ -38,17 +38,22 @@ static int __init cpu_psci_cpu_prepare(unsigned int cpu)
 
 /*
  * crownlte: set by the Exynos 9810 sleep driver while the non-boot CPUs
- * come back from a deep cycle it traces. The result line separates a hang
- * in the firmware call from one in the secondary's boot.
+ * come back from a deep cycle it traces. The two lines bracket the firmware
+ * call alone: a hang between them is in EL3, a hang after the second one
+ * is in the secondary's boot or later hotplug work.
  */
 bool psci_cpu_boot_log;
 
 static int cpu_psci_cpu_boot(unsigned int cpu)
 {
 	phys_addr_t pa_secondary_entry = __pa_symbol(secondary_entry);
-	int err = psci_ops.cpu_on(cpu_logical_map(cpu), pa_secondary_entry);
+	bool log = READ_ONCE(psci_cpu_boot_log);
+	int err;
 
-	if (READ_ONCE(psci_cpu_boot_log))
+	if (log)
+		pr_info("CPU%u CPU_ON call\n", cpu);
+	err = psci_ops.cpu_on(cpu_logical_map(cpu), pa_secondary_entry);
+	if (log)
 		pr_info("CPU%u CPU_ON returned %d\n", cpu, err);
 	if (err && err != -EPERM)
 		pr_err("failed to boot CPU%d (%d)\n", cpu, err);

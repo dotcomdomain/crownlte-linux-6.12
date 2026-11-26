@@ -96,6 +96,9 @@ enum e9810_fault {
 	E9810_FAULT_CORE,	/* a core stayed powered after CPU_DEAD */
 	E9810_FAULT_WDT_ROUTE,	/* PMU watchdog reset routing did not read back */
 	E9810_FAULT_HOOKS,	/* a hotplug CAL hook failed */
+	/* deep-b fix2 (Sol R1): */
+	E9810_FAULT_THAW,	/* a non-boot CPU was not online after the cycle */
+	E9810_FAULT_DISARM,	/* CPU0's SYS_SLEEP hand-off did not read back disarmed */
 	E9810_NR_FAULT
 };
 
@@ -106,7 +109,63 @@ enum e9810_outcome {
 	E9810_OUT_EARLY,	/* firmware returned to the caller (4.9 early wakeup) */
 	E9810_OUT_ABORTED,	/* a wakeup event aborted it before the firmware */
 	E9810_OUT_REFUSED,	/* a late refusal (enum e9810_refusal) */
+	E9810_OUT_THAW_FAULT,	/* deep-b fix2: a CPU did not come back (whatever else) */
 };
+
+/*
+ * One deep cycle's outcome. A CPU that is not back online (@cpus_missing)
+ * overrides everything: the cycle is never counted as slept, and the fault
+ * (E9810_FAULT_THAW) ends deep sleep for the boot. Then a refusal, a sleep
+ * through cpu_resume, a firmware return, else an abort by a wakeup event.
+ */
+static inline enum e9810_outcome e9810_cycle_outcome(int deep,
+		enum e9810_refusal r, int slept, int smc, unsigned int cpus_missing)
+{
+	if (!deep)
+		return E9810_OUT_S2IDLE;
+	if (cpus_missing)
+		return E9810_OUT_THAW_FAULT;
+	if (r != E9810_REF_NONE)
+		return E9810_OUT_REFUSED;
+	if (slept)
+		return E9810_OUT_SLEPT;
+	if (smc)
+		return E9810_OUT_EARLY;
+	return E9810_OUT_ABORTED;
+}
+
+/*
+ * deep-b fix2 (Sol R1): CPU0's SYS_SLEEP hand-off to the APM is armed while
+ * its INFORM holds a hint or its GRP2 enable or PMU event enable bit
+ * (@cpu_bit) is set. A pending GRP2 bit alone is not armed (the APM does
+ * not look at a disabled core), but it would be forwarded at the next
+ * enable: the driver clears it before arming.
+ */
+static inline int e9810_cpu0_armed(unsigned int inform, unsigned int grp2_en,
+				   unsigned int events, unsigned int cpu_bit)
+{
+	return inform != 0 || ((grp2_en | events) & cpu_bit) != 0;
+}
+
+/*
+ * deep-b fix2 (Sol R1-1): why ->enter() was not called although our syscore
+ * suspend passed, from the suspend core's own record (enum
+ * suspend_syscore_step; this model uses its values 0..3). A wakeup (1) and
+ * pm_test "core" (2) are neutral; a syscore suspend that failed after ours
+ * (0) is the refusal E9810_REF_SYSCORE (the backoff stops a retry loop).
+ * Never decided by asking pm_wakeup_pending() again: a wakeup that only
+ * moved the event counters is consumed by the core's check.
+ */
+#define E9810_CORE_SUSPENDING	0
+#define E9810_CORE_WAKEUP	1
+#define E9810_CORE_TEST		2
+#define E9810_CORE_ENTER	3
+
+static inline enum e9810_refusal e9810_enter_skipped(int core_step)
+{
+	return core_step == E9810_CORE_WAKEUP || core_step == E9810_CORE_TEST ?
+	       E9810_REF_NONE : E9810_REF_SYSCORE;
+}
 
 /* Readback failures after a successful SYS_SLEEP CAL enter. */
 #define E9810_CAL_BAD_GRP2	(1U << 0)
@@ -130,17 +189,18 @@ static inline unsigned int e9810_cal_bad_readback(unsigned int grp2,
 
 /*
  * The return of the non-boot CPUs after a deep cycle ("thaw:" lines, PSCI
- * CPU_ON results) is logged whatever the cycle log limit says for every
- * cycle with a trial plan (@plan_steps) and every deep cycle that is not a
- * clean sleep: refused (@r), not back through cpu_resume (@slept 0: no
- * firmware call, early return, aborted), or the CAL exit / CPU0 reset
- * failed (@cal_ok 0). A clean sleep logs it as the log limit allows.
+ * CPU_ON calls) is logged whatever the cycle log limit says for every cycle
+ * while a trial plan runs (@plan_running: steps left, not after the plan is
+ * done) and every deep cycle that is not a clean sleep: refused (@r), not
+ * back through cpu_resume (@slept 0: no firmware call, early return,
+ * aborted), or the CAL exit / CPU0 reset failed (@cal_ok 0). A clean sleep
+ * logs it as the log limit allows.
  */
-static inline int e9810_thaw_log_always(unsigned int plan_steps,
+static inline int e9810_thaw_log_always(int plan_running,
 					enum e9810_refusal r, int slept,
 					int cal_ok)
 {
-	return plan_steps || r != E9810_REF_NONE || !slept || !cal_ok;
+	return plan_running || r != E9810_REF_NONE || !slept || !cal_ok;
 }
 
 #define E9810_BACKOFF_FIRST_MS		60000U		/* after 2 refusals in a row */
@@ -309,6 +369,7 @@ static inline void e9810_sleep_record(struct e9810_policy *p,
 		break;
 	case E9810_OUT_ABORTED:
 	case E9810_OUT_S2IDLE:
+	case E9810_OUT_THAW_FAULT:	/* its fault bit ends deep sleep */
 	default:
 		break;
 	}
@@ -357,12 +418,14 @@ static inline int e9810_wakeup_stat_spi(const unsigned int irqno[32],
  * CLOCK_BOOTTIME_ALARM (the S-RTC wakes the system) for the step's time at
  * PM_SUSPEND_PREPARE and observes at PM_POST_SUSPEND:
  *  - the platform outcome deltas of that suspend (each cycle counts as
- *    exactly one of s2idle / slept / early / aborted / refused);
+ *    exactly one of s2idle / slept / early / aborted / refused / thaw
+ *    fault);
  *  - the time timekeeping was suspended (growth of BOOTTIME - MONOTONIC);
  *  - when it was back, relative to the alarm's expiry (negative: before);
  *  - whether the first wake IRQ was the S2MPS18 PMIC's (the RTC alarm's
  *    interrupt chain);
  *  - deep: whether the CL0 watchdog was armed at entry and its timeout.
+ * A cycle after which a CPU did not come back is a FAIL whatever the step.
  * A step that is not this attempt's sleep (no platform cycle, a different
  * mode, woken before the alarm by another source) is retried; a sleep of the
  * planned kind that the alarm did not end is a FAIL; a sleep of the planned
@@ -388,6 +451,7 @@ struct e9810_plan_obs {
 	int mode;			/* enum e9810_plan_mode requested */
 	unsigned int plan_ms;		/* the alarm, relative to PM_SUSPEND_PREPARE */
 	unsigned int d_s2idle, d_slept, d_early, d_aborted, d_refused;
+	unsigned int d_thaw_fault;	/* deep-b fix2: a CPU did not come back */
 	long long suspended_ms;
 	long long wake_offset_ms;	/* back (PM_POST_SUSPEND) - alarm expiry */
 	int wake_irq_pmic;		/* first wake IRQ: S2MPS18 */
@@ -398,12 +462,17 @@ struct e9810_plan_obs {
 static inline enum e9810_plan_result
 e9810_plan_verdict(const struct e9810_plan_obs *o, const char **why)
 {
-	unsigned int deep_out = o->d_slept + o->d_early + o->d_aborted + o->d_refused;
+	unsigned int deep_out = o->d_slept + o->d_early + o->d_aborted +
+				o->d_refused + o->d_thaw_fault;
 
 	*why = "";
 	if (o->d_s2idle + deep_out == 0) {
 		*why = "no-platform-cycle";
 		return E9810_PLAN_RETRY;
+	}
+	if (o->d_thaw_fault) {
+		*why = "cpu-not-back";
+		return E9810_PLAN_FAIL;
 	}
 	if (o->d_s2idle + deep_out != 1) {
 		*why = "merged-cycles";
@@ -593,6 +662,19 @@ static inline int exynos9810_dpu_decon_gc(u32 *gc)
 {
 	*gc = 0;
 	return -ENODEV;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_ARM_EXYNOS9810_CPUIDLE)
+/*
+ * deep-b fix2 (Sol R1-2): deep idle (C2/CPD) off for the rest of the boot,
+ * WFI only, when CPU0's SYS_SLEEP hand-off cannot be shown disarmed. Any
+ * context (no plain printk; the reason is printed deferred).
+ */
+void exynos9810_cpuidle_disable_deep(const char *why);
+#else
+static inline void exynos9810_cpuidle_disable_deep(const char *why)
+{
 }
 #endif
 

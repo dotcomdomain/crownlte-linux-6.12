@@ -140,6 +140,7 @@
 #include <soc/samsung/cal-if.h>
 #include <soc/samsung/crownlte-wdt.h>
 #include <soc/samsung/exynos9810-mct-bc.h>
+#include <soc/samsung/exynos9810-sleep.h>
 
 #include "dt_idle_states.h"
 
@@ -380,6 +381,12 @@ static void e9810_disable_deep(const char *why)
 	WRITE_ONCE(e9810_deep_off_why, why);
 	printk_deferred(KERN_WARNING pr_fmt("deep idle disabled, WFI only: %s\n"),
 			why);
+}
+
+/* deep-b fix2: the sleep driver's last resort (exynos9810-sleep.h). Any context. */
+void exynos9810_cpuidle_disable_deep(const char *why)
+{
+	e9810_disable_deep(why);
 }
 
 /* State 0: the cpuidle core already stopped RCU for this state. */

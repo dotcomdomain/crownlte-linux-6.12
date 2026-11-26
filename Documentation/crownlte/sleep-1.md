@@ -162,8 +162,10 @@ an early wakeup ("return to originator", :368-371), whatever the PSCI code.
    longer armed in syscore. Then pinctrl writes 0x60c (S3).
 6. `.enter` (CPU0 alone, IRQs off, after every syscore): 0x60c must equal the mask pinctrl armed,
    with every `samsung,required-eint-wake-bits` bit enabled (power key; + PMIC in the -rtc DTB);
-   watchdog, if running, armed with its reset and petted; no wakeup event pending. Only then the
-   4.9 `exynos_prepare_sys_powerdown()` without the 0x60c write: IDLE_IP_MASK0..3 = all ones,
+   watchdog, if running, armed with its reset and petted; no wakeup event pending. A stale CPU0
+   GRP2 pending bit is cleared first (the arming enables CPU0's GRP2 interrupt and would forward
+   it to the APM at once); if it does not clear, `cal-enter` refusal with nothing armed. Only then
+   the 4.9 `exynos_prepare_sys_powerdown()` without the 0x60c write: IDLE_IP_MASK0..3 = all ones,
    0x610/0x614/0x618/0x644 = SYS_SLEEP column, `cal_pm_enter(8)`, read back (GRP2 enable of CPU0,
    INFORM0 = `CPU_INFORM_SLEEP` 0x4, 0x610 except its read-only bit 12), a last wakeup check, then
    `cpu_suspend()` -> PSCI CPU_SUSPEND `0xc4000001`/`0x03000000`/`cpu_resume`. A gate refusal
@@ -172,25 +174,37 @@ an early wakeup ("return to originator", :368-371), whatever the PSCI code.
    pending after the entry, or a `cpu_suspend()` that returns without the SMC. One line logs the
    reason and CPU0's hand-off as found (INFORM0, GRP2 enable/pending, EVENT_INT_EN_GRP2, 0x610);
    then CPU0's CAL core-on sequence (`cal_cpu_enable()`) clears INFORM0, CPU0's GRP2 enable and
-   pending bits and its event enable, and a second line reads them back (not reset: fault
-   `hotplug-hook`). No `cal_pm_earlywakeup()`: no system sleep ran, and replaying the CAL
+   pending bits and its event enable, and a second line reads them back (`e9s_cpu0_disarm()`).
+   Still armed (INFORM0 not 0, or GRP2 enable or event enable set) or the sequence failed: once
+   more after an explicit GRP2 pending clear; still armed: fault `cpu0-disarm` (no further deep
+   sleep this boot) and deep idle off for the boot (WFI only, so CPU0 never enters C2/CPD with the
+   hand-off possibly armed); the thaw still runs. A failed sequence is also the fault
+   `hotplug-hook`. No `cal_pm_earlywakeup()`: no system sleep ran, and replaying the CAL
    register snapshot can interfere with the secondaries' bring-up. The non-boot CPUs keep their
    hotplug-off state until PSCI CPU_ON. A refused entry or a missing SMC counts as the refusal
    `cal-enter`; a wakeup is neutral (aborted).
 7. Back: through `cpu_resume` = slept; a return from the SMC = early wakeup (4.9 rule; PSCI 0 or -1;
    any other PSCI error latches a fault).
 8. Syscore resume, after an SMC only: WAKEUP_STAT/2 and EINT_PEND read, `cal_pm_exit(8)` or
-   `cal_pm_earlywakeup(8)`, masks rewritten (4.9 baseline), `cal_cpu_enable(CPU0)`, PMU 0x408/0x40c
+   `cal_pm_earlywakeup(8)`, masks rewritten (4.9 baseline), CPU0's hand-off reset and read back
+   as in 6a (same retry and last resort; its line prints only when not clean), PMU 0x408/0x40c
    bit 24 cleared and read back (watchdog reset routing), wakeup reason logged. Without an SMC
    (cancelled or `.enter` not reached) it writes nothing.
-   If `.enter` never ran and no wakeup event is pending, a syscore suspend that runs after ours
-   (e.g. the pinctrl 0x60c write) failed: counted as the late refusal `later-syscore-failed`, so a
-   persistent failure gets the backoff instead of a retry loop.
-9. `.end`: the outcome (slept / early / aborted by a wakeup event / refused) feeds the model: two
-   late refusals in a row start a backoff (60 s, doubling to 1 h) during which requests run as
-   s2idle; a sleep or early return resets it. Faults (TMU AP_RESUME failed, DECON stop/restart
-   failed, CAL exit failed, unexpected PSCI error, core stayed on, routing did not read back, CAL
-   hotplug hook failed) end deep sleep for the boot.
+   If `.enter` never ran, the suspend core's own record says why (`suspend_syscore_step()`, 6.1):
+   a pending wakeup or pm_test "core" is neutral (aborted); a syscore suspend that ran after ours
+   and failed (e.g. the pinctrl 0x60c write) is the late refusal `later-syscore-failed`, so a
+   persistent failure gets the backoff instead of a retry loop. (Before deep-b fix2 this asked
+   `pm_wakeup_pending()` a second time, which a counter-only wakeup no longer answers: ordinary
+   wakeups went into the backoff.)
+8a. Non-boot CPUs come back (`Enabling non-boot CPUs`); `.wake` checks that every CPU online at
+   `.prepare` is online again. One that is not: fault `cpu-not-back` (no further deep sleep this
+   boot) and the cycle is a thaw fault, never a sleep.
+9. `.end`: the outcome (thaw fault / refused / slept / early / aborted by a wakeup event,
+   `e9810_cycle_outcome()`) feeds the model: two late refusals in a row start a backoff (60 s,
+   doubling to 1 h) during which requests run as s2idle; a sleep or early return resets it; a thaw
+   fault leaves the streak alone. Faults (TMU AP_RESUME failed, DECON stop/restart failed, CAL exit
+   failed, unexpected PSCI error, core stayed on, routing did not read back, CAL hotplug hook
+   failed, a CPU not back, CPU0's hand-off not disarmed) end deep sleep for the boot.
 
 ### 5.2 Wakeup reasons (`/sys/kernel/wakeup_reasons/last_resume_reason`)
 As 4.9: WAKEUP_STAT bit 0 -> each EINT_PEND bit not masked in that sleep's 0x60c -> its Linux IRQ
@@ -205,9 +219,11 @@ gpio-keys reports a short power press even if released before its handler runs (
 ### 5.3 S1c lessons carried over
 - Wake: no AP RTC (masked, as 4.9); power key with the analog filter (S3 does it at suspend_late);
   0x60c only from pinctrl (the S3 ownership rule); the PMIC IRQ for alarms (S-RTC).
-- `no_console_suspend` in the trial DTBs: every line up to the SMC is in the DRAM console ring
-  (`ramoops@fed10000`, read as `/sys/fs/pstore/pmsg-ramoops-0` from 4.9 after a forced restart:
-  r4's ring survived a PINRESET).
+- `no_console_suspend` in the trial DTBs: every line printed in process context up to the CPU
+  freeze is in the DRAM console ring (`ramoops@fed10000`, read as `/sys/fs/pstore/pmsg-ramoops-0`
+  from 4.9 after a forced restart: r4's ring survived a PINRESET). Since deep-b fix2 (section 18)
+  the lines of syscore suspend/resume and `.enter` (interrupts off) reach the ring only after the
+  return, before the first CPU_ON; a hang between the CPU freeze and the thaw leaves none of them.
 - Watchdog in SLEEP: kept armed for deep (4.9), so a hang on the way down or up with TOP clocked
   resets in 60 s (shim bounce). 4.9 proves the CL0 watchdog does not reset a sleeping SoC (it is
   armed through every 4.9 sleep); r7's 13 dark minutes without a reset agree. If it does reset
@@ -226,6 +242,11 @@ gpio-keys reports a short power press even if released before its handler runs (
   `suspend_set_ops()` would make "deep" the default as soon as valid ops exist.
 - `suspend_set_mem_arbiter(fn)`: `pm_suspend()` asks `fn` before every PM_SUSPEND_MEM request; only
   MEM can change, only to TO_IDLE. The `suspend entry (...)` line shows the state actually used.
+- `suspend_syscore_step()` (deep-b fix2, section 18): what `suspend_enter()` did after
+  `syscore_suspend()` in the cycle in progress: still suspending (a resume callback then runs from
+  its error path: a later callback failed), skipped `->enter()` for a pending wakeup or for pm_test
+  "core", or called `->enter()`. A syscore resume callback cannot ask `pm_wakeup_pending()` again:
+  the core's check consumes a wakeup that only moved the event counters.
 - Note: `.begin` and `.end` are also called for s2idle (platform_suspend_begin/resume_end without
   s2idle_ops); the sleep driver handles both.
 
@@ -517,15 +538,17 @@ wakelock is held.
 | F1 | `deep request: s2idle instead, vetoes ...` | a gate as designed (usb-host with the cable in, ufs if UFS not bound/probed, ...) |
 | F2 | `deep refused: ...` then `deep cycle: refused: <reason>` | late gate; two in a row start the backoff (`backoff armed`) |
 | F3 | `deep cycle: early return psci=-95` | 4.9 early wakeup: an interrupt was pending; check GICD pending in the ring |
-| F4 | last ring line `sleep: deep: CPU_SUSPEND ...`, phone dark, no reaction to power | slept and no wake (EINT not latched?) or firmware hang; force restart, read the ring from 4.9 |
-| F5 | phone resets ~60 s after the CPU_SUSPEND line, shim bounce | the CL0 watchdog counts in SYS_SLEEP (or a hang with TOP clocked): repeat without `keep-armed-in-deep-suspend` to tell them apart |
+| F4 | last ring lines the core's CPU freeze (`CPUn killed`), no `deep:`/`deep undo:` line after them, phone dark, no reaction to power | between the freeze and the thaw: slept and no wake (EINT not latched?), firmware hang, or a hang in syscore/`.enter`. Since deep-b fix2 the `deep: CPU_SUSPEND` line prints after the return (section 18), so it no longer marks the SMC; force restart, read the ring from 4.9 |
+| F5 | phone resets ~60 s after the F4 lines, shim bounce | the CL0 watchdog counts in SYS_SLEEP (or a hang with TOP clocked): repeat without `keep-armed-in-deep-suspend` to tell them apart |
 | F6 | `deep resume: BLK_DPU (DECON-F/DSIM0) lost its registers` | slept and woke fine, display not restorable in adopt mode: deep sleep needs the display track (G10); the fault keeps the rest of the boot on s2idle |
 | F7 | `deep resume: DECON-F restart ... NOT restarted` | registers kept but no frames: same as F6 for this boot |
 | F8 | UFS errors / `ufshcd ... reset` after a deep resume | link-off resume path; s2idle keeps working, report |
 | F9 | `fault latched: ...` | deep off for the boot (s2idle only), by design |
 | F10 | `PMIC interrupt: ... handler runs in a row ...` | S-RTC transport failing; IRQ disabled after 50 |
-| F11 | last line `thaw: cpuN CPU_ON next ...` | hang in the EL3 CPU_ON call for that CPU (section 17) |
-| F12 | last line `psci: CPUN CPU_ON returned 0`, or `thaw: cpuN NOT online: ...` | the secondary did not finish its boot; the NOT online line says whether its STARTING hook ran and returned (section 17) |
+| F11 | last line `psci: CPUN CPU_ON call` | hang in the EL3 CPU_ON call for that CPU (section 17). Last line `thaw: cpuN CPU_ON next ...` alone: hang in the hotplug work between the prepare hook and the call (`irq_lock_sparse()`, ...), not in EL3 |
+| F12 | last line `psci: CPUN CPU_ON returned 0` (or a later line of that CPU's bring-up) | the secondary did not finish its boot and the control CPU did not get back: no NOT online line, since that needs the control CPU to reach `.wake` (section 17) |
+| F13 | `thaw: cpuN NOT online: ...` then `thaw: done, N of 8 CPUs online: INCOMPLETE ...` | the control CPU got back but that CPU did not come online (CPU_ON refused, boot failed or timed out): fault `cpu-not-back`, s2idle for the boot; the NOT online line says whether its STARTING hook ran and returned (section 18) |
+| F14 | `deep undo: disarm (...) ... NOT DISARMED: ...` | CPU0's SYS_SLEEP hand-off read back armed after two resets: fault `cpu0-disarm`, deep idle off (WFI only) and s2idle for the boot (section 18) |
 
 ### 11.5 Recovery
 - Dark phone: Power + Vol Down (PINRESET; the shim bounces to Lineage). Then on 4.9:
@@ -649,9 +672,10 @@ INFORM0=0x4 0x610=0xd00f6e7e): undone`, `PM: System core suspend callback ... fa
   wakeup skips `.enter`, section 2.5; deep-b has nothing armed then.) A CAL save that is not
   restored no longer leaves stale conditional entries (`pmucal_rae_save_seq()` clears
   `need_restore`).
-- **Log rule.** The thaw lines and the PSCI CPU_ON result print for every deep cycle that is not a
+- **Log rule.** The thaw lines and the PSCI CPU_ON lines print for every deep cycle that is not a
   clean sleep (refused, cancelled, aborted, early return, CAL exit or CPU0 reset failed) and for
-  every cycle with a trial plan; a clean sleep logs them when the cycle log limit allowed its
+  every cycle while a trial plan runs (since fix2 not after the plan is done; the last step's own
+  cycle is still covered); a clean sleep logs them when the cycle log limit allowed its
   `deep: CPU_SUSPEND` line (`e9810_thaw_log_always()`). They are on from `.prepare` of a deep
   cycle, decided in syscore resume and off at `.wake`/`.end`, so CPUs that come back without
   syscore resume (refused syscore suspend, failed CPU disable) are logged. Nothing prints from a
@@ -662,20 +686,51 @@ INFORM0=0x4 0x610=0xd00f6e7e): undone`, `PM: System core suspend callback ... fa
 |---|---|
 | `deep refused: cal_pm_enter(8) ret=R readback failures=B: GRP2 en/pend=E/P EVENT_INT_EN_GRP2=V INFORM0=I (want 0x4) 0x610=M (want 0xd00f7e7e)` | `.enter`, a refused entry; B: 0x1 GRP2 enable, 0x2 INFORM, 0x4 0x610; read before the cancel |
 | `deep undo: cancel SYS_SLEEP before CPU_SUSPEND (<why>): INFORM0=I GRP2 en/pend=E/P EVENT_INT_EN_GRP2=V 0x610=M; disarming CPU0` | before the reset; why = `cal-enter`, `wakeup pending`, `no firmware call` |
-| `deep undo: disarm ret=R INFORM0=I GRP2 en/pend=E/P EVENT_INT_EN_GRP2=V` | after `cal_cpu_enable(CPU0)`; R -5: not reset (fault) |
-| `thaw: cpuN CPU_ON next (phy P[, cluster empty]): cfg=C status=S INFORM=I; cpu0 INFORM=I0; GRP2 en/pend=E/P EVENT_INT_EN_GRP2=V` | control CPU, BP prepare, right before PSCI CPU_ON |
+| `deep undo: disarm (<when>) ret=R tries=T INFORM0=I GRP2 en/pend=E/P EVENT_INT_EN_GRP2=V[; NOT DISARMED: fault latched, deep idle off (WFI only) for this boot]` | after CPU0's reset and read back (fix2 format, section 18); when = `cancel` (always), `resume` / `early return` (only if not clean) |
+| `thaw: cpuN CPU_ON next (phy P[, cluster empty]): cfg=C status=S INFORM=I; cpu0 INFORM=I0; GRP2 en/pend=E/P EVENT_INT_EN_GRP2=V` | control CPU, BP prepare, before the PSCI CPU_ON (more hotplug work runs in between) |
+| `psci: CPUN CPU_ON call` | `arch/arm64/kernel/psci.c`, right before the SMC, logged cycles only (fix2) |
 | `psci: CPUN CPU_ON returned E` | `arch/arm64/kernel/psci.c`, after the SMC, logged cycles only |
 | `thaw: cpuN online: STARTING CAL ret R (entered +A us, returned +B us after CPU_ON next), now +C us; INFORM=I GRP2 en/pend=E/P EVENT_INT_EN_GRP2=V` | on cpuN, AP_ONLINE_DYN |
-| `thaw: cpuN NOT online: STARTING not reached; status=S INFORM=I` / `... STARTING entered +A us after CPU_ON next, CAL hooks did not return; ...` / `... STARTING CAL ret R (returned +B us after CPU_ON next); ...` | `.wake`, always (a CPU brought up in this cycle that is not online) |
-| `thaw: done, N of 8 CPUs online` | `.wake`, logged cycles or a missing CPU |
+| `thaw: cpuN NOT online: STARTING not reached; status=S INFORM=I` / `... STARTING entered +A us after CPU_ON next, CAL hooks did not return; ...` / `... STARTING CAL ret R (returned +B us after CPU_ON next); ...` / `... no bring-up reached its CPU_ON prepare; ...` | `.wake`, always (a CPU online at `.prepare` that is not online); only if the control CPU reaches `.wake` |
+| `thaw: done, N of 8 CPUs online` / `... online: INCOMPLETE (missing M): fault cpu-not-back, no further deep sleep this boot` | `.wake`, logged cycles / always with a missing CPU (fix2) |
 
-  Existing: `deep undo: no CPU_SUSPEND, syscore resume complete`, `deep undo: CPU_SUSPEND
-  returned E, running CAL earlywakeup`, `deep undo: CAL earlywakeup=R CPU0 reset=R`. The core
-  prints `Enabling non-boot CPUs ...`, `CPUn: Booted secondary processor ...` and `CPUn is up`
-  around them. A hang after `CPU_ON next` with no `CPU_ON returned` is in the EL3 call (F11); after
-  `CPU_ON returned 0` with no `online` line, in the secondary's boot (F12).
+  Existing: `deep undo: no CPU_SUSPEND, syscore resume complete` (fix2 adds `(.enter <why>)`),
+  `deep undo: CPU_SUSPEND returned E, running CAL earlywakeup`, `deep undo: CAL earlywakeup=R
+  CPU0 reset=R`. The core prints `Enabling non-boot CPUs ...`, `CPUn: Booted secondary processor
+  ...` and `CPUn is up` around them. A hang after `CPU_ON call` with no `CPU_ON returned` is in the
+  EL3 call (F11); after `CPU_ON returned 0` with no `online` line, in the secondary's boot (F12).
 - **Host test** (`e9810-sleep-test.sh`): the pure rule over every plan/refusal/sleep/CAL
   combination; `e9810-sleep-undo-test.c` runs the driver's real arm, cancel, `.enter`, syscore
   resume, hotplug and `.wake` functions and arm64 `cpu_psci_cpu_boot()` against mocks: the r16
   read back, the cancel lines' before/after values, which thaw lines print per cycle kind, no
   printk from STARTING, and the NOT online records.
+
+## 18. deep-b fix2: Sol R1 on 6e2afbae9
+
+| # | Finding | Change |
+|---|---|---|
+| 1 MED | a counter-only wakeup after syscore suspend skips `.enter` and is consumed by the core's `pm_wakeup_pending()`; the resume re-asked it and called the cycle `later-syscore-failed` (backoff for ordinary wakeups) | the core records what it did (`suspend_syscore_step()`, `kernel/power/suspend.c`, 6.1); syscore resume classifies from that (`e9810_enter_skipped()`): wakeup or pm_test neutral, still-suspending (error path of `syscore_suspend()`) = refusal. No second `pm_wakeup_pending()` |
+| 2 HIGH | arming could forward a stale CPU0 GRP2 event before the read back; a cancel that saw a failed disarm still thawed and resumed idle with the hand-off possibly armed | stale CPU0 pending cleared before `cal_pm_enter()` (refusal, nothing armed, if it stays); `e9s_cpu0_disarm()` on every cancel and after every firmware return: core-on sequence, read back (`e9810_cpu0_armed()`), one retry after an explicit pending clear, then fault `cpu0-disarm` + deep idle off (WFI only, `exynos9810_cpuidle_disable_deep()`) for the boot |
+| 3 MED | a secondary left off by CPU_ON still let the cycle count as slept | `.wake` compares with the CPUs online at `.prepare`: fault `cpu-not-back`, `INCOMPLETE` line, outcome `E9810_OUT_THAW_FAULT` (`e9810_cycle_outcome()`; never slept, backoff untouched), sysfs `thaw_faults`, trial plan `thaw-fault+N` and FAIL `cpu-not-back` |
+| 4 MED | `CPU_ON next` precedes more hotplug work, so a missing return line did not pinpoint EL3 | `psci: CPUN CPU_ON call` right before the SMC (same flag as the result line); F11/F12 reworded, F13 added: a NOT online line needs the control CPU to reach `.wake` |
+| 5 MED | new interrupts-off printks could flush a stalled legacy console (Samsung UART TX poll) | no printk in syscore suspend/resume or `.enter`: their lines (refusals, cancel, disarm, stale event, `deep: CPU_SUSPEND`, undo, wakeup bits, watchdog routing) are formatted into a 16-line buffer and printed from process context at the first thaw BP prepare (before the first CPU_ON), else `.wake`, else `.end`; overflow says how many were dropped |
+| R1 note | the trial logging override keyed off `plan_n` and stayed on after the plan | `e9s_plan_running()` (active and not done) |
+
+**Breadcrumbs that survive a reset** (pstore console ring, `no_console_suspend` trial DTBs; there
+is no serial console in these DTBs, the ring is the only console): every line printed in process
+context, i.e. `.prepare` refusals, the core's CPU freeze lines, then after the return the buffered
+syscore/`.enter` lines (printed before the first CPU_ON), every `thaw:` and `psci: CPU_ON` line,
+`.wake` and `.end`. Lost on a reset: buffered lines of a cycle that hangs between the CPU freeze
+and the first CPU_ON (F4/F5); the trace then ends at the freeze. The thaw lines, the most useful
+for the r16 class of hang, are written synchronously before and after each CPU_ON.
+
+**Host tests**: `e9810-sleep-test.c` adds the outcome ladder over every refusal/sleep/SMC/missing
+combination, the backoff and veto after a thaw fault, the skipped-`.enter` rule and the armed
+predicate (691 checks). `e9810-sleep-undo-test.c` adds the exact R1-1 sequence (a counter-only
+wakeup consumed by the core's check, resume asks nothing), later-syscore failure and pm_test, the
+stale CPU0 event (cleared / stuck), the disarm retry and last resort on cancel, resume and early
+return, a failing core-on sequence, CPUs not back (no STARTING, rejected CPU_ON for all, no
+prepare, STARTING without online), `CPU_ON call` as the last line before each SMC, no printk from
+the interrupts-off functions and the buffered lines before the first CPU_ON, the note overflow,
+and the plan override ending (25 undo + 21 thaw-log scenarios). The script also fails on any
+printk in those functions. `sleepu-plan-test.py`: thaw-fault verdicts and step (27 mutants).

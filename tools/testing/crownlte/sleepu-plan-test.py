@@ -9,7 +9,8 @@ e9s_plan_summary, e9s_plan_prepare, e9s_plan_post, e9s_plan_parse,
 e9s_trial_start), against stubs for the platform counters, the clocks, the
 alarm and the wake IRQ.
 
-Verdict cases: every RETRY reason (no platform cycle, merged cycles, wrong
+Verdict cases: a CPU not back after the cycle (FAIL whatever else, deep-b
+fix2), every RETRY reason (no platform cycle, merged cycles, wrong
 mode, each deep outcome, woken before the alarm), FAIL (the alarm did not
 end the sleep), every INCONCLUSIVE reason (suspended time short, wake IRQ not
 the PMIC, deep without an armed watchdog or with a sleep not longer than its
@@ -93,7 +94,7 @@ static struct {
 	int arb_lock, deep_default, trial_usb_host_ok;
 	unsigned int plan_n;
 	u32 plan_mode[E9S_PLAN_MAX], plan_s[E9S_PLAN_MAX];
-	u32 cnt_s2idle, cnt_slept, cnt_early, cnt_aborted, cnt_refused;
+	u32 cnt_s2idle, cnt_slept, cnt_early, cnt_aborted, cnt_refused, cnt_thaw_fault;
 	struct e9s_cycle last;
 } e9s;
 static int locked;
@@ -189,6 +190,10 @@ static void verdicts(void)
 	o = good(1); o.d_slept = 0; o.d_refused = 1; vcase("refused", o, E9810_PLAN_RETRY, "deep-refused");
 	o = good(1); o.d_slept = 0; o.d_early = 1; vcase("early", o, E9810_PLAN_RETRY, "deep-early-return");
 	o = good(1); o.d_slept = 0; o.d_aborted = 1; vcase("aborted", o, E9810_PLAN_RETRY, "deep-aborted");
+	o = good(1); o.d_slept = 0; o.d_thaw_fault = 1; vcase("thaw fault deep", o, E9810_PLAN_FAIL, "cpu-not-back");
+	o = good(0); o.d_s2idle = 0; o.d_thaw_fault = 1; vcase("thaw fault s2idle step", o, E9810_PLAN_FAIL, "cpu-not-back");
+	o = good(1); o.d_thaw_fault = 1; vcase("thaw fault merged", o, E9810_PLAN_FAIL, "cpu-not-back");
+	o = good(1); o.d_slept = 0; o.d_thaw_fault = 1; o.wake_offset_ms = -50000; vcase("thaw fault before the alarm", o, E9810_PLAN_FAIL, "cpu-not-back");
 	o = good(1); o.wake_offset_ms = -2001; vcase("woken early", o, E9810_PLAN_RETRY, "woken-before-the-alarm");
 	o = good(1); o.wake_offset_ms = -2000; vcase("early edge", o, E9810_PLAN_PASS, "");
 	o = good(0); o.wake_offset_ms = 10001; vcase("late", o, E9810_PLAN_FAIL, "alarm-did-not-wake");
@@ -220,7 +225,7 @@ static void reset(void)
 	wake_irq = 77; wake_name = "s2mps18-irq"; pm_nb_fail = 0; pm_nb_regs = 0;
 	struct device d; e9s_trial_start(&d);
 }
-enum { K_S2IDLE, K_SLEPT, K_EARLY, K_ABORTED, K_REFUSED, K_NONE, K_MERGED };
+enum { K_S2IDLE, K_SLEPT, K_EARLY, K_ABORTED, K_REFUSED, K_NONE, K_MERGED, K_THAW };
 /* one suspend: PREPARE, the platform outcome, sleep for @sleep_ms (timekeeping suspended), back @extra_ms later */
 static void cycle(int kind, s64 sleep_ms, s64 extra_ms, int wdt)
 {
@@ -236,6 +241,7 @@ static void cycle(int kind, s64 sleep_ms, s64 extra_ms, int wdt)
 	case K_ABORTED: e9s.cnt_aborted++; e9s.last.deep = true; break;
 	case K_REFUSED: e9s.cnt_refused++; e9s.last.deep = true; break;
 	case K_MERGED: e9s.cnt_s2idle++; e9s.cnt_slept++; break;
+	case K_THAW: e9s.cnt_thaw_fault++; e9s.last.deep = true; break;
 	default: break;
 	}
 	t_boot += (sleep_ms + extra_ms) * NSEC_PER_MSEC;
@@ -315,6 +321,12 @@ static void machine(void)
 	cycle(K_S2IDLE, 45000, 500, 0); wake_irq = 0; cycle(K_SLEPT, 300000, 500, 1);
 	CHECK(count("verdict=FAIL") == 1, "late deep not FAIL: %%s", logbuf);
 
+	cname = "thaw fault fails the step"; reset();
+	cycle(K_S2IDLE, 45000, 500, 0);
+	cycle(K_THAW, 120000, 500, 1);
+	CHECK(e9s_plan.done && e9s_plan.res[1] == E9810_PLAN_FAIL && !strcmp(e9s_plan.why[1], "cpu-not-back"), "res %%d why %%s", e9s_plan.res[1], e9s_plan.why[1]);
+	CHECK(count("thaw-fault+1") == 1 && count("verdict=FAIL") == 1, "log: %%s", logbuf);
+
 	cname = "merged cycle retried"; reset();
 	cycle(K_MERGED, 45000, 500, 0);
 	CHECK(e9s_plan.step == 0 && e9s_plan.attempt == 1, "merged not retried");
@@ -375,6 +387,8 @@ MUTANTS = {
     "h-merged-allowed": ("H", "\tif (o->d_s2idle + deep_out != 1) {", "\tif (0) {"),
     "h-deep-any-outcome": ("H", "\tif (o->mode == E9810_PLAN_DEEP && !o->d_slept) {", "\tif (o->mode == E9810_PLAN_DEEP && !deep_out) {"),
     "h-s2idle-any": ("H", "\tif (o->mode == E9810_PLAN_S2IDLE && !o->d_s2idle) {", "\tif (0) {"),
+    "h-thaw-fault-ignored": ("H", "\tif (o->d_thaw_fault) {", "\tif (0) {"),
+    "h-thaw-fault-retry": ("H", "\t\t*why = \"cpu-not-back\";\n\t\treturn E9810_PLAN_FAIL;", "\t\t*why = \"cpu-not-back\";\n\t\treturn E9810_PLAN_RETRY;"),
     # driver (step machine)
     "d-nocycle-counts": ("D", "\t\tp->nocycle++;\t\t/* the freeze or a device failed: not an attempt */\n\t\treturn;\n", "\t\tp->nocycle++;\n"),
     "d-no-retry-limit": ("D", "\t} else if (p->attempt >= E9S_PLAN_ATTEMPTS) {", "\t} else if (0) {"),
@@ -390,6 +404,7 @@ MUTANTS = {
     "d-wdt-from-s2idle": ("D", "\to.wdt_armed = e9s.last.deep && e9s.last.wdt_armed;", "\to.wdt_armed = 1;"),
     "d-parse-mode": ("D", "\t\tif (v[2 * i] > E9810_PLAN_DEEP || v[2 * i + 1] < 10 || v[2 * i + 1] > 600)", "\t\tif (v[2 * i + 1] < 10 || v[2 * i + 1] > 600)"),
     "d-parse-odd": ("D", "\tif (n <= 0 || n % 2 || n > 2 * E9S_PLAN_MAX ||", "\tif (n <= 0 || n > 2 * E9S_PLAN_MAX ||"),
+    "d-thaw-fault-not-counted": ("D", "\to.d_thaw_fault = e9s.cnt_thaw_fault - p->c_thaw_fault;\n", ""),
 }
 
 
