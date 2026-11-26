@@ -3,13 +3,16 @@
  * ROM-in-RAM integration 16 trial DTB "int16-sleepu": the int14 r6 rtc-deep
  * trial (OWNER GATE S-RTC open for testing, deep the default mem_sleep,
  * G-CHG-RESTART open, PMIC RTC wake alarms) plus the test-only unattended
- * sleep switches (trial-sleepu.dtsi). Trial only.
+ * sleep switches (trial-sleepu.dtsi), and the sleep watch with
+ * softlockup_panic=1 (trial-sleep-watch.dtsi: a stuck sleep cycle ends in a
+ * stored panic and a CL0 watchdog reset). Trial only.
  */
 
 #include "exynos9810-crownlte-romram-v23a-int14-rtc-deep.dts"
 #include "exynos9810-crownlte-trial-sleepu.dtsi"
 #include "exynos9810-crownlte-int16-fw-path.dtsi"
 #include "exynos9810-crownlte-trial-wakeup-names.dtsi"
+#include "exynos9810-crownlte-trial-sleep-watch.dtsi"
 
 &{/} {
 	model = "Samsung Note9 ROM-in-RAM v23a integration 16 trial sleepu (int14 r6 rtc-deep trial: S-RTC open for testing, deep default; TEST-ONLY unattended sleep switches: sleep on the charger, deep with a USB host, plan s2idle 45 s then deep 120 s)";

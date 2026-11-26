@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte TRIAL ONLY: self-recovery from a stuck system sleep cycle
+ * (Documentation/crownlte/sleep-1.md section 19, the r17 deep resume hang).
+ * Trial DTBs only, never a daily DTB. Include after
+ * exynos9810-crownlte-int16-fw-path.dtsi (this file replaces its bootargs).
+ *
+ *  - trial-sleep-watch (drivers/soc/samsung/exynos9810-sleep-watch.c): a
+ *    cycle that is not done within 15 s of awake time from dpm_prepare to
+ *    the end of dpm_complete gets a stall report (per-CPU interrupted
+ *    context, GIC pending/active state, busiest IRQs, device PM callbacks
+ *    in flight), the CL0 watchdog's final stop and a panic. Deep cycles
+ *    also log their phases and every resume callback >= 2 ms.
+ *  - softlockup_panic=1: the backstop for a CPU that stops scheduling
+ *    outside a sleep cycle (or if the watch never fires): the soft lockup
+ *    report (20-24 s) panics instead of repeating for an hour (r17).
+ *    The 15 s budget makes the watch fire first in a stuck cycle.
+ *
+ * After the panic: ramoops keeps the last ~27 KB of dmesg in its 16 KB
+ * dmesg record (deflate) and the console ring; panic=30 restarts are refused
+ * by the diagnostic restart guard, and the CL0 watchdog (no longer petted)
+ * resets the SoC within its timeout (30 s, 60 s while a deep suspend keeps
+ * it armed); the shim then boots Lineage.
+ */
+
+&{/} {
+	trial-sleep-watch {
+		compatible = "samsung,exynos9810-trial-sleep-watch";
+		samsung,cycle-budget-ms = <15000>;
+		samsung,gic = <&{/soc@0/interrupt-controller@10101000}>;
+	};
+};
+
+&{/chosen} {
+	bootargs = "panic=30 ro sched_verbose no_console_suspend firmware_class.path=/vendor/firmware softlockup_panic=1";
+};
