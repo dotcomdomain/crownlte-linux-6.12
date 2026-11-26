@@ -1255,3 +1255,72 @@ d4c98b0a58e42ddcd409314685de61e6a239c82961b783bccb28409cbedd9686; trial DTB
 `keep-armed-in-suspend` on the watchdog and the budget 0xea60). Saved together in
 `/mnt/ssd/int16-tools/ko-sleepu-r18-pre` (refreshed). W=1: `s3c2410_wdt.o`,
 `exynos9810-sleep-watch.o`, `exynos9810-diagnostic-restart.o`: 0 warnings. Build-only, not run.
+
+### 19.7 Fix round 4 (2026-11-26): the CL0 window, the soft lockup route, STACKTRACE
+
+- **CL0 window** (HIGH FAULT). With CL0 kept counting through s2idle (19.6), a missed 15 s wake
+  alarm while a CPU still runs timers and schedules left the watchdog core's worker (and any
+  user-space `/dev/watchdog` keepalive) reloading CL0, and the watch's own timer is cancelled in
+  `s2idle_enter()`: nothing reset the phone. Now the watch holds a window from its arming at
+  `dpm_prepare` to the end of `dpm_complete` (`s3c2410wdt_crownlte_sleep_hold()`, set and
+  released under `wdt->lock`). In it `.ping` and `.start` of the watchdog core return `-EBUSY`
+  with nothing written, `.stop` and `.set_timeout` refuse as under a deadline, all decided under
+  the lock the window is set under, so no core or user ping lands after the window began. CL0
+  runs on the window's own count, budget + `E9SW_CL0_MARGIN_MS` = 80 s (block maximum 82 s at
+  26 MHz; computed at the watch's probe, `s3c2410wdt_crownlte_hold_setup()`, the probe warns if
+  it leaves < 5 s over the budget), loaded with a reload when the window opens; the kept-armed
+  suspend keeps that count instead of 60 s and its resume restores it. Reloads in the window:
+  PM progress (`s3c2410wdt_crownlte_hold_pet()` from the watch's tracepoints, at most once per
+  second, outside `e9sw.lock`; s2idle wake included), the suspend driver's pings around its
+  firmware call, the driver's own suspend/resume. At the end the run-time timing (30 s) comes
+  back with a reload (only shortened, without one, after a final stop; untouched once the
+  recovery owns CL0) and the core pets again. So a cycle without progress resets 80 s after the
+  last reload, and an awake stall is still the watch's: its act comes at 60.3 s after the last
+  progress, CL0 not before 79 s.
+- **Keepalive in flight after the proof** (LOW): covered for core and user keepalives (none can
+  pass the lock-held check once the window is set, and the window precedes any recovery in the
+  cycle). The writers left (progress pet, suspend driver ping, own suspend/resume) check
+  `rescue` under the lock; only a holder wedged past the recovery's 100 ms bound could land one
+  WTCNT reload after a proof, which postpones the reset by at most one backstop count (the
+  recovery set `wdt->count` to it) and never stops or masks it.
+- **Soft lockup panic route** (lead addition). With `softlockup_panic=1` an r17-type stall
+  panics at 20-24 s, before the watch's report. The panic notifier now, for every panic inside
+  an armed cycle that is not the watch's own, prints a compact report first, then the CL0 final
+  stop: the panic CPU's line (interrupted pc, GICC HPPIR/RPR, its banked SGI/PPI pending/active,
+  its 3 busiest IRQs since `dpm_prepare`), for every other CPU whether it stopped for the panic
+  (`cpu_online()` after `smp_send_stop()`: still online = did not answer, interrupts off?) and
+  its busiest IRQs (kstat counters are memory), the distributor's pending+enabled and active
+  SPIs, the callbacks in flight. Not included: the other CPUs' pc and banked GIC state (only
+  readable on them; no IPI to stopped CPUs); the soft lockup report already printed the stuck
+  CPU's registers. No blocking: `e9sw.lock` and the irq_desc locks by bounded trylock (1 ms),
+  output through `e9sw_emit()` within the 10 KiB bound with room kept for the CL0 lines. The
+  detector's panic inside a cycle is bound like the watch's own (`e9sw_panic_kind()`: a cycle
+  armed, exactly `"softlockup: hung tasks"` as in `kernel/watchdog.c`, hard interrupt context,
+  `TAINT_SOFTLOCKUP` set), so the guard's checked SWRESET (trial DT property, panic CPU, CAL,
+  revision, INFORM, 0x41c, DFD) returns the phone at `panic=30`; CL0 (60 s backstop) stays
+  behind it. Any other panic keeps its restart refused.
+- **STACKTRACE=n build** (MED NORMAL). The stack lines moved into `e9sw_task_stacks()` under
+  `#ifdef CONFIG_STACKTRACE` (else one "not available" line). Proof: this config cannot turn
+  STACKTRACE off (KFENCE and STACKDEPOT select it), so the object was compiled with kbuild's exact
+  command line plus `-include` of a header that undefines `CONFIG_STACKTRACE`: HEAD fails
+  (`:598` `stack_trace_save_tsk` undeclared), the fix compiles without warnings.
+
+**Timeline**: awake stall -> report at last progress + 60 s -> +0.3 s CL0 backstop, panic ->
++30 s SWRESET -> Lineage (CL0 60 s after the act as backstop). CPU stops scheduling -> soft
+lockup panic 20-24 s -> notifier: bound, CPU/GIC report, CL0 final stop -> +30 s SWRESET ->
+Lineage. Missed s2idle wake or frozen ticks -> no reload -> CL0 80 s after the last one ->
+Lineage. Other panic in a cycle -> report, CL0 final stop, restart refused -> CL0 60 s.
+
+**Host tests**: `crownlte-wdt-rearm-test.py` + without the window core pings keep a missed wake
+alive (the fault); in it core and user pings/start/stop/timeout refused and CL0 resets 79-81 s
+after the suspend's reload; a healthy cycle restores 30 s with a reload and the core pets again;
+stalls right after the window's, the suspend's and the resume's reload are not reset before
+60.3 s; progress keeps a 600 s cycle alive; the window's end after the recovery and after a
+final stop. 200 336 checks; 34 mutants, 34 caught (11 new). `e9810-sleep-watch-test.sh/.c` +
+the soft lockup binding (each condition, message variants), window count vs trial budget and
+block maximum, pet rate; structure: window before arming / after the timer, pets outside the
+lock, ops gated, report before the CL0 stop with only a bounded trylock and no IPI, the
+`kernel/watchdog.c` panic line, the STACKTRACE guard. 482 995 checks; 9 ad-hoc mutants: 8 caught,
+1 equivalent (`timeout_s >= 0`: a zero count never meets the margin).
+`poweroff-test.py` PASS. Build, hashes: `/mnt/ssd/int16-tools/ko-sleepu-r18-pre/PROVENANCE`
+(DTB unchanged: comments only).

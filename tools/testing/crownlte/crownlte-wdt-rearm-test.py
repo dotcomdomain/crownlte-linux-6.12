@@ -63,7 +63,11 @@ FUNCS = ("s3c2410wdt_get_freq", "s3c2410wdt_disable_wdt_reset", "s3c2410wdt_mask
          "s3c2410wdt_keepalive", "__s3c2410wdt_stop", "s3c2410wdt_stop",
          "s3c2410wdt_calc_heartbeat", "__s3c2410wdt_apply_heartbeat",
          "__s3c2410wdt_set_heartbeat", "s3c2410wdt_set_heartbeat",
-         "s3c2410wdt_set_heartbeat_pet", "s3c2410wdt_start", "s3c2410wdt_lock_bounded",
+         "s3c2410wdt_set_heartbeat_pet", "s3c2410wdt_ops_ping", "s3c2410wdt_ops_stop",
+         "s3c2410wdt_ops_set_timeout", "__s3c2410wdt_start", "s3c2410wdt_start",
+         "s3c2410wdt_ops_start", "s3c2410wdt_lock_bounded",
+         "s3c2410wdt_crownlte_hold_setup", "s3c2410wdt_crownlte_sleep_hold",
+         "s3c2410wdt_crownlte_hold_pet",
          "s3c2410wdt_crownlte_prove", "s3c2410wdt_crownlte_stop_petting_rearm",
          "s3c2410wdt_suspend_keep_armed", "s3c2410wdt_suspend", "s3c2410wdt_resume")
 
@@ -130,6 +134,7 @@ typedef int64_t s64;
 #define smp_store_release(p, v) (*(p) = (v))
 #define mb() ((void)0)
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define min(a, b) ((a) < (b) ? (a) : (b))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define div_u64(a, b) ((u64)(a) / (b))
 #define BUILD_BUG_ON(c) do { char b_[(c) ? -1 : 1]; (void)b_; } while (0)
@@ -473,6 +478,41 @@ static void expect_reset_window(u64 from, double lo, double hi)
 	CHECK(t >= lo && t <= hi, "reset after %.2f s, want %.1f..%.1f s", t, lo, hi);
 }
 
+/*
+ * fix4: a CPU that still runs timers while a cycle is stuck (a missed
+ * s2idle wake): the watchdog core's worker pings every 5 s; with @user,
+ * user space every 10 s pings, starts, stops and sets a new timeout.
+ * Until the reset or @cap_s after @from. refused: -EBUSY answers.
+ */
+static int refused;
+static void pings_until(u64 from, int cap_s, int user)
+{
+	int k = 0;
+
+	refused = 0;
+	while (!reset_fired && now_ns - from < (u64)cap_s * 1000000000ULL) {
+		advance(5000000000ULL);
+		if (reset_fired)
+			break;
+		refused += s3c2410wdt_ops_ping(&W.wdt_device) == -EBUSY;
+		if (user && (++k % 2) == 0) {
+			refused += s3c2410wdt_ops_ping(&W.wdt_device) == -EBUSY;
+			refused += s3c2410wdt_ops_start(&W.wdt_device) == -EBUSY;
+			refused += s3c2410wdt_ops_stop(&W.wdt_device) == -EBUSY;
+			refused += s3c2410wdt_ops_set_timeout(&W.wdt_device, 30) == -EBUSY;
+		}
+	}
+}
+
+/* fix4: the window of a trial with samsung,keep-armed-in-suspend, held */
+static void window_on(void)
+{
+	W.keep_armed_suspend = true;
+	CHECK(s3c2410wdt_crownlte_hold_setup(80) == 80, "hold setup");
+	CHECK(s3c2410wdt_crownlte_sleep_hold(true) == 80, "window on: timeout %u", W.wdt_device.timeout);
+	CHECK(W.sw_hold && W.hold_retimed && W.hold_saved.timeout == 30, "window state");
+}
+
 /* reference for crownlte_wdt_proof_faults() */
 static unsigned int ref_faults(const struct crownlte_wdt_proof *p)
 {
@@ -795,6 +835,93 @@ int main(void)
 	cname = "NULL proof"; world();
 	CHECK(s3c2410wdt_crownlte_stop_petting_rearm("sleep watch", NULL) == 60, "NULL proof");
 
+	/* ---- fix4 item 1: the sleep watch's window ---- */
+	cname = "fix4: without the window core pings keep a missed s2idle wake alive"; world();
+	W.keep_armed_suspend = true;
+	CHECK(s3c2410wdt_suspend(&D) == 0, "suspend");
+	t0 = now_ns; pings_until(t0, 400, 1);
+	CHECK(!reset_fired && refused == 0, "reset %d refused %d (the fault the window closes)", reset_fired, refused);
+
+	cname = "fix4: missed s2idle wake in the window: CL0 expires"; world();
+	window_on();
+	advance(300000000ULL);
+	CHECK(s3c2410wdt_crownlte_hold_pet() == 0, "progress pet in the window");
+	advance(200000000ULL);
+	CHECK(s3c2410wdt_suspend(&D) == 0 && W.wdt_device.timeout == 80, "kept-armed suspend at %u s", W.wdt_device.timeout);
+	t0 = now_ns; pings_until(t0, 400, 1);
+	CHECK(reset_fired && refused > 20, "reset %d, refused %d", reset_fired, refused);
+	CHECK(reset_fired && reset_at_ns - t0 >= 79000000000ULL && reset_at_ns - t0 <= 81000000000ULL,
+	      "reset %.2f s after the suspend's reload, want 79..81", (double)(reset_at_ns - t0) / 1e9);
+	CHECK(!lockdep_bad, "lock not held %d times", lockdep_bad);
+
+	cname = "fix4: healthy s2idle cycle, then the core pets again"; world();
+	{ struct s3c2410wdt_hb rt; s3c2410wdt_calc_heartbeat(&W, 30, &rt);
+	  window_on();
+	  CHECK(s3c2410wdt_crownlte_sleep_hold(true) == 80 && W.hold_saved.timeout == 30, "second on kept the saved timing");
+	  CHECK(s3c2410wdt_ops_ping(&W.wdt_device) == -EBUSY, "core ping in the window");
+	  advance(300000000ULL); s3c2410wdt_crownlte_hold_pet();
+	  CHECK(s3c2410wdt_suspend(&D) == 0, "suspend");
+	  advance(15000000000ULL);			/* the wake alarm */
+	  CHECK(s3c2410wdt_resume(&D) == 0 && W.wdt_device.timeout == 80, "resume at %u s", W.wdt_device.timeout);
+	  advance(200000000ULL); s3c2410wdt_crownlte_hold_pet();
+	  CHECK(s3c2410wdt_crownlte_sleep_hold(false) == 30, "window off: timeout %u", W.wdt_device.timeout);
+	  CHECK(!W.sw_hold && W.count == rt.count && r_wtdat == rt.count &&
+		((r_wtcon >> 8) & 0xff) == rt.divisor - 1 && r_wtcnt == rt.count,
+		"run-time timing not back with a reload (WTCON %#x WTDAT %#x WTCNT %#x)", r_wtcon, r_wtdat, r_wtcnt);
+	  CHECK(s3c2410wdt_crownlte_hold_pet() == -EBUSY, "progress pet outside the window");
+	  t0 = now_ns; pings_until(t0, 300, 1);
+	  CHECK(!reset_fired && refused == 0, "after the window: reset %d refused %d", reset_fired, refused); }
+
+	cname = "fix4: stall right after a reload: CL0 only after the watch (budget 60 s + 300 ms)"; world();
+	window_on();				/* stall in prepare */
+	advance(60300000000ULL);
+	CHECK(!reset_fired, "CL0 reset before the watch acted (prepare)");
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	expect_reset_window(t0, 59.0, 60.5);
+	world(); window_on();			/* stall in suspend_late, after the suspend's reload */
+	CHECK(s3c2410wdt_suspend(&D) == 0, "suspend");
+	advance(60300000000ULL);
+	CHECK(!reset_fired, "CL0 reset before the watch acted (after suspend)");
+	world(); window_on();			/* stall after the resume's reload, no watch: CL0 */
+	CHECK(s3c2410wdt_suspend(&D) == 0, "suspend");
+	advance(15000000000ULL);
+	s3c2410wdt_resume(&D);
+	t0 = now_ns; advance(60300000000ULL);
+	CHECK(!reset_fired, "CL0 reset before the watch acted (after resume)");
+	pings_until(now_ns, 100, 1);
+	CHECK(reset_fired && reset_at_ns - t0 >= 79000000000ULL && reset_at_ns - t0 <= 81000000000ULL,
+	      "reset %.2f s after the resume, want 79..81", reset_fired ? (double)(reset_at_ns - t0) / 1e9 : -1.0);
+	world(); window_on();			/* progress keeps a slow cycle alive */
+	for (i = 0; i < 20; i++) {
+		advance(30000000000ULL);
+		CHECK(s3c2410wdt_crownlte_hold_pet() == 0, "pet %d", i);
+	}
+	CHECK(!reset_fired, "a progressing 600 s cycle was reset");
+
+	cname = "fix4: after the recovery the window's end keeps its backstop"; world();
+	window_on();
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	advance(10000000000ULL);
+	s3c2410wdt_crownlte_sleep_hold(false);
+	CHECK(on_backstop() && s3c2410wdt_crownlte_hold_pet() == -EBUSY, "window end retimed the rescued counter (WTCON %#x)", r_wtcon);
+	expect_reset_window(t0, 59.0, 60.5);
+
+	cname = "fix4: final stop in the window: its end only shortens"; world();
+	window_on();
+	advance(10000000000ULL);
+	{ unsigned long f; spin_lock_irqsave(&W.lock, f); __s3c2410wdt_final_stop(&W, "audio A2"); spin_unlock_irqrestore(&W.lock, f); }
+	advance(10000000000ULL);
+	{ u32 c0 = r_wtcnt; s3c2410wdt_crownlte_sleep_hold(false);
+	  CHECK(r_wtcnt <= c0 && W.wdt_device.timeout == 30, "window end after a final stop: WTCNT %#x -> %#x, %u s", c0, r_wtcnt,
+		W.wdt_device.timeout); }
+	t0 = now_ns; pings_until(t0, 200, 1);
+	CHECK(reset_fired && reset_at_ns - t0 <= 31000000000ULL, "reset %.2f s after the window end, want <= 31", reset_fired ? (double)(reset_at_ns - t0) / 1e9 : -1.0);
+
+	cname = "fix4: no instance"; world();
+	s3c2410wdt_crownlte = NULL;
+	CHECK(s3c2410wdt_crownlte_hold_setup(80) == -ENODEV && s3c2410wdt_crownlte_sleep_hold(true) == -ENODEV &&
+	      s3c2410wdt_crownlte_hold_pet() == -ENODEV, "-ENODEV");
+
 	cname = "proof faults vs reference"; srand(1);
 	for (i = 0; i < 200000; i++) {
 		struct crownlte_wdt_proof q = { 0 };
@@ -861,6 +988,28 @@ MUTANTS = {
                            "\t\twritel(hb->count, wdt->reg_base + S3C2410_WTCNT);\n\twritel(wtcon, wdt->reg_base + S3C2410_WTCON);\n\twdt->count"),
     "rescue-never-published": ("\tagain = READ_ONCE(wdt->rescue);\n\tWRITE_ONCE(wdt->rescue, true);\n",
                             "\tagain = READ_ONCE(wdt->rescue);\n"),
+    # fix4: the sleep watch's window
+    "ping-ignores-window": ("\tif (core && wdt->sw_hold)\n\t\tret = -EBUSY;\n", "\tif (0)\n\t\tret = -EBUSY;\n"),
+    "start-ignores-window": ("\tif (core && wdt->sw_hold) {\n", "\tif (0) {\n"),
+    "stop-ignores-window": ("\tif (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns || wdt->sw_hold ||\n"
+                            "\t    !s3c2410wdt_may_pet(wdt))\n\t\tret = -EBUSY;\n\telse\n\t\t__s3c2410wdt_stop(wdt);",
+                            "\tif (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns ||\n"
+                            "\t    !s3c2410wdt_may_pet(wdt))\n\t\tret = -EBUSY;\n\telse\n\t\t__s3c2410wdt_stop(wdt);"),
+    "timeout-ignores-window": ("\tif (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns || wdt->sw_hold ||\n"
+                               "\t    !s3c2410wdt_may_pet(wdt))\n\t\tret = -EBUSY;\n\telse\n\t\tret = __s3c2410wdt_apply_heartbeat(",
+                               "\tif (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns ||\n"
+                               "\t    !s3c2410wdt_may_pet(wdt))\n\t\tret = -EBUSY;\n\telse\n\t\tret = __s3c2410wdt_apply_heartbeat("),
+    "window-no-retime": ("\t\t\twdt->hold_retimed = !__s3c2410wdt_apply_heartbeat(wdt,\n\t\t\t\t\t\t\t&wdt->hold_hb, true);",
+                         "\t\t\twdt->hold_retimed = false;"),
+    "suspend-ignores-window": ("\t\tt = wdt->hold_hb.timeout;\n", "\t\t;\n"),
+    "window-end-no-restore": ("\t\tif (wdt->hold_retimed && !READ_ONCE(wdt->rescue) &&\n",
+                              "\t\tif (0 && wdt->hold_retimed && !READ_ONCE(wdt->rescue) &&\n"),
+    "window-end-retimes-rescue": ("\t\tif (wdt->hold_retimed && !READ_ONCE(wdt->rescue) &&\n",
+                                  "\t\tif (wdt->hold_retimed &&\n"),
+    "second-on-overwrites": ("\tif (on && !wdt->sw_hold) {\n", "\tif (on) {\n"),
+    "pet-outside-window": ("\tif (wdt->sw_hold && !READ_ONCE(wdt->rescue) &&\n\t    (readl(",
+                           "\tif (!READ_ONCE(wdt->rescue) &&\n\t    (readl("),
+    "pet-no-reload": ("\t\twritel(wdt->count, wdt->reg_base + S3C2410_WTCNT);\n\t\tret = 0;\n", "\t\tret = 0;\n"),
 }
 
 

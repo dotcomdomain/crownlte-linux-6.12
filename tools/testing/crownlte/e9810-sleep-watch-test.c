@@ -554,6 +554,66 @@ static void test_misc(void)
 	CHECK(e9sw_gic_bits(0, ~0U, 0, false) == 0, "disabled pending hidden");
 }
 
+/*
+ * fix4: the soft lockup panic's binding, the CL0 window's count against
+ * the trial budget and the block's longest count, the progress pet rate.
+ */
+static void test_fix4(unsigned long budget_ms)
+{
+	static const char own[] =
+		"sleep watch: s2idle cycle 2 stuck in suspend (TRIAL ONLY, 0123456789abcdef)";
+	static const char * const not_sl[] = {
+		"softlockup: hung task", "softlockup: hung tasks ",
+		"Softlockup: hung tasks", "softlockup: hung tasks\n", "",
+		"hardlockup: hung tasks", "Fatal exception in interrupt",
+		"Asynchronous SError Interrupt",
+	};
+	/* CL0: 26 MHz / 128 / 256, 0xffff (s3c2410wdt_max_timeout()) */
+	const int block_max_s = (int)((0xffffULL * 256 * 128) / 26000000ULL);
+	int hold_s;
+	unsigned int i;
+
+	CHECK(!strcmp(E9SW_SOFTLOCKUP_MSG, "softlockup: hung tasks"), "message");
+	CHECK(e9sw_panic_kind(3, 2, own, own, true, true, true) == E9SW_PANIC_OWN,
+	      "own panic");
+	CHECK(e9sw_panic_kind(3, 2, own, own, false, false, false) == E9SW_PANIC_OWN,
+	      "own panic, any context");
+	CHECK(e9sw_panic_kind(0, 2, E9SW_SOFTLOCKUP_MSG, own, true, true, true) ==
+	      E9SW_PANIC_SOFTLOCKUP, "soft lockup in a cycle");
+	CHECK(e9sw_panic_kind(1, 0, E9SW_SOFTLOCKUP_MSG, own, true, true, true) ==
+	      E9SW_PANIC_SOFTLOCKUP, "soft lockup on the CPU the watch marked");
+	CHECK(e9sw_panic_kind(0, 2, E9SW_SOFTLOCKUP_MSG, own, false, true, true) ==
+	      E9SW_PANIC_OTHER, "soft lockup outside a cycle");
+	CHECK(e9sw_panic_kind(0, 2, E9SW_SOFTLOCKUP_MSG, own, true, false, true) ==
+	      E9SW_PANIC_OTHER, "that message outside hard interrupt context");
+	CHECK(e9sw_panic_kind(0, 2, E9SW_SOFTLOCKUP_MSG, own, true, true, false) ==
+	      E9SW_PANIC_OTHER, "that message without TAINT_SOFTLOCKUP");
+	CHECK(e9sw_panic_kind(0, 2, NULL, own, true, true, true) == E9SW_PANIC_OTHER,
+	      "no message");
+	for (i = 0; i < sizeof(not_sl) / sizeof(not_sl[0]); i++)
+		CHECK(e9sw_panic_kind(0, 2, not_sl[i], own, true, true, true) ==
+		      E9SW_PANIC_OTHER, "'%s' bound", not_sl[i]);
+
+	CHECK(e9sw_hold_timeout_s(60000) == 80, "60 s budget: 80 s window");
+	CHECK(e9sw_hold_timeout_s(60001) == 81, "rounded up");
+	CHECK(e9sw_hold_ok(65, 60000) && !e9sw_hold_ok(64, 60000), "5 s margin");
+	CHECK(!e9sw_hold_ok(0, 2000) && !e9sw_hold_ok(-19, 2000), "no count");
+	CHECK(block_max_s == 82, "block max %d s", block_max_s);
+	/* the trial budget: the window the driver can load outlasts it */
+	hold_s = (int)e9sw_hold_timeout_s(budget_ms);
+	if (hold_s > block_max_s)
+		hold_s = block_max_s;
+	CHECK(e9sw_hold_ok(hold_s, budget_ms),
+	      "trial budget %lu ms: CL0 window %d s too short", budget_ms, hold_s);
+	CHECK(!e9sw_hold_ok(block_max_s, E9SW_BUDGET_MAX_MS),
+	      "the largest budget cannot be covered (probe warns)");
+
+	CHECK(e9sw_pet_due(1000000000ULL, 0), "1 s: due");
+	CHECK(!e9sw_pet_due(999999999ULL, 0), "under 1 s: not due");
+	CHECK(e9sw_pet_due(3000000000ULL, 2000000000ULL), "1 s later");
+	CHECK(!e9sw_pet_due(5, 10), "earlier stamp: not due");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
@@ -565,6 +625,7 @@ int main(int argc, char **argv)
 	test_stall_rules(strtoul(argv[1], NULL, 0));
 	test_verdict();
 	test_panic_binding();
+	test_fix4(strtoul(argv[1], NULL, 0));
 	test_phases(argc - 1, argv + 1);
 	test_lines();
 	test_budget();

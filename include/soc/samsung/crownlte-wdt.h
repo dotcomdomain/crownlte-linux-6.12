@@ -18,6 +18,13 @@
  * direct MMIO, never the regmap lock. The block between the pure
  * markers also builds on the host (tools/testing/crownlte/
  * crownlte-wdt-rearm-test.sh) after <stdbool.h> and u32/u64 typedefs.
+ *
+ * s3c2410wdt_crownlte_hold_setup() / _sleep_hold() / _hold_pet() (trial
+ * sleep watch only): its window from dpm_prepare to the end of
+ * dpm_complete, in which the watchdog core and user space can no longer
+ * reload, start, stop or retime CL0, CL0 runs on a count longer than the
+ * watch's budget, and only PM progress (the watch), the suspend driver's
+ * pings and the driver's own suspend/resume reload it.
  */
 #ifndef __SOC_SAMSUNG_CROWNLTE_WDT_H
 #define __SOC_SAMSUNG_CROWNLTE_WDT_H
@@ -96,6 +103,9 @@ int s3c2410wdt_crownlte_stop_petting_rearm(const char *why,
 					   struct crownlte_wdt_proof *proof);
 int s3c2410wdt_crownlte_set_deadline(u64 boot_ns);
 bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st);
+int s3c2410wdt_crownlte_hold_setup(unsigned int timeout);
+int s3c2410wdt_crownlte_sleep_hold(bool on);
+int s3c2410wdt_crownlte_hold_pet(void);
 #else
 static inline int s3c2410wdt_crownlte_ping(void)
 {
@@ -121,6 +131,21 @@ static inline int s3c2410wdt_crownlte_set_deadline(u64 boot_ns)
 static inline bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st)
 {
 	return false;
+}
+
+static inline int s3c2410wdt_crownlte_hold_setup(unsigned int timeout)
+{
+	return -ENODEV;
+}
+
+static inline int s3c2410wdt_crownlte_sleep_hold(bool on)
+{
+	return -ENODEV;
+}
+
+static inline int s3c2410wdt_crownlte_hold_pet(void)
+{
+	return -ENODEV;
 }
 #endif
 

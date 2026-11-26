@@ -256,6 +256,76 @@ static inline bool e9sw_panic_binds(int pending, unsigned int cpu,
 }
 
 /*
+ * fix4: the soft lockup detector's panic (kernel/watchdog.c
+ * watchdog_timer_fn(), softlockup_panic=1) inside a watched cycle gets the
+ * same SWRESET exception: it comes at 20-24 s, before the watch's budget,
+ * on the CPU that stopped scheduling (the r17 GIC livelock). Bound exactly:
+ * a cycle armed, that message, raised in hard interrupt context (the
+ * detector's hrtimer) right after TAINT_SOFTLOCKUP was set. An oops, an
+ * SError, a nested panic or a soft lockup outside a cycle is none of it.
+ * If the kernel's message ever changes, nothing binds (CL0 stays the
+ * reset): never a wider exception.
+ */
+#define E9SW_SOFTLOCKUP_MSG	"softlockup: hung tasks"
+
+enum e9sw_panic_kind {
+	E9SW_PANIC_OTHER,	/* no exception; inside a cycle: report + CL0 */
+	E9SW_PANIC_OWN,		/* the watch's own stall panic */
+	E9SW_PANIC_SOFTLOCKUP,	/* the soft lockup panic of a watched cycle */
+};
+
+static inline enum e9sw_panic_kind e9sw_panic_kind(int pending, unsigned int cpu,
+						   const char *msg,
+						   const char *own, bool armed,
+						   bool hardirq,
+						   bool softlockup_taint)
+{
+	if (e9sw_panic_binds(pending, cpu, msg, own))
+		return E9SW_PANIC_OWN;
+	if (armed && hardirq && softlockup_taint && msg &&
+	    !strcmp(msg, E9SW_SOFTLOCKUP_MSG))
+		return E9SW_PANIC_SOFTLOCKUP;
+	return E9SW_PANIC_OTHER;
+}
+
+/*
+ * fix4: CL0 in the watch's window (dpm_prepare to the end of dpm_complete)
+ * is reloaded only on PM progress (at most every E9SW_PET_MS) and by the
+ * driver's own suspend/resume, never by the watchdog core or user space,
+ * so a cycle stuck while a CPU still runs timers (a missed s2idle wake)
+ * resets. Its count must outlast the watch's budget, its 300 ms
+ * confirmation and the report, so the watch's report and panic come first:
+ * the window's timeout is the budget + E9SW_CL0_MARGIN_MS (s, rounded up;
+ * the driver caps it at the block's longest count), and the watch warns
+ * at probe if what the driver could load leaves less than
+ * E9SW_CL0_MIN_MARGIN_MS.
+ */
+#define E9SW_CL0_MARGIN_MS	20000U
+#define E9SW_CL0_MIN_MARGIN_MS	5000U
+#define E9SW_PET_MS		1000U
+
+static inline unsigned int e9sw_hold_timeout_s(unsigned int budget_ms)
+{
+	return (budget_ms + E9SW_CL0_MARGIN_MS + 999U) / 1000U;
+}
+
+static inline bool e9sw_hold_ok(int timeout_s, unsigned int budget_ms)
+{
+	return timeout_s > 0 && (unsigned long long)timeout_s * 1000ULL >=
+	       (unsigned long long)budget_ms + E9SW_CL0_MIN_MARGIN_MS;
+}
+
+/*
+ * PM progress at @now reloads CL0 if E9SW_PET_MS passed since @last (ns;
+ * a stamp from a CPU whose clock read was later counts as now: not due).
+ */
+static inline bool e9sw_pet_due(unsigned long long now,
+				unsigned long long last)
+{
+	return now >= last && now - last >= E9SW_PET_MS * 1000000ULL;
+}
+
+/*
  * Most frequent interrupts: @t[0..n) sorted by count, descending, unused
  * entries irq -1 count 0. A zero count is never entered; on equal counts
  * the entry added first stays first.
@@ -324,8 +394,8 @@ static inline unsigned int e9sw_gic_bits(unsigned int en, unsigned int pend,
 
 /*
  * For the restart guard: the panic being restarted on @cpu is the watch's
- * own stall panic, bound by its panic notifier (e9sw_panic_binds()). Any
- * context.
+ * own stall panic or the soft lockup panic of a watched cycle, bound by its
+ * panic notifier (e9sw_panic_kind()). Any context.
  */
 #if IS_ENABLED(CONFIG_EXYNOS9810_SLEEP)
 bool exynos9810_sleep_watch_panicked(unsigned int cpu);

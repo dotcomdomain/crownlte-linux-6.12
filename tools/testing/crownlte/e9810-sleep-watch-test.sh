@@ -15,7 +15,12 @@
 #    stage 2, the report bounded to the ramoops records, the IRQ name read
 #    under desc->lock, the panic notifier's binding, the restart guard's
 #    exception (0x41c checked twice, never next to the panic-restart route)
-#    and the stall-to-reset timeline.
+#    and the stall-to-reset timeline;
+#  - fix4: the CL0 window (held from the arming to the end of dpm_complete,
+#    pets on progress only outside e9sw.lock, the core's ops gated), the
+#    stack lines only with CONFIG_STACKTRACE, the panic notifier's report
+#    before its CL0 final stop (bounded trylock, no IPI) and the soft
+#    lockup binding against kernel/watchdog.c.
 # Usage: tools/testing/crownlte/e9810-sleep-watch-test.sh   (from the kernel tree)
 set -eu
 t=$(mktemp -d)
@@ -52,7 +57,8 @@ fn() { sed -n "/^static [a-z0-9_ *]*$1(/,/^}/p" "$drv"; }
 for f in e9sw_tp_phase e9sw_tp_cb_start e9sw_tp_cb_end e9sw_arm e9sw_disarm \
 	e9sw_snapshot e9sw_fire e9sw_stage1 e9sw_stage2 e9sw_cpu_report \
 	e9sw_irq_name e9sw_panic_notify e9sw_wdt_report e9sw_s2idle \
-	e9sw_progress e9sw_now; do
+	e9sw_progress e9sw_now e9sw_irq_top e9sw_cpu_line e9sw_panic_report \
+	e9sw_task_stacks e9sw_cl0_pet; do
 	[ -n "$(fn $f)" ] || fail "function $f not found"
 done
 # tracepoint probes and the hard-IRQ paths never sleep or allocate
@@ -60,7 +66,8 @@ for f in e9sw_tp_phase e9sw_tp_cb_start e9sw_tp_cb_end e9sw_arm e9sw_disarm \
 	e9sw_snapshot e9sw_fire e9sw_stage1 e9sw_stage2 e9sw_cpu_report \
 	e9sw_gic_spis e9sw_show_cb e9sw_irq_name e9sw_intid_fmt \
 	e9sw_panic_notify e9sw_wdt_report e9sw_wdt_reassert e9sw_s2idle \
-	e9sw_progress; do
+	e9sw_progress e9sw_irq_top e9sw_cpu_line e9sw_panic_report \
+	e9sw_task_stacks e9sw_cl0_pet; do
 	if fn $f | grep -qE 'GFP_KERNEL|kmalloc|kzalloc|kcalloc|mutex_|msleep|usleep|might_sleep|schedule\(|wait_for_|(^|[^_])spin_lock'; then
 		fail "$f may sleep or uses a sleeping lock"
 	fi
@@ -114,7 +121,7 @@ fn e9sw_disarm | awk '/raw_spin_unlock_irqrestore/{u=NR} /hrtimer_cancel\(&e9sw.
 # re-assert of CL0 (fix3), the flag, the panic
 fn e9sw_stage2 | awk '/atomic_add\(E9SW_WDT_RESERVE, &e9sw_out\);/ && !v{v=NR}
 	/stop_petting_rearm/ && !w{w=NR} /e9sw_wdt_report\(ret, &proof\)/ && !r{r=NR}
-	/e9sw_show_cb\("in flight"/ && !i{i=NR} /stack_trace_save_tsk/ && !s{s=NR}
+	/e9sw_show_cb\("in flight"/ && !i{i=NR} /e9sw_task_stacks\(show, nf\);/ && !s{s=NR}
 	/e9sw_wdt_reassert\("sleep watch: before its panic"\);/ && !x{x=NR}
 	/WRITE_ONCE\(e9sw_panic_cpu, smp_processor_id\(\) \+ 1\)/ && !f{f=NR} /panic\("%s", e9sw_panic_msg\)/ && !p{p=NR}
 	/e9sw_emit|pr_emerg/ && !e{e=NR}
@@ -127,18 +134,24 @@ fn e9sw_stage2 | awk '/raw_spin_lock_irqsave/{l=1} /raw_spin_unlock_irqrestore/{
 # fix3 item 7: stacks as bounded lines through e9sw_emit (bytes counted), never
 # a whole-stack dump
 grep -qE 'sched_show_task|show_stack|dump_stack' "$drv" && fail "an unbounded stack dump"
-fn e9sw_stage2 | grep -q 'n = stack_trace_save_tsk(show\[i\].task, ent, ARRAY_SIZE(ent), 0);' &&
-	fn e9sw_stage2 | grep -q 'unsigned long ent\[E9SW_STACK_DEPTH\];' &&
-	fn e9sw_stage2 | grep -q 'e9sw_emit("stack %s:%d:%s\\n", show\[i\].task->comm,' ||
+fn e9sw_task_stacks | grep -q 'n = stack_trace_save_tsk(show\[i\].task, ent, ARRAY_SIZE(ent), 0);' &&
+	fn e9sw_task_stacks | grep -q 'unsigned long ent\[E9SW_STACK_DEPTH\];' &&
+	fn e9sw_task_stacks | grep -q 'e9sw_emit("stack %s:%d:%s\\n", show\[i\].task->comm,' ||
 	fail "stack lines not bounded or not through e9sw_emit"
-fn e9sw_stage2 | grep -q 'stacks < E9SW_STACKS' || fail "stacks not capped"
+fn e9sw_task_stacks | grep -q 'stacks < E9SW_STACKS' || fail "stacks not capped"
+# fix4 item 2: the stack API only with CONFIG_STACKTRACE (undeclared without)
+[ "$(grep -c 'stack_trace_save' "$drv")" = 1 ] || fail "stack API used outside e9sw_task_stacks"
+fn e9sw_task_stacks | awk '/^#ifdef CONFIG_STACKTRACE$/{a=NR} /stack_trace_save_tsk/{s=NR} /^#else$/{e=NR}
+	/^#endif$/{z=NR} /CONFIG_STACKTRACE off/{o=NR} END{exit !(a && s && e && z && o && a < s && s < e && e < o && o < z)}' ||
+	fail "stack lines not guarded by CONFIG_STACKTRACE"
 # the re-assert line is printed outside the bound: reserved (three wdt lines)
 res=$(sed -n 's/^#define E9SW_WDT_RESERVE[[:space:]]*\([0-9]*\).*/\1/p' "$drv")
 [ -n "$res" ] && [ "$res" -ge $((3 * 320)) ] || fail "E9SW_WDT_RESERVE $res too small"
 fn e9sw_wdt_reassert | grep -q 's3c2410wdt_crownlte_stop_petting_rearm(when, &p);' ||
 	fail "re-assert not through the recovery"
 # the report lines go through the output bound
-for f in e9sw_cpu_report e9sw_gic_spis e9sw_stage1 e9sw_show_cb e9sw_wdt_report; do
+for f in e9sw_cpu_report e9sw_gic_spis e9sw_stage1 e9sw_show_cb e9sw_wdt_report \
+	e9sw_cpu_line e9sw_irq_top e9sw_panic_report e9sw_task_stacks; do
 	fn $f | grep -q 'pr_emerg' && fail "$f prints outside the output bound"
 done
 grep -q 'atomic_add_return(len + E9SW_LINE_OVERHEAD, &e9sw_out) >' "$drv" ||
@@ -166,12 +179,65 @@ fn e9sw_irq_name | grep -q 'rcu_read_lock();' || fail "irq_desc lookup outside R
 grep -q 'kernel/irq/manage.c' "$drv" || fail "teardown reference"
 # fix2 item 5: the notifier binds the exception to the exact message first;
 # any other panic unbinds it, and inside a cycle gets the CL0 final stop
-fn e9sw_panic_notify | awk '/e9sw_panic_binds\(READ_ONCE\(e9sw_panic_cpu\), cpu, msg,/ && !b{b=NR}
+fn e9sw_panic_notify | awk '/armed = READ_ONCE\(e9sw.armed\);/ && !r{r=NR}
+	/e9sw_panic_kind\(READ_ONCE\(e9sw_panic_cpu\), cpu, msg,/ && !b{b=NR}
 	/WRITE_ONCE\(e9sw_panic_bound, cpu \+ 1\)/ && !s{s=NR}
 	/WRITE_ONCE\(e9sw_panic_bound, 0\)/ && !u{u=NR}
-	/READ_ONCE\(e9sw.armed\)/ && !a{a=NR} /stop_petting_rearm/ && !w{w=NR}
-	END{exit !(b && s && u && a && w && b < s && s < u && u < a && a < w)}' ||
+	/if \(!armed\)/ && !a{a=NR} /stop_petting_rearm/ && !w{w=NR}
+	END{exit !(r && b && s && u && a && w && r < b && b < s && s < u && u < a && a < w)}' ||
 	fail "panic notifier binding/gate"
+# fix4 item 3: the soft lockup binding uses the exact context; inside a
+# cycle the compact report comes first, then CL0; the report never waits
+fn e9sw_panic_notify | tr -d '\n\t ' |
+	grep -q 'kind=e9sw_panic_kind(READ_ONCE(e9sw_panic_cpu),cpu,msg,e9sw_panic_msg,armed,in_hardirq(),test_taint(TAINT_SOFTLOCKUP));' ||
+	fail "soft lockup binding context"
+fn e9sw_panic_notify | awk '/if \(kind == E9SW_PANIC_SOFTLOCKUP\) \{/{k=NR}
+	/WRITE_ONCE\(e9sw_panic_bound, cpu \+ 1\)/{n++; last=NR} END{exit !(k && n == 2 && k < last)}' ||
+	fail "soft lockup kind does not bind"
+fn e9sw_panic_notify | awk '/if \(!armed\)/ && !a{a=NR} /atomic_set\(&e9sw_out, 2 \* E9SW_WDT_RESERVE\);/ && !o{o=NR}
+	/e9sw_panic_report\(cpu\);/ && !p{p=NR} /atomic_sub\(E9SW_WDT_RESERVE, &e9sw_out\);/ && !q{q=NR}
+	/stop_petting_rearm\("sleep watch: panic in a sleep cycle"/ && !w{w=NR} /e9sw_wdt_report\(ret, &proof\);/ && !x{x=NR}
+	END{exit !(a && o && p && q && w && x && a < o && o < p && p < q && q < w && w < x)}' ||
+	fail "panic report not before the CL0 final stop"
+grep -q '^#define E9SW_SOFTLOCKUP_MSG	"softlockup: hung tasks"$' "$h" || fail "soft lockup message define"
+awk '/add_taint\(TAINT_SOFTLOCKUP, LOCKDEP_STILL_OK\);/{t=NR} /if \(softlockup_panic\)/{c=NR}
+	/panic\("softlockup: hung tasks"\);/{p=NR} END{exit !(t && c && p && t < c && c == p - 1)}' kernel/watchdog.c ||
+	fail "kernel/watchdog.c soft lockup panic differs from the binding"
+fn e9sw_panic_report | grep -qE 'smp_call_function|raw_spin_lock|spin_lock\(|wait_for|udelay\(10' &&
+	fail "panic report may wait on a stopped CPU"
+fn e9sw_panic_report | grep -q 'raw_spin_trylock(&e9sw.lock)' &&
+	fn e9sw_panic_report | grep -q 'us < E9SW_DESC_LOCK_US' ||
+	fail "panic report lock not a bounded trylock"
+fn e9sw_panic_report | awk '/e9sw_cpu_line\(\);/{c=NR} /e9sw_irq_top\(cpu, buf, sizeof\(buf\)\);/{t=NR}
+	/e9sw_gic_spis\(false\);/{g=NR} /e9sw_show_cb\("in flight"/{f=NR} END{exit !(c && t && g && f && c < t && t < g && g < f)}' ||
+	fail "panic report content/order"
+# fix4 item 1: the CL0 window from the arming to the end of dpm_complete;
+# progress pets only outside e9sw.lock; the ops of the watchdog core gated
+fn e9sw_arm | awk '/s3c2410wdt_crownlte_sleep_hold\(true\);/{h=NR} /WRITE_ONCE\(e9sw.armed, true\);/{a=NR}
+	END{exit !(h && a && h < a)}' || fail "window not held before arming"
+fn e9sw_disarm | awk '/hrtimer_cancel\(&e9sw.timer\);/{c=NR} /s3c2410wdt_crownlte_sleep_hold\(false\);/{h=NR}
+	END{exit !(c && h && c < h)}' || fail "window not released after the timer"
+code() { grep -vE '^[[:space:]]*(/\*|\*)' "$drv"; }
+[ "$(code | grep -c 's3c2410wdt_crownlte_sleep_hold(')" = 2 ] || fail "window held or released elsewhere"
+[ "$(code | grep -c 's3c2410wdt_crownlte_hold_pet(')" = 1 ] &&
+	fn e9sw_cl0_pet | grep -q 's3c2410wdt_crownlte_hold_pet();' || fail "progress pet outside e9sw_cl0_pet"
+for f in e9sw_tp_phase e9sw_tp_cb_start e9sw_tp_cb_end; do
+	fn $f | grep -q 'pet = e9sw_progress(e9sw_now());' || fail "$f: progress does not decide the pet"
+done
+for f in e9sw_tp_phase e9sw_tp_cb_start e9sw_tp_cb_end e9sw_s2idle; do
+	fn $f | awk '/raw_spin_unlock_irqrestore\(&e9sw.lock/{u=NR} /e9sw_cl0_pet\(pet\);/{p=NR}
+		END{exit !(u && p && u < p)}' || fail "$f: no CL0 pet after the unlock"
+done
+awk '/raw_spin_lock_irqsave\(&e9sw.lock/{l=1} /raw_spin_unlock_irqrestore\(&e9sw.lock/{l=0}
+	/^[[:space:]]*(\/\*|\*)/{next} /e9sw_cl0_pet\(pet\)/ && l{bad=1} END{exit bad}' "$drv" ||
+	fail "CL0 pet under e9sw.lock"
+fn e9sw_progress | grep -q 'if (!e9sw_pet_due(now, e9sw.pet_t))' || fail "progress pet not rate-limited"
+tr -d '\n\t' < "$drv" | grep -q 'e9sw.hold_s = s3c2410wdt_crownlte_hold_setup(e9sw_hold_timeout_s(e9sw.budget_ms));' ||
+	fail "window count not set up from the budget"
+awk '/^static const struct watchdog_ops s3c2410wdt_ops = \{/{f=1} f&&/^\};/{f=0} f' "$wdt" > "$t/ops"
+grep -q '\.start = s3c2410wdt_ops_start,' "$t/ops" && grep -q '\.ping = s3c2410wdt_ops_ping,' "$t/ops" &&
+	grep -q '\.stop = s3c2410wdt_ops_stop,' "$t/ops" && grep -q '\.set_timeout = s3c2410wdt_ops_set_timeout,' "$t/ops" ||
+	fail "watchdog core ops not gated by the window"
 # fix3 item 3: the watch's own panic re-asserts CL0 in the notifier too
 fn e9sw_panic_notify | awk '/WRITE_ONCE\(e9sw_panic_bound, cpu \+ 1\)/ && !s{s=NR}
 	/e9sw_wdt_reassert\("sleep watch: in its panic"\);/ && !x{x=NR}

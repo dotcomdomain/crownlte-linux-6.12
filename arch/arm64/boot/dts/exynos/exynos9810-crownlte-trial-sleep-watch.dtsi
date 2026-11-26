@@ -18,18 +18,27 @@
  *    Deep cycles also log their phases and every resume callback >= 2 ms.
  *  - softlockup_panic=1: a CPU that stops scheduling (the r17 GIC
  *    livelock, in a cycle or not) panics at the soft lockup report (20-24 s)
- *    instead of repeating for an hour; the watch's panic notifier gives
- *    that panic the same CL0 final stop inside a cycle. The watch need not
- *    beat it: it is for stalls where the CPUs still schedule.
+ *    instead of repeating for an hour; inside a cycle the watch's panic
+ *    notifier prints its compact CPU/GIC report for that panic, gives it
+ *    the CL0 final stop and binds it to the guard's SWRESET. The watch need
+ *    not beat it: it is for stalls where the CPUs still schedule.
  *  - samsung,keep-armed-in-suspend on the CL0 watchdog: armed through
- *    s2idle too (60 s count; the daily DT keeps it armed for deep only).
- *    Every s2idle step of the trial plan has its wake alarm at 15 s, so a
- *    healthy wake always comes first; a missed wake or a stall with every
- *    tick frozen, where the watch is blind, ends in a CL0 reset (Lineage).
+ *    s2idle too (the daily DT keeps it armed for deep only). In a watched
+ *    cycle (dpm_prepare to the end of dpm_complete) the watchdog core and
+ *    user space can no longer pet, start, stop or retime it; CL0 runs on
+ *    80 s (budget + 20 s) and only PM progress and its own suspend/resume
+ *    reload it. Every s2idle step of the trial plan has its wake alarm at
+ *    15 s, so a healthy wake always comes first; a missed wake (even with a
+ *    CPU still running timers) or a stall with every tick frozen, where the
+ *    watch is blind, ends in a CL0 reset (Lineage) 80 s after the last
+ *    reload (at most ~81 s after the last progress), after the watch's own
+ *    report for an awake stall.
  *
  *  - samsung,sleep-watch-panic-reset on the diagnostic restart guard: the
  *    panic=30 restart of the watch's own stall panic (bound to its exact
- *    message, and no other panic) is a checked PMU SWRESET (CAL, revision,
+ *    message) or of the soft lockup panic of a watched cycle (exact
+ *    message, hard interrupt context, TAINT_SOFTLOCKUP), and no other
+ *    panic, is a checked PMU SWRESET (CAL, revision,
  *    normal INFORM2/INFORM3, 0x41c clear, DFD), with the original reset
  *    policy only, and never next to the trial panic-restart route
  *    (samsung,trial-panic-reset on the same node: refused).
@@ -42,9 +51,10 @@
  * panic and in the panic notifier. 30 s after the panic the guard's
  * checked SWRESET resets the SoC; if
  * it refuses or does not reset, the CL0 watchdog does at 60 s. Either is a
- * normal boot (normal INFORM2/INFORM3): the shim returns to Lineage. Any
- * other panic inside a cycle gets the same CL0 final stop; its restart is
- * refused, so the CL0 reset (60 s) ends it.
+ * normal boot (normal INFORM2/INFORM3): the shim returns to Lineage. The
+ * soft lockup panic of a watched cycle takes the same route. Any other
+ * panic inside a cycle gets the report and the same CL0 final stop; its
+ * restart is refused, so the CL0 reset (60 s) ends it.
  */
 
 &{/} {

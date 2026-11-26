@@ -612,7 +612,9 @@ fail:
 /*
  * TRIAL ONLY: the panic=30 restart of the trial sleep watch's own stall
  * panic (drivers/soc/samsung/exynos9810-sleep-watch.c; resume-b 4aee75cdd's
- * deep-resume exception, narrowed to that one panic). Without it the guard
+ * deep-resume exception, narrowed to that one panic) and, since fix4, of
+ * the soft lockup panic inside a watched sleep cycle (the watch binds it
+ * exactly: e9sw_panic_kind()). Without it the guard
  * refuses every panic restart and only the CL0 watchdog can reset; this is
  * the route that does not depend on the watchdog surviving SYS_SLEEP.
  *
@@ -698,9 +700,10 @@ static int diagnostic_restart_guard(struct notifier_block *nb,
 	rcu_read_lock();
 	ctx = rcu_dereference(diagnostic_context);
 	/*
-	 * Only the trial sleep watch's own panic, restarted by panic() itself
-	 * (emergency_restart(): no command) on the CPU that panicked; every
-	 * other restart takes the ordinary path below.
+	 * Only the trial sleep watch's own panic, or the soft lockup panic of
+	 * a watched sleep cycle (both bound by the watch's panic notifier),
+	 * restarted by panic() itself (emergency_restart(): no command) on the
+	 * CPU that panicked; every other restart takes the ordinary path below.
 	 */
 	if (ctx && ctx->sleep_watch_panic_reset && !cmd &&
 	    atomic_read(&panic_cpu) == (int)cpu &&

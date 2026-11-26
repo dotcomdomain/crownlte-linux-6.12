@@ -324,6 +324,24 @@ struct s3c2410_wdt {
 	u64			pet_deadline_ns;
 	bool			deadline_hit;
 	bool			deadline_logged;
+	/*
+	 * Trial sleep watch window (s3c2410wdt_crownlte_sleep_hold()): from
+	 * the watch's arming at dpm_prepare to the end of dpm_complete, under
+	 * wdt->lock. While it is held the watchdog core and user space never
+	 * reload, start, stop or retime CL0 (.ping, .start, .stop and
+	 * .set_timeout refuse): a CPU that still runs timers would otherwise
+	 * keep a stuck cycle alive (a missed s2idle wake). Only PM progress
+	 * (s3c2410wdt_crownlte_hold_pet(), from the watch), the suspend
+	 * driver's pings around its firmware call and this driver's own
+	 * suspend and resume reload it. hold_hb: the window's count, longer
+	 * than the watch's budget (s3c2410wdt_crownlte_hold_setup()), so the
+	 * watch reports and acts before CL0 expires; hold_saved: the run-time
+	 * timing put back when the window ends; hold_retimed: hold_hb loaded.
+	 */
+	bool			sw_hold;
+	bool			hold_retimed;
+	struct s3c2410wdt_hb	hold_hb;
+	struct s3c2410wdt_hb	hold_saved;
 };
 
 /* Suspend-time timeout with samsung,keep-armed-in-suspend (capped at max) */
@@ -804,30 +822,48 @@ static void s3c2410wdt_deadline_report(struct s3c2410_wdt *wdt)
 			 readl(wdt->reg_base + S3C2410_WTCNT));
 }
 
-/* Reload the counter if allowed; true if it was reloaded. */
-static bool __s3c2410wdt_keepalive(struct s3c2410_wdt *wdt)
+/*
+ * Reload the counter if allowed: 0 if reloaded, -ETIME if petting stopped
+ * for good (or the recovery owns CL0). @core: a ping of the watchdog core
+ * (its worker or user space): -EBUSY, nothing written, while the sleep
+ * watch's window is held, decided under wdt->lock, the lock the window is
+ * set under, so no core ping lands after the window began.
+ */
+static int __s3c2410wdt_keepalive(struct s3c2410_wdt *wdt, bool core)
 {
 	unsigned long flags;
-	bool pet;
+	int ret = 0;
 
 	spin_lock_irqsave(&wdt->lock, flags);
 	/*
 	 * The opt-in selftest deliberately stops petting to prove expiry; the
 	 * sleep watch's recovery owns the count it loaded.
 	 */
-	pet = !READ_ONCE(wdt->rescue) && s3c2410wdt_may_pet(wdt);
-	if (pet)
+	if (core && wdt->sw_hold)
+		ret = -EBUSY;
+	else if (READ_ONCE(wdt->rescue) || !s3c2410wdt_may_pet(wdt))
+		ret = -ETIME;
+	else
 		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
 	spin_unlock_irqrestore(&wdt->lock, flags);
-	if (!pet)
+	if (ret == -ETIME)
 		s3c2410wdt_deadline_report(wdt);
-	return pet;
+	return ret;
 }
 
+/* Internal reloads (interrupt, shutdown, a refused suspend). */
 static int s3c2410wdt_keepalive(struct watchdog_device *wdd)
 {
-	__s3c2410wdt_keepalive(watchdog_get_drvdata(wdd));
+	__s3c2410wdt_keepalive(watchdog_get_drvdata(wdd), false);
 	return 0;
+}
+
+/* watchdog core .ping: -EBUSY, nothing written, in the sleep watch's window. */
+static int s3c2410wdt_ops_ping(struct watchdog_device *wdd)
+{
+	int ret = __s3c2410wdt_keepalive(watchdog_get_drvdata(wdd), true);
+
+	return ret == -EBUSY ? ret : 0;
 }
 
 static void __s3c2410wdt_stop(struct s3c2410_wdt *wdt)
@@ -985,11 +1021,12 @@ static int s3c2410wdt_set_heartbeat_pet(struct s3c2410_wdt *wdt,
 
 /*
  * watchdog core .stop / .set_timeout: once a crownlte deadline is installed
- * or petting stopped for good, the guarded watchdog can be neither stopped
- * nor given another timeout by user space. Both decide under wdt->lock,
- * the lock s3c2410wdt_crownlte_set_deadline() installs the deadline under,
- * so neither can slip in after a deadline was installed. Internal callers
- * use s3c2410wdt_stop() / s3c2410wdt_set_heartbeat() directly.
+ * or petting stopped for good, and in the sleep watch's window, the guarded
+ * watchdog can be neither stopped nor given another timeout by user space.
+ * Both decide under wdt->lock, the lock s3c2410wdt_crownlte_set_deadline()
+ * installs the deadline and s3c2410wdt_crownlte_sleep_hold() the window
+ * under, so neither can slip in after either. Internal callers use
+ * s3c2410wdt_stop() / s3c2410wdt_set_heartbeat() directly.
  */
 static int s3c2410wdt_ops_stop(struct watchdog_device *wdd)
 {
@@ -998,7 +1035,7 @@ static int s3c2410wdt_ops_stop(struct watchdog_device *wdd)
 	int ret = 0;
 
 	spin_lock_irqsave(&wdt->lock, flags);
-	if (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns ||
+	if (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns || wdt->sw_hold ||
 	    !s3c2410wdt_may_pet(wdt))
 		ret = -EBUSY;
 	else
@@ -1023,7 +1060,7 @@ static int s3c2410wdt_ops_set_timeout(struct watchdog_device *wdd,
 	if (ret)
 		return ret;
 	spin_lock_irqsave(&wdt->lock, flags);
-	if (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns ||
+	if (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns || wdt->sw_hold ||
 	    !s3c2410wdt_may_pet(wdt))
 		ret = -EBUSY;
 	else
@@ -1036,10 +1073,13 @@ static int s3c2410wdt_ops_set_timeout(struct watchdog_device *wdd,
 	return ret;
 }
 
-static int s3c2410wdt_start(struct watchdog_device *wdd)
+/*
+ * Start (or restart) the counter with a reload. @core: the watchdog core's
+ * .start (user space): -EBUSY, nothing written, in the sleep watch's window.
+ */
+static int __s3c2410wdt_start(struct s3c2410_wdt *wdt, bool core)
 {
 	unsigned long wtcon;
-	struct s3c2410_wdt *wdt = watchdog_get_drvdata(wdd);
 	unsigned long flags;
 
 	spin_lock_irqsave(&wdt->lock, flags);
@@ -1049,6 +1089,10 @@ static int s3c2410wdt_start(struct watchdog_device *wdd)
 		__s3c2410wdt_rescue_arm(wdt, NULL, false);
 		spin_unlock_irqrestore(&wdt->lock, flags);
 		return 0;
+	}
+	if (core && wdt->sw_hold) {
+		spin_unlock_irqrestore(&wdt->lock, flags);
+		return -EBUSY;
 	}
 
 	/*
@@ -1094,6 +1138,17 @@ static int s3c2410wdt_start(struct watchdog_device *wdd)
 	spin_unlock_irqrestore(&wdt->lock, flags);
 
 	return 0;
+}
+
+/* Internal starts (probe, a kept-armed resume that found the block reset). */
+static int s3c2410wdt_start(struct watchdog_device *wdd)
+{
+	return __s3c2410wdt_start(watchdog_get_drvdata(wdd), false);
+}
+
+static int s3c2410wdt_ops_start(struct watchdog_device *wdd)
+{
+	return __s3c2410wdt_start(watchdog_get_drvdata(wdd), true);
 }
 
 /* Restart handler on a guarded instance: WTCNT is lowered to at most this. */
@@ -1183,9 +1238,9 @@ static const struct watchdog_info s3c2410_wdt_ident = {
 
 static const struct watchdog_ops s3c2410wdt_ops = {
 	.owner = THIS_MODULE,
-	.start = s3c2410wdt_start,
+	.start = s3c2410wdt_ops_start,
 	.stop = s3c2410wdt_ops_stop,
-	.ping = s3c2410wdt_keepalive,
+	.ping = s3c2410wdt_ops_ping,
 	.set_timeout = s3c2410wdt_ops_set_timeout,
 	.restart = s3c2410wdt_restart,
 };
@@ -1576,7 +1631,7 @@ int s3c2410wdt_crownlte_ping(void)
 		return -ENODEV;
 	if (!(readl(wdt->reg_base + S3C2410_WTCON) & S3C2410_WTCON_ENABLE))
 		return -EIO;
-	return __s3c2410wdt_keepalive(wdt) ? 0 : -ETIME;
+	return __s3c2410wdt_keepalive(wdt, false) ? -ETIME : 0;
 }
 EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_ping);
 
@@ -1613,6 +1668,106 @@ int s3c2410wdt_crownlte_set_deadline(u64 boot_ns)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_set_deadline);
+
+/*
+ * Trial sleep watch: the count CL0 runs on in its window, @timeout s (at
+ * most the block's longest), computed here because clk_get_rate() may
+ * sleep (the watch's probe; the window itself starts with preemption off).
+ * Returns the window's timeout in seconds, or a negative errno.
+ */
+int s3c2410wdt_crownlte_hold_setup(unsigned int timeout)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+	struct s3c2410wdt_hb hb;
+	unsigned long flags;
+	int ret;
+
+	if (!wdt)
+		return -ENODEV;
+	ret = s3c2410wdt_calc_heartbeat(wdt,
+			min(timeout, wdt->wdt_device.max_timeout), &hb);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&wdt->lock, flags);
+	wdt->hold_hb = hb;
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	return hb.timeout;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_hold_setup);
+
+/*
+ * Trial sleep watch window (wdt->sw_hold), any context: @on at its arming
+ * (dpm_prepare), off at the end of dpm_complete. On: no watchdog core or
+ * user space reload, start, stop or retime from now on, and a running
+ * counter gets the window's count (hold_hb, with a reload); the run-time
+ * timing is kept to be put back. Off: the run-time timing back with a
+ * reload (without one, only if that shortens, once petting has stopped for
+ * good), and the core's pings work again. Never after the recovery took
+ * CL0. A second on keeps the saved timing. Returns the timeout CL0 runs on
+ * (s), or a negative errno.
+ */
+int s3c2410wdt_crownlte_sleep_hold(bool on)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+	unsigned long flags;
+	u32 wtcon;
+	int ret;
+
+	if (!wdt)
+		return -ENODEV;
+	spin_lock_irqsave(&wdt->lock, flags);
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	if (on && !wdt->sw_hold) {
+		wdt->sw_hold = true;
+		wdt->hold_retimed = false;
+		if (!READ_ONCE(wdt->rescue) && wdt->hold_hb.count &&
+		    (wtcon & S3C2410_WTCON_ENABLE)) {
+			wdt->hold_saved.count = wdt->count;
+			wdt->hold_saved.divisor =
+				((wtcon & S3C2410_WTCON_PRESCALE_MASK) >> 8) + 1;
+			wdt->hold_saved.timeout = wdt->wdt_device.timeout;
+			wdt->hold_retimed = !__s3c2410wdt_apply_heartbeat(wdt,
+							&wdt->hold_hb, true);
+		}
+	} else if (!on && wdt->sw_hold) {
+		wdt->sw_hold = false;
+		if (wdt->hold_retimed && !READ_ONCE(wdt->rescue) &&
+		    __s3c2410wdt_apply_heartbeat(wdt, &wdt->hold_saved, true))
+			__s3c2410wdt_apply_heartbeat(wdt, &wdt->hold_saved,
+						     false);
+		wdt->hold_retimed = false;
+	}
+	s3c2410wdt_rescue_recheck(wdt);
+	ret = wdt->wdt_device.timeout;
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_sleep_hold);
+
+/*
+ * Trial sleep watch: PM progress in its window, any context. Reloads a
+ * running counter (the window's count) while the window is held and
+ * reloading is allowed; -EBUSY otherwise, nothing written.
+ */
+int s3c2410wdt_crownlte_hold_pet(void)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+	unsigned long flags;
+	int ret = -EBUSY;
+
+	if (!wdt)
+		return -ENODEV;
+	spin_lock_irqsave(&wdt->lock, flags);
+	if (wdt->sw_hold && !READ_ONCE(wdt->rescue) &&
+	    (readl(wdt->reg_base + S3C2410_WTCON) & S3C2410_WTCON_ENABLE) &&
+	    s3c2410wdt_may_pet(wdt)) {
+		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_hold_pet);
 
 /*
  * The one public final stop, shared by every crownlte user (suspend
@@ -2174,6 +2329,16 @@ static int s3c2410wdt_suspend_keep_armed(struct s3c2410_wdt *wdt, u32 wtcon)
 	struct device *dev = wdt->dev;
 	unsigned long flags;
 	int ret;
+
+	/*
+	 * In the sleep watch's window: its count (longer than the watch's
+	 * budget), so a stall right after this reload is still the watch's
+	 * to report before CL0 expires.
+	 */
+	spin_lock_irqsave(&wdt->lock, flags);
+	if (wdt->sw_hold && wdt->hold_retimed)
+		t = wdt->hold_hb.timeout;
+	spin_unlock_irqrestore(&wdt->lock, flags);
 
 	if (!(wtcon & S3C2410_WTCON_RSTEN)) {
 		dev_err(dev, "suspend refused: kept-armed watchdog runs with the reset disabled (WTCON %#x)\n",

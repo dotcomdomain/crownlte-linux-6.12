@@ -40,9 +40,23 @@
  * normally: the shim returns to Lineage.
  *
  * Any other panic inside a cycle (softlockup_panic, an oops, an SError)
- * gets the same proven CL0 final stop from the panic notifier (no SWRESET:
- * the guard refuses it), so an s2idle-stopped counter never leaves the
- * phone dark.
+ * first gets a compact CPU/GIC report from the panic notifier (the panic
+ * CPU's line, the others' stop state and busiest IRQs, the SPIs, the
+ * callbacks in flight: softlockup_panic=1 panics an r17-type stall at
+ * 20-24 s, before the budget), then the same proven CL0 final stop. The
+ * soft lockup detector's own panic inside a cycle is bound like the watch's
+ * (exact message, hard interrupt context, TAINT_SOFTLOCKUP, a cycle armed:
+ * e9sw_panic_kind()), so the guard's checked SWRESET returns the phone at
+ * panic=30; every other one has its restart refused and CL0 resets.
+ *
+ * CL0 window: from the arming at dpm_prepare to the end of dpm_complete the
+ * watchdog core and user space can no longer reload, start, stop or retime
+ * CL0 (s3c2410wdt_crownlte_sleep_hold()): a cycle stuck while a CPU still
+ * runs timers (a missed s2idle wake, with this timer stopped in
+ * s2idle_enter()) would otherwise be kept alive by the core's pings. CL0
+ * runs on budget + E9SW_CL0_MARGIN_MS there and is reloaded only on PM
+ * progress (at most every E9SW_PET_MS) and by its own suspend and resume,
+ * so it resets a cycle without progress, after the watch's own report.
  *
  * Stall report, at most E9SW_OUT_MAX bytes so that it and the panic fit the
  * 16 KiB ramoops records, in priority order: the verdict and PM phase, one
@@ -69,6 +83,7 @@
 #include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/hardirq.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -160,6 +175,7 @@ static struct e9sw {
 	u32 budget_ms;
 	u64 budget_ns, cap_ns;
 	u64 token;			/* this boot's, in the panic message */
+	int hold_s;			/* CL0 timeout in the window, s */
 	struct hrtimer timer;
 	raw_spinlock_t lock;		/* everything below */
 	bool armed, deep;
@@ -168,6 +184,7 @@ static struct e9sw {
 	unsigned int cycle;
 	struct e9sw_clock clk;
 	unsigned int seq;		/* PM progress events this cycle */
+	u64 pet_t;			/* e9sw_now() of the last CL0 progress pet */
 	unsigned int report_seq;	/* seq at the report */
 	unsigned int reports, withdrawn;
 	u64 phase_t0;			/* local_clock() of the last phase event */
@@ -192,6 +209,8 @@ static atomic_t e9sw_out = ATOMIC_INIT(0);
 static atomic_t e9sw_out_dropped = ATOMIC_INIT(0);
 /* stage 2 only (one per boot: E9SW_ACTING is entered once) */
 static struct e9sw_cb e9sw_show[E9SW_SHOW_FLIGHT + E9SW_SHOW_DONE];
+/* the panic notifier's report only (the panic CPU, the others stopped) */
+static struct e9sw_cb e9sw_panic_show[E9SW_SHOW_FLIGHT];
 /* the watch's own panic message, with e9sw.token */
 static char e9sw_panic_msg[E9SW_PANIC_MSG];
 /* CPU + 1 the watch calls panic(e9sw_panic_msg) on; 0: none */
@@ -313,18 +332,14 @@ static int e9sw_intid_fmt(char *buf, size_t len, unsigned int intid)
 }
 
 /*
- * On each online CPU, from the report IPI (or directly on the reporting
- * CPU): what it was doing when the interrupt came in, what its GIC CPU
- * interface sees pending, and its busiest interrupts since dpm_prepare.
- * One compact line.
+ * " irq(hw N name)+count" for @cpu's busiest interrupts since dpm_prepare,
+ * into @buf. Any CPU's: the kstat counters are memory (a stopped CPU's
+ * too).
  */
-static void e9sw_cpu_report(void *unused)
+static void e9sw_irq_top(unsigned int cpu, char *buf, size_t size)
 {
-	struct pt_regs *regs = get_irq_regs();
 	struct e9sw_top top[E9SW_TOP];
-	unsigned int cpu = smp_processor_id(), irq, n = e9sw_irqs(), i;
-	u32 hppir = 1023, rpr = 0xff, ppend = 0, pact = 0;
-	char buf[160];
+	unsigned int irq, n = e9sw_irqs(), i;
 	int len = 0;
 
 	e9sw_top_init(top, E9SW_TOP);
@@ -339,12 +354,26 @@ static void e9sw_cpu_report(void *unused)
 		const char *name = e9sw_irq_name(top[i].irq, &hw, nbuf,
 						 sizeof(nbuf));
 
-		len += scnprintf(buf + len, sizeof(buf) - len,
-				 " %d(hw %lu %s)+%u", top[i].irq, hw, name,
-				 top[i].count);
+		len += scnprintf(buf + len, size - len, " %d(hw %lu %s)+%u",
+				 top[i].irq, hw, name, top[i].count);
 	}
 	if (!len)
-		scnprintf(buf, sizeof(buf), " none");
+		scnprintf(buf, size, " none");
+}
+
+/*
+ * The calling CPU's line: what it was doing when the interrupt came in,
+ * what its GIC CPU interface sees pending, its banked SGI/PPI state, and
+ * its busiest interrupts since dpm_prepare. One compact line.
+ */
+static void e9sw_cpu_line(void)
+{
+	struct pt_regs *regs = get_irq_regs();
+	unsigned int cpu = smp_processor_id();
+	u32 hppir = 1023, rpr = 0xff, ppend = 0, pact = 0;
+	char buf[160];
+
+	e9sw_irq_top(cpu, buf, sizeof(buf));
 	if (e9sw.gicc) {
 		hppir = readl_relaxed(e9sw.gicc + GIC_CPU_HIGHPRI) & 0x3ff;
 		rpr = readl_relaxed(e9sw.gicc + GIC_CPU_RUNNINGPRI) & 0xff;
@@ -364,6 +393,15 @@ static void e9sw_cpu_report(void *unused)
 			  cpu, current->comm, task_pid_nr(current),
 			  regs ? "user mode" : "no irq frame", hppir, rpr,
 			  ppend, pact, buf);
+}
+
+/*
+ * On each online CPU, from the report IPI (or directly on the reporting
+ * CPU): its line, then the answer mark.
+ */
+static void e9sw_cpu_report(void *unused)
+{
+	e9sw_cpu_line();
 	WRITE_ONCE(*this_cpu_ptr(&e9sw_answered), true);
 }
 
@@ -466,6 +504,41 @@ static void e9sw_show_cb(const char *what, const struct e9sw_cb *c, u64 now)
 }
 
 /*
+ * Stacks of in-flight tasks not running now (a running one's CPU line has
+ * its pc), under rcu_read_lock(): at most E9SW_STACKS, E9SW_STACK_DEPTH
+ * frames each, one line through e9sw_emit(), so the bytes really printed
+ * are counted. Without CONFIG_STACKTRACE (the stack API is not declared)
+ * one line says so.
+ */
+static void e9sw_task_stacks(const struct e9sw_cb *show, unsigned int nf)
+{
+#ifdef CONFIG_STACKTRACE
+	unsigned int i, stacks = 0;
+
+	for (i = 0; i < nf && stacks < E9SW_STACKS; i++) {
+		unsigned long ent[E9SW_STACK_DEPTH];
+		char st[E9SW_LINE - 64];
+		unsigned int n, k;
+		int sl = 0;
+
+		if (task_curr(show[i].task))
+			continue;
+		n = stack_trace_save_tsk(show[i].task, ent, ARRAY_SIZE(ent), 0);
+		st[0] = '\0';
+		for (k = 0; k < n; k++)
+			sl += scnprintf(st + sl, sizeof(st) - sl, " %pS",
+					(void *)ent[k]);
+		e9sw_emit("stack %s:%d:%s\n", show[i].task->comm,
+			  task_pid_nr(show[i].task), n ? st : " none");
+		stacks++;
+	}
+#else
+	if (nf)
+		e9sw_emit("task stacks not available (CONFIG_STACKTRACE off)\n");
+#endif
+}
+
+/*
  * The CL0 watchdog after its final stop, as read back by
  * s3c2410wdt_crownlte_stop_petting_rearm() (Exynos9810 PMU 0x408
  * AUTOMATIC_WDT_RESET_DISABLE, 0x40c MASK_WDT_RESET_REQUEST).
@@ -529,7 +602,7 @@ static void e9sw_stage2(void)
 	struct crownlte_wdt_proof proof = { };
 	struct e9sw_cb *show = e9sw_show;
 	unsigned int i, cpu, inflight = 0, nf = 0, nd, first, done, lost;
-	unsigned int failed, cycle, stacks = 0;
+	unsigned int failed, cycle;
 	unsigned long flags;
 	char cpus[64];
 	int ret, len = 0;
@@ -582,28 +655,8 @@ static void e9sw_stage2(void)
 		  inflight, nf, lost, done, failed, nd);
 	for (i = 0; i < nd; i++)
 		e9sw_show_cb("done", &show[nf + i], now);
-	/*
-	 * 4. stacks of in-flight tasks not running now (a running one's CPU
-	 * line has its pc): at most E9SW_STACK_DEPTH frames each, one line
-	 * through e9sw_emit(), so the bytes really printed are counted.
-	 */
-	for (i = 0; i < nf && stacks < E9SW_STACKS; i++) {
-		unsigned long ent[E9SW_STACK_DEPTH];
-		char st[E9SW_LINE - 64];
-		unsigned int n, k;
-		int sl = 0;
-
-		if (task_curr(show[i].task))
-			continue;
-		n = stack_trace_save_tsk(show[i].task, ent, ARRAY_SIZE(ent), 0);
-		st[0] = '\0';
-		for (k = 0; k < n; k++)
-			sl += scnprintf(st + sl, sizeof(st) - sl, " %pS",
-					(void *)ent[k]);
-		e9sw_emit("stack %s:%d:%s\n", show[i].task->comm,
-			  task_pid_nr(show[i].task), n ? st : " none");
-		stacks++;
-	}
+	/* 4. stacks of the in-flight tasks */
+	e9sw_task_stacks(show, nf);
 	rcu_read_unlock();
 	if (atomic_read(&e9sw_out_dropped))
 		pr_emerg("%d report lines not printed (output bound %u bytes: the 16 KiB ramoops records)\n",
@@ -710,19 +763,48 @@ out:
 /* PM core tracepoints                                                      */
 /* ------------------------------------------------------------------------ */
 
-/* With e9sw.lock held: one PM progress event. */
-static void e9sw_progress(u64 now)
+/*
+ * With e9sw.lock held: one PM progress event. True if CL0 is due a reload
+ * for it (e9sw_pet_due()): the caller calls e9sw_cl0_pet() after the unlock.
+ */
+static bool e9sw_progress(u64 now)
 {
 	e9sw.seq++;
 	e9sw_clk_progress(&e9sw.clk, now);
+	if (!e9sw_pet_due(now, e9sw.pet_t))
+		return false;
+	e9sw.pet_t = now;
+	return true;
+}
+
+/*
+ * PM progress reloads CL0 in the window: the watchdog core no longer does
+ * (s3c2410wdt_crownlte_sleep_hold()), so CL0 counts the time without
+ * progress, on a count longer than the budget. Outside e9sw.lock (it takes
+ * the watchdog's lock); refused once the recovery owns CL0.
+ */
+static void e9sw_cl0_pet(bool due)
+{
+	if (due)
+		s3c2410wdt_crownlte_hold_pet();
 }
 
 static void e9sw_arm(void)
 {
 	unsigned long flags;
+	int ret;
 
+	/*
+	 * The window first, under the watchdog's lock: no watchdog core or
+	 * user space reload lands after it, before the cycle is watched.
+	 */
+	ret = s3c2410wdt_crownlte_sleep_hold(true);
+	if (ret < 0)
+		pr_warn_once("CL0 window not held (%d): the watchdog core still pets CL0 in a cycle\n",
+			     ret);
 	e9sw_snapshot();
 	raw_spin_lock_irqsave(&e9sw.lock, flags);
+	e9sw.pet_t = e9sw_now();
 	e9sw.cycle++;
 	e9sw.deep = pm_suspend_target_state == PM_SUSPEND_MEM;
 	e9sw.stage = E9SW_WATCHING;
@@ -760,6 +842,8 @@ static void e9sw_disarm(void)
 	raw_spin_unlock_irqrestore(&e9sw.lock, flags);
 	/* a running callback sees !armed under the lock, or panics (stage 2) */
 	hrtimer_cancel(&e9sw.timer);
+	/* the window ends: run-time timing back, the watchdog core pets again */
+	s3c2410wdt_crownlte_sleep_hold(false);
 	if (e9sw.deep)
 		pr_info("deep cycle %u: %llu ms awake (budget %u ms without progress)%s; callbacks prepare %u suspend %u late %u noirq %u; back: noirq %u (%llu ms) early %u (%llu ms) resume %u (%llu ms) complete %u; failed %u; slow lines %u (+%u not printed); untracked %u\n",
 			e9sw.cycle, awake, e9sw.budget_ms,
@@ -795,6 +879,7 @@ static void e9sw_s2idle(bool start)
 {
 	unsigned long flags;
 	u64 now, next = 0;
+	bool pet = false;
 
 	raw_spin_lock_irqsave(&e9sw.lock, flags);
 	if (!e9sw.armed || e9sw.stage == E9SW_ACTING)
@@ -808,6 +893,8 @@ static void e9sw_s2idle(bool start)
 	}
 	e9sw_clk_wake(&e9sw.clk, now);
 	e9sw.seq++;
+	e9sw.pet_t = now;
+	pet = true;
 	e9sw.stage = E9SW_WATCHING;
 	if (e9sw_verdict(&e9sw.clk, now, e9sw.budget_ns, e9sw.cap_ns,
 			 &next) != E9SW_WAIT)
@@ -815,12 +902,15 @@ static void e9sw_s2idle(bool start)
 	hrtimer_start(&e9sw.timer, ns_to_ktime(next), HRTIMER_MODE_REL_HARD);
 out:
 	raw_spin_unlock_irqrestore(&e9sw.lock, flags);
+	/* waking from s2idle is progress: CL0 reloaded (none while asleep) */
+	e9sw_cl0_pet(pet);
 }
 
 static void e9sw_tp_phase(void *data, const char *action, int val, bool start)
 {
 	enum e9sw_phase p = e9sw_phase_of(action);
 	unsigned long flags;
+	bool pet;
 
 	if (p == E9SW_PH_NONE) {
 		/* a deep machine_suspend runs with interrupts off: ignored */
@@ -837,8 +927,9 @@ static void e9sw_tp_phase(void *data, const char *action, int val, bool start)
 	e9sw.phase = p;
 	e9sw.phase_open = start;
 	e9sw.phase_t0 = local_clock();
-	e9sw_progress(e9sw_now());
+	pet = e9sw_progress(e9sw_now());
 	raw_spin_unlock_irqrestore(&e9sw.lock, flags);
+	e9sw_cl0_pet(pet);
 	if (e9sw.deep && start)
 		pr_info("deep cycle %u: %s\n", e9sw.cycle, e9sw_phase_name(p));
 	if (p == E9SW_PH_COMPLETE && !start)
@@ -850,11 +941,12 @@ static void e9sw_tp_cb_start(void *data, struct device *dev,
 {
 	unsigned long flags;
 	unsigned int i;
+	bool pet;
 
 	if (!READ_ONCE(e9sw.armed))
 		return;
 	raw_spin_lock_irqsave(&e9sw.lock, flags);
-	e9sw_progress(e9sw_now());
+	pet = e9sw_progress(e9sw_now());
 	for (i = 0; i < E9SW_FLIGHT; i++) {
 		struct e9sw_cb *c = &e9sw.flight[i];
 
@@ -874,6 +966,7 @@ static void e9sw_tp_cb_start(void *data, struct device *dev,
 	if (i == E9SW_FLIGHT)
 		e9sw.flight_lost++;
 	raw_spin_unlock_irqrestore(&e9sw.lock, flags);
+	e9sw_cl0_pet(pet);
 }
 
 static void e9sw_tp_cb_end(void *data, struct device *dev, int error)
@@ -882,11 +975,12 @@ static void e9sw_tp_cb_end(void *data, struct device *dev, int error)
 	struct e9sw_cb done = { };
 	unsigned long flags;
 	unsigned int i;
+	bool pet;
 
 	if (!READ_ONCE(e9sw.armed))
 		return;
 	raw_spin_lock_irqsave(&e9sw.lock, flags);
-	e9sw_progress(e9sw_now());
+	pet = e9sw_progress(e9sw_now());
 	for (i = 0; i < E9SW_FLIGHT; i++) {
 		struct e9sw_cb *c = &e9sw.flight[i];
 
@@ -912,6 +1006,7 @@ static void e9sw_tp_cb_end(void *data, struct device *dev, int error)
 		break;
 	}
 	raw_spin_unlock_irqrestore(&e9sw.lock, flags);
+	e9sw_cl0_pet(pet);
 	if (line == E9SW_LINE_PRINT)
 		pr_info("%s %s: %llu us%s\n", e9sw_phase_name(done.phase),
 			done.name, div_u64(done.dt, NSEC_PER_USEC),
@@ -925,8 +1020,8 @@ static void e9sw_tp_cb_end(void *data, struct device *dev, int error)
 /*
  * For the restart guard (exynos9810-diagnostic-restart.c): true if the
  * panic being restarted on @cpu (the guard passes the panic CPU it runs
- * on) is the watch's own stall panic, as bound by its panic notifier. Any
- * context.
+ * on) is the watch's own stall panic or the soft lockup panic of a watched
+ * cycle, as bound by its panic notifier. Any context.
  */
 bool exynos9810_sleep_watch_panicked(unsigned int cpu)
 {
@@ -934,24 +1029,101 @@ bool exynos9810_sleep_watch_panicked(unsigned int cpu)
 }
 
 /*
+ * fix4: the compact stall report from the panic notifier, for a panic
+ * inside a cycle that is not the watch's own: softlockup_panic=1 panics an
+ * r17-type stall at 20-24 s, before the watch's budget, so stage 1 never
+ * ran. On the panic CPU after smp_send_stop(): no IPI, nothing waited for
+ * (a stopped CPU may hold any lock): e9sw.lock and every irq_desc lock by
+ * bounded trylock only, output through e9sw_emit() (bounded). This CPU's
+ * full line (the interrupted context, GICC HPPIR/RPR, its banked SGI/PPI
+ * pending/active, busiest IRQs since dpm_prepare); for every other CPU what
+ * memory holds: whether it stopped for the panic and its busiest IRQs
+ * (its pc and banked GIC state can only be read on it); the distributor's
+ * pending+enabled and active SPIs; the callbacks in flight.
+ */
+static void e9sw_panic_report(unsigned int self)
+{
+	struct e9sw_cb *show = e9sw_panic_show;
+	unsigned int cpu, i, nf = 0, cycle, seq, us;
+	u64 now = e9sw_now(), awake = 0, quiet = 0;
+	bool deep, open, locked = false;
+	unsigned long flags;
+	char buf[160];
+	u8 phase;
+
+	local_irq_save(flags);
+	for (us = 0; us < E9SW_DESC_LOCK_US; us++) {
+		locked = raw_spin_trylock(&e9sw.lock);
+		if (locked)
+			break;
+		udelay(1);
+	}
+	/* without the lock: the scalars as they are (a stopped writer) */
+	deep = READ_ONCE(e9sw.deep);
+	cycle = READ_ONCE(e9sw.cycle);
+	seq = READ_ONCE(e9sw.seq);
+	phase = READ_ONCE(e9sw.phase);
+	open = READ_ONCE(e9sw.phase_open);
+	if (locked) {
+		awake = e9sw_awake(&e9sw.clk, now);
+		quiet = awake - min(e9sw.clk.quiet_ns, awake);
+		for (i = 0; i < E9SW_FLIGHT && nf < E9SW_SHOW_FLIGHT; i++)
+			if (e9sw.flight[i].task)
+				show[nf++] = e9sw.flight[i];
+		raw_spin_unlock(&e9sw.lock);
+	}
+	local_irq_restore(flags);
+
+	e9sw_emit("TRIAL ONLY: panic inside %s cycle %u: %llu ms awake, no PM progress for %llu ms (%u events); phase %s %s%s; report from the panic CPU%u, the others stopped\n",
+		  deep ? "deep" : "s2idle", cycle, div_u64(awake, NSEC_PER_MSEC),
+		  div_u64(quiet, NSEC_PER_MSEC), seq, e9sw_phase_name(phase),
+		  open ? "started" : "ended",
+		  locked ? "" : " (watch state busy: times and callbacks not read)",
+		  self);
+	e9sw_cpu_line();
+	for_each_possible_cpu(cpu) {
+		if (cpu == self)
+			continue;
+		e9sw_irq_top(cpu, buf, sizeof(buf));
+		e9sw_emit("cpu%u %s; IRQs:%s\n", cpu,
+			  cpu_online(cpu) ? "did NOT stop for the panic (interrupts off?)" :
+					    "stopped (or offline)", buf);
+	}
+	e9sw_gic_spis(false);
+	e9sw_gic_spis(true);
+	rcu_read_lock();
+	for (i = 0; i < nf; i++)
+		e9sw_show_cb("in flight", &show[i], local_clock());
+	rcu_read_unlock();
+}
+
+/*
  * On the panic CPU, before kmsg_dump, for every panic() call (a nested one
- * too). The watch's own panic (exactly its message, on the CPU it called
- * panic() on) binds the guard's SWRESET exception; any other one unbinds it
- * (a fatal SError or a nested panic after the watch's marker never
- * inherits the exception) and, inside a cycle (softlockup_panic, an oops,
- * a hung callback that panics), gets the same proven CL0 final stop as
- * stage 2, so a counter that s2idle switched off (or a deep sleep lost)
- * still resets the SoC after the refused restart.
+ * too), the other CPUs stopped. The watch's own panic (exactly its message,
+ * on the CPU it called panic() on) binds the guard's SWRESET exception, and
+ * so (fix4) does the soft lockup detector's panic inside a watched cycle
+ * (e9sw_panic_kind()); any other one unbinds it (a fatal SError or a
+ * nested panic after a bound one never inherits the exception). Every
+ * panic inside a cycle but the watch's own (which reported already) first
+ * gets the compact CPU/GIC report (e9sw_panic_report()), then the same
+ * proven CL0 final stop as stage 2, so a counter that s2idle switched off
+ * (or a deep sleep lost) still resets the SoC if the restart is refused or
+ * the SWRESET does not reset.
  */
 static int e9sw_panic_notify(struct notifier_block *nb, unsigned long ev,
 			     void *msg)
 {
 	unsigned int cpu = raw_smp_processor_id();
 	struct crownlte_wdt_proof proof = { };
+	enum e9sw_panic_kind kind;
+	bool armed;
 	int ret;
 
-	if (e9sw_panic_binds(READ_ONCE(e9sw_panic_cpu), cpu, msg,
-			     e9sw_panic_msg)) {
+	armed = READ_ONCE(e9sw.armed);
+	kind = e9sw_panic_kind(READ_ONCE(e9sw_panic_cpu), cpu, msg,
+			       e9sw_panic_msg, armed, in_hardirq(),
+			       test_taint(TAINT_SOFTLOCKUP));
+	if (kind == E9SW_PANIC_OWN) {
 		WRITE_ONCE(e9sw_panic_bound, cpu + 1);
 		pr_emerg("the watch's own panic on CPU%u (token %016llx): the restart guard may SWRESET\n",
 			 cpu, e9sw.token);
@@ -959,19 +1131,27 @@ static int e9sw_panic_notify(struct notifier_block *nb, unsigned long ev,
 		e9sw_wdt_reassert("sleep watch: in its panic");
 		return NOTIFY_DONE;
 	}
-	if (READ_ONCE(e9sw_panic_bound)) {
+	if (kind == E9SW_PANIC_SOFTLOCKUP) {
+		WRITE_ONCE(e9sw_panic_bound, cpu + 1);
+		pr_emerg("soft lockup panic on CPU%u inside sleep cycle %u (token %016llx): the restart guard may SWRESET\n",
+			 cpu, READ_ONCE(e9sw.cycle), e9sw.token);
+	} else if (READ_ONCE(e9sw_panic_bound)) {
 		WRITE_ONCE(e9sw_panic_bound, 0);
-		pr_emerg("another panic after the watch's own: no SWRESET exception\n");
+		pr_emerg("another panic after a bound one: no SWRESET exception\n");
 	}
-	if (!READ_ONCE(e9sw.armed))
+	if (!armed)
 		return NOTIFY_DONE;
-	pr_emerg("panic inside %s cycle %u (phase %s): CL0 watchdog final stop\n",
-		 e9sw.deep ? "deep" : "s2idle", e9sw.cycle,
-		 e9sw_phase_name(e9sw.phase));
+	/* the report's bound, keeping room for the CL0 lines after it */
+	atomic_set(&e9sw_out, 2 * E9SW_WDT_RESERVE);
+	atomic_set(&e9sw_out_dropped, 0);
+	e9sw_panic_report(cpu);
+	atomic_sub(E9SW_WDT_RESERVE, &e9sw_out);
 	ret = s3c2410wdt_crownlte_stop_petting_rearm("sleep watch: panic in a sleep cycle",
 						     &proof);
-	atomic_set(&e9sw_out, 0);
 	e9sw_wdt_report(ret, &proof);
+	if (atomic_read(&e9sw_out_dropped))
+		pr_emerg("%d report lines not printed (output bound %u bytes)\n",
+			 atomic_read(&e9sw_out_dropped), E9SW_OUT_MAX);
 	return NOTIFY_DONE;
 }
 
@@ -1000,6 +1180,15 @@ static int e9sw_probe(struct platform_device *pdev)
 	e9sw.budget_ns = (u64)e9sw.budget_ms * NSEC_PER_MSEC;
 	e9sw.cap_ns = (u64)E9SW_CAP_MS * NSEC_PER_MSEC;
 	e9sw.token = get_random_u64();
+	/*
+	 * CL0's count in the window, longer than the budget: the watch's
+	 * report and panic come first (e9sw_hold_ok()). Sleeps (clk_get_rate()).
+	 */
+	e9sw.hold_s = s3c2410wdt_crownlte_hold_setup(
+				e9sw_hold_timeout_s(e9sw.budget_ms));
+	if (!e9sw_hold_ok(e9sw.hold_s, e9sw.budget_ms))
+		dev_warn(dev, "CL0 window count %d s does not outlast the %u ms budget by %u ms: CL0 may reset a stall before its report\n",
+			 e9sw.hold_s, e9sw.budget_ms, E9SW_CL0_MIN_MARGIN_MS);
 
 	gic = of_parse_phandle(dev->of_node, "samsung,gic", 0);
 	if (gic) {
@@ -1037,10 +1226,10 @@ static int e9sw_probe(struct platform_device *pdev)
 		goto err_end;
 	atomic_notifier_chain_register(&panic_notifier_list, &e9sw_panic_nb);
 
-	dev_warn(dev, "TRIAL ONLY: a sleep cycle with %u ms of awake time (s2idle waits excluded) without PM progress, or %u s awake in all, gets a stall report, a proven CL0 watchdog final stop and a panic (GIC %s, %u INTIDs, %u IRQs counted)\n",
+	dev_warn(dev, "TRIAL ONLY: a sleep cycle with %u ms of awake time (s2idle waits excluded) without PM progress, or %u s awake in all, gets a stall report, a proven CL0 watchdog final stop and a panic (GIC %s, %u INTIDs, %u IRQs counted); in a cycle only PM progress reloads CL0 (%d s)\n",
 		 e9sw.budget_ms, E9SW_CAP_MS / 1000,
 		 e9sw.gicd && e9sw.gicc ? "mapped" : "not mapped",
-		 e9sw.gic_lines, e9sw.snap_irqs);
+		 e9sw.gic_lines, e9sw.snap_irqs, e9sw.hold_s);
 	return 0;
 
 err_end:
