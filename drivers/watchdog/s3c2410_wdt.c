@@ -1477,6 +1477,63 @@ int s3c2410wdt_crownlte_stop_petting(const char *why)
 }
 EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_stop_petting);
 
+/*
+ * crownlte trial sleep watch (drivers/soc/samsung/exynos9810-sleep-watch.c),
+ * right before its panic in a stuck system sleep: the final stop above,
+ * and if a plain (s2idle) system suspend had switched the counter off,
+ * switch it back on so the panic still ends in a reset. Unlike a resume
+ * after the final stop, WTCNT is loaded with the saved WTDAT (one full
+ * run-time timeout): the counter was not counting, no reset was due, and
+ * the panic's pstore dump must be written before the reset. PMU reset
+ * routing first, then the saved WTCON with the reset enabled and the
+ * interrupt off. pm_stopped stays set, so a resume that still runs re-arms
+ * without a reload as after any final stop. Any context.
+ *
+ * Returns the timeout in seconds once the counter runs with the reset
+ * enabled, else the final stop's error (-ENODEV, or -EIO if the counter is
+ * off for another reason or could not be switched on).
+ */
+int s3c2410wdt_crownlte_stop_petting_rearm(const char *why)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+	unsigned long flags;
+	bool on = false;
+	int ret, pmu = 0;
+	u32 wtcon;
+
+	ret = s3c2410wdt_crownlte_stop_petting(why);
+	if (ret != -EIO || !wdt)
+		return ret;
+	spin_lock_irqsave(&wdt->lock, flags);
+	if (wdt->pm_stopped && (wdt->wtcon_save & S3C2410_WTCON_ENABLE)) {
+		pmu = s3c2410wdt_enable(wdt, true);
+		wtcon = (wdt->wtcon_save & ~S3C2410_WTCON_INTEN) |
+			S3C2410_WTCON_RSTEN;
+		writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTDAT);
+		writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTCNT);
+		writel(wtcon, wdt->reg_base + S3C2410_WTCON);
+		on = true;
+	}
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (!on) {
+		pr_emerg("s3c2410-wdt: %s: counter off, not by a system suspend (WTCON %#x): not re-armed\n",
+			 why, wtcon);
+		return -EIO;
+	}
+	if (pmu < 0 ||
+	    (wtcon & (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) !=
+	    (S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN)) {
+		pr_emerg("s3c2410-wdt: %s: re-arm after the system suspend stop failed (PMU %d, WTCON %#x)\n",
+			 why, pmu, wtcon);
+		return -EIO;
+	}
+	pr_emerg("s3c2410-wdt: %s: counter was off for system suspend, re-armed with its reset: SoC reset in about %u s\n",
+		 why, wdt->wdt_device.timeout);
+	return wdt->wdt_device.timeout;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_stop_petting_rearm);
+
 /* WTCON/WTDAT/WTCNT snapshot for logs; false if no guarded instance. */
 bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st)
 {

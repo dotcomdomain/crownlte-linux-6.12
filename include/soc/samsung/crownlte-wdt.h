@@ -29,6 +29,7 @@ struct crownlte_wdt_state {
 #if IS_REACHABLE(CONFIG_S3C2410_WATCHDOG)
 int s3c2410wdt_crownlte_ping(void);
 int s3c2410wdt_crownlte_stop_petting(const char *why);
+int s3c2410wdt_crownlte_stop_petting_rearm(const char *why);
 int s3c2410wdt_crownlte_set_deadline(u64 boot_ns);
 bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st);
 #else
@@ -38,6 +39,11 @@ static inline int s3c2410wdt_crownlte_ping(void)
 }
 
 static inline int s3c2410wdt_crownlte_stop_petting(const char *why)
+{
+	return -ENODEV;
+}
+
+static inline int s3c2410wdt_crownlte_stop_petting_rearm(const char *why)
 {
 	return -ENODEV;
 }
