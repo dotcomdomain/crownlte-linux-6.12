@@ -32,8 +32,17 @@ Checked:
  - the proof: no PMU mapping, a mask write not sticking, a gated counter
    clock (WTCNT not counting), each -EIO with its fault; without the lock a
    failed proof gets a second pass;
- - no slowing under a deadline or after an earlier final stop; a lock held
-   by a stopped CPU is waited for at most 100 ms; no instance: -ENODEV;
+ - fix3 (Sol R2 #3/#6): the recovery loads its own timing (backstop tick,
+   WTDAT, WTCNT reload) whatever it finds, also under a deadline or after an
+   earlier final stop with a 1 s run-time tick; an interrupted resume writer
+   (1 s tick + reload) running while the recovery waits for the lock (after
+   publication) or between its writes and its proof, then ending (its
+   re-check repairs, with a reload) or wedging (the re-assert repairs); a
+   suspend writer that stops and masks after a successful lockless proof and
+   wedges: the re-assert switches CL0 back on; a re-assert of an intact
+   rescued counter writes nothing (no pet);
+ - a lock held by a stopped CPU is waited for at most 100 ms; no instance:
+   -ENODEV;
  - crownlte_wdt_proof_faults() against a reference on 200 000 random proofs.
 Mutants (each must FAIL): see MUTANTS.
 Usage: crownlte-wdt-rearm-test.py [--src TREE] [--mutants]
@@ -147,6 +156,16 @@ static spinlock_t *wdt_lock;
 static int inject, inject_pending, injected, injected_lock_held;
 static unsigned long long inj_t0;
 static void inject_now(void);
+/*
+ * fix3: an interrupted section's remaining writes (race_run()) land
+ * RACE_LOCK_WAIT: while the recovery waits for the lock that section holds
+ *   (after the recovery published its ownership, before its writes);
+ * RACE_BEFORE_PROOF: right after the recovery's last write (its WTCON),
+ *   before its proof reads.
+ */
+enum { RACE_NONE, RACE_LOCK_WAIT, RACE_BEFORE_PROOF };
+static int race_at, race_done, in_race;
+static void race_run(void);
 static int regmap_wedged, pmu_mmio_writes, wtcon_writes;
 struct watchdog_device { unsigned int timeout, min_timeout, max_timeout; unsigned long status; };
 static int pm_suspend_target_state;
@@ -206,7 +225,12 @@ static void advance(u64 ns)
 		}
 	}
 }
-static void udelay(unsigned long us) { advance((u64)us * 1000); }
+static void udelay(unsigned long us)
+{
+	if (race_at == RACE_LOCK_WAIT && !race_done)
+		race_run();
+	advance((u64)us * 1000);
+}
 static u32 pmu[0x1000 / 4];
 static int mask_stuck;
 static int in_pmu(const void *a)
@@ -245,6 +269,8 @@ static void writel(u32 v, void *a)
 		if ((v ^ r_wtcon) & (0xff00 | 0x18))
 			acc_ns = 0;
 		r_wtcon = v;
+		if (race_at == RACE_BEFORE_PROOF && !race_done && !in_race)
+			race_run();
 		break;
 	case 0x04: r_wtdat = v; break;
 	case 0x08: r_wtcnt = v; acc_ns = 0; break;
@@ -343,6 +369,39 @@ static void inject_now(void)
 	inj_ret = s3c2410wdt_crownlte_stop_petting_rearm("sleep watch", &PI);
 }
 
+/*
+ * fix3: what the interrupted section (its CPU holds wdt->lock, past its
+ * rescue check) still writes. A resume: the run-time 1 s tick, WTDAT and a
+ * reload, as __s3c2410wdt_apply_heartbeat() writes them. A suspend: counter
+ * off, then the PMU reset masked, as s3c2410wdt_suspend() writes them.
+ */
+enum { RK_RESUME, RK_SUSPEND };
+static int race_kind;
+static struct s3c2410wdt_hb rt1;		/* 1 s run-time timeout */
+static void race_run(void)
+{
+	in_race = 1;
+	race_done = 1;
+	if (race_kind == RK_RESUME) {
+		writel(rt1.count, wbase + S3C2410_WTDAT);
+		writel((r_wtcon & ~0xff00u) | S3C2410_WTCON_PRESCALE(rt1.divisor - 1), wbase + S3C2410_WTCON);
+		writel(rt1.count, wbase + S3C2410_WTCNT);
+	} else {
+		W.wtcon_save = r_wtcon;
+		W.wtdat_save = r_wtdat;
+		__s3c2410wdt_stop(&W);
+		W.pm_stopped = true;
+		s3c2410wdt_enable(&W, false);
+	}
+	in_race = 0;
+}
+
+static int on_backstop(void)
+{
+	return ((r_wtcon >> 8) & 0xff) == W.backstop.divisor - 1 && (r_wtcon & 0x18) == 0x18 &&
+	       r_wtdat == W.backstop.count && (r_wtcon & 0x21) == 0x21;
+}
+
 /* a booted, guarded, armed instance at the run-time timeout (30 s) */
 static void world(void)
 {
@@ -355,6 +414,7 @@ static void world(void)
 	r_wtcon = 0x8021; r_wtdat = 0x8000; r_wtcnt = 0x8000;
 	lockdep_bad = 0;
 	inject = inject_pending = injected = 0; injected_lock_held = -1; inj_t0 = 0;
+	race_at = RACE_NONE; race_done = in_race = 0; race_kind = RK_RESUME;
 	pmu_write_fail = mask_stuck = pmu_writes_masking = 0;
 	regmap_wedged = pmu_mmio_writes = wtcon_writes = 0;
 	W.dev = &D;
@@ -370,6 +430,7 @@ static void world(void)
 	s3c2410wdt_enable(&W, true);
 	if (s3c2410wdt_calc_heartbeat(&W, S3C2410_WDT_BACKSTOP_TIMEOUT, &W.backstop))
 		W.backstop.count = 0;
+	s3c2410wdt_calc_heartbeat(&W, 1, &rt1);
 	s3c2410wdt_crownlte = &W;
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 	memset(&P, 0, sizeof(P));
@@ -442,9 +503,8 @@ int main(void)
 	CHECK(W.wdt_device.timeout == 30 && W.backstop.timeout == 60, "timeouts %u/%u", W.wdt_device.timeout, W.backstop.timeout);
 	advance(10000000000ULL);			/* 10 s since the last pet */
 	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
-	CHECK(strstr(logbuf, "one last reload") && strstr(logbuf, "backstop timeout loaded"), "log: %s", logbuf);
-	CHECK(W.rescue && W.rescue_set && W.rescue_wtcon == (r_wtcon & 0xff18) && W.rescue_wtdat == W.backstop.count,
-	      "recovery ownership not recorded (%d %d %#x %#x)", W.rescue, W.rescue_set, W.rescue_wtcon, W.rescue_wtdat);
+	CHECK(strstr(logbuf, "CL0 owned by the recovery") && strstr(logbuf, "backstop 60 s loaded"), "log: %s", logbuf);
+	CHECK(W.rescue && on_backstop(), "recovery ownership/timing (%d, WTCON %#x WTDAT %#x)", W.rescue, r_wtcon, r_wtdat);
 	expect_reset_window(t0, 59.0, 60.5);
 
 	cname = "s2idle-stopped counter"; world();
@@ -612,7 +672,7 @@ int main(void)
 	r_wtcon = 0; r_wtcnt = 0; r_wtdat = 0;		/* block reset after the re-arm */
 	t0 = now_ns;
 	s3c2410wdt_start(&W.wdt_device);
-	CHECK((r_wtcon & 0x21) == 0x21 && r_wtdat == W.rescue_wtdat && r_wtcnt == W.rescue_wtdat,
+	CHECK((r_wtcon & 0x21) == 0x21 && r_wtdat == W.backstop.count && r_wtcnt == W.backstop.count,
 	      "start of a lost block after the re-arm: WTCON %#x WTDAT %#x WTCNT %#x", r_wtcon, r_wtdat, r_wtcnt);
 	expect_reset_window(t0, 59.0, 60.5);
 
@@ -631,20 +691,92 @@ int main(void)
 	      P.waited_us == S3C2410_WDT_PROOF_POLL_US, "ret %d faults %#x waited %u", rearm_ret,
 	      crownlte_wdt_proof_faults(&P), P.waited_us);
 
-	cname = "deadline installed: no slowing"; world();
+	/* fix3 item 6: the recovery's own timing, whatever was there */
+	cname = "fix3: deadline installed: the backstop is still loaded"; world();
 	W.pet_deadline_ns = 100000000000ULL;
 	advance(5000000000ULL);
-	t0 = now_ns; do_rearm(); expect_proven(30, NULL);
-	CHECK(!strstr(logbuf, "timeout raised"), "slowed under a deadline");
-	expect_reset_window(t0, 29.0, 30.5);
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	CHECK(on_backstop(), "WTCON %#x WTDAT %#x", r_wtcon, r_wtdat);
+	expect_reset_window(t0, 59.0, 60.5);
 
-	cname = "earlier final stop: no reload, no slowing"; world();
+	cname = "fix3: earlier final stop, then a 1 s run-time tick and reload before publication"; world();
+	advance(10000000000ULL);
+	{ unsigned long f; spin_lock_irqsave(&W.lock, f); __s3c2410wdt_final_stop(&W, "audio A2"); spin_unlock_irqrestore(&W.lock, f); }
+	advance(10000000000ULL);
+	race_kind = RK_RESUME; race_run();		/* a delayed resume, before the recovery */
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	CHECK(strstr(logbuf, "first stop: audio A2") != NULL, "log: %s", logbuf);
+	CHECK(on_backstop(), "short tick adopted: WTCON %#x WTDAT %#x", r_wtcon, r_wtdat);
+	expect_reset_window(t0, 59.0, 60.5);
+
+	cname = "fix3 item 6: resume writer runs while the recovery waits for its lock"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	advance(3000000000ULL);
+	W.lock.held = 2; race_at = RACE_LOCK_WAIT; race_kind = RK_RESUME;
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	CHECK(race_done && on_backstop(), "race %d: WTCON %#x WTDAT %#x", race_done, r_wtcon, r_wtdat);
+	expect_reset_window(t0, 59.0, 60.7);
+	W.lock.held = 0;
+
+	cname = "fix3 item 6: resume writer between the recovery's writes and its proof, then its re-check"; world();
+	W.lock.held = 2; race_at = RACE_BEFORE_PROOF; race_kind = RK_RESUME;
+	do_rearm(); expect_proven(60, NULL);
+	CHECK(race_done && ((r_wtcon >> 8) & 0xff) == rt1.divisor - 1, "race did not land before the proof: WTCON %#x",
+	      r_wtcon);
+	W.lock.held = 1;				/* the section ends on its CPU */
+	t0 = now_ns;
+	CHECK(s3c2410wdt_rescue_recheck(&W) && on_backstop() && r_wtcnt > rt1.count,
+	      "re-check: WTCON %#x WTDAT %#x WTCNT %#x", r_wtcon, r_wtdat, r_wtcnt);
+	W.lock.held = 0;
+	expect_reset_window(t0, 59.0, 60.5);
+
+	cname = "fix3 item 6: same, the resume writer wedges: the re-assert repairs with a reload"; world();
+	W.lock.held = 2; race_at = RACE_BEFORE_PROOF; race_kind = RK_RESUME;
+	do_rearm(); expect_proven(60, NULL);
+	CHECK(race_done && !on_backstop(), "race did not land");
+	t0 = now_ns; do_rearm();			/* the re-assert before the panic */
+	expect_proven(60, "retimed by a racing section: backstop restored");
+	CHECK(on_backstop() && strstr(logbuf, "re-assert"), "WTCON %#x WTDAT %#x", r_wtcon, r_wtdat);
+	expect_reset_window(t0, 59.0, 60.7);
+	W.lock.held = 0;
+
+	cname = "fix3 item 3: suspend stops and masks after a lockless proof, then wedges"; world();
+	W.lock.held = 2;				/* the suspend holds it, past its check */
+	do_rearm(); expect_proven(60, NULL);
+	race_kind = RK_SUSPEND; race_run();		/* its writes land, it never re-checks */
+	CHECK(!(r_wtcon & BIT(5)) && !routed(), "the race did not stop/mask: WTCON %#x", r_wtcon);
+	t0 = now_ns; do_rearm();			/* the re-assert before the panic */
+	expect_proven(60, "stopped for s2idle");
+	CHECK(routed() && on_backstop(), "after the re-assert: PMU %#x/%#x WTCON %#x", pmu[0x408 / 4],
+	      pmu[0x40c / 4], r_wtcon);
+	expect_reset_window(t0, 59.0, 60.7);
+	W.lock.held = 0;
+
+	cname = "fix3 item 3: suspend writer between the recovery's writes and its proof"; world();
+	W.lock.held = 2; race_at = RACE_BEFORE_PROOF; race_kind = RK_SUSPEND;
+	t0 = now_ns; do_rearm();			/* first proof fails, second pass repairs */
+	expect_proven(60, "stopped for s2idle");
+	CHECK(race_done && routed() && on_backstop() && strstr(logbuf, "twice"), "WTCON %#x log %s", r_wtcon, logbuf);
+	expect_reset_window(t0, 59.0, 60.9);
+	W.lock.held = 0;
+
+	cname = "fix3: a re-assert of an intact rescued counter writes nothing"; world();
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	advance(10000000000ULL);
+	wtcon_writes = 0; pmu_mmio_writes = 0;
+	{ u32 c0 = r_wtcnt; do_rearm(); expect_proven(60, NULL);
+	  CHECK(wtcon_writes == 0 && pmu_mmio_writes == 0 && P.wtcnt0 <= c0, "re-assert wrote (%d WTCON, %d PMU, WTCNT %#x -> %#x)",
+		wtcon_writes, pmu_mmio_writes, c0, P.wtcnt0); }
+	expect_reset_window(t0, 59.0, 60.5);	/* not extended */
+
+	cname = "earlier final stop: first stop logged"; world();
 	advance(10000000000ULL);
 	{ unsigned long f; spin_lock_irqsave(&W.lock, f); __s3c2410wdt_final_stop(&W, "audio A2"); spin_unlock_irqrestore(&W.lock, f); }
 	advance(10000000000ULL);			/* 20 s since the last reload */
-	t0 = now_ns; do_rearm(); expect_proven(30, NULL);
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
 	CHECK(strstr(logbuf, "first stop: audio A2") != NULL, "log: %s", logbuf);
-	expect_reset_window(t0, 19.0, 20.5);
+	expect_reset_window(t0, 59.0, 60.5);
 
 	cname = "lock held by a stopped CPU"; world();
 	W.lock.held = 2;
@@ -693,17 +825,14 @@ MUTANTS = {
         "\t\twdt->pm_stopped = false;\t/* re-armed: no resume follows */\n\tspin_unlock_irqrestore(&wdt->lock, flags);\n"
         "\tret = s3c2410wdt_enable(wdt, false);\n"),
     "no-pmu-unmask": ("\t\t\twritel(val ^ bit, pmu + v->mask_reset_reg);", "\t\t\t(void)val;"),
-    "no-backstop": ("\t\t\tslowed = !__s3c2410wdt_apply_heartbeat(wdt,\n\t\t\t\t\t\t\t       &wdt->backstop,\n"
-                    "\t\t\t\t\t\t\t       false);", "\t\t\tslowed = false;"),
-    "slow-under-deadline": ("\t\t    !wdt->pet_deadline_ns && s3c2410wdt_may_pet(wdt))", "\t\t    s3c2410wdt_may_pet(wdt))"),
     "single-wtcnt-read": ("\twhile (p->wtcnt1 == p->wtcnt0 && us < S3C2410_WDT_PROOF_POLL_US) {",
                           "\twhile (0) {"),
     "faults-ignore-counting": ("\tif (!(p->wtcnt1 < p->wtcnt0))\n\t\tf |= CROWNLTE_WDT_NOT_COUNTING;\n", ""),
     "faults-ignore-mask": ("\t\tif (!!(p->pmu_mask & p->pmu_bit) != p->mask_inv)\n\t\t\tf |= CROWNLTE_WDT_PMU_MASKED;\n", ""),
     "no-lost-deep-branch": ("\t} else if (wdt->suspended_armed) {\n\t\trearmed = ", "\t} else if (0) {\n\t\trearmed = "),
     "no-saved-update": ("\tif (wdt->pm_stopped) {\n\t\twdt->wtcon_save = wtcon;", "\tif (0) {\n\t\twdt->wtcon_save = wtcon;"),
-    "no-rearm-of-off": ("\tif ((wtcon & on) == on) {\n\t\tif (!set ||", "\tif (1) {\n\t\tif (!set ||"),
-    "rearm-keeps-old-count": ("\t\tcnt = wdt->backstop.count;\n\t\twdt->count = cnt;\n", "\t\twdt->count = cnt;\n"),
+    "no-rearm-of-off": ("\tif ((wtcon & on) == on) {\n\t\tif ((wtcon & S3C2410_WTCON_TIMING) == tick &&",
+                        "\tif (1) {\n\t\tif ((wtcon & S3C2410_WTCON_TIMING) == tick &&"),
     "lock-unbounded": ("\tfor (us = 0; us < S3C2410_WDT_REARM_LOCK_US; us += 10) {",
                        "\tfor (us = 0; us < 100 * S3C2410_WDT_REARM_LOCK_US; us += 10) {"),
     "keep-armed-not-recorded": ("\twdt->wtcon_armed = wtcon;\n", ""),
@@ -716,12 +845,22 @@ MUTANTS = {
                              "\tif (ret == -ETIME)\n",
                              "\tspin_unlock_irqrestore(&wdt->lock, flags);\n\tif (ret == -ETIME)\n"),
     "no-resume-rescue": ("\trescue = READ_ONCE(wdt->rescue);\n", "\trescue = false;\n"),
-    "no-start-rescue": ("\tif (READ_ONCE(wdt->rescue)) {\n\t\t__s3c2410wdt_rescue_arm(wdt, NULL);\n",
-                        "\tif (0) {\n\t\t__s3c2410wdt_rescue_arm(wdt, NULL);\n"),
+    "no-start-rescue": ("\tif (READ_ONCE(wdt->rescue)) {\n\t\t__s3c2410wdt_rescue_arm(wdt, NULL, false);\n",
+                        "\tif (0) {\n\t\t__s3c2410wdt_rescue_arm(wdt, NULL, false);\n"),
     "recovery-uses-regmap": ("\tret = s3c2410wdt_route_direct(wdt);\n\tif (pmu)", "\tret = s3c2410wdt_enable(wdt, true);\n\tif (pmu)"),
     "no-second-pass": ("\t\tif (!faults || locked)\n\t\t\tbreak;", "\t\tbreak;"),
-    "no-retime-restore": ("\t\tif (!set || ((wtcon & S3C2410_WTCON_TIMING) == wdt->rescue_wtcon &&",
-                          "\t\tif (1 || ((wtcon & S3C2410_WTCON_TIMING) == wdt->rescue_wtcon &&"),
+    "no-retime-restore": ("\t\tif ((wtcon & S3C2410_WTCON_TIMING) == tick &&\n",
+                          "\t\tif (1 || (wtcon & S3C2410_WTCON_TIMING) == tick &&\n"),
+    # fix3
+    "no-force": ("\t\tr = __s3c2410wdt_rescue_arm(wdt, &pmu, !again);", "\t\tr = __s3c2410wdt_rescue_arm(wdt, &pmu, false);"),
+    "reassert-forces": ("\t\tr = __s3c2410wdt_rescue_arm(wdt, &pmu, !again);", "\t\tr = __s3c2410wdt_rescue_arm(wdt, &pmu, true);"),
+    "keeps-found-tick": ("\twtcon = (wtcon & ~(S3C2410_WTCON_TIMING | S3C2410_WTCON_INTEN)) |\n\t\ttick | on;",
+                         "\twtcon = (wtcon & ~S3C2410_WTCON_INTEN) | on;"),
+    "repair-keeps-count": ("\twritel(hb->count, wdt->reg_base + S3C2410_WTCNT);\n\twritel(wtcon, wdt->reg_base + S3C2410_WTCON);\n\twdt->count",
+                           "\tif (!(readl(wdt->reg_base + S3C2410_WTCON) & S3C2410_WTCON_ENABLE))\n"
+                           "\t\twritel(hb->count, wdt->reg_base + S3C2410_WTCNT);\n\twritel(wtcon, wdt->reg_base + S3C2410_WTCON);\n\twdt->count"),
+    "rescue-never-published": ("\tagain = READ_ONCE(wdt->rescue);\n\tWRITE_ONCE(wdt->rescue, true);\n",
+                            "\tagain = READ_ONCE(wdt->rescue);\n"),
 }
 
 
