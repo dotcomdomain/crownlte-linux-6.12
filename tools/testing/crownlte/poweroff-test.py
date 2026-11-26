@@ -152,7 +152,7 @@ static u8 *pmu_base;
 static u32 reset_inform2, reset_inform3;
 static int pshold_works, pshold_writes, pshold_bad, swresets;
 static u32 pshold_init;
-static int inform_stuck, dfd_stuck;
+static int inform_stuck, dfd_stuck, rdis_on_dfd;
 static int key_pressed_until_ms, key_err, key_active_low;
 static int cal_ok, cur_rev, stops, stop_ret, locked;
 /* charger */
@@ -198,6 +198,8 @@ static void writel(u32 v, void *a)
 	size_t off = (u8 *)a - pmu_base;
 	if ((off == 0x808 || off == 0x80c) && inform_stuck)
 		return;
+	if (off == 0x500 && rdis_on_dfd)
+		pmu_regs[0x41c / 4] |= 2;	/* PEND_BIG set during the DFD preparation */
 	if (off == 0x500 && dfd_stuck)
 		return;		/* the DFD clear does not take */
 	if (off == 0x500) {
@@ -413,7 +415,7 @@ static void reset_world(void)
 	logbuf[0] = 0;
 	now_ms = 0; outcome = OUT_NONE;
 	pshold_works = 1; pshold_writes = pshold_bad = swresets = 0;
-	inform_stuck = dfd_stuck = 0;
+	inform_stuck = dfd_stuck = rdis_on_dfd = 0;
 	key_pressed_until_ms = 0; key_err = 0; key_active_low = 1; key_cansleep = 0;
 	cal_ok = 1; cur_rev = 1; stops = 0; stop_ret = 0; locked = 0;
 	c_intok = 0; c_dtls0 = 0; c_cnfg0 = 0x05;
@@ -530,6 +532,19 @@ static void test_sleep_watch_restart(void)
 	CHECK(!guard(NULL), "reset with a non-normal INFORM2");
 	cname = "sleep watch panic, DFD stuck"; sw_panic(); pmu_regs[0x500 / 4] = 1 | BIT(9); dfd_stuck = 1;
 	CHECK(!guard(NULL) && strstr(logbuf, "DFD"), "reset with DFD stuck");
+	cname = "fix2 item 4: sleep watch panic, 0x41c PEND_LITTLE set"; sw_panic(); pmu_regs[0x41c / 4] = 0xfffffffd;
+	CHECK(!guard(NULL) && swresets == 0 && strstr(logbuf, "0x41c CPU reset disable from SWRESET set") &&
+	      strstr(logbuf, "CL0 watchdog is the backstop"), "reset with 0x41c bit 0 set: %%s", logbuf);
+	CHECK(pmu_regs[0x41c / 4] == 0xfffffffd, "0x41c written");
+	cname = "fix2 item 4: sleep watch panic, 0x41c PEND_BIG set"; sw_panic(); pmu_regs[0x41c / 4] = 0xfffffffe;
+	CHECK(!guard(NULL) && swresets == 0, "reset with 0x41c bit 1 set");
+	cname = "fix2 item 4: 0x41c set by the DFD preparation"; sw_panic(); pmu_regs[0x500 / 4] = 1 | BIT(9);
+	rdis_on_dfd = 1;
+	CHECK(!guard(NULL) && swresets == 0 && strstr(logbuf, "after the DFD preparation"),
+	      "reset with 0x41c set after the DFD preparation: %%s", logbuf);
+	cname = "fix2 item 4: 0x41c upper bits (4.9 default 0xfffffffc) do not refuse"; sw_panic();
+	pmu_regs[0x41c / 4] = 0xfffffffc;
+	CHECK(guard(NULL) && swresets == 1, "refused with the 4.9 default");
 	cname = "sleep watch panic, CAL down"; sw_panic(); cal_ok = 0;
 	CHECK(!guard(NULL), "reset without CAL");
 	cname = "sleep watch panic, revision changed"; sw_panic(); cur_rev = 2;
@@ -744,6 +759,13 @@ MUTANTS = {
     "sw-no-cal": ("\tif (!cal_if_is_initialized())\n\t\twhy = \"CAL not initialised\";\n\telse if (main_rev",
                   "\tif (0)\n\t\twhy = \"CAL not initialised\";\n\telse if (main_rev"),
     "sw-no-revision": ("\telse if (main_rev != ctx->revision)\n", "\telse if (0)\n"),
+    "sw-no-41c": ("\t\twhy = \"0x41c CPU reset disable from SWRESET set\";\n", "\t\twhy = NULL;\n"),
+    "sw-no-41c-recheck": ("\t\twhy = \"0x41c CPU reset disable from SWRESET set after the DFD preparation\";\n",
+                          "\t\twhy = NULL;\n"),
+    "sw-41c-any-bit": ("\telse if ((rdis = readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET)) &\n\t\t CPU_RESET_DISABLE_PEND)\n"
+                       "\t\twhy = \"0x41c CPU reset disable from SWRESET set\";\n",
+                       "\telse if ((rdis = readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET)))\n"
+                       "\t\twhy = \"0x41c CPU reset disable from SWRESET set\";\n"),
     "restart-stop-policy": ("\tif (IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET)) {\n\t\tdiagnostic_optional_stop(ctx);\n\t\treturn true;\n\t}",
                             "\tif (1) {\n\t\tdiagnostic_optional_stop(ctx);\n\t\treturn true;\n\t}"),
 }
@@ -776,10 +798,19 @@ def main():
     ap.add_argument("--mutants", action="store_true")
     a = ap.parse_args()
     text = open(a.driver or os.path.join(a.src, DRV)).read()
-    # the exception is armed only by the trial DT property with the original policy
-    if not re.search(r"ctx->sleep_watch_panic_reset =\n\t\tIS_ENABLED\(CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET\) &&\n"
-                     r"\t\tof_property_read_bool\(dev->of_node, \"samsung,sleep-watch-panic-reset\"\);", text):
-        print("poweroff-test: sleep-watch exception not gated on the DT property and the original policy")
+    # the exception is armed only by the trial DT property with the original
+    # policy, never next to the trial panic-restart route (fix2 item 4)
+    refusal = re.search(r"^static const char \*diagnostic_sleep_watch_refusal\(struct device_node \*np\)\n\{\n(.*?)^\}",
+                        text, re.M | re.S)
+    if not re.search(r"ctx->sleep_watch_panic_reset =\n\t\tof_property_read_bool\(dev->of_node, "
+                     r"\"samsung,sleep-watch-panic-reset\"\) &&\n\t\t!diagnostic_sleep_watch_refusal\(dev->of_node\);",
+                     text) or not refusal or \
+            "if (!IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_ORIGINAL_RESET))\n\t\treturn" not in refusal.group(1) or \
+            "if (of_property_read_bool(np, TRIAL_PANIC_RESET_MARKER))\n\t\treturn" not in refusal.group(1) or \
+            "if (IS_ENABLED(CONFIG_CROWNLTE_TRIAL_PANIC_RESET))\n\t\treturn" not in refusal.group(1) or \
+            '#define TRIAL_PANIC_RESET_MARKER "samsung,trial-panic-reset"\n' not in text:
+        print("poweroff-test: sleep-watch exception not gated on the DT property, the original policy and "
+              "the absence of the trial panic-restart route")
         return 1
     with tempfile.TemporaryDirectory() as tmp:
         ok, out = run(text, tmp, "real")
