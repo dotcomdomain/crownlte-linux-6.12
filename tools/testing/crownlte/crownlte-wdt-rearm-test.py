@@ -86,7 +86,8 @@ FUNCS = ("s3c2410wdt_get_freq", "s3c2410wdt_disable_wdt_reset", "s3c2410wdt_mask
          "s3c2410wdt_crownlte_hold_pet", "s3c2410wdt_crownlte_plan_s2idle", "s3c2410wdt_plan_keeps_armed",
          "s3c2410wdt_crownlte_stop_petting", "s3c2410wdt_crownlte_set_deadline",
          "s3c2410wdt_crownlte_prove", "s3c2410wdt_crownlte_stop_petting_rearm",
-         "s3c2410wdt_suspend_keep_armed", "s3c2410wdt_suspend", "s3c2410wdt_resume")
+         "s3c2410wdt_suspend_keep_armed", "s3c2410wdt_suspend", "s3c2410wdt_resume",
+         "s3c2410wdt_crownlte_backstop_check")
 
 
 def cut(text, pat, what):
@@ -156,6 +157,8 @@ typedef int64_t s64;
 #define mb() ((void)0)
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define might_sleep() ((void)0)
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define div_u64(a, b) ((u64)(a) / (b))
 #define BUILD_BUG_ON(c) do { char b_[(c) ? -1 : 1]; (void)b_; } while (0)
@@ -242,7 +245,7 @@ static int asleep;
 static int reset_fired, expired_silent, clk_on;
 static u32 r_wtcon, r_wtdat, r_wtcnt;
 static u8 wbase[0x100];
-static u32 pmu[0x1000 / 4];
+static u32 pmu[0x4000 / 4];
 static u32 pmu_bit = BIT(24);
 static int routed(void) { return !(pmu[0x408 / 4] & pmu_bit) && !(pmu[0x40c / 4] & pmu_bit); }
 static u64 tick_ns(void)
@@ -281,7 +284,7 @@ static void udelay(unsigned long us)
 		race_run();
 	advance((u64)us * 1000);
 }
-static u32 pmu[0x1000 / 4];
+static u32 pmu[0x4000 / 4];
 static int mask_stuck;
 static int in_pmu(const void *a)
 {
@@ -1193,6 +1196,56 @@ int main(void)
 	world(); s3c2410wdt_crownlte = NULL;
 	CHECK(s3c2410wdt_crownlte_plan_s2idle(true) == -ENODEV, "-ENODEV");
 
+	/*
+	 * uart-a fix3 (Sol R2-2): s3c2410wdt_crownlte_backstop_check(), the
+	 * sleep driver's .prepare: can the re-arm end in a plain CL0 reset?
+	 * Read-only; every bit SBOOT's guard armed on, the mapping, the count.
+	 */
+	{
+		static const struct { unsigned int reg; u32 val; const char *why; } bad[] = {
+			{ 0x414, 1, "0x414 CPU reset disable from WDT reset pending" },
+			{ 0x414, 2, "0x414 CPU reset disable from WDT reset pending" },
+			{ 0x500, 1, "DFD dump-GPR set (a CL0 reset would enter Upload)" },
+			{ 0x500, BIT(10), "DFD dump-GPR set (a CL0 reset would enter Upload)" },
+			{ 0x3c8c, BIT(18), "big non-CPU reset disable set" },
+			{ 0x3c0c, 0x100, "big CPU reset disable set" },
+			{ 0x3c3c, 0x2000, "big CPU reset disable set" },
+			{ 0x3c4c, 0x100, "LITTLE CPU reset disable set" },
+			{ 0x3c7c, 0x1000, "LITTLE CPU reset disable set" },
+		};
+		unsigned int to = 99, k, w0;
+		u32 snap[0x4000 / 4];
+		const char *why;
+
+		cname = "fix3: backstop check, normal"; world();
+		memcpy(snap, pmu, sizeof(snap)); w0 = pmu_mmio_writes + wtcon_writes;
+		why = s3c2410wdt_crownlte_backstop_check(&to);
+		CHECK(!why && to == 60, "refused (%s) or timeout %u", why ? why : "", to);
+		CHECK(!memcmp(snap, pmu, sizeof(snap)) && pmu_mmio_writes + wtcon_writes == w0, "check wrote");
+		CHECK(!s3c2410wdt_crownlte_backstop_check(NULL), "NULL timeout");
+		cname = "fix3: backstop check, other bits do not refuse"; world();
+		pmu[0x414 / 4] = ~3u; pmu[0x500 / 4] = ~(1u | BIT(9) | BIT(10) | BIT(11) | (0xfu << 24));
+		pmu[0x3c0c / 4] = ~0x3300u; pmu[0x3c4c / 4] = ~0x1100u; pmu[0x3c8c / 4] = ~0x84040000u;
+		why = s3c2410wdt_crownlte_backstop_check(NULL);
+		CHECK(!why, "refused: %s", why ? why : "");
+		for (k = 0; k < ARRAY_SIZE(bad); k++) {
+			cname = "fix3: backstop check, a reset-disable bit"; world();
+			pmu[bad[k].reg / 4] = bad[k].val; to = 99;
+			why = s3c2410wdt_crownlte_backstop_check(&to);
+			CHECK(why && !strcmp(why, bad[k].why) && to == 0, "PMU %#x = %#x: %s (timeout %u)",
+			      bad[k].reg, bad[k].val, why ? why : "(passed)", to);
+		}
+		cname = "fix3: backstop check, routing not mapped"; world(); W.pmu_base = NULL;
+		why = s3c2410wdt_crownlte_backstop_check(NULL);
+		CHECK(why && strstr(why, "not mapped"), "%s", why ? why : "(passed)");
+		cname = "fix3: backstop check, no count"; world(); W.backstop.count = 0;
+		why = s3c2410wdt_crownlte_backstop_check(NULL);
+		CHECK(why && strstr(why, "backstop count"), "%s", why ? why : "(passed)");
+		cname = "fix3: backstop check, no instance"; world(); s3c2410wdt_crownlte = NULL;
+		why = s3c2410wdt_crownlte_backstop_check(NULL);
+		CHECK(why && strstr(why, "no guarded"), "%s", why ? why : "(passed)");
+	}
+
 	cname = "proof faults vs reference"; srand(1);
 	for (i = 0; i < 200000; i++) {
 		struct crownlte_wdt_proof q = { 0 };
@@ -1216,6 +1269,12 @@ int main(void)
 """
 
 MUTANTS = {
+    "backstop-no-414": ("\t\t  EXYNOS9810_WDT_RESET_PEND,\n", "\t\t  0,\n"),
+    "backstop-three-cpus": ("\tfor (i = 0; i < 4; i++) {\n\t\tif (regmap_read(wdt->pmureg, EXYNOS9810_BIG_CPU0_RESET +",
+                            "\tfor (i = 0; i < 3; i++) {\n\t\tif (regmap_read(wdt->pmureg, EXYNOS9810_BIG_CPU0_RESET +"),
+    "backstop-no-mapping": ("\tif ((wdt->drv_data->quirks & S3C2410_WDT_ROUTING_QUIRKS) &&\n\t    !wdt->pmu_base)\n\t\treturn",
+                            "\tif (0)\n\t\treturn"),
+    "backstop-no-count": ("\tif (!wdt->backstop.count)\n\t\treturn \"no CL0 backstop count\";", "\tif (0)\n\t\treturn \"no CL0 backstop count\";"),
     "suspend-mask-outside-lock": (
         "\tret = s3c2410wdt_enable(wdt, false);\n\tundone = s3c2410wdt_rescue_recheck(wdt);\n\tif (undone)\n"
         "\t\twdt->pm_stopped = false;\t/* re-armed: no resume follows */\n\tspin_unlock_irqrestore(&wdt->lock, flags);\n",

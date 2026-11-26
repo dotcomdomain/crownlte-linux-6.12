@@ -36,7 +36,8 @@
 /*
  * 4.9 exynos-reboot.c CPU_RESET_DISABLE_FROM_SOFTRESET, PEND_LITTLE bit 0 and
  * PEND_BIG bit 1 (panic-restart design r8 A4.2): read, never written; a set
- * bit refuses the sleep watch's SWRESET.
+ * bit refuses the sleep watch's SWRESET and (uart-a fix3) the checked
+ * restart route (diagnostic_check()).
  */
 #define CPU_RESET_DISABLE_FROM_SOFTRESET 0x41c
 #define CPU_RESET_DISABLE_PEND 0x3
@@ -750,6 +751,14 @@ static const char *diagnostic_check(struct diagnostic_restart *ctx)
 		return "boot reasons INFORM2/INFORM3 are not the normal ones";
 	if (readl(ctx->pmu + DFD) & BIT(0))
 		return "DFD dump enabled";
+	/*
+	 * uart-a fix3 (Sol R2-2, sleep-1.md 20.7): with a CPU reset disable
+	 * from SWRESET pending, the SWRESET resets no CPU and
+	 * machine_restart() halts ("Reboot failed"): no route.
+	 */
+	if (readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET) &
+	    CPU_RESET_DISABLE_PEND)
+		return "0x41c CPU reset disable from SWRESET pending";
 	return NULL;
 }
 

@@ -61,6 +61,7 @@ struct samsung_pin_bank {
 	const char *name;
 	u32 pm_save[PINCFG_TYPE_NUM + 1];
 	u32 sys_sleep_save[PINCFG_TYPE_NUM + 1];
+	u32 sys_sleep_dat_bad;
 };
 
 struct clk {
@@ -95,6 +96,11 @@ struct samsung_pinctrl_drv_data {
 
 static unsigned int errs;
 #define dev_err(dev, ...) ((void)(dev), errs++)
+/* fix3: the resume_early line for outputs whose DAT did not read back */
+static char warn[8][128];
+static unsigned int warns;
+#define dev_warn(dev, ...) ((void)(dev), assert(warns < 8), \
+	snprintf(warn[warns++], sizeof(warn[0]), __VA_ARGS__))
 
 /* ---- mock MMIO: four controllers, 0x100 bytes each -------------------- */
 
@@ -204,6 +210,7 @@ static void setup(unsigned int bound)
 	memset(writes, 0, sizeof(writes));
 	memset(eint_resumes, 0, sizeof(eint_resumes));
 	memset(&quirk, 0, sizeof(quirk));
+	warns = 0;
 	memset(samsung_pinctrl_sys_sleep_ctrl, 0, sizeof(samsung_pinctrl_sys_sleep_ctrl));
 	samsung_pinctrl_sys_sleep_valid = false;
 	samsung_pinctrl_sys_sleep_ran = false;
@@ -472,14 +479,136 @@ int main(void)
 	quirk.stuck_mask = 0xf0000000U;
 	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17);
 	assert(!r.mismatch && !r.retries && e9810_pads_restore_ok(&s, 17, &r));
+	/* fix3: DAT of input pins (CON 0) is not compared, not rewritten */
 	setup(0xf);
 	configure();
+	*reg_of(0, 0, PINCFG_TYPE_FUNC) = 0;
 	save_and_sleep(&s);
 	quirk.reg = reg_of(0, 0, PINCFG_TYPE_DAT);
 	quirk.stuck_mask = ~0U;
 	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17);
 	assert(!r.mismatch && e9810_pads_restore_ok(&s, 17, &r));
+	assert(!r.retries && !r.dat_mismatch && !banks[0][0].sys_sleep_dat_bad);
 	scenarios += 2;
+
+	/*
+	 * fix3 (Sol R2-1): gpg0 with pin 5 a GPIO output (WL_REG_ON), pin 0
+	 * a special function (2), pin 1 an EINT (0xf), the rest inputs
+	 */
+#define GPG0_CON 0x001000f2U
+#define GPG0_DAT 0x3fU
+	/* a lost DAT write: the output is rewritten, complete, no line */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.drops = 1;
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17);
+	assert(!r.mismatch && !r.dat_mismatch && r.retries == 1);
+	assert(e9810_pads_restore_ok(&s, 17, &r) && ctrl_equal(2, snap));
+	assert(!banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad);
+	for (c = 0; c < NCTRL; c++)
+		assert(drv[c].sys_sleep_fresh);
+	assert(!samsung_pinctrl_resume(&devs[2]) && !warns);
+	scenarios++;
+
+	/* the same write lost E9810_PAD_DAT_REWRITES times: still restored */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.drops = E9810_PAD_DAT_REWRITES;
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17);
+	assert(!r.dat_mismatch && r.retries == E9810_PAD_DAT_REWRITES);
+	assert(ctrl_equal(2, snap) && !quirk.drops);
+	scenarios++;
+
+	/* inputs, the special function and the EINT differ: not compared */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.stuck_mask = ~0x20U;	/* every pin but the output reads 0 */
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17);
+	assert(!r.retries && !r.dat_mismatch && !r.mismatch);
+	assert(!banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad);
+	scenarios++;
+
+	/*
+	 * a persistent output mismatch (the board holds WL_REG_ON low): bounded
+	 * rewrites, counted, not a fault (restore complete, everyone fresh, no
+	 * restart); this cycle's resume_early restores gpg0 alone in PERIC0
+	 * and logs bank and pins once; the mark is consumed
+	 */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	for (c = 0; c < NCTRL; c++)
+		assert(!samsung_pinctrl_suspend(&devs[c]));	/* suspend_late */
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.stuck_mask = 0x20U;	/* reads 0 */
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17);
+	assert(!r.mismatch && r.dat_mismatch == 1);
+	assert(r.retries == E9810_PAD_DAT_REWRITES);
+	assert(e9810_pads_restore_ok(&s, 17, &r));
+	assert(banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad == 0x20);
+	for (c = 0; c < NCTRL; c++)
+		assert(drv[c].sys_sleep_fresh);
+	/* resume_noirq drives gpg1's DAT and gpg0's PUD after the restore */
+	*reg_of(2, bank_index(2, "gpg1"), PINCFG_TYPE_DAT) ^= 0x1;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_PUD) ^= 0x3;
+	memcpy(snap, regs, sizeof(regs));
+	for (c = 0; c < NCTRL; c++) {
+		unsigned int w = writes[c];
+
+		assert(!samsung_pinctrl_resume(&devs[c]));
+		assert(!drv[c].sys_sleep_fresh && eint_resumes[c] == ntables[c]);
+		if (c != 2) {
+			assert(writes[c] == w && ctrl_equal(c, snap));
+			continue;
+		}
+		/* gpg0 only: its registers back to the suspend_late values */
+		assert(writes[c] == w + 6);
+		assert(*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_PUD) ==
+		       (snap[2][(tables[2][bank_index(2, "gpg0")].offset +
+				 exynos850_bank_type_off.reg_offset[PINCFG_TYPE_PUD]) / 4] ^ 0x3));
+		assert(*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) == GPG0_CON);
+		assert(*reg_of(2, bank_index(2, "gpg1"), PINCFG_TYPE_DAT) ==
+		       snap[2][(tables[2][bank_index(2, "gpg1")].offset +
+				exynos850_bank_type_off.reg_offset[PINCFG_TYPE_DAT]) / 4]);
+	}
+	assert(warns == 1);
+	assert(!strcmp(warn[0], "gpg0: output DAT not read back after the deep pad restore, pins 0x20\n"));
+	assert(!banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad);
+	assert(!samsung_pinctrl_resume(&devs[2]) && warns == 1);	/* consumed */
+	assert(clocks_balanced());
+	scenarios++;
+
+	/* a mark never survives into the next cycle (suspend_late, save) */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.stuck_mask = 0x20U;
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17 && r.dat_mismatch == 1);
+	assert(!samsung_pinctrl_suspend(&devs[2]));
+	assert(!banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad);
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == -ENODATA);
+	banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad = 0x20;
+	assert(samsung_pinctrl_sys_sleep_save(&s) == 17);
+	assert(!banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad);
+	assert(!samsung_pinctrl_resume(&devs[2]) && !warns);
+	scenarios++;
 
 	/* fix2 item 4: the pin read, only after a restore in this cycle */
 	setup(0xf);

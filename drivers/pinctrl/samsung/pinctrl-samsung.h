@@ -221,6 +221,12 @@ struct samsung_pin_bank {
 	u32 pm_save[PINCFG_TYPE_NUM + 1]; /* +1 to handle double CON registers*/
 	/* crownlte: the SYS_SLEEP entry snapshot (samsung_pinctrl_sys_sleep_save()) */
 	u32 sys_sleep_save[PINCFG_TYPE_NUM + 1];
+	/*
+	 * crownlte (sleep-1.md 20.7): the output pins (bit per pin) whose DAT
+	 * did not read back after the SYS_SLEEP restore; this cycle's
+	 * resume_early restores the bank and logs them.
+	 */
+	u32 sys_sleep_dat_bad;
 };
 
 /**

@@ -323,6 +323,18 @@ int exynos9810_sleep_wake_require(int irq, bool on)
 }
 EXPORT_SYMBOL_GPL(exynos9810_sleep_wake_require);
 
+/*
+ * uart-a fix3 (Sol R2-3, sleep-1.md 20.7): the current or last deep cycle
+ * went through SYS_SLEEP (the firmware call returned from the sleep, not
+ * an early return). Set in .enter, cleared at the next deep .begin; only
+ * the suspend task writes it.
+ */
+bool exynos9810_sleep_deep_slept(void)
+{
+	return READ_ONCE(e9s.cyc.slept);
+}
+EXPORT_SYMBOL_GPL(exynos9810_sleep_deep_slept);
+
 static DEFINE_PER_CPU(struct e9s_hp, e9s_hp);
 /* faults seen in any context, folded into e9s.pol under arb_lock */
 static atomic_t e9s_pending_faults = ATOMIC_INIT(0);
@@ -923,11 +935,18 @@ static void e9s_thaw_log_decide(bool cal_ok)
  * restart of the diagnostic restart driver must be able to run (context
  * published, CAL up, same chip revision, normal boot reasons, DFD dump
  * off). Process context (the check takes a mutex).
+ * fix3 (Sol R2-2, 20.7): also no CPU reset disable from SWRESET pending
+ * (PMU 0x41c, in the restart check: a SWRESET would reset no CPU and
+ * machine_restart() halt), and the CL0 backstop that e9s_pads_restart()
+ * arms first must be able to reset (s3c2410wdt_crownlte_backstop_check()),
+ * so a restart that does not happen still ends in a reset.
  */
 static bool e9s_restart_route_ok(void)
 {
 	const char *why = exynos9810_diagnostic_restart_check();
 
+	if (!why)
+		why = s3c2410wdt_crownlte_backstop_check(NULL);
 	if (!why)
 		return true;
 	pr_err("deep refused: no checked restart route for a failed GPIO pad restore (%s)\n",
@@ -1262,16 +1281,31 @@ static int e9s_enter(suspend_state_t state)
  * to 10 s for system_transition_mutex, which this suspend holds, then
  * goes on. If it refuses anyway: panic(). On the daily DT that is
  * panic=30, whose emergency_restart() the guard refuses (no preparation),
- * so the CL0 watchdog resets: sleep1.dtsi keeps it armed through deep,
- * its last pet was in syscore resume and nothing pets it after the panic.
+ * so the CL0 backstop armed first (below) resets.
+ * fix3 (Sol R2-2, 20.7): a restart that writes SWRESET but does not reset
+ * halts in machine_restart() and never reaches the panic. So CL0 first
+ * becomes the backstop, as the trial watch's recovery does it
+ * (s3c2410wdt_crownlte_stop_petting_rearm(): petting stopped for good,
+ * the backstop count loaded, reset routing on, proven counting); checked
+ * possible at .prepare. The restart (about 10 s: it waits for
+ * system_transition_mutex) comes well before the backstop's 60 s; if the
+ * proof fails, the restart is still tried.
  */
 static void e9s_pads_restart(struct e9s_cycle *c)
 {
+	struct crownlte_wdt_proof proof;
 	int ret;
 
 	pr_emerg("deep: GPIO pads NOT restored (%d of %d banks, clock failed %#x, %u registers wrong): restarting before any device resumes\n",
 		 c->pads_restored, c->pads_saved, c->pad_rest.clk_failed,
 		 c->pad_rest.mismatch);
+	ret = s3c2410wdt_crownlte_stop_petting_rearm("GPIO pads not restored", &proof);
+	if (ret < 0)
+		pr_emerg("deep: CL0 backstop NOT proven (%d, faults %#x): restarting anyway\n",
+			 ret, ret == -ENODEV ? 0 : crownlte_wdt_proof_faults(&proof));
+	else
+		pr_emerg("deep: CL0 backstop proven: a reset within %d s if the restart does not happen\n",
+			 ret);
 	ret = exynos9810_diagnostic_emergency_restart("GPIO pads not restored after deep sleep");
 	panic("sleep: GPIO pads not restored after deep sleep, emergency restart refused (%d)\n",
 	      ret);
@@ -1514,7 +1548,9 @@ static void e9s_syscore_resume(void)
 	 * incomplete: a fault, and .wake restarts the phone before any device
 	 * resumes. The CAL exit runs either way: it is the only proven exit,
 	 * a restart needs the SoC back, and a release left latched has never
-	 * been through a SWRESET and a boot.
+	 * been through a SWRESET and a boot. fix3 (Sol R2-1, 20.7): GPIO
+	 * outputs whose DAT does not read back after the rewrites are counted
+	 * (dat_mismatch), not a fault: their bank's resume_early restore runs.
 	 */
 	c->pads_restored = samsung_pinctrl_sys_sleep_restore(&c->pad_rest);
 	pads_ok = e9810_pads_restore_ok(&c->pad_save, c->pads_restored,
@@ -1523,8 +1559,8 @@ static void e9s_syscore_resume(void)
 		e9s_fault(E9810_FAULT_PADS);
 		c->pads_restart = true;
 	}
-	if (!pads_ok || c->ll || c->pad_rest.retries)
-		e9s_note(!pads_ok, "deep: GPIO pads %s before the CAL %s: %d of %d banks (FSYS0 %u FSYS1 %u PERIC0 %u PERIC1 %u), clock failed %#x, %u registers wrong, %u retries\n",
+	if (!pads_ok || c->ll || c->pad_rest.retries || c->pad_rest.dat_mismatch)
+		e9s_note(!pads_ok, "deep: GPIO pads %s before the CAL %s: %d of %d banks (FSYS0 %u FSYS1 %u PERIC0 %u PERIC1 %u), clock failed %#x, %u registers wrong, %u retries, %u banks with output DAT not read back\n",
 			 pads_ok ? "restored" : "NOT restored",
 			 c->early ? "earlywakeup" : "exit (pad retention release)",
 			 c->pads_restored, c->pads_saved,
@@ -1533,7 +1569,7 @@ static void e9s_syscore_resume(void)
 			 c->pad_rest.banks[E9810_PADS_PERIC0],
 			 c->pad_rest.banks[E9810_PADS_PERIC1],
 			 c->pad_rest.clk_failed, c->pad_rest.mismatch,
-			 c->pad_rest.retries);
+			 c->pad_rest.retries, c->pad_rest.dat_mismatch);
 	if (c->early)
 		e9s_note(false, "deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
 			 c->psci_ret);

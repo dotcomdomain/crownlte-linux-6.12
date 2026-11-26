@@ -10,8 +10,10 @@
  * reload (only while reloading is still allowed), then one latched stopped
  * state that every reload, prescaler, stop, PMU-mask and resume path checks.
  *
- * s3c2410wdt_crownlte_stop_petting_rearm() (trial sleep watch only) is the
- * same final stop, made to end in a reset whatever state the counter is in,
+ * s3c2410wdt_crownlte_stop_petting_rearm() (the trial sleep watch, and the
+ * sleep driver's restart after a failed GPIO pad restore, uart-a fix3) is
+ * the same final stop, made to end in a reset whatever state the counter
+ * is in,
  * and proven: see struct crownlte_wdt_proof. It takes CL0 for good first
  * (no later suspend, resume, start, stop or timeout path stops, masks or
  * retimes it, in any order) and never blocks: a bounded trylock, the PMU by
@@ -26,6 +28,15 @@
  * watch's budget, and only PM progress (the watch), the suspend driver's
  * pings and the driver's own suspend/resume reload it. After the window
  * CL0 stays on its count until the next reload (fix5).
+ *
+ * s3c2410wdt_crownlte_backstop_check() (uart-a fix3, the sleep driver's
+ * .prepare): read-only, process context. NULL if that re-arm can end in a
+ * CL0 reset SBOOT boots normally from: the guarded instance, a backstop
+ * count, the PMU routing privately mapped (the proof reads it), and every
+ * reset-disable bit SBOOT's guard armed on still clear (WDT-reset CPU
+ * disable 0x414, the per-CPU and non-CPU disables, DFD dump-GPR); else why
+ * not. INFORM2/INFORM3 are the restart route's check. @timeout (may be
+ * NULL): the backstop the re-arm loads, in seconds.
  *
  * s3c2410wdt_crownlte_plan_s2idle() (the sleep driver's trial plan, fix5):
  * with samsung,keep-armed-in-plan-s2idle, s2idle keeps CL0 armed only while
@@ -112,6 +123,7 @@ int s3c2410wdt_crownlte_hold_setup(unsigned int timeout);
 int s3c2410wdt_crownlte_sleep_hold(bool on);
 int s3c2410wdt_crownlte_hold_pet(void);
 int s3c2410wdt_crownlte_plan_s2idle(bool running);
+const char *s3c2410wdt_crownlte_backstop_check(unsigned int *timeout);
 #else
 static inline int s3c2410wdt_crownlte_ping(void)
 {
@@ -157,6 +169,11 @@ static inline int s3c2410wdt_crownlte_hold_pet(void)
 static inline int s3c2410wdt_crownlte_plan_s2idle(bool running)
 {
 	return -ENODEV;
+}
+
+static inline const char *s3c2410wdt_crownlte_backstop_check(unsigned int *timeout)
+{
+	return "no CL0 watchdog driver";
 }
 #endif
 

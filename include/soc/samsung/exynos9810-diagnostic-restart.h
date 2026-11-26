@@ -6,7 +6,8 @@
  *
  * exynos9810_diagnostic_restart_check(): read-only. NULL if the direct
  * reset can run now (context published, CAL up, same chip revision, DFD
- * dump off), else the reason it cannot.
+ * dump off, no CPU reset disable from SWRESET pending in PMU 0x41c), else
+ * the reason it cannot. The emergency restart re-checks the same.
  *
  * exynos9810_diagnostic_emergency_restart(): process context only; must
  * not be called with the CPU hotplug lock (or a lock a hotplug operation

@@ -31,6 +31,10 @@ the trial sleep watch's own panic, restarted by panic() on the panic CPU,
 resets with a checked SWRESET (CAL, revision, normal INFORM2/INFORM3 read
 only, DFD, no ACPM STOP); every other panic or restart takes the ordinary
 path; the exception needs the DT property and the original reset policy.
+uart-a fix3 (sleep-1.md 20.7): the checked restart route
+(diagnostic_check(), behind exynos9810_diagnostic_restart_check() and the
+emergency restart) refuses with a CPU reset disable from SWRESET pending
+(0x41c PEND_LITTLE or PEND_BIG), and only then (4.9's 0xfffffffc passes).
 Mutants (each must FAIL): see MUTANTS.
 Usage: poweroff-test.py [--src TREE] [--driver FILE] [--mutants]
 """
@@ -48,7 +52,8 @@ FUNCS = ("diagnostic_default_cmd", "diagnostic_clear_mask", "diagnostic_dfd_prep
          "diagnostic_poweroff_key", "diagnostic_poweroff_prepare",
          "diagnostic_poweroff_reset", "diagnostic_poweroff",
          "diagnostic_poweroff_register", "diagnostic_restart_final",
-         "diagnostic_sleep_watch_panic_reset", "diagnostic_restart_guard")
+         "diagnostic_sleep_watch_panic_reset", "diagnostic_restart_guard",
+         "diagnostic_check")
 
 
 def cut(text, pat, what):
@@ -561,11 +566,36 @@ static void test_sleep_watch_restart(void)
 	CHECK(!guard(NULL), "panic restart reset without the exception");
 }
 
+/* uart-a fix3: the route check (sleep's .prepare, A2, the emergency restart) */
+static void test_route_check(void)
+{
+	const char *why;
+
+	cname = "fix3: route check passes on a normal world"; reset_world();
+	pmu_regs[0x41c / 4] = 0xfffffffc;
+	why = diagnostic_check(&ctx);
+	CHECK(!why, "refused: %%s", why ? why : "");
+	cname = "fix3: route check, 0x41c PEND_LITTLE"; reset_world(); pmu_regs[0x41c / 4] = 0xfffffffd;
+	why = diagnostic_check(&ctx);
+	CHECK(why && !strcmp(why, "0x41c CPU reset disable from SWRESET pending"), "why %%s", why ? why : "(none)");
+	cname = "fix3: route check, 0x41c PEND_BIG"; reset_world(); pmu_regs[0x41c / 4] = 2;
+	why = diagnostic_check(&ctx);
+	CHECK(why && strstr(why, "0x41c"), "why %%s", why ? why : "(none)");
+	CHECK(pmu_regs[0x41c / 4] == 2 && swresets == 0, "0x41c written or SWRESET by the check");
+	cname = "fix3: route check, the other refusals still first"; reset_world(); pmu_regs[0x41c / 4] = 3;
+	pmu_regs[0x500 / 4] = 1;
+	why = diagnostic_check(&ctx);
+	CHECK(why && !strcmp(why, "DFD dump enabled"), "why %%s", why ? why : "(none)");
+	cname = "fix3: route check, no context"; reset_world();
+	CHECK(diagnostic_check(NULL) != NULL, "no context accepted");
+}
+
 int main(void)
 {
 	int o;
 
 	test_sleep_watch_restart();
+	test_route_check();
 
 	cname = "no cable"; reset_world(); expect_off(1);
 	CHECK(i2c_reads == 3, "reads %%d, want 3 (no confirm without a source)", i2c_reads);
@@ -721,6 +751,12 @@ int main(void)
 """
 
 MUTANTS = {
+    "route-no-41c": ("\tif (readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET) &\n\t    CPU_RESET_DISABLE_PEND)\n"
+                     "\t\treturn \"0x41c CPU reset disable from SWRESET pending\";\n", ""),
+    "route-41c-one-bit": ("\tif (readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET) &\n\t    CPU_RESET_DISABLE_PEND)\n",
+                          "\tif (readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET) &\n\t    1)\n"),
+    "route-41c-any-bit": ("\tif (readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET) &\n\t    CPU_RESET_DISABLE_PEND)\n",
+                          "\tif (readl(ctx->pmu + CPU_RESET_DISABLE_FROM_SOFTRESET) &\n\t    ~0U)\n"),
     "no-inform3": ("\twritel(NORMAL_INFORM3, ctx->pmu + INFORM3);\n\twritel(SEC_POWER_OFF",
                    "\twritel(SEC_POWER_OFF"),
     "inform2-normal": ("writel(SEC_POWER_OFF, ctx->pmu + INFORM2);", "writel(NORMAL_INFORM2, ctx->pmu + INFORM2);"),

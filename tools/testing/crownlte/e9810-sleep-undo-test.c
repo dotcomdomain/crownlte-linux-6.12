@@ -145,6 +145,16 @@ struct crownlte_wdt_state {
 	unsigned int timeout;
 };
 
+/* fix3: the proof of the CL0 re-arm, reduced to its faults */
+struct crownlte_wdt_proof {
+	unsigned int faults;
+};
+
+static unsigned int crownlte_wdt_proof_faults(const struct crownlte_wdt_proof *p)
+{
+	return p->faults;
+}
+
 static const unsigned short pmu_cpu_status[NCPU] = {
 	0x2024, 0x202c, 0x2034, 0x203c, 0x2004, 0x200c, 0x2014, 0x201c,
 };
@@ -188,6 +198,11 @@ static struct {
 	const char *restart_why;
 	int restart_ret;		/* 0: the restart happens (no return) */
 	unsigned int restart_checks, restarts, panics;
+	/* fix3: the CL0 backstop (.prepare check, re-arm before the restart) */
+	const char *backstop_why;
+	int rearm_ret;			/* the backstop's s, or -errno */
+	unsigned int rearm_faults;
+	unsigned int backstop_checks, rearms;
 } mock;
 
 static u32 pmu_rd(u32 off)
@@ -456,10 +471,32 @@ static int exynos9810_diagnostic_emergency_restart(const char *reason)
 	/* from .wake, after the cycle's notes and the thaw report */
 	assert(!e9s.cyc.thaw_log);
 	assert(e9s.cyc.pads_restart && !mock.panics);
+	/* fix3: CL0 is the backstop before the restart is tried */
+	assert(mock.rearms == 1);
 	mock.restarts++;
 	if (!mock.restart_ret)
 		longjmp(restart_jmp, 1);
 	return mock.restart_ret;
+}
+
+static const char *s3c2410wdt_crownlte_backstop_check(unsigned int *timeout)
+{
+	assert(!timeout);
+	/* after the restart route's own check passed */
+	assert(mock.restart_checks == mock.backstop_checks + 1);
+	mock.backstop_checks++;
+	return mock.backstop_why;
+}
+
+static int s3c2410wdt_crownlte_stop_petting_rearm(const char *why,
+						  struct crownlte_wdt_proof *proof)
+{
+	assert(!strcmp(why, "GPIO pads not restored"));
+	assert(e9s.cyc.pads_restart && !mock.restarts && !mock.panics);
+	assert(!e9s.cyc.thaw_log);
+	mock.rearms++;
+	proof->faults = mock.rearm_ret == -EIO ? mock.rearm_faults : 0;
+	return mock.rearm_ret;
 }
 
 static void __attribute__((format(printf, 1, 2), noreturn))
@@ -511,6 +548,7 @@ static void reset(void)
 		/* all four controllers bound with their banks (17) */
 		.pad_save = { .banks = { 1, 2, 7, 7 } },
 		.pad_rest = { .banks = { 1, 2, 7, 7 } },
+		.rearm_ret = 60,
 	};
 	e9s.cyc = (struct e9s_cycle){ .syscore_ready = true };
 	e9s.plan_n = 0;
@@ -704,7 +742,7 @@ static unsigned int undo_scenarios;
  * resumes (and a panic if the restart route refuses).
  */
 static const char pad_line_ok[] =
-	"deep: GPIO pads restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 0 retries\n";
+	"deep: GPIO pads restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 0 retries, 0 banks with output DAT not read back\n";
 
 /* .wake; true if it ended in the restart (or the panic), which never return */
 static bool wake_restarts(void)
@@ -725,6 +763,11 @@ static void check_restart(bool refused)
 	assert(!e9s_notes.n);
 	assert(count("deep: GPIO pads NOT restored (") == 1);
 	assert(has("): restarting before any device resumes\n"));
+	/* fix3: the CL0 backstop first (asserted in the restart mock), logged */
+	assert(mock.rearms == 1);
+	if (mock.rearm_ret == 60)
+		assert(count("deep: CL0 backstop proven: a reset within 60 s if the restart does not happen\n") == 1);
+	assert(first("deep: GPIO pads NOT restored (") < first("deep: CL0 backstop"));
 	/* the syscore note came out first (flushed by .wake) */
 	assert(first("deep: GPIO pads NOT restored before the CAL") <
 	       first("deep: GPIO pads NOT restored ("));
@@ -757,7 +800,7 @@ static void test_pads(void)
 	resume_irqoff();
 	assert(mock.pad_restores == 1 && mock.earlywakes == 1 && !mock.faults);
 	e9s_notes_flush();
-	assert(count("deep: GPIO pads restored before the CAL earlywakeup: 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 0 retries\n") == 1);
+	assert(count("deep: GPIO pads restored before the CAL earlywakeup: 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 0 retries, 0 banks with output DAT not read back\n") == 1);
 	assert(first("deep: GPIO pads") < first("deep undo: CPU_SUSPEND returned"));
 	undo_scenarios++;
 
@@ -768,7 +811,30 @@ static void test_pads(void)
 	resume_irqoff();
 	assert(!mock.faults && !e9s.cyc.pads_restart && mock.exits == 1);
 	assert(!wake_restarts() && !mock.restarts);
-	assert(count("deep: GPIO pads restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 3 retries\n") == 1);
+	assert(count("deep: GPIO pads restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 3 retries, 0 banks with output DAT not read back\n") == 1);
+	undo_scenarios++;
+
+	/*
+	 * fix3 (Sol R2-1): outputs whose DAT did not read back: counted and
+	 * logged, not a fault, no restart (pinctrl restores the bank at
+	 * resume_early); logged even without a retry or the log limit
+	 */
+	reset();
+	mock.pad_rest.retries = 6;
+	mock.pad_rest.dat_mismatch = 2;
+	assert(enter_irqoff() == 0);
+	resume_irqoff();
+	assert(!mock.faults && !e9s.cyc.pads_restart && mock.exits == 1);
+	assert(!wake_restarts() && !mock.restarts && !mock.rearms && !mock.panics);
+	assert(count("deep: GPIO pads restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 6 retries, 2 banks with output DAT not read back\n") == 1);
+	undo_scenarios++;
+	reset();
+	mock.pad_rest.dat_mismatch = 1;
+	assert(enter_irqoff() == 0);
+	resume_irqoff();
+	assert(!mock.faults && !e9s.cyc.pads_restart);
+	assert(!wake_restarts() && !mock.restarts);
+	assert(count("clock failed 0, 0 registers wrong, 0 retries, 1 banks with output DAT not read back\n") == 1);
 	undo_scenarios++;
 
 	/*
@@ -819,7 +885,7 @@ static void test_pads(void)
 	assert(e9s.cyc.pads_restart);
 	check_disarm();
 	check_restart(false);
-	assert(count("deep: GPIO pads NOT restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 2 registers wrong, 4 retries\n") == 1);
+	assert(count("deep: GPIO pads NOT restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 2 registers wrong, 4 retries, 0 banks with output DAT not read back\n") == 1);
 	assert(count("deep: GPIO pads NOT restored (17 of 17 banks, clock failed 0, 2 registers wrong): restarting before any device resumes\n") == 1);
 	undo_scenarios++;
 
@@ -844,7 +910,7 @@ static void test_pads(void)
 			 "deep: GPIO pads NOT restored before the CAL exit (pad retention release): %u of 17 banks",
 			 17 - e9810_pad_banks(slot));
 		assert(count(want) == 1);
-		snprintf(want, sizeof(want), "clock failed %#x, 0 registers wrong, 2 retries\n",
+		snprintf(want, sizeof(want), "clock failed %#x, 0 registers wrong, 2 retries, 0 banks with output DAT not read back\n",
 			 BIT(slot));
 		assert(count(want) == 1);
 		undo_scenarios++;
@@ -903,7 +969,44 @@ static void test_pads(void)
 	assert(!e9s_restart_route_ok() && mock.restart_checks == 2);
 	assert(e9s.cyc.refusal == E9810_REF_RESTART);
 	assert(count("deep refused: no checked restart route for a failed GPIO pad restore (DFD dump enabled)\n") == 1);
+	assert(mock.backstop_checks == 1);	/* not asked after a refusal */
 	undo_scenarios++;
+
+	/*
+	 * fix3 (Sol R2-2): the route also needs a CL0 backstop that can
+	 * reset (0x41c is in the restart check itself: poweroff-test.py)
+	 */
+	reset();
+	mock.backstop_why = "0x414 CPU reset disable from WDT reset pending";
+	assert(!e9s_restart_route_ok());
+	assert(mock.restart_checks == 1 && mock.backstop_checks == 1);
+	assert(e9s.cyc.refusal == E9810_REF_RESTART);
+	assert(count("deep refused: no checked restart route for a failed GPIO pad restore (0x414 CPU reset disable from WDT reset pending)\n") == 1);
+	undo_scenarios++;
+	reset();
+	mock.backstop_why = "no guarded CL0 watchdog";
+	assert(!e9s_restart_route_ok() && e9s.cyc.refusal == E9810_REF_RESTART);
+	assert(has("(no guarded CL0 watchdog)\n"));
+	undo_scenarios++;
+
+	/*
+	 * fix3: the re-arm's proof fails (or no instance): the restart is
+	 * still tried, and the panic fallback still follows its refusal
+	 */
+	for (i = 0; i < 4; i++) {
+		reset();
+		mock.pad_rest.mismatch = 1;
+		mock.rearm_ret = i & 1 ? -ENODEV : -EIO;
+		mock.rearm_faults = 0x20;
+		mock.restart_ret = i >= 2 ? -EIO : 0;
+		assert(enter_irqoff() == 0);
+		resume_irqoff();
+		check_restart(i >= 2);
+		assert(count(i & 1 ? "deep: CL0 backstop NOT proven (-19, faults 0): restarting anyway\n" :
+				     "deep: CL0 backstop NOT proven (-5, faults 0x20): restarting anyway\n") == 1);
+		assert(!has("CL0 backstop proven"));
+		undo_scenarios++;
+	}
 }
 
 static void test_undo(void)

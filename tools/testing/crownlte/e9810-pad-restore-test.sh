@@ -29,6 +29,8 @@ sed -n "${a},${b}p" "$h" > "$t/pure.h"
 
 sed -n '/^enum pincfg_type {$/,/^};$/p' "$ph" > "$t/pincfg.h"
 grep -q 'PINCFG_TYPE_NUM' "$t/pincfg.h" || fail "enum pincfg_type"
+grep '^#define PIN_CON_FUNC_OUTPUT[[:space:]]' "$ph" >> "$t/pincfg.h"
+grep -q 'PIN_CON_FUNC_OUTPUT' "$t/pincfg.h" || fail "PIN_CON_FUNC_OUTPUT"
 sed -n '/^static const struct samsung_pin_bank_type exynos850_bank_type_off *= {$/,/^};$/p' \
 	"$arm" > "$t/banktype.h"
 grep -q 'fld_width' "$t/banktype.h" || fail "exynos850_bank_type_off"

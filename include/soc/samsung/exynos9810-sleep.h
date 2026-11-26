@@ -93,7 +93,9 @@ enum e9810_refusal {
 	/*
 	 * sleep-1.md 20.6 (fix2): no checked restart route
 	 * (exynos9810_diagnostic_restart_check()), so a GPIO pad restore that
-	 * fails after the firmware call could not end in a restart.
+	 * fails after the firmware call could not end in a restart. fix3:
+	 * also a CPU reset disable from SWRESET pending (0x41c, in that check)
+	 * or no usable CL0 backstop (s3c2410wdt_crownlte_backstop_check()).
 	 */
 	E9810_REF_RESTART,
 	E9810_NR_REF
@@ -543,6 +545,8 @@ enum e9810_pad_ctrl {
 #define E9810_PAD_BANKS		17
 /* clock enables per controller, and writes per register, in one pass */
 #define E9810_PAD_TRIES		3
+/* fix3 (Sol R2-1): rewrites of a bank's DAT for its GPIO outputs */
+#define E9810_PAD_DAT_REWRITES	3
 
 static inline unsigned int e9810_pad_banks(unsigned int slot)
 {
@@ -565,6 +569,13 @@ struct e9810_pad_stat {
 	unsigned int clk_failed;	/* bit per slot: no clock after the tries */
 	unsigned int mismatch;		/* registers still wrong after the tries */
 	unsigned int retries;		/* clock enables and writes repeated */
+	/*
+	 * fix3 (Sol R2-1): banks whose GPIO output pins' DAT still differs
+	 * after the rewrites. Not a fault (a board pull can hold an output's
+	 * pad at the other level on a healthy phone): the bank's resume_early
+	 * restore runs in this cycle and logs bank and pins.
+	 */
+	unsigned int dat_mismatch;
 };
 
 /*
@@ -588,7 +599,8 @@ static inline int e9810_pads_snapshot_ok(const struct e9810_pad_stat *s)
  * whole: @restored (the restore's return: banks, or -errno) all of it,
  * each controller all its banks, no clock failure, every register read
  * back. Anything else is a fault and ends in a restart before any device
- * resumes (fix2, Sol R1-1).
+ * resumes (fix2, Sol R1-1). An output's DAT that does not read back
+ * (dat_mismatch) is not part of it (fix3, Sol R2-1).
  */
 static inline int e9810_pads_restore_ok(const struct e9810_pad_stat *saved,
 					int restored,
@@ -722,6 +734,22 @@ int exynos9810_sleep_wake_require(int irq, bool on);
 static inline int exynos9810_sleep_wake_require(int irq, bool on)
 {
 	return -ENODEV;
+}
+#endif
+
+/*
+ * uart-a fix3 (sleep-1.md 20.7): the current or last deep cycle went
+ * through SYS_SLEEP (not refused, not an early PSCI return). It stays set
+ * after that cycle until the next deep one begins, so a caller pairs it
+ * with a per-cycle fact (samsung_pinctrl_sys_sleep_pin(): a pad restore
+ * ran in this cycle). Any context.
+ */
+#if IS_REACHABLE(CONFIG_EXYNOS9810_SLEEP)
+bool exynos9810_sleep_deep_slept(void);
+#else
+static inline bool exynos9810_sleep_deep_slept(void)
+{
+	return false;
 }
 #endif
 

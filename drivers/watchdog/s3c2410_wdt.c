@@ -2138,6 +2138,69 @@ bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st)
 }
 EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_state);
 
+/*
+ * uart-a fix3 (Sol R2-2, Documentation/crownlte/sleep-1.md 20.7): can
+ * s3c2410wdt_crownlte_stop_petting_rearm() end in a CL0 reset that SBOOT
+ * boots normally from? It needs the guarded instance, a backstop count and
+ * the private PMU mapping its proof reads; the reset needs every bit
+ * s3c2410wdt_sboot_guard() armed on still clear (it can change after
+ * probe). INFORM2/INFORM3 are the restart route's own check. Read-only,
+ * silent (the caller logs the reason), process context (regmap).
+ */
+const char *s3c2410wdt_crownlte_backstop_check(unsigned int *timeout)
+{
+	static const struct {
+		unsigned int reg;
+		u32 mask;
+		const char *why;
+	} clear[] = {
+		{ EXYNOS9810_RESET_SEQUENCER_CONFIGURATION,
+		  EXYNOS9810_DFD_EDPCSR_DUMP_EN | EXYNOS9810_DFD_RESET_DISABLE,
+		  "DFD dump-GPR set (a CL0 reset would enter Upload)" },
+		{ EXYNOS9810_CPU_RESET_DISABLE_FROM_WDTRESET,
+		  EXYNOS9810_WDT_RESET_PEND,
+		  "0x414 CPU reset disable from WDT reset pending" },
+		{ EXYNOS9810_BIG_NONCPU_ETC_RESET,
+		  EXYNOS9810_BIG_NONCPU_RESET_DISABLE,
+		  "big non-CPU reset disable set" },
+	};
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+	unsigned int i, val;
+
+	might_sleep();
+	if (timeout)
+		*timeout = 0;
+	if (!wdt || !(wdt->drv_data->quirks & QUIRK_SBOOT_RESET_GUARD))
+		return "no guarded CL0 watchdog";
+	if (!wdt->backstop.count)
+		return "no CL0 backstop count";
+	if ((wdt->drv_data->quirks & S3C2410_WDT_ROUTING_QUIRKS) &&
+	    !wdt->pmu_base)
+		return "CL0 reset routing not mapped (the re-arm cannot prove it)";
+	for (i = 0; i < ARRAY_SIZE(clear); i++) {
+		if (regmap_read(wdt->pmureg, clear[i].reg, &val))
+			return "PMU read failed";
+		if (val & clear[i].mask)
+			return clear[i].why;
+	}
+	for (i = 0; i < 4; i++) {
+		if (regmap_read(wdt->pmureg, EXYNOS9810_BIG_CPU0_RESET +
+				i * EXYNOS9810_PMU_CPU_STRIDE, &val))
+			return "PMU read failed";
+		if (val & EXYNOS9810_BIG_CPU_RESET_DISABLE)
+			return "big CPU reset disable set";
+		if (regmap_read(wdt->pmureg, EXYNOS9810_LITTLE_CPU0_ETC_RESET +
+				i * EXYNOS9810_PMU_CPU_STRIDE, &val))
+			return "PMU read failed";
+		if (val & EXYNOS9810_LITTLE_CPU_RESET_DISABLE)
+			return "LITTLE CPU reset disable set";
+	}
+	if (timeout)
+		*timeout = wdt->backstop.timeout;
+	return NULL;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_backstop_check);
+
 static int s3c2410wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
