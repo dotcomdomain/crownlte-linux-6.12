@@ -1383,3 +1383,175 @@ before it; fails on the previous order), own-panic re-assert before its line, th
 properties, the plan hook calls and rule. 482 995 checks, structure OK. `e9810-sleep-test.sh`
 and `poweroff-test.py` pass. W=1 clean for the three objects. Build, hashes:
 `/mnt/ssd/int16-tools/ko-sleepu-r18-pre/PROVENANCE` (DTB changed: the watchdog property only).
+
+## 20. r18: the deep-resume interrupt storm, and the GPIO pads before the pad retention release (2026-11-26)
+
+r18 (`int16-sleepu-r18-run-20261126-092728`, resume-a 214d6419d): step 1 (s2idle 15 s) PASS. Step
+2 (first deep SYS_SLEEP cycle): the CPUs thawed (`thaw: done, 8 of 8 CPUs online` 203.643 s), the
+resume ran through noirq, early and into the resume phase, the last PM progress was the UFS W-LU
+resume at 204.257 s, then nothing. Soft lockup on CPU0 at 232.02 s, the watch's report, the
+checked SWRESET at 262.07 s, Lineage (the r18 return route worked, no button). The panic record
+(`pstore/dmesg-ramoops-0`) says:
+
+- `cpu0 swapper/0:0 at arch_local_irq_enable+0x4/0x8; ... IRQs: 80(hw 454 10840000.serial)+10456478
+  88(hw 432 spi-s3c64xx)+199992 109(hw 2 madera IRQ)+99996` and `GIC SPIs pending+enabled: 1:
+  454(irq 80 10840000.serial)->0x1`: CPU0 idle, livelocked by the BT UART (ttySAC1, SPI 422) at
+  ~370 000 interrupts/s. Its handler `s3c64xx_serial_handle_irq()` (`samsung_tty.c:933`) returns
+  IRQ_HANDLED whatever `UINTP` holds, so the spurious detector never stops it (the r17 loop of
+  19.1-19.2, which had no device name).
+- `irq 109: nobody cared` at 226.17 s, `handlers: irq_default_primary_handler threaded
+  regmap_irq_thread`, `Disabling IRQ #109`: the CS47L93 codec IRQ (gpa2-2, level low, chained
+  through `exynos_irq_eint0_15`) asserted ~100 000 times while the codec's regmap-irq thread found
+  nothing to handle (two SPI transfers per try: `spi-s3c64xx` 199 992).
+- In resume_noirq (203.644-204.084 s): `exynos9810-pcie 116a0000.pcie: link is not up, try count:
+  1..10`, `LTSSM: 0x00`, `poweron failed: -32`, `resume_noirq exynos9810-pcie 116a0000.pcie:
+  440419 us FAILED`; after the s2idle step the same RC came up in 101 ms.
+- `i2c i2c-1: Transfer while suspended` (`muic_poll`, 203.80 s, in resume_noirq): separate, see
+  20.5.
+
+### 20.1 Root cause: the CAL releases the pad retention before the GPIO registers are back
+
+- **What SYS_SLEEP does to the pads.** The APM's SLEEP down sequence latches the pads
+  (`soc_sequencer_sleep_down`, `flexpmu_cal_system_exynos9810.h:2655-2660`: PAD_RETENTION TOP,
+  SPI, BOOTLDO_0/1, PCIE, UART to 0), then resets the TOP logic (`TOP_BUS_CONFIGURATION`,
+  `LOGIC_RESET_CONFIGURATION`) and powers FSYS0 off. PERIC0, PERIC1 and FSYS1 sit in TOP: their
+  registers come back at reset values (the CAL saves and restores their CMU registers for that
+  reason, `save_sleep`, e.g. `QCH_CON_GPIO_PERIC1_QCH`). The APM's up sequence releases only the
+  UART group (`soc_sequencer_sleep_up`, :2696). TOP, SPI, BOOTLDO_0/1 and PCIE are released by
+  the kernel's `cal_pm_exit(8)` (`exit_sleep`, :1272-1277), which the sleep driver runs in
+  syscore resume (`e9s_syscore_resume()`, before any device resume).
+- **6.12 restores the GPIO registers too late.** Mainline samsung pinctrl saves and restores the
+  pad registers (CON, DAT, PUD, DRV, CON_PDN, PUD_PDN of every bank with a power-down config) in
+  `suspend_late`/`resume_early` (`SET_LATE_SYSTEM_SLEEP_PM_OPS`), and the 9810 data has no
+  `retention_data` (the CAL owns the release). So from the CAL exit (syscore resume) to the
+  pinctrl `resume_early` the pads of PERIC0/PERIC1/FSYS0/FSYS1 run on their reset configuration
+  (inputs with the reset pull, no output driven) for the whole resume_noirq phase: 440 ms in r18
+  (the PCIe retries). In r18 the pinctrl resume ran at 204.148 s (`samsung-pinctrl
+  14050000.pinctrl: exynos9810 EINT filters after resume`, right after `deep cycle 2:
+  resume_early`), after the PCIe failure.
+- **4.9 had the order right.** K49 `pinctrl-samsung.c` saves and restores the same registers in
+  syscore (`samsung_pinctrl_suspend()`/`_resume()` :1335-1386, for the controllers with a
+  `suspend` hook: ALIVE, CHUB, CMGP, FSYS0, FSYS1, PERIC0, PERIC1), registered at
+  postcore_initcall (:1697-1701) "at an earlier initcall level than any arch-specific init calls
+  that install syscore ops that turn off pad retention (like exynos_pm_resume)" (:1692-1695);
+  `exynos_pm_syscore_ops` (the `cal_pm_exit()`) are registered at arch_initcall
+  (`exynos-pm.c:626,640`) and so resume after it. Its resume comment: "we're called before pad
+  retention is turned off" (:1275-1281; the same words survive in mainline, no longer true here).
+- **The pins in that window** (r18 DTB 24471cfc): codec `reset-gpios = gpg1-0` (PERIC0) and its
+  SPI bus gpp0-4..7; `wlan-reg-on-gpios = gpg0-5` (PERIC0); PCIe `perst-gpios = gpf2-2` and
+  CLKREQ gpf2-0 (FSYS1); the BT power expander PCAL6524's RESET# = gpg3-6 (PERIC1, active low,
+  bootloader-configured, `bluetooth-port.md`: "No reset-gpios; gpg3-6 ... is only read"); BT_WAKE
+  gpg2-0. The BT UART pins themselves (gpq0-0..3) and all wake EINTs (gpa*) are in ALIVE: their
+  registers are not reset (no power-down config, never in the snapshots).
+
+What follows from it, ranked by the strength of the evidence:
+
+1. **PCIe RC0 after deep (same cause, decided).** WL_REG_ON reverts to an undriven input and
+   PERST# cannot be driven (its CON is an input until resume_early) exactly while the RC's
+   resume_noirq powers the link on: LTSSM stays 0x00 ten times, -32. After s2idle (no reset, no
+   retention) the link comes up. Nothing else in the deep path touches these pins.
+2. **madera IRQ 109 (same cause, strong).** The codec's RESET line (gpg1-0) loses its driven
+   high in the window: the CS47L93 resets behind the driver's back, its IRQ registers and masks
+   go to defaults, the regmap-irq thread (cached masks) finds nothing it owns and returns
+   IRQ_NONE, the line stays low: 100 000 unhandled, `nobody cared`, IRQ 109 disabled for the rest
+   of the boot (jack detection and the codec's other IRQs dead). Deep-only: s2idle keeps the
+   registers.
+3. **The BT UART storm (same cause, inferred; r19 must confirm).** In the window the expander's
+   RESET# (gpg3-6) is no longer driven high; the PCAL6524 resets, its port 0 becomes inputs and
+   BT_REG_ON (P0_7) drops: the BCM4361's Bluetooth is powered off, and nothing re-programs the
+   expander afterwards (the BT driver writes it only on rfkill transitions; `bt_reg_on_state`
+   keeps saying ON). The HAL keeps ttySAC1 open: its resume (`uart_resume_port()` ->
+   `s3c64xx_serial_startup()` :1206, `request_irq()`) re-enables the RX interrupt in the resume
+   phase, where PM progress stopped (204.257 s), and the receiver, no longer fed an idle line by
+   the chip, interrupts once per character time: ~370 000/s is in the range of a per-character
+   rate at the HAL's 3 Mbaud (300 000-375 000/s). Ruled out as the cause: lost UART registers
+   with the IRQ unmasked early (the IRQ is requested only by startup, after `UINTM = 0xf`;
+   `s3c24xx_serial_resume_noirq()` :2097 writes `UINTM` 0xf after the shutdown at suspend), the
+   UART pin configuration (ALIVE, kept), a gated clock (the CAL exit restores the PERIC1 CMU
+   before any device resume). r18 has no register or line level of the UART or the expander, so
+   this link is the only one not seen directly: r19 decides it (20.4).
+
+One cause covers all three. The storm then starved CPU0 for good (19.1), and the resume waited on
+something that needed CPU0 (the PM task was in no device callback, 20.3).
+
+### 20.2 The fix (daily code path)
+
+- `pinctrl-samsung.c`: `samsung_pinctrl_sys_sleep_save()` / `_restore()`: the pad registers of
+  the controllers flagged `sys_sleep_pads` in their SoC data (`pinctrl-exynos-arm64.c`: 9810
+  FSYS0, FSYS1, PERIC0, PERIC1; every bank with a CON_PDN field, mainline's own "lost" test),
+  the second CON register included. The restore writes DAT first and CON last (a pin that is not
+  latched never drives a stale level), reads back everything but DAT and counts mismatches; the
+  snapshot is used once. No printk (interrupts off), no lock in the walks (the list is filled at
+  probe, never shrinks, `suppress_bind_attrs`; probing is blocked from dpm_prepare on). The EINT
+  registers and the `suspend_late`/`resume_early` snapshot stay as they were (s2idle unchanged).
+- `exynos9810-sleep.c`: `.enter` takes the snapshot after its last checks, before the CAL arm
+  (CPU0 alone, interrupts off, every device suspend callback done: the values the pads latch, as
+  4.9's syscore save). No snapshot (no controller bound, a clock error): **refused**,
+  `E9810_REF_PADS` (`no-gpio-pad-snapshot`), `deep refused: no GPIO pad snapshot (<n>): ...`.
+  Syscore resume writes it back after a firmware call, **before** `cal_pm_exit()` /
+  `cal_pm_earlywakeup()`; anything short of every bank written and read back (`e9810_pads_ok()`)
+  is a **fault** (`E9810_FAULT_PADS`, `gpio-pads-not-restored`: deep sleep off for the boot; the
+  CAL exit still runs). Line (under the CPU_SUSPEND line's log limit, always on a fault):
+  `sleep: deep: GPIO pads restored before the CAL exit (pad retention release): 17 of 17 banks,
+  0 registers did not read back` (`NOT restored`, `before the CAL earlywakeup` as they apply).
+  17 banks: gpf0; gpf1, gpf2; gpp0-gpp3, gpg0-gpg2; gpp4-gpp6, gpc0, gpc1, gpd0, gpg3.
+- Not done: masking or rate-limiting the UART (a defensive measure would hide the cause); no DT
+  change; no PMIC, charger, firmware or expander write.
+
+### 20.3 The missing `in flight:` line (trial watch, fix6)
+
+The panic notifier's report listed only running device PM callbacks (`e9sw_panic_report()`); in
+r18 none was running (the flight table was read: no "watch state busy"), so it printed nothing,
+not even a count. Stage 2 printed a count but nothing about where the PM task was. Both reports
+now always print `in flight: none (no device PM callback runs: the PM task waits outside them,
+its stack below)` (or `in flight: not read (watch state busy)` on the panic route), then the
+count line, the last completed callbacks (`done:`), the stacks of the in-flight tasks, and the
+PM task's: the task of the last device phase event (recorded under the lock in the phase probe),
+looked up by pid under RCU: `PM task <comm>:<pid>: state <c>, not in a device PM callback` and
+`stack <comm>:<pid>: <frames>`, or `running on cpuN`. Same output bound and stack helper.
+
+### 20.4 What r19 must show
+
+- Step 2 (deep), in the lines flushed before the first CPU_ON: `sleep: deep: GPIO pads restored
+  before the CAL exit (pad retention release): 17 of 17 banks, 0 registers did not read back`.
+- `exynos9810-pcie 116a0000.pcie: RC0 resume-noirq power-on`, `RC0 endpoint readiness ...`,
+  `RC0 resume-noirq link up`; no `link is not up`, `poweron failed`, `resume_noirq
+  exynos9810-pcie ... FAILED`, no DHD hang event after the deep cycle.
+- No `irq 109: nobody cared`, no `Disabling IRQ`, no soft lockup, no sleep watch report; the
+  watch's `deep cycle 2: ... failed 0` summary, the plan's step 2 line and `trial plan: done`.
+- Bluetooth: if it was on before the run, it still answers after it (HAL alive, no HCI timeout;
+  `bt_reg_on_state` ON). Storm gone with PCIe up confirms 20.1 (3).
+- Must not appear: `deep refused: no GPIO pad snapshot`, `GPIO pads NOT restored`,
+  `gpio-pads-not-restored`.
+- If a stall still happens: the report's `in flight:` line, `PM task ...` and its stack (20.3),
+  and the HPPIR/SPI lines as in r18.
+
+### 20.5 Open items
+
+- `i2c i2c-1: Transfer while suspended` from `muic_poll` during resume_noirq (r18 203.80 s): the
+  MUIC poll work is not frozen and reaches the adapter before its resume. Harmless (the transfer
+  is refused, one WARN), but the poll should wait for the resume (next item for the MUIC driver).
+- The early-wakeup path (`cal_pm_earlywakeup()`) releases no pad group; if the APM ever latched
+  the pads and then returned early, they would stay latched. Not seen; the restore runs there too.
+- `resume_early` still writes the suspend_late snapshot over what resume_noirq callbacks set
+  (mainline behaviour, s2idle too): a PCIe resume_noirq that failed and powered off would get
+  WL_REG_ON driven high again by it. Unchanged here; worth a look if PCIe resume fails again.
+- `s3c64xx_serial_handle_irq()` returns IRQ_HANDLED with nothing pending (mainline). Left alone:
+  it only matters for a stuck line, which is not this fault.
+
+**Host tests**: `e9810-sleep-test.sh`: `e9810_pads_ok()` and the appended refusal and fault (737
+checks); the undo harness runs the real `e9s_enter()`/`e9s_syscore_resume()` with mocked pinctrl
+calls that assert the snapshot before the CAL arm and the restore after the SMC and before the
+CAL exit/earlywakeup: logged clean sleep and early return, three failed snapshots (refused,
+nothing armed, nothing restored), a read-back mismatch, a missing bank and -ENODATA (fault, the
+exit still runs), a cancel after the snapshot (no restore); 34 undo and 21 thaw-log scenarios.
+Mutants: the restore moved after `cal_pm_exit()`, and a 0-bank snapshot accepted: both caught.
+`e9810-sleep-watch-test.sh`: fix6 structure in both reports (fails on 214d6419d's driver),
+482 995 checks. `e9810-eint-test.sh`, `sleepu-plan-test.py`, `poweroff-test.py` pass. W=1 clean
+for `pinctrl-samsung.o`, `pinctrl-exynos-arm64.o`, `exynos9810-sleep.o`,
+`exynos9810-sleep-watch.o`. No DT change: the r18 DTB (24471cfc) stays. Build (uart-a, `make
+O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config 31502178
+unchanged): Image 54ef23a7d213b19fd220b3697b2d3fc853c230115f8303f76f32891bc0b1a30e (33808392
+bytes), vmlinux b5b0d4079f207cfa3dea964d20b3b70b293f35e58e972a9dd0d78b2cd5cbabfa, System.map
+2d94e7825733290c8952db8d17ddfc7b2ad484f0f305bd0106bcc620fbac43dd. Build-only, not run, no
+review yet.
