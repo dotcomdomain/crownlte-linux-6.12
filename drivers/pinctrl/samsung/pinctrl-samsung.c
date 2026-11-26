@@ -1906,9 +1906,24 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 	 * failed power-on included): the retry is in syscore, right after the
 	 * release (samsung_pinctrl_sys_sleep_dat_retry()); what it left
 	 * different gets one line here (bank, pins) and nothing written.
+	 * r19 round (Sol R4 LOW, sleep-1.md 21): those lines come first: they
+	 * need no clock, and a pclk that fails below returns early.
 	 */
 	fresh = READ_ONCE(drvdata->sys_sleep_fresh);
 	WRITE_ONCE(drvdata->sys_sleep_fresh, false);
+
+	for (i = 0; i < drvdata->nr_banks; i++) {
+		u32 dat_bad;
+
+		bank = &drvdata->pin_banks[i];
+		dat_bad = READ_ONCE(bank->sys_sleep_dat_bad);
+		if (!dat_bad)
+			continue;
+		WRITE_ONCE(bank->sys_sleep_dat_bad, 0);
+		dev_warn(drvdata->dev,
+			 "%s: output DAT still not read back after the pad retention release, pins %#x\n",
+			 bank->name, dat_bad);
+	}
 
 	/*
 	 * enable clock before the callback, as we don't want to have to deal
@@ -1932,15 +1947,8 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 		void __iomem *reg = bank->pctl_base + bank->pctl_offset;
 		const u8 *offs = bank->type->reg_offset;
 		const u8 *widths = bank->type->fld_width;
-		u32 dat_bad = READ_ONCE(bank->sys_sleep_dat_bad);
 		enum pincfg_type type;
 
-		if (dat_bad) {
-			WRITE_ONCE(bank->sys_sleep_dat_bad, 0);
-			dev_warn(drvdata->dev,
-				 "%s: output DAT still not read back after the pad retention release, pins %#x\n",
-				 bank->name, dat_bad);
-		}
 		if (fresh)
 			continue;
 

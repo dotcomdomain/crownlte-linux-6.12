@@ -727,6 +727,37 @@ int main(void)
 	assert(clocks_balanced());
 	scenarios++;
 
+	/*
+	 * r19 round (Sol R4 LOW): resume_early's own pclk fails too: the
+	 * line still comes (it needs no clock), the mark is consumed, no
+	 * register written, the error returned
+	 */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.latched = true;
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17 && r.dat_mismatch == 1);
+	quirk.latched = false;
+	clks[2].fail = 100;
+	assert(samsung_pinctrl_sys_sleep_dat_retry(&l) == 1 && l.clk_failed == BIT(2));
+	assert(banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad == 0x20);
+	{
+		unsigned int w = writes[2];
+
+		memcpy(snap, regs, sizeof(regs));
+		assert(samsung_pinctrl_resume(&devs[2]) == -EIO);
+		assert(writes[2] == w && ctrl_equal(2, snap));
+	}
+	clks[2].fail = 0;
+	assert(warns == 1 && !strcmp(warn[0], "gpg0: output DAT still not read back after the pad retention release, pins 0x20\n"));
+	assert(!banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad);
+	assert(!samsung_pinctrl_resume(&devs[2]) && warns == 1);	/* consumed */
+	assert(clocks_balanced());
+	scenarios++;
+
 	/* two marked banks in two controllers: both retried, one clock each */
 	setup(0xf);
 	configure();
