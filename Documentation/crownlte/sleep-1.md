@@ -1976,11 +1976,15 @@ The path in r19. Bluetooth was on, so the HAL held ttySAC1 open.
    `s3c64xx_serial_shutdown()` (`samsung_tty.c:1215`), which does free_irq, UINTP <- 0xf and
    UINTM <- 0xf, then the clocks are turned off. UCON keeps `S5PV210_UCON_DEFAULT` from
    resetport: RX and TX in IRQ mode, plus **bit 6 RXERR_IRQEN**, so the RX error source is enabled.
-2. **Deep.** The UART behind the USIv2 wrapper loses its registers. They come back at their
-   reset values: UINTM 0 (all four sources unmasked), and ULCON, UBRDIV, UFRACVAL, UFCON, UMCON
-   and UCON all 0. The wrapper's reset bit is set again, and `exynos_usi_resume_noirq()` clears
-   it (`108400c0.usi: USIv2 configured: sw_conf=none con=00000000 option=00000003`, 207.735 s).
-   s2idle loses nothing, and no s2idle step has stormed (r18 and r19 step 1).
+2. **Deep.** The UART behind the USIv2 wrapper loses its registers. *Assumed, not read back in
+   r19:* they come back at their reset values, UINTM 0 (all four sources unmasked) and ULCON,
+   UBRDIV, UFRACVAL, UFCON, UMCON and UCON all 0. With UCON 0, RX, TX and the RX error interrupt
+   (bit 6) are all off, and with UMCON 0 the modem interrupt is off. **On these values no UART
+   source should be able to set a UINTP bit in the reset window**, so the latch r19 saw is not
+   explained by them (see "Which source" below). The wrapper's reset bit is set again, and
+   `exynos_usi_resume_noirq()` clears it (`108400c0.usi: USIv2 configured: sw_conf=none
+   con=00000000 option=00000003`, 207.735 s). s2idle loses nothing, and no s2idle step has
+   stormed (r18 and r19 step 1).
 3. **resume_noirq.** The wrapper leaves reset, so the UART runs on its reset values with UINTM
    0. Then the UART's own resume_noirq writes UINTM 0xf (rx/tx_enabled are 0 after the
    shutdown). At f8a1142e3 it writes nothing else, and it clears no pending bit.
@@ -2001,17 +2005,38 @@ f8a1142e3 the mainline code) reads UINTP. It services and acknowledges only RXD 
 TXD (bit 2), and it returns IRQ_HANDLED even when neither was pending. A latched RXD or TXD is
 acknowledged on the first entry and cannot latch again under UINTM 0xf. A line that is still
 asserted after 10.6 M entries is therefore held by **bit 1 (ERROR) or bit 3 (MODEM)**, or by no
-UINTP bit at all, and the handler writes neither. Because the handler returns IRQ_HANDLED,
+UINTP bit at all, and the handler writes neither (which source set it: "Which source" below). Because the handler returns IRQ_HANDLED,
 genirq's spurious-IRQ detector never counts these entries. The detector works in this build:
 it disabled madera IRQ 109 in r18, and `noirqdebug` is not on the r19 command line. The result
 is a livelock on CPU0 inside the PM task's own request_irq.
 
-**Which bit is not proven.** r19 read no UART register, so the evidence does not show which bit
-latched or when. ERROR is the likely one for two reasons. It is the only non-RX/TX source this
-driver enables (UCON bit 6). With ULCON and UBRDIV at their reset values, traffic from the BT
-chip, or an RX line held low, produces framing or break errors. MODEM needs UMCON's
-modem-interrupt enable, which 6.12 never sets. In 6.12 bits 1 and 3 are unmasked only in the
-reset window, while UINTM is 0. The r20 line (21.4) names the bit.
+**Which source latched is unknown** (corrected in fix round 2, 21.6; the earlier text called
+ERROR the likely bit). r19 read no UART register, so the evidence shows neither the bit nor
+when it latched. The mechanism above needs a source that sets a UINTP bit while UINTM is 0,
+and with the assumed reset values (step 2) none can: UCON 0 turns RX, TX and the RX error
+interrupt off, and UMCON 0 the modem interrupt. From resume_noirq on UINTM is 0xf, so a source
+can set only its UINTSP bit; f8a1142e3's resetport in resume writes UCON with bit 6 while ULCON
+and UBRDIV are still at reset, so RX errors are possible then, but only under the mask. So at
+least one assumption is wrong. The candidates, none proven:
+- **The reset values differ.** UCON, UMCON or UINTP itself does not come back as 0 after the
+  USIv2 reset on this SoC (UCON bit 6 or an RX mode left on, or a UINTP that resets to a
+  non-zero value). The restore line at resume_noirq shows UINTP, UINTSP, UINTM and the changed
+  mask as the reset left them.
+- **The reset or the wrapper's release pulses a source while UINTM is 0.** For example a CTS
+  edge (MODEM, 0x8) when the PERIC1 `uart_bt_bus` pads leave retention, or an ERROR from the
+  RX pad during the USI's reset and CLKREQ sequencing. This shows as that bit in the restore
+  line, with UCON and UMCON at 0.
+- **A source sets UINTP under the mask on this IP.** Unlikely: mainline Exynos UARTs mask an
+  idle TX through UINTM, and with such a UINTP an idle TX FIFO would storm them. The r20
+  startup line's `after the clear ... UINTP` tests it, and startup now fails the port with
+  -EIO instead of requesting the IRQ (21.6).
+- **No UINTP bit at all.** The level comes from the USI wrapper or the interrupt path, not the
+  UART's latch. r20 then shows UINTP 0 after the clear and the line still firing, which the
+  handler now leaves unclaimed until genirq disables IRQ 80.
+RXD and TXD are not candidates for r19's endless entries: the handler at f8a1142e3 acked both
+on every entry. **The r20 register lines (21.4) decide** which candidate holds; the fix does
+not depend on it, since every latched bit is cleared under the mask before request_irq and a
+bit that will not clear fails the port.
 
 ### 21.3 The fix (daily code path)
 
@@ -2065,7 +2090,8 @@ reset window, while UINTM is 0. The r20 line (21.4) names the bit.
     order ULCON, UBRDIV, DIVSLOT, UFCON, UMCON, UCON; a register whose saved value was 0 does
     not count. A non-zero mask is the direct proof that deep loses the UART's context. UINTP,
     UINTSP and UINTM are what the reset left, before the clear: **this names the latched bit**
-    (ERROR 0x2 expected, MODEM 0x8; UINTM 0 confirms the reset value).
+    (ERROR 0x2, MODEM 0x8 or another; no bit is predicted, see 21.2 "Which source"; UINTM 0
+    confirms the reset value).
   - At the resume's startup, before request_irq: `samsung-uart 10840000.serial: UART deep
     resume startup (slept 1): UINTP <p> UINTSP <s> UINTM 0xf UCON <c> ULCON <l> UFSTAT <f>
     UMSTAT <m>; after the clear, before request_irq: UINTP 0 UINTSP 0`. UCON and ULCON must
@@ -2128,4 +2154,133 @@ Image`, crownlte-int14.config 31502178 unchanged): Image
 04eb93245e2883037252e4aa827a8cf1f81ccbe31016d7040ad68d5ae13f1e01 (33808392 bytes), vmlinux
 aefb65c19a6293d3a7a204a249b3b632b48c0ebcde6c1d61a1072d63bf3e737e, System.map
 cecb5d7e9b0e9d531be24de2b3f7c0cc8e2c42b95b16caa42e7eeb8d5f20e5f4. Build-only, not run, no review
+yet.
+
+### 21.6 Fix round 2 (Sol R5 on b9941d933: CHANGES, 2026-11-26)
+
+Sol R5 found two HIGH and two MED faults around the UART fix, and one doc fault. All five are
+fixed. The common thread: an Exynos9810 port must never be touched without its clocks and its
+context, and it must never claim an interrupt it did no work for.
+
+1. **HIGH FAULT: a stuck RXD/TXD was claimed forever.** If a UINTP bit survived startup's clear,
+   startup still called request_irq. The handler claimed every entry with an RXD/TXD bit set,
+   even with no FIFO work, so genirq could never stop a storm.
+   - (a) `exynos9810_uart_clear_pending()` (`samsung_tty.c:1429`), called from
+     `s3c64xx_serial_startup()` (:1463) before request_irq and before the DMA request. Under
+     UINTM 0xf it clears UINTSP/UINTP up to three times and reads back UINTP and UINTM. Under
+     the mask no source can set a UINTP bit again (21.2). A bit that survives, or a mask that
+     does not read back, fails the port: `UART startup: UINTP <p> does not clear under UINTM
+     <m>, port not started`, -EIO, **no request_irq**. On the resume path `uart_resume_port()`
+     then shuts the port down, as for a failed restore; an open gets -EIO.
+   - (b) The handler (:1039) claims an entry only if it did RX/TX work. A per-port counter,
+     `irq_work`, is bumped under port->lock for each byte read from the RX FIFO, each byte or
+     x_char written to the TX FIFO, a TX DMA start, and each TX stop (`s3c24xx_serial_stop_tx()`
+     with TX on, which covers the TX-empty interrupt with nothing to send). If the counter did
+     not move, the handler returns IRQ_NONE (:1093). A stuck RXD/TXD with nothing behind it is
+     unclaimed on every entry, and genirq disables IRQ 80 after 100 000 entries (about 0.25 s
+     at r19's rate).
+     **Normal traffic stays far from the threshold** (genirq disables a line only when more
+     than 99 900 of 100 000 entries are unclaimed, with no 100 ms gap). An RXD entry that finds the FIFO empty needs bytes that an earlier,
+     claimed entry already read. A TXD entry with no work needs a TX stop or a TX hold (item 4)
+     before it. The host test drives 320 000 entries of worst-case traffic through the real RX
+     drain and TX paths: every RX burst is followed by an RX timeout entry whose bytes were
+     already read, every TX burst ends in a TX-empty entry and a stale TXD after the mask, and
+     start_tx runs with nothing queued. The result: at most 50 % unclaimed in every
+     100 000-entry window, genirq never fires, no byte lost. The DMA RX path counts every entry
+     as work (crownlte has no UART DMA).
+2. **HIGH FAULT: register access without clocks.** Serial core ignores the pm callback's result
+   and calls set_mctrl() right after pm ON (`serial_core.c:2510-2513`, also in configure_port
+   and the proc file). A failed bus clock enable therefore led to unclocked register access
+   before startup could reject the port. Now:
+   - `exynos9810_uart_pm()` (:1601) checks both clock enables and records `pm_clocks_on` under
+     port->lock. A failure logs `UART clocks failed to enable (<err>), port inactive`. OFF drops
+     only the references ON took, so a failed ON cannot underflow a clock. A baud clock that
+     failed at probe is taken here through `s3c24xx_serial_enable_baudclk()`.
+   - `s3c24xx_serial_hw_ok()` (:227) is true when the pm clocks are held and no restore is
+     pending or failed (`context_saved`). Every uart_ops callback that touches the UART checks
+     it first and does nothing, or returns a safe value: tx_empty (TEMT; it now takes
+     port->lock, because serial core calls it without), get_mctrl (CAR|DSR, CTS off), set_mctrl,
+     break_ctl, start_tx, stop_tx and stop_rx (software state only), set_termios, shutdown
+     (free_irq only), startup (-EIO, `UART startup without its clocks, port not started`). The
+     poll hooks, the console write and the IRQ handler (IRQ_NONE) check it too. Other SoCs always
+     pass. Both flags change only under port->lock. The restore now runs under port->lock and
+     prints its lines after dropping it.
+3. **MED FAULT: a wake-enabled tty with a failed restore.** `uart_resume_port()` returns early
+   for such a tty (`serial_core.c:2467`), so it never reached startup's -EIO. Its resume retry
+   also wrote registers without port->lock, after IRQ delivery had resumed. Now:
+   - resume_noirq (:2712): if the restore fails for a live tty, its IRQ is disabled there,
+     before IRQ delivery resumes (`irq_parked`).
+   - `exynos9810_uart_resume()` (:2644) retries a pending restore with the IRQ disabled (it
+     disables it here if resume_noirq did not) and under port->lock. Success enables the IRQ
+     again. On failure every source is masked (the restore's failure path writes UINTM 0xf)
+     and the IRQ stays disabled. `exynos9810_uart_fail_live()` (:2630) then sets TTY_IO_ERROR
+     and hangs the tty up: `UART context not back after resume: tty hung up, -EIO until
+     reopened`. The hangup shuts the port down, and its free_irq ends the disable. The HAL's
+     reopen retries the restore in startup, as for a port that suspend shut down.
+4. **MED NORMAL: a wake-enabled tty lost its TX FIFO in deep.** `uart_suspend_port()` returns
+   before its drain for a wake-enabled tty (`serial_core.c:2387`), and SYS_SLEEP resets the
+   UART. `exynos9810_uart_park_tx()` (:2457) runs from `s3c24xx_serial_suspend()`, in mem cycles
+   only and only for a live tty. Under port->lock it sets `tx_parked` and stops TX: the TX IRQ
+   is masked, and the transmit buffer keeps the rest. It then waits for the FIFO and the
+   shifter to empty, bounded by `uart_fifo_timeout()` (the FIFO's time at the current baud rate
+   plus 20 ms). If they do not empty (the BT chip holding CTS off), it logs `UART TX FIFO not
+   empty before deep suspend (UFSTAT <u>): those bytes are lost` and suspend goes on. While TX
+   is parked, start_tx and the TX path write nothing, a stale TXD entry included. The resume
+   clears the hold and restarts TX if the buffer or an x_char has data. s2idle keeps the UART's
+   state, so nothing is parked then.
+5. **Doc:** 21.2 no longer calls ERROR the likely bit. With the assumed reset values no source
+   can latch in the reset window, so the latching source is unknown. 21.2 lists the candidates
+   (other reset values, a pulse from the reset or the pad release, a UINTP set under the mask,
+   no UINTP bit at all), and the r20 lines decide.
+
+**What r20 must show, in addition to 21.4.** None of these lines appear in a healthy run. Each
+one is a finding, and the phone stays up:
+- `UART startup: UINTP .. does not clear under UINTM ..` (item 1a). BT fails with -EIO and
+  recovers only through the HAL's reopen.
+- `UART clocks failed to enable`, `UART resume: clocks failed to enable` or `UART startup
+  without its clocks` (item 2).
+- `UART context not back after resume: tty hung up` (item 3, a wake-enabled tty only).
+- `UART TX FIFO not empty before deep suspend` (item 4; BT bytes lost).
+- `irq 80: nobody cared` now also covers a stuck RXD or TXD (item 1b).
+
+Userspace decides whether the BT tty is wake-enabled (`power/wakeup` of ttySAC1). r19 took the
+non-wake path. Items 3 and 4 apply only to a wake-enabled tty.
+
+**Host tests** (all pass):
+- `e9810-uart-ops-test.py` (new, 14 cases). It runs the real uart_ops callbacks, the handler
+  with the real RX drain and TX paths, startup, the pm callback, set_termios's guard and the
+  sleep callbacks. The model covers the FIFOs, a UINTP that latches only unmasked sources and
+  clears on a write of 1, the two clocks, port->lock (every restore write is checked under
+  it), the IRQ's depth and request/free, serial core's suspend/resume/open/hangup order, and
+  genirq's detector without its 100 ms reset (the worst case). The cases:
+  - worst-case normal traffic (item 1b above);
+  - a stuck RXD; a stuck TXD with TX on and nothing to send; RXD with bytes, always claimed;
+  - startup with a bit that does not clear (RXD, TXD, ERROR, MODEM), with a lost mask, and
+    with a bit that clears;
+  - the guards: before the first pm ON, after a failed pclk or baud clock ON, with a restore
+    pending; serial core's resume with a failing pm ON, then the reopen; a baud clock that
+    failed at probe;
+  - a live tty whose restore fails in resume_noirq and resume: IRQ disabled first, locked
+    retry, hangup, shutdown, reopen;
+  - the same with a successful retry: IRQ back, the wake RX served;
+  - clock failures for a live tty;
+  - the deep TX drain: FIFO emptied, buffer kept, parked TX writes nothing, all 1000 bytes
+    sent after the resume;
+  - CTS held: bounded wait, one line;
+  - s2idle and a port shut down at suspend: nothing parked;
+  - a retry in resume when resume_noirq did not run;
+  - a lost mask write on a live tty: every source masked.
+
+  38 targeted mutants of the new code, all caught.
+- `e9810-uart-startup-test.py`: 7 cases, extraction updated (the stub RX/TX paths now count
+  work). `e9810-uart-resume-test.py`: 5 cases, extraction updated, the clock failure's new line
+  counted.
+- `e9810-pad-restore-test.sh` (39 scenarios), `e9810-sleep-test.sh`, `e9810-sleep-watch-test.sh`
+  and `e9810-eint-test.sh` pass (no change in their code).
+
+W=1 clean for `samsung_tty.o`. No DT change. Build (`make O=/mnt/ssd/r13-sol-out ARCH=arm64
+LLVM=-18 -j2 Image`, crownlte-int14.config 31502178 unchanged): Image
+2f5ace01a10864b0c9b908b3a85da8cd5d9a602bac906c3aae5b359ab6ff492a (33808392 bytes), vmlinux
+7cfefa7d8a9645a090fcc36139f5bb4242b4d7fc0841af9080d43cf2857ac996, System.map
+b43d339702a692b90bd50cb93a2713c361f7017bece3edd93614dd61ad728a7b. Build-only, not run, no review
 yet.
