@@ -2581,11 +2581,13 @@ after deep, and the pad restore covers `17 of 17 banks`. Step 2 (deep) ran twice
   register at its default. The madera core says what happens next: "BOOT_DONE defaults to
   unmasked on boot so we must ack it" (`drivers/mfd/madera-core.c:245`). Nothing acks it here.
   The card holds the codec runtime-active, so no `madera_runtime_resume()` and no
-  `madera_wait_for_boot()` run, and the regmap cache still holds the old masks. The regmap-irq
-  chip has BOOT_DONE masked (no consumer), so its thread reads IRQ1_STATUS_1, finds no unmasked
-  bit and returns IRQ_NONE without acking. The pin stays low (level low, `IRQ_POL` default):
-  genirq counts 100 000 unhandled entries, prints `nobody cared` and disables IRQ 109 for the
-  boot. Jack detection and every other codec IRQ are dead from then on, the codec's live
+  `madera_wait_for_boot()` run, and the regmap cache still holds the old masks. BOOT_DONE is in
+  bank 1 (IRQ1_STATUS_1/IRQ1_MASK_1), and the madera regmap-irq chip starts at bank 2
+  (`irq-madera.c`: `status_base = MADERA_IRQ1_STATUS_2`, `mask_base = MADERA_IRQ1_MASK_2`), so
+  its handler never reads or acks BOOT_DONE: only `madera_wait_for_boot()` does. The thread finds
+  nothing pending in its own banks and returns IRQ_NONE. The pin stays low (level low, `IRQ_POL`
+  default): genirq counts 100 000 unhandled entries, prints `nobody cared` and disables IRQ 109
+  for the boot. Jack detection and every other codec IRQ are dead from then on, the codec's live
   registers (32 kHz clock, GPIO/AIF functions, micbias, accessory detection) no longer match
   the cache, and the next deep sleep wakes at once on the stuck EINT (try 2).
 - **Why s2idle is clean.** No power-down mode and no retention, so the pad keeps its output.
@@ -2658,24 +2660,30 @@ is not a transfer. Both left as they are (open item 22.6).
 
 ### 22.4 r21 diagnostic line
 
-`star-a5.c` `a5_deep_irq_line()`: one line per resume from a mem (deep) suspend, from the
-card's first post-resume service check (freezable workqueue, all devices resumed). It does
-reads only:
+`star-a5.c` `a5_deep_irq_line()`: one line per resume from a deep suspend that reached
+SYS_SLEEP (`pm_suspend_target_state == PM_SUSPEND_MEM` and `exynos9810_sleep_deep_slept()`: an
+aborted mem suspend also resumes with PM_SUSPEND_MEM and prints nothing), from the card's first
+post-resume service check (freezable workqueue, all devices resumed). It does reads only:
 
 `audio A5: codec IRQ after the deep sleep: IRQ1_STATUS_1 <s> (<ret>) BOOT_DONE <clear | set:
 codec reset in the sleep | unread>; driver's IRQ1_MASK_1 <m> (<ret>) IRQ1_CTRL <c> (<ret>,
-active low|high); irq <n> <enabled|disabled|unmapped>`
+active low|high|unread); irq <n> <enabled|disabled|unmapped>`
 
 IRQ1_STATUS_1 is volatile, so it is read from the chip. MASK_1 and CTRL come from the regmap
-cache: what the driver believes. BOOT_DONE (0x80) set means that the codec was reset after its
-last boot ack, because nothing acks it while the card holds the codec. The line is skipped while
-the card is quarantined or does not hold the codec.
+cache: what the driver believes (no driver writes MASK_1, so it is the default 0x1200, BOOT_DONE
+unmasked; CTRL is the default 0x4400, IRQ_POL set, unless irq-madera switched it). BOOT_DONE
+(0x80) set means that the codec was reset after its last boot ack: only `madera_wait_for_boot()`
+acks it (the IRQ chip does not cover bank 1, 22.2), and it does not run while the card holds the
+codec. A failed read prints its error and `unread`. The line is skipped while the card is
+quarantined or does not hold the codec. A codec unbind cannot race the reads: the card's remove
+callback (`a5_card_remove()`) drains the check before madera frees its regmaps, and the check is
+only queued while the card is instantiated.
 
 ### 22.5 What r21 must show
 
-- Every deep cycle: `codec IRQ after the deep sleep: IRQ1_STATUS_1 ... BOOT_DONE clear ...
-  irq 109 enabled`. No `irq 109: nobody cared` and no `Disabling IRQ #109`. No `wake irq 109
-  madera IRQ` unless the codec really raised an event (jack, button).
+- Every deep cycle that slept: `codec IRQ after the deep sleep: IRQ1_STATUS_1 ... BOOT_DONE
+  clear ... irq 109 enabled`. No `irq 109: nobody cared` and no `Disabling IRQ #109`. No
+  `wake irq 109 madera IRQ` unless the codec really raised an event (jack, button).
 - The pad line: `5 banks with output DAT not read back` should become 4 (gpg1 no longer
   differs while latched). If it stays at 5 with BOOT_DONE clear, gpg1 was never one of them and
   the count is about other outputs. If BOOT_DONE is still set, the codec is reset by something
@@ -2703,10 +2711,14 @@ the card is quarantined or does not hold the codec.
 Build: W=1 is clean for `star-a5.o`. The DT is checked by decompiling the DTB: beyond phandle
 renumbering it adds only the hog and the group. Image (`make O=/mnt/ssd/r13-sol-out ARCH=arm64
 LLVM=-18 -j2 Image`, config unchanged from r20's ko dir):
-`7ff2ddb145f33c3c5fc689be05f3a3442bafb142e12fc784f8992ce0e34a1b4f` (33808392 bytes), vmlinux
-`26394e4a033be74a6589e9655db510da022ba74ca966bdaaec31c48576d22a0b`,
-System.map `06f353317ca836009808906b03e282bbd9f67790c626201ce61bbc5d08dd778f` (against r20 only
-star-a5's initcall symbol name changes). sleepu DTB (`build-dtb.sh`):
-`50c142a083979e4223b3e1731285371f8b89f25c3b04db577a8333502635f6f5`. The base DTB rebuilt from
+`06444c17443f0b508d3fd9cb33630eae4c8b351038dd01234d4afdfdc3f4cbd1` (33808392 bytes), vmlinux
+`a97576e8ca423bd8b32ce156e00f31944662be63c5584fb20fed594a17ba7d59`,
+System.map `78249c278a53b10ba3fd11c40f0331a59d76a62694061d8fbd67626ceb33130f` (after Sol R1:
+the drain in the card's remove, the SYS_SLEEP gate, `unread` polarity; the first build was
+`7ff2ddb1...`). sleepu DTB (`build-dtb.sh`):
+`50c142a083979e4223b3e1731285371f8b89f25c3b04db577a8333502635f6f5`, unchanged by Sol R1 (DT
+comment only; rebuilt byte for byte). The base DTB rebuilt from
 26c8e3a8f reproduces r20's 24471cfc byte for byte. No host test covers a DT pin state or the
-A5 card; the line is reads only. Build-only, not run, no review yet.
+A5 card; the line is reads only. Build-only, not run. Sol R1 (CHANGES) is addressed: the IRQ-chip
+explanation corrected (bank 1 is outside the chip, 22.2), the reads drained at a codec unbind,
+the line only after a cycle that slept, `unread` for a failed IRQ1_CTRL read.
