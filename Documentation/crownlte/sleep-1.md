@@ -1041,3 +1041,132 @@ W=1: `s3c2410_wdt.o`, `exynos9810-sleep-watch.o`, `exynos9810-diagnostic-restart
 No config change (EXYNOS9810_SLEEP, DIAGNOSTIC_ORIGINAL_RESET, S3C2410_WATCHDOG already =y). DT:
 the trial dtsi adds `samsung,sleep-watch-panic-reset` to `/diagnostic-restart@14060000` (the
 compiled sleepu DTB differs from 213eef84 in that property only).
+
+### 19.5 Fix round 2 (Sol review R1, 2026-11-26)
+
+Seven findings on 19.3/19.4, all fixed before r18. Item numbers are the review's.
+
+- **When a cycle is stuck** (item 1). 19.3 measured CLOCK_MONOTONIC from `dpm_prepare`. That is
+  wrong for s2idle: `tick_freeze()` (kernel/time/tick-common.c) suspends timekeeping only once
+  *every* online CPU froze, so a CPU that falls back to ordinary idle keeps CLOCK_MONOTONIC running
+  while the platform legitimately waits up to 45 s for its wake alarm, and a slow but healthy
+  cycle could pass 15 s too. Now (`struct e9sw_clock`, pure, `exynos9810-sleep-watch.h`):
+  - only **awake time** counts: the window from `s2idle_enter()`'s `machine_suspend` start to its
+    end (val `PM_SUSPEND_TO_IDLE`, interrupts on, around the `swait`) is excluded, the timer is
+    cancelled for it (`hrtimer_try_to_cancel()` under the lock). A deep cycle's firmware sleep
+    needs nothing: syscore suspends timekeeping around it. The deep `machine_suspend` (interrupts
+    off) is still ignored;
+  - **stuck** = the DT budget of awake time **without PM progress** (a device phase or a device PM
+    callback starting or ending, `s2idle_enter()` returning), or **120 s awake in all**
+    (`E9SW_CAP_MS`: a livelock that keeps completing callbacks). Budget range 2-60 s;
+  - **confirmed before acting**: stage 2 acts only if no progress event happened since the report
+    (`e9sw_still_stuck()`; the cap acts regardless), else the report is withdrawn
+    (`stall report withdrawn: N PM progress events since it; watching on`) and watching goes on.
+    A report followed by the cycle reaching `s2idle_enter()` is moot too.
+  - **Budget: 15 s, unchanged**, now of awake time without progress. Healthy cycles r15-r17 (serial
+    kmsg timestamps, which also stop in a frozen s2idle): at most **355 ms awake in all** from
+    `PM: suspend entry` to `PM: suspend exit` (r17 s2idle 125.861-126.216 s; r15 112.0-112.33 s;
+    r12 deep abort 0.21 s), the longest gap between PM events inside one **130 ms** (PCIe RC0
+    resume-noirq power-on to link up, r17 125.958-126.088 s). 15 s is > 40x the whole cycle and
+    > 100x the longest quiet gap, and stays below the soft lockup's 20 s, so in an r17-type stall
+    the watch reports first (stall + 15 s, acts at + 15.3 s). No healthy deep resume exists yet
+    (r17 hung in the first): a deep resume callback that legitimately runs > 15 s alone would be
+    reported; nothing in the 4.9 kernel's deep resume does.
+  - Timer discipline: every (re)start is an `hrtimer_start()` under `e9sw.lock`, the callback
+    returns `HRTIMER_NORESTART` and leaves a timer queued by another CPU alone (no
+    `hrtimer_forward`), so the s2idle and arm paths can never race the callback's restart.
+- **Recovery never blocks** (item 2). The guarded watchdog maps the PMU syscon privately at probe
+  (`wdt->pmu_base`, checked against the regmap's values at the routing registers before use). The
+  re-arm's routing writes (`s3c2410wdt_route_direct()`, read-modify-write of bit 24 only; 0x408 and
+  0x40c read 0xfeffffff on r17, the other bits are kept) and the proof's reads are direct MMIO,
+  never the regmap and its lock. Without the mapping the proof fails (`PMU routing NOT MAPPED`,
+  fault PMU-unreadable). `wdt->lock` stays a 100 ms bounded trylock.
+- **The re-arm owns CL0, in every order** (item 3). The recovery first sets the sticky
+  `wdt->rescue`, then `mb()`, then writes. Every path that writes CL0 or its routing (suspend,
+  resume, start, user stop, timeout changes) checks it under `wdt->lock` before writing (refused)
+  and re-checks it after its writes (`s3c2410wdt_rescue_recheck()`: `mb()`, then redo the
+  recovery's re-arm, Dekker pairing with the recovery's flag-then-write). So a suspend that held the
+  lock past the 100 ms bound and already passed its check (the review's case) undoes its own stop
+  and mask (`suspend undone: the sleep watch's recovery took the watchdog meanwhile`, -EBUSY). The
+  recovery records the tick and WTDAT it left (`rescue_wtcon/rescue_wtdat`); a racing section that
+  changed them gets them restored. If the recovery ran without the lock and its proof failed, it
+  waits for the lock once more and repeats (`lock not taken in 100 ms, twice`).
+- **No route next to the other trial route; 0x41c checked** (item 4). The guard's exception now
+  refuses unless 0x41c (CPU_RESET_DISABLE_FROM_SOFTRESET) & 0x3 is clear, read before and after the
+  DFD preparation (design r8 A4.2; 4.9's default 0xfffffffc passes). And it is never set up next to
+  the panic-restart route: probe refuses `samsung,sleep-watch-panic-reset` if the same node has
+  panic-a's marker `samsung,trial-panic-reset` or `CONFIG_CROWNLTE_TRIAL_PANIC_RESET` is built in
+  (`samsung,sleep-watch-panic-reset refused: ...`); the host test also fails any sleepu DTS whose
+  includes carry the marker. The panic-a series must refuse the other way round (its
+  `diag_panic_setup()`: `not ready: sleep-watch route` when `samsung,sleep-watch-panic-reset` is on
+  the node). This replaces 19.4's "if both land, the exception goes next to FIRING": the two trial
+  routes are exclusive, at DT and build level.
+- **The exception is bound to the exact panic** (item 5). The watch's panic message carries this
+  boot's random token (`sleep watch: <deep|s2idle> cycle N stuck in <phase> (TRIAL ONLY,
+  <16 hex>)`). Stage 2 marks its CPU, then calls `panic("%s", msg)`; the panic notifier binds the
+  guard's exception only if it runs on that CPU **and** `panic()`'s message is exactly that text
+  (`e9sw_panic_binds()`); any other panic, a fatal SError on the same CPU after the marker or a
+  nested panic, unbinds it. The guard tests the binding (`exynos9810_sleep_watch_panicked()`).
+- **Resume keeps the backstop** (item 6). Once the recovery owns CL0, resume leaves tick, timeout
+  and count alone (`resume: the sleep watch's recovery owns the watchdog: tick and timeout left as
+  it set them`), every timeout change is refused, and a delayed resume racing a lockless recovery
+  is undone by its re-check. The recovery loads the backstop based on the hardware (prescaler and
+  WTDAT), not on a timeout a racing section may not have stored yet.
+- **Report order and size** (item 7). Stage 2 is scheduled 300 ms after the *end* of the report
+  (no `hrtimer_forward_now()` from a late expiry). Stage 2 does the CL0 final stop first, then
+  prints (never under the raw lock) the CPUs that did not answer, at most 8 callbacks in flight,
+  the last 6 completed, at most 2 task stacks. All report lines go through `e9sw_emit()`, bounded
+  to 10 KiB with timestamps (stacks budgeted at 2 KiB each), so report + panic (~3 KiB) fit the
+  16 KiB console and dmesg records with the CPU/GIC lines of stage 1 in them; dropped lines are
+  counted (`N report lines not printed`).
+
+**s2idle residual** (review note). CL0 is **not** armed through s2idle in the trial: the trial DT
+keeps it armed for deep only (`samsung,keep-armed-in-deep-suspend`, sleep1.dtsi:139; r17 step 1
+`wdt not armed 0 s`). The watch is blind inside `s2idle_enter()` by design now. So a stall inside
+s2idle with every tick frozen (timekeeping suspended, no wake) is caught by nothing until a wake
+event comes; with a CPU that did not freeze, softlockup_panic still runs on it. It could be armed
+for the trial: the CL0 counter reaches 82 s at most (26 MHz / 128 / 256 x 65535), every s2idle
+step of the trial plan has its PMIC RTC wake alarm at 15-45 s, and the kept-armed suspend count
+is 60 s, so a trial-only switch extending keep-armed to s2idle would reset a stuck s2idle at 60 s.
+The cost: a lost wake alarm or any longer s2idle becomes a CL0 reset (RST_STAT watchdog). Not done
+in this round; it needs a lead decision.
+
+**Timeline** (replaces 19.4's): last PM progress at T -> report at T + 15 s of awake time ->
++0.3 s after the report, if still no progress: proven CL0 final stop (60 s backstop, owned for
+good), the rest of the report, `panic()` bound by its message, dmesg record -> +30 s `panic=30`:
+guard's checked SWRESET (INFORM normal, 0x41c clear, DFD) -> normal boot -> shim -> Lineage. If
+refused or no reset: CL0 at 60 s after the final stop -> Lineage. Another panic in a cycle:
+notifier final stop -> refused restart -> CL0 at 60 s -> Lineage.
+
+**Host tests**:
+- `crownlte-wdt-rearm-test.py`: + a wedged regmap lock (fatal in the model; the re-arm passes),
+  the re-arm injected while a suspend holds the lock past the bound at its PMU mask write and at
+  its counter stop (undone, reset at 59-61 s), deep resume after the re-arm (block kept or lost:
+  backstop kept), a delayed resume whose run-time tick write races the lockless re-arm (tick
+  restored, reset at ~60 s), no WTCON write by a timeout change after it, a lost block restarted by
+  start() after it, the second pass, no mapping. 200 162 checks; 21 mutants, 21 caught (8 new).
+  The file was committed with CRLF line ends; now LF.
+- `e9810-sleep-watch-test.sh/.c`: the stall rules on simulated cycles (A healthy 45 s s2idle wait
+  with CLOCK_MONOTONIC running, B 24 s of 400 ms callbacks, C a stuck callback: acts at +15.3 s,
+  D r17, E a withdrawn report, F the 120 s cap, G 10 min asleep, H report then s2idle, I stuck
+  after a wake), `e9sw_verdict()` against a reference on 200 000 random clocks, the binding (own
+  message, other CPU, SError, soft lockup, truncated, other token); structure: s2idle exclusion
+  only for `s2idle_enter()` with interrupts on (and its tracepoints still around the wait), every
+  timer start under the lock and no restart from the return, stage 2 after the end of the report,
+  CL0 first, nothing printed under the raw lock, the output bound vs the DT record sizes, the
+  binding order in the notifier, the token, 0x41c twice, the route exclusion (through every DTS
+  include). 478 839 pure checks; 16 ad-hoc mutants (one a DT include carrying the panic-restart
+  marker), 16 caught.
+- `poweroff-test.py`: + 0x41c PEND_LITTLE, PEND_BIG, set by the DFD preparation (refused),
+  4.9's 0xfffffffc (passes); gating on the property, the original policy and the absence of the
+  panic-restart marker/Kconfig checked in the source. 666/668 checks; 33 mutants (3 new), 33
+  caught.
+
+**Build** (branch resume-a at 72734611a, out dir `/mnt/ssd/r13-sol-out`, config unchanged
+crownlte-int14.config 31502178): Image 822d2d8fbbb00636cce9cdce56b518bfcdbe81f1a932d6668fe4f55e9e13157b
+(33742856 bytes), vmlinux 34d27f08db25e22010d4a185e73dc4773bd17ad36314b69568a5064bc7c81f7a, System.map
+eecef2397dad20b32e3f9df82329ccb701c801d8f662b7e75421982a6d406afb; trial DTB
+`exynos9810-crownlte-romram-v23a-int16-sleepu.dtb` b5bd6b9b203a79cc63a54fa11998626c604d72e217a6d599e5f351c4f99eaf8b,
+byte-identical to 19.4's (only dtsi comments changed). Saved together in
+`/mnt/ssd/int16-tools/ko-sleepu-r18-pre` (refreshed, 76 MB). W=1: `s3c2410_wdt.o`,
+`exynos9810-sleep-watch.o`, `exynos9810-diagnostic-restart.o`: 0 warnings. Build-only, not run.
