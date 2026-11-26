@@ -1535,8 +1535,10 @@ looked up by pid under RCU: `PM task <comm>:<pid>: state <c>, not in a device PM
   while the pads were latched took after the release; `pr_err` when k is not 0), and with k > 0
   `samsung-pinctrl <dev>: <bank>: output DAT still not read back after the pad retention
   release, pins <mask>` at resume_early, one line per bank. The bank and pins say which output
-  the board holds or which write the hardware does not take; for gpg0-5 or gpf2 the RC0 pin
-  line and RC0's own link failure handling follow (20.8).
+  the board holds or which write the hardware does not take. For gpg0-5 or gpf2 the RC0 pin
+  line and RC0's own link failure handling (20.8) come before that line, not after it: RC0
+  trains in its resume_noirq callback, and resume_early runs only after every resume_noirq
+  callback. (Order corrected in the r19 round, Sol R4 LOW; 21.)
 - New, in every deep cycle that went through SYS_SLEEP with RC0 up at suspend (not on an early
   PSCI return, not with Wi-Fi off), before `RC0 resume-noirq power-on` (20.7 item 3):
   `exynos9810-pcie 116a0000.pcie: RC0 deep resume pins: WL_REG_ON gpg0-5 CON 0x1 DAT 1 PUD 0,
@@ -1578,7 +1580,8 @@ looked up by pid under RCU: `PM task <comm>:<pid>: state <c>, not in a device PM
   for deep cycles after a complete restore in fix round 2 (20.6 item 3), for banks with an
   output DAT mismatch too in fix round 4 (20.8); s2idle keeps the mainline behaviour (no
   register is lost there).
-- `s3c64xx_serial_handle_irq()` returns IRQ_HANDLED with nothing pending (mainline). Left alone:
+- (r19 showed that this one is the fault, see 21; closed in 21.3.)
+  `s3c64xx_serial_handle_irq()` returns IRQ_HANDLED with nothing pending (mainline). Left alone:
   it only matters for a stuck line, which is not this fault.
 
 **Host tests**: `e9810-sleep-test.sh`: `e9810_pads_ok()` and the appended refusal and fault (737
@@ -1934,3 +1937,195 @@ O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config 315
 unchanged): Image 1c06dcb104d4b8b02a9cd699442afe6965629d2d2e0e5eb0598b29303c944790 (33808392
 bytes), vmlinux 6c0acb407a05f3708f5499d75f58306225e7ceb38162c44745f8bba6bef37b58, System.map
 6f2b73d03c46f7f4998ba1ea730c43c5a5e22ff5d918ac6f1555c308d22fb4af. Build-only, not run.
+
+## 21. r19: the BT UART storm, at the UART's own resume startup (2026-11-26)
+
+### 21.1 What r19 showed
+
+r19 ran uart-a f8a1142e3 (Image 1c06dcb1). Evidence (PC, read-only):
+`tools\trial-romram-20261104\int16-sleepu-r19-run-20261126-121849\` (`pstore\`,
+`run-sheet-evidence.txt`). Step 1 (s2idle 15 s): PASS. Step 2 (deep), resume from 207.60 s:
+
+- **Fixed by section 20, and it stays fixed.** The pad restore held:
+  `RC0 deep resume pins: WL_REG_ON gpg0-5 CON 0x1 DAT 1 PUD 0x0, PERST# gpf2-2 CON 0x1 DAT 0
+  PUD 0x1` (207.609 s), `link up: ltssm 0x3bc1b11, GEN1 x1 (max GEN2)`, `RC0 resume-noirq link
+  up (LTSSM 0x11)` and `resume_noirq exynos9810-pcie 116a0000.pcie: 125691 us` with no FAILED
+  (r18: `poweron failed: -32` after 10 tries). There was no `nobody cared` and no `Disabling
+  IRQ`: madera IRQ 109 appears only as the wake (`PM: pm_system_irq_wakeup: 109 triggered madera
+  IRQ`).
+- **Still there: the BT UART storm, now pinned down.** `watchdog: BUG: soft lockup - CPU#0 stuck
+  for 26s! [binder:117_2:2953]` at 232.02 s. The pc is `_raw_spin_unlock_irqrestore`, the lr
+  `__setup_irq`, and the stack is `request_threaded_irq <- s3c64xx_serial_startup <-
+  uart_resume_port <- s3c24xx_serial_resume <- dpm_resume <- dpm_resume_end <-
+  suspend_devices_and_enter`. The watch's report shows `HPPIR 454`, `IRQs: 80(hw 454
+  10840000.serial)+10592647` and `GIC SPIs pending+enabled: 1: 454(irq 80
+  10840000.serial)->0x1`. The 20.3 fix printed its line: `in flight: resume samsung-uart
+  10840000.serial on binder:117_2:2953 (cpu0), 24284 ms`. That is about 436 000 interrupts/s,
+  starting at the moment request_irq unmasks the line. Nothing else was in flight (`1 device PM
+  callbacks in flight`, 965 completed).
+- **Return.** The soft lockup panic was followed by `Sleep watch panic: checked PMU SWRESET on
+  CPU0` at 262.07 s, then Lineage, with RECOVERY restored by the harness. After the return
+  Bluetooth was on (`bluetooth_on=1`, manager ON, HAL running).
+
+### 21.2 Mechanism: a UINTP latch from the deep reset that nothing acknowledges
+
+The path in r19. Bluetooth was on, so the HAL held ttySAC1 open.
+
+1. **Suspend.** `uart_suspend_port()` (`serial_core.c:2411-2450`) handles the port as not
+   wake-enabled: `uport->suspended = 1`, stop_tx, set_mctrl(0), stop_rx, then
+   `s3c64xx_serial_shutdown()` (`samsung_tty.c:1215`), which does free_irq, UINTP <- 0xf and
+   UINTM <- 0xf, then the clocks are turned off. UCON keeps `S5PV210_UCON_DEFAULT` from
+   resetport: RX and TX in IRQ mode, plus **bit 6 RXERR_IRQEN**, so the RX error source is enabled.
+2. **Deep.** The UART behind the USIv2 wrapper loses its registers. They come back at their
+   reset values: UINTM 0 (all four sources unmasked), and ULCON, UBRDIV, UFRACVAL, UFCON, UMCON
+   and UCON all 0. The wrapper's reset bit is set again, and `exynos_usi_resume_noirq()` clears
+   it (`108400c0.usi: USIv2 configured: sw_conf=none con=00000000 option=00000003`, 207.735 s).
+   s2idle loses nothing, and no s2idle step has stormed (r18 and r19 step 1).
+3. **resume_noirq.** The wrapper leaves reset, so the UART runs on its reset values with UINTM
+   0. Then the UART's own resume_noirq writes UINTM 0xf (rx/tx_enabled are 0 after the
+   shutdown). At f8a1142e3 it writes nothing else, and it clears no pending bit.
+4. **resume.** `s3c24xx_serial_resume()` calls resetport, which writes the default UCON and
+   resets the FIFOs. ULCON, UBRDIV, UFRACVAL and UMCON stay at their reset values (5 data
+   bits, divisor 0) until set_termios, and serial core runs set_termios only after startup.
+   `uart_resume_port()` then calls `s3c64xx_serial_startup()`: UINTM <- 0xf, request_irq. From
+   the first unmask on, the GIC sees SPI 454 asserted.
+
+**Why the line is asserted with UINTM 0xf.** UINTP is a latch. A source sets its UINTP bit only
+while its UINTM bit is 0, and a set bit holds the request until something writes it 1. Masking
+it later does not drop it. That is why mainline's init_port and shutdown clear UINTP after
+masking, and why 4.9 did the same. 6.12 clears UINTP at probe and at shutdown. Both happen
+before the deep reset, and nothing clears it on the way back.
+
+**Why the handler cannot clear it.** `s3c64xx_serial_handle_irq()` (`samsung_tty.c:967`, at
+f8a1142e3 the mainline code) reads UINTP. It services and acknowledges only RXD (bit 0) and
+TXD (bit 2), and it returns IRQ_HANDLED even when neither was pending. A latched RXD or TXD is
+acknowledged on the first entry and cannot latch again under UINTM 0xf. A line that is still
+asserted after 10.6 M entries is therefore held by **bit 1 (ERROR) or bit 3 (MODEM)**, or by no
+UINTP bit at all, and the handler writes neither. Because the handler returns IRQ_HANDLED,
+genirq's spurious-IRQ detector never counts these entries. The detector works in this build:
+it disabled madera IRQ 109 in r18, and `noirqdebug` is not on the r19 command line. The result
+is a livelock on CPU0 inside the PM task's own request_irq.
+
+**Which bit is not proven.** r19 read no UART register, so the evidence does not show which bit
+latched or when. ERROR is the likely one for two reasons. It is the only non-RX/TX source this
+driver enables (UCON bit 6). With ULCON and UBRDIV at their reset values, traffic from the BT
+chip, or an RX line held low, produces framing or break errors. MODEM needs UMCON's
+modem-interrupt enable, which 6.12 never sets. In 6.12 bits 1 and 3 are unmasked only in the
+reset window, while UINTM is 0. The r20 line (21.4) names the bit.
+
+### 21.3 The fix (daily code path)
+
+- **Sol's 20bc4ea51 (uart-b), cherry-picked unchanged as b5d559a5e** (author and trailer kept).
+  It applies to the Exynos9810 UART only (`loses_context`):
+  - `exynos9810_uart_suspend_noirq()` (`samsung_tty.c:2207`) saves ULCON, UBRDIV, DIVSLOT
+    (UFRACVAL), UFCON, UMCON and UCON with both clocks on.
+  - `exynos9810_uart_restore_context()` (:2235) runs from resume_noirq, after the wrapper and
+    before any IRQ is delivered. Under UINTM 0xf it rewrites the registers that changed, in
+    order with UCON last, and reads each one back. For a port that suspend shut down it clears
+    UINTSP and UINTP. Then it writes the IRQ mask. One line, `UART resume restoring context
+    (changed <mask>, UINTP=.. UINTSP=.. UINTM=.. -> ..)`, appears when anything differs.
+  - `s3c64xx_serial_startup()` (:1288) clears UINTSP and UINTP again, under UINTM 0xf, right
+    before request_irq.
+  - The handler leaves an IRQ with neither RX nor TX pending unclaimed (IRQ_NONE, one `UART IRQ
+    without RX/TX pending: UINTP=.. UINTSP=.. UINTM=..` line). A level that nothing can clear is
+    then disabled by genirq (`nobody cared`, IRQ 80 off, about 0.25 s at r19's rate) instead of
+    livelocking.
+
+  **Checked against the r19 path: it closes it.** Any latch from the reset window is cleared
+  under the mask in resume_noirq and again just before request_irq. The line settings are back
+  before UCON restarts RX, so the error source has nothing left to report.
+- **Follow-up 36828c28b (this arm)** closes three gaps around that commit:
+  1. *A failed restore left a writable port with its clocks off.* `s3c24xx_serial_resume()`
+     (:2311) returned before `uart_resume_port()`. The tty stayed suspended and kept its
+     transmit buffer, so a write still reached `start_tx()` on a UART whose clocks were off.
+     Now resume always resumes the port, and startup tries the restore once more. If the
+     context is still not back, startup fails the port, and `uart_resume_port()` shuts it down:
+     no IRQ, buffer freed, `-EIO` to the tty. The HAL's reopen retries. The restore's error is
+     still returned (one `UART resume context readback failed` line per attempt, three at
+     most per cycle).
+  2. *A live (wake-enabled) tty kept stale latches.* After a context loss it keeps its RX/TX
+     pending for the handler, but it also kept an ERROR or MODEM latch. Those two bits
+     (`EXYNOS9810_UINT_UNSERVED`) are now cleared.
+  3. *The unclaimed branch did not acknowledge anything.* It now acknowledges an ERROR or
+     MODEM latch, so a one-off latch costs one unclaimed IRQ instead of the line. A level that
+     comes straight back is still unclaimed on every entry, and genirq still disables it.
+  4. The r20 diagnostic, below.
+- **def1bf9f7 (Sol R4 LOW):** `samsung_pinctrl_resume()` (`pinctrl-samsung.c:1887`) prints the
+  `output DAT still not read back` lines before the pclk enable. A failing clock no longer
+  hides them or leaves their marks for a later cycle.
+- **20.4, Sol R4 LOW:** the RC0 lines come before the resume_early warning, not after it.
+
+### 21.4 What r20 must show
+
+- Step 1 (s2idle): PASS as in r19. No new UART line: the r20 line is printed only in mem
+  cycles, and Sol's restore line only when something differs.
+- Step 2 (deep), new lines, once each:
+  - At resume_noirq: `samsung-uart 10840000.serial: UART resume restoring context (changed
+    <mask>, UINTP=<p> UINTSP=<s> UINTM=<m> -> 0xf)`. The mask has one bit per register, in the
+    order ULCON, UBRDIV, DIVSLOT, UFCON, UMCON, UCON; a register whose saved value was 0 does
+    not count. A non-zero mask is the direct proof that deep loses the UART's context. UINTP,
+    UINTSP and UINTM are what the reset left, before the clear: **this names the latched bit**
+    (ERROR 0x2 expected, MODEM 0x8; UINTM 0 confirms the reset value).
+  - At the resume's startup, before request_irq: `samsung-uart 10840000.serial: UART deep
+    resume startup (slept 1): UINTP <p> UINTSP <s> UINTM 0xf UCON <c> ULCON <l> UFSTAT <f>
+    UMSTAT <m>; after the clear, before request_irq: UINTP 0 UINTSP 0`. UCON and ULCON must
+    equal the HAL's settings from before the suspend (ULCON 0x3 for 8N1), so the restore held.
+    UINTP/UINTSP before the clear show anything that latched again after resume_noirq.
+    **`after the clear ... UINTP 0` is required.** Anything else means a source latches again
+    under the mask: a level this driver cannot clear, and the next item applies.
+- No soft lockup, no sleep watch report, no `in flight:`. The watch's `deep cycle 2: ... failed
+  0` summary, the plan's step 2 line and `trial plan: done` all appear.
+- These should not appear; each is a finding even though the phone stays up:
+  - `UART IRQ without RX/TX pending: UINTP=.. UINTSP=.. UINTM=..` names a source that came
+    back.
+  - `irq 80: nobody cared` or `Disabling IRQ #80` means the safety net fired. The phone stays
+    up, but the BT UART is dead until the HAL reopens it.
+  - `UART resume context readback failed` means the restore did not hold. The port then fails
+    its startup with -EIO, and Bluetooth recovers only through the HAL's reopen.
+- Bluetooth works after deep: `bluetooth_on=1`, manager ON, the HAL running, and no `hci0 ...
+  timeout` or `command tx timeout` (the run sheet's count). A BT action after the return (scan
+  or a paired device) is the proof that the line settings came back.
+- Everything r19 showed fixed stays fixed (20.4): `GPIO pads restored before the CAL exit ...
+  17 of 17 banks`; the RC0 pin line with WL_REG_ON `CON 0x1 DAT 1` and PERST# `CON 0x1 DAT 0`;
+  RC0 link up after deep, with no `resume_noirq exynos9810-pcie ... FAILED`; no `irq 109:
+  nobody cared`; the checked SWRESET route if anything still stalls.
+
+### 21.5 Open items
+
+- If r20 shows UINTP non-zero after the clear, or the `nobody cared` safety net fires, the
+  level does not come from the UART's own latch. Look next at the USIv2 wrapper (its reset and
+  CLKREQ/CLKSTOP in `exynos_usi_resume_noirq()`) and at the BT chip's RX/CTS pads after the
+  retention release (PERIC1 `uart_bt_bus`).
+- 4.9 drove nRTS high through a pinctrl state before suspend (`rts_control`) and re-reset the
+  USI in its PM resume. 6.12 relies on set_mctrl(0) and AFC. Not needed for this fix; reconsider
+  it if r20 shows RX errors latched with the restored line settings.
+
+**Host tests** (all pass):
+- `e9810-uart-resume-test.py`: Sol's, 5 cases. It now takes `EXYNOS9810_UINT_UNSERVED` from the
+  driver.
+- `e9810-uart-startup-test.py` (new): 7 cases on the real code (context save/restore, handler,
+  r20 line, startup, resume) with a latching UINTP model, in which a set bit holds the line
+  whatever UINTM says. The cases:
+  - the r19 path, with an ERROR latch from the reset and a MODEM latch after resume_noirq: no
+    line at request_irq, the r20 line exact, the context back;
+  - the handler with ERROR, MODEM, nothing, RX+ERROR and TX;
+  - a level that comes back (100 000 entries, all unclaimed);
+  - restore failures through resume and startup (port failed, no IRQ, a later open works);
+  - a baud clock failure;
+  - a live tty (RX kept, ERROR/MODEM dropped);
+  - the r20 line's gating (s2idle, an early return `slept 0`, an unopened port, an open in a
+    deep cycle's window).
+
+  12 targeted mutants, all caught.
+- `e9810-pad-restore-test.sh`: 39 scenarios (1 new: resume_early's pclk fails with a mark left;
+  the scenario fails on the old code).
+- `e9810-sleep-test.sh`, `e9810-sleep-watch-test.sh` and `e9810-eint-test.sh` pass (no change in
+  their code).
+
+W=1 clean for `samsung_tty.o` and `pinctrl-samsung.o`. No DT change: the r18/r19 DTB stays.
+Build (uart-a 36828c28b + def1bf9f7, `make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2
+Image`, crownlte-int14.config 31502178 unchanged): Image
+04eb93245e2883037252e4aa827a8cf1f81ccbe31016d7040ad68d5ae13f1e01 (33808392 bytes), vmlinux
+aefb65c19a6293d3a7a204a249b3b632b48c0ebcde6c1d61a1072d63bf3e737e, System.map
+cecb5d7e9b0e9d531be24de2b3f7c0cc8e2c42b95b16caa42e7eeb8d5f20e5f4. Build-only, not run, no review
+yet.
