@@ -47,6 +47,7 @@
 #include <linux/delay.h>
 #include <linux/extcon/extcon-madera.h>
 #include <linux/input.h>
+#include <linux/irq.h>
 #include <dt-bindings/sound/madera.h>
 #include <linux/mfd/madera/core.h>
 #include <linux/mfd/madera/registers.h>
@@ -57,6 +58,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include <sound/compress_driver.h>
 #include <sound/control.h>
@@ -131,6 +133,7 @@ struct star_a5 {
 	struct delayed_work reg_work, test_work;
 	struct delayed_work pm_work;	/* int10 r1: the service check after a resume */
 	ktime_t pm_t0;
+	bool pm_deep;			/* madera-a: a deep resume, codec IRQ line pending */
 	bool waits_logged;		/* int10 r1: the slow poll was announced */
 	ktime_t t0;
 	u32 selftest_ms;		/* 0: no self-test (int10) */
@@ -2267,6 +2270,36 @@ static void star_a5_shutdown(struct platform_device *pdev)
 }
 
 /*
+ * madera-a (sleep-1.md 22): one line per resume from a deep (mem) suspend,
+ * from the first service check (every device resumed by then). Reads only:
+ * IRQ1_STATUS_1 from the codec (volatile), the IRQ1_MASK_1 and IRQ1_CTRL
+ * the driver last wrote (regmap cache) and the host IRQ's state. BOOT_DONE
+ * set means the codec was reset since its boot was acked
+ * (madera_wait_for_boot()): BOOT_DONE is unmasked after a reset and masked
+ * in the regmap-irq chip, so nothing acks it while the card holds the
+ * codec, and the line stays asserted (r18, r20: "irq 109: nobody cared").
+ */
+static void a5_deep_irq_line(struct star_a5 *s)
+{
+	struct madera *m = s->mfd;
+	unsigned int st = 0, mask = 0, ctrl = 0;
+	struct irq_data *d;
+	int rs, rm, rc;
+
+	if (!m || !s->madera_held)
+		return;
+	rs = regmap_read(m->regmap, MADERA_IRQ1_STATUS_1, &st);
+	rm = regmap_read(m->regmap, MADERA_IRQ1_MASK_1, &mask);
+	rc = regmap_read(m->regmap, MADERA_IRQ1_CTRL, &ctrl);
+	d = m->irq > 0 ? irq_get_irq_data(m->irq) : NULL;
+	dev_info(s->dev, A5 "codec IRQ after the deep sleep: IRQ1_STATUS_1 %#x (%d) BOOT_DONE %s; driver's IRQ1_MASK_1 %#x (%d) IRQ1_CTRL %#x (%d, %s); irq %d %s\n",
+		 st, rs, rs ? "unread" :
+		 st & MADERA_BOOT_DONE_EINT1 ? "set: codec reset in the sleep" : "clear",
+		 mask, rm, ctrl, rc, ctrl & MADERA_IRQ_POL ? "active low" : "active high",
+		 m->irq, !d ? "unmapped" : irqd_irq_disabled(d) ? "disabled" : "enabled");
+}
+
+/*
  * ---- system suspend (int10 r1, Sol R1-S1) --------------------------------
  * The card: snd_soc_suspend()/resume() as before (4.9 star_madera uses
  * snd_soc_pm_ops). The ABOX side (opens refused, DSP stopped, pd-aud off,
@@ -2300,6 +2333,11 @@ static void a5_pm_check(struct work_struct *w)
 	enum abox_svc_state st = exynos9810_abox_svc_state(s->abox_svc, &why);
 	s64 waited = ktime_ms_delta(ktime_get(), s->pm_t0);
 
+	if (s->pm_deep) {
+		s->pm_deep = false;
+		if (!READ_ONCE(s->blocked))
+			a5_deep_irq_line(s);
+	}
 	if (READ_ONCE(s->blocked) || st == ABOX_SVC_RUNNING)
 		return;
 	if (st == ABOX_SVC_FAILED || st == ABOX_SVC_OFF) {
@@ -2332,6 +2370,7 @@ static int a5_pm_resume(struct device *dev)
 
 	if (s->registered && !READ_ONCE(s->blocked)) {
 		s->pm_t0 = ktime_get();
+		s->pm_deep = pm_suspend_target_state == PM_SUSPEND_MEM;
 		queue_delayed_work(system_freezable_wq, &s->pm_work,
 				   msecs_to_jiffies(A5_PM_CHECK_POLL_MS));
 	}
