@@ -69,6 +69,7 @@
 #include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-abox-a2.h>
 #include <soc/samsung/exynos9810-audio-a3.h>
+#include <soc/samsung/exynos9810-sleep.h>
 
 #include "../../codecs/madera.h"
 #include "crownlte-a5.h"
@@ -1454,6 +1455,18 @@ static int a5_card_remove(struct snd_soc_card *card)
 	struct star_a5 *s = snd_soc_card_get_drvdata(card);
 	unsigned int i;
 
+	/*
+	 * madera-a (Sol R1 F1): the resume check reads the codec's regmap
+	 * (a5_deep_irq_line()) and can fail the card closed. A madera unbind
+	 * reaches here from mfd_remove_devices() and frees the regmaps and
+	 * the struct madera only after it returns: drain the check first.
+	 * It is not queued again: a5_pm_resume() needs an instantiated card,
+	 * ASoC clears that before this callback (snd_soc_unbind_card()), and
+	 * an unbind (sysfs, module removal) does not overlap a system resume
+	 * (its task is frozen or the freeze waits for it).
+	 * Nothing the check calls takes client_mutex or a device lock.
+	 */
+	cancel_delayed_work_sync(&s->pm_work);
 	/* A6: the card frees its kcontrols: forget the wrapped ones */
 	for (i = 0; i < ARRAY_SIZE(a5_wraps); i++) {
 		a5_wraps[i].kctl = NULL;
@@ -2270,14 +2283,18 @@ static void star_a5_shutdown(struct platform_device *pdev)
 }
 
 /*
- * madera-a (sleep-1.md 22): one line per resume from a deep (mem) suspend,
- * from the first service check (every device resumed by then). Reads only:
- * IRQ1_STATUS_1 from the codec (volatile), the IRQ1_MASK_1 and IRQ1_CTRL
- * the driver last wrote (regmap cache) and the host IRQ's state. BOOT_DONE
- * set means the codec was reset since its boot was acked
- * (madera_wait_for_boot()): BOOT_DONE is unmasked after a reset and masked
- * in the regmap-irq chip, so nothing acks it while the card holds the
- * codec, and the line stays asserted (r18, r20: "irq 109: nobody cared").
+ * madera-a (sleep-1.md 22): one line per resume from a deep suspend that
+ * reached SYS_SLEEP, from the first service check (every device resumed by
+ * then). Reads only: IRQ1_STATUS_1 from the codec (volatile), IRQ1_MASK_1
+ * and IRQ1_CTRL from the regmap cache (no driver writes MASK_1: its default
+ * 0x1200, BOOT_DONE unmasked; CTRL as irq-madera left it) and the host
+ * IRQ's state. BOOT_DONE set means the codec was reset since its boot was
+ * acked (madera_wait_for_boot()). Only that ack clears it: BOOT_DONE is in
+ * bank 1, and the madera regmap-irq chip starts at IRQ1_STATUS_2/MASK_2
+ * (irq-madera.c), so its thread never reads or acks bank 1. Unmasked by
+ * default, BOOT_DONE then holds the line asserted while the thread finds
+ * nothing and returns IRQ_NONE (r18, r20: "irq 109: nobody cared").
+ * Serialized with a codec unbind by a5_card_remove().
  */
 static void a5_deep_irq_line(struct star_a5 *s)
 {
@@ -2295,7 +2312,8 @@ static void a5_deep_irq_line(struct star_a5 *s)
 	dev_info(s->dev, A5 "codec IRQ after the deep sleep: IRQ1_STATUS_1 %#x (%d) BOOT_DONE %s; driver's IRQ1_MASK_1 %#x (%d) IRQ1_CTRL %#x (%d, %s); irq %d %s\n",
 		 st, rs, rs ? "unread" :
 		 st & MADERA_BOOT_DONE_EINT1 ? "set: codec reset in the sleep" : "clear",
-		 mask, rm, ctrl, rc, ctrl & MADERA_IRQ_POL ? "active low" : "active high",
+		 mask, rm, ctrl, rc,
+		 rc ? "unread" : ctrl & MADERA_IRQ_POL ? "active low" : "active high",
 		 m->irq, !d ? "unmapped" : irqd_irq_disabled(d) ? "disabled" : "enabled");
 }
 
@@ -2368,9 +2386,17 @@ static int a5_pm_resume(struct device *dev)
 	struct star_a5 *s = a5_of_dev(dev);
 	int ret = snd_soc_resume(dev);
 
-	if (s->registered && !READ_ONCE(s->blocked)) {
+	/* madera-a (Sol R1 F1): not after a codec unbind (a5_card_remove()) */
+	if (s->registered && snd_soc_card_is_instantiated(&s->card) &&
+	    !READ_ONCE(s->blocked)) {
 		s->pm_t0 = ktime_get();
-		s->pm_deep = pm_suspend_target_state == PM_SUSPEND_MEM;
+		/*
+		 * madera-a (Sol R1 F3): only a cycle that reached SYS_SLEEP.
+		 * An aborted mem suspend also resumes with PM_SUSPEND_MEM;
+		 * slept is cleared at each deep .begin and set in .enter.
+		 */
+		s->pm_deep = pm_suspend_target_state == PM_SUSPEND_MEM &&
+			     exynos9810_sleep_deep_slept();
 		queue_delayed_work(system_freezable_wq, &s->pm_work,
 				   msecs_to_jiffies(A5_PM_CHECK_POLL_MS));
 	}
