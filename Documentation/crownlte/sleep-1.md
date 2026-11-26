@@ -1170,3 +1170,88 @@ eecef2397dad20b32e3f9df82329ccb701c801d8f662b7e75421982a6d406afb; trial DTB
 byte-identical to 19.4's (only dtsi comments changed). Saved together in
 `/mnt/ssd/int16-tools/ko-sleepu-r18-pre` (refreshed, 76 MB). W=1: `s3c2410_wdt.o`,
 `exynos9810-sleep-watch.o`, `exynos9810-diagnostic-restart.o`: 0 warnings. Build-only, not run.
+
+### 19.6 Fix round 3 (Sol review R2, 2026-11-26)
+
+R2 found one NORMAL and four FAULT items; the lead decided the budget and the s2idle question.
+
+- **Budget 60 s, cap 180 s** (R2 #1, NORMAL). The r17 GIC livelock (a CPU that stops scheduling)
+  is already caught by `softlockup_panic=1` at ~20-24 s, and the panic notifier gives that panic
+  the CL0 final stop inside a cycle; the watch no longer has to beat it. It is for stalls where
+  the CPUs still schedule, and it must leave a slow but recoverable callback alone: UFS resume's
+  START STOP UNIT runs 10 s per attempt, 3 attempts (`ufshcd_execute_start_stop()`: timeout
+  `10 * HZ`, `allowed = 2`), 30 s inside one callback with no PM event; a host reset/restore can
+  retry up to `MAX_HOST_RESET_RETRIES` 5 times. DT budget `samsung,cycle-budget-ms = <60000>`
+  (twice the START STOP run, > 160x the slowest healthy cycle); cap `E9SW_CAP_MS` raised 120 ->
+  180 s so the cap still leaves three budgets (budget range now 2-90 s). An r17-type stall where
+  the CPUs still schedule now acts at last progress + 60.3 s.
+- **CL0 armed through s2idle, trial only** (R2 #4, owner-delegated). The trial dtsi sets
+  `samsung,keep-armed-in-suspend` on `watchdog@10050000` (the daily `sleep1.dtsi` keeps
+  `keep-armed-in-deep-suspend` only, so daily behaviour is unchanged). An s2idle suspend now loads
+  the 60 s suspend count instead of stopping CL0; every s2idle step of the trial plan has its PMIC
+  RTC wake alarm at 15 s, and resume restores the run-time timeout and pets. A missed wake, or a
+  stall with every tick frozen (where the watch is blind), ends in a CL0 reset at <= 60 s, which
+  boots Lineage. Note: the plan line's `wdt armed/not armed` field reports deep entries only, so
+  an s2idle step still prints `not armed 0 s`; the probe line `system suspend keeps it armed
+  (timeout 60 s while suspended)` is the evidence. Any longer s2idle stay in the trial (none in
+  the plan) would be reset too.
+- **Re-assert right before the panic and in the panic notifier** (R2 #3). A suspend section that
+  held `wdt->lock` past the recovery's 100 ms bound and had passed its ownership check could stop
+  and mask CL0 *after* a successful lockless proof and wedge before its re-check. The recovery
+  (`s3c2410wdt_crownlte_stop_petting_rearm()`) is now idempotent: the first call takes CL0
+  (`wdt->rescue`, `mb()`, before any write) and loads its own timing; every later call is a
+  **re-assert**: routing, counter on, tick and WTDAT compared with the backstop and rewritten
+  (with a WTCNT reload) only where they differ, then proven again (`CL0 re-assert (<when>): reset
+  PROVEN, due within 60 s; ...; repaired: <why>`). Stage 2 re-asserts after the report, right
+  before `panic()`; the panic notifier re-asserts for the watch's own panic too, after
+  `panic_other_cpus_shutdown()` (kernel/panic.c runs it before the notifier chain), so that last
+  pass runs with the other CPUs stopped. A re-assert of an intact rescued counter writes nothing
+  (it never pets).
+- **The recovery's own timing, always** (R2 #6). It no longer adopts the registers: the backstop
+  tick, WTDAT and count come from probe (`wdt->backstop`; if the heartbeat cannot be computed,
+  the longest count the block has, prescaler 256 x 0xffff), and the first call writes them with
+  a WTCNT reload unconditionally after publishing `rescue`, also under a deadline or after an
+  earlier final stop (19.5's "no slowing" exception is gone: the panic=30 restart comes first and
+  CL0 at 60 s is the backstop). The repair of a running counter whose tick or WTDAT a racing
+  section changed reloads WTCNT too. `rescue_set/rescue_wtcon/rescue_wtdat` are gone.
+- **Stacks bounded** (R2 #7). `sched_show_task()` (whole stack, unaccounted) is replaced by
+  `stack_trace_save_tsk()` of at most `E9SW_STACK_DEPTH` 10 frames per task, printed as one
+  `stack <comm>:<pid>: <frames>` line through `e9sw_emit()`, which counts the bytes really
+  printed against the 10 KiB bound and drops what does not fit; up to 4 tasks (`E9SW_STACKS`).
+  The CL0 lines printed outside `e9sw_emit()` (the s3c2410-wdt lines of the final stop and of the
+  re-assert, and the re-assert's CL0 line) are reserved up front (`E9SW_WDT_RESERVE` 1024).
+
+**Timeline** (replaces 19.5's): last PM progress at T -> report at T + 60 s of awake time ->
++0.3 s, if still no progress: CL0 owned by the recovery, backstop (60 s) loaded and proven, the
+rest of the report, CL0 re-asserted and proven, `panic()` bound by its message -> notifier
+re-assert with the other CPUs stopped, dmesg record -> +30 s `panic=30`: guard's checked SWRESET
+-> normal boot -> shim -> Lineage. If refused or no reset: CL0 at <= 60 s after the last reload
+-> Lineage. A CPU that stops scheduling: soft lockup panic at 20-24 s -> notifier final stop ->
+refused restart -> CL0 at 60 s -> Lineage. A stall inside s2idle with ticks frozen: CL0 at <= 60 s
+after the suspend -> Lineage.
+
+**Host tests**:
+- `crownlte-wdt-rearm-test.py`: + the backstop loaded under a deadline and after an earlier final
+  stop with a 1 s run-time tick written before publication; an interrupted resume writer (1 s tick
+  and reload) landing while the recovery waits for the lock, and between its writes and its proof,
+  then either its own re-check or (wedged) the re-assert restores the backstop with a reload; a
+  suspend writer that stops and masks after a successful lockless proof and wedges (the re-assert
+  switches CL0 back on), and one landing before the proof (second pass); a re-assert of an intact
+  counter writes nothing. 200 250 checks; 23 mutants, 23 caught (5 new: no forced load, re-assert
+  forces, keeps the found tick, repair without a reload, ownership never published).
+- `e9810-sleep-watch-test.sh/.c`: trial budget >= twice the UFS START STOP run and <= half the
+  180 s cap; J two 30 s START STOP runs, K a callback of budget - 1 s, L progressing host resets:
+  no act; the re-assert after the stacks and before the panic flag, the notifier's re-assert,
+  no whole-stack dump, bounded stack lines through `e9sw_emit()`, the reserve, the trial-only
+  `keep-armed-in-suspend`. 482 967 pure checks; 10 ad-hoc mutants, 10 caught.
+- `poweroff-test.py` unchanged: 666/668 checks, PASS.
+
+**Build** (out dir `/mnt/ssd/r13-sol-out`, config unchanged crownlte-int14.config 31502178): Image
+8d54d7c483035b2ff7ec43c9a4d670f650ee386ef2562d0930f48b500a876282 (33742856 bytes), vmlinux
+b0225d4fdde91e3bcc2ef8fc294f1af432dfb45bb4f406a09b8e7571f614ca1e, System.map
+d4c98b0a58e42ddcd409314685de61e6a239c82961b783bccb28409cbedd9686; trial DTB
+`exynos9810-crownlte-romram-v23a-int16-sleepu.dtb`
+6f1a5760d17414c45601c200cb7705dd8c2cb345526569321c991bd16acdc457 (vs 19.5's: only
+`keep-armed-in-suspend` on the watchdog and the budget 0xea60). Saved together in
+`/mnt/ssd/int16-tools/ko-sleepu-r18-pre` (refreshed). W=1: `s3c2410_wdt.o`,
+`exynos9810-sleep-watch.o`, `exynos9810-diagnostic-restart.o`: 0 warnings. Build-only, not run.
