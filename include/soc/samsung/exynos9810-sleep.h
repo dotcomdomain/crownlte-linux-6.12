@@ -108,6 +108,26 @@ enum e9810_outcome {
 	E9810_OUT_REFUSED,	/* a late refusal (enum e9810_refusal) */
 };
 
+/* Readback failures after a successful SYS_SLEEP CAL enter. */
+#define E9810_CAL_BAD_GRP2	(1U << 0)
+#define E9810_CAL_BAD_INFORM	(1U << 1)
+#define E9810_CAL_BAD_MASK	(1U << 2)
+
+static inline unsigned int e9810_cal_bad_readback(unsigned int grp2,
+		unsigned int cpu_bit, unsigned int inform, unsigned int hint,
+		unsigned int mask, unsigned int expected, unsigned int read_only)
+{
+	unsigned int bad = 0;
+
+	if (!(grp2 & cpu_bit))
+		bad |= E9810_CAL_BAD_GRP2;
+	if (inform != hint)
+		bad |= E9810_CAL_BAD_INFORM;
+	if ((mask ^ expected) & ~read_only)
+		bad |= E9810_CAL_BAD_MASK;
+	return bad;
+}
+
 #define E9810_BACKOFF_FIRST_MS		60000U		/* after 2 refusals in a row */
 #define E9810_BACKOFF_MAX_MS		3600000U	/* doubling, capped at 1 h */
 #define E9810_BACKOFF_AFTER		2U		/* refusals in a row */

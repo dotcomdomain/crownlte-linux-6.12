@@ -22,3 +22,13 @@ irq=$(sed -n '/samsung,wakeup-stat-irqno/,/>;/p' \
 	tr -c '0-9\n' ' ' | tr -s ' ' '\n' | grep -v '^$' | tr '\n' ' ')
 # shellcheck disable=SC2086
 "$t/t" $irq
+
+driver=drivers/soc/samsung/exynos9810-sleep.c
+sed -n \
+	-e '/^static void e9s_cal_cancel(/,/^}/p' \
+	-e '/^static int e9s_cal_arm(/,/^}/p' \
+	-e '/^static int e9s_enter(/,/^}/p' \
+	-e '/^static void e9s_syscore_resume(/,/^}/p' "$driver" > "$t/undo-driver.h"
+cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -O2 -I"$t" \
+	-o "$t/undo" tools/testing/crownlte/e9810-sleep-undo-test.c
+"$t/undo"

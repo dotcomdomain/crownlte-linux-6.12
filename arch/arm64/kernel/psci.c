@@ -8,9 +8,11 @@
 
 #define pr_fmt(fmt) "psci: " fmt
 
+#include <linux/cpu.h>
 #include <linux/init.h>
 #include <linux/of.h>
 #include <linux/smp.h>
+#include <linux/suspend.h>
 #include <linux/delay.h>
 #include <linux/psci.h>
 #include <linux/mm.h>
@@ -39,7 +41,13 @@ static int __init cpu_psci_cpu_prepare(unsigned int cpu)
 static int cpu_psci_cpu_boot(unsigned int cpu)
 {
 	phys_addr_t pa_secondary_entry = __pa_symbol(secondary_entry);
-	int err = psci_ops.cpu_on(cpu_logical_map(cpu), pa_secondary_entry);
+	int err;
+
+	if (cpuhp_tasks_frozen)
+		pm_pr_dbg("CPU%u PSCI CPU_ON call\n", cpu);
+	err = psci_ops.cpu_on(cpu_logical_map(cpu), pa_secondary_entry);
+	if (cpuhp_tasks_frozen)
+		pm_pr_dbg("CPU%u PSCI CPU_ON returned %d\n", cpu, err);
 	if (err && err != -EPERM)
 		pr_err("failed to boot CPU%d (%d)\n", cpu, err);
 

@@ -2,10 +2,7 @@
 #include "pmucal_common.h"
 #include "pmucal_rae.h"
 
-/**
- * A global index for pmucal_rae_handle_seq.
- * it should be helpful in ramdump.
- */
+/* Sequence index for pmucal_rae_handle_seq(), useful in a RAM dump. */
 static unsigned int pmucal_rae_seq_idx;
 
 /**
@@ -132,6 +129,8 @@ void pmucal_rae_save_seq(struct pmucal_seq *seq, unsigned int seq_size)
 	for (i = 0; i < seq_size; i++) {
 		switch (seq[i].access_type) {
 		case PMUCAL_COND_SAVE_RESTORE:
+			/* A prior snapshot may have been abandoned before sleep. */
+			seq[i].need_restore = false;
 			if (!pmucal_rae_check_condition(&seq[i]))
 				break;
 			fallthrough;
@@ -274,18 +273,16 @@ int pmucal_rae_handle_seq(struct pmucal_seq *seq, unsigned int seq_size)
 	return 0;
 }
 
-/**
- *  pmucal_rae_handle_seq - handles a sequence array based on each element's access_type.
- *			    exposed to PMUCAL common logics.(CP)
- *
- *  @seq: Sequence array to be handled.
- *  @seq_size: Array size of seq.
- *
- *  Returns 0 on success. Otherwise, negative error code.
- */
-
 #ifdef CONFIG_CP_PMUCAL
 static unsigned int pmucal_rae_cp_seq_idx;
+
+/**
+ * pmucal_rae_handle_cp_seq - handle a CP register sequence
+ * @seq: Sequence array to be handled.
+ * @seq_size: Number of elements in @seq.
+ *
+ * Return: 0 on success, or a negative error code.
+ */
 int pmucal_rae_handle_cp_seq(struct pmucal_seq *seq, unsigned int seq_size)
 {
 	int ret, i;

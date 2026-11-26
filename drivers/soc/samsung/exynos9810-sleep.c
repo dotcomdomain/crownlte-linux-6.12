@@ -20,6 +20,8 @@
  * every non-boot CPU runs on its way down and up.
  *
  * Differences, all deliberate (sleep-1.md section 4):
+ *  - .enter arms SYS_SLEEP after syscore and the final wake checks.
+ *    A cancellation before PSCI disarms CPU0's CAL hand-off.
  *  - "deep" is only taken when the arbiter (suspend_set_mem_arbiter())
  *    allows it; every other request runs as s2idle, the integration-10
  *    behaviour. It demotes while a USB host is attached (4.9 held the
@@ -85,6 +87,8 @@
 #include <soc/samsung/crownlte_loglimit.h>
 #include <soc/samsung/exynos9810-sleep.h>
 
+#include "cal-if/exynos9810/flexpmu_cal_define_exynos9810.h"
+
 #define E9S_NR_PHYCPUS			8
 #define E9S_NR_CLUSTERS			2
 #define E9S_SYS_SLEEP			8	/* enum sys_powerdown SYS_SLEEP */
@@ -112,8 +116,6 @@
 #define PMU_EVENT_INT_EN_GRP2		0x7f08
 #define PMU_CPU_STATUS_ON		0xf
 #define PMU_PHY_ENABLE			BIT(0)	/* PHY control: 1 = not isolated */
-/* 4.9 pmucal SYS_SLEEP enter writes INFORM 0x8 for the boot CPU */
-#define E9S_INFORM_SYS_SLEEP		0x8
 /* 0x610 bit 12 reads 0 whatever is written (S0 r2 hardware evidence) */
 #define E9S_WMASK_610_RO		BIT(12)
 
@@ -187,7 +189,7 @@ struct e9s_hp {
 struct e9s_cycle {
 	bool deep;			/* .begin saw PM_SUSPEND_MEM */
 	enum e9810_refusal refusal;
-	bool sys_entered;		/* syscore suspend ran the armed entry */
+	bool syscore_ready;		/* our syscore checks passed */
 	bool enter_called;
 	bool smc;			/* the finisher issued the SMC */
 	bool early;			/* firmware returned to the caller */
@@ -404,13 +406,32 @@ static int e9s_cpu_dying(unsigned int cpu)
 	return 0;
 }
 
+/* BP prepare runs before the architecture starts the secondary. */
+static int e9s_cpu_prepare_up(unsigned int cpu)
+{
+	unsigned int phy = e9s.phycpu[cpu];
+	u32 status = pmu_cpu_status[phy];
+
+	if (cpuhp_tasks_frozen && pm_suspend_target_state == PM_SUSPEND_MEM)
+		pr_info("deep thaw: CPU%u before PSCI (cfg=%#x status=%#x INFORM%u=%#x GRP2 en/pend=%#x/%#x events=%#x)\n",
+			cpu, pmu_rd(status - 4), pmu_rd(status), phy,
+			pmu_rd(PMU_CPU_INFORM(phy)),
+			readl(e9s.intr_gen + INTR_GEN_EN(2)),
+			readl(e9s.intr_gen + INTR_GEN_PEND(2)),
+			pmu_rd(PMU_EVENT_INT_EN_GRP2));
+	return 0;
+}
+
 /* STARTING startup on the incoming CPU, interrupts off */
 static int e9s_cpu_starting(unsigned int cpu)
 {
 	struct e9s_hp *hp = this_cpu_ptr(&e9s_hp);
 	unsigned int phy = e9s.phycpu[cpu];
+	bool thaw = cpuhp_tasks_frozen && pm_suspend_target_state == PM_SUSPEND_MEM;
 	int ret = 0;
 
+	if (thaw)
+		pr_info("deep thaw: CPU%u reached CAL startup\n", cpu);
 	if (!e9s_cluster_has_online(cpu))
 		ret = cal_cluster_enable(e9s.cluster_of[cpu]);
 	hp->up_ret = cal_cpu_enable(phy);
@@ -419,6 +440,8 @@ static int e9s_cpu_starting(unsigned int cpu)
 	if (hp->up_ret)
 		e9s_fault(E9810_FAULT_HOOKS);
 	hp->up++;
+	if (thaw)
+		pr_info("deep thaw: CPU%u CAL startup returned %d\n", cpu, hp->up_ret);
 	return 0;
 }
 
@@ -518,8 +541,8 @@ static const char *e9s_setup_hooks(void)
 	if (ret)
 		return "cpuhp STARTING state busy";
 	ret = cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
-					"soc/exynos9810-sleep:dead",
-					NULL, e9s_cpu_dead);
+					"soc/exynos9810-sleep:prepare",
+					e9s_cpu_prepare_up, e9s_cpu_dead);
 	if (ret < 0) {
 		cpuhp_remove_state_nocalls(CPUHP_AP_EXYNOS9810_CPU_POWER_STARTING);
 		return "cpuhp dead state failed";
@@ -771,6 +794,60 @@ static void e9s_write_sleep_masks(void)
 		regmap_write(e9s.pmu, PMU_IDLE_IP_MASK(i), E9S_IDLE_IP_MASK_SLEEP);
 }
 
+/*
+ * SYS_SLEEP enter writes CPU0's INFORM, arms its GRP2 path and acknowledges
+ * a stale GRP1 event. The save table has only read registers. Disarm CPU0
+ * using the core-on sequence, which also clears CPU0's GRP2 pending bit.
+ * Secondary CPUs retain their hotplug-off state until PSCI CPU_ON.
+ */
+static void e9s_cal_cancel(unsigned int phy)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+	u32 bit = INTR_GEN_BIT(phy), en, pend, events, inform;
+	int ret;
+
+	pr_info("deep undo: disarming SYS_SLEEP before CPU_SUSPEND\n");
+	ret = cal_cpu_enable(phy);
+	en = readl(e9s.intr_gen + INTR_GEN_EN(2));
+	pend = readl(e9s.intr_gen + INTR_GEN_PEND(2));
+	events = pmu_rd(PMU_EVENT_INT_EN_GRP2);
+	inform = pmu_rd(PMU_CPU_INFORM(phy));
+	if (!ret && (inform || ((en | pend | events) & bit)))
+		ret = -EIO;
+	c->cal_ret = ret;
+	if (ret)
+		e9s_fault(E9810_FAULT_HOOKS);
+	pr_info("deep undo: disarm ret=%d INFORM%u=%#x GRP2 en/pend=%#x/%#x events=%#x 0x610=%#x\n",
+		ret, phy, inform, en, pend, events, pmu_rd(e9s.wmask_off[0]));
+}
+
+static int e9s_cal_arm(unsigned int phy)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+	unsigned int bad = 0;
+	int ret;
+
+	/* 4.9 exynos_set_idle_ip_mask() + exynos_set_wakeupmask(SYS_SLEEP) */
+	e9s_write_sleep_masks();
+	ret = cal_pm_enter(e9s.sleep_mode);
+	c->grp2_en = readl(e9s.intr_gen + INTR_GEN_EN(2));
+	c->inform0 = pmu_rd(PMU_CPU_INFORM(phy));
+	c->m610 = pmu_rd(e9s.wmask_off[0]);
+	if (!ret)
+		bad = e9810_cal_bad_readback(c->grp2_en, INTR_GEN_BIT(phy),
+					    c->inform0, CPU_INFORM_SLEEP,
+					    c->m610, e9s.wmask_val[0],
+					    E9S_WMASK_610_RO);
+	if (!ret && !bad)
+		return 0;
+
+	pr_err("deep refused: cal_pm_enter(%u) ret=%d readback failures=%#x (GRP2 en=%#x INFORM%u=%#x 0x610=%#x)\n",
+	       e9s.sleep_mode, ret, bad, c->grp2_en, phy, c->inform0, c->m610);
+	e9s_cal_cancel(phy);
+	e9s_refuse(E9810_REF_CAL);
+	return -EBUSY;
+}
+
 /* The finisher: 4.9 psci_suspend_customized_finisher(), no printk (RCU idle). */
 static int e9s_finisher(unsigned long arg)
 {
@@ -790,30 +867,28 @@ static int e9s_enter(suspend_state_t state)
 {
 	struct e9s_cycle *c = &e9s.cyc;
 	struct crownlte_wdt_state w = { };
+	unsigned int phy;
 	u32 armed_mask = 0;
 	int ret;
 
 	c->enter_called = true;
-	if (!c->sys_entered) {
+	if (!c->syscore_ready) {
 		e9s_refuse(E9810_REF_CAL);
 		return -EBUSY;
 	}
 	if (num_online_cpus() != 1 || smp_processor_id() != 0 ||
 	    !irqs_disabled()) {
 		e9s_refuse(E9810_REF_STATE);
-		c->early = true;
 		return -EBUSY;
 	}
 	c->wmask_60c = pmu_rd(PMU_EINT_WAKEUP_MASK);
 	if (exynos9810_eint_wake_query(&armed_mask) ||
 	    c->wmask_60c != armed_mask) {
 		e9s_refuse(E9810_REF_EINT_RB);
-		c->early = true;
 		return -EBUSY;
 	}
 	if (!e9810_wake_mask_ok(c->wmask_60c, e9s_required())) {
 		e9s_refuse(E9810_REF_WAKE);
-		c->early = true;
 		return -EBUSY;
 	}
 	/*
@@ -825,7 +900,18 @@ static int e9s_enter(suspend_state_t state)
 	if (s3c2410wdt_crownlte_state(&w) && w.enabled &&
 	    (!w.reset || w.pet_stopped || s3c2410wdt_crownlte_ping())) {
 		e9s_refuse(E9810_REF_WDT);
-		c->early = true;
+		return -EBUSY;
+	}
+
+	if (pm_wakeup_pending())
+		return -EBUSY;
+
+	phy = e9s.phycpu[smp_processor_id()];
+	ret = e9s_cal_arm(phy);
+	if (ret)
+		return ret;
+	if (pm_wakeup_pending()) {
+		e9s_cal_cancel(phy);
 		return -EBUSY;
 	}
 
@@ -840,6 +926,12 @@ static int e9s_enter(suspend_state_t state)
 	c->cnt0 = __arch_counter_get_cntpct();
 	ret = cpu_suspend(0, e9s_finisher);
 	c->cnt1 = __arch_counter_get_cntpct();
+
+	if (!c->smc) {
+		e9s_cal_cancel(phy);
+		e9s_refuse(E9810_REF_CAL);
+		return -EBUSY;
+	}
 
 	if (!ret) {
 		c->slept = true;
@@ -865,15 +957,6 @@ static void e9s_wake(void)
 /* Syscore (deep only: s2idle never runs syscore)                           */
 /* ------------------------------------------------------------------------ */
 
-static void e9s_sys_undo(unsigned int phy0, int ret)
-{
-	/* -EINVAL/-ENOENT: CAL refused before the hint/save, nothing to undo */
-	if (ret != -EINVAL && ret != -ENOENT)
-		cal_pm_earlywakeup(e9s.sleep_mode);
-	e9s_write_sleep_masks();
-	cal_cpu_enable(phy0);
-}
-
 /* Registered last, so it runs first: CPU0 alone, interrupts off. */
 static int e9s_syscore_suspend(void)
 {
@@ -882,7 +965,6 @@ static int e9s_syscore_suspend(void)
 	u32 cp, st, bad = 0, gc = 0;
 	int ret, dom, scan;
 
-	c->sys_entered = false;
 	if (!c->deep)
 		return 0;	/* defensive: syscore only runs for deep */
 
@@ -928,26 +1010,7 @@ static int e9s_syscore_suspend(void)
 		return -EBUSY;
 	}
 
-	/* 4.9 exynos_set_idle_ip_mask() + exynos_set_wakeupmask(SYS_SLEEP) */
-	e9s_write_sleep_masks();
-	ret = cal_pm_enter(e9s.sleep_mode);
-	c->grp2_en = readl(e9s.intr_gen + INTR_GEN_EN(2));
-	c->inform0 = pmu_rd(PMU_CPU_INFORM(phy0));
-	c->m610 = e9s.nr_wmask ? pmu_rd(e9s.wmask_off[0]) : 0;
-	if (!ret && (!(c->grp2_en & INTR_GEN_BIT(phy0)) ||
-		     c->inform0 != E9S_INFORM_SYS_SLEEP ||
-		     (e9s.nr_wmask && e9s.wmask_off[0] == 0x610 &&
-		      ((c->m610 ^ e9s.wmask_val[0]) & ~E9S_WMASK_610_RO))))
-		ret = -EIO;
-	if (ret) {
-		pr_err("deep refused: cal_pm_enter(%u) %d (GRP2 en=%#x INFORM%u=%#x 0x610=%#x): undone\n",
-		       e9s.sleep_mode, ret, c->grp2_en, phy0, c->inform0,
-		       c->m610);
-		e9s_sys_undo(phy0, ret);
-		e9s_refuse(E9810_REF_CAL);
-		return -EBUSY;
-	}
-	c->sys_entered = true;
+	c->syscore_ready = true;
 	return 0;
 }
 
@@ -1029,27 +1092,31 @@ static void e9s_syscore_resume(void)
 	unsigned int b, phy0 = e9s.phycpu[smp_processor_id()];
 	int ret, ret2;
 
-	if (!c->sys_entered)
+	if (!c->syscore_ready)
 		return;
-	c->sys_entered = false;
+	c->syscore_ready = false;
 
-	/* before the exit sequence, as 4.9 exynos_show_wakeup_reason() reads */
+	/*
+	 * When .enter was skipped, a wakeup is a neutral abort. A later
+	 * syscore callback can also fail, which should retain the backoff.
+	 */
+	if (!c->enter_called && !pm_wakeup_pending())
+		e9s_refuse(E9810_REF_SYSCORE);
+
+	if (!c->smc) {
+		pr_info("deep undo: no CPU_SUSPEND, syscore resume complete\n");
+		return;
+	}
+
+	/* Capture the wake status before the CAL exit sequence. */
 	c->wakeup_stat = pmu_rd(PMU_WAKEUP_STAT);
 	c->wakeup_stat2 = pmu_rd(PMU_WAKEUP_STAT2);
 	for (b = 0; b < ALIVE_NR_WAKE_BANKS; b++)
 		c->eint_pend[b] = readl(e9s.alive + ALIVE_EINT_PEND(b));
 
-	/*
-	 * .enter not reached: a wakeup event was pending after syscore suspend
-	 * (aborted, neutral), or a syscore suspend registered before ours (it
-	 * runs after ours), e.g. the pinctrl 0x60c write, failed: a late
-	 * refusal, so that a persistent failure gets the backoff.
-	 */
-	if (!c->enter_called && !pm_wakeup_pending())
-		e9s_refuse(E9810_REF_SYSCORE);
-	/* not back through cpu_resume: early path */
-	if (!c->enter_called || !c->slept)
-		c->early = true;
+	if (c->early)
+		pr_info("deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
+			c->psci_ret);
 	ret = c->early ? cal_pm_earlywakeup(e9s.sleep_mode) :
 			 cal_pm_exit(e9s.sleep_mode);
 	c->cal_ret = ret;
@@ -1059,11 +1126,11 @@ static void e9s_syscore_resume(void)
 	ret2 = cal_cpu_enable(phy0);
 	if (ret2)
 		e9s_fault(E9810_FAULT_HOOKS);
-	if (c->smc)
-		e9s_wdt_routing_fix();
+	e9s_wdt_routing_fix();
 	s3c2410wdt_crownlte_ping();
-	if (c->smc)
-		e9s_report_wakeup(c);
+	if (c->early)
+		pr_info("deep undo: CAL earlywakeup=%d CPU0 reset=%d\n", ret, ret2);
+	e9s_report_wakeup(c);
 }
 
 static struct syscore_ops e9s_syscore_ops = {
