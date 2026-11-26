@@ -38,12 +38,15 @@
 #include <linux/serial_core.h>
 #include <linux/serial_s3c.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/sysrq.h>
 #include <linux/tty.h>
 #include <linux/tty_flip.h>
 #include <linux/types.h>
 
 #include <asm/irq.h>
+
+#include <soc/samsung/exynos9810-sleep.h>
 
 /* UART name and device definitions */
 
@@ -169,6 +172,23 @@ struct s3c24xx_uart_port {
 };
 
 static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport);
+
+/*
+ * UINTP/UINTSP bits the s3c64xx handler never services: ERROR (bit 1, RX
+ * error status, enabled by UCON bit 6 in S5PV210_UCON_DEFAULT) and MODEM
+ * (bit 3). UINTP is a latch: masking a source in UINTM does not clear a
+ * bit already set, and a set bit holds the IRQ line until it is written 1.
+ */
+#define EXYNOS9810_UINT_UNSERVED	(S3C64XX_UINTM_ERR_MSK | BIT(3))
+
+#ifdef CONFIG_PM_SLEEP
+static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport);
+#else
+static inline int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)
+{
+	return 0;
+}
+#endif
 
 /* conversion functions */
 
@@ -960,6 +980,15 @@ static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
 		dev_warn_once(port->dev, "UART IRQ without RX/TX pending: UINTP=%#x UINTSP=%#x UINTM=%#x\n",
 			      pend, rd_regl(port, S3C64XX_UINTSP),
 			      rd_regl(port, S3C64XX_UINTM));
+		/*
+		 * uart-a (sleep-1.md 21): ack an ERROR/MODEM latch nothing
+		 * here services, so a one-off latch costs one unclaimed IRQ
+		 * instead of the line. A level that comes straight back stays
+		 * unclaimed on every entry and genirq still disables it.
+		 */
+		if (pend & EXYNOS9810_UINT_UNSERVED)
+			wr_regl(port, S3C64XX_UINTP,
+				pend & EXYNOS9810_UINT_UNSERVED);
 		return IRQ_NONE;
 	}
 
@@ -1229,12 +1258,57 @@ static void apple_s5l_serial_shutdown(struct uart_port *port)
 	ourport->tx_in_progress = 0;
 }
 
+/*
+ * uart-a r20 diagnostic (Documentation/crownlte/sleep-1.md 21), read-only:
+ * the registers of a context-losing UART as the resume of a deep (mem)
+ * cycle hands it to startup, before startup masks and clears it and before
+ * request_irq. Only the resume of a port that suspend shut down starts it
+ * again, so this is one line per deep cycle and port. Registers only, no
+ * FIFO data.
+ */
+static const u8 exynos9810_uart_diag_regs[] = {
+	S3C64XX_UINTP, S3C64XX_UINTSP, S3C64XX_UINTM, S3C2410_UCON,
+	S3C2410_ULCON, S3C2410_UFSTAT, S3C2410_UMSTAT,
+};
+
+static bool exynos9810_uart_deep_diag(struct s3c24xx_uart_port *ourport,
+				      u32 *val)
+{
+	struct uart_port *port = &ourport->port;
+	unsigned int i;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM || !port->state ||
+	    !tty_port_suspended(&port->state->port))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(exynos9810_uart_diag_regs); i++)
+		val[i] = rd_regl(port, exynos9810_uart_diag_regs[i]);
+	return true;
+}
+
 static int s3c64xx_serial_startup(struct uart_port *port)
 {
 	struct s3c24xx_uart_port *ourport = to_ourport(port);
+	u32 diag[ARRAY_SIZE(exynos9810_uart_diag_regs)];
+	bool diag_on = false;
 	unsigned long flags;
 	u32 ufcon;
 	int ret;
+
+	if (ourport->info->loses_context) {
+		/*
+		 * uart-a (sleep-1.md 21): a context restore that failed in
+		 * resume_noirq and resume is tried once more here. If the line
+		 * setup is still not back, the port does not start:
+		 * uart_resume_port() then shuts it down (no IRQ, transmit
+		 * buffer freed, -EIO to the tty) instead of leaving a
+		 * suspended port whose writes reach the UART with its clocks
+		 * off. A later open retries.
+		 */
+		ret = exynos9810_uart_restore_context(ourport);
+		if (ret)
+			return ret;
+		diag_on = exynos9810_uart_deep_diag(ourport, diag);
+	}
 
 	wr_regl(port, S3C64XX_UINTM, 0xf);
 	if (ourport->dma) {
@@ -1249,6 +1323,13 @@ static int s3c64xx_serial_startup(struct uart_port *port)
 	if (ourport->info->loses_context) {
 		wr_regl(port, S3C64XX_UINTSP, 0xf);
 		wr_regl(port, S3C64XX_UINTP, 0xf);
+		if (diag_on)
+			dev_info(port->dev,
+				 "UART deep resume startup (slept %d): UINTP %#x UINTSP %#x UINTM %#x UCON %#x ULCON %#x UFSTAT %#x UMSTAT %#x; after the clear, before request_irq: UINTP %#x UINTSP %#x\n",
+				 exynos9810_sleep_deep_slept(), diag[0], diag[1],
+				 diag[2], diag[3], diag[4], diag[5], diag[6],
+				 rd_regl(port, S3C64XX_UINTP),
+				 rd_regl(port, S3C64XX_UINTSP));
 	}
 
 	ret = request_irq(port->irq, s3c64xx_serial_handle_irq, IRQF_SHARED,
@@ -2201,6 +2282,14 @@ static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)
 		if (port->suspended) {
 			wr_regl(port, S3C64XX_UINTSP, 0xf);
 			wr_regl(port, S3C64XX_UINTP, 0xf);
+		} else {
+			/*
+			 * uart-a (sleep-1.md 21): the context was lost, so
+			 * the reset may have latched a source the handler
+			 * never services; drop those, keep RX/TX.
+			 */
+			wr_regl(port, S3C64XX_UINTSP, EXYNOS9810_UINT_UNSERVED);
+			wr_regl(port, S3C64XX_UINTP, EXYNOS9810_UINT_UNSERVED);
 		}
 	}
 
@@ -2227,9 +2316,15 @@ static int s3c24xx_serial_resume(struct device *dev)
 	if (port && ourport->info->loses_context) {
 		int ret = exynos9810_uart_restore_context(ourport);
 
-		if (ret)
-			return ret;
-		return uart_resume_port(&s3c24xx_uart_drv, port);
+		/*
+		 * uart-a (sleep-1.md 21): resume the port even if the restore
+		 * failed: its startup tries once more and fails the port, and
+		 * uart_resume_port() shuts it down. Returning here would leave
+		 * a suspended tty that still accepts writes, with its clocks
+		 * off. The restore's error is still reported.
+		 */
+		uart_resume_port(&s3c24xx_uart_drv, port);
+		return ret;
 	}
 
 	if (port) {

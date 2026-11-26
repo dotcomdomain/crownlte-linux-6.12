@@ -15,6 +15,8 @@ registers = {"S3C2410_ULCON", "S3C2410_UBRDIV", "S3C2443_DIVSLOT",
 definitions = "\n".join(line for line in header.splitlines()
                         if line.startswith("#define ") and
                         (line.split()[1] in registers or line.split()[1].startswith("S3C64XX_UINT")))
+unserved = next(line for line in driver.splitlines()
+                if line.startswith("#define EXYNOS9810_UINT_UNSERVED"))
 regs = driver.split("static const u8 exynos9810_uart_context_regs[]", 1)[1].split("};", 1)[0]
 pm = driver[driver.index("static int exynos9810_uart_context_clocks_on("):
             driver.index("static int s3c24xx_serial_resume(struct device *dev)")]
@@ -27,7 +29,7 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-''' + definitions + r'''
+''' + definitions + "\n" + unserved + r'''
 
 typedef uint8_t u8;
 typedef uint32_t u32;
