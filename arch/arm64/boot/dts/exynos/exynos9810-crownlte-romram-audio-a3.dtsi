@@ -35,9 +35,10 @@
  *    state (SYS_SLEEP), as 4.9 (codec-reset: samsung,pin-con-pdn = <3>,
  *    samsung,pin-pud-pdn = <0>). Without it the pad takes the CON_PDN
  *    value it has in the sleep, the codec is reset behind the driver and
- *    its BOOT_DONE interrupt (unmasked by default, masked in the
- *    regmap-irq cache) holds IRQ 109 low after the resume: "irq 109:
- *    nobody cared" (r18, r20; sleep-1.md 22). A hog on the controller,
+ *    its BOOT_DONE interrupt (bank 1, unmasked by default; the madera
+ *    regmap-irq chip starts at bank 2, so its handler never reads or
+ *    acks it) holds IRQ 109 low after the resume: "irq 109: nobody
+ *    cared" (r18, r20; sleep-1.md 22). A hog on the controller,
  *    not in the codec node: the codec node's pinctrl-0 is claimed as hogs
  *    by the madera pinctrl child, and the pinctrl core skips hog maps
  *    served by another controller (create_pinctrl()), so a SoC group
