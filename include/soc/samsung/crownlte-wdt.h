@@ -24,7 +24,12 @@
  * dpm_complete, in which the watchdog core and user space can no longer
  * reload, start, stop or retime CL0, CL0 runs on a count longer than the
  * watch's budget, and only PM progress (the watch), the suspend driver's
- * pings and the driver's own suspend/resume reload it.
+ * pings and the driver's own suspend/resume reload it. After the window
+ * CL0 stays on its count until the next reload (fix5).
+ *
+ * s3c2410wdt_crownlte_plan_s2idle() (the sleep driver's trial plan, fix5):
+ * with samsung,keep-armed-in-plan-s2idle, s2idle keeps CL0 armed only while
+ * the plan runs.
  */
 #ifndef __SOC_SAMSUNG_CROWNLTE_WDT_H
 #define __SOC_SAMSUNG_CROWNLTE_WDT_H
@@ -106,6 +111,7 @@ bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st);
 int s3c2410wdt_crownlte_hold_setup(unsigned int timeout);
 int s3c2410wdt_crownlte_sleep_hold(bool on);
 int s3c2410wdt_crownlte_hold_pet(void);
+int s3c2410wdt_crownlte_plan_s2idle(bool running);
 #else
 static inline int s3c2410wdt_crownlte_ping(void)
 {
@@ -144,6 +150,11 @@ static inline int s3c2410wdt_crownlte_sleep_hold(bool on)
 }
 
 static inline int s3c2410wdt_crownlte_hold_pet(void)
+{
+	return -ENODEV;
+}
+
+static inline int s3c2410wdt_crownlte_plan_s2idle(bool running)
 {
 	return -ENODEV;
 }

@@ -22,8 +22,11 @@
  *    notifier prints its compact CPU/GIC report for that panic, gives it
  *    the CL0 final stop and binds it to the guard's SWRESET. The watch need
  *    not beat it: it is for stalls where the CPUs still schedule.
- *  - samsung,keep-armed-in-suspend on the CL0 watchdog: armed through
- *    s2idle too (the daily DT keeps it armed for deep only). In a watched
+ *  - samsung,keep-armed-in-plan-s2idle on the CL0 watchdog (fix5): armed
+ *    through s2idle only while the sleep platform's trial plan runs (the
+ *    daily DT keeps it armed for deep only, as here once the plan is done:
+ *    a healthy s2idle without a wake alarm due is then never reset);
+ *    samsung,keep-armed-in-deep-suspend as in the daily DT. In a watched
  *    cycle (dpm_prepare to the end of dpm_complete) the watchdog core and
  *    user space can no longer pet, start, stop or retime it; CL0 runs on
  *    80 s (budget + 20 s) and only PM progress and its own suspend/resume
@@ -32,7 +35,9 @@
  *    CPU still running timers) or a stall with every tick frozen, where the
  *    watch is blind, ends in a CL0 reset (Lineage) 80 s after the last
  *    reload (at most ~81 s after the last progress), after the watch's own
- *    report for an awake stall.
+ *    report for an awake stall. At the window's end CL0 is reloaded on the
+ *    80 s count; the run-time 30 s comes back with the next ping of the
+ *    watchdog core (whose next ping may be 40 s away then).
  *
  *  - samsung,sleep-watch-panic-reset on the diagnostic restart guard: the
  *    panic=30 restart of the watch's own stall panic (bound to its exact
@@ -66,7 +71,8 @@
 };
 
 &{/soc@0/watchdog@10050000} {
-	samsung,keep-armed-in-suspend;
+	samsung,keep-armed-in-deep-suspend;
+	samsung,keep-armed-in-plan-s2idle;
 };
 
 &{/diagnostic-restart@14060000} {

@@ -22,7 +22,9 @@ PREPARE), cycles without a platform outcome not counted as attempts, three
 attempts then INCONCLUSIVE with the last reason, a FAIL or INCONCLUSIVE ends
 the step at once, the final verdict (any FAIL: FAIL; else any non-PASS:
 INCONCLUSIVE), the DT parse (no plan, odd count, more than four steps, a
-mode other than 0/1, seconds outside 10..600).
+mode other than 0/1, seconds outside 10..600); fix5: the CL0 watchdog told
+before every cycle whether the plan runs (s2idle kept armed only then) and
+told "not running" when it is done.
 Mutants (each must FAIL): see MUTANTS.
 Usage: sleepu-plan-test.py [--src TREE] [--mutants]
 """
@@ -35,7 +37,7 @@ import tempfile
 
 HDR = "include/soc/samsung/exynos9810-sleep.h"
 DRV = "drivers/soc/samsung/exynos9810-sleep.c"
-FUNCS = ("e9s_gap_ns", "e9s_plan_fired","e9s_plan_force_s2idle", "e9s_plan_summary", "e9s_plan_prepare",
+FUNCS = ("e9s_gap_ns", "e9s_plan_fired", "e9s_plan_running", "e9s_plan_force_s2idle", "e9s_plan_summary", "e9s_plan_prepare",
          "e9s_plan_post", "e9s_plan_pm", "e9s_plan_parse", "e9s_trial_start")
 
 
@@ -137,6 +139,9 @@ static void alarm_init(struct alarm *a, int t, void *fn) { (void)a; (void)t; (vo
 static void alarm_start(struct alarm *a, ktime_t at) { (void)a; alarm_armed = 1; alarm_at = at; alarm_starts++; }
 static int alarm_try_to_cancel(struct alarm *a) { (void)a; alarm_armed = 0; alarm_cancels++; return 0; }
 static void *alarmtimer_get_rtcdev(void) { return (void *)1; }
+/* fix5: the CL0 watchdog hook (s2idle kept armed while the plan runs) */
+static int wdt_plan = -1, wdt_plan_calls;
+static int s3c2410wdt_crownlte_plan_s2idle(bool running) { wdt_plan = running; wdt_plan_calls++; return 0; }
 /* wake IRQ */
 static unsigned int wake_irq;
 static const char *wake_name = "s2mps18-irq";
@@ -222,6 +227,7 @@ static void reset(void)
 	e9s.plan_mode[1] = 1; e9s.plan_s[1] = 120;
 	logbuf[0] = 0; t_boot = 200000LL * NSEC_PER_MSEC; t_mono = 200000LL * NSEC_PER_MSEC;
 	alarm_armed = alarm_starts = alarm_cancels = alarm_inits = 0; locked = 0;
+	wdt_plan = -1; wdt_plan_calls = 0;
 	wake_irq = 77; wake_name = "s2mps18-irq"; pm_nb_fail = 0; pm_nb_regs = 0;
 	struct device d; e9s_trial_start(&d);
 }
@@ -229,7 +235,11 @@ enum { K_S2IDLE, K_SLEPT, K_EARLY, K_ABORTED, K_REFUSED, K_NONE, K_MERGED, K_THA
 /* one suspend: PREPARE, the platform outcome, sleep for @sleep_ms (timekeeping suspended), back @extra_ms later */
 static void cycle(int kind, s64 sleep_ms, s64 extra_ms, int wdt)
 {
+	int running = e9s_plan.active && !e9s_plan.done, calls = wdt_plan_calls;
+
 	e9s_plan_pm(&e9s_plan_nb, PM_SUSPEND_PREPARE, NULL);
+	CHECK(wdt_plan == running && wdt_plan_calls == calls + 1, "CL0 told %%d (%%d calls), want %%d before the cycle",
+	      wdt_plan, wdt_plan_calls - calls, running);
 	CHECK(!e9s_plan.done ? alarm_armed : 1, "alarm not armed at PREPARE");
 	if (!e9s_plan.done && alarm_armed)
 		CHECK(alarm_at == t_boot + (s64)e9s.plan_s[e9s_plan.step] * 1000 * NSEC_PER_MSEC,
@@ -266,11 +276,14 @@ static void machine(void)
 	CHECK(!e9s_plan_force_s2idle(), "deep step forced s2idle");
 	cycle(K_SLEPT, 120000, 900, 1);
 	CHECK(e9s_plan.done && e9s_plan.res[1] == E9810_PLAN_PASS, "step 2 res %%d", e9s_plan.res[1]);
+	CHECK(wdt_plan == 0, "CL0 not told the plan is done");
 	CHECK(count("attempt") == 2, "%%d attempt lines", count("attempt"));
 	CHECK(count("trial plan: done: verdict=PASS: step1 s2idle 45s PASS, step2 deep 120s PASS") == 1, "summary: %%s", logbuf);
 	CHECK(!e9s_plan_force_s2idle(), "forced after done");
+	wdt_plan = -1;
 	e9s_plan_pm(&e9s_plan_nb, PM_SUSPEND_PREPARE, NULL);
 	CHECK(!alarm_armed && count("verdict=PASS") == 2, "summary not repeated or alarm armed after done");
+	CHECK(wdt_plan == 0, "CL0 told %%d after the plan", wdt_plan);
 	e9s_plan_pm(&e9s_plan_nb, PM_POST_SUSPEND, NULL);
 	CHECK(count("attempt") == 2, "post after done logged an attempt");
 
@@ -404,6 +417,11 @@ MUTANTS = {
     "d-wdt-from-s2idle": ("D", "\to.wdt_armed = e9s.last.deep && e9s.last.wdt_armed;", "\to.wdt_armed = 1;"),
     "d-parse-mode": ("D", "\t\tif (v[2 * i] > E9810_PLAN_DEEP || v[2 * i + 1] < 10 || v[2 * i + 1] > 600)", "\t\tif (v[2 * i + 1] < 10 || v[2 * i + 1] > 600)"),
     "d-parse-odd": ("D", "\tif (n <= 0 || n % 2 || n > 2 * E9S_PLAN_MAX ||", "\tif (n <= 0 || n > 2 * E9S_PLAN_MAX ||"),
+    # fix5
+    "d-wdt-not-told": ("D", "\ts3c2410wdt_crownlte_plan_s2idle(e9s_plan_running());\n", ""),
+    "d-wdt-told-always-running": ("D", "\ts3c2410wdt_crownlte_plan_s2idle(e9s_plan_running());\n",
+                                  "\ts3c2410wdt_crownlte_plan_s2idle(true);\n"),
+    "d-wdt-not-told-done": ("D", "\t\ts3c2410wdt_crownlte_plan_s2idle(false);\n", ""),
     "d-thaw-fault-not-counted": ("D", "\to.d_thaw_fault = e9s.cnt_thaw_fault - p->c_thaw_fault;\n", ""),
 }
 

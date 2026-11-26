@@ -1627,6 +1627,13 @@ static void e9s_plan_prepare(void)
 	struct e9s_plan *p = &e9s_plan;
 	u32 ms;
 
+	/*
+	 * fix5: CL0 counts through s2idle (samsung,keep-armed-in-plan-s2idle)
+	 * only while the plan runs, where every step has its wake alarm;
+	 * after it, s2idle stops CL0 as in the daily kernel, so a healthy
+	 * s2idle without an alarm due is not reset. Told before every cycle.
+	 */
+	s3c2410wdt_crownlte_plan_s2idle(e9s_plan_running());
 	if (p->done) {
 		e9s_plan_summary("done");
 		return;
@@ -1724,6 +1731,7 @@ static void e9s_plan_post(void)
 	p->attempt = 0;
 	if (p->step >= e9s.plan_n) {
 		p->done = true;
+		s3c2410wdt_crownlte_plan_s2idle(false);
 		e9s_plan_summary("done");
 	}
 }

@@ -43,7 +43,19 @@ Checked:
    rescued counter writes nothing (no pet);
  - a lock held by a stopped CPU is waited for at most 100 ms; no instance:
    -ENODEV;
- - crownlte_wdt_proof_faults() against a reference on 200 000 random proofs.
+ - crownlte_wdt_proof_faults() against a reference on 200 000 random proofs;
+ - fix5 item 1: the watchdog core's own scheduling (watchdog_dev.c, cut out
+   and run on the model's monotonic clock, frozen while asleep): a core ping
+   refused in the window right before a healthy resume ends has the core
+   schedule its next ping 40 s out; the window's end keeps CL0 on its 80 s
+   count (reloaded) and the run-time timing comes back with that ping: no
+   reset for 400 s, the core back to 15 s pings; user space likewise; a
+   second window, a final stop, a passed deadline, a user timeout, a
+   kept-armed suspend and the recovery after a window that ended on its
+   count;
+ - fix5 item 2: samsung,keep-armed-in-plan-s2idle keeps s2idle armed only
+   while the trial plan runs; after it a 600 s s2idle without a wake alarm
+   is not reset, deep stays kept armed.
 Mutants (each must FAIL): see MUTANTS.
 Usage: crownlte-wdt-rearm-test.py [--src TREE] [--mutants]
 """
@@ -55,11 +67,15 @@ import sys
 import tempfile
 
 DRV = "drivers/watchdog/s3c2410_wdt.c"
+CORE = "drivers/watchdog/watchdog_dev.c"
+CORE_FUNCS = ("watchdog_past_open_deadline", "watchdog_need_worker", "watchdog_next_keepalive",
+              "watchdog_update_worker", "__watchdog_ping", "watchdog_ping",
+              "watchdog_worker_should_ping", "watchdog_ping_work")
 HDR = "include/soc/samsung/crownlte-wdt.h"
 FUNCS = ("s3c2410wdt_get_freq", "s3c2410wdt_disable_wdt_reset", "s3c2410wdt_mask_wdt_reset",
          "s3c2410wdt_enable_counter", "s3c2410wdt_enable", "s3c2410wdt_route_direct",
          "__s3c2410wdt_rescue_arm", "s3c2410wdt_rescue_recheck", "s3c2410wdt_may_pet",
-         "__s3c2410wdt_final_stop", "s3c2410wdt_deadline_report", "__s3c2410wdt_keepalive",
+         "__s3c2410wdt_hold_restore", "__s3c2410wdt_final_stop", "s3c2410wdt_deadline_report", "__s3c2410wdt_keepalive",
          "s3c2410wdt_keepalive", "__s3c2410wdt_stop", "s3c2410wdt_stop",
          "s3c2410wdt_calc_heartbeat", "__s3c2410wdt_apply_heartbeat",
          "__s3c2410wdt_set_heartbeat", "s3c2410wdt_set_heartbeat",
@@ -67,7 +83,8 @@ FUNCS = ("s3c2410wdt_get_freq", "s3c2410wdt_disable_wdt_reset", "s3c2410wdt_mask
          "s3c2410wdt_ops_set_timeout", "__s3c2410wdt_start", "s3c2410wdt_start",
          "s3c2410wdt_ops_start", "s3c2410wdt_lock_bounded",
          "s3c2410wdt_crownlte_hold_setup", "s3c2410wdt_crownlte_sleep_hold",
-         "s3c2410wdt_crownlte_hold_pet",
+         "s3c2410wdt_crownlte_hold_pet", "s3c2410wdt_crownlte_plan_s2idle", "s3c2410wdt_plan_keeps_armed",
+         "s3c2410wdt_crownlte_stop_petting", "s3c2410wdt_crownlte_set_deadline",
          "s3c2410wdt_crownlte_prove", "s3c2410wdt_crownlte_stop_petting_rearm",
          "s3c2410wdt_suspend_keep_armed", "s3c2410wdt_suspend", "s3c2410wdt_resume")
 
@@ -95,7 +112,7 @@ def cut_func(text, name):
     sys.exit("wdt-rearm-test: function %s not found" % name)
 
 
-def extract(drv, hdr):
+def extract(drv, hdr, core):
     parts = [
         cut(hdr, r"/\* crownlte-wdt-pure-begin \*/.*?/\* crownlte-wdt-pure-end \*/\n", "pure block"),
         cut(drv, r"^#define S3C2410_WTCON\t\t0x00\n.*?^#define S3C2410_SELFTEST_MAX_MS[^\n]*\n", "defines"),
@@ -109,9 +126,13 @@ def extract(drv, hdr):
         cut(drv, r"^#define S3C2410_WDT_REARM_LOCK_US.*?^#define S3C2410_WDT_PROOF_STEP_US[^\n]*\n", "re-arm bounds"),
         cut(drv, r"^#define S3C2410_WDT_ROUTING_QUIRKS.*?QUIRK_HAS_PMU_CNT_EN\)\n", "routing quirks"),
     ]
-    protos = "static int s3c2410wdt_resume(struct device *dev);\n"
+    protos = ("static int s3c2410wdt_resume(struct device *dev);\n"
+              "static int __s3c2410wdt_apply_heartbeat(struct s3c2410_wdt *wdt,\n"
+              "\tconst struct s3c2410wdt_hb *hb, bool pet);\n")
     body = "".join(cut_func(drv, f) for f in FUNCS)
-    return "".join(parts) + protos + body
+    # fix5: the watchdog core's ping scheduling, as built (watchdog_dev.c)
+    corefuncs = "".join(cut_func(core, f) for f in CORE_FUNCS)
+    return "".join(parts) + protos + body + CORE_SHIM + corefuncs
 
 
 HARNESS = r"""
@@ -172,7 +193,27 @@ enum { RACE_NONE, RACE_LOCK_WAIT, RACE_BEFORE_PROOF };
 static int race_at, race_done, in_race;
 static void race_run(void);
 static int regmap_wedged, pmu_mmio_writes, wtcon_writes;
-struct watchdog_device { unsigned int timeout, min_timeout, max_timeout; unsigned long status; };
+/* fix5: the watchdog core's data, as far as its ping scheduling uses it */
+typedef int64_t ktime_t;
+struct watchdog_device;
+struct watchdog_ops { int (*start)(struct watchdog_device *); int (*ping)(struct watchdog_device *); };
+struct hrtimer { ktime_t expires; int queued; };
+struct kthread_work { int k; };
+struct mutex { int m; };
+struct watchdog_core_data {
+	struct watchdog_device *wdd;
+	struct mutex lock;
+	ktime_t last_keepalive, last_hw_keepalive, open_deadline;
+	struct hrtimer timer;
+	struct kthread_work work;
+	unsigned long status;
+};
+struct watchdog_device {
+	unsigned int timeout, min_timeout, max_timeout; unsigned long status;
+	unsigned int max_hw_heartbeat_ms, min_hw_heartbeat_ms;
+	const struct watchdog_ops *ops;
+	struct watchdog_core_data *wd_data;
+};
 static int pm_suspend_target_state;
 static int soft_noboot;
 
@@ -195,7 +236,9 @@ static void tlog(const char *fmt, ...)
 #define dev_dbg(d, ...) ((void)0)
 
 /* ---- time and the watchdog block ---- */
-static u64 now_ns, acc_ns, reset_at_ns;
+/* mono_ns: CLOCK_MONOTONIC, frozen while @asleep (s2idle or deep sleep) */
+static u64 now_ns, acc_ns, reset_at_ns, mono_ns;
+static int asleep;
 static int reset_fired, expired_silent, clk_on;
 static u32 r_wtcon, r_wtdat, r_wtcnt;
 static u8 wbase[0x100];
@@ -213,6 +256,8 @@ static void advance(u64 ns)
 		u64 step = ns > 1000000 ? 1000000 : ns;	/* 1 ms */
 		ns -= step;
 		now_ns += step;
+		if (!asleep)
+			mono_ns += step;
 		if (!(r_wtcon & BIT(5)) || !clk_on || !r_wtcnt)
 			continue;
 		acc_ns += step;
@@ -359,6 +404,40 @@ static struct device D;
 #define dev_get_drvdata(d) ((void)(d), &W)
 """
 
+CORE_SHIM = r"""
+/* ---- fix5: shims for the watchdog core's functions (watchdog_dev.c) ---- */
+#define WDOG_ACTIVE 0
+#define WDOG_HW_RUNNING 3
+#define _WDOG_KEEPALIVE 2
+#define KTIME_MAX INT64_MAX
+#define HRTIMER_MODE_REL_HARD 0
+static int test_bit(int nr, const unsigned long *a) { return (*a >> nr) & 1; }
+static void set_bit(int nr, unsigned long *a) { *a |= 1UL << nr; }
+static bool watchdog_active(struct watchdog_device *w) { return test_bit(WDOG_ACTIVE, &w->status); }
+static bool watchdog_hw_running(struct watchdog_device *w) { return test_bit(WDOG_HW_RUNNING, &w->status); }
+static ktime_t ktime_get(void) { return (ktime_t)mono_ns; }
+#define ktime_add(a, b) ((a) + (b))
+#define ktime_sub(a, b) ((a) - (b))
+#define ms_to_ktime(ms) ((ktime_t)(ms) * 1000000LL)
+#define ktime_after(a, b) ((a) > (b))
+#define ktime_before(a, b) ((a) < (b))
+#define min_not_zero(x, y) ((x) == 0 ? (y) : ((y) == 0 ? (x) : min(x, y)))
+#define container_of(p, t, m) ((t *)((char *)(p) - __builtin_offsetof(t, m)))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define trace_watchdog_ping(w, e) ((void)0)
+#define trace_watchdog_start(w, e) ((void)0)
+static void watchdog_hrtimer_pretimeout_start(struct watchdog_device *w) { (void)w; }
+static void hrtimer_start(struct hrtimer *t, ktime_t rel, int mode)
+{
+	(void)mode;
+	t->expires = (ktime_t)mono_ns + rel;
+	t->queued = 1;
+}
+static int hrtimer_cancel(struct hrtimer *t) { int q = t->queued; t->queued = 0; return q; }
+static struct watchdog_core_data WD;	/* the guarded instance's, in the tests */
+"""
+
 TESTS = r"""
 static int fails, checks;
 static const char *cname;
@@ -413,7 +492,9 @@ static void world(void)
 	memset(&W, 0, sizeof(W));
 	memset(pmu, 0, sizeof(pmu));
 	logbuf[0] = 0;
-	now_ns = acc_ns = reset_at_ns = 0;
+	now_ns = acc_ns = reset_at_ns = mono_ns = 0;
+	asleep = 0;
+	memset(&WD, 0, sizeof(WD));
 	reset_fired = expired_silent = 0;
 	clk_on = 1;
 	r_wtcon = 0x8021; r_wtdat = 0x8000; r_wtcnt = 0x8000;
@@ -504,13 +585,59 @@ static void pings_until(u64 from, int cap_s, int user)
 	}
 }
 
-/* fix4: the window of a trial with samsung,keep-armed-in-suspend, held */
+/*
+ * fix4: the window of a trial, held; fix5: the trial DT's
+ * samsung,keep-armed-in-deep-suspend + keep-armed-in-plan-s2idle, the plan
+ * running (s2idle kept armed).
+ */
 static void window_on(void)
 {
-	W.keep_armed_suspend = true;
+	W.keep_armed_deep = true;
+	W.keep_armed_plan = true;
+	CHECK(s3c2410wdt_crownlte_plan_s2idle(true) == 0, "plan running");
 	CHECK(s3c2410wdt_crownlte_hold_setup(80) == 80, "hold setup");
 	CHECK(s3c2410wdt_crownlte_sleep_hold(true) == 80, "window on: timeout %u", W.wdt_device.timeout);
 	CHECK(W.sw_hold && W.hold_retimed && W.hold_saved.timeout == 30, "window state");
+}
+
+/*
+ * fix5: the watchdog core over the guarded instance, as registered with the
+ * hardware running (watchdog_cdev_register(): handle_boot_enabled, the
+ * worker started at once, CONFIG_WATCHDOG_OPEN_TIMEOUT=0, no
+ * max_hw_heartbeat_ms: the driver sets none). core_run() runs the model in
+ * 1 ms steps; the worker's hrtimer fires on the monotonic clock, never
+ * while asleep, and runs the core's own watchdog_ping_work().
+ */
+static int core_pings, core_refused;
+static int core_ops_ping(struct watchdog_device *w)
+{
+	int ret = s3c2410wdt_ops_ping(w);
+
+	core_pings++;
+	core_refused += ret == -EBUSY;
+	return ret;
+}
+static const struct watchdog_ops core_ops = { .start = s3c2410wdt_ops_start, .ping = core_ops_ping };
+static void core_init(void)
+{
+	memset(&WD, 0, sizeof(WD));
+	core_pings = core_refused = 0;
+	WD.wdd = &W.wdt_device;
+	WD.open_deadline = KTIME_MAX;
+	W.wdt_device.wd_data = &WD;
+	W.wdt_device.ops = &core_ops;
+	set_bit(WDOG_HW_RUNNING, &W.wdt_device.status);
+	hrtimer_start(&WD.timer, 0, HRTIMER_MODE_REL_HARD);
+}
+static void core_run(unsigned int ms)
+{
+	while (ms-- && !reset_fired) {
+		if (WD.wdd && WD.timer.queued && !asleep && (ktime_t)mono_ns >= WD.timer.expires) {
+			WD.timer.queued = 0;
+			watchdog_ping_work(&WD.work);
+		}
+		advance(1000000ULL);
+	}
 }
 
 /* reference for crownlte_wdt_proof_faults() */
@@ -864,10 +991,13 @@ int main(void)
 	  advance(15000000000ULL);			/* the wake alarm */
 	  CHECK(s3c2410wdt_resume(&D) == 0 && W.wdt_device.timeout == 80, "resume at %u s", W.wdt_device.timeout);
 	  advance(200000000ULL); s3c2410wdt_crownlte_hold_pet();
-	  CHECK(s3c2410wdt_crownlte_sleep_hold(false) == 30, "window off: timeout %u", W.wdt_device.timeout);
-	  CHECK(!W.sw_hold && W.count == rt.count && r_wtdat == rt.count &&
+	  CHECK(s3c2410wdt_crownlte_sleep_hold(false) == 80, "window off: timeout %u", W.wdt_device.timeout);
+	  CHECK(!W.sw_hold && W.hold_restore && r_wtcnt == W.hold_hb.count && r_wtdat == W.hold_hb.count,
+		"window end not on its count, reloaded (WTDAT %#x WTCNT %#x)", r_wtdat, r_wtcnt);
+	  CHECK(s3c2410wdt_ops_ping(&W.wdt_device) == 0 && W.wdt_device.timeout == 30 && !W.hold_restore &&
+		W.count == rt.count && r_wtdat == rt.count &&
 		((r_wtcon >> 8) & 0xff) == rt.divisor - 1 && r_wtcnt == rt.count,
-		"run-time timing not back with a reload (WTCON %#x WTDAT %#x WTCNT %#x)", r_wtcon, r_wtdat, r_wtcnt);
+		"run-time timing not back with the first ping (WTCON %#x WTDAT %#x WTCNT %#x)", r_wtcon, r_wtdat, r_wtcnt);
 	  CHECK(s3c2410wdt_crownlte_hold_pet() == -EBUSY, "progress pet outside the window");
 	  t0 = now_ns; pings_until(t0, 300, 1);
 	  CHECK(!reset_fired && refused == 0, "after the window: reset %d refused %d", reset_fired, refused); }
@@ -921,6 +1051,147 @@ int main(void)
 	s3c2410wdt_crownlte = NULL;
 	CHECK(s3c2410wdt_crownlte_hold_setup(80) == -ENODEV && s3c2410wdt_crownlte_sleep_hold(true) == -ENODEV &&
 	      s3c2410wdt_crownlte_hold_pet() == -ENODEV, "-ENODEV");
+
+
+	/* ---- fix5 item 1: the window's end and the watchdog core's next ping ---- */
+	cname = "fix5: core ping refused right before a healthy resume ends: no reset"; world();
+	{ struct s3c2410wdt_hb rt; s3c2410wdt_calc_heartbeat(&W, 30, &rt);
+	  core_init();
+	  core_run(14500);				/* boot ping at 0, the next due at 15 s */
+	  CHECK(core_pings == 1 && WD.timer.queued && WD.timer.expires == 15000000000LL, "boot ping %d, next %lld",
+		core_pings, (long long)WD.timer.expires);
+	  window_on();					/* dpm_prepare at 14.5 s */
+	  core_run(100); s3c2410wdt_crownlte_hold_pet();
+	  CHECK(s3c2410wdt_suspend(&D) == 0 && W.suspended_armed, "plan s2idle kept armed");
+	  asleep = 1; advance(15000000000ULL); asleep = 0;	/* the step's wake alarm */
+	  CHECK(s3c2410wdt_resume(&D) == 0, "resume");
+	  core_run(600);				/* resume callbacks; the core's ping comes */
+	  CHECK(core_refused == 1 && WD.timer.queued && WD.timer.expires - (ktime_t)mono_ns > 39000000000LL,
+		"refused %d, the core's next ping in %lld ms (want ~40 s)", core_refused,
+		(long long)((WD.timer.expires - (ktime_t)mono_ns) / 1000000));
+	  s3c2410wdt_crownlte_hold_pet();
+	  s3c2410wdt_crownlte_sleep_hold(false);	/* the end of dpm_complete */
+	  t0 = now_ns;
+	  core_run(400000);
+	  CHECK(!reset_fired, "CL0 reset %.2f s after the window's end (the core's next ping was 40 s out)",
+		reset_fired ? (double)(reset_at_ns - t0) / 1e9 : -1.0);
+	  CHECK(W.wdt_device.timeout == 30 && !W.hold_restore && W.count == rt.count && r_wtdat == rt.count &&
+		((r_wtcon >> 8) & 0xff) == rt.divisor - 1, "run-time timing not back (%u s, WTDAT %#x)",
+		W.wdt_device.timeout, r_wtdat);
+	  CHECK(WD.timer.queued && WD.timer.expires - (ktime_t)mono_ns <= 15000000000LL, "core not back to 15 s pings");
+	  CHECK(core_pings > 25 && core_refused == 1, "core pings %d refused %d", core_pings, core_refused);
+	  CHECK(!lockdep_bad, "lock not held %d times", lockdep_bad); }
+
+	cname = "fix5: user space keeps CL0 (no worker), a ping refused in the window"; world();
+	core_init();
+	set_bit(WDOG_ACTIVE, &W.wdt_device.status);
+	core_run(1000); WD.timer.queued = 0;		/* opened: the worker stops */
+	window_on();
+	CHECK(watchdog_ping(&W.wdt_device) == -EBUSY, "user ping in the window");
+	CHECK(s3c2410wdt_suspend(&D) == 0, "suspend");
+	asleep = 1; advance(15000000000ULL); asleep = 0;
+	s3c2410wdt_resume(&D);
+	s3c2410wdt_crownlte_sleep_hold(false);
+	t0 = now_ns;
+	for (i = 0; i < 40 && !reset_fired; i++) {
+		advance(10000000000ULL);
+		watchdog_ping(&W.wdt_device);
+	}
+	CHECK(!reset_fired && W.wdt_device.timeout == 30 && !W.hold_restore, "user space: reset %d, %u s",
+	      reset_fired, W.wdt_device.timeout);
+
+	cname = "fix5: a second window before any ping keeps the run-time timing"; world();
+	core_init(); core_run(1000);
+	window_on(); advance(5000000000ULL); s3c2410wdt_crownlte_sleep_hold(false);
+	CHECK(W.hold_restore && W.hold_saved.timeout == 30 && r_wtcnt == W.hold_hb.count,
+	      "restore due, the window's count reloaded (WTCNT %#x)", r_wtcnt);
+	CHECK(s3c2410wdt_crownlte_sleep_hold(true) == 80 && W.hold_saved.timeout == 30 && !W.hold_restore,
+	      "second window: saved %u s", W.hold_saved.timeout);
+	s3c2410wdt_crownlte_sleep_hold(false);
+	core_run(60000);
+	CHECK(!reset_fired && W.wdt_device.timeout == 30 && !W.hold_restore, "after two windows: reset %d, %u s",
+	      reset_fired, W.wdt_device.timeout);
+
+	cname = "fix5: final stop after the window: run-time timeout, reset within 30 s"; world();
+	window_on(); s3c2410wdt_crownlte_sleep_hold(false);
+	advance(5000000000ULL);
+	CHECK(s3c2410wdt_crownlte_stop_petting("audio A2") == 30 && !W.hold_restore, "final stop: %u s",
+	      W.wdt_device.timeout);
+	t0 = now_ns; pings_until(t0, 200, 1);
+	CHECK(reset_fired && reset_at_ns - t0 <= 31000000000ULL, "reset %.2f s after the final stop, want <= 31",
+	      reset_fired ? (double)(reset_at_ns - t0) / 1e9 : -1.0);
+
+	cname = "fix5: deadline passed after the window: the run-time tick, no reload"; world();
+	window_on(); s3c2410wdt_crownlte_sleep_hold(false);
+	CHECK(s3c2410wdt_crownlte_set_deadline(now_ns + 1000000ULL) == 0, "deadline");
+	advance(5000000000ULL);
+	{ u32 c0 = r_wtcnt;
+	  CHECK(s3c2410wdt_ops_ping(&W.wdt_device) == 0 && r_wtcnt <= c0 && W.wdt_device.timeout == 30 &&
+		!W.hold_restore, "refused ping: WTCNT %#x -> %#x, %u s", c0, r_wtcnt, W.wdt_device.timeout); }
+	t0 = now_ns; advance(40000000000ULL);
+	CHECK(reset_fired && reset_at_ns - t0 <= 31000000000ULL, "reset %.2f s after the deadline, want <= 31",
+	      reset_fired ? (double)(reset_at_ns - t0) / 1e9 : -1.0);
+
+	cname = "fix5: a user timeout after the window replaces the restore"; world();
+	window_on(); s3c2410wdt_crownlte_sleep_hold(false);
+	CHECK(s3c2410wdt_ops_set_timeout(&W.wdt_device, 45) == 0 && !W.hold_restore, "set_timeout");
+	CHECK(s3c2410wdt_ops_ping(&W.wdt_device) == 0 && W.wdt_device.timeout == 45, "ping kept the user's %u s",
+	      W.wdt_device.timeout);
+
+	cname = "fix5: kept-armed suspend outside a window after one: run-time timeout on resume"; world();
+	window_on(); s3c2410wdt_crownlte_sleep_hold(false);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	CHECK(s3c2410wdt_suspend(&D) == 0 && W.resume_timeout == 30, "resume timeout %u", W.resume_timeout);
+	s3c2410wdt_resume(&D);
+	CHECK(W.wdt_device.timeout == 30 && !W.hold_restore, "after resume %u s", W.wdt_device.timeout);
+
+	cname = "fix5: the recovery after a window that ended on its count keeps its backstop"; world();
+	window_on(); s3c2410wdt_crownlte_sleep_hold(false);
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	CHECK(!W.hold_restore, "the recovery's final stop left the restore due");
+	/*
+	 * A window end that checked the recovery's flag before a lockless
+	 * recovery published it, and set the restore after that recovery's
+	 * final stop: the restore is due on a rescued counter.
+	 */
+	W.hold_restore = true;
+	s3c2410wdt_ops_ping(&W.wdt_device);
+	CHECK(on_backstop() && !W.hold_restore, "ping retimed the rescued counter (WTCON %#x)", r_wtcon);
+	W.hold_restore = true;
+	s3c2410wdt_crownlte_stop_petting("audio A2");
+	CHECK(on_backstop() && !W.hold_restore, "final stop retimed the rescued counter (WTCON %#x)", r_wtcon);
+	expect_reset_window(t0, 59.0, 60.5);
+
+	/* ---- fix5 item 2: s2idle kept armed only while the trial plan runs ---- */
+	cname = "fix5: plan done: a long healthy s2idle is not reset, deep stays armed"; world();
+	core_init(); core_run(1000);
+	window_on();
+	CHECK(s3c2410wdt_crownlte_plan_s2idle(false) == 0, "plan done");
+	CHECK(s3c2410wdt_suspend(&D) == 0 && !W.suspended_armed && W.pm_stopped && !(r_wtcon & BIT(5)),
+	      "s2idle after the plan: WTCON %#x", r_wtcon);
+	asleep = 1; advance(600000000000ULL); asleep = 0;	/* Power pressed 10 min later */
+	CHECK(!reset_fired && !expired_silent, "s2idle after the plan reset");
+	CHECK(s3c2410wdt_resume(&D) == 0 && (r_wtcon & 0x21) == 0x21, "resume WTCON %#x", r_wtcon);
+	s3c2410wdt_crownlte_sleep_hold(false);
+	core_run(120000);
+	CHECK(!reset_fired && W.wdt_device.timeout == 30, "after the s2idle cycle: reset %d, %u s", reset_fired,
+	      W.wdt_device.timeout);
+	world(); window_on(); s3c2410wdt_crownlte_plan_s2idle(false);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	CHECK(s3c2410wdt_suspend(&D) == 0 && W.suspended_armed && W.wdt_device.timeout == 80,
+	      "deep after the plan not kept armed");
+	world(); window_on();				/* plan running: kept armed, a missed wake resets */
+	CHECK(s3c2410wdt_suspend(&D) == 0 && W.suspended_armed, "plan s2idle not kept armed");
+	t0 = now_ns; asleep = 1; advance(100000000000ULL); asleep = 0;
+	CHECK(reset_fired && reset_at_ns - t0 <= 81000000000ULL, "missed plan wake: reset %d", reset_fired);
+	world();					/* samsung,keep-armed-in-suspend (S0 DT) unchanged */
+	W.keep_armed_suspend = true;
+	CHECK(s3c2410wdt_suspend(&D) == 0 && W.suspended_armed, "keep-armed-in-suspend s2idle");
+	world();					/* no plan property: the daily rule */
+	W.keep_armed_deep = true; s3c2410wdt_crownlte_plan_s2idle(true);
+	CHECK(s3c2410wdt_suspend(&D) == 0 && !W.suspended_armed && W.pm_stopped, "daily s2idle kept armed");
+	world(); s3c2410wdt_crownlte = NULL;
+	CHECK(s3c2410wdt_crownlte_plan_s2idle(true) == -ENODEV, "-ENODEV");
 
 	cname = "proof faults vs reference"; srand(1);
 	for (i = 0; i < 200000; i++) {
@@ -989,8 +1260,8 @@ MUTANTS = {
     "rescue-never-published": ("\tagain = READ_ONCE(wdt->rescue);\n\tWRITE_ONCE(wdt->rescue, true);\n",
                             "\tagain = READ_ONCE(wdt->rescue);\n"),
     # fix4: the sleep watch's window
-    "ping-ignores-window": ("\tif (core && wdt->sw_hold)\n\t\tret = -EBUSY;\n", "\tif (0)\n\t\tret = -EBUSY;\n"),
-    "start-ignores-window": ("\tif (core && wdt->sw_hold) {\n", "\tif (0) {\n"),
+    "ping-ignores-window": ("\tif (core && wdt->sw_hold) {\n\t\tret = -EBUSY;\n", "\tif (0) {\n\t\tret = -EBUSY;\n"),
+    "start-ignores-window": ("\tif (core && wdt->sw_hold) {\n\t\tspin_unlock_irqrestore", "\tif (0) {\n\t\tspin_unlock_irqrestore"),
     "stop-ignores-window": ("\tif (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns || wdt->sw_hold ||\n"
                             "\t    !s3c2410wdt_may_pet(wdt))\n\t\tret = -EBUSY;\n\telse\n\t\t__s3c2410wdt_stop(wdt);",
                             "\tif (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns ||\n"
@@ -1002,19 +1273,34 @@ MUTANTS = {
     "window-no-retime": ("\t\t\twdt->hold_retimed = !__s3c2410wdt_apply_heartbeat(wdt,\n\t\t\t\t\t\t\t&wdt->hold_hb, true);",
                          "\t\t\twdt->hold_retimed = false;"),
     "suspend-ignores-window": ("\t\tt = wdt->hold_hb.timeout;\n", "\t\t;\n"),
-    "window-end-no-restore": ("\t\tif (wdt->hold_retimed && !READ_ONCE(wdt->rescue) &&\n",
-                              "\t\tif (0 && wdt->hold_retimed && !READ_ONCE(wdt->rescue) &&\n"),
-    "window-end-retimes-rescue": ("\t\tif (wdt->hold_retimed && !READ_ONCE(wdt->rescue) &&\n",
-                                  "\t\tif (wdt->hold_retimed &&\n"),
+    "window-end-no-restore": ("\t\t\twdt->hold_restore = true;\n\t\t\tif (s3c2410wdt_may_pet(wdt))",
+                              "\t\t\tif (s3c2410wdt_may_pet(wdt))"),
     "second-on-overwrites": ("\tif (on && !wdt->sw_hold) {\n", "\tif (on) {\n"),
     "pet-outside-window": ("\tif (wdt->sw_hold && !READ_ONCE(wdt->rescue) &&\n\t    (readl(",
                            "\tif (!READ_ONCE(wdt->rescue) &&\n\t    (readl("),
+    # fix5
+    "window-end-restores-at-once": ("\t\t\tif (s3c2410wdt_may_pet(wdt))\n\t\t\t\twritel(wdt->count, wdt->reg_base + S3C2410_WTCNT);",
+                                    "\t\t\tif (s3c2410wdt_may_pet(wdt))\n\t\t\t\t__s3c2410wdt_hold_restore(wdt, true);"),
+    "window-end-no-reload": ("\t\t\tif (s3c2410wdt_may_pet(wdt))\n\t\t\t\twritel(wdt->count, wdt->reg_base + S3C2410_WTCNT);",
+                             "\t\t\tif (s3c2410wdt_may_pet(wdt))\n\t\t\t\t;"),
+    "ping-no-restore": ("\t} else if (!__s3c2410wdt_hold_restore(wdt, true)) {\n", "\t} else {\n"),
+    "refused-ping-no-shorten": ("\t\t__s3c2410wdt_hold_restore(wdt, false);\n\t\tret = -ETIME;\n", "\t\tret = -ETIME;\n"),
+    "final-stop-no-restore": ("\tif (!__s3c2410wdt_hold_restore(wdt, reload) && reload)\n", "\tif (reload)\n"),
+    "restore-retimes-rescue": ("\twdt->hold_restore = false;\n\tif (READ_ONCE(wdt->rescue))\n\t\treturn false;\n",
+                               "\twdt->hold_restore = false;\n"),
+    "second-window-overwrites-saved": ("\t\t\tif (!wdt->hold_restore) {\n", "\t\t\tif (1) {\n"),
+    "apply-keeps-restore": ("\t/* fix5: a timing set now replaces one still due after the window */\n\twdt->hold_restore = false;\n", ""),
+    "keep-armed-resume-hold-timeout": ("\twdt->resume_timeout = wdt->hold_restore ? wdt->hold_saved.timeout :\n",
+                                       "\twdt->resume_timeout = 0 ? wdt->hold_saved.timeout :\n"),
+    "plan-ignored": ("\tkeep = wdt->keep_armed_plan && wdt->plan_s2idle &&\n", "\tkeep = wdt->keep_armed_plan &&\n"),
+    "plan-hook-noop": ("\twdt->plan_s2idle = running;\n", "\t(void)running;\n"),
+    "plan-not-in-suspend": ("\t     s3c2410wdt_plan_keeps_armed(wdt)) &&\n", "\t     0) &&\n"),
     "pet-no-reload": ("\t\twritel(wdt->count, wdt->reg_base + S3C2410_WTCNT);\n\t\tret = 0;\n", "\t\tret = 0;\n"),
 }
 
 
-def run(drv, hdr, tmp, tag):
-    body = extract(drv, hdr)
+def run(drv, hdr, tmp, tag, core):
+    body = extract(drv, hdr, core)
     src = HARNESS.split("@@BODY@@")[0] + PRE_BODY + body + TESTS
     c = os.path.join(tmp, "wr-%s.c" % tag)
     open(c, "w").write(src)
@@ -1035,6 +1321,7 @@ def main():
     a = ap.parse_args()
     drv = open(os.path.join(a.src, DRV)).read()
     hdr = open(os.path.join(a.src, HDR)).read()
+    core = open(os.path.join(a.src, CORE)).read()
     # structure: probe computes the backstop before publishing the instance
     probe = cut_func(drv, "s3c2410wdt_probe")
     i = probe.find("S3C2410_WDT_BACKSTOP_TIMEOUT")
@@ -1047,7 +1334,7 @@ def main():
         print("crownlte-wdt-rearm-test: re-arm used before its definition")
         return 1
     with tempfile.TemporaryDirectory() as tmp:
-        ok, out = run(drv, hdr, tmp, "real")
+        ok, out = run(drv, hdr, tmp, "real", core)
         print(out, end="")
         if not ok:
             print("crownlte-wdt-rearm-test: FAIL")
@@ -1060,7 +1347,7 @@ def main():
                     print("MUTANT %s: pattern found %d times (test out of date)" % (name, src.count(old)))
                     return 1
                 d2, h2 = (drv.replace(old, new), hdr) if old in drv else (drv, hdr.replace(old, new))
-                mok, mout = run(d2, h2, tmp, "m")
+                mok, mout = run(d2, h2, tmp, "m", core)
                 if mok:
                     print("MUTANT %s: NOT caught" % name)
                 else:

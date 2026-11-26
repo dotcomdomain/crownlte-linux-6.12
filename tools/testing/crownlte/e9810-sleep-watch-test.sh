@@ -20,7 +20,12 @@
 #    pets on progress only outside e9sw.lock, the core's ops gated), the
 #    stack lines only with CONFIG_STACKTRACE, the panic notifier's report
 #    before its CL0 final stop (bounded trylock, no IPI) and the soft
-#    lockup binding against kernel/watchdog.c.
+#    lockup binding against kernel/watchdog.c;
+#  - fix5: the panic notifier's CL0 final stop (and the own panic's
+#    re-assert) before any output or register read of its report; s2idle
+#    kept armed only while the sleep platform's trial plan runs
+#    (samsung,keep-armed-in-plan-s2idle, told by the plan before every
+#    cycle and when it is done).
 # Usage: tools/testing/crownlte/e9810-sleep-watch-test.sh   (from the kernel tree)
 set -eu
 t=$(mktemp -d)
@@ -183,7 +188,7 @@ fn e9sw_panic_notify | awk '/armed = READ_ONCE\(e9sw.armed\);/ && !r{r=NR}
 	/e9sw_panic_kind\(READ_ONCE\(e9sw_panic_cpu\), cpu, msg,/ && !b{b=NR}
 	/WRITE_ONCE\(e9sw_panic_bound, cpu \+ 1\)/ && !s{s=NR}
 	/WRITE_ONCE\(e9sw_panic_bound, 0\)/ && !u{u=NR}
-	/if \(!armed\)/ && !a{a=NR} /stop_petting_rearm/ && !w{w=NR}
+	/if \(armed\) \{/ && !a{a=NR} /stop_petting_rearm/ && !w{w=NR}
 	END{exit !(r && b && s && u && a && w && r < b && b < s && s < u && u < a && a < w)}' ||
 	fail "panic notifier binding/gate"
 # fix4 item 3: the soft lockup binding uses the exact context; inside a
@@ -194,11 +199,19 @@ fn e9sw_panic_notify | tr -d '\n\t ' |
 fn e9sw_panic_notify | awk '/if \(kind == E9SW_PANIC_SOFTLOCKUP\) \{/{k=NR}
 	/WRITE_ONCE\(e9sw_panic_bound, cpu \+ 1\)/{n++; last=NR} END{exit !(k && n == 2 && k < last)}' ||
 	fail "soft lockup kind does not bind"
-fn e9sw_panic_notify | awk '/if \(!armed\)/ && !a{a=NR} /atomic_set\(&e9sw_out, 2 \* E9SW_WDT_RESERVE\);/ && !o{o=NR}
-	/e9sw_panic_report\(cpu\);/ && !p{p=NR} /atomic_sub\(E9SW_WDT_RESERVE, &e9sw_out\);/ && !q{q=NR}
-	/stop_petting_rearm\("sleep watch: panic in a sleep cycle"/ && !w{w=NR} /e9sw_wdt_report\(ret, &proof\);/ && !x{x=NR}
-	END{exit !(a && o && p && q && w && x && a < o && o < p && p < q && q < w && w < x)}' ||
-	fail "panic report not before the CL0 final stop"
+# fix5: inside a cycle the CL0 final stop first (before any output, any
+# register read of the report), its lines reserved, then the report
+fn e9sw_panic_notify | awk '/if \(armed\) \{/ && !a{a=NR}
+	/stop_petting_rearm\("sleep watch: panic in a sleep cycle"/ && !w{w=NR}
+	/atomic_set\(&e9sw_out, E9SW_WDT_RESERVE\);/ && !o{o=NR} /e9sw_wdt_report\(ret, &proof\);/ && !x{x=NR}
+	/if \(!armed\)/ && !g{g=NR} /e9sw_panic_report\(cpu\);/ && !p{p=NR}
+	END{exit !(a && w && o && x && g && p && a < w && w < o && o < x && x < g && g < p)}' ||
+	fail "CL0 final stop not before the panic report"
+fn e9sw_panic_notify | awk '/if \(kind == E9SW_PANIC_OWN\)/{f=1} f && /^\t}$/{f=0; next} f{next}
+	/stop_petting_rearm\("sleep watch: panic in a sleep cycle"/{exit} /^[[:space:]]*(\/\*|\*)/{next}
+	/pr_emerg|e9sw_emit|e9sw_panic_report|e9sw_cpu_line|e9sw_gic_spis|readl|e9sw_wdt_report/{bad=1} END{exit bad}' ||
+	fail "output or a register read before the panic notifier's CL0 final stop"
+grep -q 'atomic_set(&e9sw_out, 2 \* E9SW_WDT_RESERVE)' "$drv" && fail "old report-first bound"
 grep -q '^#define E9SW_SOFTLOCKUP_MSG	"softlockup: hung tasks"$' "$h" || fail "soft lockup message define"
 awk '/add_taint\(TAINT_SOFTLOCKUP, LOCKDEP_STILL_OK\);/{t=NR} /if \(softlockup_panic\)/{c=NR}
 	/panic\("softlockup: hung tasks"\);/{p=NR} END{exit !(t && c && p && t < c && c == p - 1)}' kernel/watchdog.c ||
@@ -241,8 +254,9 @@ grep -q '\.start = s3c2410wdt_ops_start,' "$t/ops" && grep -q '\.ping = s3c2410w
 # fix3 item 3: the watch's own panic re-asserts CL0 in the notifier too
 fn e9sw_panic_notify | awk '/WRITE_ONCE\(e9sw_panic_bound, cpu \+ 1\)/ && !s{s=NR}
 	/e9sw_wdt_reassert\("sleep watch: in its panic"\);/ && !x{x=NR}
+	/pr_emerg\("the watch.s own panic/ && !m{m=NR}
 	/WRITE_ONCE\(e9sw_panic_bound, 0\)/ && !u{u=NR}
-	END{exit !(s && x && u && s < x && x < u)}' || fail "own panic without the CL0 re-assert"
+	END{exit !(s && x && m && u && s < x && x < m && m < u)}' || fail "own panic without the CL0 re-assert first"
 fn e9sw_panic_notify | grep -q 'e9sw_panic_on\|smp_processor_id() + 1' && fail "binding by CPU only"
 grep -q 'atomic_notifier_chain_register(&panic_notifier_list, &e9sw_panic_nb);' "$drv" ||
 	fail "panic notifier not registered"
@@ -306,12 +320,31 @@ awk '/^&\{\/diagnostic-restart@14060000\} \{/{f=1} f&&/samsung,sleep-watch-panic
 	END{exit !ok}' "$dtsi" || fail "samsung,sleep-watch-panic-reset not on the restart guard"
 grep -l 'samsung,sleep-watch-panic-reset' "$dts"/*.dts "$dts"/*.dtsi |
 	grep -v 'trial-sleep-watch.dtsi$' && fail "sleep-watch-panic-reset outside the trial dtsi"
-# fix3: CL0 kept armed through s2idle in the trial only (its dtsi), on the
-# guarded CL0 node; the daily sleep1.dtsi keeps it armed for deep only
-awk '/^&\{\/soc@0\/watchdog@10050000\} \{/{f=1} f&&/samsung,keep-armed-in-suspend;/{ok=1} f&&/^\};/{f=0}
-	END{exit !ok}' "$dtsi" || fail "CL0 not kept armed through s2idle in the trial"
+# fix3/fix5: CL0 kept armed through s2idle in the trial only (its dtsi), on
+# the guarded CL0 node, and only while the trial plan runs (never the
+# unconditional keep-armed-in-suspend); deep as in the daily sleep1.dtsi
+awk '/^&\{\/soc@0\/watchdog@10050000\} \{/{f=1} f&&/samsung,keep-armed-in-plan-s2idle;/{p=1}
+	f&&/samsung,keep-armed-in-deep-suspend;/{d=1} f&&/^\};/{f=0} END{exit !(p && d)}' "$dtsi" ||
+	fail "CL0 not kept armed through plan s2idle and deep in the trial"
+grep -q 'samsung,keep-armed-in-suspend;' "$dtsi" && fail "trial keeps CL0 armed in every s2idle"
 grep -q 'samsung,keep-armed-in-suspend' "$dts/exynos9810-crownlte-sleep1.dtsi" &&
 	fail "keep-armed-in-suspend in the daily sleep1.dtsi"
+grep -l 'samsung,keep-armed-in-plan-s2idle' "$dts"/*.dts "$dts"/*.dtsi |
+	grep -v 'trial-sleep-watch.dtsi$' && fail "keep-armed-in-plan-s2idle outside the trial dtsi"
+# fix5: the plan tells the watchdog before every cycle and when it is done;
+# the watchdog's suspend keeps s2idle armed only on that
+slp=drivers/soc/samsung/exynos9810-sleep.c
+awk '/^static void e9s_plan_prepare\(/{f=1} f&&/^}/{exit} f' "$slp" |
+	awk '/s3c2410wdt_crownlte_plan_s2idle\(e9s_plan_running\(\)\);/{c=NR} /if \(p->done\) \{/{d=NR}
+	END{exit !(c && d && c < d)}' || fail "plan does not tell the watchdog before every cycle"
+awk '/^static void e9s_plan_post\(/{f=1} f&&/^}/{exit} f' "$slp" |
+	awk '/p->done = true;/{d=NR} /s3c2410wdt_crownlte_plan_s2idle\(false\);/{c=NR} END{exit !(c && d && d < c)}' ||
+	fail "plan done not told to the watchdog"
+[ "$(grep -c 's3c2410wdt_crownlte_plan_s2idle(' "$slp")" = 2 ] || fail "plan_s2idle called elsewhere"
+awk '/^static bool s3c2410wdt_plan_keeps_armed\(/{f=1} f&&/^}/{exit} f' "$wdt" | tr -d '\n\t ' |
+	grep -q 'keep=wdt->keep_armed_plan&&wdt->plan_s2idle&&pm_suspend_target_state==PM_SUSPEND_TO_IDLE;' ||
+	fail "plan keep-armed rule"
+grep -q 'samsung,keep-armed-in-plan-s2idle' "$wdt" || fail "plan keep-armed property not parsed"
 grep -q '^&{/soc@0/watchdog@10050000} {$' "$dts/exynos9810-crownlte-sleep1.dtsi" ||
 	fail "watchdog node path differs from sleep1.dtsi's"
 # timeline: the panic=N restart (checked SWRESET) before the CL0 backstop

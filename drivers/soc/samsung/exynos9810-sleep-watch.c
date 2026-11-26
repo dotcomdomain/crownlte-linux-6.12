@@ -40,10 +40,12 @@
  * normally: the shim returns to Lineage.
  *
  * Any other panic inside a cycle (softlockup_panic, an oops, an SError)
- * first gets a compact CPU/GIC report from the panic notifier (the panic
- * CPU's line, the others' stop state and busiest IRQs, the SPIs, the
- * callbacks in flight: softlockup_panic=1 panics an r17-type stall at
- * 20-24 s, before the budget), then the same proven CL0 final stop. The
+ * first gets the same proven CL0 final stop from the panic notifier (fix5:
+ * before any output or register read, so a report that stalls cannot cost
+ * the reset), then a compact CPU/GIC report (the panic CPU's line, the
+ * others' stop state and busiest IRQs, the SPIs, the callbacks in flight:
+ * softlockup_panic=1 panics an r17-type stall at 20-24 s, before the
+ * budget). The
  * soft lockup detector's own panic inside a cycle is bound like the watch's
  * (exact message, hard interrupt context, TAINT_SOFTLOCKUP, a cycle armed:
  * e9sw_panic_kind()), so the guard's checked SWRESET returns the phone at
@@ -57,6 +59,11 @@
  * runs on budget + E9SW_CL0_MARGIN_MS there and is reloaded only on PM
  * progress (at most every E9SW_PET_MS) and by its own suspend and resume,
  * so it resets a cycle without progress, after the watch's own report.
+ * At the end of the window CL0 is reloaded on that count; the run-time
+ * timing comes back with the watchdog core's next ping (fix5). s2idle
+ * keeps CL0 counting only while the sleep platform's trial plan runs
+ * (samsung,keep-armed-in-plan-s2idle, fix5); after it, s2idle stops CL0
+ * as in the daily kernel.
  *
  * Stall report, at most E9SW_OUT_MAX bytes so that it and the panic fit the
  * 16 KiB ramoops records, in priority order: the verdict and PM phase, one
@@ -1105,10 +1112,11 @@ static void e9sw_panic_report(unsigned int self)
  * (e9sw_panic_kind()); any other one unbinds it (a fatal SError or a
  * nested panic after a bound one never inherits the exception). Every
  * panic inside a cycle but the watch's own (which reported already) first
- * gets the compact CPU/GIC report (e9sw_panic_report()), then the same
- * proven CL0 final stop as stage 2, so a counter that s2idle switched off
- * (or a deep sleep lost) still resets the SoC if the restart is refused or
- * the SWRESET does not reset.
+ * gets the same proven CL0 final stop as stage 2 (fix5: before any output
+ * or register read of the report), so a counter that s2idle switched off
+ * (or a deep sleep lost) still resets the SoC if the restart is refused,
+ * the SWRESET does not reset or the report stalls; then the compact
+ * CPU/GIC report (e9sw_panic_report()).
  */
 static int e9sw_panic_notify(struct notifier_block *nb, unsigned long ev,
 			     void *msg)
@@ -1116,7 +1124,7 @@ static int e9sw_panic_notify(struct notifier_block *nb, unsigned long ev,
 	unsigned int cpu = raw_smp_processor_id();
 	struct crownlte_wdt_proof proof = { };
 	enum e9sw_panic_kind kind;
-	bool armed;
+	bool armed, unbound = false;
 	int ret;
 
 	armed = READ_ONCE(e9sw.armed);
@@ -1125,30 +1133,41 @@ static int e9sw_panic_notify(struct notifier_block *nb, unsigned long ev,
 			       test_taint(TAINT_SOFTLOCKUP));
 	if (kind == E9SW_PANIC_OWN) {
 		WRITE_ONCE(e9sw_panic_bound, cpu + 1);
+		/* the other CPUs are stopped now: the last word on CL0, first */
+		e9sw_wdt_reassert("sleep watch: in its panic");
 		pr_emerg("the watch's own panic on CPU%u (token %016llx): the restart guard may SWRESET\n",
 			 cpu, e9sw.token);
-		/* the other CPUs are stopped now: the last word on CL0 */
-		e9sw_wdt_reassert("sleep watch: in its panic");
 		return NOTIFY_DONE;
 	}
 	if (kind == E9SW_PANIC_SOFTLOCKUP) {
 		WRITE_ONCE(e9sw_panic_bound, cpu + 1);
-		pr_emerg("soft lockup panic on CPU%u inside sleep cycle %u (token %016llx): the restart guard may SWRESET\n",
-			 cpu, READ_ONCE(e9sw.cycle), e9sw.token);
 	} else if (READ_ONCE(e9sw_panic_bound)) {
 		WRITE_ONCE(e9sw_panic_bound, 0);
-		pr_emerg("another panic after a bound one: no SWRESET exception\n");
+		unbound = true;
 	}
+	/*
+	 * fix5: inside a cycle, CL0's proven final stop comes first, before
+	 * any output and any GIC/CPU register read: an MMIO read that stalls
+	 * in the report (or a console that blocks) then costs the report
+	 * only, never CL0 (nor, for a report that returns, the panic=30
+	 * restart). Its lines are reserved (E9SW_WDT_RESERVE), the report
+	 * fills the rest of the bound.
+	 */
+	if (armed) {
+		ret = s3c2410wdt_crownlte_stop_petting_rearm("sleep watch: panic in a sleep cycle",
+							     &proof);
+		atomic_set(&e9sw_out, E9SW_WDT_RESERVE);
+		atomic_set(&e9sw_out_dropped, 0);
+		e9sw_wdt_report(ret, &proof);
+	}
+	if (kind == E9SW_PANIC_SOFTLOCKUP)
+		pr_emerg("soft lockup panic on CPU%u inside sleep cycle %u (token %016llx): the restart guard may SWRESET\n",
+			 cpu, READ_ONCE(e9sw.cycle), e9sw.token);
+	else if (unbound)
+		pr_emerg("another panic after a bound one: no SWRESET exception\n");
 	if (!armed)
 		return NOTIFY_DONE;
-	/* the report's bound, keeping room for the CL0 lines after it */
-	atomic_set(&e9sw_out, 2 * E9SW_WDT_RESERVE);
-	atomic_set(&e9sw_out_dropped, 0);
 	e9sw_panic_report(cpu);
-	atomic_sub(E9SW_WDT_RESERVE, &e9sw_out);
-	ret = s3c2410wdt_crownlte_stop_petting_rearm("sleep watch: panic in a sleep cycle",
-						     &proof);
-	e9sw_wdt_report(ret, &proof);
 	if (atomic_read(&e9sw_out_dropped))
 		pr_emerg("%d report lines not printed (output bound %u bytes)\n",
 			 atomic_read(&e9sw_out_dropped), E9SW_OUT_MAX);

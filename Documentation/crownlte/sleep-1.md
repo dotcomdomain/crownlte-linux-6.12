@@ -1324,3 +1324,62 @@ lock, ops gated, report before the CL0 stop with only a bounded trylock and no I
 1 equivalent (`timeout_s >= 0`: a zero count never meets the margin).
 `poweroff-test.py` PASS. Build, hashes: `/mnt/ssd/int16-tools/ko-sleepu-r18-pre/PROVENANCE`
 (DTB unchanged: comments only).
+
+### 19.8 Fix round 5 (Sol review R4, 2026-11-26): the window's end, s2idle after the plan, notifier order
+
+- **Window end vs the watchdog core's next ping** (HIGH NORMAL). In the window `wdd->timeout` is
+  the window's 80 s, so a core ping refused there (`-EBUSY`) still had the core reschedule its
+  worker half that later (`watchdog_dev.c` `__watchdog_ping()` -> `watchdog_update_worker()` ->
+  `watchdog_next_keepalive()`: no `max_hw_heartbeat_ms`, not opened, so `timeout / 2` = 40 s).
+  The window's end then reloaded CL0 with the 30 s run-time timing and nothing pinged before
+  the reset: a reset ~30 s after a successful resume. Now the window's end keeps CL0 on the
+  window's count and reloads it (80 s, twice the core's worst next ping), and sets
+  `hold_restore`; the run-time timing (`hold_saved`) comes back with the first reload outside the
+  window (`__s3c2410wdt_hold_restore()` in the keepalive's own `wdt->lock` section), so a core
+  ping restores 30 s before the core computes its next ping from `wdd->timeout` (15 s again).
+  Other paths: a refused ping (deadline passed) and the final stop without a reload only switch
+  to the faster run-time tick (shortens), the final stop with its reload uses the run-time count
+  (`s3c2410wdt_crownlte_stop_petting()` reports 30 s); any explicitly set timing (user
+  `set_timeout`, restart, kept-armed suspend/resume) replaces the pending restore; a kept-armed
+  suspend outside a window resumes to the run-time timeout; a second window keeps the run-time
+  timing saved; nothing changes once the recovery owns CL0. A driver-only fix: the window ends
+  in tracepoint context (preemption off), where the core's mutex cannot be taken for an
+  immediate kick.
+- **s2idle after the trial plan** (MED NORMAL). The trial DT kept CL0 armed through every s2idle
+  (`samsung,keep-armed-in-suspend`), so after the plan a healthy s2idle with no alarm due (Power
+  pressed later) reset at ~80 s. The trial dtsi now sets `samsung,keep-armed-in-deep-suspend`
+  and the new `samsung,keep-armed-in-plan-s2idle`: s2idle is kept armed only while the sleep
+  platform's plan runs (`s3c2410wdt_crownlte_plan_s2idle()`, told by `e9s_plan_prepare()` before
+  every cycle with `e9s_plan_running()` and `false` when the plan is done; every plan step has
+  its wake alarm). After the plan s2idle stops CL0 as in the daily kernel (window, recovery and
+  the deep keep-armed path unchanged; the recovery's re-arm already switches an s2idle-stopped
+  counter back on). `samsung,keep-armed-in-suspend` (the S0 diag DT) is unchanged.
+- **Panic notifier order** (HIGH FAULT). The compact CPU/GIC report ran before the CL0 final
+  stop: an MMIO read that stalls in it (GIC CPU interface, distributor) meant neither the CL0
+  re-arm nor the return to `panic()` for the SWRESET. Now, inside a cycle, the proven CL0 final
+  stop and its lines come first, before any output or register read of the report; the watch's
+  own panic re-asserts CL0 before its line. A stall in the report then loses the report only;
+  CL0 resets within its 60 s backstop. Stage 2 already had this order (CL0 first, then the
+  report, the re-assert, the panic). Stage 1 (the stall report) runs inside the window, where
+  CL0 counts on 80 s, except while s2idle has it stopped after the plan (a CPU wedged on MMIO
+  there is outside what this trial watch covers, as in the daily kernel).
+
+**Timeline**: unchanged from 19.7, plus: healthy resume -> window end (CL0 80 s, reloaded) ->
+the core's next ping (at most 40 s) -> 30 s timing and 15 s pings again. After the plan: s2idle
+with CL0 stopped, any length. Panic in a cycle -> CL0 final stop (proven) -> report -> restart.
+
+**Host tests**: `crownlte-wdt-rearm-test.py` now also runs the watchdog core's own scheduling
+(`watchdog_dev.c` functions cut out as built, on a monotonic clock frozen while asleep): the
+reviewer's sequence (boot ping, window, kept-armed plan s2idle, resume, the core's ping refused
+and rescheduled 40 s out, window end) has no reset in 400 s and the core back to 15 s pings
+(with the old window end: reset 30.00 s after it); user space pinging every 10 s; a second
+window before any ping; final stop (30 s); a passed deadline (shortened, no reload); a user
+timeout; a kept-armed suspend outside a window; the recovery with a restore due; s2idle after
+the plan (600 s asleep, no reset), deep after it kept armed, a missed plan wake reset at 80 s,
+`keep-armed-in-suspend` and the daily rule unchanged. 200 435 checks; 45 mutants, 45 caught (12
+new; the fix4 window-end rescue mutant retired: that check now sits in the restore too). `sleepu-plan-test.py`: the watchdog told before every cycle and when done; 195 checks, 30
+mutants, 30 caught (3 new). `e9810-sleep-watch-test.sh`: notifier CL0 first (no output or read
+before it; fails on the previous order), own-panic re-assert before its line, the trial DT
+properties, the plan hook calls and rule. 482 995 checks, structure OK. `e9810-sleep-test.sh`
+and `poweroff-test.py` pass. W=1 clean for the three objects. Build, hashes:
+`/mnt/ssd/int16-tools/ko-sleepu-r18-pre/PROVENANCE` (DTB changed: the watchdog property only).
