@@ -36,8 +36,15 @@ regs = driver.split("static const u8 exynos9810_uart_context_regs[]", 1)[1].spli
 handler = function("static irqreturn_t s3c64xx_serial_handle_irq(")
 startup = driver[driver.index("static const u8 exynos9810_uart_diag_regs[]"):
                  driver.index("\n}\n", driver.index("static int s3c64xx_serial_startup(")) + 3]
-pm = driver[driver.index("static int exynos9810_uart_context_clocks_on("):
-            driver.index("static int s3c24xx_serial_resume(struct device *dev)")]
+hw_ok = function("static bool exynos9810_uart_context_pending(") + \
+    function("static bool s3c24xx_serial_hw_ok(")
+pm = "".join(function(f) for f in (
+    "static int exynos9810_uart_context_clocks_on(",
+    "static bool exynos9810_uart_live(",
+    "static int exynos9810_uart_suspend_noirq(",
+    "static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)\n{",
+    "static void exynos9810_uart_fail_live(",
+    "static int exynos9810_uart_resume("))
 resume = function("static int s3c24xx_serial_resume(struct device *dev)")
 
 test = r'''
@@ -67,10 +74,14 @@ static suspend_state_t pm_suspend_target_state;
 static bool slept;
 static bool exynos9810_sleep_deep_slept(void) { return slept; }
 
+#define READ_ONCE(x) (x)
 struct device { struct s3c24xx_uart_port *uart; };
-struct tty_port { bool suspended; };
+struct kfifo { unsigned int in, out; };
+#define kfifo_is_empty(f) ((f)->in == (f)->out)
+struct tty_struct { unsigned long flags; };
+struct tty_port { bool suspended, initialized; struct kfifo xmit_fifo; struct tty_struct *tty; };
 struct uart_state { struct tty_port port; };
-struct uart_port { bool suspended; struct device *dev; int irq; struct uart_state *state; };
+struct uart_port { bool suspended; struct device *dev; int irq; struct uart_state *state; unsigned char x_char; };
 struct info { bool loses_context; };
 struct s3c24xx_uart_dma { int unused; };
 static const u8 exynos9810_uart_context_regs[]''' + regs + r'''};
@@ -79,12 +90,24 @@ struct s3c24xx_uart_port {
 	struct info *info;
 	int *clk, *baudclk;
 	struct s3c24xx_uart_dma *dma;
+	bool pm_clocks_on, tx_parked, irq_parked;
+	unsigned int irq_work;
 	u32 context[ARRAY_SIZE(exynos9810_uart_context_regs)];
 	bool context_saved, tx_enabled, rx_enabled;
 };
 #define to_ourport(p) ((struct s3c24xx_uart_port *)(p))
 #define s3c24xx_dev_to_port(d) ((d)->uart ? &(d)->uart->port : NULL)
 static bool tty_port_suspended(const struct tty_port *t) { return t->suspended; }
+static bool tty_port_initialized(const struct tty_port *t) { return t->initialized; }
+#define TTY_IO_ERROR 1
+#define set_bit(nr, addr) (*(addr) |= 1UL << (nr))
+static struct tty_struct *tty_port_tty_get(struct tty_port *t) { return t->tty; }
+static void tty_hangup(struct tty_struct *t) { (void)t; assert(0); }
+static void tty_kref_put(struct tty_struct *t) { (void)t; }
+static void disable_irq(unsigned int irq) { (void)irq; assert(0); }
+static void enable_irq(unsigned int irq) { (void)irq; assert(0); }
+static void s3c24xx_serial_start_tx(struct uart_port *p) { (void)p; assert(0); }
+''' + hw_ok + r'''
 
 /* registers: UINTP and UINTSP are write-1-to-clear latches */
 static u32 mmio[64];
@@ -150,8 +173,9 @@ static void dev_info(struct device *dev, const char *fmt, ...)
 #define dev_warn_once(...) (nwarn++)
 
 static unsigned int rx_calls, tx_calls;
-static irqreturn_t s3c24xx_serial_rx_irq(struct s3c24xx_uart_port *p) { (void)p; rx_calls++; return IRQ_HANDLED; }
-static irqreturn_t s3c24xx_serial_tx_irq(struct s3c24xx_uart_port *p) { (void)p; tx_calls++; return IRQ_HANDLED; }
+/* each served entry moves a byte (the real paths: e9810-uart-ops-test.py) */
+static irqreturn_t s3c24xx_serial_rx_irq(struct s3c24xx_uart_port *p) { p->irq_work++; rx_calls++; return IRQ_HANDLED; }
+static irqreturn_t s3c24xx_serial_tx_irq(struct s3c24xx_uart_port *p) { p->irq_work++; tx_calls++; return IRQ_HANDLED; }
 
 static int s3c24xx_serial_request_dma(struct s3c24xx_uart_port *p) { (void)p; assert(0); return 0; }
 static void devm_kfree(struct device *d, void *p) { (void)d; (void)p; }
@@ -182,9 +206,13 @@ static int uart_resume_port(int *drv, struct uart_port *port)
 	(void)drv;
 	port->suspended = false;
 	if (port->state->port.suspended) {
-		if (!pm_on++) {
-			clk_prepare_enable(&pclk);
-			clk_prepare_enable(&baudclk);
+		if (!pm_on++) {	/* exynos9810_uart_pm(ON), e9810-uart-ops-test.py */
+			if (!clk_prepare_enable(&pclk)) {
+				if (clk_prepare_enable(&baudclk))
+					clk_disable_unprepare(&pclk);
+				else
+					to_ourport(port)->pm_clocks_on = true;
+			}
 		}
 		if (s3c64xx_serial_startup(port))
 			failed_startups++;	/* uart_shutdown(): no IRQ, no xmit buffer */
@@ -287,6 +315,7 @@ int main(void)
 	/* 2. the handler: unserved latches acked and unclaimed; RX/TX served */
 	fresh();
 	pclk = baudclk = 1;
+	uart.pm_clocks_on = true;
 	mmio[S3C64XX_UINTP] = S3C64XX_UINTM_ERR_MSK;
 	assert(s3c64xx_serial_handle_irq(80, &uart) == IRQ_NONE && !mmio[S3C64XX_UINTP]);
 	mmio[S3C64XX_UINTP] = BIT(3);

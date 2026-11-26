@@ -18,8 +18,16 @@ definitions = "\n".join(line for line in header.splitlines()
 unserved = next(line for line in driver.splitlines()
                 if line.startswith("#define EXYNOS9810_UINT_UNSERVED"))
 regs = driver.split("static const u8 exynos9810_uart_context_regs[]", 1)[1].split("};", 1)[0]
-pm = driver[driver.index("static int exynos9810_uart_context_clocks_on("):
-            driver.index("static int s3c24xx_serial_resume(struct device *dev)")]
+
+
+def function(signature):
+    start = driver.index(signature)
+    return driver[start:driver.index("\n}\n", start) + 3]
+
+
+pm = "".join(function(f) for f in ("static int exynos9810_uart_context_clocks_on(",
+                                   "static int exynos9810_uart_suspend_noirq(",
+                                   "static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)\n{"))
 
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / "uart-resume"
@@ -37,8 +45,11 @@ typedef uint32_t u32;
 #define BIT(n) (1U << (n))
 #define IS_ERR(p) ((intptr_t)(p) < 0)
 #define PTR_ERR(p) ((intptr_t)(p))
-#define dev_info(...) ((void)0)
+static int dev_info_sink(const char *fmt, ...) { (void)fmt; return 0; }
+#define dev_info(d, ...) ((void)dev_info_sink(__VA_ARGS__))
 #define dev_err(...) (readback_errors++)
+#define uart_port_lock_irqsave(p, f) ((void)(p), *(f) = 0)
+#define uart_port_unlock_irqrestore(p, f) ((void)(p), (void)(f))
 
 static const u8 exynos9810_uart_context_regs[]''' + regs + r'''};
 
@@ -138,13 +149,14 @@ int main(void)
 	nwrites = 0;
 	assert(exynos9810_uart_restore_context(&uart) == -EIO);
 	assert(!nwrites && uart.context_saved && !pclk && !baudclk);
+	assert(readback_errors == 1);	/* uart-a: the clock failure is reported */
 	failing_clk = NULL;
 
 	/* A failed register restore keeps IRQs masked and reports an error. */
 	stuck_reg = S3C2410_UBRDIV;
 	mmio[stuck_reg] = 0;
 	assert(exynos9810_uart_restore_context(&uart) == -EIO);
-	assert(mmio[S3C64XX_UINTM] == 0xf && readback_errors == 1);
+	assert(mmio[S3C64XX_UINTM] == 0xf && readback_errors == 2);
 	assert(uart.context_saved && !pclk && !baudclk);
 	stuck_reg = -1;
 	assert(exynos9810_uart_restore_context(&uart) == 0);
