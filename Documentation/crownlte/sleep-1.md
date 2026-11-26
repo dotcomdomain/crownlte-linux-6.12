@@ -2531,3 +2531,182 @@ eb45c870709f6719592568f42cde4ef111eb09bb5ff4cdd178a901388e79de5e (33808392 bytes
 e25a262688314ed44795e1ea9f57532612249b23ff2e487caa7a8e488474c67c, System.map
 d7f1e0faba13a28296bac8719361dbdfd4c2222599f5624fb64bed0deaa1d52d. Build-only, not run, no review
 yet.
+
+## 22. r20: the codec held in reset over SYS_SLEEP, and IRQ 109 (2026-11-26)
+
+### 22.1 What r20 showed
+
+r20 ran uart-a 7e26b11e5 (Image eb45c870, DTB 24471cfc). Evidence (PC, read-only):
+`tools\trial-romram-20261104\int16-sleepu-r20-run-20261126-144748\` (`run-sheet-evidence.txt`,
+`serial-ready.bin`). Step 1 (s2idle 15 s): PASS, RTC wake. The BT UART is quiet, RC0 links up
+after deep, and the pad restore covers `17 of 17 banks`. Step 2 (deep) ran twice:
+
+- **Try 1.** `Disabling non-boot CPUs` 202.075 s, `Enabling non-boot CPUs` 202.123 s, `deep
+  cycle: slept psci=0 cal=0 WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0 0x20 0x0 0x0
+  0x60c=0x37eb7e39 0 ms`, `sleep: wakeup: WAKEUP_STAT bit 31 (SPI -1, no Linux IRQ)`. WAKEUP_STAT
+  bit 0 (EINT) is clear, and the codec's EINT (gpa2-2, EINT_PEND word 2 bit 2) is not pending.
+  The one pending EINT is gpa1-5 (SD card detect), which is masked in 0x60c. So the codec did
+  **not** end this sleep. Bit 31 did, and nothing in this port or in 4.9 maps it (4.9
+  `wakeup_stat_irqno` has 0 at bit 31). Then `PM: pm_system_irq_wakeup: 109 triggered madera
+  IRQ` (printed at 202.284 s by `pm_print_wakeup_irq()`, after the event). IRQ 109 was the first
+  wake-armed IRQ to fire after the CAL exit and before the end of resume_noirq. The trial plan
+  line reports it as `wake irq 109 madera IRQ`.
+- `irq 109: nobody cared` and `Disabling IRQ #109` at 219.85 s, 17.4 s after the resume (~1626
+  entries/s on CPU0).
+- **Try 2.** `WAKEUP_STAT=0x80000001/0x8 EINT_PEND=0x0 0x20 0x4 0x0`, 0 ms: the codec line (gpa2-2,
+  level low, wake bit 18 clear in 0x60c) was still asserted at entry, so the PMU woke at once
+  through the EINT. `Resume caused by IRQ 109`. Both cycles thawed 8 of 8; watch `failed 0`.
+- Both cycles: `GPIO pads restored before the CAL exit ...: 17 of 17 banks ..., 15 retries, 5 banks
+  with output DAT not read back`, then `GPIO outputs' DAT after the pad retention release: 0 of 5
+  banks still not read back`.
+- DCVDD (LDO34) is on from 22.02 s for the rest of the boot (`codec rail update ... 0x6b 0x28 ->
+  0xe8`, no later off): the card holds the codec runtime-active. LDO33 reads 0xec.
+
+### 22.2 Root cause: gpg1-0 has no power-down state, so SYS_SLEEP resets the codec
+
+- **The pin.** The codec's RESET is gpg1-0 (PERIC0, `reset-gpios`, active low; the madera core
+  drives it high). In the r20 DTB it belongs to no pin group (`exynos9810-crownlte-romram-audio-
+  a3.dtsi`: "no pinctrl"). Nothing sets its CON_PDN, which is the pad state that the SoC applies
+  in the power-down mode and that the retention then latches (20.1). 4.9 sets it:
+  `codec-reset { samsung,pins = "gpg1-0"; samsung,pin-function = <1>; samsung,pin-pud = <0>;
+  samsung,pin-con-pdn = <3>; samsung,pin-pud-pdn = <0>; }` (K49
+  `exynos9810-crownlte_eur_open_26.dts:2319-2327`, used by `cs47l93@0` `pinctrl-0 = <220 221
+  222>`). 3 = previous state: the codec stays out of reset over the sleep. The same file gives
+  WL_REG_ON, PERST#, BT_WAKE and GPS the same state, and this tree already ports those
+  (`romram-wifi.dtsi`, `-bt.dtsi`, ...). The codec reset is the one 4.9 PDN entry on a driven
+  output that is missing.
+- **What the codec sees.** At SYS_SLEEP entry the pad takes its CON_PDN state instead of
+  "previous", so the line no longer holds high. The CS47L93 resets. When the CAL exit releases
+  the retention, the restored CON/DAT drive the line high again and the codec boots with every
+  register at its default. The madera core says what happens next: "BOOT_DONE defaults to
+  unmasked on boot so we must ack it" (`drivers/mfd/madera-core.c:245`). Nothing acks it here.
+  The card holds the codec runtime-active, so no `madera_runtime_resume()` and no
+  `madera_wait_for_boot()` run, and the regmap cache still holds the old masks. The regmap-irq
+  chip has BOOT_DONE masked (no consumer), so its thread reads IRQ1_STATUS_1, finds no unmasked
+  bit and returns IRQ_NONE without acking. The pin stays low (level low, `IRQ_POL` default):
+  genirq counts 100 000 unhandled entries, prints `nobody cared` and disables IRQ 109 for the
+  boot. Jack detection and every other codec IRQ are dead from then on, the codec's live
+  registers (32 kHz clock, GPIO/AIF functions, micbias, accessory detection) no longer match
+  the cache, and the next deep sleep wakes at once on the stuck EINT (try 2).
+- **Why s2idle is clean.** No power-down mode and no retention, so the pad keeps its output.
+- **Why r19 had no `nobody cared`.** r19 recorded the same `pm_system_irq_wakeup: 109` after
+  deep. CPU0 was then livelocked by the BT UART until the panic 24 s later (21.1), and the
+  threaded handler never ran 100 000 times. r18's `nobody cared` was blamed on the release
+  window (20.1 item 2). The section 20 restore closed that window but not the in-sleep state.
+- **The `5 banks with output DAT not read back` line fits.** While the pads are latched, an
+  output's DAT reads back the pad, which holds the power-down level. An output whose CON_PDN is
+  not "previous" therefore reads back differently until the release, which is what r20 logged
+  twice, with all 5 banks reading back after the release. The line does not name the banks.
+  gpg1 is one of them by inference: gpg1-0 is high in normal mode and has no PDN entry. This
+  link is not measured, and r21 settles it (22.5).
+
+Ruled out:
+- **The codec rails.** LDO33 (AVDD/DBVDD/CPVDD1) is 0xec and LDO34 (DCVDD/CPVDD2) 0xe8: mode bits
+  7:6 = 11 (on in every mode), the same in sleep. 4.9 used the same mode. Its `s2mps18.c:1183`
+  sets each regulator's `opmode` to its `enable_mask` (0xc0), and its LDO34 node
+  (`:9107-9115`) has no initial-mode and no suspend state; LDO33 has `regulator-initial-mode =
+  <3>` (on). No PMIC regulator suspend state changes here.
+- **The IRQ polarity and the EINT.** 6.12 uses gpa2-2 level low with no pull, and `irq-madera`
+  keeps the chip default (IRQ_POL, active low). 4.9 had `interrupts = <2 0 0>` (type none ->
+  `irq-madera` uses IRQF_TRIGGER_LOW) with the same pin config. Its `codec-irq` CON_PDN has no
+  field on 6.12 (ALIVE banks; `crownlte-clocks.dtsi` notes this). Level low is the right wake
+  type for this chip: the stuck level is the symptom, not the cause.
+- **The madera driver's system PM.** `irq-madera.c` suspend/resume (disable_irq, re-enable in
+  noirq) is the same in K49 and 6.12, and neither madera core has a system-sleep hook. 4.9 never
+  resynced after a deep sleep. It did not need to, because the reset pin held.
+- **The release window.** Since section 20, every PERIC0 register, gpg1-0 included, is written
+  before the release. The power-down state is what the release-time restore does not cover.
+
+### 22.3 Fix (madera-a)
+
+`exynos9810-crownlte-romram-audio-a3.dtsi` (included by every DTB that has the codec: int7-audio,
+int8 and everything built on int8, sleepu included) gives gpg1-0 the 4.9 power-down state, as a
+PERIC0 pinctrl hog:
+
+```
+&{/soc@0/pinctrl@10430000} {
+	pinctrl-names = "default";
+	pinctrl-0 = <&codec_reset_pdn>;
+	codec_reset_pdn: codec-reset-pdn-pins {
+		samsung,pins = "gpg1-0";
+		samsung,pin-con-pdn = <3>;	/* previous state */
+		samsung,pin-pud-pdn = <0>;
+	};
+	...
+```
+
+- Only CON_PDN and PUD_PDN. No function, pull or level: CON/DAT/PUD stay with the madera core's
+  `reset-gpios`, as before. In normal mode nothing changes, s2idle included.
+- **A hog, not the codec node (where 4.9 had it).** The madera pinctrl child shares the codec's
+  of_node (`device_set_node()`, `pinctrl-madera-core.c:1010`), so the codec node's `pinctrl-0`
+  is claimed as that child's hogs. `create_pinctrl()` (`drivers/pinctrl/core.c:1090`) skips hog
+  maps served by another controller, so a PERIC0 group there would be dropped without a
+  message. A controller hog that sets a
+  power-down state is the mainline pattern for Samsung boards (`exynos4412-midas.dtsi:1046`
+  `pinctrl-0 = <&sleep0>`). No other DT in this tree sets `pinctrl-0` on pinctrl@10430000.
+- The section 20 snapshot saves CON_PDN at `.enter` and writes it back before the release, so
+  the value survives each cycle.
+- No driver resync. With the reset held, the codec keeps its state, as on 4.9. The brief's
+  "resync if it loses power by design" does not apply: it loses nothing by design.
+- **No DT change to any PMIC regulator suspend state. No PMIC write.**
+
+Audit of the sleepu DTB's GPIO consumers on the PERIC/FSYS/CHUB controllers (`*-gpios`):
+codec reset, WL_REG_ON, BT_WAKE, GPS, PERST# and the sensor hub's req/resp lines now all have a
+power-down state. Two chip selects have none: gpp0-7 (codec SPI CS) and gph0-3 (sensor hub).
+4.9 had none on the codec CS either (`spi2-cs`, `:1988`), and a CS that drops while SCK is idle
+is not a transfer. Both left as they are (open item 22.6).
+
+### 22.4 r21 diagnostic line
+
+`star-a5.c` `a5_deep_irq_line()`: one line per resume from a mem (deep) suspend, from the
+card's first post-resume service check (freezable workqueue, all devices resumed). It does
+reads only:
+
+`audio A5: codec IRQ after the deep sleep: IRQ1_STATUS_1 <s> (<ret>) BOOT_DONE <clear | set:
+codec reset in the sleep | unread>; driver's IRQ1_MASK_1 <m> (<ret>) IRQ1_CTRL <c> (<ret>,
+active low|high); irq <n> <enabled|disabled|unmapped>`
+
+IRQ1_STATUS_1 is volatile, so it is read from the chip. MASK_1 and CTRL come from the regmap
+cache: what the driver believes. BOOT_DONE (0x80) set means that the codec was reset after its
+last boot ack, because nothing acks it while the card holds the codec. The line is skipped while
+the card is quarantined or does not hold the codec.
+
+### 22.5 What r21 must show
+
+- Every deep cycle: `codec IRQ after the deep sleep: IRQ1_STATUS_1 ... BOOT_DONE clear ...
+  irq 109 enabled`. No `irq 109: nobody cared` and no `Disabling IRQ #109`. No `wake irq 109
+  madera IRQ` unless the codec really raised an event (jack, button).
+- The pad line: `5 banks with output DAT not read back` should become 4 (gpg1 no longer
+  differs while latched). If it stays at 5 with BOOT_DONE clear, gpg1 was never one of them and
+  the count is about other outputs. If BOOT_DONE is still set, the codec is reset by something
+  else. In that case read gpg1's CON_PDN (pinctrl debugfs `pinconf-pins` or a register dump)
+  and check whether the hog applied (`samsung-pinctrl 10430000.pinctrl` probe with no map error).
+- `WAKEUP_STAT bit 31` again with 0 ms means the immediate return is **not** the codec's doing
+  (22.6). Try 2 then wakes at once only if bit 31 repeats, not through the EINT.
+- After deep, jack detection still works (plug and unplug a headset if the run allows) and
+  audio opens work. Everything r20 showed fixed stays fixed (BT UART, RC0, pads 17/17, thaw 8/8).
+
+### 22.6 Open items
+
+- **WAKEUP_STAT bit 31.** It ended try 1 at once (0 ms), with no EINT and no mapped SPI. It is
+  not explained, and this fix does not address it. If r21 shows it again with the codec clean,
+  it is the next item (4.9 PMU documentation for WAKEUP_STAT[31] and the CAL's sleep-entry
+  abort conditions).
+- The `5 banks with output DAT not read back` line does not name the banks. If r21's count
+  stays above 0, those outputs also change level over SYS_SLEEP. Naming them (bank:pins) in that
+  line is the next diagnostic, and their 4.9 PDN entries are the next fix.
+- Two SPI chip selects without a power-down state (gpp0-7, gph0-3); 4.9 has none on the codec CS.
+- No recovery if the codec is reset behind the driver for another reason (brown-out, ESD). As
+  in mainline, IRQ 109 is then disabled for the boot. Not added: no known cause once the reset
+  pin holds.
+
+Build: W=1 is clean for `star-a5.o`. The DT is checked by decompiling the DTB: beyond phandle
+renumbering it adds only the hog and the group. Image (`make O=/mnt/ssd/r13-sol-out ARCH=arm64
+LLVM=-18 -j2 Image`, config unchanged from r20's ko dir):
+`7ff2ddb145f33c3c5fc689be05f3a3442bafb142e12fc784f8992ce0e34a1b4f` (33808392 bytes), vmlinux
+`26394e4a033be74a6589e9655db510da022ba74ca966bdaaec31c48576d22a0b`,
+System.map `06f353317ca836009808906b03e282bbd9f67790c626201ce61bbc5d08dd778f` (against r20 only
+star-a5's initcall symbol name changes). sleepu DTB (`build-dtb.sh`):
+`50c142a083979e4223b3e1731285371f8b89f25c3b04db577a8333502635f6f5`. The base DTB rebuilt from
+26c8e3a8f reproduces r20's 24471cfc byte for byte. No host test covers a DT pin state or the
+A5 card; the line is reads only. Build-only, not run, no review yet.
