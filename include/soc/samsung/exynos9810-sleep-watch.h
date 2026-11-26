@@ -185,4 +185,21 @@ static inline unsigned int e9sw_gic_bits(unsigned int en, unsigned int pend,
 
 /* e9810-sleep-watch-pure-end */
 
+#ifdef __KERNEL__
+#include <linux/kconfig.h>
+
+/*
+ * For the restart guard: the panic being restarted is the watch's own stall
+ * panic, called on @cpu. Any context.
+ */
+#if IS_ENABLED(CONFIG_EXYNOS9810_SLEEP)
+bool exynos9810_sleep_watch_panicked(unsigned int cpu);
+#else
+static inline bool exynos9810_sleep_watch_panicked(unsigned int cpu)
+{
+	return false;
+}
+#endif
+#endif /* __KERNEL__ */
+
 #endif /* __SOC_SAMSUNG_EXYNOS9810_SLEEP_WATCH_H */

@@ -9,6 +9,12 @@
  * irreversible and idempotent under the driver lock, at most one last
  * reload (only while reloading is still allowed), then one latched stopped
  * state that every reload, prescaler, stop, PMU-mask and resume path checks.
+ *
+ * s3c2410wdt_crownlte_stop_petting_rearm() (trial sleep watch only) is the
+ * same final stop, made to end in a reset whatever state the counter is in,
+ * and proven: see struct crownlte_wdt_proof. The block between the pure
+ * markers also builds on the host (tools/testing/crownlte/
+ * crownlte-wdt-rearm-test.sh) after <stdbool.h> and u32/u64 typedefs.
  */
 #ifndef __SOC_SAMSUNG_CROWNLTE_WDT_H
 #define __SOC_SAMSUNG_CROWNLTE_WDT_H
@@ -16,6 +22,60 @@
 #include <linux/errno.h>
 #include <linux/kconfig.h>
 #include <linux/types.h>
+
+/* crownlte-wdt-pure-begin */
+
+/*
+ * What s3c2410wdt_crownlte_stop_petting_rearm() read back to prove that the
+ * CL0 watchdog will reset the SoC: the PMU reset routing (Exynos9810 0x408
+ * AUTOMATIC_WDT_RESET_DISABLE and 0x40c MASK_WDT_RESET_REQUEST, bit 24),
+ * WTCON, and WTCNT read twice (it must count down; WTCON alone does not show
+ * a gated counter clock).
+ */
+struct crownlte_wdt_proof {
+	int pmu_err;			/* a PMU read failed (0: both read) */
+	u32 pmu_disable, pmu_mask;	/* 0x408, 0x40c */
+	u32 pmu_bit;			/* BIT(mask_bit) */
+	bool mask_inv;			/* bit set = reset allowed (newer SoCs) */
+	u32 wtcon, wtcnt0, wtcnt1;	/* WTCNT: first and second read */
+	unsigned int waited_us;		/* between the two WTCNT reads */
+	unsigned int timeout;		/* s, of the count last loaded */
+	const char *rearmed;		/* why the counter was switched on, or NULL */
+};
+
+#define CROWNLTE_WTCON_RSTEN		(1u << 0)
+#define CROWNLTE_WTCON_ENABLE		(1u << 5)
+
+/* Faults (bits); 0: the CL0 reset is proven to be coming. */
+#define CROWNLTE_WDT_PMU_READ		(1u << 0)	/* routing unreadable */
+#define CROWNLTE_WDT_PMU_DISABLED	(1u << 1)	/* 0x408 bit set */
+#define CROWNLTE_WDT_PMU_MASKED		(1u << 2)	/* 0x40c masks the request */
+#define CROWNLTE_WDT_OFF		(1u << 3)	/* WTCON enable clear */
+#define CROWNLTE_WDT_NO_RESET		(1u << 4)	/* WTCON reset enable clear */
+#define CROWNLTE_WDT_NOT_COUNTING	(1u << 5)	/* WTCNT did not go down */
+
+static inline unsigned int crownlte_wdt_proof_faults(const struct crownlte_wdt_proof *p)
+{
+	unsigned int f = 0;
+
+	if (p->pmu_err) {
+		f |= CROWNLTE_WDT_PMU_READ;
+	} else {
+		if (p->pmu_disable & p->pmu_bit)
+			f |= CROWNLTE_WDT_PMU_DISABLED;
+		if (!!(p->pmu_mask & p->pmu_bit) != p->mask_inv)
+			f |= CROWNLTE_WDT_PMU_MASKED;
+	}
+	if (!(p->wtcon & CROWNLTE_WTCON_ENABLE))
+		f |= CROWNLTE_WDT_OFF;
+	if (!(p->wtcon & CROWNLTE_WTCON_RSTEN))
+		f |= CROWNLTE_WDT_NO_RESET;
+	if (!(p->wtcnt1 < p->wtcnt0))
+		f |= CROWNLTE_WDT_NOT_COUNTING;
+	return f;
+}
+
+/* crownlte-wdt-pure-end */
 
 struct crownlte_wdt_state {
 	u32 wtcon, wtdat, wtcnt;
@@ -29,7 +89,8 @@ struct crownlte_wdt_state {
 #if IS_REACHABLE(CONFIG_S3C2410_WATCHDOG)
 int s3c2410wdt_crownlte_ping(void);
 int s3c2410wdt_crownlte_stop_petting(const char *why);
-int s3c2410wdt_crownlte_stop_petting_rearm(const char *why);
+int s3c2410wdt_crownlte_stop_petting_rearm(const char *why,
+					   struct crownlte_wdt_proof *proof);
 int s3c2410wdt_crownlte_set_deadline(u64 boot_ns);
 bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st);
 #else
@@ -43,7 +104,8 @@ static inline int s3c2410wdt_crownlte_stop_petting(const char *why)
 	return -ENODEV;
 }
 
-static inline int s3c2410wdt_crownlte_stop_petting_rearm(const char *why)
+static inline int s3c2410wdt_crownlte_stop_petting_rearm(const char *why,
+							 struct crownlte_wdt_proof *proof)
 {
 	return -ENODEV;
 }
