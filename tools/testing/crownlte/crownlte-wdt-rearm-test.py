@@ -20,8 +20,18 @@ Checked:
  - item 1a: another CPU's re-arm injected at the suspend path's first PMU
    mask write runs after the suspend's lock section (it cannot interleave),
    and the reset still comes; a later suspend is refused and masks nothing;
- - the proof: PMU routing unreadable, write failing or not sticking, a
-   gated counter clock (WTCNT not counting), each -EIO with its fault;
+ - fix2 item 3: the re-arm injected while a suspend holds the lock past the
+   bound (it then writes without the lock), at the suspend's PMU mask write
+   and at its counter stop: the suspend's re-check undoes both, the reset
+   still comes; fix2 item 6: a deep resume after the re-arm, block kept or
+   lost, and a delayed resume whose run-time tick write races the lockless
+   re-arm keep the backstop (no CL0 reset before the panic restart); after
+   the re-arm no timeout change writes WTCON;
+ - fix2 item 2: the re-arm and its proof never touch the regmap (a wedged
+   regmap lock is fatal in the model): PMU by direct MMIO only;
+ - the proof: no PMU mapping, a mask write not sticking, a gated counter
+   clock (WTCNT not counting), each -EIO with its fault; without the lock a
+   failed proof gets a second pass;
  - no slowing under a deadline or after an earlier final stop; a lock held
    by a stopped CPU is waited for at most 100 ms; no instance: -ENODEV;
  - crownlte_wdt_proof_faults() against a reference on 200 000 random proofs.
@@ -38,7 +48,8 @@ import tempfile
 DRV = "drivers/watchdog/s3c2410_wdt.c"
 HDR = "include/soc/samsung/crownlte-wdt.h"
 FUNCS = ("s3c2410wdt_get_freq", "s3c2410wdt_disable_wdt_reset", "s3c2410wdt_mask_wdt_reset",
-         "s3c2410wdt_enable_counter", "s3c2410wdt_enable", "s3c2410wdt_may_pet",
+         "s3c2410wdt_enable_counter", "s3c2410wdt_enable", "s3c2410wdt_route_direct",
+         "__s3c2410wdt_rescue_arm", "s3c2410wdt_rescue_recheck", "s3c2410wdt_may_pet",
          "__s3c2410wdt_final_stop", "s3c2410wdt_deadline_report", "__s3c2410wdt_keepalive",
          "s3c2410wdt_keepalive", "__s3c2410wdt_stop", "s3c2410wdt_stop",
          "s3c2410wdt_calc_heartbeat", "__s3c2410wdt_apply_heartbeat",
@@ -83,6 +94,7 @@ def extract(drv, hdr):
         "static struct s3c2410_wdt *s3c2410wdt_crownlte;\n",
         cut(drv, r"^static const struct s3c2410_wdt_variant drv_data_exynos9810 = \{.*?^\};\n", "variant data"),
         cut(drv, r"^#define S3C2410_WDT_REARM_LOCK_US.*?^#define S3C2410_WDT_PROOF_STEP_US[^\n]*\n", "re-arm bounds"),
+        cut(drv, r"^#define S3C2410_WDT_ROUTING_QUIRKS.*?QUIRK_HAS_PMU_CNT_EN\)\n", "routing quirks"),
     ]
     protos = "static int s3c2410wdt_resume(struct device *dev);\n"
     body = "".join(cut_func(drv, f) for f in FUNCS)
@@ -106,6 +118,8 @@ typedef int64_t s64;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_load_acquire(p) (*(p))
+#define smp_store_release(p, v) (*(p) = (v))
+#define mb() ((void)0)
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
 #define div_u64(a, b) ((u64)(a) / (b))
@@ -120,6 +134,20 @@ struct regmap { int r; };
 struct notifier_block { void *f; int priority; };
 struct delayed_work { int w; };
 typedef struct { int held; } spinlock_t;	/* 1: this CPU, 2: a stopped CPU */
+static spinlock_t *wdt_lock;
+/*
+ * Another CPU's re-arm injected into a suspend/resume section:
+ * 1 at its PMU mask write, deferred to the unlock if the lock is held (the
+ *   section ends within the re-arm's lock bound);
+ * 2 at its PMU mask write, at once (the section holds the lock past the
+ *   bound: the re-arm writes without it, then the mask write lands);
+ * 3 at its WTCON write that stops the counter, at once, lock held;
+ * 4 at its WTCON write that changes the prescaler, at once, lock held.
+ */
+static int inject, inject_pending, injected, injected_lock_held;
+static unsigned long long inj_t0;
+static void inject_now(void);
+static int regmap_wedged, pmu_mmio_writes, wtcon_writes;
 struct watchdog_device { unsigned int timeout, min_timeout, max_timeout; unsigned long status; };
 static int pm_suspend_target_state;
 static int soft_noboot;
@@ -179,8 +207,16 @@ static void advance(u64 ns)
 	}
 }
 static void udelay(unsigned long us) { advance((u64)us * 1000); }
+static u32 pmu[0x1000 / 4];
+static int mask_stuck;
+static int in_pmu(const void *a)
+{
+	return (const u8 *)a >= (const u8 *)pmu && (const u8 *)a < (const u8 *)pmu + sizeof(pmu);
+}
 static u32 readl(const void *a)
 {
+	if (in_pmu(a))
+		return pmu[((const u8 *)a - (const u8 *)pmu) / 4];
 	switch ((const u8 *)a - wbase) {
 	case 0x00: return r_wtcon;
 	case 0x04: return r_wtdat;
@@ -190,8 +226,22 @@ static u32 readl(const void *a)
 }
 static void writel(u32 v, void *a)
 {
+	if (in_pmu(a)) {
+		unsigned int off = (u8 *)a - (u8 *)pmu;
+
+		pmu_mmio_writes++;
+		if (off == 0x40c && mask_stuck)
+			return;
+		pmu[off / 4] = v;
+		return;
+	}
 	switch ((u8 *)a - wbase) {
 	case 0x00:
+		wtcon_writes++;
+		if (!injected && wdt_lock && wdt_lock->held == 1 &&
+		    ((inject == 3 && (r_wtcon & BIT(5)) && !(v & BIT(5))) ||
+		     (inject == 4 && ((v ^ r_wtcon) & 0xff00))))
+			inject_now();
 		if ((v ^ r_wtcon) & (0xff00 | 0x18))
 			acc_ns = 0;
 		r_wtcon = v;
@@ -205,8 +255,6 @@ static unsigned long clk_get_rate(struct clk *c) { (void)c; return S3C2410_WDT_F
 
 /* ---- locks; another CPU's re-arm can be injected ---- */
 static int lockdep_bad;
-static int inject, inject_pending, injected, injected_lock_held;
-static void inject_now(void);
 static void lock_take(spinlock_t *l)
 {
 	if (l->held) {
@@ -231,30 +279,34 @@ static void spin_unlock(spinlock_t *l) { lock_drop(l); }
 #define local_irq_restore(f) ((void)(f))
 #define lockdep_assert_held(l) do { if (!(l)->held) lockdep_bad++; } while (0)
 
-/* ---- the PMU behind the regmap ---- */
-static int pmu_read_fail, pmu_write_fail, mask_stuck, pmu_writes_masking;
+/* ---- the PMU behind the regmap (the recovery must not use it) ---- */
+static int pmu_write_fail, pmu_writes_masking;
 static struct regmap pmu_map;
-static spinlock_t *wdt_lock;
+static void regmap_check(void)
+{
+	if (regmap_wedged) {
+		printf("FATAL: regmap used while its lock is wedged (blocks forever)\n");
+		exit(3);
+	}
+}
 static int regmap_read(struct regmap *m, unsigned int reg, unsigned int *val)
 {
 	(void)m;
-	if (pmu_read_fail)
-		return -EIO;
+	regmap_check();
 	*val = pmu[reg / 4];
 	return 0;
 }
 static int regmap_update_bits(struct regmap *m, unsigned int reg, unsigned int mask, unsigned int val)
 {
 	(void)m;
+	regmap_check();
 	if ((val & mask) && (reg == 0x408 || reg == 0x40c)) {
 		pmu_writes_masking++;
-		if (inject && !injected) {
-			if (wdt_lock->held) {
+		if ((inject == 1 || inject == 2) && !injected) {
+			if (wdt_lock->held && inject == 1)
 				inject_pending = 1;	/* runs at the unlock */
-			} else {
-				injected_lock_held = 0;
+			else
 				inject_now();
-			}
 		}
 	}
 	if (pmu_write_fail)
@@ -286,6 +338,7 @@ static int rearm_ret, inj_ret;
 static void inject_now(void)
 {
 	injected = 1;
+	inj_t0 = now_ns;
 	injected_lock_held = wdt_lock->held;
 	inj_ret = s3c2410wdt_crownlte_stop_petting_rearm("sleep watch", &PI);
 }
@@ -301,11 +354,13 @@ static void world(void)
 	clk_on = 1;
 	r_wtcon = 0x8021; r_wtdat = 0x8000; r_wtcnt = 0x8000;
 	lockdep_bad = 0;
-	inject = inject_pending = injected = 0; injected_lock_held = -1;
-	pmu_read_fail = pmu_write_fail = mask_stuck = pmu_writes_masking = 0;
+	inject = inject_pending = injected = 0; injected_lock_held = -1; inj_t0 = 0;
+	pmu_write_fail = mask_stuck = pmu_writes_masking = 0;
+	regmap_wedged = pmu_mmio_writes = wtcon_writes = 0;
 	W.dev = &D;
 	W.reg_base = wbase;
 	W.pmureg = &pmu_map;
+	W.pmu_base = (void *)pmu;
 	W.drv_data = &drv_data_exynos9810;
 	W.wdt_device.min_timeout = 1;
 	W.wdt_device.max_timeout = 1000;
@@ -387,7 +442,9 @@ int main(void)
 	CHECK(W.wdt_device.timeout == 30 && W.backstop.timeout == 60, "timeouts %u/%u", W.wdt_device.timeout, W.backstop.timeout);
 	advance(10000000000ULL);			/* 10 s since the last pet */
 	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
-	CHECK(strstr(logbuf, "one last reload") && strstr(logbuf, "timeout raised"), "log: %s", logbuf);
+	CHECK(strstr(logbuf, "one last reload") && strstr(logbuf, "backstop timeout loaded"), "log: %s", logbuf);
+	CHECK(W.rescue && W.rescue_set && W.rescue_wtcon == (r_wtcon & 0xff18) && W.rescue_wtdat == W.backstop.count,
+	      "recovery ownership not recorded (%d %d %#x %#x)", W.rescue, W.rescue_set, W.rescue_wtcon, W.rescue_wtdat);
 	expect_reset_window(t0, 59.0, 60.5);
 
 	cname = "s2idle-stopped counter"; world();
@@ -425,7 +482,9 @@ int main(void)
 
 	cname = "a suspend after the re-arm is refused and masks nothing"; world();
 	do_rearm();
+	pmu_writes_masking = 0;
 	r = s3c2410wdt_suspend(&D);
+	CHECK(pmu_writes_masking == 0, "suspend wrote a PMU mask %d times", pmu_writes_masking);
 	CHECK(r == -EBUSY && routed() && (r_wtcon & 0x21) == 0x21, "suspend %d PMU %#x/%#x WTCON %#x", r,
 	      pmu[0x408 / 4], pmu[0x40c / 4], r_wtcon);
 
@@ -468,12 +527,12 @@ int main(void)
 	t0 = now_ns; do_rearm(); expect_proven(60, "off");
 	expect_reset_window(t0, 59.0, 60.5);
 
-	cname = "PMU write fails, routing masked"; world();
-	pmu[0x40c / 4] = BIT(24); pmu_write_fail = 1;
+	cname = "no private PMU mapping, routing masked"; world();
+	pmu[0x40c / 4] = BIT(24); W.pmu_base = NULL;
 	do_rearm();
-	CHECK(rearm_ret == -EIO && (crownlte_wdt_proof_faults(&P) & CROWNLTE_WDT_PMU_MASKED), "ret %d faults %#x",
+	CHECK(rearm_ret == -EIO && crownlte_wdt_proof_faults(&P) == CROWNLTE_WDT_PMU_READ, "ret %d faults %#x",
 	      rearm_ret, crownlte_wdt_proof_faults(&P));
-	CHECK(strstr(logbuf, "PMU routing write FAILED") != NULL, "no write failure in the log");
+	CHECK(strstr(logbuf, "PMU routing NOT MAPPED") != NULL, "no mapping failure in the log");
 
 	cname = "mask write does not stick"; world();
 	pmu[0x40c / 4] = BIT(24); mask_stuck = 1;
@@ -481,11 +540,89 @@ int main(void)
 	CHECK(rearm_ret == -EIO && crownlte_wdt_proof_faults(&P) == CROWNLTE_WDT_PMU_MASKED, "ret %d faults %#x",
 	      rearm_ret, crownlte_wdt_proof_faults(&P));
 
-	cname = "PMU unreadable"; world();
-	pmu_read_fail = 1;
+	cname = "fix2 item 2: regmap lock wedged, s2idle-stopped and masked"; world();
+	s3c2410wdt_suspend(&D);
+	regmap_wedged = 1;
+	t0 = now_ns; do_rearm(); expect_proven(60, "stopped for s2idle");
+	CHECK(pmu_mmio_writes >= 2, "routing not written by direct MMIO (%d writes)", pmu_mmio_writes);
+	regmap_wedged = 0;
+	expect_reset_window(t0, 59.0, 60.5);
+
+	cname = "fix2 item 3: suspend past the lock bound at its mask write (re-arm without the lock)"; world();
+	inject = 2;
+	r = s3c2410wdt_suspend(&D);
+	CHECK(injected && injected_lock_held == 1, "re-arm not injected inside the suspend section (%d %d)",
+	      injected, injected_lock_held);
+	CHECK(r == -EBUSY && strstr(logbuf, "suspend undone") && !W.pm_stopped, "suspend %d not undone", r);
+	CHECK(inj_ret == 60, "injected re-arm %d (faults %#x)", inj_ret, crownlte_wdt_proof_faults(&PI));
+	CHECK(routed() && (r_wtcon & 0x21) == 0x21, "after the suspend: PMU %#x/%#x WTCON %#x (masked or stopped after the re-arm)",
+	      pmu[0x408 / 4], pmu[0x40c / 4], r_wtcon);
+	expect_reset_window(inj_t0, 59.0, 61.0);
+
+	cname = "fix2 item 3: suspend past the lock bound at its counter stop"; world();
+	inject = 3;
+	r = s3c2410wdt_suspend(&D);
+	CHECK(injected && injected_lock_held == 1 && r == -EBUSY, "injected %d lock %d suspend %d", injected,
+	      injected_lock_held, r);
+	CHECK(routed() && (r_wtcon & 0x21) == 0x21, "after the suspend: PMU %#x/%#x WTCON %#x", pmu[0x408 / 4],
+	      pmu[0x40c / 4], r_wtcon);
+	expect_reset_window(inj_t0, 59.0, 61.5);
+
+	cname = "fix2 item 6: deep resume after the re-arm keeps the backstop"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	advance(5000000000ULL);
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	advance(2000000000ULL);
+	{ u32 tm = r_wtcon & 0xff18; s3c2410wdt_resume(&D);
+	  CHECK((r_wtcon & 0xff18) == tm && W.wdt_device.timeout == 60, "resume retimed: WTCON %#x timeout %u", r_wtcon,
+		W.wdt_device.timeout); }
+	CHECK(strstr(logbuf, "recovery owns the watchdog") != NULL, "resume did not see the recovery");
+	expect_reset_window(t0, 59.0, 60.5);
+
+	cname = "fix2 item 6: deep resume after the re-arm, block lost in SYS_SLEEP"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	r_wtcon = 0; r_wtcnt = 0; r_wtdat = 0;
+	t0 = now_ns; do_rearm(); expect_proven(60, "lost in a kept-armed (deep) sleep");
+	advance(1000000000ULL);
+	s3c2410wdt_resume(&D);
+	CHECK(((r_wtcon >> 8) & 0xff) == W.backstop.divisor - 1, "resume restarted at the run-time tick: %#x", r_wtcon);
+	expect_reset_window(t0, 59.0, 60.5);
+
+	cname = "fix2 item 6: delayed deep resume races the lockless re-arm at its tick write"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	advance(3000000000ULL);
+	inject = 4;
+	s3c2410wdt_resume(&D);
+	CHECK(injected && injected_lock_held == 1 && inj_ret == 60, "injected %d lock %d ret %d", injected,
+	      injected_lock_held, inj_ret);
+	CHECK(((r_wtcon >> 8) & 0xff) == W.backstop.divisor - 1 && r_wtdat == W.backstop.count,
+	      "run-time tick survived the re-arm: WTCON %#x WTDAT %#x", r_wtcon, r_wtdat);
+	expect_reset_window(inj_t0, 59.0, 61.0);
+
+	cname = "fix2 item 6: after the re-arm no timeout change writes WTCON"; world();
 	do_rearm();
-	CHECK(rearm_ret == -EIO && crownlte_wdt_proof_faults(&P) == CROWNLTE_WDT_PMU_READ, "ret %d faults %#x",
-	      rearm_ret, crownlte_wdt_proof_faults(&P));
+	wtcon_writes = 0;
+	r = s3c2410wdt_set_heartbeat(&W.wdt_device, 1);
+	CHECK(r == -ETIME && wtcon_writes == 0, "set_heartbeat %d, %d WTCON writes", r, wtcon_writes);
+	r = s3c2410wdt_start(&W.wdt_device);
+	CHECK(wtcon_writes == 0 && (r_wtcon & 0x21) == 0x21, "start after the re-arm wrote WTCON %d times", wtcon_writes);
+	r_wtcon = 0; r_wtcnt = 0; r_wtdat = 0;		/* block reset after the re-arm */
+	t0 = now_ns;
+	s3c2410wdt_start(&W.wdt_device);
+	CHECK((r_wtcon & 0x21) == 0x21 && r_wtdat == W.rescue_wtdat && r_wtcnt == W.rescue_wtdat,
+	      "start of a lost block after the re-arm: WTCON %#x WTDAT %#x WTCNT %#x", r_wtcon, r_wtdat, r_wtcnt);
+	expect_reset_window(t0, 59.0, 60.5);
+
+	cname = "fix2: proof fails without the lock: a second pass"; world();
+	W.lock.held = 2; clk_on = 0;
+	t0 = now_ns; do_rearm();
+	CHECK(rearm_ret == -EIO && strstr(logbuf, "lock not taken in 100 ms, twice") != NULL &&
+	      now_ns - t0 >= 300000000ULL, "ret %d, waited %llu ns, log %s", rearm_ret,
+	      (unsigned long long)(now_ns - t0), logbuf);
+	W.lock.held = 0;
 
 	cname = "counter clock gated: WTCON alone is no proof"; world();
 	clk_on = 0;
@@ -550,23 +687,41 @@ int main(void)
 
 MUTANTS = {
     "suspend-mask-outside-lock": (
-        "\twdt->pm_stopped = true;\n\tret = s3c2410wdt_enable(wdt, false);\n\tspin_unlock_irqrestore(&wdt->lock, flags);\n",
-        "\twdt->pm_stopped = true;\n\tspin_unlock_irqrestore(&wdt->lock, flags);\n\tret = s3c2410wdt_enable(wdt, false);\n"),
-    "no-pmu-unmask": ("\tpmu = s3c2410wdt_enable(wdt, true);\n\twtcon = readl", "\tpmu = 0;\n\twtcon = readl"),
-    "no-backstop": ("\t\tslowed = !__s3c2410wdt_apply_heartbeat(wdt, &wdt->backstop,\n\t\t\t\t\t\t       false);",
-                    "\t\tslowed = false;"),
-    "slow-under-deadline": ("\t    !wdt->pet_deadline_ns && s3c2410wdt_may_pet(wdt))", "\t    s3c2410wdt_may_pet(wdt))"),
+        "\tret = s3c2410wdt_enable(wdt, false);\n\tundone = s3c2410wdt_rescue_recheck(wdt);\n\tif (undone)\n"
+        "\t\twdt->pm_stopped = false;\t/* re-armed: no resume follows */\n\tspin_unlock_irqrestore(&wdt->lock, flags);\n",
+        "\tundone = s3c2410wdt_rescue_recheck(wdt);\n\tif (undone)\n"
+        "\t\twdt->pm_stopped = false;\t/* re-armed: no resume follows */\n\tspin_unlock_irqrestore(&wdt->lock, flags);\n"
+        "\tret = s3c2410wdt_enable(wdt, false);\n"),
+    "no-pmu-unmask": ("\t\t\twritel(val ^ bit, pmu + v->mask_reset_reg);", "\t\t\t(void)val;"),
+    "no-backstop": ("\t\t\tslowed = !__s3c2410wdt_apply_heartbeat(wdt,\n\t\t\t\t\t\t\t       &wdt->backstop,\n"
+                    "\t\t\t\t\t\t\t       false);", "\t\t\tslowed = false;"),
+    "slow-under-deadline": ("\t\t    !wdt->pet_deadline_ns && s3c2410wdt_may_pet(wdt))", "\t\t    s3c2410wdt_may_pet(wdt))"),
     "single-wtcnt-read": ("\twhile (p->wtcnt1 == p->wtcnt0 && us < S3C2410_WDT_PROOF_POLL_US) {",
                           "\twhile (0) {"),
     "faults-ignore-counting": ("\tif (!(p->wtcnt1 < p->wtcnt0))\n\t\tf |= CROWNLTE_WDT_NOT_COUNTING;\n", ""),
     "faults-ignore-mask": ("\t\tif (!!(p->pmu_mask & p->pmu_bit) != p->mask_inv)\n\t\t\tf |= CROWNLTE_WDT_PMU_MASKED;\n", ""),
-    "no-lost-deep-branch": ("\t\t} else if (wdt->suspended_armed) {", "\t\t} else if (0) {"),
-    "no-saved-update": ("\t\tif (wdt->pm_stopped) {\n\t\t\twdt->wtcon_save = wtcon;", "\t\tif (0) {\n\t\t\twdt->wtcon_save = wtcon;"),
-    "no-rearm-of-off": ("\tif ((wtcon & on) != on) {\n\t\tif (wdt->pm_stopped", "\tif (0) {\n\t\tif (wdt->pm_stopped"),
-    "rearm-keeps-old-count": ("\t\t\tcnt = wdt->backstop.count;\n\t\t\twdt->count = cnt;\n", "\t\t\twdt->count = cnt;\n"),
+    "no-lost-deep-branch": ("\t} else if (wdt->suspended_armed) {\n\t\trearmed = ", "\t} else if (0) {\n\t\trearmed = "),
+    "no-saved-update": ("\tif (wdt->pm_stopped) {\n\t\twdt->wtcon_save = wtcon;", "\tif (0) {\n\t\twdt->wtcon_save = wtcon;"),
+    "no-rearm-of-off": ("\tif ((wtcon & on) == on) {\n\t\tif (!set ||", "\tif (1) {\n\t\tif (!set ||"),
+    "rearm-keeps-old-count": ("\t\tcnt = wdt->backstop.count;\n\t\twdt->count = cnt;\n", "\t\twdt->count = cnt;\n"),
     "lock-unbounded": ("\tfor (us = 0; us < S3C2410_WDT_REARM_LOCK_US; us += 10) {",
                        "\tfor (us = 0; us < 100 * S3C2410_WDT_REARM_LOCK_US; us += 10) {"),
     "keep-armed-not-recorded": ("\twdt->wtcon_armed = wtcon;\n", ""),
+    # fix2
+    "no-suspend-recheck": ("\tundone = s3c2410wdt_rescue_recheck(wdt);\n", "\tundone = false;\n"),
+    "no-heartbeat-rescue": ("\tif (READ_ONCE(wdt->rescue))\n\t\tret = -ETIME;\n\telse\n"
+                            "\t\tret = __s3c2410wdt_apply_heartbeat(wdt, &hb, pet);\n",
+                            "\tret = __s3c2410wdt_apply_heartbeat(wdt, &hb, pet);\n"),
+    "no-heartbeat-recheck": ("\tif (s3c2410wdt_rescue_recheck(wdt))\n\t\tret = -ETIME;\n\tspin_unlock_irqrestore(&wdt->lock, flags);\n"
+                             "\tif (ret == -ETIME)\n",
+                             "\tspin_unlock_irqrestore(&wdt->lock, flags);\n\tif (ret == -ETIME)\n"),
+    "no-resume-rescue": ("\trescue = READ_ONCE(wdt->rescue);\n", "\trescue = false;\n"),
+    "no-start-rescue": ("\tif (READ_ONCE(wdt->rescue)) {\n\t\t__s3c2410wdt_rescue_arm(wdt, NULL);\n",
+                        "\tif (0) {\n\t\t__s3c2410wdt_rescue_arm(wdt, NULL);\n"),
+    "recovery-uses-regmap": ("\tret = s3c2410wdt_route_direct(wdt);\n\tif (pmu)", "\tret = s3c2410wdt_enable(wdt, true);\n\tif (pmu)"),
+    "no-second-pass": ("\t\tif (!faults || locked)\n\t\t\tbreak;", "\t\tbreak;"),
+    "no-retime-restore": ("\t\tif (!set || ((wtcon & S3C2410_WTCON_TIMING) == wdt->rescue_wtcon &&",
+                          "\t\tif (1 || ((wtcon & S3C2410_WTCON_TIMING) == wdt->rescue_wtcon &&"),
 }
 
 
@@ -599,7 +754,8 @@ def main():
     if i < 0 or j < 0 or i > j or "&wdt->backstop))" not in probe:
         print("crownlte-wdt-rearm-test: probe does not compute the backstop before publishing")
         return 1
-    if "s3c2410wdt_crownlte_stop_petting_rearm" in drv.split("int s3c2410wdt_crownlte_stop_petting_rearm(")[0]:
+    pre = re.sub(r"/\*.*?\*/", "", drv.split("int s3c2410wdt_crownlte_stop_petting_rearm(")[0], flags=re.S)
+    if "s3c2410wdt_crownlte_stop_petting_rearm" in pre:
         print("crownlte-wdt-rearm-test: re-arm used before its definition")
         return 1
     with tempfile.TemporaryDirectory() as tmp:

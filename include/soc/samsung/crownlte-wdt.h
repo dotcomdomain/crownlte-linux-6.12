@@ -12,7 +12,10 @@
  *
  * s3c2410wdt_crownlte_stop_petting_rearm() (trial sleep watch only) is the
  * same final stop, made to end in a reset whatever state the counter is in,
- * and proven: see struct crownlte_wdt_proof. The block between the pure
+ * and proven: see struct crownlte_wdt_proof. It takes CL0 for good first
+ * (no later suspend, resume, start, stop or timeout path stops, masks or
+ * retimes it, in any order) and never blocks: a bounded trylock, the PMU by
+ * direct MMIO, never the regmap lock. The block between the pure
  * markers also builds on the host (tools/testing/crownlte/
  * crownlte-wdt-rearm-test.sh) after <stdbool.h> and u32/u64 typedefs.
  */

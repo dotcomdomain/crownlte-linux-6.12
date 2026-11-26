@@ -25,6 +25,7 @@
 #include <linux/slab.h>
 #include <linux/err.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include <linux/delay.h>
@@ -58,6 +59,8 @@
 #define S3C2410_WTCON_PRESCALE(x)	((x) << 8)
 #define S3C2410_WTCON_PRESCALE_MASK	(0xff << 8)
 #define S3C2410_WTCON_PRESCALE_MAX	0xff
+/* what sets the tick: prescaler and divider */
+#define S3C2410_WTCON_TIMING		(S3C2410_WTCON_PRESCALE_MASK | (3 << 3))
 
 #define S3C2410_WATCHDOG_ATBOOT		(0)
 #define S3C2410_WATCHDOG_DEFAULT_TIME	(15)
@@ -279,6 +282,27 @@ struct s3c2410_wdt {
 	 * clk_get_rate() may sleep; count 0: none.
 	 */
 	struct s3c2410wdt_hb	backstop;
+	/*
+	 * Trial sleep watch: its recovery (s3c2410wdt_crownlte_stop_petting_rearm())
+	 * owns CL0. Set once, never cleared, before the recovery's first
+	 * register write (mb()). Every suspend, resume, start, stop and
+	 * timeout path checks it under wdt->lock before writing and re-checks
+	 * it after (s3c2410wdt_rescue_recheck()), so none of them can stop,
+	 * mask or retime CL0 after the re-arm, in any order, also when the
+	 * recovery wrote without the lock. rescue_wtcon/rescue_wtdat: the
+	 * tick (S3C2410_WTCON_TIMING) and WTDAT the recovery left, valid once
+	 * rescue_set.
+	 */
+	bool			rescue;
+	bool			rescue_set;
+	u32			rescue_wtcon, rescue_wtdat;
+	/*
+	 * The PMU syscon mapped privately (guarded instance): the recovery
+	 * reads and writes the reset routing by direct MMIO, never through
+	 * the regmap, whose lock a stopped or wedged CPU may hold. NULL: no
+	 * mapping (the recovery's proof then fails).
+	 */
+	void __iomem		*pmu_base;
 	/*
 	 * Counter switched off by a plain (not kept-armed) system suspend,
 	 * under wdt->lock; cleared by resume under the same lock.
@@ -585,6 +609,143 @@ static void s3c2410wdt_mask_dbgack(struct s3c2410_wdt *wdt)
 }
 
 /*
+ * Trial sleep watch recovery (s3c2410wdt_crownlte_stop_petting_rearm()).
+ * These run with wdt->lock held, or on the recovery CPU without it when a
+ * stopped or wedged CPU holds it: they take no lock and reach the PMU only
+ * by direct MMIO through wdt->pmu_base, never through the syscon regmap.
+ */
+#define S3C2410_WDT_ROUTING_QUIRKS \
+	(QUIRK_HAS_PMU_AUTO_DISABLE | QUIRK_HAS_PMU_MASK_RESET | \
+	 QUIRK_HAS_PMU_CNT_EN)
+
+/*
+ * PMU reset routing on: AUTOMATIC_WDT_RESET_DISABLE cleared, the reset
+ * request unmasked, the counter enable set, each by a read-modify-write of
+ * its one bit (the other clusters' bits are kept). Unmasking never delays a
+ * reset. -ENODEV without the private mapping. The other writers of these
+ * bits are this driver's suspend (under wdt->lock, re-checked after its
+ * write), resume (unmask only) and the unbind/shutdown paths (never once
+ * the recovery owns CL0).
+ */
+static int s3c2410wdt_route_direct(struct s3c2410_wdt *wdt)
+{
+	const struct s3c2410_wdt_variant *v = wdt->drv_data;
+	void __iomem *pmu = wdt->pmu_base;
+	u32 bit, val;
+
+	if (!(v->quirks & S3C2410_WDT_ROUTING_QUIRKS))
+		return 0;
+	if (!pmu)
+		return -ENODEV;
+	if (v->quirks & QUIRK_HAS_PMU_AUTO_DISABLE) {
+		bit = BIT(v->mask_bit);
+		val = readl(pmu + v->disable_reg);
+		if (val & bit)
+			writel(val & ~bit, pmu + v->disable_reg);
+	}
+	if (v->quirks & QUIRK_HAS_PMU_MASK_RESET) {
+		bit = BIT(v->mask_bit);
+		val = readl(pmu + v->mask_reset_reg);
+		if (!!(val & bit) != v->mask_reset_inv)
+			writel(val ^ bit, pmu + v->mask_reset_reg);
+	}
+	if (v->quirks & QUIRK_HAS_PMU_CNT_EN) {
+		bit = BIT(v->cnt_en_bit);
+		val = readl(pmu + v->cnt_en_reg);
+		if (!(val & bit))
+			writel(val | bit, pmu + v->cnt_en_reg);
+	}
+	return 0;
+}
+
+/*
+ * The recovery's re-arm, whatever state CL0 is in. Reset routing on. A
+ * counter that is off or has its reset disabled is switched on with a fresh
+ * count: the one the recovery recorded (rescue_set), else the backstop one
+ * if probe computed it (no reset was due from it, and the panic's pstore
+ * dump comes first). Its WTCON: the saved one if an s2idle suspend stopped
+ * it (pm_stopped), the kept-armed setup's if it was lost in a kept-armed
+ * deep sleep whose resume has not run (the block was reset), else as found.
+ * The saved WTCON/WTDAT get what was written, so a resume that still runs
+ * re-arms the same way. A running counter whose tick or WTDAT a racing
+ * section changed after the recovery recorded them gets them back. Returns
+ * why it wrote, or NULL. @pmu (may be NULL): the routing result.
+ */
+static const char *__s3c2410wdt_rescue_arm(struct s3c2410_wdt *wdt, int *pmu)
+{
+	const u32 on = S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN;
+	bool set = smp_load_acquire(&wdt->rescue_set);
+	const char *rearmed;
+	u32 wtcon, cnt;
+	int ret;
+
+	ret = s3c2410wdt_route_direct(wdt);
+	if (pmu)
+		*pmu = ret;
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	if ((wtcon & on) == on) {
+		if (!set || ((wtcon & S3C2410_WTCON_TIMING) == wdt->rescue_wtcon &&
+			     readl(wdt->reg_base + S3C2410_WTDAT) == wdt->rescue_wtdat))
+			return NULL;
+		writel(wdt->rescue_wtdat, wdt->reg_base + S3C2410_WTDAT);
+		writel((wtcon & ~S3C2410_WTCON_TIMING) | wdt->rescue_wtcon,
+		       wdt->reg_base + S3C2410_WTCON);
+		return "retimed by a racing section: tick restored";
+	}
+	if (wdt->pm_stopped && (wdt->wtcon_save & S3C2410_WTCON_ENABLE)) {
+		rearmed = "stopped for s2idle";
+		wtcon = wdt->wtcon_save;
+		cnt = wdt->wtdat_save;
+	} else if (wdt->suspended_armed) {
+		rearmed = "lost in a kept-armed (deep) sleep";
+		wtcon = wdt->wtcon_armed;
+		cnt = wdt->count;
+	} else {
+		rearmed = "off";
+		cnt = wdt->count;
+	}
+	if (set) {
+		wtcon = (wtcon & ~S3C2410_WTCON_TIMING) | wdt->rescue_wtcon;
+		cnt = wdt->rescue_wtdat;
+	} else if (wdt->backstop.count) {
+		wtcon &= ~S3C2410_WTCON_TIMING;
+		wtcon |= S3C2410_WTCON_DIV128 |
+			 S3C2410_WTCON_PRESCALE(wdt->backstop.divisor - 1);
+		cnt = wdt->backstop.count;
+		wdt->count = cnt;
+		wdt->wdt_device.timeout = wdt->backstop.timeout;
+	}
+	wtcon = (wtcon & ~S3C2410_WTCON_INTEN) | on;
+	writel(cnt, wdt->reg_base + S3C2410_WTDAT);
+	writel(cnt, wdt->reg_base + S3C2410_WTCNT);
+	writel(wtcon, wdt->reg_base + S3C2410_WTCON);
+	if (wdt->pm_stopped) {
+		wdt->wtcon_save = wtcon;
+		wdt->wtdat_save = cnt;
+	}
+	return rearmed;
+}
+
+/*
+ * At the end of a wdt->lock section that wrote CL0 or its routing (suspend,
+ * resume, start, stop, timeout): if the recovery took CL0 meanwhile without
+ * the lock (it waits at most S3C2410_WDT_REARM_LOCK_US for it), redo its
+ * re-arm, so the section's stop, mask or tick cannot outlive it. Dekker
+ * pairing: the recovery sets wdt->rescue, mb(), then writes; a section
+ * writes, mb(), then reads wdt->rescue: one of the two sees the other.
+ * True if the recovery owns CL0 (the section's writes were undone).
+ */
+static bool s3c2410wdt_rescue_recheck(struct s3c2410_wdt *wdt)
+{
+	lockdep_assert_held(&wdt->lock);
+	mb();
+	if (!READ_ONCE(wdt->rescue))
+		return false;
+	__s3c2410wdt_rescue_arm(wdt, NULL);
+	return true;
+}
+
+/*
  * May the counter be reloaded now? Called with wdt->lock held, from every
  * path that would reload it. False once a restart, the expiry selftest or
  * s3c2410wdt_crownlte_stop_petting() stopped petting, and once the
@@ -657,8 +818,11 @@ static bool __s3c2410wdt_keepalive(struct s3c2410_wdt *wdt)
 	bool pet;
 
 	spin_lock_irqsave(&wdt->lock, flags);
-	/* The opt-in selftest deliberately stops petting to prove expiry. */
-	pet = s3c2410wdt_may_pet(wdt);
+	/*
+	 * The opt-in selftest deliberately stops petting to prove expiry; the
+	 * sleep watch's recovery owns the count it loaded.
+	 */
+	pet = !READ_ONCE(wdt->rescue) && s3c2410wdt_may_pet(wdt);
 	if (pet)
 		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
 	spin_unlock_irqrestore(&wdt->lock, flags);
@@ -694,14 +858,14 @@ static int s3c2410wdt_stop(struct watchdog_device *wdd)
 	return 0;
 }
 
-/* Petting stopped for good (or the deadline passed): true. */
+/* Petting stopped for good (deadline passed, recovery owns CL0): true. */
 static bool s3c2410wdt_pet_refused(struct s3c2410_wdt *wdt)
 {
 	unsigned long flags;
 	bool refused;
 
 	spin_lock_irqsave(&wdt->lock, flags);
-	refused = !s3c2410wdt_may_pet(wdt);
+	refused = READ_ONCE(wdt->rescue) || !s3c2410wdt_may_pet(wdt);
 	spin_unlock_irqrestore(&wdt->lock, flags);
 	if (refused)
 		s3c2410wdt_deadline_report(wdt);
@@ -798,7 +962,13 @@ static int __s3c2410wdt_set_heartbeat(struct s3c2410_wdt *wdt,
 	if (ret)
 		return ret;
 	spin_lock_irqsave(&wdt->lock, flags);
-	ret = __s3c2410wdt_apply_heartbeat(wdt, &hb, pet);
+	/* the sleep watch's recovery owns CL0: its tick and count stay */
+	if (READ_ONCE(wdt->rescue))
+		ret = -ETIME;
+	else
+		ret = __s3c2410wdt_apply_heartbeat(wdt, &hb, pet);
+	if (s3c2410wdt_rescue_recheck(wdt))
+		ret = -ETIME;
 	spin_unlock_irqrestore(&wdt->lock, flags);
 	if (ret == -ETIME)
 		s3c2410wdt_deadline_report(wdt);
@@ -835,10 +1005,13 @@ static int s3c2410wdt_ops_stop(struct watchdog_device *wdd)
 	int ret = 0;
 
 	spin_lock_irqsave(&wdt->lock, flags);
-	if (wdt->pet_deadline_ns || !s3c2410wdt_may_pet(wdt))
+	if (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns ||
+	    !s3c2410wdt_may_pet(wdt))
 		ret = -EBUSY;
 	else
 		__s3c2410wdt_stop(wdt);
+	if (s3c2410wdt_rescue_recheck(wdt))
+		ret = -EBUSY;
 	spin_unlock_irqrestore(&wdt->lock, flags);
 	if (ret)
 		s3c2410wdt_deadline_report(wdt);
@@ -857,10 +1030,13 @@ static int s3c2410wdt_ops_set_timeout(struct watchdog_device *wdd,
 	if (ret)
 		return ret;
 	spin_lock_irqsave(&wdt->lock, flags);
-	if (wdt->pet_deadline_ns || !s3c2410wdt_may_pet(wdt))
+	if (READ_ONCE(wdt->rescue) || wdt->pet_deadline_ns ||
+	    !s3c2410wdt_may_pet(wdt))
 		ret = -EBUSY;
 	else
 		ret = __s3c2410wdt_apply_heartbeat(wdt, &hb, false);
+	if (s3c2410wdt_rescue_recheck(wdt))
+		ret = -EBUSY;
 	spin_unlock_irqrestore(&wdt->lock, flags);
 	if (ret)
 		s3c2410wdt_deadline_report(wdt);
@@ -874,6 +1050,13 @@ static int s3c2410wdt_start(struct watchdog_device *wdd)
 	unsigned long flags;
 
 	spin_lock_irqsave(&wdt->lock, flags);
+
+	/* The sleep watch's recovery owns CL0: only its re-arm, no restart. */
+	if (READ_ONCE(wdt->rescue)) {
+		__s3c2410wdt_rescue_arm(wdt, NULL);
+		spin_unlock_irqrestore(&wdt->lock, flags);
+		return 0;
+	}
 
 	/*
 	 * After the final stop the counter is never reloaded: one running
@@ -914,6 +1097,7 @@ static int s3c2410wdt_start(struct watchdog_device *wdd)
 	writel(wdt->count, wdt->reg_base + S3C2410_WTDAT);
 	writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
 	writel(wtcon, wdt->reg_base + S3C2410_WTCON);
+	s3c2410wdt_rescue_recheck(wdt);
 	spin_unlock_irqrestore(&wdt->lock, flags);
 
 	return 0;
@@ -1524,30 +1708,29 @@ static bool s3c2410wdt_lock_bounded(struct s3c2410_wdt *wdt,
  * Read back what makes the CL0 reset happen: the PMU routing bits, WTCON,
  * and WTCNT twice (polled until it changes, at most
  * S3C2410_WDT_PROOF_POLL_US): only a counter that goes down will expire.
- * No wdt->lock: after the final stop nothing reloads the counter; the
- * regmap has its own spinlock. Any context.
+ * No lock at all: the PMU by direct MMIO (wdt->pmu_base; without it the
+ * routing counts as unreadable), after the final stop nothing reloads the
+ * counter. Any context.
  */
 static void s3c2410wdt_crownlte_prove(struct s3c2410_wdt *wdt,
 				      struct crownlte_wdt_proof *p)
 {
 	const struct s3c2410_wdt_variant *v = wdt->drv_data;
-	unsigned int val, us = 0;
-	int ret = 0;
+	unsigned int us = 0;
 
 	p->pmu_bit = BIT(v->mask_bit);
 	p->mask_inv = v->mask_reset_inv;
 	p->pmu_mask = p->mask_inv ? p->pmu_bit : 0;	/* no register: unmasked */
-	if (v->quirks & QUIRK_HAS_PMU_AUTO_DISABLE) {
-		ret = regmap_read(wdt->pmureg, v->disable_reg, &val);
-		if (!ret)
-			p->pmu_disable = val;
+	p->pmu_disable = 0;
+	p->pmu_err = 0;
+	if ((v->quirks & S3C2410_WDT_ROUTING_QUIRKS) && !wdt->pmu_base) {
+		p->pmu_err = -ENODEV;
+	} else {
+		if (v->quirks & QUIRK_HAS_PMU_AUTO_DISABLE)
+			p->pmu_disable = readl(wdt->pmu_base + v->disable_reg);
+		if (v->quirks & QUIRK_HAS_PMU_MASK_RESET)
+			p->pmu_mask = readl(wdt->pmu_base + v->mask_reset_reg);
 	}
-	if (!ret && (v->quirks & QUIRK_HAS_PMU_MASK_RESET)) {
-		ret = regmap_read(wdt->pmureg, v->mask_reset_reg, &val);
-		if (!ret)
-			p->pmu_mask = val;
-	}
-	p->pmu_err = ret;
 	p->wtcon = readl(wdt->reg_base + S3C2410_WTCON);
 	p->wtcnt0 = readl(wdt->reg_base + S3C2410_WTCNT);
 	p->wtcnt1 = p->wtcnt0;
@@ -1564,44 +1747,46 @@ static void s3c2410wdt_crownlte_prove(struct s3c2410_wdt *wdt,
  * right before its panic in a stuck system sleep, and from its panic
  * notifier for any other panic inside a sleep cycle: the final stop, made
  * to end in a CL0 reset whatever state the counter is in, and proven.
- * Decided under wdt->lock (bounded trylock), the lock the suspend path
- * stops the counter and masks the PMU reset under, so neither can undo
- * this afterwards:
+ *
+ * First the recovery takes CL0 for good (wdt->rescue, then mb(), before
+ * any write): from then on no suspend, resume, start, stop or timeout path
+ * stops, masks or retimes it, and one that was already past its own check
+ * undoes its writes (s3c2410wdt_rescue_recheck()), whatever the order.
+ * Then, under wdt->lock taken by a bounded trylock (without it after
+ * S3C2410_WDT_REARM_LOCK_US: a stopped or wedged CPU may hold it), with
+ * every PMU access by direct MMIO (never the regmap lock):
  *  1. a running counter gets the backstop timeout
  *     (S3C2410_WDT_BACKSTOP_TIMEOUT, no reload) while reloading is still
  *     allowed and no deadline is installed, so the final stop's one last
  *     reload loads it: the trial's panic=30 restart comes first, the CL0
- *     reset is the backstop;
+ *     reset is the backstop. Decided from the hardware (prescaler, WTDAT),
+ *     not from the timeout a racing section may not have stored yet;
  *  2. the final stop (__s3c2410wdt_final_stop(), latched for good);
- *  3. PMU reset routing on (0x408/0x40c), whatever set it: unmasking never
- *     delays a reset;
- *  4. a counter that is off or has its reset disabled is switched on with
- *     a fresh count, the backstop one if probe computed it (no reset was
- *     due from it, and the panic's pstore dump comes first): stopped by an
- *     s2idle suspend (pm_stopped: from the saved WTCON), lost in a
- *     kept-armed deep sleep whose resume has not run (the block was reset:
- *     from the WTCON of the kept-armed setup), or off for any other reason
- *     (WTCON as found). The saved WTCON/WTDAT get what was written, so a
- *     resume that still runs re-arms (without a reload) the same way;
- * then, outside the lock, the proof (s3c2410wdt_crownlte_prove()). @proof
- * (may be NULL) gets what was read back.
+ *  3. the re-arm (__s3c2410wdt_rescue_arm()): PMU reset routing on, a
+ *     counter that is off switched on with a fresh count;
+ *  4. the tick and WTDAT it left recorded (rescue_wtcon/rescue_wtdat), so
+ *     a racing section's change is undone;
+ * then, outside the lock, the proof (s3c2410wdt_crownlte_prove()). If the
+ * lock was not taken and the proof fails (a section that held it may have
+ * finished meanwhile), all of it once more. @proof (may be NULL) gets what
+ * was read back.
  *
  * Returns the timeout in seconds of the count now running if the proof
  * holds (PMU routing on, WTCON enable and reset, WTCNT counting down), else
- * -EIO (-ENODEV without a guarded instance). Any context.
+ * -EIO (-ENODEV without a guarded instance). Any context; never blocks.
  */
 int s3c2410wdt_crownlte_stop_petting_rearm(const char *why,
 					   struct crownlte_wdt_proof *proof)
 {
 	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
 	const u32 on = S3C2410_WTCON_ENABLE | S3C2410_WTCON_RSTEN;
+	bool locked = false, reload = false, slowed = false;
+	const char *first = NULL, *rearmed = NULL, *r;
 	struct crownlte_wdt_proof local;
-	bool locked, reload, slowed = false;
-	const char *first;
+	unsigned int faults = 0, pass;
 	unsigned long flags;
-	unsigned int faults;
-	u32 wtcon, cnt;
-	int pmu;
+	int pmu = 0;
+	u32 wtcon;
 
 	BUILD_BUG_ON(CROWNLTE_WTCON_ENABLE != S3C2410_WTCON_ENABLE ||
 		     CROWNLTE_WTCON_RSTEN != S3C2410_WTCON_RSTEN);
@@ -1611,67 +1796,106 @@ int s3c2410wdt_crownlte_stop_petting_rearm(const char *why,
 	if (!wdt)
 		return -ENODEV;
 
-	locked = s3c2410wdt_lock_bounded(wdt, &flags);
-	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
-	if ((wtcon & on) == on && wdt->backstop.count &&
-	    wdt->wdt_device.timeout < wdt->backstop.timeout &&
-	    !wdt->pet_deadline_ns && s3c2410wdt_may_pet(wdt))
-		slowed = !__s3c2410wdt_apply_heartbeat(wdt, &wdt->backstop,
-						       false);
-	reload = __s3c2410wdt_final_stop(wdt, why);
-	first = wdt->stop_why;
-	pmu = s3c2410wdt_enable(wdt, true);
-	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
-	if ((wtcon & on) != on) {
-		if (wdt->pm_stopped && (wdt->wtcon_save & S3C2410_WTCON_ENABLE)) {
-			proof->rearmed = "stopped for s2idle";
-			wtcon = wdt->wtcon_save;
-			cnt = wdt->wtdat_save;
-		} else if (wdt->suspended_armed) {
-			proof->rearmed = "lost in a kept-armed (deep) sleep";
-			wtcon = wdt->wtcon_armed;
-			cnt = wdt->count;
-		} else {
-			proof->rearmed = "off";
-			cnt = wdt->count;
+	WRITE_ONCE(wdt->rescue, true);
+	mb();	/* before every write below: s3c2410wdt_rescue_recheck() */
+	for (pass = 1; pass <= 2; pass++) {
+		locked = s3c2410wdt_lock_bounded(wdt, &flags);
+		wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+		if (pass == 1 && (wtcon & on) == on && wdt->backstop.count &&
+		    ((wtcon & S3C2410_WTCON_PRESCALE_MASK) !=
+		     S3C2410_WTCON_PRESCALE(wdt->backstop.divisor - 1) ||
+		     readl(wdt->reg_base + S3C2410_WTDAT) != wdt->backstop.count) &&
+		    !wdt->pet_deadline_ns && s3c2410wdt_may_pet(wdt))
+			slowed = !__s3c2410wdt_apply_heartbeat(wdt,
+							       &wdt->backstop,
+							       false);
+		if (__s3c2410wdt_final_stop(wdt, why))
+			reload = true;
+		first = wdt->stop_why;
+		r = __s3c2410wdt_rescue_arm(wdt, &pmu);
+		if (r)
+			rearmed = r;
+		if (!wdt->rescue_set) {
+			wdt->rescue_wtcon = readl(wdt->reg_base + S3C2410_WTCON) &
+					    S3C2410_WTCON_TIMING;
+			wdt->rescue_wtdat = readl(wdt->reg_base + S3C2410_WTDAT);
+			smp_store_release(&wdt->rescue_set, true);
 		}
-		if (wdt->backstop.count) {
-			wtcon &= ~(S3C2410_WTCON_PRESCALE_MASK |
-				   S3C2410_WTCON_DIV128);
-			wtcon |= S3C2410_WTCON_DIV128 |
-				 S3C2410_WTCON_PRESCALE(wdt->backstop.divisor - 1);
-			cnt = wdt->backstop.count;
-			wdt->count = cnt;
-			wdt->wdt_device.timeout = wdt->backstop.timeout;
-		}
-		wtcon = (wtcon & ~S3C2410_WTCON_INTEN) | on;
-		writel(cnt, wdt->reg_base + S3C2410_WTDAT);
-		writel(cnt, wdt->reg_base + S3C2410_WTCNT);
-		writel(wtcon, wdt->reg_base + S3C2410_WTCON);
-		if (wdt->pm_stopped) {
-			wdt->wtcon_save = wtcon;
-			wdt->wtdat_save = cnt;
-		}
-	}
-	proof->timeout = wdt->wdt_device.timeout;
-	if (locked)
-		spin_unlock(&wdt->lock);
-	local_irq_restore(flags);
+		proof->timeout = wdt->wdt_device.timeout;
+		if (locked)
+			spin_unlock(&wdt->lock);
+		local_irq_restore(flags);
 
-	s3c2410wdt_crownlte_prove(wdt, proof);
-	faults = crownlte_wdt_proof_faults(proof);
+		s3c2410wdt_crownlte_prove(wdt, proof);
+		faults = crownlte_wdt_proof_faults(proof);
+		if (!faults || locked)
+			break;
+	}
+	if (pass > 2)
+		pass = 2;
+	proof->rearmed = rearmed;
 	pr_emerg("s3c2410-wdt: %s: petting stopped for good (%s%s)%s%s%s%s%s%s\n",
 		 why, reload ? "one last reload" : "no reload, first stop: ",
 		 reload ? "" : first,
-		 slowed ? ", timeout raised for the panic restart" : "",
-		 proof->rearmed ? "; counter " : "",
-		 proof->rearmed ? proof->rearmed : "",
-		 proof->rearmed ? ": switched on with a fresh count" : "",
-		 pmu < 0 ? "; PMU routing write FAILED" : "",
-		 locked ? "" : "; lock not taken in 100 ms");
+		 slowed ? ", backstop timeout loaded for the panic restart" : "",
+		 rearmed ? "; counter " : "",
+		 rearmed ? rearmed : "",
+		 rearmed ? ": switched on with a fresh count" : "",
+		 pmu < 0 ? "; PMU routing NOT MAPPED" : "",
+		 locked ? "" : (pass == 2 ? "; lock not taken in 100 ms, twice" :
+				"; lock not taken in 100 ms"));
 	return faults ? -EIO : (int)proof->timeout;
 }
 EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_stop_petting_rearm);
+
+/*
+ * Guarded instance: map the PMU syscon privately for the sleep watch's
+ * recovery (wdt->pmu_base, direct MMIO: never the regmap lock), after
+ * checking that it shows what the regmap shows at the routing registers.
+ * Without it the recovery's proof fails (routing unreadable).
+ */
+static void s3c2410wdt_map_pmu(struct s3c2410_wdt *wdt)
+{
+	const struct s3c2410_wdt_variant *v = wdt->drv_data;
+	unsigned int regs[3], n = 0, i, val;
+	struct device_node *np;
+	void __iomem *base;
+	struct resource res;
+	int ret;
+
+	if (!(v->quirks & S3C2410_WDT_ROUTING_QUIRKS))
+		return;
+	if (v->quirks & QUIRK_HAS_PMU_AUTO_DISABLE)
+		regs[n++] = v->disable_reg;
+	if (v->quirks & QUIRK_HAS_PMU_MASK_RESET)
+		regs[n++] = v->mask_reset_reg;
+	if (v->quirks & QUIRK_HAS_PMU_CNT_EN)
+		regs[n++] = v->cnt_en_reg;
+	np = of_parse_phandle(wdt->dev->of_node, "samsung,syscon-phandle", 0);
+	if (!np)
+		goto fail;
+	ret = of_address_to_resource(np, 0, &res);
+	of_node_put(np);
+	if (ret)
+		goto fail;
+	for (i = 0; i < n; i++)
+		if (regs[i] + 4 > resource_size(&res))
+			goto fail;
+	base = devm_ioremap(wdt->dev, res.start, resource_size(&res));
+	if (!base)
+		goto fail;
+	for (i = 0; i < n; i++) {
+		if (regmap_read(wdt->pmureg, regs[i], &val) ||
+		    readl(base + regs[i]) != val) {
+			devm_iounmap(wdt->dev, base);
+			goto fail;
+		}
+	}
+	wdt->pmu_base = base;
+	return;
+fail:
+	dev_warn(wdt->dev, "no private PMU mapping: the sleep watch's CL0 re-arm cannot prove the reset routing\n");
+}
 
 /* WTCON/WTDAT/WTCNT snapshot for logs; false if no guarded instance. */
 bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *st)
@@ -1868,7 +2092,8 @@ static int s3c2410wdt_probe(struct platform_device *pdev)
 			dev_info(dev, "system suspend keeps it armed (timeout %u s while suspended)\n",
 				 min_t(unsigned int, S3C2410_WDT_SUSPEND_TIMEOUT,
 				       wdt->wdt_device.max_timeout));
-		/* the trial sleep watch's final stop count (may sleep: here) */
+		/* the trial sleep watch's final stop: its PMU mapping, count */
+		s3c2410wdt_map_pmu(wdt);
 		if (s3c2410wdt_calc_heartbeat(wdt,
 				min_t(unsigned int, S3C2410_WDT_BACKSTOP_TIMEOUT,
 				      wdt->wdt_device.max_timeout),
@@ -1976,7 +2201,7 @@ static int s3c2410wdt_suspend_keep_armed(struct s3c2410_wdt *wdt, u32 wtcon)
 	 */
 	ret = s3c2410wdt_set_heartbeat_pet(wdt, t);
 	if (ret == -ETIME) {
-		dev_err(dev, "suspend refused: petting stopped for good, the reset stays due (WTCON %#x WTCNT %#x)\n",
+		dev_err(dev, "suspend refused: petting stopped for good or the sleep watch's recovery owns it, the reset stays due (WTCON %#x WTCNT %#x)\n",
 			wtcon, readl(wdt->reg_base + S3C2410_WTCNT));
 		return -EBUSY;
 	}
@@ -2015,6 +2240,7 @@ static int s3c2410wdt_suspend(struct device *dev)
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
 	u32 wtcon = readl(wdt->reg_base + S3C2410_WTCON);
 	unsigned long flags;
+	bool undone;
 
 	spin_lock_irqsave(&wdt->lock, flags);
 	wdt->suspended_armed = false;
@@ -2037,16 +2263,20 @@ static int s3c2410wdt_suspend(struct device *dev)
 	 * the counter is off and the reset masked (pm_stopped: the stop
 	 * latches and resume re-arms without a reload; the sleep watch's
 	 * s3c2410wdt_crownlte_stop_petting_rearm() unmasks and switches it
-	 * back on), never between the two: this suspend can never mask or stop
-	 * the reset after that re-arm.
+	 * back on), never between the two. Once that recovery owns CL0
+	 * (wdt->rescue) this suspend is refused; if the recovery took it
+	 * meanwhile without the lock (this section held it past the
+	 * recovery's bound), the re-check after the writes undoes them: in no
+	 * order can this suspend mask or stop the reset after that re-arm.
 	 */
 	spin_lock_irqsave(&wdt->lock, flags);
 	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
-	if ((wtcon & S3C2410_WTCON_ENABLE) &&
-	    (wdt->pet_deadline_ns || !s3c2410wdt_may_pet(wdt))) {
+	if (READ_ONCE(wdt->rescue) ||
+	    ((wtcon & S3C2410_WTCON_ENABLE) &&
+	     (wdt->pet_deadline_ns || !s3c2410wdt_may_pet(wdt)))) {
 		spin_unlock_irqrestore(&wdt->lock, flags);
 		s3c2410wdt_deadline_report(wdt);
-		dev_err(dev, "suspend refused: watchdog under a deadline or no longer petted (WTCON %#x)\n",
+		dev_err(dev, "suspend refused: watchdog under a deadline, no longer petted or owned by the sleep watch's recovery (WTCON %#x)\n",
 			wtcon);
 		return -EBUSY;
 	}
@@ -2056,8 +2286,16 @@ static int s3c2410wdt_suspend(struct device *dev)
 	__s3c2410wdt_stop(wdt);
 	wdt->pm_stopped = true;
 	ret = s3c2410wdt_enable(wdt, false);
+	undone = s3c2410wdt_rescue_recheck(wdt);
+	if (undone)
+		wdt->pm_stopped = false;	/* re-armed: no resume follows */
 	spin_unlock_irqrestore(&wdt->lock, flags);
 
+	if (undone) {
+		dev_emerg(dev, "suspend undone: the sleep watch's recovery took the watchdog meanwhile (WTCON %#x)\n",
+			  readl(wdt->reg_base + S3C2410_WTCON));
+		return -EBUSY;
+	}
 	if (ret < 0) {
 		/* The PM core will not call resume for this device. */
 		s3c2410wdt_resume(dev);
@@ -2071,13 +2309,31 @@ static int s3c2410wdt_resume(struct device *dev)
 	int ret;
 	struct s3c2410_wdt *wdt = dev_get_drvdata(dev);
 	unsigned long flags;
-	bool final = false, armed;
+	bool final = false, armed, rescue;
+	const char *rearmed = NULL;
 	u32 wtcon;
 
+	/*
+	 * The sleep watch's recovery owns CL0: no tick, timeout or count of
+	 * the resume (a delayed resume would otherwise restore the shorter
+	 * run-time tick after it); only its re-arm. Later sections re-check.
+	 */
 	spin_lock_irqsave(&wdt->lock, flags);
 	armed = wdt->suspended_armed;
 	wdt->suspended_armed = false;
+	rescue = READ_ONCE(wdt->rescue);
+	if (rescue) {
+		rearmed = __s3c2410wdt_rescue_arm(wdt, NULL);
+		wdt->pm_stopped = false;
+	}
 	spin_unlock_irqrestore(&wdt->lock, flags);
+	if (rescue) {
+		dev_emerg(dev, "resume: the sleep watch's recovery owns the watchdog: tick and timeout left as it set them%s%s (WTCON %#x WTCNT %#x)\n",
+			  rearmed ? "; " : "", rearmed ? rearmed : "",
+			  readl(wdt->reg_base + S3C2410_WTCON),
+			  readl(wdt->reg_base + S3C2410_WTCNT));
+		return 0;
+	}
 	if (armed) {
 		u32 wtcon = readl(wdt->reg_base + S3C2410_WTCON);
 
@@ -2135,6 +2391,8 @@ static int s3c2410wdt_resume(struct device *dev)
 		writel(wdt->wtdat_save, wdt->reg_base + S3C2410_WTCNT);/* Reset count */
 		writel(wdt->wtcon_save, wdt->reg_base + S3C2410_WTCON);
 	}
+	if (s3c2410wdt_rescue_recheck(wdt))
+		final = true;
 	spin_unlock_irqrestore(&wdt->lock, flags);
 
 	if (final) {
