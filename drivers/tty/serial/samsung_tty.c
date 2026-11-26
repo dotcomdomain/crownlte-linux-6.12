@@ -171,26 +171,15 @@ struct s3c24xx_uart_port {
 	 * irq_work: bumped under port->lock for each byte read from or
 	 * written to the FIFO and each TX start/stop, so the IRQ handler can
 	 * tell an entry that did nothing;
-	 * tx_parked: no FIFO writes across a deep suspend of a live tty;
-	 * irq_parked: the port's IRQ disabled after a failed restore or a
-	 * storm;
-	 * failed (fix3): a restore or set_termios that did not read back, or
-	 * an IRQ storm; no register access, no context saved, and the next
-	 * startup reinitialises the port (exynos9810_uart_reinit());
-	 * tx_starts: TX turned on (start_tx), under port->lock; irq_win_*:
-	 * the handler's entries in the current one-second window (fix3, only
-	 * the handler and startup write them).
+	 * irq_parked: the port's IRQ disabled after a failed restore;
+	 * failed (fix3): a restore, set_termios or startup whose registers
+	 * did not read back; no register access, no context saved, and the
+	 * next startup reinitialises the port (exynos9810_uart_reinit());
 	 */
 	bool				pm_clocks_on;
-	bool				tx_parked;
 	bool				irq_parked;
 	bool				failed;
 	unsigned int			irq_work;
-	unsigned int			tx_starts;
-	unsigned int			irq_win_entries;
-	unsigned int			irq_win_limit;
-	unsigned int			irq_win_starts;
-	unsigned long			irq_win_start;
 	bool				context_saved;
 
 #ifdef CONFIG_PM_SLEEP
@@ -613,12 +602,8 @@ static void s3c24xx_serial_start_tx(struct uart_port *port)
 	struct s3c24xx_uart_port *ourport = to_ourport(port);
 	struct tty_port *tport = &port->state->port;
 
-	/*
-	 * uart-a: nothing without clocks and context, and nothing while a deep
-	 * suspend holds TX; the transmit buffer keeps the data and the resume
-	 * starts TX again.
-	 */
-	if (!s3c24xx_serial_hw_ok(ourport) || ourport->tx_parked)
+	/* uart-a: nothing without clocks and context; the buffer keeps the data */
+	if (!s3c24xx_serial_hw_ok(ourport))
 		return;
 
 	if (!ourport->tx_enabled) {
@@ -626,8 +611,6 @@ static void s3c24xx_serial_start_tx(struct uart_port *port)
 			s3c24xx_serial_rx_disable(port);
 
 		ourport->tx_enabled = 1;
-		/* uart-a fix3: each TX start may add IRQ entries (rate guard) */
-		WRITE_ONCE(ourport->tx_starts, ourport->tx_starts + 1);
 		if (!ourport->dma || !ourport->dma->tx_chan)
 			s3c24xx_serial_start_tx_pio(ourport);
 	}
@@ -1008,10 +991,6 @@ static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport)
 	struct tty_port *tport = &port->state->port;
 	unsigned int count, dma_count = 0, tail;
 
-	/* uart-a: a deep suspend of a live tty holds TX (stale TXD entry) */
-	if (ourport->tx_parked)
-		return;
-
 	count = kfifo_out_linear(&tport->xmit_fifo, &tail, UART_XMIT_SIZE);
 
 	if (ourport->dma && ourport->dma->tx_chan &&
@@ -1085,82 +1064,6 @@ static irqreturn_t s3c24xx_serial_tx_irq(struct s3c24xx_uart_port *ourport)
 	return IRQ_HANDLED;
 }
 
-/*
- * uart-a fix3 (sleep-1.md 21.7): an IRQ rate guard for the Exynos9810 port.
- * genirq disables a line only when more than 99 900 of 100 000 entries are
- * unclaimed, so a stuck RXD/TXD with a little real work behind it (one byte
- * per 1000 entries) would run forever. The guard counts the handler's
- * entries per second against the most that real traffic can cause, from the
- * line's frame rate (port->frame_time, set by set_termios; before the first
- * one, 3 Mbaud with 7-bit frames, the port's fastest) and the FIFO trigger
- * levels:
- *  - RX: an entry with RX work needs the RX trigger level of new bytes
- *    (UFCON RX code 3 after startup: at least 8 bytes in every Exynos
- *    table) or an RX timeout (a byte, then at least 8 idle frames): at most
- *    one per 8 frames;
- *  - TX: an entry fills the FIFO; the next needs it drained to the TX
- *    trigger (code 1: at most 32 of the 256 bytes, counted as 128 frames);
- *    a TX start (tx_starts) adds one entry and its stop one stale entry;
- *  - each entry with work can be followed by one stale entry, for a latch
- *    it already served (an RX timeout after the trigger's drain).
- * That is fps / 4 + fps / 64 at most. The limit is twice that, plus 1000,
- * plus two per TX start in the window: at the BT HAL's 3 Mbaud 8N1 (300 000
- * frames/s, the port's maximum rate) about 160 000 entries/s. A stuck level
- * runs at the CPU's speed (r19: about 440 000/s) and is stopped within two
- * windows. Above the limit every source is masked, the IRQ is disabled and
- * the port fails like a live tty whose restore failed: -EIO and a hangup; a
- * reopen reinitialises it. Below the limit a storm costs a bounded share of
- * one CPU, not a livelock.
- */
-#define EXYNOS9810_UART_MAX_FPS		(3000000 / 7)
-
-static unsigned int exynos9810_uart_rate_limit(const struct uart_port *port)
-{
-	unsigned int ft = READ_ONCE(port->frame_time);
-	unsigned int fps = ft ? DIV_ROUND_UP(NSEC_PER_SEC, ft) :
-				EXYNOS9810_UART_MAX_FPS;
-
-	return fps / 2 + fps / 32 + 1000;
-}
-
-static void exynos9810_uart_rate_window(struct s3c24xx_uart_port *ourport)
-{
-	ourport->irq_win_start = jiffies;
-	ourport->irq_win_entries = 0;
-	ourport->irq_win_starts = READ_ONCE(ourport->tx_starts);
-	ourport->irq_win_limit = 0;
-}
-
-static bool exynos9810_uart_irq_storm(struct s3c24xx_uart_port *ourport)
-{
-	struct uart_port *port = &ourport->port;
-	unsigned int entries, limit;
-	u32 pend;
-
-	if (time_after(jiffies, ourport->irq_win_start + HZ))
-		exynos9810_uart_rate_window(ourport);
-	/* a baud rate change in the window: the higher rate's limit counts */
-	ourport->irq_win_limit = max(ourport->irq_win_limit,
-				     exynos9810_uart_rate_limit(port));
-	entries = ++ourport->irq_win_entries;
-	limit = ourport->irq_win_limit +
-		2 * (READ_ONCE(ourport->tx_starts) - ourport->irq_win_starts);
-	if (entries <= limit)
-		return false;
-
-	uart_port_lock(port);
-	pend = rd_regl(port, S3C64XX_UINTP);
-	exynos9810_uart_fail_locked(ourport);
-	ourport->irq_parked = true;
-	disable_irq_nosync(port->irq);
-	uart_port_unlock(port);
-
-	dev_err(port->dev, "UART IRQ storm: %u entries within 1 s, limit %u (UINTP %#x): every source masked, IRQ off, tty hung up, -EIO until reopened\n",
-		entries, limit, pend);
-	exynos9810_uart_hangup(ourport);
-	return true;
-}
-
 /* interrupt handler for s3c64xx and later SoC's.*/
 static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
 {
@@ -1173,10 +1076,6 @@ static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
 	/* uart-a: no register access without clocks and a valid context */
 	if (!s3c24xx_serial_hw_ok(ourport))
 		return IRQ_NONE;
-
-	/* uart-a fix3: above the port's possible real rate the port fails */
-	if (ourport->info->loses_context && exynos9810_uart_irq_storm(ourport))
-		return IRQ_HANDLED;
 
 	pend = rd_regl(port, S3C64XX_UINTP);
 	work = READ_ONCE(ourport->irq_work);
@@ -1278,7 +1177,7 @@ static unsigned int s3c24xx_serial_tx_empty(struct uart_port *port)
 	 * clocks cannot go between the check and the read. A port that cannot
 	 * be read reports empty, so no drain waits on it. fix3: empty means the
 	 * transmitter (UTRSTAT TXE: the FIFO and the shift register), not only
-	 * the FIFO, so a drain does not cut the last frame.
+	 * the FIFO, so serial core's drain does not cut the last frame.
 	 */
 	uart_port_lock_irqsave(port, &flags);
 	ret = TIOCSER_TEMT;
@@ -1635,6 +1534,54 @@ static int exynos9810_uart_reinit(struct s3c24xx_uart_port *ourport)
 	return 0;
 }
 
+/*
+ * uart-a simplify (sleep-1.md 21.8, Sol R7): the values startup writes last,
+ * after the reinit or the restore checked the rest, are read back too: UFCON
+ * with the RX trigger (the FIFO reset bits clear themselves), UCON's RX mode
+ * bits from enable_rx_pio() and the RX unmask. The RX timeout interval
+ * (UCON[15:12]) is not checked: 4.9 never wrote it, and whether it is
+ * writable on this SoC is not verified (the r20 startup line shows UCON). A
+ * port that does not hold them fails: every source masked, the IRQ freed,
+ * -EIO; the next startup reinitialises it.
+ */
+#define EXYNOS9810_UCON_RX_PIO_MASK	(S3C64XX_UCON_RXMODE_MASK |	\
+					 S3C64XX_UCON_EMPTYINT_EN |	\
+					 S3C64XX_UCON_DMASUS_EN |	\
+					 S3C64XX_UCON_TIMEOUT_EN)
+#define EXYNOS9810_UCON_RX_PIO		(S3C64XX_UCON_RXMODE_CPU |	\
+					 S3C64XX_UCON_TIMEOUT_EN)
+
+static int exynos9810_uart_startup_readback(struct s3c24xx_uart_port *ourport,
+					    u32 ufcon)
+{
+	struct uart_port *port = &ourport->port;
+	u32 got_ufcon, ucon, uintm;
+	unsigned long flags;
+	bool ok;
+
+	uart_port_lock_irqsave(port, &flags);
+	got_ufcon = rd_regl(port, S3C2410_UFCON);
+	ucon = rd_regl(port, S3C2410_UCON);
+	uintm = rd_regl(port, S3C64XX_UINTM);
+	ok = !((got_ufcon ^ ufcon) & ~S3C2410_UFCON_RESETBOTH) &&
+	     (ucon & EXYNOS9810_UCON_RX_PIO_MASK) == EXYNOS9810_UCON_RX_PIO &&
+	     !(uintm & S3C64XX_UINTM_RXD_MSK);
+	if (!ok) {
+		exynos9810_uart_fail_locked(ourport);
+		ourport->rx_enabled = 0;
+	}
+	uart_port_unlock_irqrestore(port, flags);
+	if (ok)
+		return 0;
+
+	free_irq(port->irq, ourport);
+	if (ourport->dma)
+		s3c24xx_serial_release_dma(ourport);
+	dev_err(port->dev, "UART startup: UFCON %#x UCON %#x UINTM %#x do not read back (UFCON written %#x), port not started\n",
+		got_ufcon, ucon, uintm, ufcon);
+	return -EIO;
+}
+
 static int s3c64xx_serial_startup(struct uart_port *port)
 {
 	struct s3c24xx_uart_port *ourport = to_ourport(port);
@@ -1673,7 +1620,6 @@ static int s3c64xx_serial_startup(struct uart_port *port)
 						    diag_on ? diag : NULL);
 		if (ret)
 			return ret;
-		exynos9810_uart_rate_window(ourport);
 	}
 
 	wr_regl(port, S3C64XX_UINTM, 0xf);
@@ -1710,6 +1656,9 @@ static int s3c64xx_serial_startup(struct uart_port *port)
 
 	/* Enable Rx Interrupt */
 	s3c24xx_clear_bit(port, S3C64XX_UINTM_RXD, S3C64XX_UINTM);
+
+	if (ourport->info->loses_context)
+		ret = exynos9810_uart_startup_readback(ourport, ufcon);
 
 	return ret;
 }
@@ -2649,61 +2598,12 @@ static bool exynos9810_uart_live(const struct uart_port *port)
 	       tty_port_initialized(&port->state->port);
 }
 
-/*
- * uart-a (sleep-1.md 21.6): a wake-enabled tty stays open across suspend, so
- * uart_suspend_port() returns before its TX drain, but a deep cycle resets
- * the UART and drops what its TX FIFO holds. Before a deep suspend, stop
- * feeding the FIFO (the transmit buffer keeps the rest, and the resume
- * starts TX again) and wait, bounded by the FIFO's drain time at the current
- * baud rate plus 20 ms, for the transmitter (FIFO and shift register) to
- * empty. fix3: the registers are read under port->lock and printed after it
- * is dropped (a console on this port takes the same lock).
- */
-static void exynos9810_uart_park_tx(struct s3c24xx_uart_port *ourport)
-{
-	struct uart_port *port = &ourport->port;
-	unsigned long flags, deadline;
-	u32 ufstat, utrstat;
-	bool hw;
-
-	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
-	    !exynos9810_uart_live(port))
-		return;
-
-	uart_port_lock_irqsave(port, &flags);
-	ourport->tx_parked = true;
-	s3c24xx_serial_stop_tx(port);
-	uart_port_unlock_irqrestore(port, flags);
-
-	deadline = jiffies + uart_fifo_timeout(port);
-	while (!s3c24xx_serial_tx_empty(port)) {
-		if (time_after(jiffies, deadline)) {
-			uart_port_lock_irqsave(port, &flags);
-			hw = s3c24xx_serial_hw_ok(ourport);
-			if (hw) {
-				ufstat = rd_regl(port, S3C2410_UFSTAT);
-				utrstat = rd_regl(port, S3C2410_UTRSTAT);
-			}
-			uart_port_unlock_irqrestore(port, flags);
-			if (hw)
-				dev_warn(port->dev,
-					 "UART TX not empty before deep suspend (UFSTAT %#x UTRSTAT %#x): those bytes are lost\n",
-					 ufstat, utrstat);
-			break;
-		}
-		usleep_range(100, 200);
-	}
-}
-
 static int s3c24xx_serial_suspend(struct device *dev)
 {
 	struct uart_port *port = s3c24xx_dev_to_port(dev);
 
-	if (port) {
+	if (port)
 		uart_suspend_port(&s3c24xx_uart_drv, port);
-		if (to_ourport(port)->info->loses_context)
-			exynos9810_uart_park_tx(to_ourport(port));
-	}
 
 	return 0;
 }
@@ -2863,7 +2763,6 @@ static int exynos9810_uart_resume(struct s3c24xx_uart_port *ourport)
 {
 	struct uart_port *port = &ourport->port;
 	bool live = exynos9810_uart_live(port);
-	unsigned long flags;
 	int ret = 0;
 
 	if (ourport->context_saved) {
@@ -2890,14 +2789,6 @@ static int exynos9810_uart_resume(struct s3c24xx_uart_port *ourport)
 	 * writes. The restore's error is still reported.
 	 */
 	uart_resume_port(&s3c24xx_uart_drv, port);
-
-	/* End the deep suspend's TX hold; send what the buffer kept. */
-	uart_port_lock_irqsave(port, &flags);
-	ourport->tx_parked = false;
-	if (live && !ret &&
-	    (port->x_char || !kfifo_is_empty(&port->state->port.xmit_fifo)))
-		s3c24xx_serial_start_tx(port);
-	uart_port_unlock_irqrestore(port, flags);
 
 	if (live && ret)
 		exynos9810_uart_fail_live(ourport);

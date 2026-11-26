@@ -33,7 +33,7 @@ definitions = "\n".join(line for line in header.splitlines()
 unserved = next(line for line in driver.splitlines()
                 if line.startswith("#define EXYNOS9810_UINT_UNSERVED"))
 regs = driver.split("static const u8 exynos9810_uart_context_regs[]", 1)[1].split("};", 1)[0]
-handler = driver[driver.index("#define EXYNOS9810_UART_MAX_FPS"):
+handler = driver[driver.index("/* interrupt handler for s3c64xx and later SoC's.*/"):
                  driver.index("\n}\n", driver.index("static irqreturn_t s3c64xx_serial_handle_irq(")) + 3]
 startup = driver[driver.index("static const u8 exynos9810_uart_diag_regs[]"):
                  driver.index("\n}\n", driver.index("static int s3c64xx_serial_startup(")) + 3]
@@ -42,6 +42,7 @@ hw_ok = function("static bool exynos9810_uart_context_lost(") + \
 fail = function("static void exynos9810_uart_fail_locked(") + \
     function("static void exynos9810_uart_hangup(")
 resetport = function("static void s3c24xx_serial_resetport(struct uart_port *port,\n\t\t\t\t     const struct s3c2410_uartcfg *cfg)\n{")
+rx_pio = function("static void enable_rx_pio(")
 pm = "".join(function(f) for f in (
     "static int exynos9810_uart_context_clocks_on(",
     "static bool exynos9810_uart_live(",
@@ -79,21 +80,15 @@ static bool slept;
 static bool exynos9810_sleep_deep_slept(void) { return slept; }
 
 #define READ_ONCE(x) (x)
-#define WRITE_ONCE(x, v) ((x) = (v))
-#define max(a, b) ((a) > (b) ? (a) : (b))
-#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
-#define NSEC_PER_SEC 1000000000U
-#define HZ 1000
-static unsigned long jiffies;
-#define time_after(a, b) ((long)((b) - (a)) < 0)
 struct device { struct s3c24xx_uart_port *uart; };
-struct kfifo { unsigned int in, out; };
-#define kfifo_is_empty(f) ((f)->in == (f)->out)
 struct tty_struct { unsigned long flags; };
-struct tty_port { bool suspended, initialized; struct kfifo xmit_fifo; struct tty_struct *tty; };
+struct tty_port { bool suspended, initialized; struct tty_struct *tty; };
 struct uart_state { struct tty_port port; };
-struct uart_port { bool suspended; struct device *dev; int irq; struct uart_state *state; unsigned char x_char; unsigned int frame_time; };
-struct info { bool loses_context; unsigned long clksel_mask, ucon_mask; };
+struct uart_port { bool suspended; struct device *dev; int irq; struct uart_state *state; };
+#define TYPE_S3C6400 0
+#define TYPE_APPLE_S5L 1
+#define S3C24XX_RX_PIO 1
+struct info { int type; bool loses_context; unsigned long clksel_mask, ucon_mask; };
 #define s3c24xx_uart_info info
 struct s3c2410_uartcfg { unsigned long ucon, ufcon; };
 struct s3c24xx_uart_dma { int unused; };
@@ -104,9 +99,8 @@ struct s3c24xx_uart_port {
 	const struct s3c2410_uartcfg *cfg;
 	int *clk, *baudclk;
 	struct s3c24xx_uart_dma *dma;
-	bool pm_clocks_on, tx_parked, irq_parked, failed;
-	unsigned int irq_work, tx_starts, irq_win_entries, irq_win_limit, irq_win_starts;
-	unsigned long irq_win_start;
+	bool pm_clocks_on, irq_parked, failed;
+	unsigned int irq_work, rx_mode;
 	u32 context[ARRAY_SIZE(exynos9810_uart_context_regs)];
 	bool context_saved, tx_enabled, rx_enabled;
 };
@@ -122,9 +116,7 @@ static struct tty_struct *tty_port_tty_get(struct tty_port *t) { return t->tty; 
 static void tty_hangup(struct tty_struct *t) { (void)t; assert(0); }
 static void tty_kref_put(struct tty_struct *t) { (void)t; }
 static void disable_irq(unsigned int irq) { (void)irq; assert(0); }
-static void disable_irq_nosync(unsigned int irq) { (void)irq; assert(0); }
 static void enable_irq(unsigned int irq) { (void)irq; assert(0); }
-static void s3c24xx_serial_start_tx(struct uart_port *p) { (void)p; assert(0); }
 static void udelay(unsigned int us) { (void)us; }
 #define uart_port_lock(p) ((void)(p))
 #define uart_port_unlock(p) ((void)(p))
@@ -199,12 +191,12 @@ static irqreturn_t s3c24xx_serial_rx_irq(struct s3c24xx_uart_port *p) { p->irq_w
 static irqreturn_t s3c24xx_serial_tx_irq(struct s3c24xx_uart_port *p) { p->irq_work++; tx_calls++; return IRQ_HANDLED; }
 
 static int s3c24xx_serial_request_dma(struct s3c24xx_uart_port *p) { (void)p; assert(0); return 0; }
+static void s3c24xx_serial_release_dma(struct s3c24xx_uart_port *p) { (void)p; assert(0); }
 static void devm_kfree(struct device *d, void *p) { (void)d; (void)p; }
 static const char *s3c24xx_serial_portname(struct uart_port *p) { (void)p; return "ttySAC1"; }
 static bool uart_console(struct uart_port *p) { (void)p; return false; }
 #define uart_port_lock_irqsave(p, f) ((void)(p), *(f) = 0)
 #define uart_port_unlock_irqrestore(p, f) ((void)(p), (void)(f))
-static void enable_rx_pio(struct s3c24xx_uart_port *p) { (void)p; }
 
 static unsigned int requests;
 static bool line_at_request;
@@ -216,8 +208,9 @@ static int request_irq(int irq, irqreturn_t (*h)(int, void *), unsigned long f,
 	line_at_request = mmio[S3C64XX_UINTP] != 0;
 	return 0;
 }
+static void free_irq(int irq, void *id) { (void)irq; (void)id; assert(0); }
 
-''' + fail + resetport + handler + startup + r'''
+''' + fail + resetport + rx_pio + handler + startup + r'''
 /* serial_core's resume of a port shut down at suspend: pm ON, startup */
 static int s3c24xx_uart_drv;
 static unsigned int failed_startups, pm_on;
@@ -330,9 +323,11 @@ int main(void)
 	mmio[S3C64XX_UINTP] = mmio[S3C64XX_UINTSP] = BIT(3);
 	assert(s3c24xx_serial_resume(&dev) == 0);
 	assert(requests == 1 && !line_at_request && !failed_startups);
-	for (i = 0; i < nregs; i++)	/* startup resets the FIFOs through UFCON */
-		if (exynos9810_uart_context_regs[i] != S3C2410_UFCON)
+	for (i = 0; i < nregs; i++)	/* startup: UFCON's FIFO reset, UCON's RX mode */
+		if (exynos9810_uart_context_regs[i] != S3C2410_UFCON &&
+		    exynos9810_uart_context_regs[i] != S3C2410_UCON)
 			assert(mmio[exynos9810_uart_context_regs[i]] == 0x10 + i);
+	assert(mmio[S3C2410_UCON] == 0xf095);	/* 0x15: RX CPU mode, timeout 0xf, TOI */
 	l = find("UART deep resume startup");
 	assert(l && !strcmp(l, "UART deep resume startup (slept 1): UINTP 0x8 UINTSP 0x8 UINTM 0xf UCON 0x15 ULCON 0x10 UFSTAT 0 UMSTAT 0; after the clear, before request_irq: UINTP 0 UINTSP 0\n"));
 	assert(mmio[S3C64XX_UINTM] == 0xe);	/* RX unmasked after request_irq */
@@ -383,7 +378,7 @@ int main(void)
 	assert(s3c24xx_serial_resume(&dev) == -EIO);
 	assert(!failed_startups && requests == 1 && !line_at_request && nerr == 2);
 	assert(!uart.failed && !uart.context_saved && find("UART reinitialised after a failure"));
-	assert(mmio[S3C2410_UCON] == cfg.ucon);
+	assert(mmio[S3C2410_UCON] == (cfg.ucon | S3C64XX_UCON_TIMEOUT_MASK));
 	assert((mmio[S3C2410_UFCON] & ~S3C2410_UFCON_RESETBOTH) == (cfg.ufcon | S5PV210_UFCON_RXTRIG8));
 	assert(!state.port.suspended && pclk == 1 && baudclk == 1);	/* pm ON stays */
 	stuck_reg = -1;
