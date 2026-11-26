@@ -22,6 +22,9 @@
  * Differences, all deliberate (sleep-1.md section 4):
  *  - .enter arms SYS_SLEEP after syscore and the final wake checks.
  *    A cancellation before PSCI disarms CPU0's CAL hand-off.
+ *  - The return of the non-boot CPUs is logged ("thaw:" lines and the
+ *    PSCI CPU_ON result) for a deep cycle that is not a clean sleep and
+ *    for every cycle with a trial plan, otherwise through the log limit.
  *  - "deep" is only taken when the arbiter (suspend_set_mem_arbiter())
  *    allows it; every other request runs as s2idle, the integration-10
  *    behaviour. It demotes while a USB host is attached (4.9 held the
@@ -77,6 +80,7 @@
 #include <linux/wakeup_reason.h>
 
 #include <asm/arch_timer.h>
+#include <asm/cpu_ops.h>
 #include <asm/cputype.h>
 #include <asm/smp_plat.h>
 #include <asm/suspend.h>
@@ -183,6 +187,8 @@ struct e9s_hp {
 	u32 down, up;
 	int down_ret, up_ret;
 	u32 stale_grp2;
+	/* CNTPCT of the last bring-up: before CPU_ON, STARTING entry/return */
+	u64 prep_cnt, start_in_cnt, start_out_cnt;
 };
 
 /* One deep cycle, from .begin to .end (only the suspend task writes it). */
@@ -200,9 +206,12 @@ struct e9s_cycle {
 	u32 wakeup_stat, wakeup_stat2;
 	u32 eint_pend[ALIVE_NR_WAKE_BANKS];
 	u32 inform0, grp2_en, m610;
+	u32 grp2_pend, ev_grp2;		/* GRP2 pending, PMU 0x7f08 after the entry */
 	u64 cnt0, cnt1;			/* CNTPCT around the SMC */
 	bool wdt_armed;			/* int16: CL0 watchdog armed at .enter */
 	unsigned int wdt_timeout;	/* its timeout then, seconds */
+	bool ll;			/* the log limit allowed the CPU_SUSPEND line */
+	bool thaw_log;			/* log the non-boot CPUs' return */
 };
 
 #define E9S_PLAN_MAX		4
@@ -406,32 +415,72 @@ static int e9s_cpu_dying(unsigned int cpu)
 	return 0;
 }
 
-/* BP prepare runs before the architecture starts the secondary. */
+/*
+ * The return of the non-boot CPUs is logged for this cycle. Set from
+ * .prepare of a deep cycle, decided in syscore resume, cleared by .wake
+ * and .end. Also switches the PSCI CPU_ON result line (psci.c).
+ */
+static bool e9s_thaw_logging(void)
+{
+	return READ_ONCE(e9s.cyc.thaw_log);
+}
+
+static void e9s_thaw_log_set(bool on)
+{
+	WRITE_ONCE(e9s.cyc.thaw_log, on);
+	WRITE_ONCE(psci_cpu_boot_log, on);
+}
+
+/* CNTPCT ticks from @t0 to @t1 in us; 0 if @t0 is unset or not before @t1 */
+static u64 e9s_ticks_us(u64 t0, u64 t1)
+{
+	u32 khz = arch_timer_get_cntfrq() / 1000;
+
+	if (!t0 || t1 <= t0 || !khz)
+		return 0;
+	return div_u64((t1 - t0) * 1000, khz);
+}
+
+/*
+ * BP prepare, on the control CPU right before the PSCI CPU_ON of @cpu. A
+ * hang after "thaw: cpuN CPU_ON next" and before "psci: CPUN CPU_ON
+ * returned" is in the firmware call; after that and before "thaw: cpuN
+ * online", in the secondary's boot (.wake prints its STARTING record if
+ * the control CPU gets there).
+ */
 static int e9s_cpu_prepare_up(unsigned int cpu)
 {
-	unsigned int phy = e9s.phycpu[cpu];
+	struct e9s_hp *hp = per_cpu_ptr(&e9s_hp, cpu);
+	unsigned int phy = e9s.phycpu[cpu], phy0 = e9s.phycpu[0];
 	u32 status = pmu_cpu_status[phy];
 
-	if (cpuhp_tasks_frozen && pm_suspend_target_state == PM_SUSPEND_MEM)
-		pr_info("deep thaw: CPU%u before PSCI (cfg=%#x status=%#x INFORM%u=%#x GRP2 en/pend=%#x/%#x events=%#x)\n",
-			cpu, pmu_rd(status - 4), pmu_rd(status), phy,
+	hp->prep_cnt = __arch_counter_get_cntpct();
+	hp->start_in_cnt = 0;
+	hp->start_out_cnt = 0;
+	if (e9s_thaw_logging())
+		pr_info("thaw: cpu%u CPU_ON next (phy %u%s): cfg=%#x status=%#x INFORM=%#x; cpu0 INFORM=%#x; GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x\n",
+			cpu, phy,
+			e9s_cluster_has_online(cpu) ? "" : ", cluster empty",
+			pmu_rd(status - 4), pmu_rd(status),
 			pmu_rd(PMU_CPU_INFORM(phy)),
+			pmu_rd(PMU_CPU_INFORM(phy0)),
 			readl(e9s.intr_gen + INTR_GEN_EN(2)),
 			readl(e9s.intr_gen + INTR_GEN_PEND(2)),
 			pmu_rd(PMU_EVENT_INT_EN_GRP2));
 	return 0;
 }
 
-/* STARTING startup on the incoming CPU, interrupts off */
+/*
+ * STARTING startup on the incoming CPU, interrupts off, not online yet: no
+ * printk. The timestamps are printed later by an online CPU.
+ */
 static int e9s_cpu_starting(unsigned int cpu)
 {
 	struct e9s_hp *hp = this_cpu_ptr(&e9s_hp);
 	unsigned int phy = e9s.phycpu[cpu];
-	bool thaw = cpuhp_tasks_frozen && pm_suspend_target_state == PM_SUSPEND_MEM;
 	int ret = 0;
 
-	if (thaw)
-		pr_info("deep thaw: CPU%u reached CAL startup\n", cpu);
+	hp->start_in_cnt = __arch_counter_get_cntpct();
 	if (!e9s_cluster_has_online(cpu))
 		ret = cal_cluster_enable(e9s.cluster_of[cpu]);
 	hp->up_ret = cal_cpu_enable(phy);
@@ -440,8 +489,26 @@ static int e9s_cpu_starting(unsigned int cpu)
 	if (hp->up_ret)
 		e9s_fault(E9810_FAULT_HOOKS);
 	hp->up++;
-	if (thaw)
-		pr_info("deep thaw: CPU%u CAL startup returned %d\n", cpu, hp->up_ret);
+	hp->start_out_cnt = __arch_counter_get_cntpct();
+	return 0;
+}
+
+/* AP_ONLINE_DYN startup, on @cpu itself once it is online (IRQs on). */
+static int e9s_cpu_online(unsigned int cpu)
+{
+	struct e9s_hp *hp = per_cpu_ptr(&e9s_hp, cpu);
+	unsigned int phy = e9s.phycpu[cpu];
+
+	if (!e9s_thaw_logging())
+		return 0;
+	pr_info("thaw: cpu%u online: STARTING CAL ret %d (entered +%llu us, returned +%llu us after CPU_ON next), now +%llu us; INFORM=%#x GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x\n",
+		cpu, hp->up_ret, e9s_ticks_us(hp->prep_cnt, hp->start_in_cnt),
+		e9s_ticks_us(hp->prep_cnt, hp->start_out_cnt),
+		e9s_ticks_us(hp->prep_cnt, __arch_counter_get_cntpct()),
+		pmu_rd(PMU_CPU_INFORM(phy)),
+		readl(e9s.intr_gen + INTR_GEN_EN(2)),
+		readl(e9s.intr_gen + INTR_GEN_PEND(2)),
+		pmu_rd(PMU_EVENT_INT_EN_GRP2));
 	return 0;
 }
 
@@ -535,19 +602,27 @@ static const char *e9s_setup_hooks(void)
 		if (e9s_xcall(cpu, e9s_reset_hooks_local, NULL, &r) || r)
 			return "hook reset (cal_cpu_enable) failed or timed out";
 	}
-	ret = cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS9810_CPU_POWER_STARTING,
-					"soc/exynos9810-sleep:power",
-					e9s_cpu_starting, e9s_cpu_dying);
+	/* the caller holds cpus_read_lock() */
+	ret = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_EXYNOS9810_CPU_POWER_STARTING,
+						   "soc/exynos9810-sleep:power",
+						   e9s_cpu_starting, e9s_cpu_dying);
 	if (ret)
 		return "cpuhp STARTING state busy";
-	ret = cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
-					"soc/exynos9810-sleep:prepare",
-					e9s_cpu_prepare_up, e9s_cpu_dead);
+	ret = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_BP_PREPARE_DYN,
+						   "soc/exynos9810-sleep:prepare",
+						   e9s_cpu_prepare_up, e9s_cpu_dead);
 	if (ret < 0) {
-		cpuhp_remove_state_nocalls(CPUHP_AP_EXYNOS9810_CPU_POWER_STARTING);
+		cpuhp_remove_state_nocalls_cpuslocked(CPUHP_AP_EXYNOS9810_CPU_POWER_STARTING);
 		return "cpuhp dead state failed";
 	}
 	e9s.dyn_dead_state = ret;
+	/* thaw lines only: deep sleep does not depend on this state */
+	ret = cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN,
+						   "soc/exynos9810-sleep:online",
+						   e9s_cpu_online, NULL);
+	if (ret < 0)
+		pr_warn("thaw: no per-CPU online lines (cpuhp online state %d)\n",
+			ret);
 	e9s.hooks_ok = true;
 	return NULL;
 }
@@ -725,6 +800,39 @@ static bool e9s_phys_isolated(const u32 *off, unsigned int n, u32 *bad)
 }
 
 /*
+ * A deep cycle logs the non-boot CPUs' return unless syscore resume finds
+ * a clean sleep: CPUs that come back without syscore resume (a failed
+ * disable or a refused syscore suspend) are logged. Before the non-boot
+ * CPUs go down: no bring-up runs concurrently.
+ */
+static void e9s_thaw_begin(void)
+{
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct e9s_hp *hp = per_cpu_ptr(&e9s_hp, cpu);
+
+		hp->prep_cnt = 0;
+		hp->start_in_cnt = 0;
+		hp->start_out_cnt = 0;
+	}
+	e9s_thaw_log_set(true);
+}
+
+/*
+ * Syscore resume, before the thaw: every cycle with a trial plan and every
+ * deep cycle that is not a clean sleep; a clean sleep as the cycle log
+ * limit allowed its CPU_SUSPEND line (.enter).
+ */
+static void e9s_thaw_log_decide(bool cal_ok)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+
+	e9s_thaw_log_set(e9810_thaw_log_always(e9s.plan_n, c->refusal,
+					       c->slept, cal_ok) || c->ll);
+}
+
+/*
  * After dpm_suspend() (every device's .suspend ran), before the late and
  * noirq phases. Deep only. A refusal aborts the suspend with -EBUSY.
  */
@@ -736,6 +844,7 @@ static int e9s_prepare(void)
 
 	if (!e9s.cyc.deep)
 		return 0;
+	e9s_thaw_begin();
 	/*
 	 * int13 r1 (Sol R1-S1): the arbitration's host snapshot can be stale:
 	 * a USB-C poll before the freeze may have requested host mode for a
@@ -799,14 +908,19 @@ static void e9s_write_sleep_masks(void)
  * a stale GRP1 event. The save table has only read registers. Disarm CPU0
  * using the core-on sequence, which also clears CPU0's GRP2 pending bit.
  * Secondary CPUs retain their hotplug-off state until PSCI CPU_ON.
+ * The first line has CPU0's hand-off as found, before the reset.
  */
-static void e9s_cal_cancel(unsigned int phy)
+static void e9s_cal_cancel(unsigned int phy, const char *why)
 {
 	struct e9s_cycle *c = &e9s.cyc;
 	u32 bit = INTR_GEN_BIT(phy), en, pend, events, inform;
 	int ret;
 
-	pr_info("deep undo: disarming SYS_SLEEP before CPU_SUSPEND\n");
+	pr_info("deep undo: cancel SYS_SLEEP before CPU_SUSPEND (%s): INFORM%u=%#x GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x 0x610=%#x; disarming CPU0\n",
+		why, phy, pmu_rd(PMU_CPU_INFORM(phy)),
+		readl(e9s.intr_gen + INTR_GEN_EN(2)),
+		readl(e9s.intr_gen + INTR_GEN_PEND(2)),
+		pmu_rd(PMU_EVENT_INT_EN_GRP2), pmu_rd(e9s.wmask_off[0]));
 	ret = cal_cpu_enable(phy);
 	en = readl(e9s.intr_gen + INTR_GEN_EN(2));
 	pend = readl(e9s.intr_gen + INTR_GEN_PEND(2));
@@ -817,8 +931,8 @@ static void e9s_cal_cancel(unsigned int phy)
 	c->cal_ret = ret;
 	if (ret)
 		e9s_fault(E9810_FAULT_HOOKS);
-	pr_info("deep undo: disarm ret=%d INFORM%u=%#x GRP2 en/pend=%#x/%#x events=%#x 0x610=%#x\n",
-		ret, phy, inform, en, pend, events, pmu_rd(e9s.wmask_off[0]));
+	pr_info("deep undo: disarm ret=%d INFORM%u=%#x GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x\n",
+		ret, phy, inform, en, pend, events);
 }
 
 static int e9s_cal_arm(unsigned int phy)
@@ -831,6 +945,8 @@ static int e9s_cal_arm(unsigned int phy)
 	e9s_write_sleep_masks();
 	ret = cal_pm_enter(e9s.sleep_mode);
 	c->grp2_en = readl(e9s.intr_gen + INTR_GEN_EN(2));
+	c->grp2_pend = readl(e9s.intr_gen + INTR_GEN_PEND(2));
+	c->ev_grp2 = pmu_rd(PMU_EVENT_INT_EN_GRP2);
 	c->inform0 = pmu_rd(PMU_CPU_INFORM(phy));
 	c->m610 = pmu_rd(e9s.wmask_off[0]);
 	if (!ret)
@@ -841,9 +957,10 @@ static int e9s_cal_arm(unsigned int phy)
 	if (!ret && !bad)
 		return 0;
 
-	pr_err("deep refused: cal_pm_enter(%u) ret=%d readback failures=%#x (GRP2 en=%#x INFORM%u=%#x 0x610=%#x)\n",
-	       e9s.sleep_mode, ret, bad, c->grp2_en, phy, c->inform0, c->m610);
-	e9s_cal_cancel(phy);
+	pr_err("deep refused: cal_pm_enter(%u) ret=%d readback failures=%#x: GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x INFORM%u=%#x (want %#x) 0x610=%#x (want %#x)\n",
+	       e9s.sleep_mode, ret, bad, c->grp2_en, c->grp2_pend, c->ev_grp2,
+	       phy, c->inform0, CPU_INFORM_SLEEP, c->m610, e9s.wmask_val[0]);
+	e9s_cal_cancel(phy, "cal-enter");
 	e9s_refuse(E9810_REF_CAL);
 	return -EBUSY;
 }
@@ -911,11 +1028,12 @@ static int e9s_enter(suspend_state_t state)
 	if (ret)
 		return ret;
 	if (pm_wakeup_pending()) {
-		e9s_cal_cancel(phy);
+		e9s_cal_cancel(phy, "wakeup pending");
 		return -EBUSY;
 	}
 
-	if (crownlte_loglimit(&e9s_ll))
+	c->ll = crownlte_loglimit(&e9s_ll);
+	if (c->ll)
 		pr_info("deep: CPU_SUSPEND fn=%#x state=%#x 0x60c=%#x (required %#x) 0x610=%#x INFORM=%#x GRP2 en=%#x wdt %s%us\n",
 			E9S_PSCI_FN_CPU_SUSPEND, e9s.psci_state, c->wmask_60c,
 			e9s_required(), c->m610, c->inform0, c->grp2_en,
@@ -928,7 +1046,7 @@ static int e9s_enter(suspend_state_t state)
 	c->cnt1 = __arch_counter_get_cntpct();
 
 	if (!c->smc) {
-		e9s_cal_cancel(phy);
+		e9s_cal_cancel(phy, "no firmware call");
 		e9s_refuse(E9810_REF_CAL);
 		return -EBUSY;
 	}
@@ -949,8 +1067,42 @@ static int e9s_enter(suspend_state_t state)
 	return 0;
 }
 
+/*
+ * platform_resume_noirq(): after "Enabling non-boot CPUs" in every deep
+ * cycle that took them down. A CPU that was brought up and is not online
+ * is always reported, with what its STARTING hook recorded.
+ */
 static void e9s_wake(void)
 {
+	unsigned int cpu, missing = 0;
+
+	for_each_possible_cpu(cpu) {
+		struct e9s_hp *hp = per_cpu_ptr(&e9s_hp, cpu);
+		unsigned int phy = e9s.phycpu[cpu];
+		u32 st, inf;
+
+		if (cpu_online(cpu) || !hp->prep_cnt)
+			continue;
+		missing++;
+		st = pmu_rd(pmu_cpu_status[phy]);
+		inf = pmu_rd(PMU_CPU_INFORM(phy));
+		if (!hp->start_in_cnt)
+			pr_err("thaw: cpu%u NOT online: STARTING not reached; status=%#x INFORM=%#x\n",
+			       cpu, st, inf);
+		else if (!hp->start_out_cnt)
+			pr_err("thaw: cpu%u NOT online: STARTING entered +%llu us after CPU_ON next, CAL hooks did not return; status=%#x INFORM=%#x\n",
+			       cpu, e9s_ticks_us(hp->prep_cnt, hp->start_in_cnt),
+			       st, inf);
+		else
+			pr_err("thaw: cpu%u NOT online: STARTING CAL ret %d (returned +%llu us after CPU_ON next); status=%#x INFORM=%#x\n",
+			       cpu, hp->up_ret,
+			       e9s_ticks_us(hp->prep_cnt, hp->start_out_cnt),
+			       st, inf);
+	}
+	if (e9s_thaw_logging() || missing)
+		pr_info("thaw: done, %u of %u CPUs online\n", num_online_cpus(),
+			num_possible_cpus());
+	e9s_thaw_log_set(false);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1105,6 +1257,7 @@ static void e9s_syscore_resume(void)
 
 	if (!c->smc) {
 		pr_info("deep undo: no CPU_SUSPEND, syscore resume complete\n");
+		e9s_thaw_log_decide(!c->cal_ret);
 		return;
 	}
 
@@ -1131,6 +1284,7 @@ static void e9s_syscore_resume(void)
 	if (c->early)
 		pr_info("deep undo: CAL earlywakeup=%d CPU0 reset=%d\n", ret, ret2);
 	e9s_report_wakeup(c);
+	e9s_thaw_log_decide(!ret && !ret2);
 }
 
 static struct syscore_ops e9s_syscore_ops = {
@@ -1146,6 +1300,7 @@ static void e9s_end(void)
 	bool tmu_ok;
 	u64 ms = 0;
 
+	e9s_thaw_log_set(false);	/* .wake does not run after every failure */
 	if (c->deep) {
 		bool dpu_fault = false;
 

@@ -23,12 +23,33 @@ irq=$(sed -n '/samsung,wakeup-stat-irqno/,/>;/p' \
 # shellcheck disable=SC2086
 "$t/t" $irq
 
+# The real undo and thaw-logging functions of the driver (in file order)
+# and the arm64 PSCI CPU_ON boot, against mocks.
 driver=drivers/soc/samsung/exynos9810-sleep.c
 sed -n \
+	-e '/^static bool e9s_thaw_logging(/,/^}/p' \
+	-e '/^static void e9s_thaw_log_set(/,/^}/p' \
+	-e '/^static u64 e9s_ticks_us(/,/^}/p' \
+	-e '/^static int e9s_cpu_prepare_up(/,/^}/p' \
+	-e '/^static int e9s_cpu_starting(/,/^}/p' \
+	-e '/^static int e9s_cpu_online(/,/^}/p' \
+	-e '/^static void e9s_thaw_begin(/,/^}/p' \
+	-e '/^static void e9s_thaw_log_decide(/,/^}/p' \
 	-e '/^static void e9s_cal_cancel(/,/^}/p' \
 	-e '/^static int e9s_cal_arm(/,/^}/p' \
 	-e '/^static int e9s_enter(/,/^}/p' \
+	-e '/^static void e9s_wake(/,/^}/p' \
 	-e '/^static void e9s_syscore_resume(/,/^}/p' "$driver" > "$t/undo-driver.h"
+for f in e9s_thaw_logging e9s_thaw_log_set e9s_ticks_us e9s_cpu_prepare_up \
+	e9s_cpu_starting e9s_cpu_online e9s_thaw_begin e9s_thaw_log_decide \
+	e9s_cal_cancel e9s_cal_arm e9s_enter e9s_wake e9s_syscore_resume; do
+	grep -q "^static [a-z0-9 ]* $f(" "$t/undo-driver.h"
+done
+sed -n \
+	-e '/^bool psci_cpu_boot_log;/p' \
+	-e '/^static int cpu_psci_cpu_boot(/,/^}/p' \
+	arch/arm64/kernel/psci.c > "$t/psci-boot.h"
+grep -q '^static int cpu_psci_cpu_boot(' "$t/psci-boot.h"
 cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -O2 -I"$t" \
 	-o "$t/undo" tools/testing/crownlte/e9810-sleep-undo-test.c
 "$t/undo"

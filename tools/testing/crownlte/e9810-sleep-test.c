@@ -367,6 +367,31 @@ static void test_otg_late(void)
 	CHECK(p.backoff_ms == 60000, "two late refusals: the 60 s backoff");
 }
 
+/*
+ * deep-b follow-up: the thaw lines bypass the log limit for every cycle with
+ * a trial plan and every deep cycle that is not a clean sleep; only a clean
+ * sleep (no refusal, back through cpu_resume, CAL exit and CPU0 reset ok)
+ * without a plan is left to the limit.
+ */
+static void test_thaw_log(void)
+{
+	static const unsigned int plans[] = { 0, 1, 4 };
+	unsigned int p, slept, cal_ok;
+	int r;
+
+	for (p = 0; p < 3; p++)
+		for (r = E9810_REF_NONE; r < E9810_NR_REF; r++)
+			for (slept = 0; slept < 2; slept++)
+				for (cal_ok = 0; cal_ok < 2; cal_ok++) {
+					int clean = !plans[p] && r == E9810_REF_NONE &&
+						    slept && cal_ok;
+
+					CHECK(e9810_thaw_log_always(plans[p], r, slept, cal_ok) == !clean,
+					      "thaw log: plan %u refusal %d slept %u cal %u",
+					      plans[p], r, slept, cal_ok);
+				}
+}
+
 int main(int argc, char **argv)
 {
 	test_usb();
@@ -377,6 +402,7 @@ int main(int argc, char **argv)
 	test_stat(argc, argv);
 	test_display();
 	test_otg_late();
+	test_thaw_log();
 	printf("e9810-sleep-test: %d checks, %d failures\n", checks, fails);
 	return fails ? 1 : 0;
 }

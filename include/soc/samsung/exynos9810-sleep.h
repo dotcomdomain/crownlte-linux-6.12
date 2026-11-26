@@ -128,6 +128,21 @@ static inline unsigned int e9810_cal_bad_readback(unsigned int grp2,
 	return bad;
 }
 
+/*
+ * The return of the non-boot CPUs after a deep cycle ("thaw:" lines, PSCI
+ * CPU_ON results) is logged whatever the cycle log limit says for every
+ * cycle with a trial plan (@plan_steps) and every deep cycle that is not a
+ * clean sleep: refused (@r), not back through cpu_resume (@slept 0: no
+ * firmware call, early return, aborted), or the CAL exit / CPU0 reset
+ * failed (@cal_ok 0). A clean sleep logs it as the log limit allows.
+ */
+static inline int e9810_thaw_log_always(unsigned int plan_steps,
+					enum e9810_refusal r, int slept,
+					int cal_ok)
+{
+	return plan_steps || r != E9810_REF_NONE || !slept || !cal_ok;
+}
+
 #define E9810_BACKOFF_FIRST_MS		60000U		/* after 2 refusals in a row */
 #define E9810_BACKOFF_MAX_MS		3600000U	/* doubling, capped at 1 h */
 #define E9810_BACKOFF_AFTER		2U		/* refusals in a row */
