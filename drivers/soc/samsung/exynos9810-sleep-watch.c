@@ -108,6 +108,8 @@
 #include <linux/panic.h>
 #include <linux/panic_notifier.h>
 #include <linux/percpu.h>
+#include <linux/pid.h>
+#include <linux/pid_namespace.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
 #include <linux/rcupdate.h>
@@ -197,6 +199,7 @@ static struct e9sw {
 	u64 phase_t0;			/* local_clock() of the last phase event */
 	u8 phase;
 	bool phase_open;		/* started, not ended */
+	pid_t pm_pid;			/* fix6: the task of the last phase event */
 	struct e9sw_cb flight[E9SW_FLIGHT];
 	unsigned int flight_lost;	/* starts with no free slot */
 	struct e9sw_cb ring[E9SW_RING];
@@ -217,7 +220,7 @@ static atomic_t e9sw_out_dropped = ATOMIC_INIT(0);
 /* stage 2 only (one per boot: E9SW_ACTING is entered once) */
 static struct e9sw_cb e9sw_show[E9SW_SHOW_FLIGHT + E9SW_SHOW_DONE];
 /* the panic notifier's report only (the panic CPU, the others stopped) */
-static struct e9sw_cb e9sw_panic_show[E9SW_SHOW_FLIGHT];
+static struct e9sw_cb e9sw_panic_show[E9SW_SHOW_FLIGHT + E9SW_SHOW_DONE];
 /* the watch's own panic message, with e9sw.token */
 static char e9sw_panic_msg[E9SW_PANIC_MSG];
 /* CPU + 1 the watch calls panic(e9sw_panic_msg) on; 0: none */
@@ -546,6 +549,41 @@ static void e9sw_task_stacks(const struct e9sw_cb *show, unsigned int nf)
 }
 
 /*
+ * fix6 (sleep-1.md 20.3): r18's soft lockup report had no "in flight:"
+ * line. Its resume stalled with no device PM callback running (the PM task
+ * waited between callbacks, e.g. for a superior or an async resume that
+ * needed CPU0), and both reports listed running callbacks only. Both now
+ * say so ("in flight: none") and give the stack of the PM task, the task
+ * of the last device phase event (dpm_resume() and the others run in it),
+ * unless it is in flight already. Under rcu_read_lock(): the task is looked
+ * up by its pid, in the initial namespace (task_pid_nr()).
+ */
+static void e9sw_pm_task_stack(pid_t pid, const struct e9sw_cb *show,
+			       unsigned int nf)
+{
+	struct e9sw_cb pm = { };
+	unsigned int i;
+
+	pm.task = pid ? pid_task(find_pid_ns(pid, &init_pid_ns), PIDTYPE_PID) :
+			NULL;
+	if (!pm.task) {
+		e9sw_emit("PM task %d: not found\n", pid);
+		return;
+	}
+	for (i = 0; i < nf; i++)
+		if (show[i].task == pm.task)
+			return;		/* its stack is above */
+	if (task_curr(pm.task)) {
+		e9sw_emit("PM task %s:%d: running on cpu%u (its CPU's line, if any, has the pc)\n",
+			  pm.task->comm, pid, task_cpu(pm.task));
+		return;
+	}
+	e9sw_emit("PM task %s:%d: state %c, not in a device PM callback\n",
+		  pm.task->comm, pid, task_state_to_char(pm.task));
+	e9sw_task_stacks(&pm, 1);
+}
+
+/*
  * The CL0 watchdog after its final stop, as read back by
  * s3c2410wdt_crownlte_stop_petting_rearm() (Exynos9810 PMU 0x408
  * AUTOMATIC_WDT_RESET_DISABLE, 0x40c MASK_WDT_RESET_REQUEST).
@@ -613,6 +651,7 @@ static void e9sw_stage2(void)
 	unsigned long flags;
 	char cpus[64];
 	int ret, len = 0;
+	pid_t pm_pid;
 	bool deep;
 	u64 now;
 	u8 phase;
@@ -652,18 +691,22 @@ static void e9sw_stage2(void)
 	deep = e9sw.deep;
 	cycle = e9sw.cycle;
 	phase = e9sw.phase;
+	pm_pid = e9sw.pm_pid;
 	raw_spin_unlock_irqrestore(&e9sw.lock, flags);
 
 	/* RCU: a task_struct is freed only after a grace period */
 	rcu_read_lock();
 	for (i = 0; i < nf; i++)
 		e9sw_show_cb("in flight", &show[i], now);
+	if (!inflight)
+		e9sw_emit("in flight: none (no device PM callback runs: the PM task waits outside them, its stack below)\n");
 	e9sw_emit("%u device PM callbacks in flight (%u listed, %u not tracked), %u completed this cycle (failed %u, last %u listed)\n",
 		  inflight, nf, lost, done, failed, nd);
 	for (i = 0; i < nd; i++)
 		e9sw_show_cb("done", &show[nf + i], now);
-	/* 4. stacks of the in-flight tasks */
+	/* 4. stacks of the in-flight tasks, then the PM task's (fix6) */
 	e9sw_task_stacks(show, nf);
+	e9sw_pm_task_stack(pm_pid, show, nf);
 	rcu_read_unlock();
 	if (atomic_read(&e9sw_out_dropped))
 		pr_emerg("%d report lines not printed (output bound %u bytes: the 16 KiB ramoops records)\n",
@@ -934,6 +977,7 @@ static void e9sw_tp_phase(void *data, const char *action, int val, bool start)
 	e9sw.phase = p;
 	e9sw.phase_open = start;
 	e9sw.phase_t0 = local_clock();
+	e9sw.pm_pid = task_pid_nr(current);
 	pet = e9sw_progress(e9sw_now());
 	raw_spin_unlock_irqrestore(&e9sw.lock, flags);
 	e9sw_cl0_pet(pet);
@@ -1052,9 +1096,11 @@ static void e9sw_panic_report(unsigned int self)
 {
 	struct e9sw_cb *show = e9sw_panic_show;
 	unsigned int cpu, i, nf = 0, cycle, seq, us;
+	unsigned int inflight = 0, nd = 0, first, done = 0, lost = 0, failed = 0;
 	u64 now = e9sw_now(), awake = 0, quiet = 0;
 	bool deep, open, locked = false;
 	unsigned long flags;
+	pid_t pm_pid = 0;
 	char buf[160];
 	u8 phase;
 
@@ -1074,9 +1120,22 @@ static void e9sw_panic_report(unsigned int self)
 	if (locked) {
 		awake = e9sw_awake(&e9sw.clk, now);
 		quiet = awake - min(e9sw.clk.quiet_ns, awake);
-		for (i = 0; i < E9SW_FLIGHT && nf < E9SW_SHOW_FLIGHT; i++)
-			if (e9sw.flight[i].task)
+		for (i = 0; i < E9SW_FLIGHT; i++) {
+			if (!e9sw.flight[i].task)
+				continue;
+			inflight++;
+			if (nf < E9SW_SHOW_FLIGHT)
 				show[nf++] = e9sw.flight[i];
+		}
+		/* fix6: the last completed callbacks and the PM task too */
+		done = e9sw.done;
+		nd = min_t(unsigned int, done, min(E9SW_RING, E9SW_SHOW_DONE));
+		first = done - nd;
+		for (i = 0; i < nd; i++)
+			show[nf + i] = e9sw.ring[(first + i) % E9SW_RING];
+		lost = e9sw.flight_lost;
+		failed = e9sw.failed;
+		pm_pid = e9sw.pm_pid;
 		raw_spin_unlock(&e9sw.lock);
 	}
 	local_irq_restore(flags);
@@ -1101,6 +1160,18 @@ static void e9sw_panic_report(unsigned int self)
 	rcu_read_lock();
 	for (i = 0; i < nf; i++)
 		e9sw_show_cb("in flight", &show[i], local_clock());
+	if (!locked) {
+		e9sw_emit("in flight: not read (watch state busy)\n");
+	} else {
+		if (!inflight)
+			e9sw_emit("in flight: none (no device PM callback runs: the PM task waits outside them, its stack below)\n");
+		e9sw_emit("%u device PM callbacks in flight (%u listed, %u not tracked), %u completed this cycle (failed %u, last %u listed)\n",
+			  inflight, nf, lost, done, failed, nd);
+		for (i = 0; i < nd; i++)
+			e9sw_show_cb("done", &show[nf + i], local_clock());
+		e9sw_task_stacks(show, nf);
+		e9sw_pm_task_stack(pm_pid, show, nf);
+	}
 	rcu_read_unlock();
 }
 

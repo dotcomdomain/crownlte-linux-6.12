@@ -224,6 +224,27 @@ fn e9sw_panic_report | grep -q 'raw_spin_trylock(&e9sw.lock)' &&
 fn e9sw_panic_report | awk '/e9sw_cpu_line\(\);/{c=NR} /e9sw_irq_top\(cpu, buf, sizeof\(buf\)\);/{t=NR}
 	/e9sw_gic_spis\(false\);/{g=NR} /e9sw_show_cb\("in flight"/{f=NR} END{exit !(c && t && g && f && c < t && t < g && g < f)}' ||
 	fail "panic report content/order"
+# fix6 (sleep-1.md 20.3): both reports always have an "in flight:" line (r18
+# had none: no callback ran), the counts, and the PM task's stack after the
+# in-flight ones; the PM task is the one of the last device phase event,
+# recorded under the lock
+for f in e9sw_stage2 e9sw_panic_report; do
+	fn $f | awk '/e9sw_show_cb\("in flight"/ && !i{i=NR} /e9sw_emit\("in flight: none /{n=NR}
+		/device PM callbacks in flight/{c=NR} /e9sw_task_stacks\(show, nf\);/{s=NR}
+		/e9sw_pm_task_stack\(pm_pid, show, nf\);/{p=NR}
+		END{exit !(i && n && c && s && p && i < n && n < c && c < s && s < p)}' ||
+		fail "$f: in-flight part (fix6)"
+done
+fn e9sw_panic_report | grep -qF 'e9sw_emit("in flight: not read (watch state busy)' ||
+	fail "panic report: no line when the watch state is busy"
+fn e9sw_tp_phase | awk '/raw_spin_lock_irqsave/{l=1} /raw_spin_unlock_irqrestore/{l=0}
+	l && /e9sw.pm_pid = task_pid_nr\(current\);/{ok=1} END{exit !ok}' ||
+	fail "PM task not recorded under the lock"
+fn e9sw_pm_task_stack | grep -q 'find_pid_ns(pid, &init_pid_ns)' &&
+	fn e9sw_pm_task_stack | grep -q 'e9sw_task_stacks(&pm, 1);' ||
+	fail "PM task stack not through the bounded stack lines"
+fn e9sw_pm_task_stack | grep -qE 'pr_emerg|GFP_KERNEL|mutex_|(^|[^_])spin_lock' &&
+	fail "PM task stack prints unbounded or may sleep"
 # fix4 item 1: the CL0 window from the arming to the end of dpm_complete;
 # progress pets only outside e9sw.lock; the ops of the watchdog core gated
 fn e9sw_arm | awk '/s3c2410wdt_crownlte_sleep_hold\(true\);/{h=NR} /WRITE_ONCE\(e9sw.armed, true\);/{a=NR}
