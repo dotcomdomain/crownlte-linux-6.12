@@ -84,6 +84,11 @@ enum e9810_refusal {
 	 * suspend would isolate the PHY, so the PHY check cannot see it.
 	 */
 	E9810_REF_OTG_HOST,
+	/*
+	 * sleep-1.md 20: no GPIO pad snapshot at .enter; the CAL exit would
+	 * release the pad retention onto reset GPIO registers.
+	 */
+	E9810_REF_PADS,
 	E9810_NR_REF
 };
 
@@ -99,6 +104,8 @@ enum e9810_fault {
 	/* deep-b fix2 (Sol R1): */
 	E9810_FAULT_THAW,	/* a non-boot CPU was not online after the cycle */
 	E9810_FAULT_DISARM,	/* CPU0's SYS_SLEEP hand-off did not read back disarmed */
+	/* sleep-1.md 20: the GPIO pads were not fully restored before the CAL exit */
+	E9810_FAULT_PADS,
 	E9810_NR_FAULT
 };
 
@@ -513,9 +520,44 @@ e9810_plan_verdict(const struct e9810_plan_obs *o, const char **why)
 	return E9810_PLAN_PASS;
 }
 
+/*
+ * sleep-1.md 20: the GPIO pad restore in syscore resume, before the CAL
+ * exit releases the pad retention. Good only if every bank of the .enter
+ * snapshot (@saved > 0) was written back (@restored, or -errno) and every
+ * register read back as written (@mismatch 0); anything else is a fault.
+ */
+static inline int e9810_pads_ok(int saved, int restored, unsigned int mismatch)
+{
+	return saved > 0 && restored == saved && !mismatch;
+}
+
 /* e9810-sleep-pure-end */
 
 #ifdef __KERNEL__
+
+#if IS_ENABLED(CONFIG_PINCTRL_SAMSUNG)
+/*
+ * sleep-1.md 20 (pinctrl-samsung.c): the pad registers of the controllers
+ * SYS_SLEEP resets, saved in .enter and written back in syscore resume
+ * before the CAL exit. Interrupts off, CPU0 alone. Save: banks (> 0), 0
+ * with no such controller bound, or -errno. Restore: banks, -ENODATA
+ * without a snapshot, or -errno; @mismatch counts registers that did not
+ * read back.
+ */
+int samsung_pinctrl_sys_sleep_save(void);
+int samsung_pinctrl_sys_sleep_restore(unsigned int *mismatch);
+#else
+static inline int samsung_pinctrl_sys_sleep_save(void)
+{
+	return -ENODEV;
+}
+
+static inline int samsung_pinctrl_sys_sleep_restore(unsigned int *mismatch)
+{
+	*mismatch = 0;
+	return -ENODEV;
+}
+#endif
 
 #if IS_ENABLED(CONFIG_PINCTRL_EXYNOS)
 /*

@@ -219,6 +219,8 @@ struct samsung_pin_bank {
 	raw_spinlock_t slock;
 
 	u32 pm_save[PINCFG_TYPE_NUM + 1]; /* +1 to handle double CON registers*/
+	/* crownlte: the SYS_SLEEP entry snapshot (samsung_pinctrl_sys_sleep_save()) */
+	u32 sys_sleep_save[PINCFG_TYPE_NUM + 1];
 };
 
 /**
@@ -272,6 +274,10 @@ struct samsung_retention_data {
  *	device suspend, see samsung_pinctrl_suspend()
  * @resume: platform specific resume callback, executed during pin controller
  *	device suspend, see samsung_pinctrl_resume()
+ * @sys_sleep_pads: crownlte: the SoC's system sleep resets this controller's
+ *	pad registers while its pads stay latched until a platform sequence
+ *	releases them; the platform saves and restores them around that release
+ *	(samsung_pinctrl_sys_sleep_save()/_restore()).
  *
  * External wakeup interrupts must define at least eint_wkup_init,
  * retention_data and suspend in order for proper suspend/resume to work.
@@ -287,6 +293,7 @@ struct samsung_pin_ctrl {
 	void		(*pud_value_init)(struct samsung_pinctrl_drv_data *drvdata);
 	void		(*suspend)(struct samsung_pin_bank *bank);
 	void		(*resume)(struct samsung_pin_bank *bank);
+	bool		sys_sleep_pads;
 };
 
 /**

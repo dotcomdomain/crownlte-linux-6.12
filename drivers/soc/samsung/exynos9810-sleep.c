@@ -179,6 +179,7 @@ static const char * const ref_name[E9810_NR_REF] = {
 	[E9810_REF_STATE] = "not-cpu0-alone",
 	[E9810_REF_SYSCORE] = "later-syscore-failed",
 	[E9810_REF_OTG_HOST] = "otg-host-after-arbitration",
+	[E9810_REF_PADS] = "no-gpio-pad-snapshot",
 };
 
 static const char * const fault_name[E9810_NR_FAULT] = {
@@ -191,6 +192,7 @@ static const char * const fault_name[E9810_NR_FAULT] = {
 	[E9810_FAULT_HOOKS] = "hotplug-hook",
 	[E9810_FAULT_THAW] = "cpu-not-back",
 	[E9810_FAULT_DISARM] = "cpu0-disarm",
+	[E9810_FAULT_PADS] = "gpio-pads-not-restored",
 };
 
 struct e9s_hp {
@@ -225,6 +227,10 @@ struct e9s_cycle {
 	int core_step;			/* suspend_syscore_step() when .enter was skipped */
 	u32 online_before;		/* CPUs online at .prepare (bit per CPU) */
 	u32 cpus_missing;		/* of those, not online at .wake */
+	/* sleep-1.md 20: GPIO pads of the domains SYS_SLEEP resets */
+	int pads_saved;			/* banks in the .enter snapshot, or -errno */
+	int pads_restored;		/* banks written back before the CAL exit */
+	unsigned int pads_mismatch;	/* registers that did not read back */
 };
 
 #define E9S_PLAN_MAX		4
@@ -1148,6 +1154,21 @@ static int e9s_enter(suspend_state_t state)
 	if (pm_wakeup_pending())
 		return -EBUSY;
 
+	/*
+	 * sleep-1.md 20: the pad registers of FSYS0/FSYS1/PERIC0/PERIC1 as
+	 * the pads latch them (every device suspend callback has run); syscore
+	 * resume writes them back before the CAL exit releases the pad
+	 * retention. Without a snapshot no deep sleep: the release would land
+	 * on reset GPIO registers (codec and BT expander reset, Wi-Fi off).
+	 */
+	c->pads_saved = samsung_pinctrl_sys_sleep_save();
+	if (c->pads_saved <= 0) {
+		e9s_note(true, "deep refused: no GPIO pad snapshot (%d): the pad retention release would run on reset GPIO registers\n",
+			 c->pads_saved);
+		e9s_refuse(E9810_REF_PADS);
+		return -EBUSY;
+	}
+
 	phy = e9s.phycpu[smp_processor_id()];
 	ret = e9s_cal_arm(phy);
 	if (ret)
@@ -1382,6 +1403,7 @@ static void e9s_syscore_resume(void)
 	struct e9s_cycle *c = &e9s.cyc;
 	unsigned int b, phy0 = e9s.phycpu[smp_processor_id()];
 	int ret, ret2;
+	bool pads_ok;
 
 	if (!c->syscore_ready)
 		return;
@@ -1418,6 +1440,23 @@ static void e9s_syscore_resume(void)
 	for (b = 0; b < ALIVE_NR_WAKE_BANKS; b++)
 		c->eint_pend[b] = readl(e9s.alive + ALIVE_EINT_PEND(b));
 
+	/*
+	 * sleep-1.md 20: the pads first, while the retention still holds
+	 * them; cal_pm_exit() releases it (TOP, SPI, BOOTLDO, PCIE, UART).
+	 * An early return restores too (the values are what the registers
+	 * hold if nothing was lost). Not fully restored: a fault, no further
+	 * deep sleep this boot.
+	 */
+	c->pads_restored = samsung_pinctrl_sys_sleep_restore(&c->pads_mismatch);
+	pads_ok = e9810_pads_ok(c->pads_saved, c->pads_restored,
+				c->pads_mismatch);
+	if (!pads_ok)
+		e9s_fault(E9810_FAULT_PADS);
+	if (!pads_ok || c->ll)
+		e9s_note(!pads_ok, "deep: GPIO pads %s before the CAL %s: %d of %d banks, %u registers did not read back\n",
+			 pads_ok ? "restored" : "NOT restored",
+			 c->early ? "earlywakeup" : "exit (pad retention release)",
+			 c->pads_restored, c->pads_saved, c->pads_mismatch);
 	if (c->early)
 		e9s_note(false, "deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
 			 c->psci_ret);

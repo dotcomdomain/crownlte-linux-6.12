@@ -1193,12 +1193,21 @@ static const struct samsung_pin_ctrl exynos9810_pin_ctrl[] __initconst = {
 		.suspend        = exynos_pinctrl_suspend,
 		.resume         = exynos_pinctrl_resume,
 	}, {
-		/* pin-controller instance 4 FSYS0 data */
+		/*
+		 * pin-controller instance 4 FSYS0 data. sys_sleep_pads on 4-7:
+		 * SYS_SLEEP powers FSYS0 off and resets the TOP logic (PERIC0,
+		 * PERIC1, FSYS1); the CAL exit releases their pad retention
+		 * (sleep-1.md 20). The other controllers stay with the PM ops
+		 * alone, as before (ALIVE and CMGP banks have no pad registers
+		 * to lose; 4.9 also restored CHUB in syscore, which the SLEEP
+		 * sequence does not power down).
+		 */
 		.pin_banks      = exynos9810_pin_banks4,
 		.nr_banks       = ARRAY_SIZE(exynos9810_pin_banks4),
 		.eint_gpio_init = exynos_eint_gpio_init,
 		.suspend        = exynos_pinctrl_suspend,
 		.resume         = exynos_pinctrl_resume,
+		.sys_sleep_pads = true,
 	}, {
 		/* pin-controller instance 5 FSYS1 data */
 		.pin_banks      = exynos9810_pin_banks5,
@@ -1206,6 +1215,7 @@ static const struct samsung_pin_ctrl exynos9810_pin_ctrl[] __initconst = {
 		.eint_gpio_init = exynos_eint_gpio_init,
 		.suspend        = exynos_pinctrl_suspend,
 		.resume         = exynos_pinctrl_resume,
+		.sys_sleep_pads = true,
 	}, {
 		/* pin-controller instance 6 PERIC0 data */
 		.pin_banks      = exynos9810_pin_banks6,
@@ -1213,6 +1223,7 @@ static const struct samsung_pin_ctrl exynos9810_pin_ctrl[] __initconst = {
 		.eint_gpio_init = exynos_eint_gpio_init,
 		.suspend        = exynos_pinctrl_suspend,
 		.resume         = exynos_pinctrl_resume,
+		.sys_sleep_pads = true,
 	}, {
 		/* pin-controller instance 7 PERIC1 data */
 		.pin_banks      = exynos9810_pin_banks7,
@@ -1220,6 +1231,7 @@ static const struct samsung_pin_ctrl exynos9810_pin_ctrl[] __initconst = {
 		.eint_gpio_init = exynos_eint_gpio_init,
 		.suspend        = exynos_pinctrl_suspend,
 		.resume         = exynos_pinctrl_resume,
+		.sys_sleep_pads = true,
 	}, {
 		/* pin-controller instance 8 VTS data */
 		.pin_banks      = exynos9810_pin_banks8,

@@ -127,6 +127,8 @@ struct e9s_cycle {
 	bool ll, thaw_log;
 	int core_step;
 	u32 online_before, cpus_missing;
+	int pads_saved, pads_restored;
+	unsigned int pads_mismatch;
 };
 
 struct e9s_hp {
@@ -175,6 +177,10 @@ static struct {
 	unsigned int cpu, online;	/* the running CPU, online mask */
 	unsigned int online_at_prepare;
 	u64 cnt;
+	/* sleep-1.md 20: the pinctrl pad snapshot */
+	int pads_save_ret, pads_restore_ret;
+	bool pads_restore_override;
+	unsigned int pads_mismatch, pad_saves, pad_restores;
 } mock;
 
 static u32 pmu_rd(u32 off)
@@ -392,6 +398,28 @@ static int cal_pm_earlywakeup(unsigned int mode)
 	return 0;
 }
 
+/*
+ * sleep-1.md 20: the snapshot is taken in .enter before the CAL arm, the
+ * restore runs in syscore resume before the CAL exit (or earlywakeup)
+ * that releases the pad retention.
+ */
+static int samsung_pinctrl_sys_sleep_save(void)
+{
+	assert(!mock.enters && !mock.psci_calls);
+	mock.pad_saves++;
+	return mock.pads_save_ret;
+}
+
+static int samsung_pinctrl_sys_sleep_restore(unsigned int *mismatch)
+{
+	assert(mock.psci_calls == 1 && !mock.exits && !mock.earlywakes);
+	assert(mock.pad_saves == 1);
+	mock.pad_restores++;
+	*mismatch = mock.pads_mismatch;
+	return mock.pads_restore_override ? mock.pads_restore_ret :
+					    mock.pads_save_ret;
+}
+
 static unsigned int calls_line;	/* "CPU_ON call" printed for this SMC */
 
 static int mock_cpu_on(unsigned long mpidr, unsigned long entry)
@@ -422,6 +450,7 @@ static void reset(void)
 	mock = (typeof(mock)){
 		.en = OFFLINE_BITS, .events = OFFLINE_BITS, .pending = OFFLINE_BITS,
 		.online = 1, .online_at_prepare = 0xff, .cnt = 1000000,
+		.pads_save_ret = 14,
 	};
 	e9s.cyc = (struct e9s_cycle){ .syscore_ready = true };
 	e9s.plan_n = 0;
@@ -607,6 +636,100 @@ static void core_after_syscore(bool later_fails, bool core_test)
 
 static unsigned int undo_scenarios;
 
+/*
+ * sleep-1.md 20: the GPIO pad snapshot gates the CAL arm, its restore
+ * precedes the CAL exit (asserted in the mock), and anything short of a
+ * full restore is a fault while the exit still runs.
+ */
+static void test_pads(void)
+{
+	static const int bad_saves[] = { 0, -EIO, -ENODEV };
+	unsigned int i;
+
+	/* logged (trial plan or log limit): the line before the exit's lines */
+	reset();
+	e9s_ll = 1;
+	assert(enter_irqoff() == 0 && e9s.cyc.slept);
+	resume_irqoff();
+	assert(mock.pad_restores == 1 && mock.exits == 1 && !mock.faults);
+	e9s_notes_flush();
+	assert(count("deep: GPIO pads restored before the CAL exit (pad retention release): 14 of 14 banks, 0 registers did not read back\n") == 1);
+	assert(first("deep: GPIO pads") > first("deep: CPU_SUSPEND"));
+	undo_scenarios++;
+
+	reset();
+	e9s_ll = 1;
+	mock.psci_error = -EOPNOTSUPP;
+	assert(enter_irqoff() == 0 && e9s.cyc.early);
+	resume_irqoff();
+	assert(mock.pad_restores == 1 && mock.earlywakes == 1 && !mock.faults);
+	e9s_notes_flush();
+	assert(count("deep: GPIO pads restored before the CAL earlywakeup: 14 of 14 banks, 0 registers did not read back\n") == 1);
+	assert(first("deep: GPIO pads") < first("deep undo: CPU_SUSPEND returned"));
+	undo_scenarios++;
+
+	/* no snapshot: refused before the CAL arm, nothing to restore */
+	for (i = 0; i < sizeof(bad_saves) / sizeof(bad_saves[0]); i++) {
+		char want[160];
+
+		reset();
+		mock.pads_save_ret = bad_saves[i];
+		assert(enter_irqoff() == -EBUSY);
+		assert(mock.refusal == E9810_REF_PADS && e9s.cyc.refusal == E9810_REF_PADS);
+		assert(!mock.enters && !mock.psci_calls && !mock.disarms);
+		resume_irqoff();
+		assert(!mock.pad_restores && !mock.exits && !mock.earlywakes);
+		assert(!mock.faults);
+		e9s_notes_flush();
+		snprintf(want, sizeof(want),
+			 "deep refused: no GPIO pad snapshot (%d): the pad retention release would run on reset GPIO registers\n",
+			 bad_saves[i]);
+		assert(count(want) == 1);
+		undo_scenarios++;
+	}
+
+	/* a register that does not read back: fault, logged as an error, exit runs */
+	reset();
+	mock.pads_mismatch = 2;
+	assert(enter_irqoff() == 0);
+	resume_irqoff();
+	assert(mock.faults == BIT(E9810_FAULT_PADS) && mock.exits == 1);
+	check_disarm();
+	e9s_notes_flush();
+	assert(count("deep: GPIO pads NOT restored before the CAL exit (pad retention release): 14 of 14 banks, 2 registers did not read back\n") == 1);
+	undo_scenarios++;
+
+	/* fewer banks, or an error: fault */
+	reset();
+	mock.pads_restore_override = true;
+	mock.pads_restore_ret = 13;
+	assert(enter_irqoff() == 0);
+	resume_irqoff();
+	assert(mock.faults == BIT(E9810_FAULT_PADS) && mock.exits == 1);
+	e9s_notes_flush();
+	assert(has("deep: GPIO pads NOT restored before the CAL exit (pad retention release): 13 of 14 banks"));
+	undo_scenarios++;
+
+	reset();
+	mock.pads_restore_override = true;
+	mock.pads_restore_ret = -ENODATA;
+	mock.psci_error = -EOPNOTSUPP;
+	assert(enter_irqoff() == 0 && e9s.cyc.early);
+	resume_irqoff();
+	assert(mock.faults == BIT(E9810_FAULT_PADS) && mock.earlywakes == 1);
+	e9s_notes_flush();
+	assert(has("deep: GPIO pads NOT restored before the CAL earlywakeup: -61 of 14 banks"));
+	undo_scenarios++;
+
+	/* a cancel after the snapshot (no SMC): registers kept, no restore */
+	reset();
+	mock.wake_at = 2;
+	assert(enter_irqoff() == -EBUSY);
+	resume_irqoff();
+	assert(mock.pad_saves == 1 && !mock.pad_restores && !mock.faults);
+	undo_scenarios++;
+}
+
 static void test_undo(void)
 {
 	reset();
@@ -701,20 +824,27 @@ static void test_undo(void)
 	assert(enter_irqoff() == 0 && e9s.cyc.early);
 	resume_irqoff();
 	assert(mock.psci_calls == 1 && mock.earlywakes == 1 && !mock.exits);
+	assert(mock.pad_saves == 1 && mock.pad_restores == 1);
+	assert(!(mock.faults & BIT(E9810_FAULT_PADS)));
 	check_disarm();
 	e9s_notes_flush();
 	assert(count("deep undo: CAL earlywakeup=0 CPU0 reset=0") == 1);
 	assert(!has("deep undo: disarm"));
+	assert(!has("GPIO pads"));	/* quiet when clean and not logged */
 	undo_scenarios++;
 
 	reset();
 	assert(enter_irqoff() == 0 && e9s.cyc.slept);
 	resume_irqoff();
 	assert(mock.psci_calls == 1 && mock.exits == 1 && !mock.earlywakes);
+	assert(mock.pad_saves == 1 && mock.pad_restores == 1 && !mock.faults);
 	check_disarm();
 	e9s_notes_flush();
 	assert(!has("deep undo:"));
+	assert(!has("GPIO pads"));
 	undo_scenarios++;
+
+	test_pads();
 }
 
 /* Sol R1-1: why .enter did not run, from the suspend core's record. */
@@ -880,15 +1010,20 @@ static void test_thaw_log(void)
 	assert(mock.online == 0xff && !nlines && outcome() == E9810_OUT_SLEPT);
 	scenarios++;
 
-	/* clean sleep, log limit allows the CPU_SUSPEND line: logged too */
+	/*
+	 * clean sleep, log limit allows the CPU_SUSPEND line: logged too,
+	 * with the GPIO pad restore line (sleep-1.md 20)
+	 */
 	reset();
 	e9s_ll = 1;
 	cycle(0, true);
-	assert(mock.ll_calls == 1 && !nlines && e9s_notes.n == 1);
+	assert(mock.ll_calls == 1 && !nlines && e9s_notes.n == 2);
 	thaw(0, 0);
 	check_thaw_logged();
 	assert(count("deep: CPU_SUSPEND") == 1);
 	assert(first("deep: CPU_SUSPEND") < first("thaw: cpu1 CPU_ON next"));
+	assert(count("deep: GPIO pads restored before the CAL exit") == 1);
+	assert(first("deep: GPIO pads") < first("thaw: cpu1 CPU_ON next"));
 	scenarios++;
 
 	/* clean sleep while a trial plan runs: logged, whatever the limit */

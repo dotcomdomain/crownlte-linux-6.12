@@ -464,6 +464,26 @@ static void test_cpu0_armed(void)
 	      "other CPUs' bits do not arm CPU0");
 }
 
+/*
+ * sleep-1.md 20: the GPIO pad restore before the CAL exit is good only
+ * when every saved bank came back and read back; both enums appended.
+ */
+static void test_pads(void)
+{
+	CHECK(E9810_REF_PADS == E9810_REF_OTG_HOST + 1 &&
+	      E9810_NR_REF == E9810_REF_PADS + 1, "pads refusal appended");
+	CHECK(E9810_FAULT_PADS == E9810_FAULT_DISARM + 1 &&
+	      E9810_NR_FAULT == E9810_FAULT_PADS + 1, "pads fault appended");
+	CHECK(e9810_pads_ok(14, 14, 0), "pads: all restored, read back");
+	CHECK(!e9810_pads_ok(14, 14, 1), "pads: one register not read back");
+	CHECK(!e9810_pads_ok(14, 13, 0), "pads: a bank missing");
+	CHECK(!e9810_pads_ok(14, 15, 0), "pads: a bank more than saved");
+	CHECK(!e9810_pads_ok(14, -61, 0), "pads: no snapshot at the restore");
+	CHECK(!e9810_pads_ok(14, -5, 0), "pads: clock error");
+	CHECK(!e9810_pads_ok(0, 0, 0), "pads: nothing saved is never good");
+	CHECK(!e9810_pads_ok(-5, -5, 0), "pads: a failed save is never good");
+}
+
 int main(int argc, char **argv)
 {
 	test_usb();
@@ -478,6 +498,7 @@ int main(int argc, char **argv)
 	test_cycle_outcome();
 	test_enter_skipped();
 	test_cpu0_armed();
+	test_pads();
 	printf("e9810-sleep-test: %d checks, %d failures\n", checks, fails);
 	return fails ? 1 : 0;
 }
