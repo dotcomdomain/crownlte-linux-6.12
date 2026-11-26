@@ -126,7 +126,7 @@ fn e9sw_disarm | awk '/raw_spin_unlock_irqrestore/{u=NR} /hrtimer_cancel\(&e9sw.
 # re-assert of CL0 (fix3), the flag, the panic
 fn e9sw_stage2 | awk '/atomic_add\(E9SW_WDT_RESERVE, &e9sw_out\);/ && !v{v=NR}
 	/stop_petting_rearm/ && !w{w=NR} /e9sw_wdt_report\(ret, &proof\)/ && !r{r=NR}
-	/e9sw_show_cb\("in flight"/ && !i{i=NR} /e9sw_task_stacks\(show, nf\);/ && !s{s=NR}
+	/e9sw_show_cb\("in flight"/ && !i{i=NR} /e9sw_task_stacks\(show, nf, pm_task\);/ && !s{s=NR}
 	/e9sw_wdt_reassert\("sleep watch: before its panic"\);/ && !x{x=NR}
 	/WRITE_ONCE\(e9sw_panic_cpu, smp_processor_id\(\) \+ 1\)/ && !f{f=NR} /panic\("%s", e9sw_panic_msg\)/ && !p{p=NR}
 	/e9sw_emit|pr_emerg/ && !e{e=NR}
@@ -225,23 +225,31 @@ fn e9sw_panic_report | awk '/e9sw_cpu_line\(\);/{c=NR} /e9sw_irq_top\(cpu, buf, 
 	/e9sw_gic_spis\(false\);/{g=NR} /e9sw_show_cb\("in flight"/{f=NR} END{exit !(c && t && g && f && c < t && t < g && g < f)}' ||
 	fail "panic report content/order"
 # fix6 (sleep-1.md 20.3): both reports always have an "in flight:" line (r18
-# had none: no callback ran), the counts, and the PM task's stack after the
-# in-flight ones; the PM task is the one of the last device phase event,
-# recorded under the lock
+# had none: no callback ran) and the counts; the PM task is the one of the
+# last device phase event, recorded under the lock. uart-a fix2 (Sol R1-5,
+# 20.6): the PM task's stack comes first, then the in-flight tasks' stacks,
+# which leave the PM task out, so the stack quota cannot skip it
 for f in e9sw_stage2 e9sw_panic_report; do
 	fn $f | awk '/e9sw_show_cb\("in flight"/ && !i{i=NR} /e9sw_emit\("in flight: none /{n=NR}
-		/device PM callbacks in flight/{c=NR} /e9sw_task_stacks\(show, nf\);/{s=NR}
-		/e9sw_pm_task_stack\(pm_pid, show, nf\);/{p=NR}
-		END{exit !(i && n && c && s && p && i < n && n < c && c < s && s < p)}' ||
-		fail "$f: in-flight part (fix6)"
+		/device PM callbacks in flight/{c=NR} /e9sw_task_stacks\(show, nf, pm_task\);/{s=NR}
+		/pm_task = e9sw_pm_task_stack\(pm_pid, show, nf\);/{p=NR}
+		/e9sw_task_stacks\(show, nf\)/{old=NR}
+		END{exit !(i && n && c && s && p && !old && i < n && n < c && c < p && p < s)}' ||
+		fail "$f: in-flight part (fix6, PM task first: fix2)"
 done
+fn e9sw_task_stacks | grep -qF 'if (show[i].task == skip || task_curr(show[i].task))' ||
+	fail "in-flight stacks do not leave the PM task out"
+fn e9sw_pm_task_stack | awk '/return NULL;/{z++} /return pm.task;/{r++}
+	/inflight \? "in a device PM callback \(listed above\)"/{l=1}
+	/its stack is above/{old=1} END{exit !(z == 1 && r == 2 && l && !old)}' ||
+	fail "PM task: its stack is not always printed when it is in flight"
 fn e9sw_panic_report | grep -qF 'e9sw_emit("in flight: not read (watch state busy)' ||
 	fail "panic report: no line when the watch state is busy"
 fn e9sw_tp_phase | awk '/raw_spin_lock_irqsave/{l=1} /raw_spin_unlock_irqrestore/{l=0}
 	l && /e9sw.pm_pid = task_pid_nr\(current\);/{ok=1} END{exit !ok}' ||
 	fail "PM task not recorded under the lock"
 fn e9sw_pm_task_stack | grep -q 'find_pid_ns(pid, &init_pid_ns)' &&
-	fn e9sw_pm_task_stack | grep -q 'e9sw_task_stacks(&pm, 1);' ||
+	fn e9sw_pm_task_stack | grep -q 'e9sw_task_stacks(&pm, 1, NULL);' ||
 	fail "PM task stack not through the bounded stack lines"
 fn e9sw_pm_task_stack | grep -qE 'pr_emerg|GFP_KERNEL|mutex_|(^|[^_])spin_lock' &&
 	fail "PM task stack prints unbounded or may sleep"
@@ -375,4 +383,18 @@ grep -q '^#define S3C2410_WDT_BACKSTOP_TIMEOUT[[:space:]]*S3C2410_WDT_SUSPEND_TI
 	fail "backstop timeout definition"
 [ -n "$pt" ] && [ -n "$sus" ] && [ "$pt" -gt 0 ] && [ $((pt + 15)) -le "$sus" ] ||
 	fail "panic=$pt restart not at least 15 s before the CL0 backstop ($sus s)"
+# uart-a fix2 (Sol R1-5): the stack lines themselves, run against mocked
+# tasks (e9810-sleep-watch-stack-test.c): the PM task's stack first and
+# always, the in-flight quota for the others
+{
+	sed -n '/^#define E9SW_\(LINE\|NAME\|STACKS\|STACK_DEPTH\)[[:space:]]/p' "$drv"
+	sed -n '/^struct e9sw_cb {$/,/^};$/p' "$drv"
+	fn e9sw_task_stacks
+	fn e9sw_pm_task_stack
+} > "$t/watch-stacks.h"
+[ "$(grep -c '^#define E9SW_' "$t/watch-stacks.h")" = 4 ] || fail "stack test constants"
+cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Wno-format -O2 -I"$t" \
+	-o "$t/stacks" tools/testing/crownlte/e9810-sleep-watch-stack-test.c ||
+	fail "stack test build"
+"$t/stacks" || fail "stack test"
 echo "e9810-sleep-watch-test.sh: structure and DT wiring OK"

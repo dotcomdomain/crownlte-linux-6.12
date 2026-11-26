@@ -517,10 +517,11 @@ static void e9sw_show_cb(const char *what, const struct e9sw_cb *c, u64 now)
  * Stacks of in-flight tasks not running now (a running one's CPU line has
  * its pc), under rcu_read_lock(): at most E9SW_STACKS, E9SW_STACK_DEPTH
  * frames each, one line through e9sw_emit(), so the bytes really printed
- * are counted. Without CONFIG_STACKTRACE (the stack API is not declared)
- * one line says so.
+ * are counted; @skip (the PM task, printed first) is left out. Without
+ * CONFIG_STACKTRACE (the stack API is not declared) one line says so.
  */
-static void e9sw_task_stacks(const struct e9sw_cb *show, unsigned int nf)
+static void e9sw_task_stacks(const struct e9sw_cb *show, unsigned int nf,
+			     const struct task_struct *skip)
 {
 #ifdef CONFIG_STACKTRACE
 	unsigned int i, stacks = 0;
@@ -531,7 +532,7 @@ static void e9sw_task_stacks(const struct e9sw_cb *show, unsigned int nf)
 		unsigned int n, k;
 		int sl = 0;
 
-		if (task_curr(show[i].task))
+		if (show[i].task == skip || task_curr(show[i].task))
 			continue;
 		n = stack_trace_save_tsk(show[i].task, ent, ARRAY_SIZE(ent), 0);
 		st[0] = '\0';
@@ -554,33 +555,41 @@ static void e9sw_task_stacks(const struct e9sw_cb *show, unsigned int nf)
  * waited between callbacks, e.g. for a superior or an async resume that
  * needed CPU0), and both reports listed running callbacks only. Both now
  * say so ("in flight: none") and give the stack of the PM task, the task
- * of the last device phase event (dpm_resume() and the others run in it),
- * unless it is in flight already. Under rcu_read_lock(): the task is looked
- * up by its pid, in the initial namespace (task_pid_nr()).
+ * of the last device phase event (dpm_resume() and the others run in it).
+ * uart-a fix2 (Sol R1-5, 20.6): its stack comes first, before the stacks
+ * of the in-flight tasks, which leave it out: four other blocked tasks
+ * can no longer use up the stack quota ahead of it. Under
+ * rcu_read_lock(): the task is looked up by its pid, in the initial
+ * namespace (task_pid_nr()). Return: the PM task (for the skip), or NULL.
  */
-static void e9sw_pm_task_stack(pid_t pid, const struct e9sw_cb *show,
-			       unsigned int nf)
+static const struct task_struct *e9sw_pm_task_stack(pid_t pid,
+						    const struct e9sw_cb *show,
+						    unsigned int nf)
 {
 	struct e9sw_cb pm = { };
+	bool inflight = false;
 	unsigned int i;
 
 	pm.task = pid ? pid_task(find_pid_ns(pid, &init_pid_ns), PIDTYPE_PID) :
 			NULL;
 	if (!pm.task) {
 		e9sw_emit("PM task %d: not found\n", pid);
-		return;
+		return NULL;
 	}
 	for (i = 0; i < nf; i++)
 		if (show[i].task == pm.task)
-			return;		/* its stack is above */
+			inflight = true;
 	if (task_curr(pm.task)) {
 		e9sw_emit("PM task %s:%d: running on cpu%u (its CPU's line, if any, has the pc)\n",
 			  pm.task->comm, pid, task_cpu(pm.task));
-		return;
+		return pm.task;
 	}
-	e9sw_emit("PM task %s:%d: state %c, not in a device PM callback\n",
-		  pm.task->comm, pid, task_state_to_char(pm.task));
-	e9sw_task_stacks(&pm, 1);
+	e9sw_emit("PM task %s:%d: state %c, %s\n", pm.task->comm, pid,
+		  task_state_to_char(pm.task),
+		  inflight ? "in a device PM callback (listed above)" :
+			     "not in a device PM callback");
+	e9sw_task_stacks(&pm, 1, NULL);
+	return pm.task;
 }
 
 /*
@@ -651,6 +660,7 @@ static void e9sw_stage2(void)
 	unsigned long flags;
 	char cpus[64];
 	int ret, len = 0;
+	const struct task_struct *pm_task;
 	pid_t pm_pid;
 	bool deep;
 	u64 now;
@@ -704,9 +714,9 @@ static void e9sw_stage2(void)
 		  inflight, nf, lost, done, failed, nd);
 	for (i = 0; i < nd; i++)
 		e9sw_show_cb("done", &show[nf + i], now);
-	/* 4. stacks of the in-flight tasks, then the PM task's (fix6) */
-	e9sw_task_stacks(show, nf);
-	e9sw_pm_task_stack(pm_pid, show, nf);
+	/* 4. the PM task's stack (fix6), then the other in-flight tasks' (fix2) */
+	pm_task = e9sw_pm_task_stack(pm_pid, show, nf);
+	e9sw_task_stacks(show, nf, pm_task);
 	rcu_read_unlock();
 	if (atomic_read(&e9sw_out_dropped))
 		pr_emerg("%d report lines not printed (output bound %u bytes: the 16 KiB ramoops records)\n",
@@ -1097,6 +1107,7 @@ static void e9sw_panic_report(unsigned int self)
 	struct e9sw_cb *show = e9sw_panic_show;
 	unsigned int cpu, i, nf = 0, cycle, seq, us;
 	unsigned int inflight = 0, nd = 0, first, done = 0, lost = 0, failed = 0;
+	const struct task_struct *pm_task;
 	u64 now = e9sw_now(), awake = 0, quiet = 0;
 	bool deep, open, locked = false;
 	unsigned long flags;
@@ -1169,8 +1180,8 @@ static void e9sw_panic_report(unsigned int self)
 			  inflight, nf, lost, done, failed, nd);
 		for (i = 0; i < nd; i++)
 			e9sw_show_cb("done", &show[nf + i], local_clock());
-		e9sw_task_stacks(show, nf);
-		e9sw_pm_task_stack(pm_pid, show, nf);
+		pm_task = e9sw_pm_task_stack(pm_pid, show, nf);
+		e9sw_task_stacks(show, nf, pm_task);
 	}
 	rcu_read_unlock();
 }
