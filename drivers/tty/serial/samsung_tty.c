@@ -172,16 +172,29 @@ struct s3c24xx_uart_port {
 	 * written to the FIFO and each TX start/stop, so the IRQ handler can
 	 * tell an entry that did nothing;
 	 * tx_parked: no FIFO writes across a deep suspend of a live tty;
-	 * irq_parked: the live tty's IRQ disabled after a failed restore.
+	 * irq_parked: the port's IRQ disabled after a failed restore or a
+	 * storm;
+	 * failed (fix3): a restore or set_termios that did not read back, or
+	 * an IRQ storm; no register access, no context saved, and the next
+	 * startup reinitialises the port (exynos9810_uart_reinit());
+	 * tx_starts: TX turned on (start_tx), under port->lock; irq_win_*:
+	 * the handler's entries in the current one-second window (fix3, only
+	 * the handler and startup write them).
 	 */
 	bool				pm_clocks_on;
 	bool				tx_parked;
 	bool				irq_parked;
+	bool				failed;
 	unsigned int			irq_work;
+	unsigned int			tx_starts;
+	unsigned int			irq_win_entries;
+	unsigned int			irq_win_limit;
+	unsigned int			irq_win_starts;
+	unsigned long			irq_win_start;
+	bool				context_saved;
 
 #ifdef CONFIG_PM_SLEEP
 	u32				context[ARRAY_SIZE(exynos9810_uart_context_regs)];
-	bool				context_saved;
 #endif
 };
 
@@ -196,38 +209,41 @@ static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport);
 #define EXYNOS9810_UINT_UNSERVED	(S3C64XX_UINTM_ERR_MSK | BIT(3))
 
 #ifdef CONFIG_PM_SLEEP
-static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport);
-
-/* A context saved at suspend_noirq that no restore has brought back yet. */
-static bool exynos9810_uart_context_pending(const struct s3c24xx_uart_port *ourport)
+/*
+ * uart-a fix3 (sleep-1.md 21.7): a context saved at suspend_noirq and not
+ * restored yet is lost only once this cycle went through SYS_SLEEP (mem
+ * target, and the flag the sleep driver clears at every cycle's .begin).
+ * Before that, and in s2idle, the registers are still valid: a console that
+ * keeps its clocks (no_console_suspend) keeps printing.
+ */
+static bool exynos9810_uart_context_lost(const struct s3c24xx_uart_port *ourport)
 {
-	return ourport->context_saved;
+	return ourport->context_saved &&
+	       pm_suspend_target_state == PM_SUSPEND_MEM &&
+	       exynos9810_sleep_deep_slept();
 }
 #else
-static inline int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)
-{
-	return 0;
-}
-
-static bool exynos9810_uart_context_pending(const struct s3c24xx_uart_port *ourport)
+static bool exynos9810_uart_context_lost(const struct s3c24xx_uart_port *ourport)
 {
 	return false;
 }
 #endif
 
 /*
- * uart-a (sleep-1.md 21.6): an Exynos9810 port's registers are touched only
- * while serial core's pm state holds its clocks and its context is valid (no
- * deep-sleep restore pending or failed). Serial core ignores the pm
- * callback's result and calls set_mctrl() right after it, so every uart_ops
- * callback that touches the UART, and the IRQ handler, checks this first and
- * does nothing (or returns a safe value) when it is false. It changes only
- * under port->lock. Other SoCs always pass.
+ * uart-a (sleep-1.md 21.6, 21.7): an Exynos9810 port's registers are touched
+ * only while serial core's pm state holds its clocks, the port has not
+ * failed, and its context was not lost in a deep cycle that no restore has
+ * undone yet. Serial core ignores the pm callback's result and calls
+ * set_mctrl() right after it, so every uart_ops callback that touches the
+ * UART, and the IRQ handler, checks this first and does nothing (or returns
+ * a safe value) when it is false. The port's flags change only under
+ * port->lock. Other SoCs always pass.
  */
 static bool s3c24xx_serial_hw_ok(const struct s3c24xx_uart_port *ourport)
 {
 	return !ourport->info->loses_context ||
-	       (ourport->pm_clocks_on && !exynos9810_uart_context_pending(ourport));
+	       (ourport->pm_clocks_on && !ourport->failed &&
+		!exynos9810_uart_context_lost(ourport));
 }
 
 /* conversion functions */
@@ -295,6 +311,38 @@ static inline void s3c24xx_clear_bit(const struct uart_port *port, int idx,
 	val &= ~(1 << idx);
 	wr_regl(port, reg, val);
 	local_irq_restore(flags);
+}
+
+/*
+ * uart-a fix3 (sleep-1.md 21.7): under port->lock, fail the port: no further
+ * register access until a startup reinitialises it; every source masked and
+ * cleared first if the registers may still be used.
+ */
+static void exynos9810_uart_fail_locked(struct s3c24xx_uart_port *ourport)
+{
+	const struct uart_port *port = &ourport->port;
+
+	if (s3c24xx_serial_hw_ok(ourport)) {
+		wr_regl(port, S3C64XX_UINTM, 0xf);
+		wr_regl(port, S3C64XX_UINTSP, 0xf);
+		wr_regl(port, S3C64XX_UINTP, 0xf);
+	}
+	ourport->failed = true;
+}
+
+/* After port->lock is dropped: -EIO to the tty and a hangup (its shutdown frees the IRQ). */
+static void exynos9810_uart_hangup(struct s3c24xx_uart_port *ourport)
+{
+	struct tty_struct *tty;
+
+	if (!ourport->port.state)
+		return;
+	tty = tty_port_tty_get(&ourport->port.state->port);
+	if (tty) {
+		set_bit(TTY_IO_ERROR, &tty->flags);
+		tty_hangup(tty);
+		tty_kref_put(tty);
+	}
 }
 
 static inline struct s3c24xx_uart_port *to_ourport(struct uart_port *port)
@@ -578,6 +626,8 @@ static void s3c24xx_serial_start_tx(struct uart_port *port)
 			s3c24xx_serial_rx_disable(port);
 
 		ourport->tx_enabled = 1;
+		/* uart-a fix3: each TX start may add IRQ entries (rate guard) */
+		WRITE_ONCE(ourport->tx_starts, ourport->tx_starts + 1);
 		if (!ourport->dma || !ourport->dma->tx_chan)
 			s3c24xx_serial_start_tx_pio(ourport);
 	}
@@ -1035,6 +1085,82 @@ static irqreturn_t s3c24xx_serial_tx_irq(struct s3c24xx_uart_port *ourport)
 	return IRQ_HANDLED;
 }
 
+/*
+ * uart-a fix3 (sleep-1.md 21.7): an IRQ rate guard for the Exynos9810 port.
+ * genirq disables a line only when more than 99 900 of 100 000 entries are
+ * unclaimed, so a stuck RXD/TXD with a little real work behind it (one byte
+ * per 1000 entries) would run forever. The guard counts the handler's
+ * entries per second against the most that real traffic can cause, from the
+ * line's frame rate (port->frame_time, set by set_termios; before the first
+ * one, 3 Mbaud with 7-bit frames, the port's fastest) and the FIFO trigger
+ * levels:
+ *  - RX: an entry with RX work needs the RX trigger level of new bytes
+ *    (UFCON RX code 3 after startup: at least 8 bytes in every Exynos
+ *    table) or an RX timeout (a byte, then at least 8 idle frames): at most
+ *    one per 8 frames;
+ *  - TX: an entry fills the FIFO; the next needs it drained to the TX
+ *    trigger (code 1: at most 32 of the 256 bytes, counted as 128 frames);
+ *    a TX start (tx_starts) adds one entry and its stop one stale entry;
+ *  - each entry with work can be followed by one stale entry, for a latch
+ *    it already served (an RX timeout after the trigger's drain).
+ * That is fps / 4 + fps / 64 at most. The limit is twice that, plus 1000,
+ * plus two per TX start in the window: at the BT HAL's 3 Mbaud 8N1 (300 000
+ * frames/s, the port's maximum rate) about 160 000 entries/s. A stuck level
+ * runs at the CPU's speed (r19: about 440 000/s) and is stopped within two
+ * windows. Above the limit every source is masked, the IRQ is disabled and
+ * the port fails like a live tty whose restore failed: -EIO and a hangup; a
+ * reopen reinitialises it. Below the limit a storm costs a bounded share of
+ * one CPU, not a livelock.
+ */
+#define EXYNOS9810_UART_MAX_FPS		(3000000 / 7)
+
+static unsigned int exynos9810_uart_rate_limit(const struct uart_port *port)
+{
+	unsigned int ft = READ_ONCE(port->frame_time);
+	unsigned int fps = ft ? DIV_ROUND_UP(NSEC_PER_SEC, ft) :
+				EXYNOS9810_UART_MAX_FPS;
+
+	return fps / 2 + fps / 32 + 1000;
+}
+
+static void exynos9810_uart_rate_window(struct s3c24xx_uart_port *ourport)
+{
+	ourport->irq_win_start = jiffies;
+	ourport->irq_win_entries = 0;
+	ourport->irq_win_starts = READ_ONCE(ourport->tx_starts);
+	ourport->irq_win_limit = 0;
+}
+
+static bool exynos9810_uart_irq_storm(struct s3c24xx_uart_port *ourport)
+{
+	struct uart_port *port = &ourport->port;
+	unsigned int entries, limit;
+	u32 pend;
+
+	if (time_after(jiffies, ourport->irq_win_start + HZ))
+		exynos9810_uart_rate_window(ourport);
+	/* a baud rate change in the window: the higher rate's limit counts */
+	ourport->irq_win_limit = max(ourport->irq_win_limit,
+				     exynos9810_uart_rate_limit(port));
+	entries = ++ourport->irq_win_entries;
+	limit = ourport->irq_win_limit +
+		2 * (READ_ONCE(ourport->tx_starts) - ourport->irq_win_starts);
+	if (entries <= limit)
+		return false;
+
+	uart_port_lock(port);
+	pend = rd_regl(port, S3C64XX_UINTP);
+	exynos9810_uart_fail_locked(ourport);
+	ourport->irq_parked = true;
+	disable_irq_nosync(port->irq);
+	uart_port_unlock(port);
+
+	dev_err(port->dev, "UART IRQ storm: %u entries within 1 s, limit %u (UINTP %#x): every source masked, IRQ off, tty hung up, -EIO until reopened\n",
+		entries, limit, pend);
+	exynos9810_uart_hangup(ourport);
+	return true;
+}
+
 /* interrupt handler for s3c64xx and later SoC's.*/
 static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
 {
@@ -1047,6 +1173,10 @@ static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
 	/* uart-a: no register access without clocks and a valid context */
 	if (!s3c24xx_serial_hw_ok(ourport))
 		return IRQ_NONE;
+
+	/* uart-a fix3: above the port's possible real rate the port fails */
+	if (ourport->info->loses_context && exynos9810_uart_irq_storm(ourport))
+		return IRQ_HANDLED;
 
 	pend = rd_regl(port, S3C64XX_UINTP);
 	work = READ_ONCE(ourport->irq_work);
@@ -1146,11 +1276,16 @@ static unsigned int s3c24xx_serial_tx_empty(struct uart_port *port)
 	/*
 	 * uart-a: serial core calls this without port->lock; take it so the
 	 * clocks cannot go between the check and the read. A port that cannot
-	 * be read reports empty, so no drain waits on it.
+	 * be read reports empty, so no drain waits on it. fix3: empty means the
+	 * transmitter (UTRSTAT TXE: the FIFO and the shift register), not only
+	 * the FIFO, so a drain does not cut the last frame.
 	 */
 	uart_port_lock_irqsave(port, &flags);
-	ret = s3c24xx_serial_hw_ok(ourport) ? __s3c24xx_serial_tx_empty(port) :
-					      TIOCSER_TEMT;
+	ret = TIOCSER_TEMT;
+	if (s3c24xx_serial_hw_ok(ourport) &&
+	    (!__s3c24xx_serial_tx_empty(port) ||
+	     !s3c24xx_serial_txempty_nofifo(port)))
+		ret = 0;
 	uart_port_unlock_irqrestore(port, flags);
 	return ret;
 }
@@ -1460,6 +1595,46 @@ static int exynos9810_uart_clear_pending(struct s3c24xx_uart_port *ourport,
 	return 0;
 }
 
+static void s3c24xx_serial_resetport(struct uart_port *port,
+				     const struct s3c2410_uartcfg *cfg);
+
+/*
+ * uart-a fix3 (sleep-1.md 21.7): a failed port trusts none of its registers
+ * and keeps no saved context. Its startup programs UCON and UFCON from the
+ * driver's defaults as probe does (both FIFOs reset) and reads them back;
+ * startup then sets the FIFO trigger and serial core's set_termios() the
+ * line, which reads it back too. What does not read back keeps the port
+ * failed: -EIO.
+ */
+static int exynos9810_uart_reinit(struct s3c24xx_uart_port *ourport)
+{
+	struct uart_port *port = &ourport->port;
+	const struct s3c24xx_uart_info *info = ourport->info;
+	const struct s3c2410_uartcfg *cfg = ourport->cfg;
+	unsigned long flags;
+	u32 ucon, ufcon;
+
+	uart_port_lock_irqsave(port, &flags);
+	wr_regl(port, S3C64XX_UINTM, 0xf);
+	s3c24xx_serial_resetport(port, cfg);
+	ucon = rd_regl(port, S3C2410_UCON);
+	ufcon = rd_regl(port, S3C2410_UFCON);
+	if ((ucon & ~(info->clksel_mask | info->ucon_mask)) == cfg->ucon &&
+	    ufcon == cfg->ufcon) {
+		ourport->failed = false;
+		ourport->context_saved = false;	/* a stale context: dropped */
+	}
+	uart_port_unlock_irqrestore(port, flags);
+
+	if (ourport->failed) {
+		dev_err(port->dev, "UART reinit: UCON %#x UFCON %#x do not read back (%#lx %#lx), port not started\n",
+			ucon, ufcon, cfg->ucon, cfg->ufcon);
+		return -EIO;
+	}
+	dev_info(port->dev, "UART reinitialised after a failure\n");
+	return 0;
+}
+
 static int s3c64xx_serial_startup(struct uart_port *port)
 {
 	struct s3c24xx_uart_port *ourport = to_ourport(port);
@@ -1471,19 +1646,24 @@ static int s3c64xx_serial_startup(struct uart_port *port)
 
 	if (ourport->info->loses_context) {
 		/*
-		 * uart-a (sleep-1.md 21): a context restore that failed in
-		 * resume_noirq and resume is tried once more here. If the line
-		 * setup is still not back, or serial core's pm ON did not get
-		 * the clocks, the port does not start: uart_resume_port() then
-		 * shuts it down (no IRQ, transmit buffer freed, -EIO to the
-		 * tty) instead of leaving a suspended port whose writes reach
-		 * the UART with its clocks off. A later open retries.
+		 * uart-a (sleep-1.md 21, 21.7): if serial core's pm ON did not
+		 * get the clocks, or a failed port does not reinitialise, the
+		 * port does not start: uart_resume_port() then shuts it down
+		 * (no IRQ, transmit buffer freed, -EIO to the tty) instead of
+		 * leaving a suspended port whose writes reach the UART with
+		 * its clocks off. A later open retries.
 		 */
-		ret = exynos9810_uart_restore_context(ourport);
-		if (ret)
-			return ret;
-		if (!s3c24xx_serial_hw_ok(ourport)) {
+		if (!ourport->pm_clocks_on) {
 			dev_err(port->dev, "UART startup without its clocks, port not started\n");
+			return -EIO;
+		}
+		if (ourport->failed) {
+			ret = exynos9810_uart_reinit(ourport);
+			if (ret)
+				return ret;
+		}
+		if (!s3c24xx_serial_hw_ok(ourport)) {
+			dev_err(port->dev, "UART startup without its context, port not started\n");
 			return -EIO;
 		}
 		diag_on = exynos9810_uart_deep_diag(ourport, diag);
@@ -1493,6 +1673,7 @@ static int s3c64xx_serial_startup(struct uart_port *port)
 						    diag_on ? diag : NULL);
 		if (ret)
 			return ret;
+		exynos9810_uart_rate_window(ourport);
 	}
 
 	wr_regl(port, S3C64XX_UINTM, 0xf);
@@ -1836,6 +2017,7 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 	unsigned long flags;
 	unsigned int baud, quot;
 	unsigned int udivslot = 0;
+	bool line_lost = false;
 	u32 ulcon, umcon;
 	u8 clk_sel = 0;
 
@@ -1952,6 +2134,21 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 	if (ourport->info->has_divslot)
 		wr_regl(port, S3C2443_DIVSLOT, udivslot);
 
+	/*
+	 * uart-a fix3 (sleep-1.md 21.7): an Exynos9810 port reads its line
+	 * setup back; one that does not hold it fails (as a failed restore),
+	 * and the tty is hung up once the lock is dropped.
+	 */
+	if (ourport->info->loses_context &&
+	    (rd_regl(port, S3C2410_ULCON) != ulcon ||
+	     rd_regl(port, S3C2410_UBRDIV) != quot ||
+	     ((rd_regl(port, S3C2410_UMCON) ^ umcon) & S3C2410_UMCOM_AFC) ||
+	     (ourport->info->has_divslot &&
+	      rd_regl(port, S3C2443_DIVSLOT) != udivslot))) {
+		exynos9810_uart_fail_locked(ourport);
+		line_lost = true;
+	}
+
 	dev_dbg(port->dev,
 		"uart: ulcon = 0x%08x, ucon = 0x%08x, ufcon = 0x%08x\n",
 		rd_regl(port, S3C2410_ULCON),
@@ -1986,6 +2183,12 @@ static void s3c24xx_serial_set_termios(struct uart_port *port,
 		port->ignore_status_mask |= RXSTAT_DUMMY_READ;
 
 	uart_port_unlock_irqrestore(port, flags);
+
+	if (line_lost) {
+		dev_err(port->dev, "UART line setup does not read back (ULCON %#x UBRDIV %#x): port failed, tty hung up, -EIO until reopened\n",
+			ulcon, quot);
+		exynos9810_uart_hangup(ourport);
+	}
 }
 
 static const char *s3c24xx_serial_type(struct uart_port *port)
@@ -2452,12 +2655,16 @@ static bool exynos9810_uart_live(const struct uart_port *port)
  * the UART and drops what its TX FIFO holds. Before a deep suspend, stop
  * feeding the FIFO (the transmit buffer keeps the rest, and the resume
  * starts TX again) and wait, bounded by the FIFO's drain time at the current
- * baud rate plus 20 ms, for the FIFO and the shifter to empty.
+ * baud rate plus 20 ms, for the transmitter (FIFO and shift register) to
+ * empty. fix3: the registers are read under port->lock and printed after it
+ * is dropped (a console on this port takes the same lock).
  */
 static void exynos9810_uart_park_tx(struct s3c24xx_uart_port *ourport)
 {
 	struct uart_port *port = &ourport->port;
 	unsigned long flags, deadline;
+	u32 ufstat, utrstat;
+	bool hw;
 
 	if (pm_suspend_target_state != PM_SUSPEND_MEM ||
 	    !exynos9810_uart_live(port))
@@ -2472,11 +2679,16 @@ static void exynos9810_uart_park_tx(struct s3c24xx_uart_port *ourport)
 	while (!s3c24xx_serial_tx_empty(port)) {
 		if (time_after(jiffies, deadline)) {
 			uart_port_lock_irqsave(port, &flags);
-			if (s3c24xx_serial_hw_ok(ourport))
-				dev_warn(port->dev,
-					 "UART TX FIFO not empty before deep suspend (UFSTAT %#x): those bytes are lost\n",
-					 rd_regl(port, S3C2410_UFSTAT));
+			hw = s3c24xx_serial_hw_ok(ourport);
+			if (hw) {
+				ufstat = rd_regl(port, S3C2410_UFSTAT);
+				utrstat = rd_regl(port, S3C2410_UTRSTAT);
+			}
 			uart_port_unlock_irqrestore(port, flags);
+			if (hw)
+				dev_warn(port->dev,
+					 "UART TX not empty before deep suspend (UFSTAT %#x UTRSTAT %#x): those bytes are lost\n",
+					 ufstat, utrstat);
 			break;
 		}
 		usleep_range(100, 200);
@@ -2511,9 +2723,17 @@ static int exynos9810_uart_suspend_noirq(struct device *dev)
 	if (!ourport->info->loses_context)
 		return 0;
 
+	/*
+	 * uart-a fix3 (sleep-1.md 21.7): a failed port saves nothing. Its
+	 * registers are not trusted (a context saved from them would read back
+	 * fine and hide the fault), and its next startup reinitialises it.
+	 */
 	uart_port_lock_irqsave(port, &flags);
 	ourport->context_saved = false;
+	ret = ourport->failed;
 	uart_port_unlock_irqrestore(port, flags);
+	if (ret)
+		return 0;
 	ret = exynos9810_uart_context_clocks_on(ourport);
 	if (ret)
 		return ret;
@@ -2542,6 +2762,9 @@ static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)
 
 	ret = exynos9810_uart_context_clocks_on(ourport);
 	if (ret) {
+		uart_port_lock_irqsave(port, &flags);
+		ourport->failed = true;
+		uart_port_unlock_irqrestore(port, flags);
 		dev_err(port->dev, "UART resume: clocks failed to enable (%d)\n",
 			ret);
 		return ret;
@@ -2603,10 +2826,13 @@ static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)
 		if (rd_regl(port, S3C64XX_UINTM) != uintm)
 			ret = -EIO;
 	}
-	if (ret)
+	if (ret) {
 		wr_regl(port, S3C64XX_UINTM, 0xf);	/* every source masked */
-	else
+		ourport->failed = true;
+	} else {
 		ourport->context_saved = false;
+		ourport->failed = false;
+	}
 	uart_port_unlock_irqrestore(port, flags);
 
 	if (changed || old_mask != uintm)
@@ -2625,20 +2851,12 @@ static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)
  * reaches startup's -EIO path (uart_resume_port() returns early for it), so
  * fail it here the same way: its IRQ stays disabled and every source masked,
  * the tty gets -EIO and a hangup, and the hangup shuts the port down
- * (free_irq). A reopen retries the restore in startup.
+ * (free_irq). A reopen reinitialises the port in startup (fix3).
  */
 static void exynos9810_uart_fail_live(struct s3c24xx_uart_port *ourport)
 {
-	struct uart_port *port = &ourport->port;
-	struct tty_struct *tty;
-
-	dev_err(port->dev, "UART context not back after resume: tty hung up, -EIO until reopened\n");
-	tty = tty_port_tty_get(&port->state->port);
-	if (tty) {
-		set_bit(TTY_IO_ERROR, &tty->flags);
-		tty_hangup(tty);
-		tty_kref_put(tty);
-	}
+	dev_err(ourport->port.dev, "UART context not back after resume: tty hung up, -EIO until reopened\n");
+	exynos9810_uart_hangup(ourport);
 }
 
 static int exynos9810_uart_resume(struct s3c24xx_uart_port *ourport)
@@ -2648,7 +2866,7 @@ static int exynos9810_uart_resume(struct s3c24xx_uart_port *ourport)
 	unsigned long flags;
 	int ret = 0;
 
-	if (exynos9810_uart_context_pending(ourport)) {
+	if (ourport->context_saved) {
 		/*
 		 * resume_noirq's restore failed. A live tty's IRQ was disabled
 		 * there; it stays disabled for the retry, which runs under

@@ -60,7 +60,7 @@ struct s3c24xx_uart_port {
 	struct info *info;
 	int *clk, *baudclk;
 	u32 context[ARRAY_SIZE(exynos9810_uart_context_regs)];
-	bool context_saved, tx_enabled, rx_enabled;
+	bool context_saved, tx_enabled, rx_enabled, failed;
 };
 struct device { struct s3c24xx_uart_port *uart; };
 #define to_ourport(p) ((struct s3c24xx_uart_port *)(p))
@@ -150,6 +150,7 @@ int main(void)
 	assert(exynos9810_uart_restore_context(&uart) == -EIO);
 	assert(!nwrites && uart.context_saved && !pclk && !baudclk);
 	assert(readback_errors == 1);	/* uart-a: the clock failure is reported */
+	assert(uart.failed);		/* fix3: the port is failed */
 	failing_clk = NULL;
 
 	/* A failed register restore keeps IRQs masked and reports an error. */
@@ -157,13 +158,28 @@ int main(void)
 	mmio[stuck_reg] = 0;
 	assert(exynos9810_uart_restore_context(&uart) == -EIO);
 	assert(mmio[S3C64XX_UINTM] == 0xf && readback_errors == 2);
-	assert(uart.context_saved && !pclk && !baudclk);
+	assert(uart.context_saved && uart.failed && !pclk && !baudclk);
 	stuck_reg = -1;
 	assert(exynos9810_uart_restore_context(&uart) == 0);
-	assert(!uart.context_saved && mmio[S3C64XX_UINTM] == (0xf & ~pending));
+	assert(!uart.context_saved && !uart.failed && mmio[S3C64XX_UINTM] == (0xf & ~pending));
 	assert(mmio[S3C64XX_UINTP] == pending && mmio[S3C64XX_UINTSP] == pending);
 
-	puts("Exynos9810 UART restore: 5 cases passed");
+	/*
+	 * fix3: a failed port saves nothing at the next suspend (no clocks, no
+	 * reads), so a restore cannot bring back registers nobody trusts.
+	 */
+	stuck_reg = S3C2410_UBRDIV;
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
+	mmio[stuck_reg] = 0x77;
+	assert(exynos9810_uart_restore_context(&uart) == -EIO && uart.failed);
+	stuck_reg = -1;
+	uart.context_saved = true;	/* an older context still there */
+	nwrites = 0;
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
+	assert(!uart.context_saved && uart.failed && !pclk && !baudclk && !nwrites);
+	assert(exynos9810_uart_restore_context(&uart) == 0 && !nwrites && uart.failed);
+
+	puts("Exynos9810 UART restore: 6 cases passed");
 	return 0;
 }
 '''

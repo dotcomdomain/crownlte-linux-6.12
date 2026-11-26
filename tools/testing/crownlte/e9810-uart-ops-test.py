@@ -59,11 +59,16 @@ unserved = next(line for line in driver.splitlines()
 startup = driver[driver.index("static const u8 exynos9810_uart_diag_regs[]"):
                  driver.index("\n}\n", driver.index("static int s3c64xx_serial_startup(")) + 3]
 
+rate = driver[driver.index("#define EXYNOS9810_UART_MAX_FPS"):
+              driver.index("/* interrupt handler for s3c64xx and later SoC's.*/")]
+
 names = [
-    "static bool exynos9810_uart_context_pending(",
+    "static bool exynos9810_uart_context_lost(",
     "static bool s3c24xx_serial_hw_ok(",
     "static inline void s3c24xx_set_bit(",
     "static inline void s3c24xx_clear_bit(",
+    "static void exynos9810_uart_fail_locked(",
+    "static void exynos9810_uart_hangup(",
     "static bool s3c24xx_serial_txempty_nofifo(",
     "static void s3c24xx_serial_rx_enable(",
     "static void s3c24xx_serial_rx_disable(",
@@ -79,6 +84,8 @@ names = [
     "static irqreturn_t s3c24xx_serial_rx_irq(",
     "static void s3c24xx_serial_tx_chars(",
     "static irqreturn_t s3c24xx_serial_tx_irq(",
+]
+names2 = [
     "static irqreturn_t s3c64xx_serial_handle_irq(",
     "static unsigned int __s3c24xx_serial_tx_empty(",
     "static unsigned int s3c24xx_serial_tx_empty(",
@@ -86,8 +93,10 @@ names = [
     "static void s3c24xx_serial_set_mctrl(",
     "static void s3c24xx_serial_break_ctl(",
     "static void s3c64xx_serial_shutdown(",
+    "static void s3c24xx_serial_resetport(struct uart_port *port,\n\t\t\t\t     const struct s3c2410_uartcfg *cfg)\n{",
 ]
-code = "\n".join(function(n) for n in names) + startup + "\n".join(function(n) for n in [
+code = "\n".join(function(n) for n in names) + rate + \
+    "\n".join(function(n) for n in names2) + startup + "\n".join(function(n) for n in [
     "static int exynos9810_uart_context_clocks_on(",
     "static void exynos9810_uart_pm(",
     "static void s3c24xx_serial_pm(",
@@ -101,6 +110,10 @@ code = "\n".join(function(n) for n in names) + startup + "\n".join(function(n) f
     "static int exynos9810_uart_resume(",
     "static int s3c24xx_serial_resume(",
     "static int s3c24xx_serial_resume_noirq(",
+    "static bool\ns3c24xx_serial_console_txrdy(",
+    "static bool\ns3c24xx_port_configured(",
+    "static void\ns3c24xx_serial_console_putchar(",
+    "static void\ns3c24xx_serial_console_write(",
 ])
 
 test = r'''
@@ -119,6 +132,11 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define BIT(n) (1U << (n))
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define NSEC_PER_SEC 1000000000U
+#define HZ 1000
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define PTR_ERR(p) ((int)(intptr_t)(p))
@@ -178,7 +196,8 @@ typedef int suspend_state_t;
 #define PM_SUSPEND_TO_IDLE 1
 #define PM_SUSPEND_MEM 3
 static suspend_state_t pm_suspend_target_state;
-static int exynos9810_sleep_deep_slept(void) { return 1; }
+static bool slept;	/* this cycle went through SYS_SLEEP (the sleep driver) */
+static int exynos9810_sleep_deep_slept(void) { return slept; }
 
 /* clocks */
 struct clk { int on; bool fail; };
@@ -217,14 +236,15 @@ struct uart_port {
 	unsigned int irq, fifosize, read_status_mask, ignore_status_mask;
 	unsigned int flags, status, custom_divisor, mctrl, frame_time;
 	unsigned char x_char;
-	bool suspended;
+	bool suspended, sysrq;
 	struct uart_icount icount;
 };
 struct ktermios { unsigned int c_cflag, c_iflag; };
-struct s3c2410_uartcfg { unsigned int ucon, ufcon, ulcon, uart_flags, clk_sel, has_fracval; };
+struct s3c2410_uartcfg { unsigned long ucon, ufcon, ulcon, uart_flags, clk_sel, has_fracval; };
 struct s3c24xx_uart_info {
 	int type;
 	u32 rx_fifomask, rx_fifoshift, rx_fifofull, tx_fifomask, tx_fifoshift, tx_fifofull;
+	unsigned long clksel_mask, ucon_mask;
 	bool has_divslot, loses_context;
 };
 struct dma_device { void *dev; };
@@ -249,8 +269,9 @@ struct s3c24xx_uart_port {
 	struct uart_port port;
 	const struct s3c2410_uartcfg *cfg;
 	struct s3c24xx_uart_dma *dma;
-	bool pm_clocks_on, tx_parked, irq_parked;
-	unsigned int irq_work;
+	bool pm_clocks_on, tx_parked, irq_parked, failed;
+	unsigned int irq_work, tx_starts, irq_win_entries, irq_win_limit, irq_win_starts;
+	unsigned long irq_win_start;
 	u32 context[ARRAY_SIZE(exynos9810_uart_context_regs)];
 	bool context_saved;
 };
@@ -280,7 +301,7 @@ static unsigned int unlocked_writes;
 static bool irq_requested, irq_wake;
 static int irq_depth;		/* disable_irq() nesting while requested */
 static void disable_irq(unsigned int irq) { (void)irq; irq_depth++; }
-static void disable_irq_nosync(unsigned int irq) { (void)irq; assert(0); }
+static void disable_irq_nosync(unsigned int irq) { (void)irq; assert(irq_requested); irq_depth++; }
 static void enable_irq(unsigned int irq) { (void)irq; assert(irq_depth > 0); irq_depth--; }
 static unsigned int requests;
 static int request_fail;
@@ -300,7 +321,7 @@ static void free_irq(unsigned int irq, void *id) { (void)irq; (void)id; assert(i
 
 /* the UART: FIFOs, latching UINTP gated by UINTM, W1C */
 static u32 mmio[64];
-static unsigned int mmio_ops, rx_n, rx_head, tx_n, tx_sent;
+static unsigned int mmio_ops, rx_n, rx_head, tx_n, tx_shift, tx_sent;
 static unsigned char rx_fifo[256];
 static u32 uintp_stuck;		/* bits a write of 1 does not clear */
 static int stuck_reg = -1, lost_reg = -1;
@@ -315,8 +336,8 @@ static u32 rd_regl(const struct uart_port *port, unsigned int reg)
 	if (reg == S3C2410_UFSTAT)
 		return (rx_n >= 256 ? S5PV210_UFSTAT_RXFULL : rx_n) |
 		       (tx_n >= 256 ? S5PV210_UFSTAT_TXFULL : tx_n << S5PV210_UFSTAT_TXSHIFT);
-	if (reg == S3C2410_UTRSTAT)
-		return tx_n ? 0 : S3C2410_UTRSTAT_TXE;
+	if (reg == S3C2410_UTRSTAT)	/* TXE: the FIFO and the shift register empty */
+		return tx_n || tx_shift ? 0 : S3C2410_UTRSTAT_TXE;
 	return mmio[reg];
 }
 static u32 rd_reg(const struct uart_port *port, unsigned int reg)
@@ -373,17 +394,40 @@ static void hw_rx(unsigned int n)
 		rx_fifo[(rx_head + rx_n++) % 256] = 'a';
 	}
 }
-/* time passes: the shifter sends up to 64 bytes */
+/*
+ * one frame time on the line: the shift register finishes its byte and
+ * takes the next from the FIFO (fix3: the FIFO can be empty while the
+ * transmitter is not)
+ */
+static void line_frame(void)
+{
+	if (cts_hold || !pclk.on || !baudclk.on)
+		return;
+	if (tx_shift) {
+		tx_shift = 0;
+		tx_sent++;
+	}
+	if (tx_n) {
+		tx_n--;
+		tx_shift = 1;
+	}
+}
+/* time passes: one jiffy, 64 frames */
 static unsigned long jiffies;
 static void hw_tick(void)
 {
-	unsigned int n = tx_n < 64 ? tx_n : 64;
+	unsigned int n;
 
-	if (!cts_hold && pclk.on && baudclk.on) {
-		tx_n -= n;
-		tx_sent += n;
-	}
+	for (n = 0; n < 64; n++)
+		line_frame();
 	jiffies++;
+}
+/* frame-accurate time for the rate tests: ns of line time, HZ 1000 */
+static unsigned long long line_ns;
+static void line_time(unsigned long long ns)
+{
+	line_ns += ns;
+	jiffies = line_ns / 1000000;
 }
 static void udelay(unsigned int us) { (void)us; hw_tick(); }
 static void usleep_range(unsigned int a, unsigned int b) { (void)a; (void)b; hw_tick(); }
@@ -397,6 +441,8 @@ static void dev_msg(unsigned int *count, const char *fmt, ...)
 {
 	va_list ap;
 
+	/* fix3 (Sol R6-1): never print with port->lock held (a console on the port takes it) */
+	assert(!lock_depth);
 	if (count)
 		(*count)++;
 	if (nlines < 32) {
@@ -453,7 +499,20 @@ static int s3c24xx_serial_request_dma(struct s3c24xx_uart_port *p) { (void)p; as
 static void s3c24xx_serial_release_dma(struct s3c24xx_uart_port *p) { (void)p; assert(0); }
 static void devm_kfree(struct device *d, void *p) { (void)d; (void)p; }
 static const char *s3c24xx_serial_portname(const struct uart_port *p) { (void)p; return "ttySAC1"; }
-static bool uart_console(struct uart_port *p) { (void)p; return false; }
+static bool console_port, console_suspend_enabled = true;
+static bool uart_console(struct uart_port *p) { (void)p; return console_port; }
+/* the console write path */
+struct console { int index; };
+static struct uart_port *cons_uart;
+static int oops_in_progress;
+#define cpu_relax() hw_tick()
+#define uart_port_trylock_irqsave(p, f) (uart_port_lock_irqsave(p, f), 1)
+static void uart_console_write(struct uart_port *p, const char *s, unsigned int n,
+			       void (*putchar)(struct uart_port *, unsigned char))
+{
+	while (n--)
+		putchar(p, *s++);
+}
 static unsigned int baudclk_retries;
 static int s3c24xx_serial_enable_baudclk(struct s3c24xx_uart_port *o)
 {
@@ -463,13 +522,20 @@ static int s3c24xx_serial_enable_baudclk(struct s3c24xx_uart_port *o)
 	o->baudclk = &baudclk;
 	return 0;
 }
-static void s3c24xx_serial_resetport(struct uart_port *p, const struct s3c2410_uartcfg *c) { (void)p; (void)c; assert(0); }
-/* set_termios: compiled; tests only reach its guard */
+/* set_termios: the HAL's 3 Mbaud on the current baud clock (no source change) */
 static const u16 udivslot_table[16];
-static unsigned int uart_get_baud_rate(struct uart_port *p, struct ktermios *t, const struct ktermios *o, unsigned int a, unsigned int b) { (void)p; (void)t; (void)o; (void)a; (void)b; assert(0); return 0; }
-static unsigned int s3c24xx_serial_getclk(struct s3c24xx_uart_port *o, unsigned int b, struct clk **c, u8 *n) { (void)o; (void)b; (void)c; (void)n; assert(0); return 0; }
+static unsigned int model_baud = 3000000;
+static unsigned int uart_get_baud_rate(struct uart_port *p, struct ktermios *t, const struct ktermios *o, unsigned int a, unsigned int b) { (void)p; (void)t; (void)o; (void)a; assert(model_baud <= b); return model_baud; }
+static unsigned int s3c24xx_serial_getclk(struct s3c24xx_uart_port *o, unsigned int b, struct clk **c, u8 *n) { (void)b; *c = o->baudclk; *n = 0; return 0x21; }
 static void s3c24xx_serial_setsource(struct uart_port *p, u8 s) { (void)p; (void)s; assert(0); }
-static void uart_update_timeout(struct uart_port *p, unsigned int c, unsigned int b) { (void)p; (void)c; (void)b; assert(0); }
+/* serial core: frame bits (start, data, parity, stop) in ns at the baud rate */
+static void uart_update_timeout(struct uart_port *p, unsigned int c, unsigned int b)
+{
+	unsigned int bits = 1 + 5 + ((c & CSIZE) >> 4) + (c & PARENB ? 1 : 0) + (c & CSTOPB ? 2 : 1);
+
+	p->frame_time = DIV_ROUND_UP((unsigned long long)bits * NSEC_PER_SEC, b);
+}
+static struct ktermios model_termios = { .c_cflag = CS8 | CREAD | CRTSCTS };
 
 static int s3c24xx_uart_drv;
 static struct s3c24xx_uart_port uart;
@@ -499,6 +565,13 @@ static int uart_suspend_port(int *drv, struct uart_port *port)
 	(void)drv;
 	if (port->dev->may_wakeup) {
 		irq_wake = true;
+		return 0;
+	}
+	/* no_console_suspend: the console stays up, only its RX stops */
+	if (!console_suspend_enabled && uart_console(port)) {
+		uart_port_lock_irqsave(port, &flags);
+		s3c24xx_serial_stop_rx(port);
+		uart_port_unlock_irqrestore(port, flags);
 		return 0;
 	}
 	port->suspended = 1;
@@ -539,6 +612,8 @@ static int uart_resume_port(int *drv, struct uart_port *port)
 		s3c24xx_serial_set_mctrl(port, 0);
 		uart_port_unlock_irqrestore(port, flags);
 		if (!s3c64xx_serial_startup(port)) {
+			if (t->tty)	/* uart_change_line_settings() */
+				s3c24xx_serial_set_termios(port, &model_termios, NULL);
 			uart_port_lock_irqsave(port, &flags);
 			s3c24xx_serial_set_mctrl(port, port->mctrl);
 			s3c24xx_serial_start_tx(port);
@@ -561,8 +636,11 @@ static int uart_open(struct uart_port *port)
 
 	uart_change_pm(port->state, UART_PM_STATE_ON);
 	ret = s3c64xx_serial_startup(port);
-	if (!ret)
+	if (!ret) {
+		/* uart_port_startup(): uart_change_line_settings() */
+		s3c24xx_serial_set_termios(port, &model_termios, NULL);
 		port->state->port.initialized = true;
+	}
 	return ret;
 }
 
@@ -604,7 +682,9 @@ static struct s3c24xx_uart_info info = {
 	.rx_fifofull = S5PV210_UFSTAT_RXFULL, .tx_fifomask = S5PV210_UFSTAT_TXMASK,
 	.tx_fifoshift = S5PV210_UFSTAT_TXSHIFT, .tx_fifofull = S5PV210_UFSTAT_TXFULL,
 };
-static const struct s3c2410_uartcfg cfg = { .has_fracval = 1 };
+static const struct s3c2410_uartcfg cfg = {
+	.ucon = S5PV210_UCON_DEFAULT, .ufcon = S5PV210_UFCON_DEFAULT, .has_fracval = 1,
+};
 static struct uart_state state;
 static struct device dev;
 static struct tty_struct tty;
@@ -642,7 +722,13 @@ static void fresh(void)
 	state.port.tty = &tty;
 	dev.uart = &uart;
 	pclk = baudclk = (struct clk){ 0 };
-	mmio_ops = rx_n = rx_head = tx_n = tx_sent = requests = 0;
+	mmio_ops = rx_n = rx_head = tx_n = tx_shift = tx_sent = requests = 0;
+	slept = true;
+	console_port = false;
+	console_suspend_enabled = true;
+	cons_uart = NULL;
+	line_ns = 0;
+	model_baud = 3000000;
 	nlines = nerr = nwarn = rx_delivered = tx_stopped_flag = 0;
 	startup_failures = baudclk_retries = unlocked_writes = tty_gets = 0;
 	irq_count = irqs_unhandled = max_unhandled = entries = claimed = 0;
@@ -666,7 +752,8 @@ static void opened(void)
 	fresh();
 	assert(uart_open(&uart.port) == 0);
 	assert(irq_requested && uart.pm_clocks_on && pclk.on == 1 && baudclk.on == 1);
-	assert(mmio[S3C64XX_UINTM] == 0xe);
+	assert(mmio[S3C64XX_UINTM] == 0xe && !uart.failed);
+	assert(mmio[S3C2410_UBRDIV] == 0x21 && uart.port.frame_time == 3334);	/* 3 Mbaud 8N1 */
 }
 
 static void queue_tx(unsigned int n)
@@ -686,7 +773,7 @@ static void deep_reset(u32 latch)
 		mmio[exynos9810_uart_context_regs[i]] = 0;
 	mmio[S3C64XX_UINTM] = 0;
 	mmio[S3C64XX_UINTP] = mmio[S3C64XX_UINTSP] = latch;
-	rx_n = tx_n = 0;
+	rx_n = tx_n = tx_shift = 0;
 }
 
 static void deliver_all(void)
@@ -753,9 +840,10 @@ int main(void)
 		}
 	}
 	assert(!irq_dead && max_unhandled <= 50000 && max_unhandled > 30000);
-	while (tx_n)
+	while (tx_n || tx_shift)
 		hw_tick();
 	assert(tx_sent == state.port.xmit_fifo.in && rx_delivered > 1000000);
+	assert(!uart.failed && !nerr);		/* the rate guard stayed quiet */
 	cases++;
 
 	/* 2. a stuck RXD (write 1 does not clear it), FIFO empty: genirq disables it */
@@ -941,8 +1029,12 @@ int main(void)
 	uart_hangup_close(&uart.port);			/* the hangup work, then close */
 	assert(!irq_requested && !uart.irq_parked && !pclk.on && !mmio_ops);
 	stuck_reg = -1;
+	/* fix3: the reopen reinitialises (defaults, read back) and set_termios sets the line */
 	assert(uart_open(&uart.port) == 0 && irq_requested && !irq_depth);
-	assert(!uart.context_saved && mmio[S3C2410_UBRDIV] == 0x11);
+	assert(!uart.context_saved && !uart.failed && find("UART reinitialised after a failure"));
+	assert(mmio[S3C2410_UBRDIV] == 0x21 && mmio[S3C2410_ULCON] == S3C2410_LCON_CS8);
+	assert((mmio[S3C2410_UFCON] & ~S3C2410_UFCON_RESETBOTH) ==
+	       (S5PV210_UFCON_DEFAULT | S5PV210_UFCON_RXTRIG8));
 	cases++;
 
 	/* 8. the same, the resume's retry works: IRQ enabled again, RX kept, no hangup */
@@ -997,7 +1089,8 @@ int main(void)
 	assert(deliver() == IRQ_HANDLED && tx_n == 256);	/* FIFO full, 744 left */
 	mmio[S3C64XX_UINTP] |= S3C64XX_UINTM_TXD_MSK;	/* latched, not yet served */
 	assert(s3c24xx_serial_suspend(&dev) == 0);
-	assert(uart.tx_parked && !uart.tx_enabled && !tx_n && tx_sent == 256 && !nwarn);
+	/* fix3 (Sol R6-2): the shift register's last frame is out too */
+	assert(uart.tx_parked && !uart.tx_enabled && !tx_n && !tx_shift && tx_sent == 256 && !nwarn);
 	assert(mmio[S3C64XX_UINTM] & S3C64XX_UINTM_TXD_MSK);
 	hw_rx(2);
 	mmio[S3C64XX_UINTP] |= S3C64XX_UINTM_RXD_MSK;
@@ -1022,7 +1115,7 @@ int main(void)
 		assert(deliver() == IRQ_HANDLED);
 		assert(++sent < 100);
 	}
-	while (tx_n)
+	while (tx_n || tx_shift)
 		hw_tick();
 	assert(tx_sent == 1000);
 	cases++;
@@ -1042,7 +1135,7 @@ int main(void)
 	assert(deliver() == IRQ_HANDLED && tx_n == 100);
 	cts_hold = true;
 	assert(s3c24xx_serial_suspend(&dev) == 0);
-	assert(nwarn == 1 && find("TX FIFO not empty before deep suspend (UFSTAT 0x640000)"));
+	assert(nwarn == 1 && find("TX not empty before deep suspend (UFSTAT 0x640000 UTRSTAT 0)"));
 	assert(jiffies >= 25 && jiffies <= 27);
 	cases++;
 
@@ -1086,7 +1179,7 @@ int main(void)
 	unlocked_writes = 0;
 	assert(s3c24xx_serial_resume(&dev) == 0);
 	assert(!irq_depth && !uart.irq_parked && !unlocked_writes && !tty.hangups);
-	assert(mmio[S3C2410_UBRDIV] == 0x11 && mmio[S3C64XX_UINTM] == 0xe);
+	assert(mmio[S3C2410_UBRDIV] == 0x21 && mmio[S3C64XX_UINTM] == 0xe);
 	cases++;
 
 	/*
@@ -1101,6 +1194,235 @@ int main(void)
 	lost_reg = S3C64XX_UINTM;
 	assert(s3c24xx_serial_resume_noirq(&dev) == -EIO);
 	assert(mmio[S3C64XX_UINTM] == 0xf && irq_depth == 1 && lost_reg == -1);
+	cases++;
+
+	/*
+	 * 15. (fix3, Sol R6-2) an empty TX FIFO is not an empty transmitter:
+	 * tx_empty (the deep drain's test) waits for the shift register.
+	 */
+	opened();
+	{
+		unsigned long flags;
+
+		queue_tx(3);
+		uart_port_lock_irqsave(&uart.port, &flags);
+		s3c24xx_serial_start_tx(&uart.port);
+		uart_port_unlock_irqrestore(&uart.port, flags);
+		hw_event(S3C64XX_UINTM_TXD_MSK);
+		assert(deliver() == IRQ_HANDLED && tx_n == 3);
+		line_frame();
+		line_frame();
+		line_frame();
+		assert(!tx_n && tx_shift && tx_sent == 2);
+		assert(s3c24xx_serial_tx_empty(&uart.port) == 0);
+		line_frame();
+		assert(!tx_shift && tx_sent == 3);
+		assert(s3c24xx_serial_tx_empty(&uart.port) == TIOCSER_TEMT);
+	}
+	cases++;
+
+	/*
+	 * 16. (fix3, Sol R6-3) a console with no_console_suspend keeps its
+	 * clocks: it prints in s2idle between the noirq save and restore, and
+	 * in a deep cycle until SYS_SLEEP; from SYS_SLEEP to the restore it
+	 * touches nothing; after the restore it prints again.
+	 */
+	opened();
+	console_port = true;
+	console_suspend_enabled = false;
+	cons_uart = &uart.port;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	slept = false;
+	assert(s3c24xx_serial_suspend(&dev) == 0 && irq_requested && uart.pm_clocks_on);
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && uart.context_saved);
+	before = tx_n + tx_shift + tx_sent;
+	s3c24xx_serial_console_write(NULL, "s2", 2);
+	assert(tx_n + tx_shift + tx_sent == before + 2);
+	assert(s3c24xx_serial_resume_noirq(&dev) == 0 && !uart.context_saved);
+	assert(s3c24xx_serial_resume(&dev) == 0);
+	pm_suspend_target_state = PM_SUSPEND_MEM;	/* deep */
+	assert(s3c24xx_serial_suspend(&dev) == 0 && !tx_n && !tx_shift);
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
+	before = tx_n + tx_shift + tx_sent;
+	s3c24xx_serial_console_write(NULL, "d1", 2);	/* before .enter */
+	assert(tx_n + tx_shift + tx_sent == before + 2);
+	slept = true;
+	deep_reset(0);
+	mmio_ops = 0;
+	s3c24xx_serial_console_write(NULL, "lost", 4);
+	assert(!mmio_ops);
+	assert(s3c24xx_serial_resume_noirq(&dev) == 0 && !uart.context_saved);
+	assert(mmio[S3C2410_UCON] == uart.context[5]);
+	before = tx_n + tx_shift + tx_sent;
+	s3c24xx_serial_console_write(NULL, "d2", 2);
+	assert(tx_n + tx_shift + tx_sent == before + 2);
+	assert(s3c24xx_serial_resume(&dev) == 0 && !uart.failed && !nerr);
+	cases++;
+
+	/*
+	 * 17. (fix3, Sol R6-4) the rate guard and real traffic at the port's
+	 * maximum, 3 Mbaud 8N1 (300 000 frames/s), worst case for 2.5 s: an RX
+	 * entry per 8 frames, each followed by a stale RX timeout entry, and a
+	 * TX refill per 128 frames with a stale TXD: about 80 000 entries/s.
+	 * Then one-byte writes at line rate (an entry and a stale one per
+	 * byte, 600 000 entries/s, two per TX start allowed). Never tripped.
+	 */
+	opened();
+	{
+		unsigned int per_s[4] = { 0 }, f, k;
+		const unsigned long long ft = uart.port.frame_time;
+		unsigned long flags;
+
+		queue_tx(3000);
+		uart_port_lock_irqsave(&uart.port, &flags);
+		s3c24xx_serial_start_tx(&uart.port);
+		uart_port_unlock_irqrestore(&uart.port, flags);
+		while (jiffies < 2500) {
+			for (i = 0; i < 16; i++) {
+				hw_rx(8);
+				hw_event(S3C64XX_UINTM_RXD_MSK);
+				assert(deliver() == IRQ_HANDLED);
+				hw_event(S3C64XX_UINTM_RXD_MSK);
+				assert(deliver() == IRQ_NONE);
+				per_s[jiffies / 1000] += 2;
+				for (f = 0; f < 8; f++)
+					line_frame();
+				line_time(8 * ft);
+			}
+			if (kfifo_len(&state.port.xmit_fifo) < 1024)
+				queue_tx(2048);
+			hw_event(S3C64XX_UINTM_TXD_MSK);
+			assert(deliver() == IRQ_HANDLED && tx_n == 256);
+			hw_event(S3C64XX_UINTM_TXD_MSK);
+			assert(deliver() == IRQ_NONE);
+			per_s[jiffies / 1000] += 2;
+		}
+		assert(per_s[0] > 75000 && per_s[1] > 75000);
+		/* the limit at 3 Mbaud 8N1: 299 941 frames/s -> 160 343 entries/s */
+		assert(uart.irq_win_limit == 299941 / 2 + 299941 / 32 + 1000);
+		assert(uart.irq_win_limit == 160343 && per_s[1] < 85000);
+		assert(!uart.failed && irq_requested && !irq_depth && !irq_dead && !nerr);
+
+		opened();
+		for (k = 0; jiffies < 1500; k++) {
+			queue_tx(1);
+			uart_port_lock_irqsave(&uart.port, &flags);
+			s3c24xx_serial_start_tx(&uart.port);
+			uart_port_unlock_irqrestore(&uart.port, flags);
+			hw_event(S3C64XX_UINTM_TXD_MSK);
+			assert(deliver() == IRQ_HANDLED && !uart.tx_enabled);
+			mmio[S3C64XX_UINTP] |= S3C64XX_UINTM_TXD_MSK;	/* stale, after the mask */
+			assert(deliver() == IRQ_NONE);
+			line_frame();
+			line_time(ft);
+		}
+		assert(k > 400000 && !uart.failed && irq_requested && !irq_depth && !nerr);
+
+		/*
+		 * the HAL opens at 115 200 and switches to 3 Mbaud: the window
+		 * that saw the switch takes the higher limit
+		 */
+		fresh();
+		model_baud = 115200;
+		assert(uart_open(&uart.port) == 0 && uart.port.frame_time == 86806);
+		line_time(500000000ULL);
+		hw_rx(1);
+		hw_event(S3C64XX_UINTM_RXD_MSK);
+		assert(deliver() == IRQ_HANDLED);	/* the window: 115 200's limit */
+		model_baud = 3000000;
+		s3c24xx_serial_set_termios(&uart.port, &model_termios, NULL);
+		for (k = 0; k < 6000; k++) {		/* 48 000 frames, 160 ms */
+			hw_rx(8);
+			hw_event(S3C64XX_UINTM_RXD_MSK);
+			assert(deliver() == IRQ_HANDLED);
+			hw_event(S3C64XX_UINTM_RXD_MSK);
+			assert(deliver() == IRQ_NONE);
+			line_time(8 * ft);
+		}
+		assert(jiffies < 1000 && !uart.failed && !irq_depth && !nerr);
+	}
+	cases++;
+
+	/*
+	 * 18. (fix3, Sol R6-4) a stuck RXD with a byte of real work per 1000
+	 * entries, at 400 000 entries/s, starting late in a window: genirq
+	 * never fires (99 900 of 100 000 unclaimed is not above its
+	 * threshold); the guard stops it within 2 s: every source masked, the
+	 * IRQ disabled, the tty hung up, one line after the lock. The reopen
+	 * reinitialises the port and it works.
+	 */
+	opened();
+	line_time(650000000ULL);	/* 350 ms of storm in this window: under the limit */
+	uintp_stuck = S3C64XX_UINTM_RXD_MSK;
+	hw_event(S3C64XX_UINTM_RXD_MSK);
+	{
+		unsigned long start = jiffies;
+
+		for (n = 1; irq_requested && !irq_depth && !irq_dead; n++) {
+			if (n % 1000 == 0)
+				hw_rx(1);
+			deliver();
+			line_time(2500);
+			assert(n < 1000000);
+		}
+		assert(uart.failed && uart.irq_parked && irq_depth == 1 && !irq_dead);
+		/* the first window ends at 1000 ms; the next trips after ~400 ms */
+		assert(jiffies - start <= 2000 && jiffies > 1300);
+		assert(max_unhandled <= 99900);
+		assert(mmio[S3C64XX_UINTM] == 0xf && tty.hangups == 1);
+		assert((tty.flags & (1UL << TTY_IO_ERROR)) && nerr == 1 && find("UART IRQ storm"));
+	}
+	mmio_ops = 0;
+	uart_hangup_close(&uart.port);			/* the hangup work */
+	assert(!irq_requested && !uart.irq_parked && !mmio_ops && !pclk.on);
+	uintp_stuck = 0;
+	assert(uart_open(&uart.port) == 0 && irq_requested && !irq_depth && !uart.failed);
+	hw_rx(5);
+	hw_event(S3C64XX_UINTM_RXD_MSK);
+	before = rx_delivered;
+	assert(deliver() == IRQ_HANDLED && rx_delivered == before + 5);
+	cases++;
+
+	/*
+	 * 19. (fix3) the documented residual: a storm below the limit (150 000
+	 * entries/s, partial work) is not stopped; it costs a bounded share
+	 * of one CPU.
+	 */
+	opened();
+	uintp_stuck = S3C64XX_UINTM_RXD_MSK;
+	hw_event(S3C64XX_UINTM_RXD_MSK);
+	for (n = 1; jiffies < 3000; n++) {
+		if (n % 1000 == 0)
+			hw_rx(1);
+		deliver();
+		line_time(6667);
+	}
+	assert(!uart.failed && !irq_depth && !irq_dead);
+	cases++;
+
+	/*
+	 * 20. (fix3, Sol R6-5) set_termios reads the line back: a lost UBRDIV
+	 * write fails the port (every source masked, -EIO, hangup, the line
+	 * after the lock); the reopen reinitialises and sets the line.
+	 */
+	opened();
+	mmio[S3C2410_UBRDIV] = 0;
+	lost_reg = S3C2410_UBRDIV;
+	s3c24xx_serial_set_termios(&uart.port, &model_termios, NULL);
+	assert(uart.failed && mmio[S3C64XX_UINTM] == 0xf && tty.hangups == 1);
+	assert(nerr == 1 && find("UART line setup does not read back (ULCON 0x3 UBRDIV 0x21)"));
+	mmio_ops = 0;
+	{
+		unsigned long flags;
+
+		queue_tx(3);
+		uart_port_lock_irqsave(&uart.port, &flags);
+		s3c24xx_serial_start_tx(&uart.port);
+		uart_port_unlock_irqrestore(&uart.port, flags);
+		assert(!mmio_ops);
+	}
+	uart_hangup_close(&uart.port);
+	assert(uart_open(&uart.port) == 0 && !uart.failed && mmio[S3C2410_UBRDIV] == 0x21);
 	cases++;
 
 	printf("Exynos9810 UART ops/IRQ/resume: %u cases passed\n", cases);
