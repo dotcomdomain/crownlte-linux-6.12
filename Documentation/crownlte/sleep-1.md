@@ -1522,16 +1522,21 @@ looked up by pid under RCU: `PM task <comm>:<pid>: state <c>, not in a device PM
 
 ### 20.4 What r19 must show
 
-(Updated by fix rounds 2 and 3, 20.6, 20.7.)
+(Updated by fix rounds 2, 3 and 4, 20.6, 20.7, 20.8.)
 
 - Step 2 (deep), in the lines flushed before the first CPU_ON: `sleep: deep: GPIO pads restored
   before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1
   7), clock failed 0, 0 registers wrong, 0 retries, 0 banks with output DAT not read back`
   (printed under the CPU_SUSPEND line's log limit, and always when a retry was needed or an
   output's DAT stayed different: either is a finding even when complete).
-- Should not appear (a finding, not a fault: the phone resumes): `samsung-pinctrl <dev>: <bank>:
-  output DAT not read back after the deep pad restore, pins <mask>` at resume_early (20.7 item
-  1). If it does, the bank and pins say which output the board holds (or which write is lost).
+- Should not appear (a finding, not a fault: the phone resumes): `sleep: deep: GPIO outputs' DAT
+  after the pad retention release: <k> of <m> banks still not read back, <n> retries, clock
+  failed <mask>` (20.8; flushed with the syscore notes, `pr_info` when k is 0: the writes lost
+  while the pads were latched took after the release; `pr_err` when k is not 0), and with k > 0
+  `samsung-pinctrl <dev>: <bank>: output DAT still not read back after the pad retention
+  release, pins <mask>` at resume_early, one line per bank. The bank and pins say which output
+  the board holds or which write the hardware does not take; for gpg0-5 or gpf2 the RC0 pin
+  line and RC0's own link failure handling follow (20.8).
 - New, in every deep cycle that went through SYS_SLEEP with RC0 up at suspend (not on an early
   PSCI return, not with Wi-Fi off), before `RC0 resume-noirq power-on` (20.7 item 3):
   `exynos9810-pcie 116a0000.pcie: RC0 deep resume pins: WL_REG_ON gpg0-5 CON 0x1 DAT 1 PUD 0,
@@ -1570,8 +1575,9 @@ looked up by pid under RCU: `PM task <comm>:<pid>: state <c>, not in a device PM
 - The early-wakeup path (`cal_pm_earlywakeup()`) releases no pad group; if the APM ever latched
   the pads and then returned early, they would stay latched. Not seen; the restore runs there too.
 - `resume_early` writing the suspend_late snapshot over what resume_noirq callbacks set: fixed
-  for deep cycles after a complete restore in fix round 2 (20.6 item 3); s2idle keeps the
-  mainline behaviour (no register is lost there).
+  for deep cycles after a complete restore in fix round 2 (20.6 item 3), for banks with an
+  output DAT mismatch too in fix round 4 (20.8); s2idle keeps the mainline behaviour (no
+  register is lost there).
 - `s3c64xx_serial_handle_irq()` returns IRQ_HANDLED with nothing pending (mainline). Left alone:
   it only matters for a stuck line, which is not this fault.
 
@@ -1766,6 +1772,10 @@ pins' fields; DAT and EINT not compared) and four items. File:line below are on 
    one line, bank and pin mask only (:1851): `<bank>: output DAT not read back after the deep
    pad restore, pins <mask>`. The mark is consumed there and cleared at every suspend_late
    (:1740) and save (:1387).
+   **Replaced in fix round 4 (20.8):** the retry before the release left two faults (all writes
+   lost: Wi-Fi off when RC0 trains; the resume_early bank replay could deassert PERST# after
+   RC0's rollback). The mismatch is now retried in syscore after the release and resume_early
+   no longer writes the bank.
 
 2. **MED: the restart route passed with a SWRESET that cannot reset, and nothing caught it.**
    With a CPU reset disable from SWRESET pending (PMU 0x41c PEND_LITTLE/PEND_BIG) the guard's
@@ -1837,3 +1847,90 @@ Image`, crownlte-int14.config 31502178 unchanged): Image
 1158edd9ff7d9e723da9aece20992bb4301ab8aa4981f00cf7d3a6d5d8dabc68 (33808392 bytes), vmlinux
 3040dc79ba8bd8e43f2b3f99c78a35b69f30fbecaf3ad8085bbdd5e02688f81d, System.map
 4480e0e1ddce29e86f953c6536d42b4ce63399cc99c7f358546cb4f6dc3ebb08. Build-only, not run.
+
+### 20.8 Fix round 4 (Sol R3 on 8874f3e57: CHANGES, 2026-11-26)
+
+Sol R3 found two faults with one mechanism: fix round 3 (20.7 item 1) retried a lost output
+DAT write only while the pads were still latched, and handed a remaining mismatch to
+resume_early, which then rewrote the whole bank from the older suspend_late snapshot.
+File:line below are on the fix commit.
+
+1. **HIGH: all DAT writes lost before the release left Wi-Fi off for RC0's link training.** If
+   the restore's DAT write to gpg0 and all three rewrites are lost while the retention holds,
+   the CAL exit releases the pads onto WL_REG_ON's reset level, and RC0 trains in resume_noirq
+   (`pcie-exynos9810.c:1747`) before resume_early tries again.
+2. **MED: the resume_early bank replay could deassert PERST#.** A DAT mismatch in gpf2 made
+   resume_early write the whole suspend_late snapshot of gpf2 after resume_noirq, including
+   PERST# deasserted, after RC0's failure handler had asserted it (`pcie-exynos9810.c:1029`).
+   The 20.7 host test expected that overwrite for a gpg1 change in the same controller.
+
+**One change for both.** The retry moves to syscore, right after the CAL call that releases
+the retention and before any device resumes:
+- `e9s_syscore_resume()` (`exynos9810-sleep.c:1594`): after `cal_pm_exit()` (or
+  `cal_pm_earlywakeup()`, which releases no group, see 20.5; the retry then shows the same
+  mismatch) and before the masks, the CPU0 disarm and the thaw, when the restore was complete
+  (`pads_ok`) and counted a DAT mismatch, it calls `samsung_pinctrl_sys_sleep_dat_retry()`
+  (`pinctrl-samsung.c:1638`). An incomplete restore restarts at `.wake` (20.6) and is not
+  retried. A failed CAL exit keeps its own fault and is still retried.
+- `samsung_pinctrl_sys_sleep_dat_retry()` takes only the banks this cycle's restore marked
+  (`sys_sleep_dat_bad`); a controller with no mark gets no clock enable and no access, so a
+  healthy cycle runs as before. For a marked bank `samsung_pinctrl_sys_sleep_dat_late()`
+  (:1491) rewrites only the mismatched output pins' DAT bits from the `.enter` snapshot
+  (read-modify-write: the other pins' DAT stays as it reads), up to `E9810_PAD_DAT_REWRITES`
+  (3) times, compares again and keeps only the pins that still differ. A clock that does not
+  come up (`E9810_PAD_TRIES`) leaves that controller's marks and counts them. No printk
+  (interrupts off): the result goes to `struct e9s_cycle.pad_late`.
+- `samsung_pinctrl_resume()` (:1944): after a complete restore (`sys_sleep_fresh`) the four
+  controllers' pad registers are no longer written at resume_early, mismatch or not: no bank
+  replay of the older snapshot. The EINT side, s2idle, an incomplete restore and the other
+  controllers are unchanged.
+
+**What is still different after the retry (the residual).** It is not a restart: on a healthy
+phone a board pull can hold an output's pad at the other level, and a restart would then take
+the phone down in every deep cycle. It is counted in a note flushed with the syscore lines:
+`sleep: deep: GPIO outputs' DAT after the pad retention release: <k> of <m> banks still not read
+back, <n> retries, clock failed <mask>` (`pr_err` when k > 0, `pr_info` when every write took
+after the release), and resume_early logs one line per bank, bank and pin mask only (:1941):
+`samsung-pinctrl <dev>: <bank>: output DAT still not read back after the pad retention release,
+pins <mask>`. Nothing rewrites the pin later in the cycle. If it is WL_REG_ON, RC0's link
+training fails as in r18 and RC0's own failure handling applies: the power-on returns -32, the
+rollback asserts PERST# (which now stays asserted), and DHD handles the error in its ordinary
+PCI resume callback, as the RC driver expects; the phone stays up. If it is PERST#, RC0's
+power-on drives it itself before training (the RC's default pinctrl state and gpiod); any other
+output keeps its wrong level until its driver writes it. A pad that the hardware does not take after the
+release is a hardware fault this code cannot repair; the line names it for r19.
+
+**Host tests** (all pass, run from a frozen copy):
+- `e9810-pad-restore-test.sh`: 38 scenarios (5 new, 2 changed): every DAT write lost while
+  latched and taken after the release (the restore marks pin 5, the retry writes that bit
+  alone, one write, one clock enable in PERIC0 and none elsewhere, the mark cleared,
+  resume_early writes nothing, no line); a write lost even after the release (3 more rewrites,
+  counted, the mark kept, resume_early writes no register of any of the four controllers and
+  keeps resume_noirq's later gpg0 PUD and gpg1 DAT changes, one line `gpg0: ... pins 0x20`,
+  consumed); a gpf2 mismatch (taken after the release, and lost for good) followed by RC0's
+  rollback asserting PERST#: PERST# stays asserted through resume_early although the
+  suspend_late snapshot has it deasserted, and the line `gpf2: ... pins 0x1` only for the
+  persistent case; the retry's clock failing (marks kept and counted, nothing written, the
+  line); two marked banks in two controllers; a healthy deep cycle: the retry touches no clock
+  and no register, resume_early writes nothing.
+- `e9810-sleep-test.sh`: model 810 checks; undo harness 71 scenarios (4 new, 3 changed): the
+  retry once, after the CAL exit and before the masks are written again; its info note after
+  the restore's note when every write took; the error note when one is left, no fault, no
+  restart, no CL0 re-arm; the retry's clock failure; after an early return's earlywakeup; after
+  a failed CAL exit; none in a clean cycle; none for an incomplete restore (restart as before).
+  A structure check pins the call between the CAL call and the masks; 21 thaw-log scenarios.
+- `e9810-eint-test.sh` 102 checks, `e9810-sleep-watch-test.sh` 482 995 checks: pass.
+- Targeted mutants, 19 of 19 caught (the four sleep-driver ones also by the undo assertions with
+  the structure check removed): resume_early replaying a mismatched bank (20.7's behaviour) or
+  every bank, the retry writing the whole DAT, writing once, writing without comparing, keeping
+  the old mark, not counting, touching controllers with no mark, a clock failure not counted or
+  without its slot, banks not counted, no resume_early line; the retry not called, called
+  before the CAL call, for an incomplete restore, in every cycle; the note always info, always
+  an error; a remaining mismatch made a restart.
+
+W=1 clean for `pinctrl-samsung.o`, `pinctrl-exynos-arm64.o`, `exynos9810-sleep.o`,
+`pcie-exynos9810.o`. No DT change: the r18 DTB (24471cfc) stays. Build (uart-a, `make
+O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config 31502178
+unchanged): Image 1c06dcb104d4b8b02a9cd699442afe6965629d2d2e0e5eb0598b29303c944790 (33808392
+bytes), vmlinux 6c0acb407a05f3708f5499d75f58306225e7ceb38162c44745f8bba6bef37b58, System.map
+6f2b73d03c46f7f4998ba1ea730c43c5a5e22ff5d918ac6f1555c308d22fb4af. Build-only, not run.
