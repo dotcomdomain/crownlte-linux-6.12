@@ -125,37 +125,39 @@ static void test_budget(void)
 {
 	CHECK(!e9sw_budget_ok(0) && !e9sw_budget_ok(E9SW_BUDGET_MIN_MS - 1),
 	      "budget low");
-	CHECK(e9sw_budget_ok(E9SW_BUDGET_MIN_MS) && e9sw_budget_ok(15000) &&
+	CHECK(e9sw_budget_ok(E9SW_BUDGET_MIN_MS) && e9sw_budget_ok(60000) &&
 	      e9sw_budget_ok(E9SW_BUDGET_MAX_MS), "budget in range");
 	CHECK(!e9sw_budget_ok(E9SW_BUDGET_MAX_MS + 1) && !e9sw_budget_ok(~0U),
 	      "budget high");
-	/* the documented bounds: 2 s .. 60 s (half the 120 s cap) */
+	/* the documented bounds: 2 s .. 90 s (half the 180 s cap) */
 	CHECK(!e9sw_budget_ok(1999) && e9sw_budget_ok(2000), "budget 2 s bound");
-	CHECK(e9sw_budget_ok(60000) && !e9sw_budget_ok(60001),
-	      "budget 60 s bound");
-	CHECK(E9SW_CAP_MS == 120000 && E9SW_BUDGET_MAX_MS * 2 == E9SW_CAP_MS,
-	      "cap 120 s");
+	CHECK(e9sw_budget_ok(90000) && !e9sw_budget_ok(90001),
+	      "budget 90 s bound");
+	CHECK(E9SW_CAP_MS == 180000 && E9SW_BUDGET_MAX_MS * 2 == E9SW_CAP_MS,
+	      "cap 180 s");
 }
 
 /*
- * The trial DT budget: valid, and the watch must fire before the soft
- * lockup panic of a CPU that stopped scheduling during the cycle. That
- * report comes 20-24 s (2 * watchdog_thresh, checked every 4 s) after the
- * CPU's last schedule; the last PM progress is no earlier than that: the
- * budget must stay below 20 s, with 2 s to spare for the 300 ms report
- * stage. And a wide margin over the healthy cycles seen (r15-r17: at most
- * 355 ms awake from "PM: suspend entry" to "PM: suspend exit", the longest
- * gap between PM events inside one 130 ms, PCIe RC0 resume-noirq power-on
- * to link up): at least 40 times the whole cycle.
+ * The trial DT budget (fix round 3): the watch need not beat the soft
+ * lockup panic (a CPU that stops scheduling, the r17 GIC livelock, panics
+ * at 20-24 s and the panic notifier gives it the CL0 final stop). It must
+ * leave a slow but recoverable callback alone: UFS resume's START STOP UNIT,
+ * 10 s per attempt, 3 attempts (ufshcd_execute_start_stop(): allowed 2
+ * retries), 30 s inside one callback with no PM event: at least twice that.
+ * And a wide margin over the healthy cycles seen (r15-r17: at most 355 ms
+ * awake from "PM: suspend entry" to "PM: suspend exit").
  */
 #define E9SW_HEALTHY_CYCLE_MS	355
+#define E9SW_UFS_SSU_MS		(3 * 10000)
 static void test_trial_budget(unsigned long dt_ms)
 {
 	CHECK(e9sw_budget_ok(dt_ms), "trial budget %lu ms invalid", dt_ms);
-	CHECK(dt_ms + 2000 <= 20000, "trial budget %lu ms does not beat the soft lockup panic",
-	      dt_ms);
+	CHECK(dt_ms >= 2 * E9SW_UFS_SSU_MS,
+	      "trial budget %lu ms under twice a UFS START STOP retry run", dt_ms);
 	CHECK(dt_ms >= 40 * E9SW_HEALTHY_CYCLE_MS,
 	      "trial budget %lu ms under 40x the slowest healthy cycle", dt_ms);
+	CHECK(2 * dt_ms <= E9SW_CAP_MS,
+	      "trial budget %lu ms: the cap leaves no second budget", dt_ms);
 }
 
 /* ---- fix2 item 1: when a cycle counts as stuck -------------------------- */
@@ -283,21 +285,51 @@ static void test_stall_rules(unsigned long dt_ms)
 	CHECK(!act && !rep, "B: slow but progressing cycle tripped at %llu ms",
 	      act / MS);
 
-	/* C: one callback hangs from 300 ms on: acts budget + 300 ms later,
-	 *    before the 20 s soft lockup */
+	/* C: one callback hangs from 300 ms on: acts budget + 300 ms later */
 	n = 0;
 	n = add(e, n, 0, EV_P);
 	n = add(e, n, 300 * MS, EV_P);
-	act = simulate(e, n, b, 60000 * MS, &rep, &wd);
-	CHECK(act == 300 * MS + b + STAGE2 && act < 20000 * MS && rep == 1,
+	act = simulate(e, n, b, b + 60000 * MS, &rep, &wd);
+	CHECK(act == 300 * MS + b + STAGE2 && rep == 1,
 	      "C: stuck callback acted at %llu ms (reports %u)", act / MS, rep);
 
 	/* D: r17: deep resume_noirq at 250 ms, then nothing runs */
 	n = 0;
 	for (t = 0; t <= 250 * MS; t += 10 * MS)
 		n = add(e, n, t, EV_P);
-	act = simulate(e, n, b, 60000 * MS, &rep, &wd);
+	act = simulate(e, n, b, b + 60000 * MS, &rep, &wd);
 	CHECK(act == 250 * MS + b + STAGE2, "D: r17 stall acted at %llu ms",
+	      act / MS);
+
+	/* J: fix3: UFS resume retries START STOP UNIT 3 x 10 s inside one
+	 *    callback, twice in a row (two LUN/device callbacks), then goes on */
+	n = 0;
+	n = add(e, n, 0, EV_P);
+	n = add(e, n, 100 * MS, EV_P);
+	n = add(e, n, 30100 * MS, EV_P);
+	n = add(e, n, 60100 * MS, EV_P);
+	for (t = 60200 * MS; t <= 60400 * MS; t += 20 * MS)
+		n = add(e, n, t, EV_P);
+	act = simulate(e, n, b, 61000 * MS, &rep, &wd);
+	CHECK(!act && !rep, "J: UFS START STOP retries tripped the watch at %llu ms",
+	      act / MS);
+
+	/* K: one callback just under the budget, then the cycle ends */
+	n = 0;
+	n = add(e, n, 0, EV_P);
+	n = add(e, n, b - 1000 * MS, EV_P);
+	n = add(e, n, b - 900 * MS, EV_P);
+	act = simulate(e, n, b, b - 800 * MS, &rep, &wd);
+	CHECK(!act && !rep, "K: callback of budget - 1 s acted at %llu ms", act / MS);
+
+	/* L: UFS host reset retries (5 x 20 s) that complete callbacks in
+	 *    between: progress, well under the cap */
+	n = 0;
+	for (k = 0; k <= 5; k++)
+		n = add(e, n, (unsigned long long)k * 20000 * MS, EV_P);
+	n = add(e, n, 100100 * MS, EV_P);
+	act = simulate(e, n, b, 100200 * MS, &rep, &wd);
+	CHECK(!act && !rep, "L: progressing UFS host resets acted at %llu ms",
 	      act / MS);
 
 	/* E: progress between the report and stage 2: withdrawn, no act */
@@ -309,7 +341,7 @@ static void test_stall_rules(unsigned long dt_ms)
 	CHECK(!act && rep == 1 && wd == 1, "E: act %llu ms, reports %u withdrawn %u",
 	      act / MS, rep, wd);
 
-	/* F: a livelock that keeps completing callbacks: the 120 s cap */
+	/* F: a livelock that keeps completing callbacks: the 180 s cap */
 	n = 0;
 	for (k = 0; k < 200; k++)
 		n = add(e, n, (unsigned long long)k * 1000 * MS, EV_P);
@@ -340,7 +372,7 @@ static void test_stall_rules(unsigned long dt_ms)
 	n = add(e, n, 0, EV_P);
 	n = add(e, n, 5000 * MS, EV_SLEEP);
 	n = add(e, n, 20000 * MS, EV_WAKE);
-	act = simulate(e, n, b, 60000 * MS, &rep, &wd);
+	act = simulate(e, n, b, b + 60000 * MS, &rep, &wd);
 	CHECK(act == 20000 * MS + b + STAGE2, "I: acted at %llu ms", act / MS);
 }
 
@@ -356,7 +388,7 @@ static void test_verdict(void)
 		unsigned long long now, budget, next = 0, a, q, n2 = 0;
 		enum e9sw_verdict v, w;
 
-		c.awake_ns = (unsigned long long)(rand() % 150000) * MS;
+		c.awake_ns = (unsigned long long)(rand() % 220000) * MS;
 		c.seg_t0 = (unsigned long long)(rand() % 100000) * MS;
 		c.asleep = rand() & 1;
 		now = c.seg_t0 + (unsigned long long)(rand() % 100000) * MS;

@@ -59,7 +59,8 @@ done
 for f in e9sw_tp_phase e9sw_tp_cb_start e9sw_tp_cb_end e9sw_arm e9sw_disarm \
 	e9sw_snapshot e9sw_fire e9sw_stage1 e9sw_stage2 e9sw_cpu_report \
 	e9sw_gic_spis e9sw_show_cb e9sw_irq_name e9sw_intid_fmt \
-	e9sw_panic_notify e9sw_wdt_report e9sw_s2idle e9sw_progress; do
+	e9sw_panic_notify e9sw_wdt_report e9sw_wdt_reassert e9sw_s2idle \
+	e9sw_progress; do
 	if fn $f | grep -qE 'GFP_KERNEL|kmalloc|kzalloc|kcalloc|mutex_|msleep|usleep|might_sleep|schedule\(|wait_for_|(^|[^_])spin_lock'; then
 		fail "$f may sleep or uses a sleeping lock"
 	fi
@@ -109,20 +110,33 @@ fn e9sw_fire | grep -q 'e9sw_still_stuck(e9sw.report_seq, e9sw.seq,' ||
 	fail "stage 2 does not confirm the stall"
 fn e9sw_disarm | awk '/raw_spin_unlock_irqrestore/{u=NR} /hrtimer_cancel\(&e9sw.timer\);/{c=NR}
 	END{exit !(u && c && u < c)}' || fail "disarm cancels under the lock"
-# stage 2: CL0 first, then the report, the stacks, the flag, the panic
-fn e9sw_stage2 | awk '/stop_petting_rearm/ && !w{w=NR} /e9sw_wdt_report\(ret, &proof\)/ && !r{r=NR}
-	/e9sw_show_cb\("in flight"/ && !i{i=NR} /sched_show_task/ && !s{s=NR}
+# stage 2: CL0 first (its lines reserved), then the report, the stacks, the
+# re-assert of CL0 (fix3), the flag, the panic
+fn e9sw_stage2 | awk '/atomic_add\(E9SW_WDT_RESERVE, &e9sw_out\);/ && !v{v=NR}
+	/stop_petting_rearm/ && !w{w=NR} /e9sw_wdt_report\(ret, &proof\)/ && !r{r=NR}
+	/e9sw_show_cb\("in flight"/ && !i{i=NR} /stack_trace_save_tsk/ && !s{s=NR}
+	/e9sw_wdt_reassert\("sleep watch: before its panic"\);/ && !x{x=NR}
 	/WRITE_ONCE\(e9sw_panic_cpu, smp_processor_id\(\) \+ 1\)/ && !f{f=NR} /panic\("%s", e9sw_panic_msg\)/ && !p{p=NR}
 	/e9sw_emit|pr_emerg/ && !e{e=NR}
-	END{exit !(w && r && i && s && f && p && w < r && r < i && i < s && s < f && f < p && e >= r)}' ||
-	fail "stage 2 order (CL0 first)"
-# nothing printed, no stack shown, under the raw lock in stage 2
+	END{exit !(v && w && r && i && s && x && f && p && v < w && w < r && r < i && i < s && s < x && x < f && f < p && e >= r)}' ||
+	fail "stage 2 order (CL0 first, re-assert last)"
+# nothing printed, no stack taken, under the raw lock in stage 2
 fn e9sw_stage2 | awk '/raw_spin_lock_irqsave/{l=1} /raw_spin_unlock_irqrestore/{l=0}
-	l && /e9sw_emit|pr_emerg|sched_show_task|e9sw_show_cb/{bad=1} END{exit bad}' ||
+	l && /e9sw_emit|pr_emerg|stack_trace_save|e9sw_show_cb|e9sw_wdt_reassert/{bad=1} END{exit bad}' ||
 	fail "stage 2 prints under the raw lock"
-fn e9sw_stage2 | awk '/^		if \(atomic_add_return\(E9SW_STACK_COST, &e9sw_out\) >$/{a=NR} /sched_show_task/{s=NR}
-	END{exit !(a && s && a < s)}' || fail "stacks not bounded by the output budget"
+# fix3 item 7: stacks as bounded lines through e9sw_emit (bytes counted), never
+# a whole-stack dump
+grep -qE 'sched_show_task|show_stack|dump_stack' "$drv" && fail "an unbounded stack dump"
+fn e9sw_stage2 | grep -q 'n = stack_trace_save_tsk(show\[i\].task, ent, ARRAY_SIZE(ent), 0);' &&
+	fn e9sw_stage2 | grep -q 'unsigned long ent\[E9SW_STACK_DEPTH\];' &&
+	fn e9sw_stage2 | grep -q 'e9sw_emit("stack %s:%d:%s\\n", show\[i\].task->comm,' ||
+	fail "stack lines not bounded or not through e9sw_emit"
 fn e9sw_stage2 | grep -q 'stacks < E9SW_STACKS' || fail "stacks not capped"
+# the re-assert line is printed outside the bound: reserved (three wdt lines)
+res=$(sed -n 's/^#define E9SW_WDT_RESERVE[[:space:]]*\([0-9]*\).*/\1/p' "$drv")
+[ -n "$res" ] && [ "$res" -ge $((3 * 320)) ] || fail "E9SW_WDT_RESERVE $res too small"
+fn e9sw_wdt_reassert | grep -q 's3c2410wdt_crownlte_stop_petting_rearm(when, &p);' ||
+	fail "re-assert not through the recovery"
 # the report lines go through the output bound
 for f in e9sw_cpu_report e9sw_gic_spis e9sw_stage1 e9sw_show_cb e9sw_wdt_report; do
 	fn $f | grep -q 'pr_emerg' && fail "$f prints outside the output bound"
@@ -158,6 +172,11 @@ fn e9sw_panic_notify | awk '/e9sw_panic_binds\(READ_ONCE\(e9sw_panic_cpu\), cpu,
 	/READ_ONCE\(e9sw.armed\)/ && !a{a=NR} /stop_petting_rearm/ && !w{w=NR}
 	END{exit !(b && s && u && a && w && b < s && s < u && u < a && a < w)}' ||
 	fail "panic notifier binding/gate"
+# fix3 item 3: the watch's own panic re-asserts CL0 in the notifier too
+fn e9sw_panic_notify | awk '/WRITE_ONCE\(e9sw_panic_bound, cpu \+ 1\)/ && !s{s=NR}
+	/e9sw_wdt_reassert\("sleep watch: in its panic"\);/ && !x{x=NR}
+	/WRITE_ONCE\(e9sw_panic_bound, 0\)/ && !u{u=NR}
+	END{exit !(s && x && u && s < x && x < u)}' || fail "own panic without the CL0 re-assert"
 fn e9sw_panic_notify | grep -q 'e9sw_panic_on\|smp_processor_id() + 1' && fail "binding by CPU only"
 grep -q 'atomic_notifier_chain_register(&panic_notifier_list, &e9sw_panic_nb);' "$drv" ||
 	fail "panic notifier not registered"
@@ -221,6 +240,14 @@ awk '/^&\{\/diagnostic-restart@14060000\} \{/{f=1} f&&/samsung,sleep-watch-panic
 	END{exit !ok}' "$dtsi" || fail "samsung,sleep-watch-panic-reset not on the restart guard"
 grep -l 'samsung,sleep-watch-panic-reset' "$dts"/*.dts "$dts"/*.dtsi |
 	grep -v 'trial-sleep-watch.dtsi$' && fail "sleep-watch-panic-reset outside the trial dtsi"
+# fix3: CL0 kept armed through s2idle in the trial only (its dtsi), on the
+# guarded CL0 node; the daily sleep1.dtsi keeps it armed for deep only
+awk '/^&\{\/soc@0\/watchdog@10050000\} \{/{f=1} f&&/samsung,keep-armed-in-suspend;/{ok=1} f&&/^\};/{f=0}
+	END{exit !ok}' "$dtsi" || fail "CL0 not kept armed through s2idle in the trial"
+grep -q 'samsung,keep-armed-in-suspend' "$dts/exynos9810-crownlte-sleep1.dtsi" &&
+	fail "keep-armed-in-suspend in the daily sleep1.dtsi"
+grep -q '^&{/soc@0/watchdog@10050000} {$' "$dts/exynos9810-crownlte-sleep1.dtsi" ||
+	fail "watchdog node path differs from sleep1.dtsi's"
 # timeline: the panic=N restart (checked SWRESET) before the CL0 backstop
 pt=$(echo "$got" | tr ' ' '\n' | sed -n 's/^panic=\([0-9]*\)$/\1/p')
 sus=$(sed -n 's/^#define S3C2410_WDT_SUSPEND_TIMEOUT[[:space:]]*\([0-9]*\).*/\1/p' "$wdt")

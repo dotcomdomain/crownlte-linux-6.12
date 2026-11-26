@@ -135,12 +135,14 @@ static inline enum e9sw_line e9sw_cb_line(bool deep, enum e9sw_phase p,
  * Stuck: the trial DT budget of awake time without PM progress (a device
  * phase or device PM callback starting or ending, s2idle_enter()
  * returning), or E9SW_CAP_MS of awake time in all, progress or not (a
- * livelock that keeps completing callbacks; a healthy cycle needs < 1 s).
- * Before acting the watch re-checks, the stage-2 delay after its report,
- * that there was no progress since (e9sw_still_stuck()).
+ * livelock that keeps completing callbacks; a healthy cycle needs < 1 s,
+ * a slow but recoverable one, UFS error recovery in resume, can take
+ * minutes: 3 x 10 s START STOP UNIT, up to 5 host resets). Before acting
+ * the watch re-checks, the stage-2 delay after its report, that there was
+ * no progress since (e9sw_still_stuck()).
  */
 #define E9SW_BUDGET_MIN_MS	2000U
-#define E9SW_CAP_MS		120000U
+#define E9SW_CAP_MS		180000U
 #define E9SW_BUDGET_MAX_MS	(E9SW_CAP_MS / 2)
 
 static inline bool e9sw_budget_ok(unsigned int ms)

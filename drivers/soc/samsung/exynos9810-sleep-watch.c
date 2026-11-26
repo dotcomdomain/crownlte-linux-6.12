@@ -24,10 +24,13 @@
  * (counted from the end of the report) it acts only if there was still no
  * PM progress (else the report is withdrawn and watching goes on): first
  * the CL0 watchdog's proven final stop (s3c2410wdt_crownlte_stop_petting_rearm():
- * CL0 owned by the recovery for good, backstop timeout, PMU routing on, a
- * counter that s2idle stopped or a deep sleep lost switched back on, WTCNT
- * seen counting down; never blocks), then the rest of the report, then a
- * panic whose message carries this boot's random token. ramoops stores the
+ * CL0 owned by the recovery for good, its own backstop tick, WTDAT and a
+ * WTCNT reload written whatever it finds, PMU routing on, a counter that
+ * s2idle stopped or a deep sleep lost switched back on, WTCNT seen counting
+ * down; never blocks), then the rest of the report, then a re-assert of
+ * the same (a watchdog section that wrote after the first proof is undone)
+ * and a panic whose message carries this boot's random token; the panic
+ * notifier re-asserts once more with the other CPUs stopped. ramoops stores the
  * dmesg tail; the panic=30 restart reaches the restart guard, which for
  * this panic only (bound by the panic notifier to that exact message on
  * that CPU: exynos9810_sleep_watch_panicked(); trial DT
@@ -48,7 +51,8 @@
  * since dpm_prepare), the SPIs pending+enabled or active in the distributor
  * with their Linux IRQ and handler; at stage 2 the CL0 proof first, then
  * the CPUs that did not answer, the device PM callbacks still running, the
- * last completed ones and at most E9SW_STACKS task stacks.
+ * last completed ones and at most E9SW_STACKS task stacks of at most
+ * E9SW_STACK_DEPTH frames, one line each.
  *
  * Progress, deep cycles only: one line per device phase start, one per
  * callback on the way back that took >= 2 ms or failed (at most 24 per
@@ -87,11 +91,11 @@
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
-#include <linux/sched/debug.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/sprintf.h>
+#include <linux/stacktrace.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/timekeeping.h>
@@ -121,11 +125,16 @@
  */
 #define E9SW_OUT_MAX		10240
 #define E9SW_LINE_OVERHEAD	32
-#define E9SW_WDT_RESERVE	320	/* the s3c2410-wdt final stop line */
+/*
+ * Printed outside e9sw_emit(), reserved up front: the s3c2410-wdt lines of
+ * the final stop and of the re-assert before the panic, and that
+ * re-assert's own CL0 line (e9sw_wdt_reassert()).
+ */
+#define E9SW_WDT_RESERVE	1024
 #define E9SW_SHOW_FLIGHT	8	/* in-flight callbacks listed */
 #define E9SW_SHOW_DONE		6	/* last completed callbacks listed */
-#define E9SW_STACKS		2	/* task stacks, if the bound allows */
-#define E9SW_STACK_COST		2048	/* budgeted per sched_show_task() */
+#define E9SW_STACKS		4	/* task stack lines, if the bound allows */
+#define E9SW_STACK_DEPTH	10	/* frames per stack line */
 #define E9SW_PANIC_MSG		128
 
 struct e9sw_cb {
@@ -489,6 +498,29 @@ static void e9sw_wdt_report(int ret, const struct crownlte_wdt_proof *p)
 }
 
 /*
+ * The recovery's re-assert of CL0 and a new proof (the second and later
+ * s3c2410wdt_crownlte_stop_petting_rearm() calls: only what differs from
+ * what the recovery left is rewritten), one compact line, printed directly:
+ * stage 2 reserved it (E9SW_WDT_RESERVE), the panic notifier's is part of
+ * the panic's share of the records.
+ */
+static void e9sw_wdt_reassert(const char *when)
+{
+	struct crownlte_wdt_proof p = { };
+	int ret = s3c2410wdt_crownlte_stop_petting_rearm(when, &p);
+
+	if (ret > 0)
+		pr_emerg("CL0 re-assert (%s): reset PROVEN, due within %d s; PMU 0x408 %#x 0x40c %#x; WTCON %#x; WTCNT %#x -> %#x%s%s\n",
+			 when, ret, p.pmu_disable, p.pmu_mask, p.wtcon, p.wtcnt0,
+			 p.wtcnt1, p.rearmed ? "; repaired: " : "",
+			 p.rearmed ? p.rearmed : "");
+	else
+		pr_emerg("CL0 re-assert (%s): reset NOT proven (%d, faults %#x); PMU 0x408 %#x 0x40c %#x; WTCON %#x; WTCNT %#x -> %#x\n",
+			 when, ret, crownlte_wdt_proof_faults(&p), p.pmu_disable,
+			 p.pmu_mask, p.wtcon, p.wtcnt0, p.wtcnt1);
+}
+
+/*
  * Stage 2, once per boot (E9SW_ACTING): CL0 first, then the rest of the
  * report in priority order within the output bound, then the panic.
  */
@@ -550,16 +582,26 @@ static void e9sw_stage2(void)
 		  inflight, nf, lost, done, failed, nd);
 	for (i = 0; i < nd; i++)
 		e9sw_show_cb("done", &show[nf + i], now);
-	/* 4. stacks of in-flight tasks not running now (a running one's CPU line has it) */
+	/*
+	 * 4. stacks of in-flight tasks not running now (a running one's CPU
+	 * line has its pc): at most E9SW_STACK_DEPTH frames each, one line
+	 * through e9sw_emit(), so the bytes really printed are counted.
+	 */
 	for (i = 0; i < nf && stacks < E9SW_STACKS; i++) {
+		unsigned long ent[E9SW_STACK_DEPTH];
+		char st[E9SW_LINE - 64];
+		unsigned int n, k;
+		int sl = 0;
+
 		if (task_curr(show[i].task))
 			continue;
-		if (atomic_add_return(E9SW_STACK_COST, &e9sw_out) >
-		    E9SW_OUT_MAX) {
-			atomic_inc(&e9sw_out_dropped);
-			break;
-		}
-		sched_show_task(show[i].task);
+		n = stack_trace_save_tsk(show[i].task, ent, ARRAY_SIZE(ent), 0);
+		st[0] = '\0';
+		for (k = 0; k < n; k++)
+			sl += scnprintf(st + sl, sizeof(st) - sl, " %pS",
+					(void *)ent[k]);
+		e9sw_emit("stack %s:%d:%s\n", show[i].task->comm,
+			  task_pid_nr(show[i].task), n ? st : " none");
 		stacks++;
 	}
 	rcu_read_unlock();
@@ -567,7 +609,14 @@ static void e9sw_stage2(void)
 		pr_emerg("%d report lines not printed (output bound %u bytes: the 16 KiB ramoops records)\n",
 			 atomic_read(&e9sw_out_dropped), E9SW_OUT_MAX);
 
-	/* 5. the panic, bound to this exact message by the panic notifier */
+	/*
+	 * 5. CL0 once more, right before the panic: a section that held the
+	 * watchdog lock past the recovery's bound may have stopped, masked or
+	 * retimed CL0 after the first proof and wedged before its re-check.
+	 */
+	e9sw_wdt_reassert("sleep watch: before its panic");
+
+	/* 6. the panic, bound to this exact message by the panic notifier */
 	scnprintf(e9sw_panic_msg, sizeof(e9sw_panic_msg),
 		  "sleep watch: %s cycle %u stuck in %s (TRIAL ONLY, %016llx)",
 		  deep ? "deep" : "s2idle", cycle, e9sw_phase_name(phase),
@@ -906,6 +955,8 @@ static int e9sw_panic_notify(struct notifier_block *nb, unsigned long ev,
 		WRITE_ONCE(e9sw_panic_bound, cpu + 1);
 		pr_emerg("the watch's own panic on CPU%u (token %016llx): the restart guard may SWRESET\n",
 			 cpu, e9sw.token);
+		/* the other CPUs are stopped now: the last word on CL0 */
+		e9sw_wdt_reassert("sleep watch: in its panic");
 		return NOTIFY_DONE;
 	}
 	if (READ_ONCE(e9sw_panic_bound)) {
