@@ -734,3 +734,172 @@ prepare, STARTING without online), `CPU_ON call` as the last line before each SM
 the interrupts-off functions and the buffered lines before the first CPU_ON, the note overflow,
 and the plan override ending (25 undo + 21 thaw-log scenarios). The script also fails on any
 printk in those functions. `sleepu-plan-test.py`: thaw-fault verdicts and step (27 mutants).
+
+## 19. r17: the deep resume hang, and the trial sleep watch (2026-11-26)
+
+r17 (`int16-sleepu-r17-run-20261125-214504`, deep-b f3eb3d09c): step 1 (s2idle 15 s) PASS; step 2
+`deep request: deep allowed`, `PM: suspend entry (deep)` at 216.406 s, USB gone, dark for ~1 h, no
+reset, a short power press did nothing, forced restart. The pstore console ring (read by 4.9 as
+`pmsg-ramoops-0`) holds only the last 16 KB: from 3748 s to 3940 s a soft lockup report every
+24.000 s, `CPU#0 stuck for 3311s..3468s! [kworker/u32:15:4141]`, `Workqueue: async
+async_run_entry_fn`, `pc : schedule_timeout+0xf8`, `lr : schedule_timeout+0x3c`, trace
+`schedule_timeout <- wait_for_common <- wait_for_completion <- dpm_wait <- dpm_wait_for_superior <-
+device_resume <- async_resume`, pstate 0x00400005 (EL1h, DAIF clear), taint `S L` only (no `W`).
+The `dmesg-ramoops-0.enc.z` record next to it is stale: an older 6.12 panic ("Panic#2",
+audio selftest, partly garbled); r17 itself never panicked.
+
+### 19.1 What the trace says
+
+- **The task is not sleeping.** In the r17 vmlinux (`ko-sleepu-r17`), `schedule_timeout+0x38` is
+  the `bl schedule` of the `MAX_SCHEDULE_TIMEOUT` path, `+0x3c` its return (= lr), and `+0xf8`
+  (0xffff800080f57d88) the `cmp x8, x9` of the stack-protector check on the way out, right after
+  `ldur x9, [x29, #-8]`. So `schedule()` had returned (the kworker had been woken: its parent or
+  supplier had completed) and the CPU never executed the next instruction again: 8 of 8 reports
+  over 192 s have the same pc and registers.
+- **CPU0's stopper never ran after the resume.** `stuck for` is `now - watchdog_touch_ts` in 2^30 ns
+  units: 3512 - 3311 = 3669 - 3468 = 201, i.e. the last `softlockup_fn()` on CPU0 ran between
+  215.8 s and 216.9 s of `sched_clock`, which stands still across the sleep: at the deep entry.
+- **But CPU0's hrtimers ran on time** (every report at x.0238 s, 24.000 s apart), with
+  `get_irq_regs()` = the kworker's frame, and no hard lockup (the buddy detector counts hrtimer
+  interrupts, `kernel/watchdog.c:688`), no RCU stall (PREEMPT_RCU takes the tick that interrupts
+  preemptible task context as a quiescent state, `kernel/rcu/tree_plugin.h:818-828`).
+- **This is the GIC-400 handler loop.** `gic_handle_irq()` (`drivers/irqchip/irq-gic.c:335`) reads
+  GICC_IAR in a `do { } while (1)` until no interrupt is pending. If one interrupt is pending
+  again as soon as it is EOId, CPU0 never leaves that one exception: every other interrupt,
+  the arch timer PPI included, is dispatched from inside the loop with the original frame
+  (hence the fixed pc and on-time reports), but `irq_exit_rcu()` (softirqs) and
+  `arm64_preempt_schedule_irq()` are never reached, so the stopper (and everything else bound to
+  CPU0: its per-CPU kworkers, ksoftirqd/0, timer softirq, the IRQ threads of SPIs routed to CPU0)
+  never runs. A plain sleep in `wait_for_completion()` would show `swapper/0` in `cpu_do_idle`, a
+  real lockup with interrupts off would trip the buddy detector. A storm through the normal IRQ
+  exit would have let the stopper preempt (full preemption, `Dynamic Preempt: full`).
+- **Why it never ends.** The kworker is current on CPU0 and cannot migrate; `dpm_resume()` waits
+  for it in `async_synchronize_full()` (`drivers/base/power/main.c:1154`), so the resume never
+  completes, user space is never thawed (no display, no USB, the power key is handled in hardirq
+  but nothing consumes it). The interrupt was not caught by the spurious-IRQ detector, so it is not
+  a plain handler returning IRQ_NONE nor a non-oneshot threaded IRQ (both are disabled after 100 000
+  unhandled), but a chained parent (no `note_interrupt()`), a per-CPU PPI, or a handler that returns
+  IRQ_HANDLED without clearing its source.
+- **Why the CL0 watchdog did not reset.** It was armed (kept armed through deep, 60 s) and it kept
+  being petted: `WDOG_HW_RUNNING` makes the watchdog core ping from its hrtimer and its `watchdogd`
+  kthread worker (not freezable, not bound to CPU0) until user space opens it
+  (`s3c2410_wdt.c:1607-1615`, "kernel pings until userspace opens it"). The kernel was alive on
+  CPUs 1-7, so the pings never stopped. Neither its resume nor a missed restart is involved. (So
+  at least one secondary CPU was back online and scheduling: the thaw had worked.)
+- **Why no DPM watchdog would have helped.** `dpm_watchdog_set()` runs after
+  `dpm_wait_for_superior()` (`main.c:1037-1040`): a wait for a parent is never covered (and the
+  option is off in the config anyway).
+
+### 19.2 Ranked hypotheses for the interrupt (not decided by r17)
+
+1. (mechanism, near certain) CPU0 livelocked in `gic_handle_irq()` by one interrupt that re-pends
+   at once, starting within microseconds of the kworker getting CPU0 back after its superior's
+   resume completed: a deep-only interrupt source whose state was lost in SYS_SLEEP and that the
+   superior's resume just re-enabled, or whose clearing needs the child's resume, which can no
+   longer run.
+2. (source, most likely) an interrupt that bypasses spurious detection: the pinctrl EINT paths:
+   `exynos_eint_gpio_irq()` returns IRQ_HANDLED when SVC reads no group
+   (`drivers/pinctrl/samsung/pinctrl-exynos.c:359`; GPIO EINT blocks outside ALIVE lose their EINT
+   state in SYS_SLEEP), and the chained wakeup EINT parents (`exynos_irq_eint0_15`,
+   `exynos_irq_demux_eint16_31`) for the gpa0-gpa3 wake pins (PMIC gpa0-1 level-low after an RTC
+   wake, power key gpa2-4) whose filter/mask the deep path switches (S3).
+3. a deep-only power-cycled IP with a level interrupt and a handler that acks without clearing:
+   PCIe RC0 / DHD host-wake (RC power-off in suspend-noirq, on in resume-noirq), UFS (link off,
+   full init), USB/dwc3, DPU (retention trial).
+4. a per-CPU PPI (no spurious detection at all). Unlikely: CPU0's own timer PPI works.
+
+The ACPM mailbox is not a candidate: it is a ONESHOT threaded IRQ (masked until its thread runs).
+No device name can be recovered from r17 (the kworker's device and its superior are only pointers
+in the register dump). **No fix without that evidence** (deliverable 3): the next run names the
+interrupt.
+
+**What the next run must capture**: the sleep watch report (19.3) from `pmsg-ramoops-0` and the
+panic record `dmesg-ramoops-0.enc.z` (raw deflate: `zlib.decompressobj(-15)`; check that it says
+`sleep watch:` and not the stale "Panic#2"). Deciding lines: `cpu0: ... GICC HPPIR <INTID>` (the
+interrupt pending inside the loop) with `IRQs since dpm_prepare:` (its rate, or its child's), and
+`GIC SPIs pending and enabled: ... <INTID>(irq <n> <name>)-><targets>`; plus the last
+`deep cycle N: <phase>` line and the slow/done callbacks (where the resume was). HPPIR of a pinctrl
+EINT SPI -> 2; PCIe/UFS/USB/DPU -> 3; < 32 -> 4; HPPIR 1023 with cpu0 in a normal context -> not a
+storm (look at `in flight:`).
+
+### 19.3 The trial sleep watch (`drivers/soc/samsung/exynos9810-sleep-watch.c`, TRIAL ONLY)
+
+Bound only by `exynos9810-crownlte-trial-sleep-watch.dtsi` (included last by the sleepu trial DTS,
+after the fw-path dtsi whose bootargs it replaces). Built with `CONFIG_EXYNOS9810_SLEEP`; no
+Kconfig or config change.
+
+- **Cycle watchdog**: an hrtimer, `CLOCK_MONOTONIC` (stands still while asleep, s2idle and deep),
+  `HRTIMER_MODE_REL_HARD`, armed at the start of `dpm_prepare` and cancelled at the end of
+  `dpm_complete` (PM core `suspend_resume` tracepoint): the awake time of one cycle, budget
+  `samsung,cycle-budget-ms = <15000>`. Hard-IRQ, so it fires on a CPU livelocked in the GIC loop.
+  On expiry: stall report; 300 ms later (every CPU has answered its report IPI; a cycle that
+  finishes meanwhile is left alone) `s3c2410wdt_crownlte_stop_petting_rearm()` and `panic()`.
+- **CL0 final stop for the panic**: the existing final stop (`s3c2410wdt_crownlte_stop_petting()`),
+  plus, new in `s3c2410_wdt.c`, a re-arm when s2idle had switched the counter off
+  (`pm_stopped`): PMU routing on, the saved WTCON with the reset enabled, WTCNT = the saved WTDAT
+  (one full 30 s timeout, so the pstore dump is written first). Deep keeps the counter armed
+  anyway (60 s while suspended, 30 s after its resume).
+- **softlockup_panic=1** (trial bootargs): the backstop for a CPU that stops scheduling outside a
+  cycle; in a stuck cycle the 15 s budget fires first (the soft lockup report comes 20-24 s after
+  the CPU's last schedule).
+- **Progress, deep cycles only**: a line per device phase start, a line per callback on the way
+  back that took >= 2 ms or failed (at most 24 per cycle, the rest counted), a summary at the end.
+  Callback times come from the `device_pm_callback_start/end` tracepoints (all phases, a 32-entry
+  ring of the last completed ones and a table of those in flight).
+- **ramoops**: not enlarged. The 32 KiB at 0xfed10000 is exactly 4.9's `exynos_ss` `log_pstore`;
+  4.9's `log_cachedump`/`log_etm` precede it and its `log_kevents` (written by the running 4.9)
+  follows at 0xfed18000, and 4.9 parses exactly a 16 KiB dmesg record + 16 KiB (its pmsg = our
+  console). The split stays. A panic stores the last ~27 KB of dmesg in the 16 KiB record (deflate,
+  buffer = record * 100 / 60, `fs/pstore/platform.c:227`; ramoops keeps only Part1, `ram.c:364`).
+
+**Timeline** of a stall like r17's: stall at T (resume, ~0.5 s after dpm_prepare's awake time) ->
+report at <= 15 s of awake time -> +0.3 s CL0 final stop + panic, dmesg record written -> `panic=30`
+restart at +30 s refused by the restart guard (`exynos9810-diagnostic-restart`), CPU spins -> CL0
+reset at +30 s (60 s if the watchdog's own resume had not run yet in a deep cycle) after the final
+stop -> shim bounce -> Lineage (adb, then pstore). About 1-1.5 min from the stall to the reset,
+instead of a dark phone until the owner wakes.
+
+**New lines** (`sleep watch:` prefix; trial DTB only):
+
+| Line | When |
+|---|---|
+| `TRIAL ONLY: every system sleep cycle must finish within 15000 ms ...` | probe (dev_warn) |
+| `deep cycle N: <phase>` | deep cycles, each device phase start (prepare ... complete) |
+| `<phase> <driver> <device>: <us> us[ FAILED]` | deep cycles, a callback on the way back >= 2 ms or failed, <= 24 per cycle |
+| `deep cycle N: <ms> ms awake (budget 15000 ms)[, STALL REPORTED then completed]; callbacks prepare .. suspend .. late .. noirq ..; back: noirq n (ms) early n (ms) resume n (ms) complete n; failed n; slow lines n (+n not printed); untracked n` | end of dpm_complete of a deep cycle |
+| `s2idle cycle N: <ms> ms awake (budget ...)[, STALL REPORTED then completed]` | s2idle cycle over half the budget |
+| `TRIAL ONLY: <deep/s2idle> cycle N STUCK: <ms> ms awake since dpm_prepare (budget ...); phase <p> <started/ended> <ms> ms ago; report, then ...` | expiry, stage 1 |
+| `cpuN: <comm>:<pid> interrupted at <pc symbol>; GICC HPPIR <id> RPR <p>; SGI/PPI pending <x> active <x>; IRQs since dpm_prepare: <irq>(hw <h> <name>)+<count> ...` | stage 1, from each online CPU |
+| `GIC SPIs pending and enabled: <n>: <INTID>(irq <virq> <name>)-><targets> ...` / `GIC SPIs active: ...` | stage 1 |
+| `in flight: <phase> <driver> <device> on <comm>:<pid> (cpuN), <ms> ms` + its stack | stage 2 |
+| `N device PM callbacks in flight (n not tracked), n completed this cycle (failed n)` / `done: <phase> <driver> <device> <us> us` | stage 2 |
+| `cpuN: no answer to the report IPI in 300 ms (interrupts off?)` | stage 2 |
+| `CL0 watchdog: reset due within <s> s ...` / `CL0 watchdog NOT running with its reset (<err>) ...` | stage 2 |
+| `s3c2410-wdt: sleep watch: counter was off for system suspend, re-armed with its reset: ...` | stage 2, s2idle stop only |
+| `Kernel panic - not syncing: sleep watch: <mode> cycle N stuck in <phase> (TRIAL ONLY)` | stage 2 |
+
+**Residual gaps**: a hang after `dpm_complete` with every CPU scheduling (thaw, user space) is not
+caught (no hung-task detector in the config); a hang inside the s2idle loop with the tick frozen
+looks like a sleep (nothing runs); a hang with only CPU0 online and interrupts off is the CL0
+watchdog's (as r16).
+
+**Host test** `tools/testing/crownlte/e9810-sleep-watch-test.sh`: the pure block of
+`include/soc/samsung/exynos9810-sleep-watch.h` (`-Wall -Wextra -Werror`): every
+`trace_suspend_resume()` action in the tree (dpm_* = a phase with one start and one end site, all
+others ignored), progress-line rule over every mode/phase/time/error/count, budget bounds and the
+trial budget against the soft lockup panic, top-N against a reference on 20 000 random sets, GIC
+helpers (65 672 checks); structure: no sleeping call or non-raw lock in the probes and hard-IRQ
+paths, the NONE check before arming, stage 2 order (report, final stop, panic), hard-IRQ
+monotonic timer, trial bootargs = fw-path bootargs + `softlockup_panic=1`, only sleepu DTS files
+include the dtsi, after the fw-path dtsi. 25 mutants: 24 killed, 1 equivalent (the zero-count
+guard of `e9sw_top_add()`).
+
+**Build** (branch resume-a, 44dee2b44, out dir `/mnt/ssd/r13-sol-out`, config unchanged
+crownlte-int14.config 31502178): Image b4b08f9f0ef753ce047131c69fc901d2db7560b0961c1bb48eee86dbe15a60eb
+(33742856 bytes, the r17 size: loader layout unchanged), vmlinux
+e0db99f0bf41a36d29893f0df4928613c1cf99e493429dafb127b9f1de4d6a05, System.map
+56b09ee37d977f7540fcbbf7576e423759385b139964dd0b40b08f7270c36df1; trial DTB
+`exynos9810-crownlte-romram-v23a-int16-sleepu.dtb`
+213eef8474026973c277d00bb640085fe1292b6a3c7ccdc9ceb0a8cf66e99978 (61704 bytes; r16/r17 b54d20fe,
+which the same build-dtb.sh reproduces from f3eb3d09c; the decompiled diff is the bootargs and the
+new node only). W=1 clean for the touched objects. Build-only, not run.
