@@ -129,7 +129,7 @@ struct e9s_cycle {
 	int core_step;
 	u32 online_before, cpus_missing;
 	int pads_saved, pads_restored;
-	struct e9810_pad_stat pad_save, pad_rest;
+	struct e9810_pad_stat pad_save, pad_rest, pad_late;
 	bool pads_restart;
 };
 
@@ -194,6 +194,9 @@ static struct {
 	int pads_restore_ret;
 	bool pads_restore_override;
 	unsigned int pad_saves, pad_restores;
+	/* fix4 (20.8): the outputs' DAT retry after the release */
+	struct e9810_pad_stat pad_late;
+	unsigned int dat_retries, mask_writes, masks_at_retry;
 	/* fix2: the restart route (.prepare) and the restart (.wake) */
 	const char *restart_why;
 	int restart_ret;		/* 0: the restart happens (no return) */
@@ -317,6 +320,7 @@ static int cal_cluster_enable(unsigned int cluster)
 
 static void e9s_write_sleep_masks(void)
 {
+	mock.mask_writes++;
 	mock.wmask = WAKE_MASK & ~E9S_WMASK_610_RO;
 	if (mock.wrong_mask)
 		mock.wmask ^= 1U;
@@ -451,6 +455,17 @@ static int samsung_pinctrl_sys_sleep_restore(struct e9810_pad_stat *st)
 	*st = mock.pad_rest;
 	return mock.pads_restore_override ? mock.pads_restore_ret :
 					    pad_sum(st);
+}
+
+/* fix4: once, right after the CAL exit (or earlywakeup), before the thaw */
+static int samsung_pinctrl_sys_sleep_dat_retry(struct e9810_pad_stat *st)
+{
+	assert(mock.pad_restores == 1 && mock.exits + mock.earlywakes == 1);
+	assert(!mock.dat_retries && !e9s.cyc.pads_restart);
+	mock.dat_retries++;
+	mock.masks_at_retry = mock.mask_writes;
+	*st = mock.pad_late;
+	return st->dat_mismatch;
 }
 
 /*
@@ -745,6 +760,17 @@ static const char pad_line_ok[] =
 	"deep: GPIO pads restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 0 retries, 0 banks with output DAT not read back\n";
 
 /* .wake; true if it ended in the restart (or the panic), which never return */
+/* fix4: the level of the buffered note starting with @s: 1 err, 0 info, -1 none */
+static int note_err(const char *s)
+{
+	unsigned int i;
+
+	for (i = 0; i < e9s_notes.n; i++)
+		if (!strncmp(e9s_notes.text[i], s, strlen(s)))
+			return e9s_notes.err[i];
+	return -1;
+}
+
 static bool wake_restarts(void)
 {
 	unsigned int n = nlines;
@@ -787,9 +813,9 @@ static void test_pads(void)
 	assert(enter_irqoff() == 0 && e9s.cyc.slept);
 	resume_irqoff();
 	assert(mock.pad_restores == 1 && mock.exits == 1 && !mock.faults);
-	assert(!e9s.cyc.pads_restart);
+	assert(!e9s.cyc.pads_restart && !mock.dat_retries);
 	assert(!wake_restarts() && !mock.restarts && !mock.panics);
-	assert(count(pad_line_ok) == 1);
+	assert(count(pad_line_ok) == 1 && !has("deep: GPIO outputs' DAT"));
 	assert(first("deep: GPIO pads") > first("deep: CPU_SUSPEND"));
 	undo_scenarios++;
 
@@ -816,25 +842,83 @@ static void test_pads(void)
 
 	/*
 	 * fix3 (Sol R2-1): outputs whose DAT did not read back: counted and
-	 * logged, not a fault, no restart (pinctrl restores the bank at
-	 * resume_early); logged even without a retry or the log limit
+	 * logged, not a fault, no restart; logged even without a retry or the
+	 * log limit. fix4 (Sol R3, 20.8): retried once right after the CAL
+	 * exit; taken there: an info note after the restore's, nothing left
 	 */
 	reset();
 	mock.pad_rest.retries = 6;
 	mock.pad_rest.dat_mismatch = 2;
+	mock.pad_late.banks[E9810_PADS_PERIC0] = 2;
+	mock.pad_late.retries = 2;
 	assert(enter_irqoff() == 0);
 	resume_irqoff();
 	assert(!mock.faults && !e9s.cyc.pads_restart && mock.exits == 1);
+	assert(mock.dat_retries == 1);
+	/* before syscore resume writes the masks again */
+	assert(mock.mask_writes == mock.masks_at_retry + 1);
+	assert(note_err("deep: GPIO outputs' DAT after the pad retention release:") == 0);
 	assert(!wake_restarts() && !mock.restarts && !mock.rearms && !mock.panics);
 	assert(count("deep: GPIO pads restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 0 registers wrong, 6 retries, 2 banks with output DAT not read back\n") == 1);
+	assert(count("deep: GPIO outputs' DAT after the pad retention release: 0 of 2 banks still not read back, 2 retries, clock failed 0\n") == 1);
+	assert(first("deep: GPIO pads restored before") < first("deep: GPIO outputs' DAT"));
 	undo_scenarios++;
+	/* still different after the retry: an error note, still no fault, no restart */
 	reset();
+	mock.pad_rest.dat_mismatch = 1;
+	mock.pad_late.banks[E9810_PADS_FSYS1] = 1;
+	mock.pad_late.dat_mismatch = 1;
+	mock.pad_late.retries = 3;
+	assert(enter_irqoff() == 0);
+	resume_irqoff();
+	assert(!mock.faults && !e9s.cyc.pads_restart && mock.dat_retries == 1);
+	assert(note_err("deep: GPIO outputs' DAT after the pad retention release:") == 1);
+	assert(!wake_restarts() && !mock.restarts && !mock.rearms && !mock.panics);
+	assert(count("clock failed 0, 0 registers wrong, 0 retries, 1 banks with output DAT not read back\n") == 1);
+	assert(count("deep: GPIO outputs' DAT after the pad retention release: 1 of 1 banks still not read back, 3 retries, clock failed 0\n") == 1);
+	undo_scenarios++;
+	/* the retry's clock failed: counted the same way */
+	reset();
+	mock.pad_rest.dat_mismatch = 1;
+	mock.pad_late.clk_failed = BIT(E9810_PADS_PERIC0);
+	mock.pad_late.dat_mismatch = 1;
+	mock.pad_late.retries = 2;
+	assert(enter_irqoff() == 0);
+	resume_irqoff();
+	assert(!mock.faults && !e9s.cyc.pads_restart && mock.dat_retries == 1);
+	assert(!wake_restarts() && !mock.restarts);
+	assert(count("deep: GPIO outputs' DAT after the pad retention release: 1 of 1 banks still not read back, 2 retries, clock failed 0x4\n") == 1);
+	undo_scenarios++;
+	/* an early return: retried after the CAL earlywakeup */
+	reset();
+	mock.psci_error = -EOPNOTSUPP;
+	mock.pad_rest.dat_mismatch = 1;
+	assert(enter_irqoff() == 0 && e9s.cyc.early);
+	resume_irqoff();
+	assert(mock.earlywakes == 1 && mock.dat_retries == 1 && !mock.faults);
+	e9s_notes_flush();
+	assert(count("deep: GPIO outputs' DAT after the pad retention release: 0 of 1 banks still not read back, 0 retries, clock failed 0\n") == 1);
+	assert(first("deep undo: CPU_SUSPEND returned") < first("deep: GPIO outputs' DAT"));
+	undo_scenarios++;
+	/* a failed CAL exit (a fault of its own): the retry still runs */
+	reset();
+	mock.exit_error = -EIO;
 	mock.pad_rest.dat_mismatch = 1;
 	assert(enter_irqoff() == 0);
 	resume_irqoff();
-	assert(!mock.faults && !e9s.cyc.pads_restart);
-	assert(!wake_restarts() && !mock.restarts);
-	assert(count("clock failed 0, 0 registers wrong, 0 retries, 1 banks with output DAT not read back\n") == 1);
+	assert(mock.dat_retries == 1 && (mock.faults & BIT(E9810_FAULT_CAL_EXIT)));
+	assert(!(mock.faults & BIT(E9810_FAULT_PADS)) && !e9s.cyc.pads_restart);
+	e9s_notes_flush();
+	undo_scenarios++;
+	/* an incomplete restore restarts at .wake: nothing retried */
+	reset();
+	mock.pad_rest.mismatch = 1;
+	mock.pad_rest.dat_mismatch = 1;
+	assert(enter_irqoff() == 0);
+	resume_irqoff();
+	assert(e9s.cyc.pads_restart && !mock.dat_retries);
+	assert(note_err("deep: GPIO outputs' DAT") == -1);
+	check_restart(false);
 	undo_scenarios++;
 
 	/*
@@ -882,7 +966,7 @@ static void test_pads(void)
 	assert(enter_irqoff() == 0);
 	resume_irqoff();
 	assert(mock.faults == BIT(E9810_FAULT_PADS) && mock.exits == 1);
-	assert(e9s.cyc.pads_restart);
+	assert(e9s.cyc.pads_restart && !mock.dat_retries);
 	check_disarm();
 	check_restart(false);
 	assert(count("deep: GPIO pads NOT restored before the CAL exit (pad retention release): 17 of 17 banks (FSYS0 1 FSYS1 2 PERIC0 7 PERIC1 7), clock failed 0, 2 registers wrong, 4 retries, 0 banks with output DAT not read back\n") == 1);

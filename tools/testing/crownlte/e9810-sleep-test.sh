@@ -66,6 +66,14 @@ sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
 sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 	awk '/samsung_pinctrl_sys_sleep_restore\(/{r=NR} /cal_pm_exit\(e9s.sleep_mode\);/{x=NR}
 		/if \(!pads_ok\) \{/{f=NR} END{exit !(r && x && f && r < f && f < x)}'
+# fix4 (20.8): the outputs' DAT retry right after the CAL call, before the
+# masks, the CPU0 disarm and the thaw decision (no device resumed yet)
+sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
+	awk '/cal_pm_exit\(e9s.sleep_mode\);/{x=NR} /c->cal_ret = ret;/{c=NR}
+		/if \(pads_ok && c->pad_rest.dat_mismatch\) \{/{g=NR}
+		/samsung_pinctrl_sys_sleep_dat_retry\(&c->pad_late\);/{d=NR; n++}
+		/e9s_write_sleep_masks\(\);/{m=NR} /e9s_thaw_log_decide\(/{t=NR}
+		END{exit !(x && c && g && d && m && t && n == 1 && x < c && c < g && g == d - 1 && d < m && m < t)}'
 grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
 grep -q '^} e9s_notes;$' "$t/undo-driver.h"
 # .end classifies with the model, a missing CPU included (Sol R1-3)

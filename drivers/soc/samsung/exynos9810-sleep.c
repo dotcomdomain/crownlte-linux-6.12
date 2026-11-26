@@ -235,6 +235,7 @@ struct e9s_cycle {
 	int pads_restored;		/* banks written back before the CAL exit, or -errno */
 	struct e9810_pad_stat pad_save;	/* the snapshot, per controller */
 	struct e9810_pad_stat pad_rest;	/* the restore, per controller */
+	struct e9810_pad_stat pad_late;	/* 20.8: outputs' DAT after the release */
 	bool pads_restart;		/* restore incomplete: restart at .wake */
 };
 
@@ -1550,7 +1551,8 @@ static void e9s_syscore_resume(void)
 	 * a restart needs the SoC back, and a release left latched has never
 	 * been through a SWRESET and a boot. fix3 (Sol R2-1, 20.7): GPIO
 	 * outputs whose DAT does not read back after the rewrites are counted
-	 * (dat_mismatch), not a fault: their bank's resume_early restore runs.
+	 * (dat_mismatch), not a fault; fix4 (20.8): they are retried right
+	 * after the CAL call, below.
 	 */
 	c->pads_restored = samsung_pinctrl_sys_sleep_restore(&c->pad_rest);
 	pads_ok = e9810_pads_restore_ok(&c->pad_save, c->pads_restored,
@@ -1578,6 +1580,24 @@ static void e9s_syscore_resume(void)
 	c->cal_ret = ret;
 	if (ret)
 		e9s_fault(E9810_FAULT_CAL_EXIT);
+	/*
+	 * fix4 (Sol R3-1/R3-2, sleep-1.md 20.8): outputs whose DAT did not
+	 * read back while the pads were latched (all rewrites lost, e.g.
+	 * WL_REG_ON) are rewritten now that the retention is released, those
+	 * bits only, before any device resumes (RC0 trains in resume_noirq);
+	 * resume_early no longer writes these controllers after a complete
+	 * restore. Still different: counted here, one line per bank at
+	 * resume_early, no restart (a pad the board holds, or a hardware fault
+	 * that RC0's own link failure handling then meets; the phone stays
+	 * up). An incomplete restore restarts at .wake: nothing to retry.
+	 */
+	if (pads_ok && c->pad_rest.dat_mismatch) {
+		samsung_pinctrl_sys_sleep_dat_retry(&c->pad_late);
+		e9s_note(c->pad_late.dat_mismatch != 0,
+			 "deep: GPIO outputs' DAT after the pad retention release: %u of %u banks still not read back, %u retries, clock failed %#x\n",
+			 c->pad_late.dat_mismatch, c->pad_rest.dat_mismatch,
+			 c->pad_late.retries, c->pad_late.clk_failed);
+	}
 	e9s_write_sleep_masks();
 	/* deep-b fix2 (Sol R1-2): verified before the thaw and idle resume */
 	ret2 = e9s_cpu0_disarm(phy0, c->early ? "early return" : "resume", true);

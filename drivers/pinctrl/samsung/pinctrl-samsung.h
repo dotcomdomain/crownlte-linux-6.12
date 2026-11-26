@@ -222,9 +222,11 @@ struct samsung_pin_bank {
 	/* crownlte: the SYS_SLEEP entry snapshot (samsung_pinctrl_sys_sleep_save()) */
 	u32 sys_sleep_save[PINCFG_TYPE_NUM + 1];
 	/*
-	 * crownlte (sleep-1.md 20.7): the output pins (bit per pin) whose DAT
-	 * did not read back after the SYS_SLEEP restore; this cycle's
-	 * resume_early restores the bank and logs them.
+	 * crownlte (sleep-1.md 20.7, 20.8): the output pins (bit per pin)
+	 * whose DAT did not read back after the SYS_SLEEP restore, then after
+	 * the retry once the pad retention is released
+	 * (samsung_pinctrl_sys_sleep_dat_retry()); this cycle's resume_early
+	 * logs what is left (and writes nothing for it).
 	 */
 	u32 sys_sleep_dat_bad;
 };

@@ -1445,9 +1445,9 @@ static u32 samsung_pinctrl_sys_sleep_con(const struct samsung_pin_bank *b,
  * (WL_REG_ON) at its reset level once the retention is released. Rewritten
  * up to E9810_PAD_DAT_REWRITES times. A difference that stays is not a
  * fault (an output held at the other level by the board reads back
- * differently on a healthy phone): it is counted, and the bank's
- * resume_early restore runs in this cycle and logs bank and pins
- * (sys_sleep_dat_bad).
+ * differently on a healthy phone): it is counted and the pins are kept in
+ * sys_sleep_dat_bad for the retry after the release
+ * (samsung_pinctrl_sys_sleep_dat_retry(), fix4).
  */
 static void samsung_pinctrl_sys_sleep_dat(struct samsung_pin_bank *b,
 					  struct e9810_pad_stat *st)
@@ -1478,6 +1478,39 @@ static void samsung_pinctrl_sys_sleep_dat(struct samsung_pin_bank *b,
 		b->sys_sleep_dat_bad = bad;
 		st->dat_mismatch++;
 	}
+}
+
+/*
+ * fix4 (Sol R3-1, sleep-1.md 20.8): one bank's outputs whose DAT did not
+ * read back before the release (sys_sleep_dat_bad), now that the retention
+ * is released: only those pins' DAT bits are rewritten from the snapshot
+ * (read-modify-write: every other pin's DAT is left as it reads), up to
+ * E9810_PAD_DAT_REWRITES times, then compared again. The pins that still
+ * differ stay in sys_sleep_dat_bad for the resume_early line.
+ */
+static void samsung_pinctrl_sys_sleep_dat_late(struct samsung_pin_bank *b,
+					       struct e9810_pad_stat *st)
+{
+	void __iomem *r = b->pctl_base + b->pctl_offset +
+			  b->type->reg_offset[PINCFG_TYPE_DAT];
+	unsigned int w = b->type->fld_width[PINCFG_TYPE_DAT];
+	u32 val = b->sys_sleep_save[PINCFG_TYPE_DAT], m = 0, diff, bad = 0;
+	unsigned int p, t;
+
+	for (p = 0; p < b->nr_pins && w * p < 32; p++)
+		if (b->sys_sleep_dat_bad & BIT(p))
+			m |= samsung_pinctrl_sys_sleep_mask(w) << (w * p);
+	for (t = 0; ((readl(r) ^ val) & m) && t < E9810_PAD_DAT_REWRITES; t++) {
+		writel((readl(r) & ~m) | (val & m), r);
+		st->retries++;
+	}
+	diff = (readl(r) ^ val) & m;
+	for (p = 0; p < b->nr_pins && w * p < 32; p++)
+		if (diff & (samsung_pinctrl_sys_sleep_mask(w) << (w * p)))
+			bad |= BIT(p);
+	b->sys_sleep_dat_bad = bad;
+	if (bad)
+		st->dat_mismatch++;
 }
 
 /*
@@ -1533,9 +1566,11 @@ static void samsung_pinctrl_sys_sleep_write(struct samsung_pin_bank *b,
  * does not come up is left out; the others are still restored. The
  * snapshot is used once. Only a complete restore (every saved bank back,
  * no clock failure, every register read back) marks the controllers
- * fresh, so that their resume_early leaves the pad registers alone; a
+ * fresh, so that their resume_early leaves the pad registers alone. A
  * bank whose outputs' DAT did not read back (st->dat_mismatch, not part of
- * a complete restore) is restored there all the same (fix3).
+ * a complete restore) is retried after the release
+ * (samsung_pinctrl_sys_sleep_dat_retry(), fix4); resume_early does not
+ * write it either.
  * Return: the number of banks restored, -ENODATA without a snapshot.
  */
 int samsung_pinctrl_sys_sleep_restore(struct e9810_pad_stat *st)
@@ -1581,6 +1616,58 @@ int samsung_pinctrl_sys_sleep_restore(struct e9810_pad_stat *st)
 	return total;
 }
 EXPORT_SYMBOL_GPL(samsung_pinctrl_sys_sleep_restore);
+
+/**
+ * samsung_pinctrl_sys_sleep_dat_retry() - outputs' DAT after the release
+ * @st: banks retried per controller slot (banks[]), clocks that failed
+ *	(clk_failed), banks whose outputs' DAT still differs (dat_mismatch),
+ *	rewrites and clock retries (retries)
+ *
+ * fix4 (Sol R3-1/R3-2, sleep-1.md 20.8): interrupts off, the calling CPU
+ * alone, right after the platform released the pad retention and before
+ * any device resumes. A DAT write lost while the pads were latched (all
+ * of samsung_pinctrl_sys_sleep_dat()'s rewrites) can take now: for every
+ * bank marked by this cycle's restore, only the mismatched output pins'
+ * DAT bits are rewritten from the snapshot, bounded, and compared again.
+ * Nothing else is written; with no mark this touches no register and no
+ * clock (a healthy cycle). What still differs stays marked: resume_early
+ * logs it (bank, pins) and writes nothing for it. A controller whose
+ * clock does not come up keeps its marks.
+ * Return: the number of banks whose outputs' DAT still differs.
+ */
+int samsung_pinctrl_sys_sleep_dat_retry(struct e9810_pad_stat *st)
+{
+	unsigned int slot, i;
+
+	*st = (struct e9810_pad_stat){ };
+	for (slot = 0; slot < E9810_NR_PADS; slot++) {
+		struct samsung_pinctrl_drv_data *d =
+			READ_ONCE(samsung_pinctrl_sys_sleep_ctrl[slot]);
+		unsigned int marked = 0;
+
+		for (i = 0; d && i < d->nr_banks; i++)
+			if (d->pin_banks[i].sys_sleep_dat_bad)
+				marked++;
+		if (!marked)
+			continue;
+		if (samsung_pinctrl_sys_sleep_clk(d, st)) {
+			st->clk_failed |= BIT(slot);
+			st->dat_mismatch += marked;
+			continue;
+		}
+		for (i = 0; i < d->nr_banks; i++) {
+			struct samsung_pin_bank *b = &d->pin_banks[i];
+
+			if (!b->sys_sleep_dat_bad)
+				continue;
+			samsung_pinctrl_sys_sleep_dat_late(b, st);
+			st->banks[slot]++;
+		}
+		clk_disable(d->pclk);
+	}
+	return st->dat_mismatch;
+}
+EXPORT_SYMBOL_GPL(samsung_pinctrl_sys_sleep_dat_retry);
 
 /* bits @w wide of pin @pin in the register at @r (+4 past 32 bits) */
 static u32 samsung_pinctrl_sys_sleep_field(const void __iomem *r,
@@ -1813,9 +1900,12 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 	 * power-on asserts PERST#), and this older suspend_late snapshot
 	 * would undo them. The EINT registers (drvdata->resume) are restored
 	 * as before. s2idle and the other controllers: unchanged.
-	 * fix3 (Sol R2-1, 20.7): a bank whose GPIO outputs' DAT did not read
-	 * back after that restore is restored here all the same, with one line
-	 * (bank, pins).
+	 * fix4 (Sol R3-2, 20.8): that holds for a bank whose GPIO outputs' DAT
+	 * did not read back too (fix3 restored it here, which wrote the whole
+	 * older bank over resume_noirq's changes, a PERST# asserted by RC0's
+	 * failed power-on included): the retry is in syscore, right after the
+	 * release (samsung_pinctrl_sys_sleep_dat_retry()); what it left
+	 * different gets one line here (bank, pins) and nothing written.
 	 */
 	fresh = READ_ONCE(drvdata->sys_sleep_fresh);
 	WRITE_ONCE(drvdata->sys_sleep_fresh, false);
@@ -1848,10 +1938,10 @@ static int __maybe_unused samsung_pinctrl_resume(struct device *dev)
 		if (dat_bad) {
 			WRITE_ONCE(bank->sys_sleep_dat_bad, 0);
 			dev_warn(drvdata->dev,
-				 "%s: output DAT not read back after the deep pad restore, pins %#x\n",
+				 "%s: output DAT still not read back after the pad retention release, pins %#x\n",
 				 bank->name, dat_bad);
 		}
-		if (fresh && !dat_bad)
+		if (fresh)
 			continue;
 
 		/* Registers without a powerdown config aren't lost */

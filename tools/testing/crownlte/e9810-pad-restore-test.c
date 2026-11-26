@@ -17,6 +17,10 @@
  * other controllers and an incomplete restore unchanged); the one-pin read
  * answers only after a restore in this cycle. Every register access is
  * checked to happen with that controller's clock on.
+ * fix4 (Sol R3, 20.8): an output's DAT that did not read back while the
+ * pads were latched is retried after the release (those bits alone);
+ * resume_early writes no pad register of a fresh controller, mismatch or
+ * not, and logs what is still different.
  */
 #include <assert.h>
 #include <errno.h>
@@ -113,6 +117,8 @@ static struct {
 	u32 *reg;
 	u32 stuck_mask;
 	unsigned int drops;
+	bool latched;		/* fix4: every write lost until released */
+	unsigned int lost;
 } quirk;
 /* the offsets written to one register block, in order (the write order check) */
 static unsigned int trace_ctrl = NCTRL, trace_base, trace[64], ntrace;
@@ -144,6 +150,10 @@ static void writel(u32 v, volatile void *a)
 	writes[c]++;
 	if (c == trace_ctrl && ntrace < ARRAY_SIZE(trace))
 		trace[ntrace++] = (unsigned int)((char *)r - (char *)regs[c]) - trace_base;
+	if (r == quirk.reg && quirk.latched) {
+		quirk.lost++;
+		return;
+	}
 	if (r == quirk.reg && quirk.drops) {
 		quirk.drops--;
 		return;
@@ -309,7 +319,7 @@ static void save_and_sleep(struct e9810_pad_stat *s)
 
 int main(void)
 {
-	struct e9810_pad_stat s, r;
+	struct e9810_pad_stat s, r, l;
 	unsigned int c, scenarios = 0;
 	u32 con, dat, pud;
 
@@ -541,10 +551,65 @@ int main(void)
 	scenarios++;
 
 	/*
-	 * a persistent output mismatch (the board holds WL_REG_ON low): bounded
-	 * rewrites, counted, not a fault (restore complete, everyone fresh, no
-	 * restart); this cycle's resume_early restores gpg0 alone in PERIC0
-	 * and logs bank and pins once; the mark is consumed
+	 * fix4 (Sol R3-1, sleep-1.md 20.8): every DAT write lost while the
+	 * pads are latched (the restore's write and all its rewrites), taken
+	 * once the retention is released: the restore counts the bank and
+	 * marks the pin, the retry after the release rewrites that pin's bit
+	 * alone (the inputs', special function's and EINT's DAT stay as they
+	 * read), compares again, clears the mark; resume_early writes no pad
+	 * register and logs nothing
+	 */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	for (c = 0; c < NCTRL; c++)
+		assert(!samsung_pinctrl_suspend(&devs[c]));	/* suspend_late */
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.latched = true;
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17);
+	assert(quirk.lost == 1 + E9810_PAD_DAT_REWRITES && !*quirk.reg);
+	assert(!r.mismatch && r.dat_mismatch == 1 && r.retries == E9810_PAD_DAT_REWRITES);
+	assert(e9810_pads_restore_ok(&s, 17, &r));
+	assert(banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad == 0x20);
+	for (c = 0; c < NCTRL; c++)
+		assert(drv[c].sys_sleep_fresh);
+	quirk.latched = false;	/* the CAL exit releases the retention */
+	{
+		unsigned int w[NCTRL], en[NCTRL];
+
+		for (c = 0; c < NCTRL; c++)
+			w[c] = writes[c], en[c] = clks[c].enables;
+		assert(samsung_pinctrl_sys_sleep_dat_retry(&l) == 0);
+		assert(!l.dat_mismatch && l.retries == 1 && !l.clk_failed);
+		assert(l.banks[2] == 1 && !l.banks[0] && !l.banks[1] && !l.banks[3]);
+		assert(*quirk.reg == 0x20);	/* the output's bit alone */
+		for (c = 0; c < NCTRL; c++) {
+			assert(writes[c] == w[c] + (c == 2));
+			assert(clks[c].enables == en[c] + (c == 2));
+		}
+	}
+	assert(!banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad);
+	assert(clocks_balanced());
+	memcpy(snap, regs, sizeof(regs));
+	for (c = 0; c < NCTRL; c++) {
+		unsigned int w = writes[c];
+
+		assert(!samsung_pinctrl_resume(&devs[c]));
+		assert(writes[c] == w && ctrl_equal(c, snap));
+		assert(!drv[c].sys_sleep_fresh && eint_resumes[c] == ntables[c]);
+	}
+	assert(!warns && clocks_balanced());
+	scenarios++;
+
+	/*
+	 * a persistent output mismatch (the board holds WL_REG_ON low, or a
+	 * write lost even after the release): bounded rewrites before and
+	 * after the release, counted, not a fault (restore complete, everyone
+	 * fresh, no restart); resume_early writes no pad register of any of the
+	 * four controllers (resume_noirq's later changes to gpg0 and gpg1
+	 * stay), logs bank and pins once; the mark is consumed
 	 */
 	setup(0xf);
 	configure();
@@ -562,6 +627,15 @@ int main(void)
 	assert(banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad == 0x20);
 	for (c = 0; c < NCTRL; c++)
 		assert(drv[c].sys_sleep_fresh);
+	{
+		unsigned int w = writes[2];
+
+		assert(samsung_pinctrl_sys_sleep_dat_retry(&l) == 1);
+		assert(l.dat_mismatch == 1 && l.banks[2] == 1 && !l.clk_failed);
+		assert(l.retries == E9810_PAD_DAT_REWRITES);
+		assert(writes[2] == w + E9810_PAD_DAT_REWRITES);
+	}
+	assert(banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad == 0x20);
 	/* resume_noirq drives gpg1's DAT and gpg0's PUD after the restore */
 	*reg_of(2, bank_index(2, "gpg1"), PINCFG_TYPE_DAT) ^= 0x1;
 	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_PUD) ^= 0x3;
@@ -571,24 +645,106 @@ int main(void)
 
 		assert(!samsung_pinctrl_resume(&devs[c]));
 		assert(!drv[c].sys_sleep_fresh && eint_resumes[c] == ntables[c]);
-		if (c != 2) {
-			assert(writes[c] == w && ctrl_equal(c, snap));
-			continue;
-		}
-		/* gpg0 only: its registers back to the suspend_late values */
-		assert(writes[c] == w + 6);
-		assert(*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_PUD) ==
-		       (snap[2][(tables[2][bank_index(2, "gpg0")].offset +
-				 exynos850_bank_type_off.reg_offset[PINCFG_TYPE_PUD]) / 4] ^ 0x3));
-		assert(*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) == GPG0_CON);
-		assert(*reg_of(2, bank_index(2, "gpg1"), PINCFG_TYPE_DAT) ==
-		       snap[2][(tables[2][bank_index(2, "gpg1")].offset +
-				exynos850_bank_type_off.reg_offset[PINCFG_TYPE_DAT]) / 4]);
+		assert(writes[c] == w && ctrl_equal(c, snap));
 	}
 	assert(warns == 1);
-	assert(!strcmp(warn[0], "gpg0: output DAT not read back after the deep pad restore, pins 0x20\n"));
+	assert(!strcmp(warn[0], "gpg0: output DAT still not read back after the pad retention release, pins 0x20\n"));
 	assert(!banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad);
 	assert(!samsung_pinctrl_resume(&devs[2]) && warns == 1);	/* consumed */
+	assert(clocks_balanced());
+	scenarios++;
+
+	/*
+	 * fix4 (Sol R3-2): a DAT mismatch in gpf2 (pin 0 an output the board
+	 * holds, or one whose write takes only after the release) and RC0's
+	 * failed power-on asserting PERST# (gpf2-2) in resume_noirq: PERST#
+	 * stays asserted through resume_early, which no longer replays the
+	 * older suspend_late snapshot (PERST# deasserted there)
+	 */
+	for (c = 0; c < 2; c++) {
+		u32 *gpf2_dat = reg_of(1, bank_index(1, "gpf2"), PINCFG_TYPE_DAT);
+		unsigned int o, w[NCTRL];
+
+		setup(0xf);
+		configure();
+		*reg_of(1, bank_index(1, "gpf2"), PINCFG_TYPE_FUNC) = 0x00000101;	/* pins 0, 2 out */
+		*gpf2_dat = 0x5;
+		for (o = 0; o < NCTRL; o++)
+			assert(!samsung_pinctrl_suspend(&devs[o]));
+		assert(banks[1][bank_index(1, "gpf2")].pm_save[PINCFG_TYPE_DAT] == 0x5);
+		save_and_sleep(&s);
+		quirk.reg = gpf2_dat;
+		if (c)
+			quirk.stuck_mask = 0x1;	/* pin 0 reads 0 for good */
+		else
+			quirk.latched = true;
+		assert(samsung_pinctrl_sys_sleep_restore(&r) == 17 && r.dat_mismatch == 1);
+		assert(e9810_pads_restore_ok(&s, 17, &r));
+		quirk.latched = false;
+		assert(samsung_pinctrl_sys_sleep_dat_retry(&l) == (int)c);
+		assert(*gpf2_dat == (c ? 0x4U : 0x5U));
+		/* RC0's resume_noirq: link training fails, rollback asserts PERST# */
+		*gpf2_dat &= ~0x4U;
+		memcpy(snap, regs, sizeof(regs));
+		for (o = 0; o < NCTRL; o++) {
+			w[o] = writes[o];
+			assert(!samsung_pinctrl_resume(&devs[o]));
+			assert(writes[o] == w[o] && ctrl_equal(o, snap));
+		}
+		assert(!(*gpf2_dat & 0x4));	/* PERST# still asserted */
+		assert(warns == c);
+		assert(!c || !strcmp(warn[0], "gpf2: output DAT still not read back after the pad retention release, pins 0x1\n"));
+		assert(clocks_balanced());
+		scenarios++;
+	}
+
+	/*
+	 * the retry's clock never comes up: nothing written, the mark kept
+	 * and counted with the slot; resume_early logs it and writes nothing
+	 */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.latched = true;
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17 && r.dat_mismatch == 1);
+	quirk.latched = false;
+	clks[2].fail = 100;
+	{
+		unsigned int w = writes[2];
+
+		assert(samsung_pinctrl_sys_sleep_dat_retry(&l) == 1);
+		assert(l.clk_failed == BIT(2) && l.dat_mismatch == 1 && !l.banks[2]);
+		assert(l.retries == E9810_PAD_TRIES - 1 && writes[2] == w);
+	}
+	clks[2].fail = 0;
+	assert(banks[2][bank_index(2, "gpg0")].sys_sleep_dat_bad == 0x20);
+	memcpy(snap, regs, sizeof(regs));
+	assert(!samsung_pinctrl_resume(&devs[2]) && ctrl_equal(2, snap));
+	assert(warns == 1 && !strcmp(warn[0], "gpg0: output DAT still not read back after the pad retention release, pins 0x20\n"));
+	assert(clocks_balanced());
+	scenarios++;
+
+	/* two marked banks in two controllers: both retried, one clock each */
+	setup(0xf);
+	configure();
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_FUNC) = GPG0_CON;
+	*reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT) = GPG0_DAT;
+	*reg_of(3, bank_index(3, "gpg3"), PINCFG_TYPE_FUNC) = 0x01000000;	/* pin 6 out */
+	*reg_of(3, bank_index(3, "gpg3"), PINCFG_TYPE_DAT) = 0x40;
+	save_and_sleep(&s);
+	quirk.reg = reg_of(2, bank_index(2, "gpg0"), PINCFG_TYPE_DAT);
+	quirk.latched = true;
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17 && r.dat_mismatch == 1);
+	*reg_of(3, bank_index(3, "gpg3"), PINCFG_TYPE_DAT) = 0;	/* lost too */
+	banks[3][bank_index(3, "gpg3")].sys_sleep_dat_bad = BIT(6);
+	quirk.latched = false;
+	assert(samsung_pinctrl_sys_sleep_dat_retry(&l) == 0);
+	assert(l.banks[2] == 1 && l.banks[3] == 1 && l.retries == 2);
+	assert(*reg_of(3, bank_index(3, "gpg3"), PINCFG_TYPE_DAT) == 0x40);
+	assert(clks[2].enables == 3 && clks[3].enables == 3 && clks[0].enables == 2);
 	assert(clocks_balanced());
 	scenarios++;
 
@@ -646,7 +802,19 @@ int main(void)
 	for (c = 0; c < NCTRL; c++)
 		assert(!samsung_pinctrl_suspend(&devs[c]));	/* suspend_late */
 	save_and_sleep(&s);
-	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17);
+	assert(samsung_pinctrl_sys_sleep_restore(&r) == 17 && !r.dat_mismatch);
+	/* fix4: the retry after the release has nothing to do: no clock, no write */
+	{
+		unsigned int w[NCTRL], en[NCTRL];
+
+		for (c = 0; c < NCTRL; c++)
+			w[c] = writes[c], en[c] = clks[c].enables;
+		l.retries = 7;
+		assert(samsung_pinctrl_sys_sleep_dat_retry(&l) == 0);
+		assert(!l.retries && !l.dat_mismatch && !l.clk_failed && !sum(&l));
+		for (c = 0; c < NCTRL; c++)
+			assert(writes[c] == w[c] && clks[c].enables == en[c]);
+	}
 	/* a resume_noirq callback drives PERST# (gpf2-2) low after the restore */
 	*reg_of(1, bank_index(1, "gpf2"), PINCFG_TYPE_DAT) = 0x0;
 	memcpy(snap, regs, sizeof(regs));

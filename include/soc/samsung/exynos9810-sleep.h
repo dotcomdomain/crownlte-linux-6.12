@@ -572,8 +572,11 @@ struct e9810_pad_stat {
 	/*
 	 * fix3 (Sol R2-1): banks whose GPIO output pins' DAT still differs
 	 * after the rewrites. Not a fault (a board pull can hold an output's
-	 * pad at the other level on a healthy phone): the bank's resume_early
-	 * restore runs in this cycle and logs bank and pins.
+	 * pad at the other level on a healthy phone). fix4 (Sol R3, sleep-1.md
+	 * 20.8): those pins are retried right after the pad retention release
+	 * (samsung_pinctrl_sys_sleep_dat_retry(), its own stat: banks retried,
+	 * and here the banks that still differ); what is left is logged at
+	 * resume_early (bank, pins), never restored there, never a restart.
 	 */
 	unsigned int dat_mismatch;
 };
@@ -629,12 +632,19 @@ static inline int e9810_pads_restore_ok(const struct e9810_pad_stat *saved,
  * skips a controller after another one's error. Save: the banks saved
  * (@st per slot). Restore: the banks restored (@st per slot), -ENODATA
  * without a snapshot.
+ * samsung_pinctrl_sys_sleep_dat_retry() (fix4, 20.8): interrupts off,
+ * CPU0 alone, right after the CAL exit (or earlywakeup) and before any
+ * device resumes: the output pins whose DAT did not read back in this
+ * cycle's restore, rewritten again (those bits only, bounded). Return: the
+ * banks whose outputs' DAT still differs (@st: banks retried per slot,
+ * clocks that failed, rewrites).
  * samsung_pinctrl_sys_sleep_pin(): read-only, process context: one pin's
  * CON, DAT and PUD fields, only after a restore ran in this cycle
  * (-ENODATA otherwise), -ENODEV for a bank or pin not in those controllers.
  */
 int samsung_pinctrl_sys_sleep_save(struct e9810_pad_stat *st);
 int samsung_pinctrl_sys_sleep_restore(struct e9810_pad_stat *st);
+int samsung_pinctrl_sys_sleep_dat_retry(struct e9810_pad_stat *st);
 int samsung_pinctrl_sys_sleep_pin(const char *bank, unsigned int pin,
 				  u32 *con, u32 *dat, u32 *pud);
 #else
@@ -648,6 +658,12 @@ static inline int samsung_pinctrl_sys_sleep_restore(struct e9810_pad_stat *st)
 {
 	*st = (struct e9810_pad_stat){ };
 	return -ENODEV;
+}
+
+static inline int samsung_pinctrl_sys_sleep_dat_retry(struct e9810_pad_stat *st)
+{
+	*st = (struct e9810_pad_stat){ };
+	return 0;
 }
 
 static inline int samsung_pinctrl_sys_sleep_pin(const char *bank,
