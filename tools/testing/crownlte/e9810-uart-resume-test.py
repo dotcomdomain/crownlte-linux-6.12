@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Exercise Exynos9810's UART context restore with fake clocks and registers."""
+
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[3]
+driver = (root / "drivers/tty/serial/samsung_tty.c").read_text()
+header = (root / "include/linux/serial_s3c.h").read_text()
+registers = {"S3C2410_ULCON", "S3C2410_UBRDIV", "S3C2443_DIVSLOT",
+             "S3C2410_UFCON", "S3C2410_UMCON", "S3C2410_UCON"}
+definitions = "\n".join(line for line in header.splitlines()
+                        if line.startswith("#define ") and
+                        (line.split()[1] in registers or line.split()[1].startswith("S3C64XX_UINT")))
+regs = driver.split("static const u8 exynos9810_uart_context_regs[]", 1)[1].split("};", 1)[0]
+pm = driver[driver.index("static int exynos9810_uart_context_clocks_on("):
+            driver.index("static int s3c24xx_serial_resume(struct device *dev)")]
+
+with tempfile.TemporaryDirectory() as tmp:
+    binary = Path(tmp) / "uart-resume"
+    test = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+''' + definitions + r'''
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define BIT(n) (1U << (n))
+#define IS_ERR(p) ((intptr_t)(p) < 0)
+#define PTR_ERR(p) ((intptr_t)(p))
+#define dev_info(...) ((void)0)
+#define dev_err(...) (readback_errors++)
+
+static const u8 exynos9810_uart_context_regs[]''' + regs + r'''};
+
+struct uart_port { bool suspended; };
+struct info { bool loses_context; };
+struct s3c24xx_uart_port {
+	struct uart_port port;
+	struct info *info;
+	int *clk, *baudclk;
+	u32 context[ARRAY_SIZE(exynos9810_uart_context_regs)];
+	bool context_saved, tx_enabled, rx_enabled;
+};
+struct device { struct s3c24xx_uart_port *uart; };
+#define to_ourport(p) ((struct s3c24xx_uart_port *)(p))
+#define s3c24xx_dev_to_port(dev) (&(dev)->uart->port)
+
+static u32 mmio[64], writes[32];
+static unsigned int nwrites, readback_errors;
+static int pclk, baudclk, *failing_clk;
+static int stuck_reg = -1;
+
+static int clk_prepare_enable(int *clk)
+{
+	if (clk == failing_clk)
+		return -EIO;
+	++*clk;
+	return 0;
+}
+
+static void clk_disable_unprepare(int *clk)
+{
+	assert(*clk > 0);
+	--*clk;
+}
+
+static u32 rd_regl(const struct uart_port *port, unsigned int reg)
+{
+	assert(port && pclk && baudclk);
+	return mmio[reg];
+}
+
+static void wr_regl(const struct uart_port *port, unsigned int reg, u32 value)
+{
+	assert(port && pclk && baudclk && nwrites < ARRAY_SIZE(writes));
+	writes[nwrites++] = reg;
+	if ((int)reg == stuck_reg)
+		return;
+	if (reg == S3C64XX_UINTP || reg == S3C64XX_UINTSP)
+		mmio[reg] &= ~value;
+	else
+		mmio[reg] = value;
+}
+''' + pm + r'''
+int main(void)
+{
+	struct info info = { .loses_context = true };
+	struct s3c24xx_uart_port uart = { .info = &info, .clk = &pclk, .baudclk = &baudclk };
+	struct device dev = { .uart = &uart };
+	const size_t nregs = ARRAY_SIZE(exynos9810_uart_context_regs);
+	const unsigned int pending = S3C64XX_UINTM_RXD_MSK;
+	size_t i;
+
+	/* No suspend-noirq context to restore on an earlier unwind. */
+	assert(exynos9810_uart_restore_context(&uart) == 0 && nwrites == 0);
+
+	/* A suspended tty: restore the line before exposing any local IRQ. */
+	uart.port.suspended = true;
+	for (i = 0; i < nregs; i++)
+		mmio[exynos9810_uart_context_regs[i]] = i + 1;
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !pclk && !baudclk);
+	for (i = 0; i < nregs; i++)
+		mmio[exynos9810_uart_context_regs[i]] = 0;
+	mmio[S3C64XX_UINTP] = mmio[S3C64XX_UINTSP] = 0xf;
+	assert(exynos9810_uart_restore_context(&uart) == 0);
+	assert(!uart.context_saved && !pclk && !baudclk && nwrites == nregs + 4);
+	assert(writes[0] == S3C64XX_UINTM && writes[nwrites - 1] == S3C64XX_UINTM);
+	for (i = 0; i < nregs; i++) {
+		assert(writes[i + 1] == exynos9810_uart_context_regs[i]);
+		assert(mmio[exynos9810_uart_context_regs[i]] == i + 1);
+	}
+	assert(!mmio[S3C64XX_UINTP] && !mmio[S3C64XX_UINTSP]);
+	assert(mmio[S3C64XX_UINTM] == 0xf);
+
+	/* A retained wake tty: leave its pending RX data alone. */
+	nwrites = 0;
+	uart.port.suspended = false;
+	uart.rx_enabled = true;
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
+	mmio[S3C64XX_UINTP] = mmio[S3C64XX_UINTSP] = pending;
+	assert(exynos9810_uart_restore_context(&uart) == 0 && nwrites == 1);
+	assert(mmio[S3C64XX_UINTP] == pending && mmio[S3C64XX_UINTSP] == pending);
+	assert(mmio[S3C64XX_UINTM] == (0xf & ~pending));
+
+	/* Failed baud clock enable pairs the bus clock and allows a retry. */
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
+	failing_clk = &baudclk;
+	nwrites = 0;
+	assert(exynos9810_uart_restore_context(&uart) == -EIO);
+	assert(!nwrites && uart.context_saved && !pclk && !baudclk);
+	failing_clk = NULL;
+
+	/* A failed register restore keeps IRQs masked and reports an error. */
+	stuck_reg = S3C2410_UBRDIV;
+	mmio[stuck_reg] = 0;
+	assert(exynos9810_uart_restore_context(&uart) == -EIO);
+	assert(mmio[S3C64XX_UINTM] == 0xf && readback_errors == 1);
+	assert(uart.context_saved && !pclk && !baudclk);
+	stuck_reg = -1;
+	assert(exynos9810_uart_restore_context(&uart) == 0);
+	assert(!uart.context_saved && mmio[S3C64XX_UINTM] == (0xf & ~pending));
+	assert(mmio[S3C64XX_UINTP] == pending && mmio[S3C64XX_UINTSP] == pending);
+
+	puts("Exynos9810 UART restore: 5 cases passed");
+	return 0;
+}
+'''
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
+                    "-Werror", "-x", "c", "-",
+                    "-o", str(binary)], input=test, text=True, check=True)
+    subprocess.run([binary], check=True)

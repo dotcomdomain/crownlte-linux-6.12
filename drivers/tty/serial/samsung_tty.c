@@ -90,6 +90,7 @@ struct s3c24xx_uart_info {
 
 	/* uart port features */
 	bool			has_divslot;
+	bool			loses_context;
 };
 
 struct s3c24xx_serial_drv_data {
@@ -128,6 +129,14 @@ struct s3c24xx_uart_dma {
 	int				rx_bytes_requested;
 };
 
+#ifdef CONFIG_PM_SLEEP
+/* Program the line and FIFO before restoring UCON, which starts RX/TX. */
+static const u8 exynos9810_uart_context_regs[] = {
+	S3C2410_ULCON, S3C2410_UBRDIV, S3C2443_DIVSLOT,
+	S3C2410_UFCON, S3C2410_UMCON, S3C2410_UCON,
+};
+#endif
+
 struct s3c24xx_uart_port {
 	unsigned char			rx_enabled;
 	unsigned char			tx_enabled;
@@ -152,6 +161,11 @@ struct s3c24xx_uart_port {
 	const struct s3c2410_uartcfg	*cfg;
 
 	struct s3c24xx_uart_dma		*dma;
+
+#ifdef CONFIG_PM_SLEEP
+	u32				context[ARRAY_SIZE(exynos9810_uart_context_regs)];
+	bool				context_saved;
+#endif
 };
 
 static void s3c24xx_serial_tx_chars(struct s3c24xx_uart_port *ourport);
@@ -937,6 +951,18 @@ static irqreturn_t s3c64xx_serial_handle_irq(int irq, void *id)
 	u32 pend = rd_regl(port, S3C64XX_UINTP);
 	irqreturn_t ret = IRQ_HANDLED;
 
+	/*
+	 * Exynos9810 only enables RX and TX. If neither is pending, leave
+	 * the IRQ unclaimed so a broken level source is visible to genirq.
+	 */
+	if (ourport->info->loses_context &&
+	    !(pend & (S3C64XX_UINTM_RXD_MSK | S3C64XX_UINTM_TXD_MSK))) {
+		dev_warn_once(port->dev, "UART IRQ without RX/TX pending: UINTP=%#x UINTSP=%#x UINTM=%#x\n",
+			      pend, rd_regl(port, S3C64XX_UINTSP),
+			      rd_regl(port, S3C64XX_UINTM));
+		return IRQ_NONE;
+	}
+
 	if (pend & S3C64XX_UINTM_RXD_MSK) {
 		ret = s3c24xx_serial_rx_irq(ourport);
 		wr_regl(port, S3C64XX_UINTP, S3C64XX_UINTM_RXD_MSK);
@@ -1217,6 +1243,12 @@ static int s3c64xx_serial_startup(struct uart_port *port)
 			devm_kfree(port->dev, ourport->dma);
 			ourport->dma = NULL;
 		}
+	}
+
+	/* Clear reset-time latched sources before connecting the level IRQ. */
+	if (ourport->info->loses_context) {
+		wr_regl(port, S3C64XX_UINTSP, 0xf);
+		wr_regl(port, S3C64XX_UINTP, 0xf);
 	}
 
 	ret = request_irq(port->irq, s3c64xx_serial_handle_irq, IRQF_SHARED,
@@ -2074,10 +2106,131 @@ static int s3c24xx_serial_suspend(struct device *dev)
 	return 0;
 }
 
+static int exynos9810_uart_context_clocks_on(struct s3c24xx_uart_port *ourport)
+{
+	int ret;
+
+	if (IS_ERR(ourport->baudclk))
+		return PTR_ERR(ourport->baudclk);
+
+	ret = clk_prepare_enable(ourport->clk);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(ourport->baudclk);
+	if (ret)
+		clk_disable_unprepare(ourport->clk);
+	return ret;
+}
+
+static int exynos9810_uart_suspend_noirq(struct device *dev)
+{
+	struct uart_port *port = s3c24xx_dev_to_port(dev);
+	struct s3c24xx_uart_port *ourport;
+	unsigned int i;
+	int ret;
+
+	if (!port)
+		return 0;
+
+	ourport = to_ourport(port);
+	if (!ourport->info->loses_context)
+		return 0;
+
+	ourport->context_saved = false;
+	ret = exynos9810_uart_context_clocks_on(ourport);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(exynos9810_uart_context_regs); i++)
+		ourport->context[i] = rd_regl(port, exynos9810_uart_context_regs[i]);
+	ourport->context_saved = true;
+
+	clk_disable_unprepare(ourport->baudclk);
+	clk_disable_unprepare(ourport->clk);
+	return 0;
+}
+
+static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport)
+{
+	struct uart_port *port = &ourport->port;
+	u32 uintm = 0xf, changed = 0, old_mask;
+	unsigned int i;
+	int ret;
+
+	if (!ourport->context_saved)
+		return 0;
+
+	ret = exynos9810_uart_context_clocks_on(ourport);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(exynos9810_uart_context_regs); i++)
+		if (rd_regl(port, exynos9810_uart_context_regs[i]) != ourport->context[i])
+			changed |= BIT(i);
+
+	if (ourport->tx_enabled)
+		uintm &= ~S3C64XX_UINTM_TXD_MSK;
+	if (ourport->rx_enabled)
+		uintm &= ~S3C64XX_UINTM_RXD_MSK;
+
+	old_mask = rd_regl(port, S3C64XX_UINTM);
+	if (changed || old_mask != uintm)
+		dev_info(port->dev, "UART resume restoring context (changed %#x, UINTP=%#x UINTSP=%#x UINTM=%#x -> %#x)\n",
+			 changed, rd_regl(port, S3C64XX_UINTP),
+			 rd_regl(port, S3C64XX_UINTSP), old_mask, uintm);
+
+	/*
+	 * The USI parent has already restored the wrapper. Restore the line
+	 * setup before exposing the IRQ, including for a wake-enabled tty
+	 * that serial core will resume without calling startup/set_termios.
+	 * A shut-down tty has no FIFO data to preserve. For a live tty leave
+	 * any wake data and its pending interrupt for the normal handler.
+	 */
+	if (changed || port->suspended) {
+		wr_regl(port, S3C64XX_UINTM, 0xf);
+		for (i = 0; i < ARRAY_SIZE(exynos9810_uart_context_regs); i++) {
+			u32 reg = exynos9810_uart_context_regs[i];
+
+			if (!(changed & BIT(i)))
+				continue;
+			wr_regl(port, reg, ourport->context[i]);
+			if (rd_regl(port, reg) != ourport->context[i])
+				ret = -EIO;
+		}
+		if (port->suspended) {
+			wr_regl(port, S3C64XX_UINTSP, 0xf);
+			wr_regl(port, S3C64XX_UINTP, 0xf);
+		}
+	}
+
+	if (!ret) {
+		wr_regl(port, S3C64XX_UINTM, uintm);
+		if (rd_regl(port, S3C64XX_UINTM) != uintm)
+			ret = -EIO;
+	}
+	if (ret)
+		dev_err(port->dev, "UART resume context readback failed\n");
+	else
+		ourport->context_saved = false;
+
+	clk_disable_unprepare(ourport->baudclk);
+	clk_disable_unprepare(ourport->clk);
+	return ret;
+}
+
 static int s3c24xx_serial_resume(struct device *dev)
 {
 	struct uart_port *port = s3c24xx_dev_to_port(dev);
 	struct s3c24xx_uart_port *ourport = to_ourport(port);
+
+	if (port && ourport->info->loses_context) {
+		int ret = exynos9810_uart_restore_context(ourport);
+
+		if (ret)
+			return ret;
+		return uart_resume_port(&s3c24xx_uart_drv, port);
+	}
 
 	if (port) {
 		clk_prepare_enable(ourport->clk);
@@ -2100,6 +2253,9 @@ static int s3c24xx_serial_resume_noirq(struct device *dev)
 	struct s3c24xx_uart_port *ourport = to_ourport(port);
 
 	if (port) {
+		if (ourport->info->loses_context)
+			return exynos9810_uart_restore_context(ourport);
+
 		/* restore IRQ mask */
 		switch (ourport->info->type) {
 		case TYPE_S3C6400: {
@@ -2167,7 +2323,8 @@ static int s3c24xx_serial_resume_noirq(struct device *dev)
 
 static const struct dev_pm_ops s3c24xx_serial_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(s3c24xx_serial_suspend, s3c24xx_serial_resume)
-	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, s3c24xx_serial_resume_noirq)
+	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(exynos9810_uart_suspend_noirq,
+				     s3c24xx_serial_resume_noirq)
 };
 #define SERIAL_SAMSUNG_PM_OPS	(&s3c24xx_serial_pm_ops)
 
@@ -2530,6 +2687,7 @@ static const struct s3c24xx_serial_drv_data exynos9810_serial_drv_data = {
 		.port_type	= PORT_S3C6400,
 		.iotype		= UPIO_MEM32,
 		.has_divslot	= true,
+		.loses_context	= true,
 		.rx_fifomask	= S5PV210_UFSTAT_RXMASK,
 		.rx_fifoshift	= S5PV210_UFSTAT_RXSHIFT,
 		.rx_fifofull	= S5PV210_UFSTAT_RXFULL,
