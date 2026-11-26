@@ -31,7 +31,20 @@
  *  - /audio-a3: the one-shot self-test at 115 s (after A2 at 60-95 s and
  *    the int7 self-tests at 104-109 s).
  *
+ *  - gpg1-0 (the codec RESET) keeps its level in the SoC power-down
+ *    state (SYS_SLEEP), as 4.9 (codec-reset: samsung,pin-con-pdn = <3>,
+ *    samsung,pin-pud-pdn = <0>). Without it the pad takes the CON_PDN
+ *    value it has in the sleep, the codec is reset behind the driver and
+ *    its BOOT_DONE interrupt (unmasked by default, masked in the
+ *    regmap-irq cache) holds IRQ 109 low after the resume: "irq 109:
+ *    nobody cared" (r18, r20; sleep-1.md 22). A hog on the controller,
+ *    not in the codec node: the codec node's pinctrl-0 is claimed as hogs
+ *    by the madera pinctrl child, and the pinctrl core skips hog maps
+ *    served by another controller (create_pinctrl()), so a SoC group
+ *    there would be dropped silently (4.9 had it in the codec node).
+ *
  * Writes at boot: SW_CONF = SPI and USI_CON reset cleared (exynos-usi),
+ * gpg1-0 CON_PDN/PUD_PDN (PERIC0 pinctrl hog, power-down state only),
  * SPI controller init (spi-s3c64xx), the pin groups below, CS driven
  * inactive (high), reset gpg1-0 driven low (already low: A1), then the
  * madera probe (LDO34 on, reset high, BOOT_DONE ack, CS47L92/93 patch,
@@ -51,6 +64,16 @@
 };
 
 &{/soc@0/pinctrl@10430000} {
+	pinctrl-names = "default";
+	pinctrl-0 = <&codec_reset_pdn>;
+
+	/* power-down state only: CON, DAT and PUD stay with the madera core */
+	codec_reset_pdn: codec-reset-pdn-pins {
+		samsung,pins = "gpg1-0";
+		samsung,pin-con-pdn = <3>;	/* previous state */
+		samsung,pin-pud-pdn = <0>;
+	};
+
 	codec_spi_bus: spi2-bus-pins {
 		samsung,pins = "gpp0-6", "gpp0-5", "gpp0-4";
 		samsung,pin-function = <2>;
