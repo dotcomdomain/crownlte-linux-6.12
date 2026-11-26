@@ -2034,9 +2034,21 @@ least one assumption is wrong. The candidates, none proven:
   UART's latch. r20 then shows UINTP 0 after the clear and the line still firing, which the
   handler now leaves unclaimed until genirq disables IRQ 80.
 RXD and TXD are not candidates for r19's endless entries: the handler at f8a1142e3 acked both
-on every entry. **The r20 register lines (21.4) decide** which candidate holds; the fix does
-not depend on it, since every latched bit is cleared under the mask before request_irq and a
-bit that will not clear fails the port.
+on every entry. **The r20 register lines (21.4) narrow the candidates down, but not all the
+way** (corrected in fix round 3, 21.7); the fix does not depend on them, since every latched
+bit is cleared under the mask before request_irq and a bit that will not clear fails the port.
+
+**What r20 cannot tell apart.** Both r20 lines are snapshots taken after the fact: the restore
+line at resume_noirq, after the USI wrapper's resume and the pad release, and the startup line
+later still. A UINTP bit in them shows that the bit is latched, not when or how it latched. A
+UINTP that resets to a non-zero value and a source pulsed during the reset or the wrapper's
+release (the first two candidates) leave the same snapshot: the bit in UINTP and UINTSP, UINTM
+0, UCON and UMCON as the reset left them. Only a non-zero UCON or UMCON in the restore line
+points one way (a reset value that enables a source). With UCON and UMCON at 0 the two stay
+undecided, and r20 cannot settle that; it would take a register read before the wrapper's
+release, or a scope on the pads, and r20 has neither. r20 does decide the other two: `after the
+clear ... UINTP 0` in the startup line rules out a source that sets UINTP under the mask, and a
+line that still fires with UINTP 0 means no UINTP bit at all.
 
 ### 21.3 The fix (daily code path)
 
@@ -2240,7 +2252,8 @@ one is a finding, and the phone stays up:
 - `UART clocks failed to enable`, `UART resume: clocks failed to enable` or `UART startup
   without its clocks` (item 2).
 - `UART context not back after resume: tty hung up` (item 3, a wake-enabled tty only).
-- `UART TX FIFO not empty before deep suspend` (item 4; BT bytes lost).
+- `UART TX not empty before deep suspend (UFSTAT .. UTRSTAT ..)` (item 4; BT bytes lost; the
+  text since fix round 3, 21.7).
 - `irq 80: nobody cared` now also covers a stuck RXD or TXD (item 1b).
 
 Userspace decides whether the BT tty is wake-enabled (`power/wakeup` of ttySAC1). r19 took the
@@ -2283,4 +2296,124 @@ LLVM=-18 -j2 Image`, crownlte-int14.config 31502178 unchanged): Image
 2f5ace01a10864b0c9b908b3a85da8cd5d9a602bac906c3aae5b359ab6ff492a (33808392 bytes), vmlinux
 7cfefa7d8a9645a090fcc36139f5bb4242b4d7fc0841af9080d43cf2857ac996, System.map
 b43d339702a692b90bd50cb93a2713c361f7017bece3edd93614dd61ad728a7b. Build-only, not run, no review
+yet.
+
+### 21.7 Fix round 3 (Sol R6 on 828f37b6e: CHANGES, 2026-11-26)
+
+Sol R6 found three NORMAL items, two FAULT items and one doc item. All six are fixed.
+Line numbers refer to `drivers/tty/serial/samsung_tty.c` after this round.
+
+1. **HIGH NORMAL: a print under port->lock.** When CTS held TX past the deep drain's deadline,
+   `exynos9810_uart_park_tx()` (:2662) printed with port->lock held. A serial console on the
+   same port takes that lock to print, so this could deadlock. The registers are now read under
+   the lock and printed after it is dropped (:2690). Every print in this driver's uart-a code
+   was checked for the same pattern. The restore, startup, pm and set_termios lines and the new
+   storm line all print after the lock is dropped. The handler's `dev_warn_once()` runs without
+   it. The ops test now fails any message printed with the lock held.
+2. **MED NORMAL: the drain cut the last frame.** The drain waited for the TX FIFO to empty,
+   not the shift register, so a deep cycle cut the last frame. On an Exynos9810 port,
+   `s3c24xx_serial_tx_empty()` (:1267) now reports empty only when the FIFO is empty and
+   UTRSTAT TXE (FIFO and shift register) is set (:1287). This also corrects what serial core's
+   `uart_wait_until_sent()` sees. The bound is unchanged: one more frame fits in the 20 ms
+   slack. The line is now `UART TX not empty before deep suspend (UFSTAT <u> UTRSTAT <t>):
+   those bytes are lost`. The host model has a shift register, so an empty FIFO no longer means
+   an empty transmitter.
+3. **MED NORMAL: a no_console_suspend console went quiet in s2idle.** A saved context blocked
+   every register access from the noirq save to the restore, including s2idle, where nothing
+   is lost and the clocks stay on. `exynos9810_uart_context_lost()` (:219) now blocks only when
+   all three hold: a context is saved, the target is mem, and `exynos9810_sleep_deep_slept()`
+   says this cycle went through SYS_SLEEP. The sleep driver clears that flag at every cycle's
+   .begin, s2idle included, since this platform has no s2idle_ops. The mem target also guards
+   a stale flag. Before .enter, in s2idle, after an early return or refusal, and after the
+   restore, the console prints as it always did. From SYS_SLEEP to the restore it touches
+   nothing. `s3c24xx_serial_hw_ok()` (:242) = clocks held, the port not failed, the context
+   not lost.
+4. **HIGH FAULT: a stuck RXD with a little real work outran genirq.** A stuck RXD with one byte
+   of work per 1000 entries stays at genirq's 99 900-of-100 000 threshold forever. A per-port
+   rate guard (:1115-1162, called first in the handler at :1178) counts the handler's entries
+   in one-second windows. The limit comes from the line's frame rate (`port->frame_time` from
+   set_termios) and the FIFO triggers, as the most that real traffic can cause:
+   - RX: an entry with work needs the RX trigger level (UFCON RX code 3 after startup, at least
+     8 bytes in every Exynos table) or an RX timeout (a byte, then at least 8 idle frames, the
+     UM's 8 x (N+1) with N = 0). That is at most one RX entry per 8 frames.
+   - TX: a refill needs the FIFO drained to the TX trigger (code 1: at most 32 of 256 bytes,
+     counted as 128 frames).
+   - Each of these entries may be followed by one stale entry.
+
+   That gives at most fps/4 + fps/64 entries per second. The limit is twice that,
+   **fps/2 + fps/32 + 1000**, plus two per TX start in the window (`tx_starts`, counted in
+   start_tx: one-byte writes cause an entry and a stale entry each, which no frame rate
+   bounds). At the BT HAL's 3 Mbaud 8N1, the port's maximum (set_termios caps it at 3 000 000),
+   the frame rate is 299 941/s and **the limit is 160 343 entries/s**. With 7-bit frames at
+   3 Mbaud it is 228 677. If a window sees a baud rate change, the higher rate's limit counts.
+   Above the limit the port fails (:1134): every source masked and cleared, the IRQ disabled
+   (`irq_parked`), then after the lock `UART IRQ storm: <n> entries within 1 s, limit <l>
+   (UINTP <p>): every source masked, IRQ off, tty hung up, -EIO until reopened`, and the tty
+   gets TTY_IO_ERROR and a hangup, as for a live tty whose restore failed. A stuck level runs
+   at the CPU's speed (r19: about 440 000/s) and is stopped within two windows. **Residual:**
+   a storm below the limit is not stopped. It costs at most the limit's entries per second on
+   one CPU (about 160 000/s at 3 Mbaud), and the test pins this.
+5. **MED FAULT: a failed port re-saved and reopened with UFCON wrong.** A second suspend after
+   a failed restore saved the reset registers as the context, so a later open could succeed
+   with UFCON at its reset value. A port now has a sticky `failed` state. It is set by a
+   restore that does not read back or whose clocks fail (:2766, :2831), by a set_termios that
+   does not read back, and by the storm guard. The state is cleared only by a successful
+   restore or a successful reinit. While it is set:
+   - `s3c24xx_serial_hw_ok()` is false;
+   - suspend_noirq saves nothing (:2733);
+   - the next startup does not trust the old context: `exynos9810_uart_reinit()` (:1609,
+     called at :1661) writes UCON and UFCON from the driver's defaults as probe does (both
+     FIFOs reset), reads them back, and drops any saved context. If they do not read back:
+     `UART reinit: UCON .. UFCON .. do not read back (..), port not started`, -EIO.
+   Startup then sets the FIFO trigger, and serial core's set_termios sets the line.
+   set_termios now reads ULCON, UBRDIV, DIVSLOT and UMCON's AFC bit back. A mismatch fails the
+   port (:2149): `UART line setup does not read back (ULCON .. UBRDIV ..): port failed, tty hung
+   up, -EIO until reopened`. Startup no longer retries the old context. The resume path's
+   retry within the same cycle stays. A failed restore of a port that suspend shut down
+   therefore now recovers at the resume's own startup, through the reinit, and the restore's
+   error is still returned.
+6. **Doc:** 21.2 now says the r20 snapshots cannot tell a non-zero UINTP reset value from a
+   pulse at the reset or the wrapper's release, and what r20 does decide.
+
+**What r20 must show, in addition to 21.4 and 21.6.** None of these lines appear in a healthy
+run:
+- `UART IRQ storm: ...` (item 4). BT is down until the HAL reopens it.
+- `UART line setup does not read back` or `UART reinit: ... do not read back` (item 5).
+- `UART reinitialised after a failure` is expected only after one of the failure lines.
+
+**Host tests** (all pass):
+- `e9810-uart-ops-test.py`: 20 cases, 6 of them new. The model adds the shift register, a
+  console port (no_console_suspend) and the real console write, set_termios on the real path,
+  the real resetport, frame-accurate time, and a check that nothing prints with port->lock
+  held. The new cases:
+  - tx_empty waits for the shift register;
+  - the console across s2idle and deep: it prints between the save and the restore in s2idle,
+    and before .enter; from SYS_SLEEP to the restore it touches no register;
+  - real traffic at 3 Mbaud 8N1 for 2.5 s: about 80 000 entries/s worst case, never tripped;
+    one-byte writes at line rate (600 000 entries/s) not tripped; a switch from 115 200 to
+    3 Mbaud within a window, not tripped;
+  - a stuck RXD with a byte per 1000 entries at 400 000/s, started 650 ms into a window:
+    genirq never fires (99 900 unclaimed per 100 000); the guard stops it about 0.75 s after
+    it starts (the first window ends under the limit, the next trips after about 0.4 s); the port fails as described; the reopen works;
+  - a storm at 150 000/s is not stopped (the residual);
+  - set_termios with a lost UBRDIV write: the port fails, and the reopen works.
+
+  Case 7 (a live tty's failed restore) now reopens through the reinit and set_termios.
+- `e9810-uart-startup-test.py`: 9 cases. Case 4 now covers the resume's startup reinit. Two
+  cases are new: 4b, Sol's scenario (reinit fails, a second deep cycle saves and restores
+  nothing, the reopen gets UFCON right) and 8, the context gate over s2idle, mem before and
+  after SYS_SLEEP, a stale flag in s2idle, and a failed port.
+- `e9810-uart-resume-test.py`: 6 cases. The failure flag is checked on every restore outcome,
+  and a failed port saves nothing.
+- 25 targeted mutants of this round's code (each fix reverted or weakened, the limit lowered
+  4x, the TX start credit removed, the window frozen at its first limit, and so on): all
+  caught.
+- `e9810-pad-restore-test.sh` (39 scenarios), `e9810-sleep-test.sh`,
+  `e9810-sleep-watch-test.sh` and `e9810-eint-test.sh` pass (their code is unchanged).
+
+W=1 is clean for `samsung_tty.o`. No DT change. Build (`make O=/mnt/ssd/r13-sol-out ARCH=arm64
+LLVM=-18 -j2 Image`, crownlte-int14.config 31502178 unchanged): Image
+c0e394242b7fe2e76539d1974893ab2582010740233b7ce11cb11c63a02b11ce (33808392 bytes), vmlinux
+c82329f8d6828cb6187a87420519c3d3c67949b2b8a9d8d98268b9e1924b288b, System.map
+f21e3aa9be08f43b2eb86d720b3a4e128f56499a7c00532c0812809c14b1b5ce. Build-only, not run, no review
 yet.
