@@ -3288,9 +3288,9 @@ For each logged deep entry, in this order: `UART deep suspend: ...`, `deep: CPU_
   `have no Linux IRQ`) name the real source.
 - **`set again: live source` with `<f>` = 0x8** (STAT2 bit 3 back within 100 us): UART_BT's
   input to the PMU is still driven after the USI stop and the UCON change. Candidates, in order:
-  1. USI_OPTION bit 0. The stop keeps it (0x3 -> 0x5); 4.9 wrote exactly 0x4 (K49
+  1. USI_OPTION bit 0. The stop keeps it (0x3 -> 0x5; now 0x4, 24.7); 4.9 wrote exactly 0x4 (K49
      `samsung.c:1581`). Its meaning is not in any 4.9 source (23.6).
-  2. The stop does not hold (the write is not read back at the stop today).
+  2. The stop does not hold (the write is not read back at the stop today; it is since 24.7).
   3. The other SPI 422 input. 4.9's table maps bits 3 and 4 both to SPI 422, so one of them is
      probably the UART interrupt request. UINTM 0xf (logged) should keep that low, so RX
      activity or a flow-control line of the BT chip is the remaining case.
@@ -3320,9 +3320,91 @@ For each logged deep entry, in this order: `UART deep suspend: ...`, `deep: CPU_
   wakeup check and the clear).
 - Carried from 23.6, unchanged: BT cannot wake the phone from deep or s2idle (BT_HOST_WAKE not
   wake-armed, BT B1); the I2C-mode USIs with `samsung,clkreq-on` (touch 104b00c0, 143600c0, NFC
-  108e00c0); USI_OPTION bit 0 (0x3 vs 4.9's 0x2/0x4); the `5 banks with output DAT not read
-  back` line (name the banks, then their 4.9 PDN entries); UINTSP 0x4 after the clear (UART
-  item); the two SPI chip selects without a power-down state (gpp0-7, gph0-3) and no recovery
+  108e00c0); USI_OPTION bit 0 (the stop now writes 4.9's 0x4, 24.7; its meaning is still
+  unknown); the `5 banks with output DAT not read back` line (name the banks, then their 4.9
+  PDN entries); UINTSP 0x4 after the clear (UART item); the two SPI chip selects without a
+  power-down state (gpp0-7, gph0-3) and no recovery
   for a codec reset behind the driver; TX bytes at deep entry for a wake-enabled tty and a
   stuck RX/TX source with sparse real work (21.5); a board with a UART console behind an
   Exynos9810 USI with `samsung,clkreq-on` (23.8).
+
+### 24.7 Add-on: the stop writes 4.9's USI_OPTION value (lead decision, 2026-11-27)
+
+So that r23 does not need another round to name a live source, the deep stop now leaves
+UART_BT's USI_OPTION as 4.9 left it at the entry.
+
+**What 4.9 writes.** 4.9 writes USI_OPTION whole, never a read-modify-write:
+- `exynos_usi_init()` writes `USI_HWACG_CLKREQ_ON` = 0x2 at probe and at every resume (K49
+  `drivers/tty/serial/samsung.c:1570`, called from `:1046` and `:1730`).
+- `exynos_usi_stop()` writes `USI_HWACG_CLKSTOP_ON` = 0x4 (`:1575-1582`), called in every UART
+  suspend (`:2368`, CONFIG_SERIAL_SAMSUNG_HWACG).
+
+The bits are defined in K49 `include/linux/serial_s3c.h`: `USI_OPTION` 0xC8 (`:49`), CLKREQ_ON
+bit 1 and CLKSTOP_ON bit 2 (`:53-54`). The value does not depend on the mode. Only the UART
+writes a stop value. The I2C and SPI drivers define the same bits but never write USI_OPTION
+(`i2c-exynos5.c:189-193`, `spi-s3c64xx.c:151-156`), and the debug port writes only 0x2 at init
+(`drivers/trace/exynos-condbg-dev.c:66`).
+
+**Bit 0 is safe to clear.** No 4.9 source names bit 0 of USI_OPTION. It is not the block reset:
+the reset is bit 0 of USI_CON (0xC4, `serial_s3c.h:48, 51-52`), which `exynos_usi_init()` writes
+on its own. Since 4.9 always wrote 0x2 at init and 0x4 at the stop, its UART ran and suspended
+with bit 0 clear from the first init on. It is 1 on 6.12 only because 6.12 keeps the reset or
+bootloader value (`option=00000003` at probe).
+
+**c4e0a4d12 `soc: samsung: exynos-usi: stop with 4.9's USI_OPTION value`.** This changes only the
+existing stop: deep only, 9810 only, a non-console UART only (23.7, 23.8, gating unchanged).
+- `exynos_usi_suspend_noirq()` (`exynos-usi.c:415`) reads USI_OPTION, writes 0x4
+  (`:434`, was RMW 0x3 -> 0x5), reads it back once and logs one line per stop (`:440`):
+  `108400c0.usi: USI deep stop: USI_OPTION 0x3 -> 0x4 (CLKSTOP_ON only, as 4.9), read back <v>`.
+  It keeps the bits it cleared, other than CLKREQ_ON and CLKSTOP_ON, in `option_restore` (`:436`;
+  0x1 on UART_BT).
+- `exynos_usi_resume_noirq()` (`:446-462`): if `option_restore` is set, it turns the clocks on,
+  ORs those bits back in and clears the field. Then it configures the block as before
+  (CLKSTOP_ON off, CLKREQ_ON on). So the running value is 0x3 again after a SYS_SLEEP reset and
+  after an aborted suspend (where the register still holds 0x4). The resume line stays
+  `option=00000003`.
+
+**What r23 shows.** Each deep entry now prints, after `UART deep suspend: ...` and before the
+`deep:` lines:
+`108400c0.usi: USI deep stop: USI_OPTION 0x3 -> 0x4 (CLKSTOP_ON only, as 4.9), read back <v>`.
+`<v>` = 0x4 means the block holds 4.9's state at the entry. 0x5 means bit 0 cannot be cleared
+(read-only or held). 0x6 or 0x7 means CLKREQ_ON did not drop (candidate 2 of 24.5). The line is
+printed at every stop, not under the sleep driver's log limit (like the `UART deep suspend`
+line). Read the clear class (24.5) together with `<v>`:
+
+| class | with `<v>` = 0x4 |
+|---|---|
+| `cleared: stale latch`, step 2 sleeps (N ms near 15000, PASS) | Fixed: the stale status ended SYS_SLEEP and nothing in the USI re-raises bit 3 at 4.9's value. Whether 0x5 would have re-raised it is not decided (both changes are in this build); 0x4 is 4.9's value and stays. |
+| `cleared: stale latch`, still 0 ms | Neither the status nor UART_BT's USI state ends the sleep. The resume status now names the real source (24.5). |
+| `set again: live source`, `<f>` = 0x8 | Candidates 1 and 2 of 24.5 are ruled out in this run: the block is in 4.9's stop state and bit 3 still comes back. That leaves candidate 3, UART_BT's other SPI 422 input (its interrupt or RX/flow-control activity), and then the UINTP/UMSTAT at the entry. If `<v>` is not 0x4, the line names which bit did not take (see above). |
+| `set again` on WAKEUP_STAT bit 31 only | As 24.5: bit 31 is a summary flag; read the other bits of the resume status. |
+| `not cleared: read-only or held` | As 24.5. The USI line still shows whether the block was in 4.9's stop state while the status was held. |
+| `new bits: ...` | As 24.5: an event in the entry window, named by its bits. |
+| `clean` | Nothing was latched before this entry; the resume status is this sleep's own. |
+
+The rest of 24.5 is unchanged: the USI is back at `option=00000003` after each deep cycle, and
+s2idle shows no `USI deep stop` line (no stop).
+
+**Tests.**
+- `e9810-uart-ops-test.py`: 17 cases. Case 17 now also runs the real `exynos_usi_resume_noirq()`,
+  with a model of `exynos_usi_configure()` (its RMW). The stop expectation changes from 0x5 (old,
+  bit 0 kept) to 0x4, and the case checks the line and `option_restore` 0x1. New sub-cases:
+  - The aborted path (register still 0x4) and a SYS_SLEEP reset (USI_OPTION 0) both resume to
+    0x3.
+  - A stop that does not hold (CLKREQ_ON stuck) logs `read back 0x6`.
+  - A block at 4.9's 0x2 stops to 0x4 and resumes to 0x2, with no extra write.
+  - The console and s2idle paths log no line.
+- `e9810-uart-resume-test.py` 9 and `e9810-uart-startup-test.py` 9 pass. `e9810-sleep-test.sh`:
+  836 checks, 0 failures (undo 71 + 21, the note buffer, the wakeup report, 9 wake status
+  clear scenarios).
+- 9 mutants, all caught: the old RMW (0x5), CLKREQ_ON kept, the line prints the written value,
+  no read back, no line, no bit 0 restore, the restore not cleared, the restore keeps bits 1-2,
+  the restore without the clocks.
+
+**Build.** W=1 clean for `exynos-usi.o`. Image from c4e0a4d12 (`make O=/mnt/ssd/r13-sol-out
+ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config 31502178 unchanged):
+`e7444f649d6805d1fb81e90a53fdf9c67d2d08dbf02d58cd3f33b6b2059c8a77` (33808392 bytes), vmlinux
+`7cbc3e89b10e444e809a38779a3bed0551fc2980d3882277924b0bd4247d5026`, System.map
+`4d1ba93f5f353d7d41796c710c5562dc8cce36f20e2729cd660c1f0170e4d1ca`. No DT change: the sleepu DTB
+stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`. This build replaces
+24.4's c1baebee for r23. Build only, not run.
