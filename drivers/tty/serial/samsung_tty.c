@@ -2626,6 +2626,15 @@ static int exynos9810_uart_suspend_noirq(struct device *dev)
 		return 0;
 
 	/*
+	 * wake31-a fix3 (sleep-1.md 23.8): a console port is left as it is in
+	 * a deep cycle too (UCON, UINTM, and its USI wrapper's clock request),
+	 * so a console write never finds the TX mode off. The USI parent stops
+	 * the clock request only after this report of the same suspend.
+	 */
+	deep = deep && !uart_console(port);
+	exynos9810_usi_uart_may_stop(dev, deep);
+
+	/*
 	 * uart-a fix3 (sleep-1.md 21.7): a failed port saves nothing. Its
 	 * registers are not trusted (a context saved from them would read back
 	 * fine and hide the fault), and its next startup reinitialises it.
@@ -2652,7 +2661,7 @@ static int exynos9810_uart_suspend_noirq(struct device *dev)
 	 * The USI parent stops the wrapper after this. The context above keeps
 	 * the old UCON: resume_noirq's restore writes it back (UCON last) and
 	 * then UINTM, before IRQ delivery, after a sleep or an aborted suspend.
-	 * s2idle changes nothing here.
+	 * s2idle (and a console port, fix3) changes nothing here.
 	 */
 	if (deep) {
 		ucon = rd_regl(port, S3C2410_UCON);

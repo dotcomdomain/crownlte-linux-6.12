@@ -195,6 +195,7 @@ static void s3c24xx_serial_release_dma(struct s3c24xx_uart_port *p) { (void)p; a
 static void devm_kfree(struct device *d, void *p) { (void)d; (void)p; }
 static const char *s3c24xx_serial_portname(struct uart_port *p) { (void)p; return "ttySAC1"; }
 static bool uart_console(struct uart_port *p) { (void)p; return false; }
+static void exynos9810_usi_uart_may_stop(struct device *d, bool s) { (void)d; (void)s; }
 #define uart_port_lock_irqsave(p, f) ((void)(p), *(f) = 0)
 #define uart_port_unlock_irqrestore(p, f) ((void)(p), (void)(f))
 

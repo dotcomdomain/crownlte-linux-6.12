@@ -810,6 +810,26 @@ static inline bool exynos9810_sleep_deep_slept(void)
 }
 #endif
 
+struct device;
+
+/*
+ * wake31-a fix3 (sleep-1.md 23.8, exynos-usi.c): each suspend_noirq of an
+ * Exynos9810 UART tells its USIv2 wrapper (@child's parent) whether the
+ * wrapper may stop the block's clock request in this suspend: true for a
+ * deep (mem) suspend of a port that is not a console (the UART masks it and
+ * clears its UCON RX/TX IRQ modes first). A console port says false and is
+ * left alone. The wrapper stops only after a true report of the same
+ * suspend. Any other parent: nothing.
+ */
+#if IS_REACHABLE(CONFIG_EXYNOS_USI)
+void exynos9810_usi_uart_may_stop(struct device *child, bool may_stop);
+#else
+static inline void exynos9810_usi_uart_may_stop(struct device *child,
+						bool may_stop)
+{
+}
+#endif
+
 /*
  * sleep-2 display power: notifier events (after the screen went off / on;
  * 4.9 sent FB_EVENT_BLANK the same way), for the touchscreen.

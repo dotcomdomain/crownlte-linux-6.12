@@ -18,6 +18,7 @@
 
 #include <dt-bindings/soc/samsung,exynos-usi.h>
 #include <soc/samsung/exynos9810-audio-a1.h>
+#include <soc/samsung/exynos9810-sleep.h>
 
 /* USIv2: System Register: SW_CONF register bits */
 #define USI_V2_SW_CONF_NONE	0x0
@@ -59,6 +60,7 @@ struct exynos_usi {
 	size_t mode;			/* current USI SW_CONF mode index */
 	bool clkreq_on;			/* always provide clock to IP */
 	bool no_sw_conf;		/* fixed-function block: no SW_CONF */
+	bool uart_may_stop;		/* the UART child's report for this suspend */
 
 	/* System Register */
 	struct regmap *sysreg;		/* System Register map */
@@ -398,15 +400,21 @@ static int exynos_usi_probe(struct platform_device *pdev)
  * turned a deep request it refuses into s2idle (pm_suspend_target_state).
  * s2idle keeps the clock request, so a wake-enabled UART can still wake.
  * Other SoCs are left alone. resume_noirq configures the block again.
+ * fix3 (sleep-1.md 23.8): only after the UART child's suspend_noirq of this
+ * suspend said so (exynos9810_usi_uart_may_stop()). A console port does not
+ * (it keeps its UCON and prints), so its block keeps the clock request. The
+ * report is taken once.
  */
 static int __maybe_unused exynos_usi_suspend_noirq(struct device *dev)
 {
 	struct exynos_usi *usi = dev_get_drvdata(dev);
+	bool may_stop = usi->uart_may_stop;
 	u32 val;
 	int ret;
 
+	usi->uart_may_stop = false;
 	if (!usi->data->sleep_stop_uart || !usi->clkreq_on ||
-	    usi->mode != USI_V2_UART ||
+	    usi->mode != USI_V2_UART || !may_stop ||
 	    pm_suspend_target_state != PM_SUSPEND_MEM)
 		return 0;
 
@@ -446,6 +454,24 @@ static struct platform_driver exynos_usi_driver = {
 	},
 	.probe = exynos_usi_probe,
 };
+
+/*
+ * wake31-a fix3 (sleep-1.md 23.8): the UART child's report, from its
+ * suspend_noirq, which runs before this wrapper's (the parent's). See
+ * exynos9810-sleep.h.
+ */
+void exynos9810_usi_uart_may_stop(struct device *child, bool may_stop)
+{
+	struct device *parent = child->parent;
+	struct exynos_usi *usi;
+
+	if (!parent || parent->driver != &exynos_usi_driver.driver)
+		return;
+	usi = dev_get_drvdata(parent);
+	usi->uart_may_stop = may_stop;
+}
+EXPORT_SYMBOL_GPL(exynos9810_usi_uart_may_stop);
+
 module_platform_driver(exynos_usi_driver);
 
 MODULE_DESCRIPTION("Samsung USI driver");

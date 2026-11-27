@@ -23,6 +23,7 @@ root = Path(__file__).resolve().parents[3]
 if len(sys.argv) > 1:
     root = Path(sys.argv[1])
 driver = (root / "drivers/tty/serial/samsung_tty.c").read_text()
+usi_src = (root / "drivers/soc/samsung/exynos-usi.c").read_text()
 header = (root / "include/linux/serial_s3c.h").read_text()
 
 
@@ -92,6 +93,18 @@ names2 = [
     "static void s3c64xx_serial_shutdown(",
     "static void s3c24xx_serial_resetport(struct uart_port *port,\n\t\t\t\t     const struct s3c2410_uartcfg *cfg)\n{",
 ]
+
+
+def usi_function(signature):
+    start = usi_src.index(signature)
+    return usi_src[start:usi_src.index("\n}\n", start) + 3]
+
+
+usi_defines = "\n".join(line for line in usi_src.splitlines()
+                        if line.startswith(("#define USI_OPTION", "#define USI_CON")))
+usi_code = usi_defines + "\n" + usi_function("void exynos9810_usi_uart_may_stop(") + \
+    usi_function("static int __maybe_unused exynos_usi_suspend_noirq(")
+
 code = "\n".join(function(n) for n in names) + \
     "\n".join(function(n) for n in names2) + startup + "\n".join(function(n) for n in [
     "static int exynos9810_uart_context_clocks_on(",
@@ -222,7 +235,14 @@ struct tty_struct { unsigned long flags; unsigned int hangups; };
 struct tty_port { struct kfifo4k xmit_fifo; bool suspended, initialized; struct tty_struct *tty; };
 struct uart_state { struct tty_port port; int pm_state; };
 struct uart_icount { unsigned int rx, tx, brk, frame, overrun; };
-struct device { struct s3c24xx_uart_port *uart; bool may_wakeup; };
+struct device_driver { const char *name; };
+struct device {
+	struct s3c24xx_uart_port *uart;
+	bool may_wakeup;
+	struct device *parent;		/* the USI wrapper (case 17) */
+	const struct device_driver *driver;
+	void *drvdata;
+};
 struct uart_port {
 	struct device *dev;
 	struct uart_state *state;
@@ -531,7 +551,29 @@ static int uart_suspend_port(int *drv, struct uart_port *port);
 static int uart_resume_port(int *drv, struct uart_port *port);
 static int exynos9810_uart_restore_context(struct s3c24xx_uart_port *ourport);
 static int s3c24xx_serial_enable_baudclk(struct s3c24xx_uart_port *ourport);
-''' + code + r'''
+
+/* the Exynos9810 USIv2 wrapper (exynos-usi.c): USI_OPTION, its two clocks */
+#define __maybe_unused __attribute__((unused))
+#define USI_V2_UART 1
+#define dev_get_drvdata(d) ((d)->drvdata)
+struct clk_bulk_data { int on; };
+struct exynos_usi_variant { size_t num_clks; bool sleep_stop_uart; };
+struct exynos_usi {
+	char *regs;
+	struct clk_bulk_data *clks;
+	size_t mode;
+	bool clkreq_on, uart_may_stop;
+	const struct exynos_usi_variant *data;
+};
+static struct { struct device_driver driver; } exynos_usi_driver, other_driver;
+static u32 usi_mmio[8];
+static struct clk_bulk_data usi_clks[2];
+static unsigned int usi_writes;
+static u32 readl(const void *a) { assert(usi_clks[0].on && usi_clks[1].on); return *(const u32 *)a; }
+static void writel(u32 v, void *a) { assert(usi_clks[0].on && usi_clks[1].on); usi_writes++; *(u32 *)a = v; }
+static int clk_bulk_prepare_enable(int n, struct clk_bulk_data *c) { while (n--) c[n].on++; return 0; }
+static void clk_bulk_disable_unprepare(int n, struct clk_bulk_data *c) { while (n--) { assert(c[n].on); c[n].on--; } }
+''' + usi_code + "\n" + code + r'''
 /* serial core, as in serial_core.c */
 static void uart_change_pm(struct uart_state *state, int level)
 {
@@ -1161,11 +1203,10 @@ int main(void)
 
 	/*
 	 * 14. (fix3, Sol R6-3) a console with no_console_suspend keeps its
-	 * clocks: it prints in s2idle between the noirq save and restore. In a
-	 * deep cycle (wake31-a fix2) suspend_noirq turns the UCON RX/TX modes
-	 * off, so until the restore it drops its lines without waiting for TX;
-	 * from SYS_SLEEP to the restore it touches nothing; after the restore
-	 * it prints again.
+	 * clocks: it prints in s2idle between the noirq save and restore, and
+	 * in a deep cycle until SYS_SLEEP (wake31-a fix3: suspend_noirq leaves
+	 * a console's UCON alone); from SYS_SLEEP to the restore it touches
+	 * nothing; after the restore it prints again.
 	 */
 	opened();
 	console_port = true;
@@ -1185,8 +1226,7 @@ int main(void)
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
 	before = tx_n + tx_shift + tx_sent;
 	s3c24xx_serial_console_write(NULL, "d1", 2);	/* before .enter */
-	assert(tx_n + tx_shift + tx_sent == before);	/* UCON modes off */
-	assert(!(mmio[S3C2410_UCON] & 0xf) && (uart.context[5] & 0xf));
+	assert(tx_n + tx_shift + tx_sent == before + 2);
 	slept = true;
 	deep_reset(0);
 	mmio_ops = 0;
@@ -1269,6 +1309,121 @@ int main(void)
 		/* a healthy open reads back fine (every case above starts with one) */
 		opened();
 		assert(!nerr && !uart.failed);
+	}
+	cases++;
+
+	/*
+	 * 17. (wake31-a fix3, Sol R2-1/2) the USI wrapper (the real
+	 * exynos_usi_suspend_noirq()) stops a UART block's clock request
+	 * (CLKREQ_ON off, CLKSTOP_ON on) in a deep suspend only after the
+	 * port's suspend_noirq of the same suspend said it may. A console port
+	 * in a deep suspend is untouched (UCON, UINTM, no line) and prints, and
+	 * its wrapper keeps CLKREQ_ON. A plain port's wrapper is stopped, and a
+	 * failed port's too (as in fix2). s2idle stops nothing. A report is
+	 * taken once, and a report left by an aborted suspend is replaced by
+	 * the port's next suspend_noirq. A parent that is not a USI wrapper is
+	 * never written.
+	 */
+	{
+		static const struct exynos_usi_variant usi9810 = { .num_clks = 2, .sleep_stop_uart = true };
+		static struct exynos_usi usi, other_usi;
+		static struct device usi_dev, other_dev;
+		const u32 opt_on = 0x3, opt_stopped = 0x5;	/* bit 0 kept (23.6) */
+		u32 ucon, uintm;
+
+#define USI_OPT usi_mmio[USI_OPTION / 4]
+#define USI_SETUP() do { \
+	usi = (struct exynos_usi){ .regs = (char *)usi_mmio, .clks = usi_clks, \
+		.mode = USI_V2_UART, .clkreq_on = true, .data = &usi9810 }; \
+	usi_dev = (struct device){ .driver = &exynos_usi_driver.driver, .drvdata = &usi }; \
+	dev.parent = &usi_dev; USI_OPT = opt_on; usi_writes = 0; \
+} while (0)
+
+		/* a console port, deep: untouched, prints, wrapper kept */
+		opened();
+		console_port = true;
+		console_suspend_enabled = false;
+		cons_uart = &uart.port;
+		slept = false;
+		USI_SETUP();
+		assert(s3c24xx_serial_suspend(&dev) == 0);
+		ucon = mmio[S3C2410_UCON];
+		uintm = mmio[S3C64XX_UINTM];
+		assert(ucon & 0x5);
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && uart.context_saved);
+		assert(mmio[S3C2410_UCON] == ucon && mmio[S3C64XX_UINTM] == uintm);
+		assert(!find("UART deep suspend") && !usi.uart_may_stop);
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0);
+		assert(USI_OPT == opt_on && !usi_writes && !usi_clks[0].on && !usi_clks[1].on);
+		before = tx_n + tx_shift + tx_sent;
+		s3c24xx_serial_console_write(NULL, "c1", 2);
+		assert(tx_n + tx_shift + tx_sent == before + 2);
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0 && !uart.context_saved);
+		assert(s3c24xx_serial_resume(&dev) == 0 && !uart.failed && !nerr);
+
+		/* a plain port, deep: masked and cleared, the wrapper stops; once */
+		opened();
+		USI_SETUP();
+		assert(s3c24xx_serial_suspend(&dev) == 0);
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && usi.uart_may_stop);
+		assert(!(mmio[S3C2410_UCON] & 0x5) && mmio[S3C64XX_UINTM] == 0xf);
+		assert(find("UART deep suspend: UCON"));
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0);
+		assert(USI_OPT == opt_stopped && usi_writes == 1 && !usi.uart_may_stop);
+		assert(!usi_clks[0].on && !usi_clks[1].on);
+		USI_OPT = opt_on;	/* resume_noirq: exynos_usi_configure() */
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
+		assert(s3c24xx_serial_resume(&dev) == 0 && !uart.failed);
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == opt_on);
+
+		/* s2idle: the port reports nothing, the wrapper stops nothing */
+		opened();
+		USI_SETUP();
+		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+		usi.uart_may_stop = true;	/* left by an earlier aborted suspend */
+		assert(s3c24xx_serial_suspend(&dev) == 0);
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !usi.uart_may_stop);
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == opt_on && !usi_writes);
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
+		assert(s3c24xx_serial_resume(&dev) == 0);
+		pm_suspend_target_state = PM_SUSPEND_MEM;
+
+		/*
+		 * an aborted deep suspend (a later device failed before the
+		 * wrapper's suspend_noirq) leaves the report; the console's next
+		 * deep suspend_noirq replaces it
+		 */
+		opened();
+		USI_SETUP();
+		assert(s3c24xx_serial_suspend(&dev) == 0);
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && usi.uart_may_stop);
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0);	/* the abort */
+		assert(s3c24xx_serial_resume(&dev) == 0);
+		console_port = true;
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !usi.uart_may_stop);
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == opt_on && !usi_writes);
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
+		console_port = false;
+
+		/* a failed port (saves and writes nothing): its wrapper stops, as in fix2 */
+		USI_SETUP();
+		uart.failed = true;
+		ucon = mmio[S3C2410_UCON];
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && usi.uart_may_stop);
+		assert(!uart.context_saved && mmio[S3C2410_UCON] == ucon);
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == opt_stopped);
+		uart.failed = false;
+
+		/* a parent that is not a USI wrapper: never written */
+		opened();
+		other_usi = (struct exynos_usi){ 0 };
+		other_dev = (struct device){ .driver = &other_driver.driver, .drvdata = &other_usi };
+		dev.parent = &other_dev;
+		assert(s3c24xx_serial_suspend(&dev) == 0);
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !other_usi.uart_may_stop);
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
+#undef USI_SETUP
+#undef USI_OPT
 	}
 	cases++;
 

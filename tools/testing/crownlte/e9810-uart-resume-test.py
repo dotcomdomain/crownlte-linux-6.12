@@ -74,6 +74,18 @@ static unsigned int nwrites, readback_errors;
 static int pclk, baudclk, *failing_clk;
 static int stuck_reg = -1;
 
+/* wake31-a fix3 (sleep-1.md 23.8): a console port; the USI wrapper report */
+static bool console_port;
+static bool uart_console(struct uart_port *p) { (void)p; return console_port; }
+static int usi_report = -1;	/* the last report, -1 none */
+static unsigned int usi_reports;
+static void exynos9810_usi_uart_may_stop(struct device *d, bool may_stop)
+{
+	(void)d;
+	usi_report = may_stop;
+	usi_reports++;
+}
+
 static int clk_prepare_enable(int *clk)
 {
 	if (clk == failing_clk)
@@ -184,8 +196,10 @@ int main(void)
 
 	/* wake31-a fix2: a failed port writes nothing in a deep cycle either */
 	pm_suspend_target_state = PM_SUSPEND_MEM;
+	usi_reports = 0;
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
 	assert(!uart.context_saved && !nwrites && !pclk && !baudclk);
+	assert(usi_reports == 1 && usi_report == 1);	/* fix3: the wrapper stops (fix2) */
 
 	/*
 	 * wake31-a fix2 (sleep-1.md 23.7): a deep (mem) suspend_noirq saves
@@ -203,8 +217,10 @@ int main(void)
 	mmio[S3C64XX_UINTM] = 0xf & ~pending;
 	mmio[S3C64XX_UINTP] = mmio[S3C64XX_UINTSP] = 0;
 	nwrites = 0;
+	usi_reports = 0;
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !pclk && !baudclk);
 	assert(nwrites == 2 && writes[0] == S3C64XX_UINTM && writes[1] == S3C2410_UCON);
+	assert(usi_reports == 1 && usi_report == 1);	/* fix3: the wrapper may stop */
 	assert(mmio[S3C64XX_UINTM] == 0xf && mmio[S3C2410_UCON] == 0xf3c0);
 	assert(uart.context_saved && uart.context[nregs - 1] == 0xf3c5);
 	nwrites = 0;
@@ -220,12 +236,31 @@ int main(void)
 	/* s2idle: suspend_noirq only reads, the restore only sets UINTM */
 	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 	nwrites = 0;
+	usi_reports = 0;
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !nwrites);
+	assert(usi_reports == 1 && usi_report == 0);
 	assert(mmio[S3C2410_UCON] == 0xf3c5 && mmio[S3C64XX_UINTM] == (0xf & ~pending));
 	assert(exynos9810_uart_restore_context(&uart) == 0 && nwrites == 1);
 	assert(writes[0] == S3C64XX_UINTM && mmio[S3C2410_UCON] == 0xf3c5);
 
-	puts("Exynos9810 UART restore: 8 cases passed");
+	/*
+	 * wake31-a fix3 (sleep-1.md 23.8, Sol R2-1/2): a console port in a
+	 * deep suspend_noirq saves its context and writes nothing (UCON keeps
+	 * its RX/TX modes, UINTM as it was), and tells its USI wrapper not to
+	 * stop the clock request. The restore only sets UINTM.
+	 */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	console_port = true;
+	nwrites = 0;
+	usi_reports = 0;
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !nwrites && !pclk && !baudclk);
+	assert(uart.context_saved && usi_reports == 1 && usi_report == 0);
+	assert(mmio[S3C2410_UCON] == 0xf3c5 && mmio[S3C64XX_UINTM] == (0xf & ~pending));
+	assert(exynos9810_uart_restore_context(&uart) == 0 && nwrites == 1);
+	assert(writes[0] == S3C64XX_UINTM && mmio[S3C2410_UCON] == 0xf3c5);
+	console_port = false;
+
+	puts("Exynos9810 UART restore: 9 cases passed");
 	return 0;
 }
 '''
