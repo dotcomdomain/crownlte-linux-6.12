@@ -518,6 +518,59 @@ e9810_wake_clear_class(const unsigned int pre[2], const unsigned int zero[2],
 }
 
 /*
+ * wakewin-a (sleep-1.md 25): r23 found WAKEUP_STAT2 bit 3 (and WAKEUP_STAT
+ * bit 31) clear at .prepare_late and set at the firmware call. A deep entry
+ * now reads both words at each point below, in this order, and .wake prints
+ * one line. Read only.
+ *  CLEAR    .prepare_late, after the clear
+ *  CPU      after a non-boot CPU is down (its CAL disable and power off;
+ *           the last one of a cluster also took the cluster down); @arg cpu
+ *  SYSCORE  the first syscore suspend (this driver's), CPU interrupts off
+ *  ENTER    .enter, after every other syscore suspend
+ *  PADS     after the GPIO pad snapshot
+ *  MASK     after one wake mask write; @arg its PMU offset
+ *  IDLE     after the IDLE_IP mask writes
+ *  CAL      after cal_pm_enter()
+ *  CALL     the value .enter read right before the call (ws_late)
+ */
+enum e9810_win_pt {
+	E9810_WIN_CLEAR,
+	E9810_WIN_CPU,
+	E9810_WIN_SYSCORE,
+	E9810_WIN_ENTER,
+	E9810_WIN_PADS,
+	E9810_WIN_MASK,
+	E9810_WIN_IDLE,
+	E9810_WIN_CAL,
+	E9810_WIN_CALL,
+};
+
+#define E9810_WIN_MAX	24	/* 18 points in a deep entry with 8 CPUs */
+
+struct e9810_win {
+	unsigned int n;			/* points read; above E9810_WIN_MAX not kept */
+	unsigned char pt[E9810_WIN_MAX];
+	unsigned int arg[E9810_WIN_MAX];
+	unsigned int st[E9810_WIN_MAX][2];	/* WAKEUP_STAT, WAKEUP_STAT2 */
+};
+
+/*
+ * Point @i is printed when it is the first or the last kept point, or when
+ * its status differs from the previous point's: the line names the step
+ * after which each change was first seen.
+ */
+static inline int e9810_win_show(const struct e9810_win *w, unsigned int i)
+{
+	unsigned int kept = w->n < E9810_WIN_MAX ? w->n : E9810_WIN_MAX;
+
+	if (i >= kept)
+		return 0;
+	if (i == 0 || i == kept - 1)
+		return 1;
+	return w->st[i][0] != w->st[i - 1][0] || w->st[i][1] != w->st[i - 1][1];
+}
+
+/*
  * int16 trial sleep plan (DT samsung,trial-sleep-plan; trial DTBs only, never
  * the daily): the verdict of one attempt of a plan step. The driver arms a
  * CLOCK_BOOTTIME_ALARM (the S-RTC wakes the system) for the step's time at

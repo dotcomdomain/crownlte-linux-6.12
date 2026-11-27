@@ -32,6 +32,8 @@ sed -n \
 	-e '/^#define E9S_NOTES[[:space:]]/,/^} e9s_notes;$/p' \
 	-e '/^static __printf(2, 3) void e9s_note(/,/^}/p' \
 	-e '/^static void e9s_notes_flush(/,/^}/p' \
+	-e '/^static void e9s_win_put(/,/^}/p' \
+	-e '/^static void e9s_win_rec(/,/^}/p' \
 	-e '/^static bool e9s_thaw_logging(/,/^}/p' \
 	-e '/^static void e9s_thaw_log_set(/,/^}/p' \
 	-e '/^static u64 e9s_ticks_us(/,/^}/p' \
@@ -49,9 +51,11 @@ sed -n \
 	-e '/^static const char \* const e9s_wake_clear_name\[\] = {$/,/^};$/p' \
 	-e '/^static int e9s_enter(/,/^}/p' \
 	-e '/^static void e9s_pads_restart(/,/^}/p' \
+	-e '/^static const char \* const e9s_win_name\[\] = {$/,/^};$/p' \
+	-e '/^static void e9s_win_report(/,/^}/p' \
 	-e '/^static void e9s_wake(/,/^}/p' \
 	-e '/^static void e9s_syscore_resume(/,/^}/p' "$driver" > "$t/undo-driver.h"
-for f in e9s_notes_flush e9s_thaw_logging e9s_thaw_log_set e9s_ticks_us \
+for f in e9s_notes_flush e9s_win_put e9s_win_rec e9s_win_report e9s_thaw_logging e9s_thaw_log_set e9s_ticks_us \
 	e9s_cpu_prepare_up e9s_cpu_starting e9s_cpu_online e9s_thaw_begin \
 	e9s_thaw_log_decide e9s_restart_route_ok e9s_cpu0_disarm \
 	e9s_cal_cancel e9s_cal_arm e9s_wake_status_clear e9s_prepare_late \
@@ -80,6 +84,37 @@ sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 		/e9s_write_sleep_masks\(\);/{m=NR} /e9s_thaw_log_decide\(/{t=NR}
 		END{exit !(x && c && g && d && m && t && n == 1 && x < c && c < g && g == d - 1 && d < m && m < t)}'
 grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
+grep -q '^static const char \* const e9s_win_name\[\] = {$' "$t/undo-driver.h"
+# wakewin-a (sleep-1.md 25): the window points the undo test does not run.
+# A point after each wake mask write and after the IDLE_IP masks; a CPU
+# point only once the CPU reads powered off; syscore first thing for deep;
+# the window closed at syscore resume before its mask rewrite, and at .wake
+# by the report, which comes after the thaw report and before a restart.
+sed -n '/^static void e9s_write_sleep_masks(/,/^}/p' "$driver" |
+	awk '/regmap_write\(e9s.pmu, e9s.wmask_off\[i\], e9s.wmask_val\[i\]\);/{w=NR}
+		/e9s_win_rec\(E9810_WIN_MASK, e9s.wmask_off\[i\]\);/{m=NR}
+		/PMU_IDLE_IP_MASK\(i\), E9S_IDLE_IP_MASK_SLEEP\);/{d=NR}
+		/e9s_win_rec\(E9810_WIN_IDLE, 0\);/{e=NR}
+		END{exit !(w && m && d && e && m == w + 1 && w < d && d < e)}'
+sed -n '/^static int e9s_cpu_dead(/,/^}/p' "$driver" |
+	awk '/if \(!\(st & PMU_CPU_STATUS_ON\)\) \{/{o=NR}
+		/e9s_win_rec\(E9810_WIN_CPU, cpu\);/{r=NR; n++}
+		/return 0;/{if (!z) z=NR}
+		END{exit !(o && r && z && n == 1 && r == o + 1 && z == r + 1)}'
+sed -n '/^static int e9s_syscore_suspend(/,/^}/p' "$driver" |
+	awk '/return 0;	\/\* defensive/{d=NR} /e9s_win_rec\(E9810_WIN_SYSCORE, 0\);/{r=NR}
+		END{exit !(d && r && r == d + 1)}'
+sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
+	awk '/WRITE_ONCE\(c->win_on, false\);/{o=NR} /if \(!c->syscore_ready\)/{r=NR}
+		/e9s_write_sleep_masks\(\);/{m=NR} END{exit !(o && r && m && o < r && r < m)}'
+sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
+	awk '/e9s_thaw_log_set\(false\);/{l=NR} /e9s_win_report\(c\);/{w=NR}
+		/if \(c->pads_restart\)/{p=NR} END{exit !(l && w && p && w == l + 1 && w < p)}'
+[ "$(grep -c 'WRITE_ONCE(c->win_on, true);' "$driver")" = 1 ]
+sed -n '/^static int e9s_prepare_late(/,/^}/p' "$driver" |
+	awk '/^	e9s_wake_status_clear\(c\);$/{c=NR} /WRITE_ONCE\(c->win_on, true\);/{o=NR}
+		/e9s_win_put\(E9810_WIN_CLEAR, 0, c->ws_back\[0\], c->ws_back\[1\]\);/{p=NR}
+		END{exit !(c && o && p && c < o && o < p)}'
 grep -q '^static const char \* const e9s_wake_clear_name\[\] = {$' "$t/undo-driver.h"
 # wakeclr-a fix2 (sleep-1.md 24.8): the clear runs only at .prepare_late
 # (interrupts on, before the final wakeup checks), deep only, before its
@@ -113,7 +148,7 @@ grep -q '^} e9s_notes;$' "$t/undo-driver.h"
 grep -q 'out = e9810_cycle_outcome(c->deep, c->refusal, c->slept, c->smc,$' "$driver"
 grep -q '^				  c->cpus_missing);$' "$driver"
 # no printk in the interrupts-off functions (Sol R1-5): notes only
-irqoff="e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm e9s_enter \
+irqoff="e9s_win_put e9s_win_rec e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm e9s_enter \
 	e9s_syscore_suspend e9s_wdt_routing_fix e9s_report_wakeup e9s_syscore_resume"
 for f in $irqoff; do
 	sed -n "/^static [a-z0-9 ]* $f(/,/^}/p" "$driver"

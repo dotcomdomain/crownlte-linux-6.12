@@ -1439,6 +1439,17 @@ static const u8 exynos9810_uart_diag_regs[] = {
 	S3C2410_ULCON, S3C2410_UFSTAT, S3C2410_UMSTAT,
 };
 
+/*
+ * wakewin-a (sleep-1.md 25): a deep stop also reports these, read after the
+ * UCON change with the clocks still on, as the resume diagnostic above
+ * reads its own: pending and raw sources, FIFO, modem status (bit 0 CTS),
+ * transmitter, modem control (RTS, AFC). Registers only, no FIFO data.
+ */
+static const u8 exynos9810_uart_stop_regs[] = {
+	S3C64XX_UINTP, S3C64XX_UINTSP, S3C2410_UFSTAT, S3C2410_UMSTAT,
+	S3C2410_UTRSTAT, S3C2410_UMCON,
+};
+
 static bool exynos9810_uart_deep_diag(struct s3c24xx_uart_port *ourport,
 				      u32 *val)
 {
@@ -2615,6 +2626,7 @@ static int exynos9810_uart_suspend_noirq(struct device *dev)
 	bool deep = pm_suspend_target_state == PM_SUSPEND_MEM;
 	unsigned long flags;
 	u32 ucon = 0, ucon_off = 0;
+	u32 st[ARRAY_SIZE(exynos9810_uart_stop_regs)] = { };
 	unsigned int i;
 	int ret;
 
@@ -2669,16 +2681,18 @@ static int exynos9810_uart_suspend_noirq(struct device *dev)
 		wr_regl(port, S3C2410_UCON,
 			ucon & ~(S3C2410_UCON_RXIRQMODE | S3C2410_UCON_TXIRQMODE));
 		ucon_off = rd_regl(port, S3C2410_UCON);
+		for (i = 0; i < ARRAY_SIZE(exynos9810_uart_stop_regs); i++)
+			st[i] = rd_regl(port, exynos9810_uart_stop_regs[i]);
 	}
 	uart_port_unlock_irqrestore(port, flags);
 
 	clk_disable_unprepare(ourport->baudclk);
 	clk_disable_unprepare(ourport->clk);
 
-	/* sleep-1.md 23.7: one line per deep cycle and port */
+	/* sleep-1.md 23.7, 25: one line per deep cycle and port */
 	if (deep)
-		dev_info(port->dev, "UART deep suspend: UCON %#x -> %#x (RX/TX IRQ modes off), UINTM 0xf\n",
-			 ucon, ucon_off);
+		dev_info(port->dev, "UART deep suspend: UCON %#x -> %#x (RX/TX IRQ modes off), UINTM 0xf; UINTP %#x UINTSP %#x UFSTAT %#x UMSTAT %#x UTRSTAT %#x UMCON %#x\n",
+			 ucon, ucon_off, st[0], st[1], st[2], st[3], st[4], st[5]);
 	return 0;
 }
 

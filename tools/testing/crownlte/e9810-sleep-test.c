@@ -670,6 +670,38 @@ static void test_wake_clear_class(void)
 	      "self-cleared before the call: not stuck");
 }
 
+/* wakewin-a (sleep-1.md 25): which window points the line names */
+static void test_win_show(void)
+{
+	struct e9810_win w = { .n = 0 };
+	unsigned int i;
+
+	CHECK(!e9810_win_show(&w, 0), "empty window: nothing");
+	w.n = 1;
+	CHECK(e9810_win_show(&w, 0) && !e9810_win_show(&w, 1), "one point: it");
+	w.n = 5;
+	CHECK(e9810_win_show(&w, 0) && !e9810_win_show(&w, 1) &&
+	      !e9810_win_show(&w, 3) && e9810_win_show(&w, 4) &&
+	      !e9810_win_show(&w, 5), "no change: first and last");
+	w.st[2][1] = 0x8;
+	w.st[3][1] = 0x8;
+	w.st[4][1] = 0x8;
+	CHECK(e9810_win_show(&w, 2) && !e9810_win_show(&w, 3),
+	      "STAT2 change: named once");
+	w.st[3][0] = 0x80000000U;
+	CHECK(e9810_win_show(&w, 3) && e9810_win_show(&w, 4),
+	      "STAT change, then back: both named");
+	w.n = E9810_WIN_MAX + 3;
+	for (i = 0; i < E9810_WIN_MAX; i++)
+		w.st[i][0] = w.st[i][1] = 0;
+	CHECK(e9810_win_show(&w, E9810_WIN_MAX - 1) &&
+	      !e9810_win_show(&w, E9810_WIN_MAX) &&
+	      !e9810_win_show(&w, E9810_WIN_MAX - 2),
+	      "more points than kept: the last kept one");
+	CHECK(E9810_WIN_MAX >= 1 + 7 + 1 + 1 + 1 + 8 + 1 + 1 + 1,
+	      "room for 8 CPUs and 8 masks");
+}
+
 int main(int argc, char **argv)
 {
 	test_usb();
@@ -686,6 +718,7 @@ int main(int argc, char **argv)
 	test_cpu0_armed();
 	test_pads();
 	test_wake_clear_class();
+	test_win_show();
 	printf("e9810-sleep-test: %d checks, %d failures\n", checks, fails);
 	return fails ? 1 : 0;
 }

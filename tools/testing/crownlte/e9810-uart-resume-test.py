@@ -12,13 +12,15 @@ driver = (root / "drivers/tty/serial/samsung_tty.c").read_text()
 header = (root / "include/linux/serial_s3c.h").read_text()
 registers = {"S3C2410_ULCON", "S3C2410_UBRDIV", "S3C2443_DIVSLOT",
              "S3C2410_UFCON", "S3C2410_UMCON", "S3C2410_UCON",
-             "S3C2410_UCON_RXIRQMODE", "S3C2410_UCON_TXIRQMODE"}
+             "S3C2410_UCON_RXIRQMODE", "S3C2410_UCON_TXIRQMODE",
+             "S3C2410_UFSTAT", "S3C2410_UMSTAT", "S3C2410_UTRSTAT"}
 definitions = "\n".join(line for line in header.splitlines()
                         if line.startswith("#define ") and
                         (line.split()[1] in registers or line.split()[1].startswith("S3C64XX_UINT")))
 unserved = next(line for line in driver.splitlines()
                 if line.startswith("#define EXYNOS9810_UINT_UNSERVED"))
 regs = driver.split("static const u8 exynos9810_uart_context_regs[]", 1)[1].split("};", 1)[0]
+stop_regs = driver.split("static const u8 exynos9810_uart_stop_regs[]", 1)[1].split("};", 1)[0]
 
 
 def function(signature):
@@ -37,7 +39,9 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 ''' + definitions + "\n" + unserved + r'''
 
 typedef uint8_t u8;
@@ -46,7 +50,16 @@ typedef uint32_t u32;
 #define BIT(n) (1U << (n))
 #define IS_ERR(p) ((intptr_t)(p) < 0)
 #define PTR_ERR(p) ((intptr_t)(p))
-static int dev_info_sink(const char *fmt, ...) { (void)fmt; return 0; }
+static char info_line[512];
+static int dev_info_sink(const char *fmt, ...)
+{
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(info_line, sizeof(info_line), fmt, ap);
+	va_end(ap);
+	return 0;
+}
 #define dev_info(d, ...) ((void)dev_info_sink(__VA_ARGS__))
 #define dev_err(...) (readback_errors++)
 #define uart_port_lock_irqsave(p, f) ((void)(p), *(f) = 0)
@@ -55,6 +68,7 @@ enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE, PM_SUSPEND_MEM };
 static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 
 static const u8 exynos9810_uart_context_regs[]''' + regs + r'''};
+static const u8 exynos9810_uart_stop_regs[]''' + stop_regs + r'''};
 
 struct uart_port { bool suspended; };
 struct info { bool loses_context; };
@@ -216,10 +230,23 @@ int main(void)
 	mmio[S3C2410_UCON] = 0xf3c5;
 	mmio[S3C64XX_UINTM] = 0xf & ~pending;
 	mmio[S3C64XX_UINTP] = mmio[S3C64XX_UINTSP] = 0;
+	/* wakewin-a (sleep-1.md 25): the stop's state on the same line */
+	mmio[S3C2410_UFSTAT] = 0x31;
+	mmio[S3C2410_UMSTAT] = 0x1;
+	mmio[S3C2410_UTRSTAT] = 0x6;
 	nwrites = 0;
 	usi_reports = 0;
+	info_line[0] = 0;
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !pclk && !baudclk);
 	assert(nwrites == 2 && writes[0] == S3C64XX_UINTM && writes[1] == S3C2410_UCON);
+	{
+		char want[256];
+
+		snprintf(want, sizeof(want),
+			 "UART deep suspend: UCON 0xf3c5 -> 0xf3c0 (RX/TX IRQ modes off), UINTM 0xf; UINTP 0 UINTSP 0 UFSTAT 0x31 UMSTAT 0x1 UTRSTAT 0x6 UMCON %#x\n",
+			 mmio[S3C2410_UMCON]);
+		assert(mmio[S3C2410_UMCON] && !strcmp(info_line, want));
+	}
 	assert(usi_reports == 1 && usi_report == 1);	/* fix3: the wrapper may stop */
 	assert(mmio[S3C64XX_UINTM] == 0xf && mmio[S3C2410_UCON] == 0xf3c0);
 	assert(uart.context_saved && uart.context[nregs - 1] == 0xf3c5);

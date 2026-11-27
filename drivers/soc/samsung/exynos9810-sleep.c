@@ -148,6 +148,10 @@ static const u16 pmu_cpu_status[E9S_NR_PHYCPUS] = {
 /* GPIO_ALIVE (0x14050000): EINT_PEND of gpa0..gpa3 (read only here) */
 #define ALIVE_EINT_PEND(b)		(0xa00 + 4 * (b))
 #define ALIVE_NR_WAKE_BANKS		4
+/* sleep-1.md 25: GPIO_ALIVE banks gpa2 (0x60) and gpq0 (0xa0), CON +0, DAT +4 */
+#define ALIVE_GPA2_DAT			0x064	/* bit 3: BT_HOST_WAKE */
+#define ALIVE_GPQ0_CON			0x0a0	/* BT UART: 0 RXD 1 TXD 2 RTS 3 CTS */
+#define ALIVE_GPQ0_DAT			0x0a4
 
 /* GIC-400 distributor (read only here) */
 #define GICD_ISPENDR(n)			(0x200 + 4 * (n))
@@ -243,6 +247,10 @@ struct e9s_cycle {
 	struct e9810_pad_stat pad_rest;	/* the restore, per controller */
 	struct e9810_pad_stat pad_late;	/* 20.8: outputs' DAT after the release */
 	bool pads_restart;		/* restore incomplete: restart at .wake */
+	/* sleep-1.md 25: the wake status across the entry window, read only */
+	bool win_on;			/* .prepare_late to syscore resume or .wake */
+	struct e9810_win win;
+	u32 win_gpq0_con, win_gpq0_dat, win_gpa2_dat;	/* at the call */
 };
 
 #define E9S_PLAN_MAX		4
@@ -352,6 +360,9 @@ static struct crownlte_loglimit e9s_ll =
 /* sleep-1.md 24.8: one line per deep cycle, about as many as e9s_ll's */
 static struct crownlte_loglimit e9s_wclr_ll =
 	CROWNLTE_LOGLIMIT_INIT("exynos9810 sleep wake status clear lines", 16);
+/* sleep-1.md 25: one window line per deep cycle that reached .prepare_late */
+static struct crownlte_loglimit e9s_win_ll =
+	CROWNLTE_LOGLIMIT_INIT("exynos9810 sleep wake status window lines", 16);
 
 static u32 pmu_rd(u32 off)
 {
@@ -364,6 +375,31 @@ static u32 pmu_rd(u32 off)
 static void pmu_wr(u32 off, u32 val)
 {
 	regmap_write(e9s.pmu, off, val);
+}
+
+/*
+ * wakewin-a (sleep-1.md 25): keep one point of the entry window. Only the
+ * suspend task calls these (the CPU-down point runs on it too), any
+ * interrupt state; reads only.
+ */
+static void e9s_win_put(unsigned int pt, unsigned int arg, u32 s0, u32 s1)
+{
+	struct e9810_win *w = &e9s.cyc.win;
+
+	if (w->n < E9810_WIN_MAX) {
+		w->pt[w->n] = pt;
+		w->arg[w->n] = arg;
+		w->st[w->n][0] = s0;
+		w->st[w->n][1] = s1;
+	}
+	w->n++;
+}
+
+static void e9s_win_rec(unsigned int pt, unsigned int arg)
+{
+	if (READ_ONCE(e9s.cyc.win_on))
+		e9s_win_put(pt, arg, pmu_rd(PMU_WAKEUP_STAT),
+			    pmu_rd(PMU_WAKEUP_STAT2));
 }
 
 static u64 boot_ms(void)
@@ -633,8 +669,10 @@ static int e9s_cpu_dead(unsigned int cpu)
 
 	for (;;) {
 		st = pmu_rd(pmu_cpu_status[phy]);
-		if (!(st & PMU_CPU_STATUS_ON))
+		if (!(st & PMU_CPU_STATUS_ON)) {
+			e9s_win_rec(E9810_WIN_CPU, cpu);	/* sleep-1.md 25 */
 			return 0;
+		}
 		if (ktime_get_ns() - t0 > E9S_DEAD_POLL_MS * NSEC_PER_MSEC)
 			break;
 		usleep_range(50, 100);
@@ -1038,10 +1076,13 @@ static void e9s_write_sleep_masks(void)
 {
 	unsigned int i;
 
-	for (i = 0; i < e9s.nr_wmask; i++)
+	for (i = 0; i < e9s.nr_wmask; i++) {
 		regmap_write(e9s.pmu, e9s.wmask_off[i], e9s.wmask_val[i]);
+		e9s_win_rec(E9810_WIN_MASK, e9s.wmask_off[i]);	/* sleep-1.md 25 */
+	}
 	for (i = 0; i < PMU_NR_IDLE_IP; i++)
 		regmap_write(e9s.pmu, PMU_IDLE_IP_MASK(i), E9S_IDLE_IP_MASK_SLEEP);
+	e9s_win_rec(E9810_WIN_IDLE, 0);
 }
 
 /*
@@ -1136,6 +1177,7 @@ static int e9s_cal_arm(unsigned int phy)
 	/* 4.9 exynos_set_idle_ip_mask() + exynos_set_wakeupmask(SYS_SLEEP) */
 	e9s_write_sleep_masks();
 	ret = cal_pm_enter(e9s.sleep_mode);
+	e9s_win_rec(E9810_WIN_CAL, 0);
 	c->grp2_en = readl(e9s.intr_gen + INTR_GEN_EN(2));
 	c->grp2_pend = readl(e9s.intr_gen + INTR_GEN_PEND(2));
 	c->ev_grp2 = pmu_rd(PMU_EVENT_INT_EN_GRP2);
@@ -1213,6 +1255,9 @@ static int e9s_prepare_late(void)
 	if (!c->deep)
 		return 0;
 	e9s_wake_status_clear(c);
+	/* sleep-1.md 25: the window starts with the cleared status */
+	WRITE_ONCE(c->win_on, true);
+	e9s_win_put(E9810_WIN_CLEAR, 0, c->ws_back[0], c->ws_back[1]);
 	if (crownlte_loglimit(&e9s_wclr_ll))
 		pr_info("deep: wake status clear: %#x/%#x, write 0 -> %#x/%#x, write back -> %#x/%#x\n",
 			c->ws_pre[0], c->ws_pre[1], c->ws_zero[0],
@@ -1252,6 +1297,7 @@ static int e9s_enter(suspend_state_t state)
 	int ret;
 
 	c->enter_called = true;
+	e9s_win_rec(E9810_WIN_ENTER, 0);	/* sleep-1.md 25 */
 	if (!c->syscore_ready) {
 		e9s_refuse(E9810_REF_CAL);
 		return -EBUSY;
@@ -1295,6 +1341,7 @@ static int e9s_enter(suspend_state_t state)
 	 * on reset GPIO registers (codec and BT expander reset, Wi-Fi off).
 	 */
 	c->pads_saved = samsung_pinctrl_sys_sleep_save(&c->pad_save);
+	e9s_win_rec(E9810_WIN_PADS, 0);
 	if (!e9810_pads_snapshot_ok(&c->pad_save)) {
 		e9s_note(true, "deep refused: GPIO pad snapshot incomplete (%d of %u banks: FSYS0 %u FSYS1 %u PERIC0 %u PERIC1 %u, clock failed %#x): the pad retention release would run on reset GPIO registers\n",
 			 c->pads_saved, E9810_PAD_BANKS,
@@ -1318,6 +1365,11 @@ static int e9s_enter(suspend_state_t state)
 	/* sleep-1.md 24.8: read only; the clear ran at .prepare_late */
 	c->ws_late[0] = pmu_rd(PMU_WAKEUP_STAT);
 	c->ws_late[1] = pmu_rd(PMU_WAKEUP_STAT2);
+	/* sleep-1.md 25: the last point, and the BT UART and host-wake pads */
+	e9s_win_put(E9810_WIN_CALL, 0, c->ws_late[0], c->ws_late[1]);
+	c->win_gpq0_con = readl(e9s.alive + ALIVE_GPQ0_CON);
+	c->win_gpq0_dat = readl(e9s.alive + ALIVE_GPQ0_DAT);
+	c->win_gpa2_dat = readl(e9s.alive + ALIVE_GPA2_DAT);
 
 	/* printed after the return (a note): see e9s_notes */
 	c->ll = crownlte_loglimit(&e9s_ll);
@@ -1422,6 +1474,62 @@ static void e9s_pads_restart(struct e9s_cycle *c)
 	      ret);
 }
 
+static const char * const e9s_win_name[] = {
+	[E9810_WIN_CLEAR] = "clear",
+	[E9810_WIN_CPU] = "cpu",
+	[E9810_WIN_SYSCORE] = "syscore",
+	[E9810_WIN_ENTER] = "enter",
+	[E9810_WIN_PADS] = "pads",
+	[E9810_WIN_MASK] = "",		/* the mask's PMU offset */
+	[E9810_WIN_IDLE] = "idle-ip",
+	[E9810_WIN_CAL] = "cal",
+	[E9810_WIN_CALL] = "call",
+};
+
+/*
+ * wakewin-a (sleep-1.md 25): one line per deep cycle that reached
+ * .prepare_late, printed here with interrupts on (it is long for a note):
+ * the first and the last point, and every point whose status differs from
+ * the one before it, so each change is named by the step after which it was
+ * first read. "call" carries the alive pads the PMU sees at the call: gpq0
+ * (the BT UART: RXD 0, TXD 1, RTS 2, CTS 3) and gpa2-3 (BT_HOST_WAKE),
+ * raw: no source here says whether DAT follows a pad in its UART function
+ * (CON 2), so CON is printed with it.
+ */
+static void e9s_win_report(struct e9s_cycle *c)
+{
+	static char buf[32 * E9810_WIN_MAX];
+	const struct e9810_win *w = &c->win;
+	unsigned int i, len = 0;
+	bool call = false;
+
+	WRITE_ONCE(c->win_on, false);
+	if (!w->n || !crownlte_loglimit(&e9s_win_ll))
+		return;
+	for (i = 0; i < E9810_WIN_MAX; i++) {
+		if (!e9810_win_show(w, i))
+			continue;
+		if (w->pt[i] == E9810_WIN_CALL)
+			call = true;
+		len += scnprintf(buf + len, sizeof(buf) - len, "%s%s", len ? ", " : "",
+				 e9s_win_name[w->pt[i]]);
+		if (w->pt[i] == E9810_WIN_CPU)
+			len += scnprintf(buf + len, sizeof(buf) - len, "%u",
+					 w->arg[i]);
+		else if (w->pt[i] == E9810_WIN_MASK)
+			len += scnprintf(buf + len, sizeof(buf) - len, "%#x",
+					 w->arg[i]);
+		len += scnprintf(buf + len, sizeof(buf) - len, " %#x/%#x",
+				 w->st[i][0], w->st[i][1]);
+	}
+	if (call)
+		pr_info("deep: wake status window (%u points): %s; at the call gpq0 CON %#x DAT %#x, gpa2 DAT %#x\n",
+			w->n, buf, c->win_gpq0_con, c->win_gpq0_dat, c->win_gpa2_dat);
+	else
+		pr_info("deep: wake status window (%u points): %s; no firmware call\n",
+			w->n, buf);
+}
+
 /*
  * platform_resume_noirq(): after "Enabling non-boot CPUs" in every deep
  * cycle that took them down. A CPU online at .prepare and not online now
@@ -1471,6 +1579,7 @@ static void e9s_wake(void)
 			num_possible_cpus());
 	}
 	e9s_thaw_log_set(false);
+	e9s_win_report(c);
 	if (c->pads_restart)
 		e9s_pads_restart(c);
 }
@@ -1489,6 +1598,7 @@ static int e9s_syscore_suspend(void)
 
 	if (!c->deep)
 		return 0;	/* defensive: syscore only runs for deep */
+	e9s_win_rec(E9810_WIN_SYSCORE, 0);	/* sleep-1.md 25 */
 
 	cp = pmu_rd(PMU_CP_STAT);
 	if (!cp && !e9s.sleep_with_cp_off) {
@@ -1634,6 +1744,7 @@ static void e9s_syscore_resume(void)
 	int ret, ret2;
 	bool pads_ok;
 
+	WRITE_ONCE(c->win_on, false);	/* sleep-1.md 25: the window has ended */
 	if (!c->syscore_ready)
 		return;
 	c->syscore_ready = false;

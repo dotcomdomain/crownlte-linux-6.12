@@ -44,6 +44,9 @@ typedef unsigned long phys_addr_t;
 #define PMU_WAKEUP_STAT2 0x640
 #define ALIVE_NR_WAKE_BANKS 4
 #define ALIVE_EINT_PEND(b) (0xa00 + 4 * (b))
+#define ALIVE_GPA2_DAT 0x064
+#define ALIVE_GPQ0_CON 0x0a0
+#define ALIVE_GPQ0_DAT 0x0a4
 #define E9S_PSCI_FN_CPU_SUSPEND 0xc4000001
 #define E9S_WMASK_610_RO (1U << 12)
 #define BOOT_BIT INTR_GEN_BIT(0)
@@ -53,7 +56,7 @@ typedef unsigned long phys_addr_t;
 
 /* ---- printk capture ---------------------------------------------------- */
 
-static char lines[256][384];
+static char lines[256][640];
 static unsigned int nlines;
 
 static void __attribute__((format(printf, 1, 2))) mock_log(const char *fmt, ...)
@@ -68,6 +71,7 @@ static void __attribute__((format(printf, 1, 2))) mock_log(const char *fmt, ...)
 
 #define pr_info(...) mock_log(__VA_ARGS__)
 #define pr_err(...) mock_log(__VA_ARGS__)
+#define pr_warn(...) mock_log(__VA_ARGS__)
 
 static unsigned int count(const char *s)
 {
@@ -132,6 +136,9 @@ struct e9s_cycle {
 	int pads_saved, pads_restored;
 	struct e9810_pad_stat pad_save, pad_rest, pad_late;
 	bool pads_restart;
+	bool win_on;
+	struct e9810_win win;
+	u32 win_gpq0_con, win_gpq0_dat, win_gpa2_dat;
 };
 
 struct e9s_hp {
@@ -218,6 +225,9 @@ static struct {
 	int rearm_ret;			/* the backstop's s, or -errno */
 	unsigned int rearm_faults;
 	unsigned int backstop_checks, rearms;
+	/* wakewin-a (sleep-1.md 25): the alive pads, a bit raised at a mask write */
+	u32 gpq0_con, gpq0_dat, gpa2_dat;
+	u32 raise_off, raise_stat, raise_stat2;
 } mock;
 
 #define E9S_MAX_WMASK 8
@@ -298,6 +308,12 @@ static u32 readl(unsigned long off)
 {
 	if (off == ALIVE_EINT_PEND(1))
 		return mock.pend1;
+	if (off == ALIVE_GPQ0_CON)
+		return mock.gpq0_con;
+	if (off == ALIVE_GPQ0_DAT)
+		return mock.gpq0_dat;
+	if (off == ALIVE_GPA2_DAT)
+		return mock.gpa2_dat;
 	if (off >= ALIVE_EINT_PEND(0) && off < ALIVE_EINT_PEND(ALIVE_NR_WAKE_BANKS))
 		return 0;
 	assert(off == INTR_GEN_EN(2) || off == INTR_GEN_PEND(2));
@@ -379,12 +395,30 @@ static int cal_cluster_enable(unsigned int cluster)
 	return 0;
 }
 
+static void e9s_win_rec(unsigned int pt, unsigned int arg);
+
+/*
+ * The driver's mask writes, reduced to 0x610's read back; wakewin-a (25): a
+ * window point after each mask and after the IDLE_IP masks, as the driver
+ * records them (e9810-sleep-test.sh checks its order), and a bit the PMU
+ * raises at one mask write (raise_off).
+ */
 static void e9s_write_sleep_masks(void)
 {
+	unsigned int i;
+
 	mock.mask_writes++;
 	mock.wmask = WAKE_MASK & ~E9S_WMASK_610_RO;
 	if (mock.wrong_mask)
 		mock.wmask ^= 1U;
+	for (i = 0; i < e9s.nr_wmask; i++) {
+		if (e9s.wmask_off[i] == mock.raise_off) {
+			mock.stat |= mock.raise_stat;
+			mock.stat2 |= mock.raise_stat2;
+		}
+		e9s_win_rec(E9810_WIN_MASK, e9s.wmask_off[i]);
+	}
+	e9s_win_rec(E9810_WIN_IDLE, 0);
 }
 
 static void e9s_fault(unsigned int fault)
@@ -419,6 +453,7 @@ static __attribute__((unused)) bool e9s_plan_running(void)
 
 static int e9s_ll;
 static int e9s_wclr_ll;
+static int e9s_win_ll;
 
 static bool crownlte_loglimit(int *limit)
 {
@@ -659,6 +694,7 @@ static void reset(void)
 	e9s.plan_n = 0;
 	e9s_ll = 0;
 	e9s_wclr_ll = 0;
+	e9s_win_ll = 0;
 	psci_cpu_boot_log = false;
 	memset(e9s_hp, 0, sizeof(e9s_hp));
 	e9s_notes.n = 0;
@@ -1848,6 +1884,138 @@ static void test_wake_clear(void)
 	       scenarios);
 }
 
+/*
+ * wakewin-a (sleep-1.md 25): the window from the clear at .prepare_late to
+ * the call. The suspend core's steps between them that this test does not
+ * run are recorded as the driver's hooks record them: a CPU-down point per
+ * non-boot CPU (e9s_cpu_dead()) and the first syscore suspend.
+ */
+static void window_to_syscore(unsigned int raise_cpu, u32 s0, u32 s1)
+{
+	unsigned int cpu;
+
+	prepare_late();
+	for (cpu = 1; cpu < NCPU; cpu++) {
+		if (cpu == raise_cpu) {
+			mock.stat |= s0;
+			mock.stat2 |= s1;
+		}
+		e9s_win_rec(E9810_WIN_CPU, cpu);
+	}
+	e9s_win_rec(E9810_WIN_SYSCORE, 0);
+}
+
+static const char *win_line(void)
+{
+	unsigned int i = first("deep: wake status window");
+
+	assert(i < nlines && count("deep: wake status window") == 1);
+	return lines[i];
+}
+
+static void test_window(void)
+{
+	unsigned int scenarios = 0;
+
+	/* r23 try 1: clean at the clear, both bits set by the call (here cpu3) */
+	reset();
+	e9s_win_ll = 1;
+	mock.gpq0_con = 0x2222;
+	mock.gpq0_dat = 0xd;
+	mock.gpa2_dat = 0x8;
+	window_to_syscore(3, 0x80000000, 0x8);
+	cycle(0, true);
+	assert(e9s.cyc.slept && e9s.cyc.win.n == 18 && !e9s.cyc.win_on);
+	/* syscore resume's mask rewrite is after the window: not recorded */
+	assert(mock.mask_writes == 2);
+	e9s_wake();
+	/* after the thaw report */
+	assert(first("thaw: done") < first("deep: wake status window"));
+	assert(!strcmp(win_line(),
+		       "deep: wake status window (18 points): clear 0/0, cpu3 0x80000000/0x8, call 0x80000000/0x8; at the call gpq0 CON 0x2222 DAT 0xd, gpa2 DAT 0x8\n"));
+	{
+		static const unsigned char order[18] = {
+			E9810_WIN_CLEAR, E9810_WIN_CPU, E9810_WIN_CPU, E9810_WIN_CPU,
+			E9810_WIN_CPU, E9810_WIN_CPU, E9810_WIN_CPU, E9810_WIN_CPU,
+			E9810_WIN_SYSCORE, E9810_WIN_ENTER, E9810_WIN_PADS,
+			E9810_WIN_MASK, E9810_WIN_MASK, E9810_WIN_MASK, E9810_WIN_MASK,
+			E9810_WIN_IDLE, E9810_WIN_CAL, E9810_WIN_CALL,
+		};
+		unsigned int i;
+
+		for (i = 0; i < 18; i++)
+			assert(e9s.cyc.win.pt[i] == order[i]);
+		assert(e9s.cyc.win.arg[11] == 0x610 && e9s.cyc.win.arg[14] == 0x644);
+		assert(e9s.cyc.win.st[17][1] == e9s.cyc.ws_late[1]);
+	}
+	/* a CPU going down after the cycle (user hotplug) is not recorded */
+	e9s_win_rec(E9810_WIN_CPU, 5);
+	assert(e9s.cyc.win.n == 18);
+	scenarios++;
+
+	/* r23 try 2's shape: a stale latch cleared, set again at one mask write */
+	reset();
+	e9s_win_ll = 1;
+	mock.stat = 0x80000000;
+	mock.stat2 = 0x8;
+	mock.raise_off = 0x644;
+	mock.raise_stat = 0x80000000;
+	mock.raise_stat2 = 0x8;
+	window_to_syscore(0, 0, 0);
+	cycle(0, true);
+	e9s_wake();
+	assert(!strcmp(win_line(),
+		       "deep: wake status window (18 points): clear 0/0, 0x644 0x80000000/0x8, call 0x80000000/0x8; at the call gpq0 CON 0 DAT 0, gpa2 DAT 0\n"));
+	scenarios++;
+
+	/* a bit that comes and goes: every change is named */
+	reset();
+	e9s_win_ll = 1;
+	window_to_syscore(2, 0, 0x8);
+	mock.stat2 = 0;
+	mock.raise_off = 0x618;
+	mock.raise_stat2 = 0x10;
+	cycle(0, true);
+	e9s_wake();
+	assert(!strcmp(win_line(),
+		       "deep: wake status window (18 points): clear 0/0, cpu2 0/0x8, enter 0/0, 0x618 0/0x10, call 0/0x10; at the call gpq0 CON 0 DAT 0, gpa2 DAT 0\n"));
+	scenarios++;
+
+	/* aborted at the core's final check: no .enter, no call */
+	reset();
+	e9s_win_ll = 1;
+	window_to_syscore(0, 0, 0);
+	mock.wake_at = mock.wake_checks + 1;
+	core_after_syscore(false, false);
+	assert(!e9s.cyc.enter_called && !e9s.cyc.win_on);
+	e9s_wake();
+	assert(!strcmp(win_line(),
+		       "deep: wake status window (9 points): clear 0/0, syscore 0/0; no firmware call\n"));
+	scenarios++;
+
+	/* the log limit spent: recorded, no line, the window closed */
+	reset();
+	window_to_syscore(0, 0, 0);
+	cycle(0, true);
+	e9s_wake();
+	assert(!has("deep: wake status window") && e9s.cyc.win.n == 18 &&
+	       !e9s.cyc.win_on && mock.ll_calls == 3);
+	scenarios++;
+
+	/* s2idle: no window, no limit spent */
+	reset();
+	e9s.cyc.deep = false;
+	e9s_win_ll = 1;
+	prepare_late();
+	e9s_win_rec(E9810_WIN_CPU, 1);
+	e9s_wake();
+	assert(!e9s.cyc.win.n && !e9s.cyc.win_on && !mock.ll_calls && !nlines);
+	scenarios++;
+
+	printf("e9810-sleep-undo-test: %u wake status window scenarios passed\n",
+	       scenarios);
+}
+
 /* Sol R1-5: the note buffer keeps order and says what it dropped. */
 static void test_notes(void)
 {
@@ -1931,5 +2099,6 @@ int main(void)
 	test_notes();
 	test_report_wakeup();
 	test_wake_clear();
+	test_window();
 	return 0;
 }
