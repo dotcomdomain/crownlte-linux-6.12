@@ -61,6 +61,7 @@ struct exynos_usi {
 	bool clkreq_on;			/* always provide clock to IP */
 	bool no_sw_conf;		/* fixed-function block: no SW_CONF */
 	bool uart_may_stop;		/* the UART child's report for this suspend */
+	u32 option_restore;		/* USI_OPTION bits the deep stop cleared */
 
 	/* System Register */
 	struct regmap *sysreg;		/* System Register map */
@@ -404,12 +405,19 @@ static int exynos_usi_probe(struct platform_device *pdev)
  * suspend said so (exynos9810_usi_uart_may_stop()). A console port does not
  * (it keeps its UCON and prints), so its block keeps the clock request. The
  * report is taken once.
+ * The stop writes 4.9's value, CLKSTOP_ON alone (0x4), not a read-modify-write
+ * (sleep-1.md 24.7): 4.9 wrote USI_OPTION whole, 0x2 at init and 0x4 at the
+ * stop, so its UART ran with bit 0 clear. The value read back goes to one line
+ * per stop. resume_noirq puts back the other bits the stop cleared (bit 0 on
+ * UART_BT) before it configures the block, so the running value is as before
+ * the stop (0x3), after a SYS_SLEEP reset or an aborted suspend alike.
  */
 static int __maybe_unused exynos_usi_suspend_noirq(struct device *dev)
 {
 	struct exynos_usi *usi = dev_get_drvdata(dev);
 	bool may_stop = usi->uart_may_stop;
-	u32 val;
+	const u32 stop = USI_OPTION_CLKSTOP_ON;	/* 4.9: USI_HWACG_CLKSTOP_ON */
+	u32 before, after;
 	int ret;
 
 	usi->uart_may_stop = false;
@@ -422,12 +430,15 @@ static int __maybe_unused exynos_usi_suspend_noirq(struct device *dev)
 	if (ret)
 		return ret;
 
-	val = readl(usi->regs + USI_OPTION);
-	val &= ~USI_OPTION_CLKREQ_ON;
-	val |= USI_OPTION_CLKSTOP_ON;
-	writel(val, usi->regs + USI_OPTION);
+	before = readl(usi->regs + USI_OPTION);
+	writel(stop, usi->regs + USI_OPTION);
+	after = readl(usi->regs + USI_OPTION);
+	usi->option_restore = before & ~(USI_OPTION_CLKREQ_ON | USI_OPTION_CLKSTOP_ON);
 
 	clk_bulk_disable_unprepare(usi->data->num_clks, usi->clks);
+
+	dev_info(dev, "USI deep stop: USI_OPTION %#x -> %#x (CLKSTOP_ON only, as 4.9), read back %#x\n",
+		 before, stop, after);
 
 	return 0;
 }
@@ -435,6 +446,17 @@ static int __maybe_unused exynos_usi_suspend_noirq(struct device *dev)
 static int __maybe_unused exynos_usi_resume_noirq(struct device *dev)
 {
 	struct exynos_usi *usi = dev_get_drvdata(dev);
+	int ret;
+
+	if (usi->option_restore) {
+		ret = clk_bulk_prepare_enable(usi->data->num_clks, usi->clks);
+		if (ret)
+			return ret;
+		writel(readl(usi->regs + USI_OPTION) | usi->option_restore,
+		       usi->regs + USI_OPTION);
+		clk_bulk_disable_unprepare(usi->data->num_clks, usi->clks);
+		usi->option_restore = 0;
+	}
 
 	return exynos_usi_configure(usi);
 }

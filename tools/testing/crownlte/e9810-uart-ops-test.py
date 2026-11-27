@@ -103,7 +103,8 @@ def usi_function(signature):
 usi_defines = "\n".join(line for line in usi_src.splitlines()
                         if line.startswith(("#define USI_OPTION", "#define USI_CON")))
 usi_code = usi_defines + "\n" + usi_function("void exynos9810_usi_uart_may_stop(") + \
-    usi_function("static int __maybe_unused exynos_usi_suspend_noirq(")
+    usi_function("static int __maybe_unused exynos_usi_suspend_noirq(") + \
+    usi_function("static int __maybe_unused exynos_usi_resume_noirq(")
 
 code = "\n".join(function(n) for n in names) + \
     "\n".join(function(n) for n in names2) + startup + "\n".join(function(n) for n in [
@@ -563,17 +564,37 @@ struct exynos_usi {
 	struct clk_bulk_data *clks;
 	size_t mode;
 	bool clkreq_on, uart_may_stop;
+	u32 option_restore;
 	const struct exynos_usi_variant *data;
 };
 static struct { struct device_driver driver; } exynos_usi_driver, other_driver;
 static u32 usi_mmio[8];
 static struct clk_bulk_data usi_clks[2];
-static unsigned int usi_writes;
+static unsigned int usi_writes, usi_configures;
+static u32 usi_hold;	/* USI_OPTION bits a write cannot clear (a stop that does not hold) */
 static u32 readl(const void *a) { assert(usi_clks[0].on && usi_clks[1].on); return *(const u32 *)a; }
-static void writel(u32 v, void *a) { assert(usi_clks[0].on && usi_clks[1].on); usi_writes++; *(u32 *)a = v; }
+static void writel(u32 v, void *a) { assert(usi_clks[0].on && usi_clks[1].on); usi_writes++; *(u32 *)a = v | usi_hold; }
 static int clk_bulk_prepare_enable(int n, struct clk_bulk_data *c) { while (n--) c[n].on++; return 0; }
 static void clk_bulk_disable_unprepare(int n, struct clk_bulk_data *c) { while (n--) { assert(c[n].on); c[n].on--; } }
-''' + usi_code + "\n" + code + r'''
+static int exynos_usi_configure(struct exynos_usi *usi);
+''' + usi_code + "\n" + r'''
+/* exynos_usi_configure() -> exynos_usi_enable(): the USI_OPTION read-modify-write */
+static int exynos_usi_configure(struct exynos_usi *usi)
+{
+	u32 val;
+
+	usi_configures++;
+	clk_bulk_prepare_enable(usi->data->num_clks, usi->clks);
+	if (usi->clkreq_on) {
+		val = readl(usi->regs + USI_OPTION);
+		val &= ~USI_OPTION_CLKSTOP_ON;
+		val |= USI_OPTION_CLKREQ_ON;
+		writel(val, usi->regs + USI_OPTION);
+	}
+	clk_bulk_disable_unprepare(usi->data->num_clks, usi->clks);
+	return 0;
+}
+''' + code + r'''
 /* serial core, as in serial_core.c */
 static void uart_change_pm(struct uart_state *state, int level)
 {
@@ -1315,7 +1336,10 @@ int main(void)
 	/*
 	 * 17. (wake31-a fix3, Sol R2-1/2) the USI wrapper (the real
 	 * exynos_usi_suspend_noirq()) stops a UART block's clock request
-	 * (CLKREQ_ON off, CLKSTOP_ON on) in a deep suspend only after the
+	 * (wakeclr-a, sleep-1.md 24.7: USI_OPTION <- 0x4, CLKSTOP_ON alone, as
+	 * 4.9's exynos_usi_stop(); one line with the read back; the real
+	 * exynos_usi_resume_noirq() puts bit 0 back, so 0x3 again after an
+	 * abort or a SYS_SLEEP reset) in a deep suspend only after the
 	 * port's suspend_noirq of the same suspend said it may. A console port
 	 * in a deep suspend is untouched (UCON, UINTM, no line) and prints, and
 	 * its wrapper keeps CLKREQ_ON. A plain port's wrapper is stopped, and a
@@ -1328,7 +1352,7 @@ int main(void)
 		static const struct exynos_usi_variant usi9810 = { .num_clks = 2, .sleep_stop_uart = true };
 		static struct exynos_usi usi, other_usi;
 		static struct device usi_dev, other_dev;
-		const u32 opt_on = 0x3, opt_stopped = 0x5;	/* bit 0 kept (23.6) */
+		const u32 opt_on = 0x3, opt_stopped = 0x4;	/* 4.9's stop value (24.7; was 0x5) */
 		u32 ucon, uintm;
 
 #define USI_OPT usi_mmio[USI_OPTION / 4]
@@ -1336,7 +1360,7 @@ int main(void)
 	usi = (struct exynos_usi){ .regs = (char *)usi_mmio, .clks = usi_clks, \
 		.mode = USI_V2_UART, .clkreq_on = true, .data = &usi9810 }; \
 	usi_dev = (struct device){ .driver = &exynos_usi_driver.driver, .drvdata = &usi }; \
-	dev.parent = &usi_dev; USI_OPT = opt_on; usi_writes = 0; \
+	dev.parent = &usi_dev; USI_OPT = opt_on; usi_writes = 0; usi_configures = 0; usi_hold = 0; \
 } while (0)
 
 		/* a console port, deep: untouched, prints, wrapper kept */
@@ -1355,6 +1379,9 @@ int main(void)
 		assert(!find("UART deep suspend") && !usi.uart_may_stop);
 		assert(exynos_usi_suspend_noirq(&usi_dev) == 0);
 		assert(USI_OPT == opt_on && !usi_writes && !usi_clks[0].on && !usi_clks[1].on);
+		assert(!find("USI deep stop") && !usi.option_restore);
+		assert(exynos_usi_resume_noirq(&usi_dev) == 0);
+		assert(USI_OPT == opt_on && usi_configures == 1 && usi_writes == 1);
 		before = tx_n + tx_shift + tx_sent;
 		s3c24xx_serial_console_write(NULL, "c1", 2);
 		assert(tx_n + tx_shift + tx_sent == before + 2);
@@ -1370,11 +1397,54 @@ int main(void)
 		assert(find("UART deep suspend: UCON"));
 		assert(exynos_usi_suspend_noirq(&usi_dev) == 0);
 		assert(USI_OPT == opt_stopped && usi_writes == 1 && !usi.uart_may_stop);
+		assert(find("USI deep stop: USI_OPTION 0x3 -> 0x4 (CLKSTOP_ON only, as 4.9), read back 0x4"));
+		assert(usi.option_restore == 0x1);
 		assert(!usi_clks[0].on && !usi_clks[1].on);
-		USI_OPT = opt_on;	/* resume_noirq: exynos_usi_configure() */
+		/* aborted (no SYS_SLEEP): bit 0 back, then configure: 0x3 */
+		assert(exynos_usi_resume_noirq(&usi_dev) == 0);
+		assert(USI_OPT == opt_on && usi_configures == 1 && usi_writes == 3 && !usi.option_restore);
+		assert(!usi_clks[0].on && !usi_clks[1].on);
 		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
 		assert(s3c24xx_serial_resume(&dev) == 0 && !uart.failed);
 		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == opt_on);
+
+		/* SYS_SLEEP reset the block (USI_OPTION 0): resume brings 0x3 back */
+		opened();
+		USI_SETUP();
+		assert(s3c24xx_serial_suspend(&dev) == 0);
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && usi.uart_may_stop);
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == opt_stopped);
+		USI_OPT = 0;
+		assert(exynos_usi_resume_noirq(&usi_dev) == 0);
+		assert(USI_OPT == opt_on && usi_configures == 1 && !usi.option_restore);
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
+		assert(s3c24xx_serial_resume(&dev) == 0 && !uart.failed);
+
+		/* a stop that does not hold (CLKREQ_ON stays): the line shows the read back */
+		opened();
+		USI_SETUP();
+		usi_hold = 0x2;
+		assert(s3c24xx_serial_suspend(&dev) == 0);
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && usi.uart_may_stop);
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == 0x6);
+		assert(find("USI deep stop: USI_OPTION 0x3 -> 0x4 (CLKSTOP_ON only, as 4.9), read back 0x6"));
+		usi_hold = 0;
+		assert(exynos_usi_resume_noirq(&usi_dev) == 0 && USI_OPT == opt_on);
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
+		assert(s3c24xx_serial_resume(&dev) == 0 && !uart.failed);
+
+		/* bit 0 already clear (4.9's 0x2): nothing to put back, configure only */
+		opened();
+		USI_SETUP();
+		USI_OPT = 0x2;
+		assert(s3c24xx_serial_suspend(&dev) == 0);
+		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && usi.uart_may_stop);
+		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == opt_stopped);
+		assert(find("USI_OPTION 0x2 -> 0x4") && !usi.option_restore);
+		assert(exynos_usi_resume_noirq(&usi_dev) == 0);
+		assert(USI_OPT == 0x2 && usi_writes == 2 && usi_configures == 1);
+		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
+		assert(s3c24xx_serial_resume(&dev) == 0 && !uart.failed);
 
 		/* s2idle: the port reports nothing, the wrapper stops nothing */
 		opened();
@@ -1384,6 +1454,7 @@ int main(void)
 		assert(s3c24xx_serial_suspend(&dev) == 0);
 		assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !usi.uart_may_stop);
 		assert(exynos_usi_suspend_noirq(&usi_dev) == 0 && USI_OPT == opt_on && !usi_writes);
+		assert(!find("USI deep stop") && !usi.option_restore);
 		assert(s3c24xx_serial_resume_noirq(&dev) == 0);
 		assert(s3c24xx_serial_resume(&dev) == 0);
 		pm_suspend_target_state = PM_SUSPEND_MEM;
