@@ -470,6 +470,52 @@ static inline int e9810_wakeup_stat2_table(unsigned int out[32],
 }
 
 /*
+ * wakeclr-a (sleep-1.md 24): the deep entry clears the PMU wake status
+ * (word 0 WAKEUP_STAT 0x600, word 1 WAKEUP_STAT2 0x640) right before the
+ * firmware call and reads it back after a settle time. Per word: @pre as
+ * read before the clear, @zero after writing 0, @back after writing @zero
+ * back (a write-1-to-clear register; @back = @zero when nothing was written)
+ * and @late after the settle time. The class is the worst over both words:
+ *  STUCK   a bit no write cleared is still set (read-only, or held all along)
+ *  BACK    a bit a write cleared is set again (a live source)
+ *  NEW     a bit not set before is set at the end (a new event, or a source
+ *          that came up during the entry)
+ *  CLEARED bits were set before, none is set at the end (a stale latch)
+ *  CLEAN   nothing set before or after
+ */
+enum e9810_wake_clear {
+	E9810_WCLR_CLEAN,
+	E9810_WCLR_CLEARED,
+	E9810_WCLR_NEW,
+	E9810_WCLR_BACK,
+	E9810_WCLR_STUCK,
+};
+
+static inline enum e9810_wake_clear
+e9810_wake_clear_class(const unsigned int pre[2], const unsigned int zero[2],
+		       const unsigned int back[2], const unsigned int late[2])
+{
+	enum e9810_wake_clear k = E9810_WCLR_CLEAN, w;
+	unsigned int i;
+
+	for (i = 0; i < 2; i++) {
+		if (late[i] & pre[i] & zero[i] & back[i])
+			w = E9810_WCLR_STUCK;
+		else if (late[i] & pre[i])
+			w = E9810_WCLR_BACK;
+		else if (late[i])
+			w = E9810_WCLR_NEW;
+		else if (pre[i])
+			w = E9810_WCLR_CLEARED;
+		else
+			w = E9810_WCLR_CLEAN;
+		if (w > k)
+			k = w;
+	}
+	return k;
+}
+
+/*
  * int16 trial sleep plan (DT samsung,trial-sleep-plan; trial DTBs only, never
  * the daily): the verdict of one attempt of a plan step. The driver arms a
  * CLOCK_BOOTTIME_ALARM (the S-RTC wakes the system) for the step's time at

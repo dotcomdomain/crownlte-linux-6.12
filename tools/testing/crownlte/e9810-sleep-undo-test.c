@@ -49,6 +49,7 @@ typedef unsigned long phys_addr_t;
 #define BOOT_BIT INTR_GEN_BIT(0)
 #define OFFLINE_BITS (0xff ^ BOOT_BIT)
 #define WAKE_MASK 0xd00f7e7e
+#define E9S_WAKE_CLEAR_SETTLE_US 100
 #define CNTFRQ 26000000U
 
 /* ---- printk capture ---------------------------------------------------- */
@@ -121,6 +122,7 @@ struct e9s_cycle {
 	enum e9810_refusal refusal;
 	u32 grp2_en, inform0, m610, grp2_pend, ev_grp2;
 	u32 wmask_60c, wakeup_stat, wakeup_stat2, eint_pend[ALIVE_NR_WAKE_BANKS];
+	u32 ws_pre[2], ws_zero[2], ws_back[2], ws_late[2];
 	u64 cnt0, cnt1;
 	int psci_ret, cal_ret;
 	bool wdt_armed;
@@ -180,6 +182,11 @@ static struct e9s_hp e9s_hp[NCPU];
 static struct {
 	u32 inform, en, events, pending, wmask;
 	u32 stat, stat2;		/* WAKEUP_STAT / WAKEUP_STAT2 */
+	/* sleep-1.md 24: how the two status registers take a write */
+	enum { WS_RW, WS_W1C, WS_RO } ws_mode;
+	u32 live[2];			/* sources set again after the settle time */
+	unsigned int ws_writes, udelay_us, udelays;
+	u32 pend1;			/* EINT_PEND word 1 (gpa1) */
 	int cal_error, psci_error, exit_error, cpu_on_error, cpu_enable_error;
 	unsigned int disarms, psci_calls, exits, earlywakes, cpu_ons, enters;
 	unsigned int wake_at, wake_checks, ll_calls, clears, idle_off;
@@ -265,8 +272,40 @@ static u32 pmu_rd(u32 off)
 	}
 }
 
+static u32 *ws_reg(u32 off)
+{
+	assert(off == PMU_WAKEUP_STAT || off == PMU_WAKEUP_STAT2);
+	return off == PMU_WAKEUP_STAT ? &mock.stat : &mock.stat2;
+}
+
+/*
+ * Only the two wake status registers, only between the CAL arming and the
+ * firmware call (sleep-1.md 24).
+ */
+static void pmu_wr(u32 off, u32 val)
+{
+	u32 *r = ws_reg(off);
+
+	assert(mock.enters == 1 && !mock.psci_calls);
+	mock.ws_writes++;
+	if (mock.ws_mode == WS_RW)
+		*r = val;
+	else if (mock.ws_mode == WS_W1C)
+		*r &= ~val;
+}
+
+static void udelay(unsigned int us)
+{
+	mock.udelays++;
+	mock.udelay_us += us;
+	mock.stat |= mock.live[0];
+	mock.stat2 |= mock.live[1];
+}
+
 static u32 readl(unsigned long off)
 {
+	if (off == ALIVE_EINT_PEND(1))
+		return mock.pend1;
 	if (off >= ALIVE_EINT_PEND(0) && off < ALIVE_EINT_PEND(ALIVE_NR_WAKE_BANKS))
 		return 0;
 	assert(off == INTR_GEN_EN(2) || off == INTR_GEN_PEND(2));
@@ -1440,14 +1479,19 @@ static void test_thaw_log(void)
 	mock.stat = 0x80000000;
 	mock.stat2 = 0x8;
 	cycle(0, true);
-	assert(mock.ll_calls == 1 && !nlines && e9s_notes.n == 3);
+	assert(mock.ll_calls == 1 && !nlines && e9s_notes.n == 4);
 	thaw(0, 0);
 	check_thaw_logged();
 	assert(count("deep: CPU_SUSPEND") == 1);
 	assert(first("deep: CPU_SUSPEND") < first("thaw: cpu1 CPU_ON next"));
-	/* sleep-1.md 23: the other masks and the pending state, right after */
+	/*
+	 * sleep-1.md 23: the other masks and the pending state, right after;
+	 * 24: the state before the clear, then the clear and its read back
+	 */
 	assert(count("deep: before the entry: 0x614=0xffff00ff 0x618=0xffff00ff 0x644=0; WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0 0 0 0\n") == 1);
 	assert(first("deep: before the entry:") == first("deep: CPU_SUSPEND") + 1);
+	assert(count("deep: wake status clear: write 0 -> 0/0, write back -> 0/0, 100 us later 0/0 (cleared: stale latch); EINT_PEND=0 0 0 0\n") == 1);
+	assert(first("deep: wake status clear:") == first("deep: before the entry:") + 1);
 	assert(count("deep: GPIO pads restored before the CAL exit") == 1);
 	assert(first("deep: GPIO pads") < first("thaw: cpu1 CPU_ON next"));
 	scenarios++;
@@ -1654,6 +1698,101 @@ static void test_thaw_log(void)
 }
 
 /* Sol R1-5: the note buffer keeps order and says what it dropped. */
+/*
+ * wakeclr-a (sleep-1.md 24): WAKEUP_STAT/STAT2 are cleared right before the
+ * firmware call, after the CAL arming (pmu_wr() checks the order), with or
+ * without the log line, and read back after the settle time.
+ */
+static void wake_clear_cycle(u32 stat, u32 stat2, int mode, u32 live0,
+			     u32 live1, const char *want)
+{
+	reset();
+	e9s_ll = 1;
+	mock.stat = stat;
+	mock.stat2 = stat2;
+	mock.ws_mode = mode;
+	mock.live[0] = live0;
+	mock.live[1] = live1;
+	mock.pend1 = 0x20;
+	cycle(0, true);
+	assert(e9s.cyc.slept && mock.psci_calls == 1);
+	assert(mock.udelays == 1 && mock.udelay_us == 100);
+	e9s_notes_flush();
+	assert(count(want) == 1);
+	assert(first("deep: wake status clear:") == first("deep: before the entry:") + 1);
+}
+
+static void test_wake_clear(void)
+{
+	unsigned int scenarios = 0;
+
+	/* nothing set: no write, the read back after the settle time */
+	wake_clear_cycle(0, 0, WS_RW, 0, 0,
+			 "deep: wake status clear: write 0 -> 0/0, write back -> 0/0, 100 us later 0/0 (clean); EINT_PEND=0 0x20 0 0\n");
+	assert(!mock.ws_writes && count("WAKEUP_STAT=0/0 EINT_PEND=0 0x20 0 0\n") == 1);
+	scenarios++;
+
+	/* r22's state, a register that clears on a write of 0: one write each */
+	wake_clear_cycle(0x80000000, 0x8, WS_RW, 0, 0,
+			 "deep: wake status clear: write 0 -> 0/0, write back -> 0/0, 100 us later 0/0 (cleared: stale latch); EINT_PEND=0 0x20 0 0\n");
+	assert(mock.ws_writes == 2 && !mock.stat && !mock.stat2);
+	assert(count("WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0 0x20 0 0\n") == 1);
+	scenarios++;
+
+	/* write-1-to-clear: the write back clears */
+	wake_clear_cycle(0x80000000, 0x8, WS_W1C, 0, 0,
+			 "deep: wake status clear: write 0 -> 0x80000000/0x8, write back -> 0/0, 100 us later 0/0 (cleared: stale latch)");
+	assert(mock.ws_writes == 4 && !mock.stat && !mock.stat2);
+	scenarios++;
+
+	/* a live STAT2 bit 3: cleared, set again in the settle time */
+	wake_clear_cycle(0x80000000, 0x8, WS_RW, 0, 0x8,
+			 "deep: wake status clear: write 0 -> 0/0, write back -> 0/0, 100 us later 0/0x8 (set again: live source)");
+	scenarios++;
+
+	/* the same with write-1-to-clear */
+	wake_clear_cycle(0x80000000, 0x8, WS_W1C, 0x80000000, 0x8,
+			 "deep: wake status clear: write 0 -> 0x80000000/0x8, write back -> 0/0, 100 us later 0x80000000/0x8 (set again: live source)");
+	scenarios++;
+
+	/* nothing clears it */
+	wake_clear_cycle(0x80000000, 0x8, WS_RO, 0, 0,
+			 "deep: wake status clear: write 0 -> 0x80000000/0x8, write back -> 0x80000000/0x8, 100 us later 0x80000000/0x8 (not cleared: read-only or held)");
+	assert(mock.ws_writes == 4);
+	scenarios++;
+
+	/* clean before, an event during the settle time */
+	wake_clear_cycle(0, 0, WS_RW, 0x1, 0,
+			 "deep: wake status clear: write 0 -> 0/0, write back -> 0/0, 100 us later 0x1/0 (new bits: an event during the entry)");
+	assert(!mock.ws_writes);
+	scenarios++;
+
+	/* the log limit spent: still cleared, no line */
+	reset();
+	mock.stat = 0x80000000;
+	mock.stat2 = 0x8;
+	cycle(0, true);
+	assert(e9s.cyc.slept && !e9s.cyc.ll && mock.ws_writes == 2);
+	assert(!mock.stat && !mock.stat2 && mock.udelays == 1);
+	assert(e9s.cyc.ws_pre[1] == 0x8 && !e9s.cyc.ws_late[1]);
+	e9s_notes_flush();
+	assert(!count("deep: wake status clear"));
+	scenarios++;
+
+	/* a cycle cancelled after the CAL arming: nothing written */
+	reset();
+	mock.stat = 0x80000000;
+	mock.stat2 = 0x8;
+	mock.wake_at = 2;
+	assert(enter_irqoff() == -EBUSY);
+	resume_irqoff();
+	assert(!mock.ws_writes && !mock.udelays && mock.stat2 == 0x8);
+	scenarios++;
+
+	printf("e9810-sleep-undo-test: %u wake status clear scenarios passed\n",
+	       scenarios);
+}
+
 static void test_notes(void)
 {
 	unsigned int i;
@@ -1735,5 +1874,6 @@ int main(void)
 	test_thaw_log();
 	test_notes();
 	test_report_wakeup();
+	test_wake_clear();
 	return 0;
 }

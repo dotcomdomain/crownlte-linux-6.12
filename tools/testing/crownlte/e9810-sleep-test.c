@@ -636,6 +636,40 @@ static void test_pads(void)
 	CHECK(!e9810_pads_restore_ok(&s, 0, &r), "restore: nothing is never good");
 }
 
+/* wakeclr-a (sleep-1.md 24): the class of the wake status clear */
+static void test_wake_clear_class(void)
+{
+	const unsigned int z[2] = { 0, 0 };
+	const unsigned int r22[2] = { 0x80000000U, 0x8 };
+	const unsigned int bit3[2] = { 0, 0x8 };
+	const unsigned int bit0[2] = { 0x1, 0 };
+	const unsigned int mix[2] = { 0x80000000U, 0 };
+
+	CHECK(e9810_wake_clear_class(z, z, z, z) == E9810_WCLR_CLEAN, "clean");
+	CHECK(e9810_wake_clear_class(r22, z, z, z) == E9810_WCLR_CLEARED,
+	      "write 0 clears, stays clear: stale");
+	CHECK(e9810_wake_clear_class(r22, r22, z, z) == E9810_WCLR_CLEARED,
+	      "write back clears, stays clear: stale");
+	CHECK(e9810_wake_clear_class(r22, z, z, bit3) == E9810_WCLR_BACK,
+	      "STAT2 bit 3 set again after a clear: live");
+	CHECK(e9810_wake_clear_class(r22, r22, z, r22) == E9810_WCLR_BACK,
+	      "w1c clear, both back: live");
+	CHECK(e9810_wake_clear_class(r22, r22, r22, r22) == E9810_WCLR_STUCK,
+	      "nothing clears: stuck");
+	CHECK(e9810_wake_clear_class(r22, r22, mix, r22) == E9810_WCLR_STUCK,
+	      "word 0 stuck, word 1 back: stuck wins");
+	CHECK(e9810_wake_clear_class(z, z, z, bit0) == E9810_WCLR_NEW,
+	      "new EINT bit: new");
+	CHECK(e9810_wake_clear_class(r22, z, z, bit0) == E9810_WCLR_NEW,
+	      "stale cleared, a new bit 0: new");
+	CHECK(e9810_wake_clear_class(mix, z, z, r22) == E9810_WCLR_BACK,
+	      "bit 31 back and a new STAT2 bit: back wins over new");
+	CHECK(e9810_wake_clear_class(bit3, z, z, bit3) == E9810_WCLR_BACK,
+	      "word 1 only (word 0 unused): back");
+	CHECK(e9810_wake_clear_class(bit0, bit0, bit0, z) == E9810_WCLR_CLEARED,
+	      "self-cleared during the settle time: not stuck");
+}
+
 int main(int argc, char **argv)
 {
 	test_usb();
@@ -651,6 +685,7 @@ int main(int argc, char **argv)
 	test_enter_skipped();
 	test_cpu0_armed();
 	test_pads();
+	test_wake_clear_class();
 	printf("e9810-sleep-test: %d checks, %d failures\n", checks, fails);
 	return fails ? 1 : 0;
 }
