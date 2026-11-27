@@ -3665,7 +3665,8 @@ line decides it. **Second suspect:** step 2 or 8 itself, which is not 4.9-differ
     each change is named by the step after which it was first read. A cycle that ended before the
     call prints `...; no firmware call`. With 8 CPUs and 4 masks a full window has 18 points.
   - The UART's deep stop line adds `UINTP UINTSP UFSTAT UMSTAT UTRSTAT UMCON`, read after the
-    UCON change with the clocks on (`samsung_tty.c:1448`, `:2684-2694`).
+    UCON change with the clocks on (`samsung_tty.c:1448`, `:2684-2694`). fix2 drops UMSTAT
+    (25.10).
   - DAT of a pad in its UART function: no source says whether it follows the pad, so CON is
     printed with it. 6.12's `samsung,pin-function = <2>` means CON 0x2222.
 - **ecf237e03 `misc: samsung-bcm43xx-bt: BT_WAKE low across a system sleep, as 4.9`** (the
@@ -3674,7 +3675,8 @@ line decides it. **Second suspect:** step 2 or 8 itself, which is not 4.9-differ
   bootloader and unknown states are not touched. One line per sleep (limit 16): `suspend:
   BT_REG_ON state ON, BT_WAKE 1 -> 0 (reads 0), BT_HOST_WAKE=<n>`. It gives the BT_REG_ON state
   (the driver's validated state, no I2C), the BT_WAKE read back and the host-wake level. No DT
-  change, no other GPIO. BT_HOST_WAKE stays unarmed (BT B1, open).
+  change, no other GPIO. BT_HOST_WAKE stays unarmed (BT B1, open). fix2 moves it to the noirq
+  callbacks and deep only (25.10).
 - **41e48ed52 `soc: samsung: exynos9810-sleep: TRIAL ONLY, mask SPI 422 on a deep retry`** (r24
   A/B). Only when a trial plan runs, on a deep step's second attempt (`e9s_plan_deep_retry()`,
   `:2068`). `.prepare_late` sets SPI 422's WAKEUP_STAT2 bits in WAKEUP_MASK4 before the clear
@@ -3684,7 +3686,7 @@ line decides it. **Second suspect:** step 2 or 8 itself, which is not 4.9-differ
     4931-4934), written through the cycle's own mask path. The CAL arming writes it again
     (`e9s_write_sleep_masks(c->trial_m644)`, `:1188`).
   - Syscore resume writes the DT values (`:1914`), and `.wake` writes the DT value back for any
-    ending (`e9s_trial_stat2_restore()`, `:1294`, `:1655`).
+    ending (`e9s_trial_stat2_restore()`, `:1294`, `:1655`). fix2: the saved value (25.10).
   - Two `TRIAL ONLY (samsung,trial-sleep-plan)` warnings: `deep retry: WAKEUP_MASK4 0x644 0 ->
     0x18 for this cycle (WAKEUP_STAT2 bits 0x18 = SPI 422, the BT UART), read back 0x18; ...` and
     `WAKEUP_MASK4 0x644 back to 0, read back 0`.
@@ -3733,24 +3735,26 @@ tests the BT_WAKE fix and try 2 (only if try 1 returns early) tests the fix plus
 ### 25.8 What r24 must show
 
 Per deep cycle, in order:
-- `samsung-bcm43xx-bt bluetooth: suspend: BT_REG_ON state ON, BT_WAKE 1 -> 0 (reads 0),
-  BT_HOST_WAKE=<n>` (also on the s2idle step);
-- `UART deep suspend: ...; UINTP .. UINTSP .. UFSTAT .. UMSTAT .. UTRSTAT .. UMCON ..`;
+- `samsung-bcm43xx-bt bluetooth: deep suspend: BT_REG_ON state ON, BT_WAKE 1 -> 0 (reads 0),
+  BT_HOST_WAKE=<n>` (fix2: noirq, after the UART line below in some orders; deep only, none on
+  the s2idle step);
+- `UART deep suspend: ...; UINTP .. UINTSP .. UFSTAT .. UTRSTAT .. UMCON ..` (fix2: no UMSTAT);
 - `USI deep stop ... read back 0x4`;
 - on try 2 only, the TRIAL ONLY mask warning;
 - `deep: wake status clear: ...`;
 - `deep: CPU_SUSPEND`, `deep: before the entry` (0x644 reads 0x18 on try 2);
 - after the thaw, `deep: wake status window (18 points): ...`;
-- on try 2, the TRIAL ONLY `back to 0` warning.
+- on try 2, the TRIAL ONLY `back to the saved <v>` warning. `MISMATCH` on either TRIAL ONLY line
+  means the mask write failed or did not read back: try 2 then does not test the mask.
 
 After resume: Bluetooth works (`bluetooth_on`, no `hci0 ... timeout` / `command tx timeout`).
 A BT failure after a sleep with BT_WAKE low is a fix failure.
 
 | r24 | Means | Next |
 |---|---|---|
-| Try 1 sleeps (N near 15000 ms, `wake irq 84`, PASS). Window: STAT2 stays 0 to `call` | BT_WAKE high kept the chip's UART activity on SPI 422's input. The 4.9 state fixes it | Keep the fix. Then BT_HOST_WAKE as a wake source (4.9 armed it). No try 2 runs |
+| Try 1 sleeps (N near 15000 ms, `wake irq 84`). Window: STAT2 stays 0 to `call` | BT_WAKE high kept the chip's UART activity on SPI 422's input. The 4.9 state fixes it | Keep the fix. Then BT_HOST_WAKE as a wake source (4.9 armed it). No try 2 runs |
 | Try 1 0 ms. The window names the same step for bit 3 in both tries (e.g. `0x644`, `cal`, `cpu7`) | That step raises it, not the BT chip (the fix stays: 4.9 parity) | Look at that step against 4.9. For `0x644` on try 2 too: the mask write itself makes the PMU sample a held input |
-| Try 1 0 ms. Bit 3 at different points in different cycles | A live asynchronous source that BT_WAKE low did not stop | Read the UART stop line (UMSTAT bit 0 CTS, UFSTAT RX count, UINTSP) and gpq0 DAT at `call` (RXD bit 0, CTS bit 3). Then the chip's RTS/TX with BT_WAKE low, or the Q-channel |
+| Try 1 0 ms. Bit 3 at different points in different cycles | A live asynchronous source that BT_WAKE low did not stop | Read the UART stop line (UINTP/UINTSP bit 3 modem, UFSTAT RX count) and gpq0 DAT at `call` (RXD bit 0, CTS bit 3). Then the chip's RTS/TX with BT_WAKE low, or the Q-channel |
 | Try 1 0 ms, try 2 (masked) sleeps to the alarm | SPI 422's STAT2 inputs are what end SYS_SLEEP; bit 31 does not | Remove the source; the mask is not a daily answer (it would need 4.9's BT wake path first) |
 | Try 2 masked, still 0 ms, bit 3 still latched | The mask does not gate the latch, and STAT2 or bit 31 still ends the sleep | Bit 31's step in the window line |
 | Try 2 masked, still 0 ms, bit 3 not latched | STAT2 was not the cause | Bit 31 (its step), or a source that does not latch before the call (the resume status) |
@@ -3758,7 +3762,12 @@ A BT failure after a sleep with BT_WAKE low is a fix failure.
 | Nothing changes from `clear` to `call` and still 0 ms | The status at the call is not the cause | The PMU's own sequence. Out of reach of the kernel log |
 
 Not a fault: no window line for s2idle, or once its limit is spent. A cycle that ends before the call
-prints `no firmware call`. Step 1 (s2idle) shows the BT line but no UART, USI, clear or window lines.
+prints `no firmware call`. Step 1 (s2idle) shows no BT (fix2), UART, USI, clear or window lines.
+
+The plan's verdict for a deep step that sleeps to its 15 s alarm reads `INCONCLUSIVE:
+watchdog-not-tested`: the alarm ends the sleep before the armed 80 s watchdog could fire. That is
+expected here. r24's question is answered by the slept duration (`N` near 15000 ms rather than 0
+ms) and the wake irq (84, the RTC alarm), not by the verdict word.
 
 ### 25.9 Open items
 
@@ -3773,3 +3782,69 @@ prints `no firmware call`. Step 1 (s2idle) shows the BT line but no UART, USI, c
   with output DAT not read back` line, UINTSP 0x4 after the clear, the two SPI chip selects
   without a power-down state, TX bytes at deep entry for a wake-enabled tty, a UART console behind
   a 9810 USI.
+- **Next BT item, kept out of r24 on purpose:** arm BT_HOST_WAKE (gpa2-3) as a deep wake source,
+  as 4.9 did at BT power on. r24 isolates the BT_WAKE result first. Until then BT data that
+  arrives in a deep sleep waits for the next wake.
+
+### 25.10 fix2 (Sol R1)
+
+Sol R1 asked for changes (two HIGH NORMAL, three LOW). One commit per driver on wakewin-a, on top
+of cfacf5b64, then this section.
+
+- **R1-1, R1-2 (BT_WAKE timing and s2idle).** ecf237e03 lowered BT_WAKE at `.suspend`. That could
+  run before ttySAC1's `uart_suspend_port()` drained TX, and with BT_WAKE low the chip may drop
+  CTS, so the drain times out with a truncated HCI packet. On resume the UART's `.resume` could
+  restart queued TX before BT_WAKE was high again. No device link orders the two: crownlte's BT
+  uses a userspace tty, not serdev. In s2idle a wake-enabled ttySAC1 RX wake would be lost once
+  BT_WAKE fell, because host wake is not armed on 6.12 (4.9 paired BT_WAKE low with its wakelocks
+  and an armed host-wake IRQ).
+  - Now `.suspend_noirq` lowers BT_WAKE and `.resume_noirq` raises it
+    (`samsung-bcm43xx-bt.c:950-990`). Every device's `.suspend` has run before the first noirq
+    callback, the UART drain included, and no device's `.resume` (`uart_resume_port()`) runs
+    before every noirq resume has.
+  - Deep only. `pm_suspend_target_state == PM_SUSPEND_MEM` is read at suspend time, as the UART
+    and sleep code in this series do (`:954`). In s2idle the callbacks write nothing, print
+    nothing and take no lock, so s2idle is as it was before wakewin-a. In deep, SYS_SLEEP resets
+    the UART, so it cannot take a wake across the sleep anyway.
+  - The ordering against the UART's own noirq steps does not matter. The two are unrelated
+    platform devices, so their noirq order is the dpm list order. `exynos9810_uart_suspend_noirq()`
+    only masks, stops and saves UART registers, and `s3c24xx_serial_resume_noirq()` only restores
+    them. Neither reads the BT lines, and device IRQs stay off until `resume_device_irqs()`, after
+    every noirq resume (`drivers/base/power/main.c:867`). The chip reacts to BT_WAKE on its own
+    timing, which neither order controls.
+  - The sleep driver's `.prepare_late` (the wake status clear, the window) runs after
+    `dpm_suspend_noirq()`, and `.wake` runs before `dpm_resume_noirq()` (`kernel/power/suspend.c:479`,
+    `:488`, `:547-548`). So BT_WAKE is low over the whole window that r24 measures.
+  - The GPIO write is safe in noirq. `samsung_gpio_set()` is an MMIO read-modify-write of DAT
+    under the bank's raw spinlock, with the optional pclk `clk_enable()`
+    (`pinctrl-samsung.c:577-593`). Noirq callbacks run in process context, so the driver mutex
+    is fine. The pinctrl's own save and restore run at late/early
+    (`pinctrl-samsung.c:2035`), outside both callbacks. Its suspend_late snapshot keeps BT_WAKE
+    1, which is what resume_noirq has already written back if the early restore uses it. The
+    deep pad snapshot runs in `.enter`, so it records BT_WAKE 0 and the syscore restore keeps it
+    low until resume_noirq.
+  - Test: `e9810-bt-sleep-test.py`, 9 cases. It checks that the pm ops hold only the noirq pair
+    and covers deep in all four BT_REG_ON states, the log limit, a resume with nothing dropped,
+    s2idle (no write, no line, no lock), an aborted deep suspend (balanced) followed by s2idle,
+    and BT powered off in both modes.
+- **R1-3 (trial mask restore).** If try 1 ended before the CAL arming wrote the masks, and the boot
+  0x644 differed from the DT value, `.wake` would write the DT value instead of the register's
+  previous value. `e9s_trial_stat2_mask()` now saves 0x644 before its write, and `.wake` writes
+  that saved value back on every path (`exynos9810-sleep.c:1278-1316`, `:1666`). Syscore resume
+  still writes the DT values in between (`:1925`).
+  - Both TRIAL ONLY lines report the write's return value (`pmu_wr()` returns the
+    `regmap_write()` result, `:381`) and the read back, with `MISMATCH` when either is off. That
+    is one line each, no retry.
+  - Undo test: 4 more trial scenarios (9 in all): another value before the mask, with an abort
+    before the arming and with a full cycle (saved value back both times); a failed write both
+    ways; a bit that does not read back.
+- **R1-4 (UMSTAT read).** Reading UMSTAT may consume the CTS delta latch. The UART stop line no
+  longer reads it (`samsung_tty.c:1450-1453`, `:2696`). UINTP/UINTSP bit 3 already show a modem
+  interrupt. The resume diagnostic's UMSTAT read is older (23.7) and is kept.
+  `e9810-uart-resume-test.py` fails on any UMSTAT read in the stop. The other window reads stay.
+  They are a few MMIO reads per point, so they shift the sampling slightly, and a step's name
+  in the window line means "first read after", not "caused by".
+- **R1-5 (verdict).** 25.8 now says that a 15 s alarm with the 80 s watchdog gives `INCONCLUSIVE:
+  watchdog-not-tested`, and that the duration and wake irq answer r24's question.
+
+No DT change.
