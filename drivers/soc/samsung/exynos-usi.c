@@ -14,6 +14,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 
 #include <dt-bindings/soc/samsung,exynos-usi.h>
 #include <soc/samsung/exynos9810-audio-a1.h>
@@ -47,6 +48,7 @@ struct exynos_usi_variant {
 	bool fixed_i2c;		/* dedicated I2C channel: no SW_CONF */
 	size_t num_clks;		/* number of clocks to assert */
 	const char * const *clk_names;	/* clock names to assert */
+	bool sleep_stop_uart;		/* stop a UART block's clock request for deep sleep */
 };
 
 struct exynos_usi {
@@ -98,6 +100,7 @@ static const struct exynos_usi_variant exynos9810_usi_data = {
 	.max_mode	= USI_V2_I2C,
 	.num_clks	= ARRAY_SIZE(exynos850_usi_clk_names),
 	.clk_names	= exynos850_usi_clk_names,
+	.sleep_stop_uart = true,
 };
 
 /*
@@ -385,13 +388,16 @@ static int exynos_usi_probe(struct platform_device *pdev)
 }
 
 /*
- * A UART-mode block with CLKREQ_ON keeps requesting its clock through a system
- * sleep. On Exynos9810 the PMU takes that request as a wakeup source
+ * Exynos9810: a UART-mode block with CLKREQ_ON keeps requesting its clock
+ * through a system sleep. The PMU takes that request as a wakeup source
  * (WAKEUP_STAT2 bit 3, the BT UART in 4.9's wakeup_stat4 table), and every
- * SYS_SLEEP ended at once (sleep-1.md 23). Stop the Q-channel once the
- * protocol child has suspended, as 4.9's UART suspend did (samsung.c
- * exynos_usi_stop(): USI_OPTION CLKSTOP_ON). resume_noirq configures the
- * block again.
+ * SYS_SLEEP ended at once (sleep-1.md 23). For a deep (mem) suspend, stop the
+ * Q-channel once the protocol child has suspended (it has cleared its UCON
+ * RX/TX modes), as 4.9's UART suspend did (samsung.c exynos_usi_stop():
+ * USI_OPTION CLKSTOP_ON). The crownlte sleep driver's arbiter has already
+ * turned a deep request it refuses into s2idle (pm_suspend_target_state).
+ * s2idle keeps the clock request, so a wake-enabled UART can still wake.
+ * Other SoCs are left alone. resume_noirq configures the block again.
  */
 static int __maybe_unused exynos_usi_suspend_noirq(struct device *dev)
 {
@@ -399,8 +405,9 @@ static int __maybe_unused exynos_usi_suspend_noirq(struct device *dev)
 	u32 val;
 	int ret;
 
-	if (usi->data->ver != USI_VER2 || !usi->clkreq_on ||
-	    usi->mode != USI_V2_UART)
+	if (!usi->data->sleep_stop_uart || !usi->clkreq_on ||
+	    usi->mode != USI_V2_UART ||
+	    pm_suspend_target_state != PM_SUSPEND_MEM)
 		return 0;
 
 	ret = clk_bulk_prepare_enable(usi->data->num_clks, usi->clks);
