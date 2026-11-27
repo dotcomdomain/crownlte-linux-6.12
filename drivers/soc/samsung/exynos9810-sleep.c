@@ -24,6 +24,11 @@
  *    a stale CPU0 GRP2 event cleared first. A cancellation before PSCI
  *    and every firmware return disarm CPU0's CAL hand-off and read it
  *    back (not disarmed: fault, deep idle off for the boot).
+ *  - The CAL exit (with the wake status read and the GPIO pad restore
+ *    before it) and then the CL0 re-arm run in .enter right after the
+ *    firmware returns, before every syscore resume: 4.9's order (its CAL
+ *    exit resumed at arch_initcall, before timekeeping and the drivers),
+ *    independent of probe order (sleep-1.md 26.9).
  *  - The return of the non-boot CPUs is logged ("thaw:" lines and the
  *    PSCI CPU_ON call) for a deep cycle that is not a clean sleep and
  *    for every cycle while a trial plan runs, otherwise through the log
@@ -277,9 +282,10 @@ struct e9s_cycle {
 	u64 cnt0, cnt1;			/* CNTPCT around the SMC */
 	bool wdt_armed;			/* int16: CL0 watchdog armed at .enter */
 	unsigned int wdt_timeout;	/* its timeout then, seconds */
-	/* sleep-1.md 26: s3c2410wdt_crownlte_deep_return() after the SMC */
-	int wdt_back;			/* 1 re-armed, 0 kept, <0 not done */
+	/* sleep-1.md 26, 26.9: s3c2410wdt_crownlte_deep_return() after the CAL exit */
+	int wdt_back;			/* 1 re-armed, 0 kept, -EIO not proven, <0 not done */
 	u32 wdt_found;			/* WTCON found then */
+	struct crownlte_wdt_proof wdt_proof;	/* its read back (routing, WTCNT twice) */
 	bool ll;			/* the log limit allowed the CPU_SUSPEND line */
 	bool thaw_log;			/* log the non-boot CPUs' return */
 	int core_step;			/* suspend_syscore_step() when .enter was skipped */
@@ -346,9 +352,16 @@ static struct e9s {
 	 * aprtc_owned: an alarm may be armed (set before the first write,
 	 * cleared on a verified disarm; the panic notifier disarms while set).
 	 * aprtc_stuck: a disarm did not verify, no more arming this boot.
+	 * aprtc_apb_off (fix2, Sol R1-3, sleep-1.md 26.9): its APB clock
+	 * (CMU_APM, the APBIF_RTC Q-channel the CAL saves and restores) is
+	 * not known to be on: set right before every firmware call, cleared
+	 * by a CAL exit or earlywakeup that returned 0 and when no call was
+	 * made. While set nothing reads or writes the AP RTC (the take-back,
+	 * the panic notifier, the arming): a failed CAL exit leaves it so for
+	 * the boot, and an armed alarm stays armed (sleep-1.md 26.9).
 	 */
 	void __iomem *aprtc;
-	bool aprtc_owned, aprtc_stuck;
+	bool aprtc_owned, aprtc_stuck, aprtc_apb_off;
 	struct device_node *ufs_np;	/* NULL: no UFS host in the DT */
 
 	/* policy (arb_lock) */
@@ -1433,12 +1446,15 @@ static int e9s_aprtc_off(void)
 /*
  * A panic between the arming and the take-back (the AP RTC keeps its
  * registers across a warm reset, suspend-s1.md 3.8, and the alarm would
- * match every minute in the next kernel): disarm.
+ * match every minute in the next kernel): disarm. fix2 (Sol R1-3): not
+ * while its APB clock is not known to be on (a panic between the firmware
+ * call and the CAL exit, or after a failed CAL exit): the alarm then stays
+ * armed (sleep-1.md 26.9).
  */
 static int e9s_aprtc_panic(struct notifier_block *nb, unsigned long ev,
 			   void *unused)
 {
-	if (READ_ONCE(e9s.aprtc_owned))
+	if (READ_ONCE(e9s.aprtc_owned) && !READ_ONCE(e9s.aprtc_apb_off))
 		e9s_aprtc_off();
 	return NOTIFY_DONE;
 }
@@ -1452,12 +1468,24 @@ static struct notifier_block e9s_aprtc_panic_nb = {
  * the tick count: did its 32 kHz clock run through the sleep), then off.
  * No printk: syscore resume calls it with interrupts off right after the
  * CAL exit of a cycle that made the SMC (@in_resume), .wake for a cycle that
- * ended before the firmware call.
+ * ended before the firmware call. fix2 (Sol R1-3): with its APB clock not
+ * known to be on (the CAL exit failed) it is not touched at all: aprtc_off
+ * -EAGAIN, the alarm stays armed and owned (sleep-1.md 26.9).
  */
 static void e9s_trial_aprtc_back(struct e9s_cycle *c, bool in_resume)
 {
 	if (!c->aprtc_armed)
 		return;
+	if (READ_ONCE(e9s.aprtc_apb_off)) {
+		c->aprtc_intp = 0;
+		c->aprtc_sec1 = 0;
+		c->aprtc_tick1 = c->aprtc_tick0;
+		c->aprtc_off = -EAGAIN;
+		c->aprtc_armed = false;
+		c->aprtc_back = true;
+		c->aprtc_in_resume = in_resume;
+		return;
+	}
 	c->aprtc_intp = aprtc_rd(APRTC_INTP);
 	c->aprtc_sec1 = aprtc_rd(APRTC_BCDSEC);
 	c->aprtc_tick1 = aprtc_rd(APRTC_CURTICCNT);
@@ -1504,6 +1532,8 @@ static void e9s_trial_aprtc_arm(struct e9s_cycle *c)
 		why = "the block is not mapped";
 	else if (READ_ONCE(e9s.aprtc_stuck))
 		why = "an earlier disarm did not read back";
+	else if (READ_ONCE(e9s.aprtc_apb_off))
+		why = "its APB clock is not known to be on: a CAL exit failed";
 	else if (s > E9S_APRTC_MAX_S)
 		why = "the PMIC alarm is too far out for a seconds-only match";
 	if (!why) {
@@ -1575,7 +1605,13 @@ static void e9s_trial_aprtc_wake(struct e9s_cycle *c)
 	int ret;
 
 	e9s_trial_aprtc_back(c, false);
-	if (c->aprtc_back) {
+	if (c->aprtc_back && c->aprtc_off == -EAGAIN) {
+		/* fix2 (Sol R1-3, sleep-1.md 26.9): not touched */
+		pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep cycle: AP RTC alarm (+%u s, ALMSEC %#x) NOT taken back: its APB clock is not known to be on (CAL %s %d), so it stays armed (once a minute until a trial boot arms it again or a PINRESET; 0x610 bit 1 masked again below, SPI 31 has no handler); WAKEUP_STAT %#x MISMATCH\n",
+			c->aprtc_s, c->aprtc_alm, c->early ? "earlywakeup" : "exit",
+			c->cal_ret, c->wakeup_stat);
+		c->aprtc_back = false;
+	} else if (c->aprtc_back) {
 		ticks = c->aprtc_tick1 - c->aprtc_tick0;
 		ms = APRTC_RTCCON_TICCKSEL(c->aprtc_con) == APRTC_TICCKSEL_2048 ?
 		     (long long)ticks * MSEC_PER_SEC / APRTC_TICK_HZ : -1;
@@ -1683,6 +1719,107 @@ static __printf(2, 3) void e9s_crumb(const char *step, const char *fmt, ...)
 	}
 	pstore_console_crumb(buf, n);
 	mb();	/* out of the write buffer before the SMC or a stall */
+}
+
+/*
+ * fix2 (Sol R1, sleep-1.md 26.9): the CAL exit where 4.9 had it, first on
+ * the deep resume path. 4.9 registers the syscore ops whose resume runs
+ * the CAL exit (exynos_wakeup_sys_powerdown()) at arch_initcall (K49
+ * exynos-pm.c:626, :640): before timekeeping, sched_clock, irq_pm (all
+ * device_initcall) and every driver's ops, its CL0 watchdog's syscore
+ * resume (K49 s3c2410_wdt.c:1051-1085) after it. 6.12 runs syscore
+ * resumes in registration order (drivers/base/syscore.c syscore_resume()),
+ * and this driver registers at probe: the CAL exit came after cpu_pm,
+ * timekeeping (the MCT broadcast's tick_resume), sched_clock, irq_pm and
+ * pinctrl's EINT wake, which touch blocks whose CMU state the CAL restores
+ * (flexpmu save_sleep: QCH_CON_MCT, QCH_CON_GIC, QCH_CON_WDT_CLUSTER0).
+ * Now .enter calls this right after the firmware returns, before any
+ * syscore resume; the order no longer depends on probe order, and the
+ * suspend side is unchanged. Before it only sysregs, DRAM (the crumbs),
+ * the PMU and INTR_GEN (the exit sequence itself writes both before its
+ * restore) and the ALIVE, FSYS0, FSYS1, PERIC0 and PERIC1 GPIO blocks (the
+ * wake status and the pad restore; 4.9's pinctrl syscore resume,
+ * postcore_initcall, touched the same ones before its CAL exit).
+ * Order: the wake status, the pad restore (sleep-1.md 20: while the
+ * retention still holds the pads), the CAL exit or earlywakeup, the
+ * outputs' DAT retry (20.8). CPU0 alone, interrupts off, timekeeping still
+ * suspended: udelay() and clk_enable() only, no printk (notes, crumbs).
+ */
+static void e9s_deep_exit(struct e9s_cycle *c)
+{
+	unsigned int b;
+	bool pads_ok;
+	int ret;
+
+	/* Capture the wake status before the CAL exit sequence. */
+	c->wakeup_stat = pmu_rd(PMU_WAKEUP_STAT);
+	c->wakeup_stat2 = pmu_rd(PMU_WAKEUP_STAT2);
+	for (b = 0; b < ALIVE_NR_WAKE_BANKS; b++)
+		c->eint_pend[b] = readl(e9s.alive + ALIVE_EINT_PEND(b));
+
+	/*
+	 * sleep-1.md 20: the pads first, while the retention still holds
+	 * them; cal_pm_exit() releases it (TOP, SPI, BOOTLDO, PCIE, UART).
+	 * An early return restores too (the values are what the registers
+	 * hold if nothing was lost). fix2 (Sol R1-1, 20.6): the restore
+	 * retries clocks and registers and never skips a controller; still
+	 * incomplete: a fault, and .wake restarts the phone before any device
+	 * resumes. The CAL exit runs either way: it is the only proven exit,
+	 * a restart needs the SoC back, and a release left latched has never
+	 * been through a SWRESET and a boot. fix3 (Sol R2-1, 20.7): GPIO
+	 * outputs whose DAT does not read back after the rewrites are counted
+	 * (dat_mismatch), not a fault; fix4 (20.8): they are retried right
+	 * after the CAL call, below.
+	 */
+	c->pads_restored = samsung_pinctrl_sys_sleep_restore(&c->pad_rest);
+	pads_ok = e9810_pads_restore_ok(&c->pad_save, c->pads_restored,
+					&c->pad_rest);
+	if (!pads_ok) {
+		e9s_fault(E9810_FAULT_PADS);
+		c->pads_restart = true;
+	}
+	if (!pads_ok || c->ll || c->pad_rest.retries || c->pad_rest.dat_mismatch)
+		e9s_note(!pads_ok, "deep: GPIO pads %s before the CAL %s: %d of %d banks (FSYS0 %u FSYS1 %u PERIC0 %u PERIC1 %u), clock failed %#x, %u registers wrong, %u retries, %u banks with output DAT not read back\n",
+			 pads_ok ? "restored" : "NOT restored",
+			 c->early ? "earlywakeup" : "exit (pad retention release)",
+			 c->pads_restored, c->pads_saved,
+			 c->pad_rest.banks[E9810_PADS_FSYS0],
+			 c->pad_rest.banks[E9810_PADS_FSYS1],
+			 c->pad_rest.banks[E9810_PADS_PERIC0],
+			 c->pad_rest.banks[E9810_PADS_PERIC1],
+			 c->pad_rest.clk_failed, c->pad_rest.mismatch,
+			 c->pad_rest.retries, c->pad_rest.dat_mismatch);
+	if (c->early)
+		e9s_note(false, "deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
+			 c->psci_ret);
+	e9s_crumb("pads", "restored %d of %d ok=%d\n", c->pads_restored,
+		  c->pads_saved, pads_ok);
+	ret = c->early ? cal_pm_earlywakeup(e9s.sleep_mode) :
+			 cal_pm_exit(e9s.sleep_mode);
+	c->cal_ret = ret;
+	e9s_crumb("cal", "%s=%d\n", c->early ? "earlywakeup" : "exit", ret);
+	if (ret)
+		e9s_fault(E9810_FAULT_CAL_EXIT);
+	else
+		WRITE_ONCE(e9s.aprtc_apb_off, false);	/* CMU_APM restored (26.9) */
+	/*
+	 * fix4 (Sol R3-1/R3-2, sleep-1.md 20.8): outputs whose DAT did not
+	 * read back while the pads were latched (all rewrites lost, e.g.
+	 * WL_REG_ON) are rewritten now that the retention is released, those
+	 * bits only, before any device resumes (RC0 trains in resume_noirq);
+	 * resume_early no longer writes these controllers after a complete
+	 * restore. Still different: counted here, one line per bank at
+	 * resume_early, no restart (a pad the board holds, or a hardware fault
+	 * that RC0's own link failure handling then meets; the phone stays
+	 * up). An incomplete restore restarts at .wake: nothing to retry.
+	 */
+	if (pads_ok && c->pad_rest.dat_mismatch) {
+		samsung_pinctrl_sys_sleep_dat_retry(&c->pad_late);
+		e9s_note(c->pad_late.dat_mismatch != 0,
+			 "deep: GPIO outputs' DAT after the pad retention release: %u of %u banks still not read back, %u retries, clock failed %#x\n",
+			 c->pad_late.dat_mismatch, c->pad_rest.dat_mismatch,
+			 c->pad_late.retries, c->pad_late.clk_failed);
+	}
 }
 
 /* The finisher: 4.9 psci_suspend_customized_finisher(), no printk (RCU idle). */
@@ -1815,6 +1952,8 @@ static int e9s_enter(suspend_state_t state)
 
 	c->wdt_armed = w.enabled;
 	c->wdt_timeout = w.timeout;
+	/* sleep-1.md 26.9: the AP RTC's APB clock may go off from here on */
+	WRITE_ONCE(e9s.aprtc_apb_off, true);
 	/* sleep-1.md 26: the last crumb before the firmware call */
 	e9s_crumb("smc", "0x60c=%x 0x610=%x stat=%x/%x INFORM=%x wdt=%us\n",
 		  c->wmask_60c, c->m610, c->ws_late[0], c->ws_late[1],
@@ -1823,23 +1962,21 @@ static int e9s_enter(suspend_state_t state)
 	ret = cpu_suspend(0, e9s_finisher);
 	c->cnt1 = __arch_counter_get_cntpct();
 	/*
-	 * sleep-1.md 26: the first kernel code after the return. The crumb
-	 * first (reads only), then CL0: a SYS_SLEEP that reset the block
-	 * leaves no watchdog until the device resume; put the kept-armed
-	 * setup back now (4.9 did it in syscore resume, before any device
-	 * resume), so a hang in the rest of the resume ends in a reset.
+	 * sleep-1.md 26, 26.9 (fix2, Sol R1-2): the first kernel code after
+	 * the return. The ret crumb first: RAM only (the cycle, CNTPCT, the
+	 * pstore record in DRAM), no MMIO. Then, while a trial plan runs only,
+	 * the back crumb's PMU reads (the wake source as the firmware left
+	 * it); a daily DT reads nothing here.
 	 */
-	e9s_crumb("back", "ret=%d psci=%d smc=%d dt=%llx stat=%x/%x INFORM=%x FLEXPMU_INFORM=%x\n",
-		  ret, c->psci_ret, c->smc, c->cnt1 - c->cnt0,
-		  pmu_rd(PMU_WAKEUP_STAT), pmu_rd(PMU_WAKEUP_STAT2),
-		  pmu_rd(PMU_CPU_INFORM(phy)), pmu_rd(PMU_FLEXPMU_INFORM));
+	e9s_crumb("ret", "ret=%d psci=%d smc=%d dt=%llx\n",
+		  ret, c->psci_ret, c->smc, c->cnt1 - c->cnt0);
+	if (e9s_plan_running())
+		e9s_crumb("back", "stat=%x/%x INFORM=%x FLEXPMU_INFORM=%x\n",
+			  pmu_rd(PMU_WAKEUP_STAT), pmu_rd(PMU_WAKEUP_STAT2),
+			  pmu_rd(PMU_CPU_INFORM(phy)), pmu_rd(PMU_FLEXPMU_INFORM));
 	c->wdt_back = -EPERM;
-	if (c->smc && c->wdt_armed) {
-		c->wdt_back = s3c2410wdt_crownlte_deep_return(&c->wdt_found);
-		e9s_crumb("wdt", "deep_return=%d WTCON found %x\n",
-			  c->wdt_back, c->wdt_found);
-	}
 	if (!c->smc) {
+		WRITE_ONCE(e9s.aprtc_apb_off, false);	/* no call, nothing went off */
 		e9s_cal_cancel(phy, "no firmware call");
 		e9s_refuse(E9810_REF_CAL);
 		return -EBUSY;
@@ -1847,17 +1984,36 @@ static int e9s_enter(suspend_state_t state)
 
 	if (!ret) {
 		c->slept = true;
-		return 0;
+	} else {
+		c->early = true;
+		/*
+		 * 4.9 treats any return as an early wakeup ("return to
+		 * originator"). PSCI 0 and NOT_SUPPORTED (-1 -> -EOPNOTSUPP,
+		 * this EL3's early return, suspend-s1.md 3.6) are that; any
+		 * other PSCI error is a refusal we never saw on 4.9: latched.
+		 */
+		if (c->psci_ret && c->psci_ret != -EOPNOTSUPP)
+			e9s_fault(E9810_FAULT_PSCI);
 	}
-	c->early = true;
+	/* fix2 (Sol R1, 26.9): the CAL exit before any syscore resume, as 4.9 */
+	e9s_deep_exit(c);
 	/*
-	 * 4.9 treats any return as an early wakeup ("return to originator").
-	 * PSCI 0 and NOT_SUPPORTED (-1 -> -EOPNOTSUPP, this EL3's early return,
-	 * suspend-s1.md 3.6) are that; any other PSCI error is a refusal we
-	 * never saw on 4.9: latched.
+	 * Then CL0, as 4.9's watchdog syscore resume came after its CAL exit
+	 * (the CAL restores CMU_PERIS, the block's Q-channel): a SYS_SLEEP
+	 * that reset the block leaves no watchdog until the device resume;
+	 * put the kept-armed setup back now, so a hang in the rest of the
+	 * resume ends in a reset. Also after a failed CAL exit: the device
+	 * resume would touch the block anyway, and this is the only reset.
 	 */
-	if (c->psci_ret && c->psci_ret != -EOPNOTSUPP)
-		e9s_fault(E9810_FAULT_PSCI);
+	if (c->wdt_armed) {
+		c->wdt_back = s3c2410wdt_crownlte_deep_return(&c->wdt_found,
+							      &c->wdt_proof);
+		e9s_crumb("wdt", "deep_return=%d found=%x wtcon=%x cnt=%x->%x/%uus pmu=%x/%x\n",
+			  c->wdt_back, c->wdt_found, c->wdt_proof.wtcon,
+			  c->wdt_proof.wtcnt0, c->wdt_proof.wtcnt1,
+			  c->wdt_proof.waited_us, c->wdt_proof.pmu_disable,
+			  c->wdt_proof.pmu_mask);
+	}
 	return 0;
 }
 
@@ -2175,9 +2331,8 @@ static void e9s_report_wakeup(struct e9s_cycle *c)
 static void e9s_syscore_resume(void)
 {
 	struct e9s_cycle *c = &e9s.cyc;
-	unsigned int b, phy0 = e9s.phycpu[smp_processor_id()];
-	int ret, ret2;
-	bool pads_ok;
+	unsigned int phy0 = e9s.phycpu[smp_processor_id()];
+	int ret2;
 
 	WRITE_ONCE(c->win_on, false);	/* sleep-1.md 25: the window has ended */
 	if (!c->syscore_ready)
@@ -2208,89 +2363,32 @@ static void e9s_syscore_resume(void)
 		e9s_thaw_log_decide(!c->cal_ret);
 		return;
 	}
-	/* sleep-1.md 26: the other syscore resumes (GIC, timekeeping, ...) returned */
+	/*
+	 * sleep-1.md 26.9: the CAL exit and CL0 ran in .enter
+	 * (e9s_deep_exit()); the other syscore resumes (cpu_pm, timekeeping
+	 * with the MCT broadcast, sched_clock, irq_pm, pinctrl) returned.
+	 */
 	e9s_crumb("sys", "syscore resume\n");
-	if (c->wdt_back == 1 || c->wdt_back == -EBUSY)
+	if (c->wdt_back == 1 || c->wdt_back == -EBUSY || c->wdt_back == -EIO)
 		e9s_note(c->wdt_back != 1,
-			 "deep: CL0 watchdog after the firmware return: WTCON %#x, %s\n",
+			 "deep: CL0 watchdog after the firmware return and the CAL exit: WTCON %#x, %s (faults %#x: WTCON %#x WTCNT %#x -> %#x in %u us, PMU %#x/%#x)\n",
 			 c->wdt_found, c->wdt_back == 1 ?
 			 "lost in SYS_SLEEP, re-armed with the suspend's setup" :
-			 "not re-armed here (the sleep watch's recovery owns it, or no reload allowed)");
-
-	/* Capture the wake status before the CAL exit sequence. */
-	c->wakeup_stat = pmu_rd(PMU_WAKEUP_STAT);
-	c->wakeup_stat2 = pmu_rd(PMU_WAKEUP_STAT2);
-	for (b = 0; b < ALIVE_NR_WAKE_BANKS; b++)
-		c->eint_pend[b] = readl(e9s.alive + ALIVE_EINT_PEND(b));
-
-	/*
-	 * sleep-1.md 20: the pads first, while the retention still holds
-	 * them; cal_pm_exit() releases it (TOP, SPI, BOOTLDO, PCIE, UART).
-	 * An early return restores too (the values are what the registers
-	 * hold if nothing was lost). fix2 (Sol R1-1, 20.6): the restore
-	 * retries clocks and registers and never skips a controller; still
-	 * incomplete: a fault, and .wake restarts the phone before any device
-	 * resumes. The CAL exit runs either way: it is the only proven exit,
-	 * a restart needs the SoC back, and a release left latched has never
-	 * been through a SWRESET and a boot. fix3 (Sol R2-1, 20.7): GPIO
-	 * outputs whose DAT does not read back after the rewrites are counted
-	 * (dat_mismatch), not a fault; fix4 (20.8): they are retried right
-	 * after the CAL call, below.
-	 */
-	c->pads_restored = samsung_pinctrl_sys_sleep_restore(&c->pad_rest);
-	pads_ok = e9810_pads_restore_ok(&c->pad_save, c->pads_restored,
-					&c->pad_rest);
-	if (!pads_ok) {
-		e9s_fault(E9810_FAULT_PADS);
-		c->pads_restart = true;
-	}
-	if (!pads_ok || c->ll || c->pad_rest.retries || c->pad_rest.dat_mismatch)
-		e9s_note(!pads_ok, "deep: GPIO pads %s before the CAL %s: %d of %d banks (FSYS0 %u FSYS1 %u PERIC0 %u PERIC1 %u), clock failed %#x, %u registers wrong, %u retries, %u banks with output DAT not read back\n",
-			 pads_ok ? "restored" : "NOT restored",
-			 c->early ? "earlywakeup" : "exit (pad retention release)",
-			 c->pads_restored, c->pads_saved,
-			 c->pad_rest.banks[E9810_PADS_FSYS0],
-			 c->pad_rest.banks[E9810_PADS_FSYS1],
-			 c->pad_rest.banks[E9810_PADS_PERIC0],
-			 c->pad_rest.banks[E9810_PADS_PERIC1],
-			 c->pad_rest.clk_failed, c->pad_rest.mismatch,
-			 c->pad_rest.retries, c->pad_rest.dat_mismatch);
-	if (c->early)
-		e9s_note(false, "deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
-			 c->psci_ret);
-	e9s_crumb("pads", "restored %d of %d ok=%d\n", c->pads_restored,
-		  c->pads_saved, pads_ok);
-	ret = c->early ? cal_pm_earlywakeup(e9s.sleep_mode) :
-			 cal_pm_exit(e9s.sleep_mode);
-	c->cal_ret = ret;
-	e9s_crumb("cal", "%s=%d\n", c->early ? "earlywakeup" : "exit", ret);
-	if (ret)
-		e9s_fault(E9810_FAULT_CAL_EXIT);
-	/*
-	 * fix4 (Sol R3-1/R3-2, sleep-1.md 20.8): outputs whose DAT did not
-	 * read back while the pads were latched (all rewrites lost, e.g.
-	 * WL_REG_ON) are rewritten now that the retention is released, those
-	 * bits only, before any device resumes (RC0 trains in resume_noirq);
-	 * resume_early no longer writes these controllers after a complete
-	 * restore. Still different: counted here, one line per bank at
-	 * resume_early, no restart (a pad the board holds, or a hardware fault
-	 * that RC0's own link failure handling then meets; the phone stays
-	 * up). An incomplete restore restarts at .wake: nothing to retry.
-	 */
-	if (pads_ok && c->pad_rest.dat_mismatch) {
-		samsung_pinctrl_sys_sleep_dat_retry(&c->pad_late);
-		e9s_note(c->pad_late.dat_mismatch != 0,
-			 "deep: GPIO outputs' DAT after the pad retention release: %u of %u banks still not read back, %u retries, clock failed %#x\n",
-			 c->pad_late.dat_mismatch, c->pad_rest.dat_mismatch,
-			 c->pad_late.retries, c->pad_late.clk_failed);
-	}
+			 c->wdt_back == -EIO ?
+			 "re-armed but NOT proven counting with its reset routed" :
+			 "not re-armed here (the sleep watch's recovery owns it, or no reload allowed)",
+			 c->wdt_back == -EBUSY ? 0 :
+			 crownlte_wdt_proof_faults(&c->wdt_proof),
+			 c->wdt_proof.wtcon, c->wdt_proof.wtcnt0,
+			 c->wdt_proof.wtcnt1, c->wdt_proof.waited_us,
+			 c->wdt_proof.pmu_disable, c->wdt_proof.pmu_mask);
 	/*
 	 * sleep-1.md 26.8, TRIAL ONLY: the AP RTC alarm taken back once the
 	 * CAL exit (or earlywakeup) has run: it restores CMU_APM, whose
 	 * APBIF_RTC Q-channel is in the SYS_SLEEP save list (K49
 	 * flexpmu_cal_system_exynos9810.h:1154), so the AP RTC is not touched
-	 * earlier in the resume than 4.9 touched its APM block. Reported at
-	 * .wake.
+	 * earlier in the resume than 4.9 touched its APM block; not at all
+	 * after a failed CAL exit (26.9). Reported at .wake.
 	 */
 	if (c->aprtc_armed) {
 		e9s_trial_aprtc_back(c, true);
@@ -2306,9 +2404,9 @@ static void e9s_syscore_resume(void)
 	s3c2410wdt_crownlte_ping();
 	if (c->early)
 		e9s_note(false, "deep undo: CAL earlywakeup=%d CPU0 reset=%d\n",
-			 ret, ret2);
+			 c->cal_ret, ret2);
 	e9s_report_wakeup(c);
-	e9s_thaw_log_decide(!ret && !ret2);
+	e9s_thaw_log_decide(!c->cal_ret && !ret2);
 	e9s_crumb("done", "disarm=%d; next: Enabling non-boot CPUs\n", ret2);
 }
 

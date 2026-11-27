@@ -42,10 +42,11 @@
  * with samsung,keep-armed-in-plan-s2idle, s2idle keeps CL0 armed only while
  * the plan runs.
  *
- * s3c2410wdt_crownlte_deep_return() (the sleep driver's .enter, right after
- * the firmware returns, sleep-1.md 26): a kept-armed counter that SYS_SLEEP
- * reset is loaded again with the suspend's setup, as 4.9's syscore resume
- * did after every sleep; nothing is written if it still runs as set up.
+ * s3c2410wdt_crownlte_deep_return() (the sleep driver's .enter, after the
+ * firmware returns and the CAL exit, sleep-1.md 26, 26.9): a kept-armed
+ * counter that SYS_SLEEP reset is loaded again with the suspend's setup, as
+ * 4.9's syscore resume did after every sleep; nothing is written if it is
+ * proven to run as set up (WTCON, WTDAT, the PMU routing, WTCNT counting).
  */
 #ifndef __SOC_SAMSUNG_CROWNLTE_WDT_H
 #define __SOC_SAMSUNG_CROWNLTE_WDT_H
@@ -119,7 +120,7 @@ struct crownlte_wdt_state {
 
 #if IS_REACHABLE(CONFIG_S3C2410_WATCHDOG)
 int s3c2410wdt_crownlte_ping(void);
-int s3c2410wdt_crownlte_deep_return(u32 *found);
+int s3c2410wdt_crownlte_deep_return(u32 *found, struct crownlte_wdt_proof *proof);
 int s3c2410wdt_crownlte_stop_petting(const char *why);
 int s3c2410wdt_crownlte_stop_petting_rearm(const char *why,
 					   struct crownlte_wdt_proof *proof);
@@ -136,10 +137,13 @@ static inline int s3c2410wdt_crownlte_ping(void)
 	return -ENODEV;
 }
 
-static inline int s3c2410wdt_crownlte_deep_return(u32 *found)
+static inline int s3c2410wdt_crownlte_deep_return(u32 *found,
+						  struct crownlte_wdt_proof *proof)
 {
 	if (found)
 		*found = 0;
+	if (proof)
+		*proof = (struct crownlte_wdt_proof){ };
 	return -ENODEV;
 }
 

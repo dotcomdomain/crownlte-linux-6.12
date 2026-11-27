@@ -1689,9 +1689,12 @@ int s3c2410wdt_crownlte_ping(void)
 }
 EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_ping);
 
+static void s3c2410wdt_crownlte_prove(struct s3c2410_wdt *wdt,
+				      struct crownlte_wdt_proof *p);
+
 /*
- * crownlte sleep-1 26: the first thing after the firmware returns from a
- * deep sleep (CPU0, interrupts off). A real SYS_SLEEP powers the block
+ * crownlte sleep-1 26: right after the firmware returns from a deep sleep
+ * and the CAL exits it (CPU0, interrupts off). A real SYS_SLEEP powers the block
  * down: a kept-armed counter comes back with reset values (r24: armed for
  * 80 s, dark for 19 min). 4.9 rewrote WTDAT, WTCNT and WTCON and unmasked
  * the PMU routing in its syscore resume after every sleep (K49
@@ -1699,24 +1702,39 @@ EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_ping);
  * device resume, so a hang from the wake up to there had no reset. Put the
  * kept-armed setup back now: routing first (unmasking never delays a
  * reset), then the count and WTCON, the same values the suspend loaded.
+ * fix2 (Sol R1-1, sleep-1.md 26.9): the sleep driver calls it after the CAL
+ * exit, as 4.9's watchdog syscore resume ran after exynos-pm's (the CAL
+ * restores CMU_PERIS: QCH_CON_WDT_CLUSTER0, flexpmu save_sleep).
+ * fix2 (Sol R1-4): "still runs as set up" is proven, not assumed: WTCON and
+ * WTDAT as the suspend loaded them, and s3c2410wdt_crownlte_prove()'s read
+ * back (PMU routing on, WTCON enable and reset, WTCNT read twice and going
+ * down, at most S3C2410_WDT_PROOF_POLL_US apart); anything else is re-armed
+ * and proven again.
  * @found (may be NULL): WTCON as read before any write.
- * Returns 1 if it re-armed, 0 if the counter still runs as set up (nothing
- * written: an early return, or a sleep that kept the block), -EPERM if no
- * kept-armed suspend is in progress, -EBUSY if the sleep watch's recovery
- * owns CL0 or no reload is allowed any more (nothing written; the device
- * resume handles both), -ENODEV without the guarded instance.
+ * @proof (may be NULL): that read back: the one that kept the counter, or
+ * the one after the re-arm; all zero when neither ran.
+ * Returns 1 if it re-armed and the proof holds, 0 if the counter was proven
+ * to run as set up (nothing written: an early return, or a sleep that kept
+ * the block), -EIO if it re-armed and the proof still fails (see @proof),
+ * -EPERM if no kept-armed suspend is in progress, -EBUSY if the sleep
+ * watch's recovery owns CL0 or no reload is allowed any more (nothing
+ * written; the device resume handles both), -ENODEV without the guarded
+ * instance.
  */
-int s3c2410wdt_crownlte_deep_return(u32 *found)
+int s3c2410wdt_crownlte_deep_return(u32 *found, struct crownlte_wdt_proof *proof)
 {
 	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
 	const u32 keep = S3C2410_WTCON_TIMING | S3C2410_WTCON_ENABLE |
 			 S3C2410_WTCON_RSTEN | S3C2410_WTCON_INTEN;
+	struct crownlte_wdt_proof local;
+	struct crownlte_wdt_proof *p = proof ? proof : &local;
 	unsigned long flags;
 	u32 wtcon, wtdat;
 	int ret;
 
 	if (found)
 		*found = 0;
+	memset(p, 0, sizeof(*p));
 	if (!wdt)
 		return -ENODEV;
 	spin_lock_irqsave(&wdt->lock, flags);
@@ -1728,17 +1746,25 @@ int s3c2410wdt_crownlte_deep_return(u32 *found)
 		ret = -EPERM;
 	} else if (READ_ONCE(wdt->rescue) || !s3c2410wdt_may_pet(wdt)) {
 		ret = -EBUSY;
-	} else if ((wtcon & keep) == (wdt->wtcon_armed & keep) &&
-		   wtdat == wdt->count) {
-		ret = 0;
 	} else {
-		s3c2410wdt_route_direct(wdt);
-		writel(wdt->count, wdt->reg_base + S3C2410_WTDAT);
-		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
-		writel(wdt->wtcon_armed, wdt->reg_base + S3C2410_WTCON);
-		ret = 1;
-		if (s3c2410wdt_rescue_recheck(wdt))
-			ret = -EBUSY;
+		s3c2410wdt_crownlte_prove(wdt, p);
+		if ((wtcon & keep) == (wdt->wtcon_armed & keep) &&
+		    wtdat == wdt->count && !crownlte_wdt_proof_faults(p)) {
+			ret = 0;
+		} else {
+			s3c2410wdt_route_direct(wdt);
+			writel(wdt->count, wdt->reg_base + S3C2410_WTDAT);
+			writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
+			writel(wdt->wtcon_armed, wdt->reg_base + S3C2410_WTCON);
+			ret = 1;
+			if (s3c2410wdt_rescue_recheck(wdt)) {
+				ret = -EBUSY;
+			} else {
+				s3c2410wdt_crownlte_prove(wdt, p);
+				if (crownlte_wdt_proof_faults(p))
+					ret = -EIO;
+			}
+		}
 	}
 	spin_unlock_irqrestore(&wdt->lock, flags);
 	return ret;

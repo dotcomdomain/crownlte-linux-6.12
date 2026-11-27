@@ -60,6 +60,7 @@ sed -n \
 	-e '/^static int e9s_prepare_late(/,/^}/p' \
 	-e '/^static const char \* const e9s_wake_clear_name\[\] = {$/,/^};$/p' \
 	-e '/^static __printf(2, 3) void e9s_crumb(/,/^}/p' \
+	-e '/^static void e9s_deep_exit(/,/^}/p' \
 	-e '/^static int e9s_enter(/,/^}/p' \
 	-e '/^static void e9s_pads_restart(/,/^}/p' \
 	-e '/^static const char \* const e9s_win_name\[\] = {$/,/^};$/p' \
@@ -73,7 +74,7 @@ for f in e9s_notes_flush e9s_win_put e9s_win_rec e9s_win_report e9s_thaw_logging
 	e9s_wmask4_index e9s_trial_stat2_mask e9s_trial_stat2_restore \
 	e9s_bcd_sec_ok e9s_aprtc_off e9s_aprtc_panic e9s_trial_aprtc_back \
 	e9s_trial_aprtc_arm e9s_trial_aprtc_wake \
-	e9s_enter e9s_pads_restart e9s_wake e9s_syscore_resume; do
+	e9s_deep_exit e9s_enter e9s_pads_restart e9s_wake e9s_syscore_resume; do
 	grep -q "^static [a-z0-9 ]* $f(" "$t/undo-driver.h"
 done
 grep -q '^#define E9S_APRTC_MAX_S[[:space:]]' "$t/undo-driver.h"
@@ -113,17 +114,54 @@ sed -n '/^static int e9s_prepare_late(/,/^}/p' "$driver" |
 		/if \(e9s_plan_deep_step\(\)\)/{s=NR} /e9s_trial_aprtc_arm\(c\);/{a=NR}
 		/^	e9s_wake_status_clear\(c\);$/{c=NR}
 		END{exit !(d && m && s && a && c && d < m && m < s && a == s + 1 && a < c)}'
-if sed -n '/^static int e9s_enter(/,/^}/p' "$driver" | grep -n 'aprtc'; then
-	echo "e9810-sleep-test: .enter touches the AP RTC (before the CAL exit)" >&2
+if sed -n -e '/^static int e9s_enter(/,/^}/p' -e '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
+	grep -nE 'aprtc_(rd|wr)\(|e9s_aprtc_off|e9s_trial_aprtc|e9s\.aprtc[^_]'; then
+	echo "e9810-sleep-test: .enter or the CAL exit touches the AP RTC" >&2
 	exit 1
 fi
+# fix2 (sleep-1.md 26.9, Sol R1-3): the AP RTC's APB clock is "not known
+# on" from right before the call (before the smc crumb) until a CAL exit or
+# earlywakeup returns 0 (or no call was made); the take-back, the panic
+# notifier and the arming check it before any access
+[ "$(grep -c 'WRITE_ONCE(e9s.aprtc_apb_off, ' "$driver")" = 3 ]
+sed -n '/^static int e9s_enter(/,/^}/p' "$driver" |
+	awk '/WRITE_ONCE\(e9s.aprtc_apb_off, true\);/{t=NR; n++}
+		/e9s_crumb\("smc",/{s=NR} /ret = cpu_suspend\(0, e9s_finisher\);/{c=NR}
+		/if \(!c->smc\) \{/{m=NR}
+		/WRITE_ONCE\(e9s.aprtc_apb_off, false\);/{f=NR}
+		/e9s_cal_cancel\(phy, "no firmware call"\);/{x=NR}
+		END{exit !(t && s && c && m && f && x && n == 1 && s == t + 2 && c > s && m > c && f == m + 1 && x == f + 1)}'
+sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
+	awk '/c->cal_ret = ret;/{r=NR} /if \(ret\)/{i=NR}
+		/e9s_fault\(E9810_FAULT_CAL_EXIT\);/{e=NR} /^	else$/{l=NR}
+		/WRITE_ONCE\(e9s.aprtc_apb_off, false\);/{f=NR}
+		END{exit !(r && i && e && l && f && i > r && e == i + 1 && l == e + 1 && f == l + 1)}'
+sed -n '/^static void e9s_trial_aprtc_back(/,/^}/p' "$driver" |
+	awk '/if \(!c->aprtc_armed\)/{a=NR} /if \(READ_ONCE\(e9s.aprtc_apb_off\)\) \{/{g=NR}
+		/c->aprtc_off = -EAGAIN;/{e=NR} /aprtc_rd\(/{if (!r) r=NR}
+		END{exit !(a && g && e && r && a < g && g < e && e < r)}'
+sed -n '/^static int e9s_aprtc_panic(/,/^}/p' "$driver" |
+	grep -q '^	if (READ_ONCE(e9s.aprtc_owned) && !READ_ONCE(e9s.aprtc_apb_off))$'
+sed -n '/^static void e9s_trial_aprtc_arm(/,/^}/p' "$driver" |
+	awk '/else if \(READ_ONCE\(e9s.aprtc_apb_off\)\)/{g=NR} /aprtc_rd\(/{if (!r) r=NR}
+		END{exit !(g && r && g < r)}'
 sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
-	awk '/if \(!c->smc\) \{/{s=NR} /c->cal_ret = ret;/{c=NR}
+	awk '/if \(!c->smc\) \{/{s=NR} /e9s_crumb\("sys",/{y=NR}
 		/if \(c->aprtc_armed\) \{/{g=NR}
 		/e9s_trial_aprtc_back\(c, true\);/{b=NR; n++}
 		/e9s_crumb\("rtc",/{k=NR}
 		/e9s_write_sleep_masks\(0, 0\);/{m=NR}
-		END{exit !(s && c && g && b && k && m && n == 1 && s < c && c < g && b == g + 1 && k == b + 1 && k < m)}'
+		END{exit !(s && y && g && b && k && m && n == 1 && s < y && y < g && b == g + 1 && k == b + 1 && k < m)}'
+# fix2 (26.9): the CAL exit, the pad restore and the wake status read are
+# out of syscore resume (they run in .enter, before every syscore resume)
+if sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
+	grep -nE 'cal_pm_exit|cal_pm_earlywakeup|samsung_pinctrl_sys_sleep_|PMU_WAKEUP_STAT|ALIVE_EINT_PEND|deep_return'; then
+	echo "e9810-sleep-test: syscore resume still runs the CAL exit, the pads or CL0" >&2
+	exit 1
+fi
+[ "$(grep -c 'cal_pm_exit(e9s.sleep_mode)' "$driver")" = 1 ]
+[ "$(grep -c 'samsung_pinctrl_sys_sleep_restore(&c->pad_rest)' "$driver")" = 1 ]
+[ "$(grep -c 'e9s_deep_exit(c);' "$driver")" = 1 ]
 [ "$(grep -c 'e9s_trial_aprtc_back(c, ' "$driver")" = 2 ]
 sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
 	awk '/e9s_trial_stat2_restore\(c\);/{t=NR} /e9s_trial_aprtc_wake\(c\);/{a=NR}
@@ -140,9 +178,11 @@ sed -n '/^static void e9s_trial_aprtc_map(/,/^}/p' "$driver" |
 grep -q '^static __printf(2, 3) void e9s_crumb(' "$t/undo-driver.h"
 # deepret-a (sleep-1.md 26): the crumbs are TRIAL ONLY (plan running, first
 # check), go to pstore without printk and leave the write buffer; in .enter
-# the smc crumb is the last thing before the CNTPCT read and the call, the
-# back crumb the first thing after the read that follows the call, then the
-# CL0 re-arm, all before the no-SMC and the return handling
+# the smc crumb is the last thing before the CNTPCT read and the call; fix2
+# (26.9, Sol R1-2): the ret crumb is the first thing after the read that
+# follows the call and reads no register, the back crumb's PMU reads only
+# under the plan gate; then the no-SMC branch, the CAL exit and only then
+# the CL0 re-arm (Sol R1-1)
 sed -n '/^static __printf(2, 3) void e9s_crumb(/,/^}/p' "$driver" |
 	awk '/if \(!e9s_plan_running\(\)\)/{g=NR} /return;/{if (!r) r=NR}
 		/pstore_console_crumb\(buf, n\);/{w=NR} /mb\(\);/{m=NR}
@@ -153,21 +193,39 @@ sed -n '/^static int e9s_enter(/,/^}/p' "$driver" |
 	awk '/e9s_crumb\("smc",/{s=NR} /c->cnt0 = __arch_counter_get_cntpct\(\);/{a=NR}
 		/ret = cpu_suspend\(0, e9s_finisher\);/{c=NR}
 		/c->cnt1 = __arch_counter_get_cntpct\(\);/{b=NR}
+		/e9s_crumb\("ret",/{t=NR}
+		/^	if \(e9s_plan_running\(\)\)$/{g=NR}
 		/e9s_crumb\("back",/{k=NR}
-		/c->wdt_back = s3c2410wdt_crownlte_deep_return\(&c->wdt_found\);/{w=NR}
 		/if \(!c->smc\) \{/{n=NR}
-		END{exit !(s && a == s + 3 && c == a + 1 && b == c + 1 && k > b && k < w && w < n)}'
+		/^	e9s_deep_exit\(c\);$/{x=NR}
+		/c->wdt_back = s3c2410wdt_crownlte_deep_return\(&c->wdt_found,$/{w=NR}
+		/e9s_crumb\("wdt",/{z=NR}
+		/pmu_rd\(|readl\(/{if (c && !g && NR > c) bad=NR}
+		/return 0;/{e=NR}
+		END{exit !(s && a == s + 3 && c == a + 1 && b == c + 1 && t > b && g == t + 2 &&
+			   k == g + 1 && n > k && x > n && w > x && z > w && e > z && !bad)}'
+# the ret crumb: the cycle and CNTPCT only (two lines, no register read)
+sed -n '/^static int e9s_enter(/,/^}/p' "$driver" |
+	awk '/e9s_crumb\("ret", "ret=%d psci=%d smc=%d dt=%llx\\n",$/{t=NR}
+		t && NR == t + 1 && /^		  ret, c->psci_ret, c->smc, c->cnt1 - c->cnt0\);$/{ok=1}
+		END{exit !(t && ok)}'
 # the re-arm writes the PMU routing before the count and WTCON (unmasking
-# never delays a reset), all under wdt->lock, then re-checks the recovery
+# never delays a reset), all under wdt->lock, then re-checks the recovery;
+# fix2 (Sol R1-4): "kept" only after a proof (routing, WTCON, WTCNT twice),
+# and a re-arm is proven again
 sed -n '/^int s3c2410wdt_crownlte_deep_return(/,/^}/p' drivers/watchdog/s3c2410_wdt.c |
 	awk '/spin_lock_irqsave\(&wdt->lock, flags\);/{l=NR}
+		/s3c2410wdt_crownlte_prove\(wdt, p\);/{if (!p1) p1=NR; else p2=NR}
+		/wtdat == wdt->count && !crownlte_wdt_proof_faults\(p\)\) \{/{k=NR}
 		/s3c2410wdt_route_direct\(wdt\);/{r=NR}
 		/writel\(wdt->count, wdt->reg_base \+ S3C2410_WTDAT\);/{d=NR}
 		/writel\(wdt->count, wdt->reg_base \+ S3C2410_WTCNT\);/{c=NR}
 		/writel\(wdt->wtcon_armed, wdt->reg_base \+ S3C2410_WTCON\);/{o=NR}
 		/s3c2410wdt_rescue_recheck\(wdt\)/{q=NR}
+		/if \(crownlte_wdt_proof_faults\(p\)\)/{f=NR}
 		/spin_unlock_irqrestore\(&wdt->lock, flags\);/{u=NR}
-		END{exit !(l && r && d && c && o && q && u && l < r && r < d && d < c && c < o && o < q && q < u)}'
+		END{exit !(l && p1 && k && r && d && c && o && q && p2 && f && u && l < p1 && p1 < k &&
+			   k < r && r < d && d < c && c < o && o < q && q < p2 && f == p2 + 1 && f < u)}'
 # fix2 (sleep-1.md 20.6): .prepare checks the restart route before any
 # other late check; .wake restarts last, after the thaw report
 grep -q '^	if (!e9s_restart_route_ok())$' "$driver"
@@ -177,18 +235,30 @@ sed -n '/^static int e9s_prepare(/,/^}/p' "$driver" |
 sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
 	awk '/e9s_thaw_log_set\(false\);/{l=NR} /e9s_pads_restart\(c\);/{p=NR}
 		/^}/{e=NR} END{exit !(l && p && e && l < p && p == e - 1)}'
-# the CAL exit is not made conditional on the pad restore (20.6)
-sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
-	awk '/samsung_pinctrl_sys_sleep_restore\(/{r=NR} /cal_pm_exit\(e9s.sleep_mode\);/{x=NR}
-		/if \(!pads_ok\) \{/{f=NR} END{exit !(r && x && f && r < f && f < x)}'
-# fix4 (20.8): the outputs' DAT retry right after the CAL call, before the
-# masks, the CPU0 disarm and the thaw decision (no device resumed yet)
-sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
+# the CAL exit is not made conditional on the pad restore (20.6); fix2
+# (26.9): the wake status is read first, then the pads, then the CAL
+sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
+	awk '/c->wakeup_stat = pmu_rd\(PMU_WAKEUP_STAT\);/{w=NR}
+		/ALIVE_EINT_PEND\(b\)/{p=NR}
+		/samsung_pinctrl_sys_sleep_restore\(/{r=NR} /cal_pm_exit\(e9s.sleep_mode\);/{x=NR}
+		/if \(!pads_ok\) \{/{f=NR} END{exit !(w && p && r && x && f && w < p && p < r && r < f && f < x)}'
+# fix4 (20.8): the outputs' DAT retry right after the CAL call, the last
+# thing of the CAL exit (before the CL0 re-arm, the masks, the CPU0 disarm
+# and the thaw decision: no device resumed yet)
+sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
 	awk '/cal_pm_exit\(e9s.sleep_mode\);/{x=NR} /c->cal_ret = ret;/{c=NR}
 		/if \(pads_ok && c->pad_rest.dat_mismatch\) \{/{g=NR}
 		/samsung_pinctrl_sys_sleep_dat_retry\(&c->pad_late\);/{d=NR; n++}
-		/e9s_write_sleep_masks\(0, 0\);/{m=NR} /e9s_thaw_log_decide\(/{t=NR}
-		END{exit !(x && c && g && d && m && t && n == 1 && x < c && c < g && g == d - 1 && d < m && m < t)}'
+		/^}/{e=NR}
+		END{exit !(x && c && g && d && e && n == 1 && x < c && c < g && g == d - 1 && d < e)}'
+sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
+	awk '/e9s_write_sleep_masks\(0, 0\);/{m=NR} /e9s_thaw_log_decide\(!c->cal_ret && !ret2\);/{t=NR}
+		END{exit !(m && t && m < t)}'
+if sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
+	grep -nE 'pmu_wr\(|regmap_write\(|e9s_wake_status_clear|[^_]readl_poll'; then
+	echo "e9810-sleep-test: the CAL exit helper writes the PMU or the wake status" >&2
+	exit 1
+fi
 grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
 grep -q '^static const char \* const e9s_win_name\[\] = {$' "$t/undo-driver.h"
 # wakewin-a (sleep-1.md 25): the window points the undo test does not run.
@@ -283,7 +353,7 @@ grep -q '^} e9s_notes;$' "$t/undo-driver.h"
 grep -q 'out = e9810_cycle_outcome(c->deep, c->refusal, c->slept, c->smc,$' "$driver"
 grep -q '^				  c->cpus_missing);$' "$driver"
 # no printk in the interrupts-off functions (Sol R1-5): notes only
-irqoff="e9s_win_put e9s_win_rec e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm e9s_enter \
+irqoff="e9s_win_put e9s_win_rec e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm e9s_deep_exit e9s_enter \
 	aprtc_rd aprtc_wr e9s_bcd_sec_ok e9s_aprtc_off e9s_trial_aprtc_back \
 	e9s_syscore_suspend e9s_wdt_routing_fix e9s_report_wakeup e9s_syscore_resume"
 for f in $irqoff; do
