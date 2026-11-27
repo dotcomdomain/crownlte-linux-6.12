@@ -45,6 +45,7 @@ sed -n \
 	-e '/^static void e9s_cal_cancel(/,/^}/p' \
 	-e '/^static int e9s_cal_arm(/,/^}/p' \
 	-e '/^static void e9s_wake_status_clear(/,/^}/p' \
+	-e '/^static int e9s_prepare_late(/,/^}/p' \
 	-e '/^static const char \* const e9s_wake_clear_name\[\] = {$/,/^};$/p' \
 	-e '/^static int e9s_enter(/,/^}/p' \
 	-e '/^static void e9s_pads_restart(/,/^}/p' \
@@ -53,8 +54,8 @@ sed -n \
 for f in e9s_notes_flush e9s_thaw_logging e9s_thaw_log_set e9s_ticks_us \
 	e9s_cpu_prepare_up e9s_cpu_starting e9s_cpu_online e9s_thaw_begin \
 	e9s_thaw_log_decide e9s_restart_route_ok e9s_cpu0_disarm \
-	e9s_cal_cancel e9s_cal_arm e9s_wake_status_clear e9s_enter \
-	e9s_pads_restart e9s_wake e9s_syscore_resume; do
+	e9s_cal_cancel e9s_cal_arm e9s_wake_status_clear e9s_prepare_late \
+	e9s_enter e9s_pads_restart e9s_wake e9s_syscore_resume; do
 	grep -q "^static [a-z0-9 ]* $f(" "$t/undo-driver.h"
 done
 # fix2 (sleep-1.md 20.6): .prepare checks the restart route before any
@@ -80,15 +81,27 @@ sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 		END{exit !(x && c && g && d && m && t && n == 1 && x < c && c < g && g == d - 1 && d < m && m < t)}'
 grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
 grep -q '^static const char \* const e9s_wake_clear_name\[\] = {$' "$t/undo-driver.h"
-grep -q '^#define E9S_WAKE_CLEAR_SETTLE_US	100$' "$driver"
-# wakeclr-a (sleep-1.md 24): the clear runs after the last wakeup check and
-# before the log limit decision, so a cycle without a line clears too
-sed -n '/^static int e9s_enter(/,/^}/p' "$driver" |
-	awk '/e9s_cal_cancel\(phy, "wakeup pending"\);/{w=NR}
-		/^	e9s_wake_status_clear\(c\);$/{c=NR; n++}
-		/c->ll = crownlte_loglimit\(&e9s_ll\);/{l=NR}
-		/ret = cpu_suspend\(0, e9s_finisher\);/{s=NR}
-		END{exit !(w && c && l && s && n == 1 && w < c && c < l && l < s)}'
+# wakeclr-a fix2 (sleep-1.md 24.8): the clear runs only at .prepare_late
+# (interrupts on, before the final wakeup checks), deep only, before its
+# line; .enter only reads the status, after its last wakeup check and
+# before the log limit decision, and does not wait
+grep -q '^	.prepare_late	= e9s_prepare_late,$' "$driver"
+[ "$(grep -c 'e9s_wake_status_clear(c);' "$driver")" = 1 ]
+sed -n '/^static int e9s_prepare_late(/,/^}/p' "$driver" |
+	awk '/if \(!c->deep\)/{d=NR} /^	e9s_wake_status_clear\(c\);$/{c=NR}
+		/crownlte_loglimit\(&e9s_wclr_ll\)/{l=NR}
+		END{exit !(d && c && l && d < c && c < l)}'
+sed -n '/^static int e9s_enter(/,/^}/p' "$driver" > "$t/enter.c"
+if grep -nE 'pmu_wr\(|regmap_write\(|e9s_wake_status_clear|[umn]delay\(' "$t/enter.c"; then
+	echo "e9810-sleep-test: .enter writes the wake status or waits" >&2
+	exit 1
+fi
+awk '/e9s_cal_cancel\(phy, "wakeup pending"\);/{w=NR}
+	/c->ws_late\[0\] = pmu_rd\(PMU_WAKEUP_STAT\);/{a=NR}
+	/c->ws_late\[1\] = pmu_rd\(PMU_WAKEUP_STAT2\);/{b=NR}
+	/c->ll = crownlte_loglimit\(&e9s_ll\);/{l=NR}
+	/ret = cpu_suspend\(0, e9s_finisher\);/{s=NR}
+	END{exit !(w && a && b && l && s && w < a && a < b && b < l && l < s)}' "$t/enter.c"
 # wake31-a fix3 (sleep-1.md 23.8): the real wakeup report, under another
 # name (the cycle scenarios keep their mock)
 sed -n '/^static void e9s_report_wakeup(/,/^}/p' "$driver" |
@@ -100,7 +113,7 @@ grep -q '^} e9s_notes;$' "$t/undo-driver.h"
 grep -q 'out = e9810_cycle_outcome(c->deep, c->refusal, c->slept, c->smc,$' "$driver"
 grep -q '^				  c->cpus_missing);$' "$driver"
 # no printk in the interrupts-off functions (Sol R1-5): notes only
-irqoff="e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm e9s_wake_status_clear e9s_enter \
+irqoff="e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm e9s_enter \
 	e9s_syscore_suspend e9s_wdt_routing_fix e9s_report_wakeup e9s_syscore_resume"
 for f in $irqoff; do
 	sed -n "/^static [a-z0-9 ]* $f(/,/^}/p" "$driver"

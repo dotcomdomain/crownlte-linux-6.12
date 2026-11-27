@@ -667,7 +667,7 @@ static void test_wake_clear_class(void)
 	CHECK(e9810_wake_clear_class(bit3, z, z, bit3) == E9810_WCLR_BACK,
 	      "word 1 only (word 0 unused): back");
 	CHECK(e9810_wake_clear_class(bit0, bit0, bit0, z) == E9810_WCLR_CLEARED,
-	      "self-cleared during the settle time: not stuck");
+	      "self-cleared before the call: not stuck");
 }
 
 int main(int argc, char **argv)

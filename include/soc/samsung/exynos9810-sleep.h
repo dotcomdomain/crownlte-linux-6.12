@@ -470,16 +470,18 @@ static inline int e9810_wakeup_stat2_table(unsigned int out[32],
 }
 
 /*
- * wakeclr-a (sleep-1.md 24): the deep entry clears the PMU wake status
- * (word 0 WAKEUP_STAT 0x600, word 1 WAKEUP_STAT2 0x640) right before the
- * firmware call and reads it back after a settle time. Per word: @pre as
- * read before the clear, @zero after writing 0, @back after writing @zero
- * back (a write-1-to-clear register; @back = @zero when nothing was written)
- * and @late after the settle time. The class is the worst over both words:
+ * wakeclr-a (sleep-1.md 24, 24.8): a deep cycle clears the PMU wake status
+ * (word 0 WAKEUP_STAT 0x600, word 1 WAKEUP_STAT2 0x640) at .prepare_late,
+ * while wake IRQs can still abort the suspend, and .enter reads it right
+ * before the firmware call. Per word: @pre as read before the clear, @zero
+ * after writing 0, @back after writing @zero back (a write-1-to-clear
+ * register; @back = @zero when nothing was written) and @late as read at
+ * .enter. The class is the worst over both words:
  *  STUCK   a bit no write cleared is still set (read-only, or held all along)
- *  BACK    a bit a write cleared is set again (a live source)
+ *  BACK    a bit a write cleared is set again (a live source, or the same
+ *          source's new event since the clear)
  *  NEW     a bit not set before is set at the end (a new event, or a source
- *          that came up during the entry)
+ *          that came up between the clear and the call)
  *  CLEARED bits were set before, none is set at the end (a stale latch)
  *  CLEAN   nothing set before or after
  */

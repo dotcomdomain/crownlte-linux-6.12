@@ -52,7 +52,8 @@
  * every sleep), the CAL SYS_SLEEP sequences, the CAL CPU/cluster hotplug
  * sequences, PMU 0x408/0x40c bit 24 (watchdog reset routing, cleared after
  * a sleep as 4.9's watchdog syscore resume did) and the GRP2 pending clear
- * of a dying core, and of CPU0 before the entry and in a disarm retry.
+ * of a dying core, and of CPU0 before the entry and in a disarm retry,
+ * and the WAKEUP_STAT/WAKEUP_STAT2 clear at a deep .prepare_late (24.8).
  * Nothing else.
  */
 
@@ -111,11 +112,6 @@
 #define E9S_MAX_WMASK			8
 #define E9S_MAX_PHY_PMU			4
 #define E9S_XCALL_TIMEOUT_MS		200
-/*
- * wakeclr-a (sleep-1.md 24): settle time between the wake status clear and
- * its last read back, longer than three 32.768 kHz periods
- */
-#define E9S_WAKE_CLEAR_SETTLE_US	100
 #define E9S_DEAD_POLL_MS		2000	/* 4.9 exynos_cpu_callback() */
 
 /* PMU (0x14060000): plain non-secure registers 4.9 reaches the same way */
@@ -225,7 +221,10 @@ struct e9s_cycle {
 	u32 wmask_60c;			/* 0x60c at .enter */
 	u32 wakeup_stat, wakeup_stat2;
 	u32 eint_pend[ALIVE_NR_WAKE_BANKS];
-	/* sleep-1.md 24: WAKEUP_STAT/STAT2 around the clear at .enter */
+	/*
+	 * sleep-1.md 24.8: WAKEUP_STAT/STAT2 around the clear at
+	 * .prepare_late; late: read at .enter right before the call
+	 */
 	u32 ws_pre[2], ws_zero[2], ws_back[2], ws_late[2];
 	u32 inform0, grp2_en, m610;
 	u32 grp2_pend, ev_grp2;		/* GRP2 pending, PMU 0x7f08 after the entry */
@@ -350,6 +349,9 @@ static atomic_t e9s_pending_faults = ATOMIC_INIT(0);
 
 static struct crownlte_loglimit e9s_ll =
 	CROWNLTE_LOGLIMIT_INIT("exynos9810 sleep cycle lines", 32);
+/* sleep-1.md 24.8: one line per deep cycle, about as many as e9s_ll's */
+static struct crownlte_loglimit e9s_wclr_ll =
+	CROWNLTE_LOGLIMIT_INIT("exynos9810 sleep wake status clear lines", 16);
 
 static u32 pmu_rd(u32 off)
 {
@@ -1163,13 +1165,10 @@ static int e9s_cal_arm(unsigned int phy)
  * sequences of flexpmu_cal_system_exynos9810.h do not touch 0x600/0x640),
  * so their state at the entry is whatever an earlier event left. The one
  * kernel clear in tree is mainline Exynos's after a failed entry
- * (arch/arm/mach-exynos/pm.c exynos_pm_central_resume(): write 0). Clear
- * them as late as possible, after the masks are written and the CAL is
- * armed: write 0, and write back what still reads set (in case the
- * register is write-1-to-clear). Then wait, and read both again: the
- * class of e9810_wake_clear_class() says whether a bit was a stale latch
- * or comes from a live source. EINT_PEND is not touched: 4.9 clears an
- * EINT's pending bit only in that EINT's own ack (pinctrl-exynos.c).
+ * (arch/arm/mach-exynos/pm.c exynos_pm_central_resume(): write 0). Write
+ * 0, and write back what still reads set (in case the register is
+ * write-1-to-clear). EINT_PEND is not touched: 4.9 clears an EINT's
+ * pending bit only in that EINT's own ack (pinctrl-exynos.c).
  */
 static void e9s_wake_status_clear(struct e9s_cycle *c)
 {
@@ -1190,15 +1189,41 @@ static void e9s_wake_status_clear(struct e9s_cycle *c)
 		pmu_wr(off[i], c->ws_zero[i]);
 		c->ws_back[i] = pmu_rd(off[i]);
 	}
-	udelay(E9S_WAKE_CLEAR_SETTLE_US);
-	for (i = 0; i < 2; i++)
-		c->ws_late[i] = pmu_rd(off[i]);
+}
+
+/*
+ * fix2 (Sol R1, sleep-1.md 24.8): .prepare_late, deep only. The suspend
+ * core calls it after dpm_suspend_noirq() (every device's noirq suspend,
+ * the USI deep stop included) and before the non-boot CPUs go down, CPU
+ * interrupts are disabled and the final pm_wakeup_pending() check runs
+ * (kernel/power/suspend.c suspend_enter(), platform_suspend_prepare_noirq()).
+ * So no real wake is lost: an edge after the clear either raises its
+ * wake-armed IRQ (pm_system_irq_wakeup(); the CPU freeze, the core's final
+ * check or .enter's checks then abort) or latches once CPU interrupts are
+ * off, and nothing writes the status after this. .enter only reads it.
+ * The status bits erased here are events from before this point: one with
+ * a wake-armed Linux IRQ already reached Linux (its IRQ or wakeup event),
+ * and the rest have no wake-armed Linux IRQ on 6.12 (sleep-1.md 24.8).
+ * Interrupts on: a plain line, bounded by its own log limit.
+ */
+static int e9s_prepare_late(void)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+
+	if (!c->deep)
+		return 0;
+	e9s_wake_status_clear(c);
+	if (crownlte_loglimit(&e9s_wclr_ll))
+		pr_info("deep: wake status clear: %#x/%#x, write 0 -> %#x/%#x, write back -> %#x/%#x\n",
+			c->ws_pre[0], c->ws_pre[1], c->ws_zero[0],
+			c->ws_zero[1], c->ws_back[0], c->ws_back[1]);
+	return 0;
 }
 
 static const char * const e9s_wake_clear_name[] = {
 	[E9810_WCLR_CLEAN] = "clean",
 	[E9810_WCLR_CLEARED] = "cleared: stale latch",
-	[E9810_WCLR_NEW] = "new bits: an event during the entry",
+	[E9810_WCLR_NEW] = "new bits: an event since the clear",
 	[E9810_WCLR_BACK] = "set again: live source",
 	[E9810_WCLR_STUCK] = "not cleared: read-only or held",
 };
@@ -1290,7 +1315,9 @@ static int e9s_enter(suspend_state_t state)
 		e9s_cal_cancel(phy, "wakeup pending");
 		return -EBUSY;
 	}
-	e9s_wake_status_clear(c);
+	/* sleep-1.md 24.8: read only; the clear ran at .prepare_late */
+	c->ws_late[0] = pmu_rd(PMU_WAKEUP_STAT);
+	c->ws_late[1] = pmu_rd(PMU_WAKEUP_STAT2);
 
 	/* printed after the return (a note): see e9s_notes */
 	c->ll = crownlte_loglimit(&e9s_ll);
@@ -1310,17 +1337,9 @@ static int e9s_enter(suspend_state_t state)
 			len += scnprintf(masks + len, sizeof(masks) - len,
 					 " %#x=%#x", e9s.wmask_off[i],
 					 pmu_rd(e9s.wmask_off[i]));
-		e9s_note(false, "deep: before the entry:%s; WAKEUP_STAT=%#x/%#x EINT_PEND=%#x %#x %#x %#x\n",
-			 masks, c->ws_pre[0], c->ws_pre[1],
-			 readl(e9s.alive + ALIVE_EINT_PEND(0)),
-			 readl(e9s.alive + ALIVE_EINT_PEND(1)),
-			 readl(e9s.alive + ALIVE_EINT_PEND(2)),
-			 readl(e9s.alive + ALIVE_EINT_PEND(3)));
-		/* sleep-1.md 24: the clear, and the status right before the call */
-		e9s_note(false, "deep: wake status clear: write 0 -> %#x/%#x, write back -> %#x/%#x, %u us later %#x/%#x (%s); EINT_PEND=%#x %#x %#x %#x\n",
-			 c->ws_zero[0], c->ws_zero[1], c->ws_back[0],
-			 c->ws_back[1], E9S_WAKE_CLEAR_SETTLE_US,
-			 c->ws_late[0], c->ws_late[1],
+		/* 24.8: the status since the .prepare_late clear, classified */
+		e9s_note(false, "deep: before the entry:%s; WAKEUP_STAT=%#x/%#x (%s) EINT_PEND=%#x %#x %#x %#x\n",
+			 masks, c->ws_late[0], c->ws_late[1],
 			 e9s_wake_clear_name[e9810_wake_clear_class(c->ws_pre,
 				c->ws_zero, c->ws_back, c->ws_late)],
 			 readl(e9s.alive + ALIVE_EINT_PEND(0)),
@@ -2087,6 +2106,7 @@ static const struct platform_suspend_ops e9s_ops = {
 	.valid		= suspend_valid_only_mem,
 	.begin		= e9s_begin,
 	.prepare	= e9s_prepare,
+	.prepare_late	= e9s_prepare_late,
 	.enter		= e9s_enter,
 	.wake		= e9s_wake,
 	.end		= e9s_end,
