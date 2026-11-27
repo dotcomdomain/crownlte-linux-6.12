@@ -4121,19 +4121,22 @@ fix2 (Sol R1-5, 26.9) rewrote the tables below for the fix2 crumb order (26.9.4)
 `smc`, then after the return `ret`, `back` (trial only), `pads`, `cal`, `wdt` (CL0 armed only),
 `sys`, `rtc` (AP RTC armed only), `done`. The r24 Image's tables overstated three things: `smc`
 is written before `cpu_suspend()`, not at the SMC; a last `back` left the CL0 helper in scope; and
-bit 0 means "an EINT", not "the PMIC RTC".
+bit 0 means "an EINT", not "the PMIC RTC". fix3 (Sol R2, 26.10) adds `dat` after `cal` (the end of
+the CAL exit, after the outputs' DAT retry). It also corrects three readings: `ret`'s `dt` is not
+the sleep; a last `cal` is the DAT retry; and a `wdt` that is not 1 or 0 predicts no self-reset.
 
 | Last crumb | Means | Next |
 |---|---|---|
 | `enter` | `.enter` stalled before the call (its checks, the pad snapshot, the CAL arming), and the armed, pinged CL0 did not reset | This contradicts 26.2 (a) and (b): check the CL0 route |
 | `smc` | The stop is after the `smc` crumb and before the first C line after the return. That covers the rest of `.enter` before the call (the CNTPCT read, `cpu_suspend()` saving the context: both ran in every r12-r23 cycle), the firmware (SYS_SLEEP never woken, or woken and dead in EL3) and `cpu_resume` before C. With the 26.8 AP RTC armed too, neither wake brought it back to C. CL0 does not run across SYS_SLEEP (26.4), so there is no self-reset either way | The APM/PMU side: the CP state and the quarantined ACPM channels against 4.9 (26.8.4). The crumbs cannot split this further |
-| `ret`, on a trial | Back in C (`dt` is the sleep). The `back` crumb's four PMU reads (WAKEUP_STAT/2, INFORM, 0x880) did not finish | Unlikely: the CAL exit's first writes go to the same PMU |
+| `ret`, on a trial | Back in C. `dt` is CNTPCT across the call, **not the sleep**: the trial DT has `arm,no-tick-in-suspend`, so the counter is not assumed to count in SYS_SLEEP (`dt` reads short, maybe near 0). The `back` crumb's four PMU reads (WAKEUP_STAT/2, INFORM, 0x880) did not finish | Unlikely: the CAL exit's first writes go to the same PMU |
 | `back` | Back in C; `stat` is the earliest wake status read after the return. The stop is in the wake status read (PMU, ALIVE EINT_PEND) or the pad restore (the FSYS0/FSYS1/PERIC0/PERIC1 GPIO registers and their clocks). CL0 is not re-armed yet (4.9's order, 26.9.2): **dark, no self-reset** | The pad restore against 4.9's pinctrl syscore restore (20.1) |
 | `pads` | The CAL exit or earlywakeup hangs: the retention release, DRCG, the save-list restore (26.9.2). Dark, no self-reset | The CAL tables are identical to 4.9's: the APM side, or a block's register that does not answer |
-| `cal` with CL0 armed | The CL0 re-arm hangs (`s3c2410wdt_crownlte_deep_return()`, its proof waits at most 50 ms for one WTCNT tick). Dark | The CMU_PERIS restore (QCH_CON_WDT_CLUSTER0) in `cal`'s ret |
-| `wdt` (or `cal` with CL0 not armed) | A syscore resume before ours hangs: cpu_pm (GIC CPU interface, arch timer), timekeeping (the MCT broadcast's `tick_resume`), sched_clock, irq_pm, pinctrl's EINT wake. With CL0 armed: a self-reset within its count (80 s) and the shim's bounce | Bisect that group. They now run after the CAL exit, as on 4.9 |
-| `sys` | Our syscore resume hangs before the AP RTC take-back or, without it, in the masks, the CPU0 disarm, the routing or the ping. Self-reset (CL0) | - |
-| `rtc` | The masks, the CPU0 disarm, the routing, the ping or the wakeup report hang. Self-reset | - |
+| `cal` | The CAL exit returned (`exit=<ret>`). With `retry=N` (N > 0): **the outputs' DAT retry hangs** (`samsung_pinctrl_sys_sleep_dat_retry()`, `exynos9810-sleep.c:1835`: the N banks' GPIO registers and clocks after the retention release). With `retry=0` no retry runs; the only access left before `dat` is the `dat` crumb's AP RTC tick read (AP RTC armed, CAL exit 0): its APB clock did not come back. Dark, no self-reset | The GPIO controller of the banks in the pads note (20.8), or CMU_APM's APBIF_RTC (26.8.1) |
+| `dat` with CL0 armed | The CL0 re-arm hangs (`s3c2410wdt_crownlte_deep_return()`, its proof waits at most 50 ms for one WTCNT tick). Dark | The CMU_PERIS restore (QCH_CON_WDT_CLUSTER0) in `cal`'s ret |
+| `wdt` (or `dat` with CL0 not armed) | A syscore resume before ours hangs: cpu_pm (GIC CPU interface, arch timer), timekeeping (the MCT broadcast's `tick_resume`), sched_clock, irq_pm, pinctrl's EINT wake. A self-reset within the count (80 s) and the shim's bounce only if `wdt` shows `deep_return=1` or `0` (a proven watchdog). With `-5` or `-16` (or no `wdt`, CL0 not armed) no watchdog is proven: **no self-reset is predicted, dark** | Bisect that group. They now run after the CAL exit, as on 4.9 |
+| `sys` | Our syscore resume hangs before the AP RTC take-back or, without it, in the masks, the CPU0 disarm, the routing or the ping. Self-reset only after `wdt deep_return=1` or `0`; otherwise dark | - |
+| `rtc` | The masks, the CPU0 disarm, the routing, the ping or the wakeup report hang. Self-reset only after `wdt deep_return=1` or `0`; otherwise dark | - |
 | `done`, then `Enabling non-boot CPUs ...` and the usual thaw lines | The resume works. Any later stop is in the thaw or the device resume, and both print | Read the thaw lines (F11-F13) and the device lines as usual |
 
 The `wdt` crumb (`deep_return=<r> found=<WTCON before> wtcon=<after> cnt=<a>-><b>/<us>us
@@ -4141,16 +4144,29 @@ pmu=<0x408>/<0x40c>`):
 
 | `deep_return` | Means |
 |---|---|
-| 1 | CL0 was re-armed (lost in SYS_SLEEP, as expected: `found` near 0x8021) and its proof holds: `cnt` goes down, `pmu` shows bit 24 clear in both |
-| 0, after a `dt` of seconds | The block kept its setup across SYS_SLEEP and was proven counting with its reset routed: 26.2 (b)'s CL0 argument is wrong, re-read r24 |
-| -5 | Re-armed but not proven: `cnt` did not move (no counter clock) or `pmu` shows the reset disabled or masked. Nothing resets a later hang; the note at the first CPU_ON is an error |
-| -16 | The sleep watch's recovery owns CL0, or no reload is allowed (an error note) |
+| 1 | CL0 was re-armed (lost in SYS_SLEEP, as expected: `found` near 0x8021) and its proof holds: `cnt` goes down, `pmu` shows bit 24 clear in both. A later hang self-resets |
+| 0, after a sleep of seconds (`suspended`, AP RTC ticks) | The block kept its setup across SYS_SLEEP and was proven counting with its reset routed: 26.2 (b)'s CL0 argument is wrong, re-read r24. A later hang self-resets |
+| -5 | Re-armed but not proven: `cnt` did not move (no counter clock) or `pmu` shows the reset disabled or masked. **No proven watchdog: no self-reset is predicted**, a later hang stays dark; the note at the first CPU_ON is an error |
+| -16 | The sleep watch's recovery owns CL0, or no reload is allowed (an error note). **No proven watchdog here: no self-reset is predicted** |
+
+The sleep length (fix3, Sol R2-2). `ret`'s `dt` is not it (above). Use, in this order:
+- the plan line's `suspended <ms>`: boottime minus monotonic across the suspend, the sleep time
+  timekeeping injected from the S2MPS18 RTC (rtc0) at resume;
+- with the AP RTC armed and its APB clock back (`cal exit=0` or `earlywakeup=0`): the `dat`
+  crumb's `aprtc=+<hex>`, the AP RTC ticks since the arming at 2048/s (0x7800 = 15 s,
+  0xa000 = 20 s). It is written before the CL0 re-arm and every syscore resume, so a resume that
+  hangs later still has it. The same count is in the `rtc` crumb's `tick=+<hex>` and in the
+  26.8 line's `ticks +N (M ms)`. All three start at the arming in `.prepare_late`, a few ms
+  before the call. Without `aprtc=` (AP RTC not armed, or the CAL exit failed) only `suspended`
+  is left, and a dark try has no elapsed time at all.
 
 A PASS is the r24 plan with try 1 sleeping to the alarm, in this order:
-- `deep cycle: slept ... wake irq 84`, near 15000 ms;
-- the `ret` crumb with `dt=` about 15 s; the `back` crumb with `stat` bit 0;
-- `pads` with ok=1, `cal exit=0`, `wdt deep_return=1` with `cnt` going down, and the CL0 note;
-- `sys`, the `rtc` crumb with `INTP=0`, `done`, and the 26.8 line `woken by EINT (bit 0 ...)`;
+- `deep cycle: slept ... wake irq 84`, and the plan line's `suspended` near 15000 ms;
+- the `back` crumb with `stat` bit 0;
+- `pads` with ok=1, `cal exit=0` (any `retry=`), `dat left=0 aprtc=+` about 0x7800 (15 s),
+  `wdt deep_return=1` with `cnt` going down, and the CL0 note;
+- `sys`, the `rtc` crumb with `INTP=0` and `tick=+` about 0x7800, `done`, and the 26.8 line
+  `woken by EINT (bit 0 ...)`;
 - every thaw line;
 - Bluetooth working.
 
@@ -4158,19 +4174,30 @@ Which wake ended each deep try (26.8.4). WAKEUP_STAT bit 0 only says "an EINT th
 enabled": the PMIC line (gpa0-1, the S2MPS18 IRQ, Linux IRQ 84) or the power key (gpa2-4). That it
 was the PMIC RTC alarm needs all four of: the `back` crumb's `stat` (the earliest read after the
 return), the `smc` crumb's `stat` at the entry (it must be 0/0, else the bit was set before the
-sleep, 24-25), the elapsed time (`ret` `dt` and the plan's `suspended`, about the alarm's 15 s), and
-`wake irq 84` in the plan line.
+sleep, 24-25), the elapsed time (the plan's `suspended` and the AP RTC ticks above, about the
+alarm's 15 s; not `ret`'s `dt`), and `wake irq 84` in the plan line. Bit 1 says only that the AP
+RTC alarm was pending when the APM serviced the wake. Three more inputs tell the cases apart:
+- IRQ 84 after the resume: the plan line's `wake irq`, and IRQ 84's count in `/proc/interrupts`
+  if the run reads it before and after. The PMIC interrupt on gpa0-1 is level low
+  (`drivers/mfd/s2mps18-acpm.c:46`) and stays asserted until the S2MPS18 driver services it, so
+  a PMIC alarm that fired during the sleep is still handled as IRQ 84 right after the resume,
+  even if its EINT never woke the PMU;
+- the PMIC RTC alarm state after the resume: whether the S2MPS18 RTC alarm interrupt was
+  handled (its count in `/proc/interrupts`, if read). The plan line's `fired 1` is not that
+  state: Linux's boottime alarm expires by itself once the resume passes the alarm time;
+- the owner's report of which key they pressed, if any (Power is gpa2-4, an EINT on bit 0).
 
-| Sleep length (`ret` `dt`, plan `suspended`, 26.8 `ticks`) | WAKEUP_STAT (`back` `stat`; `smc` `stat` at the entry) | Reading |
+| Sleep length (plan `suspended`; AP RTC ticks: `dat` `aprtc=`, `rtc` `tick=`, 26.8 `ticks`) | WAKEUP_STAT (`back` `stat`; `smc` `stat` at the entry) | Reading |
 |---|---|---|
-| about 15 s | bit 0; 0/0 at the entry; `wake irq 84` | The PMIC RTC alarm woke it through gpa0-1. The AP RTC was taken back unfired (`INTP 0`) |
-| not about 15 s | bit 0; 0/0 at the entry | Another EINT: the owner's key (gpa2-4) or another enabled pin. Read the wake IRQ and the 26.8 line; not the alarm |
-| any | bit 0 already in `smc`'s `stat` | The bit was set before the sleep (24, 25): no evidence about the wake. Check `dt` |
-| about 20 s | bit 1 only, `INTP 0x2 (fired)` | **The PMIC/EINT wake path is dead, and the resume works.** Look at gpa0-1 in SYS_SLEEP: the PMIC IRQ line, the 0x60c bit, the alive filter |
-| about 20 s | bits 0 and 1 | Both fired before the APM serviced the wake: the PMIC alarm came late, or the APM woke late. Compare `wake ... ms from the alarm` with 15 s |
+| about 15 s | bit 0; 0/0 at the entry; `wake irq 84`; no key pressed | The PMIC RTC alarm woke it through gpa0-1. The AP RTC was taken back unfired (`INTP 0`) |
+| not about 15 s | bit 0; 0/0 at the entry | Another EINT: the owner's key (gpa2-4) or another enabled pin. Read the wake IRQ, the owner's report and the 26.8 line; not the alarm |
+| any | bit 0 already in `smc`'s `stat` | The bit was set before the sleep (24, 25): no evidence about the wake. Check the sleep length |
+| about 20 s | bit 1 only, `INTP 0x2 (fired)` | **The AP RTC woke this attempt, and the resume works from that wake.** By itself it shows neither that the PMIC alarm fired nor that the EINT path is dead. Then: (a) IRQ 84 handled right after the resume and the S2MPS18 RTC alarm handled: the PMIC alarm fired and held its line, but bit 0 was not set, so the EINT wake did not reach the PMU. Look at gpa0-1 in SYS_SLEEP: the 0x60c bit, the alive filter, the pad. (b) No IRQ 84 and no S2MPS18 RTC alarm after the resume: the PMIC alarm did not fire, or never reached its IRQ line (the PMIC side: the alarm setup, the S2MPS18 IRQ mask), so the EINT path was not tested. (c) Nothing about IRQ 84 read: undecided between (a) and (b) |
+| about 20 s | bits 0 and 1 | Both were pending when the APM serviced the wake. Bit 0 may be the owner's Power key (gpa2-4), not the PMIC alarm: if the owner pressed a key, the try says nothing about the PMIC path. With no key, IRQ 84 handled and the S2MPS18 RTC alarm handled: the PMIC alarm came late, or the APM woke late; compare `back ... ms from the alarm` with 15 s and 20 s |
 | dark, the owner's restart | the last crumb is `smc` | Neither input brought it back to C (the `smc` row above). The two s1c tries (26.8.1) read the same way |
-| dark, the owner's restart | the last crumb is `ret`, `back`, `pads` or `cal` | It woke (`back` `stat` is the source) and the resume hangs before CL0 is re-armed (26.9.2) |
-| dark, then a self-reset | the last crumb is `wdt`, `sys` or `rtc` | It woke; the hang is after the CL0 re-arm (the first table) |
+| dark, the owner's restart | the last crumb is `ret`, `back`, `pads`, `cal` or `dat` | It woke (`back` `stat` is the source) and the resume hangs before CL0 is re-armed (26.9.2); `cal` with `retry=N` is the DAT retry (the first table) |
+| dark, the owner's restart | the last crumb is `wdt` with `deep_return` -5 or -16, or `sys` or `rtc` after such a `wdt` (or with CL0 not armed) | It woke; the hang is after the CAL exit, with no proven watchdog, so no self-reset was expected (the first table) |
+| dark, then a self-reset | the last crumb is `wdt` with `deep_return` 1 or 0, or `sys` or `rtc` after it | It woke; the hang is after the CL0 re-arm (the first table) |
 
 ### 26.8 deepret-a add-on: the AP RTC as a second wake input (TRIAL ONLY)
 
@@ -4233,6 +4260,8 @@ input itself works in SYS_SLEEP.
   - The ownership flag is set before the first write (for the panic notifier).
   - The writes: INTP bit 1 (write 1 to clear) if it is set; ALMSEC; RTCALM 0x41 (ALMEN | SECEN).
     Both are read back. On a mismatch: disarm, a MISMATCH line, and 0x610 is not touched.
+    fix3 (26.10): first RTCALM 0 and the INTP clear, both read back, whatever the sample showed;
+    only then ALMSEC and RTCALM 0x41.
   - Then 0x610, as 25 does 0x644: the value is saved, the DT value without bit 1 is written and read
     back, all in one line. The line says MISMATCH on a write error, or on a read back that differs
     outside bit 12 (which reads 0).
@@ -4254,6 +4283,8 @@ input itself works in SYS_SLEEP.
     RTC is not touched before the point where 4.9 had its APM block back. Reading it right after the
     return could stall on an unrestored clock, and the `wdt` crumb would then misplace that stall in
     the syscore resumes before ours. `.enter` never touches the AP RTC; the test checks that.
+    fix3 (26.10): the one exception is the `dat` crumb's CURTICCNT read at the end of the CAL exit
+    helper, only while the APB flag is clear (a CAL exit or earlywakeup that returned 0, 26.9).
 - **The `.wake` lines** (after 25's 0x644 restore, before any pads restart):
   - `deep cycle: AP RTC alarm (+20 s, ALMSEC 0x..) taken back after the CAL exit|at .wake: INTP <x>
     (fired|not fired), BCDSEC a -> b, ticks +N (M ms), WAKEUP_STAT <x>: woken by EINT (bit 0 ...) |
@@ -4268,7 +4299,7 @@ input itself works in SYS_SLEEP.
     the re-armed CL0's reset, and the alarm is left armed.
   - It then matches once a minute until a PINRESET (the owner's Power + Vol Down clears it, 3.8).
     4.9 masks bit 1 in SYS_SLEEP, so Lineage's sleep does not see it; SPI 31 has no 4.9 handler. The
-    next trial boot arms over a 0x41 leftover.
+    next trial boot arms over a 0x41 leftover (fix3: after turning it off and clearing INTP, 26.10).
   - fix2 (26.9.3): CL0 is now re-armed after the CAL exit, so a hang from the return to the CAL
     exit stays dark; and while the APB clock is not known to be on (a panic there, or a failed CAL
     exit) nothing touches the AP RTC, so the alarm stays armed in the same way.
@@ -4303,7 +4334,8 @@ input itself works in SYS_SLEEP.
 - **`sleepu-plan-test.py`**: PASS, with 3 new checks (mapped once with a plan; never without a plan or
   without the PM notifier). Mutants: 33 of 33 (3 new).
 - **`e9810-sleep-watch-test.sh`**: 482995 checks, unchanged, passing.
-- **Mutants** (`/mnt/ssd/rtc2-mutants.py` on gekko, outside the tree): 48 of 49 killed.
+- **Mutants** (`/mnt/ssd/deepret-a-fix3/rtc2-mutants.py` on gekko, moved there in 26.10, outside the
+  tree): 48 of 49 killed.
   - The survivor drops the bit 12 mask from the 0x610 restore's comparison. It is equivalent: the
     saved value is itself a read back of 0x610, so bit 12 reads 0 in both.
 - W=1 clean: `exynos9810-sleep.o`.
@@ -4316,16 +4348,24 @@ input itself works in SYS_SLEEP.
 
 #### 26.8.4 Reading r25
 
-The table at the end of 26.7 gives the readings:
-- about 15 s with bit 0: the PMIC wake works;
-- about 20 s with bit 1 and `INTP 0x2 (fired)`: the PMIC/EINT wake path is dead and the resume works;
+The table at the end of 26.7 gives the readings (fix3, Sol R2-4, rewrote the first two):
+- about 15 s with bit 0, `wake irq 84` and no key pressed: the PMIC wake works;
+- about 20 s with bit 1 only and `INTP 0x2 (fired)`: the AP RTC woke this attempt and the resume
+  works. Whether the PMIC alarm fired, and so whether the EINT path is dead, needs IRQ 84 and the
+  S2MPS18 RTC alarm after the resume (26.7, the bit 1 row: cases (a), (b), (c));
+- bits 0 and 1: bit 0 may be the owner's Power key; it is the PMIC only with no key pressed and
+  IRQ 84 handled;
 - dark with `smc` last: neither input brought it back, or the resume dies before C.
 
 Notes on the numbers:
-- **The sleep length.** Take it from the plan line's `suspended` and from the 26.8 `ticks` (32 kHz).
-  The `back` crumb's `dt` counts CNTPCT. If that counter stops in SYS_SLEEP (TCXO off), `dt` reads short.
-- **A late AP RTC wake.** With bit 1 the plan verdict reads `wake-irq-not-s2mps18` (INCONCLUSIVE) and
-  the step ends: the AP RTC has no Linux IRQ. The 26.8 line is the evidence.
+- **The sleep length.** Take it from the plan line's `suspended` (timekeeping's sleep time from the
+  S2MPS18 RTC) and from the AP RTC ticks at 2048/s: the `dat` crumb's `aprtc=+` (fix3), the `rtc`
+  crumb's `tick=+` and the 26.8 line's `ticks`. The `ret` crumb's `dt` counts CNTPCT, which the
+  trial DT declares stopped in suspend (`arm,no-tick-in-suspend`): it is not the sleep.
+- **A late AP RTC wake.** With bit 1 only, the plan verdict usually reads `wake-irq-not-s2mps18`
+  (INCONCLUSIVE) and the step ends: the AP RTC has no Linux IRQ. The 26.8 line is the evidence. If
+  the PMIC alarm fired too (case (a)), IRQ 84 can still be handled during the resume and show up
+  as the wake IRQ; then the sleep length and the 26.8 line's bit 1 decide.
 - **A dark try** says nothing new about the AP RTC: s1c-r4 and s1c-r7 were dark with it too. What is
   new is the `smc` or `back` crumb.
 
@@ -4441,7 +4481,8 @@ restored (item 1).
    - **What clears an alarm left armed (also after a warm boot):**
      - Nothing wakes from it. 4.9's mode-8 mask and the daily DTs' 0x610 (0xD00F7E7E) mask bit 1 in
        SYS_SLEEP. SPI 31 has no handler on either kernel, so INTP only sets once a minute.
-     - The next trial boot's arming accepts the 0x41 leftover and rewrites ALMSEC and INTP.
+     - The next trial boot's arming accepts the 0x41 leftover and rewrites ALMSEC and INTP
+       (fix3, 26.10: RTCALM 0 and INTP cleared and read back first).
      - A PINRESET (Power + Vol Down) clears the block (suspend-s1.md 3.8).
 4. **MED, `deep_return=0` checked only WTCON and WTDAT** (`s3c2410_wdt.c:1731` on c829f95eb).
    - `s3c2410wdt_crownlte_deep_return()` (`s3c2410_wdt.c:1724`) now calls
@@ -4516,8 +4557,8 @@ reading.
     (re-armed, 1); the counter clock gated (-EIO, NOT_COUNTING); the proof cleared on -EPERM and
     -ENODEV.
   - Mutants: 59 of 59 (4 new, 3 updated).
-- **Mutants** of the sleep driver (`/mnt/ssd/fix2-mutants.py` on gekko, outside the tree): 25 of 25
-  killed.
+- **Mutants** of the sleep driver (`/mnt/ssd/deepret-a-fix3/fix2-mutants.py` on gekko, moved there
+  in 26.10, outside the tree): 25 of 25 killed.
   - The order: the CAL exit back in syscore resume; CL0 before it; the CAL exit only after a real
     sleep; the pads or the wake status after the CAL; a CAL exit without the SMC.
   - The gate: `back` ungated; a PMU read in `ret`; no `ret`; `back` before `ret`.
@@ -4540,3 +4581,140 @@ reading.
   - vmlinux `3b1bff210e78b318b12794285a2deaee3d6c7f621c274efde4f149aec5426d30`;
   - System.map `3d4ec2c99ce03df89f57d1cfb8948dacab0a2ecadfaaedacd175cf28f9e463fb`.
 - This supersedes 26.8.3's Image. The sleepu DTB stays 83a66b3d. Build only, not run.
+
+### 26.10 fix3 (Sol R2 on bf13fb7c4: CHANGES, 2026-11-27)
+
+Sol R2 found one code fault and three overstated readings. Code: b5fcc1339
+(`drivers/soc/samsung/exynos9810-sleep.c` and its tests). Line numbers below are b5fcc1339's.
+
+#### 26.10.1 Sol R2 items
+
+1. **MED FAULT, a leftover alarm can leave a stale pending bit** (`:1541-1564` on bf13fb7c4).
+   - The arming sampled RTCALM and INTP, accepted a 0x41 leftover, and cleared INTP only if the
+     sample showed it set. The leftover's comparator stayed on through that, so a match after the
+     sample left INTP set. The new alarm then read as fired.
+   - Now (`e9s_trial_aprtc_arm()`, `:1521`): after the checks, owned (`:1558`), then
+     `e9s_aprtc_off()` (`:1567`, the function at `:1428`): RTCALM 0 first, then the INTP
+     write-1-to-clear, both read back. This runs every time, whatever the sample showed.
+   - If they read back clear: owned again (`:1573`), then ALMSEC and RTCALM 0x41 as before.
+   - If not: not armed and 0x610 not touched, with one line:
+     `deep cycle: AP RTC alarm NOT armed: RTCALM 0 and the INTP clear before the arming did not read
+     back (RTCALM <x> INTP <x>, were <x> <x>): no AP RTC alarm for the rest of this boot, the PMIC
+     RTC (EINT) is the only timed wake MISMATCH`.
+     The off helper's own failure path applies: `aprtc_stuck` (no later arming this boot), the
+     ownership kept (the panic notifier tries again), and ALMSEC 0x7f if ALMEN stays on.
+   - Cost: two writes and two reads per trial deep cycle. Daily DTs never map the block.
+2. **MED, `ret` `dt` is not the elapsed sleep** (`sleep-1.md:4130`, `:4151`, `:4161` on
+   bf13fb7c4).
+   - The trial DT has `arm,no-tick-in-suspend` (`exynos9810-crownlte-sleep1.dtsi:128`), so CNTPCT
+     is not assumed to count in SYS_SLEEP. 26.7 now takes the sleep from the plan line's
+     `suspended` (boottime minus monotonic: timekeeping's sleep time from the S2MPS18 RTC) and
+     from the AP RTC ticks. The PASS is about 15 s on those, not on `dt`.
+   - The `back` crumb cannot carry the AP RTC ticks: it runs before the CAL exit, while the APB
+     flag is set (26.9). The new `dat` crumb (item 3) can, so it does:
+     `aprtc=+<ticks since the arming>` (2048/s). It is one CURTICCNT read (`:1851`), only with
+     the alarm armed and the flag clear, that is, after a CAL exit or earlywakeup that returned 0.
+     It is written before the CL0 re-arm and every syscore resume.
+   - The `rtc` crumb (`:2427`, `tick=+`) and the 26.8 line (`ticks`) keep the same count. Those
+     two come later.
+3. **MED FAULT, the last-crumb table** (`sleep-1.md:4133-4136` on bf13fb7c4).
+   - A last `cal` meant either the outputs' DAT retry (`:1835`) or the CL0 re-arm.
+     - `cal` now carries `retry=<banks>` (`:1817`): the banks the retry rewrites next, 0 when no
+       retry runs (no mismatch, or an incomplete restore, which restarts at `.wake`).
+     - The new `dat` crumb ends `e9s_deep_exit()` (`:1851`, `:1854`): `left=<banks still wrong>`,
+       plus `aprtc=` (item 2).
+     - So a last `cal` with `retry=N` is the DAT retry. A last `cal` with `retry=0` leaves only
+       `dat`'s AP RTC read. A last `dat` is the CL0 re-arm (with CL0 armed) or the syscore
+       resumes before ours (without).
+   - A last `wdt` with `deep_return` -5 or -16 means no proven watchdog. No self-reset is
+     predicted, and the same holds for a later `sys` or `rtc`. 26.7's tables say so: the
+     `deep_return` table and two "dark" rows, one with and one without a self-reset.
+4. **MED FAULT, the bit 1 and bits 0+1 readings** (`sleep-1.md:4169-4170`, `:4319-4321` on
+   bf13fb7c4).
+   - Bit 1 alone shows that the AP RTC woke this attempt and that the resume works from that
+     wake. It does not show that the PMIC alarm fired, or that the EINT path is dead.
+   - The bit 1 row now splits on IRQ 84 and the S2MPS18 RTC alarm after the resume. The PMIC
+     interrupt is level low (`drivers/mfd/s2mps18-acpm.c:46`), so an alarm that fired is still
+     handled right after the resume:
+     - handled: the PMIC fired and bit 0 never came, so the EINT wake failed;
+     - not handled: the PMIC alarm did not fire, and the EINT path was not tested;
+     - not read: undecided.
+   - With bits 0 and 1, bit 0 may be the owner's Power key (gpa2-4). The row now asks for the
+     owner's report and IRQ 84. The plan line's `fired 1` is not the PMIC alarm's state: Linux's
+     boottime alarm expires by itself once the resume passes the alarm time.
+   - 26.8.4's summary follows the table.
+
+#### 26.10.2 Crumbs after fix3
+
+Every deep cycle of a trial plan writes at most 11 crumbs: 26.9.4's ten plus `dat`.
+
+| Step | Where (b5fcc1339) | Fields |
+|---|---|---|
+| `enter` | `:1882` | - |
+| `smc` | `:1990` | as 26.9.4 |
+| `ret` | `:2003` | as 26.9.4; `dt` is CNTPCT, not the sleep |
+| `back` | `:2006`, trial only | as 26.9.4 |
+| `pads` | `:1811` | as 26.9.4 |
+| `cal` | `:1817` | `exit=` or `earlywakeup=` the ret, **`retry=`** the banks the DAT retry rewrites next |
+| **`dat`** | `:1851`/`:1854`, the end of `e9s_deep_exit()` | `left=` the banks still wrong after the retry; `aprtc=+` the AP RTC ticks since the arming, when armed and its APB clock is back |
+| `wdt` | `:2043`, CL0 armed only | as 26.9.4 |
+| `sys` | `:2403` | - |
+| `rtc` | `:2427`, AP RTC armed only | as 26.9.4 |
+| `done` | `:2442` | as 26.9.4 |
+
+#### 26.10.3 Tests and build
+
+- **`e9810-sleep-test.sh`**: 849 checks.
+  - Undo test scenarios: 71 undo, 21 thaw-log, 11 wake status clear, 7 window, 9 trial mask,
+    15 crumb (3 new) and 39 AP RTC (3 new). Every crumb order now has `dat` after `cal`.
+  - The AP RTC model gained a comparator. An enabled alarm matches once, at the Nth AP RTC
+    access after the first INTP read, while ALMSEC still holds the leftover's value.
+  - New AP RTC scenarios:
+    - a 0x41 leftover that matches at each of the 10 accesses after the sample. The alarm ends
+      armed with INTP clear in every case, and the take-back reads `INTP 0 (not fired)`. Only
+      the matches at the first two accesses happen; the comparator is off from the third;
+    - a stale INTP that does not clear: not armed, one line, 0x610 untouched, still owned. The
+      panic notifier retries, and the next cycle refuses with `an earlier disarm did not read
+      back`;
+    - a leftover whose RTCALM does not go to 0: not armed, ALMSEC 0x7f.
+    - From a clean block, the arming now writes RTCALM 0, INTP, ALMSEC and RTCALM 0x41.
+  - New crumb scenarios:
+    - a DAT retry: `cal exit=0 retry=2`, the retry runs with six crumbs written (`cal` last),
+      then `dat left=1`, and CL0 is re-armed with seven written;
+    - a retry that takes every bank: `left=0`;
+    - an incomplete restore: no retry, `retry=0`.
+  - `dat`'s `aprtc=+7800` (15 s) and `+a000` (20 s), and `+0` on an early return. With a failed
+    CAL exit, `dat` has no `aprtc=` and the AP RTC is not touched.
+  - New structure checks:
+    - in the arming: owned, `if (e9s_aprtc_off())` with its return, owned again, then ALMSEC
+      and RTCALM 0x41, with no other INTP or RTCALM write and no AP RTC access in between;
+    - `.enter` never touches the AP RTC;
+    - `e9s_deep_exit()` has exactly one AP RTC access, the CURTICCNT read under
+      `c->aprtc_armed && !READ_ONCE(e9s.aprtc_apb_off)`. It comes after the flag clear and the
+      DAT retry, in the `dat` crumb, which is the helper's last statement;
+    - the `cal` crumb's retry count.
+- **Mutants** (`/mnt/ssd/deepret-a-fix3/fix3-mutants.py` on gekko, outside the tree): 17 of 17
+  killed by the suite. All 17 are also killed by the undo test alone, without the structure
+  checks.
+  - The arming (5): no disarm; the old clear from the sample; a failed disarm still arms; the
+    result ignored; not owned again.
+  - The off helper (3): INTP cleared before RTCALM 0; INTP or RTCALM not read back.
+  - The failure line without MISMATCH (1).
+  - The crumbs (8): no `dat`; `dat` before the retry; `cal` without the count; the count with
+    the pads not restored; `left` from before the retry; the AP RTC read with the flag set; the
+    ticks not since the arming; CL0 before the end of the CAL exit.
+  - fix2's set (`/mnt/ssd/deepret-a-fix3/fix2-mutants.py`): 25 of 25. Two patterns are anchored
+    on the new `cal` comment (`fix2-mutants-fix3.py`, 2 of 2); the other 23 are unchanged.
+- **Unchanged and passing:**
+  - wdt model (`crownlte-wdt-rearm-test.py`), sleepu plan, sleep watch;
+  - pad restore 39, EINT 102;
+  - BT sleep 9, UART resume 9, UART ops 17, UART startup 9;
+  - loglimit.
+- **W=1 clean:** `exynos9810-sleep.o`.
+- **Image** from b5fcc1339 (`make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, config
+  31502178 unchanged):
+  - Image `419eadb539528ae08f005463f47afb65df53b26ef748a285bedfabe7c4bd961f` (33808392 bytes);
+  - vmlinux `f064b8c3c3a1f64657d94abf50a921caed615ec53f210d274835c0202f937cf4`;
+  - System.map `61f90e8add927f880e4e6fa76d6553a118efd0f32b880a2f00e5096069124d07`.
+- This supersedes 26.9.5's Image. The sleepu DTB stays 83a66b3d. Build only, not run.
+- The rtc2 and fix2 mutant scripts moved from `/mnt/ssd/` to `/mnt/ssd/deepret-a-fix3/`.
