@@ -377,8 +377,9 @@ and change no wake mask):
   bit N -> GIC SPI, 0 = none, each at most 987 (INTID 1019); 4.9's `extra_wakeup_stat_irqno`
   `wakeup_stat4`, `<100 98 35 422 422 108>`. Missing, empty, more than 32 cells, unreadable or
   an SPI above 987: one warning (`samsung,wakeup-stat2-irqno missing or invalid (<n>):
-  WAKEUP_STAT2 bits are logged raw`), every bit logs as `wakeup: WAKEUP_STAT2 bit N (SPI -1, no
-  Linux IRQ)`, and the driver probes on. Checked by `e9810_wakeup_stat2_table()` (host test).
+  WAKEUP_STAT2 bits are logged raw`), no bit maps to an IRQ, and the driver probes on. Checked by
+  `e9810_wakeup_stat2_table()` (host test). The bits without a Linux IRQ are logged together in
+  one line, `wakeup: WAKEUP_STAT2 <status>: bits <mask> have no Linux IRQ` (23.8).
 
 ## 7. OWNER GATE S-RTC: the PMIC RTC as the alarm RTC (sleep1-rtc DTB only)
 
@@ -2890,10 +2891,11 @@ USB/charger are unchanged.
     Then the clock request was not the source (or the stop did not hold), and the next item is
     the UART interrupt and the second bit (bit 4).
 - If anything in WAKEUP_STAT2 still wakes: `Resume caused by IRQ 80` (or `wakeup: WAKEUP_STAT2
-  bit N (SPI S, no Linux IRQ)`) names it. The old `WAKEUP_STAT bit 31 (SPI -1 ...)` line may
+  <status>: bits <mask> have no Linux IRQ`, one line since fix round 3, 23.8) names it. The old `WAKEUP_STAT bit 31 (SPI -1 ...)` line may
   still print when bit 31 is set: it is not the source (23.2).
 - **UCON at the entry (fix round 2, 23.7).** Before each deep cycle's `deep: CPU_SUSPEND`, one
-  line for the BT UART (and one for any other Exynos9810 UART that is bound):
+  line for the BT UART (and one for any other Exynos9810 UART that is bound and is not a
+  console, 23.8):
   `... 10840000.serial: UART deep suspend: UCON 0xf3c5 -> 0xf3c0 (RX/TX IRQ modes off), UINTM
   0xf`.
   The value after the arrow is read back and must have bits 0 and 2 clear (r21's UCON was
@@ -2936,6 +2938,9 @@ USB/charger are unchanged.
   codec reset behind the driver.
 - (21.5) TX bytes at deep entry for a wake-enabled tty, and a stuck RX/TX source with sparse
   real work: unchanged.
+- (23.8) **A board with a UART console behind an Exynos9810 USI with `samsung,clkreq-on`.** That
+  port keeps its UCON and its USI keeps the clock request in a deep suspend, so the request can
+  still end each SYS_SLEEP at once, as in r21. Known limitation, not crownlte (no UART console).
 
 ### 23.7 Fix round 2 (Sol R1 on c73047270: CHANGES, 2026-11-26)
 
@@ -2987,7 +2992,8 @@ USB/charger are unchanged.
      whenever a context was saved. A deep cycle refused or woken later resumes normally. A
      failed port saves nothing and writes nothing, as before.
    - s2idle is unchanged.
-   - Cost: a `no_console_suspend` console on such a port drops its lines from suspend_noirq to
+   - Cost (**withdrawn in fix round 3, 23.8:** a console port is now left alone): a
+     `no_console_suspend` console on such a port drops its lines from suspend_noirq to
      the restore of a deep cycle. It does not wait: `s3c24xx_port_configured()` (`:2970`) sees
      the modes off and `s3c24xx_serial_console_write()` returns. Before this fix it printed
      until SYS_SLEEP. No crownlte DT puts a console on a UART (no `stdout-path`, no `console=`),
@@ -3029,3 +3035,106 @@ System.map `d875812666a14bf40f446cec41b24562a9a0d03882b8ef515d23199b9286858a`. N
 the sleepu DTB stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`
 (`/mnt/ssd/wake31-a-out/sleepu-wake31-a.dtb`). Build only, not run. What r22 must show: 23.5,
 updated (the UCON line at the entry, s2idle without the stop).
+
+### 23.8 Fix round 3 (Sol R2 on 4784a38e4: CHANGES, 2026-11-26)
+
+Sol R2 confirmed the round-2 order (mask, UCON clear, wrapper stop), the deep-only test and the
+resume and abort paths. Its three findings:
+
+1. **HIGH NORMAL, `samsung_tty.c:3041`: a console write could race the UCON clear.**
+   `s3c24xx_serial_console_write()` reads UCON before it takes the port lock (`:3052`), so a
+   write could pass `s3c24xx_port_configured()` and then wait in the unbounded TX-ready loop
+   (`s3c24xx_serial_console_putchar()`, `:3031`) after round 2 had cleared the TX mode.
+2. **MED NORMAL, `samsung_tty.c:2660` and `e9810-uart-ops-test.py:1188`: console output was
+   dropped** from a deep suspend_noirq to the restore (and over an aborted suspend). The test had
+   been changed to expect that.
+3. **LOW FAULT, `exynos9810-sleep.c:1523`: one note per raw WAKEUP_STAT2 bit.** The notes share
+   the 16-entry buffer (`E9S_NOTES`) with the cycle's other lines, so many raw bits push those out.
+
+**Decision.** Both console findings exist only for a UART console, and crownlte has none. No
+locking is added. A console port is left in a deep suspend as before 5b40ceb67: no UINTM or UCON
+change in the UART driver, and no wrapper stop for its USI.
+
+**Fix 3d6c3d0ec (items 1 and 2).**
+- `exynos9810_uart_suspend_noirq()`: `deep = deep && !uart_console(port)`
+  (`samsung_tty.c:2634`). The mask, the UCON clear and the `UART deep suspend` line run only when
+  `deep` is set (`:2666`, `:2679`).
+- The wrapper learns this per suspend from the UART, by the UART telling it. Each
+  suspend_noirq of the UART sends one report, right after that test and before the failed-port
+  return (`:2635`): `exynos9810_usi_uart_may_stop(dev, deep)`. The function is at
+  `exynos-usi.c:463` and is declared in `exynos9810-sleep.h:825`, with
+  `IS_REACHABLE(CONFIG_EXYNOS_USI)`. It writes the report only into a parent bound to the
+  exynos-usi driver. Any other parent is a no-op.
+- `exynos_usi_suspend_noirq()` (`exynos-usi.c:409-418`) runs after its children. It takes the
+  report once (reads it, then clears it) and stops the clock request only on a true report. The
+  other conditions are as in round 2: 9810, UART mode, CLKREQ_ON, PM_SUSPEND_MEM. So a port that
+  is not a console behaves as in round 2, a failed one included: it saves and writes nothing,
+  and its wrapper is still stopped.
+- The order, resume and abort paths are unchanged:
+  - Order: report, mask and UCON clear in the child, then the stop in the parent.
+  - Resume: `exynos_usi_resume_noirq()` configures the block. The UART restore writes UCON back.
+  - Abort: a suspend aborted between the two suspend_noirq calls leaves a report but no stop.
+    The wrapper's resume_noirq does not run (it never suspended). The UART's next suspend_noirq
+    replaces the report before the wrapper reads it.
+- **Why no console write can see the TX mode off.** The only UCON write that turned the TX mode
+  off was round 2's clear, and console ports now skip it. Every other UCON write leaves the TX
+  mode set or sets it again in the same write:
+  - `enable_tx_pio()` and `enable_tx_dma()` (`:489-493`, `:509-512`) set it to CPU or DMA.
+  - The RX mode, loopback, break and clock-source writes do not touch it.
+  - `s3c24xx_serial_resetport()` writes `cfg->ucon` (`S5PV210_UCON_DEFAULT`, TX IRQ mode on).
+  - The context restore writes the saved value back.
+
+  A SYS_SLEEP reset (UCON 0) is fenced by `s3c24xx_serial_hw_ok()`, which the console write
+  checks before it reads UCON (`:3048-3052`).
+- **Known limitation.** A board with a UART console behind an Exynos9810 USI with
+  `samsung,clkreq-on` keeps that clock request in a deep suspend. Deep may still be ended at
+  once by it, as in r21. crownlte has no UART console (no `stdout-path`, no `console=`). It is
+  added to the open items in 23.6.
+
+**Fix c4b0d84e8 (item 3).** `e9s_report_wakeup()` collects the WAKEUP_STAT2 bits without a Linux
+IRQ into a mask and logs one note after the loop (`exynos9810-sleep.c:1524-1530`): `wakeup:
+WAKEUP_STAT2 <status>: bits <mask> have no Linux IRQ`. Mapped bits and the abnormal reason are
+unchanged. WAKEUP_STAT (word 1) keeps its per-bit lines.
+
+**Tests.**
+- `e9810-uart-ops-test.py`: 17 cases.
+  - Case 14 again expects a `no_console_suspend` console to print until SYS_SLEEP in a deep cycle.
+  - New case 17 runs the real `exynos_usi_suspend_noirq()` and `exynos9810_usi_uart_may_stop()`
+    with the UART and a USI_OPTION model.
+  - A console port in a deep suspend keeps UCON and UINTM, logs no line, prints, and its
+    wrapper keeps CLKREQ_ON (0x3).
+  - A plain port is masked and cleared, and its wrapper is stopped (0x5, one write, clocks off
+    again). A failed port's wrapper is stopped too (as in round 2).
+  - The report is taken once. s2idle stops nothing.
+  - A stale report from an aborted suspend is replaced by the console's next suspend_noirq.
+  - A parent that is not a USI wrapper is never written.
+- `e9810-uart-resume-test.py`: 9 cases. It adds the console case (no write, report false, the
+  restore sets only UINTM). It checks one report per suspend_noirq: true for a deep cycle (a
+  failed port included), false in s2idle.
+- `e9810-uart-startup-test.py`: 9 cases.
+- `e9810-sleep-test.sh`: 824 checks, 0 failures. Undo test 71 + 21 scenarios, the note buffer,
+  and the new wakeup report test. It runs the real `e9s_report_wakeup()` (extracted as
+  `real_report_wakeup()`):
+  - 32 bits with 4.9's table: two IRQ 80 reasons and one note with mask 0xffffffe7.
+  - No table: one note and the abnormal reason.
+  - WAKEUP_STAT2 clear: no note.
+  - An early return: nothing.
+- Mutants, 9 of 9 caught:
+  - no console skip;
+  - no report;
+  - a report that is always true;
+  - the report after the failed-port return;
+  - the wrapper ignores the report;
+  - the report is not taken once;
+  - no parent-driver check;
+  - one note per STAT2 bit;
+  - the wrong mask in the note.
+
+**Build.** W=1 clean for `exynos-usi.o`, `samsung_tty.o` and `exynos9810-sleep.o`. Image from
+c4b0d84e8 (`make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config
+unchanged): `ef040b09438dcfc0516a69aa85e622b01f698caecf642e20274105b1545286c5`
+(33808392 bytes), vmlinux `90f5ac15ad3472e1bd67f1854e29a4c1aaa050c387780c109f277f3094879be9`,
+System.map `0eb9872e3fcd7e4aad0a79f8b4e5aede0d4e7ae42c54598eafa11ce337dc4f97`. No DT change:
+the sleepu DTB stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`.
+Build only, not run. For r22 (23.5): the BT UART is no console, so its lines are as in round
+2. An unmapped WAKEUP_STAT2 bit now shows as the one-line form.
