@@ -4796,3 +4796,194 @@ Tests and build:
   - vmlinux `fcb617ea894c5ffc4eab5f368ded58b80d4a2a424820130a395b69d4bc75e8df`;
   - System.map `d9415abc7f36d4f48b882c956531be21433a7710a4334405000c67e5b14bed9d`.
 - This supersedes 26.10.3's Image. The sleepu DTB stays 83a66b3d. Build only, not run.
+
+## 27. r25: still dark after `smc`; what 4.9 does around SYS_SLEEP that 6.12 does not (2026-11-27)
+
+Analysis only. Branch `deepdark-a` from 9d586e41c carries this section and no code. K49 = gekko
+`/root/crownlte-hid-kernel`, DT49 = its `exynos9810-crownlte_eur_open_26.dts`.
+
+### 27.1 What r25 showed
+
+r25 ran deepret-a: Image 3ed07d36 (from the tree that became 27a57c740), sleepu DTB 83a66b3d, recovery
+02ae805d. The evidence is read only on the PC, in
+`tools\trial-romram-20261104\int16-sleepu-r25-run-20261127-083618\`: `pstore\pmsg-ramoops-0`,
+`hang-state.txt` and `reset-reason-after-hang.txt`.
+
+- Step 1 (s2idle 15 s): PASS, `suspended 14081 ms`, `wake irq 84 s2mps18-irq`.
+- Step 2, try 1 (deep). Every entry line came as designed:
+  - `deep request: deep allowed (BC_STATUS 129, OTG host 0, ...)` at 202.330 s;
+  - TMU `AP_SUSPEND #1 (cp_state 0) ... -> ack`;
+  - `PMIC IRQ wake armed for this suspend #2 (irq 84, gpa0-1)`;
+  - `s3c2410-wdt ... kept armed, timeout 80 s`;
+  - BT `BT_WAKE 1 -> 0 (reads 0)`, `UART deep suspend: UCON 0xf3c5 -> 0xf3c0`, `USI deep stop ... read
+    back 0x4`, `RC0 suspend-noirq power-off`;
+  - the AP RTC armed: `BCDSEC 0x53 + 20 s -> ALMSEC 0x13, RTCALM 0x41`;
+  - `deep: wake status clear: 0x80000001/0x0, write 0 -> 0x0/0x0`;
+  - `exynos9810 EINT wake: PMU 0x60c 0x0 -> 0x37eb7e39`, the analog filters.
+- The crumbs: `crumb: deep 2 enter ... syscore suspend done`, then `crumb: deep 2 smc ...
+  0x60c=37eb7e39 0x610=d00f6e7c stat=0/0 INFORM=4 wdt=80s`. Nothing after `smc`.
+  0x610 is DT mode 8 (0xd00f7e7e) with bit 1 cleared (the trial AP RTC) and bit 12 read as 0.
+- Dark for about 26 minutes: no PMIC RTC wake at +15 s, no AP RTC wake at +20 s, no CL0 reset in 80 s.
+  The owner's short Power tap did nothing. Power + Vol Down did it: `PMIC_PWRONSRC = 0x08 MRST`.
+
+### 27.2 The two facts that place the stop
+
+- **r12-r23 already proved the per-core resume, on CPU0.** Every early deep try logged `deep cycle:
+  slept psci=0 ... 0 ms` (24.1). `slept` means that `cpu_suspend()` returned 0, which it does only
+  through `cpu_resume`. The APM took CPU0 down on the GRP2 event and saw the wake status already
+  set. It ended the sleep, and EL3 warm-booted CPU0 into `cpu_resume`. `__cpu_suspend_exit()` and
+  `.enter` then ran to the end: the same code, PSCI arguments and context that r25's `ret` crumb
+  follows.
+  - So the PSCI call, the entry point, the saved context and the cache state work on 6.12. So do
+    EL3's warm boot of CPU0 and the kernel's C code up to the `ret` crumb.
+  - (6.12 never puts CPU0 into C2, `c2-s2.md:40`. These cycles are the only CPU0 proof, and they
+    are enough for the kernel side.)
+- **r24 and r25 are the only tries with no wake pending at the call.** They are the only ones in
+  which the APM went on past CPU0's power-down to its SoC-level sequence
+  (`soc_sequencer_sleep_down[]` and `_up[]`, K49 `flexpmu_cal_system_exynos9810.h:2641-2714`),
+  and in which EL3 resumed after a system power-down.
+- Three independent inputs failed together:
+  - the PMIC alarm: an EINT on gpa0-1, WAKEUP_STAT bit 0;
+  - the AP RTC alarm: a direct PMU input, bit 1, unmasked for this cycle;
+  - the power key: an EINT on gpa2-4.
+
+  This is not one input or the EINT path.
+- **So the stop is in firmware code that only a full SYS_SLEEP runs:** the APM's SoC-level down
+  sequence (stalled), the sleep itself (no wake serviced), the APM's up sequence, or EL3's
+  system-level resume.
+  - No kernel instruction runs in that span, and the kernel's arguments to it are 4.9's (26.3).
+  - What 6.12 can differ in is the state of the SoC that the firmware meets: 27.3, rows marked
+    DIFFERENT.
+
+### 27.3 4.9 against 6.12, from the suspend to the SMC and from the return to C
+
+Rows that match are listed briefly. The rows that differ are given in full.
+
+| Step (4.9, K49) | 6.12 (deepret-a / deepdark-a) | |
+|---|---|---|
+| PM_SUSPEND_PREPARE: cpufreq domains pinned to the CAL resume rate (`exynos-acme.c:436-464`, `:496-503`) | `cpufreq_generic_suspend`, `suspend_freq = resume_khz` (`exynos9810-acpm-cpufreq.c:548`, `:787`) | present |
+| **PM_SUSPEND_PREPARE: Trustonic SWd sleep handshake.** `suspend_notifier()` -> `mc_scheduler_suspend()` (`drivers/gud/gud-exynos9810/MobiCoreDriver/main.c:282-292`). It sets the MCP flag `sleep_req = MC_FLAG_REQ_TO_SLEEP` (`nq.c:481-484`) and schedules the SWd until it reports `ready_to_sleep` (`nq.c:491-497`, `scheduler.c:75-120`). At boot the same driver ran MC_FC_INIT and the MCP setup. | **Absent.** The SWd is never initialised: DT `/tee` is disabled (`exynos9810-crownlte-romram-v23a.dts:1213-1217`), r25's boot reads `Trustonic TEE absent`, and ROM-RAM PID1 refuses a `/tee` node. The SWd is still the one sboot started, with no MCP buffer. | **DIFFERENT** |
+| **Device suspend with a PC USB host.** 4.9 never gets here: the gadget-on path takes the `dwc3-otg` wakelock and only gadget-off releases it (`drivers/usb/dwc3/otg.c:369`, `:414`, created `:831`). With a host attached, 4.9 does not suspend at all. With a charger only, it sleeps with the gadget off: core exited, PHY off, and the USB LDOs off with it (`otg.c:410-413`, `ldo_manual_control`). | The trial switch `samsung,trial-deep-on-usb-host` (`exynos9810-sleep.c:2787`, `:2831`) lifts the veto. dwc3 soft-disconnects and exits its core (`drivers/usb/dwc3/core.c:2514-2523`). the sleep driver's syscore suspend refuses unless the USB and UFS PHYs read isolated (`e9s_syscore_suspend()`, `exynos9810-sleep.c:2256-2261`; r25 passed it). VBUS and the host stay on the connector, and no 6.12 driver switches the USB LDOs. FSYS0 (USB30DRD, UFS_EMBD) is then powered down by the APM with a wait (`flexpmu_cal_system_exynos9810.h:2644-2645`). | **DIFFERENT** (all of s1c-r4, s1c-r7, r24 and r25 ran with the cable in) |
+| suspend_late: devfreq MIF and INT send the FVP sleep flag on ch 1, `<type, 0, DATA_INIT, RELEASE>`, then force the suspend rate (`drivers/devfreq/exynos/exynos-devfreq.c:1946-1976`, ops `:2489`) | The same message and rate (`drivers/devfreq/exynos9810-acpm-devfreq.c:478-499`), but at `.suspend` (`:515`), not `.suspend_late`. No `FVP sleep flag failed` line in r25. | present, earlier phase |
+| TMU AP_SUSPEND on ch 12 (`drivers/thermal/samsung/exynos_tmu.c:1670-1720`) | present (r25: `AP_SUSPEND #1 (cp_state 0) ... ack`) | present |
+| PMIC suspend_late: `enable_irq_wake` and `disable_irq` of gpa0-1 (`drivers/mfd/s2mps18_core.c:543-555`). Regulator suspend: ADC_EN off (`drivers/regulator/s2mps18.c:1369-1380`). | IRQ wake present. No ADC write, because 6.12 has no PMIC writes outside the RTC policy. | wake present; ADC minor |
+| Non-boot CPUs: `cal_cpu_disable`, plus `cal_cluster_disable` for the last core of a cluster (`exynos-powermode.c:708-719`) | `exynos9810-sleep.c:624-626` | present |
+| **syscore: the CP gate.** `exynos_check_cp_status()` = PMU 0x38 != 0, else "sleep canceled by CP reset" (`exynos-pm.c:293-297`, `exynos-pmu.c:172-177`). On 4.9 the modem is always booted (`drivers/misc/modem_v1/modem_ctrl_ss310ap.c:281` `exynos_cp_init`, `:326` CP power on and start) and sleeps on its own. So 4.9 enters SYS_SLEEP only with a powered, running CP. | The gate is present (`exynos9810-sleep.c:2231-2233`) and passes with CP_STAT 1. But the CP is powered and held in reset by sboot, never started: CENTRAL_SEQ_CP config 0x10000, status 0 (suspend-s0.md S0a), and it is the standing MIF requester 0x10 since boot (suspend-s1.md 3.6 b). The firmware sees a CP that is on and never answers. | **DIFFERENT** |
+| syscore: USBL2 mode only for an OTG host (`exynos-pm.c:299-313`, `otg.c:721-727`) | mode 8 | same (no OTG host) |
+| syscore: IDLE_IP all ones (`exynos-powermode.c:187-197`, `:342-349`); 0x60c from the wake EINTs, plus DT mode 8 for 0x610, 0x614, 0x618 and 0x644 (`:632-643`, DT49 `:4916-4934`); `cal_pm_enter(8)`: INFORM 4, save list, GRP2 enable, GRP1 clear, EVENT_INT_EN_GRP2 (`pmucal_system.c:15-50`, `flexpmu_cal_system_exynos9810.h:125-129`) | The same values and tables (26.3). 0x610 bit 1 is cleared for the trial AP RTC, which adds a wake source. | same |
+| syscore: CL0 watchdog pet and save (`s3c2410_wdt.c:1036-1049`) | kept armed, pet in `.enter` | same intent |
+| **GPIO power-down states.** DT49 has 160 `samsung,pin-con-pdn` entries. The SoC applies them when the APM's sequence switches the pads (`GPIO_MODE_FSYS0_CONFIGURATION` and `GPIO_MODE_CONFIGURATION`, `flexpmu_cal_system_exynos9810.h:2644`, `:2650`). | The sleepu DTB has 9. Every other non-alive pad takes the PDN state it had at reset (22.2: gpg1-0). | **DIFFERENT** |
+| `.enter`: `arm_cpuidle_suspend(133)` -> CPU_SUSPEND `0xc4000001`, `0x03000000`, `cpu_resume`, 0 (`exynos-pm.c:368`, `drivers/firmware/psci.c:446-475`). Around it, MIF debug reads (`:361-362`, `:373-383`). | `e9s_finisher()` (`exynos9810-sleep.c:1863-1871`) with the same arguments; no MIF debug reads | same (the reads are debug only) |
+| Resume address, INFORM | 4.9 writes none for sleep (26.3). 6.12 writes INFORM2 and INFORM3 only at restart and power-off (`exynos9810-diagnostic-restart.c:219-222`, `:521-522`), as 4.9's reboot path does. | same |
+| DRAM the firmware owns | 6.12 reserves every enabled 4.9 reservation. 4.9's `tima_region` and `rkp_region` are `status = "disabled"` (DT49 `:49-55`, `:159-165`; TIMA, RKP and UH are off in its `.config`). | same |
+| ACPM plugins: `plugins_init()` attaches every `stay_attached` plugin, the TMU one from a file at its table base (`acpm/acpm.c:94-172`) | Same table. TMU loaded at 0xd800, DVFS FVMap validated (r25 boot) | same |
+| After the return: CAL exit or earlywakeup first (arch_initcall syscore, `exynos-pm.c:318-323`, `:640`) | in `.enter` right after the return (26.9) | same order |
+| sec_debug / exynos-snapshot: `exynos_ss_pmu()` logging (`pmucal_system.c:20`, `:47`) | absent | logging only |
+
+**The ACPM channels.** 6.12 quarantines 3, 8, 9 and 10 (r25 boot: 3 for its tx queue; 8, 9 and 10 for
+their element size of 2).
+- Every 4.9 ACPM user takes its channel from DT, and no K49 call uses a fixed number:
+  - 1: devfreq MIF and INT, and the DVFS manager (DT49 `:9251`, `:9273`, `:10336`);
+  - 2: PMIC (`:8725`);
+  - 4: framework (`:9195`);
+  - 5: acpm_dvfs (`:9226`);
+  - 11: s2d (`:9231`);
+  - 12: TMU (`:10672`).
+- So **4.9 never touches 3, 8, 9 or 10**, on this path or any other. The quarantine is not a
+  difference.
+
+### 27.4 What `smc` present and `ret` absent proves
+
+- `e9s_crumb()` writes the line into the ramoops console zone and then runs `mb()` (dsb sy)
+  (`exynos9810-sleep.c:1716-1736`).
+  - The ramoops node has no `unbuffered`, so the zone is mapped write-combine (memtype 0,
+    `fs/pstore/ram.c:671`, `ram_core.c:410`, `:434-435`).
+  - Write-combine is Normal non-cacheable: there is no cache line to clean, and the dsb drains the
+    write buffer.
+- `smc` took exactly this path and survived 26 minutes and the MRST. Its text is intact; only a few
+  bits decayed elsewhere in DRAM.
+  - A `ret` written after the return would sit in the same DRAM, and nothing writes after it.
+  - 4.9 reads the zone read only.
+- **So the `ret` crumb never executed.** That is not a formal proof:
+  - A wake that brought DRAM back broken would lose the write. But the kernel runs from DRAM, so
+    it would stop at once too.
+  - "Never reached C" is too strong. `__cpu_suspend_exit()` and the tail of `cpu_suspend()`
+    (`arch/arm64/kernel/suspend.c:44`, `:97`) run before the crumb. r12-r23 prove that both work on
+    CPU0 (27.2).
+- Read it as: **after the SMC, execution never came back to the kernel, or died in the few C
+  lines that r12-r23 already proved.**
+
+### 27.5 Ranking
+
+1. **Firmware: the APM's SoC-level sequence or EL3's system resume, run on a state that 4.9 never
+   hands it.** Most likely (27.2). The candidates within it, in order:
+   1. **The CP powered and held in reset, never started** (27.3).
+      - For: it is the only subsystem the firmware sees in a state 6.12 cannot make 4.9-like. 4.9
+        sleeps only with a powered CP (it refuses CP_STAT 0), and that CP is always booted. This
+        one holds MIF (0x10), so every r24 and r25 sleep took the firmware's MIF-held branch with
+        a CP that never answers.
+      - Against: the exported SoC and MIF tables have no CP step. "MIF blocked" is a normal 4.9
+        sleep (CP awake, `exynos-pm.c:376-377`).
+      - No cheap test: the 4.9-shaped state is a booted modem. Powering the CP off is not 4.9's
+        sleep state, because 4.9 refuses CP_STAT 0.
+   2. **A PC USB host on the connector** (the trial switch).
+      - For: 4.9 never sleeps with one. FSYS0 holds USB30DRD, and the APM powers it down with a
+        wait. The USB LDOs stay on, where 4.9 has them off.
+      - Against: the USB and UFS PHYs are isolated and the controller has exited, as in 4.9's
+        charger sleep. A charger also leaves VBUS on.
+      - **The only candidate that can be removed without code.**
+   3. **The Trustonic SWd never initialised, so it gets no sleep handshake.**
+      - For: EL3's system-level suspend and resume may call into the secure OS.
+      - Against: CPU_OFF, CPU_ON and r12-r23's CPU0 power-down and warm boot all work with this
+        same uninitialised SWd.
+      - Not testable on the ROM-RAM vehicle (PID1 refuses a `/tee` node).
+   4. **The GPIO power-down states, 9 against 160.**
+      - For: a concrete difference that the down sequence itself applies.
+      - Against: no 4.9 PDN entry is known to sit on a path the SoC needs to wake. 22.2 showed
+        only device-level effects.
+2. **A wake that never reached the PMU.** Low. Three independent inputs failed together, and the
+   wake masks and filters are 4.9's.
+3. **Kernel code between EL3 and `ret`.** Low. r12-r23 ran it on CPU0 (27.2).
+4. **PSCI power_state, entry point, context, cache or MMU state.** Lowest. These are identical to
+   4.9 (26.3) and proven by r12-r23.
+
+CL0's silence does not split 1 into "stalled in the down sequence" and "asleep, never woken".
+- The block is reset by a completed TOP power-down (26.4).
+- Whether the PMU honours a watchdog reset while its sequence is in a transition is not in the
+  sources (suspend-s1.md 3.7).
+
+### 27.6 Proposal
+
+**Fix (4.9-shaped, no code): deep only without a USB host.**
+- The next attended run re-runs **the r25 pack as it is** (recovery 02ae805d). The owner unplugs
+  the cable after step 1's s2idle PASS (about 115 s) and before the deep step (about 200 s).
+- The crumbs, the plan lines and pmsg need no cable. With no VBUS there is no veto and no MUIC
+  host hold, so the deep step runs the same code as r25.
+- Readings:
+  - **The phone comes back by itself.** 27.5 1.2 is the cause. That is a trial-only problem: the
+    daily DT keeps 4.9's veto and host hold. Deep trials then go cable-out, or use a sleepu DT
+    without `samsung,trial-deep-on-usb-host`.
+  - **Dark again with `smc` last.** 1.2 is out. 1.1, 1.3 and 1.4 remain. Then decide:
+    - port the 4.9 PDN table (1.4: DT only, about 150 entries, 4.9-shaped);
+    - or the CP boot (1.1: the modem_v1 and secure CP boot port, large);
+    - or a vehicle that can start the TEE (1.3).
+- Optional hardening, not built (it needs a new DTB and pack): a sleepu variant without
+  `samsung,trial-deep-on-usb-host`. A forgotten unplug then gives no deep sleep (the host hold, as
+  on 4.9) instead of a dark phone.
+
+**Crumbs.** No AP-side crumb can split 1.1 from 1.4.
+- After the SMC the AP runs nothing until EL3 hands it back, and only DRAM survives the MRST.
+- A marker at the `cpu_resume` entry would add nothing over r12-r23.
+- A read-only `pre` crumb (the CP sequencer status, the FlexPMU MIF requester) would only repeat
+  the S0a and S1 values.
+- The split has to come from the run design above: one candidate removed per attended dark try,
+  the cheapest first.
+
+**Not proposed.**
+- Powering the CP off (4.9 refuses sleep with CP_STAT 0).
+- Any PMIC, charger, firmware or NVM write.
+- A change to the quarantine (27.3).
+
+**Implemented: nothing.** The fix is a run procedure. Every code item is either not small (CP, TEE)
+or not decisive (the crumbs). The Image stays 3ed07d36 (26.11), the DTB stays 83a66b3d and the
+pack stays r25's. There are no tests to run: this branch changes only this file.
