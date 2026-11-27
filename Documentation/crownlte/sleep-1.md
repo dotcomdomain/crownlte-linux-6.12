@@ -3216,6 +3216,9 @@ live one.
 
 ### 24.3 Fix (wakeclr-a, from 3f048e8df)
 
+*Superseded in part by 24.8: the clear moved to `.prepare_late`, the settle time and the read back
+in `.enter` are gone, and the lines changed.*
+
 **eef4e294f `soc: samsung: exynos9810-sleep: clear the PMU wake status before the deep entry`.**
 
 - `e9s_wake_status_clear()` (`exynos9810-sleep.c:1174`), called once in `e9s_enter()`
@@ -3274,6 +3277,9 @@ worst over both words:
   (`/mnt/ssd/wake31-a-out/sleepu-wake31-a.dtb`). Build only, not run.
 
 ### 24.5 What r23 must show
+
+*The line formats below are 24.3's. With 24.8 the clear prints its own line at `.prepare_late`,
+and `deep: before the entry` carries the status at the call and the class; read 24.7's table.*
 
 For each logged deep entry, in this order: `UART deep suspend: ...`, `deep: CPU_SUSPEND ...`,
 `deep: before the entry: ...; WAKEUP_STAT=0x80000000/0x8 ...` (expected as in r22), then
@@ -3370,17 +3376,24 @@ existing stop: deep only, 9810 only, a non-console UART only (23.7, 23.8, gating
 `<v>` = 0x4 means the block holds 4.9's state at the entry. 0x5 means bit 0 cannot be cleared
 (read-only or held). 0x6 or 0x7 means CLKREQ_ON did not drop (candidate 2 of 24.5). The line is
 printed at every stop, not under the sleep driver's log limit (like the `UART deep suspend`
-line). Read the clear class (24.5) together with `<v>`:
+line).
 
-| class | with `<v>` = 0x4 |
-|---|---|
-| `cleared: stale latch`, step 2 sleeps (N ms near 15000, PASS) | Fixed: the stale status ended SYS_SLEEP and nothing in the USI re-raises bit 3 at 4.9's value. Whether 0x5 would have re-raised it is not decided (both changes are in this build); 0x4 is 4.9's value and stays. |
-| `cleared: stale latch`, still 0 ms | Neither the status nor UART_BT's USI state ends the sleep. The resume status now names the real source (24.5). |
-| `set again: live source`, `<f>` = 0x8 | Candidates 1 and 2 of 24.5 are ruled out in this run: the block is in 4.9's stop state and bit 3 still comes back. That leaves candidate 3, UART_BT's other SPI 422 input (its interrupt or RX/flow-control activity), and then the UINTP/UMSTAT at the entry. If `<v>` is not 0x4, the line names which bit did not take (see above). |
-| `set again` on WAKEUP_STAT bit 31 only | As 24.5: bit 31 is a summary flag; read the other bits of the resume status. |
-| `not cleared: read-only or held` | As 24.5. The USI line still shows whether the block was in 4.9's stop state while the status was held. |
-| `new bits: ...` | As 24.5: an event in the entry window, named by its bits. |
-| `clean` | Nothing was latched before this entry; the resume status is this sleep's own. |
+*Updated for 24.8.* Since 24.8 the clear runs at `.prepare_late`, after this USI line, and prints
+`deep: wake status clear: <pre0>/<pre1>, write 0 -> <a>/<b>, write back -> <c>/<d>` (its own log
+limit, 16 lines). `.enter` writes nothing; its `deep: before the entry: ...; WAKEUP_STAT=<s0>/<s1>
+(<class>) EINT_PEND=...` line reads the status right before the call and classifies it against the
+clear. The window between the two reads holds the CPU freeze, syscore suspend (the masks, pinctrl's
+0x60c), the CAL arming and `.enter`'s checks. Read the status at the entry together with `<v>`:
+
+| at the entry (`before the entry` status, class) | means, with `<v>` = 0x4 | cannot show |
+|---|---|---|
+| 0/0, `cleared: stale latch`, step 2 sleeps (N ms near 15000, PASS) | The stale latch was removed, nothing latched again before the call, and the stale status was what ended SYS_SLEEP. Fixed. | Whether 0x5 would have re-raised bit 3 (both changes are in this build; 0x4 is 4.9's value and stays). |
+| 0/0, `cleared: stale latch`, still 0 ms | The status was a stale latch and is not what ends the sleep: a live input ends it without having latched before the call, or the PMU latches it during its own sequence. The resume status names the source (24.5). | Which input, if the resume status is empty or only bit 31. |
+| non-zero, `set again: live source` (e.g. 0/0x8) | Latched again between the hook and the call: a live source. With `<v>` = 0x4, candidates 1 and 2 of 24.5 are ruled out; candidate 3 (UART_BT's other SPI 422 input: its interrupt or RX/flow-control activity) remains, then the UINTP/UMSTAT at the entry. If `<v>` is not 0x4, the USI line names the bit that did not take. | When in the window it latched again (a level held all along or an edge in the window), and whether the source would also have set it after the call. A real event of the same bit since the clear reads the same way (bit 0: EINT_PEND names the pin; a wake-armed one aborts the suspend instead, 24.8). |
+| `set again` on WAKEUP_STAT bit 31 only | As 24.5: bit 31 is a summary flag set again; read the other bits of the resume status. | What bit 31 is. |
+| `not cleared: read-only or held` | Neither write at the hook took the bit, and it is set at the call. | Read-only versus held by its input all along (the hook line's `write 0 ->` value shows the register did not take the write; the two cases look the same). |
+| `new bits: an event since the clear` | A bit that was 0 at the hook is set at the call: an event or a source that came up in the window, named by its bits (bit 0 with EINT_PEND for an EINT). | Whether the window's own writes (the masks, the CAL arming) raised it. |
+| 0/0, `clean` | Nothing latched at the hook or since; the resume status is this sleep's own. | |
 
 The rest of 24.5 is unchanged: the USI is back at `option=00000003` after each deep cycle, and
 s2idle shows no `USI deep stop` line (no stop).
@@ -3408,3 +3421,116 @@ ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config 31502178 unchanged):
 `4d1ba93f5f353d7d41796c710c5562dc8cce36f20e2729cd660c1f0170e4d1ca`. No DT change: the sleepu DTB
 stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`. This build replaces
 24.4's c1baebee for r23. Build only, not run.
+
+### 24.8 Fix round 2 (Sol R1 on 4d64632e5: CHANGES, 2026-11-27)
+
+**Findings.**
+- HIGH, normal use (`exynos9810-sleep.c:1180`, `:1289` at 4d64632e5): `.enter` cleared the status
+  after its last `pm_wakeup_pending()` check, with CPU interrupts off. A power key (or other) wake
+  edge that latched in WAKEUP_STAT in that window was erased, and the phone could sleep through
+  the press. 24.3 called this the residual window; it is a lost wake, not a residual.
+- LOW (`:1193`): the 100 us settle always ran with interrupts off, and the class claimed more
+  than one read can show.
+
+**Lead decision.** Clear earlier, where wake IRQs can still abort the suspend, and write nothing
+in `.enter`.
+
+**Where the hook runs (6.12 `kernel/power/suspend.c`).** `suspend_enter()`:
+`dpm_suspend_noirq()` (`:479`, which runs `suspend_device_irqs()` first,
+`drivers/base/power/main.c:1455`, and then every noirq suspend, the USI deep stop included), then
+`platform_suspend_prepare_noirq()` (`:488`), which calls `suspend_ops->prepare_late()` for a
+non-s2idle state (`:323-330`). After it: `pm_sleep_disable_secondary_cpus()` (`:501`; the
+freeze checks `pm_wakeup_pending()` per CPU, `kernel/cpu.c:1922`), `arch_suspend_disable_irqs()`
+(`:507`), `syscore_suspend()` (`:513`), the final `*wakeup = pm_wakeup_pending()` (`:517`), and
+`suspend_ops->enter()` only without a wakeup (`:526`). `.prepare_late` is therefore the latest
+platform hook after the noirq phase and before CPU interrupts go off. (`include/linux/suspend.h`
+still describes it as running after the late phase; the code calls it after the noirq phase.)
+
+**Why no real wake is lost.** After the clear, an edge either:
+- raises its wake-armed IRQ while CPU interrupts are on. After `suspend_device_irqs()` such an
+  IRQ calls `pm_system_irq_wakeup()` (`kernel/irq/pm.c:16-23`, `drivers/base/power/wakeup.c:1061`),
+  so the CPU freeze, the core's final check or `.enter`'s two checks abort the suspend, or
+- latches once CPU interrupts are off. Nothing writes the status after the hook (`.enter` only
+  reads it; syscore suspend and the CAL arming do not touch 0x600/0x640, 24.2), so the PMU sees it
+  at the entry.
+
+What the clear erases are latches from before the hook. An event of a wake-armed Linux IRQ before
+the hook already reached Linux, through its IRQ handler and wakeup event before the noirq phase or
+`pm_system_irq_wakeup()` during it, so the suspend aborts without the latch. Every EINT the PMU can
+take (0x60c bit clear) is armed by `irq_set_wake()` (pinctrl, the 0x60c ownership rule), so bit 0
+falls in this case.
+
+**Sources only the PMU latch can see.** The other enabled sources have no wake-armed Linux IRQ
+on 6.12:
+- WAKEUP_STAT bits 7, 8, 15, 27 (no SPI in 4.9's table) and 20-26, 29 (SPI 440, 441, 442, 75, 69,
+  74, 71, 70). In the 4.9 DT, 69 is the CP mailbox (`mcu_ipc@14170000`), 74 and 440 are the
+  modem's `mif_pdata`, and the rest are CP/CHUB/VTS (section 2).
+- Every WAKEUP_STAT2 bit (0x644 = 0): SPI 100, 98, 35 (SPEEDY), 422 (UART_BT, bits 3-4), 108.
+
+The 6.12 sleepu DT has none of these SPIs except 422 (`exynos9810-crownlte-clocks.dtsi:375`),
+and the UART_BT IRQ is freed at the entry, with BT_HOST_WAKE not wake-armed (BT B1). The CP is
+never booted (G11), so no CP or modem event can come. An event of one of these sources before
+the hook is erased, but nothing on 6.12 waits for it. Before wakeclr-a, such a latch only ended
+SYS_SLEEP at once with no Linux wakeup to handle (r22: `RETRY: woken-before-the-alarm`). After the
+hook, their events still latch and end the sleep as before. If a later driver arms one of these
+IRQs for wake, it falls in the first case.
+
+**The change (code commit after 4d64632e5).**
+- New `e9s_prepare_late()` (`exynos9810-sleep.c:1209`), registered as `.prepare_late`
+  (`:2109`). It runs for a deep cycle only and calls `e9s_wake_status_clear()` (`:1173`, the same
+  write 0 and write back, minus the settle and the late reads). Then it prints one line under its
+  own log limit (`e9s_wclr_ll`, `:353`, 16 lines, about e9s_ll's 32 events at two per cycle).
+  Interrupts are on, so it is a plain line, not a note:
+  `deep: wake status clear: <pre0>/<pre1>, write 0 -> <a>/<b>, write back -> <c>/<d>`.
+- `.enter` writes nothing and waits for nothing. After its last wakeup check it reads
+  WAKEUP_STAT/STAT2 once (`:1319`, every cycle). The `deep: before the entry` line (`:1341`) now
+  prints that read and the class: `...; WAKEUP_STAT=<s0>/<s1> (<class>) EINT_PEND=...`. Its
+  separate clear note is gone. The class helper (`exynos9810-sleep.h:497`) is unchanged; `late`
+  is now the read at `.enter`. "new bits" reads "an event since the clear".
+- The driver header's hardware-write list names the clear. EINT_PEND, the masks, the CAL and the
+  USI 0x4 change (24.7) are unchanged.
+
+**What r23 shows.** After `UART deep suspend` and `USI deep stop`, the clear line, then
+`deep: CPU_SUSPEND` and `deep: before the entry` with the status at the call. Read them with
+24.7's table. With r22's state, the expected fixed case is `deep: wake status clear:
+0x80000000/0x8, write 0 -> 0x0/0x0, write back -> 0x0/0x0` and then `WAKEUP_STAT=0x0/0x0 (cleared:
+stale latch)`. Not a fault: no clear line for s2idle, for a cycle refused at `.prepare` or before,
+or once its limit is spent (it still clears). A cycle aborted after the hook has cleared and has
+no `before the entry` line.
+
+**Tests.**
+- `e9810-sleep-test.sh`: 836 checks, 0 failures (one class label reworded). Undo 71 + 21
+  scenarios, the note buffer, the wakeup report, and 11 wake status clear scenarios
+  (`test_wake_clear()`). The mock PMU now accepts status writes only inside
+  `e9s_prepare_late()` (`prepare_late()` wrapper, before the CAL arming), so any write from
+  `.enter` fails every cycle scenario. The scenarios:
+  - Updated: clean, r22 write-0, write-1-to-clear, live STAT2 bit 3, live both with W1C,
+    read-only, and an EINT latched after the clear (`new bits`, kept for the call).
+  - Both limits spent: cleared, no line.
+  - New: s2idle writes and prints nothing.
+  - New: a power key press after the clear (EINT latched, `pm_system_irq_wakeup()` modelled as the
+    core's final check seeing it). The core aborts, `.enter` never runs, nothing is armed or
+    called, and the latch is not erased.
+  - New: the same press seen by `.enter`'s last check. Cancelled and disarmed, the latch kept.
+  The thaw-log scenario checks the hook line before `deep: CPU_SUSPEND` and `WAKEUP_STAT=0/0
+  (cleared: stale latch)` in the before line. The script checks `.prepare_late` registered, a
+  single clear call site, the deep gate before the clear and the clear before the line in the
+  hook, no `pmu_wr`/`regmap_write`/delay/clear in `.enter`, and the read after the last wakeup
+  check and before the log limit decision.
+- 15 mutants, all caught: the clear back in `.enter` (added, or moved), no deep gate, hook not
+  registered, no write back, only WAKEUP_STAT, the hook line unbounded, under e9s_ll, or before
+  the clear, a settle delay back in `.enter`, the before line printing the pre-clear status, the
+  late read only when logged or before the CAL arming, the class without the late value, STAT2
+  read from STAT.
+
+**Build.** W=1 clean for `exynos9810-sleep.o`. Image from the code commit (`make
+O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config 31502178 unchanged):
+`29f0bdde154c4ec513ca719e37b1265ca9e89b9d6d5aad2259705e8fa24a7f7e` (33808392 bytes), vmlinux
+`c571844017e1473a34f57e322a2d541f7d69552179350783bf5f8f899b1e5e4f`, System.map
+`cc71ae3bbb09685bdbdf514e43782baebdd98a1eae53167478e41ff8a0beeb14`. No DT change: the sleepu DTB
+stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`. This build replaces
+24.7's e7444f64 for r23. Build only, not run.
+
+**Open items.** 24.6 stands, except that the residual window of 24.3 is closed. New: whether
+the PMU latches anything during the window's own writes (the masks, the CAL arming). A `new bits`
+or `set again` class with no wake event would point there.
