@@ -123,9 +123,11 @@ fi
 # RTC once, CURTICCNT for the dat crumb, only with the alarm armed and the
 # APB flag clear, after the flag clear and the DAT retry; the cal crumb
 # carries the retry count and the dat crumb is the helper's last line
+# fix4 (sleep-1.md 26.11, Sol R3-1/R3-3): `dat` (aprtc=read or skip) before
+# that read, then the read in the tick crumb with TICCKSEL, the last lines
 if sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
 	grep -nE 'aprtc_(rd|wr)\(|e9s_aprtc_off|e9s_trial_aprtc|e9s\.aprtc[^_]' |
-	grep -vE '^[0-9]+:			  aprtc_rd\(APRTC_CURTICCNT\) - c->aprtc_tick0\);$'; then
+	grep -vE '^[0-9]+:			  aprtc_rd\(APRTC_CURTICCNT\) - c->aprtc_tick0,$'; then
 	echo "e9810-sleep-test: the CAL exit touches the AP RTC" >&2
 	exit 1
 fi
@@ -135,14 +137,17 @@ sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
 		/WRITE_ONCE\(e9s.aprtc_apb_off, false\);/{f=NR}
 		/samsung_pinctrl_sys_sleep_dat_retry\(&c->pad_late\);/{d=NR}
 		/^		left = c->pad_late.dat_mismatch;$/{l=NR}
-		/^	if \(c->aprtc_armed && !READ_ONCE\(e9s.aprtc_apb_off\)\)$/{g=NR}
-		/e9s_crumb\("dat", "left=%u aprtc=\+%x\\n", left,$/{a=NR}
+		/^	tick = c->aprtc_armed && !READ_ONCE\(e9s.aprtc_apb_off\);$/{g=NR}
+		/^	e9s_crumb\("dat", "left=%u aprtc=%s\\n", left, tick \? "read" : "skip"\);$/{a=NR}
+		/^	if \(tick\)$/{i=NR}
+		/^		e9s_crumb\("tick", "aprtc=\+%x ticcksel=%u\\n",$/{t=NR}
 		/aprtc_rd\(APRTC_CURTICCNT\)/{r=NR; n++}
-		/^	else$/{e=NR}
-		/^		e9s_crumb\("dat", "left=%u\\n", left\);$/{b=NR}
+		/^			  APRTC_RTCCON_TICCKSEL\(c->aprtc_con\)\);$/{s=NR}
+		/e9s_crumb\(/{k++}
 		/^}/{z=NR}
 		END{exit !(c && cr && f > c && d > f && l == d + 1 && g > l && a == g + 1 &&
-			   r == a + 1 && n == 1 && e == r + 1 && b == e + 1 && z == b + 1)}'
+			   i == a + 1 && t == i + 1 && r == t + 1 && n == 1 && s == r + 1 &&
+			   z == s + 1 && k == 4)}'
 # fix2 (sleep-1.md 26.9, Sol R1-3): the AP RTC's APB clock is "not known
 # on" from right before the call (before the smc crumb) until a CAL exit or
 # earlywakeup returns 0 (or no call was made); the take-back, the panic

@@ -1711,7 +1711,7 @@ static const char * const e9s_wake_clear_name[] = {
  * (DRAM in self-refresh) and the owner's forced restart (r17, r24: the
  * 6.12 console tail read by 4.9 as pmsg-ramoops-0), so the last crumb read
  * on the next normal boot says how far the entry or the resume got. At most
- * eleven short lines per deep cycle; nothing without a plan (daily DTs).
+ * twelve short lines per deep cycle; nothing without a plan (daily DTs).
  */
 static __printf(2, 3) void e9s_crumb(const char *step, const char *fmt, ...)
 {
@@ -1764,7 +1764,7 @@ static __printf(2, 3) void e9s_crumb(const char *step, const char *fmt, ...)
 static void e9s_deep_exit(struct e9s_cycle *c)
 {
 	unsigned int b, left = 0;
-	bool pads_ok;
+	bool pads_ok, tick;
 	int ret;
 
 	/* Capture the wake status before the CAL exit sequence. */
@@ -1846,12 +1846,17 @@ static void e9s_deep_exit(struct e9s_cycle *c)
 	 * or earlywakeup returned 0, 26.9), its tick count since the arming:
 	 * the elapsed sleep at 2048/s (arm,no-tick-in-suspend: `ret`'s dt is
 	 * not), one read.
+	 * fix4 (Sol R3-1/R3-3, sleep-1.md 26.11): `dat` before that read and
+	 * saying whether it follows (aprtc=read), so a last `dat` is the read
+	 * or, with aprtc=skip, the CL0 re-arm; its result in `tick`, with
+	 * RTCCON's TICCKSEL (only 4 is 2048/s).
 	 */
-	if (c->aprtc_armed && !READ_ONCE(e9s.aprtc_apb_off))
-		e9s_crumb("dat", "left=%u aprtc=+%x\n", left,
-			  aprtc_rd(APRTC_CURTICCNT) - c->aprtc_tick0);
-	else
-		e9s_crumb("dat", "left=%u\n", left);
+	tick = c->aprtc_armed && !READ_ONCE(e9s.aprtc_apb_off);
+	e9s_crumb("dat", "left=%u aprtc=%s\n", left, tick ? "read" : "skip");
+	if (tick)
+		e9s_crumb("tick", "aprtc=+%x ticcksel=%u\n",
+			  aprtc_rd(APRTC_CURTICCNT) - c->aprtc_tick0,
+			  APRTC_RTCCON_TICCKSEL(c->aprtc_con));
 }
 
 /* The finisher: 4.9 psci_suspend_customized_finisher(), no printk (RCU idle). */

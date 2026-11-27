@@ -306,6 +306,7 @@ static struct {
 	bool intp_sampled, alm_matched;
 	unsigned int crumbs_at_retry;	/* fix3: crumbs written before the DAT retry */
 	unsigned int crumbs_at_deep_return;	/* and before the CL0 re-arm */
+	unsigned int crumbs_at_tick;	/* fix4: and before the CURTICCNT read */
 	unsigned int rtc_reads, rtc_writes, almsec_writes;
 	u32 sleep_stat;			/* WAKEUP_STAT the sleep leaves */
 	bool sleep_fire;		/* the AP RTC alarm fires in the sleep */
@@ -641,6 +642,8 @@ static u32 aprtc_rd(u32 off)
 	case 0x70:
 		return mock.bcdsec;
 	case 0x90:
+		if (mock.psci_calls && !mock.deep_returns && !mock.in_resume)
+			mock.crumbs_at_tick = mock.ncrumbs;	/* the CAL exit's */
 		return mock.tick;
 	default:
 		assert(false);
@@ -2614,7 +2617,7 @@ static void test_crumbs(void)
 	       strstr(mock.crumbs[3], "FLEXPMU_INFORM=2\n"));
 	assert(strstr(mock.crumbs[5], " cal cnt=") && strstr(mock.crumbs[5], "exit=0 retry=0\n"));
 	/* fix3 (26.10): the end of the CAL exit, no AP RTC armed */
-	assert(strstr(mock.crumbs[6], " dat cnt=") && strstr(mock.crumbs[6], " left=0\n"));
+	assert(strstr(mock.crumbs[6], " dat cnt=") && strstr(mock.crumbs[6], " left=0 aprtc=skip\n"));
 	assert(!mock.dat_retries);
 	assert(strstr(mock.crumbs[7], "deep_return=1 found=8021 wtcon=8121 cnt=9c3f->9c3e/1220us pmu=0/0\n"));
 	assert(count("deep: CL0 watchdog after the firmware return and the CAL exit: WTCON 0x8021, lost in SYS_SLEEP, re-armed with the suspend's setup (faults 0: WTCON 0x8121 WTCNT 0x9c3f -> 0x9c3e in 1220 us, PMU 0/0)\n") == 1);
@@ -2629,7 +2632,7 @@ static void test_crumbs(void)
 	assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,wdt,sys,done"));
 	assert(strstr(mock.crumbs[2], "ret=-95 psci=-95 smc=1"));
 	assert(strstr(mock.crumbs[5], "earlywakeup=0 retry=0\n"));
-	assert(strstr(mock.crumbs[6], " left=0\n"));
+	assert(strstr(mock.crumbs[6], " left=0 aprtc=skip\n"));
 	assert(strstr(mock.crumbs[7], "deep_return=0 found=0 wtcon=8121"));
 	assert(mock.earlywakes == 1 && mock.deep_returns == 1 && !has(cl0));
 	scenarios++;
@@ -2668,7 +2671,7 @@ static void test_crumbs(void)
 	crumb_cycle();
 	assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,wdt,sys,done"));
 	assert(strstr(mock.crumbs[5], "exit=-110 retry=0\n") && mock.deep_returns == 1);
-	assert(strstr(mock.crumbs[6], " dat cnt=") && strstr(mock.crumbs[6], " left=0\n"));
+	assert(strstr(mock.crumbs[6], " dat cnt=") && strstr(mock.crumbs[6], " left=0 aprtc=skip\n"));
 	assert(mock.faults & BIT(E9810_FAULT_CAL_EXIT));
 	scenarios++;
 
@@ -2686,7 +2689,7 @@ static void test_crumbs(void)
 	assert(mock.dat_retries == 1 && mock.crumbs_at_retry == 6);
 	assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,wdt,sys,done"));
 	assert(strstr(mock.crumbs[5], " cal cnt=") && strstr(mock.crumbs[5], " exit=0 retry=2\n"));
-	assert(strstr(mock.crumbs[6], " dat cnt=") && strstr(mock.crumbs[6], " left=1\n"));
+	assert(strstr(mock.crumbs[6], " dat cnt=") && strstr(mock.crumbs[6], " left=1 aprtc=skip\n"));
 	assert(mock.crumbs_at_deep_return == 7);	/* CL0 after dat */
 	scenarios++;
 	/* all taken by the retry */
@@ -2696,7 +2699,7 @@ static void test_crumbs(void)
 	mock.pad_late.banks[E9810_PADS_PERIC0] = 2;
 	crumb_cycle();
 	assert(mock.dat_retries == 1 && mock.crumbs_at_retry == 6);
-	assert(strstr(mock.crumbs[5], " exit=0 retry=2\n") && strstr(mock.crumbs[6], " left=0\n"));
+	assert(strstr(mock.crumbs[5], " exit=0 retry=2\n") && strstr(mock.crumbs[6], " left=0 aprtc=skip\n"));
 	scenarios++;
 	/* an incomplete restore: no retry (the restart at .wake), retry=0 */
 	reset();
@@ -2710,7 +2713,7 @@ static void test_crumbs(void)
 	assert(mock.faults == BIT(E9810_FAULT_PADS) && !mock.dat_retries);
 	assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,sys,done"));
 	assert(strstr(mock.crumbs[4], " ok=0\n") && strstr(mock.crumbs[5], " exit=0 retry=0\n"));
-	assert(strstr(mock.crumbs[6], " left=0\n"));
+	assert(strstr(mock.crumbs[6], " left=0 aprtc=skip\n"));
 	scenarios++;
 
 	/* CL0 not armed at .enter: no re-arm, no wdt crumb */
@@ -2869,7 +2872,7 @@ static void rtc_sleep(u32 stat, bool fire, unsigned int secs)
 	assert(!e9s.cyc.aprtc_armed && e9s.cyc.aprtc_back && e9s.cyc.aprtc_in_resume);
 	assert(mock.alm_stuck || mock.intp_stuck ||
 	       (!mock.rtcalm && !(mock.intp & 2) && !e9s.aprtc_owned));
-	assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,wdt,sys,rtc,done"));
+	assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,tick,wdt,sys,rtc,done"));
 	/* syscore resume wrote the DT value; .wake the saved one */
 	assert(mock.wmask == M610_DT && e9s.cyc.trial_m610 == 2);
 }
@@ -2919,11 +2922,15 @@ static void test_aprtc(void)
 	rtc_setup();
 	rtc_arm_ok();
 	rtc_sleep(0x1, false, 15);
-	assert(strstr(mock.crumbs[9], " rtc cnt=") &&
-	       strstr(mock.crumbs[9], "INTP=0 sec=50->5 alm=10 tick=+7800 off=0\n"));
+	assert(strstr(mock.crumbs[10], " rtc cnt=") &&
+	       strstr(mock.crumbs[10], "INTP=0 sec=50->5 alm=10 tick=+7800 off=0\n"));
 	/* fix3 (26.10): the same ticks, read at the end of the CAL exit */
 	assert(strstr(mock.crumbs[6], " dat cnt=") &&
-	       strstr(mock.crumbs[6], " left=0 aprtc=+7800\n"));
+	       strstr(mock.crumbs[6], " left=0 aprtc=read\n"));
+	/* fix4 (26.11): the read after `dat`, its ticks and TICCKSEL in `tick`, then CL0 */
+	assert(mock.crumbs_at_tick == 7 && mock.crumbs_at_deep_return == 8);
+	assert(strstr(mock.crumbs[7], " tick cnt=") &&
+	       strstr(mock.crumbs[7], " aprtc=+7800 ticcksel=4\n"));
 	rtc_wake();
 	assert(count(TRIAL "deep cycle: AP RTC alarm (+20 s, ALMSEC 0x10) taken back after the CAL exit: INTP 0 (not fired), BCDSEC 0x50 -> 0x5, ticks +30720 (15000 ms), WAKEUP_STAT 0x1: woken by EINT (bit 0: the PMIC RTC or a key); disarm read back clear\n") == 1);
 	assert(count(rtc_610_back) == 1 && first("taken back after the CAL exit:") < first(rtc_610_back));
@@ -2935,8 +2942,10 @@ static void test_aprtc(void)
 	rtc_setup();
 	rtc_arm_ok();
 	rtc_sleep(0x2, true, 20);
-	assert(strstr(mock.crumbs[9], "INTP=2 sec=50->10 alm=10 tick=+a000 off=0\n"));
-	assert(strstr(mock.crumbs[6], " left=0 aprtc=+a000\n"));
+	assert(strstr(mock.crumbs[10], "INTP=2 sec=50->10 alm=10 tick=+a000 off=0\n"));
+	assert(strstr(mock.crumbs[6], " left=0 aprtc=read\n") &&
+	       strstr(mock.crumbs[7], " tick cnt=") &&
+	       strstr(mock.crumbs[7], " aprtc=+a000 ticcksel=4\n"));
 	rtc_wake();
 	assert(count("taken back after the CAL exit: INTP 0x2 (fired), BCDSEC 0x50 -> 0x10, ticks +40960 (20000 ms), WAKEUP_STAT 0x2: woken by the AP RTC alarm (bit 1): no EINT/PMIC wake; disarm read back clear\n") == 1);
 	rtc_clean(M610_DT);
@@ -2965,8 +2974,9 @@ static void test_aprtc(void)
 	cycle(0, true);
 	e9s_notes_flush();
 	assert(e9s.cyc.early && e9s.cyc.aprtc_in_resume && !mock.rtcalm);
-	assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,wdt,sys,rtc,done"));
-	assert(strstr(mock.crumbs[6], " left=0 aprtc=+0\n"));
+	assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,tick,wdt,sys,rtc,done"));
+	assert(strstr(mock.crumbs[6], " left=0 aprtc=read\n") &&
+	       strstr(mock.crumbs[7], " aprtc=+0 ticcksel=4\n"));
 	rtc_wake();
 	assert(count("taken back after the CAL exit: INTP 0 (not fired), BCDSEC 0x50 -> 0x50, ticks +0 (0 ms), WAKEUP_STAT 0: no sleep (no firmware call, an early return or refused); disarm read back clear\n") == 1);
 	rtc_clean(M610_DT);
@@ -3105,7 +3115,7 @@ static void test_aprtc(void)
 			assert(count("BCDSEC 0x50 + 20 s -> ALMSEC 0x10, RTCALM 0x41, read back (RTCCON 0x140 INTP 0);") == 1);
 			assert(!has("NOT armed") && mock.m610_writes == 1);
 			rtc_sleep(0x1, false, 15);
-			assert(strstr(mock.crumbs[9], "INTP=0 sec=50->5 alm=10 tick=+7800 off=0\n"));
+			assert(strstr(mock.crumbs[10], "INTP=0 sec=50->5 alm=10 tick=+7800 off=0\n"));
 			rtc_wake();
 			assert(count("taken back after the CAL exit: INTP 0 (not fired),") == 1);
 			rtc_clean(M610_DT);
@@ -3174,7 +3184,7 @@ static void test_aprtc(void)
 	rtc_arm_ok();
 	mock.alm_stuck = true;
 	rtc_sleep(0x1, false, 15);
-	assert(strstr(mock.crumbs[9], "off=-5\n"));
+	assert(strstr(mock.crumbs[10], "off=-5\n"));
 	assert(e9s.aprtc_stuck && e9s.aprtc_owned && mock.almsec == 0x7f);
 	rtc_wake();
 	assert(count("WAKEUP_STAT 0x1: woken by EINT (bit 0: the PMIC RTC or a key); disarm NOT verified: ALMSEC inhibited, no AP RTC alarm for the rest of this boot MISMATCH\n") == 1);
@@ -3258,6 +3268,10 @@ static void test_aprtc(void)
 	rtc_sleep(0x1, false, 15);
 	rtc_wake();
 	assert(count("ticks +30720 (-1 ms), WAKEUP_STAT 0x1") == 1);
+	/* fix4 (26.11, Sol R3-3): `tick` says the rate is not 2048/s */
+	assert(strstr(mock.crumbs[6], " left=0 aprtc=read\n") &&
+	       strstr(mock.crumbs[7], " tick cnt=") &&
+	       strstr(mock.crumbs[7], " aprtc=+7800 ticcksel=0\n"));
 	scenarios++;
 
 	/* with the deep retry's 0x644 mask in the same cycle: both, both back */
@@ -3325,7 +3339,7 @@ static void test_aprtc(void)
 			assert(mock.faults & BIT(E9810_FAULT_CAL_EXIT));
 			assert(crumb_steps("enter,smc,ret,back,pads,cal,dat,wdt,sys,rtc,done"));
 			assert(strstr(mock.crumbs[9], "INTP=0 sec=50->0 alm=10 tick=+0 off=-11\n"));
-			assert(strstr(mock.crumbs[6], " dat cnt=") && strstr(mock.crumbs[6], " left=0\n"));
+			assert(strstr(mock.crumbs[6], " dat cnt=") && strstr(mock.crumbs[6], " left=0 aprtc=skip\n"));
 			/* the panic notifier leaves it alone too */
 			mock.in_panic = true;
 			assert(e9s_aprtc_panic(NULL, 0, NULL) == NOTIFY_DONE);
