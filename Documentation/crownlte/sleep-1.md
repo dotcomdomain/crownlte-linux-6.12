@@ -3534,3 +3534,242 @@ stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`. This b
 **Open items.** 24.6 stands, except that the residual window of 24.3 is closed. New: whether
 the PMU latches anything during the window's own writes (the masks, the CAL arming). A `new bits`
 or `set again` class with no wake event would point there.
+
+## 25. r23: the wake status is set again inside the entry window (2026-11-27)
+
+### 25.1 What r23 showed
+
+r23 ran wakeclr-a 1c6c5ccf5 (Image 29f0bdde from cd49f611b, sleepu DTB 83a66b3d). Evidence (PC,
+read-only): `tools\trial-romram-20261104\int16-sleepu-r23-run-20261126-230939\`
+(`run-sheet-evidence.txt`, `serial-ready.bin`, `pstore\`, `preconditions.txt`). Wi-Fi and Bluetooth
+were on (`wifi_on=1 bluetooth_on=1`). The BT driver powered the chip at 21.66 s (`power on
+(BT_WAKE=1, BT_REG_ON=1)`), and nothing powered it off before the deep tries. Step 1 (s2idle 15
+s): PASS, `wake irq 84 s2mps18-irq`. Step 2 (deep), in order:
+
+- Try 1 (202 s): `UART deep suspend: UCON 0xf3c5 -> 0xf3c0 (RX/TX IRQ modes off), UINTM 0xf`,
+  `108400c0.usi: USI deep stop: USI_OPTION 0x3 -> 0x4 (CLKSTOP_ON only, as 4.9), read back 0x4`,
+  `deep: wake status clear: 0x0/0x0, write 0 -> 0x0/0x0, write back -> 0x0/0x0`, `Disabling
+  non-boot CPUs ...` (201.973 s; the last CPU was down at 202.012 s), `exynos9810 EINT wake: PMU
+  0x60c 0x0 -> 0x37eb7e39 for the sleep` (syscore, 202.017 s), then `deep: before the entry:
+  0x614=0xffff00ff 0x618=0xffff00ff 0x644=0x0; WAKEUP_STAT=0x80000000/0x8 (new bits: an event
+  since the clear) EINT_PEND=0x0 0x20 0x0 0x0`, `deep cycle: slept ... WAKEUP_STAT=0x80000000/0x8
+  ... 0 ms`, `Resume caused by IRQ 80`, plan `RETRY: woken-before-the-alarm`.
+- Try 2 (292 s): `deep: wake status clear: 0x80000001/0x8, write 0 -> 0x80000000/0x0, write back
+  -> 0x80000000/0x0`, then `before the entry: ...; WAKEUP_STAT=0x80000000/0x8 (not cleared:
+  read-only or held)`, 0 ms, `RETRY`.
+- After each: `UART resume restoring context (changed 0x3f, UINTP=0x8 UINTSP=0x0 UINTM=0x0 -> 0xf)`,
+  `UART deep resume startup (slept 1): ... UMSTAT 0x1; after the clear, before request_irq: UINTP
+  0x0 UINTSP 0x4`, thaw 8 of 8, watch `failed 0`. No hang, no panic.
+
+What this settles:
+
+- **WAKEUP_STAT2 takes a write of 0.** STAT2 bit 3 and STAT bit 0 cleared with it (try 2), so
+  the write back never had anything to clear in that word.
+- **WAKEUP_STAT bit 31 is neither write-0 nor write-1-to-clear, and is not constant.** Both
+  writes left it set in try 2, so it is held or read-only once set. It was 0 at the clear in try
+  1, so it is not a constant either. It was set by the call in both tries.
+- **The STAT2 bit 3 input was not asserted at .prepare_late in try 2.** The masks were already at
+  their sleep values then: syscore resume of try 1 rewrote them (`e9s_write_sleep_masks()`). The
+  register read back 0 right after the write of 0, and bit 3 was set again by the call. Something
+  inside the window raised it: a step of the window, or a source that changed in it.
+- **Try 1 adds the first mask write of the boot.** 6.12 writes 0x610/0x614/0x618/0x644 only at the
+  CAL arming and in syscore resume, so in try 1 they went from the boot value (not logged) to the
+  sleep values inside the window.
+- **Bit 0 in try 2's pre-clear value** is the RTC alarm of try 1. It fired about 14.5 s after
+  try 1 returned, with the phone awake, and 0x60c is 0x0 (every EINT enabled) outside a sleep
+  (`PMU 0x60c back to 0x0 after the sleep`). It is not part of the problem.
+
+### 25.2 The window, step by step (6.12)
+
+Each step from the clear to the firmware call, in order, and whether it can raise STAT2 bit 3 or
+STAT bit 31. Everything before the clear (the noirq phase: the UART and USI deep stop, the RC0 power
+off, the pd-aud cycle) is behind it. Try 1 read 0/0 at the clear.
+
+| # | Step | Where | What it writes | STAT2 bit 3 / STAT bit 31? |
+|---|---|---|---|---|
+| 1 | `.prepare_late`: the clear | `exynos9810-sleep.c:1321`; `suspend.c:488` | 0x600/0x640 (0 to a non-zero word) | No: it writes 0 |
+| 2 | CPUs 1-7 down: `e9s_cpu_dying()` on each dying CPU (its GRP2 pending clear, `cal_cpu_disable()`, `cal_cluster_disable(1)` with CPU7), PSCI CPU_OFF, `e9s_cpu_dead()` polls the PMU (about 40 ms in r23) | `suspend.c:501`; `exynos9810-sleep.c:541`, `:669` | PMU CPU/cluster configuration, INTR_GEN GRP2 (CAL CPU sequences) | No source shows a UART, 0x600 or 0x640 write. Takes most of the window's time |
+| 3 | CPU interrupts off | `suspend.c:507` | none (CPU local) | No |
+| 4 | syscore suspend, in reverse registration order: this driver's (reads only), pinctrl's 0x60c install (0x0 -> 0x37eb7e39), `cpu_pm_suspend()` (CPU_PM_ENTER and the cluster notifiers: arch timer, FP/SIMD, GICv3, which acts only with the GIC security disabled), `gic_v3_suspend()` (vendor hook only), timekeeping and sched_clock. No `samsung_clk` syscore: no 9810 CMU registers one. No exynos9810-pm: its node is not in the sleepu DTB | `suspend.c:513`; `exynos9810-sleep.c:1665`, `pinctrl-exynos.c:978-1006`, `cpu_pm.c:176-190`, `irq-gic-v3.c:1555-1568`, `:1584-1589` | 0x60c (EINT wake mask), timer and GIC CPU-interface state | 0x60c masks EINTs, not STAT2. Unlikely |
+| 5 | the core's final `pm_wakeup_pending()` | `suspend.c:517` | none | No |
+| 6 | `.enter`: state checks, watchdog ping, wakeup check | `exynos9810-sleep.c:1363-1404` | WTCNT of the watchdog | No |
+| 7 | GPIO pad snapshot (the controller clocks on, reads) | `:1415` | none (clock enables) | Unlikely |
+| 8 | CAL arming: CPU0 GRP2 stale clear, the masks 0x610 0xd00f7e7e, 0x614/0x618 0xffff00ff, 0x644 0x0, IDLE_IP_MASK0-3 0xffffffff, then `cal_pm_enter(8)`: INFORM hint, save reads, `enter_sleep` (GRP2_INTR_BID_ENABLE bit 4, GRP1 clear, PMU_EVENT_INTERRUPT_ENABLE_GRP2 bit 4) | `:1188-1190`; `flexpmu_cal_system_exynos9810.h:125-129` | the masks, INTR_GEN, PMU event enable | Try 1: the first 0x644 write unmasks every STAT2 input. If 0x644 boots masked and the mask gates the latch, an input already high latches here. Try 2: same values again. No source says whether the PMU samples on a mask write |
+| 9 | wakeup check, the read right before the call | `:1433-1440` | none | No |
+| - | the BT chip, asynchronous: BT_WAKE held high (25.4), its TX (our RXD gpq0-0) and RTS (our CTS gpq0-3) on the UART_BT pads | - | - | Yes, if one of SPI 422's PMU inputs follows the pads (25.3) |
+
+Neither 4.9 nor the CAL writes 0x640 in steps 2-9 (24.2). Steps 2-8 have 4.9 equivalents with the
+same values: `exynos_prepare_sys_powerdown()`, the same CAL. One difference is order: 4.9 writes the
+masks every suspend in syscore, 6.12 at the CAL arming. The other is that 4.9 never writes the
+masks outside a suspend, while 6.12 leaves the sleep values in place after the first deep cycle.
+Neither explains try 2.
+
+### 25.3 SPI 422's two WAKEUP_STAT2 inputs
+
+4.9 maps WAKEUP_STAT2 bits 3 **and** 4 to SPI 422, `uart@10840000` (K49
+`exynos9810-crownlte_eur_open_26.dts:4884-4891`: `extra_wakeup_stat = <1600>`, `wakeup_stat4 {
+irqno = <100 98 35 422 422 108>; }`). No K49 source names the two signals: not `exynos-pm.c`, the
+flexpmu CAL tables, `exynos-regs-pmu.h` or the CMU/Q-channel tables. The CMU has a `UART_BT_QCH`
+(`cmucal-qch.c:590`), so a clock-request (Q-channel) input exists. The candidates are the UART's
+interrupt request, its Q-channel clock request, and an RXD or CTS activity detect on the alive pads.
+Which bit carries which is still an inference. r20-r23 only ever showed bit 3. 4.9 entered
+SYS_SLEEP with 0x644 = 0, so both inputs enabled, and slept. So at a 4.9 entry neither input was
+asserted, with the USI stopped (CLKSTOP), the port shut down and BT_WAKE low.
+
+### 25.4 Bluetooth at the entry: 4.9 vs 6.12
+
+| | 4.9 at a suspend | 6.12 at the r23 deep entries |
+|---|---|---|
+| BT_REG_ON (PCAL6524 P0_7) | high while BT is on | high (BT on since 21.66 s) |
+| BT_WAKE (gpg2-0, the chip's device wake) | **low**. LPM raises it only for a TX (UART `wake_peer` hook) and drops it 1 s after the last one. The `BT_bt_wake` wakelock is held while it is high and 0.5 s after, so no suspend starts with it high (K49 `bcm43xx.c:122-177`, `:240-250`) | **high**: held while the chip is powered, no LPM, libbt never drives it (at 1c6c5ccf5: `samsung-bcm43xx-bt.c:23-24`, `:299`). The chip stays awake into the sleep |
+| BT_HOST_WAKE (gpa2-3) | EINT, wake-armed at BT power on (`bcm43xx.c:87`, `irq_set_irq_wake()`), edge flipped in the ISR (`:202-232`); 0x60c bit 19 clear | EINT both edges, counts only, not wake-armed (BT B1), so disabled by `suspend_device_irqs()`; 0x60c bit 19 set (0x37eb7e39) |
+| UART port | `uart_suspend_port()`: stop TX, `set_mctrl(0)`, stop RX, shutdown; UCON RX/TX modes off; USI CLKSTOP (`samsung.c:2342-2375`). No RTS GPIO override: `uart@10840000` has no `samsung,rts-gpio-control` (dts:9460-9475) | the same since r22/r23 (the `UART deep suspend` and `USI deep stop` lines) |
+| gpq0-0..3 (RXD, TXD, RTS, CTS) | function 2 (UART), pull-up (`uart1-bus`, `uart1-bus-rxd`, dts:268-282); alive bank, no PDN fields | the same (`exynos9810-crownlte-clocks.dtsi:319-324`) |
+| gpg2-0 | output, no pull, CON_PDN 3 (previous state), PUD_PDN 0 (dts:2655-2663) | the same (`:334-340`). The held level is the difference: 0 on 4.9, 1 on 6.12 |
+| gpa2-3 | function 0 (input), no pull (dts:531-537); EINT once requested | function 0xf (EINT), no pull (`:326-330`) |
+
+So the pads match. The one 4.9 difference at the entry that touches SPI 422 is a chip held awake by
+BT_WAKE (and its host wake not armed, which does not touch STAT2). The levels of RXD, CTS and
+HOST_WAKE at the entry were never measured: the r24 lines below do it.
+
+### 25.5 Prime suspect
+
+**The BT chip, kept awake by BT_WAKE high, moving the BT UART lines while UART_BT is stopped**
+(an RXD or CTS edge reaching SPI 422's PMU input). The evidence:
+- It is the only 6.12-only state at the entry that touches SPI 422 (25.4).
+- Try 2 shows an input change inside the window with the masks constant (25.1).
+- No window step writes the UART or 0x640 (25.2).
+- The chip's RTS line moves around every deep cycle: since r19 the UART's restore finds `UINTP=0x8`
+  (MODEM, a CTS change) latched after SYS_SLEEP's reset.
+
+Against it: bit 3 was set by the call in all six deep tries of r21-r23. That fits activity that is
+frequent compared with the 45 ms window, or a fixed step (step 8 on try 1, or step 2). The window
+line decides it. **Second suspect:** step 2 or 8 itself, which is not 4.9-different in any source.
+
+### 25.6 Changes (wakewin-a, from 1c6c5ccf5)
+
+- **31809196a `soc: samsung: exynos9810-sleep: log the wake status across the entry window`**
+  (r24 instrumentation; reads only, all deep cycles).
+  - `e9s_win_rec()`/`e9s_win_put()` (`exynos9810-sleep.c:390-408`) keep WAKEUP_STAT/STAT2 per point,
+    up to 24 points, while `win_on` is set: from `.prepare_late` until syscore resume or `.wake`.
+  - The points, in order: `clear` (`:1332`, the cleared value); `cpuN` after each non-boot CPU
+    is down (`e9s_cpu_dead()`, `:678`, once the PMU reads it off); `syscore` (`:1674`, the first
+    syscore suspend); `enter` (`:1372`, after every other syscore suspend); `pads` (`:1416`); one per
+    wake mask write, named by its offset, then `idle-ip` (`:1091`, `:1095`); `cal` (`:1190`); `call`
+    (`:1441`, the existing read right before the call). The `call` point also reads GPIO_ALIVE gpq0
+    CON/DAT (the BT UART pads) and gpa2 DAT (bit 3: BT_HOST_WAKE).
+  - `.wake` prints one line under its own log limit (16), `e9s_win_report()` (`:1571`), after
+    the thaw report: `deep: wake status window (<n> points): clear <s>/<s2>[, <point> <s>/<s2>
+    ...], call <s>/<s2>; at the call gpq0 CON <c> DAT <d>, gpa2 DAT <a>`. Only the first and last
+    points are always printed, plus every point whose value differs from the point before it. So
+    each change is named by the step after which it was first read. A cycle that ended before the
+    call prints `...; no firmware call`. With 8 CPUs and 4 masks a full window has 18 points.
+  - The UART's deep stop line adds `UINTP UINTSP UFSTAT UMSTAT UTRSTAT UMCON`, read after the
+    UCON change with the clocks on (`samsung_tty.c:1448`, `:2684-2694`).
+  - DAT of a pad in its UART function: no source says whether it follows the pad, so CON is
+    printed with it. 6.12's `samsung,pin-function = <2>` means CON 0x2222.
+- **ecf237e03 `misc: samsung-bcm43xx-bt: BT_WAKE low across a system sleep, as 4.9`** (the
+  daily fix). `.suspend` drives BT_WAKE low when this driver has powered the chip, and `.resume`
+  drives it high again before user space can send (`samsung-bcm43xx-bt.c:935-970`). Off,
+  bootloader and unknown states are not touched. One line per sleep (limit 16): `suspend:
+  BT_REG_ON state ON, BT_WAKE 1 -> 0 (reads 0), BT_HOST_WAKE=<n>`. It gives the BT_REG_ON state
+  (the driver's validated state, no I2C), the BT_WAKE read back and the host-wake level. No DT
+  change, no other GPIO. BT_HOST_WAKE stays unarmed (BT B1, open).
+- **41e48ed52 `soc: samsung: exynos9810-sleep: TRIAL ONLY, mask SPI 422 on a deep retry`** (r24
+  A/B). Only when a trial plan runs, on a deep step's second attempt (`e9s_plan_deep_retry()`,
+  `:2068`). `.prepare_late` sets SPI 422's WAKEUP_STAT2 bits in WAKEUP_MASK4 before the clear
+  (`e9s_trial_stat2_mask()`, `:1273`, `:1328`):
+  - The bits come from the DT table, 4.9's `wakeup_stat4`: bits 3 and 4, so 0x644 0x0 -> 0x18.
+  - The register is 4.9's `wakeup-mask4`, reg-offset 1604, for `extra_wakeup_stat` 1600 (dts:4884,
+    4931-4934), written through the cycle's own mask path. The CAL arming writes it again
+    (`e9s_write_sleep_masks(c->trial_m644)`, `:1188`).
+  - Syscore resume writes the DT values (`:1914`), and `.wake` writes the DT value back for any
+    ending (`e9s_trial_stat2_restore()`, `:1294`, `:1655`).
+  - Two `TRIAL ONLY (samsung,trial-sleep-plan)` warnings: `deep retry: WAKEUP_MASK4 0x644 0 ->
+    0x18 for this cycle (WAKEUP_STAT2 bits 0x18 = SPI 422, the BT UART), read back 0x18; ...` and
+    `WAKEUP_MASK4 0x644 back to 0, read back 0`.
+  - No plan (every daily DT): nothing changes.
+  - **Why it is safe for the one 15 s cycle:** only the BT UART's PMU inputs are masked. SYS_SLEEP
+    resets the UART, so it cannot carry a wake across it. Its IRQ is freed at the entry, and
+    BT_HOST_WAKE is not a wake source (BT B1). The cycle loses no wake 6.12 has. The RTC alarm
+    (EINT gpa0-1, WAKEUP_STAT bit 0), the power key and the armed CL0 watchdog (80 s) are not
+    touched.
+
+No DT change: the sleepu DTB stays 83a66b3d, as does the daily DTB. With r24's plan, try 1
+tests the BT_WAKE fix and try 2 (only if try 1 returns early) tests the fix plus the mask.
+
+### 25.7 Tests and build
+
+- `e9810-sleep-test.sh`: 849 checks, 0 failures. New checks:
+  - the window show rule and SPI 422's bits (`e9810_win_show()`, `e9810_stat2_bits_of_spi()`);
+  - the order and gating of the points the undo test cannot run (CPU, syscore, the mask and
+    IDLE_IP points);
+  - the window closed at syscore resume before its mask rewrite, and by `.wake`'s report after
+    the thaw report;
+  - the trial: the retry rule, the mask before the clear, in the arming, `(0)` at syscore
+    resume, the restore after the report.
+- The undo test, on top of the 71 + 21 scenarios, the note buffer, the wakeup report and the 11
+  clear scenarios:
+  - 7 window scenarios: r23's two shapes, with the change named at `cpu3` and at `0x644`; a bit
+    that comes and goes; an abort at the core's final check; an abort in the CPU freeze; the log
+    limit spent; s2idle;
+  - 5 trial scenarios: the retry; an abort before syscore; not the retry; s2idle; no table.
+    The mock PMU accepts the 0x644 write only before the clear or in `.wake`.
+- `e9810-uart-resume-test.py` 9 (the stop line's exact text), `e9810-uart-ops-test.py` 17,
+  `e9810-uart-startup-test.py` 9.
+- New `e9810-bt-sleep-test.py`, 6 cases: the real callbacks in all four BT_REG_ON states, the log
+  limit, a resume with nothing dropped.
+- Pad restore 39, sleep watch, EINT 102: unchanged, pass.
+- 27 mutants over the three changes, all caught (one first missed, `.wake` not closing the window
+  after an abort in the CPU freeze; the scenario was added).
+- W=1 clean for `exynos9810-sleep.o`, `samsung_tty.o`, `samsung-bcm43xx-bt.o`.
+- Image from 41e48ed52 (`make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`,
+  crownlte-int14.config 31502178 unchanged):
+  `0a374b550b19fd8282755e9832342cfe791ea4c637867861d6397c614ca4dac9` (33808392 bytes), vmlinux
+  `9df49d533317ba9caf7daa8b3c8c50bae9006ec41f99bdba65f515d54ed66772`, System.map
+  `ce7f72ac62f943db0ff76592bb8278e5b0c14680b149cc85e9ef517f01838edc`. No DT change: the sleepu DTB
+  stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`. Build only, not run.
+
+### 25.8 What r24 must show
+
+Per deep cycle, in order:
+- `samsung-bcm43xx-bt bluetooth: suspend: BT_REG_ON state ON, BT_WAKE 1 -> 0 (reads 0),
+  BT_HOST_WAKE=<n>` (also on the s2idle step);
+- `UART deep suspend: ...; UINTP .. UINTSP .. UFSTAT .. UMSTAT .. UTRSTAT .. UMCON ..`;
+- `USI deep stop ... read back 0x4`;
+- on try 2 only, the TRIAL ONLY mask warning;
+- `deep: wake status clear: ...`;
+- `deep: CPU_SUSPEND`, `deep: before the entry` (0x644 reads 0x18 on try 2);
+- after the thaw, `deep: wake status window (18 points): ...`;
+- on try 2, the TRIAL ONLY `back to 0` warning.
+
+After resume: Bluetooth works (`bluetooth_on`, no `hci0 ... timeout` / `command tx timeout`).
+A BT failure after a sleep with BT_WAKE low is a fix failure.
+
+| r24 | Means | Next |
+|---|---|---|
+| Try 1 sleeps (N near 15000 ms, `wake irq 84`, PASS). Window: STAT2 stays 0 to `call` | BT_WAKE high kept the chip's UART activity on SPI 422's input. The 4.9 state fixes it | Keep the fix. Then BT_HOST_WAKE as a wake source (4.9 armed it). No try 2 runs |
+| Try 1 0 ms. The window names the same step for bit 3 in both tries (e.g. `0x644`, `cal`, `cpu7`) | That step raises it, not the BT chip (the fix stays: 4.9 parity) | Look at that step against 4.9. For `0x644` on try 2 too: the mask write itself makes the PMU sample a held input |
+| Try 1 0 ms. Bit 3 at different points in different cycles | A live asynchronous source that BT_WAKE low did not stop | Read the UART stop line (UMSTAT bit 0 CTS, UFSTAT RX count, UINTSP) and gpq0 DAT at `call` (RXD bit 0, CTS bit 3). Then the chip's RTS/TX with BT_WAKE low, or the Q-channel |
+| Try 1 0 ms, try 2 (masked) sleeps to the alarm | SPI 422's STAT2 inputs are what end SYS_SLEEP; bit 31 does not | Remove the source; the mask is not a daily answer (it would need 4.9's BT wake path first) |
+| Try 2 masked, still 0 ms, bit 3 still latched | The mask does not gate the latch, and STAT2 or bit 31 still ends the sleep | Bit 31's step in the window line |
+| Try 2 masked, still 0 ms, bit 3 not latched | STAT2 was not the cause | Bit 31 (its step), or a source that does not latch before the call (the resume status) |
+| Bit 31 at a fixed step (also with bit 3 gone) | That step sets bit 31 | Compare it with 4.9, where 0x610 masks bit 31 too |
+| Nothing changes from `clear` to `call` and still 0 ms | The status at the call is not the cause | The PMU's own sequence. Out of reach of the kernel log |
+
+Not a fault: no window line for s2idle, or once its limit is spent. A cycle that ends before the call
+prints `no firmware call`. Step 1 (s2idle) shows the BT line but no UART, USI, clear or window lines.
+
+### 25.9 Open items
+
+- Which signal each of SPI 422's WAKEUP_STAT2 bits 3 and 4 carries, and what WAKEUP_STAT bit 31
+  is. r24's window line names the step; the A/B shows whether STAT2 is what ends SYS_SLEEP.
+- BT_HOST_WAKE (gpa2-3) is not a wake source (BT B1). 4.9 armed it at BT power on. With BT_WAKE
+  now low in a sleep, the chip signals pending data only through it. Data waits for the next
+  wake, as before.
+- The boot value of 0x610/0x614/0x618/0x644 before the first deep cycle (not logged; only try 1
+  can see its effect).
+- Carried from 24.6: the I2C-mode USIs with `samsung,clkreq-on`, USI_OPTION bit 0, the `5 banks
+  with output DAT not read back` line, UINTSP 0x4 after the clear, the two SPI chip selects
+  without a power-down state, TX bytes at deep entry for a wake-enabled tty, a UART console behind
+  a 9810 USI.
