@@ -368,6 +368,18 @@ pins as 4.9), the sleep node, the DPU/TMU/UFS/watchdog properties, `arm,no-tick-
 DTS adds the PMIC interrupt (`interrupts-extended = <gpa0 1 IRQ_TYPE_LEVEL_LOW>`, pins gpa0-1
 function 0xf pud 3 drv 3), `samsung,rtc-wake-alarm` and requires wake bit 1 too.
 
+Wakeup-reason tables on the sleep node (diagnostic only; they name the wakeup reason in the log
+and change no wake mask):
+- `samsung,wakeup-stat-irqno`: optional, exactly 32 cells, WAKEUP_STAT (PMU 0x600) bit N -> GIC
+  SPI (0 = none, bit 0 is the EINT summary); 4.9's `wakeup_stat_irqno`. Missing: the other bits
+  log as `WAKEUP_STAT bit N`. Another cell count refuses the driver (section 5.2, unchanged).
+- `samsung,wakeup-stat2-irqno` (23.3, 23.7): optional, 1 to 32 cells, WAKEUP_STAT2 (PMU 0x640)
+  bit N -> GIC SPI, 0 = none, each at most 987 (INTID 1019); 4.9's `extra_wakeup_stat_irqno`
+  `wakeup_stat4`, `<100 98 35 422 422 108>`. Missing, empty, more than 32 cells, unreadable or
+  an SPI above 987: one warning (`samsung,wakeup-stat2-irqno missing or invalid (<n>):
+  WAKEUP_STAT2 bits are logged raw`), every bit logs as `wakeup: WAKEUP_STAT2 bit N (SPI -1, no
+  Linux IRQ)`, and the driver probes on. Checked by `e9810_wakeup_stat2_table()` (host test).
+
 ## 7. OWNER GATE S-RTC: the PMIC RTC as the alarm RTC (sleep1-rtc DTB only)
 
 **Do not run the sleep1-rtc pack before the owner's explicit go.** It writes PMIC registers. The
@@ -2748,9 +2760,13 @@ r21 ran madera-a f2e75fd6a (sleepu DTB 50c142a0). Evidence (PC, read-only):
   `UART deep resume startup (slept 1): ... after the clear, before request_irq: UINTP 0x0
   UINTSP 0x4`.
 
-The same status follows every deep cycle that has slept on any run: r12, r20 and r21 give 17
-lines `WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0 0x20 0x0 0x0 0x60c=0x37eb7e39 0 ms` and 5 lines
-`0x80000001/0x8` (the r20 codec EINT on top), all `0 ms`. WAKEUP_STAT2 is 0x8 in every one.
+The same status follows every deep cycle that has slept: four cycles, two tries each in r20 and
+r21 (each line is in the capture twice, kernel log and logcat). r20 try 1 and r21 tries 1 and 2:
+`deep cycle: slept psci=0 cal=0 WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0 0x20 0x0 0x0
+0x60c=0x37eb7e39 0 ms`. r20 try 2: `WAKEUP_STAT=0x80000001/0x8 EINT_PEND=0x0 0x20 0x4 0x0` (the
+codec EINT on top). WAKEUP_STAT2 is 0x8 in all four. r12 is no evidence for this: its one deep
+cycle never reached the entry (`deep cycle: aborted by a wakeup event ... WAKEUP_STAT=0x0/0x0
+EINT_PEND=0x0 0x0 0x0 0x0 0x60c=0x0 0 ms`).
 
 ### 23.2 Root cause: UART_BT's USI keeps requesting its clock (CLKREQ_ON) into SYS_SLEEP
 
@@ -2796,7 +2812,7 @@ lines `WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0 0x20 0x0 0x0 0x60c=0x37eb7e39 0 
   that is active at the entry is the forced clock request. *Inference, not measured.* 4.9's
   table names both bit 3 and bit 4 as SPI 422, and which signal each one carries is not in
   any 4.9 source. r22 decides it (23.5).
-- **WAKEUP_STAT bit 31.** It is set together with WAKEUP_STAT2 in all 22 cycles. It is masked in
+- **WAKEUP_STAT bit 31.** It is set together with WAKEUP_STAT2 in all four cycles. It is masked in
   0x610 at the entry (bit 31 set), and the APM's sleep and SICD exit sequences clear it (K49
   `flexpmu_cal_system_exynos9810.h:2626, 2636, 2684, 2757`, `WAKEUP_MASK [31] <- 0`; the `#else` of
   `#ifndef ACPM_FRAMEWORK`, i.e. the APM firmware's copy, not built into the AP kernel). It
@@ -2816,7 +2832,8 @@ lines `WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0 0x20 0x0 0x0 0x60c=0x37eb7e39 0 
   9810). Nothing else touches the UART between the two. I2C-mode blocks are left alone: 4.9's
   I2C driver defines USI_OPTION but never writes it (`i2c-exynos5.c:189-193, 1287-1316`). UCON is
   not touched: CLKSTOP_ON drives the request low whatever UCON says, and the port is shut down.
-  No PMU write, no DT change.
+  No PMU write, no DT change. **Changed in fix round 2 (23.7):** Exynos9810 only, deep (mem)
+  cycles only, and the UART clears its UCON RX/TX modes first, as 4.9 did.
 - **b5b3d7b45 `soc: samsung: exynos9810-sleep: decode WAKEUP_STAT2, log the entry state`.** This
   is diagnostic, with one DT property: `samsung,wakeup-stat2-irqno = <100 98 35 422 422 108>` (4.9's
   `wakeup_stat4`) in `exynos9810-crownlte-sleep1.dtsi`. Each WAKEUP_STAT2 bit goes to the
@@ -2875,13 +2892,22 @@ USB/charger are unchanged.
 - If anything in WAKEUP_STAT2 still wakes: `Resume caused by IRQ 80` (or `wakeup: WAKEUP_STAT2
   bit N (SPI S, no Linux IRQ)`) names it. The old `WAKEUP_STAT bit 31 (SPI -1 ...)` line may
   still print when bit 31 is set: it is not the source (23.2).
+- **UCON at the entry (fix round 2, 23.7).** Before each deep cycle's `deep: CPU_SUSPEND`, one
+  line for the BT UART (and one for any other Exynos9810 UART that is bound):
+  `... 10840000.serial: UART deep suspend: UCON 0xf3c5 -> 0xf3c0 (RX/TX IRQ modes off), UINTM
+  0xf`.
+  The value after the arrow is read back and must have bits 0 and 2 clear (r21's UCON was
+  0xf3c5). The line before the arrow may differ if the port was reopened with other settings;
+  only the low nibble matters.
 - After deep: `108400c0.usi: USIv2 configured: ... option=00000003` (CLKREQ_ON back), the BT
-  UART restore and startup lines as in r21, Bluetooth works (`bluetooth_on`, no `hci0 ...
-  timeout`).
+  UART restore and startup lines as in r21 (`changed 0x3f`, UCON back to the saved value),
+  Bluetooth works (`bluetooth_on`, no `hci0 ... timeout`). A deep cycle that is aborted or
+  refused after the UART's suspend_noirq shows `UART resume restoring context (changed 0x20,
+  ...)`: only UCON (bit 5 of the context list) was changed, and BT keeps working.
 - Everything r21 showed fixed stays fixed: codec line `BOOT_DONE clear ... irq 109 enabled`, no
   `nobody cared`, pads 17 of 17, RC0 link up, thaw 8 of 8, watch `failed 0`.
-- s2idle (step 1) unchanged: PASS through the RTC. The USI stop also runs there and is undone
-  in resume_noirq.
+- s2idle (step 1) unchanged from r21: PASS through the RTC, no `UART deep suspend` line, and no
+  USI stop (fix round 2: deep only).
 
 ### 23.6 Open items
 
@@ -2892,7 +2918,7 @@ USB/charger are unchanged.
   (BT B1), and the UART never could across SYS_SLEEP. 4.9 armed the host-wake EINT. This is
   needed for a daily driver and is the next BT item, not part of this fix.
 - **I2C-mode USIs with `samsung,clkreq-on`** (touch 104b00c0, 143600c0, NFC 108e00c0). 4.9 never
-  set CLKREQ_ON on I2C blocks. They raise no wake bit (no WAKEUP_STAT2 bit other than 3 in 22
+  set CLKREQ_ON on I2C blocks. They raise no wake bit (no WAKEUP_STAT2 bit other than 3 in the four
   cycles), and their clock requests may still cost sleep current. They are left as they are
   until a current measurement says otherwise.
 - **USI_OPTION bit 0** reads 1 on UART_BT (`option=00000003`); 4.9's `exynos_usi_init()` wrote
@@ -2910,3 +2936,96 @@ USB/charger are unchanged.
   codec reset behind the driver.
 - (21.5) TX bytes at deep entry for a wake-enabled tty, and a stuck RX/TX source with sparse
   real work: unchanged.
+
+### 23.7 Fix round 2 (Sol R1 on c73047270: CHANGES, 2026-11-26)
+
+1. **HIGH NORMAL, `exynos-usi.c:402` (5b40ceb67): the stop ran on every USIv2 SoC.** The
+   Exynos850 / E850-96 and GS101 wrappers were stopped too. A `no_console_suspend` console behind
+   one of them keeps a configured UCON, so its write could spin in the TX-ready loop
+   (`samsung_tty.c:3024`, `s3c24xx_serial_console_putchar()`) with the clock stopped. **Fix
+   014bbcf2b:** a variant flag `sleep_stop_uart` (`exynos-usi.c:51`), set only in
+   `exynos9810_usi_data` (`:103`). `exynos_usi_suspend_noirq()` (`:402-425`) returns at once
+   without it, so other SoCs are as before 5b40ceb67.
+2. **MED NORMAL, `:410`: the stop also ran in s2idle.** Serial core keeps a wake-enabled tty live
+   and arms its IRQ there (`serial_core.c:2387-2391`), so stopping ttySAC1's clock request could
+   keep its RX from waking the phone. **Fix (same commit):** stop only when
+   `pm_suspend_target_state == PM_SUSPEND_MEM` (`:408-411`). The source is
+   `kernel/power/suspend.c:574`. `suspend_devices_and_enter()` sets it for each suspend before
+   `.begin` and before any device suspends, after `suspend_arbitrate()` (`:282-289`, called at
+   `:737`) has run the sleep driver's arbiter. The arbiter (`e9s_arbiter()`) turns a deep
+   request it refuses into PM_SUSPEND_TO_IDLE. The sleep driver's own per-cycle flag comes from the
+   same state (`e9s_begin()`, `exynos9810-sleep.c:873`: `cyc.deep = state == PM_SUSPEND_MEM`),
+   and samsung_tty.c already uses this test for its deep paths (`:211`, `:1448`).
+   `exynos9810_sleep_deep_slept()` is not usable here: it is set in `.enter`, after every device
+   has suspended. A deep cycle refused later (`.prepare`, syscore, `.enter`) still resumes
+   through `exynos_usi_resume_noirq()`, which configures the block again. Hibernation's
+   freeze/poweroff run with PM_SUSPEND_ON and skip the stop.
+3. **MED NORMAL, `:410`: UCON kept its IRQ modes.** 4.9 cleared both modes and then stopped
+   the USI in every UART suspend (K49 `drivers/tty/serial/samsung.c:2364-2368`: "disable Tx, Rx
+   mode bit for suspend in case of HWACG", `ucon &= ~(S3C2410_UCON_RXIRQMODE |
+   S3C2410_UCON_TXIRQMODE)`, `exynos_usi_stop(port)`). Its Kconfig help says why
+   (`drivers/tty/serial/Kconfig:303-309`, SERIAL_SAMSUNG_HWACG: "System power mode will goes into
+   suspend state only when UART UCON Tx, Rx bit was disabled"). 6.12 entered SYS_SLEEP with UCON
+   0xf3c5. **Fix 2247d7ed9:** in the UART driver, `exynos9810_uart_suspend_noirq()`
+   (`samsung_tty.c:2611`). For a mem cycle (same test as item 2), under the port lock and with
+   both clocks on: save the context as before (UCON included, unchanged), then UINTM <- 0xf,
+   then clear UCON bits 0 and 2, then read UCON back (`:2657-2663`). After the unlock it logs one
+   line, `UART deep suspend: UCON <old> -> <read back> (RX/TX IRQ modes off), UINTM 0xf`. The
+   order:
+   - `uart_suspend_port()` in the suspend phase has already stopped TX/RX and shut down a port
+     that is not wake-enabled.
+   - The UART's suspend_noirq (the child) runs before the USI's (the parent): sources masked,
+     then the modes off, then the wrapper stopped.
+   - Resume: the USI's resume_noirq runs first (CLKREQ_ON back). Then
+     `exynos9810_uart_restore_context()` (`:2676`, from `s3c24xx_serial_resume_noirq()`
+     `:2845`) finds UCON different from the saved value. Under UINTM 0xf it writes back every
+     changed register (UCON last) and reads each one back, then sets UINTM. All of this runs
+     before `resume_device_irqs()` (`drivers/base/power/main.c:867`).
+   - An aborted suspend takes the same path. A later device's failed suspend_noirq makes
+     `dpm_suspend_noirq()` call `dpm_resume_noirq()` (`main.c:1459`), which resumes every device
+     whose suspend_noirq completed (`is_noirq_suspended`, `:729`). The UART's restore runs
+     whenever a context was saved. A deep cycle refused or woken later resumes normally. A
+     failed port saves nothing and writes nothing, as before.
+   - s2idle is unchanged.
+   - Cost: a `no_console_suspend` console on such a port drops its lines from suspend_noirq to
+     the restore of a deep cycle. It does not wait: `s3c24xx_port_configured()` (`:2970`) sees
+     the modes off and `s3c24xx_serial_console_write()` returns. Before this fix it printed
+     until SYS_SLEEP. No crownlte DT puts a console on a UART (no `stdout-path`, no `console=`),
+     and the trials capture through USB serial and pstore.
+4. **LOW FAULT, `exynos9810-sleep.c:2154`: a bad diagnostic table refused the driver.** **Fix
+   814f1c877:** `e9810_wakeup_stat2_table()` (pure, `exynos9810-sleep.h:455`) accepts 1 to 32
+   cells, each 0 or an SPI up to 987. Anything else (missing, empty, more than 32 cells, a read
+   error, an SPI out of range) leaves the table all 0 and returns -1. The driver then warns once
+   (`dev_warn_once`, so a deferred probe does not repeat it), logs every WAKEUP_STAT2 bit raw,
+   and probes on (`exynos9810-sleep.c:2154-2166`). The property is documented with
+   `samsung,wakeup-stat-irqno` in 6.8 (this driver has no YAML binding; its other private
+   properties are documented in this file). `samsung,wakeup-stat-irqno` keeps its rule (exactly
+   32 cells or absent, else refused): unchanged since sleep-1.
+5. **LOW NORMAL, 23.1: the evidence count.** Corrected in place. r20 and r21 give four deep
+   cycles that slept, all with WAKEUP_STAT2 0x8. r12's only deep cycle was aborted before the
+   entry with WAKEUP_STAT 0x0/0x0. "22 cycles" in 23.2 and 23.6 now reads "four".
+
+**Tests.**
+- `e9810-sleep-test.sh`: 824 checks, 0 failures (9 new for the table: 4.9's 6 cells, missing,
+  no value, a read error, 0 and 33 cells, 32 cells, an SPI past the GIC, 0 as "none"; the
+  output is pre-filled so a missing zero fill shows). Undo test 71 + 21 scenarios and the note
+  buffer: pass.
+- `e9810-uart-resume-test.py`: 8 cases. Two are new: the deep cycle writes UINTM, then UCON
+  0xf3c5 -> 0xf3c0, with the context keeping 0xf3c5, and the aborted-suspend restore brings
+  UCON and UINTM back; in s2idle, suspend_noirq writes nothing.
+- `e9810-uart-ops-test.py`: 16 cases. Case 14 (console): in a deep cycle the console drops
+  `d1` after suspend_noirq without a TX wait. Case 12 now sets s2idle explicitly ("s2idle-like").
+- `e9810-uart-startup-test.py`: 9 cases. Case 7 accepts the new suspend line.
+- Mutants, all caught: 5 UART (no clear, RX mode only, UCON before the mask, also in s2idle,
+  clear before the save) and 4 table (no length cap, no SPI range, no zero fill, partial copy).
+- `exynos-usi.c` still has no host test: it is a flag and a state test in a PM callback. r22
+  checks it.
+
+**Build.** W=1 clean for `exynos-usi.o`, `samsung_tty.o` and `exynos9810-sleep.o`. Image from
+814f1c877 (`make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config
+31502178 unchanged): `55cab9d37a085dad46e9c7a4e7e2865ea710c5fbd2b216e4b6c969b1faf7460e`
+(33808392 bytes), vmlinux `3b050b30642256e1eba916aac66736d4344031ede2753a2fd7f4cc114100f353`,
+System.map `d875812666a14bf40f446cec41b24562a9a0d03882b8ef515d23199b9286858a`. No DT change:
+the sleepu DTB stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`
+(`/mnt/ssd/wake31-a-out/sleepu-wake31-a.dtb`). Build only, not run. What r22 must show: 23.5,
+updated (the UCON line at the entry, s2idle without the stop).
