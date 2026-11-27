@@ -1500,13 +1500,14 @@ static void e9s_trial_aprtc_back(struct e9s_cycle *c, bool in_resume)
  * daily DT, so never there), before the wake status clear:
  *  - the AP RTC seconds alarm, E9S_APRTC_AFTER_S or more after the plan's
  *    PMIC RTC alarm (plan step 15 s: about +20 s), so the EINT/PMIC wake
- *    is still the first one tried. Writes INTP (bit 1, write 1 to clear),
- *    ALMSEC and RTCALM 0x41 (ALMEN | SECEN), as S1b did on this phone with
- *    RTCEN 0 (suspend-s1.md 2, 3.3: 2 of 2 alarms on time); never RTCCON,
- *    the time or the tick unit. Not armed, with one line, when the block is
- *    not mapped, its counter is held in reset, its alarm is in use, BCDSEC
- *    is not BCD, an earlier disarm failed, or the PMIC alarm is too far out
- *    for a seconds-only match;
+ *    is still the first one tried. Writes RTCALM 0 and INTP (bit 1, write
+ *    1 to clear), both read back clear (fix3), then ALMSEC and RTCALM 0x41
+ *    (ALMEN | SECEN), as S1b did on this phone with RTCEN 0
+ *    (suspend-s1.md 2, 3.3: 2 of 2 alarms on time); never RTCCON, the time
+ *    or the tick unit. Not armed, with one line, when the block is not
+ *    mapped, its counter is held in reset, its alarm is in use, BCDSEC is
+ *    not BCD, an earlier disarm failed, the PMIC alarm is too far out for a
+ *    seconds-only match, or the disarm before the arming does not read back;
  *  - then, only if the alarm reads back armed, 0x610 bit 1 (4.9 masks the
  *    AP RTC alarm in SYS_SLEEP: DT49 0xD00F7E7E) clear for this cycle, as
  *    e9s_trial_stat2_mask() does 0x644: the value saved, the write and its
@@ -1555,8 +1556,21 @@ static void e9s_trial_aprtc_arm(struct e9s_cycle *c)
 	}
 	/* owned before the first write (the panic notifier) */
 	WRITE_ONCE(e9s.aprtc_owned, true);
-	if (intp & APRTC_INTP_ALM)
-		aprtc_wr(APRTC_INTP, APRTC_INTP_ALM);
+	/*
+	 * fix3 (Sol R2-1, sleep-1.md 26.10): a 0x41 left by a warm reset keeps
+	 * its comparator on, so it can match after the INTP sample above and
+	 * leave a pending bit that would read as this cycle's alarm. First the
+	 * comparator off, then INTP cleared, both read back (e9s_aprtc_off());
+	 * only then the new alarm. Not clear: not armed, the ownership stays
+	 * (the panic notifier tries again), no arming for the rest of the boot.
+	 */
+	if (e9s_aprtc_off()) {
+		pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep cycle: AP RTC alarm NOT armed: RTCALM 0 and the INTP clear before the arming did not read back (RTCALM %#x INTP %#x, were %#x %#x): no AP RTC alarm for the rest of this boot, the PMIC RTC (EINT) is the only timed wake MISMATCH\n",
+			aprtc_rd(APRTC_RTCALM) & 0xff, aprtc_rd(APRTC_INTP),
+			alm, intp);
+		return;
+	}
+	WRITE_ONCE(e9s.aprtc_owned, true);
 	want = bin2bcd((bcd2bin(sec) + s) % 60);
 	aprtc_wr(APRTC_ALMSEC, want);
 	aprtc_wr(APRTC_RTCALM, APRTC_RTCALM_ARM);
@@ -1697,7 +1711,7 @@ static const char * const e9s_wake_clear_name[] = {
  * (DRAM in self-refresh) and the owner's forced restart (r17, r24: the
  * 6.12 console tail read by 4.9 as pmsg-ramoops-0), so the last crumb read
  * on the next normal boot says how far the entry or the resume got. At most
- * eight short lines per deep cycle; nothing without a plan (daily DTs).
+ * eleven short lines per deep cycle; nothing without a plan (daily DTs).
  */
 static __printf(2, 3) void e9s_crumb(const char *step, const char *fmt, ...)
 {
@@ -1742,12 +1756,14 @@ static __printf(2, 3) void e9s_crumb(const char *step, const char *fmt, ...)
  * postcore_initcall, touched the same ones before its CAL exit).
  * Order: the wake status, the pad restore (sleep-1.md 20: while the
  * retention still holds the pads), the CAL exit or earlywakeup, the
- * outputs' DAT retry (20.8). CPU0 alone, interrupts off, timekeeping still
- * suspended: udelay() and clk_enable() only, no printk (notes, crumbs).
+ * outputs' DAT retry (20.8), the dat crumb (26.10: with the AP RTC armed, its
+ * one read, after the CAL exit gave its clock back). CPU0 alone, interrupts
+ * off, timekeeping still suspended: udelay() and clk_enable() only, no
+ * printk (notes, crumbs).
  */
 static void e9s_deep_exit(struct e9s_cycle *c)
 {
-	unsigned int b;
+	unsigned int b, left = 0;
 	bool pads_ok;
 	int ret;
 
@@ -1797,7 +1813,9 @@ static void e9s_deep_exit(struct e9s_cycle *c)
 	ret = c->early ? cal_pm_earlywakeup(e9s.sleep_mode) :
 			 cal_pm_exit(e9s.sleep_mode);
 	c->cal_ret = ret;
-	e9s_crumb("cal", "%s=%d\n", c->early ? "earlywakeup" : "exit", ret);
+	/* fix3 (Sol R2-3, 26.10): retry = the banks the DAT retry rewrites next */
+	e9s_crumb("cal", "%s=%d retry=%u\n", c->early ? "earlywakeup" : "exit",
+		  ret, pads_ok ? c->pad_rest.dat_mismatch : 0);
 	if (ret)
 		e9s_fault(E9810_FAULT_CAL_EXIT);
 	else
@@ -1815,11 +1833,25 @@ static void e9s_deep_exit(struct e9s_cycle *c)
 	 */
 	if (pads_ok && c->pad_rest.dat_mismatch) {
 		samsung_pinctrl_sys_sleep_dat_retry(&c->pad_late);
+		left = c->pad_late.dat_mismatch;
 		e9s_note(c->pad_late.dat_mismatch != 0,
 			 "deep: GPIO outputs' DAT after the pad retention release: %u of %u banks still not read back, %u retries, clock failed %#x\n",
 			 c->pad_late.dat_mismatch, c->pad_rest.dat_mismatch,
 			 c->pad_late.retries, c->pad_late.clk_failed);
 	}
+	/*
+	 * fix3 (Sol R2-3, R2-2, sleep-1.md 26.10): the end of the CAL exit, so
+	 * a last `cal` is the DAT retry and a last `dat` what follows (the CL0
+	 * re-arm). With the AP RTC armed and its APB clock back (the CAL exit
+	 * or earlywakeup returned 0, 26.9), its tick count since the arming:
+	 * the elapsed sleep at 2048/s (arm,no-tick-in-suspend: `ret`'s dt is
+	 * not), one read.
+	 */
+	if (c->aprtc_armed && !READ_ONCE(e9s.aprtc_apb_off))
+		e9s_crumb("dat", "left=%u aprtc=+%x\n", left,
+			  aprtc_rd(APRTC_CURTICCNT) - c->aprtc_tick0);
+	else
+		e9s_crumb("dat", "left=%u\n", left);
 }
 
 /* The finisher: 4.9 psci_suspend_customized_finisher(), no printk (RCU idle). */

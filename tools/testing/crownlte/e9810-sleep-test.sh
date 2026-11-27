@@ -114,11 +114,35 @@ sed -n '/^static int e9s_prepare_late(/,/^}/p' "$driver" |
 		/if \(e9s_plan_deep_step\(\)\)/{s=NR} /e9s_trial_aprtc_arm\(c\);/{a=NR}
 		/^	e9s_wake_status_clear\(c\);$/{c=NR}
 		END{exit !(d && m && s && a && c && d < m && m < s && a == s + 1 && a < c)}'
-if sed -n -e '/^static int e9s_enter(/,/^}/p' -e '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
+if sed -n -e '/^static int e9s_enter(/,/^}/p' "$driver" |
 	grep -nE 'aprtc_(rd|wr)\(|e9s_aprtc_off|e9s_trial_aprtc|e9s\.aprtc[^_]'; then
-	echo "e9810-sleep-test: .enter or the CAL exit touches the AP RTC" >&2
+	echo "e9810-sleep-test: .enter touches the AP RTC" >&2
 	exit 1
 fi
+# fix3 (sleep-1.md 26.10, Sol R2-2/R2-3): the CAL exit helper reads the AP
+# RTC once, CURTICCNT for the dat crumb, only with the alarm armed and the
+# APB flag clear, after the flag clear and the DAT retry; the cal crumb
+# carries the retry count and the dat crumb is the helper's last line
+if sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
+	grep -nE 'aprtc_(rd|wr)\(|e9s_aprtc_off|e9s_trial_aprtc|e9s\.aprtc[^_]' |
+	grep -vE '^[0-9]+:			  aprtc_rd\(APRTC_CURTICCNT\) - c->aprtc_tick0\);$'; then
+	echo "e9810-sleep-test: the CAL exit touches the AP RTC" >&2
+	exit 1
+fi
+sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
+	awk '/e9s_crumb\("cal", "%s=%d retry=%u\\n", c->early \? "earlywakeup" : "exit",$/{c=NR}
+		c && NR == c + 1 && /^		  ret, pads_ok \? c->pad_rest.dat_mismatch : 0\);$/{cr=1}
+		/WRITE_ONCE\(e9s.aprtc_apb_off, false\);/{f=NR}
+		/samsung_pinctrl_sys_sleep_dat_retry\(&c->pad_late\);/{d=NR}
+		/^		left = c->pad_late.dat_mismatch;$/{l=NR}
+		/^	if \(c->aprtc_armed && !READ_ONCE\(e9s.aprtc_apb_off\)\)$/{g=NR}
+		/e9s_crumb\("dat", "left=%u aprtc=\+%x\\n", left,$/{a=NR}
+		/aprtc_rd\(APRTC_CURTICCNT\)/{r=NR; n++}
+		/^	else$/{e=NR}
+		/^		e9s_crumb\("dat", "left=%u\\n", left\);$/{b=NR}
+		/^}/{z=NR}
+		END{exit !(c && cr && f > c && d > f && l == d + 1 && g > l && a == g + 1 &&
+			   r == a + 1 && n == 1 && e == r + 1 && b == e + 1 && z == b + 1)}'
 # fix2 (sleep-1.md 26.9, Sol R1-3): the AP RTC's APB clock is "not known
 # on" from right before the call (before the smc crumb) until a CAL exit or
 # earlywakeup returns 0 (or no call was made); the take-back, the panic
@@ -133,7 +157,7 @@ sed -n '/^static int e9s_enter(/,/^}/p' "$driver" |
 		END{exit !(t && s && c && m && f && x && n == 1 && s == t + 2 && c > s && m > c && f == m + 1 && x == f + 1)}'
 sed -n '/^static void e9s_deep_exit(/,/^}/p' "$driver" |
 	awk '/c->cal_ret = ret;/{r=NR} /if \(ret\)/{i=NR}
-		/e9s_fault\(E9810_FAULT_CAL_EXIT\);/{e=NR} /^	else$/{l=NR}
+		/e9s_fault\(E9810_FAULT_CAL_EXIT\);/{e=NR} /^	else$/{if (e && !l) l=NR}
 		/WRITE_ONCE\(e9s.aprtc_apb_off, false\);/{f=NR}
 		END{exit !(r && i && e && l && f && i > r && e == i + 1 && l == e + 1 && f == l + 1)}'
 sed -n '/^static void e9s_trial_aprtc_back(/,/^}/p' "$driver" |
@@ -145,6 +169,20 @@ sed -n '/^static int e9s_aprtc_panic(/,/^}/p' "$driver" |
 sed -n '/^static void e9s_trial_aprtc_arm(/,/^}/p' "$driver" |
 	awk '/else if \(READ_ONCE\(e9s.aprtc_apb_off\)\)/{g=NR} /aprtc_rd\(/{if (!r) r=NR}
 		END{exit !(g && r && g < r)}'
+# fix3 (sleep-1.md 26.10, Sol R2-1): owned, then the comparator off and INTP
+# cleared and read back (e9s_aprtc_off()), not armed if that fails; only then
+# owned again, ALMSEC and RTCALM 0x41; no other INTP or RTCALM write
+sed -n '/^static void e9s_trial_aprtc_arm(/,/^}/p' "$driver" |
+	awk '/WRITE_ONCE\(e9s.aprtc_owned, true\);/{if (!o1) o1=NR; else o2=NR; n++}
+		/^	if \(e9s_aprtc_off\(\)\) \{$/{x=NR}
+		/^		return;$/{if (x && !rt) rt=NR}
+		/^	\}$/{if (x && !cb) cb=NR}
+		/aprtc_wr\(APRTC_ALMSEC, want\);/{s=NR}
+		/aprtc_wr\(APRTC_RTCALM, APRTC_RTCALM_ARM\);/{a=NR}
+		/aprtc_wr\(APRTC_INTP|aprtc_wr\(APRTC_RTCALM, 0/{bad=NR}
+		/aprtc_(rd|wr)\(/{if (o1 && !x) bad=NR}
+		END{exit !(n == 2 && x > o1 && rt > x && cb == rt + 1 && o2 == cb + 1 &&
+			   s > o2 && a == s + 1 && !bad)}'
 sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 	awk '/if \(!c->smc\) \{/{s=NR} /e9s_crumb\("sys",/{y=NR}
 		/if \(c->aprtc_armed\) \{/{g=NR}
