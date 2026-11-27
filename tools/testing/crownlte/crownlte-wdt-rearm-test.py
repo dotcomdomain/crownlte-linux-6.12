@@ -87,6 +87,7 @@ FUNCS = ("s3c2410wdt_get_freq", "s3c2410wdt_disable_wdt_reset", "s3c2410wdt_mask
          "s3c2410wdt_crownlte_stop_petting", "s3c2410wdt_crownlte_set_deadline",
          "s3c2410wdt_crownlte_prove", "s3c2410wdt_crownlte_stop_petting_rearm",
          "s3c2410wdt_suspend_keep_armed", "s3c2410wdt_suspend", "s3c2410wdt_resume",
+         "s3c2410wdt_crownlte_deep_return",
          "s3c2410wdt_crownlte_backstop_check")
 
 
@@ -741,6 +742,107 @@ int main(void)
 	t0 = now_ns; do_rearm(); expect_proven(60, "lost in a kept-armed (deep) sleep");
 	expect_reset_window(t0, 59.0, 60.5);
 
+	/*
+	 * sleep-1.md 26: s3c2410wdt_crownlte_deep_return(), the sleep driver's
+	 * first call after the firmware returns: a block that SYS_SLEEP reset
+	 * gets the kept-armed setup back at once (4.9 syscore resume parity);
+	 * a block that kept running is not touched (no reload).
+	 */
+	cname = "deep return: block lost in SYS_SLEEP, the suspend's setup again"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	CHECK(s3c2410wdt_suspend(&D) == 0 && W.suspended_armed, "kept-armed suspend");
+	{
+		u32 armed = r_wtcon, dat = r_wtdat, f = 1;
+
+		r_wtcon = 0x8021; r_wtdat = 0x8000; r_wtcnt = 0x8000;	/* reset values */
+		pmu[0x408 / 4] = BIT(24);				/* auto-disable set */
+		wtcon_writes = 0;
+		r = s3c2410wdt_crownlte_deep_return(&f);
+		CHECK(r == 1 && f == 0x8021, "deep return %d, found %#x", r, f);
+		CHECK(r_wtcon == armed && r_wtdat == dat && r_wtcnt == dat && routed(),
+		      "after: WTCON %#x (want %#x) WTDAT %#x WTCNT %#x (want %#x) PMU %#x/%#x",
+		      r_wtcon, armed, r_wtdat, r_wtcnt, dat, pmu[0x408 / 4], pmu[0x40c / 4]);
+		CHECK(!lockdep_bad && !W.pet_stopped && W.suspended_armed, "state after the deep return");
+	}
+	t0 = now_ns;
+	expect_reset_window(t0, 59.0, 60.5);
+
+	cname = "deep return then the device resume: back to the run-time timeout"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	r_wtcon = 0x8021; r_wtdat = 0x8000; r_wtcnt = 0x8000;
+	CHECK(s3c2410wdt_crownlte_deep_return(NULL) == 1, "deep return");
+	CHECK(s3c2410wdt_resume(&D) == 0 && !W.suspended_armed && W.wdt_device.timeout == 30,
+	      "resume: timeout %u armed %d", W.wdt_device.timeout, W.suspended_armed);
+	CHECK((r_wtcon & 0x21) == 0x21 && routed(), "resume left WTCON %#x", r_wtcon);
+	t0 = now_ns;
+	expect_reset_window(t0, 29.0, 30.5);
+
+	cname = "deep return: block kept (early return), nothing written"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	t0 = now_ns;
+	advance(10000000000ULL);
+	{
+		u32 cnt = r_wtcnt, con = r_wtcon, f = 0;
+
+		wtcon_writes = 0;
+		r = s3c2410wdt_crownlte_deep_return(&f);
+		CHECK(r == 0 && f == con && r_wtcnt == cnt && r_wtcon == con && !wtcon_writes,
+		      "deep return %d wrote: WTCNT %#x -> %#x WTCON %#x -> %#x (%d writes)",
+		      r, cnt, r_wtcnt, con, r_wtcon, wtcon_writes);
+	}
+	expect_reset_window(t0, 59.0, 60.5);	/* not extended */
+
+	cname = "deep return without a kept-armed suspend"; world();
+	{
+		u32 con = r_wtcon;
+
+		r = s3c2410wdt_crownlte_deep_return(NULL);
+		CHECK(r == -EPERM && r_wtcon == con, "deep return %d WTCON %#x", r, r_wtcon);
+	}
+
+	cname = "deep return after the recovery took CL0: its re-arm stays"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	t0 = now_ns; do_rearm(); expect_proven(60, NULL);
+	{
+		u32 con = r_wtcon, dat = r_wtdat;
+
+		r = s3c2410wdt_crownlte_deep_return(NULL);
+		CHECK(r == -EBUSY && r_wtcon == con && r_wtdat == dat, "deep return %d WTCON %#x WTDAT %#x",
+		      r, r_wtcon, r_wtdat);
+	}
+	expect_reset_window(t0, 59.0, 60.5);
+
+	/* the recovery has published wdt->rescue and not yet latched its stop */
+	cname = "deep return while the recovery takes CL0: nothing written"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	W.rescue = true;
+	r_wtcon = 0x8021; r_wtdat = 0x8000; r_wtcnt = 0x8000;
+	r = s3c2410wdt_crownlte_deep_return(NULL);
+	CHECK(r == -EBUSY && r_wtcon == 0x8021 && r_wtcnt == 0x8000 && !W.pet_stopped,
+	      "deep return %d WTCON %#x WTCNT %#x", r, r_wtcon, r_wtcnt);
+
+	cname = "deep return after the final stop: no reload"; world();
+	W.keep_armed_deep = true; pm_suspend_target_state = PM_SUSPEND_MEM;
+	s3c2410wdt_suspend(&D);
+	W.pet_stopped = true;
+	r_wtcon = 0x8021; r_wtdat = 0x8000; r_wtcnt = 0x8000;
+	r = s3c2410wdt_crownlte_deep_return(NULL);
+	CHECK(r == -EBUSY && r_wtcon == 0x8021 && r_wtcnt == 0x8000, "deep return %d WTCON %#x WTCNT %#x",
+	      r, r_wtcon, r_wtcnt);
+
+	cname = "deep return without the instance"; world();
+	s3c2410wdt_crownlte = NULL;
+	{
+		u32 f = 5;
+
+		CHECK(s3c2410wdt_crownlte_deep_return(&f) == -ENODEV && f == 0, "no instance: found %#x", f);
+	}
+	s3c2410wdt_crownlte = &W;
+
 	cname = "counter off for another reason"; world();
 	s3c2410wdt_stop(&W.wdt_device);
 	t0 = now_ns; do_rearm(); expect_proven(60, "off");
@@ -1293,6 +1395,18 @@ MUTANTS = {
     "lock-unbounded": ("\tfor (us = 0; us < S3C2410_WDT_REARM_LOCK_US; us += 10) {",
                        "\tfor (us = 0; us < 100 * S3C2410_WDT_REARM_LOCK_US; us += 10) {"),
     "keep-armed-not-recorded": ("\twdt->wtcon_armed = wtcon;\n", ""),
+    # sleep-1.md 26: the deep return
+    "deep-return-no-route": ("\t\ts3c2410wdt_route_direct(wdt);\n\t\twritel(wdt->count, wdt->reg_base + S3C2410_WTDAT);",
+                             "\t\twritel(wdt->count, wdt->reg_base + S3C2410_WTDAT);"),
+    "deep-return-ignores-rescue": ("\t} else if (READ_ONCE(wdt->rescue) || !s3c2410wdt_may_pet(wdt)) {\n\t\tret = -EBUSY;",
+                                   "\t} else if (!s3c2410wdt_may_pet(wdt)) {\n\t\tret = -EBUSY;"),
+    "deep-return-ignores-final-stop": ("\t} else if (READ_ONCE(wdt->rescue) || !s3c2410wdt_may_pet(wdt)) {\n\t\tret = -EBUSY;",
+                                       "\t} else if (READ_ONCE(wdt->rescue)) {\n\t\tret = -EBUSY;"),
+    "deep-return-always-writes": ("\t} else if ((wtcon & keep) == (wdt->wtcon_armed & keep) &&\n\t\t   wtdat == wdt->count) {",
+                                  "\t} else if (0) {"),
+    "deep-return-no-count": ("\t\twritel(wdt->count, wdt->reg_base + S3C2410_WTCNT);\n\t\twritel(wdt->wtcon_armed,",
+                             "\t\twritel(wdt->wtcon_armed,"),
+    "deep-return-not-kept": ("\tif (!wdt->suspended_armed) {\n\t\tret = -EPERM;", "\tif (0) {\n\t\tret = -EPERM;"),
     # fix2
     "no-suspend-recheck": ("\tundone = s3c2410wdt_rescue_recheck(wdt);\n", "\tundone = false;\n"),
     "no-heartbeat-rescue": ("\tif (READ_ONCE(wdt->rescue))\n\t\tret = -ETIME;\n\telse\n"

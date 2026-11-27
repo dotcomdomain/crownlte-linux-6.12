@@ -1690,6 +1690,62 @@ int s3c2410wdt_crownlte_ping(void)
 EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_ping);
 
 /*
+ * crownlte sleep-1 26: the first thing after the firmware returns from a
+ * deep sleep (CPU0, interrupts off). A real SYS_SLEEP powers the block
+ * down: a kept-armed counter comes back with reset values (r24: armed for
+ * 80 s, dark for 19 min). 4.9 rewrote WTDAT, WTCNT and WTCON and unmasked
+ * the PMU routing in its syscore resume after every sleep (K49
+ * s3c2410_wdt.c s3c2410wdt_syscore_resume()); 6.12 did that only in the
+ * device resume, so a hang from the wake up to there had no reset. Put the
+ * kept-armed setup back now: routing first (unmasking never delays a
+ * reset), then the count and WTCON, the same values the suspend loaded.
+ * @found (may be NULL): WTCON as read before any write.
+ * Returns 1 if it re-armed, 0 if the counter still runs as set up (nothing
+ * written: an early return, or a sleep that kept the block), -EPERM if no
+ * kept-armed suspend is in progress, -EBUSY if the sleep watch's recovery
+ * owns CL0 or no reload is allowed any more (nothing written; the device
+ * resume handles both), -ENODEV without the guarded instance.
+ */
+int s3c2410wdt_crownlte_deep_return(u32 *found)
+{
+	struct s3c2410_wdt *wdt = smp_load_acquire(&s3c2410wdt_crownlte);
+	const u32 keep = S3C2410_WTCON_TIMING | S3C2410_WTCON_ENABLE |
+			 S3C2410_WTCON_RSTEN | S3C2410_WTCON_INTEN;
+	unsigned long flags;
+	u32 wtcon, wtdat;
+	int ret;
+
+	if (found)
+		*found = 0;
+	if (!wdt)
+		return -ENODEV;
+	spin_lock_irqsave(&wdt->lock, flags);
+	wtcon = readl(wdt->reg_base + S3C2410_WTCON);
+	wtdat = readl(wdt->reg_base + S3C2410_WTDAT);
+	if (found)
+		*found = wtcon;
+	if (!wdt->suspended_armed) {
+		ret = -EPERM;
+	} else if (READ_ONCE(wdt->rescue) || !s3c2410wdt_may_pet(wdt)) {
+		ret = -EBUSY;
+	} else if ((wtcon & keep) == (wdt->wtcon_armed & keep) &&
+		   wtdat == wdt->count) {
+		ret = 0;
+	} else {
+		s3c2410wdt_route_direct(wdt);
+		writel(wdt->count, wdt->reg_base + S3C2410_WTDAT);
+		writel(wdt->count, wdt->reg_base + S3C2410_WTCNT);
+		writel(wdt->wtcon_armed, wdt->reg_base + S3C2410_WTCON);
+		ret = 1;
+		if (s3c2410wdt_rescue_recheck(wdt))
+			ret = -EBUSY;
+	}
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(s3c2410wdt_crownlte_deep_return);
+
+/*
  * Absolute deadline (CLOCK_BOOTTIME ns) after which the counter is never
  * reloaded again, by any path on any CPU (s3c2410wdt_may_pet()). Only
  * accepted while the watchdog runs with the reset enabled and is still
