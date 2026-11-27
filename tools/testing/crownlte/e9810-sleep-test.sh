@@ -29,6 +29,7 @@ irq2=$(sed -n 's/.*samsung,wakeup-stat2-irqno = <\([0-9 ]*\)>;.*/\1/p' \
 # and the arm64 PSCI CPU_ON boot, against mocks.
 driver=drivers/soc/samsung/exynos9810-sleep.c
 sed -n \
+	-e '/^#define E9S_APRTC_BASE[[:space:]]/,/^#define E9S_APRTC_MAX_S[[:space:]]/p' \
 	-e '/^#define E9S_NOTES[[:space:]]/,/^} e9s_notes;$/p' \
 	-e '/^static __printf(2, 3) void e9s_note(/,/^}/p' \
 	-e '/^static void e9s_notes_flush(/,/^}/p' \
@@ -50,6 +51,12 @@ sed -n \
 	-e '/^static int e9s_wmask4_index(/,/^}/p' \
 	-e '/^static void e9s_trial_stat2_mask(/,/^}/p' \
 	-e '/^static void e9s_trial_stat2_restore(/,/^}/p' \
+	-e '/^static bool e9s_bcd_sec_ok(/,/^}/p' \
+	-e '/^static int e9s_aprtc_off(/,/^}/p' \
+	-e '/^static int e9s_aprtc_panic(/,/^}/p' \
+	-e '/^static void e9s_trial_aprtc_back(/,/^}/p' \
+	-e '/^static void e9s_trial_aprtc_arm(/,/^}/p' \
+	-e '/^static void e9s_trial_aprtc_wake(/,/^}/p' \
 	-e '/^static int e9s_prepare_late(/,/^}/p' \
 	-e '/^static const char \* const e9s_wake_clear_name\[\] = {$/,/^};$/p' \
 	-e '/^static __printf(2, 3) void e9s_crumb(/,/^}/p' \
@@ -64,9 +71,72 @@ for f in e9s_notes_flush e9s_win_put e9s_win_rec e9s_win_report e9s_thaw_logging
 	e9s_thaw_log_decide e9s_restart_route_ok e9s_cpu0_disarm \
 	e9s_cal_cancel e9s_cal_arm e9s_wake_status_clear e9s_prepare_late \
 	e9s_wmask4_index e9s_trial_stat2_mask e9s_trial_stat2_restore \
+	e9s_bcd_sec_ok e9s_aprtc_off e9s_aprtc_panic e9s_trial_aprtc_back \
+	e9s_trial_aprtc_arm e9s_trial_aprtc_wake \
 	e9s_enter e9s_pads_restart e9s_wake e9s_syscore_resume; do
 	grep -q "^static [a-z0-9 ]* $f(" "$t/undo-driver.h"
 done
+grep -q '^#define E9S_APRTC_MAX_S[[:space:]]' "$t/undo-driver.h"
+# deepret-a TRIAL ONLY (sleep-1.md 26.8): the AP RTC is the K49 block, mapped
+# only in e9s_trial_start() after its no-plan return (a daily DT never maps
+# it), read and written only through aprtc_rd()/aprtc_wr(), written only at
+# INTP, RTCALM and ALMSEC; armed only on a running plan's deep step, after
+# the 0x644 retry mask and before the wake status clear; never in .enter;
+# taken back in syscore resume after the CAL exit (which restores CMU_APM)
+# and before the mask rewrite, and at .wake after the 0x644 restore and
+# before a pads restart
+grep -q '^#define E9S_APRTC_BASE[[:space:]]*0x141e0000$' "$driver"
+[ "$(grep -c 'E9S_APRTC_BASE, E9S_APRTC_SIZE' "$driver")" = 1 ]
+[ "$(grep -c 'e9s\.aprtc = ' "$driver")" = 1 ]
+[ "$(grep -c 'e9s\.aprtc +' "$driver")" = 2 ]
+sed -n '/^static void e9s_trial_aprtc_map(/,/^}/p' "$driver" |
+	grep -q '^	e9s.aprtc = devm_ioremap(dev, E9S_APRTC_BASE, E9S_APRTC_SIZE);$'
+[ "$(grep -c 'e9s_trial_aprtc_map(dev);' "$driver")" = 1 ]
+sed -n '/^static void e9s_trial_start(/,/^}/p' "$driver" |
+	awk '/if \(!e9s.plan_n\)/{p=NR} /^		return;$/{if (p && !r) r=NR}
+		/register_pm_notifier\(&e9s_plan_nb\);/{n=NR}
+		/e9s_trial_aprtc_map\(dev\);/{m=NR}
+		/e9s_plan.active = true;/{a=NR}
+		END{exit !(p && r == p + 1 && n > r && m > n && a == m + 1)}'
+grep 'aprtc_wr(' "$driver" | grep -v '^static void aprtc_wr(' > "$t/aprtc-wr.txt"
+[ "$(wc -l < "$t/aprtc-wr.txt")" -ge 5 ]
+if grep -vE 'aprtc_wr\(APRTC_(INTP|RTCALM|ALMSEC), ' "$t/aprtc-wr.txt"; then
+	echo "e9810-sleep-test: an AP RTC write outside INTP, RTCALM and ALMSEC" >&2
+	exit 1
+fi
+sed -n '/^static bool e9s_plan_deep_step(/,/^}/p' "$driver" > "$t/step.c"
+grep -q '^	return e9s_plan_running() && e9s_plan.armed &&$' "$t/step.c"
+grep -q '^	       e9s.plan_mode\[e9s_plan.step\] == E9810_PLAN_DEEP;$' "$t/step.c"
+[ "$(grep -c 'e9s_trial_aprtc_arm(c);' "$driver")" = 1 ]
+sed -n '/^static int e9s_prepare_late(/,/^}/p' "$driver" |
+	awk '/if \(!c->deep\)/{d=NR} /e9s_trial_stat2_mask\(c\);/{m=NR}
+		/if \(e9s_plan_deep_step\(\)\)/{s=NR} /e9s_trial_aprtc_arm\(c\);/{a=NR}
+		/^	e9s_wake_status_clear\(c\);$/{c=NR}
+		END{exit !(d && m && s && a && c && d < m && m < s && a == s + 1 && a < c)}'
+if sed -n '/^static int e9s_enter(/,/^}/p' "$driver" | grep -n 'aprtc'; then
+	echo "e9810-sleep-test: .enter touches the AP RTC (before the CAL exit)" >&2
+	exit 1
+fi
+sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
+	awk '/if \(!c->smc\) \{/{s=NR} /c->cal_ret = ret;/{c=NR}
+		/if \(c->aprtc_armed\) \{/{g=NR}
+		/e9s_trial_aprtc_back\(c, true\);/{b=NR; n++}
+		/e9s_crumb\("rtc",/{k=NR}
+		/e9s_write_sleep_masks\(0, 0\);/{m=NR}
+		END{exit !(s && c && g && b && k && m && n == 1 && s < c && c < g && b == g + 1 && k == b + 1 && k < m)}'
+[ "$(grep -c 'e9s_trial_aprtc_back(c, ' "$driver")" = 2 ]
+sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
+	awk '/e9s_trial_stat2_restore\(c\);/{t=NR} /e9s_trial_aprtc_wake\(c\);/{a=NR}
+		/if \(c->pads_restart\)/{p=NR} END{exit !(t && a && p && a == t + 1 && p == a + 1)}'
+# the take-back precedes the 0x610 restore, which follows the report
+sed -n '/^static void e9s_trial_aprtc_wake(/,/^}/p' "$driver" |
+	awk '/e9s_trial_aprtc_back\(c, false\);/{b=NR} /if \(c->aprtc_back\) \{/{r=NR}
+		/ret = pmu_wr\(e9s.wmask_off\[0\], c->trial_m610_was\);/{w=NR}
+		END{exit !(b && r && w && b < r && r < w)}'
+# the panic notifier is registered only next to the mapping
+[ "$(grep -c 'atomic_notifier_chain_register(&panic_notifier_list,' "$driver")" = 1 ]
+sed -n '/^static void e9s_trial_aprtc_map(/,/^}/p' "$driver" |
+	grep -q '^	atomic_notifier_chain_register(&panic_notifier_list, &e9s_aprtc_panic_nb);$'
 grep -q '^static __printf(2, 3) void e9s_crumb(' "$t/undo-driver.h"
 # deepret-a (sleep-1.md 26): the crumbs are TRIAL ONLY (plan running, first
 # check), go to pstore without printk and leave the write buffer; in .enter
@@ -117,7 +187,7 @@ sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 	awk '/cal_pm_exit\(e9s.sleep_mode\);/{x=NR} /c->cal_ret = ret;/{c=NR}
 		/if \(pads_ok && c->pad_rest.dat_mismatch\) \{/{g=NR}
 		/samsung_pinctrl_sys_sleep_dat_retry\(&c->pad_late\);/{d=NR; n++}
-		/e9s_write_sleep_masks\(0\);/{m=NR} /e9s_thaw_log_decide\(/{t=NR}
+		/e9s_write_sleep_masks\(0, 0\);/{m=NR} /e9s_thaw_log_decide\(/{t=NR}
 		END{exit !(x && c && g && d && m && t && n == 1 && x < c && c < g && g == d - 1 && d < m && m < t)}'
 grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
 grep -q '^static const char \* const e9s_win_name\[\] = {$' "$t/undo-driver.h"
@@ -132,6 +202,16 @@ sed -n '/^static void e9s_write_sleep_masks(/,/^}/p' "$driver" |
 		/PMU_IDLE_IP_MASK\(i\), E9S_IDLE_IP_MASK_SLEEP\);/{d=NR}
 		/e9s_win_rec\(E9810_WIN_IDLE, 0\);/{e=NR}
 		END{exit !(w && m && d && e && m == w + 1 && w < d && d < e)}'
+# sleep-1.md 26.8 TRIAL ONLY (the undo test mocks this function): the
+# 0x610 bits a trial clears come off the first mask (0x610) only, before
+# its write; 0x644's OR stays as it was
+sed -n '/^static void e9s_write_sleep_masks(/,/^}/p' "$driver" |
+	awk '/^static void e9s_write_sleep_masks\(u32 m644_or, u32 m610_clr\)$/{h=NR}
+		/^			v \|= m644_or;/{o=NR}
+		/^		if \(!i\)/{i=NR} /^			v &= ~m610_clr;/{c=NR}
+		/regmap_write\(e9s.pmu, e9s.wmask_off\[i\], v\);/{w=NR}
+		END{exit !(h && o && i && c && w && o < i && c == i + 1 && w == c + 1)}'
+grep -q '^	if (e9s.wmask_off\[0\] != 0x610)$' "$driver"
 sed -n '/^static int e9s_cpu_dead(/,/^}/p' "$driver" |
 	awk '/if \(!\(st & PMU_CPU_STATUS_ON\)\) \{/{o=NR}
 		/e9s_win_rec\(E9810_WIN_CPU, cpu\);/{r=NR; n++}
@@ -142,7 +222,7 @@ sed -n '/^static int e9s_syscore_suspend(/,/^}/p' "$driver" |
 		END{exit !(d && r && r == d + 1)}'
 sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 	awk '/WRITE_ONCE\(c->win_on, false\);/{o=NR} /if \(!c->syscore_ready\)/{r=NR}
-		/e9s_write_sleep_masks\(0\);/{m=NR} END{exit !(o && r && m && o < r && r < m)}'
+		/e9s_write_sleep_masks\(0, 0\);/{m=NR} END{exit !(o && r && m && o < r && r < m)}'
 sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
 	awk '/e9s_thaw_log_set\(false\);/{l=NR} /e9s_win_report\(c\);/{w=NR}
 		/if \(c->pads_restart\)/{p=NR} END{exit !(l && w && p && w == l + 1 && w < p)}'
@@ -166,7 +246,7 @@ sed -n '/^static int e9s_prepare_late(/,/^}/p' "$driver" |
 	awk '/if \(!c->deep\)/{d=NR} /if \(e9s_plan_deep_retry\(\)\)/{r=NR}
 		/e9s_trial_stat2_mask\(c\);/{m=NR} /^	e9s_wake_status_clear\(c\);$/{c=NR}
 		END{exit !(d && r && m && c && d < r && m == r + 1 && m < c)}'
-grep -q '^	e9s_write_sleep_masks(c->trial_m644);$' "$driver"
+grep -q '^	e9s_write_sleep_masks(c->trial_m644, c->trial_m610);$' "$driver"
 [ "$(grep -c '^	e9s_write_sleep_masks(' "$driver")" = 2 ]
 sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
 	awk '/e9s_win_report\(c\);/{w=NR} /e9s_trial_stat2_restore\(c\);/{t=NR}
@@ -204,6 +284,7 @@ grep -q 'out = e9810_cycle_outcome(c->deep, c->refusal, c->slept, c->smc,$' "$dr
 grep -q '^				  c->cpus_missing);$' "$driver"
 # no printk in the interrupts-off functions (Sol R1-5): notes only
 irqoff="e9s_win_put e9s_win_rec e9s_cpu0_disarm e9s_cal_cancel e9s_cal_arm e9s_enter \
+	aprtc_rd aprtc_wr e9s_bcd_sec_ok e9s_aprtc_off e9s_trial_aprtc_back \
 	e9s_syscore_suspend e9s_wdt_routing_fix e9s_report_wakeup e9s_syscore_resume"
 for f in $irqoff; do
 	sed -n "/^static [a-z0-9 ]* $f(/,/^}/p" "$driver"

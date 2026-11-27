@@ -57,6 +57,23 @@ typedef unsigned long phys_addr_t;
 #define OFFLINE_BITS (0xff ^ BOOT_BIT)
 #define WAKE_MASK 0xd00f7e7e
 #define CNTFRQ 26000000U
+/* deepret-a TRIAL ONLY (sleep-1.md 26.8): the AP RTC's environment */
+typedef long long s64;
+#define NSEC_PER_SEC 1000000000LL
+#define NSEC_PER_MSEC 1000000LL
+#define MSEC_PER_SEC 1000L
+#define NOTIFY_DONE 0
+struct notifier_block;
+
+static unsigned int bcd2bin(unsigned int v)
+{
+	return (v & 0xf) + (v >> 4) * 10;
+}
+
+static unsigned int bin2bcd(unsigned int v)
+{
+	return ((v / 10) << 4) | (v % 10);
+}
 
 /* ---- printk capture ---------------------------------------------------- */
 
@@ -146,6 +163,13 @@ struct e9s_cycle {
 	u32 trial_m644, trial_m644_was;
 	int wdt_back;
 	u32 wdt_found;
+	u32 trial_m610, trial_m610_was;
+	bool aprtc_armed, aprtc_back;
+	unsigned int aprtc_s;
+	u32 aprtc_con, aprtc_sec0, aprtc_alm, aprtc_tick0;
+	u32 aprtc_intp, aprtc_sec1, aprtc_tick1;
+	int aprtc_off;
+	bool aprtc_in_resume;
 };
 
 struct e9s_hp {
@@ -183,6 +207,8 @@ static struct {
 	unsigned long intr_gen, alive;
 	u32 wakeup_irqno[32], wakeup2_irqno[32];	/* e9s_report_wakeup() */
 	void *gic_domain;
+	unsigned long aprtc;		/* sleep-1.md 26.8: 0 = not mapped */
+	bool aprtc_owned, aprtc_stuck;
 } e9s = {
 	.sleep_mode = 8, .nr_wmask = 4,
 	.wmask_off = { 0x610, 0x614, 0x618, 0x644 },
@@ -250,6 +276,22 @@ static struct {
 	int deep_ret;			/* s3c2410wdt_crownlte_deep_return() */
 	u32 wdt_found;
 	unsigned int deep_returns, deep_return_psci;
+	/* sleep-1.md 26.8 TRIAL ONLY: the AP RTC model and 0x610 */
+	bool deep_step, in_panic;
+	s64 left_ns;			/* to the plan's PMIC RTC alarm */
+	u32 rtccon, rtcalm, intp, almsec, bcdsec, tick;
+	bool alm_stuck;			/* RTCALM keeps ALMEN on a write of 0 */
+	bool intp_stuck;		/* INTP ALM does not clear */
+	bool almsec_ro;			/* ALMSEC ignores writes */
+	unsigned int rtc_reads, rtc_writes, almsec_writes;
+	u32 sleep_stat;			/* WAKEUP_STAT the sleep leaves */
+	bool sleep_fire;		/* the AP RTC alarm fires in the sleep */
+	u32 sleep_secs, sleep_ticks;	/* the AP RTC's time across the sleep */
+	unsigned int m610_writes;
+	int m610_ret;
+	u32 m610_stuck;			/* bits that always read back set */
+	u32 m610_at_arm;
+	bool m610_at_arm_seen;
 } mock;
 
 #define E9S_MAX_WMASK 8
@@ -340,6 +382,20 @@ static int pmu_wr(u32 off, u32 val)
 		if (mock.m644_ret)
 			return mock.m644_ret;
 		mock.m644 = val;
+		return 0;
+	}
+	/*
+	 * sleep-1.md 26.8 TRIAL ONLY: 0x610 from .prepare_late before the clear,
+	 * only once the AP RTC alarm reads armed, or from .wake.
+	 */
+	if (off == 0x610) {
+		assert((mock.in_late && !mock.ws_writes &&
+			mock.rtcalm == 0x41 && e9s.cyc.aprtc_armed) || mock.in_wake);
+		assert(!mock.enters || mock.in_wake);
+		mock.m610_writes++;
+		if (mock.m610_ret)
+			return mock.m610_ret;
+		mock.wmask = (val | mock.m610_stuck) & ~E9S_WMASK_610_RO;
 		return 0;
 	}
 	r = ws_reg(off);
@@ -451,15 +507,18 @@ static void e9s_win_rec(unsigned int pt, unsigned int arg);
  * records them (e9810-sleep-test.sh checks its order), and a bit the PMU
  * raises at one mask write (raise_off).
  */
-static void e9s_write_sleep_masks(u32 m644_or)
+static void e9s_write_sleep_masks(u32 m644_or, u32 m610_clr)
 {
 	unsigned int i;
 
 	mock.mask_writes++;
 	mock.m644 = m644_or;		/* the DT value is 0 */
-	if (mock.enters == 0 && !mock.psci_calls)
+	mock.wmask = WAKE_MASK & ~m610_clr & ~E9S_WMASK_610_RO;
+	if (mock.enters == 0 && !mock.psci_calls) {
 		mock.m644_at_arm = mock.m644;
-	mock.wmask = WAKE_MASK & ~E9S_WMASK_610_RO;
+		mock.m610_at_arm = mock.wmask;
+		mock.m610_at_arm_seen = true;
+	}
 	if (mock.wrong_mask)
 		mock.wmask ^= 1U;
 	for (i = 0; i < e9s.nr_wmask; i++) {
@@ -505,6 +564,82 @@ static __attribute__((unused)) bool e9s_plan_running(void)
 static bool e9s_plan_deep_retry(void)
 {
 	return mock.deep_retry;
+}
+
+/* sleep-1.md 26.8: any deep step of a running plan; its PMIC alarm */
+static bool e9s_plan_deep_step(void)
+{
+	return mock.deep_step;
+}
+
+static s64 e9s_plan_alarm_left_ns(void)
+{
+	return mock.left_ns;
+}
+
+/*
+ * sleep-1.md 26.8: the AP RTC. Never touched without its mapping (no plan:
+ * every daily DT); written only at .prepare_late, after the CAL exit of a
+ * cycle that made the SMC (syscore resume's take-back), at .wake or from the
+ * panic notifier; and only INTP (write 1 to clear the alarm bit), RTCALM (0
+ * or 0x41) and ALMSEC. After the SMC, never before the CAL exit or
+ * earlywakeup (CMU_APM is restored there).
+ */
+static void aprtc_when(void)
+{
+	assert(e9s.aprtc);
+	assert(!mock.psci_calls || mock.in_wake || mock.in_panic ||
+	       mock.exits || mock.earlywakes);
+}
+
+static u32 aprtc_rd(u32 off)
+{
+	aprtc_when();
+	mock.rtc_reads++;
+	switch (off) {
+	case 0x30:
+		return mock.intp;
+	case 0x40:
+		return mock.rtccon;
+	case 0x50:
+		return mock.rtcalm;
+	case 0x54:
+		return mock.almsec;
+	case 0x70:
+		return mock.bcdsec;
+	case 0x90:
+		return mock.tick;
+	default:
+		assert(false);
+		return 0;
+	}
+}
+
+static void aprtc_wr(u32 off, u32 val)
+{
+	aprtc_when();
+	assert(mock.in_late || mock.in_wake || mock.in_panic || mock.psci_calls);
+	mock.rtc_writes++;
+	switch (off) {
+	case 0x30:
+		assert(val == 0x2);
+		if (!mock.intp_stuck)
+			mock.intp &= ~val;
+		break;
+	case 0x50:
+		assert(val == 0 || val == 0x41);
+		if (!(val == 0 && mock.alm_stuck))
+			mock.rtcalm = val;
+		break;
+	case 0x54:
+		assert(val <= 0x59 || val == 0x7f);
+		mock.almsec_writes++;
+		if (!mock.almsec_ro)
+			mock.almsec = val;
+		break;
+	default:
+		assert(false);	/* never RTCCON, the time or the tick unit */
+	}
 }
 
 static int e9s_ll;
@@ -579,6 +714,12 @@ static int e9s_finisher(unsigned long arg)
 	mock.psci_calls++;
 	e9s.cyc.smc = true;
 	e9s.cyc.psci_ret = mock.psci_error;
+	/* sleep-1.md 26.8: what the sleep leaves in the PMU and the AP RTC */
+	mock.stat |= mock.sleep_stat;
+	if (mock.sleep_fire && (mock.rtcalm & 0x40))
+		mock.intp |= 0x2;
+	mock.bcdsec = bin2bcd((bcd2bin(mock.bcdsec) + mock.sleep_secs) % 60);
+	mock.tick += mock.sleep_ticks;
 	return mock.psci_error;
 }
 
@@ -774,6 +915,9 @@ static void reset(void)
 	};
 	e9s.cyc = (struct e9s_cycle){ .deep = true, .syscore_ready = true };
 	e9s.plan_n = 0;
+	e9s.aprtc = 0;
+	e9s.aprtc_owned = false;
+	e9s.aprtc_stuck = false;
 	e9s_ll = 0;
 	e9s_wclr_ll = 0;
 	e9s_win_ll = 0;
@@ -2482,6 +2626,412 @@ static void test_crumbs(void)
 	printf("e9810-sleep-undo-test: %u crumb scenarios passed\n", scenarios);
 }
 
+/* ---- sleep-1.md 26.8 TRIAL ONLY: the AP RTC alarm as a second wake ------ */
+
+#define TRIAL "exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): "
+#define M610_DT (WAKE_MASK & ~E9S_WMASK_610_RO)		/* 0xd00f6e7e */
+#define M610_RTC ((WAKE_MASK & ~2U) & ~E9S_WMASK_610_RO)	/* 0xd00f6e7c */
+
+static const char rtc_armed[] =
+	TRIAL "deep cycle: AP RTC alarm (rtc@141e0000, SPI 31, WAKEUP_STAT bit 1) armed: BCDSEC 0x50 + 20 s -> ALMSEC 0x10, RTCALM 0x41, read back (RTCCON 0x140 INTP 0); 19-20 s from now, 4200 ms or more after the PMIC RTC alarm; 0x610 0xd00f6e7e -> 0xd00f7e7c (bit 1 unmasked) for this cycle, write 0, read back 0xd00f6e7c; taken back after the CAL exit, 0xd00f6e7e written back at .wake\n";
+static const char rtc_610_back[] =
+	TRIAL "0x610 back to the saved 0xd00f6e7e, write 0, read back 0xd00f6e7e\n";
+
+/* a trial plan's deep step, the AP RTC mapped, 14.8 s to the PMIC alarm */
+static void rtc_setup(void)
+{
+	reset();
+	e9s.aprtc = 0x141e0000;
+	e9s.plan_n = 2;
+	e9s.cnt_deep_req = 7;
+	e9s_wclr_ll = 1;
+	mock.deep_step = true;
+	mock.left_ns = 14800000000LL;
+	mock.rtccon = 0x140;
+	mock.bcdsec = 0x50;
+	mock.tick = 0x1000;
+	mock.wmask = M610_DT;
+	mock.wdt_on = true;
+	mock.deep_ret = 1;
+	mock.wdt_found = 0x8021;
+}
+
+static void rtc_wake(void)
+{
+	mock.online = 0xff;
+	wake_trial();
+}
+
+/* the alarm is off, its bit clear, nothing owned, 0x610 as @m610 */
+static void rtc_clean(u32 m610)
+{
+	assert(!mock.rtcalm && !(mock.intp & 2) && !e9s.aprtc_owned);
+	assert(!e9s.aprtc_stuck && !e9s.cyc.aprtc_armed && !e9s.cyc.trial_m610);
+	assert(mock.wmask == m610);
+}
+
+/* armed at .prepare_late, before the wake status clear */
+static void rtc_arm_ok(void)
+{
+	prepare_late();
+	assert(mock.rtcalm == 0x41 && mock.almsec == 0x10 && !mock.intp);
+	assert(e9s.aprtc_owned && e9s.cyc.aprtc_armed && e9s.cyc.aprtc_s == 20);
+	assert(e9s.cyc.trial_m610 == 2 && e9s.cyc.trial_m610_was == M610_DT);
+	assert(mock.wmask == M610_RTC && mock.m610_writes == 1);
+	assert(count(rtc_armed) == 1 && first(rtc_armed) < first("deep: wake status clear"));
+}
+
+/* a real sleep of @secs on the AP RTC that leaves @stat; @fire: its alarm */
+static void rtc_sleep(u32 stat, bool fire, unsigned int secs)
+{
+	mock.sleep_stat = stat;
+	mock.sleep_fire = fire;
+	mock.sleep_secs = secs;
+	mock.sleep_ticks = secs * 2048;
+	cycle(0, true);
+	e9s_notes_flush();
+	assert(e9s.cyc.slept && mock.psci_calls == 1);
+	/* the CAL arming checked 0x610 with bit 1 clear, and took it */
+	assert(mock.m610_at_arm_seen && mock.m610_at_arm == M610_RTC);
+	assert(e9s.cyc.refusal == E9810_REF_NONE);
+	/* taken back after the CAL exit: off, owned no more, the rtc crumb after cal */
+	assert(!e9s.cyc.aprtc_armed && e9s.cyc.aprtc_back && e9s.cyc.aprtc_in_resume);
+	assert(mock.alm_stuck || mock.intp_stuck ||
+	       (!mock.rtcalm && !(mock.intp & 2) && !e9s.aprtc_owned));
+	assert(crumb_steps("enter,smc,back,wdt,sys,pads,cal,rtc,done"));
+	/* syscore resume wrote the DT value; .wake the saved one */
+	assert(mock.wmask == M610_DT && e9s.cyc.trial_m610 == 2);
+}
+
+static void test_aprtc(void)
+{
+	unsigned int scenarios = 0;
+	char want[640];
+
+	/* no plan (every daily DT): not mapped, never asked, nothing touched */
+	reset();
+	e9s_wclr_ll = 1;
+	mock.wmask = M610_DT;
+	prepare_late();
+	cycle(0, true);
+	rtc_wake();
+	assert(!mock.rtc_reads && !mock.rtc_writes && !mock.m610_writes);
+	assert(mock.m610_at_arm == M610_DT && !has("AP RTC") && !has("0x610 back"));
+	scenarios++;
+
+	/* a plan's s2idle step (or the deep step of a plan without a mapping) */
+	rtc_setup();
+	mock.deep_step = false;
+	prepare_late();
+	cycle(0, true);
+	rtc_wake();
+	assert(!mock.rtc_reads && !mock.rtc_writes && !mock.m610_writes);
+	assert(!has("AP RTC"));
+	scenarios++;
+	rtc_setup();
+	e9s.cyc.deep = false;
+	prepare_late();
+	rtc_wake();
+	assert(!mock.rtc_reads && !mock.m610_writes && !has("AP RTC"));
+	scenarios++;
+	rtc_setup();
+	e9s.aprtc = 0;
+	prepare_late();
+	assert(!mock.rtc_reads && !mock.m610_writes);
+	assert(count(TRIAL "deep cycle: AP RTC alarm NOT armed (the block is not mapped; +20 s, RTCCON 0 RTCALM 0 INTP 0 BCDSEC 0): the PMIC RTC (EINT) is the only timed wake\n") == 1);
+	cycle(0, true);
+	rtc_wake();
+	assert(mock.m610_at_arm == M610_DT && mock.wmask == M610_DT);
+	scenarios++;
+
+	/* a real sleep woken by the PMIC RTC (EINT): the AP RTC never fired */
+	rtc_setup();
+	rtc_arm_ok();
+	rtc_sleep(0x1, false, 15);
+	assert(strstr(mock.crumbs[7], " rtc cnt=") &&
+	       strstr(mock.crumbs[7], "INTP=0 sec=50->5 alm=10 tick=+7800 off=0\n"));
+	rtc_wake();
+	assert(count(TRIAL "deep cycle: AP RTC alarm (+20 s, ALMSEC 0x10) taken back after the CAL exit: INTP 0 (not fired), BCDSEC 0x50 -> 0x5, ticks +30720 (15000 ms), WAKEUP_STAT 0x1: woken by EINT (bit 0: the PMIC RTC or a key); disarm read back clear\n") == 1);
+	assert(count(rtc_610_back) == 1 && first("taken back after the CAL exit:") < first(rtc_610_back));
+	rtc_clean(M610_DT);
+	assert(mock.m610_writes == 2 && !has("MISMATCH"));
+	scenarios++;
+
+	/* woken by the AP RTC alone: the EINT/PMIC wake did not come */
+	rtc_setup();
+	rtc_arm_ok();
+	rtc_sleep(0x2, true, 20);
+	assert(strstr(mock.crumbs[7], "INTP=2 sec=50->10 alm=10 tick=+a000 off=0\n"));
+	rtc_wake();
+	assert(count("taken back after the CAL exit: INTP 0x2 (fired), BCDSEC 0x50 -> 0x10, ticks +40960 (20000 ms), WAKEUP_STAT 0x2: woken by the AP RTC alarm (bit 1): no EINT/PMIC wake; disarm read back clear\n") == 1);
+	rtc_clean(M610_DT);
+	scenarios++;
+
+	/* both bits, and neither */
+	rtc_setup();
+	rtc_arm_ok();
+	rtc_sleep(0x3, true, 20);
+	rtc_wake();
+	assert(count("WAKEUP_STAT 0x3: woken by EINT (bit 0) and the AP RTC (bit 1) both; disarm read back clear\n") == 1);
+	rtc_clean(M610_DT);
+	scenarios++;
+	rtc_setup();
+	rtc_arm_ok();
+	rtc_sleep(0x80000000, false, 3);
+	rtc_wake();
+	assert(count("WAKEUP_STAT 0x80000000: woken by neither bit 0 nor bit 1; disarm read back clear\n") == 1);
+	rtc_clean(M610_DT);
+	scenarios++;
+
+	/* an early return: taken back after the CAL exit, no sleep */
+	rtc_setup();
+	mock.psci_error = -95;
+	rtc_arm_ok();
+	cycle(0, true);
+	e9s_notes_flush();
+	assert(e9s.cyc.early && e9s.cyc.aprtc_in_resume && !mock.rtcalm);
+	assert(crumb_steps("enter,smc,back,wdt,sys,pads,cal,rtc,done"));
+	rtc_wake();
+	assert(count("taken back after the CAL exit: INTP 0 (not fired), BCDSEC 0x50 -> 0x50, ticks +0 (0 ms), WAKEUP_STAT 0: no sleep (no firmware call, an early return or refused); disarm read back clear\n") == 1);
+	rtc_clean(M610_DT);
+	scenarios++;
+
+	/* refused in .enter before the call: taken back at .wake */
+	rtc_setup();
+	rtc_arm_ok();
+	e9s.cyc.syscore_ready = false;
+	mock.online = 1;
+	assert(enter_irqoff() == -EBUSY);
+	assert(e9s.cyc.aprtc_armed && mock.rtcalm == 0x41 && crumb_steps("enter"));
+	rtc_wake();
+	assert(count("taken back at .wake: INTP 0 (not fired), BCDSEC 0x50 -> 0x50, ticks +0 (0 ms), WAKEUP_STAT 0: no sleep") == 1);
+	assert(count(rtc_610_back) == 1);
+	rtc_clean(M610_DT);
+	scenarios++;
+
+	/* no firmware call (cpu_suspend() without the finisher): at .wake */
+	rtc_setup();
+	mock.no_finisher = true;
+	rtc_arm_ok();
+	cycle(-EBUSY, true);
+	e9s_notes_flush();
+	assert(e9s.cyc.aprtc_armed && crumb_steps("enter,smc,back"));
+	rtc_wake();
+	assert(count("taken back at .wake:") == 1 && count(rtc_610_back) == 1);
+	rtc_clean(M610_DT);
+	scenarios++;
+
+	/* aborted before syscore suspend (the CPU freeze): .wake */
+	rtc_setup();
+	rtc_arm_ok();
+	rtc_wake();
+	assert(count("taken back at .wake:") == 1 && count(rtc_610_back) == 1);
+	rtc_clean(M610_DT);
+	assert(!mock.enters && !mock.psci_calls);
+	scenarios++;
+
+	/* not armed: RTCALM in use, the counter held, BCDSEC not BCD */
+	{
+		static const struct { u32 con, alm, sec; const char *why; } no[] = {
+			{ 0x140, 0x45, 0x50, "RTCALM is in use; +20 s, RTCCON 0x140 RTCALM 0x45 INTP 0 BCDSEC 0x50" },
+			{ 0x140, 0x01, 0x50, "RTCALM is in use; +20 s, RTCCON 0x140 RTCALM 0x1 INTP 0 BCDSEC 0x50" },
+			{ 0x148, 0, 0x50, "RTCCON CLKRST: the counter is held in reset; +20 s, RTCCON 0x148 RTCALM 0 INTP 0 BCDSEC 0x50" },
+			{ 0x140, 0, 0x5a, "BCDSEC is not BCD; +20 s, RTCCON 0x140 RTCALM 0 INTP 0 BCDSEC 0x5a" },
+			{ 0x140, 0, 0x4a, "BCDSEC is not BCD; +20 s, RTCCON 0x140 RTCALM 0 INTP 0 BCDSEC 0x4a" },
+			{ 0x140, 0, 0x60, "BCDSEC is not BCD; +20 s, RTCCON 0x140 RTCALM 0 INTP 0 BCDSEC 0x60" },
+		};
+		unsigned int i;
+
+		for (i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
+			rtc_setup();
+			mock.rtccon = no[i].con;
+			mock.rtcalm = no[i].alm;
+			mock.bcdsec = no[i].sec;
+			prepare_late();
+			snprintf(want, sizeof(want), TRIAL "deep cycle: AP RTC alarm NOT armed (%s): the PMIC RTC (EINT) is the only timed wake\n",
+				 no[i].why);
+			assert(count(want) == 1);
+			assert(!mock.rtc_writes && !mock.m610_writes && !e9s.aprtc_owned);
+			cycle(0, true);
+			rtc_wake();
+			assert(mock.m610_at_arm == M610_DT && mock.rtcalm == no[i].alm);
+			assert(!mock.rtc_writes && !has("taken back") && !has("0x610 back"));
+			scenarios++;
+		}
+	}
+
+	/* the PMIC alarm too far out for a seconds-only match: not even read */
+	rtc_setup();
+	mock.left_ns = 50100000000LL;
+	prepare_late();
+	assert(!mock.rtc_reads && !mock.m610_writes);
+	assert(count("AP RTC alarm NOT armed (the PMIC alarm is too far out for a seconds-only match; +56 s, RTCCON 0 RTCALM 0 INTP 0 BCDSEC 0)") == 1);
+	scenarios++;
+	/* 50 s is the last one armed (+55 s); the alarm already due: +5 s */
+	rtc_setup();
+	mock.left_ns = 50000000000LL;
+	prepare_late();
+	assert(e9s.cyc.aprtc_s == 55 && mock.almsec == 0x45);
+	assert(count("BCDSEC 0x50 + 55 s -> ALMSEC 0x45, RTCALM 0x41, read back (RTCCON 0x140 INTP 0); 54-55 s from now, 4000 ms or more after the PMIC RTC alarm;") == 1);
+	rtc_wake();
+	rtc_clean(M610_DT);
+	scenarios++;
+	rtc_setup();
+	mock.left_ns = -3000000000LL;
+	prepare_late();
+	assert(e9s.cyc.aprtc_s == 5 && mock.almsec == 0x55);
+	assert(count("BCDSEC 0x50 + 5 s -> ALMSEC 0x55, RTCALM 0x41, read back (RTCCON 0x140 INTP 0); 4-5 s from now, 4000 ms or more after the PMIC RTC alarm;") == 1);
+	rtc_wake();
+	scenarios++;
+	/* a whole number of seconds, and the minute wrap */
+	rtc_setup();
+	mock.left_ns = 15000000000LL;
+	mock.bcdsec = 0x45;
+	prepare_late();
+	assert(e9s.cyc.aprtc_s == 20 && mock.almsec == 0x05);
+	assert(count("BCDSEC 0x45 + 20 s -> ALMSEC 0x5, RTCALM 0x41, read back (RTCCON 0x140 INTP 0); 19-20 s from now, 4000 ms or more after the PMIC RTC alarm;") == 1);
+	rtc_wake();
+	scenarios++;
+
+	/* an alarm left by an earlier trial boot (0x41) and a stale INTP bit */
+	rtc_setup();
+	mock.rtcalm = 0x41;
+	mock.almsec = 0x33;
+	mock.intp = 0x2;
+	prepare_late();
+	assert(mock.rtcalm == 0x41 && mock.almsec == 0x10 && !(mock.intp & 2));
+	assert(count("BCDSEC 0x50 + 20 s -> ALMSEC 0x10, RTCALM 0x41, read back (RTCCON 0x140 INTP 0x2);") == 1);
+	rtc_wake();
+	rtc_clean(M610_DT);
+	scenarios++;
+
+	/* ALMSEC does not take the write: off at once, 0x610 not touched */
+	rtc_setup();
+	mock.almsec_ro = true;
+	prepare_late();
+	assert(count(TRIAL "deep cycle: AP RTC alarm write MISMATCH: ALMSEC 0x10 read back 0, RTCALM 0x41 read back 0x41; disarmed, verified; 0x610 not changed\n") == 1);
+	assert(!mock.m610_writes && !e9s.cyc.aprtc_armed && !e9s.aprtc_owned);
+	cycle(0, true);
+	rtc_wake();
+	assert(mock.m610_at_arm == M610_DT && !has("taken back"));
+	rtc_clean(M610_DT);
+	scenarios++;
+
+	/* the disarm does not take (ALMEN stays): inhibited, stuck, still owned */
+	rtc_setup();
+	rtc_arm_ok();
+	mock.alm_stuck = true;
+	rtc_sleep(0x1, false, 15);
+	assert(strstr(mock.crumbs[7], "off=-5\n"));
+	assert(e9s.aprtc_stuck && e9s.aprtc_owned && mock.almsec == 0x7f);
+	rtc_wake();
+	assert(count("WAKEUP_STAT 0x1: woken by EINT (bit 0: the PMIC RTC or a key); disarm NOT verified: ALMSEC inhibited, no AP RTC alarm for the rest of this boot MISMATCH\n") == 1);
+	assert(count(rtc_610_back) == 1 && mock.wmask == M610_DT);
+	/* the panic notifier tries again while owned */
+	mock.rtc_writes = 0;
+	mock.in_panic = true;
+	assert(e9s_aprtc_panic(NULL, 0, NULL) == NOTIFY_DONE);
+	mock.in_panic = false;
+	assert(mock.rtc_writes == 3 && e9s.aprtc_owned);
+	/* and no later cycle of this boot arms it */
+	rtc_setup();
+	e9s.aprtc_stuck = true;
+	prepare_late();
+	assert(!mock.rtc_reads && !mock.rtc_writes && !mock.m610_writes);
+	assert(count("AP RTC alarm NOT armed (an earlier disarm did not read back; +20 s,") == 1);
+	scenarios++;
+
+	/* INTP does not clear: stuck too, ALMSEC left alone (ALMEN is off) */
+	rtc_setup();
+	rtc_arm_ok();
+	mock.intp_stuck = true;
+	rtc_sleep(0x2, true, 20);
+	assert(e9s.aprtc_stuck && e9s.aprtc_owned && !mock.rtcalm && mock.almsec == 0x10);
+	rtc_wake();
+	assert(count("INTP 0x2 (fired), BCDSEC 0x50 -> 0x10, ticks +40960 (20000 ms), WAKEUP_STAT 0x2: woken by the AP RTC alarm (bit 1): no EINT/PMIC wake; disarm NOT verified") == 1);
+	scenarios++;
+
+	/* the panic notifier: nothing owned, nothing touched; owned: off */
+	rtc_setup();
+	mock.in_panic = true;
+	assert(e9s_aprtc_panic(NULL, 0, NULL) == NOTIFY_DONE);
+	mock.in_panic = false;
+	assert(!mock.rtc_reads && !mock.rtc_writes);
+	rtc_arm_ok();
+	mock.in_panic = true;
+	assert(e9s_aprtc_panic(NULL, 0, NULL) == NOTIFY_DONE);
+	mock.in_panic = false;
+	assert(!mock.rtcalm && !e9s.aprtc_owned && !e9s.aprtc_stuck);
+	scenarios++;
+
+	/* 0x610: a failed write, a bit that reads back set, another saved value */
+	rtc_setup();
+	mock.m610_ret = -EIO;
+	prepare_late();
+	assert(count("0x610 0xd00f6e7e -> 0xd00f7e7c (bit 1 unmasked) for this cycle, write -5, read back 0xd00f6e7e MISMATCH; taken back after the CAL exit, 0xd00f6e7e written back at .wake\n") == 1);
+	rtc_wake();
+	assert(count(TRIAL "0x610 back to the saved 0xd00f6e7e, write -5, read back 0xd00f6e7e MISMATCH\n") == 1);
+	assert(!e9s.cyc.trial_m610 && !mock.rtcalm && !e9s.aprtc_owned);
+	scenarios++;
+	/* a failed write whose read back still matches: MISMATCH from the result */
+	rtc_setup();
+	mock.wmask = M610_RTC;
+	mock.m610_ret = -EIO;
+	prepare_late();
+	assert(count("0x610 0xd00f6e7c -> 0xd00f7e7c (bit 1 unmasked) for this cycle, write -5, read back 0xd00f6e7c MISMATCH;") == 1);
+	rtc_wake();
+	assert(count(TRIAL "0x610 back to the saved 0xd00f6e7c, write -5, read back 0xd00f6e7c MISMATCH\n") == 1);
+	scenarios++;
+	rtc_setup();
+	mock.m610_stuck = 0x1;
+	prepare_late();
+	assert(count("write 0, read back 0xd00f6e7d MISMATCH;") == 1);
+	rtc_wake();
+	assert(count(TRIAL "0x610 back to the saved 0xd00f6e7e, write 0, read back 0xd00f6e7f MISMATCH\n") == 1);
+	scenarios++;
+	rtc_setup();
+	mock.wmask = 0;		/* the boot value: no deep cycle yet */
+	prepare_late();
+	assert(count("0x610 0 -> 0xd00f7e7c (bit 1 unmasked) for this cycle, write 0, read back 0xd00f6e7c; taken back after the CAL exit, 0 written back at .wake\n") == 1);
+	rtc_sleep(0x1, false, 15);
+	rtc_wake();
+	assert(count(TRIAL "0x610 back to the saved 0, write 0, read back 0\n") == 1);
+	rtc_clean(0);
+	scenarios++;
+
+	/* a tick clock other than 2048 Hz: no milliseconds from the ticks */
+	rtc_setup();
+	mock.rtccon = 0x100;
+	prepare_late();
+	rtc_sleep(0x1, false, 15);
+	rtc_wake();
+	assert(count("ticks +30720 (-1 ms), WAKEUP_STAT 0x1") == 1);
+	scenarios++;
+
+	/* with the deep retry's 0x644 mask in the same cycle: both, both back */
+	rtc_setup();
+	mock.deep_retry = true;
+	{
+		static const u32 k49[6] = { 100, 98, 35, 422, 422, 108 };
+		unsigned int i;
+
+		for (i = 0; i < 32; i++)
+			e9s.wakeup2_irqno[i] = i < 6 ? k49[i] : 0;
+	}
+	rtc_arm_ok();
+	assert(mock.m644 == 0x18);
+	rtc_sleep(0x2, true, 20);
+	assert(mock.m644_at_arm == 0x18);
+	rtc_wake();
+	assert(count(trial_off) == 1 && count(rtc_610_back) == 1);
+	assert(first(trial_off) < first("taken back after the CAL exit:"));
+	rtc_clean(M610_DT);
+	assert(!mock.m644);
+	scenarios++;
+
+	printf("e9810-sleep-undo-test: %u AP RTC scenarios passed\n", scenarios);
+}
+
 int main(void)
 {
 	test_undo();
@@ -2495,5 +3045,6 @@ int main(void)
 	test_window();
 	test_trial_mask();
 	test_crumbs();
+	test_aprtc();
 	return 0;
 }

@@ -24,7 +24,8 @@ the step at once, the final verdict (any FAIL: FAIL; else any non-PASS:
 INCONCLUSIVE), the DT parse (no plan, odd count, more than four steps, a
 mode other than 0/1, seconds outside 10..600); fix5: the CL0 watchdog told
 before every cycle whether the plan runs (s2idle kept armed only then) and
-told "not running" when it is done.
+told "not running" when it is done; deepret-a: the AP RTC mapped once with
+a running plan, never without a plan or a PM notifier.
 Mutants (each must FAIL): see MUTANTS.
 Usage: sleepu-plan-test.py [--src TREE] [--mutants]
 """
@@ -154,6 +155,9 @@ static int register_pm_notifier(struct notifier_block *nb) { (void)nb; pm_nb_reg
 /* DT */
 struct device_node { int has_plan, n, usb; u32 v[16]; };
 struct device { int d; };
+/* deepret-a (sleep-1.md 26.8): the AP RTC mapping, only with a plan */
+static int aprtc_maps;
+static void e9s_trial_aprtc_map(struct device *dev) { (void)dev; aprtc_maps++; }
 static int of_property_read_bool(struct device_node *np, const char *p) { (void)p; return np->usb; }
 static int of_property_count_u32_elems(struct device_node *np, const char *p) { (void)p; return np->has_plan ? np->n : -EINVAL; }
 static int of_property_read_u32_array(struct device_node *np, const char *p, u32 *v, int n)
@@ -344,13 +348,17 @@ static void machine(void)
 	cycle(K_MERGED, 45000, 500, 0);
 	CHECK(e9s_plan.step == 0 && e9s_plan.attempt == 1, "merged not retried");
 
-	cname = "no plan"; memset(&e9s, 0, sizeof(e9s)); memset(&e9s_plan, 0, sizeof(e9s_plan)); logbuf[0] = 0; pm_nb_regs = 0;
+	cname = "plan maps the AP RTC once"; aprtc_maps = 0; reset();
+	CHECK(aprtc_maps == 1 && e9s_plan.active, "AP RTC mapped %%d times", aprtc_maps);
+	cname = "no plan"; memset(&e9s, 0, sizeof(e9s)); memset(&e9s_plan, 0, sizeof(e9s_plan)); logbuf[0] = 0; pm_nb_regs = 0; aprtc_maps = 0;
 	{ struct device d; e9s_trial_start(&d); }
 	CHECK(!e9s_plan.active && pm_nb_regs == 0 && !e9s_plan_force_s2idle(), "plan active without a DT plan");
+	CHECK(aprtc_maps == 0, "AP RTC mapped without a DT plan");
 	cname = "notifier fails"; reset(); /* registers */
-	memset(&e9s_plan, 0, sizeof(e9s_plan)); pm_nb_fail = -12;
+	memset(&e9s_plan, 0, sizeof(e9s_plan)); pm_nb_fail = -12; aprtc_maps = 0;
 	{ struct device d; e9s_trial_start(&d); }
 	CHECK(!e9s_plan.active && !e9s_plan_force_s2idle(), "active without a notifier");
+	CHECK(aprtc_maps == 0, "AP RTC mapped without a running plan");
 
 	/* parse */
 	{
@@ -423,6 +431,12 @@ MUTANTS = {
                                   "\ts3c2410wdt_crownlte_plan_s2idle(true);\n"),
     "d-wdt-not-told-done": ("D", "\t\ts3c2410wdt_crownlte_plan_s2idle(false);\n", ""),
     "d-thaw-fault-not-counted": ("D", "\to.d_thaw_fault = e9s.cnt_thaw_fault - p->c_thaw_fault;\n", ""),
+    # deepret-a (sleep-1.md 26.8): the AP RTC is mapped only with a running plan
+    "d-aprtc-not-mapped": ("D", "\te9s_trial_aprtc_map(dev);\t/* sleep-1.md 26.8 */\n", ""),
+    "d-aprtc-mapped-without-plan": ("D", "\tif (!e9s.plan_n)\n\t\treturn;\n",
+                                    "\tif (!e9s.plan_n) {\n\t\te9s_trial_aprtc_map(dev);\n\t\treturn;\n\t}\n"),
+    "d-aprtc-mapped-without-notifier": ("D", "plan not run\\n\", ret);\n\t\treturn;",
+                                        "plan not run\\n\", ret);\n\t\te9s_trial_aprtc_map(dev);\n\t\treturn;"),
 }
 
 

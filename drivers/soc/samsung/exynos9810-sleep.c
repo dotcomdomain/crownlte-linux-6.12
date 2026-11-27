@@ -44,8 +44,9 @@
  *    required wake bits (the power key) enabled.
  *  - The PMU 0x60c write itself belongs to pinctrl (sensors S3); this
  *    driver never writes it (0x60c ownership rule, sensors-s3.md 2.2).
- *  - No AP RTC alarm, no self-IPI, no trail, no diagnostic stages: the
- *    s1c diagnostics stay on their own branch/DTB.
+ *  - No AP RTC alarm (except TRIAL ONLY, below), no self-IPI, no trail,
+ *    no diagnostic stages: the s1c diagnostics stay on their own
+ *    branch/DTB.
  *
  * Hardware writes (sleep-1.md section 5): PMU wakeup masks 0x610/0x614/
  * 0x618/0x644 and IDLE_IP_MASK0..3 (4.9 SYS_SLEEP values, rewritten after
@@ -55,12 +56,16 @@
  * of a dying core, and of CPU0 before the entry and in a disarm retry,
  * and the WAKEUP_STAT/WAKEUP_STAT2 clear at a deep .prepare_late (24.8).
  * TRIAL ONLY (a trial plan's deep retry, sleep-1.md 25): the SPI 422 bits of
- * WAKEUP_MASK4 for that one cycle. Nothing else.
+ * WAKEUP_MASK4 for that one cycle. TRIAL ONLY (every deep cycle of a trial
+ * plan, sleep-1.md 26.8): the AP RTC alarm (rtc@141E0000: INTP, ALMSEC,
+ * RTCALM; never RTCCON, the time or the tick unit) and 0x610 bit 1 for that
+ * one cycle. Nothing else.
  */
 
 #define pr_fmt(fmt) "sleep: " fmt
 
 #include <linux/alarmtimer.h>
+#include <linux/bcd.h>
 #include <linux/cpu.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
@@ -77,6 +82,7 @@
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/panic.h>
+#include <linux/panic_notifier.h>
 #include <linux/platform_device.h>
 #include <linux/pstore.h>
 #include <linux/psci.h>
@@ -162,6 +168,36 @@ static const u16 pmu_cpu_status[E9S_NR_PHYCPUS] = {
 /* GIC-400 distributor (read only here) */
 #define GICD_ISPENDR(n)			(0x200 + 4 * (n))
 #define GICD_NR_ISPENDR			16
+
+/*
+ * deepret-a TRIAL ONLY (sleep-1.md 26.8): the AP (SoC) RTC, K49 DT
+ * rtc@141E0000 "samsung,exynos8-rtc", interrupts SPI 31 (alarm) and 32
+ * (tick); no driver binds it on 4.9 or 6.12. Upstream rtc-s3c.h layout, 32
+ * bit accesses as suspend-s1.md's S1a/S1b used them on this phone.
+ */
+#define E9S_APRTC_BASE			0x141e0000
+#define E9S_APRTC_SIZE			0x100
+#define APRTC_INTP			0x30	/* write 1 to clear */
+#define APRTC_INTP_ALM			BIT(1)
+#define APRTC_RTCCON			0x40	/* read only here */
+#define APRTC_RTCCON_CLKRST		BIT(3)
+#define APRTC_RTCCON_TICCKSEL(v)	(((v) >> 4) & 0xf)
+#define APRTC_RTCALM			0x50
+#define APRTC_RTCALM_ALMEN		BIT(6)
+#define APRTC_RTCALM_ARM		0x41	/* ALMEN | SECEN: the seconds alone match */
+#define APRTC_ALMSEC			0x54
+#define APRTC_ALMSEC_NEVER		0x7f	/* BCDSEC is 0x00..0x59: no match */
+#define APRTC_BCDSEC			0x70
+#define APRTC_CURTICCNT			0x90	/* free-running tick count */
+#define APRTC_TICK_HZ			2048	/* TICCKSEL 4 = 32768 / 16 (S1a) */
+#define APRTC_TICCKSEL_2048		4
+/* PMU WAKEUP_STAT and 0x610: bit 1 is the AP RTC alarm (K49 wakeup_stat_irqno[1] = 31) */
+#define E9S_WAKE_APRTC			BIT(1)
+#define E9S_WAKE_EINT			BIT(0)
+/* fires at least this long after the plan's PMIC RTC alarm */
+#define E9S_APRTC_AFTER_S		5
+/* a seconds-only alarm matches once a minute: stay well inside it */
+#define E9S_APRTC_MAX_S			55
 
 static const char * const veto_name[E9810_NR_VETO] = {
 	[E9810_VETO_USB_HOST] = "usb-host",
@@ -262,6 +298,16 @@ struct e9s_cycle {
 	u32 win_gpq0_con, win_gpq0_dat, win_gpa2_dat;	/* at the call */
 	u32 trial_m644;			/* TRIAL ONLY: WAKEUP_MASK4 bits added */
 	u32 trial_m644_was;		/* TRIAL ONLY: WAKEUP_MASK4 before them */
+	/* sleep-1.md 26.8, TRIAL ONLY: the AP RTC alarm as a second wake */
+	u32 trial_m610;			/* 0x610 bits cleared for this cycle (bit 1) */
+	u32 trial_m610_was;		/* 0x610 before that */
+	bool aprtc_armed;		/* armed at .prepare_late, not yet taken back */
+	bool aprtc_back;		/* taken back: the fields below are valid */
+	unsigned int aprtc_s;		/* armed for +s seconds (BCDSEC match) */
+	u32 aprtc_con, aprtc_sec0, aprtc_alm, aprtc_tick0;	/* at the arming */
+	u32 aprtc_intp, aprtc_sec1, aprtc_tick1;	/* when taken back */
+	int aprtc_off;			/* the disarm: 0 verified, -EIO not */
+	bool aprtc_in_resume;		/* taken back after the CAL exit */
 };
 
 #define E9S_PLAN_MAX		4
@@ -295,6 +341,14 @@ static struct e9s {
 	bool trial_usb_host_ok;		/* samsung,trial-deep-on-usb-host */
 	unsigned int plan_n;		/* samsung,trial-sleep-plan steps, 0: none */
 	u32 plan_mode[E9S_PLAN_MAX], plan_s[E9S_PLAN_MAX];
+	/*
+	 * sleep-1.md 26.8, TRIAL ONLY: the AP RTC, mapped only with a plan.
+	 * aprtc_owned: an alarm may be armed (set before the first write,
+	 * cleared on a verified disarm; the panic notifier disarms while set).
+	 * aprtc_stuck: a disarm did not verify, no more arming this boot.
+	 */
+	void __iomem *aprtc;
+	bool aprtc_owned, aprtc_stuck;
 	struct device_node *ufs_np;	/* NULL: no UFS host in the DT */
 
 	/* policy (arb_lock) */
@@ -981,6 +1035,8 @@ static void e9s_thaw_begin(void)
 
 static bool e9s_plan_running(void);
 static bool e9s_plan_deep_retry(void);
+static bool e9s_plan_deep_step(void);
+static s64 e9s_plan_alarm_left_ns(void);
 
 /*
  * Syscore resume, before the thaw: every cycle while a trial plan runs
@@ -1084,7 +1140,7 @@ static int e9s_prepare(void)
 	return 0;
 }
 
-static void e9s_write_sleep_masks(u32 m644_or)
+static void e9s_write_sleep_masks(u32 m644_or, u32 m610_clr)
 {
 	unsigned int i;
 	u32 v;
@@ -1093,6 +1149,8 @@ static void e9s_write_sleep_masks(u32 m644_or)
 		v = e9s.wmask_val[i];
 		if (e9s.wmask_off[i] == PMU_WAKEUP_MASK4)
 			v |= m644_or;	/* TRIAL ONLY (sleep-1.md 25), else 0 */
+		if (!i)		/* 0x610 (e9s_parse() checks it is first) */
+			v &= ~m610_clr;	/* TRIAL ONLY (sleep-1.md 26.8), else 0 */
 		regmap_write(e9s.pmu, e9s.wmask_off[i], v);
 		e9s_win_rec(E9810_WIN_MASK, e9s.wmask_off[i]);	/* sleep-1.md 25 */
 	}
@@ -1191,7 +1249,7 @@ static int e9s_cal_arm(unsigned int phy)
 	}
 
 	/* 4.9 exynos_set_idle_ip_mask() + exynos_set_wakeupmask(SYS_SLEEP) */
-	e9s_write_sleep_masks(c->trial_m644);
+	e9s_write_sleep_masks(c->trial_m644, c->trial_m610);
 	ret = cal_pm_enter(e9s.sleep_mode);
 	e9s_win_rec(E9810_WIN_CAL, 0);
 	c->grp2_en = readl(e9s.intr_gen + INTR_GEN_EN(2));
@@ -1202,14 +1260,16 @@ static int e9s_cal_arm(unsigned int phy)
 	if (!ret)
 		bad = e9810_cal_bad_readback(c->grp2_en, INTR_GEN_BIT(phy),
 					    c->inform0, CPU_INFORM_SLEEP,
-					    c->m610, e9s.wmask_val[0],
+					    c->m610,
+					    e9s.wmask_val[0] & ~c->trial_m610,
 					    E9S_WMASK_610_RO);
 	if (!ret && !bad)
 		return 0;
 
 	e9s_note(true, "deep refused: cal_pm_enter(%u) ret=%d readback failures=%#x: GRP2 en/pend=%#x/%#x EVENT_INT_EN_GRP2=%#x INFORM%u=%#x (want %#x) 0x610=%#x (want %#x)\n",
 		 e9s.sleep_mode, ret, bad, c->grp2_en, c->grp2_pend, c->ev_grp2,
-		 phy, c->inform0, CPU_INFORM_SLEEP, c->m610, e9s.wmask_val[0]);
+		 phy, c->inform0, CPU_INFORM_SLEEP, c->m610,
+		 e9s.wmask_val[0] & ~c->trial_m610);
 	e9s_cal_cancel(phy, "cal-enter");
 	e9s_refuse(E9810_REF_CAL);
 	return -EBUSY;
@@ -1320,6 +1380,236 @@ static void e9s_trial_stat2_restore(struct e9s_cycle *c)
 }
 
 /*
+ * deepret-a TRIAL ONLY (sleep-1.md 26.8): the AP RTC alarm as a second,
+ * later wake input on a trial plan's deep cycles. r24 slept and never came
+ * back: either no wake reached the PMU (the EINT/PMIC path) or the resume
+ * died. An AP RTC wake does not use gpa0 or the PMIC, so a sleep that ends
+ * at its time with WAKEUP_STAT bit 1 had a dead EINT wake and a working
+ * resume. Only with a plan (the AP RTC is mapped in e9s_trial_start()).
+ */
+static u32 aprtc_rd(u32 off)
+{
+	return readl(e9s.aprtc + off);
+}
+
+static void aprtc_wr(u32 off, u32 val)
+{
+	writel(val, e9s.aprtc + off);
+}
+
+/* BCDSEC as the counter keeps it: 0x00..0x59 */
+static bool e9s_bcd_sec_ok(u32 v)
+{
+	return v <= 0x59 && (v & 0xf) <= 9;
+}
+
+/*
+ * Any context, no printk, no lock (the suspend task alone on CPU0, or the
+ * panic notifier): the alarm off, then its pending bit cleared
+ * (suspend-s1.md 3.3's order: RTCALM 0 first, so the comparator cannot set
+ * INTP again). 0 when both read back clear, and the ownership ends.
+ * Otherwise -EIO: the ownership stays (the panic notifier tries again), no
+ * arming for the rest of the boot, and an alarm that stays enabled gets
+ * ALMSEC 0x7f, which BCDSEC never reaches.
+ */
+static int e9s_aprtc_off(void)
+{
+	u32 alm, intp;
+
+	aprtc_wr(APRTC_RTCALM, 0);
+	aprtc_wr(APRTC_INTP, APRTC_INTP_ALM);
+	alm = aprtc_rd(APRTC_RTCALM) & 0xff;
+	intp = aprtc_rd(APRTC_INTP);
+	if (!alm && !(intp & APRTC_INTP_ALM)) {
+		WRITE_ONCE(e9s.aprtc_owned, false);
+		return 0;
+	}
+	WRITE_ONCE(e9s.aprtc_stuck, true);
+	if (alm & APRTC_RTCALM_ALMEN)
+		aprtc_wr(APRTC_ALMSEC, APRTC_ALMSEC_NEVER);
+	return -EIO;
+}
+
+/*
+ * A panic between the arming and the take-back (the AP RTC keeps its
+ * registers across a warm reset, suspend-s1.md 3.8, and the alarm would
+ * match every minute in the next kernel): disarm.
+ */
+static int e9s_aprtc_panic(struct notifier_block *nb, unsigned long ev,
+			   void *unused)
+{
+	if (READ_ONCE(e9s.aprtc_owned))
+		e9s_aprtc_off();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block e9s_aprtc_panic_nb = {
+	.notifier_call = e9s_aprtc_panic,
+};
+
+/*
+ * The alarm taken back: what the RTC shows (INTP: did it fire; BCDSEC and
+ * the tick count: did its 32 kHz clock run through the sleep), then off.
+ * No printk: syscore resume calls it with interrupts off right after the
+ * CAL exit of a cycle that made the SMC (@in_resume), .wake for a cycle that
+ * ended before the firmware call.
+ */
+static void e9s_trial_aprtc_back(struct e9s_cycle *c, bool in_resume)
+{
+	if (!c->aprtc_armed)
+		return;
+	c->aprtc_intp = aprtc_rd(APRTC_INTP);
+	c->aprtc_sec1 = aprtc_rd(APRTC_BCDSEC);
+	c->aprtc_tick1 = aprtc_rd(APRTC_CURTICCNT);
+	c->aprtc_off = e9s_aprtc_off();
+	c->aprtc_armed = false;
+	c->aprtc_back = true;
+	c->aprtc_in_resume = in_resume;
+}
+
+/*
+ * .prepare_late of every deep cycle of a running trial plan (no plan in a
+ * daily DT, so never there), before the wake status clear:
+ *  - the AP RTC seconds alarm, E9S_APRTC_AFTER_S or more after the plan's
+ *    PMIC RTC alarm (plan step 15 s: about +20 s), so the EINT/PMIC wake
+ *    is still the first one tried. Writes INTP (bit 1, write 1 to clear),
+ *    ALMSEC and RTCALM 0x41 (ALMEN | SECEN), as S1b did on this phone with
+ *    RTCEN 0 (suspend-s1.md 2, 3.3: 2 of 2 alarms on time); never RTCCON,
+ *    the time or the tick unit. Not armed, with one line, when the block is
+ *    not mapped, its counter is held in reset, its alarm is in use, BCDSEC
+ *    is not BCD, an earlier disarm failed, or the PMIC alarm is too far out
+ *    for a seconds-only match;
+ *  - then, only if the alarm reads back armed, 0x610 bit 1 (4.9 masks the
+ *    AP RTC alarm in SYS_SLEEP: DT49 0xD00F7E7E) clear for this cycle, as
+ *    e9s_trial_stat2_mask() does 0x644: the value saved, the write and its
+ *    read back in the line, the CAL arming writes it with the masks
+ *    (e9s_write_sleep_masks()), syscore resume writes the DT value and
+ *    .wake the saved one.
+ * The alarm is taken back in syscore resume right after the CAL exit of a
+ * cycle that made the SMC, at .wake if the cycle ended before the call, and
+ * by the panic notifier.
+ */
+static void e9s_trial_aprtc_arm(struct e9s_cycle *c)
+{
+	s64 left = e9s_plan_alarm_left_ns();
+	u32 con = 0, alm = 0, intp = 0, sec = 0, want, rb_sec, rb_alm, w610, rb610;
+	unsigned long long left_ms = left > 0 ? div_u64(left, NSEC_PER_MSEC) : 0;
+	unsigned int s;
+	const char *why = NULL;
+	int ret;
+
+	s = (left > 0 ? (unsigned int)div_u64(left + NSEC_PER_SEC - 1, NSEC_PER_SEC) : 0) +
+	    E9S_APRTC_AFTER_S;
+	if (!e9s.aprtc)
+		why = "the block is not mapped";
+	else if (READ_ONCE(e9s.aprtc_stuck))
+		why = "an earlier disarm did not read back";
+	else if (s > E9S_APRTC_MAX_S)
+		why = "the PMIC alarm is too far out for a seconds-only match";
+	if (!why) {
+		con = aprtc_rd(APRTC_RTCCON);
+		alm = aprtc_rd(APRTC_RTCALM) & 0xff;
+		intp = aprtc_rd(APRTC_INTP);
+		sec = aprtc_rd(APRTC_BCDSEC);
+		if (con & APRTC_RTCCON_CLKRST)
+			why = "RTCCON CLKRST: the counter is held in reset";
+		else if (alm && alm != APRTC_RTCALM_ARM)
+			why = "RTCALM is in use";
+		else if (!e9s_bcd_sec_ok(sec))
+			why = "BCDSEC is not BCD";
+	}
+	if (why) {
+		pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep cycle: AP RTC alarm NOT armed (%s; +%u s, RTCCON %#x RTCALM %#x INTP %#x BCDSEC %#x): the PMIC RTC (EINT) is the only timed wake\n",
+			why, s, con, alm, intp, sec);
+		return;
+	}
+	/* owned before the first write (the panic notifier) */
+	WRITE_ONCE(e9s.aprtc_owned, true);
+	if (intp & APRTC_INTP_ALM)
+		aprtc_wr(APRTC_INTP, APRTC_INTP_ALM);
+	want = bin2bcd((bcd2bin(sec) + s) % 60);
+	aprtc_wr(APRTC_ALMSEC, want);
+	aprtc_wr(APRTC_RTCALM, APRTC_RTCALM_ARM);
+	rb_sec = aprtc_rd(APRTC_ALMSEC) & 0x7f;
+	rb_alm = aprtc_rd(APRTC_RTCALM) & 0xff;
+	c->aprtc_con = con;
+	c->aprtc_sec0 = sec;
+	c->aprtc_alm = want;
+	c->aprtc_s = s;
+	c->aprtc_tick0 = aprtc_rd(APRTC_CURTICCNT);
+	if (rb_sec != want || rb_alm != APRTC_RTCALM_ARM) {
+		ret = e9s_aprtc_off();
+		pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep cycle: AP RTC alarm write MISMATCH: ALMSEC %#x read back %#x, RTCALM %#x read back %#x; disarmed, %s; 0x610 not changed\n",
+			want, rb_sec, APRTC_RTCALM_ARM, rb_alm,
+			ret ? "NOT verified (no AP RTC alarm for the rest of this boot)" :
+			"verified");
+		return;
+	}
+	c->aprtc_armed = true;
+
+	c->trial_m610_was = pmu_rd(e9s.wmask_off[0]);
+	c->trial_m610 = E9S_WAKE_APRTC;
+	w610 = e9s.wmask_val[0] & ~E9S_WAKE_APRTC;
+	ret = pmu_wr(e9s.wmask_off[0], w610);
+	rb610 = pmu_rd(e9s.wmask_off[0]);
+	pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep cycle: AP RTC alarm (rtc@141e0000, SPI 31, WAKEUP_STAT bit 1) armed: BCDSEC %#x + %u s -> ALMSEC %#x, RTCALM %#x, read back (RTCCON %#x INTP %#x); %u-%u s from now, %llu ms or more after the PMIC RTC alarm; 0x610 %#x -> %#x (bit 1 unmasked) for this cycle, write %d, read back %#x%s; taken back after the CAL exit, %#x written back at .wake\n",
+		sec, s, want, APRTC_RTCALM_ARM, con, intp, s - 1, s,
+		(unsigned long long)(s - 1) * MSEC_PER_SEC - left_ms,
+		c->trial_m610_was, w610, ret, rb610,
+		ret || ((rb610 ^ w610) & ~E9S_WMASK_610_RO) ? " MISMATCH" : "",
+		c->trial_m610_was);
+}
+
+/*
+ * .wake (after every .prepare_late): an alarm still armed (the cycle ended
+ * before the firmware call) is taken back; one line says what the AP RTC
+ * saw and which wake input ended a real sleep (WAKEUP_STAT read at syscore
+ * resume: bit 0 EINT, the PMIC RTC or a key; bit 1 the AP RTC); then the
+ * saved 0x610 goes back, whatever ran.
+ */
+static void e9s_trial_aprtc_wake(struct e9s_cycle *c)
+{
+	u32 rb, ws = c->wakeup_stat, ticks;
+	const char *by;
+	long long ms;
+	int ret;
+
+	e9s_trial_aprtc_back(c, false);
+	if (c->aprtc_back) {
+		ticks = c->aprtc_tick1 - c->aprtc_tick0;
+		ms = APRTC_RTCCON_TICCKSEL(c->aprtc_con) == APRTC_TICCKSEL_2048 ?
+		     (long long)ticks * MSEC_PER_SEC / APRTC_TICK_HZ : -1;
+		if (!c->slept)
+			by = "no sleep (no firmware call, an early return or refused)";
+		else if ((ws & E9S_WAKE_EINT) && (ws & E9S_WAKE_APRTC))
+			by = "woken by EINT (bit 0) and the AP RTC (bit 1) both";
+		else if (ws & E9S_WAKE_APRTC)
+			by = "woken by the AP RTC alarm (bit 1): no EINT/PMIC wake";
+		else if (ws & E9S_WAKE_EINT)
+			by = "woken by EINT (bit 0: the PMIC RTC or a key)";
+		else
+			by = "woken by neither bit 0 nor bit 1";
+		pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep cycle: AP RTC alarm (+%u s, ALMSEC %#x) taken back %s: INTP %#x (%s), BCDSEC %#x -> %#x, ticks +%u (%lld ms), WAKEUP_STAT %#x: %s; disarm %s\n",
+			c->aprtc_s, c->aprtc_alm,
+			c->aprtc_in_resume ? "after the CAL exit" : "at .wake",
+			c->aprtc_intp,
+			c->aprtc_intp & APRTC_INTP_ALM ? "fired" : "not fired",
+			c->aprtc_sec0, c->aprtc_sec1, ticks, ms, ws, by,
+			c->aprtc_off ? "NOT verified: ALMSEC inhibited, no AP RTC alarm for the rest of this boot MISMATCH" :
+			"read back clear");
+		c->aprtc_back = false;
+	}
+	if (!c->trial_m610)
+		return;
+	ret = pmu_wr(e9s.wmask_off[0], c->trial_m610_was);
+	rb = pmu_rd(e9s.wmask_off[0]);
+	c->trial_m610 = 0;
+	pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): 0x610 back to the saved %#x, write %d, read back %#x%s\n",
+		c->trial_m610_was, ret, rb,
+		ret || ((rb ^ c->trial_m610_was) & ~E9S_WMASK_610_RO) ? " MISMATCH" : "");
+}
+
+/*
  * fix2 (Sol R1, sleep-1.md 24.8): .prepare_late, deep only. The suspend
  * core calls it after dpm_suspend_noirq() (every device's noirq suspend,
  * the USI deep stop included) and before the non-boot CPUs go down, CPU
@@ -1342,6 +1632,8 @@ static int e9s_prepare_late(void)
 		return 0;
 	if (e9s_plan_deep_retry())
 		e9s_trial_stat2_mask(c);	/* TRIAL ONLY, sleep-1.md 25 */
+	if (e9s_plan_deep_step())
+		e9s_trial_aprtc_arm(c);		/* TRIAL ONLY, sleep-1.md 26.8 */
 	e9s_wake_status_clear(c);
 	/* sleep-1.md 25: the window starts with the cleared status */
 	WRITE_ONCE(c->win_on, true);
@@ -1547,7 +1839,6 @@ static int e9s_enter(suspend_state_t state)
 		e9s_crumb("wdt", "deep_return=%d WTCON found %x\n",
 			  c->wdt_back, c->wdt_found);
 	}
-
 	if (!c->smc) {
 		e9s_cal_cancel(phy, "no firmware call");
 		e9s_refuse(E9810_REF_CAL);
@@ -1723,6 +2014,7 @@ static void e9s_wake(void)
 	e9s_thaw_log_set(false);
 	e9s_win_report(c);
 	e9s_trial_stat2_restore(c);
+	e9s_trial_aprtc_wake(c);	/* TRIAL ONLY, sleep-1.md 26.8 */
 	if (c->pads_restart)
 		e9s_pads_restart(c);
 }
@@ -1992,7 +2284,22 @@ static void e9s_syscore_resume(void)
 			 c->pad_late.dat_mismatch, c->pad_rest.dat_mismatch,
 			 c->pad_late.retries, c->pad_late.clk_failed);
 	}
-	e9s_write_sleep_masks(0);	/* TRIAL ONLY 0x644: saved value at .wake */
+	/*
+	 * sleep-1.md 26.8, TRIAL ONLY: the AP RTC alarm taken back once the
+	 * CAL exit (or earlywakeup) has run: it restores CMU_APM, whose
+	 * APBIF_RTC Q-channel is in the SYS_SLEEP save list (K49
+	 * flexpmu_cal_system_exynos9810.h:1154), so the AP RTC is not touched
+	 * earlier in the resume than 4.9 touched its APM block. Reported at
+	 * .wake.
+	 */
+	if (c->aprtc_armed) {
+		e9s_trial_aprtc_back(c, true);
+		e9s_crumb("rtc", "INTP=%x sec=%x->%x alm=%x tick=+%x off=%d\n",
+			  c->aprtc_intp, c->aprtc_sec0, c->aprtc_sec1,
+			  c->aprtc_alm, c->aprtc_tick1 - c->aprtc_tick0,
+			  c->aprtc_off);
+	}
+	e9s_write_sleep_masks(0, 0);	/* TRIAL ONLY 0x644/0x610: saved values at .wake */
 	/* deep-b fix2 (Sol R1-2): verified before the thaw and idle resume */
 	ret2 = e9s_cpu0_disarm(phy0, c->early ? "early return" : "resume", true);
 	e9s_wdt_routing_fix();
@@ -2152,6 +2459,19 @@ static bool e9s_plan_deep_retry(void)
 	return e9s_plan_running() &&
 	       e9s.plan_mode[e9s_plan.step] == E9810_PLAN_DEEP &&
 	       e9s_plan.attempt == 1;
+}
+
+/* sleep-1.md 26.8: any attempt of a deep step, its PMIC RTC alarm started */
+static bool e9s_plan_deep_step(void)
+{
+	return e9s_plan_running() && e9s_plan.armed &&
+	       e9s.plan_mode[e9s_plan.step] == E9810_PLAN_DEEP;
+}
+
+/* sleep-1.md 26.8: time left to the step's PMIC RTC alarm (boottime) */
+static s64 e9s_plan_alarm_left_ns(void)
+{
+	return e9s_plan.expiry_ns - ktime_get_boottime_ns();
 }
 
 static s64 e9s_gap_ns(void)
@@ -2346,6 +2666,26 @@ static int e9s_plan_parse(struct device *dev, struct device_node *np)
 	return 0;
 }
 
+/*
+ * sleep-1.md 26.8: the AP RTC, for the deep cycles' second wake input.
+ * Called only by e9s_trial_start() once a plan is set up, so a DT without a
+ * plan (every daily DT) never maps it. Its state at boot, read only.
+ */
+static void e9s_trial_aprtc_map(struct device *dev)
+{
+	e9s.aprtc = devm_ioremap(dev, E9S_APRTC_BASE, E9S_APRTC_SIZE);
+	if (!e9s.aprtc) {
+		dev_warn(dev, "TRIAL ONLY (samsung,trial-sleep-plan): AP RTC %#x not mapped: no second wake input\n",
+			 E9S_APRTC_BASE);
+		return;
+	}
+	atomic_notifier_chain_register(&panic_notifier_list, &e9s_aprtc_panic_nb);
+	dev_warn(dev, "TRIAL ONLY (samsung,trial-sleep-plan): AP RTC %#x for the deep cycles (alarm %u s or more after the PMIC RTC alarm, 0x610 bit 1): at boot RTCCON %#x RTCALM %#x INTP %#x BCDSEC %#x\n",
+		 E9S_APRTC_BASE, E9S_APRTC_AFTER_S,
+		 aprtc_rd(APRTC_RTCCON), aprtc_rd(APRTC_RTCALM),
+		 aprtc_rd(APRTC_INTP), aprtc_rd(APRTC_BCDSEC));
+}
+
 static void e9s_trial_start(struct device *dev)
 {
 	char buf[96];
@@ -2366,6 +2706,7 @@ static void e9s_trial_start(struct device *dev)
 		dev_err(dev, "trial plan: no PM notifier (%d): plan not run\n", ret);
 		return;
 	}
+	e9s_trial_aprtc_map(dev);	/* sleep-1.md 26.8 */
 	e9s_plan.active = true;
 	for (i = 0; i < e9s.plan_n; i++)
 		n += scnprintf(buf + n, sizeof(buf) - n, "%s%s %u s", i ? ", then " : "",
