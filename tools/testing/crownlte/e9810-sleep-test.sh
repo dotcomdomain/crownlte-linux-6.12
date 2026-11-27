@@ -77,6 +77,12 @@ sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 		/e9s_write_sleep_masks\(\);/{m=NR} /e9s_thaw_log_decide\(/{t=NR}
 		END{exit !(x && c && g && d && m && t && n == 1 && x < c && c < g && g == d - 1 && d < m && m < t)}'
 grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
+# wake31-a fix3 (sleep-1.md 23.8): the real wakeup report, under another
+# name (the cycle scenarios keep their mock)
+sed -n '/^static void e9s_report_wakeup(/,/^}/p' "$driver" |
+	sed 's/^static void e9s_report_wakeup(/static void real_report_wakeup(/' \
+	> "$t/report-wakeup.h"
+grep -q '^static void real_report_wakeup(' "$t/report-wakeup.h"
 grep -q '^} e9s_notes;$' "$t/undo-driver.h"
 # .end classifies with the model, a missing CPU included (Sol R1-3)
 grep -q 'out = e9810_cycle_outcome(c->deep, c->refusal, c->slept, c->smc,$' "$driver"

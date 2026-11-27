@@ -1475,6 +1475,7 @@ static void e9s_wdt_routing_fix(void)
 static void e9s_report_wakeup(struct e9s_cycle *c)
 {
 	unsigned int bits = 0, bit, pin, mapped = 0;
+	u32 unmapped2 = 0;
 	const char *bank;
 	int irq, spi;
 
@@ -1520,10 +1521,13 @@ static void e9s_report_wakeup(struct e9s_cycle *c)
 			log_irq_wakeup_reason(irq);
 			mapped++;
 		} else {
-			e9s_note(false, "wakeup: WAKEUP_STAT2 bit %u (SPI %d, no Linux IRQ)\n",
-				 bit, spi);
+			unmapped2 |= BIT(bit);
 		}
 	}
+	/* fix3 (sleep-1.md 23.8): one note, not one per bit (16 notes) */
+	if (unmapped2)
+		e9s_note(false, "wakeup: WAKEUP_STAT2 %#x: bits %#x have no Linux IRQ\n",
+			 c->wakeup_stat2, unmapped2);
 	if (!mapped)
 		log_abnormal_wakeup_reason("deep sleep: WAKEUP_STAT %#x/%#x EINT_PEND %#x %#x %#x %#x 0x60c %#x",
 					   c->wakeup_stat, c->wakeup_stat2,

@@ -165,6 +165,8 @@ static struct {
 	unsigned int plan_n;
 	u32 nr_wmask, wmask_off[4], wmask_val[4];
 	unsigned long intr_gen, alive;
+	u32 wakeup_irqno[32], wakeup2_irqno[32];	/* e9s_report_wakeup() */
+	void *gic_domain;
 } e9s = {
 	.sleep_mode = 8, .nr_wmask = 4,
 	.wmask_off = { 0x610, 0x614, 0x618, 0x644 },
@@ -580,6 +582,34 @@ static char secondary_entry[1];
 
 #include "psci-boot.h"
 #include "undo-driver.h"
+
+/* wake31-a fix3 (sleep-1.md 23.8): e9s_report_wakeup()'s environment */
+static int wake_irqs[8];
+static unsigned int nwake_irqs, nabnormal;
+static void log_irq_wakeup_reason(int irq)
+{
+	assert(nwake_irqs < 8);
+	wake_irqs[nwake_irqs++] = irq;
+}
+static void log_abnormal_wakeup_reason(const char *fmt, ...)
+{
+	(void)fmt;
+	nabnormal++;
+}
+/* only SPI 422 (UART_BT, 4.9 wakeup_stat4 bits 3 and 4) has an IRQ: 80 */
+static int irq_find_mapping(void *d, unsigned int hwirq)
+{
+	(void)d;
+	return hwirq == 32 + 422 ? 80 : 0;
+}
+static int exynos9810_eint_wake_virq(unsigned int bit, const char **bank,
+				     unsigned int *pin)
+{
+	(void)bit; (void)bank; (void)pin;
+	return 0;
+}
+
+#include "report-wakeup.h"
 
 /* ---- scenarios --------------------------------------------------------- */
 
@@ -1641,6 +1671,61 @@ static void test_notes(void)
 	printf("e9810-sleep-undo-test: note buffer passed\n");
 }
 
+/*
+ * wake31-a fix3 (sleep-1.md 23.8, Sol R2-3): the WAKEUP_STAT2 bits without
+ * a Linux IRQ make one note (the status and the mask), not one note per
+ * bit, so 32 set bits cannot fill the 16-entry buffer.
+ */
+static void test_report_wakeup(void)
+{
+	static const u32 k49[6] = { 100, 98, 35, 422, 422, 108 };
+	struct e9s_cycle c = { 0 };
+	unsigned int i;
+
+	reset();
+	for (i = 0; i < 6; i++)
+		e9s.wakeup2_irqno[i] = k49[i];
+	e9s.gic_domain = &e9s;
+	nwake_irqs = nabnormal = 0;
+	c.wakeup_stat2 = 0xffffffff;
+	real_report_wakeup(&c);
+	assert(nwake_irqs == 2 && wake_irqs[0] == 80 && wake_irqs[1] == 80 && !nabnormal);
+	assert(e9s_notes.n == 1 && !e9s_notes.dropped);
+	e9s_notes_flush();
+	assert(nlines == 1 &&
+	       !strcmp(lines[0], "wakeup: WAKEUP_STAT2 0xffffffff: bits 0xffffffe7 have no Linux IRQ\n"));
+
+	/* no table (a bad property): every bit raw, and the abnormal reason */
+	reset();
+	memset(e9s.wakeup2_irqno, 0, sizeof(e9s.wakeup2_irqno));
+	nwake_irqs = nabnormal = 0;
+	c.wakeup_stat2 = 0x8;
+	real_report_wakeup(&c);
+	assert(!nwake_irqs && nabnormal == 1 && e9s_notes.n == 1);
+	e9s_notes_flush();
+	assert(nlines == 1 &&
+	       !strcmp(lines[0], "wakeup: WAKEUP_STAT2 0x8: bits 0x8 have no Linux IRQ\n"));
+
+	/* WAKEUP_STAT2 clear: no STAT2 note (WAKEUP_STAT keeps its per-bit note) */
+	reset();
+	nwake_irqs = nabnormal = 0;
+	c.wakeup_stat = 0x80000000;
+	c.wakeup_stat2 = 0;
+	real_report_wakeup(&c);
+	e9s_notes_flush();
+	assert(nlines == 1 && strstr(lines[0], "wakeup: WAKEUP_STAT bit 31 (SPI -1"));
+
+	/* an early return logs nothing */
+	reset();
+	nwake_irqs = nabnormal = 0;
+	c.early = true;
+	c.wakeup_stat2 = 0xffffffff;
+	real_report_wakeup(&c);
+	assert(!e9s_notes.n && !nwake_irqs && !nabnormal);
+	e9s.gic_domain = NULL;
+	printf("e9810-sleep-undo-test: wakeup report passed\n");
+}
+
 int main(void)
 {
 	test_undo();
@@ -1649,5 +1734,6 @@ int main(void)
 	printf("e9810-sleep-undo-test: %u undo scenarios passed\n", undo_scenarios);
 	test_thaw_log();
 	test_notes();
+	test_report_wakeup();
 	return 0;
 }
