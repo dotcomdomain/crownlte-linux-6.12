@@ -98,6 +98,11 @@
 					     0 0 0 249 0 0 466 0
 					     94 95 0 68 440 441 442 75
 					     69 74 71 0 0 70 0 0>;
+		/*
+		 * WAKEUP_STAT2 (0x640) bits 0-5: 4.9 extra_wakeup_stat_irqno
+		 * wakeup_stat4 (dts:4884-4890); 422 is the BT UART.
+		 */
+		samsung,wakeup-stat2-irqno = <100 98 35 422 422 108>;
 		/* deep only if the power key (gpa2-4, 0x60c bit 20) may wake */
 		samsung,required-eint-wake-bits = <0x00100000>;
 		/* PMU USB2 / USB3-DP PHY and UFS PHY controls: bit 0 = enabled */

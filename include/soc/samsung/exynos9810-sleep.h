@@ -429,6 +429,19 @@ static inline int e9810_wakeup_stat_spi(const unsigned int irqno[32],
 }
 
 /*
+ * WAKEUP_STAT2 (PMU 0x640) bit -> GIC SPI (4.9 extra_wakeup_stat_irqno
+ * wakeup_stat4; 0 = none). Every bit is a source, bit 0 included.
+ * Returns the SPI or -1.
+ */
+static inline int e9810_wakeup_stat2_spi(const unsigned int irqno[32],
+					 unsigned int bit)
+{
+	if (bit >= 32 || !irqno[bit])
+		return -1;
+	return (int)irqno[bit];
+}
+
+/*
  * int16 trial sleep plan (DT samsung,trial-sleep-plan; trial DTBs only, never
  * the daily): the verdict of one attempt of a plan step. The driver arms a
  * CLOCK_BOOTTIME_ALARM (the S-RTC wakes the system) for the step's time at

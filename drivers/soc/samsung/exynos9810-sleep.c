@@ -257,6 +257,7 @@ static struct e9s {
 	u32 sleep_mode, psci_state;
 	u32 nr_wmask, wmask_off[E9S_MAX_WMASK], wmask_val[E9S_MAX_WMASK];
 	u32 wakeup_irqno[32];
+	u32 wakeup2_irqno[32];		/* WAKEUP_STAT2 bits (sleep-1.md 23) */
 	u32 required_wake;		/* 0x60c bits that must be wake-enabled */
 	u32 nr_usb_phy, usb_phy_off[E9S_MAX_PHY_PMU];
 	u32 ufs_phy_off;
@@ -1232,11 +1233,29 @@ static int e9s_enter(suspend_state_t state)
 
 	/* printed after the return (a note): see e9s_notes */
 	c->ll = crownlte_loglimit(&e9s_ll);
-	if (c->ll)
+	if (c->ll) {
+		char masks[E9S_MAX_WMASK * 18] = "";
+		unsigned int i, len = 0;
+
 		e9s_note(false, "deep: CPU_SUSPEND fn=%#x state=%#x 0x60c=%#x (required %#x) 0x610=%#x INFORM=%#x GRP2 en=%#x wdt %s%us\n",
 			 E9S_PSCI_FN_CPU_SUSPEND, e9s.psci_state, c->wmask_60c,
 			 e9s_required(), c->m610, c->inform0, c->grp2_en,
 			 w.enabled ? "armed " : "stopped ", w.enabled ? w.timeout : 0);
+		/*
+		 * sleep-1.md 23: the other wake masks as read back, and what
+		 * is already pending, right before the call.
+		 */
+		for (i = 1; i < e9s.nr_wmask; i++)
+			len += scnprintf(masks + len, sizeof(masks) - len,
+					 " %#x=%#x", e9s.wmask_off[i],
+					 pmu_rd(e9s.wmask_off[i]));
+		e9s_note(false, "deep: before the entry:%s; WAKEUP_STAT=%#x/%#x EINT_PEND=%#x %#x %#x %#x\n",
+			 masks, pmu_rd(PMU_WAKEUP_STAT), pmu_rd(PMU_WAKEUP_STAT2),
+			 readl(e9s.alive + ALIVE_EINT_PEND(0)),
+			 readl(e9s.alive + ALIVE_EINT_PEND(1)),
+			 readl(e9s.alive + ALIVE_EINT_PEND(2)),
+			 readl(e9s.alive + ALIVE_EINT_PEND(3)));
+	}
 
 	c->wdt_armed = w.enabled;
 	c->wdt_timeout = w.timeout;
@@ -1445,7 +1464,8 @@ static void e9s_wdt_routing_fix(void)
 /*
  * 4.9 exynos_show_wakeup_reason(): WAKEUP_STAT bit 0 = an EINT (pending in
  * EINT_PEND and not masked in that sleep's 0x60c), other bits = SPIs from
- * the DT table. Mapped IRQs go to the wakeup_reason log (the IRQ core adds
+ * the DT table, then WAKEUP_STAT2 (4.9 extra_wakeup_stat) from its own
+ * table. Mapped IRQs go to the wakeup_reason log (the IRQ core adds
  * the same IRQ again when the wake-armed handler runs; the list keeps one).
  * Only when nothing maps is an "abnormal" reason logged, since that one
  * blocks later IRQ reasons for this resume. An early return logs nothing:
@@ -1487,6 +1507,20 @@ static void e9s_report_wakeup(struct e9s_cycle *c)
 			mapped++;
 		} else {
 			e9s_note(false, "wakeup: WAKEUP_STAT bit %u (SPI %d, no Linux IRQ)\n",
+				 bit, spi);
+		}
+	}
+	for (bit = 0; bit < 32; bit++) {
+		if (!(c->wakeup_stat2 & BIT(bit)))
+			continue;
+		spi = e9810_wakeup_stat2_spi(e9s.wakeup2_irqno, bit);
+		irq = spi >= 0 && e9s.gic_domain ?
+		      irq_find_mapping(e9s.gic_domain, spi + 32) : 0;
+		if (irq > 0) {
+			log_irq_wakeup_reason(irq);
+			mapped++;
+		} else {
+			e9s_note(false, "wakeup: WAKEUP_STAT2 bit %u (SPI %d, no Linux IRQ)\n",
 				 bit, spi);
 		}
 	}
@@ -2116,6 +2150,14 @@ static int e9s_parse(struct device *dev, struct device_node *np)
 					   e9s.wakeup_irqno, 32);
 	else if (n > 0)
 		return -EINVAL;
+
+	/* optional, sleep-1.md 23: 4.9 extra_wakeup_stat_irqno wakeup_stat4 */
+	n = of_property_count_u32_elems(np, "samsung,wakeup-stat2-irqno");
+	if (n > 32)
+		return -EINVAL;
+	if (n > 0)
+		of_property_read_u32_array(np, "samsung,wakeup-stat2-irqno",
+					   e9s.wakeup2_irqno, n);
 
 	if (of_property_read_u32(np, "samsung,required-eint-wake-bits",
 				 &e9s.required_wake))

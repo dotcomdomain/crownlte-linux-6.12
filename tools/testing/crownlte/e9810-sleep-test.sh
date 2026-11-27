@@ -20,8 +20,10 @@ cc -std=gnu11 -Wall -Wextra -Werror -O2 -I"$t" \
 irq=$(sed -n '/samsung,wakeup-stat-irqno/,/>;/p' \
 	arch/arm64/boot/dts/exynos/exynos9810-crownlte-sleep1.dtsi |
 	tr -c '0-9\n' ' ' | tr -s ' ' '\n' | grep -v '^$' | tr '\n' ' ')
+irq2=$(sed -n 's/.*samsung,wakeup-stat2-irqno = <\([0-9 ]*\)>;.*/\1/p' \
+	arch/arm64/boot/dts/exynos/exynos9810-crownlte-sleep1.dtsi)
 # shellcheck disable=SC2086
-"$t/t" $irq
+"$t/t" $irq -- $irq2
 
 # The real undo and thaw-logging functions of the driver (in file order)
 # and the arm64 PSCI CPU_ON boot, against mocks.

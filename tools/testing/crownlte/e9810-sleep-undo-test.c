@@ -163,10 +163,12 @@ static struct {
 	struct e9s_cycle cyc;
 	unsigned int sleep_mode, phycpu[NCPU], cluster_of[NCPU], psci_state;
 	unsigned int plan_n;
-	u32 wmask_off[1], wmask_val[1];
+	u32 nr_wmask, wmask_off[4], wmask_val[4];
 	unsigned long intr_gen, alive;
 } e9s = {
-	.sleep_mode = 8, .wmask_off = { 0x610 }, .wmask_val = { WAKE_MASK },
+	.sleep_mode = 8, .nr_wmask = 4,
+	.wmask_off = { 0x610, 0x614, 0x618, 0x644 },
+	.wmask_val = { WAKE_MASK, 0xffff00ff, 0xffff00ff, 0 },
 	.phycpu = { 0, 1, 2, 3, 4, 5, 6, 7 },
 	.cluster_of = { 0, 0, 0, 0, 1, 1, 1, 1 },
 };
@@ -175,6 +177,7 @@ static struct e9s_hp e9s_hp[NCPU];
 
 static struct {
 	u32 inform, en, events, pending, wmask;
+	u32 stat, stat2;		/* WAKEUP_STAT / WAKEUP_STAT2 */
 	int cal_error, psci_error, exit_error, cpu_on_error, cpu_enable_error;
 	unsigned int disarms, psci_calls, exits, earlywakes, cpu_ons, enters;
 	unsigned int wake_at, wake_checks, ll_calls, clears, idle_off;
@@ -208,6 +211,24 @@ static struct {
 	unsigned int backstop_checks, rearms;
 } mock;
 
+#define E9S_MAX_WMASK 8
+
+static __attribute__((format(printf, 3, 4))) int
+scnprintf(char *buf, size_t size, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (!size)
+		return 0;
+	va_start(ap, fmt);
+	n = vsnprintf(buf, size, fmt, ap);
+	va_end(ap);
+	if (n < 0)
+		return 0;
+	return (size_t)n >= size ? (int)size - 1 : n;
+}
+
 static u32 pmu_rd(u32 off)
 {
 	unsigned int p;
@@ -225,9 +246,16 @@ static u32 pmu_rd(u32 off)
 		return mock.events;
 	case 0x610:
 		return mock.wmask;
-	case PMU_EINT_WAKEUP_MASK:
+	case 0x614:
+	case 0x618:
+		return 0xffff00ff;
+	case 0x644:
+		return 0;
 	case PMU_WAKEUP_STAT:
+		return mock.stat;
 	case PMU_WAKEUP_STAT2:
+		return mock.stat2;
+	case PMU_EINT_WAKEUP_MASK:
 		return 0;
 	default:
 		assert(false);
@@ -1379,12 +1407,17 @@ static void test_thaw_log(void)
 	 */
 	reset();
 	e9s_ll = 1;
+	mock.stat = 0x80000000;
+	mock.stat2 = 0x8;
 	cycle(0, true);
-	assert(mock.ll_calls == 1 && !nlines && e9s_notes.n == 2);
+	assert(mock.ll_calls == 1 && !nlines && e9s_notes.n == 3);
 	thaw(0, 0);
 	check_thaw_logged();
 	assert(count("deep: CPU_SUSPEND") == 1);
 	assert(first("deep: CPU_SUSPEND") < first("thaw: cpu1 CPU_ON next"));
+	/* sleep-1.md 23: the other masks and the pending state, right after */
+	assert(count("deep: before the entry: 0x614=0xffff00ff 0x618=0xffff00ff 0x644=0; WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0 0 0 0\n") == 1);
+	assert(first("deep: before the entry:") == first("deep: CPU_SUSPEND") + 1);
 	assert(count("deep: GPIO pads restored before the CAL exit") == 1);
 	assert(first("deep: GPIO pads") < first("thaw: cpu1 CPU_ON next"));
 	scenarios++;

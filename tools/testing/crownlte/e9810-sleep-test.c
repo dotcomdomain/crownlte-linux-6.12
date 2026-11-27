@@ -257,13 +257,23 @@ static void test_stat(int argc, char **argv)
 		0, 31, 32, 33, 34, 253, 254, 0, 0, 0, 0, 249, 0, 0, 466, 0,
 		94, 95, 0, 68, 440, 441, 442, 75, 69, 74, 71, 0, 0, 70, 0, 0,
 	};
-	unsigned int dt[32] = { 0 };
+	/* 4.9 extra_wakeup_stat_irqno wakeup_stat4 (WAKEUP_STAT2, 0x640) */
+	static const unsigned int k49_2[32] = { 100, 98, 35, 422, 422, 108 };
+	unsigned int dt[32] = { 0 }, dt2[32] = { 0 };
 	int i;
 
-	CHECK(argc == 33, "the script passes the 32 DT values (got %d)", argc - 1);
+	CHECK(argc == 40 && !strcmp(argv[33], "--"),
+	      "the script passes the 32 + 6 DT values (got %d args)", argc - 1);
 	for (i = 1; i < argc && i <= 32; i++)
 		dt[i - 1] = (unsigned int)strtoul(argv[i], NULL, 0);
+	for (i = 34; i < argc && i < 34 + 32; i++)
+		dt2[i - 34] = (unsigned int)strtoul(argv[i], NULL, 0);
 	CHECK(!memcmp(dt, k49, sizeof(dt)), "dtsi samsung,wakeup-stat-irqno == 4.9 wakeup_stat_irqno");
+	CHECK(!memcmp(dt2, k49_2, sizeof(dt2)), "dtsi samsung,wakeup-stat2-irqno == 4.9 wakeup_stat4");
+	CHECK(e9810_wakeup_stat2_spi(k49_2, 0) == 100, "STAT2 bit 0 is an SPI");
+	CHECK(e9810_wakeup_stat2_spi(k49_2, 3) == 422, "STAT2 bit 3: BT UART SPI 422");
+	CHECK(e9810_wakeup_stat2_spi(k49_2, 6) == -1, "STAT2 bit 6 has no SPI");
+	CHECK(e9810_wakeup_stat2_spi(k49_2, 32) == -1, "STAT2 out of range");
 	CHECK(e9810_wakeup_stat_spi(k49, 0) == -1, "bit 0 is the EINT summary");
 	CHECK(e9810_wakeup_stat_spi(k49, 1) == 31, "bit 1 AP RTC alarm SPI 31");
 	CHECK(e9810_wakeup_stat_spi(k49, 14) == 466, "bit 14");
