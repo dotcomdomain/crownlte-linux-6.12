@@ -1119,16 +1119,19 @@ int main(void)
 
 	/*
 	 * 12. a live tty whose context held (s2idle-like) but whose IRQ mask
-	 * write was lost: the failed restore masks every source.
+	 * write was lost: the failed restore masks every source. s2idle: a
+	 * deep suspend_noirq also clears UCON (wake31-a fix2).
 	 */
 	opened();
 	dev.may_wakeup = true;
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 	assert(s3c24xx_serial_suspend(&dev) == 0);
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
 	mmio[S3C64XX_UINTM] = 0;
 	lost_reg = S3C64XX_UINTM;
 	assert(s3c24xx_serial_resume_noirq(&dev) == -EIO);
 	assert(mmio[S3C64XX_UINTM] == 0xf && irq_depth == 1 && lost_reg == -1);
+	pm_suspend_target_state = PM_SUSPEND_MEM;
 	cases++;
 
 	/*
@@ -1158,9 +1161,11 @@ int main(void)
 
 	/*
 	 * 14. (fix3, Sol R6-3) a console with no_console_suspend keeps its
-	 * clocks: it prints in s2idle between the noirq save and restore, and
-	 * in a deep cycle until SYS_SLEEP; from SYS_SLEEP to the restore it
-	 * touches nothing; after the restore it prints again.
+	 * clocks: it prints in s2idle between the noirq save and restore. In a
+	 * deep cycle (wake31-a fix2) suspend_noirq turns the UCON RX/TX modes
+	 * off, so until the restore it drops its lines without waiting for TX;
+	 * from SYS_SLEEP to the restore it touches nothing; after the restore
+	 * it prints again.
 	 */
 	opened();
 	console_port = true;
@@ -1180,7 +1185,8 @@ int main(void)
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
 	before = tx_n + tx_shift + tx_sent;
 	s3c24xx_serial_console_write(NULL, "d1", 2);	/* before .enter */
-	assert(tx_n + tx_shift + tx_sent == before + 2);
+	assert(tx_n + tx_shift + tx_sent == before);	/* UCON modes off */
+	assert(!(mmio[S3C2410_UCON] & 0xf) && (uart.context[5] & 0xf));
 	slept = true;
 	deep_reset(0);
 	mmio_ops = 0;

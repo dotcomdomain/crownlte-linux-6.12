@@ -2612,7 +2612,9 @@ static int exynos9810_uart_suspend_noirq(struct device *dev)
 {
 	struct uart_port *port = s3c24xx_dev_to_port(dev);
 	struct s3c24xx_uart_port *ourport;
+	bool deep = pm_suspend_target_state == PM_SUSPEND_MEM;
 	unsigned long flags;
+	u32 ucon = 0, ucon_off = 0;
 	unsigned int i;
 	int ret;
 
@@ -2642,10 +2644,32 @@ static int exynos9810_uart_suspend_noirq(struct device *dev)
 	for (i = 0; i < ARRAY_SIZE(exynos9810_uart_context_regs); i++)
 		ourport->context[i] = rd_regl(port, exynos9810_uart_context_regs[i]);
 	ourport->context_saved = true;
+	/*
+	 * wake31-a fix2 (sleep-1.md 23.7): for a deep (mem) cycle, mask every
+	 * source, then clear the UCON RX/TX IRQ modes, as 4.9 did in every UART
+	 * suspend before it stopped the USI (K49 samsung.c:2364-2368; Kconfig:307,
+	 * SERIAL_SAMSUNG_HWACG: the system goes to sleep only with both clear).
+	 * The USI parent stops the wrapper after this. The context above keeps
+	 * the old UCON: resume_noirq's restore writes it back (UCON last) and
+	 * then UINTM, before IRQ delivery, after a sleep or an aborted suspend.
+	 * s2idle changes nothing here.
+	 */
+	if (deep) {
+		ucon = rd_regl(port, S3C2410_UCON);
+		wr_regl(port, S3C64XX_UINTM, 0xf);
+		wr_regl(port, S3C2410_UCON,
+			ucon & ~(S3C2410_UCON_RXIRQMODE | S3C2410_UCON_TXIRQMODE));
+		ucon_off = rd_regl(port, S3C2410_UCON);
+	}
 	uart_port_unlock_irqrestore(port, flags);
 
 	clk_disable_unprepare(ourport->baudclk);
 	clk_disable_unprepare(ourport->clk);
+
+	/* sleep-1.md 23.7: one line per deep cycle and port */
+	if (deep)
+		dev_info(port->dev, "UART deep suspend: UCON %#x -> %#x (RX/TX IRQ modes off), UINTM 0xf\n",
+			 ucon, ucon_off);
 	return 0;
 }
 

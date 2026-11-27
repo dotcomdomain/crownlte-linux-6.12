@@ -461,7 +461,11 @@ int main(void)
 	pclk = baudclk = 0;
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
 	assert(exynos9810_uart_restore_context(&uart) == 0);
-	assert(s3c24xx_serial_resume(&dev) == 0 && !requests && !nlines);
+	assert(s3c24xx_serial_resume(&dev) == 0 && !requests);
+	assert(!find("UART deep resume startup"));
+	/* wake31-a fix2: the deep suspend_noirq line */
+	l = find("UART deep suspend: UCON");
+	assert(l && strstr(l, "(RX/TX IRQ modes off), UINTM 0xf"));
 	cases++;
 
 	/*

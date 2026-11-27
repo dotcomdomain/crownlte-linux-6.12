@@ -11,7 +11,8 @@ root = Path(__file__).resolve().parents[3]
 driver = (root / "drivers/tty/serial/samsung_tty.c").read_text()
 header = (root / "include/linux/serial_s3c.h").read_text()
 registers = {"S3C2410_ULCON", "S3C2410_UBRDIV", "S3C2443_DIVSLOT",
-             "S3C2410_UFCON", "S3C2410_UMCON", "S3C2410_UCON"}
+             "S3C2410_UFCON", "S3C2410_UMCON", "S3C2410_UCON",
+             "S3C2410_UCON_RXIRQMODE", "S3C2410_UCON_TXIRQMODE"}
 definitions = "\n".join(line for line in header.splitlines()
                         if line.startswith("#define ") and
                         (line.split()[1] in registers or line.split()[1].startswith("S3C64XX_UINT")))
@@ -50,6 +51,8 @@ static int dev_info_sink(const char *fmt, ...) { (void)fmt; return 0; }
 #define dev_err(...) (readback_errors++)
 #define uart_port_lock_irqsave(p, f) ((void)(p), *(f) = 0)
 #define uart_port_unlock_irqrestore(p, f) ((void)(p), (void)(f))
+enum { PM_SUSPEND_ON, PM_SUSPEND_TO_IDLE, PM_SUSPEND_MEM };
+static int pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
 
 static const u8 exynos9810_uart_context_regs[]''' + regs + r'''};
 
@@ -179,7 +182,50 @@ int main(void)
 	assert(!uart.context_saved && uart.failed && !pclk && !baudclk && !nwrites);
 	assert(exynos9810_uart_restore_context(&uart) == 0 && !nwrites && uart.failed);
 
-	puts("Exynos9810 UART restore: 6 cases passed");
+	/* wake31-a fix2: a failed port writes nothing in a deep cycle either */
+	pm_suspend_target_state = PM_SUSPEND_MEM;
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0);
+	assert(!uart.context_saved && !nwrites && !pclk && !baudclk);
+
+	/*
+	 * wake31-a fix2 (sleep-1.md 23.7): a deep (mem) suspend_noirq saves
+	 * the context, masks every source, then clears the UCON RX/TX IRQ
+	 * modes (K49 samsung.c:2364). An aborted suspend's restore writes the
+	 * saved UCON back, then UINTM (RX unmasked again).
+	 */
+	uart.failed = false;
+	uart.port.suspended = false;
+	uart.rx_enabled = true;
+	uart.tx_enabled = false;
+	for (i = 0; i < nregs; i++)
+		mmio[exynos9810_uart_context_regs[i]] = i + 1;
+	mmio[S3C2410_UCON] = 0xf3c5;
+	mmio[S3C64XX_UINTM] = 0xf & ~pending;
+	mmio[S3C64XX_UINTP] = mmio[S3C64XX_UINTSP] = 0;
+	nwrites = 0;
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !pclk && !baudclk);
+	assert(nwrites == 2 && writes[0] == S3C64XX_UINTM && writes[1] == S3C2410_UCON);
+	assert(mmio[S3C64XX_UINTM] == 0xf && mmio[S3C2410_UCON] == 0xf3c0);
+	assert(uart.context_saved && uart.context[nregs - 1] == 0xf3c5);
+	nwrites = 0;
+	assert(exynos9810_uart_restore_context(&uart) == 0);
+	assert(writes[0] == S3C64XX_UINTM && writes[1] == S3C2410_UCON &&
+	       writes[nwrites - 1] == S3C64XX_UINTM);
+	assert(mmio[S3C2410_UCON] == 0xf3c5 && mmio[S3C64XX_UINTM] == (0xf & ~pending));
+	assert(!uart.context_saved && !uart.failed && !pclk && !baudclk);
+	for (i = 0; i < nregs; i++)
+		if (exynos9810_uart_context_regs[i] != S3C2410_UCON)
+			assert(mmio[exynos9810_uart_context_regs[i]] == i + 1);
+
+	/* s2idle: suspend_noirq only reads, the restore only sets UINTM */
+	pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
+	nwrites = 0;
+	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !nwrites);
+	assert(mmio[S3C2410_UCON] == 0xf3c5 && mmio[S3C64XX_UINTM] == (0xf & ~pending));
+	assert(exynos9810_uart_restore_context(&uart) == 0 && nwrites == 1);
+	assert(writes[0] == S3C64XX_UINTM && mmio[S3C2410_UCON] == 0xf3c5);
+
+	puts("Exynos9810 UART restore: 8 cases passed");
 	return 0;
 }
 '''
