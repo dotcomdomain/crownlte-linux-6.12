@@ -2722,3 +2722,191 @@ comment only; rebuilt byte for byte). The base DTB rebuilt from
 A5 card; the line is reads only. Build-only, not run. Sol R1 (CHANGES) is addressed: the IRQ-chip
 explanation corrected (bank 1 is outside the chip, 22.2), the reads drained at a codec unbind,
 the line only after a cycle that slept, `unread` for a failed IRQ1_CTRL read.
+
+## 23. r21: every deep sleep woken at once by the BT UART's clock request (2026-11-26)
+
+### 23.1 What r21 showed
+
+r21 ran madera-a f2e75fd6a (sleepu DTB 50c142a0). Evidence (PC, read-only):
+`tools\trial-romram-20261104\int16-sleepu-r21-run-20261126-203209\` (`run-sheet-evidence.txt`,
+`serial-ready.bin`, `pstore\`, `post-run-checks.txt`).
+
+- Step 1 (s2idle 15 s): PASS, `wake irq 84 s2mps18-irq` (RTC).
+- **The codec fix holds** (22.5). After each deep cycle: `codec IRQ after the deep sleep:
+  IRQ1_STATUS_1 0x0 (0) BOOT_DONE clear; driver's IRQ1_MASK_1 0x1200 (0) IRQ1_CTRL 0x4400 (0,
+  active low); irq 109 enabled`. No `nobody cared`, no `Disabling IRQ`.
+- **Step 2 (deep), tries 1 and 2: woken at once.** `deep: CPU_SUSPEND fn=0xc4000001
+  state=0x3000000 0x60c=0x37eb7e39 (required 0x100102) 0x610=0xd00f6e7e INFORM=0x4 GRP2 en=0xff
+  wdt armed 80s`, then `deep cycle: slept psci=0 cal=0 WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0
+  0x20 0x0 0x0 0x60c=0x37eb7e39 0 ms`, `wakeup: WAKEUP_STAT bit 31 (SPI -1, no Linux IRQ)`, and
+  the plan line `suspended 0 ms back -14567 ms from the alarm (fired 0) wake irq 0 none ...
+  RETRY: woken-before-the-alarm` (try 2: -14565 ms). Both cycles thawed 8 of 8, watch `failed 0`.
+- Unchanged: `GPIO pads restored before the CAL exit ...: 17 of 17 banks ..., 15 retries, 5
+  banks with output DAT not read back`, then `0 of 5 banks still not read back` after the
+  release. BOOT_DONE is clear, so by 22.5 gpg1 was never one of the 5. The BT UART restore:
+  `UART resume restoring context (changed 0x3f, UINTP=0x8 UINTSP=0x0 UINTM=0x0 -> 0xf)` and
+  `UART deep resume startup (slept 1): ... after the clear, before request_irq: UINTP 0x0
+  UINTSP 0x4`.
+
+The same status follows every deep cycle that has slept on any run: r12, r20 and r21 give 17
+lines `WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0 0x20 0x0 0x0 0x60c=0x37eb7e39 0 ms` and 5 lines
+`0x80000001/0x8` (the r20 codec EINT on top), all `0 ms`. WAKEUP_STAT2 is 0x8 in every one.
+
+### 23.2 Root cause: UART_BT's USI keeps requesting its clock (CLKREQ_ON) into SYS_SLEEP
+
+- **The source is WAKEUP_STAT2 bit 3, not bit 31.** 4.9 decodes WAKEUP_STAT bits 1-30 as SPIs
+  (`WAKEUP_STAT_SYSINT 0x7FFFFFFE`, K49 `exynos-pm.c:46`) and then each extra status word from
+  its own table (`exynos_show_wakeup_reason_detail()`, `:167-193`). For 0x640 that table is
+  `extra_wakeup_stat_irqno { wakeup_stat4 { irqno = <100 98 35 422 422 108>; } }` (K49
+  `exynos9810-crownlte_eur_open_26.dts:4884-4890`): bit 3 is SPI 422, `uart@10840000`
+  (`:9465`), the BT UART (INTID 454, 6.12 IRQ 80 `10840000.serial`, the r19 storm line). 4.9
+  would have logged this wake as SPI 422. The 6.12 driver read 0x640 but decoded only
+  WAKEUP_STAT, so it printed bit 31 with no SPI.
+- **The wake masks are 4.9's.** 6.12 writes the SYS_SLEEP column of 4.9's `wakeup-masks`. The
+  values are below. WAKEUP_MASK4 (0x644) is 0, so every WAKEUP_STAT2 source is enabled, on 4.9
+  as here. Neither kernel clears WAKEUP_STAT, WAKEUP_STAT2 or EINT_PEND before the entry: 4.9 only
+  reads them (`exynos-pm.c:92-137, 216`), and the CAL/APM owns them. So the order of the clears
+  and the arming does not differ either.
+
+| Register | 4.9 at SYS_SLEEP entry | 6.12 at deep entry (r21) |
+|---|---|---|
+| 0x60c EINT_WAKEUP_MASK | `exynos_eint_wake_mask`: 1 = masked, cleared by `irq_set_wake` (`pinctrl-exynos.c:448-466`, `exynos-powermode.c:639`). Not measured | 0x37eb7e39, armed by pinctrl the same way. Enabled: bits 1 (PMIC gpa0-1), 2, 6, 7, 8 (touch), 15, 18 (codec gpa2-2), 20 (power key gpa2-4), 27, 30, 31 |
+| 0x610 WAKEUP_MASK | 0xd00f7e7e (`wakeup-mask`, SYS_SLEEP column) | 0xd00f7e7e written, 0xd00f6e7e read (bit 12 RO) |
+| 0x614 WAKEUP_MASK2 | 0xffff00ff | 0xffff00ff |
+| 0x618 WAKEUP_MASK3 | 0xffff00ff | 0xffff00ff |
+| 0x644 WAKEUP_MASK4 | 0x0 | 0x0 |
+| 0x61c EINT_WAKEUP_MASK2 | read only (decode), never written | not touched |
+| UART_BT USI_OPTION (+0xc8) | **0x4, CLKSTOP_ON** (UART suspend, below) | **0x3, CLKREQ_ON** (`108400c0.usi: USIv2 configured: sw_conf=none con=00000000 option=00000003` at probe and after every resume in r21) |
+
+- **The difference is the USI wrapper.** 4.9 ran with `CONFIG_SERIAL_SAMSUNG_HWACG=y`. Its help
+  text says "System power mode will goes into suspend state only when UART UCON Tx, Rx bit was
+  disabled". In every suspend, `s3c24xx_serial_suspend()` (K49 `samsung.c:2342-2373`) clears the
+  UCON Rx/Tx IRQ modes and calls `exynos_usi_stop()` (`:1575-1582`): `USI_OPTION =
+  USI_HWACG_CLKSTOP_ON`, "this makes the Q-ch state enter into STOP state by driving both the
+  IP_CLKREQ and IP_BUSACTREQ as low". 6.12's `exynos-usi` sets CLKREQ_ON at probe and in
+  resume_noirq (`samsung,clkreq-on`, "continuously provide the clock") and had no suspend
+  callback. So UART_BT's clock request stays up through the deep entry.
+- **Why bit 3 is the clock request and not the UART interrupt.** At the entry the port is shut
+  down (`s3c64xx_serial_shutdown()`: UINTP and UINTM both 0xf, IRQ freed, 21.2), so its
+  interrupt output is low. The `UINTP=0x8` (MODEM) in the restore line is latched after the reset
+  that SYS_SLEEP applies (UINTM back at 0). That is the wake-up side of the cycle, which 21.3
+  already handles. The 4.9 table has nothing for the three I2C-mode USIs that also have
+  `samsung,clkreq-on` in the sleepu DTB (touch 104b00c0, 143600c0, NFC 108e00c0), and no other
+  WAKEUP_STAT2 bit is ever set. So the PMU input is specific to UART_BT, and its only signal
+  that is active at the entry is the forced clock request. *Inference, not measured.* 4.9's
+  table names both bit 3 and bit 4 as SPI 422, and which signal each one carries is not in
+  any 4.9 source. r22 decides it (23.5).
+- **WAKEUP_STAT bit 31.** It is set together with WAKEUP_STAT2 in all 22 cycles. It is masked in
+  0x610 at the entry (bit 31 set), and the APM's sleep and SICD exit sequences clear it (K49
+  `flexpmu_cal_system_exynos9810.h:2626, 2636, 2684, 2757`, `WAKEUP_MASK [31] <- 0`; the `#else` of
+  `#ifndef ACPM_FRAMEWORK`, i.e. the APM firmware's copy, not built into the AP kernel). It
+  reads as a summary or status flag, not a source of its own.
+  4.9 never decodes it. *Inference.* The r22 entry line shows whether it is already set before
+  the call.
+- **EINT_PEND word 1 = 0x20** is gpa1-5 (SD card detect), masked in 0x60c (bit 13): unrelated
+  to the 0x8 (22.1).
+
+### 23.3 Fix (wake31-a, from f2e75fd6a)
+
+- **5b40ceb67 `soc: samsung: exynos-usi: stop a UART block's clock request for sleep`.**
+  `exynos_usi_suspend_noirq()` clears CLKREQ_ON and sets CLKSTOP_ON (read-modify-write, pclk
+  and ipclk on around it) for a USIv2 block that is in UART mode and has `samsung,clkreq-on`.
+  It runs after the protocol child's suspend_noirq (the UART has saved its context), and
+  `exynos_usi_resume_noirq()` already configures the block again (CLKREQ_ON back, read back on
+  9810). Nothing else touches the UART between the two. I2C-mode blocks are left alone: 4.9's
+  I2C driver defines USI_OPTION but never writes it (`i2c-exynos5.c:189-193, 1287-1316`). UCON is
+  not touched: CLKSTOP_ON drives the request low whatever UCON says, and the port is shut down.
+  No PMU write, no DT change.
+- **b5b3d7b45 `soc: samsung: exynos9810-sleep: decode WAKEUP_STAT2, log the entry state`.** This
+  is diagnostic, with one DT property: `samsung,wakeup-stat2-irqno = <100 98 35 422 422 108>` (4.9's
+  `wakeup_stat4`) in `exynos9810-crownlte-sleep1.dtsi`. Each WAKEUP_STAT2 bit goes to the
+  wakeup_reason log as its IRQ (bit 3: IRQ 80 `10840000.serial`), else `wakeup: WAKEUP_STAT2
+  bit N (SPI S, no Linux IRQ)`. One line per logged deep entry, right after `deep: CPU_SUSPEND`
+  (same log limit, buffered like it): `deep: before the entry: 0x614=.. 0x618=.. 0x644=..;
+  WAKEUP_STAT=../.. EINT_PEND=.. .. .. ..` (masks read back, pending state just before the call;
+  0x60c and 0x610 are already in the CPU_SUSPEND line). The line reads only.
+
+**What still wakes the phone from deep.** The fix changes no wake mask. All are as in r21: 0x60c
+EINTs (power key gpa2-4, which `.enter` requires; PMIC gpa0-1 = RTC alarm, s2mps18 IRQ 84, so
+also charger/PMIC events through the PMIC; codec gpa2-2; touch), the 0x610 enabled SPIs (4.9's
+SYS_SLEEP set) and every WAKEUP_STAT2 source. The UART loses no working wake: SYS_SLEEP resets
+it (`changed 0x3f`), so it never received across a deep sleep. 4.9 stopped its clock in every
+suspend and woke for Bluetooth through the host-wake EINT (K49 `bcm43xx.c:87`
+`irq_set_irq_wake()`). Here BT_HOST_WAKE (gpa2-3, 0x60c bit 19) is not a wake source yet (BT
+B1, `samsung-bcm43xx-bt.c:26`). That is not changed here; see 23.6. Wi-Fi host-wake (irq 89) and
+USB/charger are unchanged.
+
+### 23.4 Tests and build
+
+- `e9810-sleep-test.sh`: 815 checks, 0 failures. It adds the DT `samsung,wakeup-stat2-irqno`
+  against 4.9's `wakeup_stat4` and the decode helper `e9810_wakeup_stat2_spi()` (bit 0 is an
+  SPI, bit 3 = 422, no SPI, out of range). The undo test passes 71 + 21 scenarios and the note
+  buffer test. The clean-sleep-logged scenario now checks the new line's exact text (masks
+  0x614/0x618/0x644, `WAKEUP_STAT=0x80000000/0x8`) and that it directly follows `deep:
+  CPU_SUSPEND`. 4 mutants, all caught: the DT table, bit 0, the mask loop, the order of the two
+  status words.
+- No host test drives `exynos-usi.c`: it is two register writes in a PM callback. r22 is its
+  test.
+- W=1 clean for `exynos-usi.o` and `exynos9810-sleep.o`.
+- Image (`make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config
+  31502178 unchanged): `75e9d7fc363d5b9c32df37e652fd80f03c106a02228971337b29e8df92249596`
+  (33808392 bytes), vmlinux `75940323b2342163937bd8d066be2fa9954e1be6ee3897301ff48025b2a3cef0`,
+  System.map `aa1042a3cbfcc4f9ad591c3d2c680fb678e1fee0dedb561d8c08a629313795e4`.
+- sleepu DTB (`build-dtb.sh`, KSRC this tree):
+  `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`.
+  The decompiled diff against r21's 50c142a0 (rebuilt byte for byte from f2e75fd6a) is the one
+  added property.
+- Build-only, not run.
+
+### 23.5 What r22 must show
+
+- **Step 2 (deep) sleeps.** `deep cycle: slept ... WAKEUP_STAT=<s>/<s2> ...` with a non-zero
+  sleep time, the plan line `wake irq 84 s2mps18-irq` near `back 0 ms from the alarm (fired
+  1)`, and PASS. WAKEUP_STAT2 bit 3 is gone. The RTC alarm shows as WAKEUP_STAT bit 0 (EINT,
+  gpa0-1) with EINT_PEND word 0 bit 1.
+- `deep: before the entry: 0x614=0xffff00ff 0x618=0xffff00ff 0x644=0; WAKEUP_STAT=<a>/<b>
+  EINT_PEND=...` for each logged entry. It decides 23.2's two inferences:
+  - <a>/<b> = 0x80000000/0x8 already before the call means the status is stale (never cleared
+    since an earlier event). The resume status then says nothing about the wake, and the
+    0 ms cause is still open.
+  - 0/0 before and bit 3 after (if it still wakes) means UART_BT raised it during the entry.
+    Then the clock request was not the source (or the stop did not hold), and the next item is
+    the UART interrupt and the second bit (bit 4).
+- If anything in WAKEUP_STAT2 still wakes: `Resume caused by IRQ 80` (or `wakeup: WAKEUP_STAT2
+  bit N (SPI S, no Linux IRQ)`) names it. The old `WAKEUP_STAT bit 31 (SPI -1 ...)` line may
+  still print when bit 31 is set: it is not the source (23.2).
+- After deep: `108400c0.usi: USIv2 configured: ... option=00000003` (CLKREQ_ON back), the BT
+  UART restore and startup lines as in r21, Bluetooth works (`bluetooth_on`, no `hci0 ...
+  timeout`).
+- Everything r21 showed fixed stays fixed: codec line `BOOT_DONE clear ... irq 109 enabled`, no
+  `nobody cared`, pads 17 of 17, RC0 link up, thaw 8 of 8, watch `failed 0`.
+- s2idle (step 1) unchanged: PASS through the RTC. The USI stop also runs there and is undone
+  in resume_noirq.
+
+### 23.6 Open items
+
+- **The two inferences of 23.2.** Which UART_BT signal WAKEUP_STAT2 bits 3 and 4 carry, and what
+  WAKEUP_STAT bit 31 means. The r22 entry line and the resume status settle the practical
+  question (does deep now sleep, and was the status stale).
+- **BT cannot wake the phone from deep (or s2idle).** BT_HOST_WAKE is not wake-armed in 6.12
+  (BT B1), and the UART never could across SYS_SLEEP. 4.9 armed the host-wake EINT. This is
+  needed for a daily driver and is the next BT item, not part of this fix.
+- **I2C-mode USIs with `samsung,clkreq-on`** (touch 104b00c0, 143600c0, NFC 108e00c0). 4.9 never
+  set CLKREQ_ON on I2C blocks. They raise no wake bit (no WAKEUP_STAT2 bit other than 3 in 22
+  cycles), and their clock requests may still cost sleep current. They are left as they are
+  until a current measurement says otherwise.
+- **USI_OPTION bit 0** reads 1 on UART_BT (`option=00000003`); 4.9's `exynos_usi_init()` wrote
+  0x2 (bit 0 clear). The read-modify-write keeps it. Its meaning is not in the 4.9 sources.
+- (22.6) **The `5 banks with output DAT not read back` line** stays at 5 in r21 with BOOT_DONE
+  clear, so gpg1 was never one of them. Those outputs change level over SYS_SLEEP. Naming them
+  (bank:pins) in the line is the next diagnostic, and their 4.9 PDN entries are the next fix.
+- (22.6) **UINTSP 0x4 after the clear** (r21 startup line `after the clear, before request_irq:
+  UINTP 0x0 UINTSP 0x4`; 21.4 asked for UINTSP 0). Bit 2 is the TX source, under UINTM. An
+  empty TX FIFO is a level condition, so the bit comes back right after its clear, and UINTP
+  stays 0, so nothing latches. r21 also logged `UART IRQ without RX/TX pending: UINTP=0x0
+  UINTSP=0x4 UINTM=0xe` twice at boot (22.2 s, 24.5 s, before any sleep), with no `nobody
+  cared`. Not a sleep item. It stays open as a UART item.
+- (22.6) Two SPI chip selects without a power-down state (gpp0-7, gph0-3). No recovery for a
+  codec reset behind the driver.
+- (21.5) TX bytes at deep entry for a wake-enabled tty, and a stuck RX/TX source with sparse
+  real work: unchanged.
