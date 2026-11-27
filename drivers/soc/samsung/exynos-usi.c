@@ -384,6 +384,39 @@ static int exynos_usi_probe(struct platform_device *pdev)
 	return of_platform_populate(np, NULL, NULL, dev);
 }
 
+/*
+ * A UART-mode block with CLKREQ_ON keeps requesting its clock through a system
+ * sleep. On Exynos9810 the PMU takes that request as a wakeup source
+ * (WAKEUP_STAT2 bit 3, the BT UART in 4.9's wakeup_stat4 table), and every
+ * SYS_SLEEP ended at once (sleep-1.md 23). Stop the Q-channel once the
+ * protocol child has suspended, as 4.9's UART suspend did (samsung.c
+ * exynos_usi_stop(): USI_OPTION CLKSTOP_ON). resume_noirq configures the
+ * block again.
+ */
+static int __maybe_unused exynos_usi_suspend_noirq(struct device *dev)
+{
+	struct exynos_usi *usi = dev_get_drvdata(dev);
+	u32 val;
+	int ret;
+
+	if (usi->data->ver != USI_VER2 || !usi->clkreq_on ||
+	    usi->mode != USI_V2_UART)
+		return 0;
+
+	ret = clk_bulk_prepare_enable(usi->data->num_clks, usi->clks);
+	if (ret)
+		return ret;
+
+	val = readl(usi->regs + USI_OPTION);
+	val &= ~USI_OPTION_CLKREQ_ON;
+	val |= USI_OPTION_CLKSTOP_ON;
+	writel(val, usi->regs + USI_OPTION);
+
+	clk_bulk_disable_unprepare(usi->data->num_clks, usi->clks);
+
+	return 0;
+}
+
 static int __maybe_unused exynos_usi_resume_noirq(struct device *dev)
 {
 	struct exynos_usi *usi = dev_get_drvdata(dev);
@@ -392,7 +425,8 @@ static int __maybe_unused exynos_usi_resume_noirq(struct device *dev)
 }
 
 static const struct dev_pm_ops exynos_usi_pm = {
-	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, exynos_usi_resume_noirq)
+	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(exynos_usi_suspend_noirq,
+				      exynos_usi_resume_noirq)
 };
 
 static struct platform_driver exynos_usi_driver = {
