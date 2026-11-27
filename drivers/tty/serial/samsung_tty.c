@@ -1442,12 +1442,14 @@ static const u8 exynos9810_uart_diag_regs[] = {
 /*
  * wakewin-a (sleep-1.md 25): a deep stop also reports these, read after the
  * UCON change with the clocks still on, as the resume diagnostic above
- * reads its own: pending and raw sources, FIFO, modem status (bit 0 CTS),
- * transmitter, modem control (RTS, AFC). Registers only, no FIFO data.
+ * reads its own: pending and raw sources, FIFO, transmitter, modem control
+ * (RTS, AFC). Registers only, no FIFO data. fix2 (Sol R1-4, 25.6): not
+ * UMSTAT, whose read may consume the CTS delta latch; UINTP/UINTSP bit 3
+ * show a modem interrupt.
  */
 static const u8 exynos9810_uart_stop_regs[] = {
-	S3C64XX_UINTP, S3C64XX_UINTSP, S3C2410_UFSTAT, S3C2410_UMSTAT,
-	S3C2410_UTRSTAT, S3C2410_UMCON,
+	S3C64XX_UINTP, S3C64XX_UINTSP, S3C2410_UFSTAT, S3C2410_UTRSTAT,
+	S3C2410_UMCON,
 };
 
 static bool exynos9810_uart_deep_diag(struct s3c24xx_uart_port *ourport,
@@ -2691,8 +2693,8 @@ static int exynos9810_uart_suspend_noirq(struct device *dev)
 
 	/* sleep-1.md 23.7, 25: one line per deep cycle and port */
 	if (deep)
-		dev_info(port->dev, "UART deep suspend: UCON %#x -> %#x (RX/TX IRQ modes off), UINTM 0xf; UINTP %#x UINTSP %#x UFSTAT %#x UMSTAT %#x UTRSTAT %#x UMCON %#x\n",
-			 ucon, ucon_off, st[0], st[1], st[2], st[3], st[4], st[5]);
+		dev_info(port->dev, "UART deep suspend: UCON %#x -> %#x (RX/TX IRQ modes off), UINTM 0xf; UINTP %#x UINTSP %#x UFSTAT %#x UTRSTAT %#x UMCON %#x\n",
+			 ucon, ucon_off, st[0], st[1], st[2], st[3], st[4]);
 	return 0;
 }
 

@@ -114,9 +114,12 @@ static void clk_disable_unprepare(int *clk)
 	--*clk;
 }
 
+static unsigned int umstat_reads;
+
 static u32 rd_regl(const struct uart_port *port, unsigned int reg)
 {
 	assert(port && pclk && baudclk);
+	umstat_reads += reg == S3C2410_UMSTAT;
 	return mmio[reg];
 }
 
@@ -237,13 +240,15 @@ int main(void)
 	nwrites = 0;
 	usi_reports = 0;
 	info_line[0] = 0;
+	umstat_reads = 0;
 	assert(exynos9810_uart_suspend_noirq(&dev) == 0 && !pclk && !baudclk);
 	assert(nwrites == 2 && writes[0] == S3C64XX_UINTM && writes[1] == S3C2410_UCON);
+	assert(!umstat_reads);	/* fix2 (Sol R1-4): the CTS delta latch kept */
 	{
 		char want[256];
 
 		snprintf(want, sizeof(want),
-			 "UART deep suspend: UCON 0xf3c5 -> 0xf3c0 (RX/TX IRQ modes off), UINTM 0xf; UINTP 0 UINTSP 0 UFSTAT 0x31 UMSTAT 0x1 UTRSTAT 0x6 UMCON %#x\n",
+			 "UART deep suspend: UCON 0xf3c5 -> 0xf3c0 (RX/TX IRQ modes off), UINTM 0xf; UINTP 0 UINTSP 0 UFSTAT 0x31 UTRSTAT 0x6 UMCON %#x\n",
 			 mmio[S3C2410_UMCON]);
 		assert(mmio[S3C2410_UMCON] && !strcmp(info_line, want));
 	}
