@@ -256,6 +256,7 @@ struct e9s_cycle {
 	struct e9810_win win;
 	u32 win_gpq0_con, win_gpq0_dat, win_gpa2_dat;	/* at the call */
 	u32 trial_m644;			/* TRIAL ONLY: WAKEUP_MASK4 bits added */
+	u32 trial_m644_was;		/* TRIAL ONLY: WAKEUP_MASK4 before them */
 };
 
 #define E9S_PLAN_MAX		4
@@ -377,9 +378,9 @@ static u32 pmu_rd(u32 off)
 	return v;
 }
 
-static void pmu_wr(u32 off, u32 val)
+static int pmu_wr(u32 off, u32 val)
 {
-	regmap_write(e9s.pmu, off, val);
+	return regmap_write(e9s.pmu, off, val);
 }
 
 /*
@@ -1262,8 +1263,12 @@ static int e9s_wmask4_index(void)
  * (0x644, 4.9's wakeup-mask4 for extra_wakeup_stat 0x640), through the
  * same mask write the cycle uses anyway. Written here, before the clear, so
  * the whole window runs with it; the CAL arming writes it again
- * (e9s_write_sleep_masks()), syscore resume and .wake write the DT value
- * back. It shows whether SYS_SLEEP then lasts until the plan's RTC alarm.
+ * (e9s_write_sleep_masks()), syscore resume writes the DT values, and .wake
+ * writes the value saved here back on every path (fix2, Sol R1-3: also
+ * when the cycle ends before the CAL arming and the register still holds
+ * another value, the boot one). The write's result and its read back are
+ * in the TRIAL ONLY line, MISMATCH when either is off. It shows whether
+ * SYS_SLEEP then lasts until the plan's RTC alarm.
  * Only the BT UART's PMU inputs are masked: the UART is reset by SYS_SLEEP
  * and cannot take a wake across it, its IRQ is freed at the entry and
  * BT_HOST_WAKE is not a wake source (BT B1), so this one 15 s cycle loses
@@ -1274,7 +1279,8 @@ static void e9s_trial_stat2_mask(struct e9s_cycle *c)
 {
 	u32 bits = e9810_stat2_bits_of_spi(e9s.wakeup2_irqno, E9S_BT_UART_SPI);
 	int i = e9s_wmask4_index();
-	u32 was;
+	u32 want, rb;
+	int ret;
 
 	if (!bits || i < 0) {
 		pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep retry: SPI %u NOT masked (WAKEUP_STAT2 bits %#x, WAKEUP_MASK4 %s)\n",
@@ -1282,25 +1288,30 @@ static void e9s_trial_stat2_mask(struct e9s_cycle *c)
 			i < 0 ? "not in samsung,wakeup-mask-offsets" : "listed");
 		return;
 	}
-	was = pmu_rd(PMU_WAKEUP_MASK4);
+	c->trial_m644_was = pmu_rd(PMU_WAKEUP_MASK4);
 	c->trial_m644 = bits;
-	pmu_wr(PMU_WAKEUP_MASK4, e9s.wmask_val[i] | bits);
-	pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep retry: WAKEUP_MASK4 %#x %#x -> %#x for this cycle (WAKEUP_STAT2 bits %#x = SPI %u, the BT UART), read back %#x; the DT value is written back at resume\n",
-		PMU_WAKEUP_MASK4, was, e9s.wmask_val[i] | bits, bits,
-		E9S_BT_UART_SPI, pmu_rd(PMU_WAKEUP_MASK4));
+	want = e9s.wmask_val[i] | bits;
+	ret = pmu_wr(PMU_WAKEUP_MASK4, want);
+	rb = pmu_rd(PMU_WAKEUP_MASK4);
+	pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep retry: WAKEUP_MASK4 %#x %#x -> %#x for this cycle (WAKEUP_STAT2 bits %#x = SPI %u, the BT UART), write %d, read back %#x%s; %#x is written back at .wake\n",
+		PMU_WAKEUP_MASK4, c->trial_m644_was, want, bits, E9S_BT_UART_SPI,
+		ret, rb, ret || rb != want ? " MISMATCH" : "", c->trial_m644_was);
 }
 
-/* .wake (after every .prepare_late): the DT value back, whatever ran */
+/* .wake (after every .prepare_late): the saved value back, whatever ran */
 static void e9s_trial_stat2_restore(struct e9s_cycle *c)
 {
-	int i = e9s_wmask4_index();
+	u32 rb;
+	int ret;
 
-	if (!c->trial_m644 || i < 0)
+	if (!c->trial_m644)
 		return;
-	pmu_wr(PMU_WAKEUP_MASK4, e9s.wmask_val[i]);
+	ret = pmu_wr(PMU_WAKEUP_MASK4, c->trial_m644_was);
+	rb = pmu_rd(PMU_WAKEUP_MASK4);
 	c->trial_m644 = 0;
-	pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): WAKEUP_MASK4 %#x back to %#x, read back %#x\n",
-		PMU_WAKEUP_MASK4, e9s.wmask_val[i], pmu_rd(PMU_WAKEUP_MASK4));
+	pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): WAKEUP_MASK4 %#x back to the saved %#x, write %d, read back %#x%s\n",
+		PMU_WAKEUP_MASK4, c->trial_m644_was, ret, rb,
+		ret || rb != c->trial_m644_was ? " MISMATCH" : "");
 }
 
 /*
@@ -1911,7 +1922,7 @@ static void e9s_syscore_resume(void)
 			 c->pad_late.dat_mismatch, c->pad_rest.dat_mismatch,
 			 c->pad_late.retries, c->pad_late.clk_failed);
 	}
-	e9s_write_sleep_masks(0);	/* a TRIAL ONLY 0x644 bit undone too */
+	e9s_write_sleep_masks(0);	/* TRIAL ONLY 0x644: saved value at .wake */
 	/* deep-b fix2 (Sol R1-2): verified before the thaw and idle resume */
 	ret2 = e9s_cpu0_disarm(phy0, c->early ? "early return" : "resume", true);
 	e9s_wdt_routing_fix();

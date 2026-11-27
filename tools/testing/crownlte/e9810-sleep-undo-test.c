@@ -141,7 +141,7 @@ struct e9s_cycle {
 	bool win_on;
 	struct e9810_win win;
 	u32 win_gpq0_con, win_gpq0_dat, win_gpa2_dat;
-	u32 trial_m644;
+	u32 trial_m644, trial_m644_was;
 };
 
 struct e9s_hp {
@@ -235,6 +235,8 @@ static struct {
 	bool deep_retry, in_wake;
 	u32 m644, m644_at_arm;
 	unsigned int m644_writes;
+	int m644_ret;			/* fix2: a failed write (nothing stored) */
+	u32 m644_stuck;			/* fix2: bits that always read back set */
 } mock;
 
 #define E9S_MAX_WMASK 8
@@ -276,7 +278,7 @@ static u32 pmu_rd(u32 off)
 	case 0x618:
 		return 0xffff00ff;
 	case 0x644:
-		return mock.m644;
+		return mock.m644 | mock.m644_stuck;
 	case PMU_WAKEUP_STAT:
 		return mock.stat;
 	case PMU_WAKEUP_STAT2:
@@ -300,16 +302,18 @@ static u32 *ws_reg(u32 off)
  * CAL arming and the firmware call (sleep-1.md 24.8). wakewin-a TRIAL ONLY
  * (25): WAKEUP_MASK4 from .prepare_late before the clear, or from .wake.
  */
-static void pmu_wr(u32 off, u32 val)
+static int pmu_wr(u32 off, u32 val)
 {
 	u32 *r;
 
 	if (off == 0x644) {
 		assert((mock.in_late && !mock.ws_writes) || mock.in_wake);
 		assert(!mock.enters || mock.in_wake);
-		mock.m644 = val;
 		mock.m644_writes++;
-		return;
+		if (mock.m644_ret)
+			return mock.m644_ret;
+		mock.m644 = val;
+		return 0;
 	}
 	r = ws_reg(off);
 	assert(mock.in_late && !mock.enters && !mock.psci_calls);
@@ -318,6 +322,7 @@ static void pmu_wr(u32 off, u32 val)
 		*r = val;
 	else if (mock.ws_mode == WS_W1C)
 		*r &= ~val;
+	return 0;
 }
 
 static u32 readl(unsigned long off)
@@ -2064,9 +2069,9 @@ static void wake_trial(void)
 }
 
 static const char trial_on[] =
-	"exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep retry: WAKEUP_MASK4 0x644 0 -> 0x18 for this cycle (WAKEUP_STAT2 bits 0x18 = SPI 422, the BT UART), read back 0x18; the DT value is written back at resume\n";
+	"exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep retry: WAKEUP_MASK4 0x644 0 -> 0x18 for this cycle (WAKEUP_STAT2 bits 0x18 = SPI 422, the BT UART), write 0, read back 0x18; 0 is written back at .wake\n";
 static const char trial_off[] =
-	"exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): WAKEUP_MASK4 0x644 back to 0, read back 0\n";
+	"exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): WAKEUP_MASK4 0x644 back to the saved 0, write 0, read back 0\n";
 
 /*
  * wakewin-a TRIAL ONLY (sleep-1.md 25): on a plan's deep retry the SPI 422
@@ -2134,6 +2139,59 @@ static void test_trial_mask(void)
 	wake_trial();
 	assert(!mock.m644_writes && !e9s.cyc.trial_m644);
 	assert(count("deep retry: SPI 422 NOT masked (WAKEUP_STAT2 bits 0, WAKEUP_MASK4 listed)\n") == 1);
+	scenarios++;
+	for (i = 0; i < 32; i++)
+		e9s.wakeup2_irqno[i] = i < 6 ? k49[i] : 0;
+
+	/*
+	 * fix2 (Sol R1-3): the register holds another value than the DT's
+	 * (the boot one, try 1 ended before the CAL arming). An abort before
+	 * the arming, then a full cycle: the saved value comes back both times.
+	 */
+	reset();
+	mock.deep_retry = true;
+	mock.m644 = 0x100;
+	prepare_late();
+	assert(mock.m644 == 0x18 && e9s.cyc.trial_m644_was == 0x100);
+	wake_trial();
+	assert(mock.m644 == 0x100 && !e9s.cyc.trial_m644 && mock.m644_writes == 2);
+	assert(count("WAKEUP_MASK4 0x644 0x100 -> 0x18 for this cycle (WAKEUP_STAT2 bits 0x18 = SPI 422, the BT UART), write 0, read back 0x18; 0x100 is written back at .wake\n") == 1);
+	assert(count("WAKEUP_MASK4 0x644 back to the saved 0x100, write 0, read back 0x100\n") == 1);
+	assert(!has("MISMATCH"));
+	scenarios++;
+	reset();
+	mock.deep_retry = true;
+	mock.m644 = 0x100;
+	prepare_late();
+	cycle(0, true);
+	assert(e9s.cyc.slept && mock.m644_at_arm == 0x18 && !mock.m644);
+	wake_trial();
+	assert(mock.m644 == 0x100 && !e9s.cyc.trial_m644);
+	assert(count("back to the saved 0x100, write 0, read back 0x100\n") == 1);
+	scenarios++;
+
+	/* fix2: a failed write, both ways: MISMATCH, one line each, still undone */
+	reset();
+	mock.deep_retry = true;
+	mock.m644_ret = -EIO;
+	prepare_late();
+	assert(!mock.m644 && e9s.cyc.trial_m644 == 0x18);
+	assert(count("-> 0x18 for this cycle (WAKEUP_STAT2 bits 0x18 = SPI 422, the BT UART), write -5, read back 0 MISMATCH; 0 is written back at .wake\n") == 1);
+	wake_trial();
+	assert(!e9s.cyc.trial_m644 && mock.m644_writes == 2);
+	assert(count("WAKEUP_MASK4 0x644 back to the saved 0, write -5, read back 0 MISMATCH\n") == 1);
+	assert(count("MISMATCH") == 2);
+	scenarios++;
+
+	/* fix2: the write returns 0 but a bit does not read back as written */
+	reset();
+	mock.deep_retry = true;
+	mock.m644_stuck = 0x1;
+	prepare_late();
+	assert(count("WAKEUP_MASK4 0x644 0x1 -> 0x18 for this cycle (WAKEUP_STAT2 bits 0x18 = SPI 422, the BT UART), write 0, read back 0x19 MISMATCH; 0x1 is written back at .wake\n") == 1);
+	wake_trial();
+	assert(count("back to the saved 0x1, write 0, read back 0x1\n") == 1);
+	assert(count("MISMATCH") == 1);
 	scenarios++;
 
 	printf("e9810-sleep-undo-test: %u trial mask scenarios passed\n", scenarios);
