@@ -22,8 +22,8 @@
  *    unblock (or the self-test) drives it low, as 4.9 did at probe;
  *  - BT_WAKE (gpg2-0) is held high whenever this driver has powered the
  *    chip or may have (no LPM yet: the vendor libbt never drives BT_WAKE),
- *    except across a system sleep of a powered chip: low from .suspend to
- *    .resume, as 4.9 never suspended with it high;
+ *    except across a deep sleep of a powered chip: low from .suspend_noirq
+ *    to .resume_noirq, as 4.9 never suspended with it high;
  *  - BT_HOST_WAKE (gpa2-3) is requested as a both-edge interrupt that only
  *    counts edges while powered. It is not a wakeup source in B1.
  *
@@ -55,6 +55,7 @@
 #include <linux/rfkill.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/timekeeping.h>
 #include <linux/tty.h>
@@ -924,24 +925,40 @@ static void bcm43xx_bt_complete(struct device *dev)
  * the last TX, with the lock kept 0.5 s more (K49 bcm43xx.c:122-177,
  * 240-250). Without LPM here, BT_WAKE stays high while the chip is powered,
  * so the chip stays awake into every sleep, its UART lines included. Drop
- * it for the sleep, as 4.9 had it, and raise it again on resume before
- * user space can send (the tty and the stack are still frozen). BT_HOST_WAKE
- * stays as it is (not a wake source yet, BT B1). The state is stable here:
- * .prepare quiesced rfkill. One line per sleep, bounded.
+ * it for a deep sleep, as 4.9 had it. BT_HOST_WAKE stays as it is (not a
+ * wake source yet, BT B1). The state is stable here: .prepare quiesced
+ * rfkill. One line per deep sleep, bounded.
+ *
+ * fix2 (Sol R1-1, R1-2, 25.6):
+ *  - noirq, not .suspend/.resume: every device's .suspend has run, the BT
+ *    UART's uart_suspend_port() TX drain included, before BT_WAKE falls, and
+ *    it is high again before any .resume (uart_resume_port()) restarts TX.
+ *    The UART's own noirq steps only save/stop or restore its registers,
+ *    and device IRQs stay off until every noirq resume has run, so their
+ *    order against these two does not matter. The GPIO write is MMIO under
+ *    the bank's raw spinlock (pinctrl-samsung.c samsung_gpio_set()); noirq
+ *    callbacks run in process context, so the mutex is fine too.
+ *  - deep (PM_SUSPEND_MEM) only, decided here as the rest of the series
+ *    does: in s2idle a wake-enabled BT UART can still take an RX wake,
+ *    which BT_WAKE low would lose (host wake is not armed). s2idle is as
+ *    before this change. In deep the UART is reset by SYS_SLEEP and cannot
+ *    wake across it anyway.
  */
 static struct crownlte_loglimit bt_sleep_ll =
 	CROWNLTE_LOGLIMIT_INIT("bcm43xx BT sleep", 16);
 
-static int bcm43xx_bt_suspend(struct device *dev)
+static int bcm43xx_bt_suspend_noirq(struct device *dev)
 {
 	struct bcm43xx_bt *bt = dev_get_drvdata(dev);
 
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
 	mutex_lock(&bt->lock);
 	bt->wake_dropped = bt->pwr == BT_PWR_ON;
 	if (bt->wake_dropped)
 		gpiod_set_value_cansleep(bt->bt_wake, 0);
 	if (crownlte_loglimit(&bt_sleep_ll))
-		dev_info(dev, "suspend: BT_REG_ON state %s, BT_WAKE %s (reads %d), BT_HOST_WAKE=%d\n",
+		dev_info(dev, "deep suspend: BT_REG_ON state %s, BT_WAKE %s (reads %d), BT_HOST_WAKE=%d\n",
 			 bt_pwr_names[bt->pwr],
 			 bt->wake_dropped ? "1 -> 0" : "unchanged",
 			 gpiod_get_value_cansleep(bt->bt_wake),
@@ -950,7 +967,7 @@ static int bcm43xx_bt_suspend(struct device *dev)
 	return 0;
 }
 
-static int bcm43xx_bt_resume(struct device *dev)
+static int bcm43xx_bt_resume_noirq(struct device *dev)
 {
 	struct bcm43xx_bt *bt = dev_get_drvdata(dev);
 
@@ -964,8 +981,8 @@ static int bcm43xx_bt_resume(struct device *dev)
 
 static const struct dev_pm_ops bcm43xx_bt_pm_ops = {
 	.prepare = bcm43xx_bt_prepare,
-	.suspend = bcm43xx_bt_suspend,
-	.resume = bcm43xx_bt_resume,
+	.suspend_noirq = bcm43xx_bt_suspend_noirq,
+	.resume_noirq = bcm43xx_bt_resume_noirq,
 	.complete = bcm43xx_bt_complete,
 };
 
