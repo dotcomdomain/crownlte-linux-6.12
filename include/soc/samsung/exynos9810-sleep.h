@@ -571,6 +571,21 @@ static inline int e9810_win_show(const struct e9810_win *w, unsigned int i)
 }
 
 /*
+ * wakewin-a TRIAL ONLY (sleep-1.md 25): the WAKEUP_STAT2 bits whose 4.9
+ * extra_wakeup_stat_irqno entry is @spi (0 when none, or @spi is 0).
+ */
+static inline unsigned int e9810_stat2_bits_of_spi(const unsigned int irqno[32],
+						   unsigned int spi)
+{
+	unsigned int bit, bits = 0;
+
+	for (bit = 0; spi && bit < 32; bit++)
+		if (irqno[bit] == spi)
+			bits |= 1U << bit;
+	return bits;
+}
+
+/*
  * int16 trial sleep plan (DT samsung,trial-sleep-plan; trial DTBs only, never
  * the daily): the verdict of one attempt of a plan step. The driver arms a
  * CLOCK_BOOTTIME_ALARM (the S-RTC wakes the system) for the step's time at

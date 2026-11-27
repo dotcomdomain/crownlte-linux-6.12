@@ -54,7 +54,8 @@
  * a sleep as 4.9's watchdog syscore resume did) and the GRP2 pending clear
  * of a dying core, and of CPU0 before the entry and in a disarm retry,
  * and the WAKEUP_STAT/WAKEUP_STAT2 clear at a deep .prepare_late (24.8).
- * Nothing else.
+ * TRIAL ONLY (a trial plan's deep retry, sleep-1.md 25): the SPI 422 bits of
+ * WAKEUP_MASK4 for that one cycle. Nothing else.
  */
 
 #define pr_fmt(fmt) "sleep: " fmt
@@ -126,6 +127,7 @@
 #define PMU_WAKEUP_STAT			0x0600
 #define PMU_EINT_WAKEUP_MASK		0x060c
 #define PMU_WAKEUP_STAT2		0x0640
+#define PMU_WAKEUP_MASK4		0x0644	/* masks WAKEUP_STAT2 (4.9 wakeup-mask4) */
 #define PMU_CPU_INFORM(p)		(0x0860 + 4 * (p))
 #define PMU_EMBEDDED_G3D_STATUS		0x4044
 #define PMU_EVENT_INT_EN_GRP2		0x7f08
@@ -152,6 +154,8 @@ static const u16 pmu_cpu_status[E9S_NR_PHYCPUS] = {
 #define ALIVE_GPA2_DAT			0x064	/* bit 3: BT_HOST_WAKE */
 #define ALIVE_GPQ0_CON			0x0a0	/* BT UART: 0 RXD 1 TXD 2 RTS 3 CTS */
 #define ALIVE_GPQ0_DAT			0x0a4
+/* uart@10840000, the BT UART (4.9 DT interrupts = <0 422 0>) */
+#define E9S_BT_UART_SPI			422
 
 /* GIC-400 distributor (read only here) */
 #define GICD_ISPENDR(n)			(0x200 + 4 * (n))
@@ -251,6 +255,7 @@ struct e9s_cycle {
 	bool win_on;			/* .prepare_late to syscore resume or .wake */
 	struct e9810_win win;
 	u32 win_gpq0_con, win_gpq0_dat, win_gpa2_dat;	/* at the call */
+	u32 trial_m644;			/* TRIAL ONLY: WAKEUP_MASK4 bits added */
 };
 
 #define E9S_PLAN_MAX		4
@@ -969,6 +974,7 @@ static void e9s_thaw_begin(void)
 }
 
 static bool e9s_plan_running(void);
+static bool e9s_plan_deep_retry(void);
 
 /*
  * Syscore resume, before the thaw: every cycle while a trial plan runs
@@ -1072,12 +1078,16 @@ static int e9s_prepare(void)
 	return 0;
 }
 
-static void e9s_write_sleep_masks(void)
+static void e9s_write_sleep_masks(u32 m644_or)
 {
 	unsigned int i;
+	u32 v;
 
 	for (i = 0; i < e9s.nr_wmask; i++) {
-		regmap_write(e9s.pmu, e9s.wmask_off[i], e9s.wmask_val[i]);
+		v = e9s.wmask_val[i];
+		if (e9s.wmask_off[i] == PMU_WAKEUP_MASK4)
+			v |= m644_or;	/* TRIAL ONLY (sleep-1.md 25), else 0 */
+		regmap_write(e9s.pmu, e9s.wmask_off[i], v);
 		e9s_win_rec(E9810_WIN_MASK, e9s.wmask_off[i]);	/* sleep-1.md 25 */
 	}
 	for (i = 0; i < PMU_NR_IDLE_IP; i++)
@@ -1175,7 +1185,7 @@ static int e9s_cal_arm(unsigned int phy)
 	}
 
 	/* 4.9 exynos_set_idle_ip_mask() + exynos_set_wakeupmask(SYS_SLEEP) */
-	e9s_write_sleep_masks();
+	e9s_write_sleep_masks(c->trial_m644);
 	ret = cal_pm_enter(e9s.sleep_mode);
 	e9s_win_rec(E9810_WIN_CAL, 0);
 	c->grp2_en = readl(e9s.intr_gen + INTR_GEN_EN(2));
@@ -1233,6 +1243,66 @@ static void e9s_wake_status_clear(struct e9s_cycle *c)
 	}
 }
 
+/* the index of WAKEUP_MASK4 in samsung,wakeup-mask-offsets, or -1 */
+static int e9s_wmask4_index(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < e9s.nr_wmask; i++)
+		if (e9s.wmask_off[i] == PMU_WAKEUP_MASK4)
+			return i;
+	return -1;
+}
+
+/*
+ * wakewin-a TRIAL ONLY (sleep-1.md 25): on a trial plan's deep retry (the
+ * step's second attempt; no plan in a daily DT, so never there), mask the
+ * WAKEUP_STAT2 bits of SPI 422, the BT UART (4.9 extra_wakeup_stat_irqno
+ * wakeup_stat4 = <100 98 35 422 422 108>: bits 3 and 4), in WAKEUP_MASK4
+ * (0x644, 4.9's wakeup-mask4 for extra_wakeup_stat 0x640), through the
+ * same mask write the cycle uses anyway. Written here, before the clear, so
+ * the whole window runs with it; the CAL arming writes it again
+ * (e9s_write_sleep_masks()), syscore resume and .wake write the DT value
+ * back. It shows whether SYS_SLEEP then lasts until the plan's RTC alarm.
+ * Only the BT UART's PMU inputs are masked: the UART is reset by SYS_SLEEP
+ * and cannot take a wake across it, its IRQ is freed at the entry and
+ * BT_HOST_WAKE is not a wake source (BT B1), so this one 15 s cycle loses
+ * no wake 6.12 has; the RTC alarm (EINT gpa0-1), the power key and the
+ * armed CL0 watchdog are not touched.
+ */
+static void e9s_trial_stat2_mask(struct e9s_cycle *c)
+{
+	u32 bits = e9810_stat2_bits_of_spi(e9s.wakeup2_irqno, E9S_BT_UART_SPI);
+	int i = e9s_wmask4_index();
+	u32 was;
+
+	if (!bits || i < 0) {
+		pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep retry: SPI %u NOT masked (WAKEUP_STAT2 bits %#x, WAKEUP_MASK4 %s)\n",
+			E9S_BT_UART_SPI, bits,
+			i < 0 ? "not in samsung,wakeup-mask-offsets" : "listed");
+		return;
+	}
+	was = pmu_rd(PMU_WAKEUP_MASK4);
+	c->trial_m644 = bits;
+	pmu_wr(PMU_WAKEUP_MASK4, e9s.wmask_val[i] | bits);
+	pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep retry: WAKEUP_MASK4 %#x %#x -> %#x for this cycle (WAKEUP_STAT2 bits %#x = SPI %u, the BT UART), read back %#x; the DT value is written back at resume\n",
+		PMU_WAKEUP_MASK4, was, e9s.wmask_val[i] | bits, bits,
+		E9S_BT_UART_SPI, pmu_rd(PMU_WAKEUP_MASK4));
+}
+
+/* .wake (after every .prepare_late): the DT value back, whatever ran */
+static void e9s_trial_stat2_restore(struct e9s_cycle *c)
+{
+	int i = e9s_wmask4_index();
+
+	if (!c->trial_m644 || i < 0)
+		return;
+	pmu_wr(PMU_WAKEUP_MASK4, e9s.wmask_val[i]);
+	c->trial_m644 = 0;
+	pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): WAKEUP_MASK4 %#x back to %#x, read back %#x\n",
+		PMU_WAKEUP_MASK4, e9s.wmask_val[i], pmu_rd(PMU_WAKEUP_MASK4));
+}
+
 /*
  * fix2 (Sol R1, sleep-1.md 24.8): .prepare_late, deep only. The suspend
  * core calls it after dpm_suspend_noirq() (every device's noirq suspend,
@@ -1254,6 +1324,8 @@ static int e9s_prepare_late(void)
 
 	if (!c->deep)
 		return 0;
+	if (e9s_plan_deep_retry())
+		e9s_trial_stat2_mask(c);	/* TRIAL ONLY, sleep-1.md 25 */
 	e9s_wake_status_clear(c);
 	/* sleep-1.md 25: the window starts with the cleared status */
 	WRITE_ONCE(c->win_on, true);
@@ -1580,6 +1652,7 @@ static void e9s_wake(void)
 	}
 	e9s_thaw_log_set(false);
 	e9s_win_report(c);
+	e9s_trial_stat2_restore(c);
 	if (c->pads_restart)
 		e9s_pads_restart(c);
 }
@@ -1838,7 +1911,7 @@ static void e9s_syscore_resume(void)
 			 c->pad_late.dat_mismatch, c->pad_rest.dat_mismatch,
 			 c->pad_late.retries, c->pad_late.clk_failed);
 	}
-	e9s_write_sleep_masks();
+	e9s_write_sleep_masks(0);	/* a TRIAL ONLY 0x644 bit undone too */
 	/* deep-b fix2 (Sol R1-2): verified before the thaw and idle resume */
 	ret2 = e9s_cpu0_disarm(phy0, c->early ? "early return" : "resume", true);
 	e9s_wdt_routing_fix();
@@ -1989,6 +2062,14 @@ static bool e9s_plan_force_s2idle(void)
 {
 	return e9s_plan.active && !e9s_plan.done &&
 	       e9s.plan_mode[e9s_plan.step] == E9810_PLAN_S2IDLE;
+}
+
+/* sleep-1.md 25: the second attempt of a deep step (attempt counts finished ones) */
+static bool e9s_plan_deep_retry(void)
+{
+	return e9s_plan_running() &&
+	       e9s.plan_mode[e9s_plan.step] == E9810_PLAN_DEEP &&
+	       e9s_plan.attempt == 1;
 }
 
 static s64 e9s_gap_ns(void)

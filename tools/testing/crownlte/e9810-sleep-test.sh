@@ -47,6 +47,9 @@ sed -n \
 	-e '/^static void e9s_cal_cancel(/,/^}/p' \
 	-e '/^static int e9s_cal_arm(/,/^}/p' \
 	-e '/^static void e9s_wake_status_clear(/,/^}/p' \
+	-e '/^static int e9s_wmask4_index(/,/^}/p' \
+	-e '/^static void e9s_trial_stat2_mask(/,/^}/p' \
+	-e '/^static void e9s_trial_stat2_restore(/,/^}/p' \
 	-e '/^static int e9s_prepare_late(/,/^}/p' \
 	-e '/^static const char \* const e9s_wake_clear_name\[\] = {$/,/^};$/p' \
 	-e '/^static int e9s_enter(/,/^}/p' \
@@ -59,6 +62,7 @@ for f in e9s_notes_flush e9s_win_put e9s_win_rec e9s_win_report e9s_thaw_logging
 	e9s_cpu_prepare_up e9s_cpu_starting e9s_cpu_online e9s_thaw_begin \
 	e9s_thaw_log_decide e9s_restart_route_ok e9s_cpu0_disarm \
 	e9s_cal_cancel e9s_cal_arm e9s_wake_status_clear e9s_prepare_late \
+	e9s_wmask4_index e9s_trial_stat2_mask e9s_trial_stat2_restore \
 	e9s_enter e9s_pads_restart e9s_wake e9s_syscore_resume; do
 	grep -q "^static [a-z0-9 ]* $f(" "$t/undo-driver.h"
 done
@@ -81,7 +85,7 @@ sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 	awk '/cal_pm_exit\(e9s.sleep_mode\);/{x=NR} /c->cal_ret = ret;/{c=NR}
 		/if \(pads_ok && c->pad_rest.dat_mismatch\) \{/{g=NR}
 		/samsung_pinctrl_sys_sleep_dat_retry\(&c->pad_late\);/{d=NR; n++}
-		/e9s_write_sleep_masks\(\);/{m=NR} /e9s_thaw_log_decide\(/{t=NR}
+		/e9s_write_sleep_masks\(0\);/{m=NR} /e9s_thaw_log_decide\(/{t=NR}
 		END{exit !(x && c && g && d && m && t && n == 1 && x < c && c < g && g == d - 1 && d < m && m < t)}'
 grep -q '^static __printf(2, 3) void e9s_note(' "$t/undo-driver.h"
 grep -q '^static const char \* const e9s_win_name\[\] = {$' "$t/undo-driver.h"
@@ -91,7 +95,7 @@ grep -q '^static const char \* const e9s_win_name\[\] = {$' "$t/undo-driver.h"
 # the window closed at syscore resume before its mask rewrite, and at .wake
 # by the report, which comes after the thaw report and before a restart.
 sed -n '/^static void e9s_write_sleep_masks(/,/^}/p' "$driver" |
-	awk '/regmap_write\(e9s.pmu, e9s.wmask_off\[i\], e9s.wmask_val\[i\]\);/{w=NR}
+	awk '/regmap_write\(e9s.pmu, e9s.wmask_off\[i\], v\);/{w=NR}
 		/e9s_win_rec\(E9810_WIN_MASK, e9s.wmask_off\[i\]\);/{m=NR}
 		/PMU_IDLE_IP_MASK\(i\), E9S_IDLE_IP_MASK_SLEEP\);/{d=NR}
 		/e9s_win_rec\(E9810_WIN_IDLE, 0\);/{e=NR}
@@ -106,7 +110,7 @@ sed -n '/^static int e9s_syscore_suspend(/,/^}/p' "$driver" |
 		END{exit !(d && r && r == d + 1)}'
 sed -n '/^static void e9s_syscore_resume(/,/^}/p' "$driver" |
 	awk '/WRITE_ONCE\(c->win_on, false\);/{o=NR} /if \(!c->syscore_ready\)/{r=NR}
-		/e9s_write_sleep_masks\(\);/{m=NR} END{exit !(o && r && m && o < r && r < m)}'
+		/e9s_write_sleep_masks\(0\);/{m=NR} END{exit !(o && r && m && o < r && r < m)}'
 sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
 	awk '/e9s_thaw_log_set\(false\);/{l=NR} /e9s_win_report\(c\);/{w=NR}
 		/if \(c->pads_restart\)/{p=NR} END{exit !(l && w && p && w == l + 1 && w < p)}'
@@ -116,6 +120,25 @@ sed -n '/^static int e9s_prepare_late(/,/^}/p' "$driver" |
 		/e9s_win_put\(E9810_WIN_CLEAR, 0, c->ws_back\[0\], c->ws_back\[1\]\);/{p=NR}
 		END{exit !(c && o && p && c < o && o < p)}'
 grep -q '^static const char \* const e9s_wake_clear_name\[\] = {$' "$t/undo-driver.h"
+# wakewin-a TRIAL ONLY (sleep-1.md 25): the SPI 422 mask only on a plan's
+# deep retry, before the clear; the CAL arming writes it with the masks,
+# syscore resume writes the DT values (0), .wake restores after its report
+grep -q '^#define PMU_WAKEUP_MASK4[[:space:]]*0x0644[[:space:]]' "$driver"
+grep -q '^#define E9S_BT_UART_SPI[[:space:]]*422$' "$driver"
+sed -n '/^static bool e9s_plan_deep_retry(/,/^}/p' "$driver" > "$t/retry.c"
+grep -q '^	return e9s_plan_running() &&$' "$t/retry.c"
+grep -q '^	       e9s.plan_mode\[e9s_plan.step\] == E9810_PLAN_DEEP &&$' "$t/retry.c"
+grep -q '^	       e9s_plan.attempt == 1;$' "$t/retry.c"
+[ "$(grep -c 'e9s_trial_stat2_mask(c);' "$driver")" = 1 ]
+sed -n '/^static int e9s_prepare_late(/,/^}/p' "$driver" |
+	awk '/if \(!c->deep\)/{d=NR} /if \(e9s_plan_deep_retry\(\)\)/{r=NR}
+		/e9s_trial_stat2_mask\(c\);/{m=NR} /^	e9s_wake_status_clear\(c\);$/{c=NR}
+		END{exit !(d && r && m && c && d < r && m == r + 1 && m < c)}'
+grep -q '^	e9s_write_sleep_masks(c->trial_m644);$' "$driver"
+[ "$(grep -c '^	e9s_write_sleep_masks(' "$driver")" = 2 ]
+sed -n '/^static void e9s_wake(/,/^}/p' "$driver" |
+	awk '/e9s_win_report\(c\);/{w=NR} /e9s_trial_stat2_restore\(c\);/{t=NR}
+		/if \(c->pads_restart\)/{p=NR} END{exit !(w && t && p && t == w + 1 && t < p)}'
 # wakeclr-a fix2 (sleep-1.md 24.8): the clear runs only at .prepare_late
 # (interrupts on, before the final wakeup checks), deep only, before its
 # line; .enter only reads the status, after its last wakeup check and

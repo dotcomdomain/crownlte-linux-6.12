@@ -42,6 +42,8 @@ typedef unsigned long phys_addr_t;
 #define PMU_EINT_WAKEUP_MASK 0x60c
 #define PMU_WAKEUP_STAT 0x600
 #define PMU_WAKEUP_STAT2 0x640
+#define PMU_WAKEUP_MASK4 0x644
+#define E9S_BT_UART_SPI 422
 #define ALIVE_NR_WAKE_BANKS 4
 #define ALIVE_EINT_PEND(b) (0xa00 + 4 * (b))
 #define ALIVE_GPA2_DAT 0x064
@@ -139,6 +141,7 @@ struct e9s_cycle {
 	bool win_on;
 	struct e9810_win win;
 	u32 win_gpq0_con, win_gpq0_dat, win_gpa2_dat;
+	u32 trial_m644;
 };
 
 struct e9s_hp {
@@ -228,6 +231,10 @@ static struct {
 	/* wakewin-a (sleep-1.md 25): the alive pads, a bit raised at a mask write */
 	u32 gpq0_con, gpq0_dat, gpa2_dat;
 	u32 raise_off, raise_stat, raise_stat2;
+	/* TRIAL ONLY (25): the plan's deep retry, WAKEUP_MASK4 */
+	bool deep_retry, in_wake;
+	u32 m644, m644_at_arm;
+	unsigned int m644_writes;
 } mock;
 
 #define E9S_MAX_WMASK 8
@@ -269,7 +276,7 @@ static u32 pmu_rd(u32 off)
 	case 0x618:
 		return 0xffff00ff;
 	case 0x644:
-		return 0;
+		return mock.m644;
 	case PMU_WAKEUP_STAT:
 		return mock.stat;
 	case PMU_WAKEUP_STAT2:
@@ -290,12 +297,21 @@ static u32 *ws_reg(u32 off)
 
 /*
  * Only the two wake status registers, only from .prepare_late, before the
- * CAL arming and the firmware call (sleep-1.md 24.8).
+ * CAL arming and the firmware call (sleep-1.md 24.8). wakewin-a TRIAL ONLY
+ * (25): WAKEUP_MASK4 from .prepare_late before the clear, or from .wake.
  */
 static void pmu_wr(u32 off, u32 val)
 {
-	u32 *r = ws_reg(off);
+	u32 *r;
 
+	if (off == 0x644) {
+		assert((mock.in_late && !mock.ws_writes) || mock.in_wake);
+		assert(!mock.enters || mock.in_wake);
+		mock.m644 = val;
+		mock.m644_writes++;
+		return;
+	}
+	r = ws_reg(off);
 	assert(mock.in_late && !mock.enters && !mock.psci_calls);
 	mock.ws_writes++;
 	if (mock.ws_mode == WS_RW)
@@ -403,11 +419,14 @@ static void e9s_win_rec(unsigned int pt, unsigned int arg);
  * records them (e9810-sleep-test.sh checks its order), and a bit the PMU
  * raises at one mask write (raise_off).
  */
-static void e9s_write_sleep_masks(void)
+static void e9s_write_sleep_masks(u32 m644_or)
 {
 	unsigned int i;
 
 	mock.mask_writes++;
+	mock.m644 = m644_or;		/* the DT value is 0 */
+	if (mock.enters == 0 && !mock.psci_calls)
+		mock.m644_at_arm = mock.m644;
 	mock.wmask = WAKE_MASK & ~E9S_WMASK_610_RO;
 	if (mock.wrong_mask)
 		mock.wmask ^= 1U;
@@ -449,6 +468,11 @@ static __attribute__((unused)) int suspend_syscore_step(void)
 static __attribute__((unused)) bool e9s_plan_running(void)
 {
 	return e9s.plan_n && !mock.plan_done;
+}
+
+static bool e9s_plan_deep_retry(void)
+{
+	return mock.deep_retry;
 }
 
 static int e9s_ll;
@@ -1993,6 +2017,22 @@ static void test_window(void)
 		       "deep: wake status window (9 points): clear 0/0, syscore 0/0; no firmware call\n"));
 	scenarios++;
 
+	/*
+	 * the CPU freeze failed after one CPU went down: no syscore, so .wake
+	 * closes the window; a later hotplug is not recorded
+	 */
+	reset();
+	e9s_win_ll = 1;
+	prepare_late();
+	e9s_win_rec(E9810_WIN_CPU, 1);
+	e9s_wake();
+	assert(!strcmp(win_line(),
+		       "deep: wake status window (2 points): clear 0/0, cpu1 0/0; no firmware call\n"));
+	assert(!e9s.cyc.win_on);
+	e9s_win_rec(E9810_WIN_CPU, 2);
+	assert(e9s.cyc.win.n == 2);
+	scenarios++;
+
 	/* the log limit spent: recorded, no line, the window closed */
 	reset();
 	window_to_syscore(0, 0, 0);
@@ -2014,6 +2054,89 @@ static void test_window(void)
 
 	printf("e9810-sleep-undo-test: %u wake status window scenarios passed\n",
 	       scenarios);
+}
+
+static void wake_trial(void)
+{
+	mock.in_wake = true;
+	e9s_wake();
+	mock.in_wake = false;
+}
+
+static const char trial_on[] =
+	"exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): deep retry: WAKEUP_MASK4 0x644 0 -> 0x18 for this cycle (WAKEUP_STAT2 bits 0x18 = SPI 422, the BT UART), read back 0x18; the DT value is written back at resume\n";
+static const char trial_off[] =
+	"exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): WAKEUP_MASK4 0x644 back to 0, read back 0\n";
+
+/*
+ * wakewin-a TRIAL ONLY (sleep-1.md 25): on a plan's deep retry the SPI 422
+ * bits of WAKEUP_MASK4 are set before the clear, armed with the masks, and
+ * the DT value is back after the cycle, whichever way it ends.
+ */
+static void test_trial_mask(void)
+{
+	static const u32 k49[6] = { 100, 98, 35, 422, 422, 108 };
+	unsigned int scenarios = 0, i;
+
+	for (i = 0; i < 32; i++)
+		e9s.wakeup2_irqno[i] = i < 6 ? k49[i] : 0;
+
+	/* the retry: masked before the clear and at the arming, back after */
+	reset();
+	mock.deep_retry = true;
+	mock.stat2 = 0x8;
+	prepare_late();
+	assert(mock.m644 == 0x18 && e9s.cyc.trial_m644 == 0x18);
+	assert(mock.m644_writes == 1 && mock.ws_writes == 1 && !mock.stat2);
+	assert(count(trial_on) == 1 && first(trial_on) < first("deep: wake status clear"));
+	cycle(0, true);
+	assert(e9s.cyc.slept && mock.m644_at_arm == 0x18);
+	assert(!mock.m644 && e9s.cyc.trial_m644 == 0x18);	/* syscore resume */
+	wake_trial();
+	assert(!mock.m644 && !e9s.cyc.trial_m644 && mock.m644_writes == 2);
+	assert(count(trial_off) == 1);
+	scenarios++;
+
+	/* aborted before syscore suspend (the CPU freeze): .wake restores */
+	reset();
+	mock.deep_retry = true;
+	prepare_late();
+	assert(mock.m644 == 0x18);
+	wake_trial();
+	assert(!mock.m644 && !e9s.cyc.trial_m644 && count(trial_off) == 1);
+	scenarios++;
+
+	/* not the retry: nothing written, nothing printed */
+	reset();
+	e9s_wclr_ll = 1;
+	prepare_late();
+	cycle(0, true);
+	assert(!mock.m644_at_arm);
+	wake_trial();
+	assert(!mock.m644_writes && !has("TRIAL ONLY"));
+	scenarios++;
+
+	/* s2idle on a deep retry step cannot happen, and would mask nothing */
+	reset();
+	mock.deep_retry = true;
+	e9s.cyc.deep = false;
+	prepare_late();
+	wake_trial();
+	assert(!mock.m644_writes && !has("TRIAL ONLY"));
+	scenarios++;
+
+	/* no WAKEUP_STAT2 table: not masked, said so, nothing to restore */
+	reset();
+	memset(e9s.wakeup2_irqno, 0, sizeof(e9s.wakeup2_irqno));
+	mock.deep_retry = true;
+	prepare_late();
+	cycle(0, true);
+	wake_trial();
+	assert(!mock.m644_writes && !e9s.cyc.trial_m644);
+	assert(count("deep retry: SPI 422 NOT masked (WAKEUP_STAT2 bits 0, WAKEUP_MASK4 listed)\n") == 1);
+	scenarios++;
+
+	printf("e9810-sleep-undo-test: %u trial mask scenarios passed\n", scenarios);
 }
 
 /* Sol R1-5: the note buffer keeps order and says what it dropped. */
@@ -2100,5 +2223,6 @@ int main(void)
 	test_report_wakeup();
 	test_wake_clear();
 	test_window();
+	test_trial_mask();
 	return 0;
 }

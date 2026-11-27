@@ -702,6 +702,21 @@ static void test_win_show(void)
 	      "room for 8 CPUs and 8 masks");
 }
 
+/* wakewin-a TRIAL ONLY (sleep-1.md 25): SPI 422's WAKEUP_STAT2 bits */
+static void test_stat2_bits_of_spi(void)
+{
+	unsigned int t[32] = { 100, 98, 35, 422, 422, 108 };
+	unsigned int none[32] = { 0 };
+
+	CHECK(e9810_stat2_bits_of_spi(t, 422) == 0x18, "4.9 table: 422 is bits 3 and 4");
+	CHECK(e9810_stat2_bits_of_spi(t, 35) == 0x4, "SPEEDY is bit 2");
+	CHECK(e9810_stat2_bits_of_spi(t, 0) == 0, "SPI 0: the unused entries are not matched");
+	CHECK(e9810_stat2_bits_of_spi(t, 999) == 0, "not in the table");
+	CHECK(e9810_stat2_bits_of_spi(none, 422) == 0, "no table");
+	t[31] = 422;
+	CHECK(e9810_stat2_bits_of_spi(t, 422) == 0x80000018U, "bit 31 too");
+}
+
 int main(int argc, char **argv)
 {
 	test_usb();
@@ -719,6 +734,7 @@ int main(int argc, char **argv)
 	test_pads();
 	test_wake_clear_class();
 	test_win_show();
+	test_stat2_bits_of_spi();
 	printf("e9810-sleep-test: %d checks, %d failures\n", checks, fails);
 	return fails ? 1 : 0;
 }
