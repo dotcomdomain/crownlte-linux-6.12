@@ -2113,7 +2113,7 @@ static int e9s_parse(struct device *dev, struct device_node *np)
 {
 	struct device_node *psci;
 	const char *def = NULL;
-	u32 fn = 0;
+	u32 fn = 0, stat2[32] = { };
 	int n, ret;
 
 	if (of_property_read_u32(np, "samsung,sleep-mode-idx", &e9s.sleep_mode) ||
@@ -2151,13 +2151,19 @@ static int e9s_parse(struct device *dev, struct device_node *np)
 	else if (n > 0)
 		return -EINVAL;
 
-	/* optional, sleep-1.md 23: 4.9 extra_wakeup_stat_irqno wakeup_stat4 */
+	/*
+	 * Diagnostic only (sleep-1.md 23, 23.7): 4.9 extra_wakeup_stat_irqno
+	 * wakeup_stat4. Missing or invalid: one warning, and every WAKEUP_STAT2
+	 * bit is logged raw. Never a probe failure.
+	 */
 	n = of_property_count_u32_elems(np, "samsung,wakeup-stat2-irqno");
-	if (n > 32)
-		return -EINVAL;
-	if (n > 0)
-		of_property_read_u32_array(np, "samsung,wakeup-stat2-irqno",
-					   e9s.wakeup2_irqno, n);
+	if (n > 0 && n <= 32 &&
+	    of_property_read_u32_array(np, "samsung,wakeup-stat2-irqno",
+				       stat2, n))
+		n = -EIO;
+	if (e9810_wakeup_stat2_table(e9s.wakeup2_irqno, stat2, n))
+		dev_warn_once(dev, "samsung,wakeup-stat2-irqno missing or invalid (%d): WAKEUP_STAT2 bits are logged raw\n",
+			      n);
 
 	if (of_property_read_u32(np, "samsung,required-eint-wake-bits",
 				 &e9s.required_wake))

@@ -441,6 +441,34 @@ static inline int e9810_wakeup_stat2_spi(const unsigned int irqno[32],
 	return (int)irqno[bit];
 }
 
+/* The highest GIC SPI (INTID 1019). */
+#define E9810_GIC_SPI_MAX	987
+
+/*
+ * wake31-a fix2 (sleep-1.md 23.7): the optional, diagnostic-only
+ * samsung,wakeup-stat2-irqno table, @n cells read into @dt (or the negative
+ * error of counting them). 1 to 32 cells, each 0 (none) or an SPI up to
+ * E9810_GIC_SPI_MAX, go to @out. Anything else (missing, empty, too long, an
+ * SPI out of range) leaves @out all 0, so every WAKEUP_STAT2 bit is logged
+ * raw, and returns -1 for the driver's one warning. Never a probe failure.
+ */
+static inline int e9810_wakeup_stat2_table(unsigned int out[32],
+					   const unsigned int *dt, int n)
+{
+	int i;
+
+	for (i = 0; i < 32; i++)
+		out[i] = 0;
+	if (n < 1 || n > 32)
+		return -1;
+	for (i = 0; i < n; i++)
+		if (dt[i] > E9810_GIC_SPI_MAX)
+			return -1;
+	for (i = 0; i < n; i++)
+		out[i] = dt[i];
+	return 0;
+}
+
 /*
  * int16 trial sleep plan (DT samsung,trial-sleep-plan; trial DTBs only, never
  * the daily): the verdict of one attempt of a plan step. The driver arms a

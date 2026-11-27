@@ -250,6 +250,67 @@ static void test_wake(void)
 	CHECK(e9810_eint_wake_bits(pend, 0) == 0xff108002, "bank 3, 8 bits only");
 }
 
+/*
+ * wake31-a fix2 (sleep-1.md 23.7): the WAKEUP_STAT2 table from the DT. A bad
+ * one is dropped (all 0: raw logging), never a probe failure.
+ */
+static int stat2_zero(const unsigned int t[32])
+{
+	int i;
+
+	for (i = 0; i < 32; i++)
+		if (t[i])
+			return 0;
+	return 1;
+}
+
+static void stat2_dirty(unsigned int t[32])
+{
+	int i;
+
+	for (i = 0; i < 32; i++)
+		t[i] = 0x5a;
+}
+
+static void test_stat2_table(const unsigned int k49_2[32])
+{
+	unsigned int out[32], in[33] = { 100, 98, 35, 422, 422, 108 };
+	int i;
+
+	stat2_dirty(out);
+	CHECK(!e9810_wakeup_stat2_table(out, in, 6) &&
+	      !memcmp(out, k49_2, sizeof(out)), "STAT2 table: 4.9's 6 cells kept, rest 0");
+	stat2_dirty(out);
+	CHECK(e9810_wakeup_stat2_table(out, in, -22) == -1 && stat2_zero(out),
+	      "STAT2 table: missing (-EINVAL) -> raw");
+	stat2_dirty(out);
+	CHECK(e9810_wakeup_stat2_table(out, in, -61) == -1 && stat2_zero(out),
+	      "STAT2 table: no value (-ENODATA) -> raw");
+	stat2_dirty(out);
+	CHECK(e9810_wakeup_stat2_table(out, in, -5) == -1 && stat2_zero(out),
+	      "STAT2 table: read error -> raw");
+	stat2_dirty(out);
+	CHECK(e9810_wakeup_stat2_table(out, in, 0) == -1 && stat2_zero(out),
+	      "STAT2 table: 0 cells -> raw");
+	stat2_dirty(out);
+	CHECK(e9810_wakeup_stat2_table(out, in, 33) == -1 && stat2_zero(out),
+	      "STAT2 table: 33 cells -> raw, not a probe failure");
+	for (i = 0; i < 32; i++)
+		in[i] = E9810_GIC_SPI_MAX;
+	stat2_dirty(out);
+	CHECK(!e9810_wakeup_stat2_table(out, in, 32) && out[0] == 987 && out[31] == 987,
+	      "STAT2 table: 32 cells of the last SPI kept");
+	in[31] = E9810_GIC_SPI_MAX + 1;
+	stat2_dirty(out);
+	CHECK(e9810_wakeup_stat2_table(out, in, 32) == -1 && stat2_zero(out),
+	      "STAT2 table: an SPI past the GIC -> raw");
+	in[0] = 0;
+	in[31] = 0;
+	stat2_dirty(out);
+	CHECK(!e9810_wakeup_stat2_table(out, in, 32) && !out[0] && out[1] == 987,
+	      "STAT2 table: 0 is 'none'");
+}
+
 static void test_stat(int argc, char **argv)
 {
 	/* 4.9 exynos9810-crownlte_eur_open_26.dts wakeup_stat_irqno */
@@ -274,6 +335,7 @@ static void test_stat(int argc, char **argv)
 	CHECK(e9810_wakeup_stat2_spi(k49_2, 3) == 422, "STAT2 bit 3: BT UART SPI 422");
 	CHECK(e9810_wakeup_stat2_spi(k49_2, 6) == -1, "STAT2 bit 6 has no SPI");
 	CHECK(e9810_wakeup_stat2_spi(k49_2, 32) == -1, "STAT2 out of range");
+	test_stat2_table(k49_2);
 	CHECK(e9810_wakeup_stat_spi(k49, 0) == -1, "bit 0 is the EINT summary");
 	CHECK(e9810_wakeup_stat_spi(k49, 1) == 31, "bit 1 AP RTC alarm SPI 31");
 	CHECK(e9810_wakeup_stat_spi(k49, 14) == 466, "bit 14");
