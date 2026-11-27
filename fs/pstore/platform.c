@@ -411,6 +411,32 @@ static struct console pstore_console = {
 	.index	= -1,
 };
 
+/*
+ * crownlte sleep-1 26 (Documentation/crownlte/sleep-1.md): append @len bytes
+ * of @s to the console record directly, as pstore_console_write() does, but
+ * without the console layer: no printk, no console lock, no other console.
+ * For breadcrumbs written with interrupts off around a firmware sleep call,
+ * where a printk is not allowed. The backend's own lock (ramoops: the
+ * zone's raw spinlock) orders it with console writes. Returns @len, or
+ * -ENODEV when no backend keeps a console record.
+ */
+int pstore_console_crumb(const char *s, size_t len)
+{
+	struct pstore_info *psi = READ_ONCE(psinfo);
+	struct pstore_record record;
+
+	if (!psi || !(psi->flags & PSTORE_FLAGS_CONSOLE) || !len)
+		return -ENODEV;
+	pstore_record_init(&record, psi);
+	record.type = PSTORE_TYPE_CONSOLE;
+	record.buf = (char *)s;
+	record.size = len;
+	if (psi->write(&record))
+		return -EIO;
+	return len;
+}
+EXPORT_SYMBOL_GPL(pstore_console_crumb);
+
 static void pstore_register_console(void)
 {
 	/* Show which backend is going to get console writes. */

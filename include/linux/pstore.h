@@ -210,6 +210,15 @@ struct pstore_info {
 extern int pstore_register(struct pstore_info *);
 extern void pstore_unregister(struct pstore_info *);
 
+#if IS_REACHABLE(CONFIG_PSTORE) && defined(CONFIG_PSTORE_CONSOLE)
+int pstore_console_crumb(const char *s, size_t len);
+#else
+static inline int pstore_console_crumb(const char *s, size_t len)
+{
+	return -ENODEV;
+}
+#endif
+
 struct pstore_ftrace_record {
 	unsigned long ip;
 	unsigned long parent_ip;
