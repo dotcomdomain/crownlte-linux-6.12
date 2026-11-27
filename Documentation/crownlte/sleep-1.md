@@ -3854,3 +3854,277 @@ over the three fixes, all caught. W=1 clean for the three objects. Image from 6c
 bytes), vmlinux `5b23ed9624eb20e10e889845e088941dfec58fd133d726474996cd8aa7abeb89`, System.map
 `f785cf5a86f1898f1aea037120c701b8e1849df6114194d2169d2b868093e937`. No DT change: the sleepu DTB
 stays 83a66b3d. Build only, not run.
+
+## 26. r24: the first real SYS_SLEEP never came back (2026-11-27)
+
+### 26.1 What r24 showed
+
+r24 ran wakewin-a: Image d7b4f077 from 6c5a69dd2, sleepu DTB 83a66b3d. The evidence is on the PC, read only, in
+`tools\trial-romram-20261104\int16-sleepu-r24-run-20261127-002516\`: `pstore\pmsg-ramoops-0`,
+`run-sheet-evidence.txt` and `hang-state.txt`.
+
+- Step 1 (s2idle 15 s): PASS, `suspended 14770 ms ... wake irq 84 s2mps18-irq`.
+- Step 2, try 1 (deep). The console ring holds, in order:
+  - `deep request: deep allowed` (202.736 s);
+  - BT `BT_WAKE 1 -> 0 (reads 0)`;
+  - `UART deep suspend: UCON 0xf3c5 -> 0xf3c0`;
+  - `USI deep stop ... read back 0x4`;
+  - `deep: wake status clear: 0x0/0x0, ...`;
+  - the RTC alarm (+15 s);
+  - `PMIC IRQ wake armed for this suspend #2 (irq 84, gpa0-1)`;
+  - `s3c2410-wdt ... suspend: kept armed, timeout 80 s, WTCON 0xf739`;
+  - the CPU freeze;
+  - from pinctrl's syscore suspend at 202.879 s, `exynos9810 EINT wake: PMU 0x60c 0x0 -> 0x37eb7e39`
+    and the filter line. The filter line is cut at 159 characters by its own 160-byte buffer
+    (`pinctrl-exynos.c` `exynos9810_flt_log()`), not by a lost write.
+- Nothing came after that line:
+  - no `Enabling non-boot CPUs ...`, no thaw line, no note;
+  - no CL0 reset in 80 s, no RTC wake at 15 s, no watch or PID1 return.
+
+  The phone stayed dark for about 19 minutes. Then the owner pressed Power and, if needed, Power + Vol
+  Down; which one worked is not known. The next boot read `RPON`, `sec_debug.rst_stat=0x20000000`.
+  Every trial return reads that (the shim's SWRESET bounce), so it says nothing about the cause. There is
+  no new dmesg record.
+- The silence after the filter line is by design. Syscore and `.enter` lines are notes, printed only at
+  the first thaw CPU_ON (section 18), so the ring alone cannot place the stop.
+- r12 to r23 never reached SYS_SLEEP. Every deep try came back from the firmware at once (psci 0, 0 ms;
+  in r22 and r23 because WAKEUP_STAT was already latched). BT_WAKE low removed that (25.5). r24's try 1
+  is the first deep try that entered SYS_SLEEP for real. Before r24 the power-down, the wake and the
+  cold CPU0 resume had never run on 6.12.
+
+### 26.2 Where it stopped: ranked
+
+**(b) SYS_SLEEP was entered, and the wake never completed. Most likely.**
+
+- The CL0 watchdog lost power or its clock, which is what SYS_SLEEP's TOP power-down does.
+  - It was armed for 80 s and pinged in `.enter` (`exynos9810-sleep.c:1446-1452`).
+  - It resets a SoC that is awake: r16 (`Enabling non-boot CPUs`, then the CL0 reset) and the panic
+    routes (5 of 5).
+  - In 19 minutes it never fired.
+  - 4.9 agrees. Its watchdog syscore resume rewrites WTDAT, WTCNT and WTCON and unmasks the PMU routing
+    after every sleep (K49 `drivers/watchdog/s3c2410_wdt.c:1051-1085`), because the block comes back
+    reset.
+  - F5 of 11.4 did not happen.
+- No source woke the phone. The RTC alarm (+15 s) did not, and probably neither did the owner's tap of
+  Power. At the register level both wake inputs match 4.9:
+  - Both are EINTs: gpa0-1 is the PMIC, gpa2-4 is the power key (required bits 0x100002).
+  - Both are wake-enabled in the 0x60c value that pinctrl installed: 0x37eb7e39, bits 1 and 20 clear.
+  - 0x610 (0xd00f7e7e, bit 0 EINT unmasked) equals 4.9's `wakeup-mask` for mode 8 (3490676350, K49
+    dts:4916-4919).
+  - The PMIC line is level-low on both kernels: 6.12 sleepu DTB `interrupts-extended = <... 0x01
+    0x08>`; K49 `s2mps18_irq.c:310-311` (IRQF_TRIGGER_LOW).
+  - Step 1 proved the alarm path. The alive filter is set to analog, as 4.9 does for sleep.
+- What is left of (b) is below the kernel: the PMU/APM sequence that brings the SoC back (TCXO, the PMIC
+  rails over SPEEDY, CPU0's reset release). Or a power-down sequence that never finished and is stuck
+  before the wake check, such as an LPI or Q-channel that never answered.
+- The tables are not the difference.
+  - Both kernels run `pmucal_lpm_init`, which sets RESET_LPI_TIMEOUT (PMU 0x420): `cal_if_init` ->
+    `pmucal_system_init` (K49 `cal-if.c:408`, 6.12 `cal-if.c:526`).
+  - The `flexpmu_cal_system_exynos9810.h` tables are byte-identical in both trees.
+- Two things differ from 4.9 and could matter to the APM. No source shows that either does.
+  - The CP: 4.9 sleeps with the modem running and checks it (`exynos_check_cp_status()`, K49
+    `exynos-pm.c:293`). 6.12 never boots it.
+  - The ACPM channels 3/8/9/10, which 6.12 quarantines.
+- The crumbs (26.5) separate (b) from (c).
+
+**(c) The phone woke, and the resume died before the first console line. Possible, not excluded.**
+
+- The first printk after a return is the core's `Enabling non-boot CPUs ...`
+  (`kernel/power/suspend.c:538-544`, `kernel/cpu.c:1973`).
+- Before that line come EL3's warm boot, `cpu_resume`, `__cpu_suspend_exit`, the rest of `.enter`,
+  all of syscore resume, and then `arch_suspend_enable_irqs()`.
+- CL0 covered none of that: the block came back reset. Until deepret-a, 6.12 re-armed it only in the
+  device `.resume` (`s3c2410_wdt.c:2720-2735`), and the syscore ping returns -EIO on a stopped block
+  (`s3c2410_wdt.c:1680-1688`). A hang after the wake was therefore silent too, unlike on 4.9 (above).
+- The kernel half of the warm path is proven: C2 power-down and resume through `cpu_resume` on CPU1
+  and the big cores (q22b, q44). The EL3 half after a system power-down is the firmware's, the same
+  as on 4.9.
+- One ordering differs from 4.9. The syscore list runs in registration order.
+  - 4.9's exynos-pm registers at `arch_initcall` (K49 `exynos-pm.c:626`, `:640`). Its CAL exit (pad
+    retention release, bus DRCG) therefore runs before timekeeping, sched_clock and the clockevents
+    (`timekeeping.c:1812-1815`, device_initcall).
+  - 6.12's sleep driver registers at probe (`exynos9810-sleep.c:2639`), so its CAL exit runs last,
+    after:
+    - cpu_pm (GIC-400 distributor restore);
+    - timekeeping;
+    - the MCT broadcast's `tick_resume` (`mct_set_state_shutdown()`, an MCT G_TCON write with a
+      bounded WSTAT poll);
+    - pinctrl.
+  - DRCG is off before the CAL exit, so TOP clocks run ungated.
+  - No access in that list is known to hang. It is the one ordering 4.9 did not have.
+- The MCT FRC is not specific to 6.12.
+  - Mainline 6282edb72bed says Exynos's arch timer counter needs the MCT started.
+  - 4.9 with ARM_ARCH_TIMER registers no MCT clocksource, so nothing restarts the FRC after a sleep
+    (K49 `exynos_mct.c:244-261`).
+  - The udelays in 4.9's CAL resume work, so on both kernels the counter survives or the firmware
+    restarts it.
+  - The crumbs log CNTPCT before and after the call (`dt=`).
+
+**(a) A stall after 202.879 s and before the SMC. Least likely.**
+
+- Everything after the filter line ran in r23 and returned: the rest of syscore suspend, `.enter`'s
+  checks and its watchdog ping, the pad snapshot, the CAL arming and the window reads. r24 ran the same
+  code plus wakewin-a's reads (`e9s_win_rec()` and three alive-GPIO reads).
+- A stall there happens with TOP powered. The CL0 watchdog, armed and pinged in `.enter`, would then
+  reset the phone within 80 s, as in r16. r24 got no reset in 19 minutes.
+- The only stall the watchdog could miss is the PMU's own power-down sequence stopping half-way, and
+  that is (b).
+
+### 26.3 The entry handshake, 4.9 against 6.12
+
+| Field | 4.9 (K49) | 6.12 (deepret-a) |
+|---|---|---|
+| Call path | `exynos_pm_enter()` -> `arm_cpuidle_suspend(133)` (`exynos-pm.c:368`) -> `psci_cpu_suspend_enter()` -> `cpu_suspend(133, psci_suspend_customized_finisher)` (`firmware/psci.c:475-487`) | `e9s_enter()` -> `cpu_suspend(0, e9s_finisher)` (`exynos9810-sleep.c:1531`) |
+| Function | PSCI CPU_SUSPEND, `method = "smc"` | 0xc4000001, checked against the DT and `psci_ops` at probe (`:112`, `:2492-2501`) |
+| power_state | 0x03000000: `PSCI_SYSTEM_SLEEP`, index 133 -> `psci_power_state_pack(0, 0, 3)` (`include/linux/psci.h:20-26`, `firmware/psci.c:446-472`; DT `suspend_psci_idx = <133>`, dts:4879) | 0x03000000 (`:113`, DT `samsung,sleep-psci-state`) |
+| Entry point | `virt_to_phys(cpu_resume)` (`firmware/psci.c:472`) | `__pa_symbol(cpu_resume)` (`:1402`) |
+| Context ID | 0 (`invoke_psci_fn(fn, state, entry, 0)`) | 0 (`__psci_cpu_suspend`) |
+| Finisher argument | 133 (EL3 does not use it) | 0 (EL3 does not use it) |
+| CAL | `cal_pm_enter(8)` in syscore suspend (`exynos-powermode.c:646-668`) | `cal_pm_enter(8)` in `.enter` after every check (`:1195`); the table files are identical |
+| Masks | 0x60c from `exynos_get_eint_wake_mask()`; 0x610/0x614/0x618/0x644 from DT mode 8; IDLE_IP (`exynos-powermode.c:633-656`) | 0x60c from pinctrl's syscore; the same four values and IDLE_IP 0xffffffff (`e9s_write_sleep_masks()`, `:1194`) |
+| CPU INFORM | `CPU_INFORM_SLEEP` (4), written by the CAL | the same, read back (17) |
+| Resume address register | none: neither exynos-pm nor the CAL writes one. After the return 4.9 reads `FLEXPMU_INFORM` (0x880), for debug only (`exynos-pm.c:38`, `:383`, `:644`) | none; the `back` crumb now records 0x880 |
+| After the return | `exynos_wakeup_sys_powerdown()`: `cal_pm_exit()` or `cal_pm_earlywakeup()` (`exynos-powermode.c:673-688`), early in syscore resume (arch_initcall) | the same CAL calls, last in syscore resume (`:1972`), then the CPU0 core-on with its read back, the routing and the ping (`:1998-1999`) |
+| CL0 across the sleep | syscore suspend pets and saves; syscore resume rewrites WTDAT/WTCNT/WTCON and unmasks (`s3c2410_wdt.c:1036-1085`) | kept armed (80 s in the trial); now re-armed at the return (26.5); routing and ping in syscore resume; the run-time timeout restored at the device resume |
+
+Every field that reaches the firmware is the same: the function, power_state, entry point and
+context, the CAL sequence and the masks. No 4.9 step writes a resume address or a PMU INFORM that the
+firmware reads. The differences are all on the kernel side, after the return:
+- the syscore order (26.2 (c));
+- the CL0 re-arm, which 6.12 did only at the device resume.
+
+### 26.4 Ending a dead SYS_SLEEP without the owner
+
+| Option | What it ends | Writes | Status |
+|---|---|---|---|
+| CL0 watchdog across SYS_SLEEP | Nothing. The block is powered down: r24 shows it, and 4.9 rewrites it after every sleep. | - | Not possible |
+| A PMU or APM sleep timeout | No such timeout exists in the sources. The K49 PMU/CAL tables have only RESET_LPI_TIMEOUT (0x420) and the TCXO/EXT_REGULATOR wake durations (`pmucal_lpm_init`), and no wake timer. The APM watchdog belongs to the firmware. | - | Not available |
+| **CL0 re-armed at the first instruction after the return** (deepret-a) | (c). Any hang from the return to the device resume now ends in a CL0 reset at the kept-armed count, then the shim's bounce to Lineage. | CL0 WTDAT/WTCNT/WTCON and the PMU routing bits (0x408/0x40c bit 24), with the values the suspend loaded (4.9 parity) | Implemented, 26.5 |
+| **The SoC RTC alarm as a second wake input** (TRIAL ONLY, not implemented) | (b), but only if the EINT/PMIC path is what failed: this wake does not use gpa0 or the PMIC. | The alive-domain SoC RTC alarm (`rtc@141E0000`, `samsung,exynos8-rtc`, SPI 31; K49 dts:9431-9435), set for about +60 s. 0x610 bit 1 (RTC_ALARM, K49 `wakeup_stat_irqno[1]` = 31) cleared for that one cycle; 4.9 masks it in mode 8. No PMIC, charger, firmware or NVM write. First check, read only, that RTCCON shows the RTC running. | Proposal. It needs the 32 kHz input running in SYS_SLEEP, which the AP alive domain needs anyway. |
+| A PMIC-side reset | The only timer-free one is the manual reset (MRSTB) the owner already does. The K49 S2MPS18 sources have no watchdog or timed-reset register (`s2mps18-private.h`: PWRONSRC 0x10, OFFSRC 0x11, CTRL1 0x14, CTRL2 0x15, RTC alarms 0 and 1). WTSR and SMPL only set what follows a manual reset or a brown-out. ALARM1 power-on (`rtc-s2mps18.c:540-575`, `RTC_WAKE_MASK` in RTC UPDATE) only powers on a phone that is off. | - | No PMIC gate to ask the owner for: none would end SYS_SLEEP |
+
+If the APM never runs the wake sequence (b), nothing found here ends it, in the kernel or in the PMIC.
+Only the owner's Power + Vol Down does. Deep trials stay **attended** until the crumbs show whether
+it is (b) or (c).
+
+### 26.5 deepret-a: crumbs and the CL0 re-arm
+
+**Crumbs (TRIAL ONLY).**
+
+- `pstore_console_crumb()` (`fs/pstore/platform.c:423`) appends a line to the pstore console
+  record the way `pstore_console_write()` does. The line goes through the backend's write and the
+  zone's raw spinlock, without printk, the console lock or any other console.
+- The sleep driver's `e9s_crumb()` (`exynos9810-sleep.c:1374`) writes one line per step, then
+  `mb()`. Its first check is `e9s_plan_running()`, so it writes only while a trial plan runs;
+  daily DTs never write one.
+- Each line reads `crumb: deep <deep request #> <step> cnt=<CNTPCT hex> <fields>`. There are at most
+  8 lines per cycle, each under 192 bytes.
+- The record is 6.12's console zone: ramoops at `@fed10000`, console 16 KB, write-combined.
+  - It survives SYS_SLEEP, because DRAM stays in self-refresh.
+  - It survives the owner's forced restart, as the r17 and r24 tails show.
+  - On the next normal boot 4.9 reads it, read only, as `/sys/fs/pstore/pmsg-ramoops-0`, and
+    `pull-pstore.sh` already copies it.
+- The PMU INFORM registers are not used: a Power + Vol Down is a PMIC cold cycle that clears them
+  (sboot RE: `roadmap/forced-reset-boot-selection.md`, PINRESET), and sboot owns INFORM2/3.
+
+| Step | Where | Fields | If it is the last crumb, the stop is in |
+|---|---|---|---|
+| `enter` | start of `.enter` (`:1421`) | - | `.enter` checks, pad snapshot, CAL arming (pinctrl's line came before `enter`) |
+| `smc` | right before the CNTPCT read and `cpu_suspend()` (`:1527`) | 0x60c, 0x610, WAKEUP_STAT/2 at the call, INFORM0, CL0 timeout | **the firmware call, which never returned.** That is (b), or a death in EL3 or in `cpu_resume` before any C code |
+| `back` | the first code after the return (`:1540`) | ret, the PSCI ret, smc, the ticks across the call (`dt`), WAKEUP_STAT/2 raw (the wake source), INFORM0, FLEXPMU_INFORM 0x880 | the CL0 re-arm (`deep_return`) |
+| `wdt` | after the re-arm (`:1547`); only when CL0 is armed | the `deep_return` result, and the WTCON found (a reset value or not) | **the syscore resumes before the sleep driver's** (cpu_pm/GIC, timekeeping, MCT broadcast, sched_clock, pinctrl). The re-armed CL0 then resets |
+| `sys` | start of the sleep driver's syscore resume (`:1920`) | - | the pad restore |
+| `pads` | after the pad restore (`:1969`) | banks restored and saved, ok | the CAL exit (retention release, DRCG) |
+| `cal` | after `cal_pm_exit()` or `cal_pm_earlywakeup()` (`:1974`) | which one, ret | the rest of syscore resume (CPU0 disarm, routing, ping) |
+| `done` | end of syscore resume (`:2005`) | the CPU0 disarm result | nothing: printk resumes with `Enabling non-boot CPUs ...` |
+
+An early return (the r12-r23 kind) writes all eight crumbs with `dt` near 0. The window and cycle
+lines follow as before.
+
+**The CL0 re-arm (daily and trial).**
+
+- `s3c2410wdt_crownlte_deep_return()` (`s3c2410_wdt.c:1709`) runs in `.enter` right after the
+  `back` crumb, for a deep cycle that made the SMC with CL0 armed (`:1546`).
+- Under `wdt->lock` it compares WTCON's timing, enable, reset and interrupt bits, and WTDAT, with
+  the kept-armed setup. If they differ, the block was reset, and it:
+  - writes the PMU routing first (`s3c2410wdt_route_direct()`);
+  - writes WTDAT, WTCNT and WTCON as the suspend loaded them;
+  - re-checks the recovery.
+- It writes nothing in three cases:
+  - The counter still runs as set up (an early return). It is not reloaded.
+  - No kept-armed suspend is in progress (-EPERM).
+  - The sleep watch's recovery owns CL0, or no reload is allowed any more (-EBUSY). The device resume
+    handles both, as before.
+- The device `.resume` then finds the counter running and goes back to the run-time timeout.
+- A note prints at the first CPU_ON: `deep: CL0 watchdog after the firmware return: WTCON <v>,
+  lost in SYS_SLEEP, re-armed with the suspend's setup`. In the -EBUSY case the note is an error.
+- This is 4.9's syscore resume restore (26.3), moved to the earliest point.
+
+### 26.6 Tests and build
+
+- `e9810-sleep-test.sh`: 849 checks, the undo groups unchanged, plus 10 crumb scenarios:
+  - a real sleep: all 8 crumbs in order, `smc` before the SMC and `back` and later after it, one
+    re-arm after the SMC, the lost-block note;
+  - an early return (no note);
+  - -EBUSY (an error note);
+  - CL0 not armed;
+  - no plan, and the plan done;
+  - a refusal (`enter` only);
+  - no firmware call;
+  - no pstore;
+  - an over-long line.
+
+  New structure checks:
+  - The plan gate is the first statement, and `mb()` follows the write.
+  - In `.enter` the order is `smc`, the CNTPCT read, `cpu_suspend`, the CNTPCT read, `back`, the
+    re-arm, the no-SMC branch.
+  - `e9s_crumb` joins the no-printk list.
+
+  11 mutants: the plan gate, `mb()`, the re-arm conditions, the `sys` crumb, the note, routing, the
+  format and the newline. 10 are caught; the mock cannot see the note's error level.
+- `crownlte-wdt-rearm-test.py`: 200475 checks, 8 new model scenarios, mutants 55 of 55 (6 new). The
+  new scenarios:
+  - a block lost: the same setup comes back, reset at 60 s;
+  - then the device resume: 30 s;
+  - a block kept: nothing written, no extension;
+  - no kept-armed suspend;
+  - the recovery finished, or only published;
+  - the final stop;
+  - no instance.
+- Unchanged and passing: pad restore 39, EINT 102, loglimit, sleep watch, sleepu plan, BT sleep 9,
+  UART resume 9.
+- W=1 clean: `exynos9810-sleep.o`, `s3c2410_wdt.o`, `fs/pstore/platform.o`.
+- Image from deepret-a (`make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, config
+  31502178 unchanged):
+  - Image `2b4941322cec07f0b172b6d0764a0c502165f51cfa1f7b054a1bc104d88922bd` (33808392 bytes);
+  - vmlinux `3156ee04614bbf000f800d47bf0d4021bca3447ee5ca23e1f66628c4274ab178`;
+  - System.map `4fb26d3d40b3ab7ccd1c42f2a3dfd4a5ed70e6279462563f7ab9fd34ab64e40e`.
+- No DT change: the sleepu DTB stays 83a66b3d. Build only, not run.
+
+### 26.7 What an attended r25 must show
+
+- **Run it attended**, with the owner ready for Power + Vol Down (11.5). With the same plan, in case
+  (b) try 1 will probably not return by itself.
+- After any forced restart, read these first, read only:
+  - `pmsg-ramoops-0` (the crumbs);
+  - `/proc/last_kmsg`, the lines `PMIC_PWRONSRC` and `PWRONSRC in PARAM`. 0x08 MRST means the key
+    combination did it; 0x01 PWRON means the Power key (r17 read `0x08 MRST`).
+- The owner notes which press worked.
+
+| Last crumb | Means | Next |
+|---|---|---|
+| `enter` | `.enter` stalled before the call, and the armed, pinged CL0 did not reset | This contradicts 26.2 (a) and (b): check the CL0 route |
+| `smc` | **The SMC never returned: (b)**, or a death in EL3 or `cpu_resume` before C | The APM/PMU side: compare the CP state and the quarantined ACPM channels with 4.9. Use the SoC RTC wake (26.4) to tell (b1) from (b2) |
+| `back` with a large `dt` and `stat` naming the alarm (bit 0, EINT) or the key | The phone woke and came back to C | See the next crumb |
+| `back` or `wdt` last, and the phone then reset itself within about 80 s (shim bounce) | A hang in the syscore resumes before the sleep driver's (26.2 (c)); CL0 caught it | Bisect that group: GIC-400 distributor restore, MCT `tick_resume`, pinctrl |
+| `sys`, `pads` or `cal` last, with a self-reset | That step hangs after a real power-down | Compare that step with 4.9's order (CAL exit first) |
+| `done`, then `Enabling non-boot CPUs ...` and the usual thaw lines | The resume works. Any later stop is in the thaw or the device resume, and both print | Read the thaw lines (F11-F13) and the device lines as usual |
+| `wdt deep_return=1 WTCON found 0x8021` or similar | CL0 was lost in SYS_SLEEP, as expected | - |
+| `wdt deep_return=0` after a `dt` of seconds | The block kept its count across SYS_SLEEP | 26.2 (b)'s CL0 argument is wrong: re-read r24 |
+
+A PASS is the r24 plan with try 1 sleeping to the alarm, in this order:
+- `deep cycle: slept ... wake irq 84`, near 15000 ms;
+- the `back` crumb with `dt=` about 15 s and `stat` bit 0;
+- `wdt deep_return=1` and the note;
+- every thaw line;
+- Bluetooth working.
