@@ -3138,3 +3138,191 @@ System.map `0eb9872e3fcd7e4aad0a79f8b4e5aede0d4e7ae42c54598eafa11ce337dc4f97`. N
 the sleepu DTB stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`.
 Build only, not run. For r22 (23.5): the BT UART is no console, so its lines are as in round
 2. An unmapped WAKEUP_STAT2 bit now shows as the one-line form.
+
+## 24. r22: the wake status is already set before the entry (2026-11-26)
+
+### 24.1 What r22 showed
+
+r22 ran wake31-a 3f048e8df (Image ef040b09 from c4b0d84e8, sleepu DTB 83a66b3d). Evidence (PC,
+read-only): `tools\trial-romram-20261104\int16-sleepu-r22-run-20261126-220045\`
+(`run-sheet-evidence.txt`, `capture.log`, `pstore\`). Step 1 (s2idle 15 s): PASS, `wake irq 84
+s2mps18-irq`. Step 2 (deep), tries 1 and 2, same lines:
+
+- `samsung-uart 10840000.serial: UART deep suspend: UCON 0xf3c5 -> 0xf3c0 (RX/TX IRQ modes off),
+  UINTM 0xf`: the round 2/3 UART change ran (23.7, 23.8).
+- `deep: CPU_SUSPEND fn=0xc4000001 state=0x3000000 0x60c=0x37eb7e39 (required 0x100102)
+  0x610=0xd00f6e7e INFORM=0x4 GRP2 en=0xff wdt armed 80s`, then `deep: before the entry:
+  0x614=0xffff00ff 0x618=0xffff00ff 0x644=0x0; WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0 0x20 0x0
+  0x0`.
+- `deep cycle: slept psci=0 cal=0 WAKEUP_STAT=0x80000000/0x8 EINT_PEND=0x0 0x20 0x0 0x0
+  0x60c=0x37eb7e39 0 ms`, `Resume caused by IRQ 80`, the plan line `suspended 0 ms back -14571
+  ms from the alarm (fired 0) wake irq 0 none ... RETRY: woken-before-the-alarm` (try 2: -14574
+  ms).
+- After resume: `108400c0.usi: USIv2 configured: ... option=00000003`, pads, RC0 link, thaw 8 of
+  8, codec `BOOT_DONE clear`, watch `failed 0`. No hang, no panic.
+
+So the status, and EINT_PEND word 1 = 0x20 (gpa1-5), is set **before** the firmware call, on the
+first deep try of the boot too. `slept` means the call returned through `cpu_resume`: SYS_SLEEP
+was entered and ended at once. `Resume caused by IRQ 80` is only the 23.3 decode of WAKEUP_STAT2
+bit 3: the status was set before the entry, so it does not say what ended this sleep.
+
+### 24.2 How 4.9 and the CAL treat the wake status
+
+- **4.9 never writes WAKEUP_STAT (0x600), WAKEUP_STAT2 (0x640) or a wakeup EINT_PEND bit at a
+  SYS_SLEEP entry or after it.** `exynos_pm_syscore_suspend()` (K49 `exynos-pm.c:291-316`) calls
+  `exynos_prepare_sys_powerdown()` (`exynos-powermode.c:646-659`): the idle-IP masks,
+  `exynos_set_wakeupmask()` (`:633-644`, 0x60c and the `wakeup-masks` column), then
+  `cal_pm_enter()` (`cal-if/cal-if.c:217-220` -> `pmucal_system_enter()`,
+  `pmucal_system.c:15-38`). `exynos_pm_syscore_resume()` (`exynos-pm.c:318-330`) runs
+  `cal_pm_exit()` or `cal_pm_earlywakeup()` (`exynos-powermode.c:673-678`), then
+  `exynos_show_wakeup_reason()` (`exynos-pm.c:196-230`), which only reads (`:216`, `:92-137`,
+  `:167-193`). A grep of K49 `arch/arm64`, `drivers/soc`, `drivers/pinctrl`,
+  `drivers/irqchip`, `drivers/firmware` and `kernel` for `wakeup_stat` finds no other access.
+- **The CAL does not clear them either.** The AP-side SYS_SLEEP sequences
+  (`flexpmu_cal_system_exynos9810.h`, `#ifndef ACPM_FRAMEWORK`): `enter_sleep` (`:125-129`: GRP2
+  enable, GRP1 clear, PMU event enable GRP2), `exit_sleep` (`:1237-1278`: GRP2 off and clear,
+  DRCG, pad retention release) and `earlywkup_sleep` (`:1280-1285`: GRP2 off, GRP1 and GRP4
+  clear). The INTR_GEN "clears" are the PMU_INTR_GEN block at 0x14070000, not the wake status.
+  The APM's own copy (`#else`, not built into the AP kernel): `pmucal_apm_pmu_init`
+  (`:2567-2613`) clears and enables the INTR_GEN groups; `soc_sequencer_sleep_down`
+  (`:2641-2681`) and `soc_sequencer_sleep_up` (`:2683-2714`) touch no 0x600/0x640. The only
+  wake register they write is WAKEUP_MASK bit 31 <- 0 on the way up (`:2684`, also SICD
+  `:2626`, `:2636`, USBL2 `:2757`).
+- So the earlier claim ("neither kernel clears WAKEUP_STAT before entry", 23.2) holds, CAL
+  sequences included. Who clears it on 4.9, if anyone, is outside the sources (APM firmware,
+  EL3, or the PMU itself at the start of its sequence). Which of WAKEUP_STAT, WAKEUP_STAT2 or a
+  live wake input makes the PMU abort or end SYS_SLEEP is not in any source either: no
+  sequence reads 0x600/0x640.
+- **EINT_PEND.** 4.9 clears a wakeup EINT's pending bit only in that EINT's own ack, write 1 to
+  clear (K49 `pinctrl-exynos.c:127-129`). Nothing clears pending bits of masked or unrequested
+  EINTs.
+- **gpa1-5 (EINT_PEND word 1 = 0x20) is not relevant.** It is 0x60c bit 13 (gpa1 is EINT
+  bits 8-15), and 0x60c = 0x37eb7e39 has bit 13 set: masked for the PMU, as 4.9 also sets it
+  for an EINT that is not wake-enabled (`exynos_set_wakeupmask()`). 4.9's decode skips such
+  bits too (`exynos-pm.c:105-106`). The per-bank EINT_MASK in GPIO_ALIVE gates the GIC
+  interrupt, not the PMU wake. It has been pending in every deep cycle since r20, with and
+  without the 0 ms return.
+- **The only kernel clear in tree** is mainline Exynos after a failed entry
+  (`arch/arm/mach-exynos/pm.c:111`, `exynos_pm_central_resume()`: `pmu_raw_writel(0x0,
+  S5P_WAKEUP_STAT)`, "clear the wakeup state register"). That is an older PMU; whether the 9810
+  register takes a write of 0 or of 1 is not documented anywhere available.
+
+**What the pre-entry read cannot tell.** A stale latch fits: the status accumulates (r20 try 2
+had bit 0 *added*: `0x80000001/0x8`), nothing in either kernel clears it, and it can be 0 after
+a boot (r12's aborted cycle read `0x0/0x0`). A live source fits too: the USI stop and the UCON
+change ran before r22's entry, and bit 3 is still there at the call, unchanged. A stale bit
+that the PMU treats as pending would end each SYS_SLEEP at once, exactly as seen; so would a
+live one.
+
+### 24.3 Fix (wakeclr-a, from 3f048e8df)
+
+**eef4e294f `soc: samsung: exynos9810-sleep: clear the PMU wake status before the deep entry`.**
+
+- `e9s_wake_status_clear()` (`exynos9810-sleep.c:1174`), called once in `e9s_enter()`
+  (`:1293`): after the masks are written, the CAL is armed and the last `pm_wakeup_pending()`
+  check has passed, before the log limit decision (so every deep entry clears, logged or not),
+  and before the call. For each of WAKEUP_STAT and WAKEUP_STAT2 that reads non-zero: write 0
+  (mainline's method), read back; if a bit still reads set, write that value back (in case the
+  register is write-1-to-clear) and read back. Then `udelay(100)` (more than three 32.768 kHz
+  periods) and read both again. A word that reads 0 is not written.
+- No new wake mask, no EINT_PEND write, no other register. The masks, the CAL arming and the
+  firmware call are unchanged. A cycle refused or cancelled before that point writes nothing.
+- Daily code path (not trial-gated): it is a fix, not a diagnostic.
+- Residual risk: a wake event that would latch only in the status registers (not in EINT_PEND,
+  not as a live input), arriving in the few microseconds between the last wakeup check and the
+  clear, is lost and the phone sleeps until the next wake. EINTs stay pending in EINT_PEND,
+  which is not touched.
+
+**The r23 line** (a note, under the existing log limit, right after `deep: before the entry`,
+which now shows the state *before* the clear):
+
+`deep: wake status clear: write 0 -> <a>/<b>, write back -> <c>/<d>, 100 us later <e>/<f>
+(<class>); EINT_PEND=<w0> <w1> <w2> <w3>` (on the phone a 0 prints as `0x0`; the host test's
+libc prints `0`)
+
+`<class>` is from the pure helper `e9810_wake_clear_class()` (`exynos9810-sleep.h:495`), the
+worst over both words:
+
+| class | meaning |
+|---|---|
+| `clean` | nothing set before or after |
+| `cleared: stale latch` | bits were set, a write cleared them, none came back in 100 us |
+| `new bits: an event during the entry` | a bit not set before is set at the end |
+| `set again: live source` | a bit a write cleared is set again |
+| `not cleared: read-only or held` | no write cleared a bit and it is still set |
+
+### 24.4 Tests and build
+
+- `e9810-sleep-test.sh`: 836 checks, 0 failures (12 new for the class). Undo test 71 + 21
+  scenarios, the note buffer, the wakeup report, and 9 new wake status clear scenarios
+  (`test_wake_clear()`): r22's state with a write-0 register (one write per word, line
+  `cleared: stale latch`), write-1-to-clear (write back clears), a live STAT2 bit 3 in both
+  models (`set again: live source`), read-only (`not cleared`), a new bit 0 during the settle
+  time, the log limit spent (cleared, no line), a cycle cancelled after the CAL arming (nothing
+  written). The mock PMU accepts writes only to 0x600/0x640 and only between the CAL arming and
+  the SMC. The script checks the call's place in `e9s_enter()` and the settle constant.
+- 12 mutants, all caught: no write back, no settle delay, the late read replaced by the write
+  back read, the clear before the CAL arming, the clear only with the log line, the before line
+  read after the clear, only WAKEUP_STAT cleared, a write of an all-zero word, and four in the
+  class (no STUCK, BACK without the pre bit, first word only, last word wins).
+- W=1 clean for `exynos9810-sleep.o`.
+- Image (`make O=/mnt/ssd/r13-sol-out ARCH=arm64 LLVM=-18 -j2 Image`, crownlte-int14.config
+  31502178 unchanged): `c1baebeeb4679fab4ee158430c5aa04352280e86c1698083c408e14f5e21b91b`
+  (33808392 bytes), vmlinux `baf972ab1ac76db4777e622a688fdce067813088911e94073e3f5d0144326039`,
+  System.map `9072ac5008e0fb2dae7853481be6654361eeb3cc97b5323470d67b5a4d6bd9d7`. No DT change:
+  the sleepu DTB stays `83a66b3d6a30adf52a0997262692a369455989c6573f2fcb38e2f53bcc791687`
+  (`/mnt/ssd/wake31-a-out/sleepu-wake31-a.dtb`). Build only, not run.
+
+### 24.5 What r23 must show
+
+For each logged deep entry, in this order: `UART deep suspend: ...`, `deep: CPU_SUSPEND ...`,
+`deep: before the entry: ...; WAKEUP_STAT=0x80000000/0x8 ...` (expected as in r22), then
+`deep: wake status clear: ...`. Read the class:
+
+- **`cleared: stale latch`, and step 2 sleeps** (`deep cycle: slept ... N ms` with N near 15000,
+  plan line `wake irq 84 s2mps18-irq`, `back ~0 ms from the alarm (fired 1)`, PASS): the stale
+  status was what ended SYS_SLEEP. The resume status is now this sleep's own: expect
+  WAKEUP_STAT bit 0 (EINT) with EINT_PEND word 0 = 0x2 (gpa0-1, the PMIC), and no STAT2 bit 3.
+- **`cleared: stale latch`, but still 0 ms**: the status was stale, and it was not what ended
+  the sleep. The resume status is now meaningful: its bits (and `Resume caused by` /
+  `have no Linux IRQ`) name the real source.
+- **`set again: live source` with `<f>` = 0x8** (STAT2 bit 3 back within 100 us): UART_BT's
+  input to the PMU is still driven after the USI stop and the UCON change. Candidates, in order:
+  1. USI_OPTION bit 0. The stop keeps it (0x3 -> 0x5); 4.9 wrote exactly 0x4 (K49
+     `samsung.c:1581`). Its meaning is not in any 4.9 source (23.6).
+  2. The stop does not hold (the write is not read back at the stop today).
+  3. The other SPI 422 input. 4.9's table maps bits 3 and 4 both to SPI 422, so one of them is
+     probably the UART interrupt request. UINTM 0xf (logged) should keep that low, so RX
+     activity or a flow-control line of the BT chip is the remaining case.
+  To name it, the next build needs a read back of USI_OPTION after the stop (one line next to
+  `UART deep suspend`) and a try with 0x4 written as 4.9 did. r23 itself names only the
+  register and bit and that it is live.
+- **`set again` on WAKEUP_STAT bit 31 only**: bit 31 is a live summary or status flag
+  (23.2), not a source; then look at the resume status of the other bits.
+- **`not cleared: read-only or held`**: neither write reaches the bit. Either the register is
+  read-only from the kernel and only the APM/PMU clears it, or the input was held all along.
+  Next: whether the status changes over the entry at all (compare with the resume value).
+- **`new bits: ...`**: an event in the entry window; the bits name it (bit 0 + EINT_PEND for an
+  EINT).
+- Unchanged from r22: s2idle step 1 PASS with no `UART deep suspend` line, the USI
+  `option=00000003` after deep, pads 17 of 17, RC0 link up, thaw 8 of 8, codec `BOOT_DONE
+  clear`, watch `failed 0`, no `nobody cared`.
+- Not a fault: the clear line is missing for a cycle refused or cancelled before the call (it
+  never cleared), and when the cycle log limit is spent (it still cleared).
+
+### 24.6 Open items
+
+- **Which signal WAKEUP_STAT2 bits 3 and 4 carry, and what WAKEUP_STAT bit 31 means** (23.6).
+  r23's class settles stale vs live for the r22 state. If live, 24.5 lists the next steps.
+- **Whether the 9810 status registers clear on a write of 0 or of 1.** r23's `write 0 ->`
+  value shows it. If write 0 works, the write back never runs.
+- **The residual window of 24.3** (an event that latches only in the status between the last
+  wakeup check and the clear).
+- Carried from 23.6, unchanged: BT cannot wake the phone from deep or s2idle (BT_HOST_WAKE not
+  wake-armed, BT B1); the I2C-mode USIs with `samsung,clkreq-on` (touch 104b00c0, 143600c0, NFC
+  108e00c0); USI_OPTION bit 0 (0x3 vs 4.9's 0x2/0x4); the `5 banks with output DAT not read
+  back` line (name the banks, then their 4.9 PDN entries); UINTSP 0x4 after the clear (UART
+  item); the two SPI chip selects without a power-down state (gpp0-7, gph0-3) and no recovery
+  for a codec reset behind the driver; TX bytes at deep entry for a wake-enabled tty and a
+  stuck RX/TX source with sparse real work (21.5); a board with a UART console behind an
+  Exynos9810 USI with `samsung,clkreq-on` (23.8).
