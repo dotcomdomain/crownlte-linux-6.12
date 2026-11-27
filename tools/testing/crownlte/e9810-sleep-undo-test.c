@@ -43,6 +43,8 @@ typedef unsigned long phys_addr_t;
 #define PMU_WAKEUP_STAT 0x600
 #define PMU_WAKEUP_STAT2 0x640
 #define PMU_WAKEUP_MASK4 0x644
+#define PMU_FLEXPMU_INFORM 0x880
+#define mb() do { } while (0)
 #define E9S_BT_UART_SPI 422
 #define ALIVE_NR_WAKE_BANKS 4
 #define ALIVE_EINT_PEND(b) (0xa00 + 4 * (b))
@@ -142,6 +144,8 @@ struct e9s_cycle {
 	struct e9810_win win;
 	u32 win_gpq0_con, win_gpq0_dat, win_gpa2_dat;
 	u32 trial_m644, trial_m644_was;
+	int wdt_back;
+	u32 wdt_found;
 };
 
 struct e9s_hp {
@@ -174,6 +178,7 @@ static struct {
 	struct e9s_cycle cyc;
 	unsigned int sleep_mode, phycpu[NCPU], cluster_of[NCPU], psci_state;
 	unsigned int plan_n;
+	u32 cnt_deep_req;
 	u32 nr_wmask, wmask_off[4], wmask_val[4];
 	unsigned long intr_gen, alive;
 	u32 wakeup_irqno[32], wakeup2_irqno[32];	/* e9s_report_wakeup() */
@@ -237,6 +242,14 @@ static struct {
 	unsigned int m644_writes;
 	int m644_ret;			/* fix2: a failed write (nothing stored) */
 	u32 m644_stuck;			/* fix2: bits that always read back set */
+	/* sleep-1.md 26: the pstore crumbs and CL0 after the firmware return */
+	char crumbs[16][200];
+	unsigned int ncrumbs, crumb_psci[16];
+	bool no_pstore;
+	bool wdt_on;			/* CL0 kept armed at .enter */
+	int deep_ret;			/* s3c2410wdt_crownlte_deep_return() */
+	u32 wdt_found;
+	unsigned int deep_returns, deep_return_psci;
 } mock;
 
 #define E9S_MAX_WMASK 8
@@ -252,6 +265,18 @@ scnprintf(char *buf, size_t size, const char *fmt, ...)
 	va_start(ap, fmt);
 	n = vsnprintf(buf, size, fmt, ap);
 	va_end(ap);
+	if (n < 0)
+		return 0;
+	return (size_t)n >= size ? (int)size - 1 : n;
+}
+
+static int vscnprintf(char *buf, size_t size, const char *fmt, va_list ap)
+{
+	int n;
+
+	if (!size)
+		return 0;
+	n = vsnprintf(buf, size, fmt, ap);
 	if (n < 0)
 		return 0;
 	return (size_t)n >= size ? (int)size - 1 : n;
@@ -285,6 +310,8 @@ static u32 pmu_rd(u32 off)
 		return mock.stat2;
 	case PMU_EINT_WAKEUP_MASK:
 		return 0;
+	case PMU_FLEXPMU_INFORM:
+		return 0x2;
 	default:
 		assert(false);
 		return 0;
@@ -492,7 +519,33 @@ static bool crownlte_loglimit(int *limit)
 
 static bool s3c2410wdt_crownlte_state(struct crownlte_wdt_state *w)
 {
+	if (mock.wdt_on) {
+		w->enabled = w->reset = true;
+		w->timeout = 80;
+	}
 	return w->enabled;
+}
+
+/* sleep-1.md 26: the CL0 re-arm right after the firmware return */
+static int s3c2410wdt_crownlte_deep_return(u32 *found)
+{
+	mock.deep_returns++;
+	mock.deep_return_psci = mock.psci_calls;
+	*found = mock.wdt_found;
+	return mock.deep_ret;
+}
+
+/* sleep-1.md 26: the pstore console record, written without printk */
+static int pstore_console_crumb(const char *s, size_t len)
+{
+	if (mock.no_pstore)
+		return -ENODEV;
+	assert(mock.ncrumbs < 16 && len && len < sizeof(mock.crumbs[0]));
+	assert(s[len - 1] == '\n' && !memchr(s, '\n', len - 1));
+	memcpy(mock.crumbs[mock.ncrumbs], s, len);
+	mock.crumbs[mock.ncrumbs][len] = 0;
+	mock.crumb_psci[mock.ncrumbs++] = mock.psci_calls;
+	return (int)len;
 }
 
 static int s3c2410wdt_crownlte_ping(void)
@@ -2270,6 +2323,165 @@ static void test_report_wakeup(void)
 	printf("e9810-sleep-undo-test: wakeup report passed\n");
 }
 
+/*
+ * sleep-1.md 26: the crumbs of a deep cycle (trial plan only) and the CL0
+ * re-arm right after the firmware return (every deep cycle with CL0 armed).
+ */
+static unsigned int crumb_steps(const char *want)
+{
+	char buf[128] = "";
+	unsigned int i;
+	size_t n = 0;
+
+	for (i = 0; i < mock.ncrumbs; i++) {
+		const char *p = mock.crumbs[i] + strlen("crumb: deep 7 ");
+		size_t k = strcspn(p, " ");
+		const char *c = strstr(mock.crumbs[i], " cnt=");
+		size_t h;
+
+		assert(!strncmp(mock.crumbs[i], "crumb: deep 7 ", 14));
+		/* "crumb: deep <n> <step> cnt=<hex> <fields>" */
+		assert(c == p + k);
+		c += 5;
+		h = strspn(c, "0123456789abcdef");
+		assert(h && c[h] == ' ' && c[h + 1] != '\n');
+		n += snprintf(buf + n, sizeof(buf) - n, "%s%.*s", i ? "," : "",
+			      (int)k, p);
+	}
+	return !strcmp(buf, want);
+}
+
+static void crumb_cycle(void)
+{
+	e9s.plan_n = 2;
+	e9s.cnt_deep_req = 7;
+	mock.wdt_on = true;
+	cycle(0, true);
+	e9s_notes_flush();
+}
+
+static void test_crumbs(void)
+{
+	unsigned int scenarios = 0, i;
+
+	/* a real SYS_SLEEP: CL0 came back reset and is re-armed at once */
+	reset();
+	mock.deep_ret = 1;
+	mock.wdt_found = 0x8021;
+	crumb_cycle();
+	assert(e9s.cyc.slept && e9s.cyc.wdt_back == 1);
+	assert(crumb_steps("enter,smc,back,wdt,sys,pads,cal,done"));
+	/* smc is the last crumb before the SMC, back the first after it */
+	assert(mock.psci_calls == 1);
+	assert(mock.crumb_psci[0] == 0 && mock.crumb_psci[1] == 0);
+	for (i = 2; i < mock.ncrumbs; i++)
+		assert(mock.crumb_psci[i] == 1);
+	assert(mock.deep_returns == 1 && mock.deep_return_psci == 1);
+	assert(strstr(mock.crumbs[1], " smc cnt=") &&
+	       strstr(mock.crumbs[1], "0x60c=0 0x610=d00f6e7e") &&
+	       strstr(mock.crumbs[1], "wdt=80s\n"));
+	assert(strstr(mock.crumbs[2], "ret=0 psci=0 smc=1 dt=") &&
+	       strstr(mock.crumbs[2], "FLEXPMU_INFORM=2\n"));
+	assert(strstr(mock.crumbs[3], "deep_return=1 WTCON found 8021\n"));
+	assert(strstr(mock.crumbs[6], " cal cnt=") && strstr(mock.crumbs[6], "exit=0\n"));
+	assert(count("deep: CL0 watchdog after the firmware return: WTCON 0x8021, lost in SYS_SLEEP, re-armed with the suspend's setup\n") == 1);
+	scenarios++;
+
+	/* an early return: the counter kept running, nothing written, no line */
+	reset();
+	mock.psci_error = -95;
+	crumb_cycle();
+	assert(e9s.cyc.early && !e9s.cyc.slept && e9s.cyc.wdt_back == 0);
+	assert(crumb_steps("enter,smc,back,wdt,sys,pads,cal,done"));
+	assert(strstr(mock.crumbs[2], "ret=-95 psci=-95 smc=1"));
+	assert(strstr(mock.crumbs[6], "earlywakeup=0\n"));
+	assert(mock.deep_returns == 1 && !has("CL0 watchdog after the firmware return"));
+	scenarios++;
+
+	/* the recovery owns CL0 (or no reload allowed): an error note */
+	reset();
+	mock.deep_ret = -EBUSY;
+	mock.wdt_found = 0;
+	crumb_cycle();
+	assert(count("deep: CL0 watchdog after the firmware return: WTCON 0, not re-armed here (the sleep watch's recovery owns it, or no reload allowed)\n") == 1);
+	scenarios++;
+
+	/* CL0 not armed at .enter: no re-arm, no wdt crumb */
+	reset();
+	e9s.plan_n = 2;
+	e9s.cnt_deep_req = 7;
+	cycle(0, true);
+	assert(!mock.deep_returns && e9s.cyc.wdt_back == -EPERM);
+	assert(crumb_steps("enter,smc,back,sys,pads,cal,done"));
+	scenarios++;
+
+	/* no plan (every daily DT): no crumb, the re-arm still runs */
+	reset();
+	mock.wdt_on = true;
+	mock.deep_ret = 1;
+	cycle(0, true);
+	assert(!mock.ncrumbs && mock.deep_returns == 1 && e9s.cyc.wdt_back == 1);
+	scenarios++;
+
+	/* the plan's last step done: no crumb either */
+	reset();
+	mock.plan_done = true;
+	crumb_cycle();
+	assert(!mock.ncrumbs);
+	scenarios++;
+
+	/* refused before the SMC: the enter crumb only, no re-arm */
+	reset();
+	e9s.cyc.syscore_ready = false;
+	e9s.plan_n = 2;
+	e9s.cnt_deep_req = 7;
+	mock.wdt_on = true;
+	mock.online = 1;
+	assert(enter_irqoff() == -EBUSY);
+	assert(crumb_steps("enter") && !mock.deep_returns && !mock.psci_calls);
+	scenarios++;
+
+	/* no firmware call: the back crumb says smc=0, no re-arm */
+	reset();
+	mock.no_finisher = true;
+	e9s.plan_n = 2;
+	e9s.cnt_deep_req = 7;
+	mock.wdt_on = true;
+	cycle(-EBUSY, true);
+	e9s_notes_flush();
+	assert(!e9s.cyc.smc && !mock.deep_returns);
+	assert(crumb_steps("enter,smc,back"));
+	assert(strstr(mock.crumbs[2], "ret=-95 psci=0 smc=0"));
+	scenarios++;
+
+	/* no pstore console: the cycle is the same */
+	reset();
+	mock.no_pstore = true;
+	mock.deep_ret = 1;
+	crumb_cycle();
+	assert(e9s.cyc.slept && !mock.ncrumbs && mock.deep_returns == 1);
+	scenarios++;
+
+	/* a line longer than the buffer still ends with its newline */
+	reset();
+	e9s.plan_n = 2;
+	e9s.cnt_deep_req = 7;
+	{
+		char big[400];
+
+		memset(big, 'x', sizeof(big) - 1);
+		big[sizeof(big) - 1] = 0;
+		e9s_crumb("long", "%s\n", big);
+		e9s_crumb("short", "%s", "no newline given");
+	}
+	assert(mock.ncrumbs == 2 && strlen(mock.crumbs[0]) == 191);
+	assert(!strcmp(mock.crumbs[1] + strlen(mock.crumbs[1]) - 17,
+		       "no newline given\n"));
+	scenarios++;
+
+	printf("e9810-sleep-undo-test: %u crumb scenarios passed\n", scenarios);
+}
+
 int main(void)
 {
 	test_undo();
@@ -2282,5 +2494,6 @@ int main(void)
 	test_wake_clear();
 	test_window();
 	test_trial_mask();
+	test_crumbs();
 	return 0;
 }

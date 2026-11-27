@@ -52,6 +52,7 @@ sed -n \
 	-e '/^static void e9s_trial_stat2_restore(/,/^}/p' \
 	-e '/^static int e9s_prepare_late(/,/^}/p' \
 	-e '/^static const char \* const e9s_wake_clear_name\[\] = {$/,/^};$/p' \
+	-e '/^static __printf(2, 3) void e9s_crumb(/,/^}/p' \
 	-e '/^static int e9s_enter(/,/^}/p' \
 	-e '/^static void e9s_pads_restart(/,/^}/p' \
 	-e '/^static const char \* const e9s_win_name\[\] = {$/,/^};$/p' \
@@ -66,6 +67,37 @@ for f in e9s_notes_flush e9s_win_put e9s_win_rec e9s_win_report e9s_thaw_logging
 	e9s_enter e9s_pads_restart e9s_wake e9s_syscore_resume; do
 	grep -q "^static [a-z0-9 ]* $f(" "$t/undo-driver.h"
 done
+grep -q '^static __printf(2, 3) void e9s_crumb(' "$t/undo-driver.h"
+# deepret-a (sleep-1.md 26): the crumbs are TRIAL ONLY (plan running, first
+# check), go to pstore without printk and leave the write buffer; in .enter
+# the smc crumb is the last thing before the CNTPCT read and the call, the
+# back crumb the first thing after the read that follows the call, then the
+# CL0 re-arm, all before the no-SMC and the return handling
+sed -n '/^static __printf(2, 3) void e9s_crumb(/,/^}/p' "$driver" |
+	awk '/if \(!e9s_plan_running\(\)\)/{g=NR} /return;/{if (!r) r=NR}
+		/pstore_console_crumb\(buf, n\);/{w=NR} /mb\(\);/{m=NR}
+		/^}/{e=NR} END{exit !(g && r == g + 1 && w && m == w + 1 && e == m + 1)}'
+[ "$(grep -c 'pstore_console_crumb(buf, n);' "$driver")" = 1 ]
+[ "$(grep -c '[^_]pstore_console_crumb(' "$driver")" = 2 ]
+sed -n '/^static int e9s_enter(/,/^}/p' "$driver" |
+	awk '/e9s_crumb\("smc",/{s=NR} /c->cnt0 = __arch_counter_get_cntpct\(\);/{a=NR}
+		/ret = cpu_suspend\(0, e9s_finisher\);/{c=NR}
+		/c->cnt1 = __arch_counter_get_cntpct\(\);/{b=NR}
+		/e9s_crumb\("back",/{k=NR}
+		/c->wdt_back = s3c2410wdt_crownlte_deep_return\(&c->wdt_found\);/{w=NR}
+		/if \(!c->smc\) \{/{n=NR}
+		END{exit !(s && a == s + 3 && c == a + 1 && b == c + 1 && k > b && k < w && w < n)}'
+# the re-arm writes the PMU routing before the count and WTCON (unmasking
+# never delays a reset), all under wdt->lock, then re-checks the recovery
+sed -n '/^int s3c2410wdt_crownlte_deep_return(/,/^}/p' drivers/watchdog/s3c2410_wdt.c |
+	awk '/spin_lock_irqsave\(&wdt->lock, flags\);/{l=NR}
+		/s3c2410wdt_route_direct\(wdt\);/{r=NR}
+		/writel\(wdt->count, wdt->reg_base \+ S3C2410_WTDAT\);/{d=NR}
+		/writel\(wdt->count, wdt->reg_base \+ S3C2410_WTCNT\);/{c=NR}
+		/writel\(wdt->wtcon_armed, wdt->reg_base \+ S3C2410_WTCON\);/{o=NR}
+		/s3c2410wdt_rescue_recheck\(wdt\)/{q=NR}
+		/spin_unlock_irqrestore\(&wdt->lock, flags\);/{u=NR}
+		END{exit !(l && r && d && c && o && q && u && l < r && r < d && d < c && c < o && o < q && q < u)}'
 # fix2 (sleep-1.md 20.6): .prepare checks the restart route before any
 # other late check; .wake restarts last, after the thaw report
 grep -q '^	if (!e9s_restart_route_ok())$' "$driver"
@@ -179,6 +211,8 @@ done > "$t/irqoff.c"
 for f in $irqoff; do
 	grep -q "^static [a-z0-9 ]* $f(" "$t/irqoff.c"
 done
+sed -n '/^static __printf(2, 3) void e9s_crumb(/,/^}/p' "$driver" >> "$t/irqoff.c"
+grep -q 'void e9s_crumb(' "$t/irqoff.c"
 if grep -nE '(^|[^a-z0-9_])(pr_[a-z]+|printk[a-z_]*|dev_[a-z]+|pm_pr_dbg)\(' "$t/irqoff.c"; then
 	echo "e9810-sleep-test: printk in an interrupts-off function" >&2
 	exit 1

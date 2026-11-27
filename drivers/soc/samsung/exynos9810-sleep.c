@@ -78,6 +78,7 @@
 #include <linux/of_platform.h>
 #include <linux/panic.h>
 #include <linux/platform_device.h>
+#include <linux/pstore.h>
 #include <linux/psci.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
@@ -129,6 +130,7 @@
 #define PMU_WAKEUP_STAT2		0x0640
 #define PMU_WAKEUP_MASK4		0x0644	/* masks WAKEUP_STAT2 (4.9 wakeup-mask4) */
 #define PMU_CPU_INFORM(p)		(0x0860 + 4 * (p))
+#define PMU_FLEXPMU_INFORM		0x0880	/* K49 exynos-pm.c:38, read after the return */
 #define PMU_EMBEDDED_G3D_STATUS		0x4044
 #define PMU_EVENT_INT_EN_GRP2		0x7f08
 #define PMU_CPU_STATUS_ON		0xf
@@ -239,6 +241,9 @@ struct e9s_cycle {
 	u64 cnt0, cnt1;			/* CNTPCT around the SMC */
 	bool wdt_armed;			/* int16: CL0 watchdog armed at .enter */
 	unsigned int wdt_timeout;	/* its timeout then, seconds */
+	/* sleep-1.md 26: s3c2410wdt_crownlte_deep_return() after the SMC */
+	int wdt_back;			/* 1 re-armed, 0 kept, <0 not done */
+	u32 wdt_found;			/* WTCON found then */
 	bool ll;			/* the log limit allowed the CPU_SUSPEND line */
 	bool thaw_log;			/* log the non-boot CPUs' return */
 	int core_step;			/* suspend_syscore_step() when .enter was skipped */
@@ -1356,6 +1361,38 @@ static const char * const e9s_wake_clear_name[] = {
 	[E9810_WCLR_STUCK] = "not cleared: read-only or held",
 };
 
+/*
+ * sleep-1.md 26, TRIAL ONLY (while a trial plan runs): breadcrumbs of a deep
+ * cycle, written straight into the pstore console record with
+ * pstore_console_crumb(): no printk, since they run with interrupts off,
+ * right before the SMC and right after it. The record survives SYS_SLEEP
+ * (DRAM in self-refresh) and the owner's forced restart (r17, r24: the
+ * 6.12 console tail read by 4.9 as pmsg-ramoops-0), so the last crumb read
+ * on the next normal boot says how far the entry or the resume got. At most
+ * eight short lines per deep cycle; nothing without a plan (daily DTs).
+ */
+static __printf(2, 3) void e9s_crumb(const char *step, const char *fmt, ...)
+{
+	char buf[192];
+	va_list ap;
+	int n;
+
+	if (!e9s_plan_running())
+		return;
+	n = scnprintf(buf, sizeof(buf), "crumb: deep %u %s cnt=%llx ",
+		      e9s.cnt_deep_req, step, __arch_counter_get_cntpct());
+	va_start(ap, fmt);
+	n += vscnprintf(buf + n, sizeof(buf) - n, fmt, ap);
+	va_end(ap);
+	if (n && buf[n - 1] != '\n') {	/* truncated: end the line */
+		if (n < (int)sizeof(buf) - 1)
+			n++;
+		buf[n - 1] = '\n';
+	}
+	pstore_console_crumb(buf, n);
+	mb();	/* out of the write buffer before the SMC or a stall */
+}
+
 /* The finisher: 4.9 psci_suspend_customized_finisher(), no printk (RCU idle). */
 static int e9s_finisher(unsigned long arg)
 {
@@ -1381,6 +1418,7 @@ static int e9s_enter(suspend_state_t state)
 
 	c->enter_called = true;
 	e9s_win_rec(E9810_WIN_ENTER, 0);	/* sleep-1.md 25 */
+	e9s_crumb("enter", "syscore suspend done\n");	/* sleep-1.md 26 */
 	if (!c->syscore_ready) {
 		e9s_refuse(E9810_REF_CAL);
 		return -EBUSY;
@@ -1485,9 +1523,30 @@ static int e9s_enter(suspend_state_t state)
 
 	c->wdt_armed = w.enabled;
 	c->wdt_timeout = w.timeout;
+	/* sleep-1.md 26: the last crumb before the firmware call */
+	e9s_crumb("smc", "0x60c=%x 0x610=%x stat=%x/%x INFORM=%x wdt=%us\n",
+		  c->wmask_60c, c->m610, c->ws_late[0], c->ws_late[1],
+		  c->inform0, w.enabled ? w.timeout : 0);
 	c->cnt0 = __arch_counter_get_cntpct();
 	ret = cpu_suspend(0, e9s_finisher);
 	c->cnt1 = __arch_counter_get_cntpct();
+	/*
+	 * sleep-1.md 26: the first kernel code after the return. The crumb
+	 * first (reads only), then CL0: a SYS_SLEEP that reset the block
+	 * leaves no watchdog until the device resume; put the kept-armed
+	 * setup back now (4.9 did it in syscore resume, before any device
+	 * resume), so a hang in the rest of the resume ends in a reset.
+	 */
+	e9s_crumb("back", "ret=%d psci=%d smc=%d dt=%llx stat=%x/%x INFORM=%x FLEXPMU_INFORM=%x\n",
+		  ret, c->psci_ret, c->smc, c->cnt1 - c->cnt0,
+		  pmu_rd(PMU_WAKEUP_STAT), pmu_rd(PMU_WAKEUP_STAT2),
+		  pmu_rd(PMU_CPU_INFORM(phy)), pmu_rd(PMU_FLEXPMU_INFORM));
+	c->wdt_back = -EPERM;
+	if (c->smc && c->wdt_armed) {
+		c->wdt_back = s3c2410wdt_crownlte_deep_return(&c->wdt_found);
+		e9s_crumb("wdt", "deep_return=%d WTCON found %x\n",
+			  c->wdt_back, c->wdt_found);
+	}
 
 	if (!c->smc) {
 		e9s_cal_cancel(phy, "no firmware call");
@@ -1857,6 +1916,14 @@ static void e9s_syscore_resume(void)
 		e9s_thaw_log_decide(!c->cal_ret);
 		return;
 	}
+	/* sleep-1.md 26: the other syscore resumes (GIC, timekeeping, ...) returned */
+	e9s_crumb("sys", "syscore resume\n");
+	if (c->wdt_back == 1 || c->wdt_back == -EBUSY)
+		e9s_note(c->wdt_back != 1,
+			 "deep: CL0 watchdog after the firmware return: WTCON %#x, %s\n",
+			 c->wdt_found, c->wdt_back == 1 ?
+			 "lost in SYS_SLEEP, re-armed with the suspend's setup" :
+			 "not re-armed here (the sleep watch's recovery owns it, or no reload allowed)");
 
 	/* Capture the wake status before the CAL exit sequence. */
 	c->wakeup_stat = pmu_rd(PMU_WAKEUP_STAT);
@@ -1899,9 +1966,12 @@ static void e9s_syscore_resume(void)
 	if (c->early)
 		e9s_note(false, "deep undo: CPU_SUSPEND returned %d, running CAL earlywakeup\n",
 			 c->psci_ret);
+	e9s_crumb("pads", "restored %d of %d ok=%d\n", c->pads_restored,
+		  c->pads_saved, pads_ok);
 	ret = c->early ? cal_pm_earlywakeup(e9s.sleep_mode) :
 			 cal_pm_exit(e9s.sleep_mode);
 	c->cal_ret = ret;
+	e9s_crumb("cal", "%s=%d\n", c->early ? "earlywakeup" : "exit", ret);
 	if (ret)
 		e9s_fault(E9810_FAULT_CAL_EXIT);
 	/*
@@ -1932,6 +2002,7 @@ static void e9s_syscore_resume(void)
 			 ret, ret2);
 	e9s_report_wakeup(c);
 	e9s_thaw_log_decide(!ret && !ret2);
+	e9s_crumb("done", "disarm=%d; next: Enabling non-boot CPUs\n", ret2);
 }
 
 static struct syscore_ops e9s_syscore_ops = {
