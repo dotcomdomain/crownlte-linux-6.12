@@ -3847,4 +3847,10 @@ of cfacf5b64, then this section.
 - **R1-5 (verdict).** 25.8 now says that a 15 s alarm with the 80 s watchdog gives `INCONCLUSIVE:
   watchdog-not-tested`, and that the duration and wake irq answer r24's question.
 
-No DT change.
+Tests: `e9810-sleep-test.sh` 849 checks, the undo test (trial 9), BT sleep 9, UART resume 9 / ops
+17 / startup 9, pad restore 39, EINT 102, sleep watch, loglimit, sleepu plan: all pass. 15 mutants
+over the three fixes, all caught. W=1 clean for the three objects. Image from 6c5a69dd2 (config
+31502178 unchanged): `d7b4f07725d8cffae9733af4a2e01c0d5d3e94b4cbe076dbe423ad17e7861b7e` (33808392
+bytes), vmlinux `5b23ed9624eb20e10e889845e088941dfec58fd133d726474996cd8aa7abeb89`, System.map
+`f785cf5a86f1898f1aea037120c701b8e1849df6114194d2169d2b868093e937`. No DT change: the sleepu DTB
+stays 83a66b3d. Build only, not run.
