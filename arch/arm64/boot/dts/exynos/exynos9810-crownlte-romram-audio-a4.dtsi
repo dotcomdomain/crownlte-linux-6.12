@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM audio stage A4a (codec-only headset tone, owner gate G2), as
+ * a path overlay on the flat v23a DTS. Needs
+ * exynos9810-crownlte-romram-audio-a2.dtsi (label abox_a2: the A2 gate,
+ * 700 s watchdog deadline) and exynos9810-crownlte-romram-audio-a3.dtsi
+ * (label codec: the CS47L93 on SPI USI01, LDO34 policy, A3 self-test at
+ * 115 s, which A4a requires to have passed).
+ *
+ *  - /audio-a4a: three 3 s, 1 kHz tones (Tone Generator 1 -> HPOUT2L/R,
+ *    -40 dB digital, compile-time cap) at 150, 190 and 230 s boot time,
+ *    each announced at -5 s ("tone in 5 s"). MCLK1 = AP CLKOUT0 = PMU
+ *    0x14060a00 select TCXO (26 MHz) + enable, restored after each tone,
+ *    as the 4.9 star-madera "xclkout" clock (OSC_AUD, clocks <26 921>).
+ *    No pin setup: the CLKOUT0 pad is not a GPIO function in 4.9 (the
+ *    aud-codec-mclk group gpb0-0 has no user there).
+ *
+ * Nothing else changes: no amp node, no ASoC card, codec node as A3.
+ * See Documentation/crownlte/audio-a4.md.
+ */
+
+/ {
+	audio-a4a {
+		compatible = "samsung,exynos9810-audio-a4a";
+		samsung,codec = <&codec>;
+		samsung,abox-a2-guard = <&abox_a2>;
+		samsung,pmu-syscon = <&{/soc@0/system-controller@14060000}>;
+		samsung,audio-a4a-tone-ms = <150000 190000 230000>;
+		status = "okay";
+	};
+};

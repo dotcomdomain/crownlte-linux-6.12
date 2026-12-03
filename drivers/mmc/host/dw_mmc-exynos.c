@@ -10,6 +10,7 @@
 #include <linux/clk.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
+#include <linux/mmc/slot-gpio.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
@@ -40,6 +41,10 @@ struct dw_mci_exynos_priv_data {
 	u32				ddr_timing;
 	u32				hs400_timing;
 	u32				tuned_sample;
+	bool				is_9810;
+	bool				uhs_tuned;
+	u32				sdr50_timing;
+	u32				sdr104_timing;
 	u32				cur_speed;
 	u32				dqs_delay;
 	u32				saved_dqs_en;
@@ -70,6 +75,10 @@ static struct dw_mci_exynos_compatible {
 		.ctrl_type	= DW_MCI_TYPE_EXYNOS7,
 	}, {
 		.compatible	= "samsung,exynos7-dw-mshc-smu",
+		.ctrl_type	= DW_MCI_TYPE_EXYNOS7_SMU,
+	}, {
+		/* Exynos9810 (crownlte microSD): the exynos7 SMU IP, 4.9 SMU bypass */
+		.compatible	= "samsung,exynos9810-dw-mshc-smu",
 		.ctrl_type	= DW_MCI_TYPE_EXYNOS7_SMU,
 	}, {
 		.compatible	= "samsung,exynos7870-dw-mshc",
@@ -109,6 +118,22 @@ static void dw_mci_exynos_config_smu(struct dw_mci *host)
 	 * If Exynos is provided the Security management,
 	 * set for non-ecryption mode at this time.
 	 */
+	/*
+	 * Exynos9810: exactly the 4.9 exynos_mmc_smu_entry0_init() (no SMU
+	 * device): sector 0..~0 for every LUN, bypass in both worlds.
+	 */
+	if (of_device_is_compatible(host->dev->of_node,
+				    "samsung,exynos9810-dw-mshc-smu")) {
+		mci_writel(host, MPSBEGIN0, 0);
+		mci_writel(host, MPSEND0, 0xffffffff);
+		mci_writel(host, MPSLUN0, 0xff);
+		mci_writel(host, MPSCTRL0, SDMMC_MPSCTRL_SECURE_READ_BIT |
+			   SDMMC_MPSCTRL_SECURE_WRITE_BIT |
+			   SDMMC_MPSCTRL_NON_SECURE_READ_BIT |
+			   SDMMC_MPSCTRL_NON_SECURE_WRITE_BIT |
+			   SDMMC_MPSCTRL_VALID);
+		return;
+	}
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS5420_SMU ||
 		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
 		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7870_SMU) {
@@ -167,7 +192,18 @@ static void dw_mci_exynos_set_clksel_timing(struct dw_mci *host, u32 timing)
 	else
 		clksel = mci_readl(host, CLKSEL);
 
-	clksel = (clksel & ~SDMMC_CLKSEL_TIMING_MASK) | timing;
+	if (priv->is_9810)
+		/*
+		 * 4.9 Exynos9810: the timing field includes the fine drive
+		 * (bits 23:22, 0 in every 4.9 crownlte timing) and the
+		 * ultra-low-power bits 30/19 are cleared outside HS400 (an
+		 * SD host never runs HS400).
+		 */
+		clksel = (clksel & ~(SDMMC_CLKSEL_TIMING_MASK |
+				     SDMMC_CLKSEL_CCLK_FINE_DRIVE(3) |
+				     SDMMC_CLKSEL_ULP_MASK)) | timing;
+	else
+		clksel = (clksel & ~SDMMC_CLKSEL_TIMING_MASK) | timing;
 
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7 ||
 		priv->ctrl_type == DW_MCI_TYPE_EXYNOS7_SMU ||
@@ -353,6 +389,19 @@ static void dw_mci_exynos_set_ios(struct dw_mci *host, struct mmc_ios *ios)
 		break;
 	case MMC_TIMING_UHS_SDR104:
 	case MMC_TIMING_UHS_SDR50:
+		if (priv->is_9810) {
+			/*
+			 * 4.9: the mode's own timing (SDR50 <3 0 4 2>,
+			 * SDR104 <3 0 3 0>), its sample replaced by the tuned
+			 * one once tuning found one for this card.
+			 */
+			clksel = timing == MMC_TIMING_UHS_SDR104 ?
+				 priv->sdr104_timing : priv->sdr50_timing;
+			if (priv->uhs_tuned)
+				clksel = SDMMC_CLKSEL_UP_SAMPLE(clksel,
+							 priv->tuned_sample);
+			break;
+		}
 		clksel = (priv->sdr_timing & 0xfff8ffff) |
 			(priv->ciu_div << 16);
 		break;
@@ -363,6 +412,14 @@ static void dw_mci_exynos_set_ios(struct dw_mci *host, struct mmc_ios *ios)
 	default:
 		clksel = priv->sdr_timing;
 	}
+
+	/*
+	 * A tuned sample belongs to one card in one UHS mode: any other mode
+	 * (card init after insert, power cycle, fallback) forgets it, the next
+	 * tuning sets it again.
+	 */
+	if (timing != MMC_TIMING_UHS_SDR104 && timing != MMC_TIMING_UHS_SDR50)
+		priv->uhs_tuned = false;
 
 	/* Set clock timing for the requested speed mode*/
 	dw_mci_exynos_set_clksel_timing(host, clksel);
@@ -391,6 +448,7 @@ static int dw_mci_exynos_parse_dt(struct dw_mci *host)
 		if (of_device_is_compatible(np, exynos_compat[idx].compatible))
 			priv->ctrl_type = exynos_compat[idx].ctrl_type;
 	}
+	priv->is_9810 = of_device_is_compatible(np, "samsung,exynos9810-dw-mshc-smu");
 
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS4412)
 		priv->ciu_div = EXYNOS4412_FIXED_CIU_CLK_DIV - 1;
@@ -407,6 +465,18 @@ static int dw_mci_exynos_parse_dt(struct dw_mci *host)
 		return ret;
 
 	priv->sdr_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
+
+	if (priv->is_9810) {
+		/* 4.9: absent mode timing -> the SDR timing */
+		priv->sdr50_timing = priv->sdr_timing;
+		priv->sdr104_timing = priv->sdr_timing;
+		if (!of_property_read_u32_array(np, "samsung,dw-mshc-sdr50-timing",
+						timing, 2))
+			priv->sdr50_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
+		if (!of_property_read_u32_array(np, "samsung,dw-mshc-sdr104-timing",
+						timing, 2))
+			priv->sdr104_timing = SDMMC_CLKSEL_TIMING(timing[0], timing[1], div);
+	}
 
 	ret = of_property_read_u32_array(np,
 			"samsung,dw-mshc-ddr-timing", timing, 2);
@@ -558,6 +628,7 @@ static int dw_mci_exynos_execute_tuning(struct dw_mci_slot *slot, u32 opcode)
 	if (found >= 0) {
 		dw_mci_exynos_set_clksmpl(host, found);
 		priv->tuned_sample = found;
+		priv->uhs_tuned = true;
 	} else {
 		ret = -EIO;
 		dev_warn(&mmc->class_dev,
@@ -644,6 +715,30 @@ static const struct dw_mci_drv_data exynos_drv_data = {
 	.prepare_hs400_tuning	= dw_mci_exynos_prepare_hs400_tuning,
 };
 
+/*
+ * crownlte int15: Exynos9810 (the microSD host, 4.9 dwmmc2 = "mshc2"). 4.9
+ * gave it exynos_dwmmc_caps[2] = MMC_CAP_CMD23 (dw_mmc-exynos.c:1624-1629;
+ * the 6.12 DT has no mshc alias, so caps[0], the eMMC channel's 8-bit and
+ * 1.8 V DDR, would apply: not used here), DT supports-highspeed = SD and
+ * MMC high speed (4.9 dw_mmc.c:3942-3945), the card-detect GPIO as a wake
+ * source (enable_irq_wake(), 4.9 dw_mmc-exynos.c:1455-1460, set at probe
+ * below), no slot power-up before the first card scan (4.9 card-detect-gpio
+ * -> MMC_CAP2_NO_PRESCAN_POWERUP, dw_mmc.c:3971-3975: no rail is switched
+ * at boot without a card) and the 4.9 signal voltage switch order
+ * (dw_mmc.c dw_mci_vswitch_49_settle()).
+ */
+static const struct dw_mci_drv_data exynos9810_drv_data = {
+	.common_caps		= MMC_CAP_CMD23 | MMC_CAP_MMC_HIGHSPEED |
+				  MMC_CAP_CD_WAKE,
+	.common_caps2		= MMC_CAP2_NO_PRESCAN_POWERUP,
+	.vswitch_49		= true,
+	.init			= dw_mci_exynos_priv_init,
+	.set_ios		= dw_mci_exynos_set_ios,
+	.parse_dt		= dw_mci_exynos_parse_dt,
+	.execute_tuning		= dw_mci_exynos_execute_tuning,
+	.prepare_hs400_tuning	= dw_mci_exynos_prepare_hs400_tuning,
+};
+
 static const struct dw_mci_drv_data artpec_drv_data = {
 	.common_caps		= MMC_CAP_CMD23,
 	.init			= dw_mci_exynos_priv_init,
@@ -669,6 +764,8 @@ static const struct of_device_id dw_mci_exynos_match[] = {
 			.data = &exynos_drv_data, },
 	{ .compatible = "samsung,exynos7870-dw-mshc",
 			.data = &exynos_drv_data, },
+	{ .compatible = "samsung,exynos9810-dw-mshc-smu",
+			.data = &exynos9810_drv_data, },
 	{ .compatible = "samsung,exynos7870-dw-mshc-smu",
 			.data = &exynos_drv_data, },
 	{ .compatible = "axis,artpec8-dw-mshc",
@@ -697,6 +794,17 @@ static int dw_mci_exynos_probe(struct platform_device *pdev)
 		pm_runtime_put_noidle(&pdev->dev);
 
 		return ret;
+	}
+
+	/* 4.9: the card-detect interrupt wakes the system, from probe on */
+	if (drv_data == &exynos9810_drv_data) {
+		struct dw_mci *host = platform_get_drvdata(pdev);
+
+		if (host && host->slot) {
+			ret = mmc_gpio_set_cd_wake(host->slot->mmc, true);
+			if (ret)
+				dev_warn(&pdev->dev, "card detect wake: %d\n", ret);
+		}
 	}
 
 	return 0;

@@ -351,15 +351,28 @@ err:
 static int __maybe_unused madera_runtime_suspend(struct device *dev)
 {
 	struct madera *madera = dev_get_drvdata(dev);
+	int ret;
 
 	dev_dbg(madera->dev, "Entering sleep mode\n");
 
 	regcache_cache_only(madera->regmap, true);
-	regcache_mark_dirty(madera->regmap);
 	regcache_cache_only(madera->regmap_32bit, true);
-	regcache_mark_dirty(madera->regmap_32bit);
 
-	regulator_disable(madera->dcvdd);
+	/*
+	 * If DCVDD did not go off the chip may still be powered with its
+	 * registers intact: stay active (regmaps live, cache not dirtied) and
+	 * report the failure instead of claiming to be suspended.
+	 */
+	ret = regulator_disable(madera->dcvdd);
+	if (ret) {
+		dev_err(dev, "Failed to disable DCVDD: %d, staying active\n", ret);
+		regcache_cache_only(madera->regmap_32bit, false);
+		regcache_cache_only(madera->regmap, false);
+		return ret;
+	}
+
+	regcache_mark_dirty(madera->regmap);
+	regcache_mark_dirty(madera->regmap_32bit);
 
 	return 0;
 }

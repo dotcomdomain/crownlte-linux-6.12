@@ -214,6 +214,19 @@ extern suspend_state_t mem_sleep_default;
  */
 extern void suspend_set_ops(const struct platform_suspend_ops *ops);
 extern int suspend_valid_only_mem(suspend_state_t state);
+/*
+ * crownlte (Exynos 9810) sleep-1, Documentation/crownlte/sleep-1.md:
+ * suspend_set_ops_mem_default() registers @ops like suspend_set_ops() but
+ * keeps "s2idle" as the default mem_sleep unless @deep_default (a
+ * mem_sleep_default= on the command line still wins either way).
+ * suspend_set_mem_arbiter() installs a callback that pm_suspend() asks
+ * before every PM_SUSPEND_MEM ("deep") request; it returns PM_SUSPEND_MEM
+ * to go ahead or PM_SUSPEND_TO_IDLE to demote this one request to s2idle.
+ * NULL removes it. Any other return value is treated as PM_SUSPEND_TO_IDLE.
+ */
+extern void suspend_set_ops_mem_default(const struct platform_suspend_ops *ops,
+					bool deep_default);
+extern void suspend_set_mem_arbiter(suspend_state_t (*fn)(void));
 
 extern unsigned int pm_suspend_global_flags;
 
@@ -351,6 +364,9 @@ static inline bool pm_suspend_no_platform(void) { return false; }
 static inline bool pm_suspend_default_s2idle(void) { return false; }
 
 static inline void suspend_set_ops(const struct platform_suspend_ops *ops) {}
+static inline void suspend_set_ops_mem_default(const struct platform_suspend_ops *ops,
+					       bool deep_default) {}
+static inline void suspend_set_mem_arbiter(suspend_state_t (*fn)(void)) {}
 static inline int pm_suspend(suspend_state_t state) { return -ENOSYS; }
 static inline bool sync_on_suspend_enabled(void) { return true; }
 static inline bool idle_should_enter_s2idle(void) { return false; }
@@ -358,6 +374,16 @@ static inline void __init pm_states_init(void) {}
 static inline void s2idle_set_ops(const struct platform_s2idle_ops *ops) {}
 static inline void s2idle_wake(void) {}
 #endif /* !CONFIG_SUSPEND */
+
+#if defined(CONFIG_SUSPEND) && defined(CONFIG_PM_DEBUG)
+/* One suspend-to-RAM at a pm_test level, for in-kernel self-tests. */
+extern int pm_suspend_test_level(const char *level, unsigned int delay_s);
+#else
+static inline int pm_suspend_test_level(const char *level, unsigned int delay_s)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 /* struct pbe is used for creating lists of pages that should be restored
  * atomically during the resume from disk, because the page frames they have

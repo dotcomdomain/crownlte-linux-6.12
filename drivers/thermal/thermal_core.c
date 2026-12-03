@@ -329,7 +329,14 @@ static void thermal_zone_broken_disable(struct thermal_zone_device *tz)
 static void thermal_zone_device_set_polling(struct thermal_zone_device *tz,
 					    unsigned long delay)
 {
-	if (delay > HZ)
+	/*
+	 * crownlte eff-1: ">=" instead of ">", so 1 s polling (all four
+	 * Exynos9810 TMU zones; 4.9 polled only BIG and took LITTLE, G3D and
+	 * ISP from TMU interrupts) is rounded to whole seconds as well and the
+	 * zones that poll from one CPU share one wakeup. Passive polling
+	 * (< 1 s) stays exact.
+	 */
+	if (delay >= HZ)
 		delay = round_jiffies_relative(delay);
 
 	mod_delayed_work(thermal_wq, &tz->poll_queue, delay);

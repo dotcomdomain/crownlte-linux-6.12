@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0
+/* COMPILE CHECK ONLY, never packed: the hw4 trial DTB with G-SD, G-OTG and G-USBC-IRQ open. */
+#include "exynos9810-crownlte-romram-v23a-hw4.dts"
+#include "exynos9810-crownlte-hw3-sd-armed.dtsi"
+#include "exynos9810-crownlte-hw4-usb-armed.dtsi"

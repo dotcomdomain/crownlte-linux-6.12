@@ -28,33 +28,7 @@ bool cal_if_is_initialized(void)
 }
 EXPORT_SYMBOL_GPL(cal_if_is_initialized);
 
-static unsigned int cal_hw_clock_enabled(unsigned int id)
-{
-	struct cmucal_clk *clk = cmucal_get_node(id);
-	if (!clk)
-		return 0;
-	if (IS_GATE(id))
-		return !!ra_get_value(id);
-	if (IS_QCH(id) && clk->offset)
-		return !!get_value(clk->offset, clk->shift, clk->width);
-	if (IS_PLL(id) && clk->enable)
-		return !!get_value(clk->enable, clk->e_shift, clk->e_width);
-	return 0;
-}
-unsigned int cal_clk_is_enabled(unsigned int id)
-{
-	struct vclk *vclk;
-	unsigned int i;
-	if (!IS_GATE_VCLK(id))
-		return cal_hw_clock_enabled(id);
-	vclk = cmucal_get_node(id);
-	if (!vclk || !vclk->num_list)
-		return 0;
-	for (i = 0; i < vclk->num_list; i++)
-		if (!cal_hw_clock_enabled(vclk->list[i]))
-			return 0;
-	return 1;
-}
+/* cal_clk_is_enabled(): cal-clk-status.c (sleep-3 R1: user-mux readback) */
 
 unsigned long cal_dfs_get_max_freq(unsigned int id)
 {
@@ -349,6 +323,12 @@ int cal_pm_exit(int mode)
 int cal_pm_earlywakeup(int mode)
 {
 	return pmucal_system_earlywakeup(mode);
+}
+
+/* crownlte suspend S0: cal_pm_enter() minus the APM GRP2 hand-off. */
+int cal_pm_enter_unarmed(int mode, unsigned int *skipped)
+{
+	return pmucal_system_enter_unarmed(mode, skipped);
 }
 
 int cal_cpu_enable(unsigned int cpu)

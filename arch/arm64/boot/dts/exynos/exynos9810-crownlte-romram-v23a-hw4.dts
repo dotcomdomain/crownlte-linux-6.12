@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM hardware stage hw4 (branch crownlte-hw-4). Trial DTB.
+ * = the hw3 trial DTB (exynos9810-crownlte-romram-v23a-hw3.dts, Sol-approved)
+ * + hw4-usb: dwc3 at the 4.9 path with a USB role switch, MAX77705 USB-C
+ * role detection (read only), gates G-OTG and G-USBC-IRQ closed.
+ * Documentation/crownlte/hardware-4.md.
+ */
+#include "exynos9810-crownlte-romram-v23a-hw3.dts"
+#include "exynos9810-crownlte-hw4-usb.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw4 (hw3 + USB roles, G-OTG closed)";
+};

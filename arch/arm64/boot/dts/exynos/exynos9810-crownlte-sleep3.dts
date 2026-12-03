@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Daily sleep-3 DTB (branch crownlte-sleep-3): the int13 daily DTB +
+ * exynos9810-crownlte-sleep3.dtsi (4.9 disp_ss SYSREG window, aclk, the
+ * display breadcrumb page). Built, not packed. Documentation/crownlte/sleep-3.md.
+ */
+#include "exynos9810-crownlte-int13.dts"
+#include "exynos9810-crownlte-sleep3.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 13 + sleep-3 (daily)";
+};

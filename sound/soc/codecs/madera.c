@@ -644,6 +644,21 @@ int madera_out1_demux_get(struct snd_kcontrol *kcontrol,
 }
 EXPORT_SYMBOL_GPL(madera_out1_demux_get);
 
+/*
+ * crownlte A6: CS47L92/93 inputs IN1/IN2 whose A side is a digital mic
+ * (cirrus,inmode 2), as 4.9: DMIC_SUP and IN_MODE digital at probe. A6 r2:
+ * at run time IN_MODE belongs to mainline's mode muxes "INnL/R Mode" (one
+ * shared control "INn Mode", A6 r3); the 4.9 "INnX Mux" controls the HAL
+ * sets drive it (star-a5.c a5_inmux_put()).
+ * Other codecs keep the mainline behaviour (DMIC inmode rejected).
+ */
+static bool madera_dmic_inmode(struct madera *madera, int in)
+{
+	if (madera->type != CS47L92 && madera->type != CS47L93)
+		return false;
+	return in < 2 && madera->pdata.codec.inmode[in][0] == MADERA_INMODE_DMIC;
+}
+
 static int madera_inmux_put(struct snd_kcontrol *kcontrol,
 			    struct snd_ctl_elem_value *ucontrol)
 {
@@ -1147,6 +1162,23 @@ static void madera_configure_input_mode(struct madera *madera)
 		case MADERA_INMODE_SE:
 			ana_mode_l = 1 << MADERA_IN1L_SRC_SE_SHIFT;
 			break;
+		case MADERA_INMODE_DMIC:
+			/*
+			 * crownlte A6 (4.9 madera_configure_input_mode()): a
+			 * digital mic on the A side of a CS47L92/93 input: the
+			 * input in digital mode (IN_MODE) at probe, before DAPM
+			 * reads the mode muxes; at run time their shared
+			 * control "INn Mode" switches it (A6 r2/r3).
+			 */
+			if (!madera_dmic_inmode(madera, i)) {
+				dev_warn(madera->dev,
+					 "IN%dAL Illegal inmode %u ignored\n",
+					 i + 1, madera->pdata.codec.inmode[i][0]);
+				continue;
+			}
+			ana_mode_l = 0;
+			dig_mode |= 1 << MADERA_IN1_MODE_SHIFT;
+			break;
 		default:
 			dev_warn(madera->dev,
 				 "IN%dAL Illegal inmode %u ignored\n",
@@ -1156,6 +1188,15 @@ static void madera_configure_input_mode(struct madera *madera)
 
 		switch (madera->pdata.codec.inmode[i][1]) {
 		case MADERA_INMODE_DIFF:
+			ana_mode_r = 0;
+			break;
+		case MADERA_INMODE_DMIC:
+			if (!madera_dmic_inmode(madera, i)) {
+				dev_warn(madera->dev,
+					 "IN%dAR Illegal inmode %u ignored\n",
+					 i + 1, madera->pdata.codec.inmode[i][1]);
+				continue;
+			}
 			ana_mode_r = 0;
 			break;
 		case MADERA_INMODE_SE:
@@ -1174,7 +1215,10 @@ static void madera_configure_input_mode(struct madera *madera)
 
 		regmap_update_bits(madera->regmap,
 				   MADERA_IN1L_CONTROL + (i * 8),
-				   MADERA_IN1_DMIC_SUP_MASK, dig_mode);
+				   MADERA_IN1_DMIC_SUP_MASK |
+				   (madera_dmic_inmode(madera, i) && i < max_analogue_inputs ?
+				    MADERA_IN1_MODE_MASK : 0),
+				   dig_mode);
 
 		if (i >= max_analogue_inputs)
 			continue;
@@ -2280,8 +2324,12 @@ int madera_in_ev(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		break;
 	case SND_SOC_DAPM_POST_PMU:
 		priv->in_pending--;
-		snd_soc_component_update_bits(component, reg,
-					      MADERA_IN1L_MUTE, 0);
+		/* 4.9: extcon-madera may hold the headset mic muted (button press) */
+		if (!priv->madera->pdata.accdet[0].enabled ||
+		    priv->madera->pdata.accdet[0].hs_mic != (w->shift ^ 1) + 1 ||
+		    !READ_ONCE(priv->madera->hs_mic_muted))
+			snd_soc_component_update_bits(component, reg,
+						      MADERA_IN1L_MUTE, 0);
 
 		/* If this is the last input pending then allow VU */
 		if (priv->in_pending == 0) {

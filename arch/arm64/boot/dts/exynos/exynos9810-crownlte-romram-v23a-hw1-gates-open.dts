@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * COMPILE CHECK ONLY - never packed in hw1. The hw1 trial DTB with the
+ * owner gates G-HAPTIC and G-LED open (MAX77705 writes, PWM timer 1, motor
+ * boost line). Exists so the armed tree is known to build. Opening the
+ * gates on the phone is an owner decision (hardware-survey.md).
+ */
+#include "exynos9810-crownlte-romram-v23a-hw1.dts"
+#include "exynos9810-crownlte-hw1-max77705-armed.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw1 GATES OPEN (compile check only)";
+};

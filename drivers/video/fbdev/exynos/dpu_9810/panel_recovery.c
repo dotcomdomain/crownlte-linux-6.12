@@ -113,10 +113,10 @@ enum { PR_RD_EXIT_EE, PR_RD_EXIT_DSIE, PR_RD_INIT_DIAG, PR_NRD };
 #define PR_DUMP(_r, _s, _what)	{ .kind = PR_RD, .reg = _r, .slot = _s, .len = 1, .what = _what }
 
 /* s6e3ha8_crown_a3_s0_panel.h:648-657 */
-static const u8 pr_key1_on[] = { 0x9F, 0xA5, 0xA5 };
-static const u8 pr_key1_off[] = { 0x9F, 0x5A, 0x5A };
-static const u8 pr_key3_on[] = { 0xFC, 0x5A, 0x5A };
-static const u8 pr_key3_off[] = { 0xFC, 0xA5, 0xA5 };
+static const u8 pr_key1_on[] = DPU_KEY1_ON_PKT;	/* dpu9810.h, 4.9 table */
+static const u8 pr_key1_off[] = DPU_KEY1_OFF_PKT;
+static const u8 pr_key3_on[] = DPU_KEY3_ON_PKT;
+static const u8 pr_key3_off[] = DPU_KEY3_OFF_PKT;
 static const u8 pr_sleep_out[] = { MIPI_DCS_EXIT_SLEEP_MODE };
 static const u8 pr_sleep_in[] = { MIPI_DCS_ENTER_SLEEP_MODE };
 static const u8 pr_display_off[] = { MIPI_DCS_SET_DISPLAY_OFF };
@@ -557,6 +557,17 @@ static int pr_reset_pulse(struct dpu_dev *d, struct pr_gpio *g)
 	ret2 = pr_gpio_verify(g, 1, "high");
 	usleep_range(PR_RESET_HIGH_US, PR_RESET_HIGH_US + 10);
 	prc_dbg("reset pulse: low %d, high %d\n", ret, ret2);
+	/*
+	 * A hardware reset pulse returns every level key to off (hw-2).
+	 * integration-12: cleared here, at the pulse, for the recovery and
+	 * the sleep-2 screen on alike, so a key off that fails after the
+	 * pulse (the init tables) stays accounted.
+	 */
+	if (!ret && !ret2 && d->panel_keys_left) {
+		pr_info(DPU_PR_PFX "reset pulse: outstanding level keys %#x cleared\n",
+			d->panel_keys_left);
+		d->panel_keys_left = 0;
+	}
 	return ret ? ret : ret2;
 }
 
@@ -646,7 +657,8 @@ static int pr_window_off_on(struct dpu_dev *d, struct pb_status *sb, struct pb_c
 		*why = "panel state / id / calibration";
 		return ret;
 	}
-	if (d->pr_only_elvdd && !pr_ee_elvdd(sb)) {
+	/* a key recovery (Sol hw2 R3-S1) needs no ELVDD error */
+	if (d->pr_only_elvdd && !d->pr_keys_run && !pr_ee_elvdd(sb)) {
 		*why = "no ELVDD error in the keyed EE";
 		return -ECANCELED;
 	}
@@ -724,9 +736,19 @@ void dpu_panel_recovery_work(struct work_struct *work)
 	ktime_t t0;
 	int ret;
 
-	if (d->pr_done || READ_ONCE(d->stopping))
+	bool keys_run, deferred = false;
+
+	if (READ_ONCE(d->stopping))
 		return;
-	d->pr_done = true;		/* once, whatever the outcome */
+	mutex_lock(&d->panel_lock);
+	keys_run = d->pr_cause_keys;
+	if (d->pr_done && !keys_run) {
+		mutex_unlock(&d->panel_lock);
+		return;
+	}
+	d->pr_done = true;		/* the boot run once, whatever the outcome */
+	d->pr_keys_run = keys_run;
+	mutex_unlock(&d->panel_lock);
 	for (i = 0; i < PR_NRD; i++)
 		r.rd_ret[i] = -ENODATA;
 	pb_status_init(&sb);
@@ -739,7 +761,21 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		d->pr_only_elvdd ? " (only on ELVDD error)" : "", dpu_hw_frame_count(d),
 		atomic_read(&d->te_count));
 
-	ret = dpu_cmd_window_begin(d, &trig);
+	/* the recovery is the way out of a level key left on (Sol hw2 R2-S4) */
+	ret = dpu_cmd_window_begin_keys(d, &trig, true);
+	if (ret == -EAGAIN && keys_run) {
+		/*
+		 * integration-12: the screen is off (sleep-2). The key recovery
+		 * stays pending: the screen on pulses the panel reset at the
+		 * domain level (dpu_panel_keys_after_reset() ends it) or queues
+		 * this work again (panel level). Not a failure: no degraded
+		 * mode, no replay into a dark panel.
+		 */
+		deferred = true;
+		pr_info(DPU_PR_PFX "key recovery deferred: screen off (level key(s) %#x); the screen on handles them\n",
+			d->panel_keys_left);
+		goto out;
+	}
 	if (ret) {
 		pr_err(DPU_PR_PFX "RESULT REFUSED: no command window (%d), nothing sent\n", ret);
 		goto out;
@@ -793,7 +829,7 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		pr_err(DPU_PR_PFX "no status window after the display on (%d)\n", ret);
 	pb_status_log("after recovery", &sa);
 	if (!r.ret_bl)
-		pb_publish(d->pb_target);
+		pb_publish(d->pb_level);
 
 	pm_ok = !sa.ret && (sa.pm[0] & 0x7c) == 0x1c;
 	ee_ok = sa.keyed && !sa.ret_k && !(sa.ee_k & 0x4c);
@@ -809,9 +845,127 @@ void dpu_panel_recovery_work(struct work_struct *work)
 		r.ret_bl, r.reset_skip ? "SKIPPED" : r.reset > 0 ? "not run" : r.reset ? "FAILED" : "ok",
 		r.frames, r.frame_wait_ms, d->pb_readback, sa.ret ? 0 : sa.pm[0], eeb, eea, us,
 		d->dsim_ntx - ntx0, d->dsim_nerr - nerr0);
+	/*
+	 * 4.9 mdnie_enable() -> mdnie_update() after display on: the panel
+	 * went through sleep in/out (level 2: reset), so its mDNIe registers
+	 * are at their defaults. Queued: runs after panel_lock is released.
+	 */
+	/* the reset pulse cleared the level keys (pr_reset_pulse(), int12) */
+	dpu_panel_mdnie_event(d, DPU_MDNIE_EV_PANEL_RESET);
 out:
 	pr_gpio_put(&g);
+	d->pr_boot_finished = true;
+	d->pr_keys_run = false;
+	if (keys_run && deferred) {
+		/* pr_cause_keys stays set until the screen on (int12) */
+	} else if (keys_run) {
+		d->pr_cause_keys = false;
+		if (!d->panel_keys_left) {
+			d->panel_keys_degraded = false;
+			d->keyrec_backoff_ms = 0;
+			pr_info(DPU_PR_PFX "key recovery: no level key outstanding\n");
+		} else {
+			d->panel_keys_degraded = true;
+			pr_crit(DPU_PR_PFX "key recovery did not clear level key(s) %#x: display degraded, commands proceed, recoveries continue rate-limited\n",
+				d->panel_keys_left);
+		}
+	}
+	/*
+	 * Sol hw2 R4 R3-S1: after a key recovery the panel state is replayed
+	 * under the same panel_lock (a real re-send, no once-only gate).
+	 */
+	if (keys_run && !deferred && !READ_ONCE(d->stopping))
+		dpu_panel_reapply_state(d);
 	mutex_unlock(&d->panel_lock);
+}
+
+/* ---- crownlte sleep-2: screen off / on (dpu_power.c) -------------------- */
+
+/*
+ * The same 4.9 tables for Android's screen off/on and system suspend
+ * (Documentation/crownlte/sleep-2.md). Caller: dpu_power.c, with
+ * d->panel_lock and hw_lock held, the DECON TE trigger masked and
+ * d->cmd_window set. Every packet goes through pr_tx() and its per-packet
+ * allowlist; pr_active is open only inside each call.
+ */
+
+/* 4.9 panel suspend: display off table, then the exit (sleep in) table */
+int dpu_panel_screen_off(struct dpu_dev *d)
+{
+	struct pr_result r = { .reset = 1 };
+
+	lockdep_assert_held(&d->hw_lock);
+	dpu_dsim_clear_status(d);
+	d->pr_active = true;
+	pr_run(d, "screen off: display off", pr_tbl_display_off,
+	       ARRAY_SIZE(pr_tbl_display_off), &r);
+	pr_run(d, "screen off: exit", pr_tbl_exit, ARRAY_SIZE(pr_tbl_exit), &r);
+	d->pr_active = false;
+	if (r.err)
+		pr_err(DPU_PR_PFX "screen off: %u of %u packets failed, first error %d\n",
+		       r.failed, r.sent, r.err);
+	return r.err;
+}
+
+/*
+ * The 4.9 panel power-on reset pulse (__set_panel_power(): reset low 10 ms,
+ * high 5 ms), the level-2 recovery's pin checks. The caller guarantees the
+ * DSIM lanes are in LP-11 (freshly initialised, HS clock not requested).
+ */
+int dpu_panel_screen_reset(struct dpu_dev *d)
+{
+	struct pr_gpio g = { };
+	int ret;
+
+	lockdep_assert_held(&d->hw_lock);
+	ret = pr_gpio_get(d, &g);
+	if (!ret)
+		ret = pr_gpio_verify(&g, 1, "before");
+	if (!ret)
+		ret = pr_reset_pulse(d, &g);
+	pr_gpio_put(&g);
+	if (ret)
+		pr_err(DPU_PR_PFX "screen on: panel reset pulse failed: %d\n", ret);
+	return ret;
+}
+
+/* 4.9 panel sleep out: PANEL_INIT_SEQ with PANEL_SET_BL_SEQ, then COPR */
+int dpu_panel_screen_on_init(struct dpu_dev *d, const struct pb_calib *c)
+{
+	struct pr_result r = { .reset = 1 };
+	int ret;
+
+	lockdep_assert_held(&d->hw_lock);
+	ret = dpu_dsim_check(d);
+	if (ret) {
+		pr_err(DPU_PR_PFX "screen on: DSIM not ready for commands: %d\n", ret);
+		return ret;
+	}
+	dpu_dsim_clear_status(d);
+	d->pr_active = true;
+	pr_run(d, "screen on: init", pr_tbl_init, ARRAY_SIZE(pr_tbl_init), &r);
+	r.ret_bl = pb_send_bl(d, c, true);
+	pr_note_err(&r, r.ret_bl);
+	pr_run(d, "screen on: copr", pr_tbl_copr, ARRAY_SIZE(pr_tbl_copr), &r);
+	d->pr_active = false;
+	if (r.err)
+		pr_err(DPU_PR_PFX "screen on: init/set-bl/COPR: %u of %u packets failed, first error %d (set-bl %d)\n",
+		       r.failed, r.sent, r.err, r.ret_bl);
+	return r.err;
+}
+
+/* 4.9 panel_display_on() after the first frame */
+int dpu_panel_screen_on_display(struct dpu_dev *d)
+{
+	struct pr_result r = { .reset = 1 };
+
+	lockdep_assert_held(&d->hw_lock);
+	dpu_dsim_clear_status(d);
+	d->pr_active = true;
+	pr_run(d, "screen on: display on", pr_tbl_display_on,
+	       ARRAY_SIZE(pr_tbl_display_on), &r);
+	d->pr_active = false;
+	return r.err;
 }
 
 /* decon_drv.c probe, after dpu_panel_bright_init() succeeded */

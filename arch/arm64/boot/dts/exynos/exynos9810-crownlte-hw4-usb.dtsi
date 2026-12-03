@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw4: USB OTG host. Documentation/crownlte/hardware-4.md.
+ *
+ * dwc3 moves to the 4.9 layout at the root, a "usb@10c00000" parent with a
+ * "dwc3@10c00000" child: the devices become 10c00000.usb/10c00000.dwc3,
+ * exactly what the vendor fstab (/devices/platform/10c00000.usb/
+ * 10c00000.dwc3* voldmanaged=usb:auto) and the vendor USB init
+ * (UDC "10c00000.dwc3") expect. Same controller properties as int10 plus
+ * dr_mode "otg" with a USB role switch that defaults to peripheral: adb is
+ * the boot state and every error path of the role logic returns to it.
+ *
+ * The MAX77705 USB-C MCU node (muic@25, the one owner of the MCU) gets the
+ * read-only role detection (samsung,typec-roles) and the dwc3 role switch.
+ * Gates, both CLOSED here (exynos9810-crownlte-hw4-usb-armed.dtsi, compile
+ * check only):
+ *   G-OTG       samsung,g-otg-armed: the VBUS boost (charger 0x69 CNFG_00/
+ *               02/08/12 writes); closed = host mode only with a
+ *               self-powered device or a powered hub.
+ *   G-USBC-IRQ  samsung,g-usbc-irq-armed + the gpa1-6 interrupt: MAX77705
+ *               interrupt mask writes; closed = the MCU status is polled.
+ */
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&{/soc@0} {
+	/delete-node/ usb@10c00000;
+};
+
+/ {
+	hw4_usb: usb@10c00000 {
+		compatible = "simple-bus";
+		reg = <0x0 0x10c00000 0x10000>;
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges;
+
+		hw4_dwc3: dwc3@10c00000 {
+			compatible = "snps,dwc3";
+			reg = <0x0 0x10c00000 0x10000>;
+			interrupts = <GIC_SPI 244 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&{/soc@0/phy@11100000} 0>;
+			phy-names = "usb2-phy";
+			dr_mode = "otg";
+			usb-role-switch;
+			role-switch-default-mode = "peripheral";
+			maximum-speed = "high-speed";
+			snps,dis-u2-freeclk-exists-quirk;
+			snps,quirk-frame-length-adjustment = <0x20>;
+			snps,dis_u2_susphy_quirk;
+			snps,dis_u3_susphy_quirk;
+			clocks = <&{/clock-controller@15a80000} 0x2c0>,
+				 <&{/clock-controller@15a80000} 0x2c7>;
+			clock-names = "bus_early", "ref";
+			status = "okay";
+		};
+	};
+};
+
+&{/soc@0/usi@143600c0/i2c@14360000/muic@25} {
+	samsung,typec-roles;
+	usb-role-switch = <&hw4_dwc3>;
+	/* 4.9 charger,cpu_max_freq = <0 1690000>: big cluster cap while VBUS is on */
+	samsung,otg-cpu = <4>;
+	samsung,otg-cpu-max-khz = <1690000>;
+};

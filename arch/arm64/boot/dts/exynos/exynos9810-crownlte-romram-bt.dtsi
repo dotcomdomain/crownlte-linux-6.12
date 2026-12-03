@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM Bluetooth B1 nodes as path overlays on the flat v23a DTS.
+ *
+ * Same nodes and values as panel-bright-work/dtb/exynos9810-crownlte-romram-bt-b1.dts
+ * (generator romram-bt-b1-gen.py, DTB adedcd7d of the hardware BT trials
+ * bt-b1-hal-r2 and bt-b1-hal-r2-efs2, where Bluetooth came up in Android):
+ * the serial1 alias, the BT UART under its USI wrapper (no SW_CONF), the
+ * USI10_I2C bus with the PCAL6524 at 0x22 (no GPIO driver binds it; the
+ * BT driver writes only P0_7 = BT_REG_ON), four pin groups and /bluetooth.
+ * Numeric clock ids are those of the in-tree DTB: GATE_UART_BT 0x106,
+ * UART_BT 0x10c, GATE_USI10_I2C 0x104, PERIC1_USI_I2C 0x11a.
+ *
+ * Self-test: no-power mode only, at 40 s. It reads the expander registers,
+ * the UART clocks and USI/UART registers and the rfkill index; it writes
+ * nothing to the expander, never powers the chip and is skipped when
+ * userspace already owns BT (rfkill unblocked). The HAL owns the chip.
+ * See Documentation/crownlte/bluetooth-port.md.
+ *
+ * Node paths, not labels: the flat ROM-in-RAM DTS has no labels.
+ */
+
+&{/aliases} {
+	serial1 = "/soc@0/usi@108400c0/serial@10840000";
+};
+
+&{/soc@0/pinctrl@14050000} {
+	uart_bt_bus: uart-bt-bus-pins {
+		samsung,pins = "gpq0-3", "gpq0-2", "gpq0-1", "gpq0-0";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <3>;
+		samsung,pin-drv = <0>;
+	};
+
+	bt_hostwake: bt-hostwake-pins {
+		samsung,pins = "gpa2-3";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+	};
+};
+
+&{/soc@0/pinctrl@10430000} {
+	bt_btwake: bt-btwake-pins {
+		samsung,pins = "gpg2-0";
+		samsung,pin-function = <1>;
+		samsung,pin-pud = <0>;
+		samsung,pin-con-pdn = <3>;
+		samsung,pin-pud-pdn = <0>;
+	};
+};
+
+&{/soc@0/pinctrl@10830000} {
+	hsi2c25_bus: hsi2c25-bus-pins {
+		samsung,pins = "gpp6-2", "gpp6-3";
+		samsung,pin-function = <3>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+&{/soc@0} {
+	usi@108400c0 {
+		compatible = "samsung,exynos9810-usi";
+		reg = <0x108400c0 0x20>;
+		clocks = <&{/clock-controller@15a80000} 0x106 &{/clock-controller@15a80000} 0x10c>;
+		clock-names = "pclk", "ipclk";
+		samsung,mode = <1>;
+		samsung,no-sw-conf;
+		samsung,clkreq-on;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		status = "okay";
+
+		serial_bt: serial@10840000 {
+			compatible = "samsung,exynos9810-uart";
+			reg = <0x10840000 0xc0>;
+			interrupts = <0 422 4>;
+			clocks = <&{/clock-controller@15a80000} 0x106 &{/clock-controller@15a80000} 0x10c>;
+			clock-names = "uart", "clk_uart_baud0";
+			samsung,uart-fifosize = <256>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&uart_bt_bus>;
+			status = "okay";
+		};
+	};
+
+	usi@109300c0 {
+		compatible = "samsung,exynos9810-usi";
+		reg = <0x109300c0 0x20>;
+		clocks = <&{/clock-controller@15a80000} 0x104 &{/clock-controller@15a80000} 0x11a>;
+		clock-names = "pclk", "ipclk";
+		samsung,mode = <3>;
+		samsung,no-sw-conf;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		status = "okay";
+
+		i2c@10930000 {
+			compatible = "samsung,exynos9810-hsi2c";
+			reg = <0x10930000 0xc0>;
+			interrupts = <0 437 4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			clocks = <&{/clock-controller@15a80000} 0x11a &{/clock-controller@15a80000} 0x104>;
+			clock-names = "hsi2c", "hsi2c_pclk";
+			clock-frequency = <400000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&hsi2c25_bus>;
+			status = "okay";
+
+			bt_expander: gpio@22 {
+				compatible = "nxp,pcal6524";
+				reg = <0x22>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				status = "okay";
+			};
+		};
+	};
+};
+
+/ {
+	bluetooth {
+		compatible = "samsung,bcm43xx";
+		samsung,bt-reg-on-expander = <&bt_expander>;
+		samsung,bt-uart = <&serial_bt>;
+		bt-wake-gpios = <&{/soc@0/pinctrl@10430000/gpg2-gpio-bank} 0 0>;
+		bt-host-wake-gpios = <&{/soc@0/pinctrl@14050000/gpa2-gpio-bank} 3 0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_hostwake &bt_btwake>;
+		samsung,bt-selftest;
+		samsung,bt-selftest-ms = <40000>;
+		samsung,bt-selftest-no-power;
+		status = "okay";
+	};
+};

@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-RAM integration 7 + BCM47752 sensor hub stage S3 (branch
+ * crownlte-sensors-s3). Build-only trial DTB.
+ *
+ * The S2 trial DTB (exynos9810-crownlte-romram-v23a-int7-shub-s2.dts) plus
+ * exynos9810-crownlte-romram-shub-s3.dtsi: SHUB_INT (gpa4-0) with the gpa4
+ * per-pin alive EINTs, and the exynos9810 EINT wake mask (PMU 0x60c) and
+ * filter switch armed on the ALIVE pinctrl.
+ *  - C2 NOT armed: no samsung,c2-boot-cpus, no trial token, no arm delay.
+ *    The quarantine page 0xff607000 stays reserved (memory-region kept).
+ *  - The suspend S0/S1 diagnostic (system-suspend@14070000) stays disabled
+ *    as in int7; S1c is never armed here.
+ * See Documentation/crownlte/sensors-s3.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory); kbuild does not build the flattened ROM-in-RAM DTBs.
+ */
+#include "exynos9810-crownlte-romram-v23a-int7.dts"
+#include "exynos9810-crownlte-romram-shub-s3.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 7 + sensor hub S3 (C2 off)";
+};
+
+&{/soc@0/cpuidle@14070000} {
+	/delete-property/ samsung,c2-boot-cpus;
+	/delete-property/ samsung,c2-arm-delay-ms;
+	/delete-property/ samsung,c2-quarantine-trial-token;
+};

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Hardware stage hw5, daily-driver shaped (branch crownlte-hw-5).
+ * = the hw4 daily DTB + hw5-nfc (gates G-NFC-FW, G-NFC-PWR closed, no
+ * self-test). Not hardware-tested.
+ */
+#include "exynos9810-crownlte-hw4.dts"
+#include "exynos9810-crownlte-hw5-nfc.dtsi"
+
+&{/} {
+	model = "Samsung Note9 hw5 daily (hw4 + NFC, G-NFC-FW/PWR closed, C2 off)";
+};

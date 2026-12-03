@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * GPU PM 1, daily-driver shaped (branch crownlte-gpu-pm-1).
+ *
+ * Identical to the efficiency-1 daily DTB (exynos9810-crownlte-eff1.dts:
+ * int10 daily + big C2): the GPU system suspend/resume of gpu-pm-1 needs
+ * no DT change (it uses the int10 samsung,g3d-power-control = "runtime"
+ * and the S2MPS18 G3D rail gate already in the DTB); only the model
+ * string differs. No trial. Not hardware-tested. See
+ * Documentation/crownlte/gpu-pm-1.md.
+ */
+#include "exynos9810-crownlte-eff1.dts"
+
+&{/} {
+	model = "Samsung Note9 GPU PM 1 (eff1 daily + GPU system suspend, no trial diagnostics)";
+};

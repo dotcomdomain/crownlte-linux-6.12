@@ -486,10 +486,13 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 		role = dwc->current_otg_role;
 		break;
 	default:
-		if (dwc->role_switch_default_mode == USB_DR_MODE_HOST)
-			role = USB_ROLE_HOST;
-		else
-			role = USB_ROLE_DEVICE;
+		/*
+		 * No role: before the first transition or after a failed one
+		 * (core.c dwc3_mode_failed()). Reported as such, so a role
+		 * switch user can tell a completed transition from one that
+		 * did not happen.
+		 */
+		role = USB_ROLE_NONE;
 		break;
 	}
 	spin_unlock_irqrestore(&dwc->lock, flags);

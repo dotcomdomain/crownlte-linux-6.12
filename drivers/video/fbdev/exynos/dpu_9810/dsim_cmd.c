@@ -44,7 +44,12 @@
 #define DSIM_WR_TIMEOUT_US	50000	/* 4.9 MIPI_WR_TIMEOUT */
 #define DSIM_RD_TIMEOUT_US	100000	/* 4.9 MIPI_RD_TIMEOUT */
 #define DSIM_RX_FIFO_MAX_DEPTH	64	/* 4.9 dsim.h */
-#define DSIM_MAX_LONG		64
+/*
+ * The longest normal-path write of 4.9: the 188-byte mDNIe DE packet
+ * (panel_mdnie.c), which 4.9 dsim_long_data_wr() pushes into the same
+ * payload FIFO at every screen on.
+ */
+#define DSIM_MAX_LONG		188
 #define DSIM_PPS_LEN		128	/* DSC 1.1 picture parameter set */
 #define DSIM_MAX_READ		40	/* 4.9 panel.c MAX_READ_BYTES */
 
@@ -357,7 +362,7 @@ static int dsim_check_errors(struct dpu_dev *d, const char *what, u32 nr)
  * buf[0], DATA1 = 0, and the PPS MIPI_DSI_DSC_PPS 0x0A as a long packet
  * of exactly 128 bytes (common_mipi_lcd.c mipi_write()).
  */
-int dpu_dsim_tx(struct dpu_dev *d, u8 type, const u8 *buf, size_t len)
+static int __dpu_dsim_tx(struct dpu_dev *d, u8 type, const u8 *buf, size_t len)
 {
 	bool is_long = false, dcs = false;
 	u8 d0 = 0, d1 = 0;
@@ -454,6 +459,45 @@ int dpu_dsim_tx(struct dpu_dev *d, u8 type, const u8 *buf, size_t len)
 	if (ret)
 		d->dsim_nerr++;
 	pb_dbg("tx#%u dt=%#04x len=%zu %u us: %*ph\n", nr, type, len, us, (int)len, buf);
+	return ret;
+}
+
+/*
+ * integration-12: the shared level-key state (dpu_dev.panel_keys_left,
+ * hw-2) follows every level-key packet, whichever panel path sends it
+ * (brightness and its 4.9 tables, status, ALPM, recovery, the sleep-2
+ * screen off/on tables, mDNIe): a key-on attempt sets its bit (it may have
+ * reached the panel even when the transfer reported an error), a key off
+ * clears it only when it went out without a DSIM error, a failed key off
+ * sets it. The next command window turns what is left off first
+ * (dpu_cmd_window_begin_keys(), dpu_panel_keys_gate()). Every panel path
+ * holds panel_lock. Bits: DPU_KEY1 9F, DPU_KEY2 F0, DPU_KEY3 FC.
+ */
+static void dsim_track_key(struct dpu_dev *d, u8 type, const u8 *buf, size_t len, int ret)
+{
+	static const u8 reg[3] = { DPU_KEY1_REG, DPU_KEY2_REG, DPU_KEY3_REG };
+	static const u8 on[3] = { DPU_KEY1_ON_VAL, DPU_KEY2_ON_VAL, DPU_KEY3_ON_VAL };
+	static const u8 off[3] = { DPU_KEY1_OFF_VAL, DPU_KEY2_OFF_VAL, DPU_KEY3_OFF_VAL };
+	int i;
+
+	if (type != MIPI_DSI_DCS_LONG_WRITE || len != 3 || !buf || buf[1] != buf[2])
+		return;
+	for (i = 0; i < 3; i++) {
+		if (buf[0] != reg[i])
+			continue;
+		if (buf[1] == on[i] || (buf[1] == off[i] && ret))
+			d->panel_keys_left |= BIT(i);
+		else if (buf[1] == off[i])
+			d->panel_keys_left &= ~BIT(i);
+		return;
+	}
+}
+
+int dpu_dsim_tx(struct dpu_dev *d, u8 type, const u8 *buf, size_t len)
+{
+	int ret = __dpu_dsim_tx(d, type, buf, len);
+
+	dsim_track_key(d, type, buf, len, ret);
 	return ret;
 }
 

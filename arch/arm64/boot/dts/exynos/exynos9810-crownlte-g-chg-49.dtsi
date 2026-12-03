@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * TRIAL ONLY: OWNER GATES G-CHG-CURRENT (5 V parity) and G-CHG-CV (owner
+ * decision 2026-11-16, "Match 4.9"; Documentation/crownlte/charger-49.md).
+ * max77705-ro-battery programs the 4.9 input limit (CNFG_09), charging
+ * current (CNFG_02) and topoff (CNFG_03) per cable type (SDP 475/550 mA,
+ * CDP 1500/1500 mA, DCP 1800/2100 mA, USB-C Rp 1.5 A / 3.0 A as 4.9
+ * sec_bat_set_rp_current(), DCD timeout 500/500 mA) with the 4.9 limits
+ * (swelling, cold tier, mix, charger NTC, siop_level, AICL), and the
+ * swelling float voltage 4150 mV / back to 4350 mV (CNFG_04). Every write
+ * is read back; a mismatch falls back to the probe-time values. No HV
+ * request, no CNFG_00 (G-CHG-MODE) write. Effective only with
+ * samsung,charger-wdt-kick on the same node. Not in any daily DTB until the
+ * hardware trials pass.
+ */
+
+&{/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36} {
+	samsung,chg-current;
+	samsung,chg-cv;
+};

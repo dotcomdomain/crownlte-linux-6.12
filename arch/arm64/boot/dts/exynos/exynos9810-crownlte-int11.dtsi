@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 11 (branch crownlte-integration-11): what integration 11 adds
+ * on top of a gpu-pm-1 DT (eff1 + GPU PM, itself int10 + big C2). Included
+ * by the daily and the trial DTB alike. See
+ * Documentation/crownlte/integration-11.md.
+ *
+ *  - sleep-1 (exynos9810-crownlte-sleep1.dtsi): the sleep node (deep =
+ *    SYS_SLEEP only through the arbiter, mem_sleep default s2idle), UFS
+ *    spm_lvl 5 + the read-only guard passing only the POWERDOWN SSU,
+ *    DECON-F stop on deep, TMU AP_SUSPEND, watchdog kept armed in deep,
+ *    arm,no-tick-in-suspend. Without samsung,deep-display-retention-trial
+ *    the arbiter vetoes deep while the display is not proven off.
+ *  - hw-1: keys, hall, certify hall (hw1-input), MAX77705 haptic/LED with
+ *    G-HAPTIC and G-LED CLOSED (hw1-max77705, reads only), W9018 S Pen
+ *    (hw1-spen), SX9320 grip (hw1-grip).
+ *  - one gpio-keys node. sleep-1 and hw-1 both defined the 4.9 gpio_keys
+ *    node (same four keys, pins, flags; KEY_POWER and KEY_WINK/Bixby are
+ *    wake sources in both, as 4.9; the volume keys are not). hw-1's node
+ *    is kept: it also names the input device "gpio_keys" (the vendor
+ *    keylayout and crownlte-hall-sysfs attach by that name). sleep-1's node
+ *    and its three pin groups are deleted: two nodes would request the
+ *    same GPIOs. sleep-1's arbiter needs only the power key's EINT wake bit
+ *    (samsung,required-eint-wake-bits, PMU 0x60c bit 20), which hw-1's
+ *    wakeup-source power key arms through the same S3 EINT wake mask.
+ * Not here: the PMIC RTC wake alarm (OWNER GATE S-RTC: the -rtc trial DTB
+ * only), the MAX77705 armed gates, any self-test.
+ */
+
+#include "exynos9810-crownlte-sleep1.dtsi"
+#include "exynos9810-crownlte-hw1-input.dtsi"
+#include "exynos9810-crownlte-hw1-max77705.dtsi"
+#include "exynos9810-crownlte-hw1-spen.dtsi"
+#include "exynos9810-crownlte-hw1-grip.dtsi"
+
+/ {
+	/delete-node/ gpio-keys;	/* sleep-1's copy; hw-1's gpio_keys stays */
+};
+
+&{/soc@0/pinctrl@14050000} {
+	/delete-node/ sleep1-key-power-pins;
+	/delete-node/ sleep1-key-vol-pins;
+	/delete-node/ sleep1-key-wink-pins;
+};

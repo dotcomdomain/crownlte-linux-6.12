@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OWNER GATES G-NFC-FW and G-NFC-PWR OPEN - compile check only, never packed
+ * in hw5 (Documentation/crownlte/hardware-5.md lists every write).
+ */
+
+&{/s2mps18-pmic} {
+	samsung,nfc-rail-update;	/* G-NFC-PWR: LDO38 0x6f mode 0b00 <-> 0b10 */
+};
+
+&hw5_nfc {
+	samsung,g-nfc-fw-armed;		/* G-NFC-FW: bootloader mode, NPT on */
+};

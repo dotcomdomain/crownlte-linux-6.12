@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 12 (branch crownlte-integration-12). Trial DTB.
+ *
+ * = the gpu-pm-1 trial DTB (every int10 self-test, big C2 from 45 s, the
+ *   idle-stats windows, the GPU PM trial) with the A2 NO-DEADLINE gate
+ *   (int11 r1)
+ * + exynos9810-crownlte-int12.dtsi (as the daily DTB: int11 dtsi, sleep-2,
+ *   hw-2, hw-3 with G-SD closed), here with the hw2 thermal self-test
+ * + sleep-2's display power trial, moved from 200 s to 242 s (between the
+ *   first two idle-stats windows; it claims the trial token)
+ * + no_console_suspend.
+ * NOT the sleep-1 display retention trial: the sleep-2 screen off powers
+ * the DPU domain off before a deep sleep (as the sleep-2 trial DTB).
+ *
+ * Timed trials (earliest starts; each claims the one-trial-at-a-time token
+ * of crownlte-trial.h; integration-12.md section 3.1):
+ *   A3 20 s, A2 boots 25 s, C2 armed 45 s, hw2 thermal self-test 90 s
+ *   (token), A5 self-test 90 s (reads), audio PM trial 130 s, shub report
+ *   150 s, GPU PM trial 160 s, idle-stats windows 180-240, 270-330,
+ *   360-420, 450-510 s, display power trial 242 s (~16 s: dark 5 s, on,
+ *   dark ~10 s with the system PM callbacks, on).
+ * The ROM-RAM PID1 restarts once CLOCK_MONOTONIC passes 600 s (s2idle time
+ * counts, deep sleep time does not). The owner's sleep tests T1-T3 come
+ * after "idle-stats: 4 scheduled window(s) done". PMIC RTC alarm off
+ * (OWNER GATE S-RTC): exynos9810-crownlte-romram-v23a-int12-rtc.dts.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-gpupm1.dts"
+#include "exynos9810-crownlte-int12.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 12 (gpupm1 trial + sleep-1/2 + hw-1/2/3; PMIC RTC off)";
+};
+
+/* int11 r1: the no-deadline A2 gate (integration-11.md section 12) */
+&{/abox-a2} {
+	/delete-property/ samsung,abox-a2-deadline-ms;
+};
+
+/* sleep-2 trial, after the first idle-stats window (token) */
+&{/decon_f@16030000} {
+	samsung,display-power-trial-ms = <242000>;
+};
+
+/* int10 trial bootargs + sleep-1's no_console_suspend */
+&{/chosen} {
+	bootargs = "panic=30 ro sched_verbose no_console_suspend";
+};

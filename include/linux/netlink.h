@@ -20,6 +20,13 @@ static inline struct nlmsghdr *nlmsg_hdr(const struct sk_buff *skb)
 
 enum netlink_skb_flags {
 	NETLINK_SKB_DST		= 0x8,	/* Dst set in sendto or sendmsg */
+	/*
+	 * crownlte trial (int16-sleepu-r6): kernel-internal origin mark, set only
+	 * by alloc_uevent_skb() for a uevent the kernel generated. Never on the
+	 * wire; netlink_sendmsg() assigns flags from scratch for user skbs, and
+	 * the uevent relay clears it on its copy.
+	 */
+	NETLINK_SKB_CROWNLTE_KUEVENT = 0x40,
 };
 
 struct netlink_skb_parms {

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OWNER GATES G-OTG and G-USBC-IRQ OPEN. hw4: compile check only. int15 (owner
+ * decision 2026-11-16): trial DTBs of the attended G-OTG/G-USBC-IRQ test only,
+ * never the daily DTB (Documentation/crownlte/hardware-4.md lists every write;
+ * int15-notes/otg-audit.md the 4.9 parity audit).
+ */
+
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&{/soc@0/pinctrl@14050000} {
+	hw4_usbc_irq: hw4-usbc-irq-pins {
+		samsung,pins = "gpa1-6";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+&{/soc@0/usi@143600c0/i2c@14360000/muic@25} {
+	samsung,g-otg-armed;
+	samsung,g-usbc-irq-armed;
+	/* 4.9 max77705,irq-gpio = <&gpa1 6 1>, IRQF_TRIGGER_LOW */
+	interrupts-extended = <&{/soc@0/pinctrl@14050000/gpa1-gpio-bank} 6 IRQ_TYPE_LEVEL_LOW>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&hw4_usbc_irq>;
+};

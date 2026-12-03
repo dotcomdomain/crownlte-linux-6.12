@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Efficiency 1, daily-driver shaped (branch crownlte-eff-1).
+ *
+ * The integration-10 daily DTB (exynos9810-crownlte-int10.dts: no trial
+ * diagnostics) plus runtime C2 on the big cluster (cpu4-7) from 45 s, the
+ * int7 settings. int8..int10 daily DTBs inherited "C2 not armed" from the
+ * feature-trial DTBs, so every CPU idled in WFI only. LITTLE stays WFI (no
+ * samsung,c2-little-enable: LITTLE C2 lost cores on hardware). No idle-stats
+ * node (that is a trial measurement). Not hardware-tested; run the eff1
+ * trial DTB first. See Documentation/crownlte/efficiency-1.md.
+ */
+#include "exynos9810-crownlte-int10.dts"
+
+&{/} {
+	model = "Samsung Note9 efficiency 1 (int10 daily + big C2, no trial diagnostics)";
+};
+
+&{/soc@0/cpuidle@14070000} {
+	samsung,c2-boot-cpus = <0xf0>;
+	samsung,c2-arm-delay-ms = <45000>;
+};

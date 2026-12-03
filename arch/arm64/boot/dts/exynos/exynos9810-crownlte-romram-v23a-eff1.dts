@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM efficiency 1 (branch crownlte-eff-1). Trial DTB.
+ *
+ * The integration-10 trial DTB (exynos9810-crownlte-romram-v23a-int10.dts,
+ * every int10 self-test at its int10 time, the A2 gate with its 700 s
+ * deadline) plus:
+ *  - runtime C2 on the big cluster only (cpu4-7) from 45 s boot time, the
+ *    int7 settings (hardware-run in int6-c2-r2 and int7). int8..int10 had
+ *    deleted them to keep feature trials away from the C2 record; an idle
+ *    measurement without big C2 would only measure WFI. LITTLE stays WFI:
+ *    no samsung,c2-little-enable, no samsung,mct-local-timers. No trial
+ *    token: the record is clear (floor 0xc2c20005 since int7), so arming
+ *    needs none, and a loss in this trial quarantines C2 for later boots
+ *    exactly as in int7;
+ *  - the idle wakeup statistics self-test (drivers/cpuidle/
+ *    crownlte-idle-stats.c): four 60 s windows from 180 s, 30 s apart
+ *    (180-240, 270-330, 360-420, 450-510 s: after the int10 self-tests
+ *    at 20-150 s, and done before ROM-RAM PID1 restarts at 600 s),
+ *    governors menu, teo, menu, teo; a manual window on demand:
+ *    echo <s> > /sys/devices/platform/crownlte-idle-stats/run (root),
+ *    full report in .../report.
+ * See Documentation/crownlte/efficiency-1.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int10.dts"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a efficiency 1 (int10 + big C2 + idle-stats windows)";
+
+	crownlte-idle-stats {
+		compatible = "samsung,crownlte-idle-stats";
+		samsung,idle-stats-start-ms = <180000>;
+		samsung,idle-stats-window-ms = <60000>;
+		samsung,idle-stats-gap-ms = <30000>;
+		samsung,idle-stats-windows = <4>;
+		samsung,idle-stats-governors = "menu", "teo", "menu", "teo";
+	};
+};
+
+&{/soc@0/cpuidle@14070000} {
+	/* big cpu4-7 only; CPU0 and LITTLE 1-3 stay WFI (int7) */
+	samsung,c2-boot-cpus = <0xf0>;
+	/* after the 40 s boot QoS release (int7) */
+	samsung,c2-arm-delay-ms = <45000>;
+};

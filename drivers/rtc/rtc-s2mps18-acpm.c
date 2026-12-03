@@ -12,7 +12,13 @@
  * samsung,rtc-read-latch the RUDR strobe is written before each read (4.9
  * behaviour). set_time and alarm 0 exist only with samsung,rtc-write-enable.
  * Alarm 1 (power-on alarm), WTSR/SMPL, CTRL, CAPSEL and OSCCTRL are never
- * written. No PMIC interrupt is wired yet, so alarms are not delivered.
+ * written.
+ *
+ * crownlte sleep-1, OWNER GATE S-RTC (Documentation/crownlte/sleep-1.md 7):
+ * with samsung,rtc-wake-alarm on the PMIC node this is the alarm RTC with
+ * wake alarms (alarmtimer / Android AlarmManager): alarm 0 only, every
+ * alarm write read back, delivered through the PMIC interrupt (gpa0-1,
+ * wake-capable). The time is still written only with rtc-write-enable.
  */
 
 #include <linux/bits.h>
@@ -20,6 +26,7 @@
 #include <linux/mfd/samsung/s2mps18-acpm.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/rtc.h>
 #include <soc/samsung/acpm_mfd.h>
 
@@ -28,6 +35,7 @@ struct s2mps18_rtc {
 	struct s2mps18_acpm *pmic;
 	struct rtc_device *rtc;
 	struct mutex lock;		/* multi-IPC RTC sequences */
+	bool wake_ok;			/* r9: wake alarms wired (device_init_wakeup ok) */
 };
 
 static int s2mps18_rtc_read_time(struct device *dev, struct rtc_time *tm)
@@ -108,15 +116,42 @@ static int s2mps18_rtc_read_a0(struct s2mps18_rtc *info, u8 *d)
 	return ret;
 }
 
+/*
+ * Alarm 0 write + AUDR commit, then (sleep-1) read back through an RUDR
+ * latch: a mismatch is -EIO, and the caller disables the alarm.
+ */
 static int s2mps18_rtc_write_a0(struct s2mps18_rtc *info, const u8 *d)
 {
+	u8 rb[S2MPS18_RTC_NR_TIME];
 	int ret;
 
 	ret = s2mps18_acpm_rtc_bulk_write(info->pmic, S2MPS18_RTC_A0SEC,
 					  S2MPS18_RTC_NR_TIME, d);
 	if (!ret)
 		ret = s2mps18_rtc_strobe(info, S2MPS18_RTC_UPDATE_AUDR);
+	if (!ret && info->pmic->rtc_wake) {
+		ret = s2mps18_rtc_read_a0(info, rb);
+		if (!ret && memcmp(rb, d, sizeof(rb))) {
+			dev_err(info->dev, "alarm 0 read back %*ph, wrote %*ph\n",
+				S2MPS18_RTC_NR_TIME, rb, S2MPS18_RTC_NR_TIME, d);
+			ret = -EIO;
+		}
+	}
 	return ret;
+}
+
+/* After a failed alarm write: alarm 0 enables off (best effort, logged). */
+static void s2mps18_rtc_a0_disable(struct s2mps18_rtc *info, const u8 *d)
+{
+	u8 off[S2MPS18_RTC_NR_TIME];
+	int i, ret;
+
+	for (i = 0; i < S2MPS18_RTC_NR_TIME; i++)
+		off[i] = d[i] & ~S2MPS18_RTC_ALARM_EN;
+	ret = s2mps18_rtc_write_a0(info, off);
+	if (ret)
+		dev_err(info->dev, "alarm 0 disable after a failed write failed too (%d)\n",
+			ret);
 }
 
 static int s2mps18_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
@@ -140,6 +175,24 @@ static int s2mps18_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 	return 0;
 }
 
+/*
+ * Sol R1-S4: with wake alarms opted in, an enabled alarm is accepted only
+ * while the PMIC interrupt can wake the system (armed, last wake arm OK).
+ * Sol R2-S1: after a failed arm, retry it here first (balanced, clears the
+ * latch on success), so a transient failure cannot keep refusing the alarm
+ * that alarmtimer_suspend() programs before the PMIC suspend could retry.
+ */
+static bool s2mps18_rtc_wake_ok(struct s2mps18_rtc *info)
+{
+	if (!info->pmic->rtc_wake)
+		return true;
+	s2mps18_acpm_wake_recover(info->pmic);
+	if (s2mps18_acpm_rtc_alarm_ok(info->pmic))
+		return true;
+	dev_err_ratelimited(info->dev, "enabled alarm refused: the PMIC interrupt cannot wake the system (not armed, disabled after failures, or wake arm failed)\n");
+	return false;
+}
+
 /* 4.9 s2m_rtc_set_alarm() with alarm_check: disable, commit, then enable. */
 static int s2mps18_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 {
@@ -149,6 +202,8 @@ static int s2mps18_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 
 	if (alrm->time.tm_year < 100 || alrm->time.tm_year > 199)
 		return -EINVAL;
+	if (alrm->enabled && !s2mps18_rtc_wake_ok(info))
+		return -EIO;
 	s2mps18_rtc_encode(&alrm->time, d);
 	dev_info(dev, "set_alarm %ptR enabled=%d\n", &alrm->time, alrm->enabled);
 
@@ -159,6 +214,8 @@ static int s2mps18_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 			d[i] |= S2MPS18_RTC_ALARM_EN;
 		ret = s2mps18_rtc_write_a0(info, d);
 	}
+	if (ret && info->pmic->rtc_wake)
+		s2mps18_rtc_a0_disable(info, d);
 	mutex_unlock(&info->lock);
 	return ret;
 }
@@ -168,6 +225,9 @@ static int s2mps18_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled
 	struct s2mps18_rtc *info = dev_get_drvdata(dev);
 	u8 d[S2MPS18_RTC_NR_TIME];
 	int i, ret;
+
+	if (enabled && !s2mps18_rtc_wake_ok(info))
+		return -EIO;
 
 	mutex_lock(&info->lock);
 	ret = s2mps18_rtc_read_a0(info, d);
@@ -179,6 +239,8 @@ static int s2mps18_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled
 				d[i] &= ~S2MPS18_RTC_ALARM_EN;
 		}
 		ret = s2mps18_rtc_write_a0(info, d);
+		if (ret && enabled && info->pmic->rtc_wake)
+			s2mps18_rtc_a0_disable(info, d);
 	}
 	mutex_unlock(&info->lock);
 	return ret;
@@ -187,6 +249,31 @@ static int s2mps18_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled
 static const struct rtc_class_ops s2mps18_rtc_ro_ops = {
 	.read_time = s2mps18_rtc_read_time,
 };
+
+/* sleep-1 wake alarms without time writes (no rtc-write-enable) */
+static const struct rtc_class_ops s2mps18_rtc_alarm_ops = {
+	.read_time = s2mps18_rtc_read_time,
+	.read_alarm = s2mps18_rtc_read_alarm,
+	.set_alarm = s2mps18_rtc_set_alarm,
+	.alarm_irq_enable = s2mps18_rtc_alarm_irq_enable,
+};
+
+/* From the PMIC interrupt thread: 4.9 s2m_rtc_alarm_irq() */
+static void s2mps18_rtc_alarm_event(void *data)
+{
+	struct s2mps18_rtc *info = data;
+
+	pm_wakeup_event(info->dev, 500);
+	rtc_update_irq(info->rtc, 1, RTC_IRQF | RTC_AF);
+}
+
+/* Sol R1-S6: clears the handler and waits for a running IRQ thread. */
+static void s2mps18_rtc_alarm_unhook(void *data)
+{
+	struct s2mps18_rtc *info = data;
+
+	s2mps18_acpm_set_alarm_handler(info->pmic, NULL, NULL);
+}
 
 static const struct rtc_class_ops s2mps18_rtc_rw_ops = {
 	.read_time = s2mps18_rtc_read_time,
@@ -222,12 +309,44 @@ static int s2mps18_rtc_probe(struct platform_device *pdev)
 	if (IS_ERR(info->rtc))
 		return PTR_ERR(info->rtc);
 
-	info->rtc->ops = pmic->rtc_write ? &s2mps18_rtc_rw_ops : &s2mps18_rtc_ro_ops;
+	info->rtc->ops = pmic->rtc_write ? &s2mps18_rtc_rw_ops :
+			 pmic->rtc_wake ? &s2mps18_rtc_alarm_ops :
+			 &s2mps18_rtc_ro_ops;
 	info->rtc->range_min = RTC_TIMESTAMP_BEGIN_2000;
 	info->rtc->range_max = RTC_TIMESTAMP_END_2099;
 	clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, info->rtc->features);
-	if (!pmic->rtc_write)
+	if (!pmic->rtc_write && !pmic->rtc_wake)
 		clear_bit(RTC_FEATURE_ALARM, info->rtc->features);
+
+	/*
+	 * sleep-1: alarms that wake the system need the PMIC interrupt. The
+	 * alarmtimer only uses an RTC whose parent may wake, so the cell is
+	 * wake-capable only when the interrupt is armed.
+	 */
+	if (pmic->rtc_wake && s2mps18_acpm_rtc_alarm_ok(pmic)) {
+		s2mps18_acpm_set_alarm_handler(pmic, s2mps18_rtc_alarm_event, info);
+		ret = devm_add_action_or_reset(dev, s2mps18_rtc_alarm_unhook, info);
+		if (ret)
+			return ret;
+		/* r9 (Sol R1-S4): keep the RTC for time reads, never claim wired alarms */
+		ret = device_init_wakeup(dev, true);
+		if (ret) {
+			/*
+			 * r10 (Sol R2-S12): no alarm feature, the callback
+			 * unhooked, no wake capability; time reads (and
+			 * opted-in time writes) stay.
+			 */
+			dev_err(dev, "device_init_wakeup failed (%d): no wake alarms from this RTC\n", ret);
+			device_init_wakeup(dev, false);
+			devm_release_action(dev, s2mps18_rtc_alarm_unhook, info);
+			clear_bit(RTC_FEATURE_ALARM, info->rtc->features);
+			info->wake_ok = false;
+		} else {
+			info->wake_ok = true;
+		}
+	} else if (pmic->rtc_wake) {
+		dev_err(dev, "wake alarm opted in but the PMIC interrupt is not armed: alarms are set but not delivered\n");
+	}
 
 	ret = devm_rtc_register_device(info->rtc);
 	if (ret)
@@ -235,10 +354,15 @@ static int s2mps18_rtc_probe(struct platform_device *pdev)
 	/* For the core's self-test; both drivers are built in and unbind-proof. */
 	WRITE_ONCE(pmic->rtc, info->rtc);
 
-	dev_info(dev, "%s: read_time%s\n", dev_name(&info->rtc->dev),
-		 pmic->rtc_write ? " + set_time + alarm 0 (alarm IRQ not wired)" :
+	dev_info(dev, "%s: read_time%s%s\n", dev_name(&info->rtc->dev),
+		 pmic->rtc_write ? " + set_time + alarm 0" :
+		 pmic->rtc_wake ? " + alarm 0 (no set_time)" :
 		 pmic->rtc_latch ? " only, RUDR latch on" :
-		 " only, no writes (buffer not latched)");
+		 " only, no writes (buffer not latched)",
+		 !pmic->rtc_write && !pmic->rtc_wake ? "" :
+		 s2mps18_acpm_rtc_alarm_ok(pmic) && info->wake_ok ?
+		 ", wake alarms through the PMIC interrupt (OWNER GATE S-RTC)" :
+		 ", alarm IRQ NOT wired: alarms are not delivered");
 	return 0;
 }
 

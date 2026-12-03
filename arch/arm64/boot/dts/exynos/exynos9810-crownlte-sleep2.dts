@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Daily sleep-2 DTB (branch crownlte-sleep-2): the integration-10 daily DTB
+ * + the sleep-1 opt-ins + the sleep-2 4.9 screen off/on and touch sensing
+ * that follows the screen. No trial, no no_console_suspend, PMIC RTC wake
+ * alarm OFF, mem_sleep default s2idle (deep after "echo deep >
+ * /sys/power/mem_sleep"). Built, not packed: the ROM-RAM trial
+ * (exynos9810-crownlte-romram-v23a-sleep2) comes first.
+ * See Documentation/crownlte/sleep-2.md.
+ */
+#include "exynos9810-crownlte-int10.dts"
+#include "exynos9810-crownlte-sleep1.dtsi"
+#include "exynos9810-crownlte-sleep2.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 10 + sleep-1 + sleep-2 (daily)";
+};

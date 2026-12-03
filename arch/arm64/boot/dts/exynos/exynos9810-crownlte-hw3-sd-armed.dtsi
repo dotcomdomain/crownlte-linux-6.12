@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OWNER GATE G-SD OPEN - trial DTBs only, never in the daily DTB. Lets the
+ * ACPM transport pass the microSD rail requests (acpm_mfd_rail.h: LDO31
+ * 0x68 enable 0xc0/0x00 with vsel 0x28 = 2.8 V; LDO2 0x4A enable 0xc0/0x00
+ * and vsel 0x28 = 2.8 V, 4.9's 3.3 V signalling value, / 0x00 = 1.8 V,
+ * UHS), each read-checked before and read back after, and the 4.9 UHS caps
+ * (SDR50/SDR104) on the card host (int15 sd-audit.md).
+ */
+
+&{/s2mps18-pmic} {
+	samsung,sd-rail-update;
+};
+
+/* UHS (1.8 V signalling through the vqmmc change) only with G-SD open */
+&hw3_sd {
+	/delete-property/ no-1-8-v;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
+};

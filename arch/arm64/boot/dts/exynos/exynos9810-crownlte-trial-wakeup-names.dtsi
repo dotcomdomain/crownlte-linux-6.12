@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Trial diagnostic (int16-sleepu-r4): name epoll wakeup sources after their
+ * registrant and log netlink deliveries during suspend
+ * (CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES, include/linux/crownlte_trial_wakeup.h).
+ * TEST-ONLY: never in a daily DTB (it changes wakeup-source names that
+ * Android's suspend statistics key on).
+ */
+&{/chosen} {
+	crownlte,trial-wakeup-names;
+};

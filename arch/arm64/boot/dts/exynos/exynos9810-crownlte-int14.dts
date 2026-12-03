@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 14 daily DTB: int13 daily (with the int13-fix NFC bus pin
+ * group in hw5-nfc.dtsi) + eff-2 real s2idle (samsung,s2idle on the cpuidle
+ * node) + hw-6 touch low power / wake gestures (hw6-touch-lp.dtsi) +
+ * sleep-3 D-PHY reset select, readiness gate, aclk and display breadcrumbs
+ * (sleep3.dtsi). hw-7 and audio-a6 have no DT change. r4: OWNER GATE
+ * G-CHG-RESTART OPEN (g-chg-restart.dtsi, owner decision 2026-11-15). r6:
+ * OWNER GATE G-NFC-BL OPEN (hw5-nfc-bl.dtsi: command 1 only; the owner's
+ * rule holds: chip firmware 45.00.51 = the vendor image, the HAL sends only
+ * command 1; the -nfcbl trial passed attended 2026-11-16). G-NFC-FW,
+ * G-NFC-PWR and the other owner gates closed; no trials
+ * (Documentation/crownlte/integration-14.md).
+ */
+
+#include "exynos9810-crownlte-int13.dts"
+#include "exynos9810-crownlte-hw6-touch-lp.dtsi"
+#include "exynos9810-crownlte-sleep3.dtsi"
+#include "exynos9810-crownlte-g-chg-restart.dtsi"
+#include "exynos9810-crownlte-hw5-nfc-bl.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 14 (int13 daily + eff-2 s2idle + hw-6 touch LP + sleep-3 display; G-CHG-RESTART and G-NFC-BL open, other owner gates closed; no trials)";
+};
+
+/* eff-2 */
+&{/soc@0/cpuidle@14070000} {
+	samsung,s2idle;
+};
+
+/*
+ * firmware_class.path as on 4.9 (its /chosen bootargs carry
+ * firmware_class.path=/vendor/firmware): the kernel reads firmware such as
+ * the Wi-Fi nvram/firmware/clm files straight from /vendor/firmware instead
+ * of through the sysfs user-helper fallback, whose uevent at each suspend's
+ * firmware cache woke an EPOLLWAKEUP listener and aborted the freeze
+ * (integration-16.md section 10). Everything else is int14 r6's bootargs.
+ */
+&{/chosen} {
+	bootargs = "panic=30 ro sched_verbose firmware_class.path=/vendor/firmware";
+};

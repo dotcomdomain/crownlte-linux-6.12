@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 12, daily-driver shaped (branch crownlte-integration-12).
+ *
+ * = the int11 daily DTB contents (exynos9810-crownlte-gpupm1.dts + the
+ *   int11 dtsi: big C2 from 45 s, GPU system suspend, sleep-1 s2idle/deep
+ *   arbiter, keys/hall/S Pen/grip)
+ * + sleep-2: 4.9 screen off/on at blank and system suspend (DPU domain
+ *   off), touch sensing follows the screen, brightness control
+ * + hw-2: touch sec/tsp commands, thermal parity + thermistors, mDNIe
+ * + hw-3: microSD, gate G-SD closed
+ * (all through exynos9810-crownlte-int12.dtsi). No trial and no self-test:
+ * no display power trial, no retention trial, no audio/GPU PM trial, no
+ * idle-stats node, no hw2 thermal self-test lists (deleted below), no
+ * PMIC RTC alarm (S-RTC), no no_console_suspend. Audio and sensors as
+ * int10/int11 daily. Not hardware-tested: run the int12 trial DTB first.
+ * See Documentation/crownlte/integration-12.md.
+ */
+#include "exynos9810-crownlte-gpupm1.dts"
+#include "exynos9810-crownlte-int12.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 12 (int11 daily + sleep-2 screen off/on + brightness, hw-2 touch cmd/thermal/mDNIe, hw-3 microSD G-SD closed; no trials)";
+};
+
+/* the hw2 thermal self-test (one report line at ~90 s): trial DTB only */
+&{/acpm-tmu} {
+	/delete-property/ samsung,hw2-selftest-zones;
+	/delete-property/ samsung,hw2-selftest-cdevs;
+};

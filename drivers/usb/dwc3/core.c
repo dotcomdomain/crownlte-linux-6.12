@@ -161,6 +161,41 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
 	trace_dwc3_set_prtcap(mode);
 }
 
+/* the device side of a mode transition; also the host-failure fallback */
+static int dwc3_mode_device_start(struct dwc3 *dwc)
+{
+	int ret;
+
+	dwc3_core_soft_reset(dwc);
+
+	dwc3_event_buffers_setup(dwc);
+
+	if (dwc->usb2_phy)
+		otg_set_vbus(dwc->usb2_phy->otg, false);
+	phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
+	phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
+
+	ret = dwc3_gadget_init(dwc);
+	if (ret)
+		dev_err(dwc->dev, "failed to initialize peripheral\n");
+	return ret;
+}
+
+/*
+ * A transition whose init failed leaves no role (current_dr_role 0): the
+ * role switch then reports USB_ROLE_NONE and the next request runs the
+ * whole transition again instead of being taken as already done.
+ */
+static void dwc3_mode_failed(struct dwc3 *dwc)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dwc->lock, flags);
+	dwc->current_dr_role = 0;
+	spin_unlock_irqrestore(&dwc->lock, flags);
+	dev_err(dwc->dev, "mode transition failed: no role until the next request\n");
+}
+
 static void __dwc3_set_mode(struct work_struct *work)
 {
 	struct dwc3 *dwc = work_to_dwc(work);
@@ -243,6 +278,21 @@ static void __dwc3_set_mode(struct work_struct *work)
 		ret = dwc3_host_init(dwc);
 		if (ret) {
 			dev_err(dwc->dev, "failed to initialize host\n");
+			/*
+			 * With a role switch whose default is the peripheral,
+			 * the peripheral is the recovery target: the role
+			 * switch then reports device, not the failed host.
+			 */
+			if (dwc->role_sw &&
+			    dwc->role_switch_default_mode != USB_DR_MODE_HOST) {
+				dev_err(dwc->dev, "falling back to peripheral\n");
+				spin_lock_irqsave(&dwc->lock, flags);
+				dwc3_set_prtcap(dwc, DWC3_GCTL_PRTCAP_DEVICE, false);
+				spin_unlock_irqrestore(&dwc->lock, flags);
+				ret = dwc3_mode_device_start(dwc);
+			}
+			if (ret)
+				dwc3_mode_failed(dwc);
 		} else {
 			if (dwc->usb2_phy)
 				otg_set_vbus(dwc->usb2_phy->otg, true);
@@ -260,18 +310,8 @@ static void __dwc3_set_mode(struct work_struct *work)
 		}
 		break;
 	case DWC3_GCTL_PRTCAP_DEVICE:
-		dwc3_core_soft_reset(dwc);
-
-		dwc3_event_buffers_setup(dwc);
-
-		if (dwc->usb2_phy)
-			otg_set_vbus(dwc->usb2_phy->otg, false);
-		phy_set_mode(dwc->usb2_generic_phy[0], PHY_MODE_USB_DEVICE);
-		phy_set_mode(dwc->usb3_generic_phy[0], PHY_MODE_USB_DEVICE);
-
-		ret = dwc3_gadget_init(dwc);
-		if (ret)
-			dev_err(dwc->dev, "failed to initialize peripheral\n");
+		if (dwc3_mode_device_start(dwc))
+			dwc3_mode_failed(dwc);
 		break;
 	case DWC3_GCTL_PRTCAP_OTG:
 		dwc3_otg_init(dwc);
@@ -2423,11 +2463,40 @@ assert_reset:
 	return ret;
 }
 
+/*
+ * crownlte suspend S0 diagnostic (CONFIG_EXYNOS9810_DIAGNOSTIC_RESTART on
+ * samsung,crownlte only): one line at system suspend entry and one after
+ * system resume in device mode, with the run/stop and link state. Reads
+ * only, by this driver, while its core is initialised: never when runtime
+ * suspended (core exited, clocks may be off) and never in runtime PM.
+ * DCTL bit 31 = run/stop (pullup), DSTS bit 22 = DEVCTRLHLT, 21:18 = link
+ * state, 2:0 = connect speed.
+ */
+static void dwc3_crownlte_pm_dump(struct dwc3 *dwc, const char *when)
+{
+	if (!IS_ENABLED(CONFIG_EXYNOS9810_DIAGNOSTIC_RESTART) ||
+	    !of_machine_is_compatible("samsung,crownlte") ||
+	    dwc->current_dr_role != DWC3_GCTL_PRTCAP_DEVICE ||
+	    pm_runtime_suspended(dwc->dev))
+		return;
+
+	dev_info(dwc->dev, "crownlte %s: DCTL=%08x DSTS=%08x GCTL=%08x DEVTEN=%08x connected=%u softconnect=%u pullups=%u gadget=%s\n",
+		 when, dwc3_readl(dwc->regs, DWC3_DCTL),
+		 dwc3_readl(dwc->regs, DWC3_DSTS),
+		 dwc3_readl(dwc->regs, DWC3_GCTL),
+		 dwc3_readl(dwc->regs, DWC3_DEVTEN),
+		 dwc->connected, dwc->softconnect, dwc->pullups_connected,
+		 dwc->gadget ? usb_state_string(dwc->gadget->state) : "none");
+}
+
 static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 {
 	u32 reg;
 	int i;
 	int ret;
+
+	if (!PMSG_IS_AUTO(msg))
+		dwc3_crownlte_pm_dump(dwc, "system suspend entry");
 
 	if (!pm_runtime_suspended(dwc->dev) && !PMSG_IS_AUTO(msg)) {
 		dwc->susphy_state = (dwc3_readl(dwc->regs, DWC3_GUSB2PHYCFG(0)) &
@@ -2567,6 +2636,7 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 	if (!PMSG_IS_AUTO(msg)) {
 		/* restore SUSPHY state to that before system suspend. */
 		dwc3_enable_susphy(dwc, dwc->susphy_state);
+		dwc3_crownlte_pm_dump(dwc, "system resume done");
 	}
 
 	return 0;

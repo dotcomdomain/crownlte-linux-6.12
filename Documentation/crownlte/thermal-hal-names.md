@@ -72,10 +72,43 @@ cpufreq selftest: policy4 ... cdev=thermal-cpufreq-1/N
 
 `max_state` is the number of table levels minus 1. BIG's table is capped at 1794 MHz (`samsung,max-freq-cap`), so its `max_state` is smaller than on 4.9. The HAL only reports this value.
 
-## Open items
+## Status after hw2 (thermal parity)
 
-- **`ac`, `battery`, `thermal-isp-0` are missing.** The HAL string table contains `ThermalHAL could not be initialized properly.` and `Could not find`. Whether a missing configured sensor or cdev is fatal to this build of the HAL is not verified; the binary was not decompiled.
-  - The safe fix is to provide the names: power_supply drivers for `ac`/`battery`, and a stub `thermal-isp-0` cooling device with `max_state` 0.
-  - The other option is to drop the entries from the JSON through a vendor overlay.
-- **Netlink events.** `CONFIG_THERMAL_NETLINK` is off. The HAL references `THERMAL_GENL_*` and falls back to polling or uevents.
-- **Trip writes.** `CONFIG_THERMAL_WRITABLE_TRIPS` is off. That matters only if the HAL tries to write `trip_point_0_temp` for a `user_space`-policy zone. No zone uses `user_space`; the default governor is step_wise.
+| JSON name | Provided by (6.12, crownlte-hw-2) |
+|---|---|
+| BIG, LITTLE, G3D, ISP | `exynos9810_acpm_tmu.c` thermal_of zones |
+| ac | `max77705-ro-battery.c` power_supply "ac" TEMP (charger NTC, ADC ch3), trip-less zone from the power_supply core |
+| battery | `max77705-ro-battery.c` power_supply "battery" TEMP (ADC ch4) |
+| thermal-cpufreq-0/1 | `exynos9810-acpm-cpufreq.c` named cpufreq cooling devices |
+| thermal-gpufreq-0 | Mali platform cooling device |
+| thermal-isp-0 | stub cooling device, `max_state` 0 (`samsung,stub-cooling-device` on the ISP TMU node) |
+
+Extra zones that the HAL does not list (it links every zone, so names must
+not collide): `sec-ap-thermistor`, `sec-wf-thermistor`, `sec-pa-thermistor`
+(`drivers/thermal/crownlte_sec_thermistor.c`, ADC ch0/2/10, 4.9 tables).
+
+The `hw2 selftest: thermal PASS|FAIL` line (about 90 s after boot) checks
+that every name above exists exactly once, with a temperature between -40
+and 130 C for zones.
+
+## Rules for later changes
+
+- **Keep `CONFIG_THERMAL_NETLINK` off.** The Pixel HAL (`initializeTrip`)
+  treats a working thermal generic-netlink family as "uevent capable" and
+  then writes `trip_point_0_temp`/`_hyst` of every watched sensor to its
+  lowest HAL threshold (96 C for BIG/LITTLE/G3D/ISP, 60 C for ac). On
+  BIG that is the kernel's power_allocator switch-on trip (60 C), on LITTLE
+  the 110 C critical trip, on G3D the 110 C critical trip. A failed write
+  (`ac`, `battery`: no trips) makes the HAL report an initialisation
+  failure. Without netlink it only writes zones whose `policy` is
+  `user_space`; none is.
+- Trip temperatures are root-writable on this ACK 6.12 (`thermal_of`
+  always sets `THERMAL_TRIP_FLAG_RW_TEMP`), as with 4.9
+  `CONFIG_THERMAL_WRITABLE_TRIPS`; hysteresis is read-only (4.9: writable).
+  The HAL runs as `system` and cannot write them (root 0644).
+- Zone names must stay unique: `thermal_symlinks` runs `ln -s` once at
+  `on boot`; a second zone with the same type would make `ln` create the
+  link inside the first zone's sysfs directory (fails) and the HAL would use
+  whichever came first. The thermistor driver refuses a duplicate name.
+- Everything the HAL needs must be registered before `on boot` and keep its
+  `cooling_deviceN` number; all providers here are built in.

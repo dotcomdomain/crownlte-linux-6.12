@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * hw1 opt-in: S Pen digitizer (Wacom W9018) as path overlays on the flat
+ * ROM-in-RAM v23a DTS. Driver: drivers/input/tablet/crownlte_w9018.c
+ * (CONFIG_TABLET_CROWNLTE_W9018), notes /mnt/ssd/hw1/notes-spen.md.
+ *
+ * 4.9 source: exynos9810-crownlte_eur_open_26.dts
+ *  - hsi2c@10910000 (alias hsi2c23): SPI 435, clocks rate PERIC1_USI_I2C +
+ *    gate GATE_USI09_I2C, default-clk 200 MHz, fast mode (no
+ *    clock-frequency: the 4.9 default is 400 kHz), pins hsi2c23-bus =
+ *    gpp5-6/gpp5-7 function 3 pud 0 drv 0; samsung,scl-clk-stretching,
+ *    samsung,reset-before-trans and samsung,transfer_delay = <50>.
+ *    The 6.12 i2c-exynos5 already resets a LOSE (arbitration-lost) master
+ *    before a transfer and waits for bus idle after STOP; the 50 us gap
+ *    between transfers is done by the W9018 driver itself.
+ *  - USI09_I2C protocol selector usi@10811038 was status "disabled" in 4.9
+ *    (never written), like USI10_I2C: samsung,no-sw-conf.
+ *  - wacom@56 "wacom,w90xx": irq gpa3-3 (irq_type 8 = level low), pdct
+ *    gpa3-7 (both edges, high = pen in the garage), fwe gpm41-0, pins
+ *    epen-int-active = gpa3-3 + gpa3-7 function 0xf pud 0 drv 0, vddo =
+ *    wacom_ldo_en: regulator-fixed 3.3 V on gpm42-0, active high, boot-on.
+ *    max_coords 14563 7085, max_pressure 4095, tilt 63/63, height 255,
+ *    origin 0 0, invert <1 0 1> (x invert, no y invert, x/y swap).
+ *  - No pinctrl for gpm41-0 / gpm42-0 (none in 4.9 either): the driver
+ *    and regulator-fixed set value-then-direction, so FWE never glitches
+ *    high and the LDO enable never glitches low.
+ *
+ * Numeric clock ids of the in-tree DTB: GATE_USI09_I2C 0x103 (PERIC1 base
+ * 250 + 9), PERIC1_USI_I2C 0x11a (250 + 32), checked against
+ * include/dt-bindings/clock/exynos9810.h.
+ *
+ * Node paths, not labels: the flat ROM-in-RAM DTS has no labels.
+ */
+
+&{/soc@0/pinctrl@10830000} {
+	hw1_spen_i2c_bus: hsi2c23-bus-pins {
+		samsung,pins = "gpp5-6", "gpp5-7";
+		samsung,pin-function = <3>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+/* alive bank: no power-down fields on 6.12 */
+&{/soc@0/pinctrl@14050000} {
+	hw1_spen_int: epen-int-active-pins {
+		samsung,pins = "gpa3-3", "gpa3-7";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+/ {
+	hw1_spen_ldo: regulator-wacom-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "wacom_3.3v";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&{/soc@0/pinctrl@14220000/gpm42-gpio-bank} 0 0>;	/* active high */
+		enable-active-high;
+		regulator-boot-on;
+	};
+};
+
+&{/soc@0} {
+	usi@109100c0 {
+		compatible = "samsung,exynos9810-usi";
+		reg = <0x109100c0 0x20>;
+		clocks = <&{/clock-controller@15a80000} 0x103 &{/clock-controller@15a80000} 0x11a>;
+		clock-names = "pclk", "ipclk";
+		samsung,mode = <3>;		/* USI_V2_I2C */
+		samsung,no-sw-conf;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		status = "okay";
+
+		i2c@10910000 {
+			compatible = "samsung,exynos9810-hsi2c";
+			reg = <0x10910000 0xc0>;
+			interrupts = <0 435 4>;		/* GIC SPI 435, level high */
+			#address-cells = <1>;
+			#size-cells = <0>;
+			clocks = <&{/clock-controller@15a80000} 0x11a &{/clock-controller@15a80000} 0x103>;
+			clock-names = "hsi2c", "hsi2c_pclk";
+			clock-frequency = <400000>;	/* 4.9 fast-mode default */
+			pinctrl-names = "default";
+			pinctrl-0 = <&hw1_spen_i2c_bus>;
+			status = "okay";
+
+			digitizer@56 {
+				compatible = "samsung,crownlte-w9018";
+				reg = <0x56>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&hw1_spen_int>;
+				/* gpa3-3 level low (4.9 irq_type 8), gpa3-7 both edges */
+				interrupts-extended =
+					<&{/soc@0/pinctrl@14050000/gpa3-gpio-bank} 3 8>,
+					<&{/soc@0/pinctrl@14050000/gpa3-gpio-bank} 7 3>;
+				interrupt-names = "irq", "pdct";
+				irq-gpios = <&{/soc@0/pinctrl@14050000/gpa3-gpio-bank} 3 1>;	/* active low */
+				pdct-gpios = <&{/soc@0/pinctrl@14050000/gpa3-gpio-bank} 7 0>;	/* high = pen in */
+				fwe-gpios = <&{/soc@0/pinctrl@14220000/gpm41-gpio-bank} 0 0>;	/* only driven low */
+				vddo-supply = <&hw1_spen_ldo>;
+				samsung,max-coords = <14563 7085>;	/* fallback; the IC query wins */
+				samsung,max-pressure = <4095>;
+				samsung,max-tilt = <63 63>;
+				samsung,max-height = <255>;
+				samsung,origin = <0 0>;
+				samsung,invert = <1 0 1>;		/* x invert, y invert, x/y swap */
+				status = "okay";
+			};
+		};
+	};
+};

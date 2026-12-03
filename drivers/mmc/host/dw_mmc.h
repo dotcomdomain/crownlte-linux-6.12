@@ -18,6 +18,7 @@
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/workqueue.h>
+#include <linux/ktime.h>
 
 enum dw_mci_state {
 	STATE_IDLE = 0,
@@ -122,6 +123,13 @@ struct dw_mci_dma_slave {
  * @pull_data: Pointer to FIFO pull function.
  * @quirks: Set of quirks that apply to specific versions of the IP.
  * @vqmmc_enabled: Status of vqmmc, should be true or false.
+ * @vqmmc_off_failed: The last vqmmc disable was refused before the
+ *	reference was consumed (-ECANCELED): reference kept.
+ * @vqmmc_sig_ok: crownlte int15 (drv_data->vswitch_49): vqmmc was set to
+ *	the signal voltage of this power-up (2.8 V for 3.3 V signalling, or
+ *	1.8 V after an accepted CMD11). Cleared at every power off and power
+ *	up and by a failed change; while clear, vqmmc is not enabled and no
+ *	request reaches the card.
  * @irq_flags: The flags to be passed to request_irq.
  * @irq: The irq value to be passed to request_irq.
  * @sdio_id0: Number of slot0 in the SDIO interrupt registers.
@@ -229,6 +237,12 @@ struct dw_mci {
 
 	u32			quirks;
 	bool			vqmmc_enabled;
+	bool			vqmmc_off_failed;
+	bool			vqmmc_sig_ok;
+	/* int15 s6 (vswitch_49): see dw_mci_9810_power_up_ready() */
+	bool			pwrcycle_failed;
+	bool			vmmc_off_valid;
+	ktime_t			vmmc_off_at;
 	unsigned long		irq_flags; /* IRQ flags */
 	int			irq;
 
@@ -594,6 +608,10 @@ struct dw_mci_slot {
  * @set_data_timeout: implementation specific timeout.
  * @get_drto_clks: implementation specific cycle count for data read timeout.
  * @hw_reset: implementation specific HW reset.
+ * @common_caps2: mmc caps2 added for all controllers (crownlte int15).
+ * @vswitch_49: crownlte int15, Exynos9810: the 4.9 signal voltage switch
+ *	order (controller reset and DAT0 release wait before 1.8 V, 10 ms
+ *	before every vqmmc change, cmd11 timer stopped after it).
  *
  * Provide controller implementation specific extensions. The usage of this
  * data structure is fully optional and usage of each member in this structure
@@ -615,5 +633,7 @@ struct dw_mci_drv_data {
 					  unsigned int timeout_ns);
 	u32		(*get_drto_clks)(struct dw_mci *host);
 	void		(*hw_reset)(struct dw_mci *host);
+	u32		common_caps2;
+	bool		vswitch_49;
 };
 #endif /* _DW_MMC_H_ */

@@ -43,6 +43,18 @@ config ARM_PSCI_CPUIDLE_DOMAIN
 	  which is needed to support the hierarchical DT based layout of the
 	  idle states.
 
+config CROWNLTE_IDLE_STATS
+	bool "crownlte idle wakeup statistics (DT opt-in measurement)"
+	depends on ARM64 && CPU_IDLE && NO_HZ_COMMON && TRACEPOINTS && OF
+	help
+	  Per-CPU wakeups by source (first interrupt after an idle exit,
+	  refined by IPI reason and timer function), idle entries that kept
+	  the tick, cpuidle state residency, and the busiest hrtimers,
+	  timer_list timers and work items, over windows scheduled by the DT
+	  node "samsung,crownlte-idle-stats" or started from sysfs. Nothing is
+	  registered without that node. See
+	  Documentation/crownlte/efficiency-1.md.
+
 config ARM_EXYNOS9810_CPUIDLE
 	bool "Exynos 9810 WFI and core power-down (C2) idle driver"
 	depends on ARM64 && ARM_PSCI_FW && CPU_PM && OF

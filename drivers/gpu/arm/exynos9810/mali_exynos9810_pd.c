@@ -48,6 +48,7 @@
 #define XG_PD_NEED_SMC_49	0x17410204
 #define XG_PD_OFF_DELAY_MS	150	/* > XG_IDLE_DROP_MS, see below */
 #define XG_PD_VERBOSE		8	/* transitions logged at info level */
+#define XG_PD_RETRY_MS		5000	/* gpu-pm-1: after a failed power-on */
 
 static const char *xg_pd_mode_name(enum xg_pd_mode m)
 {
@@ -108,8 +109,34 @@ static void xg_pd_log(struct exynos9810_gpu *g, bool err, const char *what,
 }
 
 /*
+ * gpu-pm-1 R1-S1: may kbase touch GPU registers? Only after a complete,
+ * verified power-on: PMU domain on, G3D rail status on (the APM
+ * PWR_EMBEDDED_G3D bit the transition verifier also checks), the CMU_G3D
+ * user mux on the G3D clock, and no incomplete transition (a failed DTZPC
+ * or PMUCAL restore). Reads only; pd_incomplete is written under pd_lock by
+ * the power callbacks, which are serialised with the caller.
+ */
+bool xg_pd_usable(struct exynos9810_gpu *g, u32 *cfg, u32 *st, u32 *pwr,
+		  u32 *mux)
+{
+	unsigned int v = 0;
+	bool on = xg_pd_is_on(g, cfg, st);
+
+	if (regmap_read(g->pmu, XG_PMU_G3D_PWR_STATUS, &v))
+		v = 0;
+	*pwr = v;
+	*mux = xg_cmu_mux(g);
+	return on && (v & XG_PMU_G3D_PWR_STATUS_ON) &&
+	       (*mux & XG_CMU_G3D_MUX_USER_SEL) && !READ_ONCE(g->pd_incomplete);
+}
+
+/*
  * pd_lock held. Returns 1 if the domain was switched on (GPU state lost),
- * 0 if it was already on, negative on failure.
+ * 0 if it was already on after a complete transition, negative on failure.
+ * R1-S1/S2: after an incomplete transition the domain may read "on"; the
+ * whole approved on-sequence (cal_pd_control: ACPM G3D rail update, PMUCAL
+ * embedded_g3d_on, DTZPC restore) is then run again instead of the
+ * shortcut, under the same gates (and the caller's 5 s retry limit).
  */
 int xg_pd_on_locked(struct exynos9810_gpu *g, const char *why)
 {
@@ -118,7 +145,7 @@ int xg_pd_on_locked(struct exynos9810_gpu *g, const char *why)
 	int ret;
 
 	lockdep_assert_held(&g->pd_lock);
-	if (xg_pd_is_on(g, NULL, NULL))
+	if (!g->pd_incomplete && xg_pd_is_on(g, NULL, NULL))
 		return 0;
 	if (g->pd_mode == XG_PD_OFF)
 		return -EPERM;
@@ -148,9 +175,12 @@ int xg_pd_on_locked(struct exynos9810_gpu *g, const char *why)
 	    !(s.mux & XG_CMU_G3D_MUX_USER_SEL)) {
 		g->nr_pd_errors++;
 		g->pd_failed = true;
+		/* R1-S1: kept until a complete transition, whatever "on" reads */
+		WRITE_ONCE(g->pd_incomplete, true);
 		xg_pd_log(g, true, "on", why, ret, ktime_us_delta(ktime_get(), t), &s);
 		return ret ? ret : -EIO;
 	}
+	WRITE_ONCE(g->pd_incomplete, false);
 	g->pd_state_lost = true;
 	xg_pd_log(g, false, "on", why, 0, ktime_us_delta(ktime_get(), t), &s);
 	return 1;
@@ -223,31 +253,91 @@ static void xg_pd_off_work_fn(struct work_struct *work)
 }
 
 /*
- * kbase power_on callback. Returns true if the GPU lost its state since the
- * last power_on (the domain was cycled) and kbase must reset it.
+ * kbase power_on callback. Returns 1 if the GPU lost its state since the
+ * last power_on (the domain was cycled) and kbase must reset it, 0 if not,
+ * negative if the domain could not be switched on (gpu-pm-1: the caller
+ * fences GPU register access, mali_exynos9810_pm.c). After a failure, new
+ * attempts wait XG_PD_RETRY_MS, so a dead domain costs at most two bounded
+ * cal_pd_control() calls per 5 s, not two per GPU power-up.
  */
-bool xg_pd_power_on(struct exynos9810_gpu *g)
+int xg_pd_power_on(struct exynos9810_gpu *g)
 {
 	bool lost;
 	int ret;
 
 	if (g->pd_mode == XG_PD_OFF)
-		return false;
+		return 0;
 	cancel_delayed_work(&g->pd_off_work);
 	mutex_lock(&g->pd_lock);
 	xg_dvfs_power_on(g);	/* gpu_on = true: the off work backs off */
-	ret = xg_pd_on_locked(g, "kbase power on");
-	if (ret < 0) {
-		/* One retry; a second failure leaves kbase on a dead domain. */
-		ret = xg_pd_on_locked(g, "kbase power on, retry");
-		if (ret < 0)
-			dev_crit(g->dev, XG_PFX "G3D domain did not power on (%d); GPU register access will fault\n",
-				 ret);
+	if (g->pd_dead && time_before(jiffies, g->pd_retry_at)) {
+		/* R1-S1: still failed until a new attempt; "on" proves nothing */
+		ret = -EIO;
+	} else {
+		ret = xg_pd_on_locked(g, "kbase power on");
+		if (ret < 0)	/* one retry */
+			ret = xg_pd_on_locked(g, "kbase power on, retry");
+		if (ret < 0) {
+			if (!g->pd_dead)
+				dev_crit(g->dev, XG_PFX "G3D domain did not power on (%d): GPU register access fenced, next attempt in %u ms\n",
+					 ret, XG_PD_RETRY_MS);
+			g->pd_dead = true;
+			g->pd_retry_at = jiffies + msecs_to_jiffies(XG_PD_RETRY_MS);
+		} else if (g->pd_dead) {
+			dev_warn(g->dev, XG_PFX "G3D domain on again after a failed power-on\n");
+			g->pd_dead = false;
+		}
 	}
 	lost = g->pd_state_lost;
 	g->pd_state_lost = false;
 	mutex_unlock(&g->pd_lock);
-	return lost;
+	return ret < 0 ? ret : lost;
+}
+
+/*
+ * gpu-pm-1: kbase power_suspend callback path (kbase suspended, GPU powered
+ * off, process context). 4.9: gpex_pm_suspend() -> pm_runtime_suspend() ->
+ * genpd switched pd-embedded_g3d off (cal_pd_control(0xb1380008, 0), DTZPC
+ * save SMC). Same here, synchronously, only where the runtime path may
+ * switch the domain (samsung,g3d-power-control = "runtime", no failure
+ * latch). Returns the outcome for the log and sysfs.
+ */
+const char *xg_pd_suspend(struct exynos9810_gpu *g)
+{
+	const char *what;
+	int ret;
+
+	if (g->pd_mode != XG_PD_RUNTIME) {
+		g->nr_sys_pd_skip++;
+		return g->pd_mode == XG_PD_OFF ? "kept (no power control)" :
+						 "kept (boot-on mode)";
+	}
+	/* a pending or running idle power-off finishes or goes first */
+	cancel_delayed_work_sync(&g->pd_off_work);
+	mutex_lock(&g->pd_lock);
+	if (g->pd_failed) {
+		g->nr_sys_pd_skip++;
+		what = "kept (failure latch)";
+	} else if (!xg_pd_may_power_off(g)) {
+		g->nr_sys_pd_skip++;
+		what = "kept (busy: held or kbase powered)";
+	} else if (!xg_pd_is_on(g, NULL, NULL)) {
+		g->nr_sys_pd_was_off++;
+		what = "already off";
+	} else {
+		ret = xg_pd_off_locked(g, "system suspend");
+		if (ret) {
+			g->nr_sys_pd_fail++;
+			/* unknown domain state: the next power-on resets the GPU */
+			g->pd_state_lost = true;
+			what = "off FAILED (latched; kept)";
+		} else {
+			g->nr_sys_pd_off++;
+			what = "off";
+		}
+	}
+	mutex_unlock(&g->pd_lock);
+	return what;
 }
 
 /* kbase power_off callback, after xg_dvfs_power_off(). */

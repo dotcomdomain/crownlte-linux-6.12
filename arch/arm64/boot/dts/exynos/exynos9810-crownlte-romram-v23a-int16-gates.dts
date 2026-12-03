@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 16 trial DTB "int16-gates": the int14 r6 trial
+ * (G-CHG-RESTART open, G-NFC-BL closed, PMIC RTC off) with OWNER GATE(S)
+ * G-HAPTIC, G-LED, G-SD, G-OTG + G-USBC-IRQ (int15, with self-tests), G-CHG-CURRENT 5 V parity + G-CHG-CV (chg-49) and G-POWEROFF (int16) OPEN FOR TESTING (every gate of this integration together). Trial only: the daily DTB stays
+ * int14 r6's until each gate's attended test passes. G-NFC-FW, G-NFC-PWR,
+ * G-CHG-MODE, G-CHG-HV and G-PD-FW stay closed
+ * (Documentation/crownlte/integration-16.md).
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int14.dts"
+#include "exynos9810-crownlte-hw1-haptic-armed.dtsi"
+#include "exynos9810-crownlte-int15-haptic-selftest.dtsi"
+#include "exynos9810-crownlte-hw1-led-armed.dtsi"
+#include "exynos9810-crownlte-int15-led-selftest.dtsi"
+#include "exynos9810-crownlte-hw3-sd-armed.dtsi"
+#include "exynos9810-crownlte-int15-sd-selftest.dtsi"
+#include "exynos9810-crownlte-hw4-usb-armed.dtsi"
+#include "exynos9810-crownlte-int15-otg-selftest.dtsi"
+#include "exynos9810-crownlte-g-chg-49.dtsi"
+#include "exynos9810-crownlte-g-poweroff.dtsi"
+#include "exynos9810-crownlte-int16-fw-path.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 16 trial gates (int14 r6 trial + OWNER GATES OPEN FOR TESTING: G-HAPTIC, G-LED, G-SD, G-OTG + G-USBC-IRQ (int15, with self-tests), G-CHG-CURRENT 5 V parity + G-CHG-CV (chg-49) and G-POWEROFF (int16); G-CHG-RESTART open, other owner gates closed; PMIC RTC off)";
+};

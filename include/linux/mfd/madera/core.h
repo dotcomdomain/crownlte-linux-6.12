@@ -12,6 +12,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/madera/pdata.h>
+#include <linux/extcon/extcon-madera-pdata.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/regmap.h>
@@ -143,6 +144,7 @@ enum {
 #define MADERA_GP_FN_EVENTLOG8_FIFO_STS	0x157
 
 struct snd_soc_dapm_context;
+struct madera_extcon;
 
 /*
  * struct madera - internal data shared by the set of Madera drivers
@@ -206,5 +208,19 @@ struct madera {
 	bool out_shorted[MADERA_MAX_HP_OUTPUT];
 
 	struct blocking_notifier_head notifier;
+
+	/* crownlte A5b: the 4.9 extcon-madera state (drivers/extcon/extcon-madera.c) */
+	unsigned int hp_impedance_x100[MADERA_MAX_ACCESSORY];
+	struct madera_extcon *extcon_info;
+	bool hs_mic_muted;
+	bool moisture_detected;
+	/*
+	 * crownlte audio A5b: @accdet_off stops accessory detection for the
+	 * boot (the card quarantined the codec); @out_restore_check, if set,
+	 * is called under the DAPM lock before extcon-madera re-enables a
+	 * headphone output after its clamp; nonzero keeps the output off.
+	 */
+	bool accdet_off;
+	int (*out_restore_check)(struct madera *madera);
 };
 #endif

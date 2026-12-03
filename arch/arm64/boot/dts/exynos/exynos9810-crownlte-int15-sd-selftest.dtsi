@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte int15, TRIAL DTBs ONLY: the G-SD rail self-test switch
+ * (/mnt/ssd/int15-notes/sd-audit.md). Sets nothing but
+ * samsung,sd-rail-selftest on the microSD rail provider: at its probe,
+ * before the rails are registered, it sends every LDO31/LDO2 vsel request
+ * that is not 4.9's exact value and checks each is refused with no PMIC
+ * write, then the exact request for the state each rail is already in
+ * (accepted with read-back when G-SD is open, refused when closed), and
+ * prints one "int15 selftest: sd-rail PASS|FAIL" line. Read-only
+ * /sys/devices/platform/sd-rails/rail_regs shows L31CTRL/L2CTRL1 live.
+ * Never in the daily DTB.
+ */
+
+&hw3_sd_rails {
+	samsung,sd-rail-selftest;
+};

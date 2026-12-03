@@ -36,6 +36,8 @@ extern int cal_pd_set_smc_id(unsigned int id, int need_smc);
 extern int cal_pm_enter(int mode);
 extern int cal_pm_exit(int mode);
 extern int cal_pm_earlywakeup(int mode);
+/* crownlte suspend S0: cal_pm_enter() without the APM GRP2 hand-off */
+extern int cal_pm_enter_unarmed(int mode, unsigned int *skipped);
 
 extern int cal_cpu_enable(unsigned int cpu);
 extern int cal_cpu_disable(unsigned int cpu);
@@ -53,6 +55,8 @@ extern int cal_dfs_set_rate(unsigned int id, unsigned long rate);
 extern int cal_dfs_extend_max_freq(unsigned int id, unsigned long rate,
 				   unsigned int *uv);
 extern int cal_dfs_set_rate_switch(unsigned int id, unsigned long switch_rate);
+/* int14: defined in cal-if.c, no caller; declared for W=1 (-Wmissing-prototypes) */
+extern int cal_dfs_set_rate_restore(unsigned int id, unsigned long switch_rate);
 extern unsigned long cal_dfs_cached_get_rate(unsigned int id);
 extern unsigned long cal_dfs_get_rate(unsigned int id);
 extern int cal_dfs_get_rate_table(unsigned int id, unsigned long *table);

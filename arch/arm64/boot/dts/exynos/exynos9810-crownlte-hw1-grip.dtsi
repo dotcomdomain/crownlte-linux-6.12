@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * hw1 opt-in: the Semtech SX9320 grip (SAR) sensor on USI03_I2C.
+ *
+ * 4.9 (exynos9810-crownlte_eur_open_26.dts): hsi2c@104C0000 (alias
+ * hsi2c11), SPI 405, clocks rate_hsi2c 232 = PERIC0_USI_I2C and gate_hsi2c
+ * 214 = GATE_USI03_I2C, default-clk 200 MHz, fast mode (400 kHz default),
+ * pins hsi2c11-bus = gpp1-6/gpp1-7 function 3, pud 0, drv 0; child
+ * sx9320-i2c@22 compatible "sx9320" reg 0x28, nIRQ gpa3-0 (grip-irq:
+ * function 0xf, pud 0, drv 3), no regulator. USI03_I2C is a fixed I2C
+ * block: 4.9 never wrote a SW_CONF for it (usi@10411020), so the wrapper
+ * follows the USI10_I2C pattern of exynos9810-crownlte-romram-bt.dtsi
+ * (samsung,no-sw-conf: only USI_CON reset clear; USI_CON/USI_OPTION read
+ * back). USI03 at 0x104b0000 (touch) is a different block.
+ *
+ * Node paths, not labels: the flat ROM-in-RAM DTS has no labels.
+ * Clock ids (include/dt-bindings/clock/exynos9810.h): GATE_USI03_I2C 0xd6,
+ * PERIC0_USI_I2C 0xe8. Driver: drivers/input/misc/crownlte-sx9320.c
+ * (CONFIG_INPUT_CROWNLTE_SX9320).
+ */
+
+&{/soc@0/pinctrl@10430000} {
+	hsi2c11_bus: hsi2c11-bus-pins {
+		samsung,pins = "gpp1-6", "gpp1-7";
+		samsung,pin-function = <3>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+&{/soc@0/pinctrl@14050000} {
+	grip_irq: grip-irq-pins {
+		samsung,pins = "gpa3-0";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+	};
+};
+
+&{/soc@0} {
+	usi@104c00c0 {
+		compatible = "samsung,exynos9810-usi";
+		reg = <0x104c00c0 0x20>;
+		clocks = <&{/clock-controller@15a80000} 0xd6 &{/clock-controller@15a80000} 0xe8>;
+		clock-names = "pclk", "ipclk";
+		samsung,mode = <3>;
+		samsung,no-sw-conf;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		status = "okay";
+
+		i2c@104c0000 {
+			compatible = "samsung,exynos9810-hsi2c";
+			reg = <0x104c0000 0xc0>;
+			interrupts = <0 405 4>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			clocks = <&{/clock-controller@15a80000} 0xe8 &{/clock-controller@15a80000} 0xd6>;
+			clock-names = "hsi2c", "hsi2c_pclk";
+			clock-frequency = <400000>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&hsi2c11_bus>;
+			status = "okay";
+
+			sx9320@28 {
+				compatible = "sx9320";
+				reg = <0x28>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&grip_irq>;
+				sx9320,nirq-gpio = <&{/soc@0/pinctrl@14050000/gpa3-gpio-bank} 0 0>;
+				/* 4.9 tuning, verbatim */
+				sx9320,phen = <3>;
+				sx9320,gain = <1>;
+				sx9320,again = <8>;
+				sx9320,scan_period = <22>;
+				sx9320,range = <0>;
+				sx9320,sampling_freq = <5>;
+				sx9320,resolution = <7>;
+				sx9320,rawfilt = <1>;
+				sx9320,hyst = <1>;
+				sx9320,avgposfilt = <4>;
+				sx9320,avgnegfilt = <1>;
+				sx9320,avgthresh = <32>;
+				sx9320,debouncer = <1>;
+				sx9320,normal_thd = <29>;
+				sx9320,afeph0 = <0>;
+				sx9320,afeph1 = <0>;
+				sx9320,afeph2 = <0>;
+				sx9320,afeph3 = <4>;
+				status = "okay";
+			};
+		};
+	};
+};

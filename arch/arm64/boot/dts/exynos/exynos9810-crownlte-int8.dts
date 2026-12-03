@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 8, daily-driver shaped (branch crownlte-integration-8).
+ *
+ * The trial DTB exynos9810-crownlte-romram-v23a-int8.dts with the same
+ * hardware enabled and the audio/sensor-hub trial diagnostics off:
+ *  - A2 gate without samsung,abox-a2-deadline-ms and
+ *    samsung,abox-a2-selftest-ms: the no-deadline gate. No CL0 watchdog
+ *    deadline (the boot is not ended at 700 s), no ABOX boot test; the
+ *    guard requires the CL0 watchdog running with the reset enabled, pd-aud
+ *    on and the AUD clocks held, as before. The ABOX SysMMU stays enabled
+ *    (guarded, runtime-suspended, no master).
+ *  - ABOX boot-test node disabled: it exists only for the A2 self-test
+ *    (its driver would also stay idle under the no-deadline gate).
+ *  - A3: codec DCVDD regulator, USI01 SPI and the CS47L93 (madera) as in
+ *    the trial; no samsung,audio-a3-selftest-ms, so the A3 self-test
+ *    driver stays idle.
+ *  - sensor hub S2 as in the trial, without the 150 s report
+ *    (samsung,shub-s2-report deleted).
+ *  - C2 not armed, 0xff607000 reserved, as the trial DTB.
+ * int7 self-tests and reports off too (r1; each is a DT opt-in, the trial
+ * DTB keeps them): MCT-bc report, ADC, display pattern, touch, fuel gauge
+ * (selftest + ADC), s2dos05 snapshot node, PMIC, TMU, perf report, input
+ * booster, BT. Kept: UFS read-only mode, the diagnostic restart (the
+ * guards emergency path) and the panel brightness/recovery fixes.
+ * Not hardware-tested: its first boot is itself a trial (integration-8.md).
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int8.dts"
+
+&{/} {
+	model = "Samsung Note9 integration 8 (int7 + audio A3 codec + sensor hub S2, no trial diagnostics, C2 off)";
+};
+
+&{/abox-a2} {
+	/delete-property/ samsung,abox-a2-deadline-ms;
+	/delete-property/ samsung,abox-a2-selftest-ms;
+};
+
+&{/soc@0/abox@17c50000} {
+	status = "disabled";
+};
+
+&{/audio-a3} {
+	/delete-property/ samsung,audio-a3-selftest-ms;
+};
+
+&{/spi@13ac0000/sensorhub@0} {
+	/delete-property/ samsung,shub-s2-report;
+};
+
+/* r1: int7 one-shot self-tests and reports (all read-only), off on a daily boot */
+&{/soc@0/timer@10040000} {
+	/delete-property/ samsung,mct-bc-report;		/* MCT broadcast report, 86 s */
+};
+
+&{/soc@0/adc@14230000} {
+	/delete-property/ samsung,adc-selftest-ms;		/* exynos_adc self-test */
+};
+
+&{/soc@0/display-handover@16030000} {
+	/delete-property/ samsung,display-selftest;		/* test pattern held 10 s at 108 s */
+};
+
+&{/soc@0/usi@104b00c0/i2c@104b0000/touchscreen@48} {
+	/delete-property/ samsung,touch-selftest;		/* sec_ts report */
+};
+
+&{/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36} {
+	/delete-property/ samsung,selftest-ms;			/* max77705 fuel gauge self-test */
+	/delete-property/ samsung,adc-selftest-ms;		/* and its ADC self-test */
+};
+
+&{/soc@0/usi@143500c0/i2c@14350000/pmic-diagnostic@60} {
+	status = "disabled";					/* s2dos05 snapshots 1-120 s */
+};
+
+&{/s2mps18-pmic} {
+	/delete-property/ samsung,pmic-selftest;		/* s2mps18 report, 106 s */
+};
+
+&{/acpm-tmu} {
+	/delete-property/ samsung,tmu-selftest;
+};
+
+&{/cpufreq} {
+	/delete-property/ samsung,perf-report-ms;		/* EAS/perf report, 60 s */
+};
+
+&{/input-booster} {
+	/delete-property/ samsung,booster-selftest-ms;		/* 95 s */
+};
+
+&{/bluetooth} {
+	/delete-property/ samsung,bt-selftest;			/* no-power self-test, 40 s */
+	/delete-property/ samsung,bt-selftest-ms;
+	/delete-property/ samsung,bt-selftest-no-power;
+};

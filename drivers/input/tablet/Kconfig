@@ -87,4 +87,23 @@ config TABLET_SERIAL_WACOM4
 	  To compile this driver as a module, choose M here: the
 	  module will be called wacom_serial4.
 
+config TABLET_CROWNLTE_W9018
+	tristate "Galaxy Note9 (crownlte) S Pen digitizer, Wacom W9018 (input only)"
+	depends on I2C && OF && INPUT
+	depends on GPIOLIB && REGULATOR
+	# the S Pen scan-mode hook calls into sec_ts Y771: never built in
+	# while the touch driver is a module (crownlte_touch_pen.h)
+	depends on TOUCHSCREEN_SEC_TS_Y771 || !TOUCHSCREEN_SEC_TS_Y771
+	default n
+	help
+	  Input-only driver for the Wacom W9018 S Pen digitizer of the
+	  Samsung Galaxy Note9 (SM-N960F, crownlte) on USI09_I2C at 0x56,
+	  bound by the hw1 DT fragment exynos9810-crownlte-hw1-spen.dtsi.
+	  Registers "sec_e-pen" with the 4.9 vendor events (hover, touch,
+	  pressure, tilt, side button, eraser, SW_PEN_INSERTED).
+
+	  It has no firmware update path: it never drives the FWE line
+	  high and only sends the survey-exit, garage-survey and DSP-reset
+	  commands of the 4.9 normal path.
+
 endif

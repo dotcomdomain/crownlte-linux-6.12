@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * OWNER GATE G-CHG-RESTART OPEN (owner decision 2026-11-15: "Open it
+ * (Recommended)"; Documentation/crownlte/power-gates.md "Recovery after the
+ * watchdog expired"): behave like 4.9, charging restarts by itself once the
+ * temperature recovers. After a kick that finds CHG_DTLS 0x0B (watchdog
+ * expired) or 0x08 (4.9's own condition, max77705_charger.c:343-349), and
+ * for 4.9's recharge after its full,
+ * max77705-ro-battery clears CNFG_00 CHG and sets it again (4.9
+ * max77705_set_charger_state() off/on). Every write is preceded by a read
+ * that must be the probe value and followed by a read-back. A failed CHG-on
+ * stays owed and is retried at every poll that allows charging (never during
+ * a 4.9 stop). At unbind and shutdown it is set again only after a last poll
+ * that allowed charging, with no permanent kick fault and no chg-49 safety
+ * stop; otherwise CHG stays cleared, as 4.9 leaves it (chg-49 fix round 6).
+ * Effective only with samsung,charger-wdt-kick on the same node. Included by
+ * the int14 daily and trial DTBs from int14 r4.
+ */
+
+&{/soc@0/usi@143600c0/i2c@14360000/battery-monitor@36} {
+	samsung,charger-wdt-restart;
+};

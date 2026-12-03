@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 16 trial DTB "int16-chg": the int14 r6 trial
+ * (G-CHG-RESTART open, G-NFC-BL closed, PMIC RTC off) with OWNER GATE(S)
+ * G-CHG-CURRENT 5 V parity + G-CHG-CV (chg-49) OPEN FOR TESTING (the chg-49 gates alone, so a failure is isolated). Trial only: the daily DTB stays
+ * int14 r6's until each gate's attended test passes. G-NFC-FW, G-NFC-PWR,
+ * G-CHG-MODE, G-CHG-HV and G-PD-FW stay closed
+ * (Documentation/crownlte/integration-16.md).
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int14.dts"
+#include "exynos9810-crownlte-g-chg-49.dtsi"
+#include "exynos9810-crownlte-int16-fw-path.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 16 trial chg (int14 r6 trial + OWNER GATES OPEN FOR TESTING: G-CHG-CURRENT 5 V parity + G-CHG-CV (chg-49); G-CHG-RESTART open, other owner gates closed; PMIC RTC off)";
+};

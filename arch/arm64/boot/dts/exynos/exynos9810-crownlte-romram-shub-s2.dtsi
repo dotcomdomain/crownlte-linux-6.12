@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Galaxy Note9 (crownlte) BCM47752 sensor hub, stage S2 (branch
+ * crownlte-sensors-s2): the S1 nodes (exynos9810-crownlte-romram-shub-s1.dtsi)
+ * with the hub node driven by the 4.9 SSP/BBD driver for the vendor lhd and
+ * sensors HAL instead of the one-shot S1 self-test.
+ *
+ * Differences from S1:
+ *  - sensorhub@0: no samsung,shub-selftest-only / -selftest-ms;
+ *    + AP_SLEEP (gpa0-5, 4.9 "ssp-batch-wake-irq", output, driven 1 at
+ *    probe as 4.9) pins and GPIO; + the 4.9 thermistor tables
+ *    (DTS49 ssp-thermi-up/-sub). SHUB_INT (gpa4-0) is not used in S2.
+ *  - gps: samsung,gps-pwr-en-claimant-gated: lhd writes
+ *    /sys/class/sec/gps/GPS_PWR_EN/value through the hub driver's
+ *    in-kernel claim (a 1 only while LDO37 is on).
+ *  - LDO37 (vdd_mcu_1p8): unchanged gate, samsung,acpm-shub-power on the
+ *    hub node + samsung,shub-rail-update on the S2MPS18 node; lhd drives it
+ *    through /sys/class/sec/sensorhub/mcu_power.
+ *  - samsung,shub-s2-report: the passive report at 150 s (a DT opt-in
+ *    since integration-8; the daily-driver DTB deletes it).
+ * See Documentation/crownlte/sensors-s2.md.
+ */
+
+&{/aliases} {
+	spi20 = "/spi@13ac0000";
+};
+
+/* S1 W1 gate: the transport passes the two exact LDO37 requests (acpm_mfd.h). */
+&{/s2mps18-pmic} {
+	samsung,shub-rail-update;
+};
+
+&{/soc@0/pinctrl@13a80000} {
+	/* MOSI, SCK; the CS gph0-3 is a GPIO (cs-gpios), not in this group */
+	shub_spi_bus: shub-spi-bus-pins {
+		samsung,pins = "gph0-0", "gph0-1";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+	};
+
+	shub_spi_miso: shub-spi-miso-pins {
+		samsung,pins = "gph0-2";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <3>;
+	};
+
+	ssp_mcu_resp: ssp-mcu-resp-pins {
+		samsung,pins = "gph0-4";
+		samsung,pin-function = <0>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+		samsung,pin-con-pdn = <0>;
+		samsung,pin-pud-pdn = <0>;
+	};
+
+	ssp_mcu_req: ssp-mcu-req-pins {
+		samsung,pins = "gph0-5";
+		samsung,pin-function = <1>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+		samsung,pin-con-pdn = <1>;
+		samsung,pin-pud-pdn = <0>;
+	};
+};
+
+&{/soc@0/pinctrl@14050000} {
+	/* 4.9 ssp-batch-wake-irq (DTS49 423-431): AP_SLEEP output to the hub */
+	ssp_ap_sleep: ssp-ap-sleep-pins {
+		samsung,pins = "gpa0-5";
+		samsung,pin-function = <1>;
+		samsung,pin-pud = <0>;
+		samsung,pin-con-pdn = <1>;
+		samsung,pin-pud-pdn = <0>;
+	};
+
+	/* EINT function as 4.9; S1 reads the level only and requests no IRQ */
+	ssp_host_req: ssp-host-req-pins {
+		samsung,pins = "gpa1-7";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <3>;
+	};
+};
+
+&{/soc@0/pinctrl@10430000} {
+	ssp_gps_pwr_en: ssp-gps-pwr-en-pins {
+		samsung,pins = "gpg0-2";
+		samsung,pin-function = <1>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <3>;
+		samsung,pin-con-pdn = <3>;
+		samsung,pin-pud-pdn = <0>;
+	};
+};
+
+&{/soc@0} {
+	/* CHUB sysreg USI_CHUB00 SW_CONF (4.9 usi@13A13000, reg <0 0x13A13000 4>) */
+	sysreg_chub_usi00: syscon@13a13000 {
+		compatible = "samsung,exynos9810-chub-usi-sysreg", "syscon";
+		reg = <0x13a13000 0x04>;
+	};
+};
+
+/ {
+	usi_chub00: usi@13ac00c0 {
+		compatible = "samsung,exynos9810-usi";
+		reg = <0x0 0x13ac00c0 0x20>;
+		clocks = <&{/clock-controller@15a80000} 86 &{/clock-controller@15a80000} 89>;
+		clock-names = "pclk", "ipclk";
+		samsung,sysreg = <&sysreg_chub_usi00 0x0>;
+		samsung,mode = <2>;	/* USI_V2_SPI */
+		status = "okay";
+	};
+
+	spi@13ac0000 {
+		compatible = "samsung,exynos9810-spi", "samsung,exynos850-spi";
+		reg = <0x0 0x13ac0000 0xc0>;
+		interrupts = <0 104 4>;
+		clocks = <&{/clock-controller@15a80000} 86 &{/clock-controller@15a80000} 89>;
+		clock-names = "spi", "spi_busclk0";
+		pinctrl-names = "default";
+		pinctrl-0 = <&shub_spi_bus &shub_spi_miso>;
+		/* 4.9 controller-data cs-gpio = <&gph0 3 0>, driven low = select */
+		cs-gpios = <&{/soc@0/pinctrl@13a80000/gph0-gpio-bank} 3 1>;
+		num-cs = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		sensorhub@0 {
+			compatible = "ssp,BCM4773";
+			reg = <0>;
+			spi-max-frequency = <25000000>;
+			spi-cpol;
+			spi-cpha;
+			pinctrl-names = "default";
+			pinctrl-0 = <&ssp_host_req &ssp_mcu_req &ssp_mcu_resp &ssp_ap_sleep>;
+			ssp-host-req-gpios = <&{/soc@0/pinctrl@14050000/gpa1-gpio-bank} 7 0>;
+			ssp-mcu-req-gpios = <&{/soc@0/pinctrl@13a80000/gph0-gpio-bank} 5 0>;
+			ssp-mcu-resp-gpios = <&{/soc@0/pinctrl@13a80000/gph0-gpio-bank} 4 0>;
+			/* 4.9 ssp-batch-wake-irq: AP_SLEEP, an output despite the name */
+			ssp-batch-wake-irq-gpios = <&{/soc@0/pinctrl@14050000/gpa0-gpio-bank} 5 0>;
+			samsung,shub-usi = <&usi_chub00>;
+
+			/* mcu_power (lhd) may switch LDO37 through the ACPM exact-rail policy */
+			samsung,acpm-shub-power;
+
+			/* trial diagnostic: the passive report at 150 s (integration-8 opt-in) */
+			samsung,shub-s2-report;
+
+			/* 4.9 values (DTS49 8002-8011) */
+			ssp-acc-position = <6>;
+			ssp-mag-position = <6>;
+			ssp-sns-combination = <0>;
+			ssp-ap-rev = <1>;
+			ssp-glass-type = <0>;
+			ssp-mag-type = <1>;
+			ssp-mag-array = [1f 55 55 37 49 ae 00 b0 d7 37 e3 43 05 3f 01 8a f4 1a 14 61 bb ff 75 ff 0c 31 86];
+			ssp-thermi-up = [0b d9 0b bb 0b 98 0b 6a 0b 31 0a ea 0a 90 0a 36 09 c7 09 4e 08 c3 08 2a 07 8f 06 ea 06 4c 05 ae 05 15 04 85 03 fc 03 83 03 20 02 b3 02 63];
+			ssp-thermi-sub = [0b d9 0b bb 0b 98 0b 6a 0b 31 0a ea 0a 90 0a 36 09 c7 09 4e 08 c3 08 2a 07 8f 06 ea 06 4c 05 ae 05 15 04 85 03 fc 03 83 03 20 02 b3 02 63];
+			status = "okay";
+		};
+	};
+
+	gps {
+		compatible = "samsung,exynos54xx-bcm4753";
+		pinctrl-names = "default";
+		pinctrl-0 = <&ssp_gps_pwr_en>;
+		gpios = <&{/soc@0/pinctrl@10430000/gpg0-gpio-bank} 2 0>;
+		/* lhd's writes pass the hub driver's in-kernel claim (S2) */
+		samsung,gps-pwr-en-claimant-gated;
+		status = "okay";
+	};
+};

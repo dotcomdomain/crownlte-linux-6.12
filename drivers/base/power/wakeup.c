@@ -22,6 +22,7 @@
 #include <trace/events/power.h>
 
 #include "power.h"
+#include <linux/crownlte_trial_wakeup.h>
 
 #define list_for_each_entry_rcu_locked(pos, head, member) \
 	list_for_each_entry_rcu(pos, head, member, \
@@ -903,6 +904,48 @@ void pm_print_active_wakeup_sources(void)
 }
 EXPORT_SYMBOL_GPL(pm_print_active_wakeup_sources);
 
+#ifdef CONFIG_CROWNLTE_TRIAL_WAKEUP_NAMES
+/*
+ * crownlte trial (int16-sleepu-r5, r6; only with DT /chosen
+ * crownlte,trial-wakeup-names): at a suspend abort, every active wakeup
+ * source on its own line. The "Pending Wakeup Sources:" summary is cut at
+ * MAX_SUSPEND_ABORT_LEN (256) bytes and the per-source pm_pr_dbg() lines
+ * need pm_debug_messages, so long trial names could hide a source.
+ * A snapshot for counter-triggered aborts only (r6, Sol R2-S14): it runs when
+ * pm_wakeup_pending() finds the wakeup counters changed; an abort through
+ * pm_abort_suspend alone (pm_system_wakeup()) bypasses it, and a source can
+ * relax between that decision and this scan. printk_deferred (Sol R2-S10):
+ * this can run with IRQs off (under s2idle_lock, in syscore suspend), where a
+ * synchronous legacy console (no_console_suspend) must not be flushed.
+ */
+static void crownlte_trial_print_pending(void)
+{
+	struct wakeup_source *ws;
+	int srcuidx, n = 0;
+
+	if (!crownlte_trial_wakeup_names_on())
+		return;
+	srcuidx = srcu_read_lock(&wakeup_srcu);
+	list_for_each_entry_rcu_locked(ws, &wakeup_sources, entry) {
+		if (!ws->active)
+			continue;
+		if (++n > 32) {
+			printk_deferred(KERN_INFO "PM: crownlte trial: pending wakeup source: (more not shown)\n");
+			break;
+		}
+		printk_deferred(KERN_INFO "PM: crownlte trial: pending wakeup source: %s (event_count %lu active_count %lu)\n",
+				ws->name, ws->event_count, ws->active_count);
+	}
+	srcu_read_unlock(&wakeup_srcu, srcuidx);
+	if (!n)
+		printk_deferred(KERN_INFO "PM: crownlte trial: pending wakeup source: none active (an event was counted)\n");
+}
+#else
+static inline void crownlte_trial_print_pending(void)
+{
+}
+#endif
+
 /**
  * pm_wakeup_pending - Check if power transition in progress should be aborted.
  *
@@ -932,8 +975,18 @@ bool pm_wakeup_pending(void)
 		pm_print_active_wakeup_sources();
 		pm_get_active_wakeup_sources(suspend_abort,
 					     MAX_SUSPEND_ABORT_LEN);
-		log_suspend_abort_reason(suspend_abort);
-		pr_info("PM: %s\n", suspend_abort);
+		/* the text holds wakeup-source names: never a format string (Sol r4 R1-S1) */
+		log_suspend_abort_reason("%s", suspend_abort);
+		crownlte_trial_print_pending();
+		/*
+		 * crownlte trial (r7, Sol R3-S15): a synchronous printk here would
+		 * flush the deferred per-source lines above through a legacy console
+		 * with IRQs off (s2idle_lock); same text, deferred. Daily path unchanged.
+		 */
+		if (crownlte_trial_wakeup_names_on())
+			printk_deferred(KERN_INFO "PM: PM: %s\n", suspend_abort);
+		else
+			pr_info("PM: %s\n", suspend_abort);
 	}
 
 	return ret || atomic_read(&pm_abort_suspend) > 0;

@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-2.0
+/* COMPILE CHECK ONLY, never packed: the hw5 trial DTB with every hw3-hw5 gate open. */
+#include "exynos9810-crownlte-romram-v23a-hw5.dts"
+#include "exynos9810-crownlte-hw3-sd-armed.dtsi"
+#include "exynos9810-crownlte-hw4-usb-armed.dtsi"
+#include "exynos9810-crownlte-hw5-nfc-armed.dtsi"
+#include "exynos9810-crownlte-hw5-nfc-bl.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw5 GATES OPEN (compile check only, never packed)";
+};

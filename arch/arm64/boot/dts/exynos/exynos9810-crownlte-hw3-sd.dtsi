@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw3: the microSD slot (4.9 dwmmc2@11500000), as the Lineage
+ * vold expects it (/devices/platform/11500000.dwmmc2/mmc_host*).
+ * Documentation/crownlte/hardware-3.md.
+ *
+ * Gate G-SD (card rails, S2MPS18 LDO31 vmmc 2.8 V / LDO2 vqmmc 3.3/1.8 V)
+ * is CLOSED: the S2MPS18 node has no samsung,sd-rail-update, so the rail
+ * regulators only read the PMIC; a card works only if the boot firmware
+ * left both rails on (the host logs the refused enable otherwise).
+ * Opening G-SD = adding samsung,sd-rail-update to the S2MPS18 node (an
+ * owner decision; exynos9810-crownlte-hw3-sd-armed.dtsi, compile check).
+ *
+ * 4.9 values: compatible samsung,exynos-dw-mshc, SPI 249, clocks ciu
+ * MMC_CARD (770) / gate GATE_MMC_CARD (750), clock-frequency 800 MHz,
+ * ciu-div 3, sdr-timing <3 0 2 0> and ddr-timing <3 0 2 1> as
+ * (div, fine-drive, drive, sample) = mainline <sample drive> <0 2> / <1 2>,
+ * fifo-depth 64, card-detect gpa1-5 active low (delay 200 ms), 4-bit,
+ * SDR50/SDR104 (sdr50 <3 0 4 2>, sdr104 <3 0 3 0>; only with G-SD open,
+ * the closed tree has no-1-8-v), pins gpf1-0 CLK (drv 4), gpf1-1 CMD,
+ * gpf1-2..5 DATA (drv 3,
+ * function 2, no pull), gpa1-5 EINT no pull.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	hw3_sd_rails: sd-rails {
+		compatible = "samsung,crownlte-acpm-sd-rails";
+		status = "okay";
+
+		regulators {
+			hw3_vmmc: vmmc {
+				regulator-name = "vmmc";
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
+			};
+
+			hw3_vqmmc: vqmmc {
+				regulator-name = "vqmmc";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+			};
+		};
+	};
+};
+
+&{/soc@0/pinctrl@11430000} {
+	hw3_sd2_clk: hw3-sd2-clk-pins {
+		samsung,pins = "gpf1-0";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <4>;
+	};
+
+	hw3_sd2_cmd: hw3-sd2-cmd-pins {
+		samsung,pins = "gpf1-1";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+	};
+
+	hw3_sd2_bus4: hw3-sd2-bus4-pins {
+		samsung,pins = "gpf1-2", "gpf1-3", "gpf1-4", "gpf1-5";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <3>;
+	};
+};
+
+&{/soc@0/pinctrl@14050000} {
+	hw3_sd2_cd: hw3-sd2-cd-pins {
+		samsung,pins = "gpa1-5";
+		samsung,pin-function = <0xf>;
+		samsung,pin-pud = <0>;
+		samsung,pin-drv = <0>;
+	};
+};
+
+/ {
+	/*
+	 * At the root as in 4.9: the platform device is "11500000.dwmmc2" and
+	 * its sysfs path /devices/platform/11500000.dwmmc2, exactly what the
+	 * vendor fstab (voldmanaged=sdcard:auto) matches. Under soc@0 the path
+	 * would be /devices/platform/soc@0/11500000.dwmmc2 and vold would not
+	 * manage the card.
+	 */
+	hw3_sd: dwmmc2@11500000 {
+		compatible = "samsung,exynos9810-dw-mshc-smu";
+		reg = <0x0 0x11500000 0x2000>;
+		interrupts = <GIC_SPI 249 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		clocks = <&{/clock-controller@15a80000} 750>,	/* GATE_MMC_CARD */
+			 <&{/clock-controller@15a80000} 770>;	/* MMC_CARD */
+		clock-names = "biu", "ciu";
+		clock-frequency = <800000000>;
+		samsung,dw-mshc-ciu-div = <3>;
+		samsung,dw-mshc-sdr-timing = <0 2>;
+		samsung,dw-mshc-ddr-timing = <1 2>;
+		/* 4.9 sdr50 <3 0 4 2>, sdr104 <3 0 3 0> as <sample drive> */
+		samsung,dw-mshc-sdr50-timing = <2 4>;
+		samsung,dw-mshc-sdr104-timing = <0 3>;
+		fifo-depth = <64>;
+		card-detect-delay = <200>;
+		cd-gpios = <&{/soc@0/pinctrl@14050000/gpa1-gpio-bank} 5 GPIO_ACTIVE_LOW>;
+		bus-width = <4>;
+		cap-sd-highspeed;
+		/*
+		 * No UHS while G-SD is closed: 1.8 V signalling needs the
+		 * vqmmc (LDO2) voltage change, a PMIC write. Without no-1-8-v
+		 * a UHS card would switch to 1.8 V (CMD11) and the refused
+		 * vqmmc change would leave it unusable until power cycled.
+		 * The armed dtsi enables SDR50/SDR104 (4.9 caps).
+		 */
+		no-1-8-v;
+		disable-wp;
+		vmmc-supply = <&hw3_vmmc>;
+		vqmmc-supply = <&hw3_vqmmc>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hw3_sd2_clk &hw3_sd2_cmd &hw3_sd2_bus4 &hw3_sd2_cd>;
+		status = "okay";
+	};
+};

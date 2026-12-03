@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 13 trial DTB with OWNER GATE G-NFC-BL OPEN.
+ *
+ * = exynos9810-crownlte-romram-v23a-int13.dts + exynos9810-crownlte-hw5-
+ * nfc-bl.dtsi (samsung,g-nfc-bl-armed): the NFC bootloader mode is
+ * allowed for a command-1-only session ("get bootloader information", the
+ * packet the vendor HAL sends at every NFC start on 4.9); every update,
+ * erase and write command is refused (Documentation/crownlte/
+ * hardware-5.md section 12). G-NFC-FW and G-NFC-PWR stay CLOSED.
+ * Only after the owner's procedure (integration-13.md section 9): the 4.9
+ * firmware version check, then the 6.12 self-test (NCI version 0x10 and
+ * the manufacturer bytes 45 00 51) on the int13 trial DTB.
+ */
+#include "exynos9810-crownlte-romram-v23a-int13.dts"
+#include "exynos9810-crownlte-hw5-nfc-bl.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 13 + OWNER GATE G-NFC-BL OPEN (G-NFC-FW/PWR closed)";
+};

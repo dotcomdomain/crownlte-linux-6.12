@@ -55,4 +55,8 @@ bool iio_validate_scan_mask_onehot(struct iio_dev *indio_dev,
 int iio_device_attach_buffer(struct iio_dev *indio_dev,
 			     struct iio_buffer *buffer);
 
+#ifdef CONFIG_IIO_SSP_LEGACY_LAYOUT
+int iio_device_set_ssp_legacy_layout(struct iio_dev *indio_dev);
+#endif
+
 #endif /* _IIO_BUFFER_GENERIC_H_ */

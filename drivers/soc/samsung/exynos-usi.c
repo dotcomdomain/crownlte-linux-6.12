@@ -16,6 +16,7 @@
 #include <linux/regmap.h>
 
 #include <dt-bindings/soc/samsung,exynos-usi.h>
+#include <soc/samsung/exynos9810-audio-a1.h>
 
 /* USIv2: System Register: SW_CONF register bits */
 #define USI_V2_SW_CONF_NONE	0x0
@@ -55,6 +56,7 @@ struct exynos_usi {
 
 	size_t mode;			/* current USI SW_CONF mode index */
 	bool clkreq_on;			/* always provide clock to IP */
+	bool no_sw_conf;		/* fixed-function block: no SW_CONF */
 
 	/* System Register */
 	struct regmap *sysreg;		/* System Register map */
@@ -144,6 +146,11 @@ static int exynos_usi_set_sw_conf(struct exynos_usi *usi, size_t mode)
 	if (mode < usi->data->min_mode || mode > usi->data->max_mode)
 		return -EINVAL;
 
+	if (usi->no_sw_conf) {
+		usi->mode = mode;
+		return 0;
+	}
+
 	val = exynos_usi_modes[mode].val;
 	ret = regmap_update_bits(usi->sysreg, usi->sw_conf,
 				 usi->data->sw_conf_mask, val);
@@ -192,17 +199,25 @@ static int exynos_usi_enable(const struct exynos_usi *usi)
 
 	/* The diagnostic must retain the configured wrapper state while its
 	 * clocks are on. Failure here prevents protocol child population.
+	 *
+	 * For the samsung,no-sw-conf blocks (UART_BT 0x108400c0, USI10_I2C
+	 * 0x109300c0) 4.9 only ever wrote USI_CON/USI_OPTION. Reading them
+	 * here, with the wrapper clocks enabled above, is hardware-proven:
+	 * B1-read (2026-11-07, recovery 218efc06) logged con=00000000
+	 * option=00000003 (UART_BT) and con=00000000 option=00000001
+	 * (USI10_I2C) with no abort. Only these two registers are read back.
 	 */
 	if (usi->data == &exynos9810_usi_data || usi->data->fixed_i2c) {
+		bool no_sw_conf = usi->data->fixed_i2c || usi->no_sw_conf;
 		u32 sw_conf = 0, con, option;
 
-		if (!usi->data->fixed_i2c)
+		if (!no_sw_conf)
 			ret = regmap_read(usi->sysreg, usi->sw_conf, &sw_conf);
 		con = readl(usi->regs + USI_CON);
 		option = readl(usi->regs + USI_OPTION);
-		if (!ret && ((!usi->data->fixed_i2c &&
-			     (sw_conf & usi->data->sw_conf_mask) !=
-			     exynos_usi_modes[usi->mode].val) ||
+		if (!ret && ((!no_sw_conf &&
+			      (sw_conf & usi->data->sw_conf_mask) !=
+			      exynos_usi_modes[usi->mode].val) ||
 			     (con & USI_CON_RESET) ||
 			     (usi->clkreq_on &&
 			      (option & (USI_OPTION_CLKREQ_ON |
@@ -211,6 +226,9 @@ static int exynos_usi_enable(const struct exynos_usi *usi)
 			ret = -EIO;
 		if (ret)
 			dev_err(usi->dev, "USIv2 configuration readback failed: %d\n", ret);
+		else if (usi->no_sw_conf)
+			dev_info(usi->dev, "USIv2 configured: sw_conf=none con=%08x option=%08x\n",
+				 con, option);
 		else
 			dev_info(usi->dev, "USIv2 configured: sw_conf=%08x con=%08x option=%08x\n",
 				 sw_conf, con, option);
@@ -253,6 +271,17 @@ static int exynos_usi_parse_dt(struct device_node *np, struct exynos_usi *usi)
 	if (mode < usi->data->min_mode || mode > usi->data->max_mode)
 		return -EINVAL;
 	usi->mode = mode;
+	usi->clkreq_on = of_property_read_bool(np, "samsung,clkreq-on");
+
+	/*
+	 * Exynos9810 fixed-function blocks (the BT UART, USI10_I2C) sit behind
+	 * a USIv2 wrapper but have no SYSREG protocol selector that the 4.9
+	 * kernel ever wrote. samsung,no-sw-conf skips the selector lookup,
+	 * write and readback; the wrapper reset clear and CLKREQ_ON still apply.
+	 */
+	usi->no_sw_conf = of_property_read_bool(np, "samsung,no-sw-conf");
+	if (usi->no_sw_conf)
+		return usi->data == &exynos9810_usi_data ? 0 : -EINVAL;
 
 	usi->sysreg = syscon_regmap_lookup_by_phandle(np, "samsung,sysreg");
 	if (IS_ERR(usi->sysreg))
@@ -262,8 +291,6 @@ static int exynos_usi_parse_dt(struct device_node *np, struct exynos_usi *usi)
 					 &usi->sw_conf);
 	if (ret)
 		return ret;
-
-	usi->clkreq_on = of_property_read_bool(np, "samsung,clkreq-on");
 
 	return 0;
 }
@@ -292,7 +319,30 @@ static int exynos_usi_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
 	struct exynos_usi *usi;
+	struct resource *res = NULL;
+	bool a1_guarded;
 	int ret;
+
+	/*
+	 * crownlte audio A1 amp bus: no SYSREG, clock or wrapper access (and
+	 * no child bus) before the A1 driver armed the CL0 watchdog deadline,
+	 * and only one bring-up per boot: a wrapper brought up once is refused
+	 * here before anything else (boot-lifetime latch in the A1 driver,
+	 * keyed by the MMIO base; suppress_bind_attrs in A1 builds).
+	 */
+	a1_guarded = of_property_present(np, "samsung,audio-a1-guard");
+	if (a1_guarded) {
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		if (!res)
+			return dev_err_probe(dev, -EINVAL, "audio A1: no MMIO window\n");
+		ret = exynos9810_audio_a1_bus(dev, res->start, EXYNOS9810_A1_BUS_CHECK);
+		if (ret)
+			return ret;
+		ret = exynos9810_audio_a1_guard(dev);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "bring-up held back by the audio A1 guard\n");
+	}
 
 	usi = devm_kzalloc(dev, sizeof(*usi), GFP_KERNEL);
 	if (!usi)
@@ -319,6 +369,13 @@ static int exynos_usi_probe(struct platform_device *pdev)
 			return PTR_ERR(usi->regs);
 	}
 
+	/* crownlte audio A1: the first SYSREG / clock / wrapper access follows */
+	if (a1_guarded) {
+		ret = exynos9810_audio_a1_bus(dev, res->start, EXYNOS9810_A1_BUS_CLAIM);
+		if (ret)
+			return ret;
+	}
+
 	ret = exynos_usi_configure(usi);
 	if (ret)
 		return ret;
@@ -343,6 +400,8 @@ static struct platform_driver exynos_usi_driver = {
 		.name		= "exynos-usi",
 		.pm		= &exynos_usi_pm,
 		.of_match_table	= exynos_usi_dt_match,
+		/* crownlte audio A1 builds: no sysfs unbind/bind of the amp bus */
+		.suppress_bind_attrs = IS_ENABLED(CONFIG_EXYNOS9810_AUDIO_A1),
 	},
 	.probe = exynos_usi_probe,
 };

@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw1: MAX77705 PMIC block (slave 0x66) - haptic motor and the
+ * notification RGB LED (drivers/soc/samsung/crownlte-max77705-pmic.c).
+ * Documentation/crownlte/hardware-survey.md.
+ *
+ * GATES CLOSED here: neither child has its samsung,g-*-armed property, so
+ * the driver only reads the PMIC (ID, MAINCTRL1, MCONFIG, LEDEN) and prints
+ * "hw1 selftest: max77705-pmic ...". No MAX77705 write, no PWM, no pin
+ * change. The AP PWM node stays disabled. Opening a gate = including
+ * exynos9810-crownlte-hw1-max77705-armed.dtsi, an owner decision
+ * (G-HAPTIC: MAINCTRL1 BIASEN + MCONFIG LRA/EN/DIVIDER, PWM timer 1,
+ * gpg1-7 boost enable high; G-LED: LEDEN/LEDxBRT/LEDRMP/LEDBLNK).
+ *
+ * 4.9 sources: haptic {} and rgb {} nodes (values copied unchanged),
+ * pwm@10510000 ("samsung,s3c6400-pwm", pwm_pclk = UMUX_CLKCMU_PERIC0_BUS,
+ * pwm_sclk = OSCCLK), pins vib-pwm (gpp3-1 function 2 pud 1 drv 0) and
+ * motor-boost-en (gpg1-7 output 1 pud 0).
+ */
+
+&{/soc@0} {
+	hw1_pwm: pwm@10510000 {
+		compatible = "samsung,exynos4210-pwm";
+		reg = <0x10510000 0x1000>;
+		samsung,pwm-outputs = <1>;		/* only timer 1 (TOUT1, motor) */
+		#pwm-cells = <3>;
+		/* timers count OSCCLK as 4.9 (pwm_sclk); SFRs behind GATE_PWM */
+		clocks = <&{/clock-controller@15a80000} 0x1>,	/* OSCCLK */
+			 <&{/clock-controller@15a80000} 0xc8>;	/* GATE_PWM */
+		clock-names = "timers", "pwm-pclk";
+		status = "disabled";			/* G-HAPTIC */
+	};
+};
+
+&{/soc@0/pinctrl@10430000} {
+	hw1_vib_pwm: hw1-vib-pwm-pins {
+		samsung,pins = "gpp3-1";
+		samsung,pin-function = <2>;
+		samsung,pin-pud = <1>;
+		samsung,pin-drv = <0>;
+	};
+
+	hw1_motor_boost: hw1-motor-boost-en-pins {
+		samsung,pins = "gpg1-7";
+		samsung,pin-function = <1>;
+		samsung,pin-val = <1>;
+		samsung,pin-pud = <0>;
+	};
+};
+
+&{/soc@0/usi@143600c0/i2c@14360000} {
+	hw1_max77705_pmic: pmic@66 {
+		compatible = "samsung,crownlte-max77705-pmic";
+		reg = <0x66>;
+		pwms = <&hw1_pwm 1 48828 0>;
+		pwm-names = "vibrator";
+		/* applied by the driver only when G-HAPTIC is open */
+		pinctrl-names = "haptic";
+		pinctrl-0 = <&hw1_vib_pwm &hw1_motor_boost>;
+		status = "okay";
+
+		haptic {
+			haptic,max_timeout = <10000>;
+			haptic,multi_frequency = <7>;
+			haptic,duty = <40527 54036 43228 32421 36023 37108 37108>;
+			haptic,period = <48828 65104 52083 39062 43402 39062 39062>;
+			haptic,reg2 = <130>;
+			haptic,pwm_id = <1>;
+			haptic,regulator_name = "VDD_MOTOR_3P3";	/* unused by 4.9 too */
+			haptic,normal_ratio = <83>;
+			haptic,overdrive_ratio = <95>;
+		};
+
+		rgb {
+			led_device_type = <0>;
+			rgb-name = "led_w", "led_r", "led_g", "led_b";
+			normal_powermode_current_uu = <10>;
+			low_powermode_current_uu = <10>;
+			br_ratio_r_uu = <550>;
+			br_ratio_g_uu = <60>;
+			br_ratio_b_uu = <90>;
+			br_ratio_r_low_uu = <70>;
+			br_ratio_g_low_uu = <10>;
+			br_ratio_b_low_uu = <10>;
+			normal_powermode_current_bk = <10>;
+			low_powermode_current_bk = <10>;
+			br_ratio_r_bk = <550>;
+			br_ratio_g_bk = <60>;
+			br_ratio_b_bk = <90>;
+			br_ratio_r_low_bk = <70>;
+			br_ratio_g_low_bk = <10>;
+			br_ratio_b_low_bk = <10>;
+			normal_powermode_current_wh = <10>;
+			low_powermode_current_wh = <10>;
+			br_ratio_r_wh = <820>;
+			br_ratio_g_wh = <70>;
+			br_ratio_b_wh = <150>;
+			br_ratio_r_low_wh = <90>;
+			br_ratio_g_low_wh = <15>;
+			br_ratio_b_low_wh = <25>;
+			normal_powermode_current_gd = <10>;
+			low_powermode_current_gd = <10>;
+			br_ratio_r_gd = <820>;
+			br_ratio_g_gd = <70>;
+			br_ratio_b_gd = <150>;
+			br_ratio_r_low_gd = <90>;
+			br_ratio_g_low_gd = <15>;
+			br_ratio_b_low_gd = <25>;
+			normal_powermode_current_sv = <10>;
+			low_powermode_current_sv = <10>;
+			br_ratio_r_sv = <820>;
+			br_ratio_g_sv = <70>;
+			br_ratio_b_sv = <150>;
+			br_ratio_r_low_sv = <90>;
+			br_ratio_g_low_sv = <15>;
+			br_ratio_b_low_sv = <25>;
+			normal_powermode_current_gr = <10>;
+			low_powermode_current_gr = <10>;
+			br_ratio_r_gr = <820>;
+			br_ratio_g_gr = <70>;
+			br_ratio_b_gr = <150>;
+			br_ratio_r_low_gr = <90>;
+			br_ratio_g_low_gr = <15>;
+			br_ratio_b_low_gr = <25>;
+			normal_powermode_current_bl = <10>;
+			low_powermode_current_bl = <10>;
+			br_ratio_r_bl = <820>;
+			br_ratio_g_bl = <70>;
+			br_ratio_b_bl = <150>;
+			br_ratio_r_low_bl = <90>;
+			br_ratio_g_low_bl = <15>;
+			br_ratio_b_low_bl = <25>;
+			normal_powermode_current_pg = <10>;
+			low_powermode_current_pg = <10>;
+			br_ratio_r_pg = <820>;
+			br_ratio_g_pg = <70>;
+			br_ratio_b_pg = <150>;
+			br_ratio_r_low_pg = <90>;
+			br_ratio_g_low_pg = <15>;
+			br_ratio_b_low_pg = <25>;
+		};
+	};
+};

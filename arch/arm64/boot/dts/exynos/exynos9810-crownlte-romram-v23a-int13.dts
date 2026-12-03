@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 13 (branch crownlte-integration-13). Trial DTB.
+ *
+ * = the int12 trial DTB (exynos9810-crownlte-romram-v23a-int12.dts: every
+ *   int10/int11/int12 trial and self-test, the A2 no-deadline gate, the
+ *   sleep-2 display power trial at 242 s, no_console_suspend; PMIC RTC
+ *   alarm off)
+ * + hw-4 USB OTG roles (gates G-OTG, G-USBC-IRQ CLOSED) and hw-5 NFC
+ *   (gates G-NFC-BL, G-NFC-FW, G-NFC-PWR CLOSED), as the daily DTB
+ * + the hw-5 NFC self-test (NCI CORE_RESET/CORE_INIT in normal mode at
+ *   probe, under the trial token; it reads the chip's firmware version
+ *   for the owner's check).
+ * hw-4's "typec" self-test line is a read at probe (no property).
+ * Timeline: integration-13.md section 3.1 (the int12 timeline; the NFC
+ * self-test runs at probe, seconds after boot). PID1 restarts once
+ * CLOCK_MONOTONIC passes 600 s (s2idle counts, deep does not).
+ * G-NFC-BL open: exynos9810-crownlte-romram-v23a-int13-nfcbl.dts.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int12.dts"
+#include "exynos9810-crownlte-hw4-usb.dtsi"
+#include "exynos9810-crownlte-hw5-nfc.dtsi"
+
+&hw5_nfc {
+	samsung,nfc-selftest;	/* NCI CORE_RESET/CORE_INIT in normal mode at probe */
+};
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 13 (int12 trial + hw-4 OTG + hw-5 NFC; owner gates closed; PMIC RTC off)";
+};

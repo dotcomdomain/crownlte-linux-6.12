@@ -91,6 +91,9 @@ struct exynos9810_gpu {
 	unsigned int last_util;
 	bool hold;			/* self-test owns the clock */
 	bool gpu_on;			/* between power_on and power_off callbacks */
+	/* eff-1 (lock): kbase metrics timer parked while the GPU stays off */
+	bool metrics_parked;
+	unsigned long off_jiffies;	/* last power_off callback */
 
 	struct mutex set_lock;		/* serializes CAL rate changes */
 	unsigned int cur_step;		/* applied level (set_lock) */
@@ -123,6 +126,39 @@ struct exynos9810_gpu {
 	unsigned long nr_pd_on;
 	unsigned long nr_pd_off;
 	unsigned long nr_pd_errors;
+	/* gpu-pm-1: power-on failures (written under pd_lock) */
+	bool pd_dead;			/* the last power-on attempt failed */
+	/*
+	 * R1-S1/S2: a power-on transition failed part-way (e.g. the DTZPC
+	 * restore after the domain and its clock were already on). "Domain
+	 * on" is then not "usable": no register access, and the next attempt
+	 * reruns the whole approved on-sequence instead of short-cutting.
+	 */
+	bool pd_incomplete;
+	unsigned long pd_retry_at;	/* jiffies: no new attempt before */
+
+	/*
+	 * gpu-pm-1: system suspend (mali_exynos9810_pm.c). sys_suspended and
+	 * sys_resume_reset under lock; the rest is written only from the kbase
+	 * power callbacks (serialised by kbase pm.lock or kbase suspended) and
+	 * the PM trial, read by sysfs.
+	 */
+	bool sys_suspended;		/* power_suspend done, no power-on since */
+	bool sys_resume_reset;		/* the next power-on reports state lost */
+	bool fenced;			/* kbdev->reg_fenced set by us */
+	const char *sys_pd_last;	/* domain outcome of the last suspend */
+	unsigned long nr_sys_suspend;
+	unsigned long nr_sys_resume;
+	unsigned long nr_sys_pd_off;	/* switched off by the suspend */
+	unsigned long nr_sys_pd_was_off;	/* already off (runtime PM) */
+	unsigned long nr_sys_pd_skip;	/* kept on: no runtime control, latch, busy */
+	unsigned long nr_sys_pd_fail;
+	unsigned long nr_sys_late_resume;	/* cleared by PM_POST_SUSPEND */
+	unsigned long nr_fence;
+	unsigned long nr_unfence;
+	struct delayed_work pm_test_work;
+	u32 pm_test_ms;
+	char pm_test_result[192];
 };
 
 extern struct exynos9810_gpu *exynos9810_gpu;
@@ -147,8 +183,21 @@ void xg_pd_term(struct exynos9810_gpu *g);
 int xg_pd_on_locked(struct exynos9810_gpu *g, const char *why);
 int xg_pd_off_locked(struct exynos9810_gpu *g, const char *why);
 bool xg_pd_may_power_off(struct exynos9810_gpu *g);
-bool xg_pd_power_on(struct exynos9810_gpu *g);
+int xg_pd_power_on(struct exynos9810_gpu *g);
+bool xg_pd_usable(struct exynos9810_gpu *g, u32 *cfg, u32 *st, u32 *pwr,
+		  u32 *mux);
 void xg_pd_power_off(struct exynos9810_gpu *g);
+const char *xg_pd_suspend(struct exynos9810_gpu *g);
+
+void xg_dvfs_suspend(struct exynos9810_gpu *g);
+void xg_dvfs_resume(struct exynos9810_gpu *g);
+bool xg_dvfs_metrics_parked(struct exynos9810_gpu *g);
+
+void xg_power_suspend(struct kbase_device *kbdev);
+int xg_pm_power_on_done(struct exynos9810_gpu *g, int pd_ret);
+int xg_pm_init(struct exynos9810_gpu *g);
+void xg_pm_term(struct exynos9810_gpu *g);
+extern struct kobj_attribute xg_attr_gpu_pm;
 const char *xg_pd_mode_str(struct exynos9810_gpu *g);
 
 void xg_selftest_schedule(struct exynos9810_gpu *g);

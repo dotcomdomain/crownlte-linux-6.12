@@ -231,7 +231,8 @@ static void dw_mci_wait_while_busy(struct dw_mci *host, u32 cmd_flags)
 	}
 }
 
-static void mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
+/* crownlte int15 s4: true when the CIU took the command (CMD_START cleared) */
+static bool mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
 {
 	struct dw_mci *host = slot->host;
 	unsigned int cmd_status = 0;
@@ -243,10 +244,13 @@ static void mci_send_cmd(struct dw_mci_slot *slot, u32 cmd, u32 arg)
 
 	if (readl_poll_timeout_atomic(host->regs + SDMMC_CMD, cmd_status,
 				      !(cmd_status & SDMMC_CMD_START),
-				      1, 500 * USEC_PER_MSEC))
+				      1, 500 * USEC_PER_MSEC)) {
 		dev_err(&slot->mmc->class_dev,
 			"Timeout sending command (cmd %#x arg %#x status %#x)\n",
 			cmd, arg, cmd_status);
+		return false;
+	}
+	return true;
 }
 
 static u32 dw_mci_prepare_command(struct mmc_host *mmc, struct mmc_command *cmd)
@@ -1200,13 +1204,18 @@ static void dw_mci_submit_data(struct dw_mci *host, struct mmc_data *data)
 	}
 }
 
-static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
+/*
+ * crownlte int15 s4: returns true when every clock update command was taken
+ * by the CIU (mci_send_cmd()); the result is used by the Exynos9810 power off.
+ */
+static bool dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 {
 	struct dw_mci *host = slot->host;
 	unsigned int clock = slot->clock;
 	u32 div;
 	u32 clk_en_a;
 	u32 sdmmc_cmd_bits = SDMMC_CMD_UPD_CLK | SDMMC_CMD_PRV_DAT_WAIT;
+	bool ok = true;
 
 	/* We must continue to set bit 28 in CMD until the change is complete */
 	if (host->state == STATE_WAITING_CMD11_DONE)
@@ -1216,7 +1225,7 @@ static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 
 	if (!clock) {
 		mci_writel(host, CLKENA, 0);
-		mci_send_cmd(slot, sdmmc_cmd_bits, 0);
+		ok = mci_send_cmd(slot, sdmmc_cmd_bits, 0);
 	} else if (clock != host->current_speed || force_clkinit) {
 		div = host->bus_hz / clock;
 		if (host->bus_hz % clock && host->bus_hz > clock)
@@ -1253,13 +1262,13 @@ static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 		mci_writel(host, CLKSRC, 0);
 
 		/* inform CIU */
-		mci_send_cmd(slot, sdmmc_cmd_bits, 0);
+		ok &= mci_send_cmd(slot, sdmmc_cmd_bits, 0);
 
 		/* set clock to desired speed */
 		mci_writel(host, CLKDIV, div);
 
 		/* inform CIU */
-		mci_send_cmd(slot, sdmmc_cmd_bits, 0);
+		ok &= mci_send_cmd(slot, sdmmc_cmd_bits, 0);
 
 		/* enable clock; only low power if no SDIO */
 		clk_en_a = SDMMC_CLKEN_ENABLE << slot->id;
@@ -1268,7 +1277,7 @@ static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 		mci_writel(host, CLKENA, clk_en_a);
 
 		/* inform CIU */
-		mci_send_cmd(slot, sdmmc_cmd_bits, 0);
+		ok &= mci_send_cmd(slot, sdmmc_cmd_bits, 0);
 
 		/* keep the last clock value that was requested from core */
 		slot->__clk_old = clock;
@@ -1280,6 +1289,7 @@ static void dw_mci_setup_bus(struct dw_mci_slot *slot, bool force_clkinit)
 
 	/* Set the current slot bus width */
 	mci_writel(host, CTYPE, (slot->ctype << slot->id));
+	return ok;
 }
 
 static void dw_mci_set_data_timeout(struct dw_mci *host,
@@ -1412,12 +1422,32 @@ static void dw_mci_queue_request(struct dw_mci *host, struct dw_mci_slot *slot,
 	}
 }
 
+/*
+ * crownlte int15 s1 (Sol S1), Exynos9810 (drv_data->vswitch_49): true while
+ * vqmmc is not confirmed at this power-up's signal voltage (vqmmc_sig_ok).
+ * Then vqmmc is not enabled at POWER_ON and no request reaches the card.
+ */
+static bool dw_mci_vsig_unconfirmed(struct dw_mci_slot *slot)
+{
+	struct dw_mci *host = slot->host;
+
+	return host->drv_data && host->drv_data->vswitch_49 &&
+	       !IS_ERR(slot->mmc->supply.vqmmc) && !host->vqmmc_sig_ok;
+}
+
 static void dw_mci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 {
 	struct dw_mci_slot *slot = mmc_priv(mmc);
 	struct dw_mci *host = slot->host;
 
 	WARN_ON(slot->mrq);
+
+	/* no card I/O at a signal voltage that is not confirmed (int15 s1) */
+	if (dw_mci_vsig_unconfirmed(slot)) {
+		mrq->cmd->error = -EIO;
+		mmc_request_done(mmc, mrq);
+		return;
+	}
 
 	/*
 	 * The check for card presence and queueing of the request must be
@@ -1436,6 +1466,155 @@ static void dw_mci_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	dw_mci_queue_request(host, slot, mrq);
 
 	spin_unlock_bh(&host->lock);
+}
+
+/*
+ * The vqmmc reference on power off (hardware-4.md section 1): -ECANCELED =
+ * "disable refused, nothing consumed": crownlte-acpm-sd returns it for every
+ * failure of its ops->disable, which the regulator core passes up before it
+ * drops the consumer reference (and the core never returns it itself). The
+ * reference is still ours: keep vqmmc_enabled, so the next power on takes no
+ * second reference and the next power off retries; the next power on still
+ * resets the controller. Any other error keeps the upstream behaviour: the
+ * core may have consumed the reference before a voltage-balancing or supply
+ * error (regulator/core.c _regulator_disable()).
+ */
+static void dw_mci_vqmmc_off(struct dw_mci_slot *slot)
+{
+	struct mmc_host *mmc = slot->mmc;
+	int ret;
+
+	if (!IS_ERR(mmc->supply.vqmmc) && slot->host->vqmmc_enabled) {
+		ret = regulator_disable(mmc->supply.vqmmc);
+		if (ret == -ECANCELED) {
+			dev_warn(slot->host->dev,
+				 "vqmmc disable refused, reference kept\n");
+			slot->host->vqmmc_off_failed = true;
+		} else {
+			if (ret)
+				dev_warn(slot->host->dev,
+					 "failed to disable vqmmc: %d\n", ret);
+			slot->host->vqmmc_enabled = false;
+		}
+	} else {
+		slot->host->vqmmc_enabled = false;
+	}
+}
+
+/*
+ * crownlte int15, Exynos9810 (drv_data->vswitch_49): the card power off.
+ *
+ * s4 (Sol R4 S11): the clock stop is confirmed first (the CIU took the
+ * update, mci_send_cmd()); if not, one verified controller reset and the
+ * clock stop again (4.9's recovery of a stuck command, SDMMC_CTRL_RESET and
+ * re-issue, 4.9 dw_mmc.c:1499-1507).
+ *
+ * s6 (owner decision, Sol R6): if the clock stop is still not confirmed the
+ * card is powered off anyway, loudly logged, in the safe order. 4.9 did the
+ * same (it logged the command timeout and switched the rails off, 4.9
+ * dw_mmc.c:1508-1513 and :1924-1933); our order is the safer variant. This
+ * rests on a documented, hardware-unverified assumption: vqmmc (LDO2) is the
+ * host-side SD I/O supply, so with it off the host cannot drive CLK/CMD/DAT
+ * into the card whatever the CIU clock does. Supported by: DT49 names LDO2
+ * "vqmmc" (exynos9810-crownlte_eur_open_26.dts:8938-8945); 4.9 changes the
+ * host signalling level (2.8 V / 1.8 V) only through the LDO2 voltage
+ * (dw_mmc.c:1983, :1993, :2014; dw_mmc-exynos.c has no switch hook); no 9810
+ * pad-voltage or MMC2 pad-retention register exists in 4.9 (cal-if/exynos9810,
+ * pinctrl/samsung); DT49 gives gpf1 (pinctrl@11430000, dts:1417-1434,
+ * :1446-1527) and dwmmc2 (dts:9927-9983) no pad supply. Not shown: whether
+ * the pads or an LDO2-powered level shifter carry it, and that no other
+ * supply can drive the lines with LDO2 off (int15 sd-audit.md 8.2, s6).
+ *
+ * s3 (Sol R3 S10): the I/O rail goes off first and vmmc only once vqmmc is
+ * off, a design choice on an unverified circuit assumption (a powered I/O
+ * rail into an unpowered card may back-power it), enforced conservatively
+ * and not hardware-verified; 4.9 (and upstream) switched vmmc off first (4.9
+ * dw_mmc.c:1924-1933), kept for other hosts.
+ *
+ * Returns true when vmmc is off (the card physically power cycled). A rail
+ * the provider refuses (-ECANCELED) stays on with its reference
+ * (vqmmc_enabled + vqmmc_off_failed, mmc->regulator_enabled; vmmc never goes
+ * off while vqmmc is on) and PWREN stays set; the next power up retries the
+ * power off first (dw_mci_9810_power_up_ready()).
+ */
+#define DW_MCI_9810_MIN_OFF_US	1000	/* the core's mmc_power_off() mmc_delay(1) */
+
+static bool dw_mci_9810_power_off(struct dw_mci_slot *slot)
+{
+	struct dw_mci *host = slot->host;
+	struct mmc_host *mmc = slot->mmc;
+	bool clk_off, forced = false, vmmc_was_on;
+	u32 regs;
+
+	slot->clock = 0;
+	clk_off = dw_mci_setup_bus(slot, false);
+	if (!clk_off)
+		clk_off = dw_mci_ctrl_reset(host, SDMMC_CTRL_RESET) &&
+			  dw_mci_setup_bus(slot, false);
+	if (!clk_off) {
+		dev_err(host->dev,
+			"card clock stop not confirmed after a controller reset: powering off anyway, vqmmc then vmmc\n");
+		forced = true;
+	}
+
+	dw_mci_vqmmc_off(slot);
+	if (host->vqmmc_enabled) {
+		/* vqmmc refused: vmmc stays on with it (safe), reference kept */
+		dev_warn(host->dev, "vqmmc still on: vmmc left on%s\n",
+			 forced ? " (forced power off)" : "");
+		return false;
+	}
+	if (!IS_ERR(mmc->supply.vmmc)) {
+		vmmc_was_on = mmc->regulator_enabled;
+		/* the provider also refuses unless vqmmc freshly reads off */
+		mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
+		if (mmc->regulator_enabled)
+			return false;
+		if (vmmc_was_on) {
+			host->vmmc_off_at = ktime_get();
+			host->vmmc_off_valid = true;
+		}
+	}
+
+	regs = mci_readl(host, PWREN);
+	regs &= ~(1 << slot->id);
+	mci_writel(host, PWREN, regs);
+	return true;
+}
+
+/*
+ * int15 s6 (Sol R5 S14, R6 S17), POWER_UP of the 9810 host: the card must
+ * have been physically power cycled, and vmmc must have been off for at
+ * least the core's own power-off delay (mmc_power_off()'s mmc_delay(1)).
+ * A power off left incomplete by a refused rail is retried here first; if it
+ * still fails the power up is refused (pwrcycle_failed: no vmmc enable, no
+ * signal voltage, so no vqmmc and no request, dw_mci_vsig_unconfirmed()),
+ * and the next power off / power up tries again.
+ */
+static bool dw_mci_9810_power_up_ready(struct dw_mci_slot *slot)
+{
+	struct dw_mci *host = slot->host;
+	struct mmc_host *mmc = slot->mmc;
+	s64 left;
+
+	if (host->vqmmc_enabled || mmc->regulator_enabled) {
+		dev_warn(host->dev,
+			 "previous power off incomplete: powering off before the power up\n");
+		if (!dw_mci_9810_power_off(slot)) {
+			dev_err(host->dev,
+				"card not power cycled: power up refused\n");
+			host->pwrcycle_failed = true;
+			return false;
+		}
+	}
+	host->pwrcycle_failed = false;
+	if (host->vmmc_off_valid) {
+		left = DW_MCI_9810_MIN_OFF_US -
+		       ktime_us_delta(ktime_get(), host->vmmc_off_at);
+		if (left > 0)
+			usleep_range(left, left + 100);
+	}
+	return true;
 }
 
 static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
@@ -1481,6 +1660,12 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	switch (ios->power_mode) {
 	case MMC_POWER_UP:
+		/* int15 s1: this power-up's signal voltage is not set yet */
+		slot->host->vqmmc_sig_ok = false;
+		/* int15 s6: a power cycled card, after the minimum off time */
+		if (drv_data && drv_data->vswitch_49 &&
+		    !dw_mci_9810_power_up_ready(slot))
+			return;
 		if (!IS_ERR(mmc->supply.vmmc)) {
 			ret = mmc_regulator_set_ocr(mmc, mmc->supply.vmmc,
 					ios->vdd);
@@ -1497,8 +1682,31 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		mci_writel(slot->host, PWREN, regs);
 		break;
 	case MMC_POWER_ON:
-		if (!slot->host->vqmmc_enabled) {
-			if (!IS_ERR(mmc->supply.vqmmc)) {
+		if (!slot->host->vqmmc_enabled || slot->host->vqmmc_off_failed) {
+			if (slot->host->vqmmc_enabled) {
+				/* still enabled since the failed power off */
+			} else if (!IS_ERR(mmc->supply.vqmmc) &&
+				   !IS_ERR(mmc->supply.vmmc) &&
+				   !mmc->regulator_enabled) {
+				/*
+				 * crownlte int15: vmmc did not come on (its
+				 * enable was refused or failed in POWER_UP):
+				 * no I/O rail into an unpowered card. The
+				 * next power on tries both again.
+				 */
+				dev_err(slot->host->dev,
+					"vmmc is not on: vqmmc not enabled\n");
+			} else if (dw_mci_vsig_unconfirmed(slot)) {
+				/*
+				 * int15 s1 (Sol S1): the power-up could not set
+				 * vqmmc to 2.8 V (3.3 V signalling) and the
+				 * 1.8 V fallback is refused without CMD11, so
+				 * the I/O rail stays off and no request goes
+				 * to the card; the next power-up tries again.
+				 */
+				dev_err(slot->host->dev,
+					"vqmmc signal voltage not set: vqmmc not enabled, card I/O blocked\n");
+			} else if (!IS_ERR(mmc->supply.vqmmc)) {
 				ret = regulator_enable(mmc->supply.vqmmc);
 				if (ret < 0)
 					dev_err(slot->host->dev,
@@ -1511,6 +1719,8 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 				slot->host->vqmmc_enabled = true;
 			}
 
+			slot->host->vqmmc_off_failed = false;
+
 			/* Reset our state machine after powering on */
 			dw_mci_ctrl_reset(slot->host,
 					  SDMMC_CTRL_ALL_RESET_FLAGS);
@@ -1521,15 +1731,19 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 		break;
 	case MMC_POWER_OFF:
+		slot->host->vqmmc_sig_ok = false;	/* int15 s1 */
+		if (drv_data && drv_data->vswitch_49) {
+			/* int15 s4/s6: clock stop confirmed or forced, vqmmc then vmmc */
+			dw_mci_9810_power_off(slot);
+			break;
+		}
 		/* Turn clock off before power goes down */
 		dw_mci_setup_bus(slot, false);
 
 		if (!IS_ERR(mmc->supply.vmmc))
 			mmc_regulator_set_ocr(mmc, mmc->supply.vmmc, 0);
 
-		if (!IS_ERR(mmc->supply.vqmmc) && slot->host->vqmmc_enabled)
-			regulator_disable(mmc->supply.vqmmc);
-		slot->host->vqmmc_enabled = false;
+		dw_mci_vqmmc_off(slot);
 
 		regs = mci_readl(slot->host, PWREN);
 		regs &= ~(1 << slot->id);
@@ -1557,6 +1771,32 @@ static int dw_mci_card_busy(struct mmc_host *mmc)
 	return !!(status & SDMMC_STATUS_BUSY);
 }
 
+/*
+ * crownlte int15, Exynos9810 (drv_data->vswitch_49): the 4.9 order before
+ * a vqmmc change (4.9 dw_mmc.c:1996-2012). Before 1.8 V: a controller
+ * reset, then DAT0 must be released within 10 ms, else another reset, at
+ * most 10 times; before every change (3.3 V signalling at each power up,
+ * 1.8 V after CMD11) a 10 ms settle ("waiting for stable", 4.9 mdelay(10);
+ * the same minimum, sleeping: the caller holds the host, process context).
+ */
+static void dw_mci_vswitch_49_settle(struct dw_mci *host, struct mmc_ios *ios)
+{
+	int retry = 10;
+	u32 status;
+
+	if (ios->signal_voltage != MMC_SIGNAL_VOLTAGE_330) {
+		dw_mci_ctrl_reset(host, SDMMC_CTRL_RESET);
+		do {
+			if (!readl_poll_timeout(host->regs + SDMMC_STATUS, status,
+						!(status & SDMMC_STATUS_BUSY),
+						1, 10 * USEC_PER_MSEC))
+				break;
+			dw_mci_ctrl_reset(host, SDMMC_CTRL_RESET);
+		} while (--retry);
+	}
+	usleep_range(10000, 11000);
+}
+
 static int dw_mci_switch_voltage(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct dw_mci_slot *slot = mmc_priv(mmc);
@@ -1568,6 +1808,10 @@ static int dw_mci_switch_voltage(struct mmc_host *mmc, struct mmc_ios *ios)
 
 	if (drv_data && drv_data->switch_voltage)
 		return drv_data->switch_voltage(mmc, ios);
+
+	/* int15 s6: no signal voltage before the card was power cycled */
+	if (drv_data && drv_data->vswitch_49 && host->pwrcycle_failed)
+		return -EIO;
 
 	/*
 	 * Program the voltage.  Note that some instances of dw_mmc may use
@@ -1581,15 +1825,43 @@ static int dw_mci_switch_voltage(struct mmc_host *mmc, struct mmc_ios *ios)
 		uhs |= v18;
 
 	if (!IS_ERR(mmc->supply.vqmmc)) {
+		/*
+		 * int15 s1 (Sol S1): 1.8 V (or 1.2 V) only after the card
+		 * accepted CMD11 (STATE_WAITING_CMD11_DONE, dw_mci_request_end()).
+		 * mmc_set_initial_signal_voltage() falls back to 1.8 V when the
+		 * 2.8 V restore fails at power-up (e.g. LDO2 left at 0x00 by a
+		 * UHS card): refused, the card stays at 3.3 V signalling and the
+		 * power-up's I/O stays blocked (vqmmc_sig_ok clear).
+		 */
+		if (drv_data && drv_data->vswitch_49 &&
+		    ios->signal_voltage != MMC_SIGNAL_VOLTAGE_330 &&
+		    host->state != STATE_WAITING_CMD11_DONE) {
+			dev_err(&mmc->class_dev,
+				"%s V signalling refused: no CMD11 accepted\n",
+				ios->signal_voltage == MMC_SIGNAL_VOLTAGE_180 ?
+				"1.8" : "1.2");
+			return -EINVAL;
+		}
+		if (drv_data && drv_data->vswitch_49)
+			dw_mci_vswitch_49_settle(host, ios);
 		ret = mmc_regulator_set_vqmmc(mmc, ios);
+		if (drv_data && drv_data->vswitch_49)
+			host->vqmmc_sig_ok = ret >= 0;
 		if (ret < 0) {
-			dev_dbg(&mmc->class_dev,
-					 "Regulator set error %d - %s V\n",
-					 ret, uhs & v18 ? "1.8" : "3.3");
+			if (drv_data && drv_data->vswitch_49)
+				dev_err(&mmc->class_dev,
+					"Regulator set error %d - %s V\n",
+					ret, uhs & v18 ? "1.8" : "3.3");
+			else
+				dev_dbg(&mmc->class_dev,
+					"Regulator set error %d - %s V\n",
+					ret, uhs & v18 ? "1.8" : "3.3");
 			return ret;
 		}
 	}
 	mci_writel(host, UHS_REG, uhs);
+	if (drv_data && drv_data->vswitch_49)
+		del_timer(&host->cmd11_timer);	/* 4.9 dw_mmc.c:2022 */
 
 	return 0;
 }
@@ -2986,6 +3258,9 @@ static int dw_mci_init_slot_caps(struct dw_mci_slot *slot)
 
 	if (host->pdata->caps2)
 		mmc->caps2 = host->pdata->caps2;
+
+	if (drv_data)
+		mmc->caps2 |= drv_data->common_caps2;
 
 	/* if host has set a minimum_freq, we should respect it */
 	if (host->minimum_speed)

@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 10 (branch crownlte-integration-10). Trial DTB.
+ *
+ * The integration-9 trial DTB (int7 + audio A2/A3 + sensor hub S2/S3, every
+ * self-test armed, the A2 gate with its 700 s deadline, C2 NOT armed,
+ * 0xff607000 reserved) plus audio A4a/A5/A5b as in the A5b trial DTB
+ * (exynos9810-crownlte-romram-v23a-int7-audio-a5b.dts):
+ *  - A4a tone node present but disabled;
+ *  - A5: the ABOX service (samsung,abox-a2-service), the ABOX ASoC driver,
+ *    the Star-Madera card (codec IRQ, AIF pins, UAIF pinctrl), amps unbound;
+ *  - A5b: extcon-madera accessory detection, MICVDD 3.0 V;
+ *  - A5b timings: A3 self-test 20 s, A2 ABOX boots 25 s (+ the service
+ *    boot), A5 self-test 90 s.
+ *  - int10 r1: one audio suspend/resume cycle at 130 s (the A2 PM trial,
+ *    samsung,abox-a2-pm-test-ms): the same callbacks as a system suspend.
+ * See Documentation/crownlte/integration-10.md.
+ *
+ * Build with rom-ram/src/build-dtb.sh (KSRC = this tree, KO = its build
+ * directory).
+ */
+#include "exynos9810-crownlte-romram-v23a-int9.dts"
+#include "exynos9810-crownlte-romram-audio-a4.dtsi"
+#include "exynos9810-crownlte-romram-audio-a5.dtsi"
+#include "exynos9810-crownlte-romram-audio-a5b.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 10 (int9 + audio A5/A5b, A4a off, C2 off)";
+};
+
+&{/audio-a4a} {
+	status = "disabled";
+};
+
+&{/audio-a3} {
+	samsung,audio-a3-selftest-ms = <20000>;
+};
+
+&{/abox-a2} {
+	samsung,abox-a2-selftest-ms = <25000>;
+};
+
+&{/sound} {
+	samsung,audio-a5-selftest-ms = <90000>;
+};
+
+/* int10 r1: one audio suspend/resume cycle once the service runs (after the A5 self-test) */
+&{/soc@0/abox@17c50000} {
+	samsung,abox-a2-pm-test-ms = <130000>;
+};

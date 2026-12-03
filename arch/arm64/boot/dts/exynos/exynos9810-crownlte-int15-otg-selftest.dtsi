@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte int15 trial switch: the G-OTG / G-USBC-IRQ self-test of
+ * drivers/soc/samsung/exynos9810-max77705-muic.c (one line
+ * "int15 selftest: otg PASS|FAIL ..." from the first USB-C poll).
+ *
+ * TRIAL DTBs ONLY, never the daily DTB. It sets only the switch: it opens no
+ * gate and the self-test never switches the VBUS boost on and writes
+ * nothing itself (it reads back the charger CNFG_00/02/08/12, runs the boost
+ * off/restore path with the boost off, and with G-USBC-IRQ open reads back
+ * the three interrupt masks its setup wrote). The gates come only from
+ * exynos9810-crownlte-hw4-usb-armed.dtsi. Include after
+ * exynos9810-crownlte-hw4-usb.dtsi.
+ */
+
+&{/soc@0/usi@143600c0/i2c@14360000/muic@25} {
+	samsung,otg-selftest;
+};

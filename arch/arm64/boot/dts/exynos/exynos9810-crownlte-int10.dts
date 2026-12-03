@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 10, daily-driver shaped (branch crownlte-integration-10).
+ *
+ * The integration-9 daily DTB (no trial diagnostics, the no-deadline A2
+ * gate, sensor hub S3 with the EINT wake mask armed, C2 not armed) plus
+ * audio A4a (disabled)/A5/A5b. The A5 card needs two bring-up checks that
+ * stay on here (integration-10.md section 4): the A2 ABOX boots (the
+ * service starts only after they pass; no deadline: the no-deadline gate
+ * bounds every pd-aud section instead) and the A3 codec check (the card
+ * registers only after the A3 PASS). The A5 self-test (a report) is off.
+ * Not hardware-tested.
+ */
+#include "exynos9810-crownlte-int9.dts"
+#include "exynos9810-crownlte-romram-audio-a4.dtsi"
+#include "exynos9810-crownlte-romram-audio-a5.dtsi"
+#include "exynos9810-crownlte-romram-audio-a5b.dtsi"
+
+&{/} {
+	model = "Samsung Note9 integration 10 (int9 + audio A5/A5b card, no trial diagnostics, C2 off)";
+};
+
+&{/audio-a4a} {
+	status = "disabled";
+};
+
+/* A5 service bring-up: A2 boots at 25 s under the no-deadline gate (no deadline-ms) */
+&{/abox-a2} {
+	samsung,abox-a2-selftest-ms = <25000>;
+};
+
+/* the int8 daily DTB disabled the A2 boot-test node; the A5 service is that node */
+&{/soc@0/abox@17c50000} {
+	status = "okay";
+};
+
+/* the card registers only after the A3 codec check passed */
+&{/audio-a3} {
+	samsung,audio-a3-selftest-ms = <20000>;
+};
+
+/* the A5 self-test is a report: off */
+&{/sound} {
+	/delete-property/ samsung,audio-a5-selftest-ms;
+};

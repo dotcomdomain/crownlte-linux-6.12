@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Integration 12 (branch crownlte-integration-12): what integration 12 adds
+ * on top of a gpu-pm-1 DT. Included by the daily and the trial DTB alike.
+ * See Documentation/crownlte/integration-12.md.
+ *
+ *  - integration 11 (exynos9810-crownlte-int11.dtsi): sleep-1's sleep path
+ *    (s2idle default, deep = SYS_SLEEP only through the arbiter), UFS fix,
+ *    TMU AP_SUSPEND before deep, watchdog kept armed in deep,
+ *    arm,no-tick-in-suspend; hw-1 keys/hall/S Pen/grip, MAX77705 gates
+ *    closed; one gpio_keys node.
+ *  - sleep-2 (exynos9810-crownlte-sleep2.dtsi): the 4.9 screen off/on for
+ *    blank and system suspend at the DPU domain level (pd-dpu off through
+ *    cal_pd_control), touch sensing follows the screen, brightness control
+ *    (4.9 table mode, floor 20000, MTP cross-check). sleep-1's DECON-F
+ *    stop-on-deep is deleted there: the screen off replaces it, and the
+ *    arbiter's display gate sees the DPU domain off.
+ *  - hw-2: touch sec/tsp commands + S Pen scan-mode hook (hw2-touch),
+ *    thermal parity + thermistors (hw2-thermal; it carries the hw2
+ *    thermal self-test lists, which the daily DTB deletes), mDNIe + lcd/
+ *    mdnie sysfs, first apply at 10 s (hw2-display).
+ *  - hw-3: the microSD slot (dwmmc2 at the root), gate G-SD CLOSED (no
+ *    samsung,sd-rail-update: the card rails are read only).
+ * Not here: any trial (display power trial, retention trial, idle-stats,
+ * PM trials), the PMIC RTC wake alarm (OWNER GATE S-RTC), the G-SD and
+ * MAX77705 armed gates.
+ */
+
+#include "exynos9810-crownlte-int11.dtsi"
+#include "exynos9810-crownlte-sleep2.dtsi"
+#include "exynos9810-crownlte-hw2-touch.dtsi"
+#include "exynos9810-crownlte-hw2-thermal.dtsi"
+#include "exynos9810-crownlte-hw2-display.dtsi"
+#include "exynos9810-crownlte-hw3-sd.dtsi"

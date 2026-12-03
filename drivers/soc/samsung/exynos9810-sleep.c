@@ -1,0 +1,1671 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Exynos 9810 (crownlte) daily system sleep, stage sleep-1: suspend-to-RAM
+ * ("deep") as the 4.9 vendor kernel entered it, with a fallback to s2idle.
+ *
+ * Design, every gate, the hardware writes and the test plan:
+ * Documentation/crownlte/sleep-1.md. Decision model (host-tested):
+ * include/soc/samsung/exynos9810-sleep.h.
+ *
+ * 4.9 flow (K49 drivers/soc/samsung/exynos-pm.c, exynos-powermode.c):
+ *  syscore suspend  exynos_prepare_sys_powerdown(SYS_SLEEP): IDLE_IP masks,
+ *                   PMU 0x60c (EINT wake mask) + the SYS_SLEEP wakeup masks,
+ *                   cal_pm_enter(8) (with the CPU0 GRP2 hand-off to the APM)
+ *  .enter           arm_cpuidle_suspend(133) -> PSCI CPU_SUSPEND
+ *                   0xc4000001, power_state 0x03000000, entry cpu_resume
+ *  syscore resume   cal_pm_exit(8), or cal_pm_earlywakeup(8) when the
+ *                   firmware returned to the caller; wakeup reason from
+ *                   WAKEUP_STAT / EINT_PEND
+ * and the CPU hotplug hooks (cal_cpu_disable/enable, cluster on/off) that
+ * every non-boot CPU runs on its way down and up.
+ *
+ * Differences, all deliberate (sleep-1.md section 4):
+ *  - "deep" is only taken when the arbiter (suspend_set_mem_arbiter())
+ *    allows it; every other request runs as s2idle, the integration-10
+ *    behaviour. It demotes while a USB host is attached (4.9 held the
+ *    dwc3-otg wakelock), when UFS, the DPU or the TMU are not set up for a
+ *    deep sleep, when the pinctrl EINT wake mask is not armed, after a
+ *    latched fault and during the backoff after late refusals.
+ *  - Late checks after the device suspend (.prepare), in syscore suspend
+ *    and in .enter refuse (-EBUSY, nothing reaches the firmware) unless the
+ *    USB and UFS PHYs are isolated, DECON-F stopped, the TMU plugin
+ *    acknowledged AP_SUSPEND, the non-boot cores read powered off, the
+ *    armed CAL entry read back and PMU 0x60c holds the armed mask with the
+ *    required wake bits (the power key) enabled.
+ *  - The PMU 0x60c write itself belongs to pinctrl (sensors S3); this
+ *    driver never writes it (0x60c ownership rule, sensors-s3.md 2.2).
+ *  - No AP RTC alarm, no self-IPI, no trail, no diagnostic stages: the
+ *    s1c diagnostics stay on their own branch/DTB.
+ *
+ * Hardware writes (sleep-1.md section 5): PMU wakeup masks 0x610/0x614/
+ * 0x618/0x644 and IDLE_IP_MASK0..3 (4.9 SYS_SLEEP values, rewritten after
+ * every sleep), the CAL SYS_SLEEP sequences, the CAL CPU/cluster hotplug
+ * sequences, PMU 0x408/0x40c bit 24 (watchdog reset routing, cleared after
+ * a sleep as 4.9's watchdog syscore resume did) and the GRP2 pending clear
+ * of a dying core. Nothing else.
+ */
+
+#define pr_fmt(fmt) "sleep: " fmt
+
+#include <linux/alarmtimer.h>
+#include <linux/cpu.h>
+#include <linux/cpuhotplug.h>
+#include <linux/cpumask.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/io.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
+#include <linux/irqdomain.h>
+#include <linux/ktime.h>
+#include <linux/mfd/syscon.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/of_irq.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/psci.h>
+#include <linux/regmap.h>
+#include <linux/slab.h>
+#include <linux/smp.h>
+#include <linux/suspend.h>
+#include <linux/syscore_ops.h>
+#include <linux/sysfs.h>
+#include <linux/timekeeping.h>
+#include <linux/wakeup_reason.h>
+
+#include <asm/arch_timer.h>
+#include <asm/cputype.h>
+#include <asm/smp_plat.h>
+#include <asm/suspend.h>
+
+#include <soc/samsung/cal-if.h>
+#include <soc/samsung/crownlte-suspend.h>
+#include <soc/samsung/crownlte-wdt.h>
+#include <soc/samsung/crownlte_loglimit.h>
+#include <soc/samsung/exynos9810-sleep.h>
+
+#define E9S_NR_PHYCPUS			8
+#define E9S_NR_CLUSTERS			2
+#define E9S_SYS_SLEEP			8	/* enum sys_powerdown SYS_SLEEP */
+#define E9S_PSCI_FN_CPU_SUSPEND		0xc4000001
+#define E9S_PSCI_SYS_SLEEP		0x03000000
+#define E9S_MAX_WMASK			8
+#define E9S_MAX_PHY_PMU			4
+#define E9S_XCALL_TIMEOUT_MS		200
+#define E9S_DEAD_POLL_MS		2000	/* 4.9 exynos_cpu_callback() */
+
+/* PMU (0x14060000): plain non-secure registers 4.9 reaches the same way */
+#define PMU_WDT_AUTO_DISABLE		0x0408	/* bit 24: CL0 watchdog */
+#define PMU_WDT_MASK_RESET		0x040c	/* bit 24: CL0 watchdog */
+#define PMU_WDT_CL0_BIT			BIT(24)
+#define PMU_CP_STAT			0x0038
+#define PMU_IDLE_IP_MASK(n)		(0x03f0 + 4 * (n))
+#define PMU_NR_IDLE_IP			4
+#define E9S_IDLE_IP_MASK_SLEEP		0xffffffff	/* 4.9 init_idle_ip() */
+#define PMU_RESET_SEQUENCER_CFG		0x0500	/* bit 0: DFD EDPCSR dump */
+#define PMU_WAKEUP_STAT			0x0600
+#define PMU_EINT_WAKEUP_MASK		0x060c
+#define PMU_WAKEUP_STAT2		0x0640
+#define PMU_CPU_INFORM(p)		(0x0860 + 4 * (p))
+#define PMU_EMBEDDED_G3D_STATUS		0x4044
+#define PMU_EVENT_INT_EN_GRP2		0x7f08
+#define PMU_CPU_STATUS_ON		0xf
+#define PMU_PHY_ENABLE			BIT(0)	/* PHY control: 1 = not isolated */
+/* 4.9 pmucal SYS_SLEEP enter writes INFORM 0x8 for the boot CPU */
+#define E9S_INFORM_SYS_SLEEP		0x8
+/* 0x610 bit 12 reads 0 whatever is written (S0 r2 hardware evidence) */
+#define E9S_WMASK_610_RO		BIT(12)
+
+static const u16 pmu_cpu_status[E9S_NR_PHYCPUS] = {
+	0x2024, 0x202c, 0x2034, 0x203c,		/* CLUSTER0 (LITTLE) CPU0..3 */
+	0x2004, 0x200c, 0x2014, 0x201c,		/* CLUSTER1 (BIG) CPU0..3 */
+};
+
+/* PMU_INTR_GEN (0x14070000) */
+#define INTR_GEN_EN(g)			(0x100 * (g))
+#define INTR_GEN_PEND(g)		(0x100 * (g) + 0x8)
+#define INTR_GEN_CLEAR(g)		(0x100 * (g) + 0xc)
+#define INTR_GEN_BIT(phy)		BIT((phy) ^ 4)	/* LITTLE 4-7, BIG 0-3 */
+
+/* GPIO_ALIVE (0x14050000): EINT_PEND of gpa0..gpa3 (read only here) */
+#define ALIVE_EINT_PEND(b)		(0xa00 + 4 * (b))
+#define ALIVE_NR_WAKE_BANKS		4
+
+/* GIC-400 distributor (read only here) */
+#define GICD_ISPENDR(n)			(0x200 + 4 * (n))
+#define GICD_NR_ISPENDR			16
+
+static const char * const veto_name[E9810_NR_VETO] = {
+	[E9810_VETO_USB_HOST] = "usb-host",
+	[E9810_VETO_USB_UNKNOWN] = "usb-unknown",
+	[E9810_VETO_UFS] = "ufs",
+	[E9810_VETO_DPU] = "dpu",
+	[E9810_VETO_TMU] = "tmu",
+	[E9810_VETO_EINT] = "eint-wake-mask",
+	[E9810_VETO_FAULT] = "fault",
+	[E9810_VETO_BACKOFF] = "backoff",
+	[E9810_VETO_USER] = "user",
+	[E9810_VETO_OTG_HOST] = "otg-host",
+	[E9810_VETO_DISPLAY_DOMAIN] = "display-domain-on",
+};
+
+static const char * const ref_name[E9810_NR_REF] = {
+	[E9810_REF_NONE] = "none",
+	[E9810_REF_USB_PHY] = "usb-phy-not-isolated",
+	[E9810_REF_UFS_PHY] = "ufs-phy-not-isolated",
+	[E9810_REF_DPU] = "decon-not-stopped",
+	[E9810_REF_TMU] = "tmu-no-ap-suspend-ack",
+	[E9810_REF_WAKE] = "required-wake-bit-masked",
+	[E9810_REF_CP] = "cp-reset",
+	[E9810_REF_CORES] = "core-still-powered",
+	[E9810_REF_CAL] = "cal-enter",
+	[E9810_REF_WDT] = "watchdog-state",
+	[E9810_REF_EINT_RB] = "0x60c-not-armed-mask",
+	[E9810_REF_STATE] = "not-cpu0-alone",
+	[E9810_REF_SYSCORE] = "later-syscore-failed",
+	[E9810_REF_OTG_HOST] = "otg-host-after-arbitration",
+};
+
+static const char * const fault_name[E9810_NR_FAULT] = {
+	[E9810_FAULT_TMU_RESUME] = "tmu-ap-resume",
+	[E9810_FAULT_DPU] = "decon-stop-restart",
+	[E9810_FAULT_CAL_EXIT] = "cal-exit",
+	[E9810_FAULT_PSCI] = "psci-error",
+	[E9810_FAULT_CORE] = "core-stayed-on",
+	[E9810_FAULT_WDT_ROUTE] = "wdt-routing",
+	[E9810_FAULT_HOOKS] = "hotplug-hook",
+};
+
+struct e9s_hp {
+	u32 down, up;
+	int down_ret, up_ret;
+	u32 stale_grp2;
+};
+
+/* One deep cycle, from .begin to .end (only the suspend task writes it). */
+struct e9s_cycle {
+	bool deep;			/* .begin saw PM_SUSPEND_MEM */
+	enum e9810_refusal refusal;
+	bool sys_entered;		/* syscore suspend ran the armed entry */
+	bool enter_called;
+	bool smc;			/* the finisher issued the SMC */
+	bool early;			/* firmware returned to the caller */
+	bool slept;			/* back through cpu_resume */
+	int psci_ret;
+	int cal_ret;			/* exit/earlywakeup result */
+	u32 wmask_60c;			/* 0x60c at .enter */
+	u32 wakeup_stat, wakeup_stat2;
+	u32 eint_pend[ALIVE_NR_WAKE_BANKS];
+	u32 inform0, grp2_en, m610;
+	u64 cnt0, cnt1;			/* CNTPCT around the SMC */
+	bool wdt_armed;			/* int16: CL0 watchdog armed at .enter */
+	unsigned int wdt_timeout;	/* its timeout then, seconds */
+};
+
+#define E9S_PLAN_MAX		4
+#define E9S_PLAN_ATTEMPTS	3
+
+static struct e9s {
+	struct device *dev;
+	struct regmap *pmu;
+	void __iomem *intr_gen, *alive, *gicd;
+	void __iomem *decon;		/* DECON-F, read only (Sol R1-S2) */
+	struct irq_domain *gic_domain;
+
+	unsigned int phycpu[NR_CPUS];
+	unsigned int cluster_of[NR_CPUS];
+	struct cpumask cluster_cpus[E9S_NR_CLUSTERS];
+
+	/* DT */
+	u32 sleep_mode, psci_state;
+	u32 nr_wmask, wmask_off[E9S_MAX_WMASK], wmask_val[E9S_MAX_WMASK];
+	u32 wakeup_irqno[32];
+	u32 required_wake;		/* 0x60c bits that must be wake-enabled */
+	u32 nr_usb_phy, usb_phy_off[E9S_MAX_PHY_PMU];
+	u32 ufs_phy_off;
+	bool has_ufs_phy;
+	bool sleep_with_cp_off;
+	bool deep_default;
+	u32 dpu_status_off;		/* PMU DPU_STATUS */
+	bool display_trial;		/* samsung,deep-display-retention-trial */
+	/* int16 unattended sleep test, trial DTBs only (section "trial" below) */
+	bool trial_usb_host_ok;		/* samsung,trial-deep-on-usb-host */
+	unsigned int plan_n;		/* samsung,trial-sleep-plan steps, 0: none */
+	u32 plan_mode[E9S_PLAN_MAX], plan_s[E9S_PLAN_MAX];
+	struct device_node *ufs_np;	/* NULL: no UFS host in the DT */
+
+	/* policy (arb_lock) */
+	struct mutex arb_lock;
+	struct e9810_policy pol;
+	unsigned int last_vetoes;
+	bool user_allowed;
+	u32 cnt_deep_req, cnt_demoted, cnt_veto[E9810_NR_VETO];
+	u32 cnt_slept, cnt_early, cnt_aborted, cnt_refused, cnt_s2idle;
+	u32 cnt_ref[E9810_NR_REF];
+	u64 slept_ticks;		/* CNTPCT ticks spent in sleeps */
+	enum e9810_refusal last_refusal;
+
+	/* the cycle in progress and the last finished one (for sysfs) */
+	struct e9s_cycle cyc, last;
+	bool hooks_ok;
+	int dyn_dead_state;
+} e9s;
+
+/*
+ * hw6: runtime-required EINT wake bits (exynos9810_sleep_wake_require()),
+ * on top of the DT's e9s.required_wake. Any context.
+ */
+static atomic_t e9s_required_dyn = ATOMIC_INIT(0);
+
+static u32 e9s_required(void)
+{
+	return e9s.required_wake | (u32)atomic_read(&e9s_required_dyn);
+}
+
+int exynos9810_sleep_wake_require(int irq, bool on)
+{
+	unsigned int bit;
+	int v;
+
+	if (irq <= 0)
+		return -EINVAL;
+	for (bit = 0; bit < 32; bit++) {
+		v = exynos9810_eint_wake_virq(bit, NULL, NULL);
+		if (v == -ENODEV)
+			return -ENODEV;
+		if (v == irq)
+			break;
+	}
+	if (bit == 32)
+		return -ENOENT;
+	if (on)
+		atomic_or(BIT(bit), &e9s_required_dyn);
+	else
+		atomic_andnot(BIT(bit), &e9s_required_dyn);
+	return bit;
+}
+EXPORT_SYMBOL_GPL(exynos9810_sleep_wake_require);
+
+static DEFINE_PER_CPU(struct e9s_hp, e9s_hp);
+/* faults seen in any context, folded into e9s.pol under arb_lock */
+static atomic_t e9s_pending_faults = ATOMIC_INIT(0);
+
+static struct crownlte_loglimit e9s_ll =
+	CROWNLTE_LOGLIMIT_INIT("exynos9810 sleep cycle lines", 32);
+
+static u32 pmu_rd(u32 off)
+{
+	u32 v = 0;
+
+	regmap_read(e9s.pmu, off, &v);
+	return v;
+}
+
+static u64 boot_ms(void)
+{
+	return ktime_to_ms(ktime_get_boottime());
+}
+
+/* ------------------------------------------------------------------------ */
+/* Bounded cross-CPU calls (probe only)                                     */
+/* ------------------------------------------------------------------------ */
+
+struct e9s_xcall {
+	call_single_data_t csd;
+	void (*fn)(struct e9s_xcall *x);
+	u64 val;
+	int ret;
+	unsigned long done;
+};
+
+static void e9s_xcall_run(void *info)
+{
+	struct e9s_xcall *x = info;
+
+	x->fn(x);
+	smp_store_release(&x->done, 1);
+}
+
+/* Asynchronous, waited for at most E9S_XCALL_TIMEOUT_MS; leaked on timeout. */
+static int e9s_xcall(unsigned int cpu, void (*fn)(struct e9s_xcall *x),
+		     u64 *val, int *ret)
+{
+	struct e9s_xcall *x = kzalloc(sizeof(*x), GFP_KERNEL);
+	u64 t0 = ktime_get_ns();
+	int err;
+
+	if (!x)
+		return -ENOMEM;
+	x->fn = fn;
+	INIT_CSD(&x->csd, e9s_xcall_run, x);
+	err = smp_call_function_single_async(cpu, &x->csd);
+	if (err) {
+		kfree(x);
+		return err;
+	}
+	while (!smp_load_acquire(&x->done)) {
+		if (ktime_get_ns() - t0 > E9S_XCALL_TIMEOUT_MS * NSEC_PER_MSEC) {
+			pr_err("cpu%u did not answer a cross-CPU call within %u ms\n",
+			       cpu, E9S_XCALL_TIMEOUT_MS);
+			return -ETIMEDOUT;
+		}
+		usleep_range(100, 200);
+	}
+	if (val)
+		*val = x->val;
+	if (ret)
+		*ret = x->ret;
+	kfree(x);
+	return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/* CPU hotplug hooks (4.9 exynos_hotplug_{in,out}_callback), as suspend S0  */
+/* ------------------------------------------------------------------------ */
+
+static void e9s_fault(unsigned int f)
+{
+	/* any context; folded into the policy at .end (or the next decision) */
+	atomic_or(BIT(f), &e9s_pending_faults);
+}
+
+static bool e9s_cluster_has_online(unsigned int cpu)
+{
+	unsigned int c;
+
+	for_each_cpu(c, &e9s.cluster_cpus[e9s.cluster_of[cpu]])
+		if (c != cpu && cpu_online(c))
+			return true;
+	return false;
+}
+
+/* STARTING teardown on the dying CPU, interrupts off (S0 e9810_cpu_dying) */
+static int e9s_cpu_dying(unsigned int cpu)
+{
+	struct e9s_hp *hp = this_cpu_ptr(&e9s_hp);
+	unsigned int phy = e9s.phycpu[cpu];
+	u32 bit = INTR_GEN_BIT(phy);
+
+	if (readl(e9s.intr_gen + INTR_GEN_PEND(2)) & bit) {
+		writel(bit, e9s.intr_gen + INTR_GEN_CLEAR(2));
+		hp->stale_grp2++;
+	}
+	hp->down_ret = cal_cpu_disable(phy);
+	if (!e9s_cluster_has_online(cpu)) {
+		int ret = cal_cluster_disable(e9s.cluster_of[cpu]);
+
+		if (ret && !hp->down_ret)
+			hp->down_ret = ret;
+	}
+	if (hp->down_ret)
+		e9s_fault(E9810_FAULT_HOOKS);
+	hp->down++;
+	return 0;
+}
+
+/* STARTING startup on the incoming CPU, interrupts off */
+static int e9s_cpu_starting(unsigned int cpu)
+{
+	struct e9s_hp *hp = this_cpu_ptr(&e9s_hp);
+	unsigned int phy = e9s.phycpu[cpu];
+	int ret = 0;
+
+	if (!e9s_cluster_has_online(cpu))
+		ret = cal_cluster_enable(e9s.cluster_of[cpu]);
+	hp->up_ret = cal_cpu_enable(phy);
+	if (ret && !hp->up_ret)
+		hp->up_ret = ret;
+	if (hp->up_ret)
+		e9s_fault(E9810_FAULT_HOOKS);
+	hp->up++;
+	return 0;
+}
+
+/*
+ * BP teardown after CPU_DEAD: the PMU must report the core powered off.
+ * 4.9 BUG()s after 2 s; here a core that stays on latches a fault (no
+ * further deep sleep this boot) and syscore suspend refuses.
+ */
+static int e9s_cpu_dead(unsigned int cpu)
+{
+	unsigned int phy = e9s.phycpu[cpu];
+	u64 t0 = ktime_get_ns();
+	u32 st;
+
+	for (;;) {
+		st = pmu_rd(pmu_cpu_status[phy]);
+		if (!(st & PMU_CPU_STATUS_ON))
+			return 0;
+		if (ktime_get_ns() - t0 > E9S_DEAD_POLL_MS * NSEC_PER_MSEC)
+			break;
+		usleep_range(50, 100);
+	}
+	e9s_fault(E9810_FAULT_CORE);
+	pr_err("cpu%u (phy %u) still powered %u ms after CPU_DEAD: status=%#x inform=%#x; deep sleep off for this boot\n",
+	       cpu, phy, E9S_DEAD_POLL_MS, st, pmu_rd(PMU_CPU_INFORM(phy)));
+	return 0;
+}
+
+static void e9s_reset_hooks_local(struct e9s_xcall *x)
+{
+	x->ret = cal_cpu_enable(e9s.phycpu[smp_processor_id()]);
+}
+
+static void e9s_read_mpidr(struct e9s_xcall *x)
+{
+	x->val = read_cpuid_mpidr();
+}
+
+/* 4.9 linear_phycpu(): A55 MPIDRs carry the MT bit, Mongoose ones do not. */
+static unsigned int e9s_linear_phycpu(u64 mpidr)
+{
+	unsigned int lvl = (mpidr & MPIDR_MT_BITMASK) ? 1 : 0;
+
+	return (MPIDR_AFFINITY_LEVEL(mpidr, (1 + lvl)) << 2) |
+		MPIDR_AFFINITY_LEVEL(mpidr, lvl);
+}
+
+/* As suspend S0 e9810_init_topology(); caller holds cpus_read_lock(). */
+static const char *e9s_init_topology(void)
+{
+	unsigned long seen = 0;
+	unsigned int cpu;
+
+	if (nr_cpu_ids != E9S_NR_PHYCPUS)
+		return "not 8 possible CPUs";
+	for_each_possible_cpu(cpu) {
+		u64 hwid = cpu_logical_map(cpu), live = 0;
+		unsigned int aff0 = MPIDR_AFFINITY_LEVEL(hwid, 0);
+		unsigned int aff1 = MPIDR_AFFINITY_LEVEL(hwid, 1);
+		unsigned int phy = (aff1 << 2) | aff0;
+
+		if ((hwid & ~0xffffULL) || aff0 > 3 ||
+		    aff1 >= E9S_NR_CLUSTERS || (seen & BIT(phy)))
+			return "unexpected cpu reg/MPIDR layout";
+		seen |= BIT(phy);
+		e9s.phycpu[cpu] = phy;
+		e9s.cluster_of[cpu] = aff1;
+		cpumask_set_cpu(cpu, &e9s.cluster_cpus[aff1]);
+		if (!cpu_online(cpu))
+			return "a CPU is offline at probe";
+		if (e9s_xcall(cpu, e9s_read_mpidr, &live, NULL))
+			return "MPIDR read IPI failed or timed out";
+		if (e9s_linear_phycpu(live) != phy)
+			return "live MPIDR does not match DT reg";
+		if (e9s.cluster_of[cpu] != cpu / 4)
+			return "logical CPUs are not cpu0-3 LITTLE, cpu4-7 BIG";
+	}
+	return NULL;
+}
+
+static const char *e9s_setup_hooks(void)
+{
+	unsigned int cpu;
+	int ret;
+
+	if (pmu_rd(PMU_RESET_SEQUENCER_CFG) & BIT(0))
+		return "DFD EDPCSR dump enabled: big_reset_control() not ported";
+	for_each_online_cpu(cpu) {
+		int r = -EIO;
+
+		if (e9s_xcall(cpu, e9s_reset_hooks_local, NULL, &r) || r)
+			return "hook reset (cal_cpu_enable) failed or timed out";
+	}
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_EXYNOS9810_CPU_POWER_STARTING,
+					"soc/exynos9810-sleep:power",
+					e9s_cpu_starting, e9s_cpu_dying);
+	if (ret)
+		return "cpuhp STARTING state busy";
+	ret = cpuhp_setup_state_nocalls(CPUHP_BP_PREPARE_DYN,
+					"soc/exynos9810-sleep:dead",
+					NULL, e9s_cpu_dead);
+	if (ret < 0) {
+		cpuhp_remove_state_nocalls(CPUHP_AP_EXYNOS9810_CPU_POWER_STARTING);
+		return "cpuhp dead state failed";
+	}
+	e9s.dyn_dead_state = ret;
+	e9s.hooks_ok = true;
+	return NULL;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Arbiter: deep or s2idle, before anything is suspended                    */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * Sol R1-S2: the display hardware itself, independent of the DPU driver
+ * (SBoot's adopt-mode scanout runs whether a driver is bound or not). DPU
+ * domain off = nothing scans out; fully on = DECON-F GLOBAL_CONTROL decides;
+ * partly on (in transition) = counted as scanning, DECON not read. Read
+ * only; any context.
+ */
+static void e9s_display_hw(int *domain_on, int *scanning, u32 *gc_out)
+{
+	u32 st = pmu_rd(e9s.dpu_status_off) & 0xf, gc = 0;
+	int r;
+
+	*domain_on = st != 0;
+	*scanning = st != 0;
+	if (st == 0xf) {
+		/*
+		 * sleep-2: through the DPU driver's register gate when it can
+		 * power the domain off (a screen off between the status read
+		 * and this read); 0 = being powered off, DECON already stopped.
+		 */
+		r = exynos9810_dpu_decon_gc(&gc);
+		if (r == -ENODEV)
+			gc = readl(e9s.decon);
+		*scanning = r == 0 ? 0 : e9810_decon_scanning(gc);
+	}
+	if (gc_out)
+		*gc_out = gc;
+}
+
+/* 1: deep-safe UFS or no UFS host in the DT; 0: not */
+static int e9s_ufs_ok(void)
+{
+	struct platform_device *pdev;
+	int ok;
+
+	if (!e9s.ufs_np)
+		return 1;
+	if (!of_property_read_bool(e9s.ufs_np, "crownlte,deep-sleep-link-off"))
+		return 0;
+	pdev = of_find_device_by_node(e9s.ufs_np);
+	if (!pdev)
+		return 0;
+	/*
+	 * Bound: its system suspend runs; unbound: the boot loader's link.
+	 * A prediction only (no device lock: a bind in progress must not
+	 * stall the suspend request); .prepare reads the PHY isolation.
+	 */
+	ok = !!READ_ONCE(pdev->dev.driver);
+	put_device(&pdev->dev);
+	return ok;
+}
+
+static void e9s_gather(struct e9810_inputs *in)
+{
+	int dom, scan;
+	u32 mask;
+
+	in->bc_status = exynos9810_max77705_bc_status();
+	in->otg_host = exynos9810_max77705_otg_host();
+	/* sleep-3 R4 (Sol R4-S6): display suspend fallback, pd-dpu stuck on */
+	in->dpu_fallback = exynos9810_dpu_domain_fallback() > 0;
+	in->ufs_ok = e9s_ufs_ok();
+	/* Sol R1-S2/S3: hardware read; a running display needs the trial + a bound DPU */
+	e9s_display_hw(&dom, &scan, NULL);
+	in->dpu_ok = e9810_display_arbiter_ok(dom, scan,
+					      exynos9810_dpu_deep_capable(),
+					      e9s.display_trial);
+	in->tmu_ok = exynos9810_acpm_tmu_suspend_configured();
+	in->eint_armed = !exynos9810_eint_wake_query(&mask);
+}
+
+static void e9s_fold_faults_locked(void)
+{
+	unsigned int f = atomic_xchg(&e9s_pending_faults, 0);
+	unsigned int i;
+
+	if (!f)
+		return;
+	f &= ~e9s.pol.faults;
+	e9s.pol.faults |= f;
+	for (i = 0; i < E9810_NR_FAULT; i++)
+		if (f & BIT(i))
+			pr_err("fault latched: %s: no further deep sleep this boot (s2idle only)\n",
+			       fault_name[i]);
+}
+
+static bool e9s_plan_force_s2idle(void);
+
+static suspend_state_t e9s_arbiter(void)
+{
+	struct e9810_inputs in = { };
+	unsigned int v, i;
+	u64 now;
+
+	e9s_gather(&in);
+	mutex_lock(&e9s.arb_lock);
+	e9s_fold_faults_locked();
+	in.user_allowed = e9s.user_allowed;
+	/* trial plan: an s2idle step is a deep request turned down as "user" */
+	if (e9s_plan_force_s2idle())
+		in.user_allowed = 0;
+	now = boot_ms();
+	v = e9810_sleep_vetoes(&e9s.pol, &in, now);
+	/* trial only: deep with a USB host attached (the link drops while asleep) */
+	if (e9s.trial_usb_host_ok)
+		v &= ~(1U << E9810_VETO_USB_HOST);
+	e9s.cnt_deep_req++;
+	if (v) {
+		e9s.cnt_demoted++;
+		for (i = 0; i < E9810_NR_VETO; i++)
+			if (v & BIT(i))
+				e9s.cnt_veto[i]++;
+	}
+	/* log changes of the veto set, not every request */
+	if (v != e9s.last_vetoes) {
+		char buf[160];
+		int n = 0;
+
+		buf[0] = '\0';
+		for (i = 0; i < E9810_NR_VETO; i++)
+			if (v & BIT(i))
+				n += scnprintf(buf + n, sizeof(buf) - n, "%s%s",
+					       n ? "," : "", veto_name[i]);
+		pr_info("deep request: %s%s (BC_STATUS %d, OTG host %d, backoff %u ms left)\n",
+			v ? "s2idle instead, vetoes " : "deep allowed",
+			buf, in.bc_status, in.otg_host,
+			e9s.pol.backoff_until_ms > now ?
+			(unsigned int)(e9s.pol.backoff_until_ms - now) : 0);
+		e9s.last_vetoes = v;
+	}
+	mutex_unlock(&e9s.arb_lock);
+	return v ? PM_SUSPEND_TO_IDLE : PM_SUSPEND_MEM;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Platform suspend ops                                                     */
+/* ------------------------------------------------------------------------ */
+
+static void e9s_refuse(enum e9810_refusal r)
+{
+	if (e9s.cyc.refusal == E9810_REF_NONE)
+		e9s.cyc.refusal = r;
+}
+
+/* Called for s2idle too (kernel/power/suspend.c platform_suspend_begin()). */
+static int e9s_begin(suspend_state_t state)
+{
+	memset(&e9s.cyc, 0, sizeof(e9s.cyc));
+	e9s.cyc.deep = state == PM_SUSPEND_MEM;
+	return 0;
+}
+
+/* 1: every PMU PHY control in @off has the enable bit clear (isolated) */
+static bool e9s_phys_isolated(const u32 *off, unsigned int n, u32 *bad)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++) {
+		u32 v = pmu_rd(off[i]);
+
+		if (v & PMU_PHY_ENABLE) {
+			*bad = off[i] << 16 | (v & 0xffff);
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * After dpm_suspend() (every device's .suspend ran), before the late and
+ * noirq phases. Deep only. A refusal aborts the suspend with -EBUSY.
+ */
+static int e9s_prepare(void)
+{
+	bool dpu_fault = false;
+	u32 bad = 0, reply[4] = { }, gc = 0;
+	int dom, scan, otg;
+
+	if (!e9s.cyc.deep)
+		return 0;
+	/*
+	 * int13 r1 (Sol R1-S1): the arbitration's host snapshot can be stale:
+	 * a USB-C poll before the freeze may have requested host mode for a
+	 * self-powered device (G-OTG closed: no wakeup source), and dwc3's
+	 * host suspend then isolates the PHY. The USB-C work is frozen now:
+	 * this read is final for the cycle (syscore re-reads the cache).
+	 */
+	otg = exynos9810_max77705_otg_host();
+	if (e9810_otg_late(otg) != E9810_REF_NONE) {
+		pr_err("deep refused: the phone became the USB host after the arbitration (OTG host %d)\n",
+		       otg);
+		e9s_refuse(E9810_REF_OTG_HOST);
+		return -EBUSY;
+	}
+	if (!e9s_phys_isolated(e9s.usb_phy_off, e9s.nr_usb_phy, &bad)) {
+		pr_err("deep refused: USB PHY PMU %#x reads %#x (not isolated after the USB suspend)\n",
+		       bad >> 16, bad & 0xffff);
+		e9s_refuse(E9810_REF_USB_PHY);
+		return -EBUSY;
+	}
+	if (e9s.has_ufs_phy &&
+	    !e9s_phys_isolated(&e9s.ufs_phy_off, 1, &bad)) {
+		pr_err("deep refused: UFS PHY PMU %#x reads %#x (not isolated after the UFS suspend)\n",
+		       bad >> 16, bad & 0xffff);
+		e9s_refuse(E9810_REF_UFS_PHY);
+		return -EBUSY;
+	}
+	exynos9810_dpu_deep_state(&dpu_fault);
+	if (dpu_fault)
+		e9s_fault(E9810_FAULT_DPU);
+	/* Sol R1-S2: the hardware must prove that nothing scans out */
+	e9s_display_hw(&dom, &scan, &gc);
+	if (!e9810_display_late_ok(dom, scan, e9s.display_trial)) {
+		pr_err("deep refused: the display is not proven off: DPU domain on, still scanning out or not in the retention trial (DPU domain %s, GLOBAL_CONTROL %#x)%s\n",
+		       dom ? "on" : "off", gc,
+		       dpu_fault ? " (DPU stop failed: latched)" : "");
+		e9s_refuse(E9810_REF_DPU);
+		return -EBUSY;
+	}
+	if (!exynos9810_acpm_tmu_suspend_acked(reply)) {
+		pr_err("deep refused: TMU AP_SUSPEND not acknowledged (reply %08x %08x %08x %08x)\n",
+		       reply[0], reply[1], reply[2], reply[3]);
+		e9s_refuse(E9810_REF_TMU);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static void e9s_write_sleep_masks(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < e9s.nr_wmask; i++)
+		regmap_write(e9s.pmu, e9s.wmask_off[i], e9s.wmask_val[i]);
+	for (i = 0; i < PMU_NR_IDLE_IP; i++)
+		regmap_write(e9s.pmu, PMU_IDLE_IP_MASK(i), E9S_IDLE_IP_MASK_SLEEP);
+}
+
+/* The finisher: 4.9 psci_suspend_customized_finisher(), no printk (RCU idle). */
+static int e9s_finisher(unsigned long arg)
+{
+	int r;
+
+	e9s.cyc.smc = true;
+	r = psci_ops.cpu_suspend(e9s.psci_state, __pa_symbol(cpu_resume));
+	e9s.cyc.psci_ret = r;
+	return r;	/* cpu_suspend() turns a 0 into -EOPNOTSUPP */
+}
+
+/*
+ * CPU0 alone, interrupts off, after every syscore suspend (pinctrl has
+ * written PMU 0x60c by now). Final checks, then the firmware call.
+ */
+static int e9s_enter(suspend_state_t state)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+	struct crownlte_wdt_state w = { };
+	u32 armed_mask = 0;
+	int ret;
+
+	c->enter_called = true;
+	if (!c->sys_entered) {
+		e9s_refuse(E9810_REF_CAL);
+		return -EBUSY;
+	}
+	if (num_online_cpus() != 1 || smp_processor_id() != 0 ||
+	    !irqs_disabled()) {
+		e9s_refuse(E9810_REF_STATE);
+		c->early = true;
+		return -EBUSY;
+	}
+	c->wmask_60c = pmu_rd(PMU_EINT_WAKEUP_MASK);
+	if (exynos9810_eint_wake_query(&armed_mask) ||
+	    c->wmask_60c != armed_mask) {
+		e9s_refuse(E9810_REF_EINT_RB);
+		c->early = true;
+		return -EBUSY;
+	}
+	if (!e9810_wake_mask_ok(c->wmask_60c, e9s_required())) {
+		e9s_refuse(E9810_REF_WAKE);
+		c->early = true;
+		return -EBUSY;
+	}
+	/*
+	 * Watchdog: either stopped by its suspend (default) or kept armed for
+	 * this deep sleep (samsung,keep-armed-in-deep-suspend). If armed it
+	 * must still have its reset and be petted; pet it right before the
+	 * call (4.9 s3c2410wdt syscore suspend pets too).
+	 */
+	if (s3c2410wdt_crownlte_state(&w) && w.enabled &&
+	    (!w.reset || w.pet_stopped || s3c2410wdt_crownlte_ping())) {
+		e9s_refuse(E9810_REF_WDT);
+		c->early = true;
+		return -EBUSY;
+	}
+
+	if (crownlte_loglimit(&e9s_ll))
+		pr_info("deep: CPU_SUSPEND fn=%#x state=%#x 0x60c=%#x (required %#x) 0x610=%#x INFORM=%#x GRP2 en=%#x wdt %s%us\n",
+			E9S_PSCI_FN_CPU_SUSPEND, e9s.psci_state, c->wmask_60c,
+			e9s_required(), c->m610, c->inform0, c->grp2_en,
+			w.enabled ? "armed " : "stopped ", w.enabled ? w.timeout : 0);
+
+	c->wdt_armed = w.enabled;
+	c->wdt_timeout = w.timeout;
+	c->cnt0 = __arch_counter_get_cntpct();
+	ret = cpu_suspend(0, e9s_finisher);
+	c->cnt1 = __arch_counter_get_cntpct();
+
+	if (!ret) {
+		c->slept = true;
+		return 0;
+	}
+	c->early = true;
+	/*
+	 * 4.9 treats any return as an early wakeup ("return to originator").
+	 * PSCI 0 and NOT_SUPPORTED (-1 -> -EOPNOTSUPP, this EL3's early return,
+	 * suspend-s1.md 3.6) are that; any other PSCI error is a refusal we
+	 * never saw on 4.9: latched.
+	 */
+	if (c->psci_ret && c->psci_ret != -EOPNOTSUPP)
+		e9s_fault(E9810_FAULT_PSCI);
+	return 0;
+}
+
+static void e9s_wake(void)
+{
+}
+
+/* ------------------------------------------------------------------------ */
+/* Syscore (deep only: s2idle never runs syscore)                           */
+/* ------------------------------------------------------------------------ */
+
+static void e9s_sys_undo(unsigned int phy0, int ret)
+{
+	/* -EINVAL/-ENOENT: CAL refused before the hint/save, nothing to undo */
+	if (ret != -EINVAL && ret != -ENOENT)
+		cal_pm_earlywakeup(e9s.sleep_mode);
+	e9s_write_sleep_masks();
+	cal_cpu_enable(phy0);
+}
+
+/* Registered last, so it runs first: CPU0 alone, interrupts off. */
+static int e9s_syscore_suspend(void)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+	unsigned int cpu, phy0 = e9s.phycpu[smp_processor_id()];
+	u32 cp, st, bad = 0, gc = 0;
+	int ret, dom, scan;
+
+	c->sys_entered = false;
+	if (!c->deep)
+		return 0;	/* defensive: syscore only runs for deep */
+
+	cp = pmu_rd(PMU_CP_STAT);
+	if (!cp && !e9s.sleep_with_cp_off) {
+		pr_err("deep refused: sleep canceled by CP reset (CP_STAT 0)\n");
+		e9s_refuse(E9810_REF_CP);
+		return -EBUSY;
+	}
+	for_each_possible_cpu(cpu) {
+		if (e9s.phycpu[cpu] == phy0)
+			continue;
+		st = pmu_rd(pmu_cpu_status[e9s.phycpu[cpu]]);
+		if (st & PMU_CPU_STATUS_ON) {
+			pr_err("deep refused: cpu%u still powered (status %#x)\n",
+			       cpu, st);
+			e9s_refuse(E9810_REF_CORES);
+			return -EBUSY;
+		}
+	}
+	e9s_display_hw(&dom, &scan, &gc);
+	if (!e9810_display_late_ok(dom, scan, e9s.display_trial)) {
+		pr_err("deep refused: the display is not proven off at syscore (domain %s, GLOBAL_CONTROL %#x)\n",
+		       dom ? "on" : "off", gc);
+		e9s_refuse(E9810_REF_DPU);
+		return -EBUSY;
+	}
+	/* re-read the PHYs: nothing after .prepare may have powered them */
+	if (!e9s_phys_isolated(e9s.usb_phy_off, e9s.nr_usb_phy, &bad) ||
+	    (e9s.has_ufs_phy &&
+	     !e9s_phys_isolated(&e9s.ufs_phy_off, 1, &bad))) {
+		pr_err("deep refused: PHY PMU %#x reads %#x at syscore\n",
+		       bad >> 16, bad & 0xffff);
+		e9s_refuse(bad >> 16 == e9s.ufs_phy_off && e9s.has_ufs_phy ?
+			   E9810_REF_UFS_PHY : E9810_REF_USB_PHY);
+		return -EBUSY;
+	}
+	/* int13 r1: the host role once more, lock-free (interrupts off) */
+	ret = exynos9810_max77705_otg_host_cached();
+	if (e9810_otg_late(ret) != E9810_REF_NONE) {
+		pr_err("deep refused: the phone is the USB host at syscore\n");
+		e9s_refuse(E9810_REF_OTG_HOST);
+		return -EBUSY;
+	}
+
+	/* 4.9 exynos_set_idle_ip_mask() + exynos_set_wakeupmask(SYS_SLEEP) */
+	e9s_write_sleep_masks();
+	ret = cal_pm_enter(e9s.sleep_mode);
+	c->grp2_en = readl(e9s.intr_gen + INTR_GEN_EN(2));
+	c->inform0 = pmu_rd(PMU_CPU_INFORM(phy0));
+	c->m610 = e9s.nr_wmask ? pmu_rd(e9s.wmask_off[0]) : 0;
+	if (!ret && (!(c->grp2_en & INTR_GEN_BIT(phy0)) ||
+		     c->inform0 != E9S_INFORM_SYS_SLEEP ||
+		     (e9s.nr_wmask && e9s.wmask_off[0] == 0x610 &&
+		      ((c->m610 ^ e9s.wmask_val[0]) & ~E9S_WMASK_610_RO))))
+		ret = -EIO;
+	if (ret) {
+		pr_err("deep refused: cal_pm_enter(%u) %d (GRP2 en=%#x INFORM%u=%#x 0x610=%#x): undone\n",
+		       e9s.sleep_mode, ret, c->grp2_en, phy0, c->inform0,
+		       c->m610);
+		e9s_sys_undo(phy0, ret);
+		e9s_refuse(E9810_REF_CAL);
+		return -EBUSY;
+	}
+	c->sys_entered = true;
+	return 0;
+}
+
+/* 4.9 s3c2410wdt syscore resume: CL0 watchdog reset routing back on. */
+static void e9s_wdt_routing_fix(void)
+{
+	u32 a, b;
+
+	regmap_update_bits(e9s.pmu, PMU_WDT_AUTO_DISABLE, PMU_WDT_CL0_BIT, 0);
+	regmap_update_bits(e9s.pmu, PMU_WDT_MASK_RESET, PMU_WDT_CL0_BIT, 0);
+	a = pmu_rd(PMU_WDT_AUTO_DISABLE);
+	b = pmu_rd(PMU_WDT_MASK_RESET);
+	if ((a | b) & PMU_WDT_CL0_BIT) {
+		e9s_fault(E9810_FAULT_WDT_ROUTE);
+		pr_err("watchdog reset routing did not read back clear: 0x408=%#x 0x40c=%#x\n",
+		       a, b);
+	}
+}
+
+/*
+ * 4.9 exynos_show_wakeup_reason(): WAKEUP_STAT bit 0 = an EINT (pending in
+ * EINT_PEND and not masked in that sleep's 0x60c), other bits = SPIs from
+ * the DT table. Mapped IRQs go to the wakeup_reason log (the IRQ core adds
+ * the same IRQ again when the wake-armed handler runs; the list keeps one).
+ * Only when nothing maps is an "abnormal" reason logged, since that one
+ * blocks later IRQ reasons for this resume. An early return logs nothing:
+ * the interrupt that ended the WFI fires right after and the IRQ core
+ * records it.
+ */
+static void e9s_report_wakeup(struct e9s_cycle *c)
+{
+	unsigned int bits = 0, bit, pin, mapped = 0;
+	const char *bank;
+	int irq, spi;
+
+	if (c->early)
+		return;
+	if (c->wakeup_stat & BIT(0))
+		bits = e9810_eint_wake_bits(c->eint_pend, c->wmask_60c);
+	for (bit = 0; bit < 32; bit++) {
+		if (!(bits & BIT(bit)))
+			continue;
+		bank = "?";
+		pin = 0;
+		irq = exynos9810_eint_wake_virq(bit, &bank, &pin);
+		if (irq > 0) {
+			log_irq_wakeup_reason(irq);
+			mapped++;
+		} else {
+			pr_info("wakeup: EINT %s-%u (wake bit %u, no Linux IRQ)\n",
+				bank, pin, bit);
+		}
+	}
+	for (bit = 1; bit < 32; bit++) {
+		if (!(c->wakeup_stat & BIT(bit)))
+			continue;
+		spi = e9810_wakeup_stat_spi(e9s.wakeup_irqno, bit);
+		irq = spi >= 0 && e9s.gic_domain ?
+		      irq_find_mapping(e9s.gic_domain, spi + 32) : 0;
+		if (irq > 0) {
+			log_irq_wakeup_reason(irq);
+			mapped++;
+		} else {
+			pr_info("wakeup: WAKEUP_STAT bit %u (SPI %d, no Linux IRQ)\n",
+				bit, spi);
+		}
+	}
+	if (!mapped)
+		log_abnormal_wakeup_reason("deep sleep: WAKEUP_STAT %#x/%#x EINT_PEND %#x %#x %#x %#x 0x60c %#x",
+					   c->wakeup_stat, c->wakeup_stat2,
+					   c->eint_pend[0], c->eint_pend[1],
+					   c->eint_pend[2], c->eint_pend[3],
+					   c->wmask_60c);
+}
+
+static void e9s_syscore_resume(void)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+	unsigned int b, phy0 = e9s.phycpu[smp_processor_id()];
+	int ret, ret2;
+
+	if (!c->sys_entered)
+		return;
+	c->sys_entered = false;
+
+	/* before the exit sequence, as 4.9 exynos_show_wakeup_reason() reads */
+	c->wakeup_stat = pmu_rd(PMU_WAKEUP_STAT);
+	c->wakeup_stat2 = pmu_rd(PMU_WAKEUP_STAT2);
+	for (b = 0; b < ALIVE_NR_WAKE_BANKS; b++)
+		c->eint_pend[b] = readl(e9s.alive + ALIVE_EINT_PEND(b));
+
+	/*
+	 * .enter not reached: a wakeup event was pending after syscore suspend
+	 * (aborted, neutral), or a syscore suspend registered before ours (it
+	 * runs after ours), e.g. the pinctrl 0x60c write, failed: a late
+	 * refusal, so that a persistent failure gets the backoff.
+	 */
+	if (!c->enter_called && !pm_wakeup_pending())
+		e9s_refuse(E9810_REF_SYSCORE);
+	/* not back through cpu_resume: early path */
+	if (!c->enter_called || !c->slept)
+		c->early = true;
+	ret = c->early ? cal_pm_earlywakeup(e9s.sleep_mode) :
+			 cal_pm_exit(e9s.sleep_mode);
+	c->cal_ret = ret;
+	if (ret)
+		e9s_fault(E9810_FAULT_CAL_EXIT);
+	e9s_write_sleep_masks();
+	ret2 = cal_cpu_enable(phy0);
+	if (ret2)
+		e9s_fault(E9810_FAULT_HOOKS);
+	if (c->smc)
+		e9s_wdt_routing_fix();
+	s3c2410wdt_crownlte_ping();
+	if (c->smc)
+		e9s_report_wakeup(c);
+}
+
+static struct syscore_ops e9s_syscore_ops = {
+	.suspend	= e9s_syscore_suspend,
+	.resume		= e9s_syscore_resume,
+};
+
+/* Called for s2idle too. Classifies the cycle and feeds the model. */
+static void e9s_end(void)
+{
+	struct e9s_cycle *c = &e9s.cyc;
+	enum e9810_outcome out;
+	bool tmu_ok;
+	u64 ms = 0;
+
+	if (c->deep) {
+		bool dpu_fault = false;
+
+		tmu_ok = exynos9810_acpm_tmu_resume_status(NULL, NULL, NULL);
+		if (!tmu_ok && exynos9810_acpm_tmu_suspend_configured())
+			e9s_fault(E9810_FAULT_TMU_RESUME);
+		/* Sol R1-S3: a display not restored is a fault, never a success */
+		exynos9810_dpu_deep_state(&dpu_fault);
+		if (dpu_fault) {
+			e9s_fault(E9810_FAULT_DPU);
+			pr_err("deep cycle: the display was NOT restored (see the DPU deep resume line)\n");
+		}
+	}
+
+	mutex_lock(&e9s.arb_lock);
+	if (!c->deep) {
+		out = E9810_OUT_S2IDLE;
+		e9s.cnt_s2idle++;
+	} else if (c->refusal != E9810_REF_NONE) {
+		out = E9810_OUT_REFUSED;
+		e9s.cnt_refused++;
+		e9s.cnt_ref[c->refusal]++;
+		e9s.last_refusal = c->refusal;
+	} else if (c->slept) {
+		out = E9810_OUT_SLEPT;
+		e9s.cnt_slept++;
+		e9s.slept_ticks += c->cnt1 - c->cnt0;
+	} else if (c->smc) {
+		out = E9810_OUT_EARLY;
+		e9s.cnt_early++;
+	} else {
+		out = E9810_OUT_ABORTED;
+		e9s.cnt_aborted++;
+	}
+	e9s_fold_faults_locked();
+	e9810_sleep_record(&e9s.pol, out, 0, boot_ms());
+	e9s.last = *c;
+	mutex_unlock(&e9s.arb_lock);
+
+	if (!c->deep)
+		return;
+	if (c->cnt1 > c->cnt0)
+		ms = div_u64((c->cnt1 - c->cnt0) * 1000, arch_timer_get_cntfrq());
+	if (out == E9810_OUT_REFUSED || out == E9810_OUT_EARLY ||
+	    crownlte_loglimit(&e9s_ll))
+		pr_info("deep cycle: %s%s%s psci=%d cal=%d WAKEUP_STAT=%#x/%#x EINT_PEND=%#x %#x %#x %#x 0x60c=%#x %llu ms\n",
+			out == E9810_OUT_SLEPT ? "slept" :
+			out == E9810_OUT_EARLY ? "early return" :
+			out == E9810_OUT_ABORTED ? "aborted by a wakeup event" :
+			"refused: ",
+			out == E9810_OUT_REFUSED ? ref_name[c->refusal] : "",
+			e9s.pol.backoff_until_ms ? " (backoff armed)" : "",
+			c->psci_ret, c->cal_ret, c->wakeup_stat,
+			c->wakeup_stat2, c->eint_pend[0], c->eint_pend[1],
+			c->eint_pend[2], c->eint_pend[3], c->wmask_60c, ms);
+}
+
+/* ------------------------------------------------------------------------ */
+/* int16 unattended sleep test (trial DTBs only, never the daily DTB)       */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * samsung,trial-sleep-plan = <mode seconds>...: up to four steps, mode 0 =
+ * s2idle, 1 = deep. Each step is one suspend that Android starts by itself
+ * after the screen goes off: at PM_SUSPEND_PREPARE a CLOCK_BOOTTIME_ALARM is
+ * armed (the alarmtimer programs the wake alarm RTC, the S-RTC) and an s2idle
+ * step turns the deep request down (as the "user" veto); at PM_POST_SUSPEND
+ * one line gives that attempt's evidence and e9810_plan_verdict(). A step
+ * whose attempt was not its sleep is tried again (three platform cycles at
+ * most); then the next step. After the last step every later suspend prints
+ * the summary again (the trial's pstore console keeps the end of the log).
+ * samsung,trial-deep-on-usb-host lifts the usb-host veto alone (every other
+ * veto and the late checks, the USB PHY isolation included, stay).
+ */
+static struct e9s_plan {
+	struct alarm alarm;
+	bool armed, active, done;
+	unsigned int step, attempt, nocycle;
+	enum e9810_plan_result res[E9S_PLAN_MAX];
+	const char *why[E9S_PLAN_MAX];
+	u32 c_s2idle, c_slept, c_early, c_aborted, c_refused;
+	s64 gap0_ns, expiry_ns;
+	int fired;
+	bool rtc_logged, rtc_seen;
+} e9s_plan;
+
+static const char * const e9s_plan_res_name[] = {
+	[E9810_PLAN_PASS] = "PASS",
+	[E9810_PLAN_RETRY] = "RETRY",
+	[E9810_PLAN_INCONCLUSIVE] = "INCONCLUSIVE",
+	[E9810_PLAN_FAIL] = "FAIL",
+};
+
+static enum alarmtimer_restart e9s_plan_fired(struct alarm *a, ktime_t now)
+{
+	WRITE_ONCE(e9s_plan.fired, 1);
+	return ALARMTIMER_NORESTART;
+}
+
+/* The arbiter runs in pm_suspend(), before PM_SUSPEND_PREPARE. */
+static bool e9s_plan_force_s2idle(void)
+{
+	return e9s_plan.active && !e9s_plan.done &&
+	       e9s.plan_mode[e9s_plan.step] == E9810_PLAN_S2IDLE;
+}
+
+static s64 e9s_gap_ns(void)
+{
+	return ktime_get_boottime_ns() - ktime_get_ns();
+}
+
+static void e9s_irq_name(unsigned int irq, char *buf, size_t len)
+{
+	struct irq_desc *desc = irq ? irq_to_desc(irq) : NULL;
+	unsigned long flags;
+
+	strscpy(buf, irq ? "(unnamed)" : "none", len);
+	if (!desc)
+		return;
+	raw_spin_lock_irqsave(&desc->lock, flags);
+	if (desc->action && desc->action->name)
+		strscpy(buf, desc->action->name, len);
+	raw_spin_unlock_irqrestore(&desc->lock, flags);
+}
+
+static void e9s_plan_summary(const char *when)
+{
+	struct e9s_plan *p = &e9s_plan;
+	enum e9810_plan_result all = E9810_PLAN_PASS;
+	char buf[192];
+	int n = 0;
+	unsigned int i;
+
+	buf[0] = '\0';
+	for (i = 0; i < e9s.plan_n; i++) {
+		if (p->res[i] == E9810_PLAN_FAIL)
+			all = E9810_PLAN_FAIL;
+		else if (p->res[i] != E9810_PLAN_PASS && all != E9810_PLAN_FAIL)
+			all = E9810_PLAN_INCONCLUSIVE;
+		n += scnprintf(buf + n, sizeof(buf) - n, "%s step%u %s %us %s%s%s",
+			       i ? "," : "", i + 1,
+			       e9s.plan_mode[i] ? "deep" : "s2idle", e9s.plan_s[i],
+			       e9s_plan_res_name[p->res[i]],
+			       p->why[i][0] ? ":" : "", p->why[i]);
+	}
+	pr_info("trial plan: %s: verdict=%s:%s (cycles without a platform outcome %u)\n",
+		when, e9s_plan_res_name[all], buf, p->nocycle);
+}
+
+static void e9s_plan_prepare(void)
+{
+	struct e9s_plan *p = &e9s_plan;
+	u32 ms;
+
+	if (p->done) {
+		e9s_plan_summary("done");
+		return;
+	}
+	mutex_lock(&e9s.arb_lock);
+	p->c_s2idle = e9s.cnt_s2idle;
+	p->c_slept = e9s.cnt_slept;
+	p->c_early = e9s.cnt_early;
+	p->c_aborted = e9s.cnt_aborted;
+	p->c_refused = e9s.cnt_refused;
+	mutex_unlock(&e9s.arb_lock);
+	/*
+	 * r8: the probe line runs before the RTC registers (it always read "NOT
+	 * present yet"); say at the first step, and on any change, whether the
+	 * alarmtimer has its wake RTC now, when the step alarm needs it.
+	 */
+	{
+		bool rtc = alarmtimer_get_rtcdev() != NULL;
+
+		if (!p->rtc_logged || p->rtc_seen != rtc) {
+			p->rtc_logged = true;
+			p->rtc_seen = rtc;
+			if (rtc)
+				pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): trial plan: wake alarm RTC present (step %u)\n",
+					p->step + 1);
+			else
+				pr_warn("exynos9810-sleep: TRIAL ONLY (samsung,trial-sleep-plan): trial plan: wake alarm RTC NOT present (step %u): the step alarm cannot wake the system\n",
+					p->step + 1);
+		}
+	}
+	ms = e9s.plan_s[p->step] * 1000;
+	WRITE_ONCE(p->fired, 0);
+	p->gap0_ns = e9s_gap_ns();
+	p->expiry_ns = ktime_get_boottime_ns() + (s64)ms * NSEC_PER_MSEC;
+	alarm_start(&p->alarm, ns_to_ktime(p->expiry_ns));
+	p->armed = true;
+}
+
+static void e9s_plan_post(void)
+{
+	struct e9s_plan *p = &e9s_plan;
+	struct e9810_plan_obs o = { };
+	enum e9810_plan_result r;
+	unsigned int irq = pm_wakeup_irq();
+	const char *why;
+	char name[48];
+	bool next = false;
+
+	if (p->done || !p->armed)
+		return;
+	p->armed = false;
+	alarm_try_to_cancel(&p->alarm);
+	o.mode = e9s.plan_mode[p->step];
+	o.plan_ms = e9s.plan_s[p->step] * 1000;
+	mutex_lock(&e9s.arb_lock);
+	o.d_s2idle = e9s.cnt_s2idle - p->c_s2idle;
+	o.d_slept = e9s.cnt_slept - p->c_slept;
+	o.d_early = e9s.cnt_early - p->c_early;
+	o.d_aborted = e9s.cnt_aborted - p->c_aborted;
+	o.d_refused = e9s.cnt_refused - p->c_refused;
+	o.wdt_armed = e9s.last.deep && e9s.last.wdt_armed;
+	o.wdt_timeout_s = e9s.last.wdt_timeout;
+	mutex_unlock(&e9s.arb_lock);
+	o.suspended_ms = div_s64(e9s_gap_ns() - p->gap0_ns, NSEC_PER_MSEC);
+	o.wake_offset_ms = div_s64(ktime_get_boottime_ns() - p->expiry_ns, NSEC_PER_MSEC);
+	e9s_irq_name(irq, name, sizeof(name));
+	o.wake_irq_pmic = irq && !strcmp(name, "s2mps18-irq");
+	r = e9810_plan_verdict(&o, &why);
+	if (r == E9810_PLAN_RETRY && !strcmp(why, "no-platform-cycle")) {
+		p->nocycle++;		/* the freeze or a device failed: not an attempt */
+		return;
+	}
+	p->attempt++;
+	pr_info("trial plan: step %u/%u attempt %u: want %s %u s: s2idle+%u slept+%u early+%u aborted+%u refused+%u suspended %lld ms back %+lld ms from the alarm (fired %d) wake irq %u %s wdt %s %u s: %s%s%s\n",
+		p->step + 1, e9s.plan_n, p->attempt, o.mode ? "deep" : "s2idle",
+		e9s.plan_s[p->step], o.d_s2idle, o.d_slept, o.d_early, o.d_aborted,
+		o.d_refused, o.suspended_ms, o.wake_offset_ms, READ_ONCE(p->fired),
+		irq, name, o.wdt_armed ? "armed" : "not armed", o.wdt_timeout_s,
+		e9s_plan_res_name[r], why[0] ? ": " : "", why);
+	if (r != E9810_PLAN_RETRY) {
+		p->res[p->step] = r;
+		p->why[p->step] = why;
+		next = true;
+	} else if (p->attempt >= E9S_PLAN_ATTEMPTS) {
+		p->res[p->step] = E9810_PLAN_INCONCLUSIVE;
+		p->why[p->step] = why;	/* the last attempt's reason */
+		next = true;
+	}
+	if (!next)
+		return;
+	p->step++;
+	p->attempt = 0;
+	if (p->step >= e9s.plan_n) {
+		p->done = true;
+		e9s_plan_summary("done");
+	}
+}
+
+static int e9s_plan_pm(struct notifier_block *nb, unsigned long ev, void *unused)
+{
+	if (ev == PM_SUSPEND_PREPARE)
+		e9s_plan_prepare();
+	else if (ev == PM_POST_SUSPEND)
+		e9s_plan_post();
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block e9s_plan_nb = {
+	.notifier_call = e9s_plan_pm,
+};
+
+static int e9s_plan_parse(struct device *dev, struct device_node *np)
+{
+	u32 v[2 * E9S_PLAN_MAX];
+	int n, i;
+
+	e9s.trial_usb_host_ok = of_property_read_bool(np, "samsung,trial-deep-on-usb-host");
+	n = of_property_count_u32_elems(np, "samsung,trial-sleep-plan");
+	if (n == -EINVAL)
+		return 0;		/* no plan */
+	if (n <= 0 || n % 2 || n > 2 * E9S_PLAN_MAX ||
+	    of_property_read_u32_array(np, "samsung,trial-sleep-plan", v, n))
+		return -EINVAL;
+	for (i = 0; i < n / 2; i++) {
+		if (v[2 * i] > E9810_PLAN_DEEP || v[2 * i + 1] < 10 || v[2 * i + 1] > 600)
+			return -EINVAL;
+		e9s.plan_mode[i] = v[2 * i];
+		e9s.plan_s[i] = v[2 * i + 1];
+	}
+	e9s.plan_n = n / 2;
+	return 0;
+}
+
+static void e9s_trial_start(struct device *dev)
+{
+	char buf[96];
+	unsigned int i;
+	int ret, n = 0;
+
+	if (e9s.trial_usb_host_ok)
+		dev_warn(dev, "TRIAL ONLY (samsung,trial-deep-on-usb-host): deep sleep with a USB host attached; the USB link drops while asleep\n");
+	if (!e9s.plan_n)
+		return;
+	for (i = 0; i < e9s.plan_n; i++) {
+		e9s_plan.res[i] = E9810_PLAN_INCONCLUSIVE;
+		e9s_plan.why[i] = "not-run";
+	}
+	alarm_init(&e9s_plan.alarm, ALARM_BOOTTIME, e9s_plan_fired);
+	ret = register_pm_notifier(&e9s_plan_nb);
+	if (ret) {
+		dev_err(dev, "trial plan: no PM notifier (%d): plan not run\n", ret);
+		return;
+	}
+	e9s_plan.active = true;
+	for (i = 0; i < e9s.plan_n; i++)
+		n += scnprintf(buf + n, sizeof(buf) - n, "%s%s %u s", i ? ", then " : "",
+			       e9s.plan_mode[i] ? "deep" : "s2idle", e9s.plan_s[i]);
+	dev_warn(dev, "TRIAL ONLY (samsung,trial-sleep-plan): %u steps: %s; default mem_sleep %s; wake alarm RTC %s\n",
+		 e9s.plan_n, buf,
+		 e9s.deep_default ? "deep" : "s2idle (deep steps cannot run)",
+		 alarmtimer_get_rtcdev() ? "present" : "NOT present yet (the alarm needs it at each step)");
+}
+
+static const struct platform_suspend_ops e9s_ops = {
+	.valid		= suspend_valid_only_mem,
+	.begin		= e9s_begin,
+	.prepare	= e9s_prepare,
+	.enter		= e9s_enter,
+	.wake		= e9s_wake,
+	.end		= e9s_end,
+};
+
+/* ------------------------------------------------------------------------ */
+/* sysfs                                                                    */
+/* ------------------------------------------------------------------------ */
+
+static ssize_t status_show(struct device *dev, struct device_attribute *attr,
+			   char *buf)
+{
+	unsigned int i;
+	int n = 0;
+	u64 ms;
+
+	mutex_lock(&e9s.arb_lock);
+	e9s_fold_faults_locked();
+	ms = div_u64(e9s.slept_ticks * 1000, arch_timer_get_cntfrq());
+	n += sysfs_emit_at(buf, n, "deep_requests %u demoted %u s2idle %u slept %u early %u aborted %u refused %u slept_ms %llu\n",
+			   e9s.cnt_deep_req, e9s.cnt_demoted, e9s.cnt_s2idle,
+			   e9s.cnt_slept, e9s.cnt_early, e9s.cnt_aborted,
+			   e9s.cnt_refused, ms);
+	{
+		int dom, scan;
+		u32 gc;
+
+		e9s_display_hw(&dom, &scan, &gc);
+		n += sysfs_emit_at(buf, n, "display domain_on %d scanning %d gc %#x retention_trial %d\n",
+				   dom, scan, gc, e9s.display_trial);
+	}
+	n += sysfs_emit_at(buf, n, "vetoes_now");
+	for (i = 0; i < E9810_NR_VETO; i++)
+		if (e9s.last_vetoes & BIT(i))
+			n += sysfs_emit_at(buf, n, " %s", veto_name[i]);
+	n += sysfs_emit_at(buf, n, "\nveto_counts");
+	for (i = 0; i < E9810_NR_VETO; i++)
+		n += sysfs_emit_at(buf, n, " %s=%u", veto_name[i], e9s.cnt_veto[i]);
+	n += sysfs_emit_at(buf, n, "\nrefusal_counts");
+	for (i = 1; i < E9810_NR_REF; i++)
+		n += sysfs_emit_at(buf, n, " %s=%u", ref_name[i], e9s.cnt_ref[i]);
+	n += sysfs_emit_at(buf, n, "\nlast_refusal %s refusals_in_row %u backoff_ms %u\nfaults",
+			   ref_name[e9s.last_refusal], e9s.pol.refusals_in_row,
+			   e9s.pol.backoff_ms);
+	for (i = 0; i < E9810_NR_FAULT; i++)
+		if (e9s.pol.faults & BIT(i))
+			n += sysfs_emit_at(buf, n, " %s", fault_name[i]);
+	n += sysfs_emit_at(buf, n, "\nlast_deep psci %d cal %d wakeup_stat %#x/%#x eint_pend %#x %#x %#x %#x 0x60c %#x\n",
+			   e9s.last.psci_ret, e9s.last.cal_ret,
+			   e9s.last.wakeup_stat, e9s.last.wakeup_stat2,
+			   e9s.last.eint_pend[0], e9s.last.eint_pend[1],
+			   e9s.last.eint_pend[2], e9s.last.eint_pend[3],
+			   e9s.last.wmask_60c);
+	mutex_unlock(&e9s.arb_lock);
+	return n;
+}
+static DEVICE_ATTR_RO(status);
+
+static ssize_t deep_allowed_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(e9s.user_allowed));
+}
+
+static ssize_t deep_allowed_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	bool v;
+	int ret = kstrtobool(buf, &v);
+
+	if (ret)
+		return ret;
+	mutex_lock(&e9s.arb_lock);
+	e9s.user_allowed = v;
+	mutex_unlock(&e9s.arb_lock);
+	return count;
+}
+static DEVICE_ATTR_RW(deep_allowed);
+
+static struct attribute *e9s_attrs[] = {
+	&dev_attr_status.attr,
+	&dev_attr_deep_allowed.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(e9s);
+
+/* ------------------------------------------------------------------------ */
+/* Probe                                                                    */
+/* ------------------------------------------------------------------------ */
+
+static int e9s_fail(struct device *dev, int err, const char *why)
+{
+	dev_err(dev, "not armed (s2idle only, the integration-10 behaviour): %s (%d)\n",
+		why, err);
+	return err;
+}
+
+static int e9s_parse(struct device *dev, struct device_node *np)
+{
+	struct device_node *psci;
+	const char *def = NULL;
+	u32 fn = 0;
+	int n, ret;
+
+	if (of_property_read_u32(np, "samsung,sleep-mode-idx", &e9s.sleep_mode) ||
+	    e9s.sleep_mode != E9S_SYS_SLEEP)
+		return -EINVAL;
+	if (of_property_read_u32(np, "samsung,sleep-psci-state", &e9s.psci_state) ||
+	    e9s.psci_state != E9S_PSCI_SYS_SLEEP)
+		return -EINVAL;
+	psci = of_find_compatible_node(NULL, NULL, "arm,psci");
+	if (psci) {
+		of_property_read_u32(psci, "cpu_suspend", &fn);
+		of_node_put(psci);
+	}
+	if (fn != E9S_PSCI_FN_CPU_SUSPEND || !psci_ops.cpu_suspend ||
+	    get_psci_0_1_function_ids().cpu_suspend != E9S_PSCI_FN_CPU_SUSPEND)
+		return -EINVAL;
+
+	n = of_property_count_u32_elems(np, "samsung,wakeup-mask-offsets");
+	if (n <= 0 || n > E9S_MAX_WMASK ||
+	    of_property_count_u32_elems(np, "samsung,wakeup-masks") != n)
+		return -EINVAL;
+	e9s.nr_wmask = n;
+	of_property_read_u32_array(np, "samsung,wakeup-mask-offsets",
+				   e9s.wmask_off, n);
+	of_property_read_u32_array(np, "samsung,wakeup-masks", e9s.wmask_val, n);
+	/* 0x610 first: its armed value is checked after cal_pm_enter() */
+	if (e9s.wmask_off[0] != 0x610)
+		return -EINVAL;
+
+	/* optional: without it non-EINT reasons log as "WAKEUP_STAT bit N" */
+	n = of_property_count_u32_elems(np, "samsung,wakeup-stat-irqno");
+	if (n == 32)
+		of_property_read_u32_array(np, "samsung,wakeup-stat-irqno",
+					   e9s.wakeup_irqno, 32);
+	else if (n > 0)
+		return -EINVAL;
+
+	if (of_property_read_u32(np, "samsung,required-eint-wake-bits",
+				 &e9s.required_wake))
+		return -EINVAL;	/* the phone must be wakeable by something known */
+
+	n = of_property_count_u32_elems(np, "samsung,usb-phy-pmu-offsets");
+	if (n < 0)
+		n = 0;
+	if (n > E9S_MAX_PHY_PMU)
+		return -EINVAL;
+	e9s.nr_usb_phy = n;
+	if (n)
+		of_property_read_u32_array(np, "samsung,usb-phy-pmu-offsets",
+					   e9s.usb_phy_off, n);
+	e9s.has_ufs_phy = !of_property_read_u32(np, "samsung,ufs-phy-pmu-offset",
+						&e9s.ufs_phy_off);
+	e9s.ufs_np = of_parse_phandle(np, "samsung,ufs-host", 0);
+	if (e9s.ufs_np && !e9s.has_ufs_phy)
+		return -EINVAL;
+
+	e9s.sleep_with_cp_off = of_property_read_bool(np, "samsung,sleep-with-cp-off");
+	/* Sol R1-S2: the display is gated on its own hardware state */
+	if (of_property_read_u32(np, "samsung,dpu-pmu-status", &e9s.dpu_status_off))
+		return -EINVAL;
+	e9s.display_trial = of_property_read_bool(np,
+						  "samsung,deep-display-retention-trial");
+	ret = e9s_plan_parse(dev, np);
+	if (ret)
+		return ret;
+	of_property_read_string(np, "samsung,mem-sleep-default", &def);
+	if (def && strcmp(def, "deep") && strcmp(def, "s2idle"))
+		return -EINVAL;
+	e9s.deep_default = def && !strcmp(def, "deep");
+	return 0;
+}
+
+static void __iomem *e9s_map(struct platform_device *pdev, const char *name)
+{
+	struct resource *r = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+							  name);
+
+	return r ? devm_ioremap(&pdev->dev, r->start, resource_size(r)) : NULL;
+}
+
+static int e9s_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *np = dev->of_node, *diag, *gic;
+	const char *why;
+	u32 mask = 0;
+	int ret;
+
+	e9s.dev = dev;
+	mutex_init(&e9s.arb_lock);
+	e9s.user_allowed = true;
+
+	/* The S0/S1 suspend diagnostics own the suspend ops in their DTBs. */
+	diag = of_find_compatible_node(NULL, NULL, "samsung,exynos9810-pm");
+	if (diag && of_device_is_available(diag)) {
+		of_node_put(diag);
+		return e9s_fail(dev, -EBUSY,
+				"the exynos9810-pm suspend diagnostics are enabled in this DTB");
+	}
+	of_node_put(diag);
+
+	ret = e9s_parse(dev, np);
+	if (ret)
+		return e9s_fail(dev, ret, "bad DT properties (mode 8, psci 0xc4000001/0x03000000, masks, required wake bits)");
+	e9s.pmu = syscon_regmap_lookup_by_phandle(np, "samsung,pmu-syscon");
+	if (IS_ERR(e9s.pmu))
+		return e9s_fail(dev, PTR_ERR(e9s.pmu), "no PMU syscon");
+	e9s.intr_gen = e9s_map(pdev, "intr-gen");
+	e9s.alive = e9s_map(pdev, "gpio-alive");
+	e9s.gicd = e9s_map(pdev, "gicd");
+	e9s.decon = e9s_map(pdev, "decon");
+	if (!e9s.intr_gen || !e9s.alive || !e9s.gicd || !e9s.decon)
+		return e9s_fail(dev, -ENOMEM, "register maps");
+	if (!cal_if_is_initialized())
+		return dev_err_probe(dev, -EPROBE_DEFER, "CAL not ready\n");
+	if (exynos9810_eint_wake_query(&mask))
+		return e9s_fail(dev, -ENODEV,
+				"the pinctrl EINT wake mask (samsung,eint-wakeup-mask-offset = <0x60c>) is not armed");
+	gic = of_irq_find_parent(np);
+	if (gic) {
+		e9s.gic_domain = irq_find_host(gic);
+		of_node_put(gic);
+	}
+
+	cpus_read_lock();
+	why = e9s_init_topology();
+	if (!why)
+		why = e9s_setup_hooks();
+	cpus_read_unlock();
+	if (why)
+		return e9s_fail(dev, -ENODEV, why);
+
+	register_syscore_ops(&e9s_syscore_ops);
+	suspend_set_ops_mem_default(&e9s_ops, e9s.deep_default);
+	suspend_set_mem_arbiter(e9s_arbiter);
+	e9s_trial_start(dev);
+
+	dev_info(dev, "armed: deep = SYS_SLEEP (mode %u, PSCI %#x state %#x), default mem_sleep %s; masks 0x610=%#x; required EINT wake bits %#x (0x60c armed by pinctrl, now %#x); USB PHYs %u%s; UFS %s; G3D status %#x; s2idle whenever the arbiter vetoes\n",
+		 e9s.sleep_mode, E9S_PSCI_FN_CPU_SUSPEND, e9s.psci_state,
+		 e9s.deep_default ? "deep" : "s2idle", e9s.wmask_val[0],
+		 e9s.required_wake, mask, e9s.nr_usb_phy,
+		 e9s.nr_usb_phy ? "" : " (none checked)",
+		 e9s.ufs_np ? "gated" : "not in the DT",
+		 pmu_rd(PMU_EMBEDDED_G3D_STATUS));
+	dev_info(dev, "display: deep only with the DPU domain off (sleep-2 screen off powers it off)%s\n",
+		 e9s.display_trial ?
+		 ", or stopped/with the DPU stop opt-in in the DISPLAY RETENTION TRIAL (the display may stay dead until reboot after a deep sleep)" :
+		 "");
+	return 0;
+}
+
+static const struct of_device_id e9s_of_match[] = {
+	{ .compatible = "samsung,exynos9810-sleep" },
+	{ }
+};
+
+static struct platform_driver e9s_driver = {
+	.driver = {
+		.name = "exynos9810-sleep",
+		.of_match_table = e9s_of_match,
+		.dev_groups = e9s_groups,
+		.suppress_bind_attrs = true,
+	},
+	.probe = e9s_probe,
+};
+builtin_platform_driver(e9s_driver);

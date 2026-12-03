@@ -965,4 +965,17 @@ config INPUT_CROWNLTE_BOOSTER
 	  touch-down, configured by a "samsung,crownlte-input-booster" DT
 	  node. Without that node it does nothing.
 
+config INPUT_CROWNLTE_SX9320
+	tristate "crownlte Semtech SX9320 grip (SAR) sensor"
+	depends on I2C && OF && INPUT && GPIOLIB && POWER_SUPPLY
+	depends on SENSORS_SSP_BBD
+	default n
+	help
+	  The Galaxy Note9 (crownlte) grip sensor used for SAR back-off:
+	  a port of the 4.9 Samsung sx9320 driver with the same input
+	  device "grip_sensor" and /sys/class/sensors/grip_sensor interface
+	  for the vendor sensors HAL (sensors.grip.so). Needs the Samsung
+	  sensors class of SENSORS_SSP_BBD. Binds the "sx9320" DT node of
+	  exynos9810-crownlte-hw1-grip.dtsi.
+
 endif

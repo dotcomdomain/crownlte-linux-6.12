@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM hardware stage hw2 (branch crownlte-hw-2). Trial DTB.
+ *
+ * = the hw1 trial DTB (exynos9810-crownlte-romram-v23a-hw1.dts: int10 trial
+ *   + keys/hall, S Pen, grip, MAX77705 gates closed) plus:
+ *  - hw2-thermal: 4.9 trip set, G3D power_allocator switch-on/control,
+ *    BIG limited-frequency cap, sec_thermistor AP/WF/PA zones, self-test;
+ *  - hw2-display: S6E3HA8 mDNIe + lcd/mdnie sysfs (first apply at 10 s).
+ *  - hw2-touch: sec/tsp commands + S Pen scan-mode hook (opt-in);
+ * See Documentation/crownlte/hardware-2.md.
+ */
+#include "exynos9810-crownlte-romram-v23a-hw1.dts"
+#include "exynos9810-crownlte-hw2-touch.dtsi"
+#include "exynos9810-crownlte-hw2-thermal.dtsi"
+#include "exynos9810-crownlte-hw2-display.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a hw2 (hw1 + touch cmd/pen hook, thermal parity, mDNIe)";
+};

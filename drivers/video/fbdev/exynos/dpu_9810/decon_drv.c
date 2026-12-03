@@ -65,6 +65,11 @@
 #include <linux/uaccess.h>
 #include <linux/unaligned.h>
 
+#include <linux/suspend.h>
+#include <soc/samsung/exynos9810-sleep.h>
+#include <soc/samsung/exynos9810-display-model.h>
+
+#include <video/mipi_display.h>
 #include "dpu9810.h"
 
 #define DPU_SHADOW_PRE_US	50000
@@ -856,7 +861,8 @@ static int dpu_apply(struct dpu_dev *d, struct dpu_commit *c)
 	int i, ret;
 
 	mutex_lock(&d->hw_lock);
-	if (!dpu_hw_powered(d)) {
+	/* sleep-2: nothing is programmed while the screen is off */
+	if (!dpu_hw_powered(d) || dpu_power_off_now(d)) {
 		ret = -EIO;
 		goto out;
 	}
@@ -1122,9 +1128,16 @@ static void dpu_diag_regs(struct dpu_dev *d, struct dpu_commit *c, int win, cons
 {
 	const struct decon_win_config *w = &c->cfg[win];
 	int dpp = w->idma_type < DPU_NR_DPP ? w->idma_type : 0;
-	u32 in = dpu_hw_dma_rd(d, dpp, IDMA_IN_CON);
-	u32 ain = dpu_hw_dma_active_rd(d, dpp, IDMA_IN_CON);
+	unsigned long flags;
+	u32 in, ain;
 
+	/* sleep-2: not while the screen off has the DPU domain off */
+	if (!dpu_regs_begin(d, &flags)) {
+		dev_info(d->dev, "diag %s win%d: registers n/a (DPU domain off)\n", tag, win);
+		return;
+	}
+	in = readl(d->dma_regs + dpp * 0x1000 + IDMA_IN_CON);
+	ain = readl(d->dma_regs + dpp * 0x1000 + IDMA_ACTIVE_OFS + IDMA_IN_CON);
 	dev_info(d->dev, "diag %s win%d: state %u pa %d blend %u comp %u fmt %u->dpp %u | DECON SFR/active: DP0 %#x/%#x DP1 %#x/%#x WIN_CTL0 %#x/%#x WIN_CTL1 %#x/%#x START %#x/%#x END %#x/%#x CMAP %#x,%#x/%#x,%#x BG_SIZE %#x/%#x BG_COL %#x,%#x/%#x,%#x\n",
 		 tag, win, w->state, w->plane_alpha, w->blending, w->compression, w->format,
 		 c->dpp_fmt[win],
@@ -1140,8 +1153,10 @@ static void dpu_diag_regs(struct dpu_dev *d, struct dpu_commit *c, int win, cons
 		 decon_rd(d, BLENDER_BG_IMAGE_COLOR_0), decon_rd(d, BLENDER_BG_IMAGE_COLOR_1),
 		 decon_rd_shd(d, BLENDER_BG_IMAGE_COLOR_0),
 		 decon_rd_shd(d, BLENDER_BG_IMAGE_COLOR_1));
+	dpu_regs_end(d, flags);
 	if (w->state != DECON_WIN_STATE_BUFFER)
 		return;
+	/* the dpu_hw_dma*_rd() helpers below gate themselves */
 	dev_info(d->dev, "diag %s win%d: IDMA%d SFR/active IN_CON %#x/%#x (afbc %d/%d, fmt %u/%u) BASE %#x/%#x (want %pad) SRC %#x/%#x OFFSET %#x/%#x IMG %#x/%#x RECOVERY %#x IRQ %#x | DPP IN_CON %#x IMG %#x\n",
 		 tag, win, dpp, in, ain, !!(in & IDMA_AFBC_EN), !!(ain & IDMA_AFBC_EN),
 		 (in >> 11) & 0x1f, (ain >> 11) & 0x1f,
@@ -1152,8 +1167,7 @@ static void dpu_diag_regs(struct dpu_dev *d, struct dpu_commit *c, int win, cons
 		 dpu_hw_dma_active_rd(d, dpp, IDMA_SRC_OFFSET),
 		 dpu_hw_dma_rd(d, dpp, IDMA_IMG_SIZE), dpu_hw_dma_active_rd(d, dpp, IDMA_IMG_SIZE),
 		 dpu_hw_dma_rd(d, dpp, IDMA_RECOVERY_CTRL), dpu_hw_dma_rd(d, dpp, IDMA_IRQ),
-		 readl(d->dpp_regs + dpp * 0x1000 + DPP_IN_CON),
-		 readl(d->dpp_regs + dpp * 0x1000 + DPP_IMG_SIZE));
+		 dpu_hw_dpp_rd(d, dpp, DPP_IN_CON), dpu_hw_dpp_rd(d, dpp, DPP_IMG_SIZE));
 }
 
 /*
@@ -1164,11 +1178,19 @@ static void dpu_diag_regs(struct dpu_dev *d, struct dpu_commit *c, int win, cons
  */
 static void dpu_diag_hdr(struct dpu_dev *d, const char *tag)
 {
+	unsigned long flags;
+
+	if (!dpu_regs_begin(d, &flags)) {
+		dev_info(d->dev, "diag %s: registers n/a (DPU domain off) | commits %u\n",
+			 tag, d->nr_commits);
+		return;
+	}
 	dev_info(d->dev, "diag %s: FRAME_COUNT %u TE %d TRIG %#x GLOBAL_CONTROL %#x INT_PEND %#x EXTRA_INT_PEND %#x | commits %u latch timeouts %u rejects %u bounces %u\n",
-		 tag, dpu_hw_frame_count(d), atomic_read(&d->te_count),
+		 tag, decon_rd(d, FRAME_COUNT), atomic_read(&d->te_count),
 		 decon_rd(d, HW_SW_TRIG_CONTROL), decon_rd(d, GLOBAL_CONTROL),
 		 decon_rd(d, INTERRUPT_PENDING), decon_rd(d, EXTRA_INTERRUPT_PENDING),
 		 d->nr_commits, d->nr_latch_timeouts, d->nr_rejects, d->nr_bounces);
+	dpu_regs_end(d, flags);
 }
 
 #define DPU_TH_COLS	8
@@ -1628,7 +1650,7 @@ static void dpu_process(struct dpu_dev *d, struct dpu_commit *c)
 {
 	struct dpu_commit *old = NULL;
 	LIST_HEAD(txt);
-	bool quiesced;
+	bool quiesced, off;
 	int i, ret;
 
 	/*
@@ -1658,12 +1680,27 @@ static void dpu_process(struct dpu_dev *d, struct dpu_commit *c)
 	 * any slot, and drop this frame while one is still pending (nothing
 	 * copied, nothing programmed).
 	 */
+	/*
+	 * sleep-2 (Sol R1-S3): from here to the publication of d->active and
+	 * the release of the previous commit, no screen off/on (dpu_power.c
+	 * restores d->active under the same lock).
+	 */
+	mutex_lock(&d->commit_lock);
 	mutex_lock(&d->hw_lock);
-	/* SysMMU: also the bounded recovery of an update a fault mask holds */
-	ret = dpu_pending_resolve(d, "commit");
+	/*
+	 * sleep-2 (Sol R1-S2): with the screen off nothing may touch DECON,
+	 * not even the pending-update resolution: the frame is dropped as 4.9
+	 * decon_set_win_config() does while DECON is off.
+	 */
+	off = !e9810_dp_commit_ok(!dpu_power_off_now(d), dpu_hw_powered(d));
+	ret = off ? 0 : dpu_pending_resolve(d, "commit");
 	quiesced = d->fault_quiesced;
 	mutex_unlock(&d->hw_lock);
-	if (ret) {
+	if (off) {
+		d->nr_off_drops++;
+		dev_dbg_ratelimited(d->dev, "screen off: frame dropped (%u)\n", d->nr_off_drops);
+		c->result = -EAGAIN;
+	} else if (ret) {
 		/* quiesced: logged once by dpu_pending_resolve() */
 		if (!quiesced)
 			dev_warn_ratelimited(d->dev, "previous shadow update still pending, frame skipped before any copy\n");
@@ -1707,7 +1744,12 @@ static void dpu_process(struct dpu_dev *d, struct dpu_commit *c)
 					 msecs_to_jiffies(DPU_IDLE_SNAP_MS));
 
 	if (c->fence) {
-		if (c->result)
+		/*
+		 * a frame dropped with the screen off: user (HWC) fences signal
+		 * without an error, as 4.9 decon_signal_fence() while off;
+		 * kernel commits (fb takeover, self-test) see -EAGAIN
+		 */
+		if (c->result && !(c->result == -EAGAIN && !c->internal))
 			dma_fence_set_error(c->fence, c->result);
 		dma_fence_signal(c->fence);
 	}
@@ -1750,6 +1792,7 @@ static void dpu_process(struct dpu_dev *d, struct dpu_commit *c)
 		old = c;
 	}
 	dpu_commit_free(old);
+	mutex_unlock(&d->commit_lock);
 }
 
 static void dpu_update_work(struct kthread_work *work)
@@ -1947,9 +1990,27 @@ static ssize_t psr_info_show(struct device *dev, struct device_attribute *attr, 
 }
 static DEVICE_ATTR_RO(psr_info);
 
+/* sleep-2 display power state and counters (dpu_power.c) */
+static ssize_t display_power_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
+{
+	return dpu_power_show(dev_get_drvdata(dev), buf);
+}
+static DEVICE_ATTR_RO(display_power);
+
+/* sleep-3 R4 (Sol R4-S6): the suspend fallback (pd-dpu stuck on) */
+static ssize_t display_power_fallback_show(struct device *dev,
+					   struct device_attribute *attr, char *buf)
+{
+	return dpu_power_fallback_show(dev_get_drvdata(dev), buf);
+}
+static DEVICE_ATTR_RO(display_power_fallback);
+
 static struct attribute *dpu_attrs[] = {
 	&dev_attr_vsync.attr,
 	&dev_attr_psr_info.attr,
+	&dev_attr_display_power.attr,
+	&dev_attr_display_power_fallback.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(dpu);
@@ -2083,10 +2144,16 @@ static int dpu_fb_ioctl_cmd(struct fb_info *info, unsigned int cmd, unsigned lon
 		return -ENODEV;		/* no DisplayPort on decon_f */
 
 	case EXYNOS_DPU_DUMP:
+		/* sleep-2: no register read while the screen off has the domain off */
+		if (dpu_power_off_now(d) || !dpu_hw_powered(d)) {
+			dev_info(d->dev, "dump: screen off / DPU domain off, commits=%u\n",
+				 d->nr_commits);
+			return 0;
+		}
 		dev_info(d->dev, "dump: FRAME_COUNT=%u TRIG=%#x DP0=%#x DP1=%#x commits=%u timeouts=%u rejects=%u dpp_drops=%u te=%d base_mismatch=%u afbc=%u scaled=%u yuv=%u rot=%u hdr=%u block=%u bounces=%u (max %u us)\n",
-			 dpu_hw_frame_count(d), decon_rd(d, HW_SW_TRIG_CONTROL),
-			 decon_rd(d, DATA_PATH_CONTROL_0), decon_rd(d, DATA_PATH_CONTROL_1),
-			 d->nr_commits, d->nr_latch_timeouts, d->nr_rejects, d->nr_dpp_drops,
+			 dpu_hw_frame_count(d), dpu_hw_decon_rd(d, HW_SW_TRIG_CONTROL),
+			 dpu_hw_decon_rd(d, DATA_PATH_CONTROL_0),
+			 dpu_hw_decon_rd(d, DATA_PATH_CONTROL_1), d->nr_commits, d->nr_latch_timeouts, d->nr_rejects, d->nr_dpp_drops,
 			 atomic_read(&d->te_count), d->nr_base_mismatch, d->nr_afbc,
 			 d->nr_scaled, d->nr_yuv, d->nr_rot, d->nr_hdr, d->nr_block,
 			 d->nr_bounces, d->bounce_max_us);
@@ -2238,8 +2305,30 @@ static int dpu_fb_blank(int mode, struct fb_info *info)
 {
 	struct dpu_dev *d = info->par;
 
+	/*
+	 * crownlte sleep-2: 4.9 decon_blank(): FB_BLANK_POWERDOWN/NORMAL turn
+	 * the screen off, FB_BLANK_UNBLANK on (dpu_power.c). A display-only
+	 * failure is logged and retried there; the blank itself succeeds.
+	 */
+	if (d->pwr) {
+		if (mode == FB_BLANK_UNBLANK) {
+			dpu_power_set(d, true, "unblank");
+			/*
+			 * int12 (hw-2): the mDNIe part of 4.9's unblank (light
+			 * notification off); the screen on itself already
+			 * queued the full resend (DPU_MDNIE_EV_PANEL_RESET).
+			 */
+			dpu_panel_mdnie_event(d, DPU_MDNIE_EV_UNBLANK);
+		} else if (mode == FB_BLANK_POWERDOWN || mode == FB_BLANK_NORMAL) {
+			dpu_power_set(d, false, "blank");
+		}
+		return 0;
+	}
 	/* panel power is not ours yet: blanking is accepted and ignored */
 	dev_info(d->dev, "blank %d ignored (adopt mode, no panel driver)\n", mode);
+	/* the mDNIe part of 4.9's unblank (light notification off, resend) */
+	if (mode == FB_BLANK_UNBLANK)
+		dpu_panel_mdnie_event(d, DPU_MDNIE_EV_UNBLANK);
 	return 0;
 }
 
@@ -2861,11 +2950,12 @@ static bool dpu_stc_step(struct dpu_dev *d, struct decon_win_config_data *wd,
 		bool base_ok, ratio_ok;
 
 		if (sw->fmt < 0) {
+			u32 dp0 = dpu_hw_decon_rd(d, SHADOW_OFFSET + DATA_PATH_CONTROL_0);
+
 			pr_info(DPU_ST_PFX "  win%d colour %#x: DP0 active %#x (window %s, map colour %s)\n",
-				sw->win, sw->color, decon_rd_shd(d, DATA_PATH_CONTROL_0),
-				decon_rd_shd(d, DATA_PATH_CONTROL_0) & WIN_EN_F(sw->win) ? "on" : "OFF",
-				decon_rd_shd(d, DATA_PATH_CONTROL_0) & WIN_MAPCOLOR_EN_F(sw->win) ?
-				"on" : "OFF");
+				sw->win, sw->color, dp0,
+				dp0 & WIN_EN_F(sw->win) ? "on" : "OFF",
+				dp0 & WIN_MAPCOLOR_EN_F(sw->win) ? "on" : "OFF");
 			continue;
 		}
 		want = dpu_kbuf_dma(bufs[sw->buf]);
@@ -2972,17 +3062,18 @@ static void dpu_mx_log(struct dpu_dev *d, const char *what, int win, int dpp, in
 		what, ms / 1000, ms % 1000, tm.tm_hour, tm.tm_min, tm.tm_sec,
 		ts.tv_nsec / NSEC_PER_MSEC, ret, us, dpu_hw_frame_count(d));
 	pr_info(DPU_MX_PFX "  active: DP0 %#x DP1 %#x win%d CTL0 %#x START %#x END %#x | IDMA%d IN_CON %#x (afbc %d fmt %u) BASE %#x (want %pad) SRC %#x IMG %#x | DPP%d IN_CON %#x IMG %#x\n",
-		decon_rd_shd(d, DATA_PATH_CONTROL_0), decon_rd_shd(d, DATA_PATH_CONTROL_1),
-		win, decon_rd_shd(d, WIN_CONTROL_0(win)), decon_rd_shd(d, WIN_START_POSITION(win)),
-		decon_rd_shd(d, WIN_END_POSITION(win)), dpp,
+		dpu_hw_decon_rd(d, SHADOW_OFFSET + DATA_PATH_CONTROL_0),
+		dpu_hw_decon_rd(d, SHADOW_OFFSET + DATA_PATH_CONTROL_1),
+		win, dpu_hw_decon_rd(d, SHADOW_OFFSET + WIN_CONTROL_0(win)),
+		dpu_hw_decon_rd(d, SHADOW_OFFSET + WIN_START_POSITION(win)),
+		dpu_hw_decon_rd(d, SHADOW_OFFSET + WIN_END_POSITION(win)), dpp,
 		dpu_hw_dma_active_rd(d, dpp, IDMA_IN_CON),
 		!!(dpu_hw_dma_active_rd(d, dpp, IDMA_IN_CON) & IDMA_AFBC_EN),
 		(dpu_hw_dma_active_rd(d, dpp, IDMA_IN_CON) >> 11) & 0x1f,
 		dpu_hw_dma_active_rd(d, dpp, IDMA_IN_BASE_ADDR_Y), &want,
 		dpu_hw_dma_active_rd(d, dpp, IDMA_SRC_SIZE),
 		dpu_hw_dma_active_rd(d, dpp, IDMA_IMG_SIZE), dpp,
-		readl(d->dpp_regs + dpp * 0x1000 + DPP_IN_CON),
-		readl(d->dpp_regs + dpp * 0x1000 + DPP_IMG_SIZE));
+		dpu_hw_dpp_rd(d, dpp, DPP_IN_CON), dpu_hw_dpp_rd(d, dpp, DPP_IMG_SIZE));
 }
 
 static bool dpu_mx_stop(struct dpu_dev *d)
@@ -3329,7 +3420,8 @@ static void dpu_iommu_release(struct dpu_dev *d)
 		pm_runtime_disable(d->dev);
 		d->rpm_held = false;
 	}
-	if (dpu_hw_powered(d)) {
+	/* sleep-2: not with the screen off (domain off; dpu_power_stop() ran) */
+	if (dpu_hw_powered(d) && !READ_ONCE(d->regs_off)) {
 		dpu_hw_trigger_reset_fault(d, d->trig_boot);
 		dev_info(d->dev, DPU_IOMMU_PFX "probe failed: fault handler removed, TE trigger back to %#x (now %#x)\n",
 			 d->trig_boot, decon_rd(d, HW_SW_TRIG_CONTROL));
@@ -3558,7 +3650,7 @@ static int dpu_adopt(struct dpu_dev *d)
  * in flight on the DSI link. Returns 0 with hw_lock held (no window update
  * can start); dpu_cmd_window_end() restores the trigger bits.
  */
-int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
+static int __dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
 {
 	u32 fc0, fc1 = 0, gc;
 	int i, ret;
@@ -3566,6 +3658,11 @@ int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
 	mutex_lock(&d->hw_lock);
 	if (d->boot_win < 0 || !d->fb) {
 		ret = -ENODEV;			/* not adopted */
+		goto err;
+	}
+	/* sleep-2: no panel command window while the screen is off */
+	if (dpu_power_off_now(d)) {
+		ret = -EAGAIN;
 		goto err;
 	}
 	if (!dpu_hw_powered(d)) {
@@ -3606,6 +3703,176 @@ int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
 err:
 	mutex_unlock(&d->hw_lock);
 	return ret;
+}
+
+/*
+ * Window held. Send the level-key off packet (FC, F0, 9F order: the reverse
+ * of the 4.9 key-on order) for every key in *@mask, up to 3 times each. A
+ * bit is cleared only when its packet went out without a DSIM error (the
+ * DDI has no readable key state: the confirmation is the DSI transfer).
+ * -EIO while any key stays possibly on.
+ */
+int dpu_panel_keys_off(struct dpu_dev *d, u8 *mask)
+{
+	/* index = DPU_KEYn bit; 4.9 CROWN_A3_S0_KEY{1,2,3}_DISABLE */
+	static const u8 off[3][3] = {
+		DPU_KEY1_OFF_PKT, DPU_KEY2_OFF_PKT, DPU_KEY3_OFF_PKT,
+	};
+	int i, t;
+
+	for (i = 2; i >= 0; i--) {
+		if (!(*mask & BIT(i)))
+			continue;
+		for (t = 0; t < 3; t++) {
+			if (!dpu_dsim_tx(d, MIPI_DSI_DCS_LONG_WRITE, off[i], 3)) {
+				*mask &= ~BIT(i);
+				break;
+			}
+			usleep_range(1000, 1500);
+		}
+	}
+	return *mask ? -EIO : 0;
+}
+
+#define DPU_KEYREC_MAX		3		/* key recoveries per window */
+#define DPU_KEYREC_WINDOW_MS	(10 * 60 * 1000)
+#define DPU_KEYREC_BACKOFF_MS	5000		/* doubled up to DPU_KEYREC_BACKOFF_MAX */
+#define DPU_KEYREC_BACKOFF_MAX	(5 * 60 * 1000)
+
+/*
+ * panel_lock held. Queue a key recovery (Sol hw2 R3-S1): the panel
+ * recovery work as a reset-pulse run for outstanding level keys, outside
+ * the boot-once rule and the ELVDD gate; at most DPU_KEYREC_MAX per
+ * DPU_KEYREC_WINDOW_MS with a doubling backoff, never permanently off.
+ * Returns true while one is queued or running.
+ */
+bool dpu_panel_keys_recover(struct dpu_dev *d)
+{
+	unsigned long now = jiffies;
+
+	lockdep_assert_held(&d->panel_lock);
+	if (!d->pr_armed || READ_ONCE(d->stopping))
+		return false;
+	if (d->pr_cause_keys)
+		return true;
+	if (!d->keyrec_window ||
+	    time_after(now, d->keyrec_window + msecs_to_jiffies(DPU_KEYREC_WINDOW_MS))) {
+		d->keyrec_window = now;
+		d->keyrec_count = 0;
+	}
+	if (d->keyrec_count >= DPU_KEYREC_MAX ||
+	    (d->keyrec_backoff_ms && time_before(now, d->keyrec_next)))
+		return false;
+	d->keyrec_count++;
+	d->keyrec_backoff_ms = d->keyrec_backoff_ms ?
+			       min(d->keyrec_backoff_ms * 2, (u32)DPU_KEYREC_BACKOFF_MAX) :
+			       DPU_KEYREC_BACKOFF_MS;
+	d->keyrec_next = now + msecs_to_jiffies(d->keyrec_backoff_ms);
+	d->pr_cause_keys = true;
+	pr_err(DPU_PB_PFX "level key(s) %#x possibly on: key recovery %u/%u queued (next earliest in %u ms)\n",
+	       d->panel_keys_left, d->keyrec_count, DPU_KEYREC_MAX, d->keyrec_backoff_ms);
+	mod_delayed_work(system_long_wq, &d->pr_work, 0);
+	return true;
+}
+
+/*
+ * The shared level-key gate, inside an open command window (hw_lock held,
+ * d->cmd_window set) with panel_lock held. Level keys an earlier sequence
+ * could not confirm off are turned off first; if one stays possibly on,
+ * -EIO (the caller closes its window) except with @allow_keys_on: the
+ * panel recovery, whose reset pulse is the way out (Sol hw2 R2-S4), and
+ * (integration-12) the sleep-2 screen off and screen on (dpu_power.c),
+ * which open their windows under hw_lock themselves and must never wait
+ * for a key: the screen on at the domain level pulses the panel reset
+ * anyway (pr_reset_pulse() clears the keys, dpu_panel_keys_after_reset()).
+ * @who names the path for the log.
+ */
+int dpu_panel_keys_gate(struct dpu_dev *d, bool allow_keys_on, const char *who)
+{
+	lockdep_assert_held(&d->panel_lock);
+	if (!d->panel_keys_left)
+		return 0;
+	if (!dpu_panel_keys_off(d, &d->panel_keys_left)) {
+		pr_info(DPU_PB_PFX "%s: outstanding level keys turned off\n", who);
+		return 0;
+	}
+	if (allow_keys_on) {
+		pr_err(DPU_PB_PFX "level key(s) %#x possibly still on: %s proceeds\n",
+		       d->panel_keys_left, who);
+		return 0;
+	}
+	if (d->panel_keys_degraded) {
+		/* degraded: commands proceed; recoveries keep being tried (rate-limited) */
+		dpu_panel_keys_recover(d);
+		/*
+		 * integration-12: brightness control (sleep-2), the screen
+		 * off/on (sleep-2) and mDNIe (hw-2) all keep working in
+		 * degraded mode, with the keys possibly on. The screen on at
+		 * the domain level pulses the panel reset, which clears the
+		 * keys and ends degraded mode (dpu_panel_keys_after_reset()).
+		 */
+		pr_warn_ratelimited(DPU_PB_PFX "display degraded: level key(s) %#x possibly on, %s proceeds (brightness, screen off/on and mDNIe keep working; key recoveries continue rate-limited, a screen off/on clears the keys)\n",
+				    d->panel_keys_left, who);
+		return 0;
+	}
+	if (dpu_panel_keys_recover(d)) {
+		/* refused only while a key recovery is queued or running */
+		pr_err_ratelimited(DPU_PB_PFX "level key(s) %#x possibly still on: %s refused until the key recovery ran\n",
+				   d->panel_keys_left, who);
+		return -EIO;
+	}
+	/* no recovery possible now (not configured / rate limit): never block */
+	d->panel_keys_degraded = true;
+	pr_crit(DPU_PB_PFX "level key(s) %#x possibly on and no key recovery possible now: display degraded, commands proceed\n",
+		d->panel_keys_left);
+	return 0;
+}
+
+/*
+ * panel_lock held. integration-12: after a panel reset pulse outside a key
+ * recovery run (the sleep-2 screen on at the domain level; pr_reset_pulse()
+ * has already cleared the key bits): a key recovery still pending (deferred
+ * while the screen was off) is not needed any more, and degraded mode ends,
+ * as at the end of a key recovery that cleared every key.
+ */
+void dpu_panel_keys_after_reset(struct dpu_dev *d)
+{
+	lockdep_assert_held(&d->panel_lock);
+	if (d->panel_keys_left || d->pr_keys_run)
+		return;
+	if (d->pr_cause_keys) {
+		d->pr_cause_keys = false;
+		pr_info(DPU_PB_PFX "panel reset pulse: no level key outstanding, the pending key recovery is not needed\n");
+	}
+	if (d->panel_keys_degraded) {
+		d->panel_keys_degraded = false;
+		d->keyrec_backoff_ms = 0;
+		pr_info(DPU_PB_PFX "panel reset pulse: no level key outstanding, display no longer degraded\n");
+	}
+}
+
+/*
+ * Every panel command path (brightness, status, ALPM, recovery, mDNIe)
+ * enters here with panel_lock held: the command window, then the shared
+ * level-key gate (dpu_panel_keys_gate()); on -EIO the window is closed.
+ */
+int dpu_cmd_window_begin_keys(struct dpu_dev *d, u32 *trig, bool allow_keys_on)
+{
+	int ret;
+
+	lockdep_assert_held(&d->panel_lock);
+	ret = __dpu_cmd_window_begin(d, trig);
+	if (ret)
+		return ret;
+	ret = dpu_panel_keys_gate(d, allow_keys_on, allow_keys_on ? "recovery" : "command");
+	if (ret)
+		dpu_cmd_window_end(d, *trig);
+	return ret;
+}
+
+int dpu_cmd_window_begin(struct dpu_dev *d, u32 *trig)
+{
+	return dpu_cmd_window_begin_keys(d, trig, false);
 }
 
 void dpu_cmd_window_end(struct dpu_dev *d, u32 trig)
@@ -3661,6 +3928,334 @@ int dpu_cmd_window_resume(struct dpu_dev *d)
 	return i < DPU_CMD_IDLE_TRIES ? 0 : -EBUSY;
 }
 
+/* ---- crownlte sleep-1: DECON-F around a deep sleep ------------------- */
+
+/*
+ * DT samsung,stop-on-deep-suspend (Documentation/crownlte/sleep-1.md 6.3).
+ *
+ * Sol R1-S3: a daily deep sleep needs the 4.9 display off/on path (panel
+ * sleep-in/display off, DSIM/DECON disable, DPU domain, full re-init and
+ * restore on resume); adopt mode does not have it yet (design: sleep-1.md
+ * 6.3.1). Until then the sleep driver vetoes deep while the display scans
+ * out, except in the display retention trial (DT
+ * samsung,deep-display-retention-trial on the sleep node, trial DTBs only),
+ * which uses this stop/restart to find out whether BLK_DPU keeps its state
+ * in SYS_SLEEP. For a deep (PM_SUSPEND_MEM) sleep only:
+ *  suspend  hw_lock taken (held until resume), TE trigger masked, frames
+ *           drained, then 4.9 decon_reg_stop(): DECON_EN_F off + global
+ *           shadow update, wait for RUN_STATUS 0 (1/fps + 20 % + 5 ms),
+ *           instant off (DECON_EN too) only on a timeout. Then every static
+ *           register adopt mode depends on is recorded (dpu_deep_snapshot():
+ *           DECON global/data path/DSIM connection, the fb0 window block,
+ *           the fb0 IDMA channel's format and base, DSIM0 configuration, the
+ *           SysMMU enables).
+ *  resume   only if all of them read back unchanged: 4.9 decon_reg_start()
+ *           (saved DECON_EN/EN_F, global update, RUN_STATUS 1 within 20 ms),
+ *           trigger restored, FRAME_COUNT must advance within 200 ms.
+ *           Anything lost or not restarting: nothing is written (a reset
+ *           DECON cannot be re-initialised in adopt mode), a fault is
+ *           latched (deep sleep off for the boot) and resume returns -EIO so
+ *           the PM core reports the failure; the panel keeps its last GRAM
+ *           picture until a reboot.
+ * s2idle (and any non-deep suspend) is untouched.
+ */
+#define DPU_DEEP_STOP_TIMEOUT_US	((1000 / 60 * 12 / 10 + 5) * 1000)
+#define DPU_DEEP_RUN_TIMEOUT_US		20000
+#define DPU_DEEP_FRAME_MS		200
+
+/* DECON-F registers that only the boot loader programs in adopt mode */
+static const u16 dpu_deep_decon_off[] = {
+	INTERRUPT_ENABLE, SPLITTER_SIZE_CONTROL_0, SPLITTER_SPLIT_IDX_CONTROL,
+	OUTFIFO_SIZE_CONTROL_0, OUTFIFO_SIZE_CONTROL_1, OUTFIFO_SIZE_CONTROL_2,
+	OUTFIFO_DATA_ORDER_CONTROL, BLENDER_BG_IMAGE_SIZE_0,
+	BLENDER_BG_IMAGE_COLOR_0, LRMERGER_MODE_CONTROL, DATA_PATH_CONTROL_0,
+	DATA_PATH_CONTROL_1, DATA_PATH_CONTROL_2, DSIM_CONNECTION_CONTROL,
+	DSIM0_TE_TIMEOUT_CONTROL, DSIM0_START_TIME_CONTROL,
+};
+
+/* DSIM0 static configuration (the link the panel sees) */
+static const u16 dpu_deep_dsim_off[] = {
+	0x20 /* DSIM_CLK_CTRL */, 0x28 /* DSIM_TIMEOUT */, 0x4c /* DSIM_CONFIG */,
+	0x54 /* DSIM_INTMSK */, 0x80 /* DSIM_CMD_CONFIG */,
+	0x84 /* DSIM_CMD_TE_CTRL0 */, 0x88 /* DSIM_CMD_TE_CTRL1 */,
+};
+
+#define DPU_DEEP_WIN_WORDS	12	/* WIN_CONTROL_0(win) .. +0x2c */
+
+static_assert(ARRAY_SIZE(dpu_deep_decon_off) + DPU_DEEP_WIN_WORDS + 2 +
+	      ARRAY_SIZE(dpu_deep_dsim_off) + DPU_NR_SYSMMU <= DPU_DEEP_NSNAP);
+
+static struct dpu_dev *dpu_sleep_dev;	/* the bound instance */
+
+static void dpu_deep_add(struct dpu_dev *d, void __iomem *base, u32 off,
+			 u32 mask, char blk)
+{
+	unsigned int n = d->deep_n;
+
+	if (WARN_ON_ONCE(n >= DPU_DEEP_NSNAP))
+		return;
+	d->deep_addr[n] = base + off;
+	d->deep_off[n] = off;
+	d->deep_blk[n] = blk;
+	d->deep_mask[n] = mask;
+	d->deep_val[n] = readl(base + off) & mask;
+	d->deep_n = n + 1;
+}
+
+static void dpu_deep_snapshot(struct dpu_dev *d)
+{
+	unsigned int i;
+
+	d->deep_n = 0;
+	for (i = 0; i < ARRAY_SIZE(dpu_deep_decon_off); i++)
+		dpu_deep_add(d, d->regs, dpu_deep_decon_off[i], ~0U, 'D');
+	if (d->boot_win >= 0)
+		for (i = 0; i < DPU_DEEP_WIN_WORDS; i++)
+			dpu_deep_add(d, d->regs, WIN_CONTROL_0(d->boot_win) + 4 * i,
+				     ~0U, 'W');
+	if (d->boot_dpp >= 0) {
+		void __iomem *dma = d->dma_regs + 0x1000 * d->boot_dpp;
+
+		dpu_deep_add(d, dma, IDMA_IN_CON, ~0U, 'I');
+		dpu_deep_add(d, dma, IDMA_IN_BASE_ADDR_Y, ~0U, 'I');
+	}
+	for (i = 0; d->dsim && i < ARRAY_SIZE(dpu_deep_dsim_off); i++)
+		dpu_deep_add(d, d->dsim, dpu_deep_dsim_off[i], ~0U, 'S');
+	/* SysMMU: translation enable only (the IOMMU driver restores it) */
+	for (i = 0; i < DPU_NR_SYSMMU; i++)
+		if (d->sysmmu[i])
+			dpu_deep_add(d, d->sysmmu[i], DPU_SYSMMU_CTRL, BIT(0), 'M');
+}
+
+/* Number of recorded registers that changed (each one logged). */
+static unsigned int dpu_deep_compare(struct dpu_dev *d)
+{
+	unsigned int i, bad = 0;
+	u32 v;
+
+	for (i = 0; i < d->deep_n; i++) {
+		v = readl(d->deep_addr[i]) & d->deep_mask[i];
+		if (v == d->deep_val[i])
+			continue;
+		bad++;
+		dev_err(d->dev, "deep resume: %c %#x = %#x, was %#x before the sleep\n",
+			d->deep_blk[i], d->deep_off[i], v, d->deep_val[i]);
+	}
+	return bad;
+}
+
+static bool dpu_deep_wait_run(struct dpu_dev *d, bool run, u32 *gc)
+{
+	unsigned int us, limit = run ? DPU_DEEP_RUN_TIMEOUT_US :
+				       DPU_DEEP_STOP_TIMEOUT_US;
+
+	for (us = 0; us <= limit; us += 10) {
+		*gc = decon_rd(d, GLOBAL_CONTROL);
+		if (!!(*gc & GLOBAL_CONTROL_RUN_STATUS) == run)
+			return true;
+		udelay(10);
+	}
+	return false;
+}
+
+static void dpu_deep_update_global(struct dpu_dev *d)
+{
+	decon_wr_mask(d, SHADOW_REG_UPDATE_REQ, ~0U, SHADOW_REG_UPDATE_REQ_GLOBAL);
+}
+
+static int dpu_pm_suspend(struct device *dev)
+{
+	struct dpu_dev *d = dev_get_drvdata(dev);
+	u32 gc0, gc = 0, fc0, fc1;
+	bool off, inst = false;
+	unsigned int tries;
+
+	/* sleep-2: the 4.9 screen off replaces the retention trial's stop */
+	if (d && d->pwr)
+		return dpu_power_suspend(d);
+	if (!d || !d->deep_optin || pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+	mutex_lock(&d->hw_lock);
+	d->deep_locked = true;
+	d->deep_stopped = false;
+	d->deep_was_running = false;
+	if (!dpu_hw_powered(d)) {
+		d->deep_stopped = true;
+		dev_info(dev, "deep suspend: DPU power domain off, nothing scans out\n");
+		return 0;
+	}
+	d->deep_trig = decon_rd(d, HW_SW_TRIG_CONTROL);
+	dpu_hw_trigger(d, false);
+	fc0 = dpu_hw_frame_count(d);
+	for (tries = 0; tries < DPU_CMD_IDLE_TRIES; tries++) {
+		usleep_range(DPU_CMD_IDLE_US, DPU_CMD_IDLE_US + 1000);
+		fc1 = dpu_hw_frame_count(d);
+		if (fc1 == fc0)
+			break;
+		fc0 = fc1;
+	}
+	gc0 = decon_rd(d, GLOBAL_CONTROL);
+	d->deep_gc = gc0;
+	d->deep_was_running = !!(gc0 & (GLOBAL_CONTROL_DECON_EN |
+					GLOBAL_CONTROL_DECON_EN_F));
+	if (d->deep_was_running) {
+		decon_wr(d, GLOBAL_CONTROL, gc0 & ~GLOBAL_CONTROL_DECON_EN_F);
+		dpu_deep_update_global(d);
+		off = dpu_deep_wait_run(d, false, &gc);
+		if (!off) {
+			inst = true;
+			decon_wr(d, GLOBAL_CONTROL, decon_rd(d, GLOBAL_CONTROL) &
+				 ~(GLOBAL_CONTROL_DECON_EN | GLOBAL_CONTROL_DECON_EN_F));
+			dpu_deep_update_global(d);
+			off = dpu_deep_wait_run(d, false, &gc);
+		}
+	} else {
+		off = dpu_deep_wait_run(d, false, &gc);
+	}
+	dpu_deep_snapshot(d);
+	d->deep_stopped = off;
+	if (!off) {
+		/* put it back as it was: no deep sleep this time */
+		decon_wr_mask(d, GLOBAL_CONTROL, gc0, GLOBAL_CONTROL_DECON_EN |
+			      GLOBAL_CONTROL_DECON_EN_F);
+		dpu_deep_update_global(d);
+		dpu_hw_trigger_restore(d, d->deep_trig);
+		WRITE_ONCE(d->deep_fault, true);
+	}
+	dev_info(dev, "deep suspend: DECON-F stop (4.9 decon_reg_stop): GLOBAL_CONTROL %#x -> %#x, %s%s, frames %s, FRAME_COUNT %u, %u registers recorded\n",
+		 gc0, gc, inst ? "instant stop after a per-frame timeout, " : "",
+		 off ? "RUN_STATUS 0 (stopped)" : "RUN_STATUS STILL 1: restored, fault latched",
+		 tries < DPU_CMD_IDLE_TRIES ? "drained" : "still advancing",
+		 dpu_hw_frame_count(d), d->deep_n);
+	return 0;
+}
+
+static int dpu_pm_resume(struct device *dev)
+{
+	struct dpu_dev *d = dev_get_drvdata(dev);
+	u32 gc = 0, fc0, fc1 = 0;
+	bool run, frames = false;
+	unsigned int bad;
+	unsigned long t;
+
+	if (d && d->pwr)
+		return dpu_power_resume(d);
+	if (!d || !d->deep_locked)
+		return 0;
+	d->deep_locked = false;
+	if (!d->deep_stopped || !d->deep_was_running) {
+		/* failed stop (already restored) or nothing was running */
+		mutex_unlock(&d->hw_lock);
+		return 0;
+	}
+	if (!dpu_hw_powered(d)) {
+		WRITE_ONCE(d->deep_fault, true);
+		mutex_unlock(&d->hw_lock);
+		dev_err(dev, "deep resume: DPU power domain OFF after the sleep: DECON-F not restarted, display unusable until reboot, fault latched\n");
+		return -EIO;
+	}
+	bad = dpu_deep_compare(d);
+	if (bad) {
+		WRITE_ONCE(d->deep_fault, true);
+		mutex_unlock(&d->hw_lock);
+		dev_err(dev, "deep resume: BLK_DPU lost %u of %u recorded registers in SYS_SLEEP: DECON-F not restarted (adopt mode cannot re-initialise it), display unusable until reboot, fault latched\n",
+			bad, d->deep_n);
+		return -EIO;
+	}
+	/* 4.9 decon_reg_start(): enable, global update, wait run, trigger */
+	decon_wr_mask(d, GLOBAL_CONTROL, d->deep_gc, GLOBAL_CONTROL_DECON_EN |
+		      GLOBAL_CONTROL_DECON_EN_F);
+	dpu_deep_update_global(d);
+	run = dpu_deep_wait_run(d, true, &gc);
+	dpu_hw_trigger_restore(d, d->deep_trig);
+	fc0 = dpu_hw_frame_count(d);
+	t = jiffies + msecs_to_jiffies(DPU_DEEP_FRAME_MS);
+	do {
+		usleep_range(5000, 6000);
+		fc1 = dpu_hw_frame_count(d);
+		frames = fc1 != fc0;
+	} while (!frames && time_before(jiffies, t));
+	/* a trigger that was masked before the sleep advances nothing */
+	if (!(d->deep_trig & HW_TRIG_EN) || (d->deep_trig & HW_TRIG_MASK_DECON))
+		frames = true;
+	if (!run || !frames)
+		WRITE_ONCE(d->deep_fault, true);
+	mutex_unlock(&d->hw_lock);
+	dev_info(dev, "deep resume: DECON-F restart (4.9 decon_reg_start): %u registers retained, GLOBAL_CONTROL %#x, %s, trigger %#x, FRAME_COUNT %u -> %u%s\n",
+		 d->deep_n, gc, run ? "RUN_STATUS 1" : "RUN_STATUS STILL 0",
+		 decon_rd(d, HW_SW_TRIG_CONTROL), fc0, fc1,
+		 run && frames ? "" : ": NOT restarted, display unusable until reboot, fault latched");
+	return run && frames ? 0 : -EIO;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dpu_pm_ops, dpu_pm_suspend, dpu_pm_resume);
+
+int exynos9810_dpu_deep_capable(void)
+{
+	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
+
+	if (d && d->pwr)
+		return dpu_power_deep_capable(d);	/* 2: powers its domain off */
+	return d ? d->deep_optin && !READ_ONCE(d->deep_fault) : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(exynos9810_dpu_deep_capable);
+
+/*
+ * sleep-3 R4 (Sol R4-S6): 1 while the display power control is in its
+ * suspend fallback (pd-dpu stuck on): the sleep driver vetoes deep
+ * (display-domain-on) and the s2idle goes ahead. 0 otherwise, -ENODEV
+ * without a bound DPU. Any context.
+ */
+int exynos9810_dpu_domain_fallback(void)
+{
+	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
+
+	if (!d)
+		return -ENODEV;
+	return d->pwr ? dpu_power_fallback(d) : 0;
+}
+EXPORT_SYMBOL_GPL(exynos9810_dpu_domain_fallback);
+
+/*
+ * sleep-2: DECON-F GLOBAL_CONTROL for the sleep driver, read under the
+ * register gate so a concurrent screen off cannot power the domain off
+ * between its DPU_STATUS check and this read. 1 read, 0 domain off or
+ * being powered off (DECON already stopped), -ENODEV no bound DPU with the
+ * display power control (the caller reads the hardware itself: nothing
+ * powers the domain off then). Any context.
+ */
+int exynos9810_dpu_decon_gc(u32 *gc)
+{
+	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
+	unsigned long flags;
+
+	*gc = 0;
+	if (!d || !d->pwr)
+		return -ENODEV;
+	if (!dpu_regs_begin(d, &flags))
+		return 0;
+	*gc = decon_rd(d, GLOBAL_CONTROL);
+	dpu_regs_end(d, flags);
+	return 1;
+}
+EXPORT_SYMBOL_GPL(exynos9810_dpu_decon_gc);
+
+int exynos9810_dpu_deep_state(bool *fault)
+{
+	struct dpu_dev *d = READ_ONCE(dpu_sleep_dev);
+
+	if (fault)
+		*fault = d && !d->pwr && READ_ONCE(d->deep_fault);
+	if (!d)
+		return -ENODEV;
+	if (d->pwr)
+		return dpu_power_off_now(d) && !dpu_hw_powered(d);
+	if (!d->deep_optin)
+		return 0;
+	return d->deep_locked && d->deep_stopped;
+}
+EXPORT_SYMBOL_GPL(exynos9810_dpu_deep_state);
+
 /* ---- probe ----------------------------------------------------------- */
 
 static int dpu_parse_dt(struct dpu_dev *d)
@@ -3686,6 +4281,9 @@ static int dpu_parse_dt(struct dpu_dev *d)
 	if (resource_size(&res) < d->fb_size || d->fb_stride != l->xres * 4)
 		return dev_err_probe(d->dev, -EINVAL, "boot-fb geometry\n");
 
+	d->deep_optin = of_property_read_bool(np, "samsung,stop-on-deep-suspend");
+	if (d->deep_optin)
+		dev_info(d->dev, "deep system sleep stops DECON-F (4.9 decon_reg_stop) and restarts it at resume if BLK_DPU kept its registers\n");
 	l->fps = 60;
 	of_property_read_u32(np, "samsung,lcd-fps", &l->fps);
 	of_property_read_u32(np, "samsung,lcd-width-mm", &l->mm_w);
@@ -3779,6 +4377,8 @@ static int dpu_probe(struct platform_device *pdev)
 	d->te_irq = -1;
 	mutex_init(&d->lock);
 	mutex_init(&d->hw_lock);
+	mutex_init(&d->commit_lock);
+	spin_lock_init(&d->regs_lock);
 	mutex_init(&d->panel_lock);
 	spin_lock_init(&d->queue_lock);
 	spin_lock_init(&d->fence_lock);
@@ -3796,6 +4396,7 @@ static int dpu_probe(struct platform_device *pdev)
 	init_waitqueue_head(&d->vsync_wait);
 	INIT_DELAYED_WORK(&d->st_work, dpu_st_work);
 	INIT_DELAYED_WORK(&d->pb_work, dpu_panel_bright_work);
+	INIT_DELAYED_WORK(&d->pb_set_work, dpu_panel_set_work);
 	INIT_DELAYED_WORK(&d->pb_status_work, dpu_panel_status_work);
 	INIT_DELAYED_WORK(&d->pb_alpm_work, dpu_panel_alpm_work);
 	INIT_DELAYED_WORK(&d->pr_work, dpu_panel_recovery_work);
@@ -3958,6 +4559,7 @@ static int dpu_probe(struct platform_device *pdev)
 		u64 now = ktime_to_ms(ktime_get_boottime());
 
 		d->pb_enabled = true;
+		dpu_panel_ctl_start(d);		/* sleep-2, DT opt-in */
 		pr_info(DPU_PB_PFX "scheduled at %u ms uptime: brightness %u (4.9 PANEL_FAULT_DISPLAY_BRIGHTNESS), id check %s, gamma check %s\n",
 			d->pb_at_ms, d->pb_target, d->pb_has_id ? "on" : "off",
 			d->pb_has_gamma ? "on" : "off");
@@ -3980,15 +4582,24 @@ static int dpu_probe(struct platform_device *pdev)
 				d->pr_at_ms, d->pr_level,
 				d->pr_level == 1 ? "DCS sleep cycle" : "reset pulse + DCS cycle",
 				d->pr_only_elvdd ? ", only on an ELVDD error" : "");
+			d->pr_armed = true;	/* key recoveries possible; mDNIe waits for the boot run */
 			queue_delayed_work(system_long_wq, &d->pr_work,
 					   msecs_to_jiffies(d->pr_at_ms > now ?
 							    d->pr_at_ms - now : 0));
 		} else if (ret != -ENODEV) {
 			dev_warn(dev, "panel-recovery disabled: %d\n", ret);
 		}
+		/* opt-in: 4.9 mDNIe + lcd/mdnie sysfs (panel_mdnie.c), needs the dsim window */
+		ret = dpu_panel_mdnie_init(d);
+		if (ret && ret != -ENODEV)
+			dev_warn(dev, "panel-mdnie disabled: %d\n", ret);
 	} else if (ret != -ENODEV) {
 		dev_warn(dev, "panel-bright disabled: %d\n", ret);
 	}
+	/* sleep-2: screen off/on for blank and system suspend (opt-in) */
+	ret = dpu_power_init(d);
+	if (ret)
+		dev_warn(dev, "display power control disabled: %d\n", ret);
 	/* fb0: reservation, picture and counters at adopt, again at 5 s */
 	dpu_check_fb_reservation(d);
 	{
@@ -4002,6 +4613,7 @@ static int dpu_probe(struct platform_device *pdev)
 	}
 	dev_info(dev, "adopt mode ready: TE irq %d, %s\n", d->te_irq,
 		 d->fb_taken ? "fb0 window owned" : "fb0 window still SBoot's");
+	WRITE_ONCE(dpu_sleep_dev, d);
 	return 0;
 
 err_fb:
@@ -4021,11 +4633,14 @@ err_mem:
 static void dpu_stop(struct dpu_dev *d)
 {
 	WRITE_ONCE(d->stopping, true);
+	dpu_panel_ctl_stop(d);
+	dpu_power_stop(d);
 	cancel_delayed_work_sync(&d->pb_work);
 	cancel_delayed_work_sync(&d->pb_status_work);	/* re-queues itself; cancel waits */
 	cancel_delayed_work_sync(&d->pb_alpm_work);	/* exit + brightness even when stopping */
 	/* not started: cancelled; started: runs to its display on, then returns */
 	cancel_delayed_work_sync(&d->pr_work);
+	dpu_panel_mdnie_stop(d);	/* waits for a running apply */
 	cancel_delayed_work_sync(&d->st_work);
 	cancel_delayed_work_sync(&d->fb_snap_work);
 	if (d->mx_thread) {
@@ -4068,6 +4683,7 @@ static struct platform_driver dpu_driver = {
 		.of_match_table = dpu_of_match,
 		.dev_groups = dpu_groups,
 		.suppress_bind_attrs = true,
+		.pm = pm_sleep_ptr(&dpu_pm_ops),
 	},
 };
 module_platform_driver(dpu_driver);

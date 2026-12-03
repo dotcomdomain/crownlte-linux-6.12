@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * int15 TRIAL ONLY: the G-HAPTIC fail-safe self-test switch, nothing else.
+ * Include after exynos9810-crownlte-hw1-haptic-armed.dtsi (without the gate
+ * the driver only prints "int15 selftest: haptic SKIP gate G-HAPTIC closed").
+ * At probe, before the vibrator is registered: an intensity-0 run through the
+ * normal run path, read-back of MCONFIG, MAINCTRL1 and PWM timer 1 (neutral
+ * 50 %, running), the normal stop path, read-back again, the 4.9 init
+ * restored; one line "int15 selftest: haptic PASS|FAIL ...". A FAIL leaves
+ * the vibrator unregistered. Never in the daily DTB.
+ */
+
+&hw1_max77705_pmic {
+	haptic {
+		samsung,haptic-selftest;
+	};
+};

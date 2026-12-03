@@ -1,0 +1,566 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * crownlte (Exynos 9810) sleep-1: the daily system sleep ("deep", SoC
+ * SYS_SLEEP through PSCI CPU_SUSPEND) and its fallback to s2idle.
+ * Driver: drivers/soc/samsung/exynos9810-sleep.c.
+ * Design, gates and test plan: Documentation/crownlte/sleep-1.md.
+ *
+ * Two parts:
+ *  1. The decision model (pure C between the e9810-sleep-pure markers, no
+ *     kernel API, host-tested by tools/testing/crownlte/e9810-sleep-test.sh):
+ *     which "deep" requests are demoted to s2idle, the backoff after late
+ *     refusals, the faults that end deep sleep for the boot, the EINT wake
+ *     mask check and the WAKEUP_STAT decode.
+ *  2. The interfaces other drivers serve to the sleep driver (pinctrl EINT
+ *     wake mask, MAX77705 BC status, DPU stop state). Each has a stub when
+ *     its driver is not built, so the sleep driver then sees "absent".
+ */
+#ifndef __SOC_SAMSUNG_EXYNOS9810_SLEEP_H
+#define __SOC_SAMSUNG_EXYNOS9810_SLEEP_H
+
+#ifdef __KERNEL__
+#include <linux/errno.h>
+#include <linux/kconfig.h>
+#include <linux/types.h>
+#endif
+
+/* e9810-sleep-pure-begin */
+
+/*
+ * Reasons a "deep" request is demoted to s2idle before anything is
+ * suspended (the arbiter, e9810_sleep_decide()). Bit numbers are part of the
+ * sysfs/log ABI of this driver: append only.
+ */
+enum e9810_veto {
+	E9810_VETO_USB_HOST,	/* VBUS from a USB host (BC1.2 SDP/CDP): 4.9 never slept */
+	E9810_VETO_USB_UNKNOWN,	/* BC status unreadable or no MUIC: treated as a host */
+	E9810_VETO_UFS,		/* UFS host unbound, or bound without the link-off opt-in */
+	E9810_VETO_DPU,		/* display scanning out and not provably off/restorable (Sol R1-S2/S3) */
+	E9810_VETO_TMU,		/* no TMU AP_SUSPEND IPC configured */
+	E9810_VETO_EINT,	/* the pinctrl EINT wake mask (PMU 0x60c) is not armed */
+	E9810_VETO_FAULT,	/* a latched fault (enum e9810_fault) ended deep sleep */
+	E9810_VETO_BACKOFF,	/* late refusals: waiting out the backoff */
+	E9810_VETO_USER,	/* deep_allowed = 0 (sysfs) */
+	/*
+	 * integration-13 (hw-4): the phone is (or is becoming) the USB host,
+	 * or sources VBUS (MAX77705 USB-C roles). 4.9 held the dwc3-otg
+	 * wakelock in host mode and never slept; the boost also holds the
+	 * "max77705-otg" wakeup source.
+	 */
+	E9810_VETO_OTG_HOST,
+	/*
+	 * sleep-3 R4 (Sol R4-S6): the display power control is in its suspend
+	 * fallback, pd-dpu stuck on after E9810_DP_STUCK_REFUSALS refused
+	 * suspends: s2idle (domain kept on) instead of a SYS_SLEEP that would
+	 * power-cycle it; the display then lets the s2idle go ahead.
+	 */
+	E9810_VETO_DISPLAY_DOMAIN,
+	E9810_NR_VETO
+};
+
+/*
+ * Late refusals: a deep sleep that the arbiter allowed but a check after
+ * the device suspend (platform .prepare), in syscore suspend or in .enter
+ * refused; the suspend is aborted with -EBUSY and nothing reaches the
+ * firmware. Append only.
+ */
+enum e9810_refusal {
+	E9810_REF_NONE,
+	E9810_REF_USB_PHY,	/* USB PHY not isolated after the dwc3 suspend */
+	E9810_REF_UFS_PHY,	/* UFS PHY not isolated after the UFS suspend */
+	E9810_REF_DPU,		/* DECON-F not stopped */
+	E9810_REF_TMU,		/* no AP_SUSPEND acknowledgement */
+	E9810_REF_WAKE,		/* a required EINT wake bit is not enabled */
+	E9810_REF_CP,		/* CP_STAT 0 (4.9: "sleep canceled by CP reset") */
+	E9810_REF_CORES,	/* a non-boot core still powered */
+	E9810_REF_CAL,		/* cal_pm_enter() failed or did not read back */
+	E9810_REF_WDT,		/* watchdog not in the configured sleep state */
+	E9810_REF_EINT_RB,	/* PMU 0x60c does not hold the armed mask at .enter */
+	E9810_REF_STATE,	/* internal: not CPU0 alone with interrupts off */
+	E9810_REF_SYSCORE,	/* a later syscore suspend failed (e.g. PMU 0x60c) */
+	/*
+	 * int13 r1 (Sol R1-S1): the phone became the USB host (or VBUS
+	 * source) after the arbitration, before the freeze; dwc3's host
+	 * suspend would isolate the PHY, so the PHY check cannot see it.
+	 */
+	E9810_REF_OTG_HOST,
+	E9810_NR_REF
+};
+
+/* Faults: deep sleep stays off for the rest of the boot. Append only. */
+enum e9810_fault {
+	E9810_FAULT_TMU_RESUME,	/* an AP_RESUME was not acknowledged */
+	E9810_FAULT_DPU,	/* DECON-F did not stop or did not restart */
+	E9810_FAULT_CAL_EXIT,	/* cal_pm_exit()/cal_pm_earlywakeup() failed */
+	E9810_FAULT_PSCI,	/* CPU_SUSPEND returned an error other than 0/-1 */
+	E9810_FAULT_CORE,	/* a core stayed powered after CPU_DEAD */
+	E9810_FAULT_WDT_ROUTE,	/* PMU watchdog reset routing did not read back */
+	E9810_FAULT_HOOKS,	/* a hotplug CAL hook failed */
+	E9810_NR_FAULT
+};
+
+/* Outcome of one suspend cycle, fed back into the model. */
+enum e9810_outcome {
+	E9810_OUT_S2IDLE,	/* not a deep cycle (demoted or requested) */
+	E9810_OUT_SLEPT,	/* back through cpu_resume */
+	E9810_OUT_EARLY,	/* firmware returned to the caller (4.9 early wakeup) */
+	E9810_OUT_ABORTED,	/* a wakeup event aborted it before the firmware */
+	E9810_OUT_REFUSED,	/* a late refusal (enum e9810_refusal) */
+};
+
+#define E9810_BACKOFF_FIRST_MS		60000U		/* after 2 refusals in a row */
+#define E9810_BACKOFF_MAX_MS		3600000U	/* doubling, capped at 1 h */
+#define E9810_BACKOFF_AFTER		2U		/* refusals in a row */
+
+struct e9810_policy {
+	unsigned int refusals_in_row;
+	unsigned long long backoff_until_ms;	/* CLOCK_BOOTTIME ms; 0: none */
+	unsigned int backoff_ms;		/* last backoff length */
+	unsigned int faults;			/* BIT(enum e9810_fault), latched */
+};
+
+/* What the arbiter sees for one request (all read just before it). */
+struct e9810_inputs {
+	int bc_status;		/* MAX77705 BC_STATUS byte, or -errno (-ENODEV: no MUIC) */
+	int ufs_ok;		/* 1 deep-safe UFS (bound + opt-in) or no UFS in the DT, 0 not */
+	int dpu_ok;		/* e9810_display_arbiter_ok() */
+	int tmu_ok;		/* 1 AP_SUSPEND IPC configured, 0 not */
+	int eint_armed;		/* 1 pinctrl armed PMU 0x60c, 0 not */
+	int user_allowed;	/* sysfs deep_allowed */
+	int otg_host;		/* int13: 1 USB host role / VBUS source, 0 not, -ENODEV no USB-C part */
+	int dpu_fallback;	/* sleep-3 R4: exynos9810_dpu_domain_fallback() > 0 */
+};
+
+/*
+ * Display gate (Sol R1-S2/S3). The hardware is read directly: the DPU power
+ * domain (PMU DPU_STATUS 0x4024, 0xf = on) and, only while it is on, DECON-F
+ * GLOBAL_CONTROL: DECON_EN_F (bit 0) or RUN_STATUS (bit 4) = scanning out
+ * (SBoot leaves adopt-mode scanout running whether a driver is bound or not;
+ * 4.9 decon_reg_stop leaves DECON_EN set with EN_F and RUN_STATUS clear).
+ */
+#define E9810_DECON_EN_F	0x01
+#define E9810_DECON_RUN_STATUS	0x10
+
+static inline int e9810_decon_scanning(unsigned int gc)
+{
+	return !!(gc & (E9810_DECON_EN_F | E9810_DECON_RUN_STATUS));
+}
+
+/*
+ * Before anything is suspended (sleep-2, Documentation/crownlte/sleep-2.md
+ * section 5): deep if the DPU domain is already off, or if a BOUND DPU
+ * driver will power it off in its suspend (@drv_capable == 2: the sleep-2
+ * screen off at the domain level, 4.9's display off). A powered display,
+ * scanning or merely stopped, is not proven restorable after SYS_SLEEP:
+ * only the sleep-1 display retention trial (DT
+ * samsung,deep-display-retention-trial) accepts it, stopped, or scanning
+ * with a bound driver that has the stop opt-in (@drv_capable == 1).
+ */
+static inline int e9810_display_arbiter_ok(int domain_on, int scanning,
+					   int drv_capable, int trial)
+{
+	if (!domain_on || drv_capable == 2)
+		return 1;
+	if (!trial)
+		return 0;
+	return !scanning || drv_capable == 1;
+}
+
+/*
+ * After the device suspend, again in syscore: the hardware must prove it:
+ * the DPU domain off, or (retention trial only) DECON stopped.
+ */
+static inline int e9810_display_late_ok(int domain_on, int scanning, int trial)
+{
+	return !domain_on || (trial && !scanning);
+}
+
+/* MAX77705 BC_STATUS: VBUSDet bit 7, ChgTyp bits 1:0 (1 SDP, 2 CDP, 3 DCP) */
+#define E9810_BC_VBUSDET	0x80
+#define E9810_BC_CHGTYP_MASK	0x03
+
+/*
+ * 1: a USB host may be attached (4.9 started the gadget and held its
+ * wakelock for SDP and CDP); 0: no VBUS or a dedicated charger. VBUS with
+ * ChgTyp 0 (detection still running, or an unknown source) counts as a
+ * host. -1: unknown (no status).
+ */
+static inline int e9810_usb_host(int bc)
+{
+	int typ;
+
+	if (bc < 0)
+		return -1;
+	if (!(bc & E9810_BC_VBUSDET))
+		return 0;
+	typ = bc & E9810_BC_CHGTYP_MASK;
+	return typ != 3;
+}
+
+/*
+ * int13 r1 (Sol R1-S1): the late recheck of the host role (.prepare after
+ * the freeze, syscore): @otg_host as exynos9810_max77705_otg_host().
+ */
+static inline enum e9810_refusal e9810_otg_late(int otg_host)
+{
+	return otg_host > 0 ? E9810_REF_OTG_HOST : E9810_REF_NONE;
+}
+
+/* Veto bit mask (BIT(enum e9810_veto)); 0: deep may go ahead. */
+static inline unsigned int e9810_sleep_vetoes(const struct e9810_policy *p,
+					      const struct e9810_inputs *in,
+					      unsigned long long now_ms)
+{
+	unsigned int v = 0;
+	int usb = e9810_usb_host(in->bc_status);
+
+	if (usb > 0)
+		v |= 1U << E9810_VETO_USB_HOST;
+	else if (usb < 0)
+		v |= 1U << E9810_VETO_USB_UNKNOWN;
+	if (!in->ufs_ok)
+		v |= 1U << E9810_VETO_UFS;
+	if (!in->dpu_ok)
+		v |= 1U << E9810_VETO_DPU;
+	if (!in->tmu_ok)
+		v |= 1U << E9810_VETO_TMU;
+	if (!in->eint_armed)
+		v |= 1U << E9810_VETO_EINT;
+	if (p->faults)
+		v |= 1U << E9810_VETO_FAULT;
+	if (p->backoff_until_ms && now_ms < p->backoff_until_ms)
+		v |= 1U << E9810_VETO_BACKOFF;
+	if (!in->user_allowed)
+		v |= 1U << E9810_VETO_USER;
+	if (in->otg_host > 0)
+		v |= 1U << E9810_VETO_OTG_HOST;
+	if (in->dpu_fallback)
+		v |= 1U << E9810_VETO_DISPLAY_DOMAIN;
+	return v;
+}
+
+/*
+ * Feed one cycle's outcome back. A sleep or an early return resets the
+ * refusal streak and the backoff; an abort by a wakeup event is neutral;
+ * E9810_BACKOFF_AFTER refusals in a row start a backoff (60 s, doubling
+ * up to 1 h at every further refusal after it expires). A fault bit (may
+ * be 0) is latched.
+ */
+static inline void e9810_sleep_record(struct e9810_policy *p,
+				      enum e9810_outcome out,
+				      unsigned int fault_bits,
+				      unsigned long long now_ms)
+{
+	p->faults |= fault_bits;
+	switch (out) {
+	case E9810_OUT_SLEPT:
+	case E9810_OUT_EARLY:
+		p->refusals_in_row = 0;
+		p->backoff_ms = 0;
+		p->backoff_until_ms = 0;
+		break;
+	case E9810_OUT_REFUSED:
+		if (p->refusals_in_row < 0xffffU)
+			p->refusals_in_row++;
+		if (p->refusals_in_row >= E9810_BACKOFF_AFTER) {
+			if (!p->backoff_ms)
+				p->backoff_ms = E9810_BACKOFF_FIRST_MS;
+			else if (p->backoff_ms < E9810_BACKOFF_MAX_MS / 2)
+				p->backoff_ms *= 2;
+			else
+				p->backoff_ms = E9810_BACKOFF_MAX_MS;
+			p->backoff_until_ms = now_ms + p->backoff_ms;
+		}
+		break;
+	case E9810_OUT_ABORTED:
+	case E9810_OUT_S2IDLE:
+	default:
+		break;
+	}
+}
+
+/*
+ * PMU EINT_WAKEUP_MASK (0x60c, 1 = masked): every @required bit must be
+ * clear (wake-enabled), and at least one bit must be clear at all.
+ */
+static inline int e9810_wake_mask_ok(unsigned int mask, unsigned int required)
+{
+	return (mask & required) == 0 && mask != 0xffffffffU;
+}
+
+/*
+ * EINT wake sources of a sleep: pending (EINT_PEND gpa0..gpa3, 8 bits each
+ * at bit 8 * bank) and not masked in the 0x60c value of that sleep. The
+ * result uses the 0x60c bit numbering (bank * 8 + pin).
+ */
+static inline unsigned int e9810_eint_wake_bits(const unsigned int pend[4],
+						unsigned int wmask)
+{
+	unsigned int b, bits = 0;
+
+	for (b = 0; b < 4; b++)
+		bits |= (pend[b] & 0xffU) << (8 * b);
+	return bits & ~wmask;
+}
+
+/*
+ * WAKEUP_STAT (PMU 0x600) bit -> GIC SPI from the DT table (4.9
+ * wakeup_stat_irqno; 0 = none). Bit 0 is the EINT summary (no SPI).
+ * Returns the SPI or -1.
+ */
+static inline int e9810_wakeup_stat_spi(const unsigned int irqno[32],
+					unsigned int bit)
+{
+	if (bit == 0 || bit >= 32 || !irqno[bit])
+		return -1;
+	return (int)irqno[bit];
+}
+
+/*
+ * int16 trial sleep plan (DT samsung,trial-sleep-plan; trial DTBs only, never
+ * the daily): the verdict of one attempt of a plan step. The driver arms a
+ * CLOCK_BOOTTIME_ALARM (the S-RTC wakes the system) for the step's time at
+ * PM_SUSPEND_PREPARE and observes at PM_POST_SUSPEND:
+ *  - the platform outcome deltas of that suspend (each cycle counts as
+ *    exactly one of s2idle / slept / early / aborted / refused);
+ *  - the time timekeeping was suspended (growth of BOOTTIME - MONOTONIC);
+ *  - when it was back, relative to the alarm's expiry (negative: before);
+ *  - whether the first wake IRQ was the S2MPS18 PMIC's (the RTC alarm's
+ *    interrupt chain);
+ *  - deep: whether the CL0 watchdog was armed at entry and its timeout.
+ * A step that is not this attempt's sleep (no platform cycle, a different
+ * mode, woken before the alarm by another source) is retried; a sleep of the
+ * planned kind that the alarm did not end is a FAIL; a sleep of the planned
+ * kind ended at the alarm but with incomplete evidence is INCONCLUSIVE.
+ */
+enum e9810_plan_mode {
+	E9810_PLAN_S2IDLE = 0,
+	E9810_PLAN_DEEP = 1,
+};
+
+enum e9810_plan_result {
+	E9810_PLAN_PASS,
+	E9810_PLAN_RETRY,
+	E9810_PLAN_INCONCLUSIVE,
+	E9810_PLAN_FAIL,
+};
+
+#define E9810_PLAN_EARLY_MS	2000	/* back this much before the alarm (RTC seconds resolution): woken by another source */
+#define E9810_PLAN_LATE_MS	10000	/* back later than this after the alarm: the alarm did not wake */
+#define E9810_PLAN_SHORT_MS	5000	/* suspended at least the planned time minus this */
+
+struct e9810_plan_obs {
+	int mode;			/* enum e9810_plan_mode requested */
+	unsigned int plan_ms;		/* the alarm, relative to PM_SUSPEND_PREPARE */
+	unsigned int d_s2idle, d_slept, d_early, d_aborted, d_refused;
+	long long suspended_ms;
+	long long wake_offset_ms;	/* back (PM_POST_SUSPEND) - alarm expiry */
+	int wake_irq_pmic;		/* first wake IRQ: S2MPS18 */
+	int wdt_armed;			/* deep: CL0 watchdog armed at entry */
+	unsigned int wdt_timeout_s;
+};
+
+static inline enum e9810_plan_result
+e9810_plan_verdict(const struct e9810_plan_obs *o, const char **why)
+{
+	unsigned int deep_out = o->d_slept + o->d_early + o->d_aborted + o->d_refused;
+
+	*why = "";
+	if (o->d_s2idle + deep_out == 0) {
+		*why = "no-platform-cycle";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->d_s2idle + deep_out != 1) {
+		*why = "merged-cycles";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->mode == E9810_PLAN_S2IDLE && !o->d_s2idle) {
+		*why = "not-s2idle";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->mode == E9810_PLAN_DEEP && !o->d_slept) {
+		*why = o->d_s2idle ? "deep-demoted-to-s2idle" :
+		       o->d_refused ? "deep-refused" :
+		       o->d_early ? "deep-early-return" : "deep-aborted";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->wake_offset_ms < -(long long)E9810_PLAN_EARLY_MS) {
+		*why = "woken-before-the-alarm";
+		return E9810_PLAN_RETRY;
+	}
+	if (o->wake_offset_ms > E9810_PLAN_LATE_MS) {
+		*why = "alarm-did-not-wake";
+		return E9810_PLAN_FAIL;
+	}
+	if (o->suspended_ms + E9810_PLAN_SHORT_MS < (long long)o->plan_ms) {
+		*why = "suspended-time-short";
+		return E9810_PLAN_INCONCLUSIVE;
+	}
+	if (!o->wake_irq_pmic) {
+		*why = "wake-irq-not-s2mps18";
+		return E9810_PLAN_INCONCLUSIVE;
+	}
+	if (o->mode == E9810_PLAN_DEEP &&
+	    (!o->wdt_armed ||
+	     (long long)o->wdt_timeout_s * 1000 >= o->suspended_ms)) {
+		*why = "watchdog-not-tested";
+		return E9810_PLAN_INCONCLUSIVE;
+	}
+	return E9810_PLAN_PASS;
+}
+
+/* e9810-sleep-pure-end */
+
+#ifdef __KERNEL__
+
+#if IS_ENABLED(CONFIG_PINCTRL_EXYNOS)
+/*
+ * The armed ALIVE controller's EINT wake mask (PMU 0x60c layout, 1 =
+ * masked) as its syscore suspend will write it. 0, or -ENODEV when no
+ * controller is armed (samsung,eint-wakeup-mask-offset). Any context.
+ */
+int exynos9810_eint_wake_query(u32 *mask);
+/*
+ * Linux IRQ of wake bit @bit (0x60c numbering) if that EINT is mapped,
+ * 0 if not mapped, -ENODEV/-ENOENT if no armed controller or no bank owns
+ * the bit. @bank/@pin (may be NULL) get the bank name and pin. Any context.
+ */
+int exynos9810_eint_wake_virq(unsigned int bit, const char **bank,
+			      unsigned int *pin);
+#else
+static inline int exynos9810_eint_wake_query(u32 *mask)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_eint_wake_virq(unsigned int bit, const char **bank,
+					    unsigned int *pin)
+{
+	return -ENODEV;
+}
+#endif
+
+#if IS_REACHABLE(CONFIG_EXYNOS9810_DIAGNOSTIC_MUIC)
+/*
+ * A fresh read of the MAX77705 USBC BC_STATUS register (0x08): the byte,
+ * or -errno; -ENODEV until the MUIC driver is bound. Sleeps (I2C).
+ */
+int exynos9810_max77705_bc_status(void);
+/*
+ * integration-13: 1 while the MAX77705 USB-C roles make the phone the USB
+ * host (or VBUS source), 0 not, -ENODEV without them. Sleeps (mutex).
+ */
+int exynos9810_max77705_otg_host(void);
+/*
+ * int13 r1: the same state as last published by the USB-C machine (after
+ * every poll and at teardown; without dwc3's own report), lock-free for
+ * syscore (interrupts off). 1 host, 0 not, -ENODEV no USB-C part.
+ */
+int exynos9810_max77705_otg_host_cached(void);
+#else
+static inline int exynos9810_max77705_bc_status(void)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_max77705_otg_host(void)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_max77705_otg_host_cached(void)
+{
+	return -ENODEV;
+}
+#endif
+
+/*
+ * hw6 (Documentation/crownlte/hardware-6.md section 1.4): a wake IRQ armed
+ * at runtime (the touchscreen's low-power gestures) joins the required
+ * EINT wake bits (DT samsung,required-eint-wake-bits): while it is added, a
+ * deep sleep whose PMU 0x60c holds its bit masked is refused
+ * (E9810_REF_WAKE), as for the power key. @irq must be an EINT of the armed
+ * ALIVE controller. Returns the 0x60c bit, -EINVAL bad IRQ, -ENOENT not an
+ * EINT with a bit, -ENODEV no armed controller. Any context.
+ */
+#if IS_REACHABLE(CONFIG_EXYNOS9810_SLEEP)
+int exynos9810_sleep_wake_require(int irq, bool on);
+#else
+static inline int exynos9810_sleep_wake_require(int irq, bool on)
+{
+	return -ENODEV;
+}
+#endif
+
+/*
+ * sleep-2 display power: notifier events (after the screen went off / on;
+ * 4.9 sent FB_EVENT_BLANK the same way), for the touchscreen.
+ */
+#define EXYNOS9810_DISPLAY_OFF	1
+#define EXYNOS9810_DISPLAY_ON	2
+
+#if IS_ENABLED(CONFIG_FB_EXYNOS9810_DPU)
+struct notifier_block;
+/* calls @nb with the current state (ON/OFF) before it returns, serialised with events */
+int exynos9810_display_register_notifier(struct notifier_block *nb);
+int exynos9810_display_unregister_notifier(struct notifier_block *nb);
+/* 1 on, 0 off or failed (dark), -ENODEV no display power control */
+int exynos9810_display_is_on(void);
+/*
+ * DECON-F for the sleep driver (DT samsung,stop-on-deep-suspend on the
+ * decon node): exynos9810_dpu_deep_capable() 1 with the opt-in, 0 without,
+ * -ENODEV no bound DPU; 2 with the sleep-2 display power control at the
+ * domain level (the screen off powers pd-dpu off). exynos9810_dpu_deep_state() 1 stopped for this deep
+ * sleep, 0 not stopped, -ENODEV no bound DPU; @fault (may be NULL) is set
+ * when a stop or a restart failed (latched).
+ */
+int exynos9810_dpu_deep_capable(void);
+/* sleep-3 R4: 1 display suspend fallback (deep vetoed), 0 not, -ENODEV no bound DPU */
+int exynos9810_dpu_domain_fallback(void);
+int exynos9810_dpu_deep_state(bool *fault);
+/* sleep-2: DECON-F GLOBAL_CONTROL under the DPU register gate (decon_drv.c) */
+int exynos9810_dpu_decon_gc(u32 *gc);
+#else
+struct notifier_block;
+static inline int exynos9810_display_register_notifier(struct notifier_block *nb)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_display_unregister_notifier(struct notifier_block *nb)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_display_is_on(void)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_dpu_deep_capable(void)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_dpu_domain_fallback(void)
+{
+	return -ENODEV;
+}
+
+static inline int exynos9810_dpu_deep_state(bool *fault)
+{
+	if (fault)
+		*fault = false;
+	return -ENODEV;
+}
+
+static inline int exynos9810_dpu_decon_gc(u32 *gc)
+{
+	*gc = 0;
+	return -ENODEV;
+}
+#endif
+
+#endif /* __KERNEL__ */
+
+#endif /* __SOC_SAMSUNG_EXYNOS9810_SLEEP_H */

@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * crownlte hw2 thermal parity with the vendor 4.9 kernel (see
+ * Documentation/crownlte/thermal-hal-names.md and hardware-2.md).
+ *
+ * - Trips: the 4.9 runtime trip set of each TMU zone (ECT PIDTM BIG/G3D
+ *   trips, ECT THERMAL LITTLE/ISP ranges) is completed with the trips the
+ *   base DT lacks. They are informational (active trips without a cooling
+ *   device, and "hot" at 115 C above the 110 C software critical trip that
+ *   the base keeps for an orderly shutdown). G3D gains the 80 C passive
+ *   switch-on trip (gpu-control-temp is recreated after it as gpu-control:
+ *   6.12 takes the
+ *   first passive trip in DT order as switch-on, the last as control) and
+ *   sustainable-power 2000 mW that power_allocator needs.
+ * - tmu-big: samsung,limited-freq = ECT PIDTM limited_frequency (4.9 cap on
+ *   ACPM READ_TEMP status 2). tmu-g3d: guarded ECT PIDTM G3D power_allocator
+ *   switch (stays step_wise while thermal-gpufreq-0 is not a power actor).
+ * - sec_thermistor ap/wf/pa (4.9 DT 13395-13429): read-only, trip-less
+ *   thermal zones on SoC ADC channels 0, 2 and 10, 4.9 tables.
+ * - acpm-tmu: the hw2 self-test lists. samsung,suspend-ipc is deliberately
+ *   NOT set here (S1 real-sleep stage decides).
+ * No PMIC, charger or TMU register write; no owner gate involved.
+ */
+
+&{/thermal-zones/BIG/trips} {
+	big-cold {
+		temperature = <20000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	big-alert-90 {
+		temperature = <90000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	big-alert-100 {
+		temperature = <100000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	big-alert-105 {
+		temperature = <105000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	big-hot {
+		temperature = <115000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+};
+
+&{/thermal-zones/LITTLE/trips} {
+	little-cold {
+		temperature = <20000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	little-hot {
+		temperature = <115000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+};
+
+&{/thermal-zones/G3D} {
+	sustainable-power = <2000>;
+};
+
+&{/thermal-zones/G3D/trips} {
+	/*
+	 * Recreated after gpu-switch-on: 6.12 power_allocator takes the first
+	 * passive trip (in DT order) as switch-on and the last as control.
+	 */
+	/delete-node/ gpu-control-temp;
+	gpu-cold {
+		temperature = <20000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu-switch-on {
+		temperature = <80000>;
+		hysteresis = <2000>;
+		type = "passive";
+	};
+
+	/* 4.9 gpu-control-temp; a new name, or dtc keeps the old position */
+	gpu-control {
+		temperature = <88000>;
+		hysteresis = <5000>;
+		type = "passive";
+	};
+
+	gpu-alert-95 {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu-alert-100 {
+		temperature = <100000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu-alert-105 {
+		temperature = <105000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	gpu-hot {
+		temperature = <115000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+};
+
+&{/thermal-zones/ISP/trips} {
+	isp-cold {
+		temperature = <20000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	isp-alert-95 {
+		temperature = <95000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	isp-alert-100 {
+		temperature = <100000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	isp-alert-105 {
+		temperature = <105000>;
+		hysteresis = <5000>;
+		type = "active";
+	};
+
+	isp-hot {
+		temperature = <115000>;
+		hysteresis = <5000>;
+		type = "hot";
+	};
+};
+
+/* the base map pointed at the deleted node by number */
+&{/thermal-zones/G3D/cooling-maps/map0} {
+	trip = <&{/thermal-zones/G3D/trips/gpu-control}>;
+};
+
+&{/tmu-big@10070000} {
+	samsung,limited-freq = <2496000>;
+};
+
+&{/tmu-g3d@10074000} {
+	samsung,ect-pidtm = "G3D";
+};
+
+&{/acpm-tmu} {
+	samsung,hw2-selftest-zones = "BIG", "LITTLE", "G3D", "ISP", "ac", "battery",
+				     "sec-ap-thermistor", "sec-wf-thermistor",
+				     "sec-pa-thermistor";
+	samsung,hw2-selftest-cdevs = "thermal-cpufreq-0", "thermal-cpufreq-1",
+				     "thermal-gpufreq-0", "thermal-isp-0";
+};
+
+&{/} {
+	sec-thermistor-ap {
+		compatible = "samsung,sec-thermistor";
+		status = "okay";
+		thermistor_name = "sec-ap-thermistor";
+		id = <0>;
+		adc_array = <275 336 408 482 561 661 778 894 1045 1209 1385 1605
+			1791 2031 2298 2486 2714 2931 3136 3302 3456 3574 3678>;
+		temp_array = <900 850 800 750 700 650 600 550 500 450 400 350
+			300 250 200 150 100 50 0 (-50) (-100) (-150) (-200)>;
+		io-channels = <&{/soc@0/adc@14230000} 0>;
+		io-channel-names = "adc-ap-temp";
+	};
+
+	sec-thermistor-wf {
+		compatible = "samsung,sec-thermistor";
+		status = "okay";
+		thermistor_name = "sec-wf-thermistor";
+		id = <1>;
+		adc_array = <275 336 408 482 561 661 778 894 1045 1209 1385 1605
+			1791 2031 2298 2486 2714 2931 3136 3302 3456 3574 3678>;
+		temp_array = <900 850 800 750 700 650 600 550 500 450 400 350
+			300 250 200 150 100 50 0 (-50) (-100) (-150) (-200)>;
+		io-channels = <&{/soc@0/adc@14230000} 2>;
+		io-channel-names = "adc-wf-temp";
+	};
+
+	sec-thermistor-pa {
+		compatible = "samsung,sec-thermistor";
+		status = "okay";
+		thermistor_name = "sec-pa-thermistor";
+		id = <2>;
+		adc_array = <327 347 367 388 410 433 456 482 507 534 562 591
+			621 651 684 717 750 786 821 858 896 935 975 1016
+			1057 1100 1143 1187 1231 1277 1323 1369 1416 1463 1511 1559
+			1608 1657 1706 1755 1804 1853 1902 1951 2000 2048 2096 2144
+			2192 2239 2285 2332 2378 2421 2467 2510 2553 2596 2637 2678
+			2719 2758 2797 2833 2872 2906 2942 2976 3011 3042 3074 3106
+			3136 3165 3195 3222 3249 3277 3302 3327 3352 3375 3397 3420
+			3441 3461 3482 3502 3520 3538 3557 3573 3591 3607 3620 3636
+			3650 3666 3680 3691 3705 3716 3730 3741 3752 3761 3773 3782
+			3793 3802 3812>;
+		temp_array = <(-200) (-190) (-180) (-170) (-160) (-150) (-140) (-130) (-120) (-110) (-100) (-90)
+			(-80) (-70) (-60) (-50) (-40) (-30) (-20) (-10) 0 10 20 30
+			40 50 60 70 80 90 100 110 120 130 140 150
+			160 170 180 190 200 210 220 230 240 250 260 270
+			280 290 300 310 320 330 340 350 360 370 380 390
+			400 410 420 430 440 450 460 470 480 490 500 510
+			520 530 540 550 560 570 580 590 600 610 620 630
+			640 650 660 670 680 690 700 710 720 730 740 750
+			760 770 780 790 800 810 820 830 840 850 860 870
+			880 890 900>;
+		io-channels = <&{/soc@0/adc@14230000} 10>;
+		io-channel-names = "adc-pa-temp";
+	};
+};

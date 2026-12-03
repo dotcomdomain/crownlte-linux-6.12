@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * ROM-in-RAM integration 15 trial DTB "int15-haptic": the int14 r6 trial
+ * (G-CHG-RESTART open, G-NFC-BL closed, PMIC RTC off) with OWNER GATE(S)
+ * G-HAPTIC OPEN FOR TESTING (owner decision 2026-11-16: this gate alone, so a failure is isolated)
+ * and the int15 trial self-test switch of each. Trial only: the daily DTB
+ * stays int14 r6's until the gate's attended fail-safe test passes.
+ * G-NFC-FW, G-NFC-PWR, G-CHG-MODE and G-PD-FW stay closed
+ * (Documentation/crownlte/integration-15.md).
+ */
+
+#include "exynos9810-crownlte-romram-v23a-int14.dts"
+#include "exynos9810-crownlte-hw1-haptic-armed.dtsi"
+#include "exynos9810-crownlte-int15-haptic-selftest.dtsi"
+
+&{/} {
+	model = "Samsung Note9 ROM-in-RAM v23a integration 15 trial haptic (int14 r6 trial + OWNER GATES OPEN FOR TESTING: G-HAPTIC, with self-tests; G-CHG-RESTART open, other owner gates closed; PMIC RTC off)";
+};
